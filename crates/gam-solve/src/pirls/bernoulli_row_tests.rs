@@ -76,7 +76,9 @@ fn mixture() -> InverseLink {
     })
 }
 
-const BETA_LOGISTIC: BetaLogisticState = BetaLogisticState { epsilon: 0.35, log_delta: 0.6 };
+fn beta_logistic() -> BetaLogisticState {
+    BetaLogisticState::at(0.35, 0.6)
+}
 
 fn latent_cloglog() -> InverseLink {
     InverseLink::LatentCLogLog(LatentCLogLogState::new(0.8).expect("a latent deviation"))
@@ -172,7 +174,7 @@ fn against_quotients(
 
 #[test]
 fn flexible_links_have_the_derivatives_of_their_own_probability() {
-    for link in [mixture(), InverseLink::BetaLogistic(BETA_LOGISTIC), latent_cloglog()] {
+    for link in [mixture(), InverseLink::BetaLogistic(beta_logistic()), latent_cloglog()] {
         for eta in [-2.5, -0.7, 0.3, 1.8] {
             for side in [Success, Failure] {
                 let size = 1.0 + log_jet(&link, eta, side)[0].abs();
@@ -208,9 +210,8 @@ fn a_probit_row_on_the_wrong_side_keeps_its_digits() {
 #[test]
 fn a_beta_logistic_link_has_information_where_its_tail_underflows() {
     let far = 763.9829375030872;
-    let link = InverseLink::BetaLogistic(BETA_LOGISTIC);
-    let BetaLogisticState { epsilon, log_delta } = BETA_LOGISTIC;
-    let (a, b) = ((log_delta - epsilon).exp(), (log_delta + epsilon).exp());
+    let link = InverseLink::BetaLogistic(beta_logistic());
+    let (a, b) = (0.25_f64.exp(), 0.95_f64.exp());
     let trigamma = gam_math::special::trigamma;
     let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
     for (eta, side, slope) in [(far, Failure, -b * scale), (-far, Success, a * scale)] {
@@ -243,7 +244,7 @@ fn a_latent_cloglog_fit_takes_the_observed_information() {
 /// to that, and still be there where the subtraction gives zero (#2273).
 #[test]
 fn composite_links_keep_a_complement_where_the_subtraction_gives_zero() {
-    for link in [mixture(), InverseLink::BetaLogistic(BETA_LOGISTIC)] {
+    for link in [mixture(), InverseLink::BetaLogistic(beta_logistic())] {
         let mut kept = false;
         for eta in [-1.5, -0.25, 0.0, 0.8, 2.0, 8.0, 12.0, 30.0] {
             let mu = inverse_link_jet_for_inverse_link(&link, eta).expect("a mean").mu;

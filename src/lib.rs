@@ -149,7 +149,7 @@ pub mod solver {
 pub mod terms {
     pub use gam_terms::*;
 }
-/// Finite-difference harness, fixtures and reference-tool runners for the tests.
+/// Derivative checks, fixtures and coverage verdicts for the tests.
 pub use gam_test_support as test_support;
 pub use gam_test_support::gam_binary;
 
@@ -162,8 +162,8 @@ pub use gam_problem::{
 };
 pub use gam_runtime::resource::MatrixMaterializationError;
 pub use geometry::{
-    CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
-    RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
+    FlatManifold, GeometryError, GeometryResult, ProductManifold, RiemannianManifold,
+    SpdManifold, SphereManifold, StiefelManifold,
 };
 pub use inference::{generative, model_comparison, probability, quadrature, sample};
 pub use solver::{

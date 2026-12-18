@@ -203,26 +203,36 @@ pub trait JeffreysThirdInformationDerivative {
         );
         Ok(None)
     }
-}
 
-/// The β-derivatives of a family's contracted trace Hessian `⟨W, D²I_J[e_a, e_b]⟩`. A criterion
-/// priced on the complete Jeffreys curvature (`H_Φ` plus its second-order completion) reads the
-/// completion's first β-drift in its outer gradient and its second in its outer Hessian, and both
-/// contract these derivatives (gam#2894). A family exposes them through
-/// [`CustomFamily::jeffreys_completion_outer_derivatives`].
-pub trait JeffreysCompletionOuterDerivatives {
-    /// `⟨W, D³I_J[u, e_a, e_b]⟩` for every axis pair: the contracted trace Hessian of
+    /// `⟨W, D³I_J[u, e_a, e_b]⟩` for every pair of coefficient axes and a symmetric weight `W`,
+    /// which need not be PSD: the contracted trace Hessian of
     /// [`CustomFamily::joint_jeffreys_information_contracted_trace_hessian_with_specs`]
-    /// differentiated along one coefficient direction. Linear in the symmetric weight `W`, which
-    /// need not be PSD. `None` declares the exact contraction unavailable at this point.
+    /// differentiated along one coefficient direction. The mode response reads the third
+    /// derivative against one weight only, so with this it takes one matrix per direction and not
+    /// every axis derivative of every pair. `None` where the family has no such contraction at
+    /// this point.
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
         d_beta_u_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String>;
+    ) -> Result<Option<Array2<f64>>, String> {
+        assert!(
+            block_states.len() == specs.len() && weight.nrows() == d_beta_u_flat.len(),
+            "a contracted trace Hessian moves along one direction of its weight's coefficients"
+        );
+        Ok(None)
+    }
+}
 
+/// The second β-derivative of a family's contracted trace Hessian `⟨W, D²I_J[e_a, e_b]⟩`. A
+/// criterion priced on the complete Jeffreys curvature (`H_Φ` plus its second-order completion)
+/// reads the completion's first β-drift in its outer gradient, from
+/// [`JeffreysThirdInformationDerivative::contracted_trace_hessian_directional`], and its second in
+/// its outer Hessian (gam#2894). A family that has both exposes this one through
+/// [`CustomFamily::jeffreys_completion_outer_derivatives`].
+pub trait JeffreysCompletionOuterDerivatives {
     /// `⟨W, D⁴I_J[u, w, e_a, e_b]⟩` for every axis pair: the contracted trace Hessian
     /// differentiated along two coefficient directions, which for an observed-information family
     /// reads the sixth likelihood derivative. `None` declares the exact contraction unavailable

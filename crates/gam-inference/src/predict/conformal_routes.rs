@@ -4,9 +4,11 @@
 
 use crate::predict::conformal::ConformalCalibrator;
 use crate::predict::observation::{MeanMoments, fresh_response_variance};
-use crate::predict::table::{PredictOptions, Prediction, chunk_rows, predict_table};
+use crate::predict::table::{
+    PredictOptions, Prediction, chunk_rows, predict_table, saved_weights,
+};
 use gam_data::EncodedDataset;
-use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
+use gam_models::fit_orchestration::{FitFailure, WorkflowError, resolve_offset_column};
 use gam_models::inference::full_conformal::ConformalInterval;
 use gam_models::inference::full_conformal_glm::{ConformalGlmFamily, GlmFullConformalSubstrate};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
@@ -19,47 +21,6 @@ use gam_terms::smooth::{TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::ops::Range;
-
-/// Why the exact full-conformal route refused or failed. The first two are
-/// configuration errors the front ends raise as typed errors; `Failed` is a
-/// numerical or data failure.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FullConformalError {
-    /// The model was fit with prior weights. A weighted augmented refit has no
-    /// weight for the unlabeled candidate point, so the n+1 points are not
-    /// exchangeable and no full-conformal set exists; split conformal on a
-    /// held-out fold does not need one.
-    PriorWeights { weight_column: String },
-    /// The model class, family, or fit configuration has no full-conformal set.
-    Unsupported(String),
-    /// The inputs were valid but building the set failed.
-    Failed(String),
-}
-
-impl std::fmt::Display for FullConformalError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PriorWeights { weight_column } => write!(
-                f,
-                "exact full-conformal prediction is undefined for a model fit with prior \
-                 weights (weight column '{weight_column}'): the augmented refit has no weight \
-                 for the candidate point, so the n+1 points are not exchangeable. Use split \
-                 conformal on a held-out labeled fold instead: \
-                 predict(interval=\"conformal\", calibration=<held-out rows>) in Python, or \
-                 `gam predict --conformal --calibration <held-out.csv>` on the CLI."
-            ),
-            Self::Unsupported(msg) | Self::Failed(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for FullConformalError {}
-
-impl From<String> for FullConformalError {
-    fn from(msg: String) -> Self {
-        Self::Failed(msg)
-    }
-}
 
 /// A table's rows in the design and offset of a standard fit.
 struct DesignRows<'a> {
@@ -74,7 +35,7 @@ impl<'a> DesignRows<'a> {
         model: &FittedModel,
         table: &'a EncodedDataset,
         offset_column: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WorkflowError> {
         let col_map = table.column_map();
         Ok(Self {
             table,
@@ -89,17 +50,20 @@ impl<'a> DesignRows<'a> {
         })
     }
 
-    fn build(&self, rows: Range<usize>) -> Result<(Array2<f64>, Array1<f64>), String> {
+    fn build(&self, rows: Range<usize>) -> Result<(Array2<f64>, Array1<f64>), WorkflowError> {
         let values = self.clipped.as_ref().unwrap_or(&self.table.values);
         let design =
             build_term_collection_design(values.slice(s![rows.clone(), ..]), &self.termspec)
-                .map_err(|error| format!("failed to build the full-conformal design: {error}"))?;
+                .map_err(|error| {
+                    FitFailure::from(error).context("failed to build the full-conformal design")
+                })?;
         let offset = design
             .compose_offset(self.offset.slice(s![rows]), "full-conformal offset")
-            .map_err(|error| error.to_string())?;
+            .map_err(FitFailure::from)?;
         let dense = design
             .design
-            .try_to_dense_by_chunks("full-conformal design")?;
+            .try_to_dense_by_chunks("full-conformal design")
+            .map_err(FitFailure::input)?;
         Ok((dense, offset))
     }
 }
@@ -117,11 +81,17 @@ fn conformal_level(options: &PredictOptions<'_>) -> Result<f64, String> {
 }
 
 /// The observed responses of a labeled table.
-fn labeled_response(model: &FittedModel, table: &EncodedDataset) -> Result<Array1<f64>, String> {
-    let name = formula_response_column(&model.payload().formula)
-        .ok_or("could not resolve the response column from the saved formula")?;
+fn labeled_response(
+    model: &FittedModel,
+    table: &EncodedDataset,
+) -> Result<Array1<f64>, WorkflowError> {
+    let name = formula_response_column(&model.payload().formula).ok_or_else(|| {
+        FitFailure::input("could not resolve the response column from the saved formula")
+    })?;
     let column = table.column_map().get(&name).copied().ok_or_else(|| {
-        format!("the labeled rows of a conformal band must contain the response column '{name}'")
+        let reason =
+            format!("the labeled rows of a conformal band must contain the response column '{name}'");
+        WorkflowError::SchemaMismatch { reason }
     })?;
     Ok(table.values.column(column).to_owned())
 }
@@ -162,53 +132,55 @@ pub fn full_conformal_prediction(
     table: &EncodedDataset,
     labeled: &EncodedDataset,
     options: &PredictOptions<'_>,
-) -> Result<Prediction, FullConformalError> {
-    let level = conformal_level(options).map_err(FullConformalError::Unsupported)?;
+) -> Result<Prediction, WorkflowError> {
+    let level = conformal_level(options)?;
     if let Some(weight_column) = model.weight_column.as_ref() {
-        return Err(FullConformalError::PriorWeights {
-            weight_column: weight_column.clone(),
-        });
+        return Err(format!(
+            "exact full-conformal prediction is undefined for a model fit with prior weights \
+             (weight column '{weight_column}'): the augmented refit has no weight for the \
+             candidate point, so the n+1 points are not exchangeable. Use split conformal on a \
+             held-out labeled fold instead: predict(interval=\"conformal\", \
+             calibration=<held-out rows>) in Python, or \
+             `gam predict --conformal --calibration <held-out.csv>` on the CLI."
+        )
+        .into());
     }
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
-        return Err(FullConformalError::Unsupported(
-            "exact full-conformal prediction supports only standard GAM models".to_string(),
-        ));
+        return Err("exact full-conformal prediction supports only standard GAM models".into());
     }
     let likelihood = model.likelihood();
     let gaussian = matches!(likelihood.kind(), FamilySpecKind::GaussianIdentity);
     let glm = ConformalGlmFamily::from_likelihood(&likelihood);
     if !gaussian && glm.is_none() {
-        return Err(FullConformalError::Unsupported(format!(
+        return Err(format!(
             "exact full-conformal prediction supports the Gaussian-identity, Bernoulli-logit, \
              Poisson-log, negative-binomial-log and Gamma-log families; this model's family \
              is {likelihood:?}. Calibrate split-conformal intervals on a held-out labeled fold \
              (predict(interval=\"conformal\", calibration=...)) for other families."
-        )));
-    }
-    let penalty = model.full_conformal.as_ref().ok_or_else(|| {
-        FullConformalError::Unsupported(
-            "this model carries no frozen full-conformal penalty: it was fit with a link \
-             wiggle, an expectile or flexible link, a non-zero coefficient prior mean, or \
-             coefficient constraints, where the fitted β is not the minimiser of the \
-             augmented penalized likelihood the set refits. Calibrate split-conformal \
-             intervals on a held-out labeled fold (predict(interval=\"conformal\", \
-             calibration=...)) instead."
-                .to_string(),
         )
-    })?;
+        .into());
+    }
+    let penalty = model.full_conformal.as_ref().ok_or(
+        "this model carries no frozen full-conformal penalty: it was fit with a link wiggle, an \
+         expectile or flexible link, a non-zero coefficient prior mean, or coefficient \
+         constraints, where the fitted β is not the minimiser of the augmented penalized \
+         likelihood the set refits. Calibrate split-conformal intervals on a held-out labeled \
+         fold (predict(interval=\"conformal\", calibration=...)) instead.",
+    )?;
     let offset_column = options.offset_column.or(model.offset_column.as_deref());
-    let y_labeled = labeled_response(model, labeled).map_err(FullConformalError::Unsupported)?;
+    let y_labeled = labeled_response(model, labeled)?;
     let (x_labeled, offset_labeled) =
         DesignRows::new(model, labeled, offset_column)?.build(0..labeled.values.nrows())?;
     let fit = saved_fit_result(model)?;
     let width = penalty.p();
     if x_labeled.ncols() != width || fit.beta.len() != width {
-        return Err(FullConformalError::Failed(format!(
+        return Err(FitFailure::input(format!(
             "full conformal: the labeled design has {} columns and the fit {} coefficients, but \
              the stored penalty has p={width}; the model may need to be refit",
             x_labeled.ncols(),
             fit.beta.len()
-        )));
+        ))
+        .into());
     }
 
     // One row's set: its disjoint pieces on the response scale and its certificate.
@@ -217,7 +189,9 @@ pub fn full_conformal_prediction(
     let set_at: Box<dyn Fn(usize, Array1<f64>, f64) -> Result<RowSet, String> + Sync> = match glm {
         // Under the identity link the offset is a known shift of the response.
         None => {
-            let substrate = penalty.with_labeled_rows(x_labeled, &y_labeled - &offset_labeled)?;
+            let substrate = penalty
+                .with_labeled_rows(x_labeled, &y_labeled - &offset_labeled)
+                .map_err(FitFailure::input)?;
             Box::new(move |row, x, offset| {
                 let found = substrate.interval(&x, alpha, row as u64)?;
                 let mut pieces = found.set.intervals;
@@ -237,8 +211,9 @@ pub fn full_conformal_prediction(
                 penalty.s_lambda().clone(),
                 Some(penalty.penalty_count()),
                 fit.beta.clone(),
-            )?
-            .with_components(penalty.components().to_vec())?;
+            )
+            .and_then(|substrate| substrate.with_components(penalty.components().to_vec()))
+            .map_err(FitFailure::input)?;
             Box::new(move |row, x, offset| {
                 let found = substrate.prediction_set(&x, offset, alpha, row as u64)?;
                 Ok((found.intervals, f64::from(found.certificate.code())))
@@ -254,10 +229,11 @@ pub fn full_conformal_prediction(
         let part = (0..x.nrows())
             .into_par_iter()
             .map(|i| {
-                set_at(start + i, x.row(i).to_owned(), offset[i])
-                    .map_err(|error| format!("full conformal at row {}: {error}", start + i))
+                set_at(start + i, x.row(i).to_owned(), offset[i]).map_err(|reason| {
+                    FitFailure::numerical(format!("full conformal at row {}: {reason}", start + i))
+                })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<Result<Vec<_>, FitFailure>>()?;
         sets.extend(part);
     }
 
@@ -330,10 +306,10 @@ pub fn split_conformal_prediction(
     table: &EncodedDataset,
     calibration: &EncodedDataset,
     options: &PredictOptions<'_>,
-) -> Result<Prediction, String> {
+) -> Result<Prediction, WorkflowError> {
     let level = conformal_level(options)?;
     if !matches!(model.predict_model_class(), PredictModelClass::Standard) {
-        return Err("conformal prediction currently supports only standard GAM models".to_string());
+        return Err("conformal prediction currently supports only standard GAM models".into());
     }
     let response = labeled_response(model, calibration)?;
     let held_out = predict_table(
@@ -350,18 +326,12 @@ pub fn split_conformal_prediction(
         held_out_mean.view(),
         held_out_scale.view(),
         1.0 - level,
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
 
     let mut prediction = predict_table(model, table, options)?;
     let (mean, scale) = fresh_response_law(model, table, &prediction)?;
-    let (lower, upper) = calibrator
-        .calibrated_interval(
-            &mean,
-            &scale,
-            model.likelihood().response.mean_clamp_bounds(),
-        )
-        .map_err(|error| error.to_string())?;
+    let support = model.likelihood().response.mean_clamp_bounds();
+    let (lower, upper) = calibrator.calibrated_interval(&mean, &scale, support)?;
     for (name, values) in &mut prediction.columns {
         let end = match name.as_str() {
             "posterior_mean_lower" => &lower,
@@ -383,21 +353,17 @@ fn fresh_response_law(
     model: &FittedModel,
     table: &EncodedDataset,
     prediction: &Prediction,
-) -> Result<(Array1<f64>, Array1<f64>), String> {
+) -> Result<(Array1<f64>, Array1<f64>), WorkflowError> {
     let published = |name: &str| {
         prediction
             .column(name)
             .map(|values| Array1::from(values.to_vec()))
-            .ok_or_else(|| format!("internal error: the prediction carries no {name}"))
+            .ok_or_else(|| FitFailure::invariant(format!("the prediction carries no {name}")))
     };
     let mean = published("posterior_mean")?;
     let standard_error = published("posterior_mean_standard_error")?;
-    let weights = model
-        .weight_column
-        .as_deref()
-        .map(|column| resolve_weight_column(table, &table.column_map(), Some(column)))
-        .transpose()?;
-    let scale = match model.saved_residual_cascade().map_err(String::from)? {
+    let weights = saved_weights(model, table, &table.column_map())?;
+    let scale = match model.saved_residual_cascade()? {
         Some((_, cascade)) => Array1::from_shape_fn(mean.len(), |row| {
             let noise = cascade.sigma2 / weights.as_ref().map_or(1.0, |weights| weights[row]);
             (standard_error[row].powi(2) + noise).sqrt()
@@ -410,8 +376,7 @@ fn fresh_response_law(
                 mean: mean.clone(),
             };
             let weights = weights.as_ref().map(|weights| weights.view());
-            fresh_response_variance(&response, &moments, saved_fit_result(model)?, weights)
-                .map_err(|error| error.to_string())?
+            fresh_response_variance(&response, &moments, saved_fit_result(model)?, weights)?
                 .ok_or_else(|| {
                     format!(
                         "a conformal band scores residuals in the standard deviation of a fresh \

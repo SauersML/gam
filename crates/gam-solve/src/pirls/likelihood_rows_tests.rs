@@ -72,7 +72,7 @@ fn each_family_has_rows_that_are_the_derivatives_of_its_log_likelihood() {
     let beta = LikelihoodSpec::new(Family::Beta { phi: 3.5 }, InverseLink::Standard(Link::Logit));
     check(&GlmLikelihoodSpec::canonical(beta), 0.35, -0.3);
 
-    let beta_logistic = BetaLogisticState { epsilon: 0.3, log_delta: -0.2 };
+    let beta_logistic = BetaLogisticState::at(0.3, -0.2);
     let links = [Link::Logit, Link::Probit, Link::CLogLog, Link::LogLog, Link::Cauchit]
         .map(InverseLink::Standard)
         .into_iter()

@@ -23,6 +23,20 @@ pub(crate) fn load_dataset_with_factors(
     )
 }
 
+/// Load the `columns` of new rows for a model that was fitted on `schema` and matches the levels by
+/// label itself.
+pub(crate) fn load_new_rows_by_label(
+    path: &Path,
+    schema: &DataSchema,
+    columns: &[String],
+) -> CliResult<Dataset> {
+    let factors = schema_factor_columns(schema);
+    let factors = factors.iter().map(String::as_str).collect();
+    let rows = gam::data::load_dataset_projected_with_categorical_roles(path, columns, &factors)
+        .map_err(|error| error.for_fitted(schema))?;
+    refuse_empty(path, rows)
+}
+
 /// Load a dataset for a *post-fit diagnostic* command (diagnose / sample /
 /// report) against a fitted model's schema.
 ///

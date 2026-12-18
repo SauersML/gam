@@ -9,7 +9,7 @@
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::{FitConfig, FitResult, StandardFitResult, fit_from_formula};
 use gam_inference::predict::{BandRequest, InferenceCovarianceMode, RowTerms, predict_gam_posterior};
-use gam_test_support::calibration::{CalibrationRng, audit_replicate_coverage};
+use gam_test_support::calibration::{CalibrationRng, replicate_mean_and_standard_error};
 use ndarray::Array1;
 
 const GROUPS: usize = 30;
@@ -115,12 +115,11 @@ fn coverage(
     let [conditional, corrected] = [("conditional", 0), ("corrected", 1)].map(|(name, mode)| {
         let shares: Vec<f64> = tables.iter().map(|table| table[mode][0]).collect();
         let width = tables.iter().map(|table| table[mode][1]).sum::<f64>() / tables.len() as f64;
-        let share = audit_replicate_coverage(&shares, LEVEL);
+        let (share, error) = replicate_mean_and_standard_error(&shares);
         eprintln!(
-            "[coverage] {label}, {name}: {:.4} (se {:.4}), mean width {width:.4}",
-            share.mean, share.se_mc,
+            "[coverage] {label}, {name}: {share:.4} (se {error:.4}), mean width {width:.4}"
         );
-        [share.mean, width]
+        [share, width]
     });
     [corrected[0], corrected[1] / conditional[1]]
 }

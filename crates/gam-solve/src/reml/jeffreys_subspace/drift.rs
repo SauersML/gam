@@ -394,16 +394,25 @@ impl JeffreysHphiDriftBase {
         finite(drift, what)
     }
 
-    /// `∂_u C·v` from `∂_u I`, `{D²I[v, e_a]}` and `{∂_u D²I[v, e_a]}`.
+    /// `U·K·Uᵀ`.
+    pub fn ambient_kernel(&self) -> Array2<f64> {
+        self.ambient(&self.kernel())
+    }
+
+    /// `{⟨K, Uᵀ M_a U⟩}` for the matrices `M_a` in `axes`.
+    pub fn against_kernel(&self, axes: &JeffreysRotatedAxes) -> Array1<f64> {
+        axes.rows.dot(&vectorized(&self.kernel()))
+    }
+
+    /// `∂_u C·v` from `∂_u I`, `{D²I[v, e_a]}` and `{⟨K, ∂_u D²I[v, e_a]⟩}`.
     pub fn completion_drift_action(
         &self,
         information: &JeffreysRotated,
         axes_v: &JeffreysRotatedAxes,
-        moved_axes_v: &JeffreysRotatedAxes,
+        moved_against_kernel: &Array1<f64>,
     ) -> Result<Array1<f64>, String> {
         let moved = self.first_order(&information.0);
-        let action = axes_v.rows.dot(&vectorized(&moved))
-            + moved_axes_v.rows.dot(&vectorized(&self.kernel()));
+        let action = axes_v.rows.dot(&vectorized(&moved)) + moved_against_kernel;
         finite(action * -0.5, "completion drift")
     }
 
@@ -415,7 +424,7 @@ impl JeffreysHphiDriftBase {
         along_u: &dyn Fn(&Array2<f64>) -> Result<Array2<f64>, String>,
     ) -> Result<Array2<f64>, String> {
         let moved = self.first_order(&information.0);
-        let drift = contracted(&self.ambient(&moved))? + along_u(&self.ambient(&self.kernel()))?;
+        let drift = contracted(&self.ambient(&moved))? + along_u(&self.ambient_kernel())?;
         Self::closed(drift * -0.5, "completion drift")
     }
 
@@ -432,7 +441,7 @@ impl JeffreysHphiDriftBase {
         let drift = contracted(&self.ambient(&self.second_kernel(&e.0, &f.0, &g.0)))?
             + along_v(&self.ambient(&self.first_order(&e.0)))?
             + along_u(&self.ambient(&self.first_order(&f.0)))?
-            + along_both(&self.ambient(&self.kernel()))?;
+            + along_both(&self.ambient_kernel())?;
         Self::closed(drift * -0.5, "second completion drift")
     }
 
@@ -457,8 +466,7 @@ impl JeffreysHphiDriftBase {
         information: &JeffreysRotated,
         axes: &JeffreysRotatedAxes,
     ) -> Result<Array1<f64>, String> {
-        let score = self.weighted.dot(&vectorized(&information.0))
-            + axes.rows.dot(&vectorized(&self.kernel()));
+        let score = self.weighted.dot(&vectorized(&information.0)) + self.against_kernel(axes);
         finite(score * 0.5, "explicit score")
     }
 
@@ -476,7 +484,7 @@ impl JeffreysHphiDriftBase {
         let score = self.rows.dot(&vectorized(&kernel))
             + v.axes.rows.dot(&vectorized(&self.first_order(e)))
             + u.axes.rows.dot(&vectorized(&self.first_order(f)))
-            + axes.rows.dot(&vectorized(&self.kernel()));
+            + self.against_kernel(axes);
         finite(score * 0.5, "second explicit score")
     }
 }

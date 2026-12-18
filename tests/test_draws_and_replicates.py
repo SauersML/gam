@@ -189,6 +189,21 @@ def test_new_gaussian_responses_spread_as_the_residuals():
     assert np.sqrt(drawn.var(axis=0).mean()) == pytest.approx(noise, rel=0.02)
 
 
+def test_new_responses_of_a_location_scale_fit_are_in_the_units_of_the_response():
+    """Their spread once had the scale of the response in it twice (#1874, #1928)."""
+    rng, x, mean = _wave(400, 1874)
+    y = mean + 0.3 * np.exp(x) * rng.standard_normal(400)
+    at = {"x": np.array([0.1, 0.5, 0.9])}
+    spreads = []
+    for unit in (1.0, 1000.0):
+        model = gamfit.fit(
+            {"x": x, "y": unit * y}, "y ~ s(x)", family="gaussian", noise_formula="s(x)"
+        )
+        spreads.append(np.std(model.sample_replicates(at, 8000, seed=5), axis=0) / unit)
+    np.testing.assert_allclose(spreads[1], spreads[0], rtol=1e-3)
+    np.testing.assert_allclose(spreads[0], 0.3 * np.exp(at["x"]), rtol=0.25)
+
+
 def test_new_counts_use_the_estimated_dispersion():
     """They once had theta = 1, where its estimate starts (#1124)."""
     rng = np.random.default_rng(5)

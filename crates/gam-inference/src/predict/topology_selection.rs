@@ -60,15 +60,13 @@ pub(crate) fn auto_topology_formula(
     dataset: &EncodedDataset,
     response: &str,
     config: &FitConfig,
-) -> Result<String, String> {
+) -> Result<String, WorkflowError> {
     let response = response.trim();
     if !dataset.headers.iter().any(|name| name == response) {
-        return Err(format!("response column {response:?} not found in data"));
+        return Err(format!("response column {response:?} not found in data").into());
     }
-    let parsed =
-        parse_formula(&formula_text(response, "1")?).map_err(|error| error.to_string())?;
-    let used = fit_required_columns(&parsed, &config.clone().resolve()?)
-        .map_err(|error| error.to_string())?;
+    let parsed = parse_formula(&formula_text(response, "1")?)?;
+    let used = fit_required_columns(&parsed, &config.clone().resolve()?)?;
     let features = dataset
         .headers
         .iter()
@@ -76,9 +74,9 @@ pub(crate) fn auto_topology_formula(
         .map(|name| column_reference(name))
         .collect::<Result<Vec<_>, _>>()?;
     if features.is_empty() {
-        return Err("topology selection needs at least one column to smooth".to_string());
+        return Err("topology selection needs at least one column to smooth".into());
     }
-    formula_text(response, &format!("s({}, bs=auto)", features.join(", ")))
+    Ok(formula_text(response, &format!("s({}, bs=auto)", features.join(", ")))?)
 }
 
 /// The candidates share the formula's constraints, so their scores rank them even where the
@@ -112,7 +110,7 @@ pub fn select_topology(
     formula: &str,
     candidates: Option<Vec<(String, TopologyCandidate)>>,
     config_json: Option<&str>,
-) -> Result<TopologySelection, String> {
+) -> Result<TopologySelection, WorkflowError> {
     let config = gam_models::fit_request::parse_fit_config_json(config_json)?;
     let formula = if formula.contains('~') {
         formula.to_string()
@@ -131,14 +129,14 @@ pub fn select_topology(
     let mut names = std::collections::BTreeSet::new();
     for (name, _) in &candidates {
         if !names.insert(name.as_str()) {
-            return Err(format!("two topology candidates have the name {name:?}"));
+            return Err(format!("two topology candidates have the name {name:?}").into());
         }
     }
     if candidates.len() < 2 {
         return Err(format!(
             "a topology race needs at least two candidates, and it has {}",
             candidates.len()
-        ));
+        ).into());
     }
     let mut ranked = Vec::with_capacity(candidates.len());
     let mut failures = Vec::new();

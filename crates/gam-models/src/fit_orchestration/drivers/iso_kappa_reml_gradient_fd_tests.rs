@@ -7,10 +7,6 @@
 #[cfg(test)]
 mod iso_kappa_reml_gradient_fd_tests {
 use super::*;
-use gam_linalg_test_support::numeric_derivative::{
-    FdDerivative, FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative,
-    ridders_from_stencil,
-};
 use gam_problem::PsiDerivative;
 use gam_solve::estimate::ExternalJointHyperEvaluator;
 use gam_solve::rho_optimizer::OuterEvalOrder;
@@ -19,7 +15,10 @@ use gam_terms::basis::{
     DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec,
     MaternLengthScale, MaternNu, OneDimensionalBoundary, SpatialIdentifiability,
 };
-use gam_test_support::FdDerivativeJudgement;
+use gam_test_support::numeric_derivative::{
+    FdDerivative, FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative,
+    ridders_from_stencil,
+};
 use gam_test_support::rng::TestRng;
 use ndarray::array;
 use std::f64::consts::TAU;

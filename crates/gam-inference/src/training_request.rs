@@ -2,7 +2,9 @@
 //! that a fit does not keep: the profile of a curvature, row scores.
 
 use gam_data::EncodedDataset;
-use gam_models::fit_orchestration::{FitConfig, FitRequest, StandardFitRequest, materialize};
+use gam_models::fit_orchestration::{
+    FitConfig, FitFailure, FitRequest, StandardFitRequest, WorkflowError, materialize,
+};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::inference::saved_summary::prediction_model_class_label;
 use gam_models::survival::predict::resolve_termspec_for_prediction;
@@ -14,17 +16,17 @@ pub fn standard_training_request<'a>(
     model: &FittedModel,
     rows: &'a EncodedDataset,
     purpose: &str,
-) -> Result<StandardFitRequest<'a>, String> {
+) -> Result<StandardFitRequest<'a>, WorkflowError> {
     if model.predict_model_class() != PredictModelClass::Standard {
         return Err(format!(
             "{purpose}: only standard GAMs are supported; this is a {} model",
             prediction_model_class_label(model)
-        ));
+        ).into());
     }
     if model.residual_cascade.is_some() {
         return Err(format!(
             "{purpose}: this model was fitted by the residual cascade, which keeps no coefficients"
-        ));
+        ).into());
     }
     let config = FitConfig {
         weight_column: model.weight_column.clone(),
@@ -32,17 +34,18 @@ pub fn standard_training_request<'a>(
         ..FitConfig::default()
     };
     let materialized = materialize(&model.payload().formula, rows, &config)
-        .map_err(|error| format!("{purpose}: {error}"))?;
+        .map_err(|error| FitFailure::from(error).context(purpose))?;
     let FitRequest::Standard(mut request) = materialized.request else {
-        return Err(format!("{purpose}: the formula of this model is not that of a standard GAM"));
+        return Err(
+            format!("{purpose}: the formula of this model is not that of a standard GAM").into()
+        );
     };
     request.spec = resolve_termspec_for_prediction(
         &model.resolved_termspec,
         model.training_headers.as_ref(),
         &rows.column_map(),
         "resolved_termspec",
-    )
-    .map_err(|error| format!("{purpose}: {error}"))?;
+    )?;
     request.family = model.likelihood();
     Ok(request)
 }

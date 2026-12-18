@@ -8,10 +8,10 @@
 
 use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::laplace_sampler_contract::{
+use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
+use crate::estimate::reml::block_quadrature_contract::{
     AxisBreakpoint, BlockExcessTarget, BlockQuadratureMarginal, BlockQuadratureMoments,
-    BlockQuadratureOrderRefusal, BlockQuadratureOrderStep, BlockQuadratureRefusal,
-    CompositeAxisMarginal, CompositeNode, LaplaceMarginalCorrector,
+    BlockQuadratureOrderStep, CompositeAxisMarginal, CompositeNode, LaplaceMarginalCorrector,
 };
 use ndarray::{Array1, Array2, ArrayView2, s};
 
@@ -237,9 +237,9 @@ impl LaplaceMarginalCorrector for BlockQuadrature {
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-        composite_axis_marginal_correction(target, next_order_remainder)
+        composite_axis_marginal_correction(target, resolution_target)
     }
 
     fn composite_axis_marginal_correction_on_partition(
@@ -414,7 +414,7 @@ fn batch_length_refusal(returned: usize, nodes: usize) -> BlockQuadratureRefusal
 /// axis the scalar integral is repeated with that axis one order lower and every
 /// other axis unchanged, which gives that axis's deterministic paired-rule
 /// difference for the realized non-polynomial integrand. The admission selects
-/// the orders so every axis's difference resolves `min(|Δ_b|, 1/n_eff²)`
+/// the orders so every axis's difference resolves what the criterion's value does
 /// ([`select_block_quadrature_orders`]).
 ///
 /// A one-axis block whose likelihood ends inside the Gaussian's mass
@@ -1421,7 +1421,7 @@ fn reserve_composite_chunk(
     }
 }
 
-/// The Gauss–Hermite rule of a one-axis target that resolves `min(|Δ|, resolution)` with
+/// The Gauss–Hermite rule of a one-axis target that resolves `resolution_target` with
 /// fewer nodes than one cell of the composite rule, or `None` where no order does.
 ///
 /// An order's error is its distance from the two orders below it, or the standard normal's
@@ -1431,7 +1431,7 @@ fn reserve_composite_chunk(
 pub(super) fn hermite_axis_marginal_correction(
     corrector: &dyn LaplaceMarginalCorrector,
     target: &dyn BlockExcessTarget,
-    resolution: f64,
+    resolution_target: f64,
 ) -> Result<Option<BlockQuadratureMarginal>, BlockQuadratureRefusal> {
     let mut unseen = Vec::new();
     for order in 2..=2 * COMPOSITE_GAUSS_NODES {
@@ -1443,7 +1443,7 @@ pub(super) fn hermite_axis_marginal_correction(
         let outermost = rule.iter().fold(0.0_f64, |most, (node, _)| most.max(node.abs()));
         unseen.push((order, 2.0 * gam_math::probability::normal_cdf(-outermost)));
     }
-    let Some(first) = unseen.iter().position(|&(_, mass)| mass < resolution) else {
+    let Some(first) = unseen.iter().position(|&(_, mass)| mass < resolution_target) else {
         return Ok(None);
     };
     let mut below: Vec<f64> = Vec::new();
@@ -1456,7 +1456,7 @@ pub(super) fn hermite_axis_marginal_correction(
         let value = marginal.value;
         if let [.., second, next] = below[..] {
             let error = mass.max(f64::abs(value - next)).max(f64::abs(value - second));
-            if error < value.abs().min(resolution) {
+            if error < resolution_target {
                 marginal.axis_quadrature_errors = vec![error];
                 marginal.quadrature_error = error;
                 return Ok(Some(marginal));
@@ -1473,7 +1473,7 @@ pub(super) fn hermite_axis_marginal_correction(
 ///
 /// The partition starts as the whole axis and the cell with the largest error share
 /// above its own rounding band is bisected until the error resolves
-/// `min(|Δ|, next_order_remainder)`. Two stops are refused, typed: a cell whose
+/// `resolution_target`. Two stops are refused, typed: a cell whose
 /// midpoint rounds onto an end, and an unresolved error no cell of which is above its
 /// rounding band. Every node is evaluated once, with its excess, rounding band and
 /// displaced score from one sweep of the rows, and its weight `w_K ψ e^{−ΔF}` streamed
@@ -1482,9 +1482,9 @@ pub(super) fn hermite_axis_marginal_correction(
 /// `t = z/√λ`, the Gauss–Hermite moment contract.
 fn composite_axis_marginal_correction<T: BlockExcessTarget + ?Sized>(
     target: &T,
-    next_order_remainder: f64,
+    resolution_target: f64,
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-    composite_axis_rule(target, CompositePartition::Adapt { next_order_remainder })
+    composite_axis_rule(target, CompositePartition::Adapt { resolution_target })
 }
 
 /// The composite rule on the fixed partition `breakpoints` (interior, increasing, in
@@ -1502,9 +1502,8 @@ fn composite_axis_marginal_correction_on_partition<T: BlockExcessTarget + ?Sized
 /// How [`composite_axis_rule`] forms its partition.
 #[derive(Clone, Copy)]
 enum CompositePartition<'b> {
-    /// Start from the whole axis and bisect until the error resolves
-    /// `min(|Δ|, next_order_remainder)`, or is rounding below `next_order_remainder`.
-    Adapt { next_order_remainder: f64 },
+    /// Start from the whole axis and bisect until the error resolves `resolution_target`.
+    Adapt { resolution_target: f64 },
     /// Integrate on these interior breakpoints as given.
     Fixed { breakpoints: &'b [AxisBreakpoint] },
 }
@@ -1513,22 +1512,21 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     target: &T,
     partition: CompositePartition<'_>,
 ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
-    let next_order_remainder = match partition {
-        CompositePartition::Adapt { next_order_remainder } => next_order_remainder,
+    let resolution_target = match partition {
+        CompositePartition::Adapt { resolution_target } => resolution_target,
         CompositePartition::Fixed { .. } => f64::INFINITY,
     };
     use BlockQuadratureRefusal::Integration;
     let refuse = |cause: BlockQuadratureRefusal,
                   node_count: usize,
-                  paired_error: f64,
-                  resolution_target: f64| BlockQuadratureOrderRefusal {
+                  paired_error: f64| BlockQuadratureOrderRefusal {
         axis: 0,
         axis_orders: vec![node_count],
         paired_error,
         resolution_target,
         cause,
     };
-    let early = |cause| refuse(cause, 0, f64::INFINITY, next_order_remainder);
+    let early = |cause| refuse(cause, 0, f64::INFINITY);
     let m = target.block_dim();
     let k = target.rho_dim();
     if m != 1 {
@@ -1685,10 +1683,8 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     }
     let sums = loop {
         let node_count = cells.len() * rule.len();
-        let sums = combine_composite_sums(&shares).map_err(|cause| {
-            refuse(cause, node_count, f64::INFINITY, next_order_remainder)
-        })?;
-        let resolution_target = sums.value.abs().min(next_order_remainder);
+        let sums = combine_composite_sums(&shares)
+            .map_err(|cause| refuse(cause, node_count, f64::INFINITY))?;
         if matches!(partition, CompositePartition::Fixed { .. })
             || sums.error == 0.0
             || sums.error < resolution_target
@@ -1702,12 +1698,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
             .filter(|&c| sums.cell_errors[c] > sums.share_band(c, &shares[c], excess_bands[c]))
             .max_by(|&a, &b| sums.cell_errors[a].total_cmp(&sums.cell_errors[b]));
         let Some(worst) = worst else {
-            // No partition says more about this axis. What is left is rounding, and the value
-            // stands if the caller resolves no less: a correction near zero has no error
-            // below itself.
-            if sums.error < next_order_remainder {
-                break sums;
-            }
+            // No partition says more about this axis: what is left is rounding.
             let rounding_floor = (0..cells.len())
                 .map(|c| sums.share_band(c, &shares[c], excess_bands[c]))
                 .sum();
@@ -1718,7 +1709,6 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
                 },
                 node_count,
                 sums.error,
-                resolution_target,
             ));
         };
         let Some(mid) = cells[worst].midpoint() else {
@@ -1731,7 +1721,6 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
                 },
                 node_count,
                 sums.error,
-                resolution_target,
             ));
         };
         let (lower, upper) = (cells[worst].lower, cells[worst].upper);
@@ -1741,9 +1730,9 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
         ]
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|cause| refuse(cause, node_count, sums.error, resolution_target))?;
+        .map_err(|cause| refuse(cause, node_count, sums.error))?;
         let evaluated = evaluate(&mut halves, table_bytes(cells.len() + 1))
-            .map_err(|cause| refuse(cause, node_count, sums.error, resolution_target))?;
+            .map_err(|cause| refuse(cause, node_count, sums.error))?;
         let mut half_shares = Vec::with_capacity(2);
         let mut half_bands = Vec::with_capacity(2);
         let mut half_moments = Vec::with_capacity(2);
@@ -1759,7 +1748,7 @@ fn composite_axis_rule<T: BlockExcessTarget + ?Sized>(
     };
     let node_count = cells.len() * rule.len();
     let integration =
-        |reason: String| refuse(Integration(reason), node_count, f64::INFINITY, next_order_remainder);
+        |reason: String| refuse(Integration(reason), node_count, f64::INFINITY);
 
     // The value's weights `w_K ψ e^x` were streamed into each cell's moments against
     // the cell's running maximum, exactly as the Gauss–Hermite pass streams them;
@@ -1841,7 +1830,7 @@ mod tests {
     };
     use gam_linalg::matrix::SparseDesignMatrix;
     use gam_math::quadrature::standard_normal_gauss_hermite_order_is_representable as representable;
-    use gam_problem::laplace_sampler_contract::{
+    use crate::estimate::reml::block_quadrature_contract::{
         BlockAxisCut, BlockAxisTruncation, select_block_quadrature_orders,
     };
     use ndarray::array;
@@ -2187,8 +2176,7 @@ mod tests {
             for (step, at) in orders.iter().enumerate() {
                 assert_eq!(at.iter().sum::<usize>(), 4 * lambdas.len() + step, "{orders:?}");
                 let out = product_rule(&target, at).expect("the rule");
-                let resolution = out.value.abs().min(remainder);
-                let resolved = out.axis_quadrature_errors.iter().all(|&error| error < resolution);
+                let resolved = out.axis_quadrature_errors.iter().all(|&error| error < remainder);
                 assert_eq!(resolved, step + 1 == orders.len(), "{at:?} of {orders:?}");
             }
         }
@@ -2295,6 +2283,19 @@ mod tests {
         }
     }
 
+    /// An axis takes the first order that sees far enough for what is asked, however far below that
+    /// its correction is.
+    #[test]
+    fn a_correction_below_the_target_takes_no_extra_nodes() {
+        for strength in [1e-6, 1e-12, 1e-18] {
+            let target = block(&[1.0], |t: f64| strength * t.powi(4));
+            let rule = hermite_axis_marginal_correction(&BlockQuadrature, &target, 1e-4)
+                .expect("the rules are evaluated")
+                .expect("an order resolves it");
+            assert_eq!(rule.axis_orders, [8], "{strength:e}");
+        }
+    }
+
     /// Along a separated direction the likelihood is flat on one side and a wall on the other,
     /// which no representable order resolves (#784). Cells do. The walls' values are an adaptive
     /// quadrature's at 1e-14, the step's is `ln Φ(0.1)`. Below the rounding of the nodes' masses
@@ -2326,13 +2327,13 @@ mod tests {
         assert!(floor > refusal.resolution_target && floor.is_finite(), "floor {floor:e}");
         assert!(refusal.paired_error < 1e-12, "error {:e}", refusal.paired_error);
 
-        // An excess below the rounding of the terms it cancels: its mean is zero, so the error is
-        // above the value, and no partition lowers it. Both are far below what is asked for.
-        for size in [1e-16, 1e-20, 1e-30] {
+        // A correction far below what is asked for takes one cell, also where it is below the
+        // rounding of the terms its excess cancels and no partition resolves its own size.
+        for size in [1e-12, 1e-16, 1e-30] {
             let faint = Separable { cancelled: 1.0, ..block(&[1.0], |t: f64| size * (t * t - 1.0)) };
             let out = cells(&faint, 1e-9).unwrap_or_else(|refusal| panic!("{size:e}: {refusal}"));
-            let (value, error) = (out.marginal.value, out.marginal.quadrature_error);
-            assert!(value.abs() < error && error < size, "{size:e}: {value:e} ± {error:e}");
+            assert!(out.breakpoints.is_empty(), "{size:e}: {} nodes", out.nodes.len());
+            assert!(out.marginal.value.abs() < 1e-9 && out.marginal.quadrature_error < 1e-9);
         }
     }
 

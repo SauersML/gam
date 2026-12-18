@@ -438,7 +438,7 @@ mod log_link_public_jet_tests {
         let links = [
             InverseLink::Standard(StandardLink::LogLog),
             InverseLink::Standard(StandardLink::Cauchit),
-            InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.2, log_delta: -0.1 }),
+            InverseLink::BetaLogistic(BetaLogisticState::at(0.2, -0.1)),
             InverseLink::LatentCLogLog(LatentCLogLogState::new(0.4).unwrap()),
             InverseLink::Mixture(MixtureLinkState {
                 components: vec![LinkComponent::Probit, LinkComponent::CLogLog],

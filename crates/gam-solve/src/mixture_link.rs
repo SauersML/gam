@@ -3,12 +3,13 @@ use crate::quadrature::{latent_cloglog_d6, latent_cloglog_jet5};
 use gam_math::{
     jet_scalar::{JetField, JetScalar, Order2},
     probability::{normal_cdf, normal_pdf},
-    special::{digamma, trigamma},
+    logit_beta::LogisticPoint,
+    special::trigamma,
 };
 use gam_math::special::stable_polynomial_times_exp_neg as stable_nonnegative_poly_times_exp_neg;
 use gam_problem::{
-    InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent, MixtureLinkSpec,
-    MixtureLinkState, ResponseFamily, StandardLink,
+    BetaLogisticState, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent,
+    MixtureLinkSpec, MixtureLinkState, ResponseFamily, StandardLink,
 };
 use ndarray::{Array1, Array2};
 use std::sync::OnceLock;
@@ -717,7 +718,7 @@ pub fn bernoulli_log_jet6_for_inverse_link(
             reflect_log_jet6(cloglog_log_mean_jet6(-eta))
         }
         (InverseLink::BetaLogistic(state), _) => {
-            beta_logistic_log_jet6(eta, state.log_delta, state.epsilon, side)
+            beta_logistic_log_jet6(eta, state, side)
         }
         _ => bernoulli_log_jet6_from_inverse_link_jet(link, eta, side)?,
     })
@@ -1081,7 +1082,7 @@ impl InverseLinkKernel for InverseLink {
             },
             InverseLink::LatentCLogLog(state) => latent_cloglog_point_jet(state, eta),
             InverseLink::BetaLogistic(state) => {
-                Ok(beta_logistic_inverse_link_jet(eta, state.log_delta, state.epsilon))
+                Ok(beta_logistic_inverse_link_jet(eta, state))
             }
             InverseLink::Mixture(state) => Ok(mixture_inverse_link_jet(state, eta)),
         }
@@ -1091,11 +1092,7 @@ impl InverseLinkKernel for InverseLink {
         Ok(match self {
             InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
             InverseLink::BetaLogistic(state) => Some(LinkParamPartials::BetaLogistic(
-                beta_logistic_inverse_link_jetwith_param_partials(
-                    eta,
-                    state.log_delta,
-                    state.epsilon,
-                ),
+                beta_logistic_inverse_link_jetwith_param_partials(eta, state),
             )),
             InverseLink::Mixture(state) => Some(LinkParamPartials::Mixture(
                 mixture_inverse_link_jetwith_rho_partials(state, eta),
@@ -1156,8 +1153,7 @@ fn inverse_link_derivatives<const N: usize>(
             Ok(std::array::from_fn(|k| derivatives[k]))
         }
         InverseLink::BetaLogistic(state) => {
-            let derivatives =
-                beta_logistic_inverse_link_derivatives(eta, state.log_delta, state.epsilon);
+            let derivatives = beta_logistic_inverse_link_derivatives(eta, state);
             Ok(std::array::from_fn(|k| derivatives[k]))
         }
         InverseLink::Mixture(state) => Ok(mixture_sum(state, |component| {
@@ -1191,7 +1187,7 @@ pub fn inverse_link_complement_for_inverse_link(
         InverseLink::Standard(link) => standard_component(*link)
             .map_or(1.0 - mu, |component| component_complement(component, eta)),
         InverseLink::BetaLogistic(state) => {
-            beta_logistic_probabilities(eta, state.log_delta, state.epsilon)[1]
+            beta_logistic_probabilities(eta, state)[1]
         }
         // `Σπ_j(1 − μ_j)`: a mixture whose components all saturate keeps the sum of
         // their tails. The rounding of `Σπ_j = 1` is larger than such a tail.
@@ -1224,14 +1220,9 @@ pub fn inverse_link_complement_for_inverse_link(
 }
 
 /// `[μ, 1 − μ]` of the beta-logistic inverse link, neither formed from the other.
-pub(crate) fn beta_logistic_probabilities(
-    eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
-) -> [f64; 2] {
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let (x, _) = beta_logistic_latent_argument(eta, a, b);
-    beta_logistic_latent_probabilities(x, a, b)
+pub(crate) fn beta_logistic_probabilities(eta: f64, state: &BetaLogisticState) -> [f64; 2] {
+    let law = state.law();
+    law.probabilities(law.standardized(eta))
 }
 
 /// `Σ_j π_j·f(component_j)`: a mixture is linear in its components, and its weights
@@ -1284,8 +1275,7 @@ pub fn inverse_link_pdfthird_derivative_param_partials(
     match link {
         InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => Ok(None),
         InverseLink::BetaLogistic(state) => {
-            let [.., fourth] =
-                beta_logistic_shape_towers(eta, state.log_delta, state.epsilon);
+            let [.., fourth] = beta_logistic_shape_towers(eta, state);
             Ok(Some(fourth.g.to_vec()))
         }
         InverseLink::Mixture(state) => {
@@ -1475,304 +1465,62 @@ pub fn mixture_inverse_link_jetwith_rho_partials_into(
     mixed
 }
 
-#[derive(Clone, Copy)]
-struct LogisticU {
-    u: f64,
-    one_minus_u: f64,
-    ln_u: f64,
-    ln_one_minus_u: f64,
-    du: f64,
-}
-
-#[inline]
-fn logistic_uwith_derivatives(eta: f64) -> LogisticU {
-    let ln_u = -gam_math::special::softplus(-eta);
-    let ln_one_minus_u = -gam_math::special::softplus(eta);
-    let u = ln_u.exp();
-    let one_minus_u = ln_one_minus_u.exp();
-    let du = (ln_u + ln_one_minus_u).exp();
-    LogisticU {
-        u,
-        one_minus_u,
-        ln_u,
-        ln_one_minus_u,
-        du,
-    }
-}
-
-/// The changes of `ln u` and `ln(1 − u)`, `u = logistic(x)`, over a step from `x`.
-fn logistic_log_changes(x: f64, u: f64, one_minus_u: f64, step: f64) -> (f64, f64) {
-    // `softplus(c) − softplus(c + step)`, with `slope = logistic(c)`.
-    let softplus_drop = |c: f64, slope: f64, step: f64| {
-        if step.abs() < 1.0 {
-            -(slope * step.exp_m1()).ln_1p()
-        } else {
-            gam_math::special::softplus(c) - gam_math::special::softplus(c + step)
-        }
-    };
-    (softplus_drop(-x, one_minus_u, -step), softplus_drop(x, u, step))
-}
-
-/// The tail of the latent kernel `K(x) = I_{logistic(x)}(a, b)` on the side of `x`
-/// away from the mode, relative to the density at `x`, with its shape partials.
-///
-/// Returns whether that is the upper tail `1 − K`, and `∫₀^∞ rʲ·qᵏ·e^{a·r + b·q} dy`
-/// for `(j, k)` in the order `(0,0), (1,0), (0,1), (2,0), (1,1), (0,2)`, where `r`
-/// and `q` are the changes of `ln u` and `ln(1 − u)` over a step `y` outward from
-/// `x`. The tail is `K′(x)` times the first of them, and the others are its partials
-/// in `a` and `b`. `r` and `q` each keep one sign, so no sum cancels, at any shapes
-/// and in any tail. The continued fraction for `I_u(a, b)` needs `O(√(a + b))` steps
-/// near the mode instead.
-///
-/// `y = w·e^{t − e^{−t}}`, with `w` the decay length at `x`, makes the integrand fall
-/// off doubly exponentially at zero and resolves every scale of a skewed tail.
-fn beta_logistic_latent_tail<const N: usize>(x: f64, a: f64, b: f64) -> (bool, [f64; N]) {
-    /// `e^{−40}` is below the rounding of the sum.
-    const NEGLIGIBLE_LOG_MASS: f64 = -40.0;
-    /// `e^{t − e^{−t}}·(1 + e^{−t})` is `3e-18` here.
-    const LOWEST_NODE: f64 = -3.7;
-    let upper = x > (a / b).ln();
-    if x.is_infinite() {
-        return (upper, [0.0; N]);
-    }
-    let outward = if upper { 1.0 } else { -1.0 };
-    let LogisticU { u, one_minus_u, du, .. } = logistic_uwith_derivatives(x);
-    let changes = |y: f64| logistic_log_changes(x, u, one_minus_u, outward * y);
-    let log_mass = |(r, q): (f64, f64)| a * r + b * q;
-    let width = (a * one_minus_u - b * u)
-        .abs()
-        .max(((a + b) * du).sqrt())
-        .recip();
-    let mut reach = width;
-    while log_mass(changes(reach)) > NEGLIGIBLE_LOG_MASS {
-        reach *= 2.0;
-    }
-    let moments =
-        crate::quadrature::settled_trapezoid(LOWEST_NODE, (reach / width).ln(), |t: f64| {
-            let shrink = (-t).exp();
-            let y = width * (t - shrink).exp();
-            let (r, q) = changes(y);
-            let mass = log_mass((r, q)).exp() * y * (1.0 + shrink);
-            let powers = [1.0, r, q, r * r, r * q, q * q];
-            std::array::from_fn(|k| mass * powers[k])
-        });
-    (upper, moments)
-}
-
-/// Terms of [`beta_tail_series`] after which the tail is left to the quadrature, whose nodes cost
-/// about as much as twenty terms each.
-const TAIL_SERIES_TERMS: usize = 256;
-
-/// The lower tail of a Beta(`p`, `q`) variable at `v`, over its density there on the logit scale:
-/// `₂F₁(p + q, 1; p + 1; v)/p`. `None` where it needs more than [`TAIL_SERIES_TERMS`].
-///
-/// Every term is positive, so nothing cancels. Below the mode, `v ≤ p/(p + q)`, the ratio of two
-/// terms is below one and moves to `v` without turning. The larger of the ratio and `v` therefore
-/// bounds every ratio ahead, and with it what the sum leaves out.
-fn beta_tail_series(p: f64, q: f64, v: f64) -> Option<f64> {
-    let (mut term, mut sum) = (1.0, 1.0);
-    for n in 0..TAIL_SERIES_TERMS {
-        let n = n as f64;
-        let ratio = v * (p + q + n) / (p + 1.0 + n);
-        term *= ratio;
-        sum += term;
-        let ahead = ratio.max(v);
-        if term * ahead <= 0.5 * f64::EPSILON * (1.0 - ahead) * sum {
-            return Some(sum / p);
-        }
-    }
-    None
-}
-
-/// The first integral of [`beta_logistic_latent_tail`], by its series where that is short.
-fn beta_logistic_latent_mass(x: f64, a: f64, b: f64) -> (bool, f64) {
-    let upper = x > (a / b).ln();
-    let (p, q, toward_mode) = if upper { (b, a, -x) } else { (a, b, x) };
-    match beta_tail_series(p, q, (1.0 + (-toward_mode).exp()).recip()) {
-        Some(mass) => (upper, mass),
-        None => {
-            let (upper, [mass]) = beta_logistic_latent_tail(x, a, b);
-            (upper, mass)
-        }
-    }
-}
-
-/// `[K, 1 − K]` of the latent kernel. The tail away from the mode is formed and the
-/// other is its complement, so neither loses its digits where it is small.
-fn beta_logistic_latent_probabilities(x: f64, a: f64, b: f64) -> [f64; 2] {
-    let (upper, mass) = beta_logistic_latent_mass(x, a, b);
-    let tail = beta_logistic_log_d1(a, b, x).exp() * mass;
-    if upper { [1.0 - tail, tail] } else { [tail, 1.0 - tail] }
-}
-
-/// `(ln K, ln(1 − K), ln K′)` of the latent kernel, without forming `K`, so none
-/// saturates when `u` rounds to `1.0` (x > 36.7) or when a tail probability leaves
-/// `f64` (#2902 row 34).
-pub(crate) fn beta_logistic_latent_log_probabilities(x: f64, a: f64, b: f64) -> (f64, f64, f64) {
-    let log_d1 = beta_logistic_log_d1(a, b, x);
-    let (upper, mass) = beta_logistic_latent_mass(x, a, b);
-    let log_tail = log_d1 + mass.ln();
-    let log_rest = gam_math::special::log_abs_one_minus_exp(log_tail);
-    if upper { (log_rest, log_tail, log_d1) } else { (log_tail, log_rest, log_d1) }
-}
-
-/// `(ln μ, ln(1 − μ), ln μ′)` of the beta-logistic inverse link at a link state:
-/// [`beta_logistic_latent_log_probabilities`] at the standardized latent argument,
-/// with `ln μ′ = ln s + ln K′`.
+/// `(ln μ, ln(1 − μ), ln μ′)` of the beta-logistic inverse link, none formed from `μ`.
 pub(crate) fn beta_logistic_binomial_log_probabilities(
     eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
+    state: &BetaLogisticState,
 ) -> (f64, f64, f64) {
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let (x, s) = beta_logistic_latent_argument(eta, a, b);
-    let (log_mu, log_one_minus_mu, log_latent_d1) = beta_logistic_latent_log_probabilities(x, a, b);
-    (log_mu, log_one_minus_mu, s.ln() + log_latent_d1)
+    let law = state.law();
+    let (log_mu, log_complement, log_density) = law.log_probabilities(law.standardized(eta));
+    (log_mu, log_complement, law.scale().ln() + log_density)
 }
 
-/// `ln K′(x) = a·ln u + b·ln(1 − u) − ln B(a, b)`. Those three are of the size of the
-/// shapes and their sum is not, so it is formed from the mode `ln(a/b)`, where `u` is
-/// `p = a/(a + b)`: `a·ln(u/p) + b·ln((1 − u)/(1 − p)) + g(a) + g(b) − g(a + b)`, with
-/// `g` the Stirling gap.
-fn beta_logistic_log_d1(a: f64, b: f64, x: f64) -> f64 {
-    use gam_math::special::stirling_gap;
-    let (c, mode) = (a + b, (a / b).ln());
-    let (r, q) = logistic_log_changes(mode, a / c, b / c, x - mode);
-    a * r + b * q + stirling_gap(a) + stirling_gap(b) - stirling_gap(c)
-}
-
-/// The beta shapes `a = exp(log_shape_center − epsilon)` and
-/// `b = exp(log_shape_center + epsilon)`, the exact exponential.
-///
-/// No bound: the standardization below removes the scale gauge a bound on the
-/// shapes used to hold in place (#2902 row 34).
-#[inline]
-fn beta_logistic_shapes(log_shape_center: f64, epsilon: f64) -> (f64, f64) {
-    ((log_shape_center - epsilon).exp(), (log_shape_center + epsilon).exp())
-}
-
-/// The standardization that holds the beta-logistic link at logit's location and
-/// scale (#2902 row 34).
-///
-/// The link is the CDF of `Z = logit(U)`, `U ~ Beta(a, b)`, read through an affine
-/// map of `η`: `μ(η) = K(x)` with `K(x) = I_{logistic(x)}(a, b)`, `x = E Z + s·η`,
-/// `E Z = ψ(a) − ψ(b)` and `s = √((ψ₁(a) + ψ₁(b))/(2ψ₁(1)))`. `2ψ₁(1) = π²/3` is
-/// logit's own variance, so `s = sd Z·√3/π` and `x` keeps logit's location and
-/// scale whatever the shapes.
-///
-/// Unstandardized, the shapes and `β` both carry the scale of `η`. A flatter link
-/// lets `β` grow while the observed information collapses, and LAML's `½ log|H|`
-/// lowers the criterion along that shared direction although the fit worsens. On
-/// the #2685 fixture with the old shape bound lifted, the criterion
-/// fell by 3.04 while the deviance rose by 0.82. Max η went from 12.8 to 438.4, and
-/// Δ log|H| = −14.35 against 4·ln(438.4/12.8) = 14.13. Standardized, `(ε, log δ)`
-/// move only skew and tails.
-///
-/// At `a = b = 1`, both polygamma pairs are evaluated at one argument, so `E Z`
-/// is exactly `0.0` and `s` exactly `1.0`. The standardization is inert there, and
-/// the link is the latent kernel itself.
-///
-/// Returns `(x, s)`.
-#[inline]
-fn beta_logistic_latent_argument(eta: f64, a: f64, b: f64) -> (f64, f64) {
-    let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
-    (digamma(a) - digamma(b) + scale * eta, scale)
-}
-
-/// `K⁽ᵏ⁾/K′`, `k = 1..=6`, of the latent kernel `K(x) = I_{logistic(x)}(a, b)`, the CDF of
-/// `Z = logit(U)`, `U ~ Beta(a, b)`.
-///
-/// `log K′ = a·log u + b·log(1−u) + const` has x-derivatives `L₁ = a(1−u) − b·u`
-/// and `L_{k+1} = −(a+b)·u⁽ᵏ⁾`, so `K⁽ⁿ⁺¹⁾ = K′·Y_n(L₁..L_n)` with the complete
-/// Bell polynomials `Y_n`.
-fn beta_logistic_density_ratios(x: f64, a: f64, b: f64) -> [f64; 6] {
-    let logistic = logistic_uwith_derivatives(x);
-    let c = a + b;
-    let one_minus_2u = logistic.one_minus_u - logistic.u;
-    let u1 = logistic.du;
-    let u2 = u1 * one_minus_2u;
-    let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
-    let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
-    let l1 = a * logistic.one_minus_u - b * logistic.u;
-    let (l2, l3, l4, l5) = (-c * u1, -c * u2, -c * u3, -c * u4);
-    let l1_2 = l1 * l1;
-    [
-        1.0,
-        l1,
-        l1_2 + l2,
-        l1_2 * l1 + 3.0 * l1 * l2 + l3,
-        l1_2 * l1_2 + 6.0 * l1_2 * l2 + 4.0 * l1 * l3 + 3.0 * l2 * l2 + l4,
-        l1_2 * l1_2 * l1
-            + 10.0 * l1_2 * l1 * l2
-            + 15.0 * l1 * l2 * l2
-            + 10.0 * l1_2 * l3
-            + 10.0 * l2 * l3
-            + 5.0 * l1 * l4
-            + l5,
-    ]
-}
-
-/// The log-probability jet of the beta-logistic link. In a far tail `K′` and the tail
+/// The log-probability jet of the beta-logistic link. In a far tail the density and the tail
 /// underflow together; their ratio, formed from the logarithms, does not.
-fn beta_logistic_log_jet6(
-    eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
-    side: BernoulliSide,
-) -> [f64; 6] {
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let (x, scale) = beta_logistic_latent_argument(eta, a, b);
-    let (log_mu, log_complement, log_d1) = beta_logistic_latent_log_probabilities(x, a, b);
+fn beta_logistic_log_jet6(eta: f64, state: &BetaLogisticState, side: BernoulliSide) -> [f64; 6] {
+    let law = state.law();
+    let x = law.standardized(eta);
+    let (log_mu, log_complement, log_density) = law.log_probabilities(x);
     let ratio = match side {
-        BernoulliSide::Success => (log_d1 - log_mu).exp(),
-        BernoulliSide::Failure => -(log_d1 - log_complement).exp(),
+        BernoulliSide::Success => (log_density - log_mu).exp(),
+        BernoulliSide::Failure => -(log_density - log_complement).exp(),
     };
-    let series = density_ratio_series6(ratio, beta_logistic_density_ratios(x, a, b));
+    let series = density_ratio_series6(ratio, law.density_ratios(x));
     let mut power = 1.0;
     log_of_normalized_series6(series).map(|derivative| {
-        power *= scale;
+        power *= law.scale();
         power * derivative
     })
 }
 
-/// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, `k = 1..=6`, with `x = E Z + s·η` (see
-/// [`beta_logistic_latent_argument`]).
-fn beta_logistic_inverse_link_derivatives(
-    eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
-) -> [f64; 6] {
-    let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
-    let (x, scale) = beta_logistic_latent_argument(eta, a, b);
-    let d1 = beta_logistic_log_d1(a, b, x).exp();
+/// `dᵏμ/dηᵏ`, `k = 1..=6`: `sᵏ` times the derivatives of the law's distribution function.
+fn beta_logistic_inverse_link_derivatives(eta: f64, state: &BetaLogisticState) -> [f64; 6] {
+    let law = state.law();
+    let x = law.standardized(eta);
+    let density = law.log_density(x).exp();
     let mut power = 1.0;
-    beta_logistic_density_ratios(x, a, b).map(|ratio| {
-        power *= scale;
-        d1 * ratio * power
+    law.density_ratios(x).map(|ratio| {
+        power *= law.scale();
+        density * ratio * power
     })
 }
 
-/// Beta-logistic inverse-link jet, `μ = K(x)`.
-pub fn beta_logistic_inverse_link_jet(
-    eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
-) -> InverseLinkJet {
-    let [mu, _] = beta_logistic_probabilities(eta, log_shape_center, epsilon);
-    let [d1, d2, d3, ..] = beta_logistic_inverse_link_derivatives(eta, log_shape_center, epsilon);
+/// Beta-logistic inverse-link jet.
+pub fn beta_logistic_inverse_link_jet(eta: f64, state: &BetaLogisticState) -> InverseLinkJet {
+    let [mu, _] = beta_logistic_probabilities(eta, state);
+    let [d1, d2, d3, ..] = beta_logistic_inverse_link_derivatives(eta, state);
     InverseLinkJet { mu, d1, d2, d3 }
 }
 
 /// `μ` and its first four `η`-derivatives, each with its first and second partials in
-/// `(epsilon, log_shape_center)`.
+/// `(epsilon, log_delta)`.
 ///
-/// `μ = K(x; a, b)` with `x = E Z + s·η` (see [`beta_logistic_latent_argument`]), so
-/// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, and `K⁽ᵏ⁾` is `K′` times a polynomial in
-/// `a(1 − u) − b·u` and the derivatives of `u` (see
-/// [`beta_logistic_density_ratios`]).
-fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Order2<2>; 5] {
-    let epsilon = Order2::<2>::variable(epsilon, 0);
-    let center = Order2::<2>::variable(log_shape_center, 1);
+/// `μ = P(Z ≤ x)` with `x = E Z + s·η`, so each derivative is a power of `s` times the density at
+/// `x`, times a polynomial in `a(1 − u) − b·u` and the derivatives of `u = logistic(x)`.
+fn beta_logistic_shape_towers(eta: f64, state: &BetaLogisticState) -> [Order2<2>; 5] {
+    let law = state.law();
+    let epsilon = Order2::<2>::variable(state.epsilon(), 0);
+    let center = Order2::<2>::variable(state.log_delta(), 1);
     let a = (center - epsilon).exp();
     let b = (center + epsilon).exp();
     let c = a + b;
@@ -1787,14 +1535,14 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let scale = ((gamma_a(2) + gamma_b(2)) * (0.5 / trigamma(1.0))).sqrt();
     let latent = gamma_a(1) - gamma_b(1) + scale * eta;
 
-    let LogisticU { u, one_minus_u, ln_u, ln_one_minus_u, du: u1 } =
-        logistic_uwith_derivatives(latent.v);
+    let LogisticPoint { u, one_minus_u, ln_u, ln_one_minus_u, du: u1 } =
+        LogisticPoint::at(latent.v);
     let one_minus_2u = one_minus_u - u;
     let u2 = u1 * one_minus_2u;
     let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
     let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
     let of_latent = |[f, f1, f2]: [f64; 3]| latent.compose_unary([f, f1, f2, 0.0, 0.0]);
-    let log_d1 = beta_logistic_log_d1(a.v, b.v, latent.v);
+    let log_d1 = law.log_density(latent.v);
     let exp_from = |mut log_density: Order2<2>| {
         log_density.v = log_d1;
         log_density.exp()
@@ -1809,10 +1557,10 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let curvature = c * of_latent([u1, u2, u3]);
     let third = c * of_latent([u2, u3, u4]);
 
-    // `K` at a fixed `x`, then the motion of `x`.
+    // The probability at a fixed `x`, then the motion of `x`.
     let fixed_density = exp_from(a * ln_u + b * ln_one_minus_u + minus_log_beta);
     let (upper, [mass, by_a, by_b, by_aa, by_ab, by_bb]) =
-        beta_logistic_latent_tail(latent.v, a.v, b.v);
+        law.tail_with_shape_partials(latent.v);
     let mut tail = Order2::<2>::constant(mass);
     for i in 0..2 {
         tail.g[i] = by_a * a.g[i] + by_b * b.g[i];
@@ -1850,10 +1598,9 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
 /// Beta-logistic inverse-link jet with its exact parameter partials.
 pub fn beta_logistic_inverse_link_jetwith_param_partials(
     eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
+    state: &BetaLogisticState,
 ) -> BetaLogisticJetWithParamPartials {
-    let [mu, d1, d2, d3, _] = beta_logistic_shape_towers(eta, log_shape_center, epsilon);
+    let [mu, d1, d2, d3, _] = beta_logistic_shape_towers(eta, state);
     let partial = |axis: usize| InverseLinkJet {
         mu: mu.g[axis],
         d1: d1.g[axis],
@@ -1877,12 +1624,10 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_problem::{
-        BetaLogisticState, InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec,
-    };
+    use gam_problem::{InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec};
 
     fn beta_logistic(epsilon: f64, log_delta: f64) -> InverseLink {
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta })
+        InverseLink::BetaLogistic(BetaLogisticState::at(epsilon, log_delta))
     }
 
     fn mixture(components: &[LinkComponent], rho: &[f64]) -> InverseLink {
@@ -2123,7 +1868,7 @@ mod tests {
     #[test]
     fn beta_logistic_is_the_logit_at_equal_unit_shapes() {
         for eta in [-40.0, -30.0, -5.0, 0.42, 5.0, 30.0, 40.0] {
-            let link = beta_logistic_inverse_link_jet(eta, 0.0, 0.0);
+            let link = beta_logistic_inverse_link_jet(eta, &BetaLogisticState::default());
             let logit = component_inverse_link_jet(LinkComponent::Logit, eta);
             for (value, exact) in
                 [(link.mu, logit.mu), (link.d1, logit.d1), (link.d2, logit.d2), (link.d3, logit.d3)]
@@ -2137,12 +1882,12 @@ mod tests {
     /// the standardized predictor (#2902).
     #[test]
     fn the_beta_logistic_left_tail_is_an_incomplete_beta_function() {
-        let (eta, delta, epsilon) = (-40.0_f64, 0.2_f64, -0.1_f64);
-        let (a, b) = ((delta - epsilon).exp(), (delta + epsilon).exp());
-        let (x, _) = beta_logistic_latent_argument(eta, a, b);
+        let (eta, state) = (-40.0_f64, BetaLogisticState::at(-0.1, 0.2));
+        let (a, b) = (0.3_f64.exp(), 0.1_f64.exp());
+        let x = state.law().standardized(eta);
         assert!(x < -30.0, "the predictor must lie deep in the left tail: {x}");
         let exact = statrs::function::beta::beta_reg(a, b, x.exp());
-        let out = beta_logistic_inverse_link_jet(eta, delta, epsilon);
+        let out = beta_logistic_inverse_link_jet(eta, &state);
         assert!((out.mu / exact - 1.0).abs() <= 1e-12, "{:e}, not {exact:e}", out.mu);
         assert!(out.d1 > 0.0 && out.d2 > 0.0 && out.d3 > 0.0, "{out:?}");
     }
@@ -2248,9 +1993,8 @@ mod tests {
     fn beta_logistic_tends_to_probit_at_large_shapes() {
         let slope = 3.0_f64.sqrt() / std::f64::consts::PI;
         for log_shape_center in [0.0_f64, 8.0, 12.0, 14.0, 18.0] {
-            let at = |eta| {
-                beta_logistic_inverse_link_jetwith_param_partials(eta, log_shape_center, 0.0)
-            };
+            let state = BetaLogisticState::at(0.0, log_shape_center);
+            let at = |eta| beta_logistic_inverse_link_jetwith_param_partials(eta, &state);
             let centre = at(0.0);
             assert!(
                 (centre.jet.mu - 0.5).abs() <= 1e-11,
@@ -2278,36 +2022,14 @@ mod tests {
         }
     }
 
-    /// The series of a tail and its quadrature are two ways to one number, at shapes far below one,
-    /// near one, large and far apart. The points where the series is too long are few.
-    #[test]
-    fn the_series_of_a_beta_tail_is_its_quadrature() {
-        let mut compared = 0;
-        for (a, b) in [(1.0, 1.0), (0.046, 5.6e-4), (0.3, 7.0), (40.0, 2.5), (900.0, 1100.0), (1e-9, 3.0)] {
-            for x in [-700.0_f64, -30.0, -3.0, -0.5, 0.0, 0.7, 4.0, 30.0, 700.0] {
-                let (upper, [wanted]) = beta_logistic_latent_tail(x, a, b);
-                let (p, q, v) = if upper {
-                    (b, a, (1.0 + x.exp()).recip())
-                } else {
-                    (a, b, (1.0 + (-x).exp()).recip())
-                };
-                if let Some(mass) = beta_tail_series(p, q, v) {
-                    compared += 1;
-                    assert!((mass / wanted - 1.0).abs() < 1e-11, "({a}, {b}) at {x}: {mass} for {wanted}");
-                }
-            }
-        }
-        assert!(compared >= 45, "only {compared} of 54 points have a short series");
-    }
-
     #[test]
     fn beta_logistic_mu_is_symmetric_in_logistic_tails() {
         let delta = 0.2;
         let epsilon = -0.35;
         let etas = [-40.0, -30.0, -5.0, -0.42, 0.0, 0.42, 5.0, 30.0, 40.0];
         for eta in etas {
-            let left = beta_logistic_inverse_link_jet(eta, delta, epsilon).mu;
-            let right = 1.0 - beta_logistic_inverse_link_jet(-eta, delta, -epsilon).mu;
+            let left = beta_logistic_inverse_link_jet(eta, &BetaLogisticState::at(epsilon, delta)).mu;
+            let right = beta_logistic_probabilities(-eta, &BetaLogisticState::at(-epsilon, delta))[1];
             assert!(
                 (left - right).abs() <= 1e-14,
                 "symmetry mismatch at eta={eta}: left={left}, right={right}"

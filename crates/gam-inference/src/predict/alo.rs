@@ -2,7 +2,9 @@ use std::{ops::Range, sync::Arc};
 
 use gam_data::EncodedDataset;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, ReparamOperator};
-use gam_models::fit_orchestration::{expectile_row_weights, resolve_weight_column};
+use gam_models::fit_orchestration::{
+    FitFailure, WorkflowError, expectile_row_weights, resolve_weight_column,
+};
 use gam_models::gamlss::{
     BinomialLocationScaleAloRowInput, DispersionFamilyKind, GaussianLocationScaleAloRowInput,
     binomial_location_scale_alo_row_geometry, dispersion_alo_row_geometry,
@@ -43,14 +45,16 @@ pub struct SavedAloObservations {
 }
 
 impl SavedAloObservations {
-    pub fn read(model: &FittedModel, table: &EncodedDataset) -> Result<Self, String> {
+    pub fn read(model: &FittedModel, table: &EncodedDataset) -> Result<Self, WorkflowError> {
         let col_map = table.column_map();
         let response = if model.predict_model_class() == PredictModelClass::Survival {
             let event = model.survival_event.as_deref();
-            let event = event.ok_or("the saved survival model names no event column")?;
+            let event = event.ok_or_else(|| {
+                FitFailure::input("the saved survival model names no event column")
+            })?;
             resolve_role_col(&col_map, event, "survival event")?
         } else {
-            let parsed = parse_formula(&model.formula).map_err(|error| error.to_string())?;
+            let parsed = parse_formula(&model.formula)?;
             resolve_role_col(&col_map, &parsed.response, "response")?
         };
         Ok(Self {
@@ -84,12 +88,12 @@ impl SavedModelAloInput {
 pub fn saved_alo_input(
     model: &FittedModel,
     table: &EncodedDataset,
-) -> Result<SavedModelAloInput, String> {
+) -> Result<SavedModelAloInput, WorkflowError> {
     if model.residual_cascade.is_some() {
         return Err(
             "the saved state of a residual cascade has no coefficient-space penalized Hessian to \
              replay"
-                .to_string(),
+                .into(),
         );
     }
     let col_map = &table.column_map();
@@ -97,19 +101,19 @@ pub fn saved_alo_input(
     let data = table.values.view();
     let training_headers = model.training_headers.as_ref();
     match model.predict_model_class() {
-        PredictModelClass::Survival => fitted_survival_rows(&SurvivalPredictRequest {
-            model,
-            data,
-            col_map,
-            training_headers,
-            primary_offset: offset,
-            noise_offset,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        })
-        .map(SavedModelAloInput::Survival)
-        .map_err(|error| error.to_string()),
+        PredictModelClass::Survival => {
+            Ok(SavedModelAloInput::Survival(fitted_survival_rows(&SurvivalPredictRequest {
+                model,
+                data,
+                col_map,
+                training_headers,
+                primary_offset: offset,
+                noise_offset,
+                time_grid: None,
+                with_uncertainty: false,
+                estimand: SurvivalPredictEstimand::Plugin,
+            })?))
+        }
         PredictModelClass::TransformationNormal => {
             let spec = resolve_termspec_for_prediction(
                 &model.resolved_termspec,
@@ -118,11 +122,12 @@ pub fn saved_alo_input(
                 "resolved_termspec",
             )?;
             let design = build_term_collection_design(data, &spec).map_err(|error| {
-                format!("failed to build saved transformation-normal ALO design: {error}")
+                FitFailure::from(error)
+                    .context("failed to build saved transformation-normal ALO design")
             })?;
             let offset = design
                 .compose_offset(offset.view(), "saved transformation-normal ALO design")
-                .map_err(|error| error.to_string())?;
+                .map_err(FitFailure::from)?;
             Ok(SavedModelAloInput::Affine(PredictInput {
                 design: design.design,
                 offset,
@@ -132,7 +137,7 @@ pub fn saved_alo_input(
                 auxiliary_matrix: None,
             }))
         }
-        _ => crate::predict::input::build_predict_input_for_model(
+        _ => Ok(SavedModelAloInput::Affine(crate::predict::input::build_predict_input_for_model(
             model,
             data,
             col_map,
@@ -140,8 +145,7 @@ pub fn saved_alo_input(
             offset,
             noise_offset,
             model.noise_offset_column.is_some(),
-        )
-        .map(SavedModelAloInput::Affine),
+        )?)),
     }
 }
 

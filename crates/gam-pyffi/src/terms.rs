@@ -1,11 +1,12 @@
 //! What a fitted model says about its terms.
 
 use crate::convert::detach_to_py;
-use crate::errors::{detach_py_result, frame_error_to_pyerr, py_value_error};
+use crate::errors::{detach_typed_py_result, py_value_error, workflow_error_to_pyerr};
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
 use gam::data::EncodedDataset;
+use gam::families::fit_orchestration::WorkflowError;
 use gam::families::inference::coefficient_layout::coefficient_layout;
 use gam::inference::model::FittedModel;
 use gam::inference::shared_precision::{SharedPrecisionGroup, shared_precision_updates};
@@ -34,7 +35,12 @@ fn term_blocks_for_model(
     model: PyRef<'_, PyFittedModel>,
 ) -> PyResult<Vec<(String, &'static str, usize, usize, Option<&'static str>)>> {
     let model = Arc::clone(&model.model);
-    let layout = detach_py_result(py, "term_blocks_for_model", move || coefficient_layout(&model))?;
+    let layout = detach_typed_py_result(
+        py,
+        "term_blocks_for_model",
+        move || coefficient_layout(&model),
+        workflow_error_to_pyerr,
+    )?;
     Ok(layout
         .term_blocks
         .into_iter()
@@ -76,7 +82,7 @@ fn model_debiased_functional(
     let training = rows.training_rows(py, &model)?;
     let queries = queries.map(|queries| queries.for_model(py, &model)).transpose()?;
     let weights = weights.map(|weights| weights.as_array().to_owned());
-    let report = detach_py_result(py, "model_debiased_functional", move || {
+    let estimate = move || {
         let target = DebiasedFunctionalTarget::new(
             &target,
             queries.as_ref(),
@@ -84,7 +90,9 @@ fn model_debiased_functional(
             deriv_var.as_deref(),
         )?;
         debiased_functional(&model, &training, &target)
-    })?;
+    };
+    let report =
+        detach_typed_py_result(py, "model_debiased_functional", estimate, workflow_error_to_pyerr)?;
     let out = PyDict::new(py);
     out.set_item("target", report.target)?;
     out.set_item("theta_plugin", report.theta_plugin)?;
@@ -130,9 +138,8 @@ fn model_variance_share(
 ) -> PyResult<Vec<(String, f64)>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    detach_py_result(py, "model_variance_share", move || {
-        model_variance_share_impl(&model, dataset, term)
-    })
+    let shares = move || model_variance_share_impl(&model, dataset, term);
+    detach_typed_py_result(py, "model_variance_share", shares, workflow_error_to_pyerr)
 }
 
 /// Per-term variance share for each non-intercept term block (or the single
@@ -143,7 +150,7 @@ fn model_variance_share_impl(
     model: &FittedModel,
     dataset: EncodedDataset,
     term: Option<String>,
-) -> Result<Vec<(String, f64)>, String> {
+) -> Result<Vec<(String, f64)>, WorkflowError> {
     let x = gam_inference::predict::partial_effect::standard_mean_design(&model, dataset)?;
     let fit = gam::families::survival::predict::saved_fit_result(model)?;
     let selected: Vec<(String, std::ops::Range<usize>)> = coefficient_layout(model)?
@@ -154,7 +161,11 @@ fn model_variance_share_impl(
         })
         .map(|block| (block.name, block.columns))
         .collect();
-    gam_inference::predict::term_diagnostics::term_variance_shares(x.view(), fit.beta.view(), &selected)
+    Ok(gam_inference::predict::term_diagnostics::term_variance_shares(
+        x.view(),
+        fit.beta.view(),
+        &selected,
+    )?)
 }
 
 #[pyfunction]
@@ -175,7 +186,7 @@ fn difference_smooth_rows(
 ) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     let template = match template {
-        Some(rows) => rows.first_row(&model).map_err(frame_error_to_pyerr)?,
+        Some(rows) => rows.first_row(&model).map_err(workflow_error_to_pyerr)?,
         None => BTreeMap::new(),
     };
     let request = gam::inference::difference_smooth::DifferenceSmoothRequest {

@@ -11,7 +11,8 @@ use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
 };
-use gam_problem::{Derivative, OrderedRhoBounds, OuterEval};
+use crate::seeding::OrderedRhoBounds;
+use gam_problem::{Derivative, OuterEval};
 use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
@@ -183,18 +184,19 @@ impl SearchProblem<'_> {
         Ok(start)
     }
 
-    /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape, and
-    /// probe the least-penalized face as [`Self::over_rho`] does.
+    /// Search `(ρ, shape)` jointly on the LAML, the shape from this `start` and with no prior
+    /// on it, and probe the least-penalized face as [`Self::over_rho`] does.
     pub(super) fn over_rho_and_shape(
         &self,
         state: &mut RemlState<'_>,
         shape: &ShapeSearch,
+        start: Vec<f64>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let k = self.domain.lower.len();
         let problem = self.outer_problem(state, Some(shape));
         let first = problem
             .clone()
-            .with_initial_rho(joint(&self.start_rho(state, None)?, shape.start()));
+            .with_initial_rho(joint(&self.start_rho(state, None)?, start));
         let certified = self.run_over_rho_and_shape(state, &first, shape)?;
         if k == 0 {
             return Ok((certified, None));
@@ -396,10 +398,38 @@ impl ShapeSearch {
         }
     }
 
-    pub(super) fn start(&self) -> Vec<f64> {
+    /// Where the search starts: at the values of an `earlier` fit's likelihood, if it has them
+    /// ([`FitOptions::start_likelihood`]). One at the edge of its range says only that those rows
+    /// and that basis found no end there.
+    pub(super) fn start(&self, earlier: Option<&LikelihoodSpec>) -> Vec<f64> {
+        let known = earlier.and_then(|earlier| match (self, &earlier.link, &earlier.response) {
+            (Self::Mixture(spec), InverseLink::Mixture(state), _)
+                if state.components == spec.components =>
+            {
+                Some(state.rho.to_vec())
+            }
+            (Self::BetaLogistic(_), InverseLink::BetaLogistic(state), _) => {
+                Some(vec![state.epsilon(), state.log_delta()])
+            }
+            (Self::StudentT(reference), _, ResponseFamily::StudentT { sigma, nu }) => {
+                Some(vec![(sigma / reference).ln(), nu.ln()])
+            }
+            (Self::NegativeBinomial(reference), _, ResponseFamily::NegativeBinomial { theta, .. }) => {
+                Some(vec![(theta / reference).ln()])
+            }
+            _ => None,
+        });
+        let (lower, upper) = precision_box();
+        known
+            .filter(|at| at.iter().all(|&at| lower < at && at < upper))
+            .unwrap_or_else(|| self.neutral())
+    }
+
+    /// The shape of a fit that knows nothing yet. The range of the strengths is measured there.
+    pub(super) fn neutral(&self) -> Vec<f64> {
         match self {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
-            Self::BetaLogistic(state) => vec![state.epsilon, state.log_delta],
+            Self::BetaLogistic(state) => vec![state.epsilon(), state.log_delta()],
             Self::StudentT(_) => vec![0.0, 0.0],
             Self::NegativeBinomial(_) => vec![0.0],
         }
@@ -440,7 +470,7 @@ impl ShapeSearch {
                 cfg.link_kind = link(Some(&spec), None)?;
             }
             Self::BetaLogistic(_) => {
-                let shape = BetaLogisticState { epsilon: at[0], log_delta: at[1] };
+                let shape = BetaLogisticState::at(at[0], at[1]);
                 cfg.link_kind = link(None, Some(shape))?;
             }
             Self::StudentT(reference) => {
@@ -533,7 +563,7 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
             &reml_state.canonical_penalties,
         )
         .map_err(EstimationError::LayoutError)?;
-    let envelope = gam_problem::OrderedRhoBounds::envelope(
+    let envelope = OrderedRhoBounds::envelope(
         domain_lower.iter().copied(),
         domain_upper.iter().copied(),
     )?;
@@ -700,14 +730,9 @@ mod certified_shape_tests {
             let t = 2.0 * (i as f64 + 0.5) / n as f64 - 1.0;
             [1.0, 2.0 * t, (5.0 * t).sin()][j]
         });
-        let truth = BetaLogisticState { epsilon: 0.3, log_delta: -0.25 };
+        let truth = BetaLogisticState::at(0.3, -0.25);
         let y = x.dot(&array![-0.2, 1.1, 0.5]).mapv(|eta| {
-            let mean = crate::mixture_link::beta_logistic_inverse_link_jet(
-                eta,
-                truth.log_delta,
-                truth.epsilon,
-            )
-            .mu;
+            let mean = crate::mixture_link::beta_logistic_inverse_link_jet(eta, &truth).mu;
             (trials * mean).round() / trials
         });
         let w = Array1::from_elem(n, trials);

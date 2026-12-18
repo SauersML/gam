@@ -11,6 +11,7 @@
 //! term label is parsed and no cell is encoded a second time.
 
 use gam_data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_terms::smooth::{
     ByVariableSpec, SmoothBasisSpec, TermCollectionSpec, smooth_term_feature_cols,
 };
@@ -131,14 +132,14 @@ pub fn partial_dependence_table(
     inputs: PartialDependenceInputs<'_>,
     term: &str,
     grid: PartialDependenceGrid,
-) -> Result<PartialDependenceTable, String> {
+) -> Result<PartialDependenceTable, WorkflowError> {
     let schema = inputs.schema;
     if schema.columns.len() != inputs.training_feature_ranges.len() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "partial_dependence schema/range mismatch: {} columns but {} training ranges",
             schema.columns.len(),
             inputs.training_feature_ranges.len()
-        ));
+        )).into());
     }
     let schema_index: HashMap<&str, usize> = schema
         .columns
@@ -146,19 +147,19 @@ pub fn partial_dependence_table(
         .enumerate()
         .map(|(index, column)| (column.name.as_str(), index))
         .collect();
-    let column_of = |training_col: usize| -> Result<usize, String> {
+    let column_of = |training_col: usize| -> Result<usize, FitFailure> {
         let name = inputs.training_headers.get(training_col).ok_or_else(|| {
-            format!(
+            FitFailure::input(format!(
                 "partial_dependence: term {term:?} reads training column {training_col}, but the \
                  model saved {} training headers",
                 inputs.training_headers.len()
-            )
+            ))
         })?;
         schema_index.get(name.as_str()).copied().ok_or_else(|| {
-            format!(
+            FitFailure::input(format!(
                 "partial_dependence: term {term:?} reads column {name:?}, which the saved schema \
                  does not carry"
-            )
+            ))
         })
     };
 
@@ -179,10 +180,10 @@ pub fn partial_dependence_table(
             // Level codes are indices into the saved levels, so code 0 is the first level.
             ColumnKindTag::Categorical => {
                 if column.levels.is_empty() {
-                    return Err(format!(
+                    return Err(FitFailure::input(format!(
                         "partial_dependence: categorical column {:?} has no saved levels",
                         column.name
-                    ));
+                    )).into());
                 }
                 0.0
             }
@@ -190,10 +191,10 @@ pub fn partial_dependence_table(
             ColumnKindTag::Continuous => {
                 let (lo, hi) = inputs.training_feature_ranges[index];
                 if !(lo.is_finite() && hi.is_finite()) {
-                    return Err(format!(
+                    return Err(FitFailure::input(format!(
                         "partial_dependence: training range for {:?} must be finite",
                         column.name
-                    ));
+                    )).into());
                 }
                 0.5 * (lo + hi)
             }
@@ -219,15 +220,15 @@ pub fn partial_dependence_table(
                 return Err(format!(
                     "partial_dependence: the grid has {} columns but term {term:?} has axes {axis_names:?}",
                     points.ncols()
-                ));
+                ).into());
             }
             if points.nrows() == 0 {
-                return Err("partial_dependence: the grid must have at least one row".to_string());
+                return Err("partial_dependence: the grid must have at least one row".into());
             }
             if let Some(value) = points.iter().find(|value| !value.is_finite()) {
                 return Err(format!(
                     "partial_dependence: grid values must be finite; got {value}"
-                ));
+                ).into());
             }
             for (index, levels) in axis_levels.iter().enumerate() {
                 let Some(levels) = levels else { continue };
@@ -240,7 +241,7 @@ pub fn partial_dependence_table(
                         "partial_dependence: factor axis {:?} takes the level codes {:?} ({:?}); \
                          the grid holds {value}",
                         axis_names[index], levels.values, levels.labels
-                    ));
+                    ).into());
                 }
             }
             (points, None)
@@ -249,7 +250,7 @@ pub fn partial_dependence_table(
             if n_points < 2 {
                 return Err(format!(
                     "partial_dependence: n_points must be at least 2; got {n_points}"
-                ));
+                ).into());
             }
             let values = axes
                 .iter()
@@ -259,11 +260,11 @@ pub fn partial_dependence_table(
                     None => {
                         let (lo, hi) = inputs.training_feature_ranges[axis];
                         if !(lo.is_finite() && hi.is_finite() && lo < hi) {
-                            return Err(format!(
+                            return Err(FitFailure::input(format!(
                                 "partial_dependence: training range for {:?} must be finite and \
                                  increasing; got ({lo:?}, {hi:?})",
                                 schema.columns[axis].name
-                            ));
+                            )));
                         }
                         let step = (hi - lo) / (n_points - 1) as f64;
                         Ok((0..n_points)
@@ -277,7 +278,7 @@ pub fn partial_dependence_table(
                             .collect())
                     }
                 })
-                .collect::<Result<Vec<Vec<f64>>, String>>()?;
+                .collect::<Result<Vec<Vec<f64>>, FitFailure>>()?;
             (cartesian_product(&values), Some(values))
         }
     };
@@ -298,12 +299,12 @@ pub fn partial_dependence_table(
                     .filter(|_| value >= 0.0 && value.fract() == 0.0)
                     .cloned()
                     .ok_or_else(|| {
-                        format!(
+                        FitFailure::input(format!(
                             "partial_dependence: term {term:?} holds factor {:?} at code {value}, \
                              which is not one of its {} saved levels",
                             schema_column.name,
                             schema_column.levels.len()
-                        )
+                        ))
                     })?,
             ),
             ColumnKindTag::Binary | ColumnKindTag::Continuous => HeldValue::Number(value),
@@ -343,7 +344,7 @@ fn axis_levels_of(
     column: &SchemaColumn,
     recorded: Option<Vec<f64>>,
     term: &str,
-) -> Result<Option<AxisLevels>, String> {
+) -> Result<Option<AxisLevels>, FitFailure> {
     let values = match (recorded, column.kind) {
         (Some(values), _) => values,
         (None, ColumnKindTag::Categorical) => (0..column.levels.len()).map(|code| code as f64).collect(),
@@ -351,10 +352,10 @@ fn axis_levels_of(
         (None, ColumnKindTag::Continuous) => return Ok(None),
     };
     if values.is_empty() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "partial_dependence: term {term:?} reads factor {:?} at no levels",
             column.name
-        ));
+        )));
     }
     let labels = values
         .iter()
@@ -365,12 +366,12 @@ fn axis_levels_of(
                 .filter(|_| value >= 0.0 && value.fract() == 0.0)
                 .cloned()
                 .ok_or_else(|| {
-                    format!(
+                    FitFailure::input(format!(
                         "partial_dependence: term {term:?} records level code {value} of factor \
                          {:?}, which is not one of its {} saved levels",
                         column.name,
                         column.levels.len()
-                    )
+                    ))
                 }),
             ColumnKindTag::Binary | ColumnKindTag::Continuous => Ok(format!("{value}")),
         })
@@ -391,7 +392,7 @@ fn levels_from_bits(bits: &[u64]) -> Vec<f64> {
     bits.iter().map(|&bits| f64::from_bits(bits)).collect()
 }
 
-fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, String> {
+fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, WorkflowError> {
     if let Some(linear) = spec.linear_terms.iter().find(|linear| linear.name == term) {
         return Ok(ResolvedTerm {
             axis_cols: linear.feature_cols.clone(),
@@ -407,7 +408,9 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, S
     {
         // A function of the levels, and of the numeric columns that they have slopes in.
         let frozen = effect.frozen.as_ref().ok_or_else(|| {
-            format!("partial_dependence: factor term {term:?} has no saved level set")
+            FitFailure::input(format!(
+                "partial_dependence: factor term {term:?} has no saved level set"
+            ))
         })?;
         let levels = effect.factor_cols.iter().enumerate();
         return Ok(ResolvedTerm {
@@ -463,7 +466,7 @@ fn resolve_term(spec: &TermCollectionSpec, term: &str) -> Result<ResolvedTerm, S
         .collect();
     Err(format!(
         "partial_dependence: {term:?} is not a term of this model; available: {available:?}"
-    ))
+    ).into())
 }
 
 #[cfg(test)]
@@ -551,7 +554,7 @@ mod tests {
         spec: &TermCollectionSpec,
         term: &str,
         grid: PartialDependenceGrid,
-    ) -> Result<PartialDependenceTable, String> {
+    ) -> Result<PartialDependenceTable, WorkflowError> {
         let schema = schema();
         let headers = headers();
         partial_dependence_table(
@@ -712,7 +715,8 @@ mod tests {
         assert_eq!(explicit.table.values.column(1).to_vec(), vec![1.0]);
         let refusal = table(&spec, "g", PartialDependenceGrid::Explicit(array![[0.5]]))
             .err()
-            .expect("a non-level code is refused");
+            .expect("a non-level code is refused")
+            .to_string();
         assert!(refusal.contains("level codes"), "got: {refusal}");
     }
 
@@ -767,7 +771,8 @@ mod tests {
 
         let unknown = table(&spec, "s(w)", PartialDependenceGrid::TrainingRange { n_points: 3 })
             .err()
-            .expect("an unknown term is refused");
+            .expect("an unknown term is refused")
+            .to_string();
         assert!(
             unknown.contains("available") && unknown.contains("\"z\""),
             "got: {unknown}"

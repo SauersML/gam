@@ -813,6 +813,26 @@ mod fit_failure_tests {
     }
 
     #[test]
+    fn a_refused_prediction_says_whether_the_call_the_model_or_a_solve_is_at_fault() {
+        use crate::inference::model::FittedModelError;
+        use crate::inference::predict_input::PredictInputError;
+        use crate::survival::predict::SurvivalPredictError;
+        let reason = || "why".to_string();
+        let refusals = [
+            (SurvivalPredictError::InvalidInput { reason: reason() }, ErrorCategory::Formula),
+            (SurvivalPredictError::MissingFitMetadata { reason: reason() }, ErrorCategory::Data),
+            (SurvivalPredictError::NumericalFailure { reason: reason() }, ErrorCategory::Convergence),
+            (FittedModelError::MissingField { reason: reason() }.into(), ErrorCategory::Data),
+        ];
+        for (refusal, category) in refusals {
+            let direct = WorkflowError::from(refusal.clone());
+            assert_eq!((direct.error_category(), direct.to_string()), (category, reason()));
+            let below = WorkflowError::from(PredictInputError::from(refusal));
+            assert_eq!((below.error_category(), below.to_string()), (category, reason()));
+        }
+    }
+
+    #[test]
     fn every_category_keeps_its_variant_through_the_fit_model_boundary_2937() {
         let cases = vec![
             (
@@ -1240,6 +1260,55 @@ impl From<&str> for WorkflowError {
     fn from(reason: &str) -> Self {
         Self::InvalidConfig {
             reason: reason.to_string(),
+        }
+    }
+}
+
+/// A solve that failed outside a fit, such as the residuals of a saved model.
+impl From<EstimationError> for WorkflowError {
+    fn from(err: EstimationError) -> Self {
+        FitFailure::from(err).into()
+    }
+}
+
+/// A saved model that this binary refuses, with its own text: a refit repairs it, not another call.
+impl From<crate::inference::model::FittedModelError> for WorkflowError {
+    fn from(err: crate::inference::model::FittedModelError) -> Self {
+        FitFailure::input(err.to_string()).into()
+    }
+}
+
+/// A survival prediction's refusal, under its variant's category, with its own text. A saved model's
+/// refusal below it is that refusal.
+impl From<crate::survival::predict::SurvivalPredictError> for WorkflowError {
+    fn from(err: crate::survival::predict::SurvivalPredictError) -> Self {
+        use crate::survival::predict::SurvivalPredictError as Refusal;
+        let reason = err.to_string();
+        match err {
+            Refusal::InvalidInput { .. } | Refusal::UnsupportedConfiguration { .. } => reason.into(),
+            Refusal::ModelPayload { source, .. } => source.into(),
+            Refusal::MissingFitMetadata { .. }
+            | Refusal::IncompatibleSchema { .. }
+            | Refusal::PosteriorCovariance { .. } => FitFailure::input(reason).into(),
+            Refusal::NumericalFailure { .. } | Refusal::DecreasingSurvival { .. } => {
+                FitFailure::numerical(reason).into()
+            }
+        }
+    }
+}
+
+/// The refusal of a prediction's design, by the same rule.
+impl From<crate::inference::predict_input::PredictInputError> for WorkflowError {
+    fn from(err: crate::inference::predict_input::PredictInputError) -> Self {
+        use crate::inference::predict_input::PredictInputError as Refusal;
+        let reason = err.to_string();
+        match err {
+            Refusal::InvalidInput { .. } => reason.into(),
+            Refusal::SurvivalPrediction { source, .. } => source.into(),
+            Refusal::ModelPayload { source, .. } => source.into(),
+            Refusal::DimensionMismatch { .. } | Refusal::MissingMetadata { .. } => {
+                FitFailure::input(reason).into()
+            }
         }
     }
 }

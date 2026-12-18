@@ -153,7 +153,7 @@ fn finalized_survival_location_scale_fit(
 /// together with ρ (#2904).
 fn inverse_link_shape(link: &InverseLink) -> Array1<f64> {
     match link {
-        InverseLink::BetaLogistic(state) => Array1::from_vec(vec![state.epsilon, state.log_delta]),
+        InverseLink::BetaLogistic(state) => Array1::from_vec(vec![state.epsilon(), state.log_delta()]),
         InverseLink::Mixture(state) => state.rho.clone(),
         InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => Array1::zeros(0),
     }

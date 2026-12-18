@@ -1684,7 +1684,7 @@ fn scalar_truncated_moments(
     let width = ((upper - mode) / sd).min(reach) - low;
     // `d = low + width·logistic(π·sinh t)` makes the integrand vanish doubly
     // exponentially at both walls.
-    let [mass, first, second] = crate::quadrature::settled_trapezoid(-3.0, 3.0, |t: f64| {
+    let [mass, first, second] = gam_math::quadrature::settled_trapezoid(-3.0, 3.0, |t: f64| {
         let s = std::f64::consts::PI * t.sinh();
         let share = gam_math::special::logistic(s);
         let d = low + width * share;
