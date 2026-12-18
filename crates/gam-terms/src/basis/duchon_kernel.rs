@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// The value of a kernel at a distance and its derivatives. `q = φ'/r` and `t = q'/r` are those by
+/// the points, and have a limit at a center where the kernel is smooth enough.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DuchonRadialJets {
+    pub(crate) phi: f64,
+    pub(crate) phi_r: f64,
+    pub(crate) phi_rr: f64,
+    pub(crate) q: f64,
+    pub(crate) t: f64,
+}
+
 /// The kernel with the transform `ρ^{−2p} (κ² + ρ²)^{−s}`, `κ` the inverse of a length scale. It
 /// goes as `r^(2(p + s) − d)` within the length scale and as `r^(2p − d)` beyond it.
 ///
@@ -155,28 +166,25 @@ impl BlendedKernel {
         // derivative: at a hundredth of it `t` can have none left. The derivatives of the first
         // `finite` orders have a limit at the center. The others are taken no closer than `floor`.
         let finite =
-            (2 * (self.p_order + self.s_order)).saturating_sub(self.dim).div_ceil(2).min(5);
-        let (core, radius) = if self.kappa * r <= 1.0 && finite > 0 {
-            let mut orders = [0.0; 5];
+            (2 * (self.p_order + self.s_order)).saturating_sub(self.dim).div_ceil(2).min(3);
+        let ([q, t], radius) = if self.kappa * r <= 1.0 && finite > 0 {
+            let mut orders = [0.0; 3];
             self.expand(lifted, &mut orders);
             if r < floor {
                 self.expand(r, &mut orders[..finite]);
             }
-            let [_, q, t, third, fourth] = orders;
-            let (t_r, t_rr) = (r * third, third + r * r * fourth);
-            (DuchonRegularizedOperatorCore { q, t, t_r, t_rr }, r)
+            let [_, q, t] = orders;
+            ([q, t], r)
         } else {
-            let core = match &self.integral {
-                Some(integral) => integral.operator_core(lifted)?,
-                None => self.operator_core_of_parts(lifted)?,
+            let quotients = match &self.integral {
+                Some(integral) => integral.quotients(lifted),
+                None => self.quotients_of_parts(lifted),
             };
-            (core, lifted)
+            (quotients, lifted)
         };
-        let jets = DuchonRadialJets {
-            phi,
-            ..duchon_operator_jets_from_primary_core(core, radius, self.dim as f64)
-        };
-        if !jets.is_finite() {
+        let jets =
+            DuchonRadialJets { phi, phi_r: radius * q, phi_rr: q + radius * radius * t, q, t };
+        if ![phi, jets.phi_r, jets.phi_rr, q, t].iter().all(|value| value.is_finite()) {
             let Self { length_scale, p_order, s_order, dim, .. } = self;
             crate::bail_invalid_basis!(
                 "the Duchon kernel with length_scale={length_scale}, p={p_order}, s={s_order}, \
@@ -186,34 +194,30 @@ impl BlendedKernel {
         Ok(jets)
     }
 
-    fn operator_core_of_parts(&self, r: f64) -> Result<DuchonRegularizedOperatorCore, BasisError> {
-        let mut sums: [CompensatedSum; 4] = Default::default();
-        let mut add = |coefficient: f64, (q, t, t_r, t_rr): (f64, f64, f64, f64)| {
-            for (sum, scalar) in sums.iter_mut().zip([q, t, t_r, t_rr]) {
-                sum.add(coefficient * scalar);
+    fn quotients_of_parts(&self, r: f64) -> [f64; 2] {
+        let mut sums: [CompensatedSum; 2] = Default::default();
+        let mut add = |coefficient: f64, part: [f64; 2]| {
+            for (sum, quotient) in sums.iter_mut().zip(part) {
+                sum.add(coefficient * quotient);
             }
         };
         for (m, coefficient) in self.coefficients.powers() {
-            add(coefficient, duchon_polyharmonic_operator_block_jets(r, m, self.dim)?);
+            add(coefficient, polyharmonic_quotients(r, m, self.dim));
         }
         // One ladder of Bessel functions at `κr` serves every Matérn part.
         let steps = self
             .coefficients
             .materns()
-            .map(|(n, _)| duchon_matern_block_max_ladder_steps(n, self.dim))
+            .map(|(n, _)| matern_quotient_ladder_steps(n, self.dim))
             .max();
         if let Some(steps) = steps {
             let ladder =
                 BesselKLadder::build(self.kappa * r, !self.dim.is_multiple_of(2), steps);
             for (n, coefficient) in self.coefficients.materns() {
-                let part = duchon_matern_operator_block_jets_with_ladder(
-                    r, self.kappa, n, self.dim, &ladder,
-                )?;
-                add(coefficient, part);
+                add(coefficient, matern_quotients(r, self.kappa, n, self.dim, &ladder));
             }
         }
-        let [q, t, t_r, t_rr] = sums.map(|sum| sum.value());
-        Ok(DuchonRegularizedOperatorCore { q, t, t_r, t_rr })
+        sums.map(|sum| sum.value())
     }
 
     /// `φ` and its first and second derivative by `ln κ`, for a kernel that is not

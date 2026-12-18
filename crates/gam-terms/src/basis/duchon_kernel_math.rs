@@ -516,22 +516,15 @@ impl LogPower {
     }
 }
 
-/// `(q, t, t', t'')` of the polyharmonic block of order `m`, with `q = φ'/r` and `t = q'/r`.
+/// `q = φ'/r` and `t = q'/r` of the polyharmonic part of order `m`.
 #[inline(always)]
-pub(crate) fn duchon_polyharmonic_operator_block_jets(
-    r: f64,
-    m: usize,
-    k_dim: usize,
-) -> Result<(f64, f64, f64, f64), BasisError> {
-    require_distance(r)?;
+pub(crate) fn polyharmonic_quotients(r: f64, m: usize, k_dim: usize) -> [f64; 2] {
     let (c, logarithmic) = polyharmonic_constant(m as f64, k_dim);
     let (log, pure) = if logarithmic { (1.0, 0.0) } else { (0.0, 1.0) };
     let phi = LogPower { exponent: 2 * m as i32 - k_dim as i32, log, pure };
     let q = phi.derivative().over_r();
     let t = q.derivative().over_r();
-    let t_r = t.derivative();
-    let t_rr = t_r.derivative();
-    Ok((q.value(c, r), t.value(c, r), t_r.value(c, r), t_rr.value(c, r)))
+    [q.value(c, r), t.value(c, r)]
 }
 
 /// Refuse a distance that is negative or not finite.
@@ -585,120 +578,29 @@ impl BesselKLadder {
     }
 }
 
-/// `g = c·r^ν·K_ν(κr)` and its derivatives up to the order `max_j ≤ 4`. With
-/// `d/dr[r^ν K_ν(κr)] = −κ r^ν K_{ν−1}(κr)`:
-///
-/// ```text
-/// g⁽¹⁾ = −c·κ r^ν K_{ν−1}
-/// g⁽²⁾ = c·κ² r^ν K_{ν−2} − c·κ r^{ν−1} K_{ν−1}, …
-/// ```
-///
-/// The terms of one order, at most `2^max_j`, are made from those of the order before.
-pub(crate) fn duchon_matern_family_jets_with_ladder(
-    r: f64,
-    kappa: f64,
-    coeff: f64,
-    mu: f64,
-    max_j: usize,
-    ladder: &BesselKLadder,
-    out: &mut [f64],
-) -> Result<(), BasisError> {
-    if max_j > 4 || out.len() <= max_j {
-        crate::bail_invalid_basis!(
-            "Duchon Matérn-family ladder jets support derivative orders 0..=4 with an output slot per order"
-        );
-    }
-    if r <= 0.0 {
-        out[..=max_j].fill(0.0);
-        if mu > 0.0 {
-            out[0] = coeff * 2.0_f64.powf(mu - 1.0) * gamma_lanczos(mu) * kappa.powf(-mu);
-        }
-        return Ok(());
-    }
-    let mut terms: SmallVec<[DuchonMaternDerivativeTerm; 16]> =
-        smallvec![DuchonMaternDerivativeTerm {
-            coeff,
-            kappa_power: 0,
-            r_power: mu,
-            bessel_order: mu,
-        }];
-    for (j, slot) in out.iter_mut().enumerate().take(max_j + 1) {
-        if j > 0 {
-            let mut next: SmallVec<[DuchonMaternDerivativeTerm; 16]> =
-                SmallVec::with_capacity(terms.len() * 2);
-            for term in &terms {
-                let stay_coeff = term.coeff * (term.r_power - term.bessel_order);
-                if stay_coeff != 0.0 {
-                    next.push(DuchonMaternDerivativeTerm {
-                        coeff: stay_coeff,
-                        kappa_power: term.kappa_power,
-                        r_power: term.r_power - 1.0,
-                        bessel_order: term.bessel_order,
-                    });
-                }
-                next.push(DuchonMaternDerivativeTerm {
-                    coeff: -term.coeff,
-                    kappa_power: term.kappa_power + 1,
-                    r_power: term.r_power,
-                    bessel_order: term.bessel_order - 1.0,
-                });
-            }
-            terms = next;
-        }
-        let mut value = CompensatedSum::default();
-        for term in &terms {
-            if term.coeff == 0.0 {
-                continue;
-            }
-            value.add(
-                term.coeff
-                    * kappa.powi(term.kappa_power as i32)
-                    * r.powf(term.r_power)
-                    * ladder.k_abs(term.bessel_order.abs()),
-            );
-        }
-        *slot = value.value();
-    }
-    Ok(())
-}
-
-/// How far a [`BesselKLadder`] has to go for the Matérn part `n`: `q` reads `K_{|ν−1|}` and `t`
-/// with its derivatives `K_{|ν−2−j|}`, `j ≤ 2`, for `ν = n − d/2`.
-pub(crate) fn duchon_matern_block_max_ladder_steps(n_order: usize, k_dim: usize) -> usize {
+/// How far a [`BesselKLadder`] has to go for [`matern_quotients`].
+pub(crate) fn matern_quotient_ladder_steps(n_order: usize, k_dim: usize) -> usize {
     let nu = n_order as f64 - 0.5 * k_dim as f64;
-    let highest = (1..=4).map(|step| (nu - f64::from(step)).abs()).fold(0.0, f64::max);
-    highest.floor() as usize + 1
+    (nu - 1.0).abs().max((nu - 2.0).abs()).floor() as usize + 1
 }
 
-pub(crate) fn duchon_matern_operator_block_jets_with_ladder(
+/// `q = φ'/r` and `t = q'/r` of the Matérn part `φ = c·r^ν·K_ν(κr)`, `ν = n − d/2`, for `r > 0`.
+/// From `d/dr[r^ν K_ν(κr)] = −κ r^ν K_{ν−1}(κr)` they are `−cκ·r^{ν−1} K_{ν−1}(κr)` and
+/// `cκ²·r^{ν−2} K_{ν−2}(κr)`.
+pub(crate) fn matern_quotients(
     r: f64,
     kappa: f64,
     n_order: usize,
     k_dim: usize,
     ladder: &BesselKLadder,
-) -> Result<(f64, f64, f64, f64), BasisError> {
-    if r <= 0.0 {
-        return Ok((0.0, 0.0, 0.0, 0.0));
-    }
+) -> [f64; 2] {
     let n = n_order as f64;
     let k_half = 0.5 * k_dim as f64;
     let nu = n - k_half;
     let c = kappa.powf(k_half - n)
         / ((2.0 * std::f64::consts::PI).powf(k_half) * 2.0_f64.powf(n - 1.0) * gamma_lanczos(n));
-
-    let mut q_out = [0.0_f64; 1];
-    duchon_matern_family_jets_with_ladder(r, kappa, -c * kappa, nu - 1.0, 0, ladder, &mut q_out)?;
-    let mut t_out = [0.0_f64; 3];
-    duchon_matern_family_jets_with_ladder(
-        r,
-        kappa,
-        c * kappa * kappa,
-        nu - 2.0,
-        2,
-        ladder,
-        &mut t_out,
-    )?;
-    Ok((q_out[0], t_out[0], t_out[1], t_out[2]))
+    let part = |coeff: f64, order: f64| coeff * r.powf(order) * ladder.k_abs(order.abs());
+    [part(-c * kappa, nu - 1.0), part(c * kappa * kappa, nu - 2.0)]
 }
 
 #[inline(always)]
@@ -948,43 +850,18 @@ impl DuchonHybridEvaluator {
         Ok(nearest.abs() < (origin - farthest).abs())
     }
 
-    /// `q = φ′/r`, `t = q′/r`, `t′` and `t″` for `r > 0`, from the derivatives of the profile:
+    /// `q = φ′/r` and `t = q′/r` for `r > 0`, from the derivatives of the profile:
     /// `φ⁽ᵐ⁾(r) = pref · κ^{m−2b} · G⁽ᵐ⁾(κr)`. The sum of the parts would leave them two digits at
     /// `d = 16`, `p = 1`, `s = 9` (gam#1453).
-    pub(crate) fn operator_core(
-        &self,
-        r: f64,
-    ) -> Result<DuchonRegularizedOperatorCore, BasisError> {
-        assert!(
-            r > 0.0 && r.is_finite(),
-            "DuchonHybridEvaluator::operator_core requires r > 0, got r={r}"
-        );
+    pub(crate) fn quotients(&self, r: f64) -> [f64; 2] {
+        assert!(r > 0.0 && r.is_finite(), "the quotients of a kernel need r > 0, got r={r}");
         let kappa = self.kappa;
         let g = self.profile.derivatives(kappa * r);
         let phi1 = self.scale * kappa * g[1];
         let phi2 = self.scale * kappa * kappa * g[2];
-        let phi3 = self.scale * kappa * kappa * kappa * g[3];
-        let phi4 = self.scale * kappa * kappa * kappa * kappa * g[4];
-        if !(phi1.is_finite() && phi2.is_finite() && phi3.is_finite() && phi4.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon hybrid operator (stable form) at r={r}, p={}, s={}, d={}",
-                self.p_order,
-                self.s_order,
-                self.k_dim
-            );
-        }
         let inv_r = 1.0 / r;
-        let q = phi1 * inv_r;
-        // q′ = φ″/r − φ′/r²; q″ = φ‴/r − 2φ″/r² + 2φ′/r³;
-        // q‴ = φ⁗/r − 3φ‴/r² + 6φ″/r³ − 6φ′/r⁴.
         let q_r = phi2 * inv_r - phi1 * inv_r * inv_r;
-        let q_rr = phi3 * inv_r - 2.0 * phi2 * inv_r * inv_r + 2.0 * phi1 * inv_r * inv_r * inv_r;
-        let q_rrr = phi4 * inv_r - 3.0 * phi3 * inv_r * inv_r + 6.0 * phi2 * inv_r * inv_r * inv_r
-            - 6.0 * phi1 * inv_r * inv_r * inv_r * inv_r;
-        let t = q_r * inv_r;
-        let t_r = q_rr * inv_r - q_r * inv_r * inv_r;
-        let t_rr = q_rrr * inv_r - 2.0 * q_rr * inv_r * inv_r + 2.0 * q_r * inv_r * inv_r * inv_r;
-        Ok(DuchonRegularizedOperatorCore { q, t, t_r, t_rr })
+        [phi1 * inv_r, q_r * inv_r]
     }
 }
 
@@ -1819,7 +1696,7 @@ mod duchon_hybrid_psd_tests {
         *log *= old_exponent;
     }
 
-    fn powf_operator_reference(r: f64, m: usize, d: usize) -> [f64; 4] {
+    fn powf_quotients(r: f64, m: usize, d: usize) -> [f64; 2] {
         let (c, alpha, log_case) = powf_polyharmonic_constants(m as f64, d);
         let (mut exponent, mut log, mut pure) = if log_case {
             (alpha, 1.0, 0.0)
@@ -1832,11 +1709,7 @@ mod duchon_hybrid_psd_tests {
         differentiate_powf_family(&mut exponent, &mut log, &mut pure);
         exponent -= 1.0; // t = q'/r
         let t = powf_family_value(r, c, exponent, log, pure);
-        differentiate_powf_family(&mut exponent, &mut log, &mut pure);
-        let t_r = powf_family_value(r, c, exponent, log, pure);
-        differentiate_powf_family(&mut exponent, &mut log, &mut pure);
-        let t_rr = powf_family_value(r, c, exponent, log, pure);
-        [q, t, t_r, t_rr]
+        [q, t]
     }
 
     #[test]
@@ -1876,12 +1749,9 @@ mod duchon_hybrid_psd_tests {
                     assert_pow_parity("jet channel", got[derivative], reference);
                 }
 
-                let got = duchon_polyharmonic_operator_block_jets(r, m, d)
-                    .expect("the operator block jets are defined at this fixture radius");
-                let got = [got.0, got.1, got.2, got.3];
-                let reference = powf_operator_reference(r, m, d);
-                for channel in 0..4 {
-                    assert_pow_parity("operator channel", got[channel], reference[channel]);
+                let got = polyharmonic_quotients(r, m, d);
+                for (got, reference) in got.into_iter().zip(powf_quotients(r, m, d)) {
+                    assert_pow_parity("quotient", got, reference);
                 }
             }
         }
@@ -1912,15 +1782,13 @@ mod duchon_hybrid_psd_tests {
         let start = std::time::Instant::now();
         let powf_sum = (0..N).fold(0.0, |sum, i| {
             let radius = std::hint::black_box(r + (i % 17) as f64 * 1.0e-6);
-            sum + powf_operator_reference(radius, m, d)[0]
+            sum + powf_quotients(radius, m, d)[0]
         });
         let powf_time = start.elapsed();
         let start = std::time::Instant::now();
         let powi_sum = (0..N).fold(0.0, |sum, i| {
             let radius = std::hint::black_box(r + (i % 17) as f64 * 1.0e-6);
-            sum + duchon_polyharmonic_operator_block_jets(radius, m, d)
-                .expect("the operator block jets are defined at this benchmark radius")
-                .0
+            sum + polyharmonic_quotients(radius, m, d)[0]
         });
         let powi_time = start.elapsed();
         assert_pow_parity("benchmark accumulator", powi_sum, powf_sum);

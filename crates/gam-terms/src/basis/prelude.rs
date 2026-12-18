@@ -33,7 +33,7 @@ use rayon::prelude::*;
 
 use serde::{Deserialize, Serialize};
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use std::collections::HashMap;
 
