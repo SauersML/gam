@@ -1,4 +1,3 @@
-pub mod branch_free;
 pub mod categorical;
 pub mod double_double;
 pub mod edm_row;

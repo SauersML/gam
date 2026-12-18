@@ -630,13 +630,8 @@ impl<'a> RemlState<'a> {
             arena: RemlArena::new(),
             warm_start_beta: RwLock::new(None),
             warm_start_rho: RwLock::new(None),
-            block_correction_admission: AtomicUsize::new(0),
-            block_correction_value_band: std::sync::Mutex::new(None),
-            block_corrections: Default::default(),
-            block_correction_decision: std::sync::Mutex::new(
-                BlockCorrectionDecision::AtFirstEngagedEvaluation,
-            ),
-            block_correction_axis_orders: std::sync::Mutex::new(None),
+            skewed_directions: std::sync::Mutex::new(SkewedDirections::AtNextEvaluation),
+            skewness_corrections: Default::default(),
             warm_start_enabled: AtomicBool::new(true),
             last_inner_iters: Arc::new(AtomicUsize::new(0)),
             last_inner_converged: Arc::new(AtomicBool::new(false)),
@@ -702,7 +697,7 @@ impl<'a> RemlState<'a> {
         self.reparam_invariant = reparam_invariant;
         self.sparse_penalty_block_count = sparse_penalty_block_count;
         self.p = p;
-        self.block_corrections = Default::default();
+        self.skewness_corrections = Default::default();
         self.linear_constraints = linear_constraints;
         // The Gaussian-fixed cache is keyed to (X, y, w, offset); replacing the
         // design invalidates it. The new surface will repopulate it on demand.
@@ -1208,21 +1203,6 @@ impl<'a> RemlState<'a> {
     /// The inner problem an evaluation at ρ solves and prices, besides ρ itself
     /// (#4595); see [`InnerProblemIdentity`].
     pub(crate) fn inner_problem_identity(&self) -> InnerProblemIdentity {
-        // Each lock is taken and released on its own, never two at once.
-        let decision = *self
-            .block_correction_decision
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let latch = self
-            .block_correction_axis_orders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let value_band = self
-            .block_correction_value_band
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map(f64::to_bits);
         InnerProblemIdentity {
             frozen_scale: self.frozen_scale.load(Ordering::Relaxed),
             link: self.config.likelihood.spec.link.clone(),
@@ -1231,12 +1211,7 @@ impl<'a> RemlState<'a> {
                 _ => None,
             },
             rho_prior: self.rho_prior.clone(),
-            block_correction: (
-                self.block_correction_admission.load(Ordering::Relaxed),
-                decision,
-                latch,
-                value_band,
-            ),
+            skewed_directions: self.skewed_directions(),
             penalties: ArcIdentity(Arc::clone(&self.canonical_penalties)),
         }
     }
@@ -1537,7 +1512,6 @@ impl<'a> RemlState<'a> {
             penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
-            penalty_scores_at_mode: std::sync::OnceLock::new(),
         })
     }
 
@@ -1652,7 +1626,6 @@ impl<'a> RemlState<'a> {
                 cell.get_or_init(|| applied_penalties);
                 cell
             },
-            penalty_scores_at_mode: std::sync::OnceLock::new(),
         }))
     }
 

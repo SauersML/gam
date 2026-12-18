@@ -32,7 +32,7 @@ pub(super) fn load(file: &str) -> EncodedDataset {
     load_csvwith_inferred_schema(&path).unwrap_or_else(|error| panic!("{file}: {error}"))
 }
 
-/// Training folds of small samples. In the nearly separated ones the block correction
+/// Training folds of small samples. In the nearly separated ones the skewness correction once
 /// multiplied a rounding error by a huge penalty, so the criterion was noise. The odds of the
 /// two lines have no curvature, so its penalty grows without a limit (#3305). In the blobs the
 /// directions of the correction changed places, and the criterion jumped (#3113).
@@ -56,7 +56,7 @@ fn small_binomial_samples_certify_3239() {
 }
 
 /// The mean of an inverse Gaussian response is `1/√η`, so its likelihood ends where a predictor
-/// reaches zero. A rule for the whole line never resolved the block correction there. With
+/// reaches zero. A rule for the whole line never resolved an integral over it. With
 /// Student noise a row far from the curve has a negative curvature. Each accelerated step that
 /// was refused for it made the later steps shorter, and the search ended on a slope of 31.
 #[test]
@@ -154,19 +154,19 @@ fn a_clamped_spline_follows_a_wave_500() {
     assert!(clamped <= 0.1 && clamped <= 5.0 * free, "the error is {clamped}, free ends {free}");
 }
 
-/// The directions that the block correction integrates were once chosen again at every
-/// step, which made the criterion jump between two values here.
+/// The skewed directions that the criterion integrates were once chosen again at every
+/// step, which made it jump between two values here.
 #[test]
-fn eight_smooths_with_a_block_correction_certify() {
+fn eight_smooths_certify() {
     let data = load("pygam_conv_fuzz_additive/case0_binomial_n1000.csv");
     let smooths = [0, 1, 2, 3, 4, 5, 6, 7].map(|j| format!("s(x{j})")).join(" + ");
     assert_corrected(&certifies(&format!("y ~ {smooths}"), &data, "binomial").fit);
 }
 
-/// The block correction, 0.03 here, was once switched on and off along the search. The
-/// search went to the edge where it switches and stopped there.
+/// The integrals over skewed directions, 0.03 here, were once switched on and off along the
+/// search. It went to the edge where they switch and stopped there.
 #[test]
-fn double_penalties_with_a_block_correction_certify_2748() {
+fn double_penalties_certify_2748() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bench/datasets/haberman.csv");
     let mut reader =
         csv::ReaderBuilder::new().has_headers(false).from_path(path).expect("the patients");
@@ -236,7 +236,7 @@ fn a_step_has_a_mean_and_a_band() {
     }
 }
 
-/// One penalty is about 1e13 here. The directions of the block correction came from the
+/// One penalty is about 1e13 here. The directions of the skewness correction once came from the
 /// whole Hessian, whose rounding error is then as large as their own curvature. Later the
 /// correction had no Hessian, and the covariance none for the smoothing parameters.
 #[test]
