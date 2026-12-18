@@ -38,7 +38,7 @@ pub use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use gam_problem::saved_model::{
     SavedModelError, read_saved_model_bytes, saved_model_text, write_saved_model,
 };
@@ -1688,6 +1688,15 @@ fn collect_per_level_curve_group_cols(
     }
 }
 
+/// The time columns and the event column of a `Surv(...)` response, `None` for any other response.
+fn survival_response_columns(response: &str) -> Result<Option<(Vec<String>, String)>, String> {
+    if let Some((entry, exit, event)) = parse_surv_response(response).map_err(|e| e.to_string())? {
+        return Ok(Some((entry.into_iter().chain([exit]).collect(), event)));
+    }
+    let interval = parse_surv_interval_response(response).map_err(|e| e.to_string())?;
+    Ok(interval.map(|(left, right, event)| (vec![left, right], event)))
+}
+
 /// How a model reads its columns outside their training range.
 #[derive(Default)]
 struct Extrapolation {
@@ -1969,51 +1978,21 @@ impl FittedModel {
         }
     }
 
-    /// Columns this model consumes from a prediction frame — its *input
-    /// contract*.
+    /// The columns that a prediction reads: those of every formula, a survival response's times,
+    /// and the offsets and scores.
     ///
-    /// Every variable named by the main formula (features, interaction margins,
-    /// random-effect groups, and a smooth's `by=` column), the survival
-    /// entry/exit columns or the transformation-normal response, the auxiliary
-    /// noise / slope formula columns, and the offset / noise-offset /
-    /// latent-`z` columns. The event-indicator and the plain response of a
-    /// standard model are deliberately excluded: they are not needed to *form*
-    /// a prediction (the conformal-calibration fold layers the response back on
-    /// separately).
-    ///
-    /// This is the single authority shared by the CLI and PyFFI predict paths.
-    /// A prediction frame column that is *not* in this set is irrelevant to the
-    /// model and must be ignored rather than strict-encoded against the
-    /// training schema — otherwise an unrelated ID/label column with a held-out
-    /// categorical level aborts predict (#840).
-    pub fn prediction_required_columns(
-        &self,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
+    /// The response itself, the event of a survival response and the weights are not among them,
+    /// because no prediction needs them. Every way to predict loads this set and ignores the other
+    /// columns of a table: an unrelated label with a level that training never saw must not stop
+    /// a prediction (#840).
+    pub fn prediction_required_columns(&self) -> Result<BTreeSet<String>, String> {
         let payload = self.payload();
         let parsed = parse_formula(payload.formula.as_str()).map_err(|e| e.to_string())?;
-        let mut required = std::collections::BTreeSet::<String>::new();
+        let mut required = BTreeSet::new();
         parsed_term_column_names(&parsed.terms, &mut required);
-
-        if let Some((entry, exit, _event)) =
-            parse_surv_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            if let Some(entry) = entry {
-                required.insert(entry);
-            }
-            required.insert(exit);
-        } else if let Some((left, right, _event)) =
-            parse_surv_interval_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            required.insert(left);
-            required.insert(right);
+        if let Some((times, _)) = survival_response_columns(&parsed.response)? {
+            required.extend(times);
         }
-        // A transformation-normal (CTM) prediction returns the response-scale
-        // conditional mean E[Y|x], a function of the covariates alone (issue
-        // #1612). The earlier implementation precomputed the PIT h(y|x) of the
-        // supplied response, which made the outcome column mandatory at predict
-        // time; the response is no longer required, so a covariate-only frame
-        // must predict without it.
-
         if let Some(offset) = payload.offset_column.as_ref() {
             required.insert(offset.clone());
         }
@@ -2062,105 +2041,46 @@ impl FittedModel {
         Ok(required)
     }
 
-    /// Columns [`Self::latent_conditional_residual`] reads: the prediction
-    /// columns less a survival response's time columns, since ζ is a function
-    /// of the score and the conditioning covariates alone (gam#3016). A time
-    /// column the formula also names as a covariate stays. The CLI and PyFFI
-    /// residual commands project their frames onto this one set.
-    pub fn latent_conditional_residual_columns(
-        &self,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
+    /// The columns that [`Self::latent_conditional_residual`] reads: those of a prediction without
+    /// the times of a survival response, unless the formula names one as a covariate too. The
+    /// residual is a function of the score and the covariates alone (gam#3016).
+    pub fn latent_conditional_residual_columns(&self) -> Result<BTreeSet<String>, String> {
         let mut required = self.prediction_required_columns()?;
         let parsed = parse_formula(self.payload().formula.as_str()).map_err(|e| e.to_string())?;
-        let mut covariates = std::collections::BTreeSet::<String>::new();
+        let mut covariates = BTreeSet::new();
         parsed_term_column_names(&parsed.terms, &mut covariates);
-        let mut time_columns = Vec::new();
-        if let Some((entry, exit, _event)) =
-            parse_surv_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            time_columns.extend(entry);
-            time_columns.push(exit);
-        } else if let Some((left, right, _event)) =
-            parse_surv_interval_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            time_columns.extend([left, right]);
-        }
-        for column in time_columns {
-            if !covariates.contains(&column) {
-                required.remove(&column);
+        if let Some((times, _)) = survival_response_columns(&parsed.response)? {
+            for column in times {
+                if !covariates.contains(&column) {
+                    required.remove(&column);
+                }
             }
         }
         Ok(required)
     }
 
-    /// Columns a *post-fit diagnostic* command (diagnose / sample / report)
-    /// needs **beyond** [`Self::prediction_required_columns`].
+    /// The columns that a statement about the observed data (diagnose, sample, report) reads beyond
+    /// [`Self::prediction_required_columns`]: the weights, and the event or the plain response,
+    /// each of which a prediction does without.
     ///
-    /// Prediction deliberately drops a standard GAM's bare response so a
-    /// prediction frame may omit it (#840 / #864). Diagnostics are statements
-    /// *about* that observed response — residuals, R², posterior likelihoods,
-    /// leave-one-out — so the response must be present. This returns the bare
-    /// response column when the prediction projection would otherwise drop it,
-    /// and nothing when the response is already prediction-required (survival
-    /// `Surv(...)` time/event columns, the transformation-normal response) or
-    /// is not a plain data column.
-    ///
-    /// Centralising the intent here is what makes it *structurally impossible*
-    /// for a diagnostic command to silently drop the response: callers use
-    /// `load_dataset…_for_diagnostics`, which always folds these in, instead of
-    /// each remembering to thread an `extra_required` response by hand.
+    /// The loaders for diagnostics add them for every such command, so that none can forget one.
     pub fn diagnostic_extra_columns(&self) -> Result<Vec<String>, String> {
         let payload = self.payload();
         let parsed = parse_formula(payload.formula.as_str()).map_err(|e| e.to_string())?;
-        // Prior (case) weights never enter the linear predictor, so
-        // `prediction_required_columns` deliberately omits the weight column and
-        // a prediction frame may drop it. Diagnostics are weight-aware, though:
-        // `diagnose` reconstructs the ALO working weights `w_i = prior_i ·
-        // Fisher_i` (and the refit fallback re-weights the same way), so the
-        // weight column must be loaded. Fold it in here — the single seam that
-        // makes it structurally impossible for a diagnostic command to silently
-        // drop a needed column — regardless of the response-shape early-outs
-        // below, since it is orthogonal to the response.
-        let mut extras: Vec<String> = Vec::new();
-        if let Some(weight_column) = payload.weight_column.as_ref() {
-            extras.push(weight_column.clone());
-        }
-        // Survival responses are `Surv(...)` expressions, not bare columns; the
-        // underlying entry/exit columns are already prediction-required.
-        // The EVENT indicator is deliberately excluded from
-        // `prediction_required_columns` -- forming a prediction never reads
-        // whether the event occurred -- but every survival DIAGNOSTIC replays
-        // the likelihood row by row and needs it. Saved survival ALO resolves
-        // its observed channel with role "survival event" and aborts with
-        // `survival event column '<name>' not found in data` when the
-        // projection drops it. This early return skipped the column on the very
-        // seam whose doc says dropping one is structurally impossible; fold it
-        // in for BOTH Surv arities, preferring the persisted fitted authority
-        // the resolver actually looks up.
-        if let Some((_entry, _exit, event)) =
-            parse_surv_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
+        let mut extras: Vec<String> = payload.weight_column.iter().cloned().collect();
+        if let Some((_, event)) = survival_response_columns(&parsed.response)? {
+            // The replay of the likelihood looks the event up under its saved name.
             extras.push(payload.survival_event.clone().unwrap_or(event));
             return Ok(extras);
         }
-        if let Some((_left, _right, event)) =
-            parse_surv_interval_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            extras.push(payload.survival_event.clone().unwrap_or(event));
-            return Ok(extras);
-        }
+        // An expression is no column that could be loaded.
         let response = parsed.response.trim();
-        // A response that is empty, or a function-call expression rather than a
-        // plain data column, has no bare column to re-add.
-        if response.is_empty() || response.contains('(') {
-            return Ok(extras);
+        if !response.is_empty()
+            && !response.contains('(')
+            && !self.prediction_required_columns()?.contains(response)
+        {
+            extras.push(response.to_string());
         }
-        // Already prediction-required (e.g. transformation-normal re-adds it):
-        // nothing extra to fold in.
-        if self.prediction_required_columns()?.contains(response) {
-            return Ok(extras);
-        }
-        extras.push(response.to_string());
         Ok(extras)
     }
 
@@ -2168,7 +2088,7 @@ impl FittedModel {
     /// which may be supplied as a full `lhs ~ rhs` formula or as a bare RHS.
     fn add_auxiliary_formula_columns(
         &self,
-        required: &mut std::collections::BTreeSet<String>,
+        required: &mut BTreeSet<String>,
         formula_or_rhs: &str,
         response: &str,
     ) -> Result<(), String> {
