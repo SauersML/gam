@@ -407,10 +407,16 @@ impl<'a> RemlState<'a> {
             ),
             super::reml_outer_engine::DispersionHandling::Fixed { .. } => None,
         };
+        // A row that binds has no slack in the frame of the fit. In the original one it has the
+        // rounding of the rotation, for which the term would take it for a row off its bound and
+        // not read its multiplier. So the bounds are set to the slack that the fit has.
+        let rows = Self::rows_in_original_basis(pirls_result, &lin.a);
+        let slack = lin.a.dot(pirls_result.beta_transformed.as_ref()) - &lin.b;
+        let bounds = rows.dot(&self.sparse_exact_beta_original(pirls_result)) - slack;
         Ok(Some(std::sync::Arc::new(
             super::reml_outer_engine::ConeNormalizerInput {
-                rows: Self::rows_in_original_basis(pirls_result, &lin.a),
-                bounds: lin.b.clone(),
+                rows,
+                bounds,
                 gradient: Self::vector_in_original_basis(pirls_result, gradient),
                 // On the standard route `A` and `b` are the fit's own
                 // `PirlsResult::linear_constraints_transformed`, fixed for the fit, so no outer
