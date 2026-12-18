@@ -3,9 +3,7 @@
 
 use crate::bms::{DeviationRuntime, EmpiricalZGrid, LatentMeasureKind};
 use crate::inference::model::SavedLatentZNormalization;
-use crate::inference::predict_io::{
-    BernoulliMarginalSlopePredictor, LatentConditioningSpan, PredictInput,
-};
+use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
 use crate::probability::normal_logcdf;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{InverseLink, StandardLink};
@@ -56,7 +54,6 @@ fn predictors(degree: usize) -> Vec<(String, BernoulliMarginalSlopePredictor)> {
                 link_deviation_runtime: link,
                 gaussian_frailty_sd: Some(0.6),
                 latent_z_conditional_calibration: None,
-                latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
                 residual_repair: None,
                 beta_residual: None,
             };

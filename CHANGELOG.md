@@ -49,6 +49,12 @@
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
   unchanged.
+- **A saved yes/no marginal slope standardises its score as its fit did, also after a search for a length
+  scale.** When the score depends on the covariates, the fit standardises it on the columns its search starts
+  from. The saved model did it on the columns the search ended on, and its coefficients do not belong to that
+  score. Predictions, their errors, leave-one-out results and the conditional residual of such models change.
+  The saved file now carries the first columns as well, so models saved before have to be fitted again. Fits
+  without such a search predict as before.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.

@@ -30,7 +30,6 @@ use crate::fit_orchestration::drivers::{
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     realized_blocks_rho_domain, spatial_length_scale_term_indices,
 };
-use crate::inference::predict_io::LatentConditioningSpan;
 use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 use crate::spatial_psi_bridge::{
     CoefficientSpatialPsiBlockTransform, build_block_spatial_psi_derivatives,
@@ -157,6 +156,8 @@ fn fit_on_one_law(
             .map_err(|err| FitFailure::from(err).context("bms reduced-slope saved frame"))?;
     }
     let Converged { mut specs, mut designs, fit, sigma } = converged;
+    let conditional = conditional_calibration(&problem.law).is_some()
+        || problem.residual.as_ref().is_some_and(|runtime| runtime.field.is_conditional());
     Ok(CertifiedFit::Fitted(Box::new(BernoulliMarginalSlopeFitResult {
         fit,
         marginalspec_resolved: specs.remove(0),
@@ -176,6 +177,7 @@ fn fit_on_one_law(
             LatentMeasureCalibration::None => None,
             LatentMeasureCalibration::ConditionalLocationScale(calibration) => Some(calibration),
         },
+        latent_conditioning_spec: conditional.then_some(problem.conditioning_spec),
         latent_score: problem.z.as_ref().clone(),
         residual_repair: problem.residual.map(|runtime| runtime.geometry.clone()),
     })))
@@ -193,6 +195,8 @@ struct FitProblem<'a> {
     armed: bool,
     specs: Vec<TermCollectionSpec>,
     designs: Vec<TermCollectionDesign>,
+    /// What rebuilds the marginal design of `designs`, the span the score's law is conditioned on.
+    conditioning_spec: TermCollectionSpec,
     y: Arc<Array1<f64>>,
     weights: Arc<Array1<f64>>,
     /// The score as the row kernel reads it.
@@ -263,8 +267,9 @@ impl<'a> FitProblem<'a> {
         // The captured identifiability transform changes the coefficient chart of the penalties, and
         // with it how many there are: counted on the raw designs, the outer coordinates did not fit
         // the evaluator's.
-        let (designs, _) = build_term_collection_designs_and_freeze_joint(data, &specs)
+        let (designs, mut frozen) = build_term_collection_designs_and_freeze_joint(data, &specs)
             .map_err(|e| FitFailure::from(e).context("failed to rebuild frozen probe BMS joint designs"))?;
+        let conditioning_spec = frozen.swap_remove(0);
         let (marginal_design, slope_design) = (&designs[0], &designs[1]);
         spec.marginal_offset =
             marginal_design.compose_offset(spec.marginal_offset.view(), "BMS marginal block")?;
@@ -300,9 +305,8 @@ impl<'a> FitProblem<'a> {
         let z = FittedLatentScoreMap {
             normalization: &normalization,
             conditional: conditional_calibration(&law),
-            span: LatentConditioningSpan::PrimaryDesign,
         }
-        .apply_on_span(
+        .apply(
             &spec.z,
             Some(conditioning.view()),
             "bernoulli marginal-slope training rows",
@@ -411,6 +415,7 @@ impl<'a> FitProblem<'a> {
             spec,
             specs,
             designs,
+            conditioning_spec,
             law,
             standard_units,
             normalization,
