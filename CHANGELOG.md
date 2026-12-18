@@ -16,7 +16,9 @@
   the workspace what it holds. Whether the search uses the exact Hessian of the criterion is the option
   `use_outer_hessian` alone. The derivatives of a Hessian block are gone; the joint Hessian's serve every
   family. Derivatives in hyperparameters come only from `exact_newton_joint_psi_workspace`: the six methods
-  beside it, such as `exact_newton_joint_psi_terms`, and their switch are gone. A
+  beside it, such as `exact_newton_joint_psi_terms`, and their switch are gone. A family whose Jeffreys
+  information is not that Hessian gives its motion as one `jeffreys_information_motion`, in place of five
+  methods. A
   workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
   leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
   being read as constant.

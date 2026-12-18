@@ -26,7 +26,7 @@ use super::joint_rows::fold_rows;
 use super::psi_rows::{PsiAxisSpec, moves_design};
 use super::*;
 use crate::custom_family::{
-    CustomFamilyHyperAxis, CustomFamilyHyperLayout, JeffreysInformationMotion,
+    CustomFamilyError, CustomFamilyHyperLayout, JeffreysInformationMotion,
 };
 use gam_custom_family::PsiDesignMap;
 
@@ -584,64 +584,98 @@ impl BernoulliMarginalSlopeFamily {
         Ok(sums[0].to_dense(slices))
     }
 
-    /// A derivative of the expected information along the hyperparameters `psi_indices`, or
-    /// the reason why the family publishes none. `derivative` gets one slot for each of them,
-    /// and the second derivative of the design that two of them move.
-    pub(super) fn expected_information_motion<T>(
-        &self,
-        block_states: &[ParameterBlockState],
+}
+
+/// The expected information's motion along the hyperparameters of a layout.
+pub(super) struct ExpectedInformationMotion {
+    family: BernoulliMarginalSlopeFamily,
+    states: Vec<ParameterBlockState>,
+    layout: CustomFamilyHyperLayout,
+    /// What each hyperparameter moves: a design, or without one the log frailty scale.
+    axes: Vec<Option<PsiAxisSpec>>,
+}
+
+impl ExpectedInformationMotion {
+    /// Refused where a hyperparameter moves something this information has no derivative along.
+    pub(super) fn new(
+        family: &BernoulliMarginalSlopeFamily,
+        states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_indices: &[usize],
-        derivative: impl FnOnce(&[InformationSlot<'_>], Option<&PsiDesignMap>) -> Result<T, String>,
-    ) -> Result<JeffreysInformationMotion<T>, String> {
-        let declined = |reason: String| Ok(JeffreysInformationMotion::Unpublished { reason });
-        if self.residual_active() {
-            return declined(
-                "a residual-repair fit prices its Jeffreys term from the observed joint Hessian"
-                    .to_string(),
-            );
-        }
-        self.expected_information_specs_match(specs)?;
-        let blocks = hyper_layout.design_derivative_blocks();
-        let mut axes = Vec::with_capacity(psi_indices.len());
-        for &psi_index in psi_indices {
-            let axis = if moves_design(hyper_layout, psi_index) {
-                self.psi_axis(blocks, psi_index)?
+        layout: &CustomFamilyHyperLayout,
+    ) -> Result<Self, CustomFamilyError> {
+        let refuse = |reason: String| Err(CustomFamilyError::UnsupportedConfiguration { reason });
+        family.expected_information_specs_match(specs)?;
+        let mut axes = Vec::with_capacity(layout.len());
+        for psi in 0..layout.len() {
+            let axis = if moves_design(layout, psi) {
+                family.psi_axis(layout.design_derivative_blocks(), psi)?
             } else {
                 None
             };
-            let frailty_scale = self.gaussian_frailty_sd.is_some()
-                && matches!(
-                    hyper_layout.axis(psi_index),
-                    Some(CustomFamilyHyperAxis::Family { family_axis: 0 })
-                );
+            let frailty_scale =
+                family.gaussian_frailty_sd.is_some() && layout.family_axis(psi) == Some(0);
             if axis.is_none() && !frailty_scale {
-                return declined(format!(
-                    "hyper axis {psi_index} moves neither a marginal or slope design nor the \
-                     Gaussian frailty scale of the binary marginal-slope family"
+                return refuse(format!(
+                    "hyper axis {psi} moves neither a marginal or slope design nor the Gaussian \
+                     frailty scale of the binary marginal-slope family"
                 ));
             }
-            if frailty_scale && self.effective_flex_active(block_states)? {
-                return declined(format!(
-                    "hyper axis {psi_index} is the log Gaussian frailty scale, and a flexible \
-                     score-warp or link-deviation fit has no derivatives along it"
+            if frailty_scale && family.effective_flex_active(states)? {
+                return refuse(format!(
+                    "hyper axis {psi} is the log Gaussian frailty scale, and a flexible score-warp \
+                     or link-deviation fit has no derivatives along it"
                 ));
             }
             axes.push(axis);
         }
-        let second_design = match axes.as_slice() {
-            [Some(first), Some(second)] => self.psi_second_design(blocks, first, second)?,
-            _ => None,
-        };
-        let slots = axes
-            .iter()
-            .map(|axis| match axis {
+        Ok(Self {
+            family: family.clone(),
+            states: states.to_vec(),
+            layout: layout.clone(),
+            axes,
+        })
+    }
+
+    fn slots(&self, psis: &[usize]) -> Vec<InformationSlot<'_>> {
+        psis.iter()
+            .map(|&psi| match &self.axes[psi] {
                 Some(axis) => InformationSlot::Design(axis),
                 None => InformationSlot::LogFrailtyScale,
             })
-            .collect::<Vec<_>>();
-        derivative(&slots, second_design.as_ref()).map(JeffreysInformationMotion::Published)
+            .collect()
+    }
+
+    /// The second derivative of the design that two of `psis` move.
+    fn second_design(&self, psis: &[usize]) -> Result<Option<PsiDesignMap>, String> {
+        match psis {
+            &[i, j] => match (&self.axes[i], &self.axes[j]) {
+                (Some(first), Some(second)) => {
+                    let blocks = self.layout.design_derivative_blocks();
+                    self.family.psi_second_design(blocks, first, second)
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+impl JeffreysInformationMotion for ExpectedInformationMotion {
+    fn information(&self, psis: &[usize]) -> Result<Array2<f64>, String> {
+        let second_design = self.second_design(psis)?;
+        self.family
+            .expected_information(&self.states, &self.slots(psis), second_design.as_ref())
+    }
+
+    fn information_axes(
+        &self,
+        psis: &[usize],
+        along: Option<&Array1<f64>>,
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let second_design = self.second_design(psis)?;
+        let mut slots = self.slots(psis);
+        slots.extend(along.map(InformationSlot::Coefficients));
+        self.family.expected_information_all_axes(&self.states, &slots, second_design.as_ref())
     }
 }
 
@@ -1058,13 +1092,12 @@ mod expected_information_2922_tests {
         );
     }
 
-    /// What the family answers for the motion along the listed axes of a layout without designs.
+    /// The motion of the family's information in a layout without designs.
     fn frailty_scale_motion(
         family: &BernoulliMarginalSlopeFamily,
         states: &[ParameterBlockState],
         layout: &CustomFamilyHyperLayout,
-        psi_indices: &[usize],
-    ) -> JeffreysInformationMotion<Array2<f64>> {
+    ) -> Result<ExpectedInformationMotion, CustomFamilyError> {
         let specs = states
             .iter()
             .map(|state| {
@@ -1072,11 +1105,7 @@ mod expected_information_2922_tests {
                 gam_problem::test_support::spec_from_dense("block", design)
             })
             .collect::<Vec<_>>();
-        family
-            .expected_information_motion(states, &specs, layout, psi_indices, |slots, second_design| {
-                family.expected_information(states, slots, second_design)
-            })
-            .expect("frailty-scale motion request")
+        ExpectedInformationMotion::new(family, states, &specs, layout)
     }
 
     /// gam#2922 condition (d) along the log Gaussian frailty scale `t = log σ`: each frailty-scale
@@ -1183,12 +1212,11 @@ mod expected_information_2922_tests {
             Array1::zeros(1),
         )
         .expect("rigid frailty-scale hyper layout");
-        assert!(
-            matches!(
-                frailty_scale_motion(&family, &states, &rigid_layout, &[0]),
-                JeffreysInformationMotion::Published(_)
-            ),
-            "a rigid fit with a Gaussian frailty publishes its frailty-scale derivative"
+        let motion = frailty_scale_motion(&family, &states, &rigid_layout)
+            .expect("a rigid fit with a Gaussian frailty has its frailty-scale derivative");
+        assert_eq!(
+            motion.information(&[0]).expect("frailty-scale motion"),
+            published(&[LogFrailtyScale], &family, &states),
         );
         let (flexible_family, flexible_beta, flexible_states_at) = six_row_fixture(true);
         let flexible_states = flexible_states_at(&flexible_beta);
@@ -1205,15 +1233,13 @@ mod expected_information_2922_tests {
             ),
             "hyper axis 0 of the frailty layout is the family's log frailty scale"
         );
-        for psi_indices in [&[0][..], &[0, 0]] {
-            assert!(
-                matches!(
-                    frailty_scale_motion(&flexible_family, &flexible_states, &frailty_layout, psi_indices),
-                    JeffreysInformationMotion::Unpublished { .. }
-                ),
-                "a flexible fit must refuse the frailty-scale axes {psi_indices:?}"
-            );
-        }
+        assert!(
+            matches!(
+                frailty_scale_motion(&flexible_family, &flexible_states, &frailty_layout),
+                Err(CustomFamilyError::UnsupportedConfiguration { .. })
+            ),
+            "a flexible fit must refuse the frailty scale"
+        );
         assert!(
             misses.is_empty(),
             "{} entries miss their bar:\n{}",

@@ -63,7 +63,7 @@ pub(crate) fn dense_hessian(
     }
 }
 
-pub(crate) fn dense_drift(drift: &DriftDerivResult) -> Array2<f64> {
+fn dense_drift(drift: &DriftDerivResult) -> Array2<f64> {
     match drift {
         DriftDerivResult::Dense(matrix) => matrix.clone(),
         DriftDerivResult::Operator(operator) => operator.mul_mat(&Array2::eye(operator.dim())),
@@ -116,7 +116,7 @@ fn first_order_terms(
 
 /// A pair's exact second-order likelihood terms. A pair that touches a family-owned axis moves
 /// the likelihood, so its absence is an error.
-pub(crate) fn second_order_terms(
+fn second_order_terms(
     layout: &CustomFamilyHyperLayout,
     workspace: Option<&Arc<dyn ExactNewtonJointPsiWorkspace>>,
     i: usize,
@@ -460,9 +460,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             Some(jeffreys) => Some((jeffreys.as_ref(), jeffreys.psi_direction(&alpha)?)),
             None => None,
         };
-        let observed = self.family.joint_jeffreys_information_matches_observed_hessian();
-        let mixed = match self.jeffreys.as_ref().filter(|_| !observed) {
-            Some(jeffreys) => Some(jeffreys.psi_psi_information(i, j)?),
+        let mixed = match self.jeffreys.as_ref() {
+            Some(jeffreys) => jeffreys.own_information_pair(i, j)?,
             None => None,
         };
         let row = self.close(

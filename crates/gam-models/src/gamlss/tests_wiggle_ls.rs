@@ -607,10 +607,8 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
     assert!(!family.joint_jeffreys_information_matches_observed_hessian());
     assert!(
         matches!(
-            family
-                .joint_jeffreys_information_psi_derivative(&states, &specs, &hyper_layout, 0)
-                .expect("psi derivative hook"),
-            crate::custom_family::JeffreysInformationMotion::Unpublished { .. }
+            family.jeffreys_information_motion(&states, &specs, &hyper_layout),
+            Err(crate::custom_family::CustomFamilyError::UnsupportedConfiguration { .. })
         ),
         "the family supplies no expected-information psi motion, so the explicit-psi Jeffreys terms refuse it"
     );
