@@ -421,14 +421,14 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         inner.penalties.s_lambdas(),
         options.joint_penalties.as_deref(),
     );
-    symmetrize_dense_in_place(&mut penalty);
+    symmetrize_in_place(&mut penalty);
     let mut gram = certified.likelihood.clone();
     if let Some(jeffreys) = certified.jeffreys.as_ref() {
         gram += jeffreys;
-        symmetrize_dense_in_place(&mut gram);
+        symmetrize_in_place(&mut gram);
     }
     let mut precision = &gram + &penalty;
-    symmetrize_dense_in_place(&mut precision);
+    symmetrize_in_place(&mut precision);
     let penalty_gradient = joint_penalty_gradient(
         &ranges,
         inner.penalties.s_lambdas(),
@@ -822,7 +822,7 @@ pub fn smoothing_corrected(
     scores.slice_mut(s![.., count..]).assign(psi_scores);
     let slopes = -ambient.dot(&scores);
     let mut first_order = slopes.dot(&theta_covariance).dot(&slopes.t());
-    symmetrize_dense_in_place(&mut first_order);
+    symmetrize_in_place(&mut first_order);
     let criterion_trace = criterion_gram
         .map(|gram| {
             gam_solve::inference::information_criteria::wps_correction_term(
@@ -887,7 +887,7 @@ pub fn smoothing_corrected(
             (first_order, method, None)
         }
     };
-    symmetrize_dense_in_place(&mut correction);
+    symmetrize_in_place(&mut correction);
 
     let truncated = match posterior {
         Some(posterior) => posterior

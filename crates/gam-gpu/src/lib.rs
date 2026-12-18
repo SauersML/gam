@@ -446,20 +446,6 @@ pub fn log_backend_inventory_once() {
     });
 }
 
-#[inline]
-pub fn try_solve_lower_triangular_matrix(
-    lower: ndarray::ArrayView2<'_, f64>,
-    rhs: ndarray::ArrayView2<'_, f64>,
-) -> Option<ndarray::Array2<f64>> {
-    linalg_dispatch::try_solve_lower_triangular_matrix(lower, rhs)
-}
-#[inline]
-pub fn try_solve_upper_triangular_matrix(
-    upper: ndarray::ArrayView2<'_, f64>,
-    rhs: ndarray::ArrayView2<'_, f64>,
-) -> Option<ndarray::Array2<f64>> {
-    linalg_dispatch::try_solve_upper_triangular_matrix(upper, rhs)
-}
 #[cfg(test)]
 mod policy_tests {
     use super::*;

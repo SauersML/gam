@@ -521,10 +521,7 @@ impl GaussianRemlBlocksProfile {
         let mut hessian_magnitude = Array2::<f64>::zeros((f_blocks, f_blocks));
         for k in 0..f_blocks {
             for j in 0..f_blocks {
-                let trace_pair = gam_linalg::utils::trace_of_product(
-                    rp_matrices[k].view(),
-                    rp_matrices[j].view(),
-                );
+                let trace_pair = gam_linalg::dense::trace_product(&rp_matrices[k], &rp_matrices[j]);
                 let beta_pk_r_pj_beta = p_betas[k].dot(&inverse.dot(&p_betas[j]));
                 let diagonal_trace = if k == j { t_values[k] } else { 0.0 };
                 let diagonal_energy = if k == j { b_values[k] } else { 0.0 };
@@ -7833,7 +7830,7 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     for i in 0..f_blocks {
         for j in 0..f_blocks {
             trace_pairs[[i, j]] =
-                gam_linalg::utils::trace_of_product(rp_matrices[i].view(), rp_matrices[j].view());
+                gam_linalg::dense::trace_product(&rp_matrices[i], &rp_matrices[j]);
         }
     }
 

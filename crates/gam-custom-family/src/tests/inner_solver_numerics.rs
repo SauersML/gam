@@ -3252,7 +3252,7 @@ fn multinomial_firth_joint_hessian_logdet_needs_symmetrization_1854() {
     raw[[1, 0]] = 2.0e5; // lower mirror entry — desynced from the upper one
 
     let mut symmetric = raw.clone();
-    symmetrize_dense_in_place(&mut symmetric);
+    symmetrize_in_place(&mut symmetric);
     let reference = DenseSpectralOperator::from_symmetric_with_mode(&symmetric, mode)
         .expect("reference eigendecomposition of the symmetrized joint Hessian");
     let reference_logdet = reference.logdet();

@@ -119,6 +119,7 @@
 use super::normal_lift::{BindingFace, ConvergedSites, LiftedPosterior, NormalLift, NormalLiftRate, RaisedPrecision};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_col_matmut};
+use gam_linalg::matrix::symmetrize;
 use gam_math::gaussian_reciprocal::half_line_gaussian_log_jet;
 use gam_math::probability::standard_normal_quantile;
 use gam_math::roundoff::accumulation_growth;
@@ -246,11 +247,6 @@ fn slack_horizon() -> Result<f64, ConeLaplaceRefusal> {
     standard_normal_quantile(f64::EPSILON)
         .map(|quantile| -quantile)
         .map_err(|_| ConeLaplaceRefusal::NonFinite { what: "slack horizon" })
-}
-
-fn symmetrized(matrix: &Array2<f64>) -> Array2<f64> {
-    let n = matrix.nrows();
-    Array2::from_shape_fn((n, n), |(i, j)| 0.5 * (matrix[[i, j]] + matrix[[j, i]]))
 }
 
 /// One site's moment-matching update from its cavity `(τ_c, ν_c)` over `u ≥ 0`, with the
@@ -388,7 +384,7 @@ fn site_precision(
     let moved: Vec<usize> = (0..q).filter(|&i| tau[i] != 0.0).collect();
     let moved_rows = rows.select(Axis(0), &moved);
     let weighted = &moved_rows * &tau.select(Axis(0), &moved).insert_axis(Axis(1));
-    let precision = symmetrized(&(precision_m + &moved_rows.t().dot(&weighted)));
+    let precision = symmetrize(&(precision_m + &moved_rows.t().dot(&weighted)));
     let factor = precision
         .cholesky(Side::Lower)
         .map_err(|_| ConeLaplaceRefusal::NotPositiveDefinite { sweep })?;
@@ -409,7 +405,7 @@ fn site_precision(
     } else {
         f64::INFINITY
     };
-    let inverse = symmetrized(&factor.solve_mat(&Array2::<f64>::eye(p)));
+    let inverse = symmetrize(&factor.solve_mat(&Array2::<f64>::eye(p)));
     let shift = Array1::from_shape_fn(q, |i| nu[i] - tau[i] * slack[i]);
     let h = rows.t().dot(&shift) - gradient;
     let mean_offset = factor.solvevec(&h);
@@ -788,7 +784,7 @@ fn zero_slack_multipliers(zero_rows: &Array2<f64>, gradient: &Array1<f64>) -> Re
     if n == 0 {
         return Ok(Array1::zeros(0));
     }
-    let gram = symmetrized(&zero_rows.dot(&zero_rows.t()));
+    let gram = symmetrize(&zero_rows.dot(&zero_rows.t()));
     let (values, vectors) = gram
         .eigh(Side::Lower)
         .map_err(|error| ConeLaplaceRefusal::Singular { reason: format!("zero-slack Gram: {error:?}") })?;
@@ -1663,7 +1659,7 @@ impl SiteFixedPoint<'_> {
         }
         let solver = match route {
             SiteMotionRoute::Direct => {
-                let sigma = symmetrized(&self.rows.dot(self.normal_solves));
+                let sigma = symmetrize(&self.rows.dot(self.normal_solves));
                 let mut system = Array2::<f64>::eye(2 * q);
                 for j in 0..q {
                     let [dt_dtc, dt_dnc, dn_dtc, dn_dnc] = jacobians[j];

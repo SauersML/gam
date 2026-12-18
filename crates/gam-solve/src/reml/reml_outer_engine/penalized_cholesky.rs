@@ -11,12 +11,9 @@ use super::*;
 use gam_linalg::faer_ndarray::{
     FaerCholesky, FaerCholeskyFactor, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, graded_basis,
 };
+use gam_linalg::matrix::symmetrize;
 use gam_linalg::roundoff::{accumulation_band, accumulation_growth, basis_orthonormality_defect};
 use ndarray::Axis;
-
-fn symmetric_mean(matrix: &Array2<f64>) -> Array2<f64> {
-    Array2::from_shape_fn(matrix.dim(), |(i, j)| 0.5 * (matrix[[i, j]] + matrix[[j, i]]))
-}
 
 /// The curvature `C + EᵀE` as its two parts.
 #[derive(Clone, Debug)]
@@ -31,7 +28,7 @@ impl PenalizedCurvature {
     pub fn new(curvature: Array2<f64>, root: Array2<f64>) -> Self {
         assert_eq!(curvature.nrows(), curvature.ncols(), "a curvature is square");
         assert_eq!(root.ncols(), curvature.ncols(), "penalty roots against the curvature");
-        Self { curvature: symmetric_mean(&curvature), root }
+        Self { curvature: symmetrize(&curvature), root }
     }
 
     /// These parts with `scale·added` in `C`.
@@ -50,7 +47,7 @@ impl PenalizedCurvature {
     }
 
     pub fn sum(&self) -> Array2<f64> {
-        symmetric_mean(&(&self.curvature + &fast_ata(&self.root)))
+        symmetrize(&(&self.curvature + &fast_ata(&self.root)))
     }
 
     /// `log|C + EᵀE|` and the kernel `(C + EᵀE)⁻¹` that differentiates it, from the factor of the
@@ -120,10 +117,10 @@ impl PenalizedCholeskyOperator {
         let curvature = &(curvature / &units) / &units.view().insert_axis(Axis(1));
 
         let (turn, turned_root) = graded_basis(&root);
-        let turned_curvature = symmetric_mean(&fast_abt(&fast_ab(&turn, &curvature), &turn));
+        let turned_curvature = symmetrize(&fast_abt(&fast_ab(&turn, &curvature), &turn));
         let turned_penalty = fast_abt(&turned_root, &turned_root);
         let size = &turned_penalty.diag() + &turned_curvature.diag().mapv(f64::abs);
-        let chol = symmetric_mean(&(turned_penalty + &turned_curvature))
+        let chol = symmetrize(&(turned_penalty + &turned_curvature))
             .cholesky(faer::Side::Lower)
             .map_err(|error| format!("a penalized curvature has no Cholesky factor: {error}"))?;
         let logs: Vec<f64> =
