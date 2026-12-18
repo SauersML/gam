@@ -2055,7 +2055,7 @@ mod tests {
     /// far shorter than the rounding, and decides about it all the same.
     #[test]
     fn a_direction_counts_however_weak_its_only_row_is() {
-        let (one, two) = (array![1.0, 2.0, -1.0], array![0.3, -0.7, 0.2]);
+        let (one, two) = (array![1.0_f64, 2.0, -1.0], array![0.3_f64, -0.7, 0.2]);
         let both = &one * 0.6 - &two * 1.3;
         let across = array![
             one[1] * two[2] - one[2] * two[1],
