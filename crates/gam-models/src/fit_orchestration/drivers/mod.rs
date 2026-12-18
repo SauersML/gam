@@ -22,8 +22,8 @@ use gam_custom_family::{
 };
 
 use gam_solve::estimate::{
-    EstimationError, ExternalOptimOptions, FitInference, FitOptions, PenaltySpec,
-    UnifiedFitResult, UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
+    EstimationError, ExternalOptimOptions, FitInference, FitOptions, UnifiedFitResult,
+    UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
 };
 
 use gam_solve::estimate::reml::DirectionalHyperParam;

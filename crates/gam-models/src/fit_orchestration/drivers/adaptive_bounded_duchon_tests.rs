@@ -717,10 +717,9 @@ mod adaptive_bounded_duchon_tests {
 
     #[test]
     fn exact_bounded_edf_matches_trace_formula_for_simple_penalty() {
-        let penalties = vec![PenaltySpec::Dense(Array2::eye(1))];
-        let lambdas = array![0.25];
+        let penalties = vec![BlockwisePenalty::new(0..1, Array2::eye(1))];
         let precision = array![[0.5]];
-        let edf = exact_bounded_edf(&penalties, &lambdas, &precision).expect("exact bounded edf");
+        let edf = exact_bounded_edf(&penalties, &[0.25], &precision).expect("exact bounded edf");
         assert_eq!(edf.edf_by_block.len(), 1);
         assert!((edf.edf_by_block[0] - 0.5).abs() < 1e-12);
         assert!((edf.edf_total - 0.5).abs() < 1e-12);
@@ -742,8 +741,8 @@ mod adaptive_bounded_duchon_tests {
         for lambda in [1e6, 1e8, 1e10, 1e12] {
             let mut precision = rows.t().dot(&rows) + &penalty * lambda;
             gam_linalg::matrix::symmetrize_in_place(&mut precision);
-            let penalties = [PenaltySpec::Dense(penalty.clone())];
-            let edf = exact_bounded_edf(&penalties, &array![lambda], &precision)
+            let penalties = [BlockwisePenalty::new(0..14, penalty.clone())];
+            let edf = exact_bounded_edf(&penalties, &[lambda], &precision)
                 .expect("a positive definite precision has an EDF");
             let curve = edf.edf_by_block[0];
             assert!((0.0..1e5 / lambda + 1e-9).contains(&curve), "{lambda:e}: {curve:e}");
@@ -755,30 +754,16 @@ mod adaptive_bounded_duchon_tests {
     fn bounded_joint_hessian_directional_derivative_matches_finite_difference() {
         let x = array![[0.2, -1.0], [0.8, 0.5], [1.1, 1.2], [1.7, -0.3]];
         let y = array![0.4, 1.0, 1.7, 2.2];
-        let weights = Array1::ones(y.len());
-        let family = BoundedLinearFamily {
-            likelihood: gam_problem::GlmLikelihoodSpec::canonical(
-                LikelihoodSpec::gaussian_identity(),
-            ),
-            jeffreys_armed: true,
-            log_dispersion: None,
-            y: y.clone(),
-            weights: weights.clone(),
-            design: x.clone(),
-            designzeroed: {
-                let mut dz = x.clone();
-                dz.column_mut(0).fill(0.0);
-                dz
-            },
-            offset: Array1::zeros(y.len()),
-            bounded_terms: vec![BoundedLinearTermMeta {
-                col_idx: 0,
-                min: 0.0,
-                max: 1.0,
-                prior: BoundedCoefficientPriorSpec::Beta { a: 1.0, b: 1.0 },
-                latent_center: 0.0,
-            }],
-        };
+        let prior = BoundedCoefficientPriorSpec::Beta { a: 1.0, b: 1.0 };
+        let family = BoundedLinearFamily::new(
+            gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity()),
+            y.clone(),
+            Array1::ones(y.len()),
+            x,
+            Array1::zeros(y.len()),
+            vec![BoundedLinearTermMeta::new(0, 0.0, 1.0, prior)],
+            None,
+        );
         let state = vec![ParameterBlockState {
             beta: array![0.4, -0.2],
             eta: Array1::zeros(y.len()),
@@ -852,27 +837,15 @@ mod adaptive_bounded_duchon_tests {
         let v = array![-0.25, 0.5];
         let h = 1e-5;
         for (spec, y, prior) in cases {
-            let family = BoundedLinearFamily {
-                likelihood: gam_problem::GlmLikelihoodSpec::canonical(spec),
-                jeffreys_armed: true,
-                log_dispersion: None,
-                y: y.clone(),
-                weights: Array1::ones(y.len()),
-                design: x.clone(),
-                designzeroed: {
-                    let mut dz = x.clone();
-                    dz.column_mut(0).fill(0.0);
-                    dz
-                },
-                offset: Array1::zeros(y.len()),
-                bounded_terms: vec![BoundedLinearTermMeta {
-                    col_idx: 0,
-                    min: -1.0,
-                    max: 2.0,
-                    prior,
-                    latent_center: 0.0,
-                }],
-            };
+            let family = BoundedLinearFamily::new(
+                gam_problem::GlmLikelihoodSpec::canonical(spec),
+                y.clone(),
+                Array1::ones(y.len()),
+                x.clone(),
+                Array1::zeros(y.len()),
+                vec![BoundedLinearTermMeta::new(0, -1.0, 2.0, prior)],
+                None,
+            );
             let at = |beta: Array1<f64>| {
                 vec![ParameterBlockState {
                     beta,
@@ -919,27 +892,16 @@ mod adaptive_bounded_duchon_tests {
     fn bounded_gaussian_derivatives_in_the_log_dispersion_match_differences() {
         let x = array![[0.2, -1.0], [0.8, 0.5], [1.1, 1.2], [1.7, -0.3]];
         let y = array![0.4, 1.0, 1.7, 2.2];
-        let mut designzeroed = x.clone();
-        designzeroed.column_mut(0).fill(0.0);
-        let family = BoundedLinearFamily {
-            likelihood: gam_problem::GlmLikelihoodSpec::canonical(
-                LikelihoodSpec::gaussian_identity(),
-            ),
-            jeffreys_armed: true,
-            log_dispersion: None,
-            y: y.clone(),
-            weights: array![1.0, 2.0, 0.0, 1.0],
-            design: x.clone(),
-            designzeroed: designzeroed.clone(),
-            offset: Array1::zeros(y.len()),
-            bounded_terms: vec![BoundedLinearTermMeta {
-                col_idx: 0,
-                min: -1.0,
-                max: 2.0,
-                prior: BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 3.0 },
-                latent_center: 0.0,
-            }],
-        };
+        let prior = BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 3.0 };
+        let family = BoundedLinearFamily::new(
+            gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::gaussian_identity()),
+            y.clone(),
+            array![1.0, 2.0, 0.0, 1.0],
+            x,
+            Array1::zeros(y.len()),
+            vec![BoundedLinearTermMeta::new(0, -1.0, 2.0, prior)],
+            None,
+        );
         let at = |log_dispersion: f64| {
             gam_problem::custom_family::OuterParameters::at(
                 &family,
@@ -949,7 +911,7 @@ mod adaptive_bounded_duchon_tests {
         };
         let specs = [ParameterBlockSpec {
             name: "eta".to_string(),
-            design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(designzeroed)),
+            design: family.free_design.clone(),
             offset: Array1::zeros(y.len()),
             penalties: vec![],
             nullspace_dims: vec![],
@@ -1063,30 +1025,6 @@ mod adaptive_bounded_duchon_tests {
     #[test]
     fn bounded_joint_hessian_third_directional_all_axes_matches_difference_of_second_2903() {
         let x = array![[0.2, -1.0], [0.8, 0.5], [1.1, 1.2], [1.7, -0.3]];
-        let family_for =
-            |spec: LikelihoodSpec, y: Array1<f64>, prior: BoundedCoefficientPriorSpec| {
-                BoundedLinearFamily {
-                    likelihood: gam_problem::GlmLikelihoodSpec::canonical(spec),
-                    jeffreys_armed: true,
-                    log_dispersion: None,
-                    weights: Array1::ones(y.len()),
-                    y,
-                    design: x.clone(),
-                    designzeroed: {
-                        let mut dz = x.clone();
-                        dz.column_mut(0).fill(0.0);
-                        dz
-                    },
-                    offset: Array1::zeros(x.nrows()),
-                    bounded_terms: vec![BoundedLinearTermMeta {
-                        col_idx: 0,
-                        min: -1.0,
-                        max: 2.0,
-                        prior,
-                        latent_center: 0.0,
-                    }],
-                }
-            };
         let cases = [
             (
                 LikelihoodSpec::gaussian_identity(),
@@ -1119,7 +1057,15 @@ mod adaptive_bounded_duchon_tests {
         let h = 1e-3;
         for (case, (spec, y, prior)) in cases.into_iter().enumerate() {
             let rows = y.len();
-            let family = family_for(spec, y, prior);
+            let family = BoundedLinearFamily::new(
+                gam_problem::GlmLikelihoodSpec::canonical(spec),
+                y,
+                Array1::ones(rows),
+                x.clone(),
+                Array1::zeros(rows),
+                vec![BoundedLinearTermMeta::new(0, -1.0, 2.0, prior)],
+                None,
+            );
             assert!(
                 family.jeffreys_third_information_derivative().is_some(),
                 "case {case}: a closed-form W''' must declare the third information derivative"
