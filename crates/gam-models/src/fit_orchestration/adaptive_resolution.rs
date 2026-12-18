@@ -46,7 +46,7 @@ use rayon::prelude::*;
 /// `by=` are one smooth: a factor with twenty levels is one refit and not
 /// twenty. A tensor smooth splits the margins that its residuals ask for
 /// ([`margins_asked_for`]). Two split margins are four times the coefficients, so where that is
-/// declined it tries one step of half as much ([`tensor_level`]), its last. A smooth whose
+/// declined it may try one step of half as much ([`half_a_split`]), its last. A smooth whose
 /// refinement is not
 /// certified better, does not converge or is not nested
 /// is closed and never proposed again; the levels of a `by=` factor that do
@@ -810,23 +810,31 @@ impl AdaptiveRefinement {
     }
 }
 
-/// The next size of a tensor with `now` intervals in its margins: every margin split, or the size
-/// [halfway](AdaptiveResolution::halfway_to) there where a split was declined or has more
-/// coefficients than fit.
-fn tensor_level(
-    now: &[usize],
+/// The size halfway to a split of every margin of tensor smooth `term`, for one whose split was
+/// declined. `None` unless the residuals of `result` follow its columns at the level at which a
+/// note tells the user that a basis is too coarse.
+///
+/// Weaker patterns are not worth the refit: on 120 random surfaces with 400 rows there were 14 of
+/// them, with p from 0.007 to 0.25, and no refit gained more than 0.5 in log evidence. Waves
+/// across both covariates of 800 rows had p < 1e-17 and gained 28 to 48.
+fn half_a_split(
+    result: &StandardFitResult,
+    basis: &gam_terms::smooth::SmoothBasisSpec,
+    term: usize,
+    data: &Dataset,
+    current: &AdaptiveResolution,
     support: &AdaptiveResolution,
-    open: usize,
-    fits: impl Fn(&AdaptiveResolution) -> bool,
-) -> Option<Vec<usize>> {
-    let current = AdaptiveResolution::TensorIntervals(now.to_vec());
-    let split = gam_terms::smooth::refined_adaptive_resolution(&current, support);
-    let halfway = current.halfway_to(&split);
-    let split = Some(split).filter(|split| open > HALF_A_SPLIT && split.exceeds(&current));
-    match split.filter(&fits).or(halfway.filter(&fits)) {
-        Some(AdaptiveResolution::TensorIntervals(margins)) => Some(margins),
-        _ => None,
-    }
+) -> Option<AdaptiveResolution> {
+    let split = gam_terms::smooth::refined_adaptive_resolution(current, support);
+    let halfway = current.halfway_to(&split)?;
+    let finer = smooth_alone(result, basis, term, data, &halfway)?;
+    let p_value = crate::fit_orchestration::drivers::refinement_lack_of_fit(
+        &result.design.design,
+        None,
+        &finer.design,
+        &result.fit,
+    )?;
+    (p_value < crate::fit_orchestration::drivers::BASIS_ADEQUACY_NOTE_LEVEL).then_some(halfway)
 }
 
 /// The furthest point of `current`'s nested refinement chain one proposal
@@ -1089,24 +1097,24 @@ fn adaptive_refinements(
             }
         } else {
             use AdaptiveResolution::TensorIntervals;
-            if let TensorIntervals(now) = &current {
-                let added = |size: &AdaptiveResolution| width(size).saturating_sub(width(&current));
-                let fits = |size: &AdaptiveResolution| added(size) <= spare_rank;
-                let all = tensor_level(now, &support, open[term_index], fits);
-                if all.is_none() {
-                    open[term_index] = 0;
+            level = match (&current, open[term_index]) {
+                (TensorIntervals(_), HALF_A_SPLIT) => {
+                    let half = half_a_split(result, basis, term_index, data, &current, &support);
+                    let added = |size: &AdaptiveResolution| width(size) - width(&current);
+                    half.map(|size| (size.clone(), added(&size)))
+                        .filter(|&(_, added)| added <= spare_rank)
                 }
-                let asked = all
-                    .and_then(|all| margins_asked_for(result, basis, term_index, data, now, &all));
-                level = asked.map(TensorIntervals).map(|size| {
-                    let added_width = added(&size);
-                    (size, added_width)
+                _ => chain_proposal(&current, &support, directions, spare_rank, width),
+            };
+            if level.is_none() {
+                open[term_index] = 0;
+            }
+            if let (TensorIntervals(now), Some((TensorIntervals(all), _))) = (&current, &level) {
+                level = margins_asked_for(result, basis, term_index, data, now, all).map(|asked| {
+                    let proposed = TensorIntervals(asked);
+                    let added_width = width(&proposed).saturating_sub(width(&current));
+                    (proposed, added_width)
                 });
-            } else {
-                level = chain_proposal(&current, &support, directions, spare_rank, width);
-                if level.is_none() {
-                    open[term_index] = 0;
-                }
             }
         }
         refinements.extend(level.map(|(proposed, added_width)| AdaptiveRefinement {
@@ -1140,11 +1148,11 @@ fn adaptive_refinements(
 mod adaptive_spatial_resolution_tests {
     use super::{
         AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FitResult, FormulaFitResult,
-        OuterCriterionCertificate, ScoredSize, StandardFitResult, adaptive_refinements,
-        asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
+        HALF_A_SPLIT, OuterCriterionCertificate, ScoredSize, StandardFitResult,
+        adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
         criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
-        partial_response, refit_start, sizes_within, smooth_alone, standard_result, tensor_level,
-        working_data, working_scale,
+        partial_response, refit_start, sizes_within, smooth_alone, standard_result, working_data,
+        working_scale,
     };
     use csv::StringRecord;
     use gam_solve::rho_optimizer::{
@@ -1760,24 +1768,39 @@ mod adaptive_spatial_resolution_tests {
     /// saturated one, so the proposal stays nested.
     #[test]
     fn tensor_chain_splits_only_the_margins_that_resolve() {
-        let next = |now: [usize; 2], support: [usize; 2], open: usize, most: usize| {
-            let support = AdaptiveResolution::TensorIntervals(support.to_vec());
-            tensor_level(&now, &support, open, |size| width(size) <= most)
-        };
-        assert_eq!(next([4, 6], [7, 40], usize::MAX, 1000), Some(vec![4, 12]));
-        assert_eq!(next([4, 6], [7, 11], usize::MAX, 1000), None);
-        // A declined split, or one too wide for the rows, leaves the size halfway there.
-        let declined = |now: [usize; 2], proposed: [usize; 2]| {
+        use AdaptiveResolution::TensorIntervals;
+        assert_eq!(
+            chain_proposal(
+                &TensorIntervals(vec![4, 6]),
+                &TensorIntervals(vec![7, 40]),
+                0,
+                1000,
+                width
+            ),
+            Some((TensorIntervals(vec![4, 12]), 30))
+        );
+        assert_eq!(
+            chain_proposal(
+                &TensorIntervals(vec![4, 6]),
+                &TensorIntervals(vec![7, 11]),
+                0,
+                1000,
+                width
+            ),
+            None
+        );
+    }
+
+    /// A declined split leaves half a step, and a declined half step nothing.
+    #[test]
+    fn a_tensor_takes_half_a_step_once() {
+        let left = |proposed: [usize; 2]| {
             let [current, proposed] =
-                [now, proposed].map(|size| AdaptiveResolution::TensorIntervals(size.to_vec()));
+                [[8, 8], proposed].map(|size| AdaptiveResolution::TensorIntervals(size.to_vec()));
             AdaptiveRefinement { current, proposed, ..refinement(0, 0) }.sizes_left()
         };
-        let left = declined([8, 8], [16, 16]);
-        assert_eq!(next([8, 8], [40, 40], left, 1000), Some(vec![11, 11]));
-        assert_eq!(next([8, 8], [40, 40], usize::MAX, 200), Some(vec![11, 11]));
-        assert_eq!(next([8, 8], [40, 40], left, 100), None);
-        assert_eq!(declined([8, 8], [8, 16]), left);
-        assert_eq!([declined([8, 8], [11, 11]), declined([8, 8], [8, 11])], [0, 0]);
+        assert_eq!([left([16, 16]), left([8, 16])], [HALF_A_SPLIT; 2]);
+        assert_eq!([left([11, 11]), left([8, 11])], [0, 0]);
     }
 
     #[test]
