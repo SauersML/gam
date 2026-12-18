@@ -494,48 +494,31 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
     state.set_likelihood_parameters(&cfg.likelihood);
 }
 
-/// Pin the λ-search nuisance freeze to a canonical, cache-independent anchor
-/// (#2363).
+/// Freeze the estimated nuisance ψ of the λ-search (Gamma shape, Tweedie φ, Beta precision) at an
+/// anchor that depends on the data and the model alone (#2363).
 ///
-/// The λ-search optimizes `F(ρ) = REML(ρ, ψ)` with the estimated nuisance ψ
-/// (Gamma shape, Tweedie φ, Beta precision) held FIXED across ρ. Without that
-/// freeze ψ is re-profiled from every trial's warm-start η, the analytic outer
-/// gradient — which holds ψ fixed — can never match the cost's ψ(ρ) motion, the
-/// projected gradient floors above tolerance and the search stalls or rails
-/// (#1074 / #1477 / #2369). The freeze is therefore load-bearing; what was not
-/// load-bearing, and was wrong, is WHERE ψ got captured.
+/// The search optimizes `F(ρ) = REML(ρ, ψ)` with ψ held fixed. Profiled again at every trial, ψ
+/// would move the cost with ρ while the analytic gradient holds it fixed, and the search would
+/// stall or rail (#1074, #1477, #2369). Captured at whichever inner solve converges first, it would
+/// make the criterion depend on the search path, and a warm start would report another REML than a
+/// cold one.
 ///
-/// Capturing ψ at the first inner solve that happened to converge made the
-/// criterion a function of the search path: a donated start decides which
-/// solve that is, and one Beta fit reported REML −6.382e2 cold and −7.408e2 warm.
+/// So P-IRLS is solved at ρ = 0, the reference point `canonical_rho_keys` uses too, without a warm
+/// start, and the ordinary capture path freezes ψ at that solve's converged η. If it doesn't
+/// converge, the caller's full-length heuristic ρ, clamped into the design's resolvability
+/// envelope, is the one other anchor tried.
 ///
-/// So ψ is defined by a computation that depends on nothing but
-/// `(data, model spec)`: solve P-IRLS at the symmetric reference ρ = 0 (every
-/// λ = 1 — the same order-invariant reference point `canonical_rho_keys` uses to
-/// label ρ-coordinates) on a state that has no warm start attached, and let the
-/// ordinary capture path freeze ψ at THAT
-/// solve's converged η. If the reference point's inner solve does not converge,
-/// the caller's full-length heuristic ρ (clamped into the design's
-/// resolvability envelope) is the one other anchor tried, so the anchor stays a
-/// pure function of the problem in every branch.
-///
-/// The warm-start slots are emptied on the way IN, so the anchor solve cannot
-/// inherit a caller-supplied β. They are deliberately NOT emptied on the way out:
-/// the β the anchor leaves behind is itself a function of (data, model spec), so
-/// letting the search start from it keeps both a cold and a warm run entering the
-/// search from the same predictor — and it is the same β the ρ = 0 reference solve
-/// used to leave there before this function existed, so the cold path is
-/// unchanged.
-///
-/// The ρ-keyed eval/P-IRLS memos are kept: they cache a deterministic
-/// computation at a ρ the caller is about to evaluate again.
+/// The warm-start slots are emptied on the way in, so the anchor can't inherit a caller's β. The β
+/// it leaves behind is a function of data and model too and stays, so that a cold and a warm run
+/// enter the search from the same predictor. The memos keyed by ρ stay: they cache a deterministic
+/// computation.
 ///
 /// Negative-Binomial θ is not handled here: it is searched with ρ
 /// ([`ShapeSearch::NegativeBinomial`]).
 ///
-/// `external_hyper_count` is the number of design-moving coordinates the caller
-/// searches with ρ, so that the anchor memoizes no value under another
-/// correction policy than the search will read it under.
+/// `external_hyper_count` is the number of design-moving coordinates the caller searches with ρ, so
+/// that the anchor memoizes no value under another correction policy than the search will read it
+/// under.
 pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     reml_state: &RemlState<'_>,
     resolved_likelihood_scale: &gam_problem::ResolvedLikelihoodScale,

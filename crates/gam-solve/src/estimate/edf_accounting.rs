@@ -340,33 +340,24 @@ pub struct EdfBundle {
     pub rank_bound: Vec<EdfRankBound>,
 }
 
-/// Assemble the EDF bundle from per-block traces, each admitted within the
-/// rounding band of the solve that produced it (#2901).
+/// Assemble the EDF bundle from per-block traces, each admitted within the rounding band of the
+/// solve that produced it (#2901).
 ///
-/// - **Non-finite.** A non-finite trace, including the `+∞` of an overflowing
-///   product, carries no value and is refused on every block.
-/// - **Certified.** A block certified by its [`EdfRankBound`] has `H ⪰ λ_k S̃_k ⪰ 0`
-///   with `H` nonsingular, so both `tr_k ≥ 0` and `tr_k ≤ rank_k` are theorems. It
-///   is refused below `−band` or above `rank_k + band`: the Hessian and this penalty
-///   were not one operator. On `y ~ s(x) + s(x, g, bs='fs')` a raw fs trace of
-///   6.09e4 against a rank of 22 became `edf = 7.322` under the old clamp, where the
-///   operator's own value is 9.309. An admitted certified trace is clamped to
-///   `[0, rank_k]`.
-/// - **Not certified.** An `Uncertified` or `NotAssessed` block publishes its raw
-///   trace, with no clamp and no refusal, below zero too. The Gaussian
-///   location-scale wiggle fit of #2635 converges on its feasible cone with an
-///   indefinite ambient precision and traces −2.66e-4 on its location block; a
-///   refusal there deleted the converged fit.
+/// - **Non-finite.** Refused on every block, the `+∞` of an overflowing product too.
+/// - **Certified.** A block certified by its [`EdfRankBound`] has `H ⪰ λ_k S̃_k ⪰ 0` with `H`
+///   nonsingular, so `0 ≤ tr_k ≤ rank_k` is a theorem. Below `−band` or above `rank_k + band` it is
+///   refused, because then the Hessian and this penalty were not one operator, and a clamp would
+///   publish a wrong number. An admitted trace is clamped to `[0, rank_k]`.
+/// - **Not certified.** An `Uncertified` or `NotAssessed` block publishes its raw trace, below zero
+///   too: a fit that converged on its feasible cone may have an indefinite ambient precision
+///   (#2635).
 ///
-/// `trace_bands`, `rank_bounds` and `block_ranks` are aligned 1:1 with the traces.
-/// Each band comes from [`gam_linalg::roundoff::solved_penalty_trace_band`] on the
-/// solve that formed its trace. `coefficient_count` is `p`. `joint_penalty_nullity`
-/// is `mp = p − rank(Σ_k S_k)`, taken as a parameter rather than derived from
-/// `block_ranks`: the joint rank is the rank of the *stacked* penalty root, which is
-/// not in general the sum of the per-block ranks. Traces are summed with compensated
-/// (Kahan) addition because `edf_total` is a difference of two like-sized
-/// quantities, where naive summation error lands directly in the reported effective
-/// dimension.
+/// `trace_bands`, `rank_bounds` and `block_ranks` are aligned 1:1 with the traces. Each band comes
+/// from [`gam_linalg::roundoff::solved_penalty_trace_band`] on the solve that formed its trace.
+/// `coefficient_count` is `p`. `joint_penalty_nullity` is `mp = p − rank(Σ_k S_k)`, a parameter
+/// because the rank of the stacked penalty root is not in general the sum of the ranks per block.
+/// Traces are summed with compensation, because `edf_total` is a difference of two quantities of
+/// like size.
 pub fn penalized_edf_bundle_within_bands(
     raw_block_traces: &[f64],
     trace_bands: &[f64],
