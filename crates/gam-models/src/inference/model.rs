@@ -1688,326 +1688,123 @@ fn collect_per_level_curve_group_cols(
     }
 }
 
-/// Recursively collect the feature columns of a smooth basis whose out-of-hull
-/// evaluation is bounded, so they can be exempted from the predict-time axis
-/// clip (see [`FittedModel::training_smooth_extrapolation_axes`]). Wrapper bases
-/// (`by=`, factor-smooth, sum-to-zero) delegate to their inner smooth; `Sphere`
-/// and `Pca` are intentionally not collected.
-fn collect_smooth_extrapolation_axes(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashSet<usize>,
-) {
-    use gam_terms::smooth::SmoothBasisSpec;
-    let push = |col: usize, out: &mut std::collections::HashSet<usize>| {
-        if col < n_training_headers {
-            out.insert(col);
-        }
-    };
-    match basis {
-        // 1D B-spline: first-order linear extension off the boundary slope.
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => push(*feature_col, out),
-        // Tensor B-spline: each margin linear-extends independently. Periodic
-        // margins are additionally (and harmlessly) exempted via the periodic set.
-        SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
-            for &c in feature_cols {
-                push(c, out);
-            }
-        }
-        // Radial bases with a bounded out-of-hull contract: Duchon / thin-plate
-        // are linear outside the data span (natural-spline boundary conditions),
-        // Matérn reverts to its mean as the kernel decays.
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. } => {
-            for &c in feature_cols {
-                push(c, out);
-            }
-        }
-        // Factor-smooth: the continuous marginal axes are B-splines that
-        // linear-extend; the group column is categorical and is left to the
-        // random-effect / level-lookup machinery.
-        SmoothBasisSpec::FactorSmooth { spec } => push(spec.feature_col, out),
-        // Wrappers delegate to the inner smooth they modulate / replicate.
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            collect_smooth_extrapolation_axes(inner, n_training_headers, out)
-        }
-        // Sphere: latitude is clipped to manifold bounds, longitude is periodic —
-        // both handled elsewhere with non-plateau semantics. Pca: no extrapolation
-        // contract, stays clipped. ConstantCurvature: chart coordinates must stay
-        // inside the κ-stereographic chart (open ball for κ < 0), so clipping new
-        // data to the training range is the safe out-of-hull behavior.
-        SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Pca { .. } => {}
-    }
+/// How a model reads its columns outside their training range.
+#[derive(Default)]
+struct Extrapolation {
+    /// Columns that are read as they are: the model itself says what happens beyond the data.
+    free: HashSet<usize>,
+    /// The latitudes of spheres, with the bounds of the sphere.
+    latitudes: HashMap<usize, (f64, f64)>,
 }
 
-/// Collect training-column indices that feed a *numeric* `by=` multiplier of a
-/// varying-coefficient smooth (`s(x, by=z)`).
-///
-/// A numeric by-variable enters the model as a linear multiplier of the centred
-/// smooth basis, so the prediction is exactly affine in `z` for any fixed `x`:
-/// `pred(x, z) = intercept + z·f(x)`. The by-multiplier is therefore an
-/// *unbounded linear* extrapolant — exactly like a parametric `linear` axis
-/// (already exempt from the clip via `training_linear_axes`), not a
-/// bounded-basis axis. Clamping it to the training range `[min(z), max(z)]`
-/// before the design is built would make the varying-coefficient effect plateau
-/// outside the sampled range (slope 0 above the max) and silently replace the
-/// natural `z == 0` baseline with the `z == min` prediction — the prediction is
-/// no longer affine in `z`. Exempt it from the predict-time axis clip.
-///
-/// Factor `by=` columns are categorical group labels handled by the
-/// level-lookup / random-effect machinery and are deliberately *not* exempted
-/// here. Returned indices reference `self.training_headers`, matching the
-/// iteration in `axis_clip_to_training_ranges`.
-fn collect_by_variable_numeric_axes(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashSet<usize>,
-) {
-    use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
-    match basis {
-        SmoothBasisSpec::ByVariable { inner, by_col, by } => {
-            if matches!(by, ByVariableSpec::Numeric) && *by_col < n_training_headers {
-                out.insert(*by_col);
+impl Extrapolation {
+    /// The columns of every surface that `specs` model.
+    fn of(specs: &[&TermCollectionSpec]) -> Self {
+        let mut out = Self::default();
+        for spec in specs {
+            // A linear effect is linear everywhere. A group is a label even where its column holds
+            // numbers: clamping would turn an unseen group into a seen one.
+            out.free.extend(spec.linear_terms.iter().flat_map(|term| &term.feature_cols));
+            for term in &spec.random_effect_terms {
+                out.free.extend(term.numeric_cols.iter().chain(&term.factor_cols));
             }
-            collect_by_variable_numeric_axes(inner, n_training_headers, out);
+            for term in &spec.smooth_terms {
+                out.add_smooth(&term.basis);
+            }
         }
-        // Leaf bases: they carry no wrapped inner spec and no `by=` column, so
-        // there is neither an axis to exempt nor a recursion to continue.
-        // Enumerated rather than wildcarded so a new wrapper variant breaks
-        // this match instead of silently losing its `by=` axis.
-        SmoothBasisSpec::BSpline1D { .. }
-        | SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. }
-        | SmoothBasisSpec::TensorBSpline { .. } => {}
+        out
     }
-}
 
-/// Recursively collect the periodic feature columns of a smooth basis — sphere
-/// longitude, a periodic 1D B-spline axis, periodic tensor-B-spline margins —
-/// so they can be exempted from the predict-time axis clip (see
-/// [`FittedModel::training_periodic_axes`]). Wrapper bases (`by=`,
-/// sum-to-zero) delegate to the inner smooth they modulate / replicate: the
-/// wrapper changes how the inner design is gated or scaled, never the
-/// coordinate the inner basis is evaluated at, so a periodic axis stays
-/// periodic when wrapped. Returned indices reference the training headers.
-fn collect_periodic_axes(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashSet<usize>,
-) {
-    use gam_terms::basis::BSplineKnotSpec;
-    use gam_terms::smooth::SmoothBasisSpec;
-    match basis {
-        // Sphere terms: longitude (second feature col) is always periodic and
-        // exempt from clipping. Latitude is not periodic but is a
-        // closed-manifold coordinate, so it is clipped to the manifold's
-        // intrinsic bounds rather than the sampled range — see
-        // `collect_sphere_latitude_bounds`.
-        SmoothBasisSpec::Sphere { feature_cols, .. } => {
-            if let Some(&lon_col) = feature_cols.get(1)
-                && lon_col < n_training_headers
-            {
-                out.insert(lon_col);
+    /// Every basis is named, so that a new one has to say here how it extrapolates.
+    fn add_smooth(&mut self, basis: &gam_terms::smooth::SmoothBasisSpec) {
+        use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
+        match basis {
+            // A B-spline goes on along its boundary slope, or around its period.
+            SmoothBasisSpec::BSpline1D { feature_col, .. } => {
+                self.free.insert(*feature_col);
             }
-        }
-        // 1D periodic B-spline: the single feature column is periodic.
-        SmoothBasisSpec::BSpline1D { feature_col, spec } => {
-            if matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-                && *feature_col < n_training_headers
-            {
-                out.insert(*feature_col);
+            SmoothBasisSpec::FactorSmooth { spec } => {
+                self.free.insert(spec.feature_col);
             }
-        }
-        // Tensor B-spline: each axis whose marginal knotspec is
-        // PeriodicUniform is periodic; mark those columns.
-        SmoothBasisSpec::TensorBSpline { feature_cols, spec } => {
-            for (i, marginal) in spec.marginalspecs.iter().enumerate() {
-                if matches!(marginal.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-                    && let Some(&col) = feature_cols.get(i)
-                    && col < n_training_headers
-                {
-                    out.insert(col);
+            // So does each margin of a tensor product. Duchon and thin-plate splines are linear
+            // outside their data, and a Matérn field returns to its mean.
+            SmoothBasisSpec::TensorBSpline { feature_cols, .. }
+            | SmoothBasisSpec::ThinPlate { feature_cols, .. }
+            | SmoothBasisSpec::Matern { feature_cols, .. }
+            | SmoothBasisSpec::Duchon { feature_cols, .. } => self.free.extend(feature_cols),
+            // Longitude is periodic. Latitude ends at the poles, which no sample reaches: clamped
+            // to the sampled range, a prediction at the pole would be that of a latitude beside
+            // it, which still varies with longitude.
+            SmoothBasisSpec::Sphere { feature_cols, spec } => {
+                if let [latitude, longitude] = feature_cols[..] {
+                    let pole = if spec.radians { std::f64::consts::FRAC_PI_2 } else { 90.0 };
+                    self.latitudes.insert(latitude, (-pole, pole));
+                    self.free.insert(longitude);
                 }
             }
-        }
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            collect_periodic_axes(inner, n_training_headers, out)
-        }
-        // Leaf bases with no wrap-around coordinate. Enumerated rather than
-        // wildcarded so a newly added periodic basis breaks this match instead
-        // of silently having its axis clipped.
-        SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => {}
-    }
-}
-
-/// Recursively collect the manifold-intrinsic clip bounds of every sphere
-/// latitude column in a smooth basis (see
-/// [`FittedModel::training_sphere_latitude_bounds`]), descending through
-/// `by=` / sum-to-zero wrappers exactly as [`collect_periodic_axes`] does.
-fn collect_sphere_latitude_bounds(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashMap<usize, (f64, f64)>,
-) {
-    use gam_terms::smooth::SmoothBasisSpec;
-    match basis {
-        SmoothBasisSpec::Sphere { feature_cols, spec } => {
-            if let Some(&lat_col) = feature_cols.first()
-                && lat_col < n_training_headers
-            {
-                let bound = if spec.radians {
-                    std::f64::consts::FRAC_PI_2
-                } else {
-                    90.0
-                };
-                out.insert(lat_col, (-bound, bound));
+            // The prediction is affine in a numeric multiplier. The levels of a factor are labels,
+            // which the level lookup reads.
+            SmoothBasisSpec::ByVariable { inner, by_col, by } => {
+                if matches!(by, ByVariableSpec::Numeric) {
+                    self.free.insert(*by_col);
+                }
+                self.add_smooth(inner);
             }
+            // The coordinates of a constant-curvature space must stay inside its chart, and
+            // principal components have no law outside their data.
+            SmoothBasisSpec::ConstantCurvature { .. } | SmoothBasisSpec::Pca { .. } => {}
         }
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            collect_sphere_latitude_bounds(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BSpline1D { .. }
-        | SmoothBasisSpec::TensorBSpline { .. }
-        | SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => {}
     }
 }
 
 impl FittedModel {
-    /// Axis-clip each continuous new-data column to the (min, max) range
-    /// observed in training. Categorical and binary columns are left
-    /// untouched so unseen levels surface rather than being silently remapped
-    /// onto seen ones. Returns `Some(clipped_copy)` only if at least one
-    /// value was actually clipped; otherwise `None` so callers can avoid
-    /// owning a redundant copy. Pre-2026-04-29 model JSONs that lack the
-    /// `training_feature_ranges` field deserialize to `None` and pass through
-    /// unchanged.
+    /// `data` with its continuous columns clamped to their training ranges, `None` if that changes
+    /// no value.
+    ///
+    /// A clamped column gives a plateau at its boundary value, with the standard error of the
+    /// boundary. This is meant for a basis without a law outside its data only: the columns of
+    /// every other term are read as they are (`Extrapolation`), so that a prediction here is the
+    /// one of the term's own design. Categorical and binary columns stay as they are too, so that
+    /// an unseen level is seen as one.
     pub fn axis_clip_to_training_ranges(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
-        col_map: &std::collections::HashMap<String, usize>,
-    ) -> Option<ndarray::Array2<f64>> {
+        col_map: &HashMap<String, usize>,
+    ) -> Option<Array2<f64>> {
         let training_headers = self.training_headers.as_ref()?;
         let ranges = self.training_feature_ranges.as_ref()?;
         if training_headers.len() != ranges.len() {
             return None;
         }
-        let mut kind_by_header: std::collections::HashMap<&str, ColumnKindTag> =
-            std::collections::HashMap::new();
-        if let Some(schema) = self.data_schema.as_ref() {
-            for col in &schema.columns {
-                kind_by_header.insert(col.name.as_str(), col.kind);
-            }
-        }
-        // Periodic axes (sphere longitude, periodic-B-spline 1D, periodic
-        // tensor margins) must never be clipped to the training range:
-        // clamping a value just past the seam to the training extreme breaks
-        // the cyclic invariant f(x₀) = f(x₀ + period) at predict time and
-        // shows up as a visible seam in surface plots.
-        let periodic_axes = self.training_periodic_axes(training_headers);
-        // Parametric/linear-term axes must never be clipped either: a linear
-        // term's contract is η = β0 + β1·x, i.e. genuine linear extrapolation.
-        // Clamping its input to the training extreme turns predict into a
-        // piecewise-constant plateau outside the training hull and freezes the
-        // prediction SE at the boundary (the clamped x feeds xᵀ Var(β) x), so
-        // credible intervals stop widening with distance from the data. This
-        // mirrors how periodic axes are exempted just above.
-        let linear_axes = self.training_linear_axes(training_headers.len());
-        // Random-effect grouping axes are categorical even when their source
-        // column is numeric. Clipping them would remap an unseen group label to
-        // a boundary training level instead of letting the random-effect block
-        // encode it as the prior-mean zero effect.
-        let random_effect_axes = self.training_random_effect_axes(training_headers.len());
-        // Non-parametric smooth axes whose basis extrapolates boundedly on its
-        // own (B-spline linear extension, Duchon/thin-plate natural-spline linear
-        // tail, Matérn kernel decay). Clamping their input to the training extreme
-        // hands the basis an already-clamped coordinate, so its extrapolation
-        // never fires and predict freezes at a boundary plateau — diverging from
-        // the raw design path, which does not clip. Exempt them so both paths go
-        // through the single basis-layer extrapolation. See the method doc.
-        let smooth_extrapolation_axes =
-            self.training_smooth_extrapolation_axes(training_headers.len());
-        // Numeric `by=` multipliers of a varying-coefficient smooth `s(x, by=z)`
-        // are linear multipliers of the centred basis (prediction affine in z),
-        // so — like parametric linear axes — clipping them to the training range
-        // turns the varying-coefficient effect into a boundary plateau and
-        // destroys the z==0 baseline. Exempt them from the clip.
-        let by_variable_axes = self.training_by_variable_numeric_axes(training_headers.len());
-        // Sphere latitude is a closed-manifold coordinate: its clip bounds are
-        // the manifold's intrinsic domain ([-π/2, π/2] or [-90, 90]), not the
-        // sampled range, so a pole prediction reaches the true pole instead of
-        // being clamped to a near-pole latitude (see the method doc).
-        let sphere_lat_bounds = self.training_sphere_latitude_bounds(training_headers);
-        let mut clipped = data.to_owned();
-        let mut any_clipped = false;
-        for (col_in_training, (header, &(lo, hi))) in
-            training_headers.iter().zip(ranges.iter()).enumerate()
-        {
-            let (lo, hi) = sphere_lat_bounds
-                .get(&col_in_training)
-                .copied()
-                .unwrap_or((lo, hi));
-            if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+        let kinds: HashMap<&str, ColumnKindTag> = self
+            .data_schema
+            .iter()
+            .flat_map(|schema| &schema.columns)
+            .map(|column| (column.name.as_str(), column.kind))
+            .collect();
+        let extrapolation = Extrapolation::of(&self.saved_term_specs());
+        let mut clipped: Option<Array2<f64>> = None;
+        for (index, (header, range)) in training_headers.iter().zip(ranges).enumerate() {
+            let (lo, hi) = *extrapolation.latitudes.get(&index).unwrap_or(range);
+            if !(lo.is_finite() && hi.is_finite())
+                || hi <= lo
+                || !matches!(kinds.get(header.as_str()), Some(ColumnKindTag::Continuous))
+                || extrapolation.free.contains(&index)
+            {
                 continue;
             }
-            if !matches!(
-                kind_by_header.get(header.as_str()).copied(),
-                Some(ColumnKindTag::Continuous)
-            ) {
-                continue;
-            }
-            if periodic_axes.contains(&col_in_training) {
-                continue;
-            }
-            if linear_axes.contains(&col_in_training) {
-                continue;
-            }
-            if random_effect_axes.contains(&col_in_training) {
-                continue;
-            }
-            if smooth_extrapolation_axes.contains(&col_in_training) {
-                continue;
-            }
-            if by_variable_axes.contains(&col_in_training) {
-                continue;
-            }
-            let Some(&col_idx) = col_map.get(header) else {
+            let Some(&column) = col_map.get(header).filter(|&&column| column < data.ncols()) else {
                 continue;
             };
-            if col_idx >= clipped.ncols() {
-                continue;
-            }
-            let mut col = clipped.column_mut(col_idx);
-            for v in col.iter_mut() {
-                if v.is_finite() {
-                    if *v < lo {
-                        *v = lo;
-                        any_clipped = true;
-                    } else if *v > hi {
-                        *v = hi;
-                        any_clipped = true;
-                    }
-                }
+            let outside = |value: f64| value.is_finite() && (value < lo || value > hi);
+            if data.column(column).iter().any(|&value| outside(value)) {
+                clipped
+                    .get_or_insert_with(|| data.to_owned())
+                    .column_mut(column)
+                    .mapv_inplace(|value| if outside(value) { value.clamp(lo, hi) } else { value });
             }
         }
-        if any_clipped { Some(clipped) } else { None }
+        clipped
     }
 
     fn saved_term_specs(&self) -> Vec<&TermCollectionSpec> {
@@ -2016,165 +1813,6 @@ impl FittedModel {
             .chain(&self.resolved_termspec_noise)
             .chain(&self.resolved_slopespecs)
             .collect()
-    }
-
-    /// Collect the set of training-column indices that are periodic axes —
-    /// i.e. features for which a periodic basis (sphere longitude, periodic
-    /// B-spline 1D, periodic tensor margin) must be allowed to take any
-    /// real value at predict time and not be clamped to the training range —
-    /// on *any* modelled surface (mean, noise/scale, slope), including a
-    /// periodic basis nested inside a `by=` / sum-to-zero wrapper (see
-    /// [`collect_periodic_axes`]). Returned indices reference
-    /// `self.training_headers` (training-time layout), matching the iteration
-    /// in `axis_clip_to_training_ranges`.
-    fn training_periodic_axes(
-        &self,
-        training_headers: &[String],
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_periodic_axes(&term.basis, training_headers.len(), &mut out);
-            }
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed a parametric/linear
-    /// term — on *any* modelled surface (mean, noise/scale, slope). A
-    /// linear term realises the design column `∏ feature_cols` and contributes
-    /// `β·(that product)` to the linear predictor, so its inputs must be allowed
-    /// to take any real value at predict time: clamping them to the training
-    /// range would replace genuine linear extrapolation with a boundary plateau
-    /// (and freeze the prediction SE at the hull edge). Returned indices
-    /// reference `self.training_headers` (training-time layout), matching the
-    /// iteration in `axis_clip_to_training_ranges`. Wilkinson-Rogers `:`
-    /// interactions contribute every column in their `feature_cols` product.
-    fn training_linear_axes(&self, n_training_headers: usize) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            let slopes = spec.random_effect_terms.iter().flat_map(|term| &term.numeric_cols);
-            let linear = spec.linear_terms.iter().flat_map(|term| &term.feature_cols);
-            out.extend(linear.chain(slopes).filter(|&&col| col < n_training_headers));
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed random-effect
-    /// grouping terms. These columns are categorical model axes regardless of
-    /// the ingest schema's scalar storage type, so prediction must leave them
-    /// untouched and let the frozen random-effect levels decide whether a row is
-    /// a seen level or the zero-effect unseen-level fallback.
-    fn training_random_effect_axes(
-        &self,
-        n_training_headers: usize,
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            let factors = spec.random_effect_terms.iter().flat_map(|term| &term.factor_cols);
-            out.extend(factors.filter(|&&col| col < n_training_headers));
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed a non-parametric
-    /// smooth whose basis performs its own *bounded* extrapolation outside the
-    /// training hull — on any modelled surface (mean, noise/scale, slope).
-    ///
-    /// These columns must be exempt from the predict-time axis clip for the same
-    /// reason periodic/linear/random-effect axes are: the clip clamps a new value
-    /// to the training extreme *before* the design is built, so the basis is
-    /// handed an already-clamped coordinate and its extrapolation machinery never
-    /// fires. The result is a piecewise-constant plateau frozen at the boundary
-    /// fitted value (with a prediction SE frozen at the hull edge), and — worse —
-    /// a model that yields *different* predictions through the `FittedModel`
-    /// predict pipeline than through the raw `build_term_collection_design` path,
-    /// which does not clip. Exempting these axes routes both entry points through
-    /// the single basis-layer extrapolation, restoring internal consistency.
-    ///
-    /// Only bases with a *bounded* out-of-hull contract are listed, so removing
-    /// the clip cannot reintroduce the wild basis blow-up the clip guards against:
-    ///   - B-spline 1D / tensor margins: first-order linear extension off the
-    ///     boundary slope (`BsplineRows`) — grows
-    ///     at most linearly.
-    ///   - Duchon / thin-plate: the natural-spline boundary conditions make the
-    ///     fit linear outside the data span — also at most linear growth.
-    ///   - Matérn: the kernel decays with distance, so the fit reverts smoothly to
-    ///     its (low-order polynomial / constant) mean far from the data — bounded.
-    /// `sphere()` axes are deliberately *not* listed: latitude is a closed-manifold
-    /// coordinate clipped to its intrinsic bounds (`training_sphere_latitude_bounds`)
-    /// and longitude is periodic (`training_periodic_axes`); both already have the
-    /// correct, non-plateau handling. `Pca` projections have no extrapolation
-    /// contract and stay clipped.
-    ///
-    /// Returned indices reference `self.training_headers` (training-time layout),
-    /// matching the iteration in `axis_clip_to_training_ranges`.
-    fn training_smooth_extrapolation_axes(
-        &self,
-        n_training_headers: usize,
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_smooth_extrapolation_axes(&term.basis, n_training_headers, &mut out);
-            }
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed a *numeric* `by=`
-    /// multiplier of a varying-coefficient smooth. These columns are linear
-    /// multipliers (`pred = intercept + z·f(x)`), so they must be exempt from
-    /// the predict-time axis clip for the same reason parametric linear axes
-    /// are — see `collect_by_variable_numeric_axes` for the full rationale.
-    fn training_by_variable_numeric_axes(
-        &self,
-        n_training_headers: usize,
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_by_variable_numeric_axes(&term.basis, n_training_headers, &mut out);
-            }
-        }
-        out
-    }
-
-    /// Manifold-intrinsic clip bounds for sphere *latitude* columns.
-    ///
-    /// A `sphere(lat, lon)` smooth charts the closed manifold S²: the poles
-    /// (lat = ±π/2, or ±90°) are interior limit points of that manifold, not
-    /// endpoints of an unbounded axis to extrapolate along. A finite training
-    /// sample never reaches the pole exactly, so clamping a pole prediction to
-    /// the *observed* latitude extreme lands at a near-pole latitude where the
-    /// Wahba SOS kernel's `cos(lat)·cos(lat_c)·cos(Δlon)` term has not yet
-    /// damped — and the predictor then sweeps a spurious `cos(lon)` profile at
-    /// what is physically a single point, reintroducing the pole artefact the
-    /// SOS basis exists to remove.
-    ///
-    /// The correct clip bound for this coordinate is therefore the manifold's
-    /// intrinsic domain — `[-π/2, π/2]` radians or `[-90, 90]` degrees — not
-    /// the sampled range. Clamping to those bounds keeps the pole reachable
-    /// (single-valued in longitude) while still mapping any out-of-domain
-    /// latitude onto the manifold boundary. Longitude needs no entry here: it
-    /// is periodic and already exempted from clipping entirely
-    /// (`training_periodic_axes`). Like the periodic set, this covers a sphere
-    /// on *any* modelled surface (mean, noise/scale, slope) and a sphere nested
-    /// inside a `by=` / sum-to-zero wrapper (see [`collect_sphere_latitude_bounds`]).
-    /// Returned indices reference `self.training_headers`, matching the
-    /// iteration in `axis_clip_to_training_ranges`.
-    fn training_sphere_latitude_bounds(
-        &self,
-        training_headers: &[String],
-    ) -> std::collections::HashMap<usize, (f64, f64)> {
-        let mut out: std::collections::HashMap<usize, (f64, f64)> =
-            std::collections::HashMap::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_sphere_latitude_bounds(&term.basis, training_headers.len(), &mut out);
-            }
-        }
-        out
     }
 
     pub fn from_payload(payload: FittedModelPayload) -> Self {
