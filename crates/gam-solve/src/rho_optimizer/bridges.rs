@@ -17,20 +17,18 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     /// log their distance from this reference so hidden backtracking work is
     /// visible in STAGE traces.
     pub(crate) last_value_grad_rho: Option<Array1<f64>>,
-    /// Exact memo for recent line-search value probes. BFGS can re-query the
-    /// same rejected trial when switching Wolfe strategies; the SAE inner solve
-    /// behind a Value probe is deterministic, so serving an identical rho from
-    /// this memo preserves the objective while avoiding duplicate refinement
-    /// work.
-    pub(crate) value_probe_cache: Vec<ValueProbeCacheEntry>,
+    /// The last trial the objective refused, and what it said. Longer and shorter steps clipped to
+    /// the same corner of the box ask for the same point, and a refusal there stands: it isn't
+    /// worth another inner solve.
+    pub(crate) last_refusal: Option<(Array1<f64>, ObjectiveEvalError)>,
     /// Gradient-independent cost-stall convergence guard. `opt::Bfgs` only
     /// terminates on a small *projected gradient norm* (its stall exit ANDs
     /// gradient-smallness with cost-smallness), so on a fully-penalized
     /// (double-penalty) REML surface with a shallow, weakly-identified valley —
     /// where the REML score flatlines while `‖∇_ρ V‖` plateaus *above*
     /// tolerance — no opt-side exit ever fires and BFGS burns its entire
-    /// `max_iterations` budget (each iteration spending many line-search +
-    /// coordinate-rescue + jiggle probes) on every seed. That is the #1089
+    /// `max_iterations` budget (each iteration spending many line-search
+    /// probes) on every seed. That is the #1089
     /// pathology: a trivial n≈30..120 Gaussian fit emitting ~850k cost-only
     /// evaluations until a wall-clock budget kills it. This guard adds the
     /// missing mgcv-style score-change stop: it watches the accepted-iterate
@@ -68,8 +66,7 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     /// costs differ negligibly — of course they do, they are converging — and
     /// the guard read its window of "6 consecutive accepted steps with no
     /// improvement" as a flat valley and halted the solver *inside* one
-    /// iteration, before `opt`'s own rescue ladder (global-best salvage, then
-    /// trust-region dogleg) gets a turn.
+    /// iteration.
     ///
     /// `opt::OptimizerObserver`'s doc names this exact hazard — "which
     /// conflates trial-eval probes with real outer steps" — and gam already
@@ -101,8 +98,6 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     /// seed loop, which restarts the search there when the run ends above it.
     pub(crate) stratum_probe: Option<Arc<Mutex<Option<StratumProbe>>>>,
 }
-
-pub(crate) const VALUE_PROBE_CACHE_CAPACITY: usize = 256;
 
 /// Sentinel embedded in the fatal [`ObjectiveEvalError`] message the bridge
 /// returns when [`CostStallGuard`] halts BFGS on a cost stall. `opt::Bfgs`
@@ -632,19 +627,6 @@ impl CostStallGuard {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct ValueProbeCacheEntry {
-    rho: Array1<f64>,
-    outcome: CachedValueProbeOutcome,
-}
-
-#[derive(Clone)]
-pub(crate) enum CachedValueProbeOutcome {
-    Cost(f64),
-    Recoverable(String),
-    Fatal(String),
-}
-
 /// Compact rendering of an outer θ point for the `[STAGE] outer eval` trace.
 ///
 /// The trace used to report the VERDICT of an outer evaluation (its cost, its
@@ -697,71 +679,6 @@ pub(crate) fn same_outer_point(a: &Array1<f64>, b: &Array1<f64>) -> bool {
         && a.iter()
             .zip(b.iter())
             .all(|(left, right)| left.to_bits() == right.to_bits())
-}
-
-pub(crate) fn cached_value_probe_result(
-    outcome: &CachedValueProbeOutcome,
-) -> Result<f64, ObjectiveEvalError> {
-    match outcome {
-        CachedValueProbeOutcome::Cost(cost) => Ok(*cost),
-        CachedValueProbeOutcome::Recoverable(message) => {
-            Err(ObjectiveEvalError::recoverable(message.clone()))
-        }
-        CachedValueProbeOutcome::Fatal(message) => Err(ObjectiveEvalError::fatal(message.clone())),
-    }
-}
-
-pub(crate) fn cache_value_probe_result(
-    result: &Result<f64, ObjectiveEvalError>,
-) -> CachedValueProbeOutcome {
-    match result {
-        Ok(cost) => CachedValueProbeOutcome::Cost(*cost),
-        Err(err) if err.is_recoverable() => {
-            CachedValueProbeOutcome::Recoverable(err.message().to_string())
-        }
-        Err(err) => CachedValueProbeOutcome::Fatal(err.message().to_string()),
-    }
-}
-
-pub(crate) fn value_probe_outcome_label(outcome: &CachedValueProbeOutcome) -> &'static str {
-    match outcome {
-        CachedValueProbeOutcome::Cost(_) => "cost",
-        CachedValueProbeOutcome::Recoverable(_) => "recoverable",
-        CachedValueProbeOutcome::Fatal(_) => "fatal",
-    }
-}
-
-/// Whether a memoized value probe is a refused trial, kept across value+gradient
-/// evaluations so a re-queried refusal does not pay another inner solve. A
-/// finite cost is never a refusal: refusals arrive as typed
-/// [`ObjectiveEvalError`]s, and `finite_cost_or_error` turns a non-finite cost
-/// into one before it is cached (#3543).
-pub(crate) fn value_probe_reject_outcome(outcome: &CachedValueProbeOutcome) -> bool {
-    match outcome {
-        CachedValueProbeOutcome::Cost(_) => false,
-        CachedValueProbeOutcome::Recoverable(_) | CachedValueProbeOutcome::Fatal(_) => true,
-    }
-}
-
-pub(crate) fn remember_value_probe(
-    cache: &mut Vec<ValueProbeCacheEntry>,
-    rho: &Array1<f64>,
-    outcome: CachedValueProbeOutcome,
-) {
-    if let Some(entry) = cache
-        .iter_mut()
-        .find(|entry| same_outer_point(&entry.rho, rho))
-    {
-        entry.outcome = outcome;
-        return;
-    }
-    if cache.len() == VALUE_PROBE_CACHE_CAPACITY {
-        cache.remove(0);
-    }
-    cache.push(ValueProbeCacheEntry {
-        rho: rho.clone(),
-        outcome,
-    });
 }
 
 /// Classify a failure produced while evaluating one trial-point probe: a BFGS
@@ -889,50 +806,15 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
         // evaluation before doing anything else: a stalled verdict must halt
         // this call rather than pay another inner solve first (#2613).
         self.drain_accepted_steps()?;
-        // Every call that lands here is a real line-search probe: no step
-        // budget shortens or refuses a probe, on this side or in opt.
-        //
         self.layout
             .validate_point_len(x, "outer eval_cost failed")?;
+        if let Some((refused, refusal)) = self.last_refusal.as_ref()
+            && same_outer_point(refused, x)
+        {
+            return Err(refusal.clone());
+        }
         let trial_rho_distance = trial_rho_distance(self.last_value_grad_rho.as_ref(), x);
         let stage_start = std::time::Instant::now();
-        if let Some(entry) = self
-            .value_probe_cache
-            .iter()
-            .find(|entry| same_outer_point(&entry.rho, x))
-        {
-            let outcome_label = value_probe_outcome_label(&entry.outcome);
-            log::debug!(
-                "[STAGE] outer eval start order=Value dim={} trial_rho_distance={:.3e} (first-order bridge, eval={}, cached=true)",
-                x.len(),
-                trial_rho_distance,
-                self.first_order_evals
-            );
-            match &entry.outcome {
-                CachedValueProbeOutcome::Cost(cost) => log::debug!(
-                    "[STAGE] outer eval end order=Value elapsed={:.3}s cost={:.6e} trial_rho_distance={:.3e} (first-order bridge, eval={}, cached=true)",
-                    stage_start.elapsed().as_secs_f64(),
-                    cost,
-                    trial_rho_distance,
-                    self.first_order_evals
-                ),
-                CachedValueProbeOutcome::Recoverable(_) | CachedValueProbeOutcome::Fatal(_) => {
-                    log::debug!(
-                        "[STAGE] outer eval end order=Value elapsed={:.3}s outcome={} trial_rho_distance={:.3e} (first-order bridge, eval={}, cached=true)",
-                        stage_start.elapsed().as_secs_f64(),
-                        outcome_label,
-                        trial_rho_distance,
-                        self.first_order_evals
-                    );
-                }
-            }
-            if matches!(entry.outcome, CachedValueProbeOutcome::Cost(_))
-                && let Some(guard) = self.cost_stall.as_mut()
-            {
-                guard.observe_feasible_probe();
-            }
-            return cached_value_probe_result(&entry.outcome);
-        }
         log::debug!(
             "[STAGE] outer eval start order=Value dim={} trial_rho_distance={:.3e} (first-order bridge, eval={})",
             x.len(),
@@ -955,8 +837,6 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                 }
                 None => Ok(cost),
             });
-        let cached_outcome = cache_value_probe_result(&result);
-        remember_value_probe(&mut self.value_probe_cache, x, cached_outcome);
         match &result {
             Ok(cost) => {
                 if let Some(guard) = self.cost_stall.as_mut() {
@@ -972,6 +852,7 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                 );
             }
             Err(err) if err.is_recoverable() => {
+                self.last_refusal = Some((x.clone(), err.clone()));
                 // The REASON is the whole content of an infeasible probe. A
                 // line search that halves its step forever is diagnosable only
                 // if the log says WHICH domain the trial point left; without it
@@ -1128,19 +1009,6 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
         // evaluation before doing anything else: a stalled verdict must halt
         // this call rather than pay another inner solve first (#2613).
         self.drain_accepted_steps()?;
-        // Rescue steps can ask for a gradient without a preceding value probe.
-        // On a rank-constrained search, establish feasibility first: derivatives
-        // across the rank boundary belong to another criterion. Ordinary Wolfe
-        // probes already have a cached value and pay no additional evaluation.
-        let at_incumbent = self.incumbent.as_ref()
-            .is_some_and(|incumbent| same_outer_point(&incumbent.rho, x));
-        let priced_here = self.value_probe_cache.iter().any(|entry| {
-            same_outer_point(&entry.rho, x)
-                && matches!(entry.outcome, CachedValueProbeOutcome::Cost(_))
-        });
-        if self.stratum_rank.is_some() && !at_incumbent && !priced_here {
-            self.eval_cost(x)?;
-        }
         let stage_start = std::time::Instant::now();
         log::debug!(
             "[STAGE] outer eval start order=ValueAndGradient dim={} (first-order bridge, eval={})",
@@ -1188,8 +1056,6 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
         let g_norm = eval.gradient.iter().map(|v| v * v).sum::<f64>().sqrt();
         let gradient = eval.gradient;
         self.last_value_grad_rho = Some(x.clone());
-        self.value_probe_cache
-            .retain(|entry| value_probe_reject_outcome(&entry.outcome));
         log::debug!(
             "[STAGE] outer eval end order=ValueAndGradient elapsed={:.3}s cost={:.6e} |g|={:.3e} (first-order bridge, eval={}) theta={} g={}",
             stage_start.elapsed().as_secs_f64(),

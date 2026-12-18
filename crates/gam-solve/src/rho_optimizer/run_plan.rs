@@ -873,7 +873,7 @@ pub(crate) fn run_outer_with_plan(
                             layout,
                             first_order_evals: 0,
                             last_value_grad_rho: None,
-                            value_probe_cache: Vec::new(),
+                            last_refusal: None,
                             cost_stall: Some(cost_stall_guard),
                             cost_stall_bounds: Some((lo.clone(), hi.clone())),
                             accepted_steps: Arc::clone(&accepted_steps),

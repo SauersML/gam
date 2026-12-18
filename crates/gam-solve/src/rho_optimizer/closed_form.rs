@@ -207,7 +207,7 @@ pub(crate) fn first_order_bridge(
         layout: OuterThetaLayout::new(n_params, 0),
         first_order_evals: 0,
         last_value_grad_rho: None,
-        value_probe_cache: Vec::new(),
+        last_refusal: None,
         cost_stall: None,
         cost_stall_bounds: None,
         accepted_steps: Arc::default(),

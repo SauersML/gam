@@ -710,7 +710,7 @@ fn a_run_of_refused_trials_ends_at_the_feasible_point_1237() {
     }
 }
 
-/// A line search hears why a trial was refused, the second time from the cache.
+/// A line search hears why a trial was refused, the second time without another evaluation.
 #[test]
 fn a_line_search_hears_why_its_trial_was_refused_2735() {
     const REASON: &str = "no inner mode at this trial";
@@ -733,6 +733,7 @@ fn a_line_search_hears_why_its_trial_was_refused_2735() {
         let told = refused();
         assert!(told.contains(if named { REASON } else { "non-finite cost" }), "{told}");
         assert_eq!(refused(), told);
+        assert_eq!(objective.asked.len(), 1);
     }
 }
 
