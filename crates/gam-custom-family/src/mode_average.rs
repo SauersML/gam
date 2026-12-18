@@ -158,18 +158,15 @@ impl ModeLine {
         }
         let direction = pull / length;
         let start = direction.dot(&first);
-        let line = Line::Whole { centre: start, scale: 1.0, reach: [start, start + 1.0] };
-        let mut through = Self { direction, hold: Hold::Constant(0.0), line, resolution };
-        through.hold_against(pulls.iter().map(|pull| way.dot(pull)).fold(0.0, f64::max));
-        Ok(Some((through, way)))
-    }
-
-    /// Hold against an objective that bends along the way by `steepest` at most.
-    fn hold_against(&mut self, steepest: f64) {
-        self.hold = Hold::Constant(HOLD_OVER_DATA * steepest);
-        if let Line::Whole { scale, .. } = &mut self.line {
-            *scale = steepest.sqrt().recip();
-        }
+        let bends = pulls.each_ref().map(|pull| way.dot(pull));
+        let line = Line::Between {
+            places: [start, start + 1.0],
+            // A solution as wide as the way to the other one, or on the face of a bound and level
+            // along the way, has no width of its own.
+            widths: bends.map(|bend| bend.sqrt().recip().min(1.0)),
+        };
+        let hold = Hold::Constant(HOLD_OVER_DATA * bends[0].max(bends[1]));
+        Ok(Some((Self { direction, hold, line, resolution }, way)))
     }
 
     /// The criterion at `point` in `eval_mode` as the average along the line. The first fit starts
@@ -264,7 +261,7 @@ impl ModeLine {
             if HOLD_OVER_DATA * steepest <= 2.0 * strength {
                 return Ok(self);
             }
-            self.hold_against(steepest);
+            self.hold = Hold::Constant(HOLD_OVER_DATA * steepest);
         }
     }
 
