@@ -2029,12 +2029,11 @@ impl WorkingModelSurvival {
                 continue;
             }
             events += w * f64::from(self.event_target[i]);
-            exposure += w * if self.entry_at_origin[i] {
-                (eta_exit[i] - reference).exp()
-            } else {
-                // `exp(exit) − exp(entry)`, without cancellation on a short row.
-                (eta_entry[i] - reference).exp() * (eta_exit[i] - eta_entry[i]).exp_m1()
-            };
+            // `exp(exit) − exp(entry)`, without cancellation on a short row. Neither factor exceeds
+            // one, however steep the predictor is.
+            let since_entry =
+                if self.entry_at_origin[i] { 1.0 } else { -(eta_entry[i] - eta_exit[i]).exp_m1() };
+            exposure += w * (eta_exit[i] - reference).exp() * since_entry;
         }
         let level = events.ln() - exposure.ln() - reference;
         level.is_finite().then_some(level)
@@ -4093,6 +4092,21 @@ mod tests {
                 state.gradient[2]
             );
         }
+    }
+
+    /// `exp` of the rise over each delayed-entry row overflows here.
+    #[test]
+    fn a_steep_baseline_has_a_stationary_level_4593() {
+        let model = log_time_block_model(
+            array![0.5, 0.0, 0.3, 0.9, 0.2],
+            array![1u8, 1u8, 0u8, 1u8, 1u8],
+            true,
+            0.0,
+        );
+        let mut steep = array![4000.0, 4000.0, 0.0, 0.0];
+        steep[2] = model.stationary_level(&steep).expect("level");
+        let state = model.update_state(&steep).expect("state");
+        assert!(state.gradient[2].abs() < 1e-9, "intercept gradient {:.3e}", state.gradient[2]);
     }
 
     #[test]
