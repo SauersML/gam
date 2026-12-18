@@ -74,20 +74,6 @@ fn refresh_single_block_eta<F: CustomFamily + Clone + Send + Sync + 'static>(
     Ok(())
 }
 
-pub(crate) fn shift_linear_constraints_to_delta(
-    constraints: &ConstraintSet,
-    beta: &Array1<f64>,
-) -> Result<ConstraintSet, CustomFamilyError> {
-    if constraints.ncols() != beta.len() {
-        return Err(CustomFamilyError::ConstraintViolation {
-            reason: "linear constraints: shape mismatch".to_string(),
-        });
-    }
-    constraints
-        .shifted_to_delta(beta.view())
-        .map_err(|error| CustomFamilyError::trial_point(error.to_string()))
-}
-
 pub(crate) fn collect_block_linear_constraints<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
