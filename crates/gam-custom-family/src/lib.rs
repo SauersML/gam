@@ -63,7 +63,6 @@ pub(crate) use gam_solve::model_types::{
     ActiveLinearConstraintBlock,
     FitGeometry,
     ProjectedKktResidual,
-    WorkingGeometry,
 };
 
 // --- lower-crate imports -------------------------------------------------
@@ -101,7 +100,6 @@ pub use gam_problem::custom_family::{
 pub use gam_problem::{
     AdditiveBlockJacobian,
     BlockEffectiveJacobian,
-    BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CustomFamilyBlockPsiDerivative,
     CustomFamilyHyperAxis,

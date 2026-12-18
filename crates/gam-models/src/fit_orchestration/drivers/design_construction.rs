@@ -1086,16 +1086,6 @@ impl CustomFamily for BoundedLinearFamily {
         self.joint_hessian_along(block_states, &[]).map(Some)
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        expect_block_idx_zero(block_idx, "bounded linear family", "")?;
-        self.exact_newton_joint_hessian_directional_derivative(block_states, d_beta)
-    }
-
     fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
@@ -1259,39 +1249,6 @@ impl CustomFamily for BoundedLinearFamily {
             }
         }
         Ok(clamped)
-    }
-
-    fn block_geometry_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &ParameterBlockSpec,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<BlockGeometryDirectionalDerivative>, String> {
-        expect_block_idx_zero(
-            block_idx,
-            "bounded linear family",
-            " for geometry derivative",
-        )?;
-        expect_single_block_state(block_states, "bounded linear family")?;
-        if d_beta.len() != spec.design.ncols() {
-            return Err(SmoothError::dimension_mismatch(format!(
-                "bounded linear family geometry derivative direction mismatch: got {}, expected {}",
-                d_beta.len(),
-                spec.design.ncols()
-            ))
-            .into());
-        }
-        let maps = self.maps(&block_states[0].beta)?;
-        let mut d_offset = Array1::<f64>::zeros(self.offset.len());
-        for term in &self.bounded_terms {
-            let column = term.col_idx;
-            d_offset.scaled_add(maps[column][1] * d_beta[column], &self.design.column(column));
-        }
-        Ok(Some(BlockGeometryDirectionalDerivative {
-            d_design: None,
-            d_offset,
-        }))
     }
 }
 

@@ -106,7 +106,6 @@ pub fn average_of_held_modes<F: CustomFamily + Clone + Send + Sync + 'static>(
         rho,
         hyper_values,
         inner: BlockwiseInnerResult {
-            working: None,
             gradient: Array1::zeros(width),
             curvature: Some(CertifiedCurvature {
                 likelihood: precision - of_the_penalties,

@@ -543,7 +543,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             ),
             penalized_hessian: precision.into(),
             constrained_posterior,
-            working: inner.working.clone(),
+            working: None,
         },
         reported_beta,
         improper_penalty_null_posterior: improper_posterior,

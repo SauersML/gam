@@ -104,8 +104,7 @@ pub(crate) fn assert_block_index_matches_spec(
     );
 }
 
-/// Check a direction in the coefficient space of its block
-/// (`exact_newton_hessian_directional_derivative`, `max_feasible_step_size`, ...).
+/// Check a direction in the coefficient space of its block.
 pub(crate) fn assert_block_local_beta_direction(
     states: &[ParameterBlockState],
     block_index: usize,
@@ -125,31 +124,6 @@ pub(crate) fn assert_block_local_beta_direction(
     assert!(
         direction.iter().all(|v| !v.is_nan()),
         "{context}: NaN entry in block {block_index} coefficient direction"
-    );
-}
-
-/// Check a direction in the predictor space of its block
-/// (`diagonalworking_weights_directional_derivative`). `dw` has one entry per row, so a vector of
-/// coefficients would give a weight derivative of the wrong length.
-pub(crate) fn assert_block_local_eta_direction(
-    states: &[ParameterBlockState],
-    block_index: usize,
-    d_eta: &Array1<f64>,
-    context: &str,
-) {
-    assert!(
-        block_index < states.len(),
-        "{context}: block index {block_index} out of range for {} blocks",
-        states.len()
-    );
-    assert_eq!(
-        d_eta.len(),
-        states[block_index].eta.len(),
-        "{context}: direction is not in block {block_index}'s predictor space"
-    );
-    assert!(
-        d_eta.iter().all(|v| !v.is_nan()),
-        "{context}: NaN entry in block {block_index} predictor direction"
     );
 }
 
