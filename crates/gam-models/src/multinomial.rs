@@ -605,9 +605,10 @@ pub struct MultinomialSavedModel {
     /// Unpenalized deviance `−2 log L(β̂)`.
     pub deviance: f64,
     /// Per-active-class effective degrees of freedom (hat-matrix trace),
-    /// length `K - 1`. Populated when the REML driver reports an
-    /// inference block; falls back to `None` for the legacy fixed-λ path.
-    pub edf_per_class: Option<Vec<f64>>,
+    /// length `K - 1`: the trace of the influence matrix over the class's own
+    /// coefficients. The classes share no coefficient, so their sum is the
+    /// model's.
+    pub edf_per_class: Vec<f64>,
     /// Per-PENALTY effective degrees of freedom, one entry per smoothing
     /// parameter (length `== lambdas.len()`), aligned block-major with the flat
     /// [`Self::lambdas`] / [`Self::lambdas_per_block`] layout. Each entry is the
@@ -616,12 +617,10 @@ pub struct MultinomialSavedModel {
     /// the per-class [`Self::edf_per_class`] SUM deliberately hides: only the
     /// per-penalty vector reveals whether an individual smooth collapsed onto its
     /// polynomial null space (its wiggliness λ driven to the λ-cap), which a
-    /// per-class total cannot show. Populated whenever the REML driver reports an
-    /// inference block; `None` on the legacy fixed-λ path or when the trace
-    /// channel is mis-shaped. Unlike `edf_per_class`, the entries do NOT sum to
-    /// the model EDF when several penalties share one coefficient range (a
+    /// per-class total cannot show. Unlike `edf_per_class`, the entries do NOT
+    /// sum to the model EDF when several penalties share one coefficient range (a
     /// double-penalty smooth has `Σ_k rank(S_k) > p_per_class`).
-    pub edf_per_penalty: Option<Vec<f64>>,
+    pub edf_per_penalty: Vec<f64>,
     /// Joint posterior coefficient covariance `H⁻¹` (#1101), block-ordered to
     /// match the stacked active-class coefficient vector `β = [β_0; …; β_{K-2}]`
     /// (class `a`'s `P` coefficients occupy rows/cols `a·P .. (a+1)·P`). This is
@@ -661,8 +660,8 @@ pub struct MultinomialSavedModel {
     /// Its per-term diagonal block trace is the term's effective degrees of
     /// freedom and its `tr(F_jj)²/tr(F_jj²)` the Wood reference d.f., feeding
     /// the rank-truncated Wald smooth-term test in `summary()`. Flattened
-    /// row-major over the `(P·M)×(P·M)` matrix. `None` when unavailable.
-    pub coefficient_influence_flat: Option<Vec<f64>>,
+    /// row-major over the `(P·M)×(P·M)` matrix.
+    pub coefficient_influence_flat: Vec<f64>,
     /// Per-smooth-term coefficient column range within the `P`-wide class
     /// block and the term's structural penalties (#1101, #3569). Parallel to
     /// the smooth terms the design produced; replicated across classes by the
@@ -905,6 +904,12 @@ impl MultinomialSavedModel {
                 self.coefficient_covariance_flat.len(),
             );
         }
+        if self.coefficient_influence_flat.len() != covariance_len {
+            crate::bail_invalid_estim!(
+                "multinomial saved model has {} influence values, expected {covariance_len}",
+                self.coefficient_influence_flat.len(),
+            );
+        }
         if let Some(correction) = self.smoothing_correction_flat.as_ref() {
             // A correction that is present but mis-shaped is worse than one that
             // is absent: absence is typed and the consumers fall back to the
@@ -922,7 +927,8 @@ impl MultinomialSavedModel {
             .coefficients_flat
             .iter()
             .chain(self.coefficient_covariance_flat.iter())
-            .chain(self.smoothing_correction_flat.iter().flat_map(|c| c.iter()))
+            .chain(self.smoothing_correction_flat.iter().flatten())
+            .chain(self.coefficient_influence_flat.iter())
             .copied()
             .enumerate()
             .find(|(_, value)| !value.is_finite())
@@ -1035,21 +1041,19 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// Joint penalty `S_λ` as a `(P·M, P·M)` `ndarray`.
-    pub fn joint_penalty(&self) -> Result<Array2<f64>, EstimationError> {
-        let d = self
-            .p_per_class
-            .checked_mul(self.n_active_classes)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved joint-penalty dimension overflowed usize".to_string(),
-                )
-            })?;
-        Array2::from_shape_vec((d, d), self.joint_penalty_flat.clone()).map_err(|error| {
+    /// A saved matrix over the stacked coefficients `θ[a·P + i] = β[i, a]`.
+    fn joint_matrix(&self, name: &str, flat: &[f64]) -> Result<Array2<f64>, EstimationError> {
+        let d = self.p_per_class * self.n_active_classes;
+        Array2::from_shape_vec((d, d), flat.to_vec()).map_err(|error| {
             EstimationError::InvalidInput(format!(
-                "multinomial saved joint penalty is inconsistent with (P·M)x(P·M): {error}"
+                "the multinomial's saved {name} is not {d}x{d}: {error}"
             ))
         })
+    }
+
+    /// The joint penalty `S_λ` ([`Self::joint_penalty_flat`]).
+    pub fn joint_penalty(&self) -> Result<Array2<f64>, EstimationError> {
+        self.joint_matrix("joint penalty", &self.joint_penalty_flat)
     }
 
     /// Active-class coefficient block as an `(P, K-1)` `ndarray` view.
@@ -1065,42 +1069,21 @@ impl MultinomialSavedModel {
         })
     }
 
-    /// Reconstruct the joint posterior covariance `H⁻¹` as a `(P·M)×(P·M)`
-    /// `ndarray`, block-ordered to match the stacked coefficient vector
-    /// `θ[a·P + i] = β[i, a]` (#1101).
+    /// The joint posterior covariance `H⁻¹` ([`Self::coefficient_covariance_flat`]).
     pub fn coefficient_covariance(&self) -> Result<Array2<f64>, EstimationError> {
-        let d = self
-            .p_per_class
-            .checked_mul(self.n_active_classes)
-            .ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "multinomial saved covariance dimension overflowed usize".to_string(),
-                )
-            })?;
-        Array2::from_shape_vec((d, d), self.coefficient_covariance_flat.clone()).map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "multinomial saved covariance payload is inconsistent with (P*(K-1)) squared: {error}"
-            ))
-        })
+        self.joint_matrix("covariance", &self.coefficient_covariance_flat)
     }
 
-    /// Reconstruct the first-order smoothing correction `C = J·Var(ρ̂)·Jᵀ` as a
-    /// `(P·M)×(P·M)` `ndarray`, block-ordered like
-    /// [`Self::coefficient_covariance`] (#2346, gam#2612). `None` is the typed
-    /// absence documented on [`Self::smoothing_correction_flat`].
-    pub fn smoothing_correction(&self) -> Option<Array2<f64>> {
-        let d = self.p_per_class.checked_mul(self.n_active_classes)?;
-        let flat = self.smoothing_correction_flat.as_ref()?;
-        Array2::from_shape_vec((d, d), flat.clone()).ok()
+    /// The first-order smoothing correction `C = J·Var(ρ̂)·Jᵀ`, or the typed absence documented on
+    /// [`Self::smoothing_correction_flat`].
+    pub fn smoothing_correction(&self) -> Result<Option<Array2<f64>>, EstimationError> {
+        let flat = self.smoothing_correction_flat.as_ref();
+        flat.map(|flat| self.joint_matrix("smoothing correction", flat)).transpose()
     }
 
-    /// Reconstruct the joint influence matrix `F = H⁻¹ X'WX` as a
-    /// `(P·M)×(P·M)` `ndarray`, block-ordered like
-    /// [`Self::coefficient_covariance`] (#1101). `None` when unavailable.
-    pub fn coefficient_influence(&self) -> Option<Array2<f64>> {
-        let d = self.p_per_class.checked_mul(self.n_active_classes)?;
-        let flat = self.coefficient_influence_flat.as_ref()?;
-        Array2::from_shape_vec((d, d), flat.clone()).ok()
+    /// The influence matrix `F = H⁻¹XᵀWX` ([`Self::coefficient_influence_flat`]).
+    pub fn coefficient_influence(&self) -> Result<Array2<f64>, EstimationError> {
+        self.joint_matrix("influence", &self.coefficient_influence_flat)
     }
 
     /// Posterior-mean class probabilities and their marginal standard
@@ -1174,7 +1157,7 @@ impl MultinomialSavedModel {
         let standard_error = match mode {
             InferenceCovarianceMode::Conditional => conditional,
             InferenceCovarianceMode::SmoothingCorrected => {
-                let correction = self.smoothing_correction().ok_or_else(|| {
+                let correction = self.smoothing_correction()?.ok_or_else(|| {
                     EstimationError::InvalidInput(
                         "multinomial predict: the smoothing-corrected covariance was requested \
                          but this fit retained no ρ-uncertainty correction (no outer ρ curvature, \
@@ -1394,11 +1377,9 @@ impl MultinomialSavedModel {
         let gradient = Array1::from_shape_fn(d, |i| scores[[i % p, i / p]]);
         let hessian = &information + &penalty;
         let working_moment = information.dot(&theta) + &gradient;
-        let influence = self.coefficient_influence();
+        let influence = self.coefficient_influence()?;
         let edf_over = |indices: &mut dyn Iterator<Item = usize>| {
-            influence
-                .as_ref()
-                .map(|f| indices.map(|i| f[[i, i]]).sum::<f64>())
+            indices.map(|i| influence[[i, i]]).sum::<f64>()
         };
         let test = |hessian: &Array2<f64>,
                     information: &Array2<f64>,
@@ -1538,9 +1519,7 @@ impl MultinomialSavedModel {
                 lambda_offset += n_lambda;
                 bits.push(format!("λ = [{}]", lambdas.join(", ")));
             }
-            if let Some(edf) = self.edf_per_class.as_ref().and_then(|edf| edf.get(a)) {
-                bits.push(format!("edf = {}", format_g(*edf, 4)));
-            }
+            bits.push(format!("edf = {}", format_g(self.edf_per_class[a], 4)));
             lines.push(format!(
                 "    class {:?} vs ref: {}",
                 self.class_levels[a],
@@ -1560,9 +1539,7 @@ impl MultinomialSavedModel {
                     MultinomialSmoothContrast::Joint => "(all classes)".to_string(),
                 };
                 let term: String = row.term_label.chars().take(14).collect();
-                let edf = row
-                    .edf
-                    .map_or_else(|| "-".to_string(), |edf| format_g(edf, 3));
+                let edf = format_g(row.edf, 3);
                 match &row.test {
                     Ok(test) => lines.push(format!(
                         "    {class:<20} {term:<14} {edf:>6} {:>7} {:>9} {:>9}",
@@ -1691,9 +1668,8 @@ pub struct MultinomialSmoothSignificance {
     pub contrast: MultinomialSmoothContrast,
     pub term_label: String,
     /// `tr(F)` over the tested coefficients, `F = H⁻¹XᵀWX` the fit's influence
-    /// matrix; `None` when the saved fit carries no influence matrix. Display
-    /// only: the test does not use it.
-    pub edf: Option<f64>,
+    /// matrix. Display only: the test does not use it.
+    pub edf: f64,
     /// The score test, or why this row has none.
     pub test: Result<SmoothTestResult, PValueUnavailable>,
 }
@@ -2701,11 +2677,6 @@ pub fn fit_penalized_multinomial_formula(
             }
         }
     }
-    // Flatten every (class, term) smoothing parameter in block-major order
-    // (class 0's terms, then class 1's, …). With per-term penalties each block
-    // now carries one λ per smooth term, so a single λ per class would discard
-    // the independent per-term selection that fixes #561. `lambdas_per_block`
-    // segments the flat vector by class so callers can recover per-term λ.
     let expected_joint = p_per_class.checked_mul(m).ok_or_else(|| {
         EstimationError::InvalidInput(
             "multinomial posterior covariance dimension overflowed usize".to_string(),
@@ -2730,206 +2701,53 @@ pub fn fit_penalized_multinomial_formula(
         n_penalty_components,
         expected_joint,
     )?;
-    // ── gam#1587/#561 joint-penalty reconstruction ───────────────────────────
-    // Under the #1587 centered-metric architecture every active class block
-    // leaves its per-block penalty list EMPTY — the entire fit's smoothing rides
-    // on a single full-width JOINT penalty `S_λ = Σ_t λ_t (M ⊗ S_t)` whose one
-    // shared `λ_t` per smooth component is selected by the outer REML loop and
-    // surfaced on `fit.artifacts.joint_log_lambdas`. So `fit.blocks[a].lambdas`
-    // is `[]`, the inference layer's per-block trace channel is empty, and the
-    // older per-block reporting (`lambdas_per_block = [0, 0]`, `edf_per_class =
-    // None`, …) collapsed (#561 reopen).
-    //
-    // Reconstruct the per-(class, component) λ and the influence-matrix EDF
-    // directly from the selected joint `λ_t` and the COUPLED penalty
-    // `S_λ = Σ_t λ_t (M ⊗ S_t)` (NOT a block-diagonal `Σ_t λ_{a,t} S_t`: the
-    // centered metric `M` couples classes off the block diagonal, so a
-    // block-diagonal `S_λ` would mis-state both the influence matrix and every
-    // trace). With `H⁻¹ = fit.covariance_conditional` now assembled WITH the
-    // joint penalty (the `compute_joint_covariance` fix), the influence matrix is
-    // exactly `F = I − H⁻¹ S_λ`, its per-class diagonal-block trace is the honest
-    // per-class EDF, and `Σ_a edf_a = tr(F) = edf_total`.
-    let joint_recon = fit.artifacts.joint_log_lambdas.as_ref().and_then(|jll| {
-        let n_components = n_penalty_components;
-        if n_components == 0 {
-            return None;
-        }
-        // `joint_specs` is the list `joint_penalty` was assembled from, so the
-        // influence matrix and the published operator cannot describe different
-        // penalties.
-        if jll.len() != joint_specs.len() || joint_specs.len() % n_components != 0 {
-            return None;
-        }
-        let specs_per_term = joint_specs.len() / n_components;
-        let hinv = fit
-            .covariance_conditional
-            .as_ref()
-            .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)?;
-        let lam: Vec<f64> = jll.iter().map(|&l| l.exp()).collect();
-        // Per-spec `H⁻¹ M_s` (full mp×mp), reused for both the joint influence
-        // matrix and the per-(class, component) trace decomposition.
-        let mut hinv_st: Vec<Array2<f64>> = Vec::with_capacity(joint_specs.len());
-        for spec in &joint_specs {
-            if spec.matrix.nrows() != expected_joint || spec.matrix.ncols() != expected_joint {
-                return None;
-            }
-            hinv_st.push(hinv.dot(&spec.matrix));
-        }
-        // F = I − H⁻¹ S_λ = I − Σ_s λ_s H⁻¹ M_s.
-        let mut f = Array2::<f64>::eye(expected_joint);
-        for (s, hs) in hinv_st.iter().enumerate() {
-            f.scaled_add(-lam[s], hs);
-        }
-        // Per-class diagonal-block trace of F (the honest per-class EDF), and
-        // the per-(class, component) penalty trace
-        // `tr_{a,t} = Σ_{c∈term t} λ_{t,c} · Σ_{i∈class a} (H⁻¹ M_{t,c})[i,i]`
-        // for the per-penalty EDF rollup.
-        let mut edf_per_class = Vec::with_capacity(m);
-        // class-major per-penalty EDF (class 0's components, then class 1's, …),
-        // aligned 1:1 with the flat per-(class, component) λ report below.
-        let mut edf_per_penalty = Vec::with_capacity(m * n_components);
-        for a in 0..m {
-            let base = a * p_per_class;
-            let mut class_trace = 0.0_f64;
-            for t in 0..n_components {
-                let mut tr_at = 0.0_f64;
-                for c in 0..specs_per_term {
-                    let s = t * specs_per_term + c;
-                    let mut tr = 0.0_f64;
-                    for i in 0..p_per_class {
-                        tr += hinv_st[s][[base + i, base + i]];
-                    }
-                    tr_at += lam[s] * tr;
-                }
-                class_trace += tr_at;
-                // A single component's per-class trace EDF `rank(S_t) − tr_{a,t}`,
-                // bounded by its local rank (≤ p_per_class). Derive rank(S_t)
-                // from the spec's MEASURED nullity (per-class spec: rank =
-                // m·p − nullspace_dim; shared centered spec: m·rank), so the
-                // reporting rank matches the pseudo-logdet rank exactly.
-                let spec0 = &joint_specs[t * specs_per_term];
-                let joint_rank = expected_joint - spec0.nullspace_dim;
-                let rank_t = if specs_per_term > 1 {
-                    joint_rank as f64
-                } else {
-                    (joint_rank as f64) / (m as f64)
-                };
-                edf_per_penalty.push((rank_t - tr_at).clamp(0.0, p_per_class as f64));
-            }
-            edf_per_class.push((p_per_class as f64 - class_trace).clamp(0.0, p_per_class as f64));
-        }
-        // Per-(class, component) λ report, class-major. Under the equivariant
-        // carrier the smoothing applied to active class `a`'s centered function
-        // for term `t` is its own `λ_{t,c=a}` (spec index `t·K + a`); under the
-        // K = 2 shared arm every class reports the one `λ_t`.
-        let mut lam_flat = Vec::with_capacity(m * n_components);
-        for a in 0..m {
-            for t in 0..n_components {
-                let s = if specs_per_term > 1 {
-                    t * specs_per_term + a
-                } else {
-                    t
-                };
-                lam_flat.push(lam[s]);
-            }
-        }
-        Some((f, edf_per_class, edf_per_penalty, n_components, lam_flat))
-    });
-
-    // Flatten every (class, component) smoothing parameter in class-major order.
-    // Under the equivariant joint-penalty architecture each active class `a`
-    // reports its own `λ_{t,a}` per term (the per-class centered penalties;
-    // the K = 2 degenerate arm replicates the shared `λ_t`), so the flat vector
-    // is class-major with `lambdas_per_block = [n_components; K-1]`. When the
-    // joint reconstruction is unavailable (legacy fixed-λ path or absent
-    // covariance) fall back to the raw — now empty — per-block λ lists.
-    let (lambdas_per_block, lambdas_flat): (Vec<usize>, Vec<f64>) = match joint_recon.as_ref() {
-        Some((_, _, _, n_components, lam_flat)) => {
-            let per_block = vec![*n_components; m];
-            (per_block, lam_flat.clone())
-        }
-        None => {
-            let per_block: Vec<usize> = fit.blocks.iter().map(|b| b.lambdas.len()).collect();
-            let flat: Vec<f64> = fit
-                .blocks
-                .iter()
-                .flat_map(|b| b.lambdas.iter().copied())
-                .collect();
-            (per_block, flat)
-        }
-    };
-    // Per-active-class effective degrees of freedom, length `K-1`, summing to
-    // the model `edf_total`. The REML inference block reports `edf_by_block` as
-    // ONE entry per *penalty block* (per (class, term, penalty)), each computed
-    // as `rank(S_kk) − tr(H⁻¹ λ_kk S_kk)`. That per-block sum OVER-COUNTS the
-    // model EDF whenever several penalties share one coefficient range — a
-    // double-penalty / te / ti / adaptive smooth has ≥2 penalty blocks over the
-    // same columns, so `Σ_kk rank(S_kk) > p` and `Σ_kk edf_by_block > edf_total`
-    // (the observed ~79 for a ~24-coefficient model). Handing that raw per-block
-    // vector out as the documented length-(K-1) per-class EDF is therefore both
-    // the wrong LENGTH (it is `Σ_a n_blocks_a`, not `K-1`) and an over-count.
-    //
-    // The honest per-class EDF is the influence-matrix trace over each class's
-    // coefficient block. Classes occupy DISJOINT `p_per_class`-wide coefficient
-    // ranges, and the per-block traces `tr_kk = tr(H⁻¹ λ_kk S_kk)` are additive
-    // (no rank double-counting), so class `a`'s EDF is
-    // `p_per_class − Σ_{kk ∈ class a} tr_kk`, and `Σ_a edf_a = m·p_per_class −
-    // Σ_kk tr_kk = p − Σ tr_kk = edf_total` exactly. Segment the block-major
-    // `penalty_block_trace` by `lambdas_per_block` (the same per-class λ-count
-    // segmentation `lambdas_flat` uses). Fall back to `None` when the trace
-    // channel is unavailable or mis-shaped (legacy fixed-λ path), exactly as the
-    // raw `edf_by_block` map did before.
-    let edf_per_class = joint_recon
+    // The smoothing couples the classes (#1587): it is one joint penalty
+    // `S_λ = Σ_s λ_s M_s`, the terms' specs one after the other, each term with
+    // one spec per class or, for two classes, one for both. The influence matrix
+    // is `F = I − H⁻¹S_λ` with the covariance of the fit for `H⁻¹`, and its trace
+    // over a class's coefficients is the class's degrees of freedom.
+    let covariance = fit
+        .covariance_conditional
         .as_ref()
-        .map(|(_, epc, _, _, _)| epc.clone())
-        .or_else(|| {
-            // Legacy per-block trace path (fixed-λ / pre-#1587 fits whose
-            // smoothing is still carried per block). Segment the block-major
-            // `penalty_block_trace` by `lambdas_per_block`, exactly as before.
-            fit.inference.as_ref().and_then(|info| {
-                let traces = &info.penalty_block_trace;
-                if traces.len() != lambdas_per_block.iter().sum::<usize>() {
-                    return None;
-                }
-                let mut per_class = Vec::with_capacity(m);
-                let mut cursor = 0usize;
-                for &n_blocks in &lambdas_per_block {
-                    let class_trace: f64 = traces[cursor..cursor + n_blocks].iter().sum();
-                    per_class
-                        .push((p_per_class as f64 - class_trace).clamp(0.0, p_per_class as f64));
-                    cursor += n_blocks;
-                }
-                Some(per_class)
-            })
-        });
-    // Per-PENALTY EDF: the inference layer's `edf_by_block` is already the
-    // clamped per-penalty-block trace EDF `rank(S_k) − λ_k·tr(H⁻¹ S_k)`, one
-    // entry per smoothing parameter and block-major aligned 1:1 with the flat
-    // `lambdas`. Surface it verbatim (guarding only on the length contract) so
-    // consumers can inspect per-(class, term, penalty) collapse onto the null
-    // space — a signal the per-class EDF SUM hides. This is NOT a per-class
-    // total: with double-penalty smooths `Σ_k rank(S_k) > p_per_class`, so the
-    // entries deliberately need not sum to the model EDF (the per-class field
-    // carries that contract instead).
-    let edf_per_penalty = joint_recon
-        .as_ref()
-        .map(|(_, _, epp, _, _)| epp.clone())
-        .or_else(|| {
-            // Legacy per-block path: the inference layer's `edf_by_block` is
-            // already the clamped per-penalty-block trace EDF, aligned 1:1 with
-            // the flat `lambdas`.
-            fit.inference.as_ref().and_then(|info| {
-                if info.edf_by_block.len() != lambdas_flat.len() {
-                    return None;
-                }
-                Some(
-                    info.edf_by_block
-                        .iter()
-                        .map(|&e| e.max(0.0))
-                        .collect::<Vec<f64>>(),
-                )
-            })
-        });
+        .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
+        .ok_or_else(|| {
+            EstimationError::InvalidInput(format!(
+                "multinomial REML converged without the required {expected_joint}x{expected_joint} joint posterior covariance"
+            ))
+        })?;
+    let selected: Vec<f64> =
+        fit.artifacts.joint_log_lambdas.iter().flatten().map(|value| value.exp()).collect();
+    let shrinkage: Vec<Array2<f64>> =
+        joint_specs.iter().map(|spec| covariance.dot(&spec.matrix)).collect();
+    let mut influence = Array2::<f64>::eye(expected_joint);
+    for (&lambda, shrunk) in selected.iter().zip(&shrinkage) {
+        influence.scaled_add(-lambda, shrunk);
+    }
+    let mut lambdas = Vec::with_capacity(m * n_penalty_components);
+    let mut edf_per_penalty = Vec::with_capacity(m * n_penalty_components);
+    let mut edf_per_class = Vec::with_capacity(m);
+    let range = |edf: f64| edf.clamp(0.0, p_per_class as f64);
+    for a in 0..m {
+        let mut of_class = 0.0;
+        for t in 0..n_penalty_components {
+            let per_term = joint_specs.len() / n_penalty_components;
+            let mut of_term = 0.0;
+            for s in t * per_term..(t + 1) * per_term {
+                let own = (a * p_per_class..(a + 1) * p_per_class).map(|i| shrinkage[s][[i, i]]);
+                of_term += selected[s] * own.sum::<f64>();
+            }
+            of_class += of_term;
+            // The rank comes from the nullity the spec measured, so it is that of
+            // the penalty's log-determinant. One spec for both classes has the
+            // term's rank in each.
+            let first = &joint_specs[t * per_term];
+            let copies = if per_term > 1 { 1 } else { m };
+            let rank = (expected_joint - first.nullspace_dim) as f64 / copies as f64;
+            edf_per_penalty.push(range(rank - of_term));
+            lambdas.push(selected[t * per_term + if per_term > 1 { a } else { 0 }]);
+        }
+        edf_per_class.push(range(p_per_class as f64 - of_class));
+    }
     let coefficients_flat: Vec<f64> = coefficients_active.iter().copied().collect();
 
     // #1101: surface the joint Laplace posterior covariance `H⁻¹` (block-ordered
@@ -2988,16 +2806,7 @@ pub fn fit_penalized_multinomial_formula(
         let raw = a_joint.dot(matrix_std).dot(&a_joint.t());
         raw.iter().copied().collect::<Vec<f64>>()
     };
-    let coefficient_covariance_flat = fit
-        .covariance_conditional
-        .as_ref()
-        .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
-        .map(|cov_std| to_raw_units(cov_std))
-        .ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "multinomial REML converged without the required {expected_joint}x{expected_joint} joint posterior covariance"
-            ))
-        })?;
+    let coefficient_covariance_flat = to_raw_units(covariance);
     // gam#2612: the same fit already computed the first-order ρ-uncertainty
     // correction `C = J·Var(ρ̂)·Jᵀ` (#2346) and published it on the inference
     // block; every other family in the library carries it onto its predict
@@ -3013,56 +2822,6 @@ pub fn fit_penalized_multinomial_formula(
             .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
             .map(|c| to_raw_units(c))
     });
-    // The influence matrix `F = H⁻¹ X'WX = H⁻¹(H − S_λ) = I − H⁻¹ S_λ`. The
-    // exact-Newton multinomial blocks carry no IRLS pseudo-data, so the generic
-    // inference path does not export `coefficient_influence`; reconstruct it
-    // exactly here. Under the #1587 joint-penalty architecture the penalty is the
-    // COUPLED centered metric `S_λ = Σ_t λ_t (M ⊗ S_t)` (off the class-block
-    // diagonal), already assembled in `joint_recon` above, so reuse that exact
-    // `F`. Only fall back to the legacy block-diagonal `Σ_t λ_{a,t} S_t`
-    // reconstruction when the joint reconstruction is unavailable (pre-#1587
-    // per-block fits whose class blocks still carry their own penalties).
-    let coefficient_influence_flat = match joint_recon.as_ref() {
-        Some((f, _, _, _, _)) => Some(f.iter().copied().collect::<Vec<f64>>()),
-        None => fit
-            .covariance_conditional
-            .as_ref()
-            .filter(|c| c.nrows() == expected_joint && c.ncols() == expected_joint)
-            .and_then(|hinv| {
-                if fit.blocks.len() != m {
-                    return None;
-                }
-                // Joint S_λ (block-diagonal across active classes).
-                let mut s_lambda = Array2::<f64>::zeros((expected_joint, expected_joint));
-                for (a, block) in fit.blocks.iter().enumerate() {
-                    if block.lambdas.len() != penalties_arc.len() {
-                        return None;
-                    }
-                    let base = a * p_per_class;
-                    for (t, pen) in penalties_arc.iter().enumerate() {
-                        let lam = block.lambdas[t];
-                        if lam == 0.0 {
-                            continue;
-                        }
-                        let dense = pen.to_dense();
-                        if dense.nrows() != p_per_class || dense.ncols() != p_per_class {
-                            return None;
-                        }
-                        for i in 0..p_per_class {
-                            for j in 0..p_per_class {
-                                s_lambda[[base + i, base + j]] += lam * dense[[i, j]];
-                            }
-                        }
-                    }
-                }
-                // F = I − H⁻¹ S_λ.
-                let hinv_s = hinv.dot(&s_lambda);
-                let mut f = Array2::<f64>::eye(expected_joint);
-                f -= &hinv_s;
-                Some(f.iter().copied().collect::<Vec<f64>>())
-            }),
-    };
-
     // Per-(smooth term) coefficient span within a single class block, deduped by
     // col_range: the #561 double-penalty migration emits two penalty blocks per
     // term sharing one col_range, and both are the term's structural penalties,
@@ -3123,9 +2882,7 @@ pub fn fit_penalized_multinomial_formula(
     // log-likelihood the rho-prior driver already computed (issue #348):
     // MultinomialFamily::evaluate sets FamilyEvaluation.log_likelihood =
     // log_lik(η, y) with no penalty term, and that value flows unchanged into
-    // UnifiedFitResult.log_likelihood. This reproduces the legacy fixed-λ
-    // path's `deviance = -2 · log_lik` contract bit-for-bit, so the previous
-    // row-by-row η = Xβ rebuild and softmax recompute were pure dead work.
+    // UnifiedFitResult.log_likelihood.
     let deviance = -2.0 * fit.log_likelihood;
 
     // #2612: the training frame and the penalty operator the posterior-mean
@@ -3157,8 +2914,8 @@ pub fn fit_penalized_multinomial_formula(
         n_active_classes: m,
         training_schema: data.schema.clone(),
         training_table_kind: config.training_table_kind.clone(),
-        lambdas: lambdas_flat,
-        lambdas_per_block,
+        lambdas,
+        lambdas_per_block: vec![n_penalty_components; m],
         iterations: fit.inner_cycles,
         separation_evidence,
         penalized_neg_log_likelihood: -fit.log_likelihood + 0.5 * fit.stable_penalty_term,
@@ -3167,7 +2924,7 @@ pub fn fit_penalized_multinomial_formula(
         edf_per_penalty,
         coefficient_covariance_flat,
         smoothing_correction_flat,
-        coefficient_influence_flat,
+        coefficient_influence_flat: influence.iter().copied().collect(),
         smooth_term_spans,
         training_design_flat,
         training_rows,
