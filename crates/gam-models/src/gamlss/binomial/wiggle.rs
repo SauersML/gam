@@ -131,7 +131,7 @@ impl channel_rows::ChannelRow<6> for BinomialLsWiggleRow {
 
 /// One row of the expected information, in the place of the loss's Hessian.
 #[derive(Clone, Copy)]
-struct BinomialLsWiggleInformationRow {
+pub(super) struct BinomialLsWiggleInformationRow {
     eta_t: f64,
     eta_ls: f64,
     inv_sigma: f64,
