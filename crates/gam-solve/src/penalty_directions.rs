@@ -143,8 +143,8 @@ mod tests {
             let angle = std::f64::consts::PI * at as f64 * (row as f64 + 0.5) / size as f64;
             angle.cos() * (if at == 0 { 1.0_f64 } else { 2.0 } / size as f64).sqrt()
         });
-        let curvatures = [40.0, 3.0, 0.5, 0.0, 0.2];
-        let held = [[0.0, 1.0, 0.3, 2.0, 0.7], [0.0, 0.0, 0.8, 0.1, 1.1]];
+        let curvatures = [40.0_f64, 3.0, 0.5, 0.0, 0.2];
+        let held = [[0.0_f64, 1.0, 0.3, 2.0, 0.7], [0.0, 0.0, 0.8, 0.1, 1.1]];
         let gram = (&axes * &Array1::from(curvatures.to_vec())).dot(&axes.t());
         let penalties = held.map(|held| {
             let own: Vec<usize> = (0..size).filter(|&at| held[at] > 0.0).collect();
@@ -153,7 +153,7 @@ mod tests {
             CanonicalPenalty::from_dense_root(root, size)
         });
         let [first, second] = held;
-        for strength in [1e-9, 1.0, 1e6, 1e14] {
+        for strength in [1e-9_f64, 1.0, 1e6, 1e14] {
             let strengths = Array1::from(vec![strength, 1.0]);
             let lengths = Array1::from_shape_fn(size, |at| {
                 (curvatures[at] + second[at] + strength * first[at]).sqrt().recip()
