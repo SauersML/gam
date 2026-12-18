@@ -3967,6 +3967,49 @@ fn push_dense_taylor_schedule_body(source: &mut String, schedule: &DenseTaylorSc
     push_preludes(source, &schedule.result_preludes, "    ");
 }
 
+/// How many scalars one declaration in a long run of definitions names.
+const NAMES_PER_SCOPE: usize = 64;
+
+/// `(mut name, name, value;)` of a line that defines one scalar.
+fn scalar_definition(line: &str) -> Option<(&str, &str, &str)> {
+    let (pattern, value) = line.trim_start().strip_prefix("let ")?.split_once(": f64 = ")?;
+    value.ends_with(';').then(|| (pattern, pattern.trim_start_matches("mut "), value))
+}
+
+/// The body `source` of the lowering `what`.
+///
+/// Every `let` opens a scope inside the one before it, and the compiler walks nested scopes
+/// recursively when it writes debug information. The higher orders of a row with 27 primaries have
+/// so many of them that its stack ran over. So a long run of definitions declares its names
+/// [`NAMES_PER_SCOPE`] at a time, in one scope, and assigns them below.
+fn generated_block(source: &str, what: &str) -> Result<syn::Block> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut grouped = String::with_capacity(source.len());
+    let mut at = 0;
+    while at < lines.len() {
+        let run = lines[at..].iter().take(NAMES_PER_SCOPE).map_while(|line| scalar_definition(line));
+        let run: Vec<_> = run.collect();
+        if run.len() < NAMES_PER_SCOPE {
+            grouped.push_str(lines[at]);
+            grouped.push('\n');
+            at += 1;
+            continue;
+        }
+        let patterns: Vec<&str> = run.iter().map(|&(pattern, _, _)| pattern).collect();
+        grouped.push_str(&format!("let [{}]: [f64; {NAMES_PER_SCOPE}];\n", patterns.join(", ")));
+        for (_, name, value) in &run {
+            grouped.push_str(&format!("{name} = {value}\n"));
+        }
+        at += run.len();
+    }
+    syn::parse_str(&grouped).map_err(|error| {
+        syn::Error::new(
+            error.span(),
+            format!("failed to parse generated Rust {what} row program: {error}\n{grouped}"),
+        )
+    })
+}
+
 /// Third-order Faà di Bruno component. Repeated partitions are combined before
 /// emission, so both dense and directional lowerings use the same algebra.
 fn root_third_component(
@@ -4058,14 +4101,7 @@ fn rust_dense_taylor_body(
             }
             source.push_str("    ];\n    [[derivative[0], derivative[1]], [derivative[1], derivative[2]]]\n");
             source.push_str("}\n");
-            return syn::parse_str(&source).map_err(|error| {
-                syn::Error::new(
-                    error.span(),
-                    format!(
-                        "failed to parse generated Rust dense root-compose third-order row program: {error}\n{source}"
-                    ),
-                )
-            });
+            return generated_block(&source, "dense root-compose third-order");
         }
     }
     if dimension == 2 {
@@ -4125,14 +4161,7 @@ fn rust_dense_taylor_body(
     }
     source.push_str("}\n");
     let order = if fourth { "fourth" } else { "third" };
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!(
-                "failed to parse generated Rust dense {order}-order row program: {error}\n{source}"
-            ),
-        )
-    })
+    generated_block(&source, &format!("dense {order}-order"))
 }
 
 fn rust_dense_taylor_uncontracted_body(
@@ -4173,14 +4202,7 @@ fn rust_dense_taylor_uncontracted_body(
              \x20       [[derivative[1], derivative[2]], [derivative[2], derivative[3]]],\n\
              \x20   ]\n}\n"
         );
-        return syn::parse_str(&source).map_err(|error| {
-            syn::Error::new(
-                error.span(),
-                format!(
-                    "failed to parse generated Rust root-compose uncontracted order-3 row program: {error}\n{source}"
-                ),
-            )
-        });
+        return generated_block(&source, "root-compose uncontracted order-3");
     }
     push_dense_taylor_derivative_array(&mut source, "derivative", &schedule.result, order);
     if order == 3 {
@@ -4212,14 +4234,7 @@ fn rust_dense_taylor_uncontracted_body(
              }\n",
         );
     }
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!(
-                "failed to parse generated Rust uncontracted order-{order} row program: {error}\n{source}"
-            ),
-        )
-    })
+    generated_block(&source, &format!("uncontracted order-{order}"))
 }
 
 fn rust_directional_body(
@@ -4314,14 +4329,7 @@ fn rust_directional_body(
         DirectionalOrder::Fourth => "fourth",
         DirectionalOrder::Fifth => "fifth",
     };
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!(
-                "failed to parse generated Rust {order_name}-order contracted row program: {error}\n{source}"
-            ),
-        )
-    })
+    generated_block(&source, &format!("{order_name}-order contracted"))
 }
 
 fn rust_order2_body(
@@ -4523,12 +4531,7 @@ fn rust_order2_body(
         .split_once('\n')
         .expect("the order-2 body opens with a brace");
     let source = format!("{open}\n{}", schedule_direct_lowering(body));
-    syn::parse_str(&source).map_err(|error| {
-        syn::Error::new(
-            error.span(),
-            format!("failed to parse generated Rust order-2 row program: {error}\n{source}"),
-        )
-    })
+    generated_block(&source, "order-2")
 }
 
 pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
@@ -5038,6 +5041,23 @@ mod tests {
         match syn::parse2::<Input>(input) {
             Ok(_) => panic!("row program unexpectedly parsed"),
             Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_definitions_opens_few_scopes() {
+        let chain = |index: usize| {
+            let mutable = if index == 70 { "mut " } else { "" };
+            format!("    let {mutable}x{}: f64 = 2.0 * x{index};\n", index + 1)
+        };
+        let source = format!("{{\n{}    x200\n}}\n", (0..200).map(chain).collect::<String>());
+        let block = generated_block(&source, "test").expect("the grouped body parses");
+        let locals = block.stmts.iter().filter(|statement| matches!(statement, syn::Stmt::Local(_)));
+        assert_eq!(locals.count(), 200 / NAMES_PER_SCOPE + 200 % NAMES_PER_SCOPE);
+        assert_eq!(block.stmts.len(), 200 + 200 / NAMES_PER_SCOPE + 1);
+        let text = quote!(#block).to_string();
+        for part in ["let [x1 , x2 ,", "x64] : [f64 ; 64] ; x1 = 2.0 * x0 ; x2 = 2.0 * x1 ;", "mut x71 ,"] {
+            assert!(text.contains(part), "{part} is missing in {text}");
         }
     }
 
