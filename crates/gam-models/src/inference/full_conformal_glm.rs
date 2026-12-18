@@ -515,8 +515,6 @@ pub struct GlmFullConformalSet {
     /// families each piece is a run of consecutive integers `lo..=hi`.
     pub intervals: Vec<ConformalInterval>,
     pub alpha: f64,
-    /// `n + 1`.
-    pub n_augmented: usize,
     /// The validated fitting-map certificate for this inversion.
     pub certificate: ConformalCertificate,
 }
@@ -906,7 +904,6 @@ impl GlmFullConformalSubstrate {
         Ok(GlmFullConformalSet {
             intervals,
             alpha,
-            n_augmented: self.n() + 1,
             certificate: self.certificate,
         })
     }

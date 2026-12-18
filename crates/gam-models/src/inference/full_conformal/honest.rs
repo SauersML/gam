@@ -210,8 +210,6 @@ impl ConformalCertificate {
 pub struct HonestConformalCost {
     /// Cholesky factorizations of a `p × p` normal matrix.
     pub factorizations: usize,
-    /// Symmetric `p × p` eigendecompositions.
-    pub eigendecompositions: usize,
     /// Cold REML refits run through the outer engine.
     pub extra_refits: usize,
     /// Candidate-response cells the bound examined.
@@ -1681,7 +1679,6 @@ pub fn honest_full_conformal_with_uniform(
 
     let mut cost = HonestConformalCost {
         factorizations: 1,
-        eigendecompositions: 2,
         ..HonestConformalCost::default()
     };
     let basis = match Basis::build(x, y, s_lambda, x_star)? {
@@ -1710,7 +1707,6 @@ pub fn honest_full_conformal_with_uniform(
         set: FullConformalSet {
             intervals,
             alpha,
-            n_augmented: n + 1,
         },
         certificate: ConformalCertificate::HonestRefit,
         cost,

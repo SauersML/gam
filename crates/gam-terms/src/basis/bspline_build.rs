@@ -451,11 +451,10 @@ pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBl
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("penalty matrix must be square when analyzing penalty");
     }
-    let (sym_penalty, eigenvalues, eigenvectors) = spectral_summary(penalty)?;
+    let (_, eigenvalues, eigenvectors) = spectral_summary(penalty)?;
     let (rank, nullity, negative_dim) = split_spectrum(&eigenvalues);
     Ok(CanonicalPenaltyBlock {
         rank_tol: spectral_tolerance(&eigenvalues),
-        sym_penalty,
         eigenvalues,
         eigenvectors,
         rank,
