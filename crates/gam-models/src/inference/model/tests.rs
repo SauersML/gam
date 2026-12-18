@@ -726,7 +726,7 @@ fn a_saved_model_is_one_envelope_holding_the_fit_once_3350() {
 /// so a restored model predicts through the standardized link it was fitted with.
 #[test]
 fn a_beta_logistic_model_round_trips_its_standardized_link_2902() {
-    let state = BetaLogisticState { epsilon: 0.1, log_delta: -0.2 };
+    let state = BetaLogisticState::at(0.1, -0.2);
     let mut payload = standard_binomial_payload();
     payload.family_state = FittedFamily::Standard {
         likelihood: LikelihoodSpec::new(
@@ -746,7 +746,7 @@ fn a_beta_logistic_model_round_trips_its_standardized_link_2902() {
         .saved_beta_logistic_state()
         .expect("restored link state")
         .expect("the restored model carries a beta-logistic state");
-    let bits = |state: BetaLogisticState| [state.epsilon, state.log_delta].map(f64::to_bits);
+    let bits = |state: BetaLogisticState| [state.epsilon(), state.log_delta()].map(f64::to_bits);
     assert_eq!(bits(saved), bits(state));
     let coefficients = |model: &FittedModel| {
         model.payload().fit_result.as_ref().expect("saved fit").beta.mapv(f64::to_bits)
