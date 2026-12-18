@@ -1473,7 +1473,8 @@ fn check_eigen_input(a: ndarray::ArrayView2<'_, f64>) -> Result<(), FaerLinalgEr
     Ok(())
 }
 
-/// A solver's result, or an error where it panicked, failed or gave back numbers that are not finite.
+/// A solver's result, or an error where it panicked, failed or gave back numbers that are not
+/// finite.
 fn check_eigen_output<T>(
     solve: impl FnOnce() -> Result<T, solvers::EvdError>,
     finite: impl FnOnce(&T) -> bool,

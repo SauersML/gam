@@ -63,8 +63,8 @@ fn penalized_hessian_times_influence_equals_weighted_gram() {
 #[test]
 fn nearly_dependent_columns_keep_their_degrees_of_freedom() {
     init_parallelism();
-    for rows in [300, 5_000] {
-        let [x, y] = noisy_curve(rows, 5, 0.3, |x| (TAU * x).sin());
+    for rows in [300, 20_000] {
+        let [x, y] = noisy_curve(rows, 5, 0.3, |x| (6.0 * x).sin());
         let data = dataset(&[("x", &x), ("y", &y)]);
         let fit = fit_standard("y ~ matern(x)", &data, &config("gaussian")).fit;
         let influence = fit.coefficient_influence().expect("an influence");

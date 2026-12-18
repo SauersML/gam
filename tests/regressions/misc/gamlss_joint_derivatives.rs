@@ -2,7 +2,6 @@
 //! log-likelihood, also between the predictors and away from the maximum. Expected instead of
 //! observed curvature smooths `log σ` too much (#1561).
 
-use gam::ResourcePolicy;
 use gam::custom_family::{BlockWorkingSet, CustomFamily, ParameterBlockSpec, ParameterBlockState};
 use gam::families::gamlss::{BinomialLocationScaleFamily, GaussianLocationScaleFamily};
 use gam::families::sigma_link::gaussian_resolution_sigma_floor;
@@ -17,7 +16,6 @@ fn the_joint_derivatives_are_those_of_the_likelihood() {
     let designs = [&x, &z];
     let (y, binary) = (array![0.5, -0.1, 0.8, 1.6, -0.4], array![1.0, 0.0, 1.0, 0.0, 1.0]);
     let weights = Array1::ones(5);
-    let policy = ResourcePolicy::default_library;
     let design = |x: &Array2<f64>| Some(DesignMatrix::from(x.clone()));
     let gaussian = GaussianLocationScaleFamily {
         sigma_floor: gaussian_resolution_sigma_floor(y.view(), weights.view()).expect("a floor"),
@@ -25,7 +23,6 @@ fn the_joint_derivatives_are_those_of_the_likelihood() {
         weights: weights.clone(),
         mu_design: design(&x),
         log_sigma_design: design(&z),
-        policy: policy(),
         cached_row_scalars: std::sync::RwLock::new(None),
     };
     let binomial = BinomialLocationScaleFamily {
@@ -34,7 +31,6 @@ fn the_joint_derivatives_are_those_of_the_likelihood() {
         link_kind: InverseLink::Standard(StandardLink::Logit),
         threshold_design: design(&x),
         log_sigma_design: design(&z),
-        policy: policy(),
         jeffreys_armed: false,
     };
     let families: [(&str, &dyn CustomFamily, [f64; 2]); 2] = [

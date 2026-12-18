@@ -978,7 +978,6 @@ mod post_update_roundoff_floor_symmetry_2722_tests {
             wiggle_degree: None,
             location_log_time: None,
             entry_active: Arc::from(vec![true; 3]),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
             baseline_theta_tangents: None,
         }

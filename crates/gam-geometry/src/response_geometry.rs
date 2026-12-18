@@ -2,9 +2,9 @@
 //! the base point its tangent chart sits at, the maps between the two, and an orthonormal
 //! basis of the tangent space there ([`TangentFrame`]).
 //!
-//! The sphere and the simplex have their own maps and means in their own modules. The other
-//! geometries ([`ResponseManifold`]) share one Riemannian Fréchet mean, a safeguarded
-//! Karcher iteration, and take their maps from [`RiemannianManifold`].
+//! The sphere and the simplex have means of their own in their modules. The geometries of
+//! [`ResponseManifold`] share one Riemannian Fréchet mean, a safeguarded Karcher iteration.
+//! All but the simplex take their maps from [`RiemannianManifold`].
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use opt::{BacktrackConfig, backtracking_line_search, constants};
@@ -16,8 +16,8 @@ use crate::{
     GeometryError, GeometryResult, GrassmannManifold, SpdManifold, SphereManifold, StiefelManifold,
 };
 
-/// A curved response geometry with its shape, which fixes the column count of the `values`
-/// matrix the caller supplies.
+/// A response manifold whose base point is a Karcher mean, with its shape, which fixes the column
+/// count of the `values` matrix the caller supplies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResponseManifold {
     /// Symmetric positive-definite `n×n` matrices, flattened row-major to `n²` coordinates.
@@ -29,10 +29,6 @@ pub enum ResponseManifold {
     Stiefel { k: usize, n: usize },
     /// The Poincaré ball of dimension `d` with curvature `κ < 0`.
     Poincare { dim: usize, curvature: f64 },
-    /// The constant-curvature manifold `M_κ` of dimension `d` for any finite `κ`: spherical for
-    /// `κ > 0`, flat for `κ = 0` (Euclidean up to scale), hyperbolic for `κ < 0`. Fits that
-    /// estimate the curvature optimize `κ̂` over all of ℝ here (#1104).
-    ConstantCurvature { dim: usize, kappa: f64 },
 }
 
 impl ResponseManifold {
@@ -41,7 +37,7 @@ impl ResponseManifold {
         match self {
             Self::Spd { n } => n * n,
             Self::Grassmann { k, n } | Self::Stiefel { k, n } => n * k,
-            Self::Poincare { dim, .. } | Self::ConstantCurvature { dim, .. } => *dim,
+            Self::Poincare { dim, .. } => *dim,
         }
     }
 
@@ -50,8 +46,7 @@ impl ResponseManifold {
     /// convex everywhere.
     ///
     /// The radii are the strong-convexity bound `½ min(inj_lower, π/(2√K_max))` for each canonical
-    /// metric: `K_max = 1` for `k = 1`, `2` for Grassmann, `5/4` for canonical Stiefel, and `κ` for
-    /// a spherical constant-curvature response.
+    /// metric: `K_max = 1` for `k = 1`, `2` for Grassmann and `5/4` for canonical Stiefel.
     fn frechet_uniqueness_radius(&self) -> Option<f64> {
         match self {
             Self::Spd { .. } | Self::Poincare { .. } => None,
@@ -60,10 +55,6 @@ impl ResponseManifold {
             }
             Self::Grassmann { .. } => Some(std::f64::consts::PI / (4.0 * 2.0_f64.sqrt())),
             Self::Stiefel { .. } => Some(std::f64::consts::PI / (2.0 * 5.0_f64.sqrt())),
-            Self::ConstantCurvature { kappa, .. } if *kappa > 0.0 => {
-                Some(std::f64::consts::PI / (4.0 * kappa.sqrt()))
-            }
-            Self::ConstantCurvature { .. } => None,
         }
     }
 
@@ -73,47 +64,7 @@ impl ResponseManifold {
             Self::Grassmann { k, n } => Box::new(GrassmannManifold::new(k, n)?),
             Self::Stiefel { k, n } => Box::new(StiefelManifold::new(k, n)?),
             Self::Poincare { dim, curvature } => Box::new(ConstantCurvature::new(dim, curvature)),
-            Self::ConstantCurvature { dim, kappa } => Box::new(ConstantCurvature::new(dim, kappa)),
         })
-    }
-
-    /// `log_base(value)` in flat ambient coordinates.
-    fn log_point(
-        &self,
-        base: ArrayView1<'_, f64>,
-        value: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        match self {
-            // The chart has its origin at the base point: log_0(value − base). There the Möbius
-            // denominator is 1, so the off-origin antipodal singularity for κ > 0 cannot meet
-            // ordinary sphere-patch data (#2351). The curvature criterion scores the same centred
-            // coordinates.
-            Self::ConstantCurvature { dim, kappa } => {
-                let chart = ConstantCurvature::new(*dim, *kappa);
-                let origin = Array1::<f64>::zeros(*dim);
-                let centred = &value.to_owned() - &base;
-                chart.log_map(origin.view(), centred.view())
-            }
-            _ => self.riemannian()?.log_map(base, value),
-        }
-    }
-
-    /// `exp_base(tangent)` in flat ambient coordinates.
-    fn exp_point(
-        &self,
-        base: ArrayView1<'_, f64>,
-        tangent: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
-        match self {
-            // The inverse of the centred logarithm: exp_0(tangent) + base (#2351).
-            Self::ConstantCurvature { dim, kappa } => {
-                let chart = ConstantCurvature::new(*dim, *kappa);
-                let origin = Array1::<f64>::zeros(*dim);
-                let centred = chart.exp_map(origin.view(), tangent)?;
-                Ok(centred + &base)
-            }
-            _ => self.riemannian()?.exp_map(base, tangent),
-        }
     }
 
     /// Squared metric norm `‖v‖²_base` of a tangent at `base`.
@@ -138,21 +89,20 @@ impl ResponseManifold {
         at: &KarcherBase,
     ) -> GeometryResult<f64> {
         use gam_linalg::roundoff::accumulation_growth;
-        // A conformal metric `λ²I` with `λ = 2/g` and the chart gauge `g = 1 +
-        // κ‖p‖²`: `‖p‖²` is a `d`-term inner product and `κ·‖p‖²` and the sum
-        // round twice more, so `g` errs by `γ_{d+2}(1 + |κ|‖p‖²)` and `λ`
-        // relatively by that over `g`, plus its quotient. `λ²·Σv²` (a sum of
-        // squares) and its two products carry `γ_{d+2}` relative.
-        let conformal = |kappa: f64| {
-            let base_sq = base.dot(&base);
-            let gauge = 1.0 + kappa * base_sq;
-            let lambda_relative =
-                accumulation_growth(base.len() + 2) * (1.0 + kappa.abs() * base_sq) / gauge;
-            (2.0 * lambda_relative + accumulation_growth(base.len() + 4)) * sq_norm
-        };
         let band = match self {
-            Self::Poincare { curvature, .. } => conformal(*curvature),
-            Self::ConstantCurvature { kappa, .. } => conformal(*kappa),
+            Self::Poincare { curvature, .. } => {
+                // A conformal metric `λ²I` with `λ = 2/g` and the chart gauge `g = 1 + κ‖p‖²`:
+                // `‖p‖²` is a `d`-term inner product and `κ·‖p‖²` and the sum round twice more,
+                // so `g` errs by `γ_{d+2}(1 + |κ|‖p‖²)` and `λ` relatively by that over `g`, plus
+                // its quotient. `λ²·Σv²` (a sum of squares) and its two products carry `γ_{d+2}`
+                // relative.
+                let base_sq = base.dot(&base);
+                let gauge = 1.0 + curvature * base_sq;
+                let lambda_relative = accumulation_growth(base.len() + 2)
+                    * (1.0 + curvature.abs() * base_sq)
+                    / gauge;
+                (2.0 * lambda_relative + accumulation_growth(base.len() + 4)) * sq_norm
+            }
             // The embedded metric returns `v` itself, so only `v·v`, a sum of
             // `nk` squares, rounds.
             Self::Grassmann { .. } | Self::Stiefel { k: 1, .. } => {
@@ -242,8 +192,8 @@ impl ResponseManifold {
                     distortion,
                 })
             }
-            // Conformal metrics scale every coordinate alike.
-            Self::Poincare { .. } | Self::ConstantCurvature { .. } => Ok(KarcherBase {
+            // A conformal metric scales every coordinate alike.
+            Self::Poincare { .. } => Ok(KarcherBase {
                 defect: 0.0,
                 distortion: 1.0,
             }),
@@ -358,21 +308,6 @@ impl ResponseManifold {
                 (span / root + 2.0 * distance) * gauges
                     + accumulation_growth(dim + 6) * distance * (1.0 + direction)
             }
-            Self::ConstantCurvature { dim, kappa } => {
-                // The centred chart takes `ℓ = T(κr²)·(x − p)` with `r = ‖x − p‖`,
-                // measured by the conformal factor `λ_p`: the difference rounds by
-                // `γ₁(‖x‖ + ‖p‖)`, `κr²` by `γ_{d+1}|κ|r²`, which `T` turns into
-                // `|T′|·γ_{d+1}|κ|r²`, and `T` itself and the product add `γ₄T`.
-                let centred = &value.to_owned() - &base;
-                let r_sq = centred.dot(&centred);
-                let w = kappa * r_sq;
-                let [t, t_prime, _] = crate::manifolds::constant_curvature::t_stacks3(w);
-                let lambda = ConstantCurvature::new(*dim, *kappa).conformal_factor(base)?;
-                let magnitude = crate::manifold::norm(base) + crate::manifold::norm(value);
-                lambda
-                    * accumulation_growth(dim + 6)
-                    * (t.abs() * magnitude + r_sq.sqrt() * (t.abs() + (w * t_prime).abs()))
-            }
         };
         if !band.is_finite() {
             return Err(GeometryError::Singular(
@@ -407,6 +342,14 @@ pub enum ResponseGeometry {
     /// Compositions of positive parts in Aitchison geometry, with their centred log-ratios
     /// as tangent coordinates.
     Simplex { columns: usize },
+    /// Space of constant curvature: spherical above zero, Euclidean up to scale at zero and
+    /// hyperbolic below it. A fit that estimates the curvature searches all of ℝ here (#1104).
+    ///
+    /// Its chart has the origin at the base point, so it maps `value − base`. There the
+    /// denominator of the Möbius sum is 1, and the antipodal singularity of a chart around
+    /// another origin can't meet data on a patch of a sphere (#2351). The criterion of the
+    /// curvature scores the same centred coordinates.
+    ConstantCurvature { columns: usize, curvature: f64 },
     Curved(ResponseManifold),
 }
 
@@ -508,17 +451,19 @@ impl ResponseGeometry {
                             .to_string(),
                     )
                 })?;
-                Self::Curved(ResponseManifold::ConstantCurvature {
-                    dim: columns,
-                    kappa: curvature(text)?,
-                })
+                Self::ConstantCurvature {
+                    columns,
+                    curvature: curvature(text)?,
+                }
             }
         })
     }
 
     pub fn columns(&self) -> usize {
         match self {
-            Self::Sphere { columns } | Self::Simplex { columns } => *columns,
+            Self::Sphere { columns }
+            | Self::Simplex { columns }
+            | Self::ConstantCurvature { columns, .. } => *columns,
             Self::Curved(manifold) => manifold.ambient_dim(),
         }
     }
@@ -538,7 +483,7 @@ impl ResponseGeometry {
             Self::Simplex { .. } => {
                 crate::simplex::simplex_frechet_mean(values, weights).map(Array1::from)
             }
-            Self::Curved(ResponseManifold::ConstantCurvature { .. }) => {
+            Self::ConstantCurvature { .. } => {
                 Ok(values.t().dot(&crate::normalize_weights(values.nrows(), weights)?))
             }
             Self::Curved(manifold) => {
@@ -555,10 +500,21 @@ impl ResponseGeometry {
         base: ArrayView1<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         match self {
-            Self::Sphere { .. } => crate::sphere::response_sphere_log_map(values, base),
+            Self::Sphere { columns } => {
+                let sphere = SphereManifold::new(columns.saturating_sub(1));
+                self.each_row(values, base, |value| sphere.log_map(base, value))
+            }
             Self::Simplex { .. } => crate::simplex::simplex_log_map(values, base),
+            Self::ConstantCurvature { columns, curvature } => {
+                let chart = ConstantCurvature::new(*columns, *curvature);
+                let origin = Array1::zeros(*columns);
+                self.each_row(values, base, |value| {
+                    chart.log_map(origin.view(), (&value - &base).view())
+                })
+            }
             Self::Curved(manifold) => {
-                self.each_row(values, base, |value| manifold.log_point(base, value))
+                let chart = manifold.riemannian().map_err(|error| error.to_string())?;
+                self.each_row(values, base, |value| chart.log_map(base, value))
             }
         }
     }
@@ -571,10 +527,23 @@ impl ResponseGeometry {
         base: ArrayView1<'_, f64>,
     ) -> Result<Array2<f64>, String> {
         match self {
-            Self::Sphere { .. } => crate::sphere::response_sphere_exp_map(tangents, base),
+            Self::Sphere { columns } => {
+                let sphere = SphereManifold::new(columns.saturating_sub(1));
+                // The exponential map takes any nonzero point (`SphereManifold::exp_map`).
+                sphere.require_unit(base).map_err(|error| error.to_string())?;
+                self.each_row(tangents, base, |tangent| sphere.exp_map(base, tangent))
+            }
             Self::Simplex { .. } => crate::simplex::simplex_exp_map(tangents, base),
+            Self::ConstantCurvature { columns, curvature } => {
+                let chart = ConstantCurvature::new(*columns, *curvature);
+                let origin = Array1::zeros(*columns);
+                self.each_row(tangents, base, |tangent| {
+                    Ok(chart.exp_map(origin.view(), tangent)? + &base)
+                })
+            }
             Self::Curved(manifold) => {
-                self.each_row(tangents, base, |tangent| manifold.exp_point(base, tangent))
+                let chart = manifold.riemannian().map_err(|error| error.to_string())?;
+                self.each_row(tangents, base, |tangent| chart.exp_map(base, tangent))
             }
         }
     }
@@ -594,10 +563,10 @@ impl ResponseGeometry {
                     Box::new(SphereManifold::new(columns.saturating_sub(1))),
                     Array1::from_elem(columns, (columns as f64).sqrt().recip()),
                 ),
-                // The chart of the family has its origin at the base point (#2351).
-                Self::Curved(manifold @ ResponseManifold::ConstantCurvature { .. }) => {
-                    (manifold.riemannian()?, Array1::zeros(columns))
-                }
+                Self::ConstantCurvature { curvature, .. } => (
+                    Box::new(ConstantCurvature::new(columns, *curvature)),
+                    Array1::zeros(columns),
+                ),
                 Self::Curved(manifold) => (manifold.riemannian()?, base.to_owned()),
             };
             let basis = manifold.tangent_basis(point.view())?;
@@ -646,14 +615,14 @@ impl fmt::Display for ResponseGeometry {
         match self {
             Self::Sphere { .. } => f.write_str("sphere"),
             Self::Simplex { .. } => f.write_str("simplex"),
+            Self::ConstantCurvature { curvature, .. } => {
+                write!(f, "constant_curvature(curvature={curvature})")
+            }
             Self::Curved(ResponseManifold::Spd { .. }) => f.write_str("spd"),
             Self::Curved(ResponseManifold::Grassmann { k, .. }) => write!(f, "grassmann(k={k})"),
             Self::Curved(ResponseManifold::Stiefel { k, .. }) => write!(f, "stiefel(k={k})"),
             Self::Curved(ResponseManifold::Poincare { curvature, .. }) => {
                 write!(f, "poincare(curvature={curvature})")
-            }
-            Self::Curved(ResponseManifold::ConstantCurvature { kappa, .. }) => {
-                write!(f, "constant_curvature(curvature={kappa})")
             }
         }
     }
@@ -706,6 +675,7 @@ fn karcher_state(
     weights: ArrayView1<'_, f64>,
     p: ArrayView1<'_, f64>,
 ) -> GeometryResult<KarcherState> {
+    let chart = manifold.riemannian()?;
     let at = manifold.karcher_base(p)?;
     let mut xi = Array1::<f64>::zeros(p.len());
     let mut log_bands = 0.0_f64;
@@ -714,7 +684,7 @@ fn karcher_state(
         if weight == 0.0 {
             continue;
         }
-        let lg = manifold.log_point(p, x)?;
+        let lg = chart.log_map(p, x)?;
         let distance = manifold.sq_metric_norm(p, lg.view())?.sqrt();
         log_bands += weight * manifold.log_rounding_band(p, x, lg.view(), distance, &at)?;
         log_mass += weight * distance;
@@ -776,6 +746,7 @@ pub(crate) fn response_frechet_mean(
 
     let stationarity = |p: ArrayView1<'_, f64>| karcher_state(manifold, values, w.view(), p);
 
+    let chart = manifold.riemannian()?;
     // Largest geodesic distance from `p` to a positive-mass sample.
     let support_radius = |p: ArrayView1<'_, f64>| -> GeometryResult<f64> {
         let mut radius = 0.0_f64;
@@ -783,7 +754,7 @@ pub(crate) fn response_frechet_mean(
             if w[index] == 0.0 {
                 continue;
             }
-            let log = manifold.log_point(p, sample.view())?;
+            let log = chart.log_map(p, sample.view())?;
             let distance = manifold.sq_metric_norm(p, log.view())?.sqrt();
             if !distance.is_finite() {
                 return Err(GeometryError::Singular(
@@ -825,7 +796,7 @@ pub(crate) fn response_frechet_mean(
     let seed_index = seed_index.ok_or(GeometryError::InvalidPoint(
         "response geometry Fréchet mean has no positive-weight sample",
     ))?;
-    let start = manifold.exp_point(
+    let start = chart.exp_map(
         samples[seed_index].view(),
         Array1::<f64>::zeros(ambient).view(),
     )?;
@@ -883,6 +854,7 @@ fn karcher_dispersion(
     weights: ArrayView1<'_, f64>,
     p: ArrayView1<'_, f64>,
 ) -> GeometryResult<Dispersion> {
+    let chart = manifold.riemannian()?;
     let at = manifold.karcher_base(p)?;
     let mut value = 0.0_f64;
     let mut band = 0.0_f64;
@@ -891,7 +863,7 @@ fn karcher_dispersion(
         if weight == 0.0 {
             continue;
         }
-        let lg = manifold.log_point(p, x)?;
+        let lg = chart.log_map(p, x)?;
         let sq_norm = manifold.sq_metric_norm(p, lg.view())?;
         let distance = sq_norm.sqrt();
         let log_band = manifold.log_rounding_band(p, x, lg.view(), distance, &at)?;
@@ -927,6 +899,7 @@ fn karcher_descent(
     start: Array1<f64>,
     stationarity: impl Fn(ArrayView1<'_, f64>) -> GeometryResult<KarcherState>,
 ) -> GeometryResult<(Array1<f64>, KarcherState)> {
+    let chart = manifold.riemannian()?;
     let dispersion = |p: ArrayView1<'_, f64>| karcher_dispersion(manifold, values, weights, p);
     let mut p = start;
     let mut state = stationarity(p.view())?;
@@ -945,7 +918,7 @@ fn karcher_descent(
             BacktrackConfig::default(),
             |t| {
                 let step = &state.xi * t;
-                let Ok(cand) = manifold.exp_point(p.view(), step.view()) else {
+                let Ok(cand) = chart.exp_map(p.view(), step.view()) else {
                     return Ok(None);
                 };
                 let Ok(cand_dispersion) = dispersion(cand.view()) else {
@@ -981,7 +954,7 @@ fn karcher_descent(
             BacktrackConfig::default(),
             |t| {
                 let step = &state.xi * t;
-                let Ok(cand) = manifold.exp_point(p.view(), step.view()) else {
+                let Ok(cand) = chart.exp_map(p.view(), step.view()) else {
                     return Ok(None);
                 };
                 if cand == p {
@@ -1092,9 +1065,10 @@ mod tests {
         values: ArrayView2<'_, f64>,
         p: ArrayView1<'_, f64>,
     ) -> f64 {
+        let chart = manifold.riemannian().expect("a manifold");
         let mut xi = Array1::<f64>::zeros(values.ncols());
         for row in 0..values.nrows() {
-            let lg = manifold.log_point(p, values.row(row)).expect("log map");
+            let lg = chart.log_map(p, values.row(row)).expect("log map");
             xi.scaled_add(1.0 / values.nrows() as f64, &lg);
         }
         manifold
@@ -1179,14 +1153,13 @@ mod tests {
         seed: u64,
     ) -> Array2<f64> {
         let ambient = manifold.ambient_dim();
+        let chart = manifold.riemannian().expect("a manifold");
         let mut rng = DetNormal::new(seed);
         let mut out = Array2::<f64>::zeros((n, ambient));
         for row in 0..n {
             let tangent =
                 Array1::from_shape_fn(ambient, |_| rng.normal() * sigma / (ambient as f64).sqrt());
-            let value = manifold
-                .exp_point(base, tangent.view())
-                .expect("cloud exponential");
+            let value = chart.exp_map(base, tangent.view()).expect("cloud exponential");
             out.row_mut(row).assign(&value);
         }
         out
@@ -1196,9 +1169,7 @@ mod tests {
     /// of the exact dispersion (#3243).
     #[test]
     fn the_dispersion_band_bounds_a_second_evaluation_of_the_same_dispersion_3243() {
-        let curved = ResponseManifold::ConstantCurvature { dim: 2, kappa: 0.5 };
-        let chart = array![[0.1, 0.2], [-0.3, 0.1], [0.2, -0.25]];
-        for (manifold, values) in clouds().into_iter().chain([(curved, chart)]) {
+        for (manifold, values) in clouds() {
             let rows = values.nrows();
             let weights = Array1::from_elem(rows, 1.0 / rows as f64);
             let reversed = values.slice(ndarray::s![..;-1, ..]);
@@ -1314,10 +1285,7 @@ mod tests {
             (
                 "constant_curvature(curvature=1e-7)",
                 2,
-                curved(ResponseManifold::ConstantCurvature {
-                    dim: 2,
-                    kappa: 1.0e-7,
-                }),
+                ResponseGeometry::ConstantCurvature { columns: 2, curvature: 1.0e-7 },
                 "constant_curvature(curvature=0.0000001)",
             ),
         ] {
@@ -1440,11 +1408,12 @@ mod tests {
                         tangent.dot(&tangent).sqrt()
                     }
                     // In the chart of the family the base point is the origin.
-                    ResponseGeometry::Curved(manifold @ ResponseManifold::ConstantCurvature { .. }) => {
+                    ResponseGeometry::ConstantCurvature { columns, curvature } => {
                         let centred = &values.row(row) - &base;
-                        let origin = Array1::zeros(centred.len());
-                        let manifold = manifold.riemannian().expect("manifold");
-                        manifold.distance(origin.view(), centred.view()).expect("distance")
+                        let origin = Array1::zeros(columns);
+                        ConstantCurvature::new(columns, curvature)
+                            .distance(origin.view(), centred.view())
+                            .expect("distance")
                     }
                     ResponseGeometry::Curved(manifold) => manifold
                         .riemannian()

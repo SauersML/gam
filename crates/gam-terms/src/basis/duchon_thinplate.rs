@@ -181,7 +181,7 @@ fn duchon_spectral_kernel_chart(
     .mapv(|value| value * kernel.chart.scale * kernel.chart.scale);
     Ok(DuchonSpectralKernelChart {
         kernel_transform,
-        bending_penalty: symmetrize_penalty(&reduced),
+        bending_penalty: symmetrize(&reduced),
     })
 }
 
@@ -434,7 +434,7 @@ fn build_duchon_basis_uncached(
             let raw = operator(z.clone())?;
             let ones = Array1::<f64>::ones(raw.nrows());
             let gram = raw.diag_xtw_x(&ones).map_err(BasisError::InvalidInput)?;
-            let gram = symmetrize_penalty(&gram.slice(s![..kernel_cols, ..kernel_cols]).to_owned());
+            let gram = symmetrize(&gram.slice(s![..kernel_cols, ..kernel_cols]).to_owned());
             radial_reparam = kernel.rotation(&z, &gram)?;
         }
         let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
@@ -580,9 +580,9 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
     embedded_penalty_dim: usize,
 ) -> Result<RangeFloorPsiJet, BasisError> {
     let n = omega.nrows();
-    let sym = symmetrize_penalty(omega);
-    let sym_psi = symmetrize_penalty(omega_psi);
-    let sym_psi_psi = symmetrize_penalty(omega_psi_psi);
+    let sym = symmetrize(omega);
+    let sym_psi = symmetrize(omega_psi);
+    let sym_psi_psi = symmetrize(omega_psi_psi);
     let passthrough = || RangeFloorPsiJet {
         value: sym.clone(),
         first: sym_psi.clone(),
@@ -709,7 +709,7 @@ pub(crate) fn duchon_range_floor_curvature_psi_jet(
         value_eig[[i, i]] = g(evals[i]);
     }
 
-    let rotate = |m: &Array2<f64>| symmetrize_penalty(&u.dot(m).dot(&u.t()));
+    let rotate = |m: &Array2<f64>| symmetrize(&u.dot(m).dot(&u.t()));
     Ok(RangeFloorPsiJet {
         value: rotate(&value_eig),
         first: rotate(&b1),
@@ -887,7 +887,7 @@ pub(crate) fn thin_plate_radial_reparam_from_constrained_penalty(
     if kernel_cols == 0 {
         return Ok((Array2::<f64>::zeros((0, 0)), Array1::<f64>::zeros(0)));
     }
-    let sym = symmetrize_penalty(omega_constrained);
+    let sym = symmetrize(omega_constrained);
     let (mut evals, evecs) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
     for value in evals.iter_mut() {
         if *value < 0.0 {
@@ -929,7 +929,7 @@ pub(crate) fn thin_plate_radial_reparam_data_metric(
     }
     // `W = U_g D_g^(−1/2)` of `G = U_g D_g U_gᵀ`, without the directions in which the design has no
     // data.
-    let g_sym = symmetrize_penalty(design_gram);
+    let g_sym = symmetrize(design_gram);
     let (g_evals, g_evecs) =
         FaerEigh::eigh(&g_sym, Side::Lower).map_err(BasisError::LinalgError)?;
     let gmax = g_evals.iter().copied().fold(0.0_f64, |a, b| a.max(b.abs()));
@@ -956,9 +956,9 @@ pub(crate) fn thin_plate_radial_reparam_data_metric(
         }
     }
     // M = Wᵀ Ω_c W (m×m), eig(M) = (μ, P). Generalized eigenvectors V = W P.
-    let omega_sym = symmetrize_penalty(omega_constrained);
+    let omega_sym = symmetrize(omega_constrained);
     let wt_omega = fast_atb(&w, &omega_sym);
-    let m_mat = symmetrize_penalty(&fast_ab(&wt_omega, &w));
+    let m_mat = symmetrize(&fast_ab(&wt_omega, &w));
     let (mut mu, p_mat) = FaerEigh::eigh(&m_mat, Side::Lower).map_err(BasisError::LinalgError)?;
     for value in mu.iter_mut() {
         if *value < 0.0 {
@@ -978,7 +978,7 @@ pub(crate) fn thin_plate_radial_reparam_from_centers(
 ) -> Result<(Array2<f64>, Array1<f64>), BasisError> {
     let omega = kernel.center_matrix(centers, length_scale)?;
     let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[kernel_transform.clone()]);
-    let omega_constrained = symmetrize_penalty(&kernel_gauge.restrict_penalty(&omega));
+    let omega_constrained = symmetrize(&kernel_gauge.restrict_penalty(&omega));
     thin_plate_radial_reparam_from_constrained_penalty(&omega_constrained)
 }
 
@@ -1501,7 +1501,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     basis = transform_leading_columns(basis, &z)?;
     let omega_constrained = {
         let zt_o = fast_atb(&z, &omega);
-        symmetrize_penalty(&fast_ab(&zt_o, &z))
+        symmetrize(&fast_ab(&zt_o, &z))
     };
     validate_psd_penalty(
         &omega_constrained,
@@ -1561,7 +1561,7 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
     center_design
         .slice_mut(s![.., kernel_cols..])
         .assign(&center_poly);
-    let function_gram = symmetrize_penalty(&fast_ata(&center_design));
+    let function_gram = symmetrize(&fast_ata(&center_design));
     let penalty_ridge = function_space_nullspace_shrinkage(&penalty_bending, &function_gram)?
         .unwrap_or_else(|| Array2::<f64>::zeros((total_cols, total_cols)));
 
@@ -2567,7 +2567,7 @@ mod range_floor_psi_jet_tests {
             "range-floor value mismatch vs standalone: {val_err:.3e}"
         );
         // The floor must actually be biting (otherwise the test is vacuous).
-        let floor_gap = (&jet.value - &symmetrize_penalty(&o0))
+        let floor_gap = (&jet.value - &symmetrize(&o0))
             .iter()
             .map(|v| v.abs())
             .fold(0.0_f64, f64::max);
@@ -2661,12 +2661,12 @@ mod range_floor_psi_jet_tests {
         .expect("range-floor psi jet");
         assert_eq!(
             jet.first,
-            symmetrize_penalty(&omega_psi),
+            symmetrize(&omega_psi),
             "the jet clamped a mode the value does not clamp: its first derivative is not Ω'"
         );
         assert_eq!(
             jet.second,
-            symmetrize_penalty(&omega_psi_psi),
+            symmetrize(&omega_psi_psi),
             "the jet clamped a mode the value does not clamp: its second derivative is not Ω''"
         );
     }

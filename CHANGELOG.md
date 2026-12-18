@@ -16,14 +16,17 @@
   the workspace what it holds. Whether the search uses the exact Hessian of the criterion is the option
   `use_outer_hessian` alone. The derivatives of a Hessian block are gone; the joint Hessian's serve every
   family. Derivatives in hyperparameters come only from `exact_newton_joint_psi_workspace`: the six methods
-  beside it, such as `exact_newton_joint_psi_terms`, and their switch are gone. A
+  beside it, such as `exact_newton_joint_psi_terms`, and their switch are gone. A family whose Jeffreys
+  information is not that Hessian gives its motion as one `jeffreys_information_motion`, in place of five
+  methods. A
   workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
   leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
   being read as constant.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
   from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
-  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. They now come from
-  the traces of the penalties, as the total does, and the terms add up to it.
+  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
+  comes from the root of the covariance and keeps its digits, and so do the frequentist covariance and the
+  reference degrees of freedom, which are read from it.
 - **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
@@ -77,6 +80,9 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **`threshold_time_k` and `sigma_time_k` no longer end in an internal error.** They let the location or the
+  scale of a location-scale survival model vary along follow-up. The search counted the smoothing
+  parameters of the covariates alone, without those of the time margin.
 - **The draws of `sample()` no longer depend on the units of the data.** After sampling, the draws of a model
   without constraints are widened by the uncertainty of the smoothing. The map that did it changed with
   the units of the response and of the columns, though the covariance it gave was right. It now belongs

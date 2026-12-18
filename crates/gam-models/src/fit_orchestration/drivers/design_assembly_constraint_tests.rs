@@ -2,6 +2,7 @@
 mod design_assembly_constraint_tests {
     use super::*;
     use super::test_support::SingleBlockExactJointDesignCacheTestExt;
+    use gam_solve::estimate::PenaltySpec;
     use gam_terms::basis::{
         BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
         DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu,

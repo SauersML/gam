@@ -8,6 +8,9 @@ question left in $OUT. While a question is being answered, its answer says "star
 another one. Refs outside refs/heads and refs/tags start no workflow and no clone fetches them. Whoever asked
 deletes the answer once it is read; what nobody fetched goes after two days.
 
+Questions that measure time are the refs refs/ask/timed/NAME. Only the runner started with TIMED=1 takes them, and it takes nothing
+else: what it keeps built is release-dev, optimized and without debug assertions, which shares nothing with the test build.
+
 Each question finds exactly its commit's files, and compiles only what differs from the last one's. While none
 waits, the runner builds the usual tests of the newest main, and drops that when a question comes. A question runs as
 the user QUESTIONS_AS, who may not use sudo and can't look into this process: the token, which comes in on
@@ -25,6 +28,7 @@ TEMP = os.environ["RUNNER_TEMP"]
 MAIL = TEMP + "/mail.git"  # questions and answers have a repository of their own here
 TOKEN = sys.stdin.readline().strip()
 AS = os.environ.get("QUESTIONS_AS", "")
+TIMED = bool(os.environ.get("TIMED")); QUESTIONS = "refs/ask/" + ("timed" if TIMED else "questions")
 KEPT = ("PATH", "LANG", "CI", "CARGO_HOME", "RUSTUP_HOME", "RUSTFLAGS", "CARGO_INCREMENTAL")  # all a question gets to see
 AS_BOT = {"GIT_AUTHOR_NAME": "answers", "GIT_AUTHOR_EMAIL": "answers@users.noreply.github.com"}
 AS_BOT |= {k.replace("AUTHOR", "COMMITTER"): v for k, v in AS_BOT.items()}
@@ -47,6 +51,7 @@ PRELUDE = r"""tests() {
 
 USUAL = """for target in "gam-terms --lib" "gam-solve --lib" "gam-models --lib" "gam-predict --lib" "gam --test suite"
 do cargo test --locked --no-run -p $target; done"""
+if TIMED: USUAL = USUAL.replace("--no-run", "--no-run --profile release-dev")
 
 
 def asker(*args, **env):
@@ -79,12 +84,12 @@ def state(name, **facts):
 
 def look():
     """The questions nobody is answering, the next one first: (name, its commit, the answer to replace)."""
-    p = mail("fetch", "-q", "--prune", "--no-tags", ORIGIN, "+refs/ask/questions/*:refs/ask/questions/*")
+    p = mail("fetch", "-q", "--prune", "--no-tags", ORIGIN, f"+{QUESTIONS}/*:{QUESTIONS}/*")
     if p.returncode: print("fetch:", p.stderr.strip(), flush=True); return []
     taken = dict(reversed(l.split("\t")) for l in mail("ls-remote", ORIGIN, "refs/ask/answers/*").stdout.splitlines())
     found, elsewhere = [], set()
-    for line in mail("for-each-ref", "--sort=creatordate", "--format=%(objectname) %(refname)", "refs/ask/questions").stdout.splitlines():
-        oid, ref = line.split(); name = ref[len("refs/ask/questions/"):]; old = taken.get("refs/ask/answers/" + name, "")
+    for line in mail("for-each-ref", "--sort=creatordate", "--format=%(objectname) %(refname)", QUESTIONS).stdout.splitlines():
+        oid, ref = line.split(); name = ref[len(QUESTIONS) + 1:]; old = taken.get("refs/ask/answers/" + name, "")
         if old:  # someone is at it, unless that runner has died
             mail("fetch", "-q", "--no-tags", ORIGIN, old)
             try: s = json.loads(mail("show", old + ":state.json").stdout); alive = s["state"] == "started" and time.time() < s["time"] + 60 * s["minutes"] + 600
@@ -174,11 +179,11 @@ def answer(name, oid, old):
     with open(folder + "/state.json", "w") as f: json.dump(s, f)
     print(text[-20000:]); print(f"== {name}: {code}, {s['seconds']} s, built in {s['built']}, {s['free'] / 1e9:.1f} GB free", flush=True)
     for wait in (5, 20, 60, 0):
-        p = mail("push", "-q", "--atomic", f"--force-with-lease=refs/ask/answers/{name}:{claim}", f"--force-with-lease=refs/ask/questions/{name}:{oid}",
-                 ORIGIN, f"{commit(folder, claim)}:refs/ask/answers/{name}", f":refs/ask/questions/{name}")
+        p = mail("push", "-q", "--atomic", f"--force-with-lease=refs/ask/answers/{name}:{claim}", f"--force-with-lease={QUESTIONS}/{name}:{oid}",
+                 ORIGIN, f"{commit(folder, claim)}:refs/ask/answers/{name}", f":{QUESTIONS}/{name}")
         if p.returncode == 0: return
         print("push:", p.stderr.strip(), flush=True)
-        if name not in [x[len("refs/ask/questions/"):] for x in re.findall(r"refs/ask/questions/\S+", mail("ls-remote", ORIGIN, "refs/ask/questions/*").stdout)]:
+        if f"{QUESTIONS}/{name}" not in mail("ls-remote", ORIGIN, QUESTIONS + "/*").stdout.split():
             mail("push", "-q", ORIGIN, f":refs/ask/answers/{name}"); return  # it was withdrawn
         time.sleep(wait)
 

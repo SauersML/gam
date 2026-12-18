@@ -11,8 +11,8 @@ use crate::custom_family::options::{
 use crate::custom_family::psi_design::{CustomFamilyHyperLayout, ExactNewtonJointHessianWorkspace};
 use gam_linalg::matrix::DesignMatrix;
 use crate::{
-    BlockWorkingSet, ExactNewtonJointPsiWorkspace, ParameterBlockSpec, ParameterBlockState,
-    PseudoLogdetMode,
+    BlockWorkingSet, CustomFamilyError, ExactNewtonJointPsiWorkspace, ParameterBlockSpec,
+    ParameterBlockState, PseudoLogdetMode,
 };
 // The coordinate declaration `block_coefficient_coordinate` returns, re-exported
 // beside the constraint types it is derived from (#2748).
@@ -133,27 +133,18 @@ pub trait JeffreysRotatedFirstDerivative {
     ) -> Result<Array2<f64>, String>;
 }
 
-/// A family's answer to a request for the hyperparameter motion of its Jeffreys information
-/// (gam#2922).
-#[derive(Clone, Debug)]
-pub enum JeffreysInformationMotion<T> {
-    /// The motion the family supplies.
-    Published(T),
-    /// The family supplies no such motion.
-    Unpublished {
-        /// The axis the family declines and the cause.
-        reason: String,
-    },
-}
+/// How a Jeffreys information `I` that is not the observed joint Hessian moves at fixed β along the
+/// ψ axes (gam#2922). `psis` lists one axis or two.
+pub trait JeffreysInformationMotion: Send + Sync {
+    /// `∂_{ψ…} I`.
+    fn information(&self, psis: &[usize]) -> Result<Array2<f64>, String>;
 
-impl<T> JeffreysInformationMotion<T> {
-    /// The published motion, or the family's reason it supplies none.
-    pub fn published(self) -> Result<T, String> {
-        match self {
-            Self::Published(motion) => Ok(motion),
-            Self::Unpublished { reason } => Err(reason),
-        }
-    }
+    /// `{∂_{ψ…} D I[e_a]}` over the coefficient axes, or `{∂_{ψ…} D² I[v, e_a]}` with `v = along`.
+    fn information_axes(
+        &self,
+        psis: &[usize],
+        along: Option<&Array1<f64>>,
+    ) -> Result<Vec<Array2<f64>>, String>;
 }
 
 /// A family's third β-directional Jeffreys information derivative, the fifth likelihood
@@ -1224,123 +1215,22 @@ pub trait CustomFamily {
         true
     }
 
-    /// `∂_ψ H_info|_β` for a family whose Jeffreys information is NOT the observed joint
-    /// Hessian (gam#2922).
-    ///
-    /// The engine substitutes `hessian_psi`, the ψ-derivative of the observed joint Hessian,
-    /// only while [`Self::joint_jeffreys_information_matches_observed_hessian`] holds. A family
-    /// whose information is another matrix — the expected Fisher information of a
-    /// non-canonical Bernoulli likelihood — and depends on ψ supplies its motion here and in
-    /// the companions below, which the explicit-ψ Jeffreys value, β-coupling and curvature
-    /// terms read. `Unpublished` refuses those terms for such a family instead of substituting
-    /// the observed Hessian's motion.
-    fn joint_jeffreys_information_psi_derivative(
+    /// The motion along the ψ axes of a Jeffreys information that is not the observed joint Hessian
+    /// (gam#2922). While [`Self::joint_jeffreys_information_matches_observed_hessian`] holds, the
+    /// motion is that of the Hessian in [`Self::exact_newton_joint_psi_workspace`], and nobody asks
+    /// for this one. A family that has none refuses the Jeffreys term's ψ derivatives by name.
+    fn jeffreys_information_motion(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<JeffreysInformationMotion<Array2<f64>>, String> {
-        assert_states_match_specs(block_states, specs, "Jeffreys information psi derivative");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "Jeffreys information psi derivative");
-        assert_psi_index_in_layout(hyper_layout, psi_index, "Jeffreys information psi derivative");
-        Ok(JeffreysInformationMotion::Unpublished {
-            reason: format!(
-                "the family supplies no derivative of its Jeffreys information along hyper axis {psi_index}"
-            ),
-        })
-    }
-
-    /// `{∂_ψ D_β H_info[e_a]|_β}` over every coefficient axis `a`, in axis order: the companion
-    /// of [`Self::joint_jeffreys_information_psi_derivative`] in place of
-    /// [`ExactNewtonJointPsiWorkspace::hessian_directional_derivatives_all_beta_axes`].
-    /// `Unpublished` refuses the explicit-ψ Jeffreys terms for such a family.
-    fn joint_jeffreys_information_psi_derivative_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        assert_states_match_specs(block_states, specs, "Jeffreys information psi drift");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "Jeffreys information psi drift");
-        assert_psi_index_in_layout(hyper_layout, psi_index, "Jeffreys information psi drift");
-        Ok(JeffreysInformationMotion::Unpublished {
-            reason: format!(
-                "the family supplies no coefficient-axis derivatives of its Jeffreys information along hyper axis {psi_index}"
-            ),
-        })
-    }
-
-    /// `∂_{ψ_i}∂_{ψ_j} H_info|_β` for a family whose information is NOT the observed joint
-    /// Hessian (gam#2922): the explicit ψψ motion the Jeffreys value's second derivative
-    /// reads. The engine substitutes `hessian_psi_psi` only while
-    /// [`Self::joint_jeffreys_information_matches_observed_hessian`] holds. `Unpublished` refuses
-    /// the explicit ψψ Jeffreys terms for such a family.
-    fn joint_jeffreys_information_psi_second_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<JeffreysInformationMotion<Array2<f64>>, String> {
-        assert_states_match_specs(block_states, specs, "Jeffreys information psi second derivative");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "Jeffreys information psi second derivative");
-        assert_psi_index_in_layout(hyper_layout, psi_i, "Jeffreys information psi second derivative");
-        assert_psi_index_in_layout(hyper_layout, psi_j, "Jeffreys information psi second derivative");
-        Ok(JeffreysInformationMotion::Unpublished {
-            reason: format!(
-                "the family supplies no second derivative of its Jeffreys information along hyper axes {psi_i} and {psi_j}"
-            ),
-        })
-    }
-
-    /// `{∂_{ψ_i}∂_{ψ_j} D_β H_info[e_a]|_β}` over every coefficient axis `a`, for a family whose
-    /// information is NOT the observed joint Hessian (gam#2922): what the explicit Jeffreys
-    /// curvature's ψ pair reads in place of
-    /// [`ExactNewtonJointPsiWorkspace::second_order_hessian_directional_derivative_all_beta_axes`].
-    /// `Unpublished` refuses that curvature for such a family.
-    fn joint_jeffreys_information_psi_second_derivative_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        assert_states_match_specs(block_states, specs, "Jeffreys information psi pair drift");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "Jeffreys information psi pair drift");
-        assert_psi_index_in_layout(hyper_layout, psi_i, "Jeffreys information psi pair drift");
-        assert_psi_index_in_layout(hyper_layout, psi_j, "Jeffreys information psi pair drift");
-        Ok(JeffreysInformationMotion::Unpublished {
-            reason: format!(
-                "the family supplies no coefficient-axis second derivatives of its Jeffreys information along hyper axes {psi_i} and {psi_j}"
-            ),
-        })
-    }
-
-    /// `{∂_ψ D²_β H_info[direction, e_a]|_β}` over every coefficient axis `a`, for a family whose
-    /// information is NOT the observed joint Hessian (gam#2922): what the explicit Jeffreys
-    /// curvature's ψ completion and β-ψ drift read in place of
-    /// [`ExactNewtonJointPsiWorkspace::hessian_second_directional_derivative_all_beta_axes`].
-    /// `Unpublished` refuses that curvature for such a family.
-    fn joint_jeffreys_information_psi_directional_second_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-        direction: &Array1<f64>,
-    ) -> Result<JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        assert_states_match_specs(block_states, specs, "Jeffreys information psi second drift");
-        assert_hyper_layout_matches_specs(hyper_layout, specs, "Jeffreys information psi second drift");
-        assert_psi_index_in_layout(hyper_layout, psi_index, "Jeffreys information psi second drift");
-        Ok(JeffreysInformationMotion::Unpublished {
-            reason: format!(
-                "the family supplies no second coefficient derivatives of its Jeffreys information along hyper axis {psi_index} and a direction of length {}",
-                direction.len()
-            ),
+    ) -> Result<Arc<dyn JeffreysInformationMotion>, CustomFamilyError> {
+        assert_states_match_specs(block_states, specs, "Jeffreys information motion");
+        assert_hyper_layout_matches_specs(hyper_layout, specs, "Jeffreys information motion");
+        Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "the Jeffreys information is not the observed joint Hessian and moves with a \
+                     hyperparameter, but the family supplies no derivative of it along one"
+                .to_string(),
         })
     }
 

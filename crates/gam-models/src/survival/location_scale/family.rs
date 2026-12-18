@@ -44,7 +44,6 @@ pub(crate) struct SurvivalLocationScaleFamily {
     /// on its entry anyway puts the factor `S((h(t_left) − η_t)·e^{−η_σ})` into
     /// the row, which is not close to one wherever σ is large (#2695).
     pub(crate) entry_active: Arc<[bool]>,
-    pub(crate) policy: gam_runtime::resource::ResourcePolicy,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).

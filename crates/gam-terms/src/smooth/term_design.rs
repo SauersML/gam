@@ -973,14 +973,6 @@ fn new_collection_frame(
     // Relative cross product above which two blocks share columns.
     const OVERLAP_REL_RESIDUAL_TOL: f64 = 1e-10;
     let basis = &termspec.basis;
-    // `ti()` and `bs="sz"` took the main effects out of their coefficients. Off a grid their
-    // columns keep a small projection on those of `s(x)`, and projecting that out as well
-    // takes part of the interaction (#1470).
-    let owners = if basis.is_marginally_centered_tensor() || basis.is_sum_to_zero_factor_smooth() {
-        Vec::new()
-    } else {
-        owners
-    };
     let (owner_terms, owner_blocks): (Vec<_>, Vec<_>) = owners
         .into_par_iter()
         .map(|(idx, block)| {
@@ -1304,7 +1296,7 @@ fn place_smooth_terms(
     locals: Vec<LocalSmoothTermBuild>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
-    let SmoothStructureAnalysis { ownership_order, term_owners, .. } =
+    let SmoothStructureAnalysis { ownership_order, term_owners } =
         analyze_smooth_ownership(termspecs);
     let mut affine_offset = Array1::<f64>::zeros(data.nrows());
     let mut locals: Vec<_> = locals.into_iter().map(Some).collect();

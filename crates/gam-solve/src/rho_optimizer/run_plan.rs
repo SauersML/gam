@@ -48,11 +48,9 @@ fn stopped_run_checkpoint(
                     || best.value < last_solution.final_value) =>
         {
             log::debug!(
-                "[OUTER] {context}: {stop} last iterate (value={:.6e}) is worse than the best \
-                 feasible iterate seen (value={:.6e}); substituting the best iterate so a \
-                 degenerate box-corner does not over-shrink a supported penalty direction \
-                 (#1371). The substituted iterate is a non-converged checkpoint, never a \
-                 converged fit (#1476).",
+                "[OUTER] {context}: ARC stopped {stop}, and its last iterate (value={:.6e}) is \
+                 worse than the best feasible one (value={:.6e}), which becomes the checkpoint \
+                 (#1371, #1476)",
                 last_solution.final_value,
                 best.value,
             );
@@ -390,6 +388,52 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
     }
 }
 
+/// The start's value and derivatives as `solver` needs them, checked to be finite, with their
+/// evidence (#3018). `None` where the criterion has no value there: that is noted among the
+/// rejections, and another start may do better.
+fn evaluate_start(
+    obj: &mut dyn OuterObjective,
+    config: &OuterConfig,
+    seed: &mut Array1<f64>,
+    solver: Solver,
+    layout: OuterThetaLayout,
+    upper: &Array1<f64>,
+    context: &str,
+    rejections: &mut Vec<SeedRejection>,
+) -> Result<
+    Option<(OuterEval, crate::estimate::outer_eval_capture::CertificateEvidence)>,
+    EstimationError,
+> {
+    const FAILED: &str = "outer eval failed";
+    let seed_idx = 0usize;
+    let order = match solver {
+        Solver::Arc => OuterEvalOrder::ValueGradientHessian,
+        Solver::Bfgs => OuterEvalOrder::ValueAndGradient,
+    };
+    let domain = RayRestorationDomain { upper, rho_dim: layout.rho_dim() };
+    let evaluated = eval_seed_restoring_rays(obj, config, seed, order, domain, context, seed_idx)
+        .map_err(|err| into_objective_error(FAILED, err))
+        .and_then(|(eval, evidence)| {
+            let eval = match solver {
+                Solver::Arc => finite_outer_eval_or_error(FAILED, layout, eval),
+                Solver::Bfgs => finite_outer_first_order_eval_or_error(FAILED, layout, eval),
+            }?;
+            Ok((eval, evidence))
+        });
+    match evaluated {
+        Ok(start) => Ok(Some(start)),
+        Err(err) if err.is_recoverable() => {
+            log::debug!("[OUTER] {context}: rejecting the start before {solver:?} runs: {err}");
+            rejections.push(SeedRejection::from_objective_error(seed_idx, "validation", &err));
+            Ok(None)
+        }
+        Err(err) => Err(EstimationError::fatal_objective_evaluation(
+            format!("outer {solver:?} start"),
+            err,
+        )),
+    }
+}
+
 /// One attempt with one plan. The new starts from a saddle and from a lower evaluated state are
 /// taken only with `allow_certify_reseed`, and a retry runs without, so that none recurses.
 pub(crate) fn run_outer_with_plan(
@@ -495,61 +539,29 @@ pub(crate) fn run_outer_with_plan(
             }
         }
         let t_seed_start = std::time::Instant::now();
+        if the_plan.solver == Solver::Bfgs && cap.gradient != Derivative::Analytic {
+            return Err(EstimationError::RemlOptimizationFailed(format!(
+                "{context}: outer BFGS requires an analytic gradient capability; no non-analytic \
+                 fallback is available (plan={the_plan}, declared gradient={:?})",
+                cap.gradient,
+            )));
+        }
+        let Some((seed_eval, seed_evidence)) = evaluate_start(
+            obj,
+            config,
+            seed,
+            the_plan.solver,
+            layout,
+            &bounds_template.1,
+            context,
+            &mut seed_rejections,
+        )?
+        else {
+            break 'seed_attempt;
+        };
+        started_seeds += 1;
         let result: Result<OuterResult, EstimationError> = match the_plan.solver {
             Solver::Arc => {
-                let seed_eval = eval_seed_restoring_rays(
-                    obj,
-                    config,
-                    seed,
-                    OuterEvalOrder::ValueGradientHessian,
-                    RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                    context,
-                    seed_idx,
-                )
-                    .map_err(|err| into_objective_error("outer eval failed", err));
-                let (seed_eval, seed_evidence) = match seed_eval {
-                    Ok(evaluated) => evaluated,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer ARC seed evaluation",
-                            err,
-                        ));
-                    }
-                };
-                let seed_eval = finite_outer_eval_or_error("outer eval failed", layout, seed_eval);
-                let seed_eval = match seed_eval {
-                    Ok(seed_eval) => seed_eval,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer ARC seed validation",
-                            err,
-                        ));
-                    }
-                };
-                started_seeds += 1;
-
                 let hessian_source = the_plan.hessian_source;
                 let (lo, hi) = &bounds_template;
                 let bounds = outer_bounds(lo, hi)?;
@@ -663,7 +675,13 @@ pub(crate) fn run_outer_with_plan(
                 if matches!(hessian_source, HessianSource::Analytic) {
                     optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
                 }
-                let outcome = match optimizer.run() {
+                let ended = optimizer.run();
+                let best_exit = cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
+                let stop = match &ended {
+                    Err(ArcError::TrustRegionRejectFloor { .. }) => "without an accepted step",
+                    _ => "at its iteration budget",
+                };
+                let outcome = match ended {
                     Ok(sol) => {
                         // `opt` ends on a trial with a small enough gradient before it asks whether
                         // that trial is lower (#3279). At λ → ∞ the gradient vanishes at any
@@ -671,8 +689,6 @@ pub(crate) fn run_outer_with_plan(
                         // returned that. So the lower iterate the guard kept becomes this attempt's
                         // checkpoint. Further down the claim loses to it, and the search goes on
                         // from there (#2596, #2627).
-                        let best_exit =
-                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
                         if let Some(best) = best_exit.filter(|best| {
                             best.value.is_finite()
                                 && (!sol.final_value.is_finite()
@@ -685,9 +701,18 @@ pub(crate) fn run_outer_with_plan(
                         }
                         Ok(solution_into_outer_result(sol, true, *the_plan))
                     }
-                    Err(ArcError::MaxIterationsReached { last_solution, .. }) => {
+                    // The budget ran out, or the regularization reached its ceiling without an
+                    // accepted step (#2953). The best feasible iterate and not the last one (#1355,
+                    // #1371): an indefinite Hessian can lead into a corner of the box, such as
+                    // `ρ_nullspace → +∞`, which shrinks a supported trend to nothing. It is a
+                    // checkpoint for the certificate and no claim (#1476).
+                    Err(
+                        ArcError::MaxIterationsReached { last_solution, .. }
+                        | ArcError::TrustRegionRejectFloor { last_solution },
+                    ) => {
                         log::debug!(
-                            "[OUTER warning] {context}: ARC hit max_iter={} at final_value={:.6e} |g|={:.3e} | {}",
+                            "[OUTER warning] {context}: ARC stopped {stop} (max_iter={}) at \
+                             final_value={:.6e} |g|={:.3e} | {}",
                             config.max_iter,
                             last_solution.final_value,
                             last_solution.final_gradient_norm.unwrap_or(f64::NAN),
@@ -695,40 +720,9 @@ pub(crate) fn run_outer_with_plan(
                                 .describe()
                                 .unwrap_or_else(|| "no step observed".to_string()),
                         );
-                        // Out of budget, the best feasible iterate and not the last one (#1355,
-                        // #1371): an indefinite Hessian can lead into a corner of the box, such as
-                        // `ρ_nullspace → +∞`, which shrinks a supported trend to nothing.
-                        let best_exit =
-                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                        // A checkpoint for the certificate and no claim (#1371, #1476).
                         Ok(stopped_run_checkpoint(
                             context,
-                            "ARC budget-exhaustion",
-                            *last_solution,
-                            best_exit,
-                            *the_plan,
-                        ))
-                    }
-                    // The regularization reached its ceiling without an accepted step. `opt`
-                    // returns the iterate it stopped at, a checkpoint like that of a spent budget
-                    // (#2953).
-                    Err(ArcError::TrustRegionRejectFloor { last_solution }) => {
-                        log::debug!(
-                            "[OUTER warning] {context}: ARC regularization reached its ceiling \
-                             with no accepted step at final_value={:.6e} |g|={:.3e} | {}; the \
-                             iterate is kept as a checkpoint for the terminal certificate \
-                             (#2953)",
-                            last_solution.final_value,
-                            last_solution.final_gradient_norm.unwrap_or(f64::NAN),
-                            arc_census
-                                .describe()
-                                .unwrap_or_else(|| "no step observed".to_string()),
-                        );
-                        let best_exit =
-                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                        Ok(stopped_run_checkpoint(
-                            context,
-                            "ARC reject-floor",
+                            stop,
                             *last_solution,
                             best_exit,
                             *the_plan,
@@ -837,71 +831,6 @@ pub(crate) fn run_outer_with_plan(
                 with_refused_trials(outcome, &accepted_steps)
             }
             Solver::Bfgs => {
-                // BFGS needs an analytic gradient. A plan without one is an error of the plan and
-                // stops here.
-                if cap.gradient != Derivative::Analytic {
-                    return Err(EstimationError::RemlOptimizationFailed(format!(
-                        "{context}: outer BFGS requires an analytic gradient capability; \
-                         no non-analytic fallback is available (plan={the_plan}, \
-                         declared gradient={:?})",
-                        cap.gradient,
-                    )));
-                }
-                let seed_eval = eval_seed_restoring_rays(
-                        obj,
-                        config,
-                        seed,
-                        OuterEvalOrder::ValueAndGradient,
-                        RayRestorationDomain { upper: &bounds_template.1, rho_dim: layout.rho_dim() },
-                        context,
-                        seed_idx,
-                    )
-                    .map_err(|err| into_objective_error("outer eval failed", err));
-                let (seed_eval, seed_evidence) = match seed_eval {
-                    Ok(evaluated) => evaluated,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer BFGS seed evaluation",
-                            err,
-                        ));
-                    }
-                };
-                let seed_eval = match finite_outer_first_order_eval_or_error(
-                    "outer eval failed",
-                    layout,
-                    seed_eval,
-                ) {
-                    Ok(eval) => eval,
-                    Err(err) if err.is_recoverable() => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(err) => {
-                        return Err(EstimationError::fatal_objective_evaluation(
-                            "outer BFGS seed validation",
-                            err,
-                        ));
-                    }
-                };
-                started_seeds += 1;
                 // `opt` takes the seed's value and gradient from here and does not evaluate it
                 // again, so a zero gradient in this sample is a convergence in no iterations.
                 log::debug!(
@@ -993,8 +922,7 @@ pub(crate) fn run_outer_with_plan(
                     // penalized strength. `H₀⁻¹ = I/‖g₀‖` makes it one e-fold long. It changes the
                     // way and not the stationary point. Without a finite positive reciprocal
                     // `opt`'s own start stands.
-                    let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                    let scale = 1.0 / g0_norm;
+                    let scale = 1.0 / seed_grad_norm;
                     if scale.is_finite() && scale > 0.0 {
                         optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
                     }

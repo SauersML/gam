@@ -50,8 +50,8 @@
 
 use gam_linalg::utils::frobenius_norm;
 use super::rail_face::{
-    RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split, split_face_penalties,
-    symmetric_eigh,
+    FaceOutcome, RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split,
+    split_face_penalties, symmetric_eigh,
 };
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
@@ -78,35 +78,8 @@ pub struct ZeroSmoothingFace {
     pub estimand_travel: f64,
 }
 
-/// Why a zero-smoothing face law is or is not available. The same two
-/// declines as [`RailFaceLimitOutcome`], for the same reason: "outside this
-/// closed form" and "this face is not a face" call for different responses.
-#[derive(Clone, Debug)]
-pub enum ZeroSmoothingFaceOutcome {
-    /// The law was formed.
-    Available(Box<ZeroSmoothingFace>),
-    /// The criterion is outside the closed form. Says nothing about the face.
-    OutsideClosedForm {
-        /// Which clause of the form's scope failed.
-        reason: String,
-    },
-    /// The closed form applies, but `λ_L = 0` is not a face of the criterion
-    /// (uncovered, exact fit, unidentified) or a check did not hold.
-    FaceUnavailable {
-        /// The measured evidence behind the refusal.
-        reason: String,
-    },
-}
-
-impl ZeroSmoothingFaceOutcome {
-    /// The face law, when one was formed.
-    pub fn available(self) -> Option<ZeroSmoothingFace> {
-        match self {
-            Self::Available(face) => Some(*face),
-            _ => None,
-        }
-    }
-}
+/// The law at `λ → 0` along a face.
+pub type ZeroSmoothingFaceOutcome = FaceOutcome<ZeroSmoothingFace>;
 
 impl From<RailFaceLimitOutcome> for ZeroSmoothingFaceOutcome {
     fn from(outcome: RailFaceLimitOutcome) -> Self {
