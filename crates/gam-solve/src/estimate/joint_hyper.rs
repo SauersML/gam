@@ -1,4 +1,5 @@
 use super::*;
+use crate::estimate::reml::{HyperDesignDerivative, PenaltyDerivativeComponent};
 
 pub(crate) fn validate_joint_hyper_direction_shapes(
     x: &DesignMatrix,
@@ -16,69 +17,49 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
     }
 
     for (idx, hyper_dir) in hyper_dirs.iter().enumerate() {
-        for component in &hyper_dir.penalty_first_components {
-            if component.penalty_index >= canonical_len {
+        let mut moved = vec![false; canonical_len];
+        for PenaltyDerivativeComponent { penalty_index, matrix } in &hyper_dir.penalties {
+            if (matrix.nrows(), matrix.ncols()) != (p, p) {
                 crate::bail_invalid_estim!(
-                    "penalty_index for dir {idx} out of bounds: {} >= {}",
-                    component.penalty_index,
-                    canonical_len
+                    "S_tau[{idx}] shape mismatch for penalty {penalty_index}: expected {p}x{p}, \
+                     got {}x{}",
+                    matrix.nrows(),
+                    matrix.ncols()
                 );
             }
+            match moved.get_mut(*penalty_index) {
+                Some(moved) if !*moved => *moved = true,
+                _ => crate::bail_invalid_estim!(
+                    "S_tau[{idx}] names penalty {penalty_index}, which it has named before or \
+                     which is none of the {canonical_len} penalties"
+                ),
+            }
         }
-        if hyper_dir.x_tau_original.nrows() != x.nrows() || hyper_dir.x_tau_original.ncols() != p {
+        if hyper_dir.design.nrows() != x.nrows() || hyper_dir.design.ncols() != p {
             crate::bail_invalid_estim!(
                 "X_tau[{idx}] must be {}x{}, got {}x{}",
                 x.nrows(),
                 p,
-                hyper_dir.x_tau_original.nrows(),
-                hyper_dir.x_tau_original.ncols()
+                hyper_dir.design.nrows(),
+                hyper_dir.design.ncols()
             );
         }
-        RemlState::validate_penalty_component_shapes(
-            &hyper_dir.penalty_first_components,
-            p,
-            &format!("S_tau[{idx}]"),
-        )?;
-        if let Some(x2) = hyper_dir.x_tau_tau_original.as_ref() {
-            if x2.len() != psi_dim {
-                crate::bail_invalid_estim!(
-                    "X_tau_tau[{idx}] length mismatch: expected {}, got {}",
-                    psi_dim,
-                    x2.len()
-                );
-            }
-            for (j, x_ij) in x2.iter().enumerate() {
-                let Some(x_ij) = x_ij.as_ref() else {
-                    continue;
-                };
-                if x_ij.nrows() != x.nrows() || x_ij.ncols() != p {
-                    crate::bail_invalid_estim!(
-                        "X_tau_tau[{idx}][{j}] must be {}x{}, got {}x{}",
-                        x.nrows(),
-                        p,
-                        x_ij.nrows(),
-                        x_ij.ncols()
-                    );
-                }
-            }
+        if hyper_dir.design_second.len() != psi_dim {
+            crate::bail_invalid_estim!(
+                "X_tau_tau[{idx}] length mismatch: expected {psi_dim}, got {}",
+                hyper_dir.design_second.len()
+            );
         }
-        if let Some(s2) = hyper_dir.penaltysecond_componentrows() {
-            if s2.len() != psi_dim {
+        for (j, x_ij) in hyper_dir.design_second.iter().enumerate() {
+            if let Some(x_ij) = x_ij
+                && (x_ij.nrows(), x_ij.ncols()) != (x.nrows(), p)
+            {
                 crate::bail_invalid_estim!(
-                    "S_tau_tau[{idx}] length mismatch: expected {}, got {}",
-                    psi_dim,
-                    s2.len()
+                    "X_tau_tau[{idx}][{j}] must be {}x{p}, got {}x{}",
+                    x.nrows(),
+                    x_ij.nrows(),
+                    x_ij.ncols()
                 );
-            }
-            for (j, components) in s2.iter().enumerate() {
-                let Some(components) = components.as_ref() else {
-                    continue;
-                };
-                RemlState::validate_penalty_component_shapes(
-                    components,
-                    p,
-                    &format!("S_tau_tau[{idx}][{j}]"),
-                )?;
             }
         }
     }
@@ -385,7 +366,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         if scales.is_empty() {
             return;
         }
-        let condition = move |components: &mut [crate::estimate::reml::PenaltyDerivativeComponent]| {
+        let condition = move |components: &mut [PenaltyDerivativeComponent]| {
             for component in components {
                 let mut matrix = component.matrix.materialize();
                 if scales.iter().all(|&(column, _)| matrix[[column, column]] == 0.0) {
@@ -397,19 +378,13 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 component.matrix = matrix.into();
             }
         };
-        condition(&mut dir.penalty_first_components);
-        for row in dir.penaltysecond_components.iter_mut().flatten().flatten() {
-            condition(row);
-        }
-        if let Some(given) = dir.penaltysecond_component_provider.take() {
-            dir.penaltysecond_component_provider = Some(Arc::new(move |other| {
-                let mut components = given(other)?;
-                if let Some(components) = components.as_mut() {
-                    condition(components);
-                }
-                Ok(components)
-            }));
-        }
+        condition(&mut dir.penalties);
+        let given = Arc::clone(&dir.penalties_second);
+        dir.penalties_second = Arc::new(move |other| {
+            let mut components = given(other)?;
+            condition(&mut components);
+            Ok(components)
+        });
     }
 
     /// Carry each direction's design derivatives into the conditioned frame the
@@ -425,10 +400,10 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// budget; below that, dense rows are the cheaper product.
     fn condition_hyper_dirs(&self, hyper_dirs: &mut [DirectionalHyperParam]) {
         let keep_implicit_first = hyper_dirs.iter().find_map(|dir| {
-            dir.x_tau_original.implicit_axis_count_hint().map(|axes| {
+            dir.design.implicit_axis_count_hint().map(|axes| {
                 gam_terms::basis::should_use_implicit_operators(
-                    dir.x_tau_original.nrows(),
-                    dir.x_tau_original.ncols(),
+                    dir.design.nrows(),
+                    dir.design.ncols(),
                     axes,
                 )
             })
@@ -436,27 +411,25 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         for dir in hyper_dirs.iter_mut() {
             self.condition_penalty_derivatives(dir);
             let first_in_frame = keep_implicit_first
-                && dir.x_tau_original.column_support().is_some_and(|support| {
+                && dir.design.column_support().is_some_and(|support| {
                     self.conditioning.leaves_matrix_supported_on(&support)
                 });
             if !first_in_frame {
-                let mut x_tau = dir.x_tau_original.materialize();
+                let mut x_tau = dir.design.materialize();
                 self.conditioning
                     .transform_matrix_columnswith_a_inplace(&mut x_tau);
-                dir.x_tau_original = crate::estimate::reml::HyperDesignDerivative::from(x_tau);
+                dir.design = HyperDesignDerivative::from(x_tau);
             }
-            if let Some(rows) = dir.x_tau_tau_original.as_mut() {
-                for mat in rows.iter_mut().flatten() {
-                    if mat.column_support().is_some_and(|support| {
-                        self.conditioning.leaves_matrix_supported_on(&support)
-                    }) {
-                        continue;
-                    }
-                    let mut dense = mat.materialize();
-                    self.conditioning
-                        .transform_matrix_columnswith_a_inplace(&mut dense);
-                    *mat = crate::estimate::reml::HyperDesignDerivative::from(dense);
+            for second in dir.design_second.iter_mut().flatten() {
+                if second
+                    .column_support()
+                    .is_some_and(|support| self.conditioning.leaves_matrix_supported_on(&support))
+                {
+                    continue;
                 }
+                let mut dense = second.materialize();
+                self.conditioning.transform_matrix_columnswith_a_inplace(&mut dense);
+                *second = HyperDesignDerivative::from(dense);
             }
         }
     }

@@ -254,48 +254,6 @@ impl TauGeometry {
 }
 
 impl<'a> RemlState<'a> {
-    pub(crate) fn get_pairwisesecond_penalty_components(
-        hyper_dirs: &[DirectionalHyperParam],
-        i: usize,
-        j: usize,
-    ) -> Result<Vec<PenaltyDerivativeComponent>, EstimationError> {
-        if let Some(components) = hyper_dirs
-            .get(i)
-            .map(|dir| dir.penaltysecond_components_for(j))
-            .transpose()?
-            .flatten()
-        {
-            return Ok(components);
-        }
-        Ok(hyper_dirs
-            .get(j)
-            .map(|dir| dir.penaltysecond_components_for(i))
-            .transpose()?
-            .flatten()
-            .unwrap_or_default())
-    }
-
-    pub(crate) fn validate_penalty_component_shapes(
-        components: &[PenaltyDerivativeComponent],
-        p: usize,
-        label: &str,
-    ) -> Result<(), EstimationError> {
-        for component in components {
-            if component.matrix.nrows() != p || component.matrix.ncols() != p {
-                crate::bail_invalid_estim!(
-                    "{} shape mismatch for penalty {}: expected {}x{}, got {}x{}",
-                    label,
-                    component.penalty_index,
-                    p,
-                    p,
-                    component.matrix.nrows(),
-                    component.matrix.ncols()
-                );
-            }
-        }
-        Ok(())
-    }
-
     pub(in crate::estimate) fn compute_joint_hyper_eval_with_order(
         &self,
         theta: &Array1<f64>,
@@ -389,17 +347,6 @@ impl<'a> RemlState<'a> {
         let pirls_result = bundle.pirls_result.as_ref();
         let beta = self.sparse_exact_beta_original(pirls_result);
         let p = beta.len();
-        let n = self.y.len();
-        for (j, dir) in hyper_dirs.iter().enumerate() {
-            if (dir.x_tau_original.nrows(), dir.x_tau_original.ncols()) != (n, p) {
-                crate::bail_invalid_estim!(
-                    "X_tau shape mismatch for tau coord {j}: expected {n}x{p}, got {}x{}",
-                    dir.x_tau_original.nrows(),
-                    dir.x_tau_original.ncols()
-                );
-            }
-        }
-
         let is_gaussian_identity = self.config.likelihood.spec.is_gaussian_identity();
         let firth = bundle.firth_dense_operator.clone();
         let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
@@ -428,12 +375,12 @@ impl<'a> RemlState<'a> {
         let directions = hyper_dirs
             .iter()
             .map(|dir| {
-                let eta_tau = dir.x_tau_original.forward_mul_original(&beta)?;
-                let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_original.materialize()));
+                let eta_tau = dir.design.forward_mul_original(&beta)?;
+                let rows = firth.as_ref().map(|_| Arc::new(dir.design.materialize()));
                 Ok(TauDirection {
-                    x_tau: Arc::new(dir.x_tau_original.clone()),
+                    x_tau: Arc::new(dir.design.clone()),
                     s_tau: Arc::new(PenaltyMotion::of_components(
-                        &dir.penalty_first_components,
+                        &dir.penalties,
                         &lambdas,
                         p,
                     )?),
@@ -454,7 +401,7 @@ impl<'a> RemlState<'a> {
             reduced.extend(motions.map(|moved| pld.reduced_motion(moved)));
             for dir in hyper_dirs {
                 let mut partials = vec![None; lambdas.len()];
-                for component in &dir.penalty_first_components {
+                for component in &dir.penalties {
                     let k = component.penalty_index;
                     let moved = PenaltyMotion::new([(lambdas[k], component.matrix.clone())], p)?;
                     partials[k] = Some(Arc::new(moved));
@@ -463,13 +410,11 @@ impl<'a> RemlState<'a> {
             }
             for j in 0..hyper_dirs.len() {
                 for i in 0..=j {
-                    let components = Self::get_pairwisesecond_penalty_components(hyper_dirs, i, j)?;
+                    let components = (hyper_dirs[i].penalties_second)(j)?;
                     let s = (!components.is_empty())
                         .then(|| PenaltyMotion::of_components(&components, &lambdas, p))
                         .transpose()?;
-                    let x = hyper_dirs[i]
-                        .x_tau_tau_entry_at(j)
-                        .or_else(|| hyper_dirs[j].x_tau_tau_entry_at(i));
+                    let x = hyper_dirs[i].design_second[j].clone();
                     second.push(TauSecondPartials {
                         x: x.map(Arc::new),
                         s: s.map(Arc::new),

@@ -3,8 +3,8 @@
 
 use super::reml_outer_engine::EvalMode;
 use super::{
-    BundleRows, DirectionalHyperParam, HyperDesignDerivative, HyperPenaltyDerivative, RemlConfig,
-    RemlState,
+    BundleRows, DirectionalHyperParam, HyperDesignDerivative, HyperPenaltyDerivative,
+    PenaltyDerivativeComponent, RemlConfig, RemlState,
 };
 use crate::estimate::{EstimationError, PenaltySpec};
 use crate::pirls::LinearInequalityConstraints;
@@ -162,23 +162,21 @@ impl MovingDesign {
             let second = |parts: &[Array2<f64>; 4]| {
                 vec![Some(parts[3].clone()), (axis == 0).then(|| parts[3].clone())]
             };
-            let design = second(&self.design)
-                .into_iter()
-                .map(|matrix| matrix.map(HyperDesignDerivative::from))
-                .collect();
-            let penalty = second(&self.penalty)
-                .into_iter()
-                .map(|matrix| {
-                    matrix.map(|matrix| vec![(0usize, HyperPenaltyDerivative::from(matrix))])
-                })
-                .collect();
-            DirectionalHyperParam::new_compact(
-                HyperDesignDerivative::from(first(&self.design)),
-                vec![(0, HyperPenaltyDerivative::from(first(&self.penalty)))],
-                Some(design),
-                Some(penalty),
-            )
-            .expect("a direction of the design")
+            let of_penalty = |matrix: Array2<f64>| PenaltyDerivativeComponent {
+                penalty_index: 0,
+                matrix: HyperPenaltyDerivative::from(matrix),
+            };
+            let bends: Vec<_> =
+                second(&self.penalty).into_iter().map(|matrix| matrix.map(of_penalty)).collect();
+            DirectionalHyperParam {
+                design: HyperDesignDerivative::from(first(&self.design)),
+                penalties: vec![of_penalty(first(&self.penalty))],
+                design_second: second(&self.design)
+                    .into_iter()
+                    .map(|matrix| matrix.map(HyperDesignDerivative::from))
+                    .collect(),
+                penalties_second: Arc::new(move |j| Ok(bends[j].iter().cloned().collect())),
+            }
         };
         let state = build_state(
             &self.y,

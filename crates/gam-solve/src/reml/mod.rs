@@ -402,124 +402,22 @@ impl PenaltyMotion {
     }
 }
 
+/// `∂²S_k/∂ψ_i∂ψ_j` for one `ψ_i`, asked by `j`, of the penalties where it is not zero.
+pub type SecondPenaltyDerivatives = Arc<
+    dyn Fn(usize) -> Result<Vec<PenaltyDerivativeComponent>, EstimationError> + Send + Sync,
+>;
+
+/// How the design and the penalties move along one hyperparameter `ψ_i`.
 #[derive(Clone)]
 pub struct DirectionalHyperParam {
-    pub(crate) x_tau_original: HyperDesignDerivative,
-    // Canonical penalty representation: every tau direction is decomposed into
-    // base-penalty derivatives. There is no separate "assembled total" path.
-    pub(crate) penalty_first_components: Vec<PenaltyDerivativeComponent>,
-    // Optional pairwise second hyper-derivatives against all tau directions.
-    // If provided, each vector must have length psi_dim and hold an optional
-    // X_{tau_i,tau_j} entry in original coordinates.
-    pub(crate) x_tau_tau_original: Option<Vec<Option<HyperDesignDerivative>>>,
-    // Pairwise second derivatives are stored in the same canonical base-penalty
-    // decomposition as the first derivatives.
-    pub(crate) penaltysecond_components: Option<Vec<Option<Vec<PenaltyDerivativeComponent>>>>,
-    pub(crate) penaltysecond_component_provider: Option<
-        std::sync::Arc<
-            dyn Fn(usize) -> Result<Option<Vec<PenaltyDerivativeComponent>>, EstimationError>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-}
-
-impl DirectionalHyperParam {
-    pub(crate) fn canonicalize_penalty_components(
-        components: Vec<(usize, HyperPenaltyDerivative)>,
-    ) -> Result<Vec<PenaltyDerivativeComponent>, EstimationError> {
-        let mut out: Vec<PenaltyDerivativeComponent> = Vec::with_capacity(components.len());
-        for (penalty_index, matrix) in components {
-            if out.iter().any(|c| c.penalty_index == penalty_index) {
-                crate::bail_invalid_estim!(
-                    "duplicate penalty derivative component for penalty {}",
-                    penalty_index
-                );
-            }
-            out.push(PenaltyDerivativeComponent {
-                penalty_index,
-                matrix,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn new_compact(
-        x_tau_original: HyperDesignDerivative,
-        penalty_first_components: Vec<(usize, HyperPenaltyDerivative)>,
-        x_tau_tau_original: Option<Vec<Option<HyperDesignDerivative>>>,
-        penaltysecond_components: Option<Vec<Option<Vec<(usize, HyperPenaltyDerivative)>>>>,
-    ) -> Result<Self, EstimationError> {
-        let penalty_first_components =
-            Self::canonicalize_penalty_components(penalty_first_components)?;
-        let penaltysecond_components = match penaltysecond_components {
-            Some(rows) => {
-                let mut out = Vec::with_capacity(rows.len());
-                for row in rows {
-                    out.push(match row {
-                        Some(components) => {
-                            Some(Self::canonicalize_penalty_components(components)?)
-                        }
-                        None => None,
-                    });
-                }
-                Some(out)
-            }
-            None => None,
-        };
-        Ok(Self {
-            x_tau_original,
-            penalty_first_components,
-            x_tau_tau_original,
-            penaltysecond_components,
-            penaltysecond_component_provider: None,
-        })
-    }
-
-    pub fn with_penaltysecond_component_provider(
-        mut self,
-        provider: std::sync::Arc<
-            dyn Fn(usize) -> Result<Option<Vec<PenaltyDerivativeComponent>>, EstimationError>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    ) -> Self {
-        self.penaltysecond_component_provider = Some(provider);
-        self
-    }
-
-    pub(crate) fn x_tau_tau_entry_at(&self, j: usize) -> Option<HyperDesignDerivative> {
-        self.x_tau_tau_original
-            .as_ref()
-            .and_then(|rows| rows.get(j))
-            .and_then(|entry| entry.clone())
-    }
-
-    pub(crate) fn penaltysecond_components_for(
-        &self,
-        j: usize,
-    ) -> Result<Option<Vec<PenaltyDerivativeComponent>>, EstimationError> {
-        if let Some(components) = self
-            .penaltysecond_components
-            .as_ref()
-            .and_then(|rows| rows.get(j))
-            .and_then(|row| row.clone())
-        {
-            return Ok(Some(components));
-        }
-        if let Some(provider) = self.penaltysecond_component_provider.as_ref() {
-            return provider(j);
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn penaltysecond_componentrows(
-        &self,
-    ) -> Option<&[Option<Vec<PenaltyDerivativeComponent>>]> {
-        self.penaltysecond_components.as_deref()
-    }
+    /// `∂X/∂ψ_i`.
+    pub design: HyperDesignDerivative,
+    /// `∂S_k/∂ψ_i` of the penalties that move, each once.
+    pub penalties: Vec<PenaltyDerivativeComponent>,
+    /// `∂²X/∂ψ_i∂ψ_j` by `j`, or `None` where it is zero.
+    pub design_second: Vec<Option<HyperDesignDerivative>>,
+    /// Made on demand, since only the outer Hessian asks for them. It does so for `i ≤ j`.
+    pub penalties_second: SecondPenaltyDerivatives,
 }
 
 #[derive(Clone, Debug)]
