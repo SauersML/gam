@@ -75,7 +75,7 @@ fn common_precision_scale_preserves_restricted_evidence_with_a_nullspace() {
         None,
     )
     .expect("fit with an unpenalized intercept");
-    assert_eq!(fit.cache.nullity, 1);
+    assert_eq!(fit.pencil.nullity, 1);
     let scale = 8.0_f64;
     let scaled_weights = &weights * scale;
     let scaled = gaussian_reml_multi_closed_form(

@@ -10,7 +10,7 @@ use crate::active_set::{
 };
 use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
-    AffineFaceReml, FittedData, GaussianRemlBackwardResult, GaussianRemlEigenCache,
+    AffineFaceReml, FittedData, GaussianRemlBackwardResult, GaussianRemlPencil,
     OutputCotangents, gaussian_reml_multi_closed_form, gaussian_reml_multi_closed_form_backward,
     gaussian_reml_weights, rho_is_box_active,
 };
@@ -119,7 +119,7 @@ pub fn constrained_gaussian_reml_forward(
         let lambda = gam_problem::checked_exp_log_strength(rho)
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
         let (qp_beta, qp_active) = solve_spectral_constrained_quadratic(
-            &unconstrained.cache,
+            &unconstrained.pencil,
             &gram,
             &penalty,
             &rhs,
@@ -149,7 +149,7 @@ pub fn constrained_gaussian_reml_forward(
 
         let accepted_beta = &accepted.coefficients.column(0) / unit;
         let (qp_check, next_hint) = solve_spectral_constrained_quadratic(
-            &unconstrained.cache,
+            &unconstrained.pencil,
             &gram,
             &penalty,
             &rhs,
@@ -200,7 +200,7 @@ pub fn constrained_gaussian_reml_forward(
 /// dominates the data by more than the natural coordinates can represent. The
 /// data-null block `B₀` is empty unless `G` is singular (#3366).
 fn solve_spectral_constrained_quadratic(
-    cache: &GaussianRemlEigenCache,
+    pencil: &GaussianRemlPencil,
     gram: &Array2<f64>,
     penalty: &Array2<f64>,
     rhs: &Array1<f64>,
@@ -210,25 +210,25 @@ fn solve_spectral_constrained_quadratic(
     warm_active_set: Option<&[usize]>,
 ) -> Result<(Array1<f64>, Vec<usize>), EstimationError> {
     let p = rhs.len();
-    let data_rank = cache.coefficient_basis.ncols();
+    let data_rank = pencil.coefficient_basis.ncols();
     let mut coefficient_map = Array2::<f64>::zeros((p, p));
     coefficient_map
         .slice_mut(s![.., ..data_rank])
-        .assign(&cache.coefficient_basis);
+        .assign(&pencil.coefficient_basis);
     coefficient_map
         .slice_mut(s![.., data_rank..])
-        .assign(&cache.data_null_basis);
+        .assign(&pencil.data_null_basis);
     // M⁻¹β = [BᵀGβ; B₀ᵀSβ]: no inverse of the ill-conditioned penalized Hessian is formed.
     let mut transformed_start = Array1::<f64>::zeros(p);
     transformed_start
         .slice_mut(s![..data_rank])
-        .assign(&cache.coefficient_basis.t().dot(&gram.dot(beta_start)));
+        .assign(&pencil.coefficient_basis.t().dot(&gram.dot(beta_start)));
     transformed_start
         .slice_mut(s![data_rank..])
-        .assign(&cache.data_null_basis.t().dot(&penalty.dot(beta_start)));
+        .assign(&pencil.data_null_basis.t().dot(&penalty.dot(beta_start)));
     for index in 0..p {
         let curvature = if index < data_rank {
-            1.0 + lambda * cache.classified_penalty_eigenvalue(index)
+            1.0 + lambda * pencil.classified_penalty_eigenvalue(index)
         } else {
             lambda
         };
@@ -658,9 +658,9 @@ mod tests {
         let root = array![[1.0, -1.0, 0.5]];
         let penalty = root.t().dot(&root);
         // G = I is already its own Cholesky factor. Construct the production
-        // cache directly so this oracle also covers classification of its raw
+        // pencil directly so this oracle also covers classification of its raw
         // penalty spectrum, independently of the affine-profile machinery.
-        let cache = crate::gaussian_reml::gaussian_reml_eigen_cache_from_lower(
+        let pencil = crate::gaussian_reml::pencil_from_lower(
             gram.clone(), penalty.view(),
         )
         .unwrap();
@@ -669,7 +669,7 @@ mod tests {
         for rho in [0.0_f64, 30.0, 45.0] {
             let lambda = rho.exp();
             let (beta, active) = solve_spectral_constrained_quadratic(
-                &cache,
+                &pencil,
                 &gram,
                 &penalty,
                 &array![0.0, 0.0, -1.0],

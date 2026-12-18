@@ -76,19 +76,19 @@ impl ModalFit {
     /// The fit of one penalty, in the pencil of its design and its penalty. `projected` is `MᵀXᵀWY`
     /// for the modes the design sees.
     pub(crate) fn of_pencil(
-        cache: &GaussianRemlEigenCache,
+        pencil: &GaussianRemlPencil,
         lambda: f64,
         projected: &Array2<f64>,
         deviances: Array1<f64>,
         nu: f64,
     ) -> Self {
-        let (p, seen) = cache.coefficient_basis.dim();
-        let count = seen + cache.data_null_basis.ncols();
+        let (p, seen) = pencil.coefficient_basis.dim();
+        let count = seen + pencil.data_null_basis.ncols();
         let mut modes = Array2::<f64>::zeros((p, count));
-        modes.slice_mut(s![.., ..seen]).assign(&cache.coefficient_basis);
-        modes.slice_mut(s![.., seen..]).assign(&cache.data_null_basis);
+        modes.slice_mut(s![.., ..seen]).assign(&pencil.coefficient_basis);
+        modes.slice_mut(s![.., seen..]).assign(&pencil.data_null_basis);
         // The penalty is one in the modes the design doesn't see, and holds them at zero.
-        let spectrum = PenaltyRangeSpectrum::of(cache);
+        let spectrum = PenaltyRangeSpectrum::of(pencil);
         let penalty = Array1::from_shape_fn(count, |mode| {
             lambda * if mode < seen { spectrum.get(mode) } else { 1.0 }
         });

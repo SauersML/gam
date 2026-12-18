@@ -216,7 +216,7 @@ mod constant_curvature_kappa_jet_fd_tests {
             None,
         )
         .expect("the planted deviance is above the forward fit's resolution bar");
-        let nu = n as f64 - fit.cache.nullity as f64;
+        let nu = n as f64 - fit.pencil.nullity as f64;
 
         // The closed form the chart used to take, on the same arithmetic.
         let mut hessian = design.t().dot(&design);
