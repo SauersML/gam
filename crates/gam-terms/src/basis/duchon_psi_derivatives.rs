@@ -247,18 +247,20 @@ fn duchon_design_psi_derivatives(
     )
 }
 
-/// The derivatives of a Duchon spline with a length scale by the scale of every axis (gam#2735).
+/// The derivatives of a Duchon spline by the logarithm of its inverse length scale, or `per_axis` by
+/// the scale of every axis (gam#2735).
 ///
-/// The penalties have no mixed derivatives here: the search takes those of the design alone, as for
-/// a Matérn smooth. A spec without these derivatives (`duchon_spec_supports_axis_psi`) is refused.
-pub fn build_duchon_basis_log_kappa_aniso_derivatives(
+/// The penalties have no mixed derivatives here. A spec without derivatives by the axes
+/// (`duchon_spec_supports_axis_psi`) is refused.
+pub fn build_duchon_basis_log_kappa_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
     centers: ArrayView2<'_, f64>,
     identifiability_transform: Option<&Array2<f64>>,
-) -> Result<AnisoBasisPsiDerivatives, BasisError> {
+    per_axis: bool,
+) -> Result<BasisPsiDerivatives, BasisError> {
     let dim = data.ncols();
-    if !duchon_spec_supports_axis_psi(spec, dim) {
+    if per_axis && !duchon_spec_supports_axis_psi(spec, dim) {
         crate::bail_invalid_basis!(
             "Duchon per-axis ψ derivatives requested for a spec whose per-axis surface is not \
              derived (dim={dim}, length_scale={:?}, periodic={}, power={})",
@@ -267,60 +269,28 @@ pub fn build_duchon_basis_log_kappa_aniso_derivatives(
             spec.power
         );
     }
-    let design = duchon_design_psi_derivatives(
-        data,
-        centers,
-        spec,
-        true,
-        identifiability_transform,
-    )?;
-    let directions: Vec<DuchonPsiDirection> = (0..dim).map(DuchonPsiDirection::Axis).collect();
+    let design =
+        duchon_design_psi_derivatives(data, centers, spec, per_axis, identifiability_transform)?;
+    let directions: Vec<DuchonPsiDirection> = if per_axis {
+        (0..dim).map(DuchonPsiDirection::Axis).collect()
+    } else {
+        vec![DuchonPsiDirection::Global]
+    };
     let penalties = build_duchon_native_penalty_psi_derivatives_in_directions(
         centers,
         spec,
         identifiability_transform,
         &directions,
     )?;
-    let as_derivatives = |penalties: Vec<Array2<f64>>| -> Vec<PenaltyPsiDerivative> {
+    let derivatives = |penalties: Vec<Array2<f64>>| -> Vec<PenaltyPsiDerivative> {
         penalties.into_iter().map(PenaltyPsiDerivative::from).collect()
     };
-    let (penalties_first, penalties_second_diag) = penalties
-        .into_iter()
-        .map(|axis| (as_derivatives(axis.1), as_derivatives(axis.2)))
-        .unzip();
-    Ok(AnisoBasisPsiDerivatives {
-        penalties_first,
-        penalties_second_diag,
-        penalties_cross_pairs: Vec::new(),
-        penalties_cross_provider: None,
-        implicit_operator: Some(design),
+    Ok(BasisPsiDerivatives {
+        design: DesignPsiDerivatives::Scales(design),
+        penalties: penalties
+            .into_iter()
+            .map(|(_, first, second)| [first, second].map(derivatives))
+            .collect(),
+        mixed_penalties: None,
     })
-}
-
-/// The derivatives of a Duchon spline by the logarithm of its inverse length scale.
-pub fn build_duchon_basis_log_kappa_derivatives(
-    data: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-    centers: ArrayView2<'_, f64>,
-    identifiability_transform: Option<&Array2<f64>>,
-) -> Result<BasisPsiDerivativeBundle, BasisError> {
-    let design = duchon_design_psi_derivatives(
-        data,
-        centers,
-        spec,
-        false,
-        identifiability_transform,
-    )?;
-    let penalties = build_duchon_native_penalty_psi_derivatives_in_directions(
-        centers,
-        spec,
-        identifiability_transform,
-        &[DuchonPsiDirection::Global],
-    )?
-    .remove(0);
-    Ok(BasisPsiDerivativeBundle::operator_backed(
-        design,
-        penalties.1.into_iter().map(PenaltyPsiDerivative::from).collect(),
-        penalties.2.into_iter().map(PenaltyPsiDerivative::from).collect(),
-    ))
 }

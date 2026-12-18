@@ -168,7 +168,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     //  (`run_exact_joint_spatial_optimization`): the unified REML evaluator with
     //  ext_coords for joint [ρ, ψ] optimization, with analytic gradient +
     //  Hessian flowing through the
-    //  AnisoBasisPsiDerivatives / SpatialPsiDerivative → DirectionalHyperParam →
+    //  collection_motion → DirectionalHyperParam →
     //  HyperCoord pipeline for Newton/BFGS quadratic convergence. The only
     //  difference is the coordinate kind: anisotropic carries one ψ per axis per
     //  term, isotropic one log-κ per term. `outer_strategy` handles the
@@ -746,7 +746,7 @@ impl<'d> SpatialJointContext<'d> {
 /// unified evaluator returns cost + gradient + Hessian for the full
 /// θ = [ρ, ψ] vector. The ψ derivatives flow through:
 ///
-///   `AnisoBasisPsiDerivatives` / `SpatialPsiDerivative` → `DirectionalHyperParam`
+///   [`collection_motion`] → `DirectionalHyperParam`
 ///     → `build_tau_unified_objects` → `HyperCoord` ext_coords → unified evaluator
 ///
 /// This gives Newton/BFGS quadratic convergence on the length-scale /

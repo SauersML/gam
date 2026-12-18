@@ -154,7 +154,7 @@ pub(crate) fn duchon_p_from_nullspace_order(order: DuchonNullspaceOrder) -> usiz
 }
 
 /// Whether the scales of the axes can be searched for: whether
-/// [`build_duchon_basis_log_kappa_aniso_derivatives`] has the derivatives by them (gam#2735).
+/// [`build_duchon_basis_log_kappa_derivatives`] has the derivatives by them (gam#2735).
 pub(crate) fn duchon_spec_supports_axis_psi(spec: &DuchonBasisSpec, dim: usize) -> bool {
     if dim <= 1 || spec.length_scale.is_none() || spec.periodic.is_some() {
         return false;

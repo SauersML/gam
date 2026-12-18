@@ -440,11 +440,12 @@ impl MaternOperators {
             .collect()
     }
 
-    /// The first and the second derivatives of the penalties in `ψ = ln(1/ℓ)`. An operator that is
-    /// zero throughout makes no penalty (`filter_penalty_candidates`) and has none.
+    /// The first and the second derivatives of the penalties in `ψ = ln(1/ℓ)`. There is one block
+    /// for every order, also for an operator that is zero throughout: the caller picks the blocks of
+    /// the penalties it kept by their place among [`Self::candidates`].
     pub(crate) fn scale_derivatives(
         &self,
-    ) -> Result<(Vec<PenaltyPsiDerivative>, Vec<PenaltyPsiDerivative>), BasisError> {
+    ) -> Result<[Vec<PenaltyPsiDerivative>; 2], BasisError> {
         let columns = self.columns();
         let moves = [KernelMove::Stay, KernelMove::Scale, KernelMove::ScaleTwice];
         let (mut first, mut second) = (Vec::new(), Vec::new());
@@ -453,36 +454,37 @@ impl MaternOperators {
             let [value, slope, bend] = [0, 1, 2].map(|side| {
                 rows.slice(s![.., side * columns..(side + 1) * columns]).to_owned()
             });
-            let Some(operator) = NormalizedOperator::new(&value) else { continue };
+            let Some(operator) = NormalizedOperator::new(&value) else {
+                first.push(self.still());
+                second.push(self.still());
+                continue;
+            };
             let slope = operator.slope(slope);
             second.push(operator.second(&slope, &slope, bend));
             first.push(operator.derivative(&slope));
         }
-        Ok((first, second))
+        Ok([first, second])
     }
 
-    /// The first and the second derivatives of the penalties in the `ψ_e` of each axis, the pairs
-    /// of axes, and the source of their mixed derivatives. There is one block for every order, also
-    /// for an operator that is zero throughout: the caller picks the blocks of the penalties it
-    /// kept by their place among [`Self::candidates`].
+    /// The derivatives of a penalty that does not move.
+    fn still(&self) -> PenaltyPsiDerivative {
+        PenaltyPsiDerivative::from(Array2::<f64>::zeros((self.columns(), self.columns())))
+    }
+
+    /// [`Self::scale_derivatives`] in the `ψ_e` of each axis, and the source of the mixed ones.
     pub(crate) fn axis_derivatives(
         self,
     ) -> Result<
-        (
-            Vec<(Vec<PenaltyPsiDerivative>, Vec<PenaltyPsiDerivative>)>,
-            Vec<(usize, usize)>,
-            AnisoPenaltyCrossProvider,
-        ),
+        (Vec<[Vec<PenaltyPsiDerivative>; 2]>, MixedPenaltyDerivatives),
         BasisError,
     > {
         let d = self.centers.ncols();
         let columns = self.columns();
-        let zero = move || PenaltyPsiDerivative::from(Array2::<f64>::zeros((columns, columns)));
         let moves: Vec<KernelMove> = std::iter::once(KernelMove::Stay)
             .chain((0..d).map(KernelMove::Axis))
             .chain((0..d).map(|axis| KernelMove::Axes(axis, axis)))
             .collect();
-        let mut per_axis = vec![(Vec::new(), Vec::new()); d];
+        let mut per_axis = vec![[Vec::new(), Vec::new()]; d];
         let mut operators = Vec::new();
         for order in self.nu.penalty_orders() {
             // The mixed derivatives come later and need the same rows, so these are not folded.
@@ -492,10 +494,10 @@ impl MaternOperators {
             };
             let operator = NormalizedOperator::new(&side(0));
             let mut slopes = Vec::with_capacity(d);
-            for (axis, (first, second)) in per_axis.iter_mut().enumerate() {
+            for (axis, [first, second]) in per_axis.iter_mut().enumerate() {
                 let Some(operator) = &operator else {
-                    first.push(zero());
-                    second.push(zero());
+                    first.push(self.still());
+                    second.push(self.still());
                     continue;
                 };
                 let slope = operator.slope(side(1 + axis));
@@ -505,8 +507,7 @@ impl MaternOperators {
             }
             operators.push(operator.map(|operator| (operator, slopes)));
         }
-        let pairs = (0..d).flat_map(|a| (a + 1..d).map(move |b| (a, b))).collect();
-        let mixed = AnisoPenaltyCrossProvider::new(move |a: usize, b: usize| {
+        let mixed: MixedPenaltyDerivatives = std::sync::Arc::new(move |a: usize, b: usize| {
             if a == b || a.max(b) >= d {
                 return Ok(Vec::new());
             }
@@ -514,13 +515,13 @@ impl MaternOperators {
                 .penalty_orders()
                 .zip(&operators)
                 .map(|(order, operator)| {
-                    let Some((operator, slopes)) = operator else { return Ok(zero()) };
+                    let Some((operator, slopes)) = operator else { return Ok(self.still()) };
                     let mixed = self.rows(order, &[KernelMove::Axes(a, b)], false)?;
                     Ok(operator.second(&slopes[a], &slopes[b], mixed))
                 })
                 .collect()
         });
-        Ok((per_axis, pairs, mixed))
+        Ok((per_axis, mixed))
     }
 }
 
@@ -691,11 +692,10 @@ mod tests {
                 assert_eq!(penalties.active.len(), count, "nu={nu:?}, {aniso:?}");
                 let operators =
                     || MaternOperators::new(centers.view(), 0.8, nu, false, None, aniso).unwrap();
-                let (first, second) = operators().scale_derivatives().expect("derivatives");
+                let [first, second] = operators().scale_derivatives().expect("derivatives");
                 assert_eq!((first.len(), second.len()), (count, count), "nu={nu:?}, {aniso:?}");
-                let (per_axis, pairs, _) = operators().axis_derivatives().expect("derivatives");
-                assert_eq!(pairs, vec![(0, 1)]);
-                assert!(per_axis.iter().all(|(a, b)| (a.len(), b.len()) == (count, count)));
+                let (per_axis, _) = operators().axis_derivatives().expect("derivatives");
+                assert!(per_axis.iter().flatten().all(|penalties| penalties.len() == count));
             }
         }
     }
@@ -760,14 +760,14 @@ mod tests {
                     MaternOperators::new(centers.view(), length_scale, nu, false, None, Some(&eta))
                         .expect("operators")
                 };
-                let (first, second) = operators().scale_derivatives().expect("derivatives");
-                let (per_axis, _, mixed) = operators().axis_derivatives().expect("derivatives");
-                let mixed = mixed.evaluate(0, 1).expect("the mixed derivatives");
-                assert_eq!([first.len(), per_axis[0].0.len(), mixed.len()], [4; 3]);
+                let [first, second] = operators().scale_derivatives().expect("derivatives");
+                let (per_axis, mixed) = operators().axis_derivatives().expect("derivatives");
+                let mixed = mixed(0, 1).expect("the mixed derivatives");
+                assert_eq!([first.len(), per_axis[0][0].len(), mixed.len()], [4; 3]);
                 for block in 0..4 {
-                    let first_sum = &per_axis[0].0[block].matrix + &per_axis[1].0[block].matrix;
-                    let second_sum = &per_axis[0].1[block].matrix
-                        + &per_axis[1].1[block].matrix
+                    let first_sum = &per_axis[0][0][block].matrix + &per_axis[1][0][block].matrix;
+                    let second_sum = &per_axis[0][1][block].matrix
+                        + &per_axis[1][1][block].matrix
                         + &mixed[block].matrix * 2.0;
                     // Each derivative brings the exponent down once, and its rounding with it.
                     let sums = [(first_sum, &first), (second_sum, &second)];
@@ -807,8 +807,8 @@ mod tests {
             let derivatives = |psi: f64| at(psi).scale_derivatives().expect("derivatives");
             let step = 1e-4;
             let (low, middle, high) = (value(psi - step), value(psi), value(psi + step));
-            let (first, second) = derivatives(psi);
-            let (first_low, first_high) = (derivatives(psi - step).0, derivatives(psi + step).0);
+            let [first, second] = derivatives(psi);
+            let [[first_low, _], [first_high, _]] = [psi - step, psi + step].map(derivatives);
             assert_eq!((middle.len(), first.len(), second.len()), (4, 4, 4), "decay {decay}");
             for block in 0..4 {
                 let size = norm(&middle[block]);

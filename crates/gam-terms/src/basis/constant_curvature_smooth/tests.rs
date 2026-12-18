@@ -124,13 +124,16 @@ fn derivatives_match_differences_in_the_curvature_and_the_range() {
             let error = gap(exact, &numeric);
             assert!(error < 1e-5, "{what} at κ = {kappa}, η = {eta}: off by {error:e}");
         }
-        let bundle =
+        let alone =
             build_constant_curvature_basis_kappa_derivatives(rows().view(), &spec(kappa, eta))
                 .expect("derivatives");
-        assert_eq!(bundle.first.design_derivative, exact.design_kappa);
-        assert_eq!(bundle.second.designsecond_derivative, exact.design_kappa2);
-        assert_eq!(bundle.first.penalties_derivative[0].matrix, exact.penalty_kappa);
-        assert_eq!(bundle.second.penaltiessecond_derivative[0].matrix, exact.penalty_kappa2);
+        let DesignPsiDerivatives::Matrices(design) = &alone.design else {
+            panic!("the curvature has matrices");
+        };
+        assert_eq!(design.get(PsiDerivative::First(0)), Some(&exact.design_kappa));
+        assert_eq!(design.get(PsiDerivative::Second(0, 0)), Some(&exact.design_kappa2));
+        let penalties = alone.penalties[0].each_ref().map(|penalties| &penalties[0].matrix);
+        assert_eq!(penalties, [&exact.penalty_kappa, &exact.penalty_kappa2]);
     }
 }
 
