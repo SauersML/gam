@@ -1,7 +1,6 @@
 use super::*;
 use gam::ErrorCategory;
 use gam::event_history::EventHistoryError;
-use gam_inference::predict::response_geometry::ResponseGeometryError;
 
 pub(crate) type CliResult<T> = Result<T, CliError>;
 
@@ -102,13 +101,16 @@ impl From<EventHistoryError> for CliError {
     }
 }
 
-impl From<ResponseGeometryError> for CliError {
-    fn from(error: ResponseGeometryError) -> Self {
-        match error {
-            ResponseGeometryError::Invalid(message) => Self::from(message),
-            ResponseGeometryError::Fit(error) => Self::from(error),
-            ResponseGeometryError::Engine(error) => Self::from(error),
-            ResponseGeometryError::Saved(error) => Self::from(error),
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gam::families::fit_orchestration::FitFailure;
+
+    #[test]
+    fn a_failed_computation_on_a_fitted_model_ends_with_exit_code_4() {
+        let error = WorkflowError::from(FitFailure::numerical("the solve failed"));
+        let error = CliError::from(error).context("predict");
+        assert_eq!(error.error_category().exit_code(), 4);
+        assert!(error.to_string().starts_with("predict: "), "{error}");
     }
 }

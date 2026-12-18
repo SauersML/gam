@@ -140,6 +140,7 @@ fn complete_fit(
                 evidence_only: false,
                 start_log_strengths: standard.log_strengths(),
                 start_lengths: standard.learned_lengths(),
+                start_likelihood: standard.fit.likelihood_family.clone(),
                 ..config.clone()
             };
             fit_once(formula, data, &complete)
@@ -205,6 +206,7 @@ fn certified_refinement(
                 // The strengths belong to these lengths.
                 start_log_strengths: refit_start(current_standard, &attempt),
                 start_lengths: current_standard.learned_lengths(),
+                start_likelihood: current_standard.fit.likelihood_family.clone(),
                 ..config_with_refinements(config, term_count, &attempt)
             };
             // A refit that does not converge certifies nothing, which is the
@@ -1336,6 +1338,35 @@ mod adaptive_spatial_resolution_tests {
         }
     }
 
+    /// The complete fit at the size that was chosen goes on where the trial of that size ended. It
+    /// used to look for the shape of the link and for `θ` from the beginning.
+    #[test]
+    fn a_complete_fit_goes_on_from_the_shape_of_its_trial() {
+        let counts: Drawn = ("negative-binomial", SCATTERED_COUNTS.1);
+        // The power of a logistic curve is the beta-logistic link with the shapes 0.4 and 1.
+        let yes_or_no: Drawn = ("binomial", |eta, turn| {
+            let mean = (1.0 + (-3.0 * eta - 1.0).exp()).recip().powf(0.4);
+            if turn < mean { 1.0 } else { 0.0 }
+        });
+        let models =
+            [("y ~ s(x)", counts), ("y ~ s(x) + link(type=beta-logistic)", yes_or_no)];
+        for (formula, drawn) in models {
+            let rows = drawn_rows(drawn, 1.0, 0.0).map(|[y, x, z]| [y, x, z, 1.0]);
+            let (data, trial) = fit_rows(formula, drawn.0, rows, Some(9));
+            let config = FitConfig {
+                family: Some(drawn.0.to_string()),
+                weight_column: Some("weight".to_string()),
+                adaptive_resolution: Some(vec![Some(AdaptiveResolution::InternalKnots(9))]),
+                evidence_only: true,
+                ..FitConfig::default()
+            };
+            let first = standard_result(&trial).expect("a standard fit").fit.outer_iterations;
+            let complete = complete_fit(formula, &data, &config, trial).expect("the size completes");
+            let again = standard_result(&complete).expect("a standard fit").fit.outer_iterations;
+            assert!(again < first && again <= 2, "{}: {first} steps and then {again}", drawn.0);
+        }
+    }
+
     /// 1,500 rows of `surface` with `noise`, and their fit at the size `start`.
     fn fitted(
         formula: &str,
@@ -1681,7 +1712,8 @@ mod adaptive_spatial_resolution_tests {
     /// rows. The functions stay, and so does the score. Two of these smooths make the constant
     /// themselves, the others stand beside it. With 600 functions the matrices are badly
     /// conditioned: a penalized function that rounding takes for a free one changes the value, and
-    /// a failed factorization leaves no score.
+    /// a failed factorization leaves no score. Sizes can be compared only if the penalty leaves the
+    /// same number of functions free in each.
     #[test]
     fn a_score_does_not_depend_on_the_coefficients() {
         let noise = |i: f64| if i % 2.0 == 0.0 { 0.3 } else { -0.3 };
@@ -1704,9 +1736,15 @@ mod adaptive_spatial_resolution_tests {
                 AdaptiveResolution::PeriodicBasis(_) => AdaptiveResolution::PeriodicBasis(600),
                 _ => AdaptiveResolution::Centers(600),
             };
+            let mut free = Vec::new();
             for size in [start, large] {
                 let model = model_alone(fit, basis, 0, &data, &size).expect("a model");
                 let alone = LoneSmooth::build(data.values.view(), &model).expect("a smooth");
+                let shape = alone.smooth.active_penalties.iter().find(|penalty| {
+                    matches!(penalty.info.source, gam_terms::basis::PenaltySource::Primary)
+                });
+                let rank = shape.expect("a penalty on the shape").info.effective_rank;
+                free.push(alone.smooth.design.ncols() - rank);
                 let design = smooth_alone(fit, basis, 0, &data, &size).expect("a design");
                 let mut placed = alone.clone();
                 placed.smooth.design = design.smooth.term_designs[0].clone();
@@ -1723,6 +1761,9 @@ mod adaptive_spatial_resolution_tests {
                 if !same {
                     apart.push(format!("{formula}, {size}: {scores:?}"));
                 }
+            }
+            if free[0] != free[1] {
+                apart.push(format!("{formula}: {free:?} functions free of the penalty"));
             }
         }
         assert!(apart.is_empty(), "{}", apart.join("\n"));

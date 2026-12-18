@@ -5,7 +5,7 @@
 use gam::mixture_link::{
     InverseLinkJet, beta_logistic_inverse_link_jet, mixture_inverse_link_jet, state_fromspec,
 };
-use gam::types::{LinkComponent, MixtureLinkSpec};
+use gam::types::{BetaLogisticState, LinkComponent, MixtureLinkSpec};
 use gam_math::jet_scalar::{JetField, JetScalar};
 use gam_math::jet_tower::Tower4;
 use gam_math::probability::{normal_cdf, normal_pdf};
@@ -47,6 +47,7 @@ fn assert_link(what: &str, link: InverseLinkJet, truth: &Jet) {
 fn beta_logistic_link_equals_its_definition() {
     for (center, epsilon) in [(1.2_f64, 0.15_f64), (0.6, -0.4), (3.0, 0.0)] {
         let (a, b) = (center * (-epsilon).exp(), center * epsilon.exp());
+        let state = BetaLogisticState::at(epsilon, center.ln());
         let location = digamma(a) - digamma(b);
         let scale = ((trigamma(a) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
         for eta in predictors() {
@@ -64,7 +65,7 @@ fn beta_logistic_link_equals_its_definition() {
             truth.g[0] = slope.v;
             truth.h[0][0] = slope.g[0];
             truth.t3[0][0][0] = slope.h[0][0];
-            let link = beta_logistic_inverse_link_jet(eta, center.ln(), epsilon);
+            let link = beta_logistic_inverse_link_jet(eta, &state);
             assert_link(&format!("a {a}, b {b}, eta {eta}"), link, &truth);
         }
     }

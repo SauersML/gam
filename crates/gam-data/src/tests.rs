@@ -639,6 +639,24 @@ fn complete_delimited_schema_encodes_projected_rows_directly() {
     );
 }
 
+/// New rows have to bring the columns of the fitted schema; a column that only an option names is a
+/// mistake of the call.
+#[test]
+fn a_missing_column_is_the_fault_of_the_rows_when_the_model_was_fitted_on_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("lacking.csv");
+    std::fs::write(&path, "z\n0.5\n").expect("write csv");
+    let schema = DataSchema { columns: vec![column("x", ColumnKindTag::Continuous, &[])] };
+    for (name, category) in [("x", ErrorCategory::Data), ("offset", ErrorCategory::Formula)] {
+        let read = [name.to_string()];
+        let error =
+            load_datasetwith_schema_projected(&path, &schema, UnseenCategoryPolicy::Error, &read)
+                .expect_err("the file has only z");
+        assert_eq!(error.error_category(), category, "{error}");
+        assert!(error.to_string().contains(&format!("column '{name}' not found")), "{error}");
+    }
+}
+
 /// The refusal names the row and the column, and a column the model does not read may hold
 /// anything.
 #[test]

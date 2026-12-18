@@ -12,6 +12,10 @@ use super::marginal::{condition, conditioned_density, node_likelihood, predict, 
 use super::scalar::{Jet, ln};
 use gam_math::jet_scalar::JetField;
 use gam_math::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
+use std::sync::Arc;
+
+/// One mask's population: a log density on a grid.
+type Population<S> = (Arc<Grid<S>>, Vec<S>);
 
 /// The reference population of every stratum: which covariate row its profile
 /// is, and which stratum every subject belongs to.
@@ -169,7 +173,7 @@ pub(crate) struct Normalisers<S> {
 /// `Σ_i (π_i − ρ_i) δ_i` for the numerator and denominator shares `π`, `ρ`,
 /// at most twice the largest `δ_i`.
 fn moments<S: JetField>(
-    populations: &[(Grid<S>, Vec<S>)], of_mark: &[usize], loadings: &[S],
+    populations: &[Population<S>], of_mark: &[usize], loadings: &[S],
     atoms: usize, like: &S,
 ) -> Result<(Vec<S>, f64), EventHistoryError> {
     let u = UNIT_ROUNDOFF;
@@ -235,9 +239,9 @@ fn moments<S: JetField>(
 /// population's split ([`SplitDensity`]) keeps it as the smooth part and the
 /// killing compensator as the explicit factor, for the kernel out of it.
 fn kill<S: JetField>(
-    populations: &[(Grid<S>, Vec<S>)], masks: &[Vec<bool>], eta0: &[S],
+    populations: &[Population<S>], masks: &[Vec<bool>], eta0: &[S],
     loadings: &[S], shift: &[S], exposure: f64, atoms: usize,
-) -> Result<(Vec<(Grid<S>, Vec<S>)>, Vec<S>, f64, Vec<SplitDensity<S>>), EventHistoryError> {
+) -> Result<(Vec<Population<S>>, Vec<S>, f64, Vec<SplitDensity<S>>), EventHistoryError> {
     let u = UNIT_ROUNDOFF;
     let marks = eta0.len();
     let no_counts = vec![0.0; marks];
@@ -270,9 +274,9 @@ fn kill<S: JetField>(
             );
         }
         masses.push(state.log_normaliser.add(&eta0[0].constant_like(likelihood.shift)));
-        densities.push(conditioned_density(log_density.clone(), None, &likelihood,
+        densities.push(conditioned_density(Arc::clone(grid), log_density.clone(), None, &likelihood,
             &state.log_normaliser));
-        out.push((grid.clone(), state.log_alpha));
+        out.push((Arc::clone(grid), state.log_alpha));
     }
     Ok((out, masses, error, densities))
 }
@@ -299,7 +303,7 @@ pub(crate) fn stratum_normalisers<S: Jet>(
     let like = &eta0[0];
     let initial = Grid::standard(gh, axis_order(rates), like);
     let log_density = log_standard_prior(&initial, like);
-    let mut populations = vec![(initial, log_density); masks.len()];
+    let mut populations = vec![(Arc::new(initial), log_density); masks.len()];
     let mut carried = vec![like.constant_like(0.0); masks.len()];
     let mut log_normaliser = Vec::with_capacity(nodes * marks);
     let mut log_risk_mass = Vec::with_capacity(nodes * masks.len());
@@ -309,8 +313,8 @@ pub(crate) fn stratum_normalisers<S: Jet>(
         if n + 1 == nodes { break; }
         let dt = grid.gaps[n];
         let transitions = transitions_across(rates, 0.5 * dt, time_scale)?;
-        let diffuse = |populations: &[(Grid<S>, Vec<S>)], densities: &[SplitDensity<S>]|
-            -> Result<Vec<(Grid<S>, Vec<S>)>, EventHistoryError> {
+        let diffuse = |populations: &[Population<S>], densities: &[SplitDensity<S>]|
+            -> Result<Vec<Population<S>>, EventHistoryError> {
             populations.iter().zip(densities).map(|((grid, log_density), density)|
                 predict(gh, grid, log_density, density, &transitions,
                     "reference population")).collect()
@@ -318,7 +322,7 @@ pub(crate) fn stratum_normalisers<S: Jet>(
         // Every population entering a step is a predicted density (or the
         // prior), smooth on its grid.
         let whole: Vec<SplitDensity<S>> = populations.iter()
-            .map(|(_, log_density)| SplitDensity::whole(log_density)).collect();
+            .map(|(grid, log_density)| SplitDensity::whole(grid, log_density)).collect();
         let middle = diffuse(&populations, &whole)?;
         let eta_mid: Vec<S> = (0..marks).map(|d|
             eta0[n * marks + d].add(&eta0[(n + 1) * marks + d]).scale(0.5)).collect();

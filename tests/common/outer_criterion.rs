@@ -171,9 +171,10 @@ impl Problem {
         vec![rho; self.penalties.len()]
     }
 
-    /// Search from `ρ = start` in every coordinate, without the inference after it.
+    /// Search from `ρ = start` in every coordinate, or from where a fit starts, without the
+    /// inference after it.
     #[track_caller]
-    pub(crate) fn fit_from(&self, start: f64) -> Optimum {
+    pub(crate) fn fit_from(&self, start: Option<f64>) -> Optimum {
         let options = ExternalOptimOptions {
             family: self.options.family.clone(),
             fit: FitOptions {
@@ -182,6 +183,7 @@ impl Problem {
                 ..self.options.fit.clone()
             },
         };
+        let first = start.map(|rho| self.everywhere(rho));
         enable_rho_outer_audit();
         let fit = optimize_external_designwith_heuristic_log_lambdas(
             self.y.view(),
@@ -189,12 +191,12 @@ impl Problem {
             self.x.clone(),
             self.offset.view(),
             self.penalties.clone(),
-            Some(&self.everywhere(start)),
+            first.as_deref(),
             &options,
         )
         .expect("the outer search");
         let audit = take_rho_outer_audit().expect("the search ran on this thread");
-        assert!(fit.outer_converged, "the search from {start} did not converge");
+        assert!(fit.outer_converged, "the search from {start:?} did not converge");
         Optimum {
             log_lambdas: fit.log_lambdas.to_vec(),
             criterion: fit.reml_score.expect("the fit has a criterion"),

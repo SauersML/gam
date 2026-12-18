@@ -63,7 +63,7 @@ pub(crate) fn filter<S: JetField>(
             transitions: Vec::new(),
             log_predicted,
             // No gap moves a static frailty, so no kernel ever reads a split.
-            density: SplitDensity::whole(&state.log_alpha),
+            density: SplitDensity::whole(&grid, &state.log_alpha),
             log_alpha: state.log_alpha,
             alpha: state.alpha,
             log_normaliser: state.log_normaliser,

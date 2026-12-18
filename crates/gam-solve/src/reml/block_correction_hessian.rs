@@ -89,7 +89,7 @@ pub(super) enum PieceRule<'r> {
     /// The composite Gauss–Kronrod rule on the latched partition: fixed nodes in
     /// the oriented standardized axis, never truncated.
     Composite {
-        nodes: &'r [crate::estimate::reml::block_quadrature_contract::CompositeNode],
+        nodes: &'r [CompositeNode],
     },
 }
 
@@ -372,7 +372,7 @@ impl AxisEnd {
         value: f64,
         log_mass_gradient: f64,
         side: usize,
-        cut: crate::estimate::reml::block_quadrature_contract::BlockAxisCut,
+        cut: BlockAxisCut,
         axis: &AxisMotion,
         mode: &ModeMotion,
         pairs: &[(usize, usize)],
@@ -690,7 +690,7 @@ fn piece_second_order(
         );
     }
     let transport = if cuts.iter().any(Option::is_some) {
-        let end = |cut: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>, open: f64| {
+        let end = |cut: Option<BlockAxisCut>, open: f64| {
             cut.map_or(open, |cut| sqrt_lambda * cut.t)
         };
         Some(
@@ -741,21 +741,21 @@ fn piece_second_order(
         nodes.push(node);
     }
     let draws = Array2::from_shape_fn((1, nodes.len()), |(_, q)| nodes[q].0 / sqrt_lambda);
-    let excesses = piece_target.excess_batch(&draws);
-    if excesses.len() != nodes.len() {
+    let evaluated = piece_target.evaluate(&draws, NodeParts::Excess);
+    if evaluated.len() != nodes.len() {
         crate::bail_invalid_estim!(
-            "#784 ρ-Hessian: the excess batch returned {} nodes for {}",
-            excesses.len(),
+            "#784 ρ-Hessian: the target returned {} nodes for {}",
+            evaluated.len(),
             nodes.len()
         );
     }
     let log_node_weights: Vec<f64> = nodes.iter().map(|&(_, _, ln_w)| ln_w).collect();
     let log_norm = positive_log_sum_exp(&log_node_weights);
-    let feasible: Vec<(f64, [f64; 2], f64)> = excesses
-        .into_iter()
+    let feasible: Vec<(f64, [f64; 2], f64)> = evaluated
+        .iter()
         .zip(&nodes)
-        .filter(|(excess, _)| excess.is_finite())
-        .map(|(excess, &(tau, sensitivity, ln_w))| (tau, sensitivity, ln_w - excess))
+        .filter(|(node, _)| node.excess.is_finite())
+        .map(|(node, &(tau, sensitivity, ln_w))| (tau, sensitivity, ln_w - node.excess))
         .collect();
     if feasible.is_empty() {
         crate::bail_invalid_estim!("#784 ρ-Hessian: every node of the piece's rule was infeasible");

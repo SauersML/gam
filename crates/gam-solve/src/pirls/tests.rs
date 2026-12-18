@@ -599,7 +599,7 @@ fn a_row_has_the_curvature_of_its_score() {
     let log = standard(StandardLink::Log);
     let logit = standard(StandardLink::Logit);
     let beta_logistic =
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.35, log_delta: 0.6 });
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.35, 0.6));
     let mixture = InverseLink::Mixture(
         crate::mixture_link::state_fromspec(&MixtureLinkSpec {
             components: vec![LinkComponent::Logit, LinkComponent::Probit],
@@ -1334,21 +1334,21 @@ impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
 fn the_gradient_test_has_no_units() {
     let verdict = |norm: f64, scale: f64, tolerance: f64| {
         let state = Point { scale, ..incline(1.0, 0.0) }.state(HessianCurvatureKind::Fisher, 0.0);
-        (state.certifies_kkt(norm, tolerance), state.near_stationary_kkt(norm, tolerance))
+        state.certifies_kkt(norm, tolerance)
     };
     for (norm, scale, tolerance, want) in [
-        (1.465e-5, 1e3, 1e-6, (true, true)),
-        (5e-8, 1.0, 1e-8, (false, true)),
-        (4.72e-12, 1e-5, 1e-10, (false, false)),
-        (4.72e-16, 1e-5, 1e-10, (true, true)),
+        (1.465e-5, 1e3, 1e-6, true),
+        (5e-8, 1.0, 1e-8, false),
+        (4.72e-12, 1e-5, 1e-10, false),
+        (4.72e-16, 1e-5, 1e-10, true),
     ] {
         for unit in [1e-6, 1.0, 1e6] {
             let got = verdict(unit * norm, unit * scale, tolerance);
             assert_eq!(got, want, "{norm:e} on {scale:e}");
         }
     }
-    assert_eq!(verdict(0.0, 0.0, 1e-6), (true, true));
-    assert_eq!(verdict(2e-6, 0.0, 1e-6), (false, false));
+    assert!(verdict(0.0, 0.0, 1e-6));
+    assert!(!verdict(2e-6, 0.0, 1e-6));
 }
 
 /// A mode is also certified where the Newton decrement `gᵀH⁻¹g` is below what the objective's
@@ -1410,11 +1410,18 @@ fn a_solve_that_runs_out_is_judged_by_its_last_state() {
     });
     let end = line.solve(array![0.0], 25, 4, Some(-100.0));
     assert!(
-        !matches!(end.status, PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum),
+        !end.status.is_converged(),
         "a line has no minimum, got {:?} after {} steps",
         end.status,
         end.iterations
     );
+
+    // A gradient five times its tolerance, and a decrement of 2.5e-19 above a rounding of 2.2e-19:
+    // near a minimum is not at one.
+    let mut near = Objective::new(|_| Point { scale: 1.0, ..incline(5e-4, 5e-10) });
+    near.rise = 1.0;
+    let end = near.solve(array![0.0], 5, 4, None);
+    assert_eq!(end.status, PirlsStatus::LmStepSearchExhausted, "{} steps", end.iterations);
 }
 
 /// At a bound that holds the point the slope is a multiplier, and the solve is done.

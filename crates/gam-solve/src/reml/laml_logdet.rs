@@ -15,7 +15,6 @@ use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_runtime::resource::MemoryGovernor;
-use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, ShapeBuilder, s};
 use std::collections::BTreeSet;
 
@@ -184,33 +183,6 @@ pub(crate) fn weighted_row_root(
     let mut upper = Array2::zeros((factor.upper.nrows(), p));
     factor.write_on(&every, upper.view_mut());
     Ok((upper, factor.column_sq))
-}
-
-/// The upper triangular `T` with `TᵀT = XᵀWX + Σ_k λ_k S_k`, from the rows of the design and of
-/// the penalties. The formed sum rounds away what the rows say about nearly collinear columns.
-pub(crate) fn hessian_triangle(
-    design: &DesignMatrix,
-    weights: ArrayView1<'_, f64>,
-    penalties: &[CanonicalPenalty],
-    lambdas: &[f64],
-) -> Result<Array2<f64>, String> {
-    let (triangle, _) = weighted_row_root(design, weights, None, MemoryGovernor::global())?;
-    let mut rows: Vec<Array1<f64>> = triangle.rows().into_iter().map(|row| row.to_owned()).collect();
-    for (penalty, &lambda) in penalties.iter().zip(lambdas) {
-        for penalized in penalty.root.rows() {
-            let mut row = Array1::zeros(design.ncols());
-            row.slice_mut(s![penalty.col_range.clone()]).assign(&(&penalized * lambda.sqrt()));
-            rows.push(row);
-        }
-    }
-    // A penalty at its limit is longer than the data by many digits. With the longest rows first,
-    // the reflections don't mix its rounding into the data.
-    rows.sort_by(|a, b| b.dot(b).total_cmp(&a.dot(a)));
-    let mut stacked = Array2::zeros((rows.len(), design.ncols()).f());
-    for (mut target, row) in stacked.rows_mut().into_iter().zip(&rows) {
-        target.assign(row);
-    }
-    Ok(householder_r(stacked))
 }
 
 #[cfg(test)]

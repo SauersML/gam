@@ -126,6 +126,17 @@ def test_a_gaussian_summary_follows_from_the_fitted_values(data, model):
     assert ">covariance</th>" not in summary._repr_html_()
 
 
+def test_a_fit_without_noise_says_why_it_has_no_criterion():
+    """Its restricted likelihood has no bound. The number for it was once rounding (#2595)."""
+    x = np.linspace(-1.0, 1.0, 80)
+    fit = gamfit.fit({"x": x, "y": 0.5 + 1.25 * x}, "y ~ x")
+    summary = fit.summary()
+    assert summary.deviance == 0.0
+    assert summary.raw_reml_score is None and summary.reml_score is None
+    assert "no REML/LAML criterion" in summary.reml_score_unavailable
+    np.testing.assert_allclose(fit.predict({"x": x}), 0.5 + 1.25 * x, atol=1e-12)
+
+
 def test_the_certificate_can_be_checked_from_its_own_numbers(model):
     """A caller who wants a stricter limit once had to read the log (#2411)."""
     summary = model.summary()

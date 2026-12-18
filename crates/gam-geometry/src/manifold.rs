@@ -279,10 +279,10 @@ impl ManifoldSpec {
     /// is refused here.
     pub fn build(&self) -> GeometryResult<Box<dyn RiemannianManifold>> {
         Ok(match self {
-            Self::Euclidean { dim } => Box::new(crate::EuclideanManifold::new(*dim)),
-            Self::Circle => Box::new(crate::CircleManifold::new()),
+            Self::Euclidean { dim } => Box::new(crate::FlatManifold::euclidean(*dim)),
+            Self::Circle => Box::new(crate::FlatManifold::torus(1)),
             Self::Sphere { intrinsic_dim } => Box::new(crate::SphereManifold::new(*intrinsic_dim)),
-            Self::Torus { dim } => Box::new(crate::TorusManifold::new(*dim)),
+            Self::Torus { dim } => Box::new(crate::FlatManifold::torus(*dim)),
             Self::Grassmann { k, n } => Box::new(crate::GrassmannManifold::new(*k, *n)?),
             Self::Stiefel { k, n } => Box::new(crate::StiefelManifold::new(*k, *n)?),
             Self::Spd { n } => Box::new(crate::SpdManifold::new(*n)),
@@ -649,7 +649,7 @@ pub(crate) fn spectral_map_symmetric(
 /// is below `θ^{13}/13! · 1/(1 − θ) ≈ 3.2e-18`, less than one ulp, and the result is squared `s`
 /// times. No eigendecomposition is assumed: the inputs are skew and block-triangular matrices, for
 /// which `spectral_map_*` does not apply.
-pub fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
+pub(crate) fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     let n = a.nrows();
     if n != a.ncols() {
         return Err(GeometryError::InvalidPoint(
@@ -717,7 +717,7 @@ pub fn matrix_exp(a: &Array2<f64>) -> GeometryResult<Array2<f64>> {
 ///
 /// At an eigenvalue `λ → −1`, a rotation by `π`: that is the cut locus, two geodesics have equal
 /// length, and there is no principal logarithm.
-pub fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
+pub(crate) fn skew_log_orthogonal(v: &Array2<f64>) -> GeometryResult<Array2<f64>> {
     use faer::Side;
     use gam_linalg::faer_ndarray::{FaerEigh, fast_ab, fast_abt, fast_atb};
 
@@ -836,7 +836,7 @@ pub(crate) fn orthonormal_completion(cols: &Array2<f64>) -> Array2<f64> {
     }
     // Flip the last *appended* column for det = +1. A square input is returned as it is: its
     // orientation is the caller's.
-    if filled == m && m > p && matrix_det(&basis) < 0.0 {
+    if filled == m && m > p && is_reflection(&basis) {
         for i in 0..m {
             basis[[i, m - 1]] = -basis[[i, m - 1]];
         }
@@ -844,43 +844,9 @@ pub(crate) fn orthonormal_completion(cols: &Array2<f64>) -> Array2<f64> {
     basis
 }
 
-/// Determinant by Gaussian elimination with partial pivoting, for orientation checks of small
-/// matrices.
-pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
-    let n = a.nrows();
-    if n == 0 || a.ncols() != n {
-        return 1.0;
-    }
-    let mut lu = a.clone();
-    let mut det = 1.0_f64;
-    for col in 0..n {
-        let mut pivot = col;
-        let mut best = lu[[col, col]].abs();
-        for r in (col + 1)..n {
-            let v = lu[[r, col]].abs();
-            if v > best {
-                best = v;
-                pivot = r;
-            }
-        }
-        if best == 0.0 {
-            return 0.0;
-        }
-        if pivot != col {
-            for c in 0..n {
-                lu.swap([col, c], [pivot, c]);
-            }
-            det = -det;
-        }
-        det *= lu[[col, col]];
-        for r in (col + 1)..n {
-            let factor = lu[[r, col]] / lu[[col, col]];
-            for c in col..n {
-                lu[[r, c]] -= factor * lu[[col, c]];
-            }
-        }
-    }
-    det
+/// Whether an orthogonal matrix turns the space over: its determinant is `−1`.
+pub(crate) fn is_reflection(q: &Array2<f64>) -> bool {
+    gam_linalg::faer_ndarray::FaerArrayView::new(q).as_ref().determinant() < 0.0
 }
 
 #[cfg(test)]

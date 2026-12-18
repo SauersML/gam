@@ -38,6 +38,7 @@ use super::scalar::{Jet, add_real, div, exp, ln, recip, sqrt, square};
 use gam_math::jet_scalar::JetField;
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Physicists' Gauss-Hermite rule with the derived constants the chain uses.
 #[derive(Clone, Debug)]
@@ -969,7 +970,7 @@ fn inner_rules<'a, S: JetField>(gh: &'a GaussHermite, factor: &[S], axes: usize)
     })
 }
 
-/// The Gaussian transition across one gap, from a filtered density on `from`
+/// The Gaussian transition across one gap, from a filtered density on its grid `from`
 /// to the grid `to`, evaluated a batch of target points at a time.
 ///
 /// `z' | z ~ N(Φz, Q)`. Write the filtered density against the envelope
@@ -1130,9 +1131,11 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
     }
 
     /// The interpolant's `reading` of the nodal values `f`, held to its bounds: itself up to
-    /// `√ε` past a bound, and from there on bent towards the bound ([`hold_below`]) by a tenth
-    /// of the room between the bounds at most. The reading keeps two continuous derivatives as
-    /// a point meets a bound, for the reason given at [`GaussHermite::forward_basis`].
+    /// `√ε` past a bound, and from there on bent towards the bound ([`hold_below`]): it ends at
+    /// most a tenth of the room between the bounds past it, and at most a tenth of a nat, since
+    /// beside a wall of `e^{a z}` the room is as large as the wall is deep. The reading keeps
+    /// two continuous derivatives as a point meets a bound, for the reason given at
+    /// [`GaussHermite::forward_basis`].
     ///
     /// The margin keeps the derivative channels of a resolved value. A function that is linear
     /// along the axis, such as an atom of zero loading, meets its bounds with equality, and
@@ -1165,7 +1168,7 @@ impl<'a, S: JetField> ConcaveBounds<'a, S> {
         } else {
             own.constant_like(0.0)
         };
-        let slack = add_real(&room.scale(0.1), margin);
+        let slack = add_real(&div(&room, &add_real(&room, 1.0)).scale(0.1), margin);
         let (upper, lower) = match self.place {
             Place::Inside => (beside, Some(own)),
             Place::Passing => (vec![own.clone()], Some(own.sub(&room))),
@@ -1422,30 +1425,31 @@ impl<'a, S: JetField> GivenReadings<'a, S> {
 }
 
 /// A filtered log density split as `ln α(z) = s(z) + f(z)`: a smooth part `s` carried by its
-/// values on the density's grid, and the node log-likelihood factors `f` conditioned on since
-/// the last gap, kept as explicit functions. The forward kernel interpolates only `s`.
+/// values on `grid`, and the node log-likelihood factors `f` conditioned on since the last
+/// gap, kept as explicit functions. The forward kernel interpolates only `s`.
 #[derive(Clone, Debug)]
 pub(crate) struct SplitDensity<S> {
-    /// `s` at the points of the density's grid.
+    pub grid: Arc<Grid<S>>,
+    /// `s` at the points of `grid`.
     pub smooth: Vec<S>,
     pub factor: LogFactor<S>,
 }
 
 impl<S: JetField> SplitDensity<S> {
     /// `ln α` carried whole by its grid values, with no explicit factor.
-    pub fn whole(log_alpha: &[S]) -> Self {
-        Self { smooth: log_alpha.to_vec(), factor: LogFactor::zero(&log_alpha[0]) }
+    pub fn whole(grid: &Arc<Grid<S>>, log_alpha: &[S]) -> Self {
+        Self { grid: Arc::clone(grid), smooth: log_alpha.to_vec(), factor: LogFactor::zero(&log_alpha[0]) }
     }
 }
 
 impl<'a, S: Jet> ForwardKernel<'a, S> {
     pub fn new(
         gh: &'a GaussHermite,
-        from: &Grid<S>,
         density: &SplitDensity<S>,
         to: &Grid<S>,
         transitions: &[AtomTransition<S>],
     ) -> Self {
+        let from = &density.grid;
         let axes = from.dimension();
         let zero = density.smooth[0].constant_like(0.0);
         // ln r_i = s_i − ln e(z_i).

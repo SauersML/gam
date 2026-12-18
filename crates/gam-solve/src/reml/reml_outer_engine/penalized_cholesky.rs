@@ -3,14 +3,14 @@
 //! The rows of `E` are the penalties' roots times the square roots of their strengths, and `C` is
 //! all other curvature. The sum rounds at `ε·λ‖S‖`, in the directions too that the penalty leaves
 //! free. At `λ = e³¹` that is 3e-3, and where the data are weak it moves `log|H|` by more than the
-//! outer search resolves. So the penalties are first turned to a basis that grades their rows
-//! ([`gam_linalg::faer_ndarray::graded_basis`]). There a strong penalty is large, and rounds, only
-//! along its own directions.
+//! outer search resolves. So the sum is formed in [`GradedCoordinates`], where a strong penalty is
+//! large, and rounds, only along its own directions.
 
 use super::*;
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerCholeskyFactor, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, graded_basis,
+    FaerCholesky, FaerCholeskyFactor, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb,
 };
+use gam_linalg::graded::GradedCoordinates;
 use gam_linalg::matrix::symmetrize;
 use gam_linalg::roundoff::{accumulation_band, accumulation_growth, basis_orthonormality_defect};
 use ndarray::Axis;
@@ -72,8 +72,8 @@ impl PenalizedCurvature {
 
 /// The Cholesky factor of `K = Qᵀ·D⁻¹(C + EᵀE)D⁻¹·Q`, positive definite.
 ///
-/// `D` holds a power of two near the root of each coefficient's curvature in `C`, so neither the
-/// factor nor its stated error depends on the units of a coefficient.
+/// `D` and `Q` are those of [`GradedCoordinates`], so neither the factor nor its stated error
+/// depends on the units of a coefficient.
 pub(crate) struct PenalizedCholeskyOperator {
     parts: Arc<PenalizedCurvature>,
     units: Array1<f64>,
@@ -108,16 +108,11 @@ impl PenalizedCholeskyOperator {
             return Err("a penalized curvature has a non-finite entry".to_string());
         }
         let p = curvature.nrows();
-        let units = Array1::from_shape_fn(p, |i| {
-            let penalty = root.column(i).dot(&root.column(i));
-            let size = curvature[[i, i]].abs().max(f64::EPSILON * penalty);
-            if size > 0.0 { 2.0_f64.powi((0.5 * size.log2()).round() as i32) } else { 1.0 }
-        });
+        let coordinates = GradedCoordinates::new(curvature.diag(), root);
+        let curvature = coordinates.in_units(curvature);
+        let turned_curvature = coordinates.turned(&curvature);
+        let GradedCoordinates { units, turn, root: turned_root } = coordinates;
         let root = root / &units;
-        let curvature = &(curvature / &units) / &units.view().insert_axis(Axis(1));
-
-        let (turn, turned_root) = graded_basis(&root);
-        let turned_curvature = symmetrize(&fast_abt(&fast_ab(&turn, &curvature), &turn));
         let turned_penalty = fast_abt(&turned_root, &turned_root);
         let size = &turned_penalty.diag() + &turned_curvature.diag().mapv(f64::abs);
         let chol = symmetrize(&(turned_penalty + &turned_curvature))

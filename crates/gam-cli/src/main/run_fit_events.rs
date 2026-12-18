@@ -5,14 +5,15 @@ use crate::cli_args::{EventTablesArgs, FitEventsArgs, ForecastEventsArgs};
 use crate::cli_errors::{CliError, CliResult};
 use crate::model_build::print_inference_summary;
 use crate::text_table::{TextTable, declared_marks, write_json};
+use gam::data::load_csvwith_inferred_schema;
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryPredictor,
+    CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryPredictor,
     ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest,
     ReferenceStrata, SubjectHistory, code_covariate_value, fit_event_history_formulas,
     mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
 };
-use ndarray::{Array2, ArrayView2};
+use ndarray::{Array2, ArrayView2, Axis};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
@@ -302,12 +303,16 @@ pub(crate) fn run_fit_events(args: FitEventsArgs) -> CliResult<()> {
         resolve_mark_vocabulary(declared_marks(&args.marks)?, &event_marks)?;
     let subjects = tables.histories(&marks, &mark_kinds)?;
     let covariate_names = tables.covariate_names();
-    let mut covariate_levels = Vec::with_capacity(covariate_names.len());
-    let table = tables.covariate_matrix(&covariate_names, |_, cells| {
-        let (codes, levels) = CovariateCells::from_text(cells).encode();
-        covariate_levels.push(levels);
-        Ok(codes)
-    })?;
+    let (table, covariate_levels): (_, Vec<Vec<String>>) = match args.tables.covariates.as_deref() {
+        Some(path) => {
+            let table = load_csvwith_inferred_schema(path)?;
+            let place = |name: &String| table.headers.iter().position(|header| header == name);
+            let places: Vec<usize> = covariate_names.iter().filter_map(place).collect();
+            let levels = places.iter().map(|&column| table.schema.columns[column].levels.clone());
+            (table.values.select(Axis(1), &places), levels.collect())
+        }
+        None => (Array2::zeros((1, 0)), Vec::new()),
+    };
     let mut cohort = EventHistoryCohort {
         mark_names: mark_names.clone(),
         mark_kinds: mark_kinds.clone(),

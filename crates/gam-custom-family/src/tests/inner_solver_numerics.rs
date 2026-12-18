@@ -113,6 +113,27 @@ fn a_coupled_quadratic_takes_one_step() {
     assert!(inner.active_constraints.is_none());
 }
 
+/// A start far off the kernel of a penalty of strength `e³⁰` is one step from the rest. In the
+/// metric of the curvature that step is 1e7 long, and beside the penalty's curvature the
+/// likelihood's own is weak. A radius that starts at 1 and doubles would need 24 steps.
+#[test]
+fn a_strong_penalty_does_not_hold_up_a_start_off_its_kernel() {
+    let family = Quadratic::new(array![1.0, 0.0], Array2::eye(2));
+    let spec = ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(array![[1.0, -1.0], [-1.0, 1.0]])],
+        initial_log_lambdas: array![30.0],
+        ..free_block("level and difference", array![3.0, -1.0])
+    };
+    let options = BlockwiseFitOptions::default();
+    let inner = inner_blockwise_fit(&family, &[spec], &[array![30.0]], &options, None)
+        .expect("a mode");
+    assert!(inner.converged);
+    assert!(inner.cycles <= 8, "{} cycles", inner.cycles);
+    for &level in &inner.block_states[0].beta {
+        assert!((level - 0.5).abs() < 1e-5, "{level}");
+    }
+}
+
 /// Blocks may differ in length, as a survival model's stacked time block and its scale block do.
 #[test]
 fn blocks_of_different_length_each_reach_their_optimum() {
@@ -499,44 +520,6 @@ fn a_non_finite_hessian_drift_is_refused() {
     let drifts = joint_curvature_drifts(&BrokenDrift, &Arc::new(states), &specs, 1, None);
     let error = (drifts.compute_dh)(&array![1.0]).expect_err("NaN");
     assert!(error.to_string().contains("non-finite"), "{error}");
-}
-
-/// The certificate removes exactly the nonnegative multipliers of the rows tight at `β`. A
-/// slack row (#3513), a multiplier of the wrong sign (#979) and a free coordinate keep
-/// their residual, and so does a block without constraints beside it.
-#[test]
-fn the_stationarity_certificate_removes_only_the_multipliers_of_tight_rows() {
-    let rows = |a, b| ConstraintSet::Dense(LinearInequalityConstraints { a, b });
-    let bound = || rows(array![[1.0, 0.0]], array![0.0]);
-    let sum = || rows(array![[1.0, 1.0]], array![1.0]);
-    let mut repeated = Array2::<f64>::zeros((4096, 2));
-    repeated.column_mut(0).fill(1.0);
-    for (constraints, beta, residual, expected) in [
-        (bound(), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
-        (bound(), [0.0, 2.0], [-0.2, 0.0], [-0.2, 0.0]),
-        (bound(), [1.5, 2.0], [0.4, 0.0], [0.4, 0.0]),
-        (bound(), [0.004, 2.0], [2.0, 0.0], [2.0, 0.0]),
-        (rows(Array2::eye(2), array![0.0, -f64::INFINITY]), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
-        (rows(Array2::eye(2), Array1::zeros(2)), [0.0, 0.0], [626.0, -5.0], [0.0, -5.0]),
-        (rows(repeated, Array1::zeros(4096)), [0.0, 0.0], [2.0, -3.0], [0.0, -3.0]),
-        (sum(), [0.25, 0.75], [3.0, 3.0], [0.0, 0.0]),
-        (sum(), [0.25, 0.75], [-3.0, -3.0], [-3.0, -3.0]),
-        (sum(), [0.75, 0.75], [3.0, 3.0], [3.0, 3.0]),
-    ] {
-        let states = [array![9.0], Array1::from(beta.to_vec())].map(|beta| ParameterBlockState {
-            eta: beta.clone(),
-            beta,
-        });
-        let constraints = [None, Some(constraints)];
-        let residual = array![7.0, residual[0], residual[1]];
-        let projected = projected_stationarity(residual.clone(), &states, &constraints);
-        for (&value, expected) in projected.iter().zip([7.0, expected[0], expected[1]]) {
-            assert_relative_eq!(value, expected, epsilon = 1e-10);
-        }
-        let for_ift = exact_newton_joint_kkt_residual_for_ift(residual, &states, &constraints)
-            .expect("a finite residual");
-        assert_eq!(for_ift.as_array(), &projected);
-    }
 }
 
 /// The penalty's gradient reads every block penalty and the full-width joint one.

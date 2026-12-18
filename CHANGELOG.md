@@ -1,5 +1,21 @@
 ## Unreleased
 
+- **Standard errors beside a bound no longer depend on the unit of the covariate.** The corrected error of a
+  coefficient with a lower or upper limit adds what the uncertainty of the smoothing contributes. Where the
+  data leave the coefficient near its limit, that part was computed with the curvature of another coefficient.
+  For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
+  depending on the unit; it is 0.048. Fits with shape
+  constraints use the same calculation.
+- **Event histories with a latent factor are right just after an event.** When events of one person follow each
+  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
+  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
+  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
+  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
+  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
+- **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
+  with several predictors, the rounding of a penalty near the top of its range covered the information in the
+  data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
+  one fit we looked at.
 - **Very wide fits no longer compute with wrong matrix products.** On Intel and AMD processors with several
   threads, a product of two matrices could have wrong entries in a few columns, without a message, when its
   result was wider than a limit set by the third-level cache: from about 4,700 columns with 32 MB, 1,200 with
@@ -49,6 +65,8 @@
   splines, survival predictions and several likelihoods, so the last digits of many fits can change.
 - **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
   were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **Rust: `EuclideanManifold`, `CircleManifold` and `TorusManifold` are one type, `FlatManifold`.** Write
+  `FlatManifold::euclidean(dim)` and `FlatManifold::torus(dim)`; the circle is `FlatManifold::torus(1)`.
 - **Rust: the crate `gam-predict` is now the module `gam_inference::predict`.** Its paths through `gam` stay
   the same.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
@@ -129,6 +147,9 @@
   They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a
   warp or a link deviation has no constraints, and its draws carry the uncertainty of the score's
   estimated law, as before.
+- **A survival marginal slope with several normal scores can be saved.** It could be fitted, but the saved
+  model was refused, so it could neither predict nor be sampled. Scores with an estimated distribution
+  were saved before too.
 - **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
   saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With

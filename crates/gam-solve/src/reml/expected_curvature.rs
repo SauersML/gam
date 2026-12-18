@@ -187,7 +187,7 @@ impl<'a> RemlState<'a> {
             image.assign(&self.x().matrixvectormultiply(&direction.to_owned()));
         }
         let curvature = DenseSpectralOperator::from_symmetric_with_structural_rank(
-            &super::assembly::xt_diag_x_dense(&rows, &expected.weight),
+            &gam_linalg::faer_ndarray::fast_xt_diag_x(&rows, &expected.weight),
             hessian_rank.saturating_sub(penalty_rank).min(basis.ncols()),
         )
         .map_err(|error| {
@@ -196,17 +196,17 @@ impl<'a> RemlState<'a> {
         Ok(Some(Arc::new(FreeCurvature::new(basis, &curvature))))
     }
 
-    /// Make `XᵀwX + S` the curvature `assembly` prices, and `XᵀWX + S` the one its mode moves by.
+    /// Make `XᵀwX + S` the curvature `solution` prices, and `XᵀWX + S` the one its mode moves by.
     pub(super) fn price_expected_curvature(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
         expected: &Arc<ExpectedCurvature>,
         penalty_rank: usize,
-        assembly: &mut super::assembly::InnerAssembly<'_>,
+        solution: &mut super::reml_outer_engine::InnerSolution<'_>,
     ) -> Result<(), EstimationError> {
-        let hessian_rank = assembly.hessian_op.active_rank();
-        assembly.free_curvature = self.free_curvature(
+        let hessian_rank = solution.hessian_op.active_rank();
+        solution.free_curvature = self.free_curvature(
             bundle.pirls_result.as_ref(),
             expected,
             hessian_rank,
@@ -220,9 +220,8 @@ impl<'a> RemlState<'a> {
                 Arc::clone(expected.inner.get_or_init(|| factored))
             }
         };
-        assembly.mode_response_op = Some(inner);
-        assembly.deriv_provider =
-            Some(Arc::new(expected.derivatives(self.x(), BendMotion::Strengths)));
+        solution.mode_response_op = Some(inner);
+        solution.deriv_provider = Arc::new(expected.derivatives(self.x(), BendMotion::Strengths));
         Ok(())
     }
 }

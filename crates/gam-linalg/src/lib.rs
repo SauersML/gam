@@ -29,6 +29,7 @@ pub mod dense;
 mod error;
 pub mod faer_ndarray;
 pub mod gpu_hook;
+pub mod graded;
 pub mod gram_schmidt;
 pub mod matrix;
 pub mod packed_symmetric_spectrum;

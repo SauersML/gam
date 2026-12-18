@@ -41,28 +41,13 @@ pub struct ComparisonCandidate {
     /// Training observations. Candidates fit on different `n` are refused:
     /// `−2ℓ` grows with `n`, so their AIC gap is not an evidence ratio.
     pub n_obs: usize,
-    /// Value identity of the rows this fit was trained on — the response and
-    /// the prior weights, by value
-    /// ([`crate::model_types::training_response_fingerprint`], #4556 P3).
-    ///
-    /// This is the field that ESTABLISHES one experiment rather than failing to
-    /// contradict it: two candidates whose fingerprints disagree read different
-    /// data, whatever their row counts, families and null deviances say, and are
-    /// refused. `None` is an absence of established provenance — a model saved
-    /// before the fit recorded one, or a route whose response is not a
-    /// `(response, weights)` pair — and the pair is then tested on the
-    /// necessary conditions below, which is what the refusal says.
+    /// Value identity of the rows this fit was trained on, response and prior weights
+    /// ([`crate::model_types::training_response_fingerprint`]). `None` for a model saved before the
+    /// fit recorded one, and for a route whose response is not a `(response, weights)` pair.
     pub response_fingerprint: Option<u64>,
-    /// Deviance of the intercept-only model on the training data, when the fit
-    /// publishes one.
-    ///
-    /// It is a function of the response, the prior weights and the family, and
-    /// of nothing the candidate model chooses — no design, no smoothing, no
-    /// basis. Two fits of one family on one response therefore compute it from
-    /// the same inputs by the same code and agree; two that disagree were not
-    /// fit to the same response, whatever their `n`. `None` for a fit with no
-    /// single intercept, with an offset, or saved before the value was
-    /// recorded, and that case is tested on `n` and the family alone.
+    /// Deviance of the intercept-only model on the training data. It reads the response, the prior
+    /// weights and the family, and nothing that the candidate chooses. `None` for a fit with no
+    /// single intercept, with an offset, or saved before the value was recorded.
     pub null_deviance: Option<f64>,
     /// Wood–Pya–Säfken smoothing-corrected AIC `−2ℓ + 2·(τ + p_scale)`, the
     /// ranking criterion.
@@ -148,9 +133,6 @@ fn check_comparable(candidates: &[ComparisonCandidate]) -> Result<(), String> {
         return Err("compare_models requires at least one fit".to_string());
     };
     for cand in candidates {
-        // Provenance first: it is the only check that ESTABLISHES one
-        // experiment, so a disagreement here is decided before the necessary
-        // conditions, which cannot add to it (#4556 P3).
         if let (Some(first_print), Some(cand_print)) =
             (first.response_fingerprint, cand.response_fingerprint)
             && first_print != cand_print
@@ -179,12 +161,8 @@ fn check_comparable(candidates: &[ComparisonCandidate]) -> Result<(), String> {
                 first.n_obs, cand.n_obs
             ));
         }
-        // The intercept-only deviance is a function of the response, the weights
-        // and the family alone, so two fits of one experiment compute it from
-        // the same inputs by the same code. It is a sum of `n` non-negative
-        // per-row contributions, so its own forward error is
-        // `γ_n·null_deviance`; a difference wider than the two values' bands
-        // together is not rounding, it is different data (#4556 P3).
+        // A sum of `n` terms of one sign is off by at most `γ_n` of itself. A difference beyond the
+        // bands of both sums is not rounding, it is different data.
         if let (Some(first_null), Some(cand_null)) = (first.null_deviance, cand.null_deviance) {
             let band = gam_linalg::roundoff::accumulation_growth(first.n_obs)
                 * (first_null.abs() + cand_null.abs());
@@ -369,102 +347,13 @@ pub(crate) fn format_three_significant(value: f64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn compare_models_delta_and_evidence_ratio_never_contradict_winner_gh1465() {
-        // Regression for #1465: the ranking `delta_aic` / `evidence_ratio` must be
-        // measured on the SAME scale that orders the table (`aic_corrected`), so
-        // every row's delta is >= 0 and its
-        // evidence ratio >= 1 — the table must never claim a non-winner beats the
-        // declared winner. The scenario is exactly the case the comparison
-        // exists to handle: AIC and raw REML DISAGREE. `m1` is the AIC winner
-        // but does NOT carry the minimum raw REML (`m2` does) — the noise
-        // extra-term case from the issue.
-        //
-        // `aic_corrected` is set to 2*edf, so the AIC order is m1 < m2 < m3
-        // while the REML order has m2 lowest.
-        let cand = |name: &str, score: f64, edf: f64| ComparisonCandidate {
-            name: name.to_string(),
-            family: "gaussian".to_string(),
-            n_obs: 100,
-            // One experiment: every candidate reads the same response.
-            response_fingerprint: Some(0x5eed_0000_0000_0001),
-            null_deviance: Some(412.5),
-            aic_corrected: 2.0 * edf,
-            aic_conditional: 2.0 * edf,
-            edf_corrected: edf,
-            edf_conditional: edf,
-            coefficients: 10,
-            reml_score: Some(score),
-        };
-        // raw REML : m2 (41.605) < m1 (53.748) < m3 (120.011)
-        // AIC=2*edf: m1 (100)    < m2 (102)    < m3 (130)
-        let candidates = vec![
-            cand("m1", 53.748, 50.0),
-            cand("m2", 41.605, 51.0),
-            cand("m3", 120.011, 65.0),
-        ];
-        let cmp = compare_models(candidates).expect("comparison");
-
-        assert_eq!(cmp.winner, "m1", "AIC winner");
-        // No ranking row may contradict the declared winner.
-        for row in &cmp.ranking {
-            assert!(
-                row.delta_aic >= 0.0,
-                "ranking delta for {} must be >= 0, got {}",
-                row.name,
-                row.delta_aic
-            );
-            assert!(
-                row.evidence_ratio.is_some_and(|ratio| ratio >= 1.0 - 1e-12),
-                "ranking evidence_ratio for {} must be >= 1, got {:?}",
-                row.name,
-                row.evidence_ratio
-            );
-        }
-        let winner_row = cmp.ranking.iter().find(|r| r.name == "m1").unwrap();
-        assert!(winner_row.delta_aic.abs() < 1e-12, "winner delta == 0");
-        assert!(
-            winner_row.evidence_ratio == Some(1.0),
-            "winner evidence_ratio == 1"
-        );
-
-        // The raw-REML score table is referenced to the genuine minimum raw REML
-        // (m2), so its best-over-model Bayes factors are also coherent (>= 1).
-        for row in &cmp.score_table {
-            assert!(
-                row.delta_reml.is_some_and(|delta| delta >= 0.0),
-                "score-table delta_reml for {} must be >= 0, got {:?}",
-                row.name,
-                row.delta_reml
-            );
-            assert!(
-                row.reml_criterion_ratio_best_over_model
-                    .is_some_and(|factor| factor >= 1.0 - 1e-12),
-                "score-table reml_criterion_ratio_best_over_model for {} must be >= 1, got {:?}",
-                row.name,
-                row.reml_criterion_ratio_best_over_model
-            );
-        }
-        // m2 carries the minimum raw REML, so its raw delta is exactly 0.
-        let m2 = cmp.score_table.iter().find(|r| r.name == "m2").unwrap();
-        assert!(
-            m2.delta_reml.is_some_and(|delta| delta.abs() < 1e-12),
-            "the minimum-raw-REML row has delta_reml 0"
-        );
-    }
-
-    // ── compare_models ranks on the smoothing-corrected AIC (#1362, slop G2) ──
-    //
-    // These tests pin the ranking contract on `compare_models` with controlled
-    // inputs. They need no fitted GAM or Python wheel.
-
+    /// A fit of one experiment's 200 rows.
     fn cand(name: &str, reml: f64, aic_conditional: f64, aic_corrected: f64) -> ComparisonCandidate {
         ComparisonCandidate {
             name: name.to_string(),
             family: "Gaussian Identity".to_string(),
             n_obs: 200,
-            // One experiment: every candidate reads the same response.
-            response_fingerprint: Some(0x5eed_0000_0000_0002),
+            response_fingerprint: Some(0x5eed),
             null_deviance: Some(318.25),
             aic_corrected,
             aic_conditional,
@@ -473,6 +362,50 @@ mod tests {
             coefficients: 10,
             reml_score: Some(reml),
         }
+    }
+
+    /// The corrected AIC decides alone: the two scores that take the smoothing strengths as known
+    /// prefer `noise` (#1362). Every gap is measured from the best row of its own column, so none
+    /// beats the winner (#1465). A gap `Δ` between AICs is the evidence ratio `exp(Δ/2)` (#2124),
+    /// which is absent beyond the range of a float, and a fit without a criterion says so (#2627).
+    #[test]
+    fn the_corrected_aic_orders_the_table_and_every_gap_is_from_the_best_row() {
+        let without_score =
+            ComparisonCandidate { reml_score: None, ..cand("plain", 0.0, 104.0, 104.0) };
+        let found = compare_models(vec![
+            without_score,
+            cand("noise", 177.4, 99.0, 103.0),
+            cand("far", 187.4, 1600.0, 1601.0),
+            cand("small", 180.4, 100.0, 101.0),
+        ])
+        .expect("one experiment");
+        assert_eq!((found.criterion, found.winner.as_str()), ("aic_corrected", "small"));
+        assert_eq!(
+            found.evidence_summary,
+            "small wins by evidence ratio 2.72 over noise (aic_corrected)"
+        );
+        // The gap of the AICs, the logarithm of its ratio, and the gap of the criteria.
+        let expected = [
+            ("small", 0.0, Some(0.0), Some(3.0)),
+            ("noise", 2.0, Some(1.0), Some(0.0)),
+            ("plain", 3.0, Some(1.5), None),
+            ("far", 1500.0, None, Some(10.0)),
+        ];
+        let rows = found.ranking.iter().zip(&found.score_table);
+        for ((row, score), (name, gap, log_ratio, reml_gap)) in rows.zip(expected) {
+            assert_eq!((row.name.as_str(), score.name.as_str()), (name, name));
+            assert_eq!(row.delta_aic, gap);
+            for (found, expected) in [
+                (row.evidence_ratio, log_ratio.map(f64::exp)),
+                (score.delta_reml, reml_gap),
+                (score.reml_criterion_ratio_best_over_model, reml_gap.map(f64::exp)),
+            ] {
+                assert_eq!(found.is_some(), expected.is_some(), "{name}");
+                let (found, expected) = (found.unwrap_or(0.0), expected.unwrap_or(0.0));
+                assert!((found - expected).abs() <= 1e-11 * expected.max(1.0), "{name}: {found}");
+            }
+        }
+        assert_eq!(format_exp_ratio(13.84), "1e+6.0");
     }
 
     /// A smooth of pure noise that the search switches off: both models are the same fit, and
@@ -517,198 +450,28 @@ mod tests {
         assert!(summary.ends_with("the same number of coefficients"), "{summary}");
     }
 
-    /// #4556 P3. The fingerprint is what ESTABLISHES one experiment, so it
-    /// refuses a pair the necessary conditions cannot: same family, same `n`,
-    /// same intercept-only deviance, different data. A candidate carrying none
-    /// establishes nothing and is held to those conditions instead, which is
-    /// the only case where they still decide.
+    /// #4556: the fingerprints decide where both fits carry one. The family, the number of rows and
+    /// the deviance of the intercept alone, up to its rounding, have to agree in any case.
     #[test]
-    fn compare_models_refuses_candidates_whose_response_fingerprints_disagree_4556() {
-        let first = cand("first", 180.5, 100.0, 101.0);
-        let mut second = cand("second", 177.4, 99.0, 103.0);
-        // Everything a summary can publish about the data agrees.
-        second.null_deviance = first.null_deviance;
-        assert_eq!(first.n_obs, second.n_obs);
-        assert_eq!(first.family, second.family);
-        compare_models(vec![first.clone(), second.clone()])
-            .expect("one experiment compares under matching fingerprints");
-
-        let mut other_data = second.clone();
-        other_data.response_fingerprint = Some(0x5eed_0000_0000_00ff);
-        let refusal = compare_models(vec![first.clone(), other_data.clone()])
-            .expect_err("two experiments must not be ranked against each other");
-        assert!(
-            refusal.contains("trained on different data"),
-            "the refusal must name what it established: {refusal}"
-        );
-
-        // No fingerprint, no provenance: the pair falls back to the necessary
-        // conditions, which this pair passes.
-        other_data.response_fingerprint = None;
-        compare_models(vec![first, other_data])
-            .expect("a candidate with no fingerprint is held to the necessary conditions");
-    }
-
-    /// #4556 P3. Two fits of one family with the same `n` can still be two
-    /// experiments. The intercept-only deviance reads the response, the weights
-    /// and the family and nothing the model chooses, so a difference in it is a
-    /// difference in the data and the comparison refuses rather than reporting
-    /// an evidence ratio between datasets. A difference inside the band that
-    /// deviance's own summation can explain is not one, and must still compare;
-    /// a candidate that publishes none is tested on `n` and the family alone,
-    /// which is what this check can establish and all it claims.
-    #[test]
-    fn compare_models_refuses_candidates_whose_null_deviance_disagrees_4556() {
-        let mut first = cand("first", 180.5, 100.0, 101.0);
-        let mut second = cand("second", 177.4, 99.0, 103.0);
-        // The necessary-condition path: neither fit established its provenance,
-        // which is the only case where the null deviance still decides.
-        first.response_fingerprint = None;
-        second.response_fingerprint = None;
-        // Positive control: the pair compares while the two agree.
-        compare_models(vec![first.clone(), second.clone()]).expect("one experiment compares");
-
-        let null = first.null_deviance.expect("the fixture publishes one");
-        let band = gam_linalg::roundoff::accumulation_growth(first.n_obs) * 2.0 * null;
-        second.null_deviance = Some(null + 0.5 * band);
-        compare_models(vec![first.clone(), second.clone()])
-            .expect("a rounding-level difference is what one experiment can produce");
-
-        second.null_deviance = Some(null * 1.05);
-        let refusal = compare_models(vec![first.clone(), second.clone()])
-            .expect_err("two experiments must not be ranked against each other");
-        assert!(
-            refusal.contains("intercept-only deviances differ"),
-            "the refusal must name what it observed: {refusal}"
-        );
-
-        first.null_deviance = None;
-        compare_models(vec![first, second])
-            .expect("a fit publishing no null deviance is tested on n and the family alone");
-    }
-
-    #[test]
-    fn compare_models_ranks_on_corrected_not_conditional_aic() {
-        // The noise-augmented `big` has the lower REML score AND the lower
-        // conditional AIC — the two criteria that treat λ̂ as known. Its
-        // corrected AIC, which prices the EDF its smoothing-parameter
-        // uncertainty spends, is higher, so the winner must be `small`.
-        let small = cand("small", 180.5, 100.0, 101.0);
-        let big = cand("big", 177.4, 99.0, 103.0);
-        let cmp = compare_models(vec![big, small]).expect("compare");
-        assert_eq!(cmp.criterion, "aic_corrected");
-        assert_eq!(cmp.winner, "small");
-        assert_eq!(cmp.ranking[0].name, "small");
-        assert!((cmp.ranking[1].delta_aic - 2.0).abs() < 1e-12);
-        assert!((cmp.ranking[1].aic_conditional - 99.0).abs() < 1e-12);
-        // The REML table keeps its own ordering on its own labelled scale.
-        let big_row = cmp.score_table.iter().find(|r| r.name == "big").unwrap();
-        assert_eq!(big_row.delta_reml, Some(0.0));
-    }
-
-    #[test]
-    fn ranking_evidence_ratio_is_akaike_evidence_ratio_not_its_square() {
-        // #2124: for an AIC gap Δ the winner-over-loser evidence ratio is
-        // `exp(½Δ)`, not `exp(Δ)`. The REML table stays `exp(Δreml)`.
-        let delta_aic = 27.68_f64;
-        let winner = cand("winner", 100.0, 0.0, 0.0);
-        let loser = cand("loser", 110.0, delta_aic, delta_aic);
-        let cmp = compare_models(vec![winner, loser]).expect("compare");
-        assert_eq!(cmp.winner, "winner");
-        let loser_row = cmp.ranking.iter().find(|r| r.name == "loser").unwrap();
-        assert!((loser_row.delta_aic - delta_aic).abs() < 1e-9);
-        let expected = (0.5 * delta_aic).exp();
-        assert!(loser_row
-            .evidence_ratio
-            .is_some_and(|ratio| (ratio / expected - 1.0).abs() < 1e-9));
-        let loser_score_row = cmp.score_table.iter().find(|r| r.name == "loser").unwrap();
-        assert!(
-            loser_score_row
-                .reml_criterion_ratio_best_over_model
-                .is_some_and(|factor| (factor / 10.0_f64.exp() - 1.0).abs() < 1e-9)
-        );
-        assert!(cmp.evidence_summary.contains("winner wins by evidence ratio 1e+6.0 over loser"));
-    }
-
-    #[test]
-    fn a_ratio_past_the_float_range_is_absent_and_its_gap_stays() {
-        let cmp = compare_models(vec![cand("a", 100.0, 0.0, 0.0), cand("b", 100.0, 0.0, 1500.0)])
-            .expect("compare");
-        assert_eq!(cmp.ranking[1].evidence_ratio, None);
-        assert_eq!(cmp.ranking[1].delta_aic, 1500.0);
-    }
-
-    #[test]
-    fn compare_models_rejects_pure_noise_smooth_despite_lower_evidence() {
-        // Seed-3000 numbers from the #1362 reproduction. The noise-augmented
-        // `big` has the lower raw REML score but spends ~7.5 extra EDF without
-        // improving the likelihood; on the Gaussian scale-counted AICs
-        // (`−2ℓ + 2(edf + 1)`) the small model wins.
-        let small = cand("small", 180.526, 79.669, 81.2);
-        let big = cand("big", 177.404, 94.742, 97.9);
-        assert!(big.reml_score < small.reml_score);
-        let cmp = compare_models(vec![small, big]).expect("compare");
-        assert_eq!(cmp.winner, "small");
-        let big_row = cmp.score_table.iter().find(|r| r.name == "big").unwrap();
-        assert!(big_row
-            .reml_score
-            .is_some_and(|score| (score - 177.404).abs() < 1e-9));
-    }
-
-    #[test]
-    fn compare_models_keeps_power_for_a_relevant_smooth() {
-        // Seed-3000 relevant-z numbers: a genuinely relevant smooth lowers the
-        // REML score and the AICs, so the bigger model must still win.
-        let small = cand("small", 1025.067, 753.47, 755.0);
-        let big = cand("big", 199.509, 96.83, 99.9);
-        let cmp = compare_models(vec![small, big]).expect("compare");
-        assert_eq!(cmp.winner, "big");
-    }
-
-    #[test]
-    fn compare_models_rejects_mismatched_observation_counts() {
-        let mut other_n = cand("big_n", 100.0, 50.0, 51.0);
-        other_n.n_obs = 500;
-        let err = compare_models(vec![cand("a", 100.0, 50.0, 51.0), other_n])
-            .expect_err("cross-n comparison must be rejected");
-        assert!(err.contains("number of observations") && err.contains("500"));
-    }
-
-    #[test]
-    fn compare_models_rejects_mismatched_family() {
-        let mut other_family = cand("pois", 100.0, 50.0, 51.0);
-        other_family.family = "Poisson Log".to_string();
-        let err = compare_models(vec![cand("a", 100.0, 50.0, 51.0), other_family])
-            .expect_err("cross-family comparison must be rejected");
-        assert!(err.contains("different response families"));
-    }
-
-    #[test]
-    fn compare_models_refuses_non_finite_criterion() {
-        let err = compare_models(vec![cand("a", 100.0, 50.0, f64::NAN)])
-            .expect_err("a NaN corrected AIC cannot rank");
-        assert!(err.contains("non-finite aic_corrected"));
-    }
-
-    #[test]
-    fn a_candidate_without_a_comparable_criterion_ranks_and_reports_none_2627() {
-        // #2627: a fit without null-space metadata has no comparable REML/LAML
-        // criterion. It still ranks on the corrected AIC, and its score-table
-        // row reports the absence. The other rows keep their factors,
-        // referenced among themselves.
-        let mut no_reml = cand("no_reml", 0.0, 86.0, 88.0);
-        no_reml.reml_score = None;
-        let standard = cand("standard", 120.0, 84.0, 86.0);
-        let other = cand("other", 125.0, 86.0, 88.0);
-        let cmp = compare_models(vec![no_reml, standard, other]).expect("compare");
-        assert_eq!(cmp.winner, "standard");
-        let no_reml_row = cmp.score_table.iter().find(|r| r.name == "no_reml").unwrap();
-        assert_eq!(no_reml_row.reml_score, None);
-        assert_eq!(no_reml_row.delta_reml, None);
-        assert_eq!(no_reml_row.reml_criterion_ratio_best_over_model, None);
-        let other_row = cmp.score_table.iter().find(|r| r.name == "other").unwrap();
-        assert!(other_row
-            .delta_reml
-            .is_some_and(|delta| (delta - 5.0).abs() < 1e-12));
+    fn fits_of_two_experiments_are_refused_4556() {
+        let cases: [(fn(&mut ComparisonCandidate), Option<&str>); 9] = [
+            (|_| (), None),
+            (|other| other.response_fingerprint = Some(0xff), Some("trained on different data")),
+            (|other| other.response_fingerprint = None, None),
+            (|other| other.null_deviance = Some(318.25 * (1.0 + 1e-14)), None),
+            (|other| other.null_deviance = Some(334.0), Some("intercept-only deviances differ")),
+            (|other| other.null_deviance = None, None),
+            (|other| other.n_obs = 500, Some("observations (n=200 vs n=500)")),
+            (|other| other.family = "Poisson Log".to_string(), Some("different response families")),
+            (|other| other.aic_corrected = f64::NAN, Some("non-finite aic_corrected")),
+        ];
+        for (change, refusal) in cases {
+            let mut other = cand("other", 177.4, 99.0, 103.0);
+            change(&mut other);
+            let found = compare_models(vec![cand("first", 180.5, 100.0, 101.0), other]).err();
+            assert_eq!(found.is_some(), refusal.is_some(), "{found:?}, not {refusal:?}");
+            let found = found.unwrap_or_default();
+            assert!(found.contains(refusal.unwrap_or_default()), "{found}, not {refusal:?}");
+        }
     }
 }

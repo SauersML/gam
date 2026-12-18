@@ -50,7 +50,7 @@ const NORMAL_WORKSPACES: usize = 9;
 /// the fit formed at the mode.
 pub(super) fn posterior_center(
     fit: &AcceptedFit<'_, '_>,
-    factors: &ModeFactors<'_>,
+    factors: &ModeFactors,
     covariance: &CoefficientCovariance,
     covariance_scale: f64,
 ) -> PosteriorCenter {
