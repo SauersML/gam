@@ -309,13 +309,11 @@ fn smoothing_corrected_factorized_backend<'a>(
 mod tests {
     use super::*;
     use crate::predict::test_support::{
-        corrected_half_normal_fit, half_normal_fit, mean_fit, profiled_fit,
+        corrected_half_normal_fit, declined_half_normal_fit, half_normal_fit, mean_fit,
+        profiled_fit,
     };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_linalg::roundoff::accumulation_band;
-    use gam_solve::constrained_posterior::{
-        ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
-    };
     use gam_solve::model_types::{FactorizedSmoothingCorrection, SmoothingFactors};
     use ndarray::array;
 
@@ -428,25 +426,9 @@ mod tests {
     /// centred on.
     #[test]
     fn a_declined_posterior_moment_refuses_every_covariance_3749() {
-        let mut fit = corrected_half_normal_fit(0.5);
-        reported_covariance(&fit, 1, SmoothingCorrected, "band").expect("the certified fit");
-        let geometry = fit.geometry.as_mut().expect("fit geometry");
-        let constraints = geometry
-            .constrained_posterior
-            .take()
-            .expect("a constrained posterior")
-            .constraints;
-        geometry.constrained_posterior = Some(ConstrainedPosteriorGeometry::with_decline(
-            constraints,
-            array![0.0],
-            ConePosteriorMomentDecline {
-                ambient_precision_failure: "a test".to_string(),
-                properness: ConePropernessEvidence::CertificationFailed {
-                    reason: "a test".to_string(),
-                },
-                active_rows: Vec::new(),
-            },
-        ));
+        let certified = corrected_half_normal_fit(0.5);
+        reported_covariance(&certified, 1, SmoothingCorrected, "band").expect("the certified fit");
+        let fit = declined_half_normal_fit();
         for mode in [Conditional, SmoothingCorrected] {
             let reason = refusal(reported_covariance(&fit, 1, mode, "declined band"));
             assert!(

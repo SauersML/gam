@@ -482,6 +482,9 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 
 ### Fixed: results that were wrong
 
+- `predict()` without an interval gave the most likely coefficients' prediction as `posterior_mean` where a
+  constrained fit with a straight mean has no posterior mean. It now refuses such a fit with the reason, as it
+  did with an interval or a curved link. `design_matrix()` and `coefficients` still give that prediction.
 - Fits could stop at a point that is not the optimum, without a warning. `y ~ x` and default smooths could also lose a real slope: for a Poisson response with an offset, 0.1.277 lost 12 slopes in 30 simulated tables of 240 rows; now none is lost.
 - With four smooths and 100,000 simulated rows, 0.1.277 stopped at a bad optimum. A Gaussian fit took about 6 s with an error of 0.075, and takes about 11 s with 0.020 now. A Poisson fit that 0.1.277 had not finished after 200 s takes about 68 s, with an error of 0.022 (eight threads, two runs each, measured shortly before the release). The error is the RMSE of the predicted mean on new rows, divided by the standard deviation of the true mean.
 - A gamma fit of the same size takes about 95 s instead of about 60, because its smooths can now grow, and its error falls from 0.094 to 0.016. With 10,000 rows it takes about 3 s instead of 5 (two runs each).
