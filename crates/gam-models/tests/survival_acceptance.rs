@@ -26,12 +26,14 @@ mod landmark_short_horizon_calibration_2336;
 mod latent_frailty_inner_solve_2714;
 #[path = "survival_acceptance/latent_loaded_vs_unloaded_chart_2714.rs"]
 mod latent_loaded_vs_unloaded_chart_2714;
-#[path = "survival_acceptance/location_scale_heteroscedastic_globalization_1569.rs"]
-mod location_scale_heteroscedastic_globalization_1569;
+#[path = "survival_acceptance/location_scale.rs"]
+mod location_scale;
 #[path = "survival_acceptance/search_derivatives.rs"]
 mod search_derivatives;
 #[path = "survival_acceptance/moving_law_certificate_2926.rs"]
 mod moving_law_certificate_2926;
+#[path = "survival_acceptance/saved_likelihood.rs"]
+mod saved_likelihood;
 #[path = "survival_acceptance/score_units.rs"]
 mod score_units;
 #[path = "survival_acceptance/timewiggle_seed_3061.rs"]
