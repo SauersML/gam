@@ -31,9 +31,7 @@ use faer::Side;
 use gam_linalg::LinalgError;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::SymmetricMatrix;
-use gam_linalg::sparse_exact::{
-    factorize_sparse_spd, solve_sparse_spd, solve_sparse_spd_into,
-};
+use gam_linalg::sparse_exact::{factorize_sparse_spd, solve_sparse_spd};
 use gam_linalg::utils::{array_is_finite, inf_norm};
 use gam_problem::Coefficients;
 use ndarray::{Array1, Array2};
@@ -1069,8 +1067,7 @@ where
                             Err(error.into())
                         }
                         factor => {
-                            solve_sparse_spd_into(&factor?, &state.gradient, &mut newton_direction)?;
-                            newton_direction.mapv_inplace(|g| -g);
+                            newton_direction = -solve_sparse_spd(&factor?, &state.gradient)?;
                             Ok(())
                         }
                     }

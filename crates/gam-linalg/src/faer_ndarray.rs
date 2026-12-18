@@ -362,6 +362,39 @@ pub struct SymmetricInertia {
     pub factor_magnitude: f64,
 }
 
+impl Default for SymmetricInertia {
+    fn default() -> Self {
+        Self {
+            negative: 0,
+            zero: 0,
+            positive: 0,
+            smallest_pivot: f64::INFINITY,
+            factor_magnitude: 0.0,
+        }
+    }
+}
+
+impl SymmetricInertia {
+    /// Adds an eigenvalue of a pivot block.
+    pub(crate) fn count(&mut self, eigenvalue: f64) {
+        if !eigenvalue.is_finite() {
+            self.smallest_pivot = f64::NAN;
+            return;
+        }
+        if eigenvalue < 0.0 {
+            self.negative += 1;
+        } else if eigenvalue > 0.0 {
+            self.positive += 1;
+        } else {
+            self.zero += 1;
+        }
+        // `f64::min` would drop the NaN of an earlier pivot.
+        if !self.smallest_pivot.is_nan() {
+            self.smallest_pivot = self.smallest_pivot.min(eigenvalue);
+        }
+    }
+}
+
 /// `P A Pᵀ = L B Lᵀ` (Bunch-Kaufman) of a symmetric matrix at
 /// [`decomposition_parallelism`].
 #[derive(Clone)]
@@ -421,27 +454,8 @@ impl FaerLblt {
         let n = self.l.nrows();
         let b_diag = self.b_diag.as_ref();
         let b_subdiag = self.b_subdiag.as_ref();
-        let mut inertia = SymmetricInertia {
-            negative: 0,
-            zero: 0,
-            positive: 0,
-            smallest_pivot: f64::INFINITY,
-            factor_magnitude: 0.0,
-        };
-        let mut finite = true;
+        let mut inertia = SymmetricInertia::default();
         let mut block_norm = 0.0_f64;
-        let mut count = |value: f64, inertia: &mut SymmetricInertia| {
-            if !value.is_finite() {
-                finite = false;
-            } else if value < 0.0 {
-                inertia.negative += 1;
-            } else if value > 0.0 {
-                inertia.positive += 1;
-            } else {
-                inertia.zero += 1;
-            }
-            inertia.smallest_pivot = inertia.smallest_pivot.min(value);
-        };
         for (k, size) in self.pivot_blocks() {
             let a = b_diag[k];
             if size == 2 {
@@ -449,16 +463,13 @@ impl FaerLblt {
                 let d = b_diag[k + 1];
                 let mean = 0.5 * (a + d);
                 let radius = (0.5 * (a - d)).hypot(c);
-                count(mean - radius, &mut inertia);
-                count(mean + radius, &mut inertia);
+                inertia.count(mean - radius);
+                inertia.count(mean + radius);
                 block_norm = block_norm.max((a.abs() + c.abs()).max(c.abs() + d.abs()));
             } else {
-                count(a, &mut inertia);
+                inertia.count(a);
                 block_norm = block_norm.max(a.abs());
             }
-        }
-        if !finite {
-            inertia.smallest_pivot = f64::NAN;
         }
         let mut lower_frobenius_sq = 0.0_f64;
         for j in 0..n {
