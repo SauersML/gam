@@ -1024,7 +1024,7 @@ pub(crate) struct RemlState<'a> {
     /// Placeholders for the row arrays of a Gaussian solve from its products. They depend on
     /// nothing that moves, so all points share them. A final fit never uses them and forms its rows
     /// (#2435).
-    pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianFrozenRows>>,
+    pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianRows>>,
     /// What is a sum over `(y, weights, offset)` and so never changes in the life of this state
     /// (#1033): `gaussian_weight_log_sum_half`, `gaussian_dp_floor_scale`, the number of rows with
     /// positive weight and `rho_weight_anchor`. No rayon inside `get_or_init`.

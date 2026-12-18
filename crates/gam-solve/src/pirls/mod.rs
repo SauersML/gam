@@ -95,7 +95,7 @@ use penalty::WorkingReparamTransform;
 
 use pls_solver::solve_penalized_least_squares_implicit;
 
-pub use pls_solver::{GaussianFixedCache, GaussianFrozenRows, GaussianReferenceFit};
+pub use pls_solver::{GaussianFixedCache, GaussianReferenceFit, GaussianRows};
 pub use sparse_system::{SparsePenalizedSystem, assemble_and_factor_sparse_penalized_system};
 
 pub use reweight::{

@@ -1136,13 +1136,13 @@ impl<'a> RemlState<'a> {
     /// (`BundleRows::SufficientStatistics`), and whoever reads rows gets fitted ones (#2435).
     fn gaussian_cost_only_frozen_rows_if_eligible(
         &self,
-    ) -> Result<Option<Arc<crate::pirls::GaussianFrozenRows>>, EstimationError> {
+    ) -> Result<Option<Arc<crate::pirls::GaussianRows>>, EstimationError> {
         if !self.gaussian_fixed_cache_eligible() {
             return Ok(None);
         }
         kept_or_made(&self.gaussian_cost_only_frozen_rows, || {
-            crate::pirls::GaussianFrozenRows::build(
-                self.offset.view(),
+            crate::pirls::GaussianRows::at(
+                self.offset.to_owned(),
                 self.y,
                 self.weights,
                 &self.config.likelihood,
