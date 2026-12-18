@@ -869,6 +869,7 @@ impl<'a> RemlState<'a> {
             // operator above, exact on H's identified subspace (#901, #2901 V22).
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
+            free_curvature: None,
             deriv_provider: Some(ctx.deriv_provider),
             firth: None,
             nullspace_dim: Some(nullspace_dim),
@@ -1233,7 +1234,7 @@ impl<'a> RemlState<'a> {
 
     /// `hessian`, which is `Xᵀdiag(weights)X + S_λ` in the original basis, on its identified
     /// subspace, and how its rank was decided.
-    pub(super) fn identified_operator(
+    pub(crate) fn identified_operator(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
