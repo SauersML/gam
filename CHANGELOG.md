@@ -3,8 +3,11 @@
 - **A default `matern(x, z)` has as many centers as its surface needs.** It kept its first size, 14 for
   300 rows, where `duchon(x, z)` and `s(x, z)` grow. On one period of a sine wave across a cosine, with a
   noise of 0.15, its error was 0.14, three times that of `duchon(x, z)`. It now doubles its centers while its
-  residuals follow the ones it would add and the evidence is better with them, in up to three
+  residuals follow finer ones and the evidence is better with them, in up to three
   variables. `centers=` still sets the number.
+- **Default thin-plate, Duchon and curved smooths compare fewer sizes.** Bases twice and four times as
+  large as needed were built twice, which took most of the time of a Duchon smooth of three
+  variables on 5,000 rows. A test of the residuals now decides whether to look at larger sizes at all.
 - **`mjs()` is gone; use `duchon()`.** The measure-jet smooth was for points near a curve or a sheet in a
   larger space. On five such shapes, a plane and a line, `matern()` with a suitable number of centers came
   closer to the truth every time, and the default `mjs()` missed the spiral, the rolled sheet and the plane
