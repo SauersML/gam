@@ -3,6 +3,7 @@
 //! workspace's options.
 
 use super::*;
+use gam_problem::{DenseMatrixHyperOperator, HyperOperator};
 
 pub(crate) struct SurvivalMarginalSlopePsiWorkspace {
     family: SurvivalMarginalSlopeFamily,
@@ -80,6 +81,21 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
             .row_composition(&self.block_states)?
             .axis_terms(JointAxis::Coefficients(d_beta_flat), &self.options)?;
         Ok(terms.map(|(_, _, hessian)| hessian))
+    }
+
+    fn directional_derivative_operators(
+        &self,
+        d_beta_flats: &[Array1<f64>],
+    ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
+        let axes: Vec<_> = d_beta_flats.iter().map(JointAxis::Coefficients).collect();
+        let composition = self.family.row_composition(&self.block_states)?;
+        let Some(terms) = composition.terms(&axes, &self.options)? else {
+            return Ok(vec![None; axes.len()]);
+        };
+        let operator = |(_, _, matrix): JointTerms| -> Option<Arc<dyn HyperOperator>> {
+            Some(Arc::new(DenseMatrixHyperOperator { matrix }))
+        };
+        Ok(terms.into_iter().map(operator).collect())
     }
 
     fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
