@@ -4,19 +4,17 @@ use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
 use gam_math::probability::normal_logcdf_derivatives;
 use gam_row_macros::row_program;
 
-pub fn padded_deviation_seed(seed: &Array1<f64>, min_iqr: f64, pad_fraction: f64) -> Array1<f64> {
+/// `seed` with one more point beyond each end, half an interquartile range away and never closer than
+/// `0.5`, so that the knots of a deviation reach past the points it is seeded at.
+pub fn padded_deviation_seed(seed: &Array1<f64>) -> Array1<f64> {
     let mut sorted = seed.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-    if sorted.len() < 4 {
+    let n = sorted.len();
+    if n < 4 {
         return seed.clone();
     }
-
-    let n = sorted.len();
-    let q1 = sorted[n / 4];
-    let q3 = sorted[3 * n / 4];
-    let iqr = (q3 - q1).max(min_iqr);
-    let pad = pad_fraction * iqr;
+    let pad = 0.5 * (sorted[3 * n / 4] - sorted[n / 4]).max(1.0);
 
     let mut out = seed.to_vec();
     out.push(sorted[0] - pad);
