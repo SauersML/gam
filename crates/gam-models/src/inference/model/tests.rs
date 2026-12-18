@@ -1,16 +1,15 @@
 use super::*;
 use crate::survival::construction::SavedSurvivalTimeBasis;
 use crate::survival::lognormal_kernel::FrailtySpec;
+use crate::test_support::fit_parts;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, SchemaColumn, UnseenCategoryPolicy, encode_recordswith_schema};
 use gam_problem::dispersion_cov::UnscaledPrecision;
 use gam_problem::gauge::Gauge;
-use gam_problem::types::{LikelihoodScaleMetadata, LogLikelihoodNormalization};
 use gam_solve::constrained_posterior::{
     ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
 };
-use gam_solve::estimate::{FitArtifacts, FitGeometry, FittedBlock, FittedLinkState};
-use gam_solve::pirls::PirlsStatus;
+use gam_solve::estimate::{FitGeometry, FittedBlock};
 use gam_terms::basis::SphericalSplineBasisSpec;
 use gam_terms::inference::formula_dsl::parse_formula;
 use gam_terms::smooth::{
@@ -76,39 +75,7 @@ fn block(role: BlockRole, beta: Array1<f64>) -> FittedBlock {
 }
 
 fn saved_fit(blocks: Vec<FittedBlock>) -> UnifiedFitResult {
-    let p: usize = blocks.iter().map(|block| block.beta.len()).sum();
-    // Assembly requires the top-level λ to be the blocks' λ in block order.
-    let lambdas: Array1<f64> =
-        blocks.iter().flat_map(|block| block.lambdas.iter().copied()).collect();
-    UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-        blocks,
-        training_sample_size: 16,
-        training_response_fingerprint: None,
-        log_lambdas: lambdas.mapv(f64::ln),
-        lambdas,
-        likelihood_family: Some(LikelihoodSpec::binomial_probit()),
-        likelihood_scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-        log_likelihood_normalization: LogLikelihoodNormalization::Full,
-        log_likelihood: 0.0,
-        deviance: 0.0,
-        reml_score: Some(0.0),
-        stable_penalty_term: 0.0,
-        penalized_objective: Some(0.0),
-        outer_iterations: 0,
-        outer_gradient_norm: None,
-        standard_deviation: 1.0,
-        covariance_conditional: Some(Array2::zeros((p, p))),
-        covariance_corrected: Some(Array2::zeros((p, p))),
-        inference: None,
-        fitted_link: FittedLinkState::Standard(None),
-        geometry: None,
-        block_states: vec![],
-        pirls_status: PirlsStatus::Converged,
-        max_abs_eta: 0.0,
-        artifacts: FitArtifacts::default(),
-        inner_cycles: 0,
-    })
-    .expect("test fixture fit must assemble")
+    UnifiedFitResult::try_from_parts(fit_parts(blocks)).expect("test fixture fit must assemble")
 }
 
 /// A fit with one mean coefficient.

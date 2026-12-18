@@ -790,9 +790,9 @@ fn insert_symmetric_array2(
 #[cfg(test)]
 mod unseen_level_prior_scale_tests {
     use super::*;
-    use gam_problem::types::{LikelihoodScaleMetadata, LikelihoodSpec, LogLikelihoodNormalization};
-    use gam_solve::estimate::{FitArtifacts, FittedBlock, FittedLinkState};
-    use gam_solve::pirls::PirlsStatus;
+    use crate::test_support::fit_parts;
+    use gam_problem::types::{LikelihoodScaleMetadata, LikelihoodSpec};
+    use gam_solve::estimate::{FittedBlock, UnifiedFitResultParts};
     use ndarray::array;
 
     fn saved_fit(
@@ -809,59 +809,12 @@ mod unseen_level_prior_scale_tests {
             edf: 1.5,
             lambdas: array![lambda],
         }];
-        let lambdas = array![lambda];
-        UnifiedFitResult::try_from_parts(gam_solve::estimate::UnifiedFitResultParts {
-            blocks,
-            training_sample_size: 16,
-            training_response_fingerprint: None,
+        UnifiedFitResult::try_from_parts(UnifiedFitResultParts {
             log_lambdas: array![log_lambda],
-            lambdas,
             likelihood_family: Some(likelihood_family),
             likelihood_scale,
-            log_likelihood_normalization: LogLikelihoodNormalization::Full,
-            log_likelihood: 0.0,
-            deviance: 0.0,
-            reml_score: Some(0.0),
-            stable_penalty_term: 0.0,
-            penalized_objective: Some(0.0),
-            outer_iterations: 0,
-            outer_gradient_norm: None,
             standard_deviation,
-            covariance_conditional: Some(Array2::zeros((2, 2))),
-            covariance_corrected: Some(Array2::zeros((2, 2))),
-            inference: None,
-            fitted_link: FittedLinkState::Standard(None),
-            geometry: None,
-            block_states: vec![],
-            pirls_status: PirlsStatus::Converged,
-            max_abs_eta: 0.0,
-            artifacts: FitArtifacts {
-                pirls: None,
-                posterior_center: Default::default(),
-                covariance_roots: Default::default(),
-                null_space_logdet: None,
-                null_space_dim: None,
-                survival_link_wiggle_knots: None,
-                survival_link_wiggle_degree: None,
-                criterion_certificate: None,
-                lower_face_probe: None,
-                rho_covariance: None,
-                joint_log_lambdas: None,
-                firth_bias_reduction: false,
-                covariance_declined: None,
-                jeffreys_arming_evidence: None,
-                jeffreys_span: None,
-                curvature_beside_penalties: None,
-                improper_penalty_null_posterior: None,
-                criterion_correction_trace: None,
-                outer_warm_start: None,
-                null_deviance: None,
-                binomial_trial_counts: false,
-                coefficient_mode_selection:
-                    gam_solve::model_types::CoefficientModeSelection::NotRecorded,
-                working_model: None,
-            },
-            inner_cycles: 0,
+            ..fit_parts(blocks)
         })
         .expect("test fixture fit must assemble")
     }
