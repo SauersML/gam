@@ -227,6 +227,89 @@ impl JeffreysInformation {
     }
 }
 
+/// The Jeffreys prior of a finished fit at any coefficients, for a sampler of its posterior.
+pub struct FittedJeffreysPrior {
+    /// The blocks of the saved coefficients. A family reads their designs.
+    specs: Vec<ParameterBlockSpec>,
+    /// `Z_J` in the saved coefficients, `None` for a fit that did not arm the prior.
+    span: Option<Array2<f64>>,
+}
+
+impl FittedJeffreysPrior {
+    /// `designs` are those of the fit's blocks, with the columns of the saved coefficients.
+    pub fn of_fit(
+        fit: &gam_solve::model_types::UnifiedFitResult,
+        designs: Vec<DesignMatrix>,
+    ) -> Result<Self, String> {
+        let span = match (&fit.artifacts.jeffreys_arming_evidence, &fit.artifacts.jeffreys_span) {
+            (None, _) => None,
+            (Some(_), Some(span)) => Some(match &fit.geometry {
+                Some(geometry) => geometry.coefficient_gauge.t_full.dot(span),
+                None => span.clone(),
+            }),
+            (Some(_), None) => {
+                return Err("the fit did not save the span of its Jeffreys prior; refit".to_string());
+            }
+        };
+        let block = |design| ParameterBlockSpec { design, ..ParameterBlockSpec::defaults() };
+        Ok(Self { specs: designs.into_iter().map(block).collect(), span })
+    }
+
+    /// `ℓ + Φ` and its slopes at `states`, from those of the log likelihood `ℓ`. `None` where the
+    /// posterior has no density ([`JointJeffreysPlan::density`]).
+    pub fn add_to<F: CustomFamily + Sync>(
+        &self,
+        family: &F,
+        states: &[ParameterBlockState],
+        (value, slopes): (f64, Array1<f64>),
+    ) -> Result<Option<(f64, Array1<f64>)>, CustomFamilyError> {
+        let Some(span) = &self.span else {
+            return Ok(Some((value, slopes)));
+        };
+        let refused = |reason: &str| CustomFamilyError::InvalidInput {
+            context: "the Jeffreys prior of a saved fit",
+            reason: reason.to_string(),
+        };
+        if !family.joint_jeffreys_term_required() {
+            return Err(refused("the family was built without it"));
+        }
+        let information = family
+            .joint_jeffreys_information_with_specs(states, &self.specs)?
+            .ok_or_else(|| refused("the family states no information"))?;
+        let information =
+            symmetrized_square_matrix(information, span.nrows(), "joint Jeffreys information")?;
+        let band =
+            family.joint_jeffreys_information_assembly_band_with_specs(states, &self.specs)?;
+        let plan = JointJeffreysPlan::diagnose_with_assembly_band(
+            information.view(),
+            span.view(),
+            band.as_ref().map(|band| band.view()),
+        )?;
+        if !plan.is_active() {
+            return Ok(Some((value, slopes)));
+        }
+        let Some((prior, weight)) = plan.density() else {
+            return Ok(None);
+        };
+        let own =
+            family.joint_jeffreys_information_trace_slope_with_specs(states, &self.specs, &weight)?;
+        let slope = match own {
+            None if family.joint_jeffreys_information_matches_observed_hessian() => plan
+                .observed_hessian_slope(|u| {
+                    family.joint_jeffreys_information_directional_derivative_with_specs(
+                        states,
+                        &self.specs,
+                        u,
+                    )
+                })?,
+            own => own,
+        }
+        .ok_or_else(|| refused("the information of the family has no slope"))?;
+        let strength = family.joint_jeffreys_term_strength();
+        Ok(Some((value + strength * prior, slopes + slope * (0.5 * strength))))
+    }
+}
+
 /// The part of `−∇²Φ` that reads the information's second derivatives, from the spectrum of the
 /// value.
 ///

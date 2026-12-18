@@ -70,6 +70,10 @@ impl gam_problem::custom_family::IndependentOuterSearch<BernoulliMarginalSlopeFa
 }
 
 impl CustomFamily for BernoulliMarginalSlopeFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     fn independent_outer_search(
         &self,
     ) -> Option<
@@ -297,6 +301,19 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
             return residual_hessian_directional_derivative_all_axes(&kern).map(Some);
         }
         self.expected_information_all_axes(block_states, &[], None).map(Some)
+    }
+
+    fn joint_jeffreys_information_trace_slope_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array1<f64>>, String> {
+        if self.residual_active() {
+            return Ok(None);
+        }
+        self.expected_information_specs_match(specs)?;
+        self.expected_information_trace_slope(block_states, weight).map(Some)
     }
 
     /// `{D²_β I[d_beta_u, e_a]}` on every coefficient axis from one exact cache.

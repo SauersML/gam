@@ -373,6 +373,29 @@ fn every_derivative_is_that_of_the_value() {
     check_every_derivative("threefold", &rows, &whole);
 }
 
+/// The slope of a density from the few open directions is that from every coefficient, in any units
+/// of them.
+#[test]
+fn the_slope_of_a_density_reads_the_open_directions() {
+    let x = array![[1.0, 2e5, 1e-7], [-0.4, 1e6, 3e-7], [0.7, -8e5, -2e-7], [0.3, 9e5, 4e-7]];
+    let rows = Rows { x, c: array![0.3, 900.0, 0.2, 0.7], w: Array1::zeros(4) };
+    let at = Point { beta: array![0.2, 3e-7, 1e6], s: 0.0 };
+    let span = Array2::from_diag(&array![1.0, 1e-6, 1e6]);
+    let plan = JointJeffreysPlan::prepare(rows.derivative(&at, &[]).view(), span.view()).unwrap();
+    let (_, weight) = plan.density().expect("a density");
+    let slope = plan
+        .observed_hessian_slope(|u| {
+            Ok(Some(rows.derivative(&at, &[&Point { beta: u.clone(), s: 0.0 }])))
+        })
+        .unwrap()
+        .expect("a slope");
+    for (slope, axis) in slope.iter().zip(rows.axes(&at, &[])) {
+        let products = &weight * &axis;
+        let magnitude = products.mapv(f64::abs).sum();
+        assert!((slope - products.sum()).abs() < 1e-9 * magnitude, "{slope}, {products}");
+    }
+}
+
 /// Data that identify every direction leave nothing of the prior.
 #[test]
 fn the_term_is_silent_where_the_data_suffice() {
@@ -385,6 +408,21 @@ fn the_term_is_silent_where_the_data_suffice() {
     let plan = JointJeffreysPlan::prepare(scarce.view(), Array2::eye(2).view()).unwrap();
     assert!(plan.is_active() && plan.is_under_identified());
     assert!(!plan.reduced_information_is_singular());
+}
+
+/// A posterior has the prior of the fit where the data say something, and none of it where they
+/// say nothing about a direction.
+#[test]
+fn a_density_ends_where_a_direction_has_no_information() {
+    let information = array![[0.5, 0.2], [0.2, 40.0]];
+    let plan = JointJeffreysPlan::prepare(information.view(), Array2::eye(2).view()).unwrap();
+    let (value, weight) = plan.density().expect("a density");
+    assert!((value - plan.value()).abs() < 1e-6);
+    let apart = weight - plan.contracted_trace_weight();
+    assert!(apart.iter().all(|gap| gap.abs() < 1e-6), "{apart}");
+    let silent = array![[1e-30, 0.0], [0.0, 40.0]];
+    let plan = JointJeffreysPlan::prepare(silent.view(), Array2::eye(2).view()).unwrap();
+    assert!(plan.value().is_finite() && plan.density().is_none());
 }
 
 /// #3345: on one direction the score moves with the information as `½·a·d'(λ)`.
@@ -477,6 +515,7 @@ fn a_missing_second_derivative_is_no_completion() {
     let plan =
         JointJeffreysPlan::prepare(Array2::eye(2).view(), Array2::eye(2).view()).unwrap();
     assert!(plan.observed_hessian_completion(|_, _| Ok(None)).unwrap().is_none());
+    assert!(plan.observed_hessian_slope(|_| Ok(None)).unwrap().is_none());
     assert!(plan.pairwise_completion(|_, _| Ok(None)).unwrap().is_none());
     assert!(plan.term_from_rotated_rows(&Array2::zeros((2, 3))).is_err());
 }

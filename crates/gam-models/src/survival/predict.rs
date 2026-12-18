@@ -11,8 +11,8 @@ use ndarray::{Array1, Array2, ArrayView2, s};
 
 use crate::fit_orchestration::prepare_survival_time_stack;
 use crate::inference::model::{
-    FittedModel as SavedModel, FittedModelError, SavedBaselineTimeWiggleRuntime,
-    load_survival_time_basis_config_from_model, survival_baseline_config_from_model,
+    FittedModel as SavedModel, FittedModelError, load_survival_time_basis_config_from_model,
+    survival_baseline_config_from_model,
 };
 use gam_data::EncodedDataset;
 use crate::model_types::{BlockRole, FittedLinkState, UnifiedFitResult};
@@ -20,17 +20,17 @@ use crate::probability::signed_probit_logcdf_and_mills_ratio;
 use crate::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
     add_survival_time_derivative_guard_offset, build_survival_time_basis,
-    build_survival_time_offsets_for_likelihood, build_survival_timewiggle_derivative_design,
+    build_survival_time_offsets_for_likelihood,
     center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
     normalize_survival_time_pair, parse_survival_likelihood_mode,
     require_structural_survival_time_basis, resolved_survival_time_basis_config_from_build,
     survival_derivative_guard_for_likelihood, survival_likelihood_modename,
 };
 use crate::survival::latent::fixed_latent_hazard_frailty;
+use crate::survival::location_scale::LinkLog;
 use crate::wiggle::monotone_wiggle_basis_with_derivative_order;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::{InverseLink, StandardLink};
-use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 use gam_terms::smooth::TermCollectionSpec;
 use gam_terms::smooth::build_term_collection_design;
 use gam_terms::term_builder::resolve_role_col;
@@ -1677,6 +1677,8 @@ fn royston_parmar_survival_hazard_components(
     Ok((cumulative_hazard, hazard))
 }
 
+/// `−d log S/dt` where the index has the rate `eta_derivative`, from the logarithm that the fit
+/// itself takes. It keeps its digits where `1 − S` rounds to one.
 fn location_scale_hazard_component(
     eta: f64,
     eta_derivative: f64,
@@ -1687,47 +1689,16 @@ fn location_scale_hazard_component(
             "survival location-scale hazard requires finite eta and positive eta_t, got eta={eta}, eta_t={eta_derivative}"
         ));
     }
-    match inverse_link {
-        InverseLink::Standard(StandardLink::Probit) => {
-            let (_, hazard) = probit_survival_hazard_components(eta, eta_derivative)?;
-            Ok(hazard)
-        }
-        InverseLink::Standard(StandardLink::CLogLog) => {
-            let (_, hazard) = royston_parmar_survival_hazard_components(eta, eta_derivative)?;
-            Ok(hazard)
-        }
-        InverseLink::Standard(StandardLink::Logit) => {
-            let failure = if eta >= 0.0 {
-                1.0 / (1.0 + (-eta).exp())
-            } else {
-                let exp_eta = eta.exp();
-                exp_eta / (1.0 + exp_eta)
-            };
-            Ok(failure * eta_derivative)
-        }
-        InverseLink::Standard(StandardLink::Identity) => {
-            let survival = 1.0 - eta;
-            if !(survival.is_finite() && survival > 0.0) {
-                return Err(format!(
-                    "survival location-scale identity link produced invalid survival={survival} at eta={eta}"
-                ));
-            }
-            Ok(eta_derivative / survival)
-        }
-        _ => {
-            let jet = inverse_link_jet_for_inverse_link(inverse_link, eta)
-                .map_err(|err| format!("survival location-scale inverse-link jet failed: {err}"))?;
-            let survival = 1.0 - jet.mu;
-            let hazard = jet.d1 * eta_derivative / survival;
-            if !(survival.is_finite() && survival > 0.0 && hazard.is_finite() && hazard >= 0.0) {
-                return Err(format!(
-                    "survival location-scale inverse link produced invalid hazard components: eta={eta}, eta_t={eta_derivative}, failure={}, d_failure={}, survival={survival}, hazard={hazard}",
-                    jet.mu, jet.d1
-                ));
-            }
-            Ok(hazard)
-        }
+    let [_, slope, ..] = LinkLog::Survival.jet(inverse_link, eta)?;
+    let hazard = -slope * eta_derivative;
+    // It is infinite where the cumulative hazard is. Beyond the end of the identity link's uniform
+    // law it is negative.
+    if !(hazard >= 0.0) {
+        return Err(format!(
+            "survival location-scale model has no hazard at eta={eta}, eta_t={eta_derivative}: {hazard}"
+        ));
     }
+    Ok(hazard)
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,7 +1716,7 @@ pub fn require_saved_survival_likelihood_mode(
 }
 
 /// Baseline config persisted by the saved survival model.
-pub fn saved_survival_runtime_baseline_config(
+pub(crate) fn saved_survival_runtime_baseline_config(
     model: &SavedModel,
 ) -> Result<SurvivalBaselineConfig, SurvivalPredictError> {
     survival_baseline_config_from_model(model).map_err(SurvivalPredictError::from)
@@ -1851,67 +1822,6 @@ pub fn resolve_survival_inverse_link_from_saved(
     Err(SurvivalPredictError::MissingFitMetadata {
         reason: "saved survival model is missing link metadata; refit".to_string(),
     })
-}
-
-/// Rebuild the saved baseline-timewiggle entry/exit/derivative design blocks
-/// from the saved runtime metadata. Returns `None` when the saved model has no
-/// baseline-timewiggle.
-pub fn saved_baseline_timewiggle_components(
-    eta_entry: &Array1<f64>,
-    eta_exit: &Array1<f64>,
-    derivative_exit: &Array1<f64>,
-    model: &SavedModel,
-) -> Result<Option<(Array2<f64>, Array2<f64>, Array2<f64>)>, SurvivalPredictError> {
-    match model.saved_baseline_time_wiggle()? {
-        None => Ok(None),
-        Some(runtime) => {
-            runtime.validate_global_monotonicity()?;
-            let SavedBaselineTimeWiggleRuntime {
-                knots,
-                degree,
-                beta,
-                ..
-            } = runtime;
-            let knots = Array1::from_vec(knots);
-            let entry =
-                monotone_wiggle_basis_with_derivative_order(eta_entry.view(), &knots, degree, 0)?;
-            let exit =
-                monotone_wiggle_basis_with_derivative_order(eta_exit.view(), &knots, degree, 0)?;
-            let betaw = beta;
-            if entry.ncols() != betaw.len() || exit.ncols() != betaw.len() {
-                return Err(SurvivalPredictError::IncompatibleSchema {
-                    reason: format!(
-                        "saved baseline-timewiggle dimension mismatch: coefficients have {} entries but basis has entry={} exit={}",
-                        betaw.len(),
-                        entry.ncols(),
-                        exit.ncols()
-                    ),
-                });
-            }
-            let derivative = build_survival_timewiggle_derivative_design(
-                eta_exit,
-                derivative_exit,
-                &knots,
-                degree,
-            )
-            .map_err(|e| {
-                e.replace(
-                    "build baseline-timewiggle",
-                    "evaluate saved baseline-timewiggle",
-                )
-            })?;
-            if derivative.ncols() != betaw.len() {
-                return Err(SurvivalPredictError::IncompatibleSchema {
-                    reason: format!(
-                        "saved baseline-timewiggle derivative dimension mismatch: coefficients have {} entries but derivative basis has {} columns",
-                        betaw.len(),
-                        derivative.ncols()
-                    ),
-                });
-            }
-            Ok(Some((entry, exit, derivative)))
-        }
-    }
 }
 
 #[cfg(test)]

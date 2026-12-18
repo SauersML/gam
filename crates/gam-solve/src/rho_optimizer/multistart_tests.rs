@@ -154,7 +154,7 @@ fn the_published_start_depends_on_no_schedule_2359() {
                 "a schedule",
                 available,
                 whole,
-                |index, start, lane| {
+                &|index, start, lane| {
                     assert_eq!(lane.serial_available_bytes(), available);
                     grants.lock().expect("grants").push(lane.granted_bytes());
                     let turn = if reversed { 3 - index } else { index + 1 };
@@ -247,7 +247,7 @@ fn a_serial_multistart_holds_one_finished_payload_and_charges_it_3238() {
             "one lane",
             0,
             whole,
-            |index, start, _| {
+            &|index, start, _| {
                 let held = Arc::strong_count(&payloads) - 1;
                 assert_eq!(held, usize::from(index > 0), "start {index}");
                 let reserved = budget - governor.remaining_bytes();

@@ -18,19 +18,17 @@ use super::install_flex::validate_spec;
 use super::pilot_total_jacobian::{BmsCalibratedPilot, BmsPilotInputs};
 use super::*;
 use crate::custom_family::{
-    CustomFamilyHyperLayout, SharedCustomFamilyHyperLayout, custom_family_outer_hessian_absence,
-    evaluate_custom_family_joint_hyper_best_mode_shared,
-    fit_custom_family_fixed_log_lambdas_from_mode_selection,
-    joint_hyper_options_for_outer_tolerance, upgrade_custom_family_joint_hyper_mode_shared,
+    CustomFamilyHyperLayout, JointPoint, SharedCustomFamilyHyperLayout,
+    custom_family_outer_hessian_absence, fit_custom_family_fixed_log_lambdas_from_mode_selection,
+    joint_hyper_options_for_outer_tolerance,
 };
 use crate::exact_mode_branch::{ExactCoefficientModeBranch, OuterWalkSignals};
 use crate::fit_orchestration::FitFailure;
 use crate::fit_orchestration::drivers::{
-    ExactJointEvaluation, ExactJointRefusal, SpatialFitProvenance,
+    ExactJointRefusal, SpatialFitProvenance,
     build_term_collection_designs_and_freeze_joint, optimize_spatial_length_scale_exact_joint_typed,
     realized_blocks_rho_domain, spatial_length_scale_term_indices,
 };
-use crate::inference::predict_io::LatentConditioningSpan;
 use crate::location_scale_engine::build_location_scale_exact_joint_setup;
 use crate::spatial_psi_bridge::{
     CoefficientSpatialPsiBlockTransform, build_block_spatial_psi_derivatives,
@@ -157,6 +155,8 @@ fn fit_on_one_law(
             .map_err(|err| FitFailure::from(err).context("bms reduced-slope saved frame"))?;
     }
     let Converged { mut specs, mut designs, fit, sigma } = converged;
+    let conditional = conditional_calibration(&problem.law).is_some()
+        || problem.residual.as_ref().is_some_and(|runtime| runtime.field.is_conditional());
     Ok(CertifiedFit::Fitted(Box::new(BernoulliMarginalSlopeFitResult {
         fit,
         marginalspec_resolved: specs.remove(0),
@@ -176,6 +176,7 @@ fn fit_on_one_law(
             LatentMeasureCalibration::None => None,
             LatentMeasureCalibration::ConditionalLocationScale(calibration) => Some(calibration),
         },
+        latent_conditioning_spec: conditional.then_some(problem.conditioning_spec),
         latent_score: problem.z.as_ref().clone(),
         residual_repair: problem.residual.map(|runtime| runtime.geometry.clone()),
     })))
@@ -193,6 +194,8 @@ struct FitProblem<'a> {
     armed: bool,
     specs: Vec<TermCollectionSpec>,
     designs: Vec<TermCollectionDesign>,
+    /// What rebuilds the marginal design of `designs`, the span the score's law is conditioned on.
+    conditioning_spec: TermCollectionSpec,
     y: Arc<Array1<f64>>,
     weights: Arc<Array1<f64>>,
     /// The score as the row kernel reads it.
@@ -263,8 +266,9 @@ impl<'a> FitProblem<'a> {
         // The captured identifiability transform changes the coefficient chart of the penalties, and
         // with it how many there are: counted on the raw designs, the outer coordinates did not fit
         // the evaluator's.
-        let (designs, _) = build_term_collection_designs_and_freeze_joint(data, &specs)
+        let (designs, mut frozen) = build_term_collection_designs_and_freeze_joint(data, &specs)
             .map_err(|e| FitFailure::from(e).context("failed to rebuild frozen probe BMS joint designs"))?;
+        let conditioning_spec = frozen.swap_remove(0);
         let (marginal_design, slope_design) = (&designs[0], &designs[1]);
         spec.marginal_offset =
             marginal_design.compose_offset(spec.marginal_offset.view(), "BMS marginal block")?;
@@ -300,9 +304,8 @@ impl<'a> FitProblem<'a> {
         let z = FittedLatentScoreMap {
             normalization: &normalization,
             conditional: conditional_calibration(&law),
-            span: LatentConditioningSpan::PrimaryDesign,
         }
-        .apply_on_span(
+        .apply(
             &spec.z,
             Some(conditioning.view()),
             "bernoulli marginal-slope training rows",
@@ -411,6 +414,7 @@ impl<'a> FitProblem<'a> {
             spec,
             specs,
             designs,
+            conditioning_spec,
             law,
             standard_units,
             normalization,
@@ -755,62 +759,25 @@ impl<'a> FitProblem<'a> {
                 };
                 let options =
                     joint_hyper_options_for_outer_tolerance(self.options, kappa_options.rel_tol);
-                // At the θ of a value-only evaluation (a line search's accepted step) the driver
-                // hands over that evaluation's converged mode, and the derivatives are assembled on
-                // it: solving again from the anchor repeated the identical coefficient solve inside
-                // every evaluation with a gradient (#979).
-                let selection = match value_mode {
-                    Some(value_mode) => upgrade_custom_family_joint_hyper_mode_shared(
-                        &family, &blocks, &options, &rho, layout, value_mode, eval_mode,
-                    ),
-                    None => {
-                        let (_, starts) = mode_branch.candidates(eval_mode, theta, &rho);
-                        evaluate_custom_family_joint_hyper_best_mode_shared(
-                            &family, &blocks, &options, &rho, layout, &starts, eval_mode,
-                        )
-                    }
-                }
-                .map_err(|error| {
-                    search_refusal.replace(error.jeffreys_arming_evidence());
-                    ExactJointRefusal::from(error)
-                })?;
-                if let Some(beta) = selection.result.warm_start.block_beta_view(0)
+                let evaluation = JointPoint::new(&family, &blocks, &options, &rho, layout)
+                    .and_then(|point| mode_branch.evaluate(&point, theta, eval_mode, value_mode))
+                    .map_err(|error| {
+                        search_refusal.replace(error.jeffreys_arming_evidence());
+                        ExactJointRefusal::from(error)
+                    })?;
+                if let Some(beta) = evaluation.mode.result.warm_start.block_beta_view(0)
                     && let Some(reason) = bernoulli_marginal_slope_runaway_error(
                         beta,
                         &designs[0],
                         &specs[0],
-                        selection.result.inner_converged,
+                        true,
                         "exact outer evaluation",
                     )
                 {
                     runaway.replace(Some(reason.clone()));
                     return Err(reason.into());
                 }
-                mode_branch.record_value(
-                    eval_mode,
-                    theta,
-                    selection.result.warm_start.clone(),
-                    selection.result.inner_converged,
-                );
-                if !selection.result.inner_converged {
-                    return Err("exact bernoulli marginal-slope inner solve did not converge"
-                        .to_string()
-                        .into());
-                }
-                if matches!(eval_mode, EvalMode::ValueGradientHessian)
-                    && selection.result.outer_hessian.is_none()
-                {
-                    return Err("exact bernoulli marginal-slope joint [rho, psi] objective did not \
-                                return an outer Hessian"
-                        .to_string()
-                        .into());
-                }
-                Ok(ExactJointEvaluation {
-                    objective: selection.result.objective,
-                    gradient: selection.result.gradient.clone(),
-                    hessian: selection.result.outer_hessian.clone(),
-                    mode: selection,
-                })
+                Ok(evaluation)
             },
         )?;
         let (fit, sigma) = solved.fit;

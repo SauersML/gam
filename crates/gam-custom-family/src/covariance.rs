@@ -206,6 +206,8 @@ pub(crate) struct JointPosteriorAssembly {
     pub(crate) improper_penalty_null_posterior:
         Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
     pub(crate) likelihood: LikelihoodQuadratic,
+    /// [`gam_solve::model_types::FitArtifacts::curvature_beside_penalties`].
+    pub(crate) curvature_beside_penalties: Option<Array2<f64>>,
 }
 
 /// The likelihood as a quadratic at the mode `β̂`, with the Jeffreys term `Φ` in it:
@@ -215,35 +217,34 @@ pub(crate) struct JointPosteriorAssembly {
 pub struct LikelihoodQuadratic {
     pub mode: Array1<f64>,
     pub gram: Array2<f64>,
+    /// How many rows `gram` is a sum over.
+    pub rows: usize,
     pub response: Array1<f64>,
     /// The curvature the criterion reads, where the family has another for it
     /// ([`CustomFamily::criterion_curvature_family`]).
     pub criterion_gram: Option<Array2<f64>>,
 }
 
-/// Whether a certified mode without a Jeffreys term has an improper Laplace posterior on
-/// `ker(S_λ)` (#3164, #979).
+/// Whether a certified mode without a Jeffreys term has an improper Laplace posterior on the
+/// directions that no penalty reaches (#3164, #979).
 ///
-/// On that kernel `precision = H + S_λ` is the likelihood information for every `λ`. Where it is
+/// On those `precision = H + S_λ` is the likelihood information for every `λ`. Where it is
 /// singular there, no smoothing parameter supplies the curvature, and the mode is a point on a
 /// likelihood ray where the Newton decrement fell below the objective's resolution. A separated
 /// binary likelihood does that along an unpenalized coefficient.
 ///
-/// The kernel and the singularity verdict are those of the Jeffreys term itself, as in the
-/// multinomial separation certificate. The numerical rank of the penalized Hessian does not
-/// serve: its zero scales with the largest penalized eigenvalue.
-fn improper_penalty_null_posterior(
-    penalty: &Array2<f64>,
+/// The directions and the singularity verdict are those of the Jeffreys term itself, as in the
+/// multinomial separation certificate. The information on them counts observations, so the unit of
+/// a covariate decides nothing. The numerical rank of the penalized Hessian does not serve: its
+/// zero scales with the largest penalized eigenvalue.
+fn improper_penalty_null_posterior<F: CustomFamily + ?Sized>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
     precision: &Array2<f64>,
 ) -> Result<Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>, CustomFamilyError> {
-    let unreached =
-        gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(
-            penalty.view(),
-        )
-        .map_err(CustomFamilyError::trial_point)?;
-    if unreached.ncols() == 0 {
+    let Some(unreached) = build_joint_jeffreys_subspace(family, specs)? else {
         return Ok(None);
-    }
+    };
     let plan = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::diagnose(
         precision.view(),
         unreached.view(),
@@ -325,21 +326,18 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     let p = mode.len();
     let certified = inner.certified_curvature()?;
     let joint = options.joint_penalties.as_deref().map(|bundle| bundle.at(mode.view()));
-    // Not `precision − H`: that carries `ε·‖H‖`, which can hide the null space of `S_λ`.
-    let mut penalty = Array2::<f64>::zeros((p, p));
-    add_joint_penalty_to_matrix(
-        &mut penalty,
-        &ranges,
-        inner.penalties.s_lambdas(),
-        joint.as_deref(),
-    );
-    symmetrize_in_place(&mut penalty);
     let mut gram = certified.likelihood.clone();
     if let Some(jeffreys) = certified.jeffreys.as_ref() {
         gram += jeffreys;
         symmetrize_in_place(&mut gram);
     }
-    let mut precision = &gram + &penalty;
+    let mut precision = gram.clone();
+    add_joint_penalty_to_matrix(
+        &mut precision,
+        &ranges,
+        inner.penalties.s_lambdas(),
+        joint.as_deref(),
+    );
     symmetrize_in_place(&mut precision);
     let penalty_gradient = joint_penalty_gradient(
         &ranges,
@@ -358,6 +356,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         response: gram.dot(&mode) + penalty_gradient - &inner.gradient,
         mode: mode.clone(),
         gram,
+        rows: specs.iter().map(|spec| spec.design.nrows()).max().unwrap_or(0),
         criterion_gram,
     };
 
@@ -365,10 +364,11 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
     let constraints =
         assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
     let mut improper_posterior = None;
+    let mut curvature_beside_penalties = certified.jeffreys.clone();
     let (covariance, constrained_posterior, reported_beta) = match constraints {
         None => {
             if !family.joint_jeffreys_term_required() {
-                improper_posterior = improper_penalty_null_posterior(&penalty, &precision)?;
+                improper_posterior = improper_penalty_null_posterior(family, specs, &precision)?;
             }
             let covariance = options
                 .compute_covariance
@@ -412,6 +412,10 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                     let shift = &raised.precision - &precision;
                     likelihood.response += &shift.dot(&mode);
                     likelihood.gram += &shift;
+                    curvature_beside_penalties = Some(match curvature_beside_penalties {
+                        Some(jeffreys) => jeffreys + &shift,
+                        None => shift,
+                    });
                     precision = raised.precision;
                     added = Some(gam_solve::constrained_posterior::AddedCurvature {
                         lowest: raised.lowest,
@@ -461,6 +465,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         reported_beta,
         improper_penalty_null_posterior: improper_posterior,
         likelihood,
+        curvature_beside_penalties,
     })
 }
 
@@ -512,9 +517,9 @@ pub(crate) fn install_reported_posterior_mean<F: CustomFamily + Clone + Send + S
 /// normalizer of a constrained mode integrates the face alone, so there value and kernel are those
 /// of `Zᵀ M Z` (gam#2894); with `Z = I` they are the full-space ones bit for bit.
 ///
-/// Where the factor of its parts proves `M` positive definite, every direction counts and value and
-/// kernel come from that factor (#3209). Elsewhere they come from the eigenpairs of the sum, of
-/// which at least the penalty's rank on the same geometry is kept, since `Zᵀ M Z ⪰ Zᵀ S_λ Z`.
+/// Value and kernel come from the factor of `M`'s parts, on every direction that a penalty reaches or
+/// along which the other curvature is more than its own rounding
+/// ([`PenalizedCurvature::identified_kernel`]).
 pub(crate) fn projected_log_determinant(
     precision: &PenalizedCurvature,
     penalty: &Array2<f64>,
@@ -524,48 +529,16 @@ pub(crate) fn projected_log_determinant(
         return Ok(None);
     }
     let on_face = face_tangent.map(|z| precision.on_tangent(z));
-    let precision = on_face.as_ref().unwrap_or(precision);
-    let in_full_space = |basis: Array2<f64>| match face_tangent {
-        Some(z) => z.dot(&basis),
-        None => basis,
-    };
-    if let Some((log_determinant, mut kernel)) = precision.resolved_kernel() {
-        kernel.u_s = in_full_space(kernel.u_s);
-        kernel.dropped_basis = in_full_space(kernel.dropped_basis);
-        return Ok(Some((log_determinant, kernel)));
+    let mut priced = on_face
+        .as_ref()
+        .unwrap_or(precision)
+        .identified_kernel()
+        .map_err(|reason| CustomFamilyError::trial_point(format!("joint precision: {reason}")))?;
+    if let (Some(z), Some((_, kernel))) = (face_tangent, priced.as_mut()) {
+        kernel.u_s = z.dot(&kernel.u_s);
+        kernel.dropped_basis = z.dot(&kernel.dropped_basis);
     }
-    let penalty_rank = match face_tangent {
-        Some(z) => penalty_rank_at_rounding_band(&z.t().dot(penalty).dot(z)),
-        None => penalty_rank_at_rounding_band(penalty),
-    }
-    .map_err(|error| CustomFamilyError::trial_point(format!("projected penalty: {error}")))?;
-    let (eigenvalues, eigenvectors) = precision
-        .sum()
-        .eigh(Side::Lower)
-        .map_err(|error| format!("projected log-determinant: {error}"))?;
-    let spectrum = eigenvalues.as_slice().expect("eigh returns contiguous eigenvalues");
-    let kept = laplace_precision_kept_eigenpairs(spectrum, penalty_rank).map_err(|reason| {
-        CustomFamilyError::trial_point(format!("joint penalty subspace: {reason}"))
-    })?;
-    if kept.is_empty() {
-        return Ok(None);
-    }
-    // The derivative of the kernel couples the eigenpairs it drops to the kept ones
-    // (`PenaltySubspaceTrace::pseudo_inverse_rotation`).
-    let dropped: Vec<usize> = (0..spectrum.len()).filter(|index| !kept.contains(index)).collect();
-    let basis = |indices: &[usize]| in_full_space(eigenvectors.select(ndarray::Axis(1), indices));
-    let kept_eigenvalues = eigenvalues.select(ndarray::Axis(0), &kept);
-    Ok(Some((
-        kept_eigenvalues.iter().map(|value| value.ln()).sum(),
-        PenaltySubspaceTrace {
-            u_s: basis(&kept),
-            h_proj_inverse: Array2::from_diag(&kept_eigenvalues.mapv(f64::recip)),
-            dropped_basis: basis(&dropped),
-            dropped_eigenvalues: eigenvalues.select(ndarray::Axis(0), &dropped),
-            // The caller holds the operator whose log-determinant this one replaces.
-            logdet_correction: 0.0,
-        },
-    )))
+    Ok(priced)
 }
 
 /// A fit's covariance corrected for the uncertainty of its outer coordinates.
@@ -696,7 +669,7 @@ pub fn smoothing_corrected(
             ));
         }
     };
-    let LikelihoodQuadratic { mode, gram, response, criterion_gram } = likelihood;
+    let LikelihoodQuadratic { mode, gram, rows, response, criterion_gram } = likelihood;
     let OuterOptimum { strengths, penalties, .. } = outer;
     let (p, count) = (mode.len(), outer.searched);
     let no_scores = Array2::<f64>::zeros((p, 0));
@@ -777,6 +750,7 @@ pub fn smoothing_corrected(
     let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
+            rows,
             response: &response,
             penalties,
             strengths,
@@ -1222,17 +1196,28 @@ mod required_covariance_tests {
         assert!((covariance[[2, 2]] - 1.0 / 3.0).abs() < 1e-9);
     }
 
-    /// #3164: an unpenalized direction the likelihood carries no information
-    /// along is an improper posterior, recorded as arming evidence; the same
-    /// direction with information, a zero-information direction the penalty
-    /// reaches, and a full-rank penalty are not.
+    /// #3164: an unpenalized direction the likelihood carries no information along is an improper
+    /// posterior, recorded as arming evidence. The same direction with information, in whatever
+    /// unit, and one that the penalty reaches are not.
     #[test]
     fn improper_penalty_null_posterior_reads_information_on_the_penalty_null_space_3164() {
-        let null_penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0]];
-        let saturated = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
-        match improper_penalty_null_posterior(&null_penalty, &(&null_penalty + &saturated))
-            .expect("diagnosis")
-        {
+        // One row for each coefficient, the last in a unit of its own.
+        let evidence = |ridge: f64, information: f64, unit: f64| {
+            let design = Array2::from_diag(&array![1.0, 1.0, unit]);
+            let penalty = Array2::from_diag(&array![1.0, 2.0, ridge]);
+            let mut precision = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
+            precision[[2, 2]] = information * unit * unit;
+            precision += &penalty;
+            let spec = ParameterBlockSpec {
+                penalties: vec![PenaltyMatrix::Dense(penalty)],
+                nullspace_dims: vec![usize::from(ridge == 0.0)],
+                initial_log_lambdas: array![0.0],
+                ..spec_from_dense("block", design)
+            };
+            improper_penalty_null_posterior(&LowerBounded(0), &[spec], &precision)
+                .expect("diagnosis")
+        };
+        match evidence(0.0, 0.0, 1.0) {
             Some(gam_problem::jeffreys_arming::JeffreysArmingEvidence::ImproperPenaltyNullPosterior {
                 unreached_dim,
                 information_min,
@@ -1241,28 +1226,18 @@ mod required_covariance_tests {
                 assert_eq!(unreached_dim, 1);
                 assert!(information_min <= information_floor);
             }
-            other => panic!("zero information on ker(S_λ) is an improper posterior; got {other:?}"),
+            other => panic!("no information along an unpenalized direction; got {other:?}"),
         }
-
-        let informed = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 3.0]];
-        assert!(
-            improper_penalty_null_posterior(&null_penalty, &(&null_penalty + &informed))
-                .expect("diagnosis")
-                .is_none(),
-            "likelihood information on ker(S_λ) makes the posterior proper there"
-        );
-
-        let full_penalty = array![[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
-        assert!(
-            improper_penalty_null_posterior(&full_penalty, &(&full_penalty + &saturated))
-                .expect("diagnosis")
-                .is_none(),
-            "a direction the penalty reaches is closed by the penalty"
-        );
+        for unit in [1.0, 1e-7, 1e7] {
+            let informed = evidence(0.0, 3.0, unit);
+            assert!(informed.is_none(), "information makes the posterior proper; got {informed:?}");
+        }
+        let closed = evidence(1.0, 0.0, 1.0);
+        assert!(closed.is_none(), "the penalty closes a direction it reaches; got {closed:?}");
     }
 
-    /// The null space of `S_λ` is read off `S_λ`. Read off `(H + S_λ) − H`, the
-    /// rounding of an `H` this large passes for curvature along it.
+    /// The rounding of a large likelihood curvature does not pass for information along a direction
+    /// that has none.
     #[test]
     fn a_large_likelihood_curvature_does_not_hide_the_penalty_null_space() {
         let p = 8;
@@ -1280,12 +1255,12 @@ mod required_covariance_tests {
             nullspace_dims: vec![2],
             initial_log_lambdas: array![0.01_f64.ln()],
             initial_beta: Some(Array1::zeros(p)),
-            ..spec_from_dense("second-difference", Array2::zeros((1, p)))
+            ..spec_from_dense("second-difference", Array2::eye(p))
         };
         let posterior = posterior_at(
             &LowerBounded(0),
             &[spec],
-            &[ParameterBlockState { beta: Array1::zeros(p), eta: Array1::zeros(1) }],
+            &[ParameterBlockState { beta: Array1::zeros(p), eta: Array1::zeros(p) }],
             &[array![0.01_f64.ln()]],
             &unpenalized,
             Array1::zeros(p),

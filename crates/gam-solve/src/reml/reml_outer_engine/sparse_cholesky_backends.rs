@@ -476,7 +476,7 @@ impl HessianFactorization for SparseCholeskyOperator {
         Ok(h)
     }
 
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
+    fn trace_logdet_gradient(&self, a: &Array2<f64>) -> f64 {
         // When Takahashi is available, use direct entry lookup for tr(H^{-1} A).
         // This is O(p^2) via dense A iteration but avoids p column solves.
         if let Some(ref taka) = self.takahashi {
@@ -498,7 +498,7 @@ impl HessianFactorization for SparseCholeskyOperator {
         self.solve_columns(a.view()).diag().sum()
     }
 
-    fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
+    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
         if let Some(ref taka) = self.takahashi {
             if let Some((local, start, end)) = op.block_local_data() {
                 assert_eq!(local.nrows(), end - start);
@@ -506,15 +506,10 @@ impl HessianFactorization for SparseCholeskyOperator {
             }
             // For other non-implicit operators: materialize and use Takahashi lookups
             if !op.is_implicit() {
-                let dense = op.to_dense();
-                return self.trace_hinv_product(&dense);
+                return self.trace_logdet_gradient(&op.to_dense());
             }
         }
         self.trace_hinv_operator_exact(op)
-    }
-
-    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        self.trace_hinv_operator(op)
     }
 
     fn trace_logdet_block_local(
@@ -533,7 +528,7 @@ impl HessianFactorization for SparseCholeskyOperator {
                 let mut full = Array2::<f64>::zeros((self.n_dim, self.n_dim));
                 full.slice_mut(ndarray::s![start..end, start..end])
                     .scaled_add(scale, block);
-                self.trace_hinv_product(&full)
+                self.trace_logdet_gradient(&full)
             }
         }
     }
@@ -760,10 +755,6 @@ impl HessianFactorization for DenseCholeskyOperator {
 
     fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
         Ok(self.matrix.clone())
-    }
-
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        self.inverse_root.trace(a)
     }
 
     fn inverse_root(&self) -> Option<&InverseRoot> {

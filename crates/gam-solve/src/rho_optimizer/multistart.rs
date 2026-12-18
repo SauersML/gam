@@ -36,6 +36,7 @@
 use super::*;
 use crate::rho_optimizer::rail_face::{FaceDecline, RailFaceLimit};
 use crate::rho_optimizer::zero_smoothing_face::ZeroSmoothingFace;
+use gam_runtime::resource::SearchLaneBudget;
 
 /// One parallel multistart: the seeds, each run's outcome, the keep-best winner
 /// among the certified runs, the one payload a caller publishes, and how they
@@ -126,10 +127,7 @@ impl LaneAdmission<'_> {
     }
 
     /// The lane budget of an admitted run, or `None` when the lane retires.
-    fn admit(
-        &self,
-        context: &str,
-    ) -> Option<std::sync::Arc<gam_runtime::resource::SearchLaneBudget>> {
+    fn admit(&self, context: &str) -> Option<Arc<SearchLaneBudget>> {
         let mut lanes = self.lanes();
         let grant = match self.governor.try_reserve(self.working_set_bytes, context) {
             Ok(grant) => Some(grant),
@@ -141,9 +139,7 @@ impl LaneAdmission<'_> {
         };
         lanes.live += 1;
         self.most_live.fetch_max(lanes.live, Ordering::Relaxed);
-        Some(std::sync::Arc::new(
-            gam_runtime::resource::SearchLaneBudget::new(self.serial_available_bytes, grant),
-        ))
+        Some(Arc::new(SearchLaneBudget::new(self.serial_available_bytes, grant)))
     }
 
     /// End an admitted run; returns how many retired lanes to respawn. `retired`
@@ -169,10 +165,7 @@ impl LaneAdmission<'_> {
 
 /// A payload a finished run no longer needs, with the lane whose grant charged
 /// it (`None` for a run that panicked and left none).
-type RetiredSeed<R> = (
-    Option<R>,
-    std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
-);
+type RetiredSeed<R> = (Option<R>, Arc<SearchLaneBudget>);
 
 /// What one seed's run ended with: its outcome and wall time, or its panic.
 type SeedRun = std::thread::Result<(Result<CertifiedOuterResult, EstimationError>, f64)>;
@@ -181,7 +174,7 @@ type SeedRun = std::thread::Result<(Result<CertifiedOuterResult, EstimationError
 /// one published, that payload with the lane whose grant charges it.
 struct FinishedSeed<R> {
     ran: SeedRun,
-    held: Option<(R, std::sync::Arc<gam_runtime::resource::SearchLaneBudget>)>,
+    held: Option<(R, Arc<SearchLaneBudget>)>,
 }
 
 /// The finished seed runs of one multistart, in seed order (#3238).
@@ -212,7 +205,7 @@ impl<R> FinishedSeeds<R> {
         &self,
         index: usize,
         ran: std::thread::Result<(Result<CertifiedOuterResult, EstimationError>, R, f64)>,
-        lane: &std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
+        lane: &Arc<SearchLaneBudget>,
         quorum: Option<&SeedQuorum>,
         context: &str,
     ) -> Vec<RetiredSeed<R>> {
@@ -224,10 +217,10 @@ impl<R> FinishedSeeds<R> {
         seeds[index] = Some(match ran {
             Ok((outcome, payload, seconds)) => FinishedSeed {
                 ran: Ok((outcome, seconds)),
-                held: Some((payload, std::sync::Arc::clone(lane))),
+                held: Some((payload, Arc::clone(lane))),
             },
             Err(panic) => {
-                retired.push((None, std::sync::Arc::clone(lane)));
+                retired.push((None, Arc::clone(lane)));
                 FinishedSeed {
                     ran: Err(panic),
                     held: None,
@@ -762,14 +755,23 @@ impl OuterObjective for ReleasableSeed<'_> {
     }
 }
 
+/// The search from one seed, as [`OuterProblem::run_certified_multistart`] describes it.
+type SeedSearch<'a, R> = dyn Fn(
+        usize,
+        OuterProblem,
+        Arc<SearchLaneBudget>,
+    ) -> (Result<CertifiedOuterResult, EstimationError>, R)
+    + Sync
+    + 'a;
+
 /// The shared state of one multistart's lanes.
-struct SeedLanes<'a, R, Run> {
+struct SeedLanes<'a, R> {
     context: &'a str,
     admission: LaneAdmission<'a>,
     problems: Vec<std::sync::Mutex<Option<OuterProblem>>>,
     finished: FinishedSeeds<R>,
     next_seed: AtomicUsize,
-    run_seed: &'a Run,
+    run_seed: &'a SeedSearch<'a, R>,
     /// The floor that releases a seed still searching; `None` when no optimum can
     /// be confirmed.
     quorum: Option<Arc<SeedQuorum>>,
@@ -778,16 +780,7 @@ struct SeedLanes<'a, R, Run> {
     top_level: bool,
 }
 
-impl<R, Run> SeedLanes<'_, R, Run>
-where
-    R: Send,
-    Run: Fn(
-            usize,
-            OuterProblem,
-            std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
-        ) -> (Result<CertifiedOuterResult, EstimationError>, R)
-        + Sync,
-{
+impl<R: Send> SeedLanes<'_, R> {
     /// A lane: runs seeds one after another, each once the governor has admitted
     /// it, until none is left or admission retires the lane.
     fn run<'s>(&'s self, scope: &rayon::Scope<'s>) {
@@ -811,7 +804,7 @@ where
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     gam_runtime::parallel::with_top_level(self.top_level, || {
                         gam_linalg::faer_ndarray::with_faer_sequential(|| {
-                            (self.run_seed)(index, problem, std::sync::Arc::clone(&budget))
+                            (self.run_seed)(index, problem, Arc::clone(&budget))
                         })
                     })
                 }))
@@ -819,7 +812,7 @@ where
                 self.finished
                     .file(index, outcome, &budget, self.quorum.as_deref(), self.context)
             } else {
-                vec![(None, std::sync::Arc::clone(&budget))]
+                vec![(None, Arc::clone(&budget))]
             };
             for _ in 0..self.admission.release(retired) {
                 scope.spawn(move |scope| self.run(scope));
@@ -896,11 +889,8 @@ impl OuterProblem {
     ) -> Result<MultistartOutcome<R>, EstimationError>
     where
         R: Send,
-        Run: Fn(
-                usize,
-                OuterProblem,
-                std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
-            ) -> (Result<CertifiedOuterResult, EstimationError>, R)
+        Run: Fn(usize, OuterProblem, Arc<SearchLaneBudget>)
+                -> (Result<CertifiedOuterResult, EstimationError>, R)
             + Sync,
     {
         self.run_certified_multistart_on(
@@ -909,29 +899,20 @@ impl OuterProblem {
             context,
             serial_available_bytes,
             working_set_bytes,
-            run_seed,
+            &run_seed,
         )
     }
 
     /// [`Self::run_certified_multistart`] against `governor`'s ledger.
-    pub(crate) fn run_certified_multistart_on<R, Run>(
+    pub(crate) fn run_certified_multistart_on<R: Send>(
         &self,
         governor: &gam_runtime::resource::MemoryGovernor,
         additional_levels: &[f64],
         context: &str,
         serial_available_bytes: u64,
         working_set_bytes: usize,
-        run_seed: Run,
-    ) -> Result<MultistartOutcome<R>, EstimationError>
-    where
-        R: Send,
-        Run: Fn(
-                usize,
-                OuterProblem,
-                std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
-            ) -> (Result<CertifiedOuterResult, EstimationError>, R)
-            + Sync,
-    {
+        run_seed: &SeedSearch<'_, R>,
+    ) -> Result<MultistartOutcome<R>, EstimationError> {
         // A warm start (gam#3002), if its point has this search's dimension.
         let warm_start = self.warm_start_for_this_search().cloned();
         // On the parent's own inputs the point is offered as a prior certificate
@@ -951,7 +932,7 @@ impl OuterProblem {
                 working_set_bytes,
                 vec![warm_start.theta.clone()],
                 vec![resume],
-                &run_seed,
+                run_seed,
             )?;
             lane.release_grant();
             if attempt.winner.is_some() {
@@ -1003,7 +984,7 @@ impl OuterProblem {
             working_set_bytes,
             seeds,
             problems,
-            &run_seed,
+            run_seed,
         )?;
         let best = outcome
             .winner
@@ -1053,27 +1034,15 @@ impl OuterProblem {
     /// memory governor admits, and pick the keep-best winner among the certified
     /// runs. The lane is the published payload's: its grant charges that payload until
     /// the caller releases it.
-    fn run_seed_problems<R, Run>(
+    fn run_seed_problems<R: Send>(
         governor: &gam_runtime::resource::MemoryGovernor,
         context: &str,
         serial_available_bytes: u64,
         working_set_bytes: usize,
         seeds: Vec<Array1<f64>>,
         problems: Vec<OuterProblem>,
-        run_seed: &Run,
-    ) -> Result<
-        (MultistartOutcome<R>, std::sync::Arc<gam_runtime::resource::SearchLaneBudget>),
-        EstimationError,
-    >
-    where
-        R: Send,
-        Run: Fn(
-                usize,
-                OuterProblem,
-                std::sync::Arc<gam_runtime::resource::SearchLaneBudget>,
-            ) -> (Result<CertifiedOuterResult, EstimationError>, R)
-            + Sync,
-    {
+        run_seed: &SeedSearch<'_, R>,
+    ) -> Result<(MultistartOutcome<R>, Arc<SearchLaneBudget>), EstimationError> {
         let top_level = gam_runtime::parallel::at_top_level();
         // Two runs confirm an optimum, and a route that declares no observation count
         // has no resolution to judge one optimum at.

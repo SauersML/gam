@@ -31,7 +31,6 @@ pub(crate) use gam_solve::estimate::reml::{HyperPenaltyDerivative, PenaltyMotion
 pub(crate) use gam_solve::estimate::reml::reml_outer_engine::{
     ActiveConstraintTangentGeometry,
     CompositeHyperOperator,
-    DenseSpectralOperator,
     DispersionHandling,
     ExactJeffreysTerm,
     HessianDerivativeProvider,
@@ -104,6 +103,7 @@ mod jeffreys_arming;
 mod jeffreys_calculus;
 mod joint_derivatives;
 mod joint_newton;
+mod mode_average;
 mod mode_selection;
 mod outer_objective;
 mod outer_search;
@@ -137,10 +137,11 @@ pub use jeffreys_arming::{
     fit_custom_family_arming_on_evidence_with_rho_prior,
 };
 pub(crate) use jeffreys::*;
-pub use jeffreys::{build_joint_jeffreys_subspace, unpenalized_directions};
+pub use jeffreys::{FittedJeffreysPrior, build_joint_jeffreys_subspace, unpenalized_directions};
 pub use jeffreys_calculus::*;
 pub use joint_derivatives::*;
 pub use joint_newton::*;
+pub(crate) use mode_average::ModeLine;
 pub(crate) use mode_selection::*;
 pub(crate) use outer_objective::*;
 pub(crate) use outer_search::*;

@@ -1,5 +1,4 @@
 use super::*;
-use gam_linalg::matrix::DenseDesignOperator;
 
 // ════ The Hessian as its eigenpairs
 
@@ -203,9 +202,7 @@ impl DenseSpectralOperator {
         let epsilon = if mode == PseudoLogdetMode::PositiveDefinite {
             0.0
         } else {
-            spectral_epsilon(eigenvalues.as_slice().ok_or_else(|| {
-                "dense spectral pseudo-logdet: the eigenvalue array is not contiguous".to_string()
-            })?)
+            spectral_epsilon(n)
         };
 
         // Which eigenpairs count in the log-determinant, every trace and every solve.
@@ -228,8 +225,6 @@ impl DenseSpectralOperator {
             }
         });
 
-        // Smoothed for the inactive ones too: `trace_hinv_product` reads `reg_eigenvalues[j]`, and
-        // their columns of `w_factor` are zero.
         let reg_eigenvalues: Vec<f64> = eigenvalues
             .iter()
             .map(|&sigma| spectral_regularize(sigma, epsilon))
@@ -929,16 +924,6 @@ impl HessianFactorization for DenseSpectralOperator {
         Ok(self.matrix.clone())
     }
 
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        // tr(H_reg⁻¹ A) = Σ_j (1/r_ε(σ_j)) uⱼᵀAuⱼ
-        // Computed as Σ (AW ⊙ W) where W = U diag(1/√r_ε(σ)).
-        let aw = a.dot(&self.w_factor);
-        aw.iter()
-            .zip(self.w_factor.iter())
-            .map(|(&a, &w)| a * w)
-            .sum()
-    }
-
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
         // `H_reg⁻¹ v = Σ_j (1/r_ε(σ_j)) (uⱼᵀv) uⱼ` over the active eigenpairs. An inactive one
         // would add a huge component along the numerical null space, which is no part of the mode's
@@ -972,10 +957,6 @@ impl HessianFactorization for DenseSpectralOperator {
         self.eigenvectors.dot(&projected)
     }
 
-    fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        op.trace_projected_factor_cached(&self.w_factor, &self.projected_factor_cache)
-    }
-
     fn trace_logdet_gradient(&self, a: &Array2<f64>) -> f64 {
         // tr(G_ε(H) A) = Σ_j φ'(σ_j) uⱼᵀAuⱼ
         // where φ'(σ) = 1/√(σ² + 4ε²).
@@ -1006,19 +987,6 @@ impl HessianFactorization for DenseSpectralOperator {
         row_energies(x, &self.g_factor, None)
     }
 
-    fn trace_logdet_block_root(
-        &self,
-        root: ndarray::ArrayView2<'_, f64>,
-        start: usize,
-        end: usize,
-    ) -> f64 {
-        // tr(G_ε RᵀR) = ‖R · G[start..end, :]‖_F². One Gram, no squared block:
-        // see the trait doc for why the squared form is `O(ε·κ(H))` here.
-        let g_block = self.g_factor.slice(ndarray::s![start..end, ..]);
-        let rg = root.dot(&g_block);
-        rg.iter().map(|&v| v * v).sum()
-    }
-
     fn trace_logdet_block_local(
         &self,
         block: &Array2<f64>,
@@ -1035,10 +1003,6 @@ impl HessianFactorization for DenseSpectralOperator {
                 .zip(g_block.iter())
                 .map(|(&a, &g)| a * g)
                 .sum::<f64>()
-    }
-
-    fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        op.trace_projected_factor_cached(&self.g_factor, &self.projected_factor_cache)
     }
 
     fn trace_logdet_hessian_cross(&self, h_i: &Array2<f64>, h_j: &Array2<f64>) -> f64 {
@@ -1107,9 +1071,5 @@ impl HessianFactorization for DenseSpectralOperator {
             }
         };
         bound.is_finite().then_some(bound)
-    }
-
-    fn logdet_traces_match_hinv_kernel(&self) -> bool {
-        false
     }
 }

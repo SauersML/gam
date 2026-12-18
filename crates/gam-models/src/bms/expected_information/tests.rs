@@ -227,8 +227,9 @@ fn observed_hessian_drift_fails_the_expected_information_gate_2922() {
     assert_refused("observed D H[v]", &observed, |t| rows.along(&direction, t).information(&[]));
 }
 
-/// The contracted trace Hessian is `tr(W·D²I[e_a, e_b])` entry by entry. Both routes accumulate the
-/// same row terms in different orders, so they agree to rounding of the summed magnitudes.
+/// The slope of `tr(W·I)` is `tr(W·DI[e_a])` and its Hessian `tr(W·D²I[e_a, e_b])`, entry by entry.
+/// Both routes accumulate the same row terms in different orders, so they agree to rounding of the
+/// summed magnitudes.
 #[test]
 fn expected_information_contracted_trace_hessian_is_the_pairwise_trace_2922() {
     for flexible in [true, false] {
@@ -237,6 +238,16 @@ fn expected_information_contracted_trace_hessian_is_the_pairwise_trace_2922() {
         let weight = Array2::from_shape_fn((rows.p, rows.p), |(a, b)| {
             ((3 * (a + b) + 5 * a * b) % 17) as f64 / 17.0 - 0.5
         });
+        let slope = here.family.expected_information_trace_slope(&here.states, &weight).unwrap();
+        for (axis, (entry, drift)) in slope.iter().zip(here.axes(&[])).enumerate() {
+            let products = &weight * &drift;
+            let (trace, magnitude) = (products.sum(), products.mapv(f64::abs).sum());
+            assert!(magnitude > 1e-6, "flexible {flexible} [{axis}]: no drift on this fixture");
+            assert!(
+                (entry - trace).abs() <= 1e-10 * magnitude,
+                "flexible {flexible} [{axis}]: slope {entry:e}, trace {trace:e}"
+            );
+        }
         let contracted =
             here.family.expected_information_trace_hessian(&here.states, &weight).unwrap();
         let scale = contracted.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));

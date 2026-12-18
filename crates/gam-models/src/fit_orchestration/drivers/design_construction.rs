@@ -180,7 +180,7 @@ fn enforce_term_constraint_feasibility(
 ) -> Result<(), EstimationError> {
     // Geometric (per-row-scaled) tolerance: the solver's own primal-feasibility
     // contract `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`, which the in-solver acceptance
-    // gate and the `fit.constraint_kkt` diagnostic both read. Lower-bound rows are
+    // gate reads. Lower-bound rows are
     // unit-norm (a_i = e_i), so the scaled and raw violations coincide there, and
     // linear-inequality rows are divided by ‖a_i‖ below. A B-spline
     // endpoint-derivative clamp at k = 12 carries ‖a_i‖ ≈ 38, so a raw residual of
@@ -225,25 +225,11 @@ fn enforce_term_constraint_feasibility(
     }
 
     if !violations.is_empty() {
-        let mut msg = format!(
+        return Err(EstimationError::ParameterConstraintViolation(format!(
             "constraint violation after fit ({} violating term constraints): {}",
             violations.len(),
             violations.join(" | ")
-        );
-        if let Some(kkt) = fit.constraint_kkt.as_ref() {
-            msg.push_str(&format!(
-                "; KKT[primal={:.3e}, dual={:.3e}, comp={:.3e}, stat={:.3e}]{}",
-                kkt.primal_feasibility,
-                kkt.dual_feasibility,
-                kkt.complementarity,
-                kkt.stationarity,
-                // `stat` here is `‖grad − Aᵀλ‖∞`; on a refused cone projection
-                // no λ was ever computed, so say so rather than letting the
-                // number stand as a residual (#2601).
-                kkt.cone_projection_note()
-            ));
-        }
-        return Err(EstimationError::ParameterConstraintViolation(msg));
+        )));
     }
     Ok(())
 }
@@ -496,67 +482,17 @@ fn collection_gauge_placement_error(
     }
 }
 
-fn try_build_spatial_term_log_kappa_derivativeinfo(
-    data: ArrayView2<'_, f64>,
-    resolvedspec: &TermCollectionSpec,
-    design: &TermCollectionDesign,
-    term_idx: usize,
-) -> Result<Option<SpatialPsiDerivative>, EstimationError> {
-    let Some((
-        global_range,
-        total_p,
-        x_psi_local,
-        x_psi_psi_local,
-        s_psi_components_local,
-        s_psi_psi_components_local,
-        implicit_operator,
-    )) = try_build_spatial_term_log_kappa_derivative(data, resolvedspec, design, term_idx)?
-    else {
-        return Ok(None);
-    };
-    let Some(penalty_range) = design
-        .smooth_term_penalty_range(term_idx)
-        .map_err(EstimationError::InvalidInput)?
-    else {
-        return Ok(None);
-    };
-    let penalty_start = penalty_range.start;
-    if s_psi_components_local.is_empty() || s_psi_psi_components_local.is_empty() {
-        return Ok(None);
-    }
-    if s_psi_components_local.len() != s_psi_psi_components_local.len() {
-        return Ok(None);
-    }
-    let penalty_indices = (0..s_psi_components_local.len())
-        .map(|j| penalty_start + j)
-        .collect::<Vec<_>>();
-    Ok(Some(SpatialPsiDerivative {
-        penalty_indices,
-        global_range,
-        total_p,
-        x_psi_local,
-        s_psi_components_local,
-        x_psi_psi_local,
-        s_psi_psi_components_local,
-        aniso_group_id: None,
-        aniso_cross_designs: None,
-        aniso_cross_penalty_provider: None,
-        implicit_operator,
-        implicit_axis: 0,
-    }))
-}
-
 pub(crate) fn try_build_spatial_log_kappa_derivativeinfo_list(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,
     design: &TermCollectionDesign,
     spatial_terms: &[usize],
 ) -> Result<Option<Vec<SpatialPsiDerivative>>, EstimationError> {
-    let mut out = Vec::new();
+    let (mut moving, mut penalties) = (Vec::new(), Vec::new());
     let mut aniso_gid = 0usize;
     for &term_idx in spatial_terms {
         if spatial_term_uses_per_axis_psi(resolvedspec, term_idx) {
-            if let Some(entries) = try_build_spatial_term_log_kappa_aniso_derivativeinfos(
+            if let Some((smooth, of_axes)) = try_build_spatial_term_log_kappa_aniso_derivativeinfos(
                 data,
                 resolvedspec,
                 design,
@@ -564,7 +500,8 @@ pub(crate) fn try_build_spatial_log_kappa_derivativeinfo_list(
                 aniso_gid,
             )? {
                 aniso_gid += 1;
-                out.extend(entries);
+                moving.push(smooth);
+                penalties.extend(of_axes);
                 continue;
             } else {
                 // The enrollment predicate said `d` axes and the producer could
@@ -581,8 +518,8 @@ pub(crate) fn try_build_spatial_log_kappa_derivativeinfo_list(
                 return Ok(None);
             }
         }
-        let Some(info) =
-            try_build_spatial_term_log_kappa_derivativeinfo(data, resolvedspec, design, term_idx)?
+        let Some((smooth, of_axis)) =
+            try_build_spatial_term_log_kappa_derivative(data, resolvedspec, design, term_idx)?
         else {
             log::debug!(
                 "[spatial-kappa] term {term_idx}: isotropic ψ derivative producer declined; the \
@@ -590,19 +527,29 @@ pub(crate) fn try_build_spatial_log_kappa_derivativeinfo_list(
             );
             return Ok(None);
         };
-        out.push(info);
+        moving.push(smooth);
+        penalties.push(of_axis);
     }
-    Ok(Some(out))
+    let total_p = design.design.ncols();
+    let first_column = total_p - design.smooth.total_smooth_cols();
+    let designs = psi_designs(&resolvedspec.smooth_terms, &design.smooth, first_column, moving)?;
+    let derivatives = designs
+        .into_iter()
+        .zip(penalties)
+        .map(|(design, penalties)| SpatialPsiDerivative { total_p, design, penalties })
+        .collect();
+    Ok(Some(derivatives))
 }
 
-/// For an aniso term with d axes, produce d `SpatialPsiDerivative` entries.
+/// [`try_build_spatial_term_log_kappa_derivative`] for a smooth with a coordinate for each axis:
+/// its columns, and its penalties with each axis.
 fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,
     design: &TermCollectionDesign,
     term_idx: usize,
     aniso_group_id: usize,
-) -> Result<Option<Vec<SpatialPsiDerivative>>, EstimationError> {
+) -> Result<Option<(MovingSmooth, Vec<SpatialPsiPenalties>)>, EstimationError> {
     let Some(smooth_term) = design.smooth.terms.get(term_idx) else {
         return Ok(None);
     };
@@ -720,19 +667,20 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
         }
         _ => return Ok(None),
     };
-    // Get number of axes from the shared operator when available; otherwise
-    // fall back to the dense design list.
-    let d = if let Some(ref op) = aniso_result.implicit_operator {
-        op.n_axes()
-    } else if !aniso_result.design_first.is_empty() {
-        aniso_result.design_first.len()
-    } else {
-        0
-    };
-    if d == 0 {
+    let Some(operator) = aniso_result.implicit_operator.take() else {
         log::debug!(
-            "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the producer reported zero \
-             axes (no implicit operator and no dense design list)"
+            "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the producer has no \
+             derivatives of the design"
+        );
+        return Ok(None);
+    };
+    let d = operator.n_axes();
+    if d == 0 || operator.p_out() != smooth_term.coeff_range.len() {
+        log::debug!(
+            "[spatial-kappa] term {term_idx}: per-axis ψ declined -- the producer has {d} axes and \
+             {} columns, the smooth has {}",
+            operator.p_out(),
+            smooth_term.coeff_range.len()
         );
         return Ok(None);
     }
@@ -747,10 +695,7 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
         return Ok(None);
     };
     let penalty_start = penalty_range.start;
-    let p_total = design.design.ncols();
-    let smooth_start = p_total.saturating_sub(design.smooth.total_smooth_cols());
-    let global_range = (smooth_start + smooth_term.coeff_range.start)
-        ..(smooth_start + smooth_term.coeff_range.end);
+    let columns = smooth_columns(design, term_idx);
     // CANDIDATE → FITTED alignment (#2750). The ψ producer emits one derivative
     // block per EMITTED penalty candidate, in the builder's original order; the
     // realized design keeps only the survivors of `filter_penalty_candidates`,
@@ -812,88 +757,14 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             .collect()
     }
 
-    // The per-axis path has the same collection geometry as the isotropic
-    // builder: keep the current coefficient chart fixed and left-project every
-    // design jet into the collection's fixed row-space complement (gam#2760).
-    // The shared implicit operator covers first, diagonal-second, and cross-
-    // second axes; dense fallbacks are projected here by the identical object.
-    if let Some(gauge) = smooth_term.collection_gauge.as_ref() {
-        let projector =
-            FixedRowSpaceProjector::from_constraint_block(gauge.constraint_block.view())
-                .map_err(EstimationError::from)?;
-        for matrix in aniso_result
-            .design_first
-            .iter_mut()
-            .chain(aniso_result.design_second_diag.iter_mut())
-        {
-            if matrix.nrows() > 0 {
-                projector
-                    .project_matrix_in_place(matrix)
-                    .map_err(EstimationError::from)?;
-            }
-        }
-        if let Some(operator) = aniso_result.implicit_operator.take() {
-            aniso_result.implicit_operator = Some(
-                operator
-                    .with_fixed_row_space_projection(projector)
-                    .map_err(EstimationError::from)?,
-            );
-        }
-    }
-
-    // Dense first/diagonal-second matrices may be present even when the shared
-    // operator is available. The operator remains the canonical source for
-    // exact cross-axis second derivatives.
-    let use_implicit_design = aniso_result.design_first.is_empty();
-    let implicit_op_arc = aniso_result
-        .implicit_operator
-        .as_ref()
-        .map(|op| std::sync::Arc::new(op.clone()));
-
     let mut entries = Vec::with_capacity(d);
     for a in 0..d {
-        let (x_psi_local, x_psi_psi_local) = if use_implicit_design {
-            // Implicit path: design-derivative matvecs will be dispatched through
-            // the ImplicitDerivativeOp inside HyperDesignDerivative, so we do NOT
-            // need to materialize the dense (n x p) matrices here.  Store empty
-            // placeholders — they are never read when the implicit operator is
-            // present (spatial_log_kappa_hyper_dirs_frominfo_list uses from_implicit).
-            (Array2::<f64>::zeros((0, 0)), Array2::<f64>::zeros((0, 0)))
-        } else {
-            // Move the dense (n × p) matrices out of aniso_result instead of
-            // cloning. Each axis index `a` is read exactly once across the
-            // loop, and aniso_result is dropped at function exit, so leaving
-            // empty placeholders behind in those vec slots is safe.
-            let x_first = std::mem::take(&mut aniso_result.design_first[a]);
-            let x_second = std::mem::take(&mut aniso_result.design_second_diag[a]);
-            if x_first.ncols() != smooth_term.coeff_range.len() {
-                return Ok(None);
-            }
-            (x_first, x_second)
-        };
         let s_psi_components =
             select_fitted(std::mem::take(&mut aniso_result.penalties_first[a]), &keep);
         let s_psi_psi_components = select_fitted(
             std::mem::take(&mut aniso_result.penalties_second_diag[a]),
             &keep,
         );
-        // Build cross-design entries for other axes b != a in this group.
-        // These will be indexed by (b, cross_matrix) where b is the axis
-        // offset within the d-entry block.
-        // Cross-axis second derivatives are sourced from the shared operator,
-        // so we only need placeholder entries to preserve the axis layout.
-        let cross_designs = if implicit_op_arc.is_some() {
-            let mut cd = Vec::with_capacity(d - 1);
-            for b in 0..d {
-                if b == a {
-                    continue;
-                }
-                cd.push((b, Array2::<f64>::zeros((0, 0))));
-            }
-            cd
-        } else {
-            Vec::new()
-        };
         let cross_penalty_provider = if d > 1 {
             let penalties_cross_provider = penalties_cross_provider.clone();
             let keep_cross = keep.clone();
@@ -935,26 +806,18 @@ fn try_build_spatial_term_log_kappa_aniso_derivativeinfos(
             None
         };
 
-        entries.push(SpatialPsiDerivative {
-            penalty_indices: penalty_indices.clone(),
-            global_range: global_range.clone(),
-            total_p: p_total,
-            x_psi_local,
-            s_psi_components_local: s_psi_components,
-            x_psi_psi_local,
-            s_psi_psi_components_local: s_psi_psi_components,
-            aniso_group_id: Some(aniso_group_id),
-            aniso_cross_designs: if cross_designs.is_empty() {
-                None
-            } else {
-                Some(cross_designs)
-            },
-            aniso_cross_penalty_provider: cross_penalty_provider,
-            implicit_operator: implicit_op_arc.clone(),
-            implicit_axis: a,
+        entries.push(SpatialPsiPenalties {
+            indices: penalty_indices.clone(),
+            columns: columns.clone(),
+            first: s_psi_components,
+            second: s_psi_psi_components,
+            aniso_group: Some(aniso_group_id),
+            aniso_axis: a,
+            mixed: cross_penalty_provider,
         });
     }
-    Ok(Some(entries))
+    let derivatives = OwnPsiDerivatives::Radial(operator);
+    Ok(Some((MovingSmooth { term: term_idx, axes: d, derivatives }, entries)))
 }
 
 #[cfg(test)]

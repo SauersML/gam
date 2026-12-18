@@ -366,52 +366,53 @@ pub(crate) fn joint_penalty_subspace_refuses_an_indefinite_laplace_precision_330
         "the refusal must name the material negative eigenvalue, got {message}"
     );
 
-    // A negative eigenvalue inside the rounding band `p·ε·‖M‖₂` is not resolved
-    // from zero, so its sign is no measurement and the kept set stands.
-    let band = 4.0 * f64::EPSILON * 4.0;
-    let kept = laplace_precision_kept_eigenpairs(&[4.0, 3.0, 2.0, -0.5 * band], 3)
-        .expect("a within-band negative eigenvalue is roundoff, not a saddle");
-    assert_eq!(kept, vec![0, 1, 2]);
-    assert!(laplace_precision_kept_eigenpairs(&[4.0, 3.0, 2.0, -2.0 * band], 3).is_err());
+    // The band is that of the curvature beside the penalty. That of the sum grows with the strength,
+    // and at `e³¹` it hid a saddle that was refused at one.
+    for strength in [1.0, 31.0_f64.exp()] {
+        let penalty = Array2::from_diag(&array![strength, 0.0, 0.0]);
+        let priced = |lowest: f64| {
+            let h = Array2::from_diag(&array![3.0, 2.0, lowest]);
+            projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
+        };
+        let refused = priced(-1e-6).expect_err("a saddle at every strength").to_string();
+        assert!(refused.contains("-1.000000e-6"), "{refused}");
+        let (_, kernel) = priced(-1e-16)
+            .expect("a negative curvature within the rounding is none")
+            .expect("a penalized precision has a kernel");
+        assert_eq!((kernel.u_s.ncols(), kernel.dropped_basis.ncols()), (2, 1));
+    }
 }
 
 #[test]
 pub(crate) fn joint_penalty_subspace_logdet_keeps_the_identified_rank_2901() {
-    // The stiff curvature `1e17` puts the rounding band `p·ε·‖M‖₂` at `88.8`, so of the sum's
-    // eigenvalues `1e3` is resolved and `0.5` and `0.25` are not. `S_λ` has rank 3 and `M ⪰ S_λ`,
-    // so the top three count (#2901).
+    // The stiff curvature `1e17` puts the rounding of the sum at `88.8`. It lies along a coefficient
+    // of its own, so the factor of the parts resolves all four directions and none is dropped.
     let penalty = Array2::from_diag(&array![1.0, 1.0, 0.5, 0.0]);
     let h = Array2::from_diag(&array![1.0e17, 999.0, 0.0, 0.25]);
-    let precision = &h + &penalty;
-    let (eigenvalues, _) = precision.eigh(faer::Side::Lower).expect("M eigendecomposition");
-    let eigenvalues = eigenvalues.as_slice().expect("contiguous eigenvalues");
-    assert_eq!(DenseSpectralOperator::identified_rank(eigenvalues, 0), 2);
-    assert_eq!(
-        penalty_rank_at_rounding_band(&penalty).expect("penalty rank"),
-        3
-    );
-    assert_eq!(
-        laplace_precision_kept_eigenpairs(eigenvalues, 3)
-            .expect("a positive semidefinite precision has a Laplace kept set")
-            .len(),
-        3
-    );
-    // That band is the rounding of the sum. The stiff curvature lies along a coefficient of its
-    // own, so the factor of the parts resolves all four directions and none is dropped.
     let (logdet, kernel) = projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
         .expect("projection builds")
         .expect("a penalized precision has a kernel");
     assert_eq!(kernel.u_s.ncols(), 4);
     let expected = 1.0e17_f64.ln() + 1.0e3_f64.ln() + 0.5_f64.ln() + 0.25_f64.ln();
     assert_relative_eq!(logdet, expected, epsilon = 1e-10);
-    // A direction neither the data nor the penalty reach has no factor and is dropped.
-    let h = array![[2.0, 0.0, 2.0], [0.0, 3.0, 0.0], [2.0, 0.0, 2.0]];
-    let penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
-    let (logdet, kernel) = projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
-        .expect("projection builds")
-        .expect("a penalized precision has a kernel");
-    assert_eq!((kernel.u_s.ncols(), kernel.dropped_basis.ncols()), (2, 1));
-    assert_relative_eq!(logdet, 2.0 * 4.0_f64.ln(), epsilon = 1e-13);
+    // A direction neither the data nor the penalty reach is dropped, and it alone: a data curvature
+    // of 1e-3 beside it counts at every strength. The rounding of the sum passes it before `e³¹`.
+    for log_strength in [0.0, 20.0, 31.0, 37.0] {
+        let strength = f64::exp(log_strength);
+        let h = array![
+            [2.0, 0.0, 2.0, 0.0],
+            [0.0, 3.0, 0.0, 0.0],
+            [2.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0, 1e-3]
+        ];
+        let penalty = Array2::from_diag(&array![0.0, strength, 0.0, 0.0]);
+        let (logdet, kernel) = projected_log_determinant(&penalized(&h, &penalty), &penalty, None)
+            .expect("projection builds")
+            .expect("a penalized precision has a kernel");
+        assert_eq!((kernel.u_s.ncols(), kernel.dropped_basis.ncols()), (3, 1));
+        let expected = 4.0_f64.ln() + (3.0 + strength).ln() + 1e-3_f64.ln();
+        assert_relative_eq!(logdet, expected, epsilon = 1e-12);
+    }
 }
 
 /// A penalty of strength `e³¹` along no axis leaves the projected determinant exact, in the full
@@ -1650,16 +1651,11 @@ pub(crate) fn returned_mode_finalizer_rejects_another_certificate() {
     let specs = SaddleOnTheWay::specs();
     let options = BlockwiseFitOptions { compute_covariance: true, ..Default::default() };
     let refusal = |theta: Array1<f64>, certified_theta: Array1<f64>, objective_shift: f64| {
-        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &family,
-            &specs,
-            &options,
-            &Array1::zeros(0),
-            Arc::new(test_design_hyper_layout(vec![Vec::new(); specs.len()])),
-            &[None],
-            EvalMode::ValueOnly,
-        )
-        .expect("the bounded hard case should select a mode");
+        let layout = Arc::new(test_design_hyper_layout(vec![Vec::new(); specs.len()]));
+        let rho = Array1::zeros(0);
+        let selection = JointPoint::new(&family, &specs, &options, &rho, layout)
+            .and_then(|point| point.lowest_mode(&[None], EvalMode::ValueOnly))
+            .expect("the bounded hard case should select a mode");
         let certified_outer =
             certified_test_outer(certified_theta, selection.result.objective + objective_shift);
         fit_custom_family_fixed_log_lambdas_from_mode_selection(

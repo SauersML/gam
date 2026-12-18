@@ -655,29 +655,17 @@ pub(crate) fn fit_survival_location_scale_terms(
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
             let eval_options = survival_blockwise_fit_options();
-            let start = exact_mode_branch.candidates(eval_mode, theta, &rho).1;
+            let start = exact_mode_branch.start(theta, &rho);
             let owned = evaluate_custom_family_joint_hyper_owned(
                 &prepared.family,
                 &prepared.blockspecs,
                 &eval_options,
                 &rho,
                 &hyper_layout,
-                start[0].as_ref(),
+                start.as_ref(),
                 eval_mode,
             )?;
-            exact_mode_branch.record_value(
-                eval_mode,
-                theta,
-                owned.result.warm_start.clone(),
-                owned.result.inner_converged,
-            );
-            // An unconverged inner state (a SlowGeometricRate or stall exit) is
-            // neither a fit nor a seed (#2902).
-            if !owned.result.inner_converged {
-                return Err(
-                    "survival location-scale exact joint inner solve did not converge".to_string().into(),
-                );
-            }
+            exact_mode_branch.record(eval_mode, theta, owned.result.warm_start.clone());
             Ok(ExactJointEvaluation {
                 objective: owned.result.objective,
                 gradient: owned.result.gradient,

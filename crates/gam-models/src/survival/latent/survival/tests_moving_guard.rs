@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::custom_family::{
-    BlockwiseFitOptions, CustomFamilyHyperLayout, evaluate_custom_family_joint_hyper_best_mode_shared,
+    BlockwiseFitOptions, CustomFamilyHyperLayout, JointPoint,
 };
 use crate::survival::construction::{
     SurvivalBaselineOffsetChart, SurvivalBaselineTarget, build_survival_baseline_offsets,
@@ -136,10 +136,9 @@ fn assert_derivatives_match<F: LatentBaselineChartFamily>(family: &F, problem: &
         )
         .expect("layout");
         let rho = theta.slice(s![..2]).to_owned();
-        let found = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &family, &blocks, &options, &rho, Arc::new(layout), &[None], mode,
-        )
-        .expect("outer evaluation");
+        let found = JointPoint::new(&family, &blocks, &options, &rho, Arc::new(layout))
+            .and_then(|point| point.lowest_mode(&[None], mode))
+            .expect("outer evaluation");
         assert!(found.result.inner_converged);
         let beta = found.result.warm_start.block_beta_view(F::TIME_BLOCK).expect("time block").to_owned();
         let guard = &blocks[F::TIME_BLOCK];

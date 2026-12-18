@@ -614,6 +614,7 @@ pub(crate) fn payload_for_bernoulli_marginal_slope(
     payload.latent_measure = Some(result.latent_measure);
     payload.latent_law_consumed = Some(result.latent_law_consumed);
     payload.latent_z_conditional_calibration = result.latent_z_conditional_calibration;
+    payload.latent_conditioning_spec = result.latent_conditioning_spec;
     payload.marginal_baseline = Some(result.baseline_marginal);
     payload.baseline_slope = Some(result.baseline_slope);
     payload.link = Some(base_link);
@@ -1747,7 +1748,6 @@ mod survival_payload_decline_tests {
             stable_penalty_term: 0.0,
             penalized_objective: Some(0.0),
             outer_iterations: 0,
-            outer_converged: true,
             outer_gradient_norm: None,
             standard_deviation: 1.0,
             covariance_conditional: (!declined).then(|| Array2::eye(2)),
@@ -1758,7 +1758,6 @@ mod survival_payload_decline_tests {
             block_states: Vec::new(),
             pirls_status: PirlsStatus::Converged,
             max_abs_eta: 0.0,
-            constraint_kkt: None,
             artifacts: FitArtifacts {
                 pirls: None,
                 ..Default::default()

@@ -110,7 +110,7 @@ pub struct CovariatePenaltyBlock<'a> {
 /// covariate width, each a plain quadratic `λ βᵀSβ`. The fit and the saved-model sampler both
 /// read the penalty set from here, so a rebuild carries exactly the covariate blocks the fit
 /// optimized, in the fit's order.
-pub fn covariate_penalty_blocks<'a>(
+pub(crate) fn covariate_penalty_blocks<'a>(
     penalties: &'a [gam_terms::smooth::BlockwisePenalty],
     nullspace_dims: &[usize],
     p_cov: usize,
@@ -500,7 +500,7 @@ pub struct SurvivalPosteriorWorkspace {
 impl SurvivalPosteriorWorkspace {
     /// The [exposure](WorkingModelSurvival::exposure) and its gradient where the posterior was
     /// evaluated last.
-    pub fn exposure(&self) -> (f64, &Array1<f64>) {
+    pub(crate) fn exposure(&self) -> (f64, &Array1<f64>) {
         (self.exposure, &self.exposure_gradient)
     }
 }
@@ -626,25 +626,13 @@ impl Clone for WorkingModelSurvival {
 }
 
 impl WorkingModelSurvival {
-    /// Derived (#2469): `ln(f64::MAX)`, the largest exponent `exp` returns finite
-    /// for (`f64::ln` is not a `const fn`, so the value is written out).
-    const LOG_F64_MAX: f64 = 709.782712893384;
-
+    /// `base·e^{log_scale}`, which can be in the range of `f64` when `e^{log_scale}` is not.
     #[inline]
-    fn scaled_exp_component(log_scale: f64, base: f64) -> Result<f64, EstimationError> {
+    fn scaled_exp_component(log_scale: f64, base: f64) -> f64 {
         if base == 0.0 {
-            return Ok(0.0);
+            return 0.0;
         }
-        let log_abs = log_scale + base.abs().ln();
-        if !log_abs.is_finite() {
-            crate::bail_invalid_estim!("survival interval term produced non-finite log-magnitude");
-        }
-        if log_abs > Self::LOG_F64_MAX {
-            crate::bail_invalid_estim!(
-                "survival interval term exceeds f64 range (log-magnitude={log_abs:.3e})"
-            );
-        }
-        Ok(base.signum() * log_abs.exp())
+        base.signum() * (log_scale + base.abs().ln()).exp()
     }
 
     pub(crate) fn coefficient_dim(&self) -> usize {
@@ -1115,7 +1103,7 @@ impl WorkingModelSurvival {
 
     /// This model with other event indicators, one per row: a competing-risks fit takes
     /// one cause's events and treats the rest as censored.
-    pub fn with_events(mut self, event_target: Array1<u8>) -> Self {
+    pub(crate) fn with_events(mut self, event_target: Array1<u8>) -> Self {
         self.event_target = event_target;
         self
     }
@@ -1134,7 +1122,7 @@ impl WorkingModelSurvival {
     }
 
     /// The weighted number of events.
-    pub fn weighted_events(&self) -> f64 {
+    pub(crate) fn weighted_events(&self) -> f64 {
         self.sampleweight
             .iter()
             .zip(self.event_target.iter())
@@ -1365,7 +1353,15 @@ impl WorkingModelSurvival {
                 0.0
             };
             let interval_scaled = h_e_scaled - h_s_scaled;
-            let interval = Self::scaled_exp_component(interval_scale, interval_scaled)?;
+            let interval = Self::scaled_exp_component(interval_scale, interval_scaled);
+            if !interval.is_finite() {
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    i,
+                    "the cumulative hazard from entry to exit",
+                    interval_scale,
+                    interval,
+                ));
+            }
             let (deriv, deriv_slope) = self
                 .stabilized_structural_derivative(derivative_raw[i], bands.derivative[i])
                 .unwrap_or((derivative_raw[i], 1.0));
@@ -1419,9 +1415,12 @@ impl WorkingModelSurvival {
                 0.0
             };
             if !w_exit_i.is_finite() {
-                crate::bail_invalid_estim!(
-                    "survival interval term exceeds f64 range at row {i} (w*exp(eta_exit)={w_exit_i:.3e})"
-                );
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    i,
+                    "the weighted cumulative hazard at exit",
+                    eta_exit[i],
+                    w_exit_i,
+                ));
             }
             w_hess_exit[i] = w_exit_i;
             w_hess_entry[i] = w_entry_i;
@@ -1443,7 +1442,7 @@ impl WorkingModelSurvival {
     }
 
     /// Buffers for [`Self::log_posterior_and_gradient`].
-    pub fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
+    pub(crate) fn posterior_workspace(&self) -> SurvivalPosteriorWorkspace {
         let n = self.nrows();
         let events = Array1::from_shape_fn(n, |i| {
             self.sampleweight[i].max(0.0) * f64::from(self.event_target[i])
@@ -1485,7 +1484,7 @@ impl WorkingModelSurvival {
 
     /// `G(β) = Σ w·(e^{η_exit} − e^{η_entry})`, the cumulative hazard the rows collect, which the
     /// log likelihood subtracts. It is not a number where an event has no hazard.
-    pub fn exposure(
+    pub(crate) fn exposure(
         &self,
         beta: ArrayView1<'_, f64>,
         workspace: &mut SurvivalPosteriorWorkspace,
@@ -1511,7 +1510,7 @@ impl WorkingModelSurvival {
     /// forms the `O(n·p²)` curvature; a sampler needs only the value and the
     /// gradient, `O(n·p)`, at each step. A `β` at which the model is not a
     /// survival function is refused with the error `update_state` gives.
-    pub fn log_posterior_and_gradient(
+    pub(crate) fn log_posterior_and_gradient(
         &self,
         beta: &Array1<f64>,
         workspace: &mut SurvivalPosteriorWorkspace,
@@ -2599,10 +2598,6 @@ pub fn assemble_competing_risks_cif_from_endpoints(
 }
 
 impl PirlsWorkingModel for WorkingModelSurvival {
-    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-        self.update_state(beta)
-    }
-
     /// Under left truncation the exact Hessian differs from any positive
     /// definite stepping curvature — the per-row term is
     /// `exp(η_exit)·a₁a₁ᵀ − exp(η_entry)·a₀a₀ᵀ + δ·ddᵀ/s²`, a DIFFERENCE of
@@ -2627,21 +2622,12 @@ impl PirlsWorkingModel for WorkingModelSurvival {
     /// Newton step crawled at `10⁻⁵`. At the certified mode the loop's export
     /// certifies the inertia of this matrix, and an indefinite answer there is
     /// exported as `InvalidObservedCurvature`, never relabelled.
-    ///
-    /// `Fisher` is the SAME exact Hessian carrying the `Fisher` label; this
-    /// model has no separate expected-information surface.
-    fn update_with_curvature(
+    fn update(
         &mut self,
         beta: &Coefficients,
-        curvature: gam_solve::pirls::HessianCurvatureKind,
+        _: gam_solve::pirls::HessianCurvatureKind,
     ) -> Result<WorkingState, EstimationError> {
-        let mut state = self.update_state(beta)?;
-        if curvature == gam_solve::pirls::HessianCurvatureKind::Fisher
-            && state.hessian.as_dense().is_some()
-        {
-            state.hessian_curvature = gam_solve::pirls::HessianCurvatureKind::Fisher;
-        }
-        Ok(state)
+        self.update_state(beta)
     }
 }
 
@@ -3283,7 +3269,6 @@ mod tests {
             max_iterations: 400,
             convergence_tolerance: crate::survival::SURVIVAL_LAML_STATIONARITY_RELATIVE_TOL,
             max_step_halving: 40,
-            firth_bias_reduction: false,
             coefficient_lower_bounds: None,
             linear_constraints: None,
         };

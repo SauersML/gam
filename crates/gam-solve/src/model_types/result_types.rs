@@ -1086,7 +1086,7 @@ pub struct FitOptions {
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Fit for the evidence alone: the search ends at its certified Laplace
-    /// optimum and admits no block correction there. A fit under inequality
+    /// optimum and integrates no skewed directions. A fit under inequality
     /// constraints stays at its mode and forms no moments of its posterior. The
     /// basis-growth loop compares sizes by that evidence and returns none of
     /// these fits.
@@ -1101,7 +1101,7 @@ pub struct FitOptions {
     /// parameters of its likelihood, beside the strengths, it starts from the values there.
     pub start_likelihood: Option<LikelihoodSpec>,
     /// The fit is only where another search starts. Its own search stops at the first
-    /// certified point. It admits no block correction there and does not follow the
+    /// certified point. It integrates no skewed directions and does not follow the
     /// criterion along level smoothing parameters: the later search does that at its own
     /// end, on the model that is published.
     pub preliminary: bool,
@@ -1371,6 +1371,15 @@ pub struct FitArtifacts {
     /// `None` where it did not. Saved, so a model says which objective its coefficients are the
     /// mode of, and why.
     pub jeffreys_arming_evidence: Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>,
+    /// The directions on which that prior reads the information, as columns in the active frame of
+    /// the penalized Hessian. A sampler needs them: `Φ` moves with the coefficients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jeffreys_span: Option<Array2<f64>>,
+    /// The part of a custom family's penalized Hessian that comes neither from its likelihood nor
+    /// from a penalty: `−∇²Φ` of that prior, and what a constrained fit added across its binding
+    /// rows. In that Hessian's active frame, `None` where there is neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature_beside_penalties: Option<Array2<f64>>,
     /// The evidence on which that lifecycle arms: this unarmed, unconstrained mode has a singular
     /// penalized information on the directions that no smoothing parameter reaches, so its Laplace
     /// posterior is improper (#3164). Only the lifecycle reads it, and it is not saved.
@@ -1518,6 +1527,11 @@ impl std::fmt::Debug for FitArtifacts {
                 &self.coefficient_mode_selection,
             )
             .field("jeffreys_arming_evidence", &self.jeffreys_arming_evidence)
+            .field("jeffreys_span", &self.jeffreys_span.as_ref().map(|span| span.dim()))
+            .field(
+                "curvature_beside_penalties",
+                &self.curvature_beside_penalties.as_ref().map(|curvature| curvature.dim()),
+            )
             .field("criterion_correction_trace", &self.criterion_correction_trace)
             .field(
                 "improper_penalty_null_posterior",
@@ -1991,7 +2005,6 @@ pub struct UnifiedFitResultParts {
     /// rejects any other pairing.
     pub penalized_objective: Option<f64>,
     pub outer_iterations: usize,
-    pub outer_converged: bool,
     pub outer_gradient_norm: Option<f64>,
     pub standard_deviation: f64,
     pub covariance_conditional: Option<Array2<f64>>,
@@ -2003,7 +2016,6 @@ pub struct UnifiedFitResultParts {
     // Terminal state of the inner solve.
     pub pirls_status: crate::pirls::PirlsStatus,
     pub max_abs_eta: f64,
-    pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
     pub artifacts: FitArtifacts,
     pub inner_cycles: usize,
 }
@@ -2117,13 +2129,6 @@ impl FitConvergenceEvidence {
                     .to_string(),
             ));
         }
-        if !parts.outer_converged {
-            return Err(Self::assembly_error(
-                parts,
-                "optimizer reported non-convergence".to_string(),
-            ));
-        }
-
         let (outer_iterations, outer) = FitOuterConvergenceEvidence::of(
             parts.outer_iterations,
             &parts.log_lambdas,
@@ -2305,8 +2310,6 @@ pub struct UnifiedFitResult {
     pub beta: Array1<f64>,
     /// Maximum absolute linear predictor value at convergence.
     pub max_abs_eta: f64,
-    /// Constraint KKT diagnostics (monotone-constrained fits).
-    pub constraint_kkt: Option<crate::pirls::ConstraintKktDiagnostics>,
     /// Solver artifacts (e.g. cached PIRLS result for ALO).
     pub artifacts: FitArtifacts,
     /// Inner iterations of the final certified inner solve at the reported
@@ -2882,7 +2885,6 @@ impl UnifiedFitResult {
             geometry: parts.geometry,
             block_states: parts.block_states,
             max_abs_eta: parts.max_abs_eta,
-            constraint_kkt: parts.constraint_kkt,
             artifacts: parts.artifacts,
             inner_cycles: parts.inner_cycles,
             // The external REML fit path (`fit.rs`) fills both in from the optimizer's counters

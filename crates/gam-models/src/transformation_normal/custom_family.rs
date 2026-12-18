@@ -83,6 +83,10 @@ impl TransformationNormalFamily {
 }
 
 impl CustomFamily for TransformationNormalFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let row = self.row_quantities(single_block_beta(block_states)?)?;
         Ok(FamilyEvaluation {

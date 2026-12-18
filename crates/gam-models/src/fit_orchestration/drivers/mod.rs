@@ -2,8 +2,7 @@
 // they share the imports below and name each other's items without a path.
 use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
-    BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
-    CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
+    BasisError, BasisMetadata, BasisPsiDerivativeBundle, CenterStrategy, MaternIdentifiability,
     build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
 };
@@ -22,10 +21,7 @@ use gam_solve::estimate::{
 use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
 use gam_solve::estimate::reml::DirectionalHyperParam;
 
-// #1521: `freeze_term_collection_from_design` relocated DOWN into gam_terms::smooth
-// (was an `include!`d `pub fn` in spatial_optimization.rs). Re-export here so the
-// `crate::fit_orchestration::drivers::freeze_term_collection_from_design` path used
-// by families + pyffi resolves unchanged.
+// The families and the Python bindings name it by this path.
 pub use gam_terms::smooth::freeze_term_collection_from_design;
 
 use gam_solve::mixture_link::logit_inverse_link_jet5;
@@ -34,12 +30,10 @@ use gam_linalg::faer_ndarray::{fast_atb, fast_atv};
 
 use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{
+    InverseLink, LikelihoodSpec, PsiDerivative, PsiDerivativeMatrices, ResponseFamily, StandardLink,
+};
 
-// Every `pub` item that `gam_terms::smooth` exposes (the `term_specs.rs`
-// spec/design machinery, `SmoothError`, the `penalty_priors`/`structure_analysis`
-// re-exports, …). This reconstructs the sibling-module visibility the drivers
-// had while textually pasted inside `gam_terms::smooth`.
 use gam_terms::smooth::*;
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
@@ -47,9 +41,6 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use std::ops::Range;
 use std::sync::Arc;
 
-// Fit-result carriers relocated out of `gam_terms::smooth::term_specs` with the
-// drivers (they hold a `gam_solve` `UnifiedFitResult` and are consumed only by
-// the drivers / the surrounding fit-orchestration layer).
 #[derive(Clone)]
 pub struct FittedTermCollection {
     pub fit: UnifiedFitResult,
@@ -79,44 +70,21 @@ include!("design_construction.rs");
 // Coefficients held between two bounds: the family they are fitted with and the fit itself.
 include!("bounded.rs");
 include!("spatial_optimization.rs");
-// #2458: the κ-profile derivative jet, kept out of the 9k-line driver file.
+// The criterion of a constant-curvature smooth in its curvature and the log of its range: the
+// derivatives, and the search over both.
 include!("constant_curvature_kappa_jet.rs");
-// #2747: the constant-curvature smooth's outer objective in its own two
-// coordinates (κ, ln ℓ) — the value path, the ψ jet, the profile that owns both
-// and the bounded solve that mints κ̂. Same reason as the jet above.
 include!("constant_curvature_profile.rs");
-// #2774: the per-smooth basis-adequacy report — the enrichment each smooth is
-// tested against, and the fit-time advisory a failing term produces. A
-// self-contained inference subsystem over the driver's fit, kept out of the
-// driver file for the same reason.
+include!("constant_curvature_profile_tests.rs");
+// Whether each smooth's basis is large enough (#2774): the enrichment it is tested against and the
+// advisory of a term that fails.
 include!("basis_adequacy.rs");
 
 include!("iso_kappa_reml_gradient_fd_tests.rs");
-// gam#2760: the incremental realizer's rebuild at the fit's own length scale
-// must BE the collection's realized term — design, penalties, nullities and
-// criterion — or the joint [ρ, ψ] search minimizes a different model than the
-// one it is graded against. Self-contained `#[cfg(test)] mod`.
 include!("spatial_realizer_chart_2760_tests.rs");
 include!("spatial_aniso_psi_layout_2760_tests.rs");
-// #901 re-home: the Matérn κ-optimizer convergence/monotone gates the issue
-// listed as stalling on the wrong projected-logdet gradient. Same #1601
-// orphaning story — driver deps live HERE post-carve. Self-contained
-// `#[cfg(test)] mod`, so it adds nothing to the non-test build.
 include!("spatial_length_scale_monotone_tests.rs");
 include!("term_fixtures.rs");
 include!("spatial_search_tests.rs");
 include!("bounded_coefficient_tests.rs");
 include!("bounded_beside_constraints_tests.rs");
-
-// #2458: FD gates for the constant-curvature κ profile derivative jet. The
-// second derivative feeds a stationarity CERTIFICATE, so a wrong one is silent
-// — it moves the bound rather than the fit. Self-contained `#[cfg(test)] mod`.
-include!("constant_curvature_kappa_jet_fd_tests.rs");
-
-// #2747: the curvature criterion must identify κ⋆ at a range it was not handed.
-include!("constant_curvature_kappa_box_probe_tests.rs");
-
-// #2953: the n-block exact-joint design cache keeps a realizer's trial refusal
-// typed, so the outer search retreats from it instead of aborting the fit.
-// Self-contained `#[cfg(test)] mod`.
 include!("n_block_realization_refusal_2953_tests.rs");

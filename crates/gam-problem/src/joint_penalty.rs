@@ -499,7 +499,7 @@ impl JointPenaltyBundle {
             && held.strength > 0.0
             && held.place.is_finite()
             && held.direction.iter().all(|value| value.is_finite());
-        if !usable {
+        if !usable || self.volume.is_some() {
             return Err(format!("a direction cannot be held at {} with strength {}", held.place, held.strength));
         }
         self.held = Some(held);

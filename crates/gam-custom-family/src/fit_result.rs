@@ -206,6 +206,7 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         reported_beta,
         improper_penalty_null_posterior,
         likelihood,
+        curvature_beside_penalties,
     } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
     // A family's own curvature may have a term with the sign of the residuals, which can take away
@@ -310,6 +311,12 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
     )?;
     fit.artifacts.coefficient_mode_selection = coefficient_mode_selection;
     fit.artifacts.improper_penalty_null_posterior = improper_penalty_null_posterior;
+    fit.artifacts.curvature_beside_penalties = curvature_beside_penalties;
+    if family.joint_jeffreys_term_required() {
+        let width: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+        let span = build_joint_jeffreys_subspace(family, specs)?;
+        fit.artifacts.jeffreys_span = Some(span.unwrap_or_else(|| Array2::zeros((width, 0))));
+    }
     Ok(fit)
 }
 
@@ -341,8 +348,7 @@ pub struct BlockwiseFitResultParts {
     pub penalized_objective: f64,
     pub outer_iterations: usize,
     /// `None` = no gradient measured at termination (cache-hit, gradient-free,
-    /// or trivial early-exit); `Some(g)` = measured norm. `outer_converged`
-    /// is the authoritative convergence signal.
+    /// or trivial early-exit); `Some(g)` = measured norm.
     pub outer_gradient_norm: Option<f64>,
     /// First-order optimality certificate from the outer smoothing solve
     /// (#934). `None` is valid only when no outer iteration ran (for example,
@@ -698,7 +704,6 @@ pub fn blockwise_fit_from_parts(
         stable_penalty_term,
         penalized_objective: Some(penalized_objective),
         outer_iterations,
-        outer_converged: true,
         outer_gradient_norm,
         standard_deviation: 1.0,
         covariance_conditional,
@@ -727,7 +732,6 @@ pub fn blockwise_fit_from_parts(
         block_states,
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: FitArtifacts {
             pirls: None,
             criterion_certificate,

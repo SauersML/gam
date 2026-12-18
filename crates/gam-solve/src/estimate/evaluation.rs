@@ -34,8 +34,8 @@ where
 
 /// The outer criterion of one fit, for values that have to belong together.
 ///
-/// A fit's criterion is one function of ρ once it has fixed the directions of a block
-/// correction (#784). Every `evaluate_external…` call is a criterion of its own, so the
+/// A fit's criterion is one function of ρ once it has chosen the directions that it
+/// integrates (#784). Every `evaluate_external…` call is a criterion of its own, so the
 /// difference of two of them is no difference of one function. Two values from here are.
 pub struct ExternalCriterion<'c, 'a> {
     pub(crate) state: &'c RemlState<'a>,
@@ -123,14 +123,14 @@ where
     // An estimated scale is the one that the search of a fit holds. Taken from the first solve
     // here, it would hold from the second evaluation on, and a gradient evaluated first would not
     // be the slope of the values after it.
-    reml_state.defer_block_correction_admission();
+    reml_state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::Deferred);
     super::optimizer::freeze_lambda_search_nuisance_at_canonical_anchor(
         &reml_state,
         &scale,
         first.len(),
         0,
     )?;
-    reml_state.admit_block_correction_at_first_evaluation();
+    reml_state.set_skewed_directions(super::reml::outer_eval::SkewedDirections::AtNextEvaluation);
     reml_state.compute_cost(first)?;
     evaluate(&ExternalCriterion { state: &reml_state, conditioning: &conditioning })
 }

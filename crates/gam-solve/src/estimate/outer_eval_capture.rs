@@ -230,23 +230,17 @@ pub struct PenaltyFrameAudit {
     pub logdet_value: f64,
 }
 
-/// The block-local quadrature that an evaluation's criterion was corrected by (#784, #2623).
+/// The integrals over skewed directions in an evaluation's criterion (#784, #2623).
 #[derive(Clone, Debug)]
-pub struct QuadratureMarginalAudit {
-    /// `Δ_b`, which the criterion carries with a minus sign.
-    pub delta_b: f64,
-    /// The bound of the error of `delta_b`.
-    pub quadrature_error: f64,
-    /// Nodes evaluated over all pieces.
-    pub node_count: usize,
-    /// The nodes per axis of the latched rules.
-    pub axis_orders: Vec<usize>,
-    /// How many axes the integrated block has.
-    pub block_dim: usize,
-    /// Whether a piece has a feasible interval with an end, which moves with ρ.
-    pub truncated_pieces: Vec<bool>,
-    /// Whether a piece's rule is the composite Gauss–Kronrod partition.
-    pub composite_pieces: Vec<bool>,
+pub struct SkewnessAudit {
+    /// What was added to Laplace's criterion.
+    pub value: f64,
+    /// The bound of the error of `value`.
+    pub error: f64,
+    /// How many directions are integrated.
+    pub directions: usize,
+    /// Positions evaluated over all of them.
+    pub positions: usize,
 }
 
 /// What the last outer evaluation published to an armed audit.
@@ -259,7 +253,7 @@ pub struct RhoOuterAudit {
     pub penalty_frame: Option<PenaltyFrameAudit>,
     /// `None` where the criterion has no such correction. A test of the correction's gradient must
     /// ask for it first, or it tests nothing.
-    pub quadrature_marginal: Option<QuadratureMarginalAudit>,
+    pub skewness: Option<SkewnessAudit>,
 }
 
 /// Arm the ρ-block audit on this thread. It holds the last evaluation that follows.
@@ -288,14 +282,8 @@ pub(crate) fn begin_rho_outer_audit_eval() {
     if_audited(|audit| {
         audit.criterion = None;
         audit.parts = Vec::new();
-        audit.quadrature_marginal = None;
+        audit.skewness = None;
     });
-}
-
-/// The correction in the audit's window, for the store that answers the next evaluations at this ρ:
-/// each of them opens a new window and has to publish it again (#2623).
-pub(crate) fn last_quadrature_marginal_record() -> Option<QuadratureMarginalAudit> {
-    RHO_AUDIT.with_borrow(|audit| audit.as_ref()?.quadrature_marginal.clone())
 }
 
 /// Hands an evaluation's value and its parts to an armed audit and an armed certificate.
@@ -308,7 +296,6 @@ pub(crate) fn record_criterion(result: &RemlLamlResult) {
         logdet_h: components.logdet_h,
         logdet_s: components.logdet_s,
         kkt: components.kkt,
-        inner_residual_energy: result.ift_residual_energy,
     });
 }
 
@@ -320,9 +307,6 @@ pub struct CertificateCriterion {
     pub logdet_h: f64,
     pub logdet_s: f64,
     pub kkt: f64,
-    /// `½·rᵀH_β⁻¹r` of the inner mode's residual `r`, with the response of the log-determinant
-    /// where the family's Hessian moves with `β`. `None` when the evaluation formed none.
-    pub inner_residual_energy: Option<f64>,
 }
 
 /// What one evaluation publishes to an armed certificate capture (#2954).
@@ -336,7 +320,7 @@ pub struct CertificateEvidence {
     pub inner_factor: Option<InnerFactorCondition>,
     /// `None` when the evaluation could form no residual.
     pub inner_residual: Option<InnerResidualCharge>,
-    /// `None` without a block-local correction, which is an exact zero (#3004).
+    /// `None` without a skewness correction, which is an exact zero (#3004).
     pub quadrature: Option<QuadratureCharge>,
     /// The terms the outer Hessian lacks because the model does not publish them. The evaluation's
     /// pair callbacks fill it, on any thread and as late as the Hessian's materialization.
@@ -393,10 +377,8 @@ impl std::fmt::Display for LikelierOptimum {
     }
 }
 
-/// The error that a block-local correction adds to an evaluation's value (#3004): the bound of the
-/// latched rules, summed over the pieces, with what the mixed-axis part left out. The order of the
-/// rules aims at the certificate's own resolution, so this is as large as the rest of its band and
-/// is charged wherever the correction is part of the criterion.
+/// The error that the skewness correction adds to an evaluation's value (#3004): the bound of its
+/// one-dimensional rules, summed over the directions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuadratureCharge {
     pub error: f64,

@@ -121,7 +121,6 @@ fn a_slope_is_judged_on_the_scale_of_its_own_terms_2954() {
                     logdet_h: 0.0,
                     logdet_s: 0.0,
                     kkt: 0.0,
-                    inner_residual_energy: None,
                 };
                 let evidence = CertificateEvidence {
                     criterion: Some(criterion),

@@ -628,3 +628,6 @@ pub(crate) fn build_global_empirical_latent_measure(
     measure.validate("empirical latent measure")?;
     Ok((measure, build))
 }
+
+#[cfg(test)]
+mod tests;

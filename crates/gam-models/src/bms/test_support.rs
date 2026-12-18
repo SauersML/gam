@@ -4,7 +4,6 @@
 
 use super::family::*;
 use super::*;
-use gam_linalg::matrix::DenseDesignMatrix;
 
 /// A finite law that is neither even nor evenly weighted.
 pub(super) fn five_point_law() -> EmpiricalZGrid {
@@ -16,6 +15,31 @@ pub(super) fn five_point_law() -> EmpiricalZGrid {
         "five-point law",
     )
     .expect("a valid law")
+}
+
+/// A family without frailty and deviations, for a standard normal score and rows of weight one.
+pub(super) fn rigid_family(
+    y: Array1<f64>,
+    z: Array1<f64>,
+    [marginal_design, slope_design]: [DesignMatrix; 2],
+) -> BernoulliMarginalSlopeFamily {
+    BernoulliMarginalSlopeFamily {
+        jeffreys_armed: true,
+        residual: None,
+        search: None,
+        weights: Arc::new(Array1::ones(y.len())),
+        y: Arc::new(y),
+        z: Arc::new(z),
+        latent_measure: LatentMeasureKind::StandardNormal,
+        gaussian_frailty_sd: None,
+        base_link: InverseLink::Standard(StandardLink::Probit),
+        marginal_design,
+        slope_design,
+        score_warp: None,
+        link_dev: None,
+        intercept_warm_starts: None,
+        outer_start_levels: None,
+    }
 }
 
 /// Six rows with an intercept and one covariate in either design, a frailty and both deviations.
@@ -52,24 +76,17 @@ impl FlexFixture {
             Array2::from_shape_fn((6, 2), |(row, column)| if column == 0 { 1.0 } else { entry(row) })
         };
         let designs = [design(&|row| covariate[row]), design(&|row| 0.5 * covariate[5 - row])];
-        let [marginal_design, slope_design] =
-            designs.each_ref().map(|x| DesignMatrix::Dense(DenseDesignMatrix::from(x.clone())));
         let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            search: None,
-            y: Arc::new(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0].into()),
             weights: Arc::new(vec![0.9, 1.1, 0.8, 1.0, 1.2, 0.7].into()),
-            z: Arc::new(Array1::linspace(-1.2, 1.4, 6)),
             latent_measure,
             gaussian_frailty_sd: Some(0.15),
-            base_link: InverseLink::Standard(StandardLink::Probit),
-            marginal_design,
-            slope_design,
             score_warp: Some(warp),
             link_dev: Some(link),
-            intercept_warm_starts: None,
-            outer_start_levels: None,
+            ..rigid_family(
+                vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0].into(),
+                Array1::linspace(-1.2, 1.4, 6),
+                designs.each_ref().map(DesignMatrix::from),
+            )
         };
         Self { family, beta: beta.into(), designs }
     }

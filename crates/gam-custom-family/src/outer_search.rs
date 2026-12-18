@@ -88,6 +88,25 @@ pub(crate) fn starting_coefficient_mode<F: CustomFamily + Clone + Send + Sync + 
     }
 }
 
+/// The certified mode at the smoothing coordinates `rho` of `layout`, solved from `start` as
+/// strictly as the criterion needs it.
+pub(crate) fn certified_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    layout: &PenaltyLabelLayout,
+    rho: &Array1<f64>,
+    start: Option<&ConstrainedWarmStart>,
+) -> Result<BlockwiseInnerResult, CustomFamilyError> {
+    let criterion_options = criterion_inner_solve_options(options, layout.family_parameters);
+    let solve_options = criterion_options.as_ref().unwrap_or(options);
+    let (inner, _) = correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
+    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
+    let rho_dim = layout.penalty_counts.iter().sum::<usize>();
+    certify_inner_mode(&labeled_options, &inner, rho_dim, layout.family_parameters)?;
+    Ok(inner)
+}
+
 /// [`evaluate_lowest_mode`] at the smoothing coordinates `rho` of `layout`.
 pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
@@ -99,22 +118,13 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let criterion_options = criterion_inner_solve_options(options, layout.family_parameters);
-    let solve_options = criterion_options.as_ref().unwrap_or(options);
-    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
-    let rho_dim = layout.penalty_counts.iter().sum::<usize>();
     evaluate_lowest_mode(
         family,
         specs,
         rho,
         starts,
         eval_mode,
-        |start| {
-            let (inner, _) =
-                correct_labeled_mode(family, specs, solve_options, layout, rho, start)?;
-            certify_inner_mode(&labeled_options, &inner, rho_dim, layout.family_parameters)?;
-            Ok(inner)
-        },
+        |start| certified_labeled_mode(family, specs, options, layout, rho, start),
         |inner, eval_mode| {
             outerobjective_from_coefficient_mode_labeled(
                 family, specs, options, layout, rho, rho_prior, inner, eval_mode,
@@ -162,6 +172,7 @@ impl OuterCriterion<'_> {
             outer.terminal_mode = None;
         }
         let seed = SeedIdentity::of(outer.seed_for(rho));
+        let line = outer.line.clone();
         let mut answered = false;
         let priced = match outer.published_at(rho, &seed) {
             Some((published, incumbent_mode_excess)) => match published.answer(mode) {
@@ -169,16 +180,19 @@ impl OuterCriterion<'_> {
                     answered = true;
                     Ok(eval)
                 }
-                None => outerobjective_from_coefficient_mode_labeled(
-                    family,
-                    self.specs,
-                    self.options,
-                    self.layout,
-                    rho,
-                    self.rho_prior,
-                    published.evaluation.inner.clone(),
-                    mode,
-                ),
+                None => match &line {
+                    Some(line) => self.along(family, line, rho, outer.seed_for(rho), mode),
+                    None => outerobjective_from_coefficient_mode_labeled(
+                        family,
+                        self.specs,
+                        self.options,
+                        self.layout,
+                        rho,
+                        self.rho_prior,
+                        published.evaluation.inner.clone(),
+                        mode,
+                    ),
+                },
             }
             .map(|eval| OuterObjectiveEvalResult {
                 incumbent_mode_excess,
@@ -188,16 +202,19 @@ impl OuterCriterion<'_> {
             None => {
                 // Its outer Hessian may hold a whole workspace, and this solve needs the room.
                 outer.published = None;
-                evaluate_labeled_lowest_mode(
-                    family,
-                    self.specs,
-                    self.options,
-                    self.layout,
-                    rho,
-                    &outer.mode_starts_for(rho),
-                    self.rho_prior,
-                    mode,
-                )
+                match &line {
+                    Some(line) => self.along(family, line, rho, outer.seed_for(rho), mode),
+                    None => evaluate_labeled_lowest_mode(
+                        family,
+                        self.specs,
+                        self.options,
+                        self.layout,
+                        rho,
+                        &outer.mode_starts_for(rho),
+                        self.rho_prior,
+                        mode,
+                    ),
+                }
             }
         };
         let eval = match priced {
@@ -332,6 +349,8 @@ pub(crate) struct CustomOuterState {
     /// ([`evaluate_lowest_mode`], gam#3173), except while the search follows one that they agree
     /// on.
     pub(crate) fixed_starts: Vec<Option<ConstrainedWarmStart>>,
+    /// The line through two solutions along which every evaluation is averaged.
+    pub(crate) line: Option<ModeLine>,
 }
 
 fn theta_bits(theta: &Array1<f64>) -> Vec<u64> {
@@ -373,6 +392,11 @@ pub(crate) struct PublishedAt {
 }
 
 impl PublishedAt {
+    /// The mode it published.
+    pub(crate) fn mode(&self) -> &ConstrainedWarmStart {
+        &self.evaluation.warm_start
+    }
+
     /// The evaluation, cut to what `mode` asks for. `None` when it holds less, or when a
     /// certificate listens now and none did then: an answer without evidence would leave the
     /// certificate with nothing to stand on.
@@ -418,7 +442,14 @@ impl CustomOuterState {
             last_criterion_rank: None,
             last_incumbent_mode_excess: None,
             fixed_starts: Vec::new(),
+            line: None,
         }
+    }
+
+    /// Average every evaluation along `line`.
+    pub(crate) fn along(mut self, line: Option<ModeLine>) -> Self {
+        self.line = line;
+        self
     }
 
     /// Install the fit's fixed starts (gam#3173).

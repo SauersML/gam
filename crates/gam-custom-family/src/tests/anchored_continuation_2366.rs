@@ -263,16 +263,12 @@ impl Setting {
             .iter()
             .map(|start| start.map(|beta| CustomFamilyWarmStart { inner: start_at(beta) }))
             .collect();
-        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &self.family,
-            &self.specs,
-            &self.options,
-            &array![rho],
-            Arc::new(test_design_hyper_layout(vec![Vec::new()])),
-            &starts,
-            EvalMode::ValueOnly,
-        )
-        .expect("a mode");
+        let layout = Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+        let rho = array![rho];
+        let selection =
+            JointPoint::new(&self.family, &self.specs, &self.options, &rho, layout)
+                .and_then(|point| point.lowest_mode(&starts, EvalMode::ValueOnly))
+                .expect("a mode");
         let warm_start = &selection.result.warm_start;
         JointEvaluation {
             solves: selection.rejected_candidates.len(),
@@ -337,7 +333,7 @@ fn follow_script(
     max_refinements: usize,
 ) -> (Result<ContinuationSeed, AnchoredContinuationRefusal>, Vec<usize>) {
     // The criterion is resolved to `1/(2n) = 1e-6`.
-    let observations = 500_000;
+    let observations = 500_000.0;
     let mut sweeps = Vec::new();
     let seed = settle_on_one_mode(observations, max_refinements, |steps| {
         sweeps.push(steps);
@@ -1038,4 +1034,91 @@ fn crossings_repeat_until_the_published_mode_is_its_own_answer_3173() {
     assert_eq!(again.published, 0, "the published mode is its own answer");
     assert!((again.beta - crossed.beta).abs() < 1e-8);
     assert!((again.criterion - crossed.criterion).abs() < 1e-10);
+}
+
+/// `(β² − 1)²`: two equal wells.
+fn equal_wells(beta: f64, order: usize) -> f64 {
+    double_well(beta, order) - [TILT * beta, TILT, 0.0, 0.0, 0.0][order]
+}
+
+/// A thousand observations resolve the criterion to `1/2000`.
+fn observed_a_thousand_times(potential: Potential, start: f64) -> Setting {
+    let mut setting = Setting::new(Wells::of(&[potential]), &[start]);
+    let design = Array2::<f64>::ones((1000, 1));
+    let spec = &setting.specs[0];
+    setting.specs = vec![ParameterBlockSpec {
+        penalties: spec.penalties.clone(),
+        nullspace_dims: spec.nullspace_dims.clone(),
+        initial_log_lambdas: spec.initial_log_lambdas.clone(),
+        initial_beta: spec.initial_beta.clone(),
+        ..gam_problem::test_support::spec_from_dense("well", design)
+    }];
+    setting
+}
+
+/// `−ln ∫ β^k·e^{−f} dβ` for `f` with the ridge `½e^ρβ²`, by the trapezoidal rule, in the
+/// criterion's units: the prior's normalizer is in it.
+fn exact_criterion(potential: Potential, rho: f64, k: i32) -> f64 {
+    let step = 1e-3;
+    let mass: f64 = (-5000..=5000)
+        .map(|place| step * f64::from(place))
+        .map(|beta| beta.powi(k) * (-potential(beta, 0) - 0.5 * rho.exp() * beta * beta).exp())
+        .sum();
+    -(mass * step).ln() + 0.5 * std::f64::consts::TAU.ln() - 0.5 * rho
+}
+
+/// The average along the line through two solutions is the whole integral, below the fold that ends
+/// one of them and beyond it. The line is the one found at ρ = 0.5. Its derivatives are those of
+/// its value.
+#[test]
+fn the_average_over_two_wells_is_the_integral() {
+    let setting = observed_a_thousand_times(double_well, 2.0);
+    let [shallow, deep] = [2.0, -2.0].map(start_at);
+    let at = |rho: f64| {
+        setting.criterion().line_through_two_solutions(
+            &setting.family,
+            &array![rho],
+            &[Some(&shallow), Some(&deep)],
+        )
+    };
+    let (line, first) = at(0.5).expect("both wells solve").expect("both wells count");
+    assert_eq!(well_of(0.5, first.block_beta[0][0]), DEEP, "the first has the most mass");
+    assert!(at(3.0).expect("one well").is_none(), "the most smoothed point has one solution");
+
+    let along = |rho: f64| {
+        setting
+            .criterion()
+            .along(&setting.family, &line, &array![rho], None, EvalMode::ValueGradientHessian)
+            .expect("an average")
+    };
+    for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0] {
+        let found = along(rho);
+        let exact = exact_criterion(double_well, rho, 0);
+        assert!((found.objective - exact).abs() < 1e-3, "{} at {rho}: {exact}", found.objective);
+
+        let step = 1e-3;
+        let [below, above] = [rho - step, rho + step].map(along);
+        let slope = (above.objective - below.objective) / (2.0 * step);
+        assert!((found.gradient[0] - slope).abs() < 1e-3, "{} at {rho}: {slope}", found.gradient);
+        let bend = (above.gradient[0] - below.gradient[0]) / (2.0 * step);
+        let hessian = found.outer_hessian.expect("a Hessian")[[0, 0]];
+        assert!((hessian - bend).abs() < 1e-3, "{hessian} at {rho}: {bend}");
+    }
+}
+
+/// Two solutions with the same mass give a fit with the mean and the variance of the whole
+/// posterior, at the strength with the best integral. Laplace's rule at one of them falls without
+/// bound where the two meet, at `e^ρ = 4`, and has no best strength.
+#[test]
+fn a_fit_with_two_equal_solutions_is_their_average() {
+    let fit = observed_a_thousand_times(equal_wells, 2.0).fit().expect("a fit");
+    let rho = fit.log_lambdas[0];
+    let value = |rho: f64| exact_criterion(equal_wells, rho, 0);
+    let [below, here, above] = [rho - 0.2, rho, rho + 0.2].map(value);
+    assert!(here < below && here < above, "{below}, {here}, {above} around {rho}");
+    let mean = fit.beta_flat()[0];
+    assert!(mean.abs() < 1e-3, "a mean of {mean}");
+    let variance = fit.covariance_conditional.expect("a covariance")[[0, 0]];
+    let exact = (here - exact_criterion(equal_wells, rho, 2)).exp();
+    assert!((variance / exact - 1.0).abs() < 1e-2, "a variance of {variance}, exactly {exact}");
 }

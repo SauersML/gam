@@ -7,23 +7,33 @@ use super::*;
 use gam_problem::custom_family::CoefficientModeRefusal;
 use gam_problem::ConstraintSet;
 
-/// `along` each coefficient in turn: the per-score frame forms its derivatives one direction at
-/// a time.
-fn per_score_all_axes(
-    specs: &[ParameterBlockSpec],
-    along: impl Fn(&Array1<f64>) -> Result<Array2<f64>, String> + Sync,
-) -> Result<Vec<Array2<f64>>, String> {
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    let p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    let axes: Vec<Result<Array2<f64>, String>> = (0..p)
-        .into_par_iter()
-        .map(|axis| {
-            let mut unit = Array1::<f64>::zeros(p);
-            unit[axis] = 1.0;
-            gam_problem::with_nested_parallel(|| along(&unit))
-        })
-        .collect();
-    axes.into_iter().collect()
+impl SurvivalMarginalSlopeFamily {
+    /// [`Self::per_score_axes_within`] in the coefficients' own basis, one matrix per axis.
+    fn per_score_axes<const D: usize, S: DirectionalScalar<D>>(
+        &self,
+        block_states: &[ParameterBlockState],
+        fixed: &[&Array1<f64>],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        let identity = Array2::<f64>::eye(block_slices(self, block_states).total);
+        let rows = self.per_score_axes_within::<D, S>(block_states, fixed, identity.view())?;
+        rows.rows()
+            .into_iter()
+            .map(|row| row.to_owned().into_shape_with_order(identity.dim()))
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("per-score axes: {error}"))
+    }
+}
+
+/// Handed out for a per-score slope only ([`CustomFamily::jeffreys_rotated_first_derivative`]).
+impl crate::custom_family::JeffreysRotatedFirstDerivative for SurvivalMarginalSlopeFamily {
+    fn first_directional_rotated_all_axes(
+        &self,
+        states: &[ParameterBlockState],
+        _: &[ParameterBlockSpec],
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        self.per_score_axes_within::<1, Rate>(states, &[], basis)
+    }
 }
 
 /// The rigid contracted trace Hessian at one coefficient snapshot (gam#2979). The
@@ -185,6 +195,10 @@ impl SurvivalMarginalSlopeFamily {
 }
 
 impl CustomFamily for SurvivalMarginalSlopeFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     // Survival marginal-slope fits have a genuine under-identification regime
     // (near-collinear clustered-PC trends). The self-limiting Jeffreys/Firth
     // curvature bounds it there, but it is armed only when the unarmed fit
@@ -424,7 +438,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
     fn joint_jeffreys_information_directional_derivative_all_axes_with_specs(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         if self.composed() {
             return self
@@ -444,26 +458,51 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
             });
         }
 
-        per_score_all_axes(specs, |axis| {
-            self.per_score_joint_hessian_along::<1, Rate>(block_states, [axis])
-        })
-        .map(Some)
+        self.per_score_axes::<1, Rate>(block_states, &[]).map(Some)
+    }
+
+    /// The per-score frame forms its first axes in the prior's basis; the others reduce theirs.
+    fn jeffreys_rotated_first_derivative(
+        &self,
+    ) -> Option<&dyn crate::custom_family::JeffreysRotatedFirstDerivative> {
+        if self.per_z_slope_active() { Some(self) } else { None }
+    }
+
+    fn joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        directions: &[Array1<f64>],
+        basis: ArrayView2<'_, f64>,
+        consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if !self.per_z_slope_active() {
+            return self.joint_jeffreys_information_second_directional_all_axes_each_with_specs(
+                block_states,
+                specs,
+                directions,
+                &mut |index, axes| {
+                    consume(index, crate::custom_family::jeffreys_rotated_axis_rows(&axes, basis)?)
+                },
+            );
+        }
+        for (index, u) in directions.iter().enumerate() {
+            let rows = self.per_score_axes_within::<2, Rate<Rate>>(block_states, &[u], basis)?;
+            consume(index, rows)?;
+        }
+        Ok(true)
     }
 
     fn joint_jeffreys_information_second_directional_all_axes_with_specs(
         &self,
         block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        _: &[ParameterBlockSpec],
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         if self.per_z_slope_active() {
-            return per_score_all_axes(specs, |axis| {
-                self.per_score_joint_hessian_along::<2, Rate<Rate>>(
-                    block_states,
-                    [d_beta_u_flat, axis],
-                )
-            })
-            .map(Some);
+            return self
+                .per_score_axes::<2, Rate<Rate>>(block_states, &[d_beta_u_flat])
+                .map(Some);
         }
         if self.composed() {
             return self.row_composition(block_states)?.sweep(

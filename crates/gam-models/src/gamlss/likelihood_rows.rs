@@ -78,6 +78,9 @@ pub(crate) trait PointDerivatives: Send + Sync {
     fn hessian_along_both(&self, u: &Array1<f64>, v: &Array1<f64>)
     -> Result<Array2<f64>, String>;
 
+    /// The slope of `tr(W H)` for a fixed `W`.
+    fn trace_slope(&self, weight: &Array2<f64>) -> Result<Array1<f64>, String>;
+
     /// The second derivative of `tr(W H)` for a fixed `W`.
     fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String>;
 
@@ -128,6 +131,10 @@ impl<const K: usize, R: RowLoss<K> + Send + Sync> PointDerivatives for PointRows
     ) -> Result<Array2<f64>, String> {
         let along = [(u.clone(), v.clone())];
         Ok(self.channels.hessians_along_both::<K, R>(&along, &self.rows)?.remove(0).to_dense())
+    }
+
+    fn trace_slope(&self, weight: &Array2<f64>) -> Result<Array1<f64>, String> {
+        self.channels.trace_slope::<K, R>(weight, &self.rows)
     }
 
     fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String> {
@@ -545,6 +552,15 @@ macro_rules! jeffreys_information_hooks {
             u: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
             self.jeffreys_information(block_states, specs, 1)?.hessian_along(u).map(Some)
+        }
+
+        fn joint_jeffreys_information_trace_slope_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            weight: &Array2<f64>,
+        ) -> Result<Option<Array1<f64>>, String> {
+            self.jeffreys_information(block_states, specs, 1)?.trace_slope(weight).map(Some)
         }
 
         fn joint_jeffreys_information_second_directional_derivative_with_specs(

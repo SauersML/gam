@@ -905,7 +905,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     options: &BlockwiseFitOptions,
 ) -> Result<(UnifiedFitResult, F, SurvivalBaselineConfig), FitFailure> {
     use crate::fit_orchestration::drivers::{
-        ExactJointEvaluation, ExactJointHyperSetup, SpatialFitProvenance,
+        ExactJointHyperSetup, SpatialFitProvenance,
         optimize_spatial_length_scale_exact_joint_typed,
     };
     let rho_dim: usize = seed_blocks.iter().map(|block| block.penalties.len()).sum();
@@ -1013,7 +1013,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
          specs: &[TermCollectionSpec],
          designs: &[TermCollectionDesign],
          eval_mode,
-         _| {
+         value_mode| {
             check_designs(specs, designs)?;
             let (family, blocks) = realize(theta)?;
             let rho = theta.slice(s![..rho_dim]).to_owned();
@@ -1021,50 +1021,14 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
             // The requested order is served as asked: the chart axes carry the exact
             // outer Hessian (see above), so a Hessian request is never demoted to a
             // gradient (#3321).
-            let (first_iterate, candidates) =
-                exact_mode_branch
-                    .borrow_mut()
-                    .candidates(eval_mode, theta, &rho);
-            if first_iterate {
-                log::debug!(
-                    "[latent] first derivative-bearing outer evaluation: its certified mode becomes the coefficient-mode anchor every later probe starts from"
-                );
-            }
-            // gam#3173: the branch's anchor is this evaluation's INCUMBENT start, not its only
-            // one. The evaluator completes it with the fit's fixed start — the blocks' own seed,
-            // which `realize` rebuilds at every θ — and publishes the certified mode with the
-            // lowest penalized objective `f`. Solving the anchor alone left `V(θ)` a function of
-            // which basin the walk's warm start reached, and a walk that follows a mode into its
-            // saddle-node fold then prices ½log σ → −∞ with no lower mode to hand over to.
-            let selection =
-                crate::custom_family::evaluate_custom_family_joint_hyper_best_mode_shared(
-                    &family,
-                    &blocks,
-                    options,
-                    &rho,
-                    hyper_layout,
-                    &candidates,
-                    eval_mode,
-                )?;
-            exact_mode_branch.borrow_mut().record_value(
-                eval_mode,
-                theta,
-                selection.result.warm_start.clone(),
-                selection.result.inner_converged,
-            );
-            // An unconverged inner state is neither a fit nor a seed (#2902).
-            if !selection.result.inner_converged {
-                return Err("latent exact joint inner solve did not converge".to_string().into());
-            }
-            let objective = selection.result.objective;
-            let gradient = selection.result.gradient.clone();
-            let hessian = selection.result.outer_hessian.clone();
-            Ok(ExactJointEvaluation {
-                objective,
-                gradient,
-                hessian,
-                mode: selection,
-            })
+            let point = crate::custom_family::JointPoint::new(
+                &family,
+                &blocks,
+                options,
+                &rho,
+                hyper_layout,
+            )?;
+            Ok(exact_mode_branch.borrow_mut().evaluate(&point, theta, eval_mode, value_mode)?)
         },
     )?;
     let (fit, family) = solved.fit;

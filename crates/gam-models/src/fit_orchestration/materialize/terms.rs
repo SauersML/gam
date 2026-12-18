@@ -66,32 +66,33 @@ fn apply_adaptive_resolution_plan(
         if adaptive_resolution_of(&term.basis).is_none() {
             continue;
         }
-        let target = match plan.resolutions.get(term_index).cloned().flatten() {
-            Some(requested) => requested,
-            // A basis whose refinement does not nest is never grown by the loop
-            // (#3331), so it keeps its provisioned default: started at the pilot it
-            // could never leave, it would only lose resolution (#3149).
-            None if !adaptive_refinement_can_nest(&term.basis) => continue,
-            None => starting_resolution(
-                &term.basis,
-                data.values.view(),
-                Some(plan.observations),
-            )
-            .ok_or_else(|| WorkflowError::InvalidConfig {
+        // A basis whose refinement does not nest is never grown by the loop
+        // (#3331), so it keeps its provisioned default: started at the pilot it
+        // could never leave, it would only lose resolution (#3149).
+        let start = if adaptive_refinement_can_nest(&term.basis) {
+            let start =
+                starting_resolution(&term.basis, data.values.view(), Some(plan.observations));
+            Some(start.ok_or_else(|| WorkflowError::InvalidConfig {
                 reason: format!(
                     "adaptive smooth term '{}' has no starting resolution on these data",
                     term.name
                 ),
-            })?,
+            })?)
+        } else {
+            None
         };
-        apply_adaptive_resolution(&mut term.basis, data.values.view(), &target).map_err(
-            |error| WorkflowError::InvalidConfig {
-                reason: format!(
-                    "failed to set the adaptive resolution of smooth term '{}': {error}",
-                    term.name
-                ),
-            },
-        )?;
+        // The start is written first, because the knots of every larger size contain its own.
+        let requested = plan.resolutions.get(term_index).cloned().flatten();
+        for size in start.into_iter().chain(requested) {
+            apply_adaptive_resolution(&mut term.basis, data.values.view(), &size).map_err(
+                |error| WorkflowError::InvalidConfig {
+                    reason: format!(
+                        "failed to set the adaptive resolution of smooth term '{}': {error}",
+                        term.name
+                    ),
+                },
+            )?;
+        }
     }
     for (term_index, length) in plan.lengths.iter().enumerate() {
         if let Some(length) = *length {

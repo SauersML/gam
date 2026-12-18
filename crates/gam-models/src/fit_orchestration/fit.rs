@@ -63,7 +63,6 @@ fn survival_pirls_options(
         max_iterations: SURVIVAL_TRANSFORMATION_PIRLS_MAX_ITERATIONS,
         convergence_tolerance: SURVIVAL_TRANSFORMATION_PIRLS_CONVERGENCE_TOL,
         max_step_halving: SURVIVAL_TRANSFORMATION_PIRLS_MAX_STEP_HALVING,
-        firth_bias_reduction: false,
         coefficient_lower_bounds: lower_bounds.cloned(),
         linear_constraints: None,
     }
@@ -884,6 +883,16 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
             )?;
         }
     }
+    if precision_on_saved_frame {
+        let artifacts = &mut result.fit.fit.artifacts;
+        if let Some(curvature) = artifacts.curvature_beside_penalties.as_mut() {
+            rescale_precision_coordinates(curvature, &row_factors)?;
+        }
+        // Directions among the coefficients, which move as those do.
+        if let Some(span) = artifacts.jeffreys_span.as_mut() {
+            span.rows_mut().into_iter().zip(&row_factors).for_each(|(mut row, &by)| row *= by);
+        }
+    }
     if let Some(inference) = result.fit.fit.inference.as_mut() {
         if precision_on_saved_frame {
             rescale_precision_coordinates(&mut inference.penalized_hessian.0, &row_factors)?;
@@ -1663,6 +1672,7 @@ fn survival_unified_fit_result(
                     mode: beta.clone(),
                     response: weighted_gram.dot(&beta) - &data_gradient,
                     gram: weighted_gram.clone(),
+                    rows: spec.age_exit.len(),
                     criterion_gram: None,
                 },
                 &gam_custom_family::OuterOptimum {
@@ -1766,7 +1776,6 @@ fn survival_unified_fit_result(
         // The counts are the selection's, not those of the inner solve (#2301). A fit without a
         // smoothing coordinate has only the inner residual to report.
         outer_iterations,
-        outer_converged: true,
         outer_gradient_norm: criterion_certificate
             .as_ref()
             .map(|certificate| certificate.stationarity.projected_norm())
@@ -1780,7 +1789,6 @@ fn survival_unified_fit_result(
         block_states: Vec::new(),
         pirls_status,
         max_abs_eta: solved.iter().map(|one| one.summary.max_abs_eta).fold(0.0, f64::max),
-        constraint_kkt: None,
         artifacts: gam_solve::estimate::FitArtifacts {
             criterion_certificate,
             ..Default::default()

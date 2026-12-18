@@ -5,7 +5,7 @@ use super::design::DesignMatrix;
 use super::operator::{DenseDesignOperator, LinearOperator};
 use super::sparse_factor::{SparseFactor, SparseFactorDesign};
 use gam_runtime::resource::MatrixMaterializationError;
-use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
+use ndarray::{Array1, Array2, ArrayViewMut2, Axis};
 use std::ops::Range;
 use std::sync::Arc;
 

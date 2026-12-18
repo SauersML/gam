@@ -2,17 +2,17 @@
 //! takes damped Newton steps until a certificate holds or the budget ends.
 
 use super::{
-    CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
+    CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind,
     PirlsStatus, WorkingModel,
     WorkingModelPirlsOptions, WorkingModelPirlsResult, WorkingState,
     add_scaled_diagonal,
-    compute_constraint_kkt_diagnostics, compute_lm_d2, constraint_geometry_is_certified,
+    compute_lm_d2, constraint_geometry_is_certified,
     constrained_stationarity_norm,
-    linear_constraints_from_lower_bounds,
     project_coefficients_to_lower_bounds,
     objective_curvature_for_direction,
     newton_solve::gershgorin_min_eigenvalue_lower_bound,
-    solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
+    solve_newton_direction_dense, solve_newton_directionwith_linear_constraints,
+    solve_newton_directionwith_lower_bounds,
 };
 use super::damping::{DAMPING_CAP, DAMPING_FLOOR, DampingSchedule, damping_can_grow};
 use crate::estimate::EstimationError;
@@ -22,7 +22,7 @@ use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::sparse_exact::{factorize_sparse_spd, solve_sparse_spd};
 use gam_linalg::utils::{array_is_finite, inf_norm};
-use gam_problem::Coefficients;
+use gam_problem::{Coefficients, LinearInequalityConstraints};
 use ndarray::{Array1, Array2};
 
 /// Only accepted steps come here, with `ρ > 0`, and for those the factor stays below 2.
@@ -87,17 +87,6 @@ pub(super) fn exact_newton_decrement_sq(
     (decrement_sq.is_finite() && decrement_sq >= 0.0).then_some(decrement_sq)
 }
 
-/// The objective PIRLS minimizes at `state`: `½(k·D + βᵀSβ) − Φ`, the Jeffreys
-/// term `Φ` entering only under Firth bias reduction (it is added to the
-/// log-likelihood, so the deviance drops by `2Φ`).
-fn penalized_objective_value(state: &WorkingState, dev_scale: f64, firth: bool) -> f64 {
-    let value = 0.5 * (dev_scale * state.deviance + state.penalty_term);
-    match state.jeffreys_logdet() {
-        Some(jeffreys_logdet) if firth => value - jeffreys_logdet,
-        _ => value,
-    }
-}
-
 /// Leaves a stationary point that is no minimum (#3318).
 ///
 /// A gradient of zero and a decrement of zero hold at a saddle too, and the objective with
@@ -121,7 +110,6 @@ fn resolvable_negative_curvature_step<M>(
     beta: &Coefficients,
     state: &WorkingState,
     dev_scale: f64,
-    firth: bool,
 ) -> Result<Option<(Coefficients, WorkingState)>, EstimationError>
 where
     M: WorkingModel + ?Sized,
@@ -176,7 +164,7 @@ where
         direction.mapv_inplace(|v| -v);
     }
 
-    let base_objective = penalized_objective_value(state, dev_scale, firth);
+    let base_objective = state.penalized_objective_at_scale(dev_scale);
     let base_band = penalized_objective_rounding_band(state, dev_scale);
     let mut step = (8.0 * base_band / min_eigenvalue.abs()).sqrt();
     if !(base_objective.is_finite() && step.is_finite() && step > 0.0) {
@@ -190,10 +178,10 @@ where
             break;
         }
         model_at_best = false;
-        let Ok(trial_state) = model.update_with_curvature(&trial, state.hessian_curvature) else {
+        let Ok(trial_state) = model.update(&trial, state.hessian_curvature) else {
             break;
         };
-        let trial_objective = penalized_objective_value(&trial_state, dev_scale, firth);
+        let trial_objective = trial_state.penalized_objective_at_scale(dev_scale);
         let (reference_objective, reference_band) = match best.as_ref() {
             Some((_, best_state, best_objective)) => (
                 *best_objective,
@@ -222,13 +210,13 @@ where
             let best_state = if model_at_best {
                 best_state
             } else {
-                model.update_with_curvature(&best_beta, state.hessian_curvature)?
+                model.update(&best_beta, state.hessian_curvature)?
             };
             Ok(Some((best_beta, best_state)))
         }
         None => {
             if !model_at_best {
-                model.update_with_curvature(beta, state.hessian_curvature)?;
+                model.update(beta, state.hessian_curvature)?;
             }
             log::debug!(
                 "[PIRLS] stationary point has negative objective curvature \
@@ -240,18 +228,16 @@ where
     }
 }
 
-/// The inequalities of the fit: its linear rows, or those of its lower bounds. The polish takes its
-/// face, its feasibility and its residual from here.
-pub(crate) fn polish_inequality_system(
+/// The inequalities of the fit: its linear rows, or those of its lower bounds.
+fn inequality_system(
     options: &WorkingModelPirlsOptions,
-) -> Option<std::borrow::Cow<'_, gam_problem::LinearInequalityConstraints>> {
+) -> Option<std::borrow::Cow<'_, LinearInequalityConstraints>> {
     match options.linear_constraints.as_ref() {
-        Some(lin) => Some(std::borrow::Cow::Borrowed(lin)),
-        None => options
-            .coefficient_lower_bounds
-            .as_ref()
-            .and_then(|lb| linear_constraints_from_lower_bounds(lb))
-            .map(std::borrow::Cow::Owned),
+        Some(rows) => Some(std::borrow::Cow::Borrowed(rows)),
+        None => LinearInequalityConstraints::from_per_coordinate_lower_bounds(
+            options.coefficient_lower_bounds.as_ref()?,
+        )
+        .map(std::borrow::Cow::Owned),
     }
 }
 
@@ -300,26 +286,13 @@ pub(crate) fn active_face_newton_direction(
 
 /// The Newton decrement on the face that binds at `beta`, `gᵀZ(ZᵀHZ)⁻¹Zᵀg`, which is that of the
 /// residual the constrained certificate measures; without a binding row it is
-/// [`exact_newton_decrement_sq`]. `None` without inequalities, without a dense finite Hessian, or
-/// where the reduced curvature does not factorize.
-pub(crate) fn exact_face_newton_decrement_sq(
-    state: &WorkingState,
-    correction: Option<&Array2<f64>>,
-    beta: &Array1<f64>,
-    options: &WorkingModelPirlsOptions,
-) -> Option<f64> {
-    let inequalities = polish_inequality_system(options)?;
-    exact_newton_decrement_sq_on_face(state, correction, beta, &inequalities)
-}
-
-/// [`exact_face_newton_decrement_sq`] for an explicit inequality system rather
-/// than the one a set of solve options induces, so a consumer holding the
-/// system itself measures the same face the solve certified on.
+/// [`exact_newton_decrement_sq`]. `None` without a dense finite Hessian, or where the reduced
+/// curvature does not factorize.
 fn exact_newton_decrement_sq_on_face(
     state: &WorkingState,
     correction: Option<&Array2<f64>>,
     beta: &Array1<f64>,
-    inequalities: &gam_problem::LinearInequalityConstraints,
+    inequalities: &LinearInequalityConstraints,
 ) -> Option<f64> {
     let hessian = state.hessian.as_dense()?;
     if !state.gradient.iter().all(|v| v.is_finite()) || !hessian.iter().all(|v| v.is_finite()) {
@@ -379,7 +352,7 @@ impl ExactNewtonDecrementEvidence {
 pub fn exact_newton_decrement_evidence(
     state: &WorkingState,
     beta: &Array1<f64>,
-    inequalities: Option<&gam_problem::LinearInequalityConstraints>,
+    inequalities: Option<&LinearInequalityConstraints>,
     correction: Option<&Array2<f64>>,
     dev_scale: f64,
 ) -> ExactNewtonDecrementEvidence {
@@ -395,21 +368,26 @@ pub fn exact_newton_decrement_evidence(
     }
 }
 
-/// Whether `beta` meets every inequality to the active-set solver's tolerance. A polishing step off
-/// the constraints says nothing about where it lands (#2705).
-pub(crate) fn iterate_is_primal_feasible(
-    options: &WorkingModelPirlsOptions,
-    beta: &Array1<f64>,
-) -> bool {
-    let primal_feasibility = match options.linear_constraints.as_ref() {
-        Some(lin) => Some(crate::active_set::constraint_primal_feasibility(beta, lin)),
-        None => options.coefficient_lower_bounds.as_ref().and_then(|lb| {
-            linear_constraints_from_lower_bounds(lb)
-                .map(|lin| crate::active_set::constraint_primal_feasibility(beta, &lin))
-        }),
-    };
-    primal_feasibility
-        .is_none_or(|value| value <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)
+/// [`exact_newton_decrement_evidence`] at the state of `model`. Under constraints it is about the
+/// binding face. Without them a model that keeps a square root answers from it and not from the
+/// gradient, whose terms cancel.
+fn decrement_evidence_of_model<M: WorkingModel + ?Sized>(
+    model: &mut M,
+    beta: &Coefficients,
+    state: &WorkingState,
+    inequalities: Option<&LinearInequalityConstraints>,
+    dev_scale: f64,
+) -> Result<ExactNewtonDecrementEvidence, EstimationError> {
+    if inequalities.is_none()
+        && let Some(decrement_sq) = model.exact_unconstrained_decrement_sq(beta, state)?
+    {
+        return Ok(ExactNewtonDecrementEvidence {
+            decrement_sq: Some(decrement_sq),
+            threshold: exact_newton_decrement_threshold(state, dev_scale),
+        });
+    }
+    let correction = model.objective_hessian_matrix_correction();
+    Ok(exact_newton_decrement_evidence(state, beta.as_ref(), inequalities, correction, dev_scale))
 }
 
 /// Certify that the observed Hessian at the mode is positive definite within its
@@ -474,22 +452,15 @@ where
         match err {
             EstimationError::LinearSystemSolveFailed(_)
             | EstimationError::HessianNotPositiveDefinite { .. } => true,
-            // A trial outside the link's domain is infeasible: it is damped, and neither projected
-            // nor the end of the fit.
-            EstimationError::InverseLinkDomainViolation { .. }
-            | EstimationError::PirlsRowGeometryUnrepresentable { .. } => true,
             EstimationError::InvalidInput(message) => {
                 let message = message.to_ascii_lowercase();
                 message.contains("nan")
                     || message.contains("non-finite")
                     || message.contains("infinite")
                     || message.contains("overflow")
-                    || message.contains("exceeds f64 range")
             }
-            // A trial at which the likelihood does not exist, such as a cumulative hazard that
-            // falls. More damping leads back.
-            EstimationError::ParameterConstraintViolation(_) => true,
-            _ => false,
+            // More damping leads back to where the likelihood has a value.
+            _ => err.is_outside_the_likelihood(),
         }
     }
     /// Where the trial left the link's domain, or `None` for any other failure.
@@ -566,11 +537,11 @@ where
     let mut max_abs_eta = 0.0;
     let mut status = PirlsStatus::MaxIterationsReached;
     let mut iterations = 0usize;
-    let polish_inequalities = polish_inequality_system(options);
-    let has_explicit_constraints = polish_inequalities.is_some();
+    let inequalities = inequality_system(options);
+    let inequalities = inequalities.as_deref();
+    let has_explicit_constraints = inequalities.is_some();
     let mut min_penalized_deviance = f64::INFINITY;
     let mut final_state: Option<WorkingState> = None;
-    let mut final_state_cache_key: Option<PirlsAcceptedStateCacheKey> = None;
     // The gradient at the start, for the rate in the `[PIRLS solve-end]` line.
     let mut initial_gradient_norm: Option<f64> = None;
     let inner_solve_start = std::time::Instant::now();
@@ -590,13 +561,6 @@ where
     let kkt_tolerance = options.convergence_tolerance;
     // Reused by every iteration.
     let mut regularized_buf: Option<SymmetricMatrix> = None;
-
-    // The objective whose reductions are compared, `½(k·deviance + penalty)`. The gradient and the
-    // Hessian come from weights scaled by the dispersion's factor `k`, so the value has to be as
-    // well, or a heavily penalized gamma smooth stands still (#2128).
-    let penalizedobjective = |state: &WorkingState, dev_scale: f64| {
-        penalized_objective_value(state, dev_scale, options.firth_bias_reduction)
-    };
 
     // Every solve tries the undamped Newton step first and damps only when a step is rejected.
     // The damping an earlier solve ended on says nothing about this one: at an optimum a trial
@@ -637,36 +601,23 @@ where
         // nothing about where the last iterate is.
         let mut feasibility_witness_this_iter: Option<FeasibilityWitness> = None;
         let curvature_start = std::time::Instant::now();
-        // An accepted candidate is the next iterate, already evaluated, and the model's buffers are
-        // at it. It is used again where the coefficients agree bit by bit and the kind of curvature
-        // and Jeffreys' term are the same.
-        let requested_cache_key =
-            PirlsAcceptedStateCacheKey::requested(&beta, preferred_curvature, options);
-        let cached_state_matches = iter > 1
-            && final_state.is_some()
-            && final_state_cache_key.as_ref() == Some(&requested_cache_key);
-        let state = if cached_state_matches {
-            final_state
-                .take()
-                .expect("cached_state_matches implies final_state.is_some()")
-        } else {
-            model.update_with_curvature(&beta, preferred_curvature)?
+        // An accepted trial is the next iterate, already evaluated, and the model's buffers are at
+        // it.
+        let reused = final_state.is_some();
+        let state = match final_state.take() {
+            Some(state) => state,
+            None => model.update(&beta, preferred_curvature)?,
         };
         log::debug!(
-            "[STAGE] PIRLS update_with_curvature iter={} curvature={:?} elapsed={:.3}s source={}",
+            "[STAGE] PIRLS state iter={} curvature={:?} elapsed={:.3}s reused={reused}",
             iter,
             state.hessian_curvature,
             curvature_start.elapsed().as_secs_f64(),
-            if cached_state_matches {
-                "reused_prev_accept"
-            } else {
-                "rebuilt"
-            },
         );
         // The dispersion's factor `k` in the working weight. Read after the update above, which
         // fixes a gamma shape for the whole solve.
         let penalized_dev_scale = model.penalized_deviance_scale()?;
-        let current_penalized = penalizedobjective(&state, penalized_dev_scale);
+        let current_penalized = state.penalized_objective_at_scale(penalized_dev_scale);
         if current_penalized.is_finite() && current_penalized < min_penalized_deviance {
             min_penalized_deviance = current_penalized;
         }
@@ -751,8 +702,8 @@ where
                             .to_string(),
                     )
                 })?;
-                // The curvature kept outside the stored Hessian belongs to the constrained solves
-                // as well (#2273).
+                // The curvature kept outside the stored Hessian is taken off here, once for all
+                // three solves (#2273).
                 let dense_reg = objective_curvature_for_direction(
                     dense_reg,
                     model.objective_hessian_matrix_correction(),
@@ -777,14 +728,24 @@ where
                         bound_active_hint.as_mut(),
                     )
                 } else {
-                    model.solve_unconstrained_direction(
-                        &beta,
-                        &state,
-                        loop_lambda,
-                        &lm_d2,
-                        dense_reg,
-                        &mut newton_direction,
-                    )
+                    model
+                        .solve_direction_from_root(
+                            &beta,
+                            &state,
+                            loop_lambda,
+                            &lm_d2,
+                            &mut newton_direction,
+                        )
+                        .and_then(|solved| {
+                            if solved {
+                                return Ok(());
+                            }
+                            solve_newton_direction_dense(
+                                dense_reg,
+                                &state.gradient,
+                                &mut newton_direction,
+                            )
+                        })
                 }
             } {
                 Ok(()) => &newton_direction,
@@ -829,8 +790,9 @@ where
                     .zip(lm_d2.iter())
                     .map(|(di, d2i)| d2i * di * di)
                     .sum();
-                let model_curvature_correction =
-                    model.objective_hessian_quadratic_correction(direction)?;
+                let model_curvature_correction = model
+                    .objective_hessian_matrix_correction()
+                    .map_or(0.0, |kept_back| -direction.dot(&kept_back.dot(direction)));
                 let bare_quadratic = direction.dot(&q_term) - loop_lambda * d2_weighted_sq
                     + model_curvature_correction;
                 (
@@ -860,8 +822,8 @@ where
             let noise_floor = penalized_objective_rounding_band(&state, penalized_dev_scale);
             let candidate = model.evaluate_candidate(&candidate_beta, state.hessian_curvature);
             let evaluated = candidate.and_then(|candidate| {
-                let candidate_penalized = candidate
-                    .penalized_objective(options.firth_bias_reduction, penalized_dev_scale);
+                let candidate_penalized =
+                    candidate.penalized_objective_at_scale(penalized_dev_scale);
                 let actual_reduction = current_penalized - candidate_penalized;
                 let rho = if predicted_reduction > noise_floor {
                     actual_reduction / predicted_reduction
@@ -933,10 +895,6 @@ where
                             .map(f64::abs)
                             .fold(0.0, f64::max);
 
-                        final_state_cache_key = Some(PirlsAcceptedStateCacheKey::accepted(
-                            &beta,
-                            &accepted_state,
-                        ));
                         final_state = Some(accepted_state);
                         let final_state_ref = final_state
                             .as_ref()
@@ -952,47 +910,28 @@ where
                         // Under constraints it is the decrement on the binding face, of the
                         // residual the certificate measures. Without it a constrained plateau had
                         // no exit and ran through its whole budget.
-                        let exact_decrement_sq = if should_check_exact_nd
-                            && has_explicit_constraints
-                        {
-                            let curvature_correction =
-                                model.objective_hessian_matrix_correction().cloned();
-                            exact_face_newton_decrement_sq(
+                        let evidence = if should_check_exact_nd {
+                            Some(decrement_evidence_of_model(
+                                model,
+                                &beta,
                                 final_state_ref,
-                                curvature_correction.as_ref(),
-                                beta.as_ref(),
-                                options,
-                            )
-                        } else if should_check_exact_nd {
-                            // At the accepted state. A model that keeps a square root computes the
-                            // decrement from it, without the gradient, whose terms cancel.
-                            let curvature_correction =
-                                model.objective_hessian_matrix_correction().cloned();
-                            model
-                                .exact_unconstrained_decrement_sq(&beta, final_state_ref)?
-                                .or_else(|| {
-                                    exact_newton_decrement_sq(
-                                        final_state_ref,
-                                        curvature_correction.as_ref(),
-                                    )
-                                })
+                                inequalities,
+                                penalized_dev_scale,
+                            )?)
                         } else {
                             None
                         };
-                        let exact_nd_threshold =
-                            exact_newton_decrement_threshold(final_state_ref, penalized_dev_scale);
-                        let exact_nd_pass = exact_decrement_sq
-                            .is_some_and(|decrement_sq| decrement_sq <= exact_nd_threshold);
-                        if should_check_exact_nd {
+                        let exact_nd_pass = evidence.is_some_and(|evidence| evidence.certifies());
+                        if let Some(evidence) = evidence {
                             log::debug!(
                                 "[PIRLS exact-decrement] decrement_sq={:.6e} threshold={:.6e} pass={} gradient_norm={:.6e} relative_gradient={:.6e} natural_scale={:.6e} objective={:.6e} actual_reduction={:.6e} predicted_reduction={:.6e} linear_model_term={:.6e} direction_norm={:.6e} data_reduction={:.6e} penalty_reduction={:.6e}",
-                                exact_decrement_sq.unwrap_or(f64::NAN),
-                                exact_nd_threshold,
+                                evidence.decrement_sq.unwrap_or(f64::NAN),
+                                evidence.threshold,
                                 exact_nd_pass,
                                 candidategrad_norm,
                                 final_state_ref.relative_gradient_norm(candidategrad_norm),
                                 final_state_ref.gradient_natural_scale,
-                                final_state_ref.penalized_objective(),
+                                final_state_ref.penalized_objective_at_scale(penalized_dev_scale),
                                 actual_reduction,
                                 predicted_reduction,
                                 lin,
@@ -1041,15 +980,8 @@ where
                                         &beta,
                                         final_state_ref,
                                         penalized_dev_scale,
-                                        options.firth_bias_reduction,
                                     )?
                             {
-                                final_state_cache_key = Some(
-                                    PirlsAcceptedStateCacheKey::accepted(
-                                        &escaped_beta,
-                                        &escaped_state,
-                                    ),
-                                );
                                 final_state = Some(escaped_state);
                                 beta = escaped_beta;
                                 exact_decrement_checked_at_plateau = false;
@@ -1066,13 +998,14 @@ where
                         // active face if it has one. That certifies it or leaves this status
                         // standing.
                         if numerical_plateau
-                            && exact_decrement_sq.is_some()
+                            && let Some(evidence) = evidence
+                            && let Some(decrement_sq) = evidence.decrement_sq
                         {
                             log::trace!(
                                 "[PIRLS] objective resolution exhausted at iter {iter}; \
                                  handing exact-decrement state to undamped refinement \
-                                 (decrement_sq={:.3e}, threshold={exact_nd_threshold:.3e})",
-                                exact_decrement_sq.unwrap_or(f64::NAN),
+                                 (decrement_sq={decrement_sq:.3e}, threshold={:.3e})",
+                                evidence.threshold,
                             );
                             status = PirlsStatus::LmStepSearchExhausted;
                             break 'pirls_loop;
@@ -1195,7 +1128,7 @@ where
         // that is not `beta`, and the step would be Newton's for no point at all (#2273). So the
         // model is evaluated at `beta` first.
         if model.objective_hessian_matrix_correction().is_some() {
-            state = model.update_with_curvature(&beta, state.hessian_curvature)?;
+            state = model.update(&beta, state.hessian_curvature)?;
         }
         // Newton's steps converge quadratically here. A polish that has not certified after 8 is
         // not converging, and the caller's certificate decides, never this count.
@@ -1237,8 +1170,7 @@ where
             .into_owned();
             // The active set is a property of THIS iterate — a committed
             // polish step can change it — so it is re-read on every pass.
-            let active_rows = polish_inequalities
-                .as_deref()
+            let active_rows = inequalities
                 .and_then(|lin| {
                     crate::active_set::binding_constraint_rows(
                         beta.as_ref(),
@@ -1285,7 +1217,7 @@ where
             }
             let polished_beta = Coefficients::new(polished);
             let polished_state =
-                match model.update_with_curvature(&polished_beta, state.hessian_curvature) {
+                match model.update(&polished_beta, state.hessian_curvature) {
                     Ok(polished_state) => polished_state,
                     Err(error) => {
                         log::trace!(
@@ -1298,7 +1230,11 @@ where
             // The step says nothing about the rows that were inactive. A point outside the
             // constraints is refused and not projected: the projection is no Newton step, and the
             // guard below would judge another point than it measured (#2705).
-            if !iterate_is_primal_feasible(options, polished_beta.as_ref()) {
+            if inequalities.is_some_and(|rows| {
+                let violation =
+                    crate::active_set::constraint_primal_feasibility(polished_beta.as_ref(), rows);
+                !(violation <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)
+            }) {
                 log::trace!(
                     "[PIRLS] undamped Newton polish step {} would leave the feasible \
                      set; stopping the refinement at the last feasible iterate",
@@ -1312,8 +1248,8 @@ where
             // what a steep penalty allows to be seen, since the residual `XᵀW(η − z) + λSβ` is
             // formed by cancellation there and stays at a floor (#2668).
             let polish_dev_scale = model.penalized_deviance_scale()?;
-            let obj_before = penalizedobjective(&state, polish_dev_scale);
-            let obj_after = penalizedobjective(&polished_state, polish_dev_scale);
+            let obj_before = state.penalized_objective_at_scale(polish_dev_scale);
+            let obj_after = polished_state.penalized_objective_at_scale(polish_dev_scale);
             // Two bounds on the rise. The difference of the values is one, up to their rounding,
             // and that exceeds their bands where a predictor is a small difference of large
             // products. The slope left at the end of the step is the other and takes no such
@@ -1366,13 +1302,9 @@ where
     let mut second_order_admits_certification = true;
     if !status.is_converged() && status != PirlsStatus::Unstable && !has_explicit_constraints {
         let final_dev_scale = model.penalized_deviance_scale()?;
-        if let Some((escaped_beta, escaped_state)) = resolvable_negative_curvature_step(
-            model,
-            &beta,
-            &state,
-            final_dev_scale,
-            options.firth_bias_reduction,
-        )? {
+        if let Some((escaped_beta, escaped_state)) =
+            resolvable_negative_curvature_step(model, &beta, &state, final_dev_scale)?
+        {
             beta = escaped_beta;
             state = escaped_state;
             second_order_admits_certification = false;
@@ -1389,52 +1321,24 @@ where
     let can_still_certify = second_order_admits_certification
         && !status.is_converged()
         && status != PirlsStatus::Unstable;
-    let final_exact_decrement_sq = if can_still_certify {
-        let curvature_correction = model.objective_hessian_matrix_correction().cloned();
-        if has_explicit_constraints {
-            // Recompute on the final binding face, just as the in-loop
-            // certificate does. A rejected rounded step can reach this exit
-            // without ever entering the accepted-step plateau branch (#2668).
-            exact_face_newton_decrement_sq(
-                &state,
-                curvature_correction.as_ref(),
-                beta.as_ref(),
-                options,
-            )
-        } else {
-            model
-                .exact_unconstrained_decrement_sq(&beta, &state)?
-                .or_else(|| exact_newton_decrement_sq(&state, curvature_correction.as_ref()))
-        }
-    } else {
-        None
-    };
-    let final_decrement_threshold = if final_exact_decrement_sq.is_some() {
-        let final_dev_scale = model.penalized_deviance_scale()?;
-        exact_newton_decrement_threshold(&state, final_dev_scale)
-    } else {
-        0.0
-    };
-    let final_exact_decrement_pass = final_exact_decrement_sq
-        .is_some_and(|decrement_sq| decrement_sq <= final_decrement_threshold);
-    if final_exact_decrement_sq.is_some() {
-        log::debug!(
-            "[PIRLS final exact-decrement] decrement_sq={:.6e} threshold={:.6e} pass={} gradient_norm={:.6e} status_before={:?}",
-            final_exact_decrement_sq.unwrap_or(f64::NAN),
-            final_decrement_threshold,
-            final_exact_decrement_pass,
-            final_projected_grad,
-            status,
-        );
-    }
     if can_still_certify {
+        let final_dev_scale = model.penalized_deviance_scale()?;
+        let evidence =
+            decrement_evidence_of_model(model, &beta, &state, inequalities, final_dev_scale)?;
+        let decrement_sq = evidence.decrement_sq.unwrap_or(f64::NAN);
+        log::debug!(
+            "[PIRLS final exact-decrement] decrement_sq={decrement_sq:.6e} threshold={:.6e} \
+             pass={} gradient_norm={final_projected_grad:.6e} status_before={status:?}",
+            evidence.threshold,
+            evidence.certifies(),
+        );
         // Either certificate holds however the loop ended. The constraints' geometry is required
         // beside both; `final_projected_grad` is the gradient's residual alone (#2705).
         let geometry_certified = constraint_geometry_is_certified(
             beta.as_ref(),
             &state.gradient,
             state.gradient_natural_scale,
-            polish_inequalities.as_deref(),
+            inequalities,
         );
         if geometry_certified && state.certifies_kkt(final_projected_grad, kkt_tolerance) {
             log::trace!(
@@ -1442,11 +1346,10 @@ where
                  (‖g‖={final_projected_grad:.3e})",
             );
             status = PirlsStatus::Converged;
-        } else if geometry_certified && final_exact_decrement_pass {
+        } else if geometry_certified && evidence.certifies() {
             log::trace!(
                 "[PIRLS] final-state certification: exact decrement \
-                 (‖g‖={final_projected_grad:.3e}, decrement_sq={:.3e})",
-                final_exact_decrement_sq.unwrap_or(f64::NAN),
+                 (‖g‖={final_projected_grad:.3e}, decrement_sq={decrement_sq:.3e})",
             );
             status = PirlsStatus::Converged;
         }
@@ -1480,7 +1383,7 @@ where
             Ok(())
         } else {
             model
-                .update_with_curvature(&beta, HessianCurvatureKind::Observed)
+                .update(&beta, HessianCurvatureKind::Observed)
                 .map(|observed| state = observed)
         };
         let verdict = match reading {
@@ -1516,29 +1419,14 @@ where
     };
 
     Ok(WorkingModelPirlsResult {
-        constraint_kkt: options
-            .linear_constraints
-            .as_ref()
-            .map(|lin| {
-                compute_constraint_kkt_diagnostics(
-                    beta.as_ref(),
-                    &state.gradient,
-                    state.gradient_natural_scale,
-                    lin,
-                )
-            })
-            .or_else(|| {
-                options.coefficient_lower_bounds.as_ref().and_then(|lb| {
-                    linear_constraints_from_lower_bounds(lb).map(|lin| {
-                        compute_constraint_kkt_diagnostics(
-                            beta.as_ref(),
-                            &state.gradient,
-                            state.gradient_natural_scale,
-                            &lin,
-                        )
-                    })
-                })
-            }),
+        constraint_kkt: inequalities.map(|rows| {
+            crate::active_set::compute_constraint_kkt_diagnostics(
+                beta.as_ref(),
+                &state.gradient,
+                state.gradient_natural_scale,
+                rows,
+            )
+        }),
         beta,
         state,
         status,

@@ -575,7 +575,7 @@ pub(crate) fn beta_fitted_loglikelihood_unit_from_eta(
 /// measure's scale, `w·e^{scale}` and `ln w + scale`.
 ///
 /// They cost a logarithm and an exponential per row, once for all the predictors at which a sweep
-/// reads the same rows (the #784 quadrature has hundreds). Nothing is validated here.
+/// reads the same rows (the integrals of #784 have hundreds). Nothing is validated here.
 #[derive(Clone, Copy, Debug)]
 pub struct DevianceRowMeasure {
     prior_weight: f64,
@@ -627,61 +627,10 @@ impl DevianceRowMeasure {
     }
 }
 
-/// Every row at `η = base + shift`: half the deviances into `half_out` and, where asked for, the
-/// scores into `score_out`.
-///
-/// For a caller that reads the same rows at many predictors and runs those in parallel (the #784
-/// quadrature nodes): it is serial and allocates nothing. The first invalid row is the one
-/// reported.
-pub(crate) fn deviance_eta_rows_on_measures_into(
-    y: ArrayView1<f64>,
-    base: ArrayView1<f64>,
-    shift: ArrayView1<f64>,
-    likelihood: &GlmLikelihoodSpec,
-    measures: &[DevianceRowMeasure],
-    half_out: &mut [f64],
-    mut score_out: Option<&mut [f64]>,
-) -> Result<(), EstimationError> {
-    let n = y.len();
-    if base.len() != n
-        || shift.len() != n
-        || measures.len() != n
-        || half_out.len() != n
-        || score_out.as_ref().is_some_and(|score| score.len() != n)
-    {
-        crate::bail_invalid_estim!(
-            "deviance row length mismatch: y={}, base eta={}, shift={}, measures={}, output={}",
-            n,
-            base.len(),
-            shift.len(),
-            measures.len(),
-            half_out.len()
-        );
-    }
-    likelihood.resolved_scale().map_err(|error| {
-        EstimationError::InvalidInput(format!(
-            "{} deviance scale: {error}",
-            likelihood.spec.response.name()
-        ))
-    })?;
-    for i in 0..n {
-        let row = deviance_eta_row_on_measure(
-            i,
-            y[i],
-            base[i] + shift[i],
-            likelihood,
-            &measures[i],
-        )?;
-        half_out[i] = row.half_deviance;
-        if let Some(score) = score_out.as_deref_mut() {
-            score[i] = row.eta_score;
-        }
-    }
-    Ok(())
-}
-
-/// Half the deviance of one row and its score, on the measure
-/// `prior_weight·exp(log_measure_scale)`.
+/// Fallible, atomic single-row deviance/score oracle threading the log-measure
+/// scale. Production deviance/REML paths call this directly with a real
+/// `log_measure_scale`; the deviance unit tests exercise the `scale = 0` case
+/// through a thin local wrapper in the test module.
 #[inline]
 pub fn deviance_eta_row_with_log_measure_scale(
     row: usize,
@@ -698,13 +647,6 @@ pub fn deviance_eta_row_with_log_measure_scale(
         likelihood,
         &DevianceRowMeasure::new(prior_weight, log_measure_scale),
     )
-}
-
-/// The `η` the family's rows are defined on. A row of zero prior weight is
-/// outside this rule: the oracle returns zeros for it before any domain check.
-pub fn linear_predictor_domain(likelihood: &GlmLikelihoodSpec) -> gam_problem::EtaFeasibility {
-    EdmCell::classify(&likelihood.spec.response, &likelihood.spec.link)
-        .map_or(gam_problem::EtaFeasibility::Unrestricted, |cell| cell.feasibility)
 }
 
 /// [`deviance_eta_row_with_log_measure_scale`] on a row measure formed once.
@@ -1604,8 +1546,9 @@ pub(super) fn log_likelihood_rows(
 /// The log-likelihood without the constants of the response alone, and its derivative in each
 /// `η_i`.
 ///
-/// A row without weight contributes exactly zero, whatever its response and predictor. On an error
-/// `eta_score` keeps its contents, and the first invalid row is the one reported.
+/// A row without weight contributes exactly zero, whatever its response and predictor. A sum of
+/// finite rows below the range of `f64` is `−∞`. On an error `eta_score` keeps its contents, and
+/// the first invalid row is the one reported.
 pub fn eta_log_likelihood_value_and_score_into(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
@@ -1622,7 +1565,9 @@ pub fn eta_log_likelihood_value_and_score_into(
     }
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
     let (rows, values) = log_likelihood_rows(y, eta, likelihood, priorweights, log_measure_scale)?;
-    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")?;
+    // Every row is finite, so the sum fails only beyond the range.
+    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")
+        .unwrap_or(f64::NEG_INFINITY);
     for (out, row) in eta_score.iter_mut().zip(&rows) {
         *out = -row.eta_score;
     }

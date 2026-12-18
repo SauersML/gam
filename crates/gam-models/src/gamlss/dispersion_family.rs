@@ -1499,6 +1499,10 @@ impl crate::custom_family::JeffreysArming for DispersionGlmLocationScaleFamily {
 }
 
 impl CustomFamily for DispersionGlmLocationScaleFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }

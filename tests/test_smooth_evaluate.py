@@ -187,7 +187,7 @@ def test_matern_at_its_own_centers() -> None:
     slopes = rough.jacobian(*CENTERS.T)
     assert np.isfinite(slopes).all()
     np.testing.assert_array_equal(slopes[range(6), range(6)], 0.0)
-    with pytest.raises(gamfit.errors.GamfitError, match="cusp"):
+    with pytest.raises(gamfit.errors.GamfitError, match="no derivative of order 2"):
         rough.hessian(*CENTERS.T)
     smooth = Matern(centers=CENTERS, nu=1.5, length_scale=0.5)
     np.testing.assert_allclose(

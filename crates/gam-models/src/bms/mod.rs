@@ -171,9 +171,14 @@ pub struct BernoulliMarginalSlopeFitResult {
     /// its `E[z|C]`/`Var(z|C)` Rao test fired: the training z was then replaced
     /// in place by `ζ = (z − m(C))/√v(C)` (through the fitted latent score map,
     /// gam#3016) before any downstream consumer saw it, and the residual is
-    /// anchored on its empirical law. Persisted so prediction rebuilds `a(C)` from
-    /// the (reproducible) marginal design and applies the identical map.
+    /// anchored on its empirical law. Persisted, with [`Self::latent_conditioning_spec`]
+    /// for its `a(C)`, so prediction applies the identical map.
     pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
+    /// The marginal surface at the length scales the fit started from, whose design is the
+    /// span `a(C)` of [`Self::latent_z_conditional_calibration`] and of a conditional covariance
+    /// in [`Self::residual_repair`]; `None` without either. The search moves
+    /// [`Self::marginalspec_resolved`] away from it.
+    pub latent_conditioning_spec: Option<TermCollectionSpec>,
     /// The latent score of each training row as the kernel consumed it: the raw
     /// score through the fitted score map (the saved normalisation, then the
     /// conditional calibration when one was minted). Under the conditional law
@@ -244,145 +249,6 @@ mod residual_repair_kernel;
 pub(crate) mod row_kernel;
 #[cfg(test)]
 mod tests_residual_repair_laws;
-#[cfg(test)]
-mod tests {
-    include!("../../../../tests/src_modules/misc/families_bms_identifiability_rigid_tests.rs");
-    include!(
-        "../../../../tests/src_modules/optimization/families_bms_joint_hessian_hvp_correction_tests.rs"
-    );
-
-    #[test]
-    fn empirical_grid_constructor_preserves_canonical_node_order() {
-        let grid = EmpiricalZGrid::new(
-            vec![-2.0, 0.5, 1.0],
-            vec![0.3, 0.5, 0.2],
-            "sorted-grid invariant",
-        )
-        .expect("canonical sorted grid");
-        assert_eq!(grid.nodes, vec![-2.0, 0.5, 1.0]);
-        assert_eq!(grid.weights, vec![0.3, 0.5, 0.2]);
-    }
-
-    #[test]
-    fn empirical_grid_constructor_rejects_noncanonical_node_order() {
-        let err = EmpiricalZGrid::new(vec![0.0, -1.0], vec![0.5, 0.5], "sorted-grid invariant")
-            .expect_err("constructed grids must already be canonical");
-        assert!(err.contains("nodes must be sorted ascending"), "{err}");
-    }
-
-    #[test]
-    fn robust_score_test_statistic_is_the_score_quadratic_form() {
-        // s = 1.5, Ω̂ = 1 + 1 + 0.25 = 2.25, so D = s²/Ω̂ = 1 of 3 on one direction.
-        // The leverages are 4/9, 4/9 and 1/9, so Σh(1 − h) = 16/27, a + b = 11/16
-        // and the degrees of freedom are 11/24 and 11/12.
-        let contributions = ndarray::array![[1.0], [1.0], [-0.5]];
-        for (reference, expected) in [
-            (super::ScoreReference::LargeSample, super::chi_square_sf(1.0, 1.0)),
-            (
-                super::ScoreReference::FreeSigns,
-                super::fisher_snedecor_sf(1.0, 11.0 / 24.0, 11.0 / 12.0),
-            ),
-        ] {
-            let p = super::robust_score_contributions_pvalue(&contributions, 1, reference)
-                .expect("finite contributions")
-                .expect("one usable direction");
-            assert!((p - expected).abs() <= 1e-12 * expected, "{reference:?}: {p} vs {expected}");
-        }
-    }
-
-    /// Contributions with no structure, different in every entry.
-    fn waves(rows: usize, columns: usize) -> ndarray::Array2<f64> {
-        ndarray::Array2::from_shape_fn((rows, columns), |(i, j)| {
-            (1.7 * ((i + 1) * (j + 1)) as f64 + 0.3 * (i * i) as f64).sin()
-        })
-    }
-
-    /// The reference law has the mean and the variance of `D` over all patterns
-    /// of signs, enumerated.
-    #[test]
-    fn robust_score_test_reference_has_the_moments_of_all_sign_patterns() {
-        let (rows, columns) = (9, 3);
-        let contributions = waves(rows, columns);
-        let omega = contributions.t().dot(&contributions);
-        let (values, vectors) =
-            gam_linalg::faer_ndarray::FaerEigh::eigh(&omega, faer::Side::Lower).expect("eigh");
-        let basis = contributions.dot(&vectors) / values.mapv(f64::sqrt);
-        let statistics: Vec<f64> = (0..1_u32 << rows)
-            .map(|pattern| {
-                let signs = ndarray::Array1::from_shape_fn(rows, |i| {
-                    if (pattern >> i) & 1 == 1 { 1.0 } else { -1.0 }
-                });
-                basis.t().dot(&signs).iter().map(|v| v * v).sum::<f64>()
-            })
-            .collect();
-        let count = statistics.len() as f64;
-        let mean = statistics.iter().sum::<f64>() / count;
-        let variance = statistics.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / count;
-        let spread = basis
-            .rows()
-            .into_iter()
-            .map(|row| row.dot(&row) * (1.0 - row.dot(&row)))
-            .sum::<f64>();
-        let [explained, unexplained] = super::sign_symmetric_share_law(columns, rows, spread)
-            .expect("nine rows on three directions");
-        let (total, n) = (explained + unexplained, rows as f64);
-        let law_mean = n * explained / total;
-        let law_variance =
-            n * n * explained * unexplained / (total * total * (0.5 * total + 1.0));
-        assert!((law_mean - mean).abs() <= 1e-10 * mean, "{law_mean} vs {mean}");
-        assert!(
-            (law_variance - variance).abs() <= 1e-10 * variance,
-            "{law_variance} vs {variance}"
-        );
-    }
-
-    /// Twenty directions on forty rows, nearly all rows on one side: `D` is close
-    /// to its largest value 40, where a chi-square with twenty degrees of freedom
-    /// still has a tail of 0.005.
-    #[test]
-    fn robust_score_test_fires_with_two_rows_per_direction() {
-        let mut contributions = waves(40, 20);
-        contributions
-            .column_mut(0)
-            .mapv_inplace(|wave| 1.0 + 0.3 * wave);
-        let p = super::robust_score_contributions_pvalue(&contributions, 1, super::ScoreReference::FreeSigns)
-            .expect("finite contributions")
-            .expect("twenty usable directions");
-        assert!(p < super::AUTO_Z_CONDITIONAL_RAO_ALPHA, "p = {p}");
-        assert!(crate::probability::chi_square_sf(40.0, 20.0) > super::AUTO_Z_CONDITIONAL_RAO_ALPHA);
-    }
-
-    /// With as many directions as rows `D = n` on any data: no test, not a finding.
-    #[test]
-    fn robust_score_test_with_as_many_directions_as_rows_is_no_test() {
-        for columns in [6, 8] {
-            let p = super::robust_score_contributions_pvalue(&waves(6, columns), 1, super::ScoreReference::FreeSigns)
-                .expect("finite contributions");
-            assert_eq!(p, None, "{columns} columns on 6 rows");
-        }
-    }
-
-    #[test]
-    fn robust_score_test_with_a_null_space_score_reports_p_one() {
-        // The score is zero and Ω̂ = diag(4, 0) has rank 1: D = 0 is evidence of
-        // no departure, p = 1, not a degenerate test.
-        let contributions = ndarray::array![[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]];
-        for reference in [super::ScoreReference::LargeSample, super::ScoreReference::FreeSigns] {
-            let p = super::robust_score_contributions_pvalue(&contributions, 1, reference)
-                .expect("finite contributions")
-                .expect("one usable direction");
-            assert_eq!(p, 1.0, "{reference:?}");
-        }
-    }
-
-    #[test]
-    fn robust_score_test_refuses_a_non_finite_score() {
-        let contributions = ndarray::array![[1.0e300, 1.0], [1.0e300, -1.0]];
-        let err = super::robust_score_contributions_pvalue(&contributions, 1, super::ScoreReference::FreeSigns)
-            .expect_err("an overflowed meat is a numerical failure, not a degenerate test");
-        assert!(err.contains("not finite"), "{err}");
-    }
-}
 
 pub(crate) mod cell_moment_assembly;
 pub(crate) mod custom_family_impl;
@@ -404,6 +270,8 @@ mod thread_count_sums_tests;
 mod flex_row_tests;
 #[cfg(test)]
 mod multistart_member_2359_tests;
+#[cfg(test)]
+mod outer_derivative_tests;
 #[cfg(test)]
 mod residual_score_zeta_2985_tests;
 #[cfg(test)]

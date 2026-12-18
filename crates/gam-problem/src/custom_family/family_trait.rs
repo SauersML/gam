@@ -334,6 +334,17 @@ pub trait CustomFamily {
     /// Evaluate log-likelihood and per-block working quantities at current block predictors.
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String>;
 
+    /// How many observations the log likelihood sums over. A row of weight `c` is `c` rows of weight
+    /// one, so this is `Σ wᵢ`; a dispersion that takes up a common factor of the weights leaves the
+    /// rows.
+    ///
+    /// The outer search resolves its criterion to `1/(2·count)`. Counted in rows, a weighted table
+    /// and the same table with its rows repeated stop at different points (gam#3192, gam#4639). The
+    /// default is for a family without row weights.
+    fn observation_count(&self, specs: &[ParameterBlockSpec]) -> f64 {
+        specs.first().map_or(0.0, |spec| spec.design.nrows() as f64)
+    }
+
     /// Build family-owned current-state scalars for a post-fit
     /// identifiability audit.
     ///
@@ -1031,6 +1042,30 @@ pub trait CustomFamily {
             }
         }
         Ok(Some(axes))
+    }
+
+    /// The slope of `tr(W I_J(β))` in the coefficients for a symmetric `W`, with `I_J` that of
+    /// [`Self::joint_jeffreys_information_with_specs`].
+    ///
+    /// The default forms the derivative of an expected information along every coefficient. For an
+    /// observed one it is `None`: a third derivative of the likelihood is symmetric, so the caller
+    /// reads the slope off the derivatives along the few eigenvectors of `W`. A family that has it
+    /// from one pass over its rows overrides this.
+    fn joint_jeffreys_information_trace_slope_with_specs(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+    ) -> Result<Option<Array1<f64>>, String>
+    where
+        Self: Sync,
+    {
+        if self.joint_jeffreys_information_matches_observed_hessian() {
+            return Ok(None);
+        }
+        let axes = self
+            .joint_jeffreys_information_directional_derivative_all_axes_with_specs(block_states, specs)?;
+        Ok(axes.map(|axes| axes.iter().map(|axis| (axis * weight).sum()).collect()))
     }
 
     /// The first information derivatives this family forms directly in a Jeffreys basis, if

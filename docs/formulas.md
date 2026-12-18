@@ -137,7 +137,7 @@ data set its size and its smoothness.
 | --- | --- | --- |
 | `k` | from the data | Number of basis functions. |
 | `knots` | from the data | Number of interior knots, or their positions `[1, 2, 5]`. Not together with `k`. |
-| `knot_placement` | where the rows are | `uniform` or `quantile`. Without it the knots go where the rows are. A curve that also bends where rows are few gets even knots instead, if the data show that these fit better. The number you give stays the same. With a `domain`, or with more knots than `x` has values, they are even. |
+| `knot_placement` | from the data | `uniform` or `quantile`. Without it, a size from the data starts with even knots and adds more where there are rows. The knots of a size you give go where the rows are. A curve that also bends where rows are few gets as many even ones instead, if the data show that these fit better. With a `domain`, or with more knots than `x` has values, they are even. |
 | `degree` | 3 | Degree of the spline. |
 | `penalty_order` | 2 | Which derivative is penalized: 1 for slope, 2 for curvature. |
 | `double_penalty` | `true` | Lets the whole term shrink to zero. |

@@ -156,7 +156,7 @@ impl TotalRise {
         found: &CustomFamilyJointHyperModeSelection,
     ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
         let (places, _) = self.places(family, blocks, options, rho, layout, found)?;
-        average_of_held_modes(family, blocks, places, found.result.objective)
+        average_of_held_modes(family, blocks, None, places, found.result.objective)
     }
 
     /// The fits held at places around `found`, each with its share, and the criterion of their
@@ -311,16 +311,9 @@ mod tests {
         fn searched(&self, rho: &Array1<f64>, mode: EvalMode) -> CustomFamilyJointHyperModeSelection {
             let blocks = self.at(rho);
             let options = self.rise(1.0).with_its_volume(&options(), &blocks).expect("a volume");
-            evaluate_custom_family_joint_hyper_best_mode_shared(
-                &self.family,
-                &blocks,
-                &options,
-                rho,
-                Arc::new(no_coordinates()),
-                &[None],
-                mode,
-            )
-            .expect("the objective with the volume has a mode")
+            JointPoint::new(&self.family, &blocks, &options, rho, Arc::new(no_coordinates()))
+                .and_then(|point| point.lowest_mode(&[None], mode))
+                .expect("the objective with the volume has a mode")
         }
 
         /// The averaged criterion at `rho`.

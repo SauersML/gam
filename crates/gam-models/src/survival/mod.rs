@@ -10,6 +10,7 @@
 //! - [`marginal_slope`]    — survival marginal-slope family.
 //! - [`predict`]           — library-side survival prediction.
 //! - [`latent`]            — latent survival and binary deployment families.
+//! - `saved_posterior`     — the log posterior of a saved Royston-Parmar or Weibull fit.
 
 pub mod base;
 pub mod construction;
@@ -18,6 +19,7 @@ pub mod location_scale;
 pub mod lognormal_kernel;
 pub mod marginal_slope;
 pub mod predict;
+mod saved_posterior;
 pub mod surface;
 pub(crate) mod time_constraints;
 pub(crate) mod time_margin_metric;
@@ -29,4 +31,5 @@ pub use location_scale::*;
 pub use lognormal_kernel::*;
 pub use marginal_slope::*;
 pub use predict::*;
+pub use saved_posterior::HazardPosterior;
 pub use surface::*;

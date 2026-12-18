@@ -2416,6 +2416,73 @@ impl SurvivalMarginalSlopeFamily {
         Ok(sum.unwrap_or_else(|| Array2::<f64>::zeros((total, total))))
     }
 
+    /// `{vec(Uᵀ D_β H[e_a] U)}` over the coefficients `a`, one per row, for `U = basis`; with
+    /// `fixed = [u]` it is `{vec(Uᵀ D²_β H[u, e_a] U)}`.
+    ///
+    /// A row's primaries are `J β`, so its share is `Σ_c J_ca (JU)ᵀ T_c (JU)` with `T_c` the
+    /// derivative of its Hessian along primary `c`. It is evaluated `3 + K` times, however many
+    /// coefficients there are, and the sum over `c` is one matrix product for a block of rows.
+    pub(crate) fn per_score_axes_within<const D: usize, S: DirectionalScalar<D>>(
+        &self,
+        block_states: &[ParameterBlockState],
+        fixed: &[&Array1<f64>],
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        let total = block_slices(self, block_states).total;
+        if fixed.len() + 1 != D
+            || basis.nrows() != total
+            || fixed.iter().any(|direction| direction.len() != total)
+        {
+            return Err(format!(
+                "survival marginal-slope per-score axes of order {D}: {} fixed directions and a \
+                 basis of {} rows for {total} coefficients",
+                fixed.len(),
+                basis.nrows()
+            ));
+        }
+        let primaries = Array2::<f64>::eye(3 + self.score_dim());
+        let dimension = primaries.nrows();
+        let width = basis.ncols();
+        let half = width * (width + 1) / 2;
+        let upper = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            self.n,
+            dimension,
+            |range| -> Result<Array2<f64>, String> {
+                let mut jacobians = Array2::<f64>::zeros((range.len() * dimension, total));
+                let mut weighted = Array2::<f64>::zeros((range.len() * dimension, half));
+                let mut lines = weighted.rows_mut().into_iter();
+                let mut lane = PerScoreLane::<S>::new(self, block_states)?;
+                let blocks = jacobians.axis_chunks_iter_mut(Axis(0), dimension);
+                for (row, mut block) in range.zip(blocks) {
+                    lane.load(row)?;
+                    block.assign(&lane.jacobian);
+                    let along: Vec<_> = fixed.iter().map(|u| lane.jacobian.dot(*u)).collect();
+                    let within = lane.jacobian.dot(&basis);
+                    for (primary, mut line) in primaries.rows().into_iter().zip(lines.by_ref()) {
+                        let directions: [ArrayView1<'_, f64>; D] = std::array::from_fn(|slot| {
+                            along.get(slot).map_or(primary, |along| along.view())
+                        });
+                        lane.derive(directions)?;
+                        let bent = lane.derivative.hessian().dot(&within);
+                        let mut end = 0;
+                        for s in 0..width {
+                            let start = end;
+                            end += width - s;
+                            let mut entries = line.slice_mut(s![start..end]);
+                            for (left, bent) in within.column(s).iter().zip(bent.rows()) {
+                                entries.scaled_add(*left, &bent.slice(s![s..]));
+                            }
+                        }
+                    }
+                }
+                Ok(jacobians.t().dot(&weighted))
+            },
+            |left, right| Ok(left + right),
+        )?;
+        let upper = upper.unwrap_or_else(|| Array2::zeros((total, half)));
+        Ok(crate::gamlss::channel_rows::symmetric_rows(&upper, width))
+    }
+
     /// `tr(Fᵀ (D_β H[u_i] + D²_β H[d_a, d_b]) F)` for `F = factor`, `u_i` the `i`-th column of
     /// `modes`, `d` the columns of `directions` and `(a, b) = pairs[i]`.
     ///
@@ -3194,6 +3261,88 @@ mod joint_latent_law_tests {
             close("dH", &first(&per_score_states(&marginal, &beta)), &along(&u, &hessian), 1e-5);
             close("d2H", &exact, &along(&v, &first), 1e-5);
             close("d2H swapped", &exact, &second([&v, &u]), 1e-10);
+        }
+    }
+
+    /// The axes the Jeffreys prior reads, in its basis and as whole matrices, are the derivatives
+    /// formed along one coefficient at a time.
+    #[test]
+    fn per_score_axes_are_the_derivatives_along_each_coefficient() {
+        use crate::custom_family::CustomFamily;
+        for (k, anchored) in [(2, false), (2, true), (5, true)] {
+            let (family, beta, marginal) = per_score_family(k, 30, anchored);
+            let states = per_score_states(&marginal, &beta);
+            let u = per_score_direction(beta.len());
+            let basis = Array2::from_shape_fn((beta.len(), 3), |(r, c)| {
+                0.08 * ((3 * r + 5 * c + 1) % 7) as f64 - 0.2
+            });
+            let axis = |a: usize| Array1::from_shape_fn(beta.len(), |c| f64::from(u8::from(c == a)));
+            let first: Vec<_> = (0..beta.len())
+                .map(|a| {
+                    family
+                        .per_score_joint_hessian_along::<1, Rate>(&states, [&axis(a)])
+                        .expect("per-score dH")
+                })
+                .collect();
+            let second: Vec<_> = (0..beta.len())
+                .map(|a| {
+                    family
+                        .per_score_joint_hessian_along::<2, Rate<Rate>>(&states, [&u, &axis(a)])
+                        .expect("per-score d2H")
+                })
+                .collect();
+            let close = |what: &str, formed: &[Array2<f64>], read: &Array2<f64>, by: &Array2<f64>| {
+                assert_eq!(read.dim(), (beta.len(), by.ncols() * by.ncols()));
+                for (a, (formed, read)) in formed.iter().zip(read.rows()).enumerate() {
+                    let formed = by.t().dot(&formed.dot(by));
+                    assert!(formed.iter().any(|entry| entry.abs() > 1e-6), "axis {a} is all zero");
+                    for (left, right) in read.iter().zip(&formed) {
+                        assert!(
+                            (left - right).abs() <= 1e-10 * (1.0 + right.abs()),
+                            "K={k} anchored={anchored} {what}, axis {a}: {left} against {right}"
+                        );
+                    }
+                }
+            };
+            let rotated = family
+                .jeffreys_rotated_first_derivative()
+                .expect("a per-score slope forms its first axes in the prior's basis")
+                .first_directional_rotated_all_axes(&states, &[], basis.view())
+                .expect("first axes");
+            close("dH", &first, &rotated, &basis);
+            let mut batch = Vec::new();
+            let complete = family
+                .joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
+                    &states,
+                    &[],
+                    std::slice::from_ref(&u),
+                    basis.view(),
+                    &mut |index, rows| {
+                        batch.push((index, rows));
+                        Ok(())
+                    },
+                )
+                .expect("second axes");
+            assert!(complete && batch.len() == 1 && batch[0].0 == 0);
+            close("d2H", &second, &batch[0].1, &basis);
+            let whole = |axes: Option<Vec<Array2<f64>>>| {
+                let axes = axes.expect("a per-score slope has these derivatives");
+                let rows = axes.iter().flat_map(|axis| axis.iter().copied()).collect();
+                Array2::from_shape_vec((beta.len(), beta.len() * beta.len()), rows).expect("axes")
+            };
+            let identity = Array2::eye(beta.len());
+            let axes = family
+                .joint_jeffreys_information_directional_derivative_all_axes_with_specs(&states, &[])
+                .expect("whole first axes");
+            close("whole dH", &first, &whole(axes), &identity);
+            let axes = family
+                .joint_jeffreys_information_second_directional_all_axes_with_specs(
+                    &states,
+                    &[],
+                    &u,
+                )
+                .expect("whole second axes");
+            close("whole d2H", &second, &whole(axes), &identity);
         }
     }
 

@@ -71,7 +71,6 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
         released_penalties: vec![Array2::from_diag(&array![2.0, 3.0])],
         released_score: array![1.0, 2.0],
         form_error_bound: 0.0,
-        limit_beta: Array1::zeros(0),
         limit_dispersion: 1.0,
         released_curvature_drift: None,
     };
@@ -92,7 +91,6 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
         face_rho: vec![-end],
         slopes: vec![3.0],
         slope_bands: vec![1.0e-12],
-        limit_beta: Array1::zeros(0),
         estimand_travel: 0.0,
     };
     let mut objective = unasked().with_zero_smoothing_face(

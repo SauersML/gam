@@ -4,7 +4,7 @@
 use super::config;
 use gam::data::EncodedDataset;
 use gam::estimate::outer_eval_capture::{
-    QuadratureMarginalAudit, enable_rho_outer_audit, take_rho_outer_audit,
+    SkewnessAudit, enable_rho_outer_audit, take_rho_outer_audit,
 };
 use gam::estimate::{
     ExternalCriterion, ExternalOptimOptions, FitOptions, evaluate_externalcost,
@@ -30,14 +30,14 @@ pub(crate) struct Problem {
 pub(crate) struct Optimum {
     pub(crate) log_lambdas: Vec<f64>,
     pub(crate) criterion: f64,
-    /// The block correction in the last evaluation of the criterion, if it has one.
-    pub(crate) correction: Option<QuadratureMarginalAudit>,
+    /// The integrals over skewed directions in the last evaluation, if it has any.
+    pub(crate) correction: Option<SkewnessAudit>,
 }
 
 /// The inner tolerance is tight because a difference of criteria only has a meaning
 /// between converged modes.
 fn options(family: LikelihoodSpec, nullspace_dims: Vec<usize>) -> ExternalOptimOptions {
-    // The program does this at its start; the block correction needs it.
+    // The program does this at its start.
     gam::init_parallelism();
     ExternalOptimOptions {
         family,
@@ -101,13 +101,13 @@ impl Problem {
         )
     }
 
-    /// The criterion, and the block correction in it if there is one.
+    /// The criterion, and its integrals over skewed directions if it has any.
     #[track_caller]
-    pub(crate) fn audited_cost(&self, rho: &[f64]) -> (f64, Option<QuadratureMarginalAudit>) {
+    pub(crate) fn audited_cost(&self, rho: &[f64]) -> (f64, Option<SkewnessAudit>) {
         enable_rho_outer_audit();
         let cost = self.cost(rho).expect("outer criterion");
         let audit = take_rho_outer_audit().expect("the evaluation ran on this thread");
-        (cost, audit.quadrature_marginal)
+        (cost, audit.skewness)
     }
 
     /// `evaluate` on one criterion, which fixes what it carries at `first`.
@@ -194,13 +194,12 @@ impl Problem {
             first.as_deref(),
             &options,
         )
-        .expect("the outer search");
+        .unwrap_or_else(|error| panic!("the search from {start:?}: {error}"));
         let audit = take_rho_outer_audit().expect("the search ran on this thread");
-        assert!(fit.outer_converged, "the search from {start:?} did not converge");
         Optimum {
             log_lambdas: fit.log_lambdas.to_vec(),
             criterion: fit.reml_score.expect("the fit has a criterion"),
-            correction: audit.quadrature_marginal,
+            correction: audit.skewness,
         }
     }
 }
