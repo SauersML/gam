@@ -50,11 +50,9 @@ struct ActiveFace {
     z: Array2<f64>,
 }
 
-/// Fit the pure single-penalty Gaussian REML criterion on the accepted affine
-/// KKT face.  The active face and smoothing parameter are alternated until the
-/// constrained quadratic solve returns the same face optimized by the scalar
-/// REML step.  Because there are finitely many faces, a repeated non-fixed face
-/// is a typed optimization failure rather than a best-effort fit.
+/// Fit under the constraints. The face where they bind and the strength take turns until the
+/// constrained solve at the new strength returns the face it was chosen on. There are finitely many
+/// faces, so one that comes back without being such a fixed point is an error and no fit.
 pub fn constrained_gaussian_reml_forward(
     problem: &ConstrainedGaussianRemlProblem<'_>,
 ) -> Result<ConstrainedGaussianRemlFit, EstimationError> {
@@ -477,12 +475,10 @@ fn certify_strict_complementarity(
         .into_iter()
         .map(|row| row.iter().map(|value| value.abs()).sum::<f64>())
         .fold(0.0_f64, f64::max);
-    // The accepted active-set solve is certified only to its public geometric
-    // feasibility resolution.  Propagate that resolution through the normal
-    // left inverse as a dual uncertainty as well: an O(1e-11) positive number
-    // reconstructed from an O(1e-8)-accurate KKT state is not evidence of
-    // strict complementarity.  Using arithmetic error alone incorrectly
-    // blessed exactly the weak active-set transition this guard exists for.
+    // The active-set solve is feasible to its stated tolerance only. Carried through the normal's
+    // left inverse, that is an uncertainty of the multipliers: a positive number of 1e-11 from a
+    // state that is exact to 1e-8 shows no strict complementarity. The arithmetic's error alone
+    // would pass exactly the weakly active face that this guard is for.
     let solver_uncertainty = crate::pirls::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * gradient_scale;
     let multiplier_uncertainty =
         inverse_inf_norm * (residual_inf + arithmetic_uncertainty + solver_uncertainty);
