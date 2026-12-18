@@ -39,12 +39,12 @@ pub mod penalty_coordinate;
 pub mod penalty_matrix;
 pub mod penalty_null_basis;
 mod pseudo_logdet;
+mod psi_derivative_parts;
 pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod roundoff;
 pub mod saved_model;
 pub mod serde_finite;
-pub mod block_quadrature_refusal;
 pub mod row_reduction;
 #[cfg(test)]
 mod hyper_operator_tests;
@@ -142,6 +142,7 @@ pub use penalty_null_basis::{
     PenaltyNullBasis, PenaltyNullBasisError, pulled_back_declared_nullity,
 };
 pub use pseudo_logdet::PseudoLogdetMode;
+pub use psi_derivative_parts::{JointPsiDerivatives, PsiDerivativeMatrices, PsiDerivativePart};
 pub use psi_design_contract::{
     CustomFamilyBlockPsiDerivative,
     CustomFamilyHyperAxis,

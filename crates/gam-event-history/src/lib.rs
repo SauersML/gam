@@ -18,6 +18,7 @@ mod family;
 mod forecast;
 mod formula;
 mod marginal;
+mod placement;
 mod posterior;
 mod predictor;
 mod preserve;

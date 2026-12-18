@@ -250,7 +250,6 @@ pub struct SurvivalLocationScaleFitResultParts {
     pub penalized_objective: Option<f64>,
     pub outer_iterations: usize,
     /// `None` = no gradient measured at termination; `Some(g)` = measured.
-    /// `outer_converged` is the authoritative convergence signal.
     pub outer_gradient_norm: Option<f64>,
     /// Exact analytic stationarity certificate owned by the nested smoothing /
     /// spatial solve. `None` is valid only when `outer_iterations == 0`.
@@ -260,7 +259,6 @@ pub struct SurvivalLocationScaleFitResultParts {
     /// with a convergence boolean.
     pub criterion_certificate:
         Option<gam_solve::rho_optimizer::OuterCriterionCertificate>,
-    pub outer_converged: bool,
     pub covariance_conditional: Option<Array2<f64>>,
     /// Smoothing-corrected coefficient covariance `V_c = V_cond + C` (#2346),
     /// already lifted into the SAME raw coefficient frame as
@@ -418,7 +416,6 @@ pub fn survival_fit_from_parts(
         outer_iterations,
         outer_gradient_norm,
         criterion_certificate,
-        outer_converged,
         covariance_conditional,
         covariance_corrected,
         smoothing_correction,
@@ -771,7 +768,6 @@ pub fn survival_fit_from_parts(
         stable_penalty_term,
         penalized_objective,
         outer_iterations,
-        outer_converged,
         outer_gradient_norm,
         standard_deviation: 1.0,
         covariance_conditional,
@@ -782,7 +778,6 @@ pub fn survival_fit_from_parts(
         block_states: Vec::new(),
         pirls_status: gam_solve::pirls::PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: crate::model_types::FitArtifacts {
             pirls: None,
             null_space_logdet: None,

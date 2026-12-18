@@ -85,8 +85,9 @@ impl RiseAverage {
         let Some(intercept) = intercept.filter(|&column| column >= columns) else {
             return Ok(None);
         };
+        let observations = model.n_observations() as f64;
         let Some(resolution) =
-            gam_solve::rho_optimizer::criterion_statistical_resolution(model.n_observations())
+            gam_solve::rho_optimizer::criterion_statistical_resolution(observations)
         else {
             return Ok(None);
         };

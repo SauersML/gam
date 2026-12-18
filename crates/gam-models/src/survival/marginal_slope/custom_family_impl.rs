@@ -168,6 +168,10 @@ impl SurvivalMarginalSlopeFamily {
 }
 
 impl CustomFamily for SurvivalMarginalSlopeFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     // Survival marginal-slope fits have a genuine under-identification regime
     // (near-collinear clustered-PC trends). The self-limiting Jeffreys/Firth
     // curvature bounds it there, but it is armed only when the unarmed fit

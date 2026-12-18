@@ -1,7 +1,7 @@
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::{OuterEval, PsiDerivative};
+use gam_problem::{CustomFamilyPsiDerivativeOperator, OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 pub mod assembly;
-mod block_quadrature_contract;
 pub(crate) mod eval;
 mod expected_curvature;
 mod firth;
@@ -81,12 +80,13 @@ macro_rules! storage_dispatch {
     };
 }
 
-/// Lazy implicit operator storage: delegates matvecs to the
-/// `ImplicitDesignPsiDerivative` and materializes dense form only on demand.
+/// A derivative that an operator has: products go to it, and the dense form is made only on demand.
 #[derive(Clone)]
 pub(crate) struct ImplicitDerivativeOp {
-    pub(crate) operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
+    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
     pub(crate) derivative: PsiDerivative,
+    /// How many coordinates the operator has.
+    pub(crate) axes: usize,
     pub(crate) global_range: Range<usize>,
     pub(crate) total_dim: usize,
     /// The dense matrix, made when something first needs all of it. A streaming basis fills it on
@@ -255,7 +255,7 @@ impl DerivativeStorageBackend for ImplicitDerivativeOp {
         self.materialize_dense().clone()
     }
     fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.operator.n_axes())
+        Some(self.axes)
     }
 
     fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
@@ -315,15 +315,19 @@ impl HyperDesignDerivative {
         )))
     }
 
-    pub fn from_implicit(
-        operator: std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
+    /// One of the derivatives of `operator`, which has `axes` coordinates and the columns
+    /// `global_range`.
+    pub fn from_operator(
+        operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
         derivative: PsiDerivative,
+        axes: usize,
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
         Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
             operator,
             derivative,
+            axes,
             global_range,
             total_dim: total_cols,
             cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
@@ -829,10 +833,6 @@ pub(crate) struct EvalShared {
     /// list of the terms itself.
     pub(crate) applied_canonical_penalties:
         std::sync::OnceLock<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
-    /// `S_k β̂` at this bundle's mode, without the factor `λ_k`. They depend on the mode and the
-    /// penalties alone, and every assembly on this bundle shares them. No rayon in the cell's
-    /// closure: workers waiting for the cell could not run it.
-    pub(crate) penalty_scores_at_mode: std::sync::OnceLock<Arc<Vec<Array1<f64>>>>,
 }
 
 /// [`EvalShared::applied_canonical_penalties`] of an inner solve under `reparam` (#2454). A
@@ -1017,14 +1017,8 @@ pub(crate) struct InnerProblemIdentity {
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
     pub(crate) student_t: Option<(u64, u64)>,
     pub(crate) rho_prior: gam_problem::RhoPrior,
-    /// The #784 block correction's admission, decision, latch and value band:
-    /// they change the criterion an outer evaluation prices.
-    pub(crate) block_correction: (
-        usize,
-        BlockCorrectionDecision,
-        Option<BlockQuadratureLatch>,
-        Option<u64>,
-    ),
+    /// Which directions the criterion integrates (#784).
+    pub(crate) skewed_directions: outer_eval::SkewedDirections,
     pub(crate) penalties: PenaltySurfaceIdentity,
 }
 
@@ -1549,7 +1543,8 @@ impl EvalCacheManager {
 /// Reusable scratch/runtime memory that should not be part of mathematical
 /// state invariants.
 pub(crate) struct RemlArena {
-    pub(crate) cost_eval_count: RwLock<u64>,
+    /// Every request for the value alone.
+    pub(crate) cost_eval_count: AtomicU64,
     /// The inner solves that were really run, while `cost_eval_count` counts every request, also
     /// those a cache answers (#1575). About two for each value is healthy; many more mean that warm
     /// starts fail or solves are repeated. For diagnosis only.
@@ -1559,70 +1554,10 @@ pub(crate) struct RemlArena {
 impl RemlArena {
     pub(crate) fn new() -> Self {
         Self {
-            cost_eval_count: RwLock::new(0),
+            cost_eval_count: AtomicU64::new(0),
             inner_pirls_solve_count: AtomicU64::new(0),
         }
     }
-}
-
-/// Where a fit decides on the block-local correction (#784), which
-/// [`RemlState::block_correction_admission`] then holds (#1082, #2748).
-///
-/// A fit at a fixed ρ decides there. A search uses Laplace's criterion, decides once at its
-/// certified optimum, and either stops there or goes on from it with the correction. Decided at the
-/// first point evaluated, the criterion depended on the start: one Poisson tensor fit had
-/// `max|γ| = 0.238` against `τ = 0.126` there but `0.066` at the optimum, and integrated a block of
-/// 8 at 132 points for a correction the final ρ does without.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlockCorrectionDecision {
-    /// Decided at the first evaluation whose verdict engages (a fixed-ρ caller).
-    AtFirstEngagedEvaluation,
-    /// A search is running on the Laplace criterion: the correction is zero and
-    /// nothing latches.
-    DeferredToOptimum,
-    /// The next evaluation, at the search's certified optimum, decides.
-    DecidingAtOptimum,
-    /// The verdict declined at the certified optimum: zero for the fit.
-    DeclinedAtOptimum,
-    /// Admitted at the certified optimum and latched.
-    AdmittedAtOptimum,
-}
-
-/// The block's quadrature, held with the admission (#784, #2623). The block is integrated axis by
-/// axis, with a part for every pair and triple of axes. All later evaluations use the rules it was
-/// admitted on, so the criterion is one fixed rule at every ρ, and the gradient is
-/// that rule's (#2748).
-///
-/// The block itself is latched as the `m` functionals `Gᵀβ` of the coefficients that the
-/// admission integrated over, in the coefficients' own frame. Each later ρ takes the axes
-/// that move them (`block_axes`), so axis `r`'s rule stays with functional `r`, and
-/// the criterion is continuous in ρ whatever order the curvatures sort into.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BlockQuadratureLatch {
-    pub(crate) functionals: Arc<Array2<f64>>,
-    pub(crate) pieces: Vec<LatchedPieceRule>,
-}
-
-/// One latched piece of a #784 block. The variant is the rule, so a consumer that
-/// rebuilds a piece's nodes (a second-order pass, an audit) must name which rule it
-/// rebuilds rather than read a node count as a Gauss–Hermite order.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum LatchedPieceRule {
-    /// A tensor Gauss–Hermite rule of these per-axis orders, with the paired-rule
-    /// errors measured at admission: the certificate every later evaluation at those
-    /// orders carries, since the paired error switches nothing once they are latched.
-    /// A one-axis piece whose target is truncated (a positive-domain link) is always
-    /// integrated here, by the truncated-normal transport of its Gauss–Hermite rule.
-    GaussHermite {
-        axis_orders: Vec<usize>,
-        certified_axis_errors: Vec<f64>,
-    },
-    /// One axis, integrated by the composite Gauss–Kronrod rule on the partition the
-    /// admission adapted, in the logistic image of the standardized axis `z = √λ·t`
-    /// oriented so its standardized skewness is positive.
-    Composite {
-        breakpoints: Vec<crate::estimate::reml::block_quadrature_contract::AxisBreakpoint>,
-    },
 }
 
 pub(crate) struct RemlState<'a> {
@@ -1650,35 +1585,9 @@ pub(crate) struct RemlState<'a> {
     /// The ρ `warm_start_beta` was solved at, stored with it in the persistent
     /// record.
     pub(crate) warm_start_rho: RwLock<Option<Array1<f64>>>,
-    /// Whether the block-local correction (#784) is in the criterion, held for the fit: `0` for
-    /// "not admitted yet", `m + 1` for a block of `m` directions (#2748).
-    ///
-    /// Whether it is admitted depends on ρ: a skewness threshold `τ(n_eff)`, the resolution of the
-    /// quadrature, and a bound on the dimension. Asked at every point, the criterion would jump by
-    /// the whole `|Δ_b|` where the answer changes, and a search runs into such a jump, since the
-    /// lower side has its minimum there. In one binary fit `max|γ|` equalled `τ` at the last point,
-    /// the value jumped by `Δ_b = 3.1e-2` between two trials with `|g| = 2.0e-2`, and no line
-    /// search can pass that. The gradient also differentiates `Δ_b` for a fixed block only.
-    ///
-    /// Held from the first admission on, so a fit that never admits it is the Laplace fit. Where
-    /// that is decided: [`Self::block_correction_decision`] (#1082).
-    pub(crate) block_correction_admission: AtomicUsize,
-    /// The ρ at which [`Self::block_correction_admission`] is decided (#1082); see
-    /// [`BlockCorrectionDecision`].
-    pub(crate) block_correction_decision: std::sync::Mutex<BlockCorrectionDecision>,
-    /// The Gauss–Hermite orders for each axis, held with [`Self::block_correction_admission`]
-    /// (#2623): the smallest whose paired differences resolve what the criterion's value does. The
-    /// nodes are then the same at every ρ, and so is the choice to integrate axis by axis.
-    pub(crate) block_correction_axis_orders: std::sync::Mutex<Option<BlockQuadratureLatch>>,
-    /// The certificate's resolution `band_f` where the admission is decided (#3004): the error that
-    /// `V` has there already from its parts, its factor and its mode's residual.
-    ///
-    /// It is the target of the orders. The criterion is only read through a certificate that cannot
-    /// tell two values closer than `band_f` apart, so a finer rule decides nothing. Without it the
-    /// correction is declined, since its error would be charged against a target that nothing
-    /// derives.
-    pub(crate) block_correction_value_band: std::sync::Mutex<Option<f64>>,
-    pub(crate) block_corrections: outer_eval::BlockCorrectionStore,
+    /// The directions whose integrals the criterion has in place of Laplace's parabola (#784).
+    pub(crate) skewed_directions: std::sync::Mutex<outer_eval::SkewedDirections>,
+    pub(crate) skewness_corrections: outer_eval::CorrectionStore,
     pub(crate) warm_start_enabled: AtomicBool,
     /// How the last inner solve ended: its iterations, `0` before the first one, and whether it
     /// converged. The outer search reads the second (`InnerProgressFeedback`), so that no point is

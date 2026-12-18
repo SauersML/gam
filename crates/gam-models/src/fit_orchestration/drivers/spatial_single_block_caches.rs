@@ -140,6 +140,8 @@ impl<'d> SingleBlockExactJointDesignCache<'d> {
         {
             return Ok(());
         }
+        // A refusal can come after some smooths have moved, so then the design is at no `theta`.
+        self.current_theta = None;
         let t_ensure = std::time::Instant::now();
         let log_kappa = SpatialLogKappaCoords::from_theta_tail_with_dims(
             theta,

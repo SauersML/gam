@@ -18,14 +18,6 @@ pub struct ExternalOptimResult {
     pub standard_deviation: f64,
     pub iterations: usize,
     pub finalgrad_norm: f64,
-    /// True iff the outer optimizer reached a stationary point (gradient
-    /// norm below tolerance), as reported by the optimizer itself. False
-    /// when the run exhausted its iteration budget without reaching the
-    /// gradient tolerance. Downstream consumers should NOT assume that a
-    /// fit with `outer_converged == false` is unusable — it may still be
-    /// the best basin reached given the budget — but they must not treat
-    /// it as certified-converged either.
-    pub outer_converged: bool,
     pub pirls_status: crate::pirls::PirlsStatus,
     pub deviance: f64,
     /// The quadratic penalty `βᵀSβ` of the published coefficients.

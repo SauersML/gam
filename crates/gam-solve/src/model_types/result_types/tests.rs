@@ -199,7 +199,6 @@ fn parts(p: usize, traces: &[f64]) -> UnifiedFitResultParts {
         stable_penalty_term: 0.0,
         penalized_objective: Some(0.0),
         outer_iterations: 0,
-        outer_converged: true,
         outer_gradient_norm: Some(0.0),
         standard_deviation: 1.0,
         covariance_conditional: None,
@@ -227,7 +226,6 @@ fn parts(p: usize, traces: &[f64]) -> UnifiedFitResultParts {
         block_states: Vec::new(),
         pirls_status: PirlsStatus::Converged,
         max_abs_eta: 0.0,
-        constraint_kkt: None,
         artifacts: FitArtifacts::default(),
         inner_cycles: 0,
     }

@@ -121,6 +121,10 @@ impl crate::custom_family::JeffreysArming for BinomialLocationScaleFamily {
 }
 
 impl CustomFamily for BinomialLocationScaleFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
     // not, but it is armed only when the unarmed fit proves it is needed (#979).
     // The threshold/log-σ map `q = −η_t/σ` has an exact likelihood gauge

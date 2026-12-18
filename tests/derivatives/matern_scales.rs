@@ -15,9 +15,9 @@
 //! into `(ℓ, η)` as the search does, and rebuilds.
 
 use gam::terms::basis::{
-    AnisoBasisPsiDerivatives, BasisBuildResult, CenterStrategy, MaternBasisSpec,
-    MaternLengthScale, MaternNu, build_matern_basis_log_kappa_aniso_derivatives,
-    build_matern_basis,
+    BasisBuildResult, BasisPsiDerivatives, CenterStrategy, DesignPsiDerivatives, MaternBasisSpec,
+    MaternLengthScale, MaternNu, PsiDerivative, build_matern_basis,
+    build_matern_basis_log_kappa_derivatives,
 };
 use ndarray::{Array2, array};
 
@@ -56,8 +56,8 @@ impl Fixture {
         }
     }
 
-    fn analytic(&self) -> AnisoBasisPsiDerivatives {
-        build_matern_basis_log_kappa_aniso_derivatives(self.data.view(), &self.spec(PSI))
+    fn analytic(&self) -> BasisPsiDerivatives {
+        build_matern_basis_log_kappa_derivatives(self.data.view(), &self.spec(PSI), true)
             .expect("anisotropic derivatives")
     }
 
@@ -82,11 +82,15 @@ fn largest(m: &Array2<f64>) -> f64 {
 /// `4/h²`.
 fn check_design(order: i32, h: f64) {
     let fixture = Fixture::new();
-    let analytic = fixture.analytic();
-    let analytic = if order == 1 { analytic.design_first } else { analytic.design_second_diag };
-    assert_eq!(analytic.len(), 3, "one dense derivative per axis on this small fixture");
+    let DesignPsiDerivatives::Scales(analytic) = fixture.analytic().design else {
+        panic!("a radial kernel has its derivatives as an operator");
+    };
+    assert_eq!(analytic.n_axes(), 3);
     let center = fixture.moved(0, 0.0).design.to_dense();
-    for (axis, exact) in analytic.iter().enumerate() {
+    for axis in 0..3 {
+        let derivative =
+            if order == 1 { PsiDerivative::First(axis) } else { PsiDerivative::Second(axis, axis) };
+        let exact = analytic.matrix(derivative).expect("a design derivative");
         let difference = |h: f64| {
             let plus = fixture.moved(axis, h).design.to_dense();
             let minus = fixture.moved(axis, -h).design.to_dense();
@@ -101,7 +105,7 @@ fn check_design(order: i32, h: f64) {
         let weight = if order == 1 { 1.0 / h } else { 4.0 / (h * h) };
         let rounding = 64.0 * f64::EPSILON * largest(&center) * weight;
         let bound = largest(&(coarse - &numeric)) / 3.0 + rounding;
-        let error = largest(&(numeric - exact));
+        let error = largest(&(numeric - &exact));
         assert!(
             error <= bound,
             "axis {axis}, order {order}: the design derivative is off by {error:.3e}, more than \
@@ -123,16 +127,15 @@ fn aniso_design_raw_psi_second_diagonal_matches_single_axis_fd() {
 #[test]
 fn aniso_penalty_raw_psi_derivatives_match_single_axis_fd() {
     let fixture = Fixture::new();
-    let AnisoBasisPsiDerivatives { penalties_first, penalties_second_diag, .. } =
-        fixture.analytic();
+    let analytic = fixture.analytic().penalties;
     let penalties = |axis: usize, step: f64| -> Vec<Array2<f64>> {
         fixture.moved(axis, step).active_penalties.into_iter().map(|p| p.matrix).collect()
     };
     let center = penalties(0, 0.0);
     assert!(!center.is_empty());
     let (coarse, h) = (1e-4, 1e-6);
-    assert_eq!((penalties_first.len(), penalties_second_diag.len()), (3, 3));
-    for (axis, (first, second)) in penalties_first.iter().zip(&penalties_second_diag).enumerate() {
+    assert_eq!(analytic.len(), 3);
+    for (axis, [first, second]) in analytic.iter().enumerate() {
         assert_eq!((first.len(), second.len()), (center.len(), center.len()));
         let (plus, minus) = (penalties(axis, h), penalties(axis, -h));
         let (far_plus, far_minus) = (penalties(axis, coarse), penalties(axis, -coarse));

@@ -33,13 +33,12 @@ use gam_geometry::RiemannianManifold;
 use gam_geometry::constant_curvature::{ConstantCurvature, distance_kappa_jet};
 use gam_linalg::faer_ndarray::rrqr_nullspace_basis;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, symmetrize};
-use gam_problem::Gauge;
+use gam_problem::{Gauge, PsiDerivative, PsiDerivativeMatrices};
 
 use super::{
-    BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivativeBundle,
-    BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult, CenterStrategy,
-    ConstructiveQuadratic, PenaltyCandidate, PenaltySource, filter_penalty_candidates,
-    realized_center_strategy, select_centers_by_strategy,
+    BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivatives, CenterStrategy,
+    ConstructiveQuadratic, DesignPsiDerivatives, PenaltyCandidate, PenaltySource,
+    filter_penalty_candidates, realized_center_strategy, select_centers_by_strategy,
 };
 
 /// The coefficients of a constant-curvature smooth.
@@ -487,20 +486,20 @@ pub fn build_constant_curvature_basis_psi_derivatives(
 pub fn build_constant_curvature_basis_kappa_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &ConstantCurvatureBasisSpec,
-) -> Result<BasisPsiDerivativeBundle, BasisError> {
+) -> Result<BasisPsiDerivatives, BasisError> {
     let jets = build_constant_curvature_basis_psi_derivatives(data, spec)?;
-    Ok(BasisPsiDerivativeBundle {
-        first: BasisPsiDerivativeResult {
-            design_derivative: jets.design_kappa,
-            penalties_derivative: vec![jets.penalty_kappa.into()],
-            implicit_operator: None,
-        },
-        second: BasisPsiSecondDerivativeResult {
-            designsecond_derivative: jets.design_kappa2,
-            penaltiessecond_derivative: vec![jets.penalty_kappa2.into()],
-            implicit_operator: None,
-        },
-        implicit_operator: None,
+    let (rows, columns) = jets.design_kappa.dim();
+    let matrices = [
+        (PsiDerivative::First(0), jets.design_kappa),
+        (PsiDerivative::Second(0, 0), jets.design_kappa2),
+    ];
+    let matrices = PsiDerivativeMatrices::new(rows, columns, matrices)?;
+    Ok(BasisPsiDerivatives {
+        design: DesignPsiDerivatives::Matrices(matrices),
+        penalties: vec![
+            [jets.penalty_kappa, jets.penalty_kappa2].map(|penalty| vec![penalty.into()]),
+        ],
+        mixed_penalties: None,
     })
 }
 

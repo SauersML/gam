@@ -193,161 +193,64 @@ pub(crate) fn build_matern_basis_seeded(
     })
 }
 
-pub(crate) fn build_matern_design_psi_derivatives(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    z_opt: Option<&Array2<f64>>,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<ImplicitDesignPsiDerivative, BasisError> {
-    build_design_psi_derivatives(
-        data,
-        centers,
-        aniso_log_scales,
-        false,
-        z_opt.cloned(),
-        None,
-        usize::from(include_intercept),
-        &RadialScalarKind::Matern { length_scale, nu },
-        DesignKernelChart::IDENTITY,
-    )
-}
-
+/// The derivatives of a Matérn smooth in the logarithm of its inverse length scale, or `per_axis` in
+/// the `ψ_a` of each axis.
+///
+/// The `ψ_a` are not centered over the axes (gam#1376).
+/// `spatial_term_psi_to_length_scale_and_aniso` makes both the length scale `ℓ = exp(−mean(ψ))` and
+/// the contrasts `η_a = ψ_a − mean(ψ)` from the raw `ψ`. In the argument of the kernel the mean
+/// cancels:
+///
+/// x² = r²/ℓ² = Σ_a exp(2·(ψ_a − mean(ψ)))·exp(2·mean(ψ))·h_a² = Σ_a exp(2·ψ_a)·h_a².
+///
+/// So the derivative is `∂φ/∂ψ_a = q·s_a`. Moving all `ψ` together changes `ℓ`. The projection
+/// `I − 11ᵀ/d` would take that direction out of the gradient, and it would no longer be the slope of
+/// the criterion.
 pub fn build_matern_basis_log_kappa_derivatives(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
-) -> Result<BasisPsiDerivativeBundle, BasisError> {
-    let MaternGeometry {
-        length_scale,
-        centers,
-        aniso,
-        transform: z_opt,
-        ..
-    } = matern_geometry(data, spec, AnisoSeedMode::AutoSeedFromGeometry)?;
+    per_axis: bool,
+) -> Result<BasisPsiDerivatives, BasisError> {
+    let seed = if per_axis { AnisoSeedMode::Literal } else { AnisoSeedMode::AutoSeedFromGeometry };
+    let MaternGeometry { length_scale, centers, aniso, transform, .. } =
+        matern_geometry(data, spec, seed)?;
     let aniso = aniso.as_deref();
-    let design_operator = build_matern_design_psi_derivatives(
-        data,
-        centers.view(),
-        length_scale,
-        spec.nu,
-        spec.include_intercept,
-        z_opt.as_ref(),
-        aniso,
-    )?;
-    let (penalties_derivative, penaltiessecond_derivative) =
-        MaternOperators::new(
-            centers.view(),
-            length_scale,
-            spec.nu,
-            spec.include_intercept,
-            z_opt.as_ref(),
-            aniso,
-        )?
-        .scale_derivatives()?;
-
-    Ok(BasisPsiDerivativeBundle::operator_backed(
-        design_operator,
-        penalties_derivative,
-        penaltiessecond_derivative,
-    ))
-}
-
-/// The derivatives of the design in the log scale `psi_a` of each axis. These are the raw scales,
-/// so moving all of them together is one of the directions. A Matérn kernel has no other factor
-/// that depends on them.
-pub(crate) fn build_matern_design_psi_aniso_derivatives(
-    data: ArrayView2<'_, f64>,
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    eta: &[f64],
-    include_intercept: bool,
-    z_opt: Option<&Array2<f64>>,
-) -> Result<AnisoBasisPsiDerivatives, BasisError> {
-    build_aniso_design_psi_derivatives(
-        data,
-        centers,
-        eta,
-        z_opt.cloned(),
-        None,
-        usize::from(include_intercept),
-        &RadialScalarKind::Matern { length_scale, nu },
-        DesignKernelChart::IDENTITY,
-    )
-}
-
-/// Build per-axis ψ_a derivatives for anisotropic Matérn terms, including
-/// both design-matrix and penalty derivatives.
-///
-/// For each axis a (0..d), produces exact first and second derivatives.
-pub fn build_matern_basis_log_kappa_aniso_derivatives(
-    data: ArrayView2<'_, f64>,
-    spec: &MaternBasisSpec,
-) -> Result<AnisoBasisPsiDerivatives, BasisError> {
-    if spec.aniso_log_scales.is_none() {
-        return Err(BasisError::InvalidInput(
-            "aniso derivatives require aniso_log_scales to be set".to_string(),
-        ));
-    }
-    let dim = data.ncols();
-
-    let MaternGeometry {
-        length_scale,
-        centers,
-        aniso,
-        transform: z_opt,
-        ..
-    } = matern_geometry(data, spec, AnisoSeedMode::Literal)?;
-    let eta = aniso.as_deref().ok_or_else(|| {
-        BasisError::InvalidInput(
-            "aniso derivatives require resolved aniso_log_scales from the value build".to_string(),
-        )
-    })?;
-    if eta.len() != dim {
+    if per_axis && aniso.map(<[f64]>::len) != Some(data.ncols()) {
         crate::bail_dim_basis!(
-            "resolved aniso_log_scales length {} != data dimension {dim}",
-            eta.len()
+            "derivatives in the scale of each axis need one for each of the {} axes, not {aniso:?}",
+            data.ncols()
         );
     }
-
-    let mut result = build_matern_design_psi_aniso_derivatives(
+    let design = build_design_psi_derivatives(
         data,
         centers.view(),
-        length_scale,
-        spec.nu,
-        eta,
-        spec.include_intercept,
-        z_opt.as_ref(),
+        aniso,
+        per_axis,
+        transform.clone(),
+        None,
+        usize::from(spec.include_intercept),
+        &RadialScalarKind::Matern { length_scale, nu: spec.nu },
+        DesignKernelChart::IDENTITY,
     )?;
-
-    let (per_axis, cross_pairs, cross_provider) = MaternOperators::new(
+    let operators = MaternOperators::new(
         centers.view(),
         length_scale,
         spec.nu,
         spec.include_intercept,
-        z_opt.as_ref(),
-        Some(eta),
-    )?
-    .axis_derivatives()?;
-    (result.penalties_first, result.penalties_second_diag) = per_axis.into_iter().unzip();
-    result.penalties_cross_pairs = cross_pairs;
-    result.penalties_cross_provider = Some(cross_provider);
-
-    // The derivatives in `psi_a` are not centered over the axes (gam#1376).
-    //
-    // `spatial_term_psi_to_length_scale_and_aniso` makes both the length scale
-    // `ℓ = exp(−mean(psi))` and the contrasts `eta_a = psi_a − mean(psi)` from the raw `psi`. In
-    // the argument of the kernel the mean cancels:
-    //
-    // x² = r²/ℓ² = Σ_a exp(2·(psi_a − mean(psi)))·exp(2·mean(psi))·h_a² = Σ_a exp(2·psi_a)·h_a².
-    //
-    // So the derivative is `∂φ/∂psi_a = q·s_a`, which the builders give. Moving all `psi` together
-    // changes `ℓ`. The projection `I − 11ᵀ/d` would take that direction out of the gradient, and it
-    // would no longer be the slope of the criterion.
-
-    Ok(result)
+        transform.as_ref(),
+        aniso,
+    )?;
+    let (penalties, mixed_penalties) = if per_axis {
+        let (penalties, mixed) = operators.axis_derivatives()?;
+        (penalties, Some(mixed))
+    } else {
+        (vec![operators.scale_derivatives()?], None)
+    };
+    Ok(BasisPsiDerivatives {
+        design: DesignPsiDerivatives::Scales(design),
+        penalties,
+        mixed_penalties,
+    })
 }
 
 /// The centers without those that the kernel can't tell apart on `data` (#755).
@@ -475,23 +378,17 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
         a.iter().fold(0.0_f64, |m, &v| m.max(v.abs()))
     }
 
-    /// ν = 1/2 keeps only the mass operator (#707), so the non-double-penalty
-    /// κ-derivative bundle must carry exactly the forward active blocks — not the
-    /// canonical tension/stiffness blocks the forward build never has, which the
-    /// positional `penalty_start + j` numbering downstream would attach to other
-    /// penalties — and the surviving block must be the derivative of the forward
-    /// penalty.
+    /// ν = 1/2 keeps the mass operator alone (#707), so there is one derivative and it is that of
+    /// the one penalty. With derivatives of tension and stiffness as well, a caller would give them
+    /// to other penalties.
     #[test]
     fn rough_matern_log_kappa_derivatives_align_with_forward_penalties() {
         let centers = centers_1d();
         let log_kappa: f64 = 0.4;
-        let bundle = build_matern_basis_log_kappa_derivatives(
-            centers.view(),
-            &rough_spec(&centers, log_kappa),
-        )
-        .expect("ν = 1/2 κ-derivative bundle");
-        let first = bundle.first.penalties_derivative;
-        let second = bundle.second.penaltiessecond_derivative;
+        let spec = rough_spec(&centers, log_kappa);
+        let mut moved = build_matern_basis_log_kappa_derivatives(centers.view(), &spec, false)
+            .expect("ν = 1/2 κ-derivatives");
+        let [first, second] = moved.penalties.remove(0);
         let center = forward_penalties(&centers, log_kappa);
         assert_eq!(center.len(), 1, "ν = 1/2 keeps the mass operator alone");
         assert_eq!(
@@ -538,10 +435,13 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             },
             ..rough_spec(&centers, 0.0)
         };
-        let operator = build_matern_basis_log_kappa_derivatives(data.view(), &spec)
-            .expect("Matérn κ-derivative bundle")
-            .implicit_operator
-            .expect("design derivative operator");
+        let DesignPsiDerivatives::Scales(operator) =
+            build_matern_basis_log_kappa_derivatives(data.view(), &spec, false)
+                .expect("Matérn κ-derivatives")
+                .design
+        else {
+            panic!("a radial kernel has its derivatives as an operator");
+        };
         let first = operator.matrix(PsiDerivative::First(0)).expect("first derivative");
         let second = operator
             .matrix(PsiDerivative::Second(0, 0))
@@ -577,18 +477,18 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
         for eta in [[80.0_f64, 0.0, 0.0], [80.0, -80.0, 0.0]] {
             let mean = eta.iter().sum::<f64>() / 3.0;
             let data = Array2::from_shape_fn((1, 3), |(_, a)| steps[a] * (mean - eta[a]).exp());
-            let operator = build_matern_design_psi_aniso_derivatives(
+            let operator = build_design_psi_derivatives(
                 data.view(),
                 centers.view(),
-                1.0,
-                MaternNu::ThreeHalves,
-                &eta,
-                false,
+                Some(&eta),
+                true,
                 None,
+                None,
+                0,
+                &RadialScalarKind::Matern { length_scale: 1.0, nu: MaternNu::ThreeHalves },
+                DesignKernelChart::IDENTITY,
             )
-            .expect("Matérn axis derivatives")
-            .implicit_operator
-            .expect("design derivative operator");
+            .expect("Matérn axis derivatives");
             for a in 0..3 {
                 // The kernel is (1 + x) e^{-x} with x² = 3 Σ_a s_a and ∂s_a/∂ψ_a = 2 s_a.
                 let first = -3.0 * steps[a].powi(2) * decay;

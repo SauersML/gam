@@ -78,7 +78,7 @@ mod n_block_realization_refusal_2953_tests {
             },
             &joint_setup,
             true,
-            Some(signals.clone()),
+            signals.clone(),
             |_, _, _, provenance| match provenance {
                 SpatialFitProvenance::Certified { mode, .. } => Ok(mode),
                 SpatialFitProvenance::NoOuterOptimization => panic!("the length scales are searched"),

@@ -429,6 +429,130 @@ mod spatial_search_tests {
         }
     }
 
+    /// `f′(0)` from values at two steps to each side.
+    fn slope(at: impl Fn(f64) -> Array2<f64>) -> Array2<f64> {
+        let h = 3e-3;
+        (at(h) - at(-h)) * (2.0 / (3.0 * h)) - (at(2.0 * h) - at(-2.0 * h)) / (12.0 * h)
+    }
+
+    /// `surface` gives up to `curve`, and `volume` to both, what they share. So all three move with
+    /// the length scale of `curve`. At every trial the search has the design that a fit at its
+    /// length scales is built from, and the derivatives are those of this design and of its
+    /// criterion (#4657).
+    #[test]
+    fn a_smooth_follows_the_length_scale_of_one_it_contains_4657() {
+        let (data, y) = wave();
+        let smooths = vec![
+            smooth("volume", matern(&[0, 1, 2], 10, 0.9)),
+            smooth("curve", matern(&[0], 6, 0.5)),
+            smooth("surface", matern(&[0, 1], 9, 0.7)),
+        ];
+        let start = Search::of(&data, &model(vec![], smooths));
+        let owners = |search: &Search<'_>, term: usize| {
+            let gauge = search.cache.design().smooth.terms[term].collection_gauge.clone();
+            gauge.map_or(0, |gauge| gauge.chart.owner_terms.len())
+        };
+        assert_eq!([owners(&start, 0), owners(&start, 1), owners(&start, 2)], [2, 0, 1]);
+        let first_psi = start.rho_dim;
+        let axes = start.theta.len() - first_psi;
+        assert!(axes >= 3, "each smooth has a length scale");
+        let away = Array1::from_shape_fn(axes, |axis| 0.12 - 0.09 * axis as f64);
+        let theta = {
+            let mut theta = start.theta.clone();
+            theta.slice_mut(s![first_psi..]).scaled_add(1.0, &away);
+            theta
+        };
+        let search = std::cell::RefCell::new(start);
+        let moved = |axis: usize, step: f64| {
+            let mut theta = theta.clone();
+            theta[first_psi + axis] += step;
+            theta
+        };
+        let design_at = |axis: usize, step: f64| {
+            let mut search = search.borrow_mut();
+            search.cache.ensure_theta(&moved(axis, step)).expect("the length scales");
+            search.cache.design().design.to_dense()
+        };
+        let derivative_at = |axis: usize, step: f64, one: usize, other: Option<usize>| {
+            let design = design_at(axis, step);
+            let search = search.borrow();
+            let cache = &search.cache;
+            let (designs, _) = collection_motion(
+                search.data,
+                cache.spec(),
+                cache.design(),
+                &cache.spatial_terms,
+            )
+            .expect("derivatives")
+            .expect("every smooth has them");
+            let (first, mut out) = (&designs[one], Array2::zeros(design.dim()));
+            let which = match other {
+                None => PsiDerivative::First(first.axis),
+                Some(other) => {
+                    assert_eq!(first.group, designs[other].group, "one follows the other");
+                    PsiDerivative::Second(first.axis, designs[other].axis)
+                }
+            };
+            let columns = first.operator.row_chunk(which, 0..design.nrows()).expect("rows");
+            out.slice_mut(s![.., first.columns.clone()]).assign(&columns);
+            out
+        };
+
+        let searched = design_at(0, 0.0);
+        let rebuilt = build_term_collection_design(data.view(), search.borrow().cache.spec());
+        let rebuilt = rebuilt.expect("the design at these length scales").design.to_dense();
+        assert_near("the design of the trial", &searched, &rebuilt, 1e-10);
+        for one in 0..axes {
+            let first = derivative_at(0, 0.0, one, None);
+            assert_near("a first derivative", &first, &slope(|h| design_at(one, h)), 1e-6);
+            for other in 0..axes {
+                let second = derivative_at(0, 0.0, one, Some(other));
+                let exact = slope(|h| derivative_at(other, h, one, None));
+                assert_near("a second derivative", &second, &exact, 1e-6);
+            }
+        }
+
+        let (weights, gaussian) = (Array1::ones(y.len()), LikelihoodSpec::gaussian_identity());
+        let outer_at = |axis: usize, step: f64| {
+            let mut search = search.borrow_mut();
+            let mut evaluator = evaluator(&gaussian, &y, &weights, &search.design);
+            search.at(&moved(axis, step), &mut evaluator, OuterEvalOrder::ValueGradientHessian)
+        };
+        let (_, gradient, hessian) = outer_at(0, 0.0);
+        let hessian = hessian.expect("a Hessian was asked for");
+        for axis in 0..axes {
+            let value = slope(|h| Array2::from_elem((1, 1), outer_at(axis, h).0))[[0, 0]];
+            let gap = (gradient[first_psi + axis] - value).abs();
+            assert!(gap <= 1e-6 * (1.0 + largest(&gradient)), "the gradient is off by {gap:e}");
+            let row = slope(|h| outer_at(axis, h).1.insert_axis(Axis(0)));
+            let gap = largest(&(&hessian.row(first_psi + axis) - &row.row(0)));
+            assert!(gap <= 1e-5 * (1.0 + largest(&hessian)), "the Hessian is off by {gap:e}");
+        }
+    }
+
+    /// A trial that is refused at the second smooth has already moved the first. The next one
+    /// starts from that and still has its own design (#4657).
+    #[test]
+    fn a_refused_trial_leaves_no_trace_in_the_next_4657() {
+        let (data, _) = wave();
+        let smooths = vec![
+            smooth("curve", matern(&[0], 6, 0.5)),
+            smooth("surface", matern(&[0, 1], 9, 0.7)),
+        ];
+        let mut search = Search::of(&data, &model(vec![], smooths));
+        let theta = search.theta.clone();
+        search.cache.ensure_theta(&theta).expect("the length scales");
+        let before = search.cache.design().design.to_dense();
+        let mut refused = theta.clone();
+        refused[search.rho_dim] += 0.4;
+        let last = refused.len() - 1;
+        refused[last] = f64::NAN;
+        assert!(search.cache.ensure_theta(&refused).is_err(), "there is no such length scale");
+        assert!(search.cache.ensure_theta(&refused).is_err(), "nor on a second try");
+        search.cache.ensure_theta(&theta).expect("the length scales");
+        assert_near("the design", &search.cache.design().design.to_dense(), &before, 1e-10);
+    }
+
     /// The strengths a search starts from lie in the range its caller derived: a number outside
     /// goes to the nearer end, and one that isn't finite to the middle (#2902).
     #[test]

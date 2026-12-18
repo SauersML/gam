@@ -1,449 +1,246 @@
-fn try_build_spatial_term_log_kappa_derivative(
+/// How the penalties of one smooth move with its own coordinates: the logarithm `ψ` of its inverse
+/// length scale, the `ψ_a` of each of its axes, or its curvature `κ`. The curvature is a coordinate
+/// itself, so `κ = 0` lies inside its range (#944).
+pub(crate) struct MovingPenalties {
+    /// Their places among those of the design.
+    pub(crate) places: Range<usize>,
+    /// The columns of the smooth in the design.
+    pub(crate) columns: Range<usize>,
+    /// The first and the second derivatives of each penalty in every coordinate.
+    pub(crate) derivatives: Vec<[Vec<PenaltyPsiDerivative>; 2]>,
+    /// The mixed ones in two coordinates.
+    pub(crate) mixed: Option<MixedPenaltyDerivatives>,
+}
+
+/// The columns of a radial smooth in the units its kernel is built in, and `length` brought into
+/// them.
+fn kernel_units(
+    data: ArrayView2<'_, f64>,
+    feature_cols: &[usize],
+    input_scale: Option<gam_terms::IsotropicScale>,
+    length: Option<&mut gam_terms::basis::MaternLengthScale>,
+) -> Result<Array2<f64>, EstimationError> {
+    let mut x = select_columns(data, feature_cols)?;
+    if let Some(scale) = input_scale {
+        scale.standardize(&mut x);
+        if let Some(length) = length
+            && let Some(value) = length.resolved()
+        {
+            let value = scale.to_standardized_units(gam_terms::OriginalUnits::new(value));
+            length.set_resolved(value.standardized_value());
+        }
+    }
+    Ok(x)
+}
+
+/// How the kernel of one smooth moves, in the chart its coefficients were fitted in: the
+/// derivatives of its columns before the collection takes anything out of them, and those of each
+/// penalty it has in the design. `None` for a smooth that the outer search does not move, or whose
+/// derivatives don't fit its columns and penalties.
+fn kernel_motion(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,
     design: &TermCollectionDesign,
     term_idx: usize,
-) -> Result<
-    Option<(
-        Range<usize>,
-        usize,
-        Array2<f64>,
-        Array2<f64>,
-        Vec<gam_terms::basis::PenaltyPsiDerivative>,
-        Vec<gam_terms::basis::PenaltyPsiDerivative>,
-        Option<std::sync::Arc<gam_terms::basis::ImplicitDesignPsiDerivative>>,
-    )>,
-    EstimationError,
-> {
-    let Some(smooth_term) = design.smooth.terms.get(term_idx) else {
+) -> Result<Option<BasisPsiDerivatives>, EstimationError> {
+    let (Some(smooth), Some(term)) =
+        (design.smooth.terms.get(term_idx), resolvedspec.smooth_terms.get(term_idx))
+    else {
         return Ok(None);
     };
-    let Some(termspec) = resolvedspec.smooth_terms.get(term_idx) else {
-        return Ok(None);
-    };
-
-    let derivative_bundle = match &termspec.basis {
-        SmoothBasisSpec::ThinPlate { .. } | SmoothBasisSpec::Sphere { .. } => return Ok(None),
-        // Constant-curvature smooths expose κ as one signed, design-moving
-        // outer ψ-coordinate (#944 stage 3 final wiring). Unlike the Matérn
-        // and Duchon kernels — whose ψ-coordinate is `log κ = −log ℓ` — the
-        // constant-curvature ψ-coordinate is the **raw curvature κ itself**, so
-        // κ = 0 stays an interior point of the `S^d ← ℝ^d → H^d` family. The
-        // bundle therefore carries `∂·/∂κ` / `∂²·/∂κ²` directly, and the chart
-        // coordinates are consumed verbatim (no input standardization — the
-        // gauge `1 + κ‖x‖²` defines what κ means; see the basis builder).
+    let per_axis = spatial_term_uses_per_axis_psi(resolvedspec, term_idx);
+    let mut derivatives = match &term.basis {
+        // `1 + κ‖x‖²` defines what `κ` means, so the coordinates are not standardized.
         SmoothBasisSpec::ConstantCurvature { feature_cols, spec } => {
-            let x = select_columns(data, feature_cols).map_err(EstimationError::from)?;
-            build_constant_curvature_basis_kappa_derivatives(x.view(), spec)
-                .map_err(EstimationError::from)?
+            let x = select_columns(data, feature_cols)?;
+            build_constant_curvature_basis_kappa_derivatives(x.view(), spec)?
         }
-        SmoothBasisSpec::Matern {
-            feature_cols,
-            spec,
-            input_scale,
-        } => {
-            let mut x = select_columns(data, feature_cols).map_err(EstimationError::from)?;
-            let mut spec_local = spec.clone();
-            if let Some(scale) = input_scale {
-                scale.standardize(&mut x);
-                let length_scale = spec.length_scale.resolved().ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "Matérn Auto length_scale reached derivative construction unresolved"
-                            .to_string(),
-                    )
-                })?;
-                spec_local.length_scale.set_resolved(
-                    scale
-                        .to_standardized_units(gam_terms::OriginalUnits::new(length_scale))
-                        .standardized_value(),
-                );
-            }
-            // The jet is built in the FITTED coefficient chart. The incremental
-            // realizer hands this builder a spec whose identifiability the freeze
-            // wrote in the TERM-LOCAL chart `z_local` (gam#2760, #3001) so that a design
-            // REBUILD can apply the collection gauge's fixed `T0` itself; the
-            // design the criterion is built on lives in the composition
-            // `z_local · T0` the realized term's metadata records. Built on
-            // `z_local`, the jet has the fitted WIDTH whenever `T0` is square
-            // (the Residualize arm), so nothing declines and the ψ-gradient is
-            // silently wrong: measured on the #1379 seed-3 fixture, the same θ
-            // and the same cost (−138.0325036) gave ∂V/∂ψ = −2.949e4 here
-            // against +0.2253 from the composed chart (central differences
-            // +0.2249), and the line search walked uphill for 50 attempts. The
-            // Duchon arm below already replays its chart from metadata.
-            if let BasisMetadata::Matern {
-                identifiability_transform: Some(transform),
-                ..
-            } = &smooth_term.metadata
+        SmoothBasisSpec::Matern { feature_cols, spec, input_scale } => {
+            let mut spec = spec.clone();
+            let x = kernel_units(data, feature_cols, *input_scale, Some(&mut spec.length_scale))?;
+            // The spec's transform is that of the smooth alone (gam#2760, #3001), so that a build
+            // of the design can put it into the collection. The fitted coefficients live in the
+            // composition of both, which the metadata has. Where both are equally wide, nothing
+            // else notices the difference: a slope of −2.9e4 where +0.225 was right, and a line
+            // search that walked uphill for 50 attempts (#1379).
+            if let BasisMetadata::Matern { identifiability_transform: Some(transform), .. } =
+                &smooth.metadata
             {
-                spec_local.identifiability = MaternIdentifiability::FrozenTransform {
-                    transform: transform.clone(),
-                };
+                spec.identifiability =
+                    MaternIdentifiability::FrozenTransform { transform: transform.clone() };
             }
-            build_matern_basis_log_kappa_derivatives(x.view(), &spec_local)
-                .map_err(EstimationError::from)?
+            build_matern_basis_log_kappa_derivatives(x.view(), &spec, per_axis)?
         }
-        SmoothBasisSpec::Duchon {
-            feature_cols,
-            spec,
-            input_scale,
-        } => {
-            let mut x = select_columns(data, feature_cols).map_err(EstimationError::from)?;
-            let mut spec_local = spec.clone();
-            if let Some(scale) = input_scale {
-                scale.standardize(&mut x);
-                // The scale keeps its provenance (auto vs fixed); only its resolved
-                // numeric value changes units.
-                spec_local.length_scale = spec.length_scale.map(|mut length| {
-                    if let Some(value) = length.resolved() {
-                        length.set_resolved(
-                            scale
-                                .to_standardized_units(gam_terms::OriginalUnits::new(value))
-                                .standardized_value(),
-                        );
-                    }
-                    length
-                });
-            }
+        SmoothBasisSpec::Duchon { feature_cols, spec, input_scale } => {
             let BasisMetadata::Duchon {
                 centers,
                 identifiability_transform,
                 radial_reparam,
+                aniso_log_scales,
                 ..
-            } = &smooth_term.metadata
+            } = &smooth.metadata
             else {
                 return Ok(None);
             };
-            // #1355: replay the frozen data-metric reparam into the derivative
-            // spec so the ψ-derivative arms assemble in the rotated radial basis.
-            if spec_local.radial_reparam.is_none() {
-                spec_local.radial_reparam = radial_reparam.clone();
+            let mut spec = spec.clone();
+            let x = kernel_units(data, feature_cols, *input_scale, spec.length_scale.as_mut())?;
+            // The radial basis is rotated as in the design (#1355), and the contrasts of the axes
+            // are the centered ones it was built with.
+            if spec.radial_reparam.is_none() {
+                spec.radial_reparam = radial_reparam.clone();
             }
-            gam_terms::basis::build_duchon_basis_log_kappa_derivatives(
+            if per_axis && let Some(contrasts) = aniso_log_scales {
+                spec.aniso_log_scales = Some(contrasts.clone());
+            }
+            build_duchon_basis_log_kappa_derivatives(
                 x.view(),
-                &spec_local,
+                &spec,
                 centers.view(),
                 identifiability_transform.as_ref(),
-            )
-            .map_err(EstimationError::from)?
+                per_axis,
+            )?
         }
-        SmoothBasisSpec::BSpline1D { .. }
-        | SmoothBasisSpec::TensorBSpline { .. }
-        | SmoothBasisSpec::ByVariable { .. }
-        | SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::Pca { .. } => {
-            return Ok(None);
-        }
+        _ => return Ok(None),
     };
-    let mut implicit_operator = derivative_bundle.implicit_operator;
-    let BasisPsiDerivativeResult {
-        design_derivative: mut local_x_psi,
-        penalties_derivative: local_s_psi,
-        implicit_operator: local_implicit_first_unused,
-    } = derivative_bundle.first;
-    let BasisPsiSecondDerivativeResult {
-        designsecond_derivative: mut local_x_psi_psi,
-        penaltiessecond_derivative: local_s_psi_psi,
-        implicit_operator: local_implicit_second_unused,
-    } = derivative_bundle.second;
-    assert!(local_implicit_first_unused.is_none());
-    assert!(local_implicit_second_unused.is_none());
-
-    // gam#2760: the collection owns a FIXED row-space constraint `C`, while
-    // its per-realization coefficient whitening is only a coordinate chart.
-    // Differentiate the statistical smooth in the current coefficient chart:
-    //
-    //     X_g(psi) = P_C X(psi) T_0,  P_C = I - C(C'C)^-C'
-    //
-    // rather than differentiating the arbitrary RRQR/eigenvectors that produce
-    // a fresh `T(psi)`.  Penalty jets already use the fixed `T_0` through the
-    // metadata transform; only the design jets need this left projection.
-    if let Some(gauge) = smooth_term.collection_gauge.as_ref() {
-        let projector = FixedRowSpaceProjector::from_constraint_block(
-            gauge.constraint_block.view(),
-        )
-        .map_err(EstimationError::from)?;
-        implicit_operator = match implicit_operator.take() {
-            Some(op) => Some(
-                op.with_fixed_row_space_projection(projector)
-                    .map_err(EstimationError::from)?,
-            ),
-            None => {
-                for dense in [&mut local_x_psi, &mut local_x_psi_psi] {
-                    projector
-                        .project_matrix_in_place(dense)
-                        .map_err(EstimationError::from)?;
-                }
-                None
-            }
+    // A Matérn smooth has derivatives for the penalty of every order, also for one that the design
+    // left out because it charges nothing there (#2750). The other builders leave it out as well.
+    if matches!(term.basis, SmoothBasisSpec::Matern { .. }) {
+        let kept: Vec<usize> =
+            smooth.active_penalties.iter().map(|penalty| penalty.info.original_index).collect();
+        let of_design = move |penalties: Vec<PenaltyPsiDerivative>| -> Vec<PenaltyPsiDerivative> {
+            let mut penalties: Vec<_> = penalties.into_iter().map(Some).collect();
+            kept.iter().filter_map(|&place| penalties.get_mut(place)?.take()).collect()
         };
-    }
-    let implicit_operator = implicit_operator.map(std::sync::Arc::new);
-
-    if let Some(ref op) = implicit_operator {
-        if op.p_out() != smooth_term.coeff_range.len() {
-            return Ok(None);
+        for penalties in derivatives.penalties.iter_mut().flatten() {
+            *penalties = of_design(std::mem::take(penalties));
         }
-    } else {
-        if local_x_psi.ncols() != smooth_term.coeff_range.len() {
-            return Ok(None);
-        }
-        if local_x_psi_psi.ncols() != smooth_term.coeff_range.len() {
-            return Ok(None);
-        }
+        derivatives.mixed_penalties = derivatives.mixed_penalties.map(|mixed| {
+            let mixed: MixedPenaltyDerivatives =
+                Arc::new(move |a: usize, b: usize| mixed(a, b).map(&of_design));
+            mixed
+        });
     }
-    let width = smooth_term.coeff_range.len();
-    if width == 0
-        || local_s_psi.is_empty()
-        || local_s_psi.len() != local_s_psi_psi.len()
-        || local_s_psi
-            .iter()
-            .chain(&local_s_psi_psi)
-            .any(|penalty| penalty.matrix.dim() != (width, width))
-    {
-        return Ok(None);
+    let (width, kept) = (smooth.coeff_range.len(), smooth.active_penalties.len());
+    let fits = width > 0
+        && kept > 0
+        && derivatives.design.ncols() == width
+        && derivatives.penalties.iter().flatten().all(|blocks| {
+            blocks.len() == kept && blocks.iter().all(|block| block.matrix.dim() == (width, width))
+        });
+    if !fits {
+        log::debug!(
+            "the derivatives of the smooth '{}' by its length scales do not fit its {width} \
+             columns and {kept} penalties in the design",
+            term.name
+        );
     }
-
-    let p_total = design.design.ncols();
-    let smooth_start = p_total.saturating_sub(design.smooth.total_smooth_cols());
-    let global_range = (smooth_start + smooth_term.coeff_range.start)
-        ..(smooth_start + smooth_term.coeff_range.end);
-
-    Ok(Some((
-        global_range,
-        p_total,
-        local_x_psi,
-        local_x_psi_psi,
-        local_s_psi,
-        local_s_psi_psi,
-        implicit_operator,
-    )))
+    Ok(fits.then_some(derivatives))
 }
 
+/// How a collection moves with the coordinates of its `spatial_terms`, smooth after smooth: the
+/// design with each coordinate, and the penalties of each smooth. `None` if one of the smooths has
+/// no derivatives: the search then has more coordinates than the criterion has slopes.
+pub(crate) fn collection_motion(
+    data: ArrayView2<'_, f64>,
+    resolvedspec: &TermCollectionSpec,
+    design: &TermCollectionDesign,
+    spatial_terms: &[usize],
+) -> Result<Option<(Vec<PsiDesign>, Vec<MovingPenalties>)>, EstimationError> {
+    let first_column = design.design.ncols() - design.smooth.total_smooth_cols();
+    let (mut smooths, mut penalties) = (Vec::new(), Vec::new());
+    for &term in spatial_terms {
+        let places =
+            design.smooth_term_penalty_range(term).map_err(EstimationError::InvalidInput)?;
+        let (Some(places), Some(motion)) =
+            (places, kernel_motion(data, resolvedspec, design, term)?)
+        else {
+            return Ok(None);
+        };
+        let axes = motion.penalties.len();
+        smooths.push(MovingSmooth { term, axes, derivatives: motion.design });
+        let columns = &design.smooth.terms[term].coeff_range;
+        penalties.push(MovingPenalties {
+            places,
+            columns: first_column + columns.start..first_column + columns.end,
+            derivatives: motion.penalties,
+            mixed: motion.mixed_penalties,
+        });
+    }
+    let designs = psi_designs(&resolvedspec.smooth_terms, &design.smooth, first_column, smooths)?;
+    Ok(Some((designs, penalties)))
+}
+
+/// The derivatives of a collection's design and penalties in each coordinate of `spatial_terms`:
+/// the part `ψ` of the outer `θ = (ρ, ψ)`.
 fn try_build_spatial_log_kappa_hyper_dirs(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,
     design: &TermCollectionDesign,
     spatial_terms: &[usize],
 ) -> Result<Option<Vec<DirectionalHyperParam>>, EstimationError> {
-    // Each spatial term contributes one continuous scale hyperparameter
-    //   psi = log(kappa) = -log(length_scale),
-    // while rho = log(lambda) still indexes the smoothing parameters of the
-    // three operator penalties. The joint outer vector is therefore
-    //   theta = (rho_0, ..., rho_{K-1}, psi_1, ..., psi_q)
-    // for q spatial terms participating in exact joint optimization.
-    let Some(info_list) =
-        try_build_spatial_log_kappa_derivativeinfo_list(data, resolvedspec, design, spatial_terms)?
+    use gam_solve::estimate::reml::{
+        HyperDesignDerivative, HyperPenaltyDerivative, PenaltyDerivativeComponent,
+    };
+    let Some((designs, penalties)) =
+        collection_motion(data, resolvedspec, design, spatial_terms)?
     else {
         return Ok(None);
     };
-    Ok(Some(spatial_log_kappa_hyper_dirs_frominfo_list(info_list)?))
-}
-
-fn spatial_log_kappa_hyper_dirs_frominfo_list(
-    info_list: Vec<SpatialPsiDerivative>,
-) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
-    use gam_problem::PsiDerivative;
-    use std::collections::HashMap;
-
-    let log_kappa_dim = info_list.len();
-    // Layout-only metadata (group_id per axis) is cheap to snapshot up front so
-    // the consumption loop below can MOVE the dense (n × p) derivative arrays
-    // out of each entry instead of cloning. At large scale (n≈3×10⁵, 16-axis
-    // CTN) the prior `.clone()` sites doubled peak working memory for the
-    // psi-derivative pass through several GiB.
-    let group_ids: Vec<Option<usize>> = info_list.iter().map(|e| e.aniso_group_id).collect();
-    let mut group_indices_map: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (idx, gid) in group_ids.iter().enumerate() {
-        if let Some(g) = gid {
-            group_indices_map.entry(*g).or_default().push(idx);
-        }
-    }
-
-    let mut hyper_dirs = Vec::with_capacity(log_kappa_dim);
-    for (i, info) in info_list.into_iter().enumerate() {
-        let SpatialPsiDerivative {
-            penalty_indices,
-            global_range,
-            total_p,
-            x_psi_local,
-            s_psi_components_local,
-            x_psi_psi_local,
-            s_psi_psi_components_local,
-            aniso_group_id,
-            aniso_cross_designs,
-            aniso_cross_penalty_provider,
-            implicit_operator,
-            implicit_axis,
-        } = info;
-
-        let mut xsecond = vec![None; log_kappa_dim];
-        // Diagonal second derivative (same axis).
-        xsecond[i] = Some(if let Some(ref op) = implicit_operator {
-            gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
-                op.clone(),
-                PsiDerivative::Second(implicit_axis, implicit_axis),
-                global_range.clone(),
-                total_p,
-            )
-        } else {
-            gam_solve::estimate::reml::HyperDesignDerivative::from_embedded(
-                x_psi_psi_local,
-                global_range.clone(),
-                total_p,
-            )
-        });
-        // Cross second derivatives for axes in the same aniso group.
-        if let Some(cross_designs) = aniso_cross_designs {
-            // Use the base index of this aniso group in the original info_list.
-            // Entries for the same group are contiguous: the first index in the
-            // group gives the base, and axis b is at base+b.
-            if let Some(gid) = aniso_group_id {
-                let base = group_indices_map
-                    .get(&gid)
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(i);
-                for (b_axis, cross_mat) in cross_designs.into_iter() {
-                    let j = base + b_axis;
-                    if j < log_kappa_dim {
-                        xsecond[j] = Some(if let Some(ref op) = implicit_operator {
-                            gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
-                                op.clone(),
-                                PsiDerivative::Second(implicit_axis, b_axis),
-                                global_range.clone(),
-                                total_p,
-                            )
-                        } else {
-                            gam_solve::estimate::reml::HyperDesignDerivative::from_embedded(
-                                cross_mat,
-                                global_range.clone(),
-                                total_p,
-                            )
-                        });
-                    }
-                }
-            }
-        }
-        let s_components = penalty_indices
-            .iter()
-            .copied()
-            .zip(s_psi_components_local.into_iter().map(|local| {
-                gam_solve::estimate::reml::HyperPenaltyDerivative::from_embedded(
-                    local,
-                    global_range.clone(),
-                    total_p,
-                )
-            }))
-            .collect::<Vec<_>>();
-        let s2_components = penalty_indices
-            .iter()
-            .copied()
-            .zip(s_psi_psi_components_local.into_iter().map(|local| {
-                gam_solve::estimate::reml::HyperPenaltyDerivative::from_embedded(
-                    local,
-                    global_range.clone(),
-                    total_p,
-                )
-            }))
-            .collect::<Vec<_>>();
-        let mut ssecond_components = vec![None; log_kappa_dim];
-        ssecond_components[i] = Some(s2_components);
-        let penaltysecond_component_provider =
-            if let (Some(provider), Some(gid)) = (aniso_cross_penalty_provider, aniso_group_id) {
-                let group_indices = group_indices_map.get(&gid).cloned().unwrap_or_default();
-                let axis_in_group =
-                    group_indices
-                        .iter()
-                        .position(|&idx| idx == i)
-                        .ok_or_else(|| {
-                            EstimationError::InvalidInput(format!(
-                                "missing spatial hyper axis {} in anisotropy group {}",
-                                i, gid
-                            ))
-                        })?;
-                let penalty_indices_inner = penalty_indices.clone();
-                let global_range_inner = global_range.clone();
-                let total_p_inner = total_p;
-                let group_indices_inner = group_indices;
-                Some(std::sync::Arc::new(
-                    move |j: usize| -> Result<
-                        Option<Vec<gam_solve::estimate::reml::PenaltyDerivativeComponent>>,
-                        EstimationError,
-                    > {
-                        let Some(other_axis_in_group) =
-                            group_indices_inner.iter().position(|&idx| idx == j)
-                        else {
-                            return Ok(None);
-                        };
-                        if other_axis_in_group == axis_in_group {
-                            return Ok(None);
-                        }
-                        let cross_pens = provider(other_axis_in_group)?;
-                        if cross_pens.is_empty() {
-                            return Ok(None);
-                        }
-                        Ok(Some(
-                        penalty_indices_inner
-                            .iter()
-                            .copied()
-                            .zip(cross_pens.into_iter().map(|local| {
-                                gam_solve::estimate::reml::HyperPenaltyDerivative::from_embedded(
-                                    local,
-                                    global_range_inner.clone(),
-                                    total_p_inner,
-                                )
-                            }))
-                            .map(|(penalty_index, matrix)| {
-                                gam_solve::estimate::reml::PenaltyDerivativeComponent {
-                                    penalty_index,
-                                    matrix,
-                                }
-                            })
-                            .collect(),
-                    ))
-                    },
-                )
-                    as std::sync::Arc<
-                        dyn Fn(
-                                usize,
-                            ) -> Result<
-                                Option<Vec<gam_solve::estimate::reml::PenaltyDerivativeComponent>>,
-                                EstimationError,
-                            > + Send
-                            + Sync
-                            + 'static,
-                    >)
-            } else {
-                None
-            };
-        // First derivative: use implicit operator when available to avoid
-        // storing dense (n x p) matrices for all D axes simultaneously.
-        let x_first_hyper = if let Some(ref op) = implicit_operator {
-            gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
-                op.clone(),
-                PsiDerivative::First(implicit_axis),
-                global_range.clone(),
-                total_p,
-            )
-        } else {
-            gam_solve::estimate::reml::HyperDesignDerivative::from_embedded(
-                x_psi_local,
-                global_range.clone(),
-                total_p,
-            )
+    let (width, coordinates) = (design.design.ncols(), designs.len());
+    let mut directions = Vec::with_capacity(coordinates);
+    for MovingPenalties { places, columns, derivatives, mixed } in penalties {
+        let moved = move |blocks: Vec<PenaltyPsiDerivative>| {
+            let embedded = blocks
+                .into_iter()
+                .map(|block| HyperPenaltyDerivative::from_embedded(block, columns.clone(), width));
+            places.clone().zip(embedded).collect::<Vec<_>>()
         };
-        let mut dir = DirectionalHyperParam::new_compact(
-            x_first_hyper,
-            s_components,
-            Some(xsecond),
-            Some(ssecond_components),
-        )?;
-        if let Some(provider) = penaltysecond_component_provider {
-            dir = dir.with_penaltysecond_component_provider(provider);
+        let (first_axis, axes) = (directions.len(), derivatives.len());
+        for (axis, [first, second]) in derivatives.into_iter().enumerate() {
+            let own = &designs[first_axis + axis];
+            let moved_design = |derivative: PsiDerivative| {
+                HyperDesignDerivative::from_operator(
+                    Arc::clone(&own.operator),
+                    derivative,
+                    own.axes,
+                    own.columns.clone(),
+                    width,
+                )
+            };
+            let with_design = |other: &PsiDesign| {
+                (other.group == own.group)
+                    .then(|| moved_design(PsiDerivative::Second(own.axis, other.axis)))
+            };
+            let mut penalties_second = vec![None; coordinates];
+            penalties_second[first_axis + axis] = Some(moved(second));
+            let mut direction = DirectionalHyperParam::new_compact(
+                moved_design(PsiDerivative::First(own.axis)),
+                moved(first),
+                Some(designs.iter().map(with_design).collect()),
+                Some(penalties_second),
+            )?;
+            if let Some(mixed) = mixed.clone() {
+                let moved = moved.clone();
+                let with_another = move |place: usize| -> Result<
+                    Option<Vec<PenaltyDerivativeComponent>>,
+                    EstimationError,
+                > {
+                    let other = (0..axes).find(|other| first_axis + other == place);
+                    let Some(other) = other.filter(|&other| other != axis) else {
+                        return Ok(None);
+                    };
+                    let blocks = mixed(axis.min(other), axis.max(other))?;
+                    let components = moved(blocks).into_iter().map(|(penalty_index, matrix)| {
+                        PenaltyDerivativeComponent { penalty_index, matrix }
+                    });
+                    Ok(Some(components.collect()))
+                };
+                direction = direction.with_penaltysecond_component_provider(Arc::new(with_another));
+            }
+            directions.push(direction);
         }
-        hyper_dirs.push(dir);
     }
-    Ok(hyper_dirs)
+    Ok(Some(directions))
 }
 
 /// Compute `dims_per_term` for a list of spatial term indices.

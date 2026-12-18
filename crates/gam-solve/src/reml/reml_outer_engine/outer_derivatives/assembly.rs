@@ -111,7 +111,7 @@ pub(crate) fn compute_outer_hessian(
         let whole = match factor {
             _ if !incl_logdet_h => return 0.0,
             Some((factor, cache)) => trace_drift_through_factor(drift, factor, cache),
-            None => drift.trace_logdet(hop),
+            None => hop.trace_logdet_drift(drift),
         };
         whole - free.map_or(0.0, |free| free.trace(drift))
     };

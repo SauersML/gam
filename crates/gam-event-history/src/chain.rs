@@ -722,9 +722,8 @@ impl<S: JetField> AtomTransition<S> {
     }
 }
 
-/// Whether no atom moves across a gap. A density carried unchanged keeps the factors of
-/// every node it was conditioned on; a model without atoms has nothing to keep them for,
-/// so it does not count as standing still.
+/// Whether no atom moves across a gap. A model without atoms has nothing that could, and
+/// doesn't count as standing still.
 pub(crate) fn stands_still<S: JetField>(transitions: &[AtomTransition<S>]) -> bool {
     !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0)
 }
@@ -1246,12 +1245,6 @@ impl<S: JetField> LogFactor<S> {
 
     pub fn shifted(&self, c: &S) -> Self {
         Self { marks: self.marks.clone(), constant: self.constant.add(c) }
-    }
-
-    pub fn joined(&self, other: &Self) -> Self {
-        let mut marks = self.marks.clone();
-        marks.extend(other.marks.iter().cloned());
-        Self { marks, constant: self.constant.add(&other.constant) }
     }
 
     /// This factor over the points `√2 F x` around any centre, with `x` over the

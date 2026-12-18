@@ -13,7 +13,6 @@ use crate::transformation_normal::CtnResponseChart;
 use crate::wiggle::{
     CentredWarp, WigglePenaltyMetadata, monotone_wiggle_basis_with_derivative_order,
     monotone_wiggle_nonnegative_system,
-    validate_monotone_wiggle_beta_nonnegative,
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_problem::types::{
@@ -1498,13 +1497,6 @@ impl SavedLinkWiggleRuntime {
 
     pub fn derivative_q0(&self, q0: &Array1<f64>) -> Result<Array1<f64>, FittedModelError> {
         self.validate_monotone_derivative(q0)
-    }
-}
-
-impl SavedBaselineTimeWiggleRuntime {
-    pub(crate) fn validate_global_monotonicity(&self) -> Result<(), FittedModelError> {
-        validate_monotone_wiggle_beta_nonnegative(&self.beta, "saved baseline-timewiggle")
-            .map_err(|reason| FittedModelError::PayloadCorrupt { reason })
     }
 }
 

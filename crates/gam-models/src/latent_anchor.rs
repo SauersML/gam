@@ -425,7 +425,8 @@ impl AnchorChart {
 }
 
 /// A global law's charts at the lattice points of `|q| < 8`, `|b| < 4`, each formed when
-/// a row first asks for a point in it (gam#2928).
+/// a row first asks for a point in it (gam#2928). Their tables come into being the same way,
+/// so a prediction of one row pays for the few charts it reads and not for the lattice.
 ///
 /// A search also tries points far outside the lattice, millions of them in a fit of
 /// 2,000 rows. Their charts have order five and only start the solve.
@@ -435,17 +436,17 @@ impl AnchorChart {
 /// whatever order (gam#2983).
 #[derive(Debug)]
 struct AnchorCharts {
-    /// The chart about `((i − 128)/16, (j − 64)/16)` at `i·SLOPE_CHARTS + j`.
-    charts: Vec<OnceLock<Option<Box<AnchorChart>>>>,
+    /// The chart about `((i − 128)/16, (j − 64)/16)` at `[i][j]`.
+    charts: Vec<OnceLock<Vec<OnceLock<Option<Box<AnchorChart>>>>>>,
     /// The far charts, by the hash of their centre.
-    far: Vec<RootSlot>,
+    far: OnceLock<Vec<RootSlot>>,
 }
 
 impl AnchorCharts {
     fn new() -> Self {
         Self {
-            charts: (0..INDEX_CHARTS * SLOPE_CHARTS).map(|_| OnceLock::new()).collect(),
-            far: empty_slots(FAR_CHART_SLOTS),
+            charts: (0..INDEX_CHARTS).map(|_| OnceLock::new()).collect(),
+            far: OnceLock::new(),
         }
     }
 
@@ -462,7 +463,8 @@ impl AnchorCharts {
         let centre = |x: f64| (x * FAR_CHARTS_PER_UNIT).round() / FAR_CHARTS_PER_UNIT + 0.0;
         let (q0, slope0) = (centre(q), centre(slope));
         let inputs = (q0.to_bits(), slope0.to_bits());
-        let entry = &self.far[index(inputs.0, inputs.1) as usize & (FAR_CHART_SLOTS - 1)];
+        let far = self.far.get_or_init(|| empty_slots(FAR_CHART_SLOTS));
+        let entry = &far[index(inputs.0, inputs.1) as usize & (FAR_CHART_SLOTS - 1)];
         let mut table = AnchorTaylor::constant(f64::NAN);
         let held = entry
             .read_root()
@@ -488,7 +490,9 @@ impl AnchorCharts {
         };
         let (i, q0) = nearest(q, INDEX_CHARTS)?;
         let (j, slope0) = nearest(slope, SLOPE_CHARTS)?;
-        self.charts[i * SLOPE_CHARTS + j]
+        let along_slope =
+            self.charts[i].get_or_init(|| (0..SLOPE_CHARTS).map(|_| OnceLock::new()).collect());
+        along_slope[j]
             .get_or_init(|| AnchorChart::about(q0, slope0, grid).map(Box::new))
             .as_ref()
             .map(|chart| (&**chart, q - q0, slope - slope0))

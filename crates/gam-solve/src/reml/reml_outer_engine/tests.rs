@@ -1191,7 +1191,7 @@ fn the_selected_inverse_gives_the_traces_of_block_roots() {
         let gram = gam_problem::penalty_coordinate::penalty_root_gram_diagonal(root.view());
         assert_eq!(gram.is_some(), diagonal);
         let end = start + root.ncols();
-        let expected = dense.trace_hinv_product(&embedded(h.nrows(), root, start));
+        let expected = dense.solve_multi(&embedded(h.nrows(), root, start)).diag().sum();
         assert_close(sparse.trace_logdet_block_root(root.view(), start, end), expected);
         let block = root.t().dot(root);
         assert_close(sparse.trace_logdet_block_local(&block, 1.7, start, end), 1.7 * expected);
@@ -1295,7 +1295,6 @@ fn a_dense_cholesky_factor_gives_the_numbers_of_the_spectrum_2612() {
     let spectral = DenseSpectralOperator::from_symmetric_with_mode(&h, mode).unwrap();
     let cholesky = factor_joint_hessian(&h, mode).unwrap();
     assert!(cholesky.as_exact_dense_spectral().is_none());
-    assert!(cholesky.logdet_traces_match_hinv_kernel());
     assert_eq!((cholesky.dim(), cholesky.active_rank()), (4, 4));
     assert_close(cholesky.logdet(), spectral.logdet());
     let rhs = array![1.0, 2.0, 3.0, 4.0];
@@ -1303,9 +1302,9 @@ fn a_dense_cholesky_factor_gives_the_numbers_of_the_spectrum_2612() {
         assert_close(found, expected);
     }
     let drift = banded(4, 2.0, 0.4, 0.7);
-    assert_close(cholesky.trace_hinv_product(&drift), spectral.trace_hinv_product(&drift));
+    assert_close(cholesky.trace_logdet_gradient(&drift), spectral.trace_logdet_gradient(&drift));
     let drift = DenseMatrixHyperOperator { matrix: drift };
-    assert_close(cholesky.trace_hinv_operator(&drift), spectral.trace_hinv_operator(&drift));
+    assert_close(cholesky.trace_logdet_operator(&drift), spectral.trace_logdet_operator(&drift));
 
     for (matrix, reason) in [
         (array![[2.0, 0.5], [0.1, 2.0]], "not symmetric"),
@@ -1435,7 +1434,7 @@ fn a_design_drift_is_the_matrix_written_out_2735() {
         n_axes,
     ));
     let derivative = |which: PsiDerivative| {
-        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), which, 1..4, p))
+        Arc::new(HyperDesignDerivative::from_operator(implicit.clone(), which, n_axes, 1..4, p))
     };
     let dense = Arc::new(HyperDesignDerivative::from(Array2::from_shape_fn((n, p), |(i, j)| {
         ((i + 2 * j) as f64 * 0.23).cos() - 0.05 * i as f64
@@ -2122,8 +2121,8 @@ fn a_constrained_log_determinant_does_not_depend_on_coefficient_units_4567() {
     let bar = graded_error + plain_error + f64::EPSILON * installed.logdet().abs();
     assert!(gap.abs() <= bar, "log|Λ| moved by {gap:.3e} beyond the units (bar {bar:.3e})");
     let penalty = &fixture.fit.penalties[0];
-    let graded_trace = installed.trace_hinv_product(&congruent(penalty, &units));
-    let plain_trace = plain_units.trace_hinv_product(penalty);
+    let graded_trace = installed.trace_logdet_gradient(&congruent(penalty, &units));
+    let plain_trace = plain_units.trace_logdet_gradient(penalty);
     assert!(
         (graded_trace - plain_trace).abs() <= bar * plain_trace,
         "tr(Λ⁻¹S₁) is {graded_trace:.16e} in the larger units and {plain_trace:.16e} in its own"

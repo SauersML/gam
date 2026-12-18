@@ -1,7 +1,6 @@
 //! Laws and joint-derivative entry points the survival marginal-slope tests share.
 
 use super::*;
-use crate::custom_family::{CustomFamilyBlockPsiDerivative, CustomFamilyHyperLayout};
 pub(crate) use crate::test_support::{gauss_hermite_probabilists, skewed_grid};
 use gam_math::jet_scalar::JetScalar;
 
@@ -18,22 +17,6 @@ pub(crate) fn skewed_latent_law(rows: usize) -> Arc<SurvivalLatentLaw> {
 }
 
 impl SurvivalMarginalSlopeFamily {
-    /// The ψ workspace at `states` over the design coordinates of `blocks` followed by the family's
-    /// own coordinates.
-    pub(crate) fn psi_workspace_at(
-        &self,
-        states: &[ParameterBlockState],
-        blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-    ) -> SurvivalMarginalSlopePsiWorkspace {
-        let mut values = vec![0.0; blocks.iter().map(Vec::len).sum()];
-        values.extend(&self.family_hyper.family_values);
-        let axes = (0..self.family_hyper.len()).collect();
-        let layout = CustomFamilyHyperLayout::new(blocks.to_vec(), axes, values.into())
-            .expect("ψ coordinates of the fixture");
-        SurvivalMarginalSlopePsiWorkspace::new(self.clone(), states.to_vec(), layout)
-            .expect("the layout is the family's own")
-    }
-
     /// `∇³ℓ[u]` of a flexible row at its primaries.
     pub(crate) fn flex_row_third(
         &self,

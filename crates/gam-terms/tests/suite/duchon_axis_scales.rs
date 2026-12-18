@@ -3,12 +3,12 @@
 
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_terms::basis::{
-    BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
+    BasisMetadata, CenterStrategy, DesignPsiDerivatives, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, FixedRowSpaceProjector, ImplicitDesignPsiDerivative,
     MaternLengthScale, OneDimensionalBoundary, PsiDerivative,
     PsiDerivative::{First, Second},
     SpatialIdentifiability, build_duchon_basis,
-    build_duchon_basis_log_kappa_aniso_derivatives, build_duchon_basis_within,
+    build_duchon_basis_log_kappa_derivatives, build_duchon_basis_within,
 };
 use ndarray::{Array1, Array2, Axis};
 
@@ -89,13 +89,16 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
         };
         let one = |axis: usize, h: f64| design(if axis == 0 { [h, 0.0] } else { [0.0, h] });
 
-        let operator = build_duchon_basis_log_kappa_aniso_derivatives(
+        let derivatives = build_duchon_basis_log_kappa_derivatives(
             data.view(),
             &spec,
             centers.view(),
             identifiability_transform.as_ref(),
+            true,
         );
-        let operator = operator.expect("derivatives").implicit_operator.expect("an operator");
+        let DesignPsiDerivatives::Scales(operator) = derivatives.expect("derivatives").design else {
+            panic!("{case}: a radial kernel has its derivatives as an operator");
+        };
         let projected = operator.clone().with_fixed_row_space_projection(projector.clone());
         let projected = projected.expect("a projected operator");
         for derivative in [First(0), First(1), Second(0, 0), Second(1, 1), Second(0, 1)] {

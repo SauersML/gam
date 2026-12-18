@@ -1680,9 +1680,9 @@ mod tests {
         let away = fit.beta[1].signum();
         let mut gradient = Array1::zeros(3);
         let mut nodes = Vec::new();
-        for level in -14..=14 {
+        for level in -14_i32..=14 {
             for effect in -14..=60 {
-                for scale in -14..=14 {
+                for scale in -14_i32..=14 {
                     let steps = [f64::from(level), away * f64::from(effect), f64::from(scale)];
                     let at = &fit.beta + &(&widths * &ndarray::arr1(&steps) * 0.5);
                     if let Some(log) = posterior.log_density(&at, &mut gradient) {

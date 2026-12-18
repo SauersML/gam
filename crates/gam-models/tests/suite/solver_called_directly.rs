@@ -70,12 +70,12 @@ fn a_fit_asked_of_the_solver_itself_is_the_formula_fit_784() {
             },
         )
         .expect("the solver fits the model");
-        (fit, take_rho_outer_audit().and_then(|audit| audit.quadrature_marginal))
+        (fit, take_rho_outer_audit().and_then(|audit| audit.skewness))
     };
     let (direct, correction) = solve(false);
     let correction = correction
         .expect("the solver corrects this model's criterion by itself")
-        .delta_b;
+        .value;
 
     // Closer to the formula fit than to a criterion that lacks the correction.
     let own = direct.reml_score().expect("a criterion");

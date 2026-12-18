@@ -168,7 +168,7 @@ fn try_exact_joint_spatial_length_scale_optimization(
     //  (`run_exact_joint_spatial_optimization`): the unified REML evaluator with
     //  ext_coords for joint [ρ, ψ] optimization, with analytic gradient +
     //  Hessian flowing through the
-    //  AnisoBasisPsiDerivatives / SpatialPsiDerivative → DirectionalHyperParam →
+    //  collection_motion → DirectionalHyperParam →
     //  HyperCoord pipeline for Newton/BFGS quadratic convergence. The only
     //  difference is the coordinate kind: anisotropic carries one ψ per axis per
     //  term, isotropic one log-κ per term. `outer_strategy` handles the
@@ -746,7 +746,7 @@ impl<'d> SpatialJointContext<'d> {
 /// unified evaluator returns cost + gradient + Hessian for the full
 /// θ = [ρ, ψ] vector. The ψ derivatives flow through:
 ///
-///   `AnisoBasisPsiDerivatives` / `SpatialPsiDerivative` → `DirectionalHyperParam`
+///   [`collection_motion`] → `DirectionalHyperParam`
 ///     → `build_tau_unified_objects` → `HyperCoord` ext_coords → unified evaluator
 ///
 /// This gives Newton/BFGS quadratic convergence on the length-scale /
@@ -1532,6 +1532,9 @@ struct FrozenTermCollectionIncrementalRealizer<'d> {
     /// to skip redundant canonical-penalty rebuilds and cache wipes when
     /// the outer BFGS loop probes the same ψ twice in a row.
     design_revision: u64,
+    /// The smooths rebuilt since the whole design was put together. A trial that is refused at a
+    /// later smooth leaves them here for the next one.
+    moved: Vec<usize>,
 }
 
 impl<'d> std::fmt::Debug for FrozenTermCollectionIncrementalRealizer<'d> {
@@ -1597,6 +1600,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             penalty_ranges,
             spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
+            moved: Vec::new(),
         })
     }
 
@@ -1612,7 +1616,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         &self.design
     }
 
-    /// Realize a new ψ on every named term.
+    /// Realize a new ψ on every named term, and on the smooths that gave up columns to one of them.
     ///
     /// Typed, not stringly (gam#2760): a trial ψ at which the collection's model
     /// cannot be realized is a DOMAIN WALL the outer search retreats from, while
@@ -1637,17 +1641,41 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             ));
         }
 
-        let mut any_changed = false;
         for (slot, &term_idx) in term_indices.iter().enumerate() {
-            any_changed |= self.apply_log_kappa_to_term(term_idx, log_kappa.term_slice(slot))?;
+            let before = self.spec.smooth_terms.get(term_idx).map(|term| term.basis.clone());
+            let had_geometry =
+                self.spatial_realization_geometry.get(term_idx).is_some_and(Option::is_some);
+            match self.apply_log_kappa_to_term(term_idx, log_kappa.term_slice(slot)) {
+                Ok(true) => self.moved.push(term_idx),
+                Ok(false) => {}
+                Err(error) => {
+                    // The design still has the old scale. If the spec had the new one, the next
+                    // request for this trial would find nothing to do and price the old design.
+                    if let (Some(term), Some(before)) =
+                        (self.spec.smooth_terms.get_mut(term_idx), before)
+                    {
+                        term.basis = before;
+                        if !had_geometry {
+                            self.spatial_realization_geometry[term_idx] = None;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
         }
 
-        if any_changed {
+        if !self.moved.is_empty() {
+            place_followers(&self.spec.smooth_terms, &mut self.design.smooth, &self.moved)
+                .map_err(|e| {
+                    let trial = format!("psi={:?}", log_kappa.as_array());
+                    collection_gauge_placement_error("a smooth beside it", &trial, e)
+                })?;
             self.refresh_full_design_operator()
                 .map_err(EstimationError::InvalidInput)?;
             rebuild_term_collection_auxiliary_state(&self.spec, &mut self.design)
                 .map_err(EstimationError::InvalidInput)?;
             self.design_revision = self.design_revision.wrapping_add(1);
+            self.moved.clear();
         }
         Ok(())
     }
@@ -2356,6 +2384,8 @@ impl<'d> ExactJointDesignCache<'d> {
             return Ok(());
         }
 
+        // A refusal can come after some smooths have moved, so then the design is at no `theta`.
+        self.current_theta = None;
         let t_ensure = std::time::Instant::now();
         let kappa_theta_len = self.rho_dim + self.log_kappa_dim;
         if theta.len() < kappa_theta_len {
@@ -2960,7 +2990,7 @@ pub fn optimize_spatial_length_scale_exact_joint_typed<
     kappa_options: &SpatialLengthScaleOptimizationOptions,
     joint_setup: &ExactJointHyperSetup,
     outer_hessian_available: bool,
-    walk_signals: Option<crate::exact_mode_branch::OuterWalkSignals>,
+    walk_signals: crate::exact_mode_branch::OuterWalkSignals,
     mut fit_fn: FitFn,
     mut exact_fn: ExactFn,
 ) -> Result<SpatialLengthScaleOptimizationResult<FitOut>, FitFailure>
@@ -3153,7 +3183,7 @@ where
         SearchClock::start(n_total, theta_dim, log_kappa_dim, state.cache.design_revision());
 
     use gam_problem::OuterEval;
-    use gam_solve::rho_optimizer::OuterEvalOrder;
+    use gam_solve::rho_optimizer::{OuterEvalOrder, OuterProblem};
 
     // Joint design width across blocks → the `p` reported to the outer solver's
     // operator-vs-dense Hessian crossover. `n_total` is the load-bearing
@@ -3183,8 +3213,7 @@ where
     // (#979). The search of one model above follows the exact curvature: 19 Gaussian Matérn fits took
     // 31 s with 826 evaluations, where gradients alone took 67 s with 4,493.
     .with_prefer_gradient_only(true);
-    let problem =
-        crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
+    let problem = walk_signals.subscribe(problem);
 
     // Helper: collect specs and designs from cache into owned Vecs for closure calls.
     fn collect_specs(cache: &ExactJointDesignCache<'_>) -> Vec<TermCollectionSpec> {
@@ -3194,7 +3223,7 @@ where
         cache.designs().into_iter().cloned().collect()
     }
 
-    let result = {
+    let search = |problem: OuterProblem, state: &mut NBlockExactJointState<'_, Mode>| {
         let evaluate = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
                         theta: &Array1<f64>,
                         order: OuterEvalOrder|
@@ -3264,7 +3293,7 @@ where
         };
 
         let obj = problem.build_objective_with_eval_order(
-            &mut state,
+            state,
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
                 evaluate(ctx, theta, OuterEvalOrder::Value).map(|(cost, ..)| cost)
             },
@@ -3276,11 +3305,9 @@ where
             |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
              theta: &Array1<f64>,
              order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            walk_signals.as_ref().map(|signals| {
-                signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
-                    ctx.terminal_mode = None;
-                })
-            }),
+            Some(walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
+                ctx.terminal_mode = None;
+            })),
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this
@@ -3314,12 +3341,41 @@ where
 
         // The outer search's verdict stays typed: a search whose every seed was
         // refused is not the same failure as one that started and stalled.
-        problem.run_certified(&mut obj, "n-block exact-joint spatial")?
-    }; // obj dropped here, releasing mutable borrow on state
+        problem.run_certified(&mut obj, "n-block exact-joint spatial")
+    };
+    let mut outcome = search(problem.clone(), &mut state);
+
+    // Whether that search ended with a certificate or not, its criterion was the whole posterior's
+    // only where the coefficients have one solution. The evaluator is asked for a second one there,
+    // and where it finds one the search goes on with the average over both.
+    if let Some(theta) = crate::custom_family::end_of_the_search(&outcome) {
+        let mut ask = || -> Result<(), EstimationError> {
+            state.ensure_theta(&theta)?;
+            walk_signals.search_has_ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mode = state.take_terminal_mode(&theta);
+            let ExactJointEvaluation { objective, mode, .. } = (*exact_fn_cell.borrow_mut())(
+                &theta,
+                &collect_specs(&state.cache),
+                &collect_designs(&state.cache),
+                gam_solve::estimate::reml::reml_outer_engine::EvalMode::ValueOnly,
+                mode,
+            )?;
+            state.install_terminal_mode(&theta, objective, mode);
+            Ok(())
+        };
+        match ask() {
+            Ok(()) if walk_signals.averages.load(std::sync::atomic::Ordering::Relaxed) => {
+                outcome = search(problem.with_initial_rho(theta), &mut state);
+            }
+            Ok(()) => {}
+            // A search that failed says why itself.
+            Err(refusal) => outcome = outcome.and(Err(refusal)),
+        }
+    }
 
     clock.stop(state.cache.design_revision());
 
-    let certified_outer = result;
+    let certified_outer = outcome?;
     let theta_star = certified_outer.rho().clone();
 
     // The returned theta and certificate belong to the certified optimum. No

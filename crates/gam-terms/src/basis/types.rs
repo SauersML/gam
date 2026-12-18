@@ -176,19 +176,19 @@ pub enum BSplineKnotPlacement {
     /// with even knots if the covariate is skewed. One with waves of one length needs even knots,
     /// because at quantiles its thin tail has too few.
     QuantileOrUniform,
-    /// The formula default, where nobody chose the number of knots (#3993). Each knot splits the
-    /// interval with the most distinct observed values, the leftmost of equals, at the coarsest
-    /// dyadic point that separates them. So the knots at `K` are among those at `K + 1`.
+    /// The formula default, where nobody chose the number of knots (#3993). Up to `root` of them they
+    /// are evenly spaced. That is the size a fit starts with, `None` before it has one. After that
+    /// every interval with at least two distinct observed values gets one more, at the coarsest dyadic
+    /// point that separates them, and the fullest intervals come first. So the knots at `K` are among
+    /// those at `K + 1`.
     ///
-    /// Where the data cover the range evenly, `2^j − 1` knots are the uniform grid. But one outlier
-    /// makes most of a range empty, and a uniform grid would spend its knots there and leave the
-    /// bulk coarse. An interval that holds one value is never split, because a knot there separates
-    /// nothing. `K` can reach `u − degree − 1` for `u` distinct values: `K + 1` intervals always
-    /// leave one that holds two.
-    ///
-    /// A thin tail gets its knots last. A smooth that bends there changes to [`Self::Uniform`] when
-    /// it grows, if fewer even knots do.
-    Fullest,
+    /// Where the data cover the range evenly, `2K + 1` knots are the uniform grid. But one outlier
+    /// makes most of a range empty, and a uniform grid would never reach the bulk. An interval that
+    /// holds one value is never split, because a knot there separates nothing. `K` can reach
+    /// `u − degree − 1` for `u` distinct values: `K + 1` intervals always leave one that holds two.
+    Refined {
+        root: Option<usize>,
+    },
 }
 
 /// A B-spline smooth of one covariate.
@@ -431,7 +431,7 @@ pub fn starting_num_centers(n: usize, d: usize, nullspace_dim: usize) -> usize {
 /// once.
 ///
 /// The old spline space lies in the new one, so the evidence of the two fits can be compared. Where
-/// the knots go is the matter of [`BSplineKnotPlacement::Fullest`].
+/// the knots go is the matter of [`BSplineKnotPlacement::Refined`].
 pub const fn refined_internal_knots(internal_knots: usize) -> usize {
     internal_knots.saturating_mul(2).saturating_add(1)
 }
@@ -1399,113 +1399,40 @@ pub struct CanonicalPenaltyBlock {
 }
 
 pub use gam_problem::PenaltyPsiDerivative;
+use gam_problem::{CustomFamilyPsiDerivativeOperator, PsiDerivativeMatrices};
 
-#[derive(Debug)]
-pub struct BasisPsiDerivativeResult {
-    pub design_derivative: Array2<f64>,
-    pub penalties_derivative: Vec<PenaltyPsiDerivative>,
-    /// Operator-backed design derivative for standalone first-derivative
-    /// callers. Bundled first+second callers receive the shared operator on
-    /// `BasisPsiDerivativeBundle` instead.
-    pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
+/// How a smooth moves with the coordinates in which an outer search moves its kernel: the logarithm
+/// `ψ` of its inverse length scale, the `ψ_a` of each axis, or the curvature `κ`.
+#[derive(Clone)]
+pub struct BasisPsiDerivatives {
+    pub design: DesignPsiDerivatives,
+    /// The first and the second derivatives of the penalties in each coordinate.
+    pub penalties: Vec<[Vec<PenaltyPsiDerivative>; 2]>,
+    /// The mixed derivatives of the penalties in two axes, if there are any.
+    pub mixed_penalties: Option<MixedPenaltyDerivatives>,
 }
 
-#[derive(Debug)]
-pub struct BasisPsiSecondDerivativeResult {
-    pub designsecond_derivative: Array2<f64>,
-    pub penaltiessecond_derivative: Vec<PenaltyPsiDerivative>,
-    /// Operator-backed design derivative for standalone second-derivative
-    /// callers. Bundled first+second callers receive the shared operator on
-    /// `BasisPsiDerivativeBundle` instead.
-    pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
+/// The derivatives of a smooth's columns in its own coordinates.
+#[derive(Clone)]
+pub enum DesignPsiDerivatives {
+    /// In the scales of a radial kernel, without a matrix.
+    Scales(ImplicitDesignPsiDerivative),
+    Matrices(PsiDerivativeMatrices),
 }
 
-#[derive(Debug)]
-pub struct BasisPsiDerivativeBundle {
-    pub first: BasisPsiDerivativeResult,
-    pub second: BasisPsiSecondDerivativeResult,
-    /// The derivatives of the design as one operator for both orders.
-    pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
-}
-
-impl BasisPsiDerivativeBundle {
-    /// A bundle whose design derivatives live in `design_operator` alone; its
-    /// dense matrices are empty.
-    pub(crate) fn operator_backed(
-        design_operator: ImplicitDesignPsiDerivative,
-        penalties_derivative: Vec<PenaltyPsiDerivative>,
-        penaltiessecond_derivative: Vec<PenaltyPsiDerivative>,
-    ) -> Self {
-        Self {
-            first: BasisPsiDerivativeResult {
-                design_derivative: Array2::zeros((0, 0)),
-                penalties_derivative,
-                implicit_operator: None,
-            },
-            second: BasisPsiSecondDerivativeResult {
-                designsecond_derivative: Array2::zeros((0, 0)),
-                penaltiessecond_derivative,
-                implicit_operator: None,
-            },
-            implicit_operator: Some(design_operator),
+impl DesignPsiDerivatives {
+    pub fn ncols(&self) -> usize {
+        match self {
+            Self::Scales(scales) => scales.p_out(),
+            Self::Matrices(matrices) => matrices.p_out(),
         }
     }
 }
 
-/// The derivatives of an anisotropic smooth by the `ψ_a = log κ_a` of its axes: `d` first ones, `d`
-/// second ones, and the mixed ones on demand.
-///
-/// A mixed one is `∂²φ/∂ψ_a∂ψ_b = t·s_a·s_b`, so `implicit_operator` keeps `t` and the `s_a` and
-/// not `d²` matrices. Without that operator at most one axis moves the design, and there is no
-/// mixed one.
-#[derive(Clone)]
-pub struct AnisoBasisPsiDerivatives {
-    /// `∂X/∂ψ_a`, one matrix per axis. Empty where only the operator has it.
-    pub design_first: Vec<Array2<f64>>,
-    /// `∂²X/∂ψ_a²`, one matrix per axis. Empty where only the operator has it.
-    pub design_second_diag: Vec<Array2<f64>>,
-    /// `∂S_m/∂ψ_a` for each axis and penalty.
-    pub penalties_first: Vec<Vec<PenaltyPsiDerivative>>,
-    /// `∂²S_m/∂ψ_a²` for each axis and penalty.
-    pub penalties_second_diag: Vec<Vec<PenaltyPsiDerivative>>,
-    /// The pairs `a < b` for which there is a mixed derivative of the penalties.
-    pub penalties_cross_pairs: Vec<(usize, usize)>,
-    /// Those derivatives, one pair at a time.
-    pub penalties_cross_provider: Option<AnisoPenaltyCrossProvider>,
-    /// The derivatives of the design as an operator, the mixed ones included.
-    pub implicit_operator: Option<ImplicitDesignPsiDerivative>,
-}
-
-#[derive(Clone)]
-pub struct AnisoPenaltyCrossProvider(
-    std::sync::Arc<
-        dyn Fn(usize, usize) -> Result<Vec<PenaltyPsiDerivative>, BasisError>
-            + Send
-            + Sync
-            + 'static,
-    >,
-);
-
-impl AnisoPenaltyCrossProvider {
-    pub(crate) fn new<F>(f: F) -> Self
-    where
-        F: Fn(usize, usize) -> Result<Vec<PenaltyPsiDerivative>, BasisError>
-            + Send
-            + Sync
-            + 'static,
-    {
-        Self(std::sync::Arc::new(f))
-    }
-
-    pub fn evaluate(
-        &self,
-        axis_a: usize,
-        axis_b: usize,
-    ) -> Result<Vec<PenaltyPsiDerivative>, BasisError> {
-        (self.0)(axis_a, axis_b)
-    }
-}
-
+/// `∂²S_m/∂ψ_a∂ψ_b` of every penalty for a pair of axes, computed when it is asked for.
+pub type MixedPenaltyDerivatives = std::sync::Arc<
+    dyn Fn(usize, usize) -> Result<Vec<PenaltyPsiDerivative>, BasisError> + Send + Sync,
+>;
 
 pub const SPATIAL_CENTER_CENTER_MAX_BYTES: usize = 512 * 1024 * 1024; // 512 MiB
 pub(crate) const DESIGN_CROSS_CHUNK_SIZE: usize = 1024;

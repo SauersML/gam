@@ -138,20 +138,49 @@ pub(crate) fn write_columns_csv<N: AsRef<str> + Sync>(
     })
 }
 
-/// [`write_columns_csv`] for predictions that are finite by definition: anything else is refused
-/// before a file exists.
+/// [`write_columns_csv`] for predictions, which are numbers: anything else is refused before a file
+/// exists.
 pub(crate) fn write_prediction_csv<N: AsRef<str> + Sync>(
     path: &Path,
     ids: Option<&IdColumn>,
     columns: &[(N, Vec<f64>)],
 ) -> CliResult<()> {
+    check_predictions(columns)?;
+    write_columns_csv(path, ids, columns)
+}
+
+/// Refuses a value that is not finite, except an infinite limit of an interval. Under a link like
+/// `1/mu` or `1/mu^2` the mean has no upper limit where the band of the predictor reaches zero.
+fn check_predictions<N: AsRef<str>>(columns: &[(N, Vec<f64>)]) -> CliResult<()> {
     for (name, values) in columns {
-        if let Some((row, value)) = values.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        let name = name.as_ref();
+        let limit = name.ends_with("_lower") || name.ends_with("_upper");
+        let refused = |value: f64| value.is_nan() || (value.is_infinite() && !limit);
+        if let Some((row, value)) = values.iter().enumerate().find(|(_, value)| refused(**value)) {
             return Err(CliError::internal(format!(
-                "non-finite prediction value in column '{}' at row {row}: {value}",
-                name.as_ref()
+                "non-finite prediction value in column '{name}' at row {row}: {value}"
             )));
         }
     }
-    write_columns_csv(path, ids, columns)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_limit_may_be_infinite_and_nothing_may_be_nan() {
+        for (name, value, accepted) in [
+            ("posterior_mean", 1.5, true),
+            ("posterior_mean", f64::INFINITY, false),
+            ("posterior_mean_standard_error", f64::INFINITY, false),
+            ("posterior_mean_upper", f64::INFINITY, true),
+            ("observation_lower", f64::NEG_INFINITY, true),
+            ("posterior_mean_upper", f64::NAN, false),
+        ] {
+            let checked = check_predictions(&[(name, vec![0.5, value])]);
+            assert_eq!(checked.is_ok(), accepted, "{name}: {value}");
+        }
+    }
 }

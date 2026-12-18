@@ -440,13 +440,16 @@ pub struct ParametricResidualizationChart {
 
 /// What a rebuild of one smooth needs to take its place in the collection again.
 ///
-/// Nothing here depends on the smooth's own basis parameters except the chart's `R`, so a search
-/// over a length scale keeps it all and derives only `R`.
+/// Of all this only `X·T` and the chart's `R` depend on the smooth's own basis parameters, so a
+/// search over its length scale keeps `C` and `T`.
 #[derive(Debug, Clone)]
 pub struct SmoothCollectionGauge {
     /// `C` on the rows of this design, `n × q`.
     pub constraint_block: Array2<f64>,
     pub chart: ParametricResidualizationChart,
+    /// `X·T`, if `C` has columns of other smooths, to subtract from it again after one of them
+    /// moved ([`place_followers`]).
+    pub own_columns: Option<DesignMatrix>,
     /// `z`, the chart of the smooth's own build. The metadata has the composition `z·T`, which
     /// a rebuild must not start from: it would apply `T` twice (#2760).
     pub local_identifiability_transform: Option<Array2<f64>>,
@@ -1487,35 +1490,6 @@ impl TermCollectionDesign {
 }
 
 
-#[derive(Clone)]
-pub struct SpatialPsiDerivative {
-    /// Derivatives by `ψ = ln κ`, not by the logarithm of the length scale.
-    pub penalty_indices: Vec<usize>,
-    pub global_range: Range<usize>,
-    pub total_p: usize,
-    pub x_psi_local: Array2<f64>,
-    pub s_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
-    pub x_psi_psi_local: Array2<f64>,
-    pub s_psi_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
-    pub aniso_group_id: Option<usize>,
-    /// The mixed derivatives of the design with other axes of the group, by their place in it.
-    pub aniso_cross_designs: Option<Vec<(usize, Array2<f64>)>>,
-    /// The mixed derivatives of the penalties with another axis of the group, one for each penalty.
-    pub aniso_cross_penalty_provider: Option<
-        std::sync::Arc<
-            dyn Fn(usize) -> Result<Vec<crate::basis::PenaltyPsiDerivative>, EstimationError>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >,
-    /// The derivatives of the design as an operator for all axes of the group. The two matrices
-    /// above may then be empty.
-    pub implicit_operator: Option<std::sync::Arc<crate::basis::ImplicitDesignPsiDerivative>>,
-    /// The axis of this entry in the operator.
-    pub implicit_axis: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct SpatialLogKappaCoords {
     /// Flattened ψ values. For isotropic terms, one entry per term.
@@ -1606,9 +1580,7 @@ impl SpatialLogKappaCoords {
 
             if spatial_term_uses_per_axis_psi(spec, term_idx) {
                 // Per-axis anisotropy is enrolled in the joint outer vector:
-                // ψ_a = ψ̄ + η_a, one slot per axis. The hyper_dirs builder
-                // produces matching per-axis derivatives in
-                // `try_build_spatial_term_log_kappa_aniso_derivativeinfos`.
+                // ψ_a = ψ̄ + η_a, one slot per axis.
                 let d = get_spatial_feature_dim(spec, term_idx).unwrap_or(1);
                 let eta_raw = get_spatial_aniso_log_scales(spec, term_idx)
                     .expect("predicate guarantees aniso_log_scales is Some");
@@ -1621,9 +1593,7 @@ impl SpatialLogKappaCoords {
                 // Isotropic enrollment — either a 1-D term, a multi-D term
                 // without explicit anisotropy, or a basis (e.g. Duchon) whose
                 // η is a fixed geometry parameter rather than a REML hyper
-                // axis. Exactly one ψ̄ slot, matching the single
-                // `SpatialPsiDerivative` produced by
-                // `try_build_spatial_term_log_kappa_derivativeinfo`.
+                // axis. Exactly one ψ̄ slot.
                 vals.push(psi_bar);
                 dims.push(1);
             }

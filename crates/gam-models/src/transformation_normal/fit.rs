@@ -418,20 +418,6 @@ pub(crate) fn fit_transformation_normal(
         Ok(())
     };
 
-    let exact_mode_candidates = |eval_mode: gam_problem::EvalMode,
-                                 theta: &Array1<f64>,
-                                 rho: &Array1<f64>|
-     -> Vec<Option<CustomFamilyWarmStart>> {
-        let (first_iterate, candidates) =
-            exact_mode_branch.borrow_mut().candidates(eval_mode, theta, rho);
-        if first_iterate {
-            log::debug!(
-                "[transformation-normal] first derivative-bearing outer seed evaluation: its certified mode becomes the coefficient-mode anchor every later probe starts from"
-            );
-        }
-        candidates
-    };
-
     log::debug!(
         "[transformation-normal] entering exact joint outer optimization \
          (outer_hessian_available={outer_hessian_available})"
@@ -447,7 +433,7 @@ pub(crate) fn fit_transformation_normal(
         // three-coordinate problem onto BFGS, whose Strong-Wolfe probes each
         // repeat a full CTN inner solve and caused every large-scale lane to
         // exhaust the 2400-second command budget before marginal-slope began.
-        Some(walk_signals),
+        walk_signals,
         // fit_fn
         |theta,
          specs: &[TermCollectionSpec],
@@ -470,17 +456,14 @@ pub(crate) fn fit_transformation_normal(
             })?;
             let fit = match provenance {
                 SpatialFitProvenance::NoOuterOptimization => {
-                    let warm_starts =
-                        exact_mode_candidates(gam_problem::EvalMode::ValueOnly, theta, &rho);
-                    let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
+                    let selection = JointPoint::new(
                         &geometry.family,
                         &geometry.blocks,
                         &options,
                         &rho,
                         Arc::clone(&geometry.hyper_layout),
-                        &warm_starts,
-                        gam_problem::EvalMode::ValueOnly,
                     )
+                    .and_then(|point| point.lowest_mode(&[], gam_problem::EvalMode::ValueOnly))
                     .map_err(|e| FitFailure::from(e).context("transformation fixed mode profile"))?;
                     log::debug!(
                         "[transformation-normal] user-fixed coefficient mode selected candidate={} objective={:.16e}",
@@ -539,78 +522,19 @@ pub(crate) fn fit_transformation_normal(
             let geometry = cache_ref
                 .as_mut()
                 .ok_or_else(|| "missing transformation exact geometry cache".to_string())?;
-            // When the driver asks for derivatives at the θ of a value-only
-            // evaluation (a line search's accepted step), it hands over that
-            // evaluation's converged mode. The mode already is the profile's
-            // minimiser at θ, so derivatives are assembled on it rather than
-            // re-solving from the anchor. Discarding it re-ran the identical
-            // inner solve: at n = 320 000 eval calls 89 and 90 of large_scale
-            // run 34666040783 each spent 414 s on the same 22-cycle solve.
-            let selection = if let Some(value_selection) = owned_value_mode {
-                log::debug!(
-                    "[transformation-normal] upgrading the owned value-only coefficient mode at identical theta; skipping the coefficient re-solve"
-                );
-                upgrade_custom_family_joint_hyper_mode_shared(
-                    &geometry.family,
-                    &geometry.blocks,
-                    &options,
-                    &rho,
-                    Arc::clone(&geometry.hyper_layout),
-                    value_selection,
-                    eval_mode,
-                )?
-            } else {
-                let warm_starts = exact_mode_candidates(eval_mode, theta, &rho);
-                // The carried anchor is the accepted iterate's mode, certified on
-                // THAT iterate's covariate design. A trial whose log κ has moved far
-                // enough rebuilds the Duchon design, and the same coefficients can
-                // then give h' ≤ 0 on some rows (direct-alpha SCOP: h' = Σ M_k(y)·α_k(x)
-                // with α_k = X_cov·β_k), so the anchor is infeasible at this θ before
-                // any inner step is taken. Refusing the trial there refuses a point
-                // whose inner problem has a feasible optimum: on the large-scale
-                // smoke cohort every later seed and both saddle-escape reseeds died
-                // this way (`h' has non-positive values`, min −4.05) and the fit
-                // failed. The family's own construction has constant positive shape
-                // rows, so it is monotone on every design, and it is the fit's fixed
-                // start the evaluator solves beside the anchor at every θ (gam#3173).
-                // An anchor that is infeasible here drops out of the published-mode
-                // selection and the fixed start's mode is published, so the second
-                // profile this arm used to run would only repeat a solve that already
-                // ran at this θ.
-                let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-                    &geometry.family,
-                    &geometry.blocks,
-                    &options,
-                    &rho,
-                    Arc::clone(&geometry.hyper_layout),
-                    &warm_starts,
-                    eval_mode,
-                )?;
-                for (candidate_idx, rejection) in selection.rejected_candidates.iter().enumerate() {
-                    if let Some(rejection) = rejection {
-                        log::debug!(
-                            "[transformation-normal] rejected exact coefficient-mode candidate mode_candidate={candidate_idx}: {rejection}"
-                        );
-                    }
-                }
-                selection
-            };
-            let objective = selection.result.objective;
-            let gradient = selection.result.gradient.clone();
-            let outer_hessian = selection.result.outer_hessian.clone();
-            exact_mode_branch.borrow_mut().record_value(
-                eval_mode,
-                theta,
-                selection.result.warm_start.clone(),
-                selection.result.inner_converged,
-            );
-
-            Ok(ExactJointEvaluation {
-                objective,
-                gradient,
-                hessian: outer_hessian,
-                mode: selection,
-            })
+            // The anchor is certified on its own iterate's covariate design. A trial whose length
+            // scale has moved far enough can give h' ≤ 0 with it on some rows, so that it certifies
+            // no mode there. The blocks' own start has constant positive shape rows and is monotone
+            // on every design, and it is solved at every θ as well (gam#3173).
+            let point = JointPoint::new(
+                &geometry.family,
+                &geometry.blocks,
+                &options,
+                &rho,
+                Arc::clone(&geometry.hyper_layout),
+            )?;
+            let mut branch = exact_mode_branch.borrow_mut();
+            Ok(branch.evaluate(&point, theta, eval_mode, owned_value_mode)?)
         },
     )?;
 

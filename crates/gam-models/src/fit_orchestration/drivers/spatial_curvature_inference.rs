@@ -400,7 +400,7 @@ pub fn curvature_inference_forspec(
 
     // The profile is a total negative log-evidence, so its resolution is the
     // one the outer certificate that produced κ̂ used.
-    let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(y.len())
+    let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(y.len() as f64)
         .ok_or_else(|| {
             EstimationError::InvalidInput("curvature inference requires observations".to_string())
         })?;

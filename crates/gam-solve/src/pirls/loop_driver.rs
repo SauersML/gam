@@ -28,7 +28,6 @@ use super::{
     // edf helpers
     calculate_edf,
     calculate_edf_from_factor,
-    compute_constraint_kkt_diagnostics,
     computeworkingweight_derivatives_from_eta,
     constrained_stationarity_norm,
     inf_norm,
@@ -113,7 +112,7 @@ fn certify_converged_eta_scale(
     options: &WorkingModelPirlsOptions,
 ) -> Result<ConvergedEtaScaleReading, EstimationError> {
     let state =
-        working_model.update_with_curvature(&summary.beta, summary.state.hessian_curvature)?;
+        working_model.update(&summary.beta, summary.state.hessian_curvature)?;
     if state.eta.as_ref() != summary.state.eta.as_ref() {
         crate::bail_invalid_estim!(
             "converged-η scale refresh changed the authoritative linear predictor"
@@ -151,7 +150,7 @@ fn install_certified_refresh(
     residual: f64,
 ) {
     summary.constraint_kkt = options.linear_constraints.as_ref().map(|constraints| {
-        compute_constraint_kkt_diagnostics(
+        crate::active_set::compute_constraint_kkt_diagnostics(
             summary.beta.as_ref(),
             &state.gradient,
             state.gradient_natural_scale,
@@ -821,7 +820,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         // The retries of one damped step do not depend on the cap of all iterations: tied to a low
         // cap they were three, and steps that more damping would have saved failed.
         max_step_halving: base_max_step_halving,
-        firth_bias_reduction: firth_active,
         coefficient_lower_bounds: None,
         linear_constraints: linear_constraints.clone(),
     };

@@ -16,6 +16,7 @@ use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{
     BernoulliMarginalSlopePredictor, PredictInput, marginal_slope_auxiliary,
 };
+use crate::latent_anchor::{AnchorGridOwned, anchor_first_derivatives, solve_anchor};
 use crate::probability::normal_cdf;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::InverseLink;
@@ -37,6 +38,7 @@ fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -112,6 +114,7 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -163,6 +166,7 @@ fn bernoulli_marginal_slope_predictor_rejects_nonprobit_base_link_scale() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -207,6 +211,7 @@ fn the_score_is_calibrated_on_the_span_the_fit_conditioned_it_on() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         // m(C) = 0.25 + 0.5·x and v(C) = 0.64.
@@ -289,6 +294,7 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
         score_warp_runtime: None,
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
         latent_z_conditional_calibration: None,
@@ -377,4 +383,82 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
         refusals.len(),
         refusals.join("\n")
     );
+}
+
+/// A law that all rows share answers with the root of the calibration equation and its partials,
+/// inside the charts of its anchor and outside them, and a row gets the same bits alone as beside
+/// others.
+#[test]
+fn a_shared_law_answers_with_the_solved_root_whatever_the_other_rows() {
+    // Skewed, so that some of the charts leave the root to a solve.
+    let raw: Vec<f64> = (0..65).map(|k| -(1.0 - (f64::from(k) + 0.5) / 65.0).ln()).collect();
+    let mean = raw.iter().sum::<f64>() / 65.0;
+    let sd = (raw.iter().map(|z| (z - mean).powi(2)).sum::<f64>() / 65.0).sqrt();
+    let grid = EmpiricalZGrid {
+        nodes: raw.iter().map(|z| (z - mean) / sd).collect(),
+        weights: vec![1.0 / 65.0; 65],
+    };
+    let law = AnchorGridOwned::from_grid(&grid);
+    let predictor = || BernoulliMarginalSlopePredictor {
+        beta_marginal: array![1.0],
+        beta_slope: array![1.0],
+        beta_score_warp: None,
+        beta_link_dev: None,
+        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
+        z_column: "z".to_string(),
+        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
+        latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
+        baseline_marginal: 0.0,
+        baseline_slope: 0.0,
+        score_warp_runtime: None,
+        link_deviation_runtime: None,
+        gaussian_frailty_sd: None,
+        prepared_law: Default::default(),
+        residual_repair: None,
+        beta_residual: None,
+        latent_z_conditional_calibration: None,
+    };
+    // At a score of zero the index is the anchor.
+    let input = |points: &[(f64, f64)]| PredictInput {
+        design: DesignMatrix::from(Array2::from_shape_fn((points.len(), 1), |(row, _)| points[row].0)),
+        offset: Array1::zeros(points.len()),
+        design_noise: Some(DesignMatrix::from(Array2::from_shape_fn((points.len(), 1), |(row, _)| {
+            points[row].1
+        }))),
+        offset_noise: None,
+        auxiliary_scalar: Some(Array1::zeros(points.len())),
+        auxiliary_matrix: None,
+    };
+    // The charts end at a slope of 4.
+    let points: Vec<(f64, f64)> = (0..13)
+        .flat_map(|i| (0..12).map(move |j| (-5.3 + 0.88 * f64::from(i), -4.7 + 0.85 * f64::from(j))))
+        .collect();
+    let together = predictor();
+    let table = input(&points);
+    let (eta, gradient) = together
+        .final_eta_and_gradient_from_theta(&table, &together.theta(), true)
+        .expect("a prediction");
+    let gradient = gradient.expect("a gradient");
+    let kernels = together.anchored_row_kernels(&table).expect("kernels");
+    for (row, &(q, b)) in points.iter().enumerate() {
+        let marginal = crate::bms::bernoulli_marginal_link_map(&together.base_link, q).expect("a link");
+        let root = solve_anchor(marginal.q, b, law.view()).expect("a root");
+        let (by_q, by_b) = anchor_first_derivatives(root, marginal.q, b, law.view()).expect("partials");
+        let near = |found: f64, expected: f64, tolerance: f64| {
+            let error = (found - expected).abs() / (1.0 + root.abs().max(expected.abs()));
+            assert!(error <= tolerance, "q={q}, b={b}: {found} for {expected}");
+        };
+        near(eta[row], root, 1e-12);
+        near(kernels[row].eta(q, b).expect("an index"), root, 1e-12);
+        let (_, found_q, found_b) = kernels[row].eta_and_partials(q, b).expect("partials");
+        near(found_q, by_q * marginal.q1, 1e-10);
+        near(found_b, by_b, 1e-10);
+
+        let alone = predictor();
+        let (own, own_gradient) = alone
+            .final_eta_and_gradient_from_theta(&input(&[(q, b)]), &alone.theta(), true)
+            .expect("a prediction");
+        assert_eq!(own[0].to_bits(), eta[row].to_bits());
+        assert_eq!(own_gradient.expect("a gradient").row(0), gradient.row(row));
+    }
 }

@@ -2,12 +2,11 @@
 //!
 //! A covariate stretched by one outlier (`x ~ U(0, 1)` plus `x = 1e6`) puts
 //! every uniform knot in the data-free span, and uniform `2K + 1` refinement
-//! needs about `log2(1e6) = 20` levels before the bulk gains a single knot. A
-//! skewed covariate does the same less extremely.
-//! [`BSplineKnotPlacement::Fullest`] puts each knot into the interval that holds
-//! the most distinct values, at its coarsest separating dyadic point. These
-//! tests pin the chain's properties (uniform on covered data, nested in `K`, the
-//! bulk resolved) and the issue's end-to-end reproducer.
+//! needs about `log2(1e6) = 20` levels before the bulk gains a single knot.
+//! [`BSplineKnotPlacement::Refined`] splits only the intervals that hold two
+//! distinct values, each at its coarsest separating dyadic point. These tests pin
+//! the chain's properties (uniform on covered data, nested in `K`, the bulk
+//! resolved) and the issue's end-to-end reproducer.
 
 use super::fit_from_formula;
 use super::request::{FitConfig, FitResult, StandardFitResult};
@@ -25,6 +24,8 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, Normal, Uniform};
 
 const DEGREE: usize = 3;
+/// The number of even knots the chain begins with.
+const ROOT: usize = 7;
 
 fn outlier_covariate(n: usize, seed: u64) -> Vec<f64> {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -41,7 +42,7 @@ fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
         penalty_order: 2,
         knotspec: BSplineKnotSpec::Automatic {
             num_internal_knots,
-            placement: BSplineKnotPlacement::Fullest,
+            placement: BSplineKnotPlacement::Refined { root: Some(ROOT) },
             adaptive: false,
         },
         double_penalty: false,
@@ -81,8 +82,8 @@ fn chain_is_the_uniform_refinement_on_covered_data_3993() {
 #[test]
 fn chain_is_nested_in_the_knot_count_3993() {
     let x = outlier_covariate(300, 3993);
-    let mut previous = chain_internal_knots(&x, 1);
-    for k in 2..=60 {
+    let mut previous = chain_internal_knots(&x, ROOT);
+    for k in ROOT + 1..=60 {
         let next = chain_internal_knots(&x, k);
         assert!(
             previous.iter().all(|knot| next.contains(knot)),
@@ -96,11 +97,12 @@ fn chain_is_nested_in_the_knot_count_3993() {
 #[test]
 fn chain_spends_its_knots_on_the_bulk_3993() {
     let x = outlier_covariate(300, 3993);
-    // The first knot parts the outlier from the bulk, and all others part the bulk.
-    for k in [1, 7, 15, 60] {
+    // The even knots lie between the bulk and the outlier, and all later ones part the bulk.
+    assert!(chain_internal_knots(&x, ROOT).iter().all(|&knot| knot > 1.0));
+    for k in [15, 60] {
         let knots = chain_internal_knots(&x, k);
         let bulk = knots.iter().filter(|&&knot| knot < 1.0).count();
-        assert_eq!(bulk, k - 1, "{knots:?}");
+        assert_eq!(bulk, k - ROOT, "{knots:?}");
     }
     // The chain reaches the support bound K = u - degree - 1.
     let mut distinct = x.clone();
@@ -109,20 +111,6 @@ fn chain_spends_its_knots_on_the_bulk_3993() {
     let support = distinct.len() - DEGREE - 1;
     let saturated = chain_internal_knots(&x, support);
     assert!(saturated.windows(2).all(|w| w[0] < w[1]));
-}
-
-#[test]
-fn chain_of_a_skewed_covariate_lies_where_its_rows_are() {
-    let mut rng = StdRng::seed_from_u64(1);
-    let normal = Normal::new(0.0_f64, 1.2).expect("a positive spread");
-    let mut x: Vec<f64> = (0..4000).map(|_| normal.sample(&mut rng).exp()).collect();
-    x.sort_by(f64::total_cmp);
-    // Of as many even knots about one and three lie among the lowest 95 % of the rows.
-    for k in [15, 31] {
-        let knots = chain_internal_knots(&x, k);
-        let low = knots.iter().filter(|&&knot| knot <= x[3799]).count();
-        assert!(2 * low > k, "only {low} of {k} knots lie where 95 % of the rows are");
-    }
 }
 
 fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f64>, f64) {
@@ -158,11 +146,11 @@ fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f
     (predicted.to_vec(), edf)
 }
 
-/// Waves of one length along a skewed covariate reach into its thin tail, where the chain comes
-/// last. The fit changes to even knots there and is as good as one that has them from the start,
-/// also with a given number of knots, which are at the quantiles first.
+/// Waves of one length along a skewed covariate reach into its thin tail. A smooth without a size
+/// follows them there as well as one with even knots. So does one with a given number of knots,
+/// which are at the quantiles first and change to even ones.
 #[test]
-fn a_smooth_that_bends_in_a_thin_tail_changes_to_even_knots() {
+fn a_smooth_follows_waves_into_a_thin_tail() {
     let mut rng = StdRng::seed_from_u64(20);
     let normal = Normal::new(0.0_f64, 1.0).expect("a positive spread");
     let x: Vec<f64> = (0..3000).map(|_| (1.2 * normal.sample(&mut rng)).exp()).collect();

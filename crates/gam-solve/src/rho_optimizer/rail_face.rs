@@ -225,11 +225,6 @@ pub struct RailFaceLimit {
     /// Schur differences cancel, and an error bound read off the cancelled
     /// result would understate the rounding it carries.
     pub form_error_bound: f64,
-    /// The λ=∞ fit itself: coefficients of the null-space-restricted model, in
-    /// the model's own coefficient basis. This is the limit the certificate is
-    /// about — the fit a face-certified optimum reports — and the same object a
-    /// continuation anchored at maximal smoothing starts from.
-    pub limit_beta: Array1<f64>,
     /// Profiled dispersion at the limit fit, the `φ̂` the first-order form's
     /// fit term is divided by.
     pub limit_dispersion: f64,
@@ -1309,7 +1304,6 @@ struct FaceLimitAssembly<'a> {
     bases: FaceBases,
     pinned: Option<PinnedBlock>,
     k_matrix: Array2<f64>,
-    limit_beta: Array1<f64>,
     limit_score: Array1<f64>,
     /// Natural magnitude the pinned-stationarity residual is judged against.
     score_scale: f64,
@@ -1332,7 +1326,6 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> Result<RailFaceLimit, Fa
         bases,
         pinned,
         k_matrix,
-        limit_beta,
         limit_score,
         score_scale,
         stationarity_tolerance,
@@ -1472,7 +1465,6 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> Result<RailFaceLimit, Fa
         released_penalties,
         released_score,
         form_error_bound,
-        limit_beta,
         limit_dispersion: dispersion,
         released_curvature_drift,
     })
@@ -1526,10 +1518,6 @@ pub(super) fn criterion_residual_dof(
 /// order, so `rho[j]` is `penalties[j]`'s log smoothing parameter, and `face`
 /// indexes the same order. A decline is typed, never an error: this
 /// certificate simply has nothing to say there.
-///
-/// The returned `limit_beta` is the λ=∞ fit itself, which is also the canonical
-/// maximal-smoothing anchor a continuation can start from (#2366) instead of
-/// solving at a large-but-finite ρ.
 pub(crate) fn gaussian_rail_face_limit(
     design: ArrayView2<'_, f64>,
     response: ArrayView1<'_, f64>,
@@ -1605,7 +1593,6 @@ pub(crate) fn gaussian_rail_face_limit(
         bases,
         pinned: pinned_block,
         k_matrix,
-        limit_beta,
         limit_score,
         score_scale,
         // The Gaussian limit fit is a direct linear solve, so its pinned
@@ -1763,7 +1750,6 @@ pub(crate) fn laml_rail_face_limit(
         bases,
         pinned: Some(pinned_block),
         k_matrix,
-        limit_beta: parts.limit_beta,
         limit_score,
         score_scale,
         stationarity_tolerance,
@@ -1794,7 +1780,6 @@ mod rail_face_tests {
             first_order_form: form,
             released_penalties: penalties,
             form_error_bound: 0.0,
-            limit_beta: Array1::zeros(0),
             limit_dispersion: 1.0,
             released_curvature_drift: None,
         }
