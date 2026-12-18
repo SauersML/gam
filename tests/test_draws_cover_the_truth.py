@@ -34,7 +34,7 @@ def _mean(family, x1, x3):
 def test_an_interval_from_draws_covers_like_the_band_of_the_prediction(family):
     at = dict(zip(("x1", "x2", "x3"), np.random.default_rng(60).uniform(0.02, 0.98, (3, 60))))
     truth = _mean(family, at["x1"], at["x3"])
-    covered, unfinished = [], 0
+    covered, refused = [], []
     for replicate in range(REPLICATES):
         rng = np.random.default_rng([replicate, family == "poisson"])
         data = dict(zip(("x1", "x2", "x3"), rng.uniform(0.0, 1.0, (3, 400))))
@@ -43,8 +43,8 @@ def test_an_interval_from_draws_covers_like_the_band_of_the_prediction(family):
         data["y"] = data["y"].astype(float)
         try:
             model = gamfit.fit(data, "y ~ s(x1) + s(x2) + s(x3)", family=family)
-        except gamfit.errors.ConvergenceError:
-            unfinished += 1
+        except gamfit.errors.ConvergenceError as error:
+            refused.append(f"replicate {replicate}: {error}")
             continue
         band = model.predict(at, interval=LEVEL, return_type="dict")
         draws = model.sample(data, samples=1000, seed=replicate)
@@ -58,6 +58,7 @@ def test_an_interval_from_draws_covers_like_the_band_of_the_prediction(family):
     of_draws, of_bands = np.transpose(covered)
     root = np.sqrt(len(covered))
     gap = of_draws - of_bands
-    found = (of_draws.mean(), of_bands.mean(), gap.std(ddof=1) / root, f"{unfinished} unfinished")
+    found = (of_draws.mean(), of_bands.mean(), gap.std(ddof=1) / root, len(refused))
     assert of_draws.mean() >= LEVEL - LIMIT * of_draws.std(ddof=1) / root, found
     assert abs(gap.mean()) <= LIMIT * gap.std(ddof=1) / root, found
+    assert not refused, "\n".join(refused)
