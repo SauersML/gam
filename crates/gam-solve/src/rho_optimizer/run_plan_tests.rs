@@ -55,9 +55,8 @@ fn analytic_hessian_candidate_screening_requires_only_first_order_evidence_2414(
     });
     let claim = OuterResult::new(array![0.0], 0.0, 1, true, plan(&objective.capability()));
     let config = OuterConfig::default();
-    let screened =
-        CertifiedOuterCandidate::from_solver_claim(&mut objective, &config, "screening", claim);
-    let candidate = screened.unwrap_or_else(|(_, error)| panic!("{error}")).0;
+    let screened = screen_claim(&mut objective, &config, "screening", claim);
+    let candidate = screened.unwrap_or_else(|(_, error)| panic!("{error}"));
     let certificate = candidate.criterion_certificate.expect("its certificate");
     assert!(certificate.certifies(), "{}", certificate.summary());
     assert_eq!(objective.asked[0].0, OuterEvalOrder::Value);
@@ -425,7 +424,7 @@ fn a_claimed_optimum_of_a_linear_criterion_is_refused_2458() {
         .with_problem_size(1_000, 1);
     let band = outer_stationarity_band_and_rung(&problem.config());
     assert!(matches!(band.source, StationarityBoundSource::SolverBand));
-    assert!(band.bound < SLOPE, "{:e}", band.bound);
+    assert!(band.value < SLOPE, "{:e}", band.value);
     let mut objective = problem.closed_form(|rho: &Array1<f64>| {
         Ok(evaluation(-982.0 + SLOPE * rho[0], array![SLOPE], Some(array![[0.0]])))
     });
@@ -461,13 +460,10 @@ fn a_held_coordinate_is_judged_in_the_models_box_2514() {
         config.search_bounds_override = Some((array![face], array![face]));
         let capability = objective.capability();
         let the_plan = plan(&capability);
-        let ended =
+        let mut end =
             run_outer_with_plan(&mut objective, &config, "held", &capability, &the_plan, false)
                 .expect("a search");
-        let mut end = match (ended, settled) {
-            (PlanRunOutcome::Converged(end), true) | (PlanRunOutcome::Exhausted(end), false) => end,
-            _ => panic!("the screening at {face} should say {settled}"),
-        };
+        assert_eq!(end.converged(), settled, "the screening at {face}");
         assert!(objective.asked.contains(&(OuterEvalOrder::ValueAndGradient, array![face])));
         objective.asked.clear();
         let verdict = certify_outer_optimality(&mut objective, &config, "held", &mut end);

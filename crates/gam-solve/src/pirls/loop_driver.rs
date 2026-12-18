@@ -232,11 +232,7 @@ fn settle_scale(
     penalty: &PirlsPenalty,
     options: &WorkingModelPirlsOptions,
 ) -> Result<(), EstimationError> {
-    let Some(mut held) = model
-        .likelihood
-        .estimated_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-    else {
+    let Some(mut held) = model.likelihood.estimated_scale()? else {
         return Ok(());
     };
     // A Beta precision and a negative-binomial θ are part of the mean score itself and are
@@ -404,9 +400,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // Resolve family and scalar ownership once at the fit boundary. This makes
     // malformed family/metadata pairs fail before either the CPU or GPU path
     // can interpret an absent scalar as a unit value.
-    let resolved_likelihood_scale = likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+    let resolved_likelihood_scale = likelihood.resolved_scale()?;
     let link_function = likelihood.link_function();
 
     use gam_terms::construction::{PenaltyFrame, stable_reparameterization};

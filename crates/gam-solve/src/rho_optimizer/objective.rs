@@ -603,14 +603,39 @@ pub(crate) fn canonical_permutation(keys: &[u64]) -> Option<Vec<usize>> {
     }
 }
 
-/// Reorder a native-layout ρ vector into canonical order: `out[c] = native[perm[c]]`.
-fn permute_to_canonical(native: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
-    Array1::from_iter(perm.iter().map(|&i| native[i]))
+/// `values[order[0]], values[order[1]], …`: with the run's permutation from native to canonical
+/// order, with its [`inverse_order`] back. Values of another length are no coordinates and are
+/// passed on as they are; where they should be, the validation names them.
+pub(crate) fn in_order<T: Clone>(values: ndarray::ArrayView1<'_, T>, order: &[usize]) -> Array1<T> {
+    if values.len() == order.len() {
+        values.select(ndarray::Axis(0), order)
+    } else {
+        values.to_owned()
+    }
+}
+
+/// [`in_order`] for the rows and columns of a Hessian, which belongs to a gradient in that order
+/// (#2735).
+fn hessian_in_order(hessian: Array2<f64>, order: &[usize]) -> Array2<f64> {
+    if hessian.dim() == (order.len(), order.len()) {
+        Array2::from_shape_fn(hessian.dim(), |(a, b)| hessian[[order[a], order[b]]])
+    } else {
+        hessian
+    }
+}
+
+/// The permutation that undoes `order`.
+pub(crate) fn inverse_order(order: &[usize]) -> Vec<usize> {
+    let mut inverse = vec![0; order.len()];
+    for (slot, &coordinate) in order.iter().enumerate() {
+        inverse[coordinate] = slot;
+    }
+    inverse
 }
 
 /// The native coordinate in canonical slot `c`, which is `order[c]` (#2817).
 ///
-/// `order` is the run's permutation, as in [`permute_to_native`]. Every index that a refusal or a
+/// `order` is the run's permutation, as in [`in_order`]. Every index that a refusal or a
 /// log line names goes through this, so that the text is in the caller's order from the start.
 /// `None` is a run in native order. An index beyond the block of ρ isn't permuted.
 pub(crate) fn native_coordinate(order: Option<&[usize]>, canonical: usize) -> usize {
@@ -627,62 +652,28 @@ pub(crate) fn native_coordinates(order: Option<&[usize]>, canonical: &[usize]) -
         .collect()
 }
 
-/// Reorder a canonical-layout ρ vector back into native order:
-/// `out[perm[c]] = canonical[c]`.
-pub(crate) fn permute_to_native(canonical: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
-    let mut out = Array1::zeros(canonical.len());
-    for (c, &i) in perm.iter().enumerate() {
-        out[i] = canonical[c];
-    }
-    out
-}
-
-/// Map an `OuterResult` produced in CANONICAL coordinate order back to the
-/// objective's native layout, in place. Permutes every per-coordinate array
-/// (ρ, gradient, Hessian, reseed and seed points) consistently and renames the
-/// coordinates the criterion certificate names by index; scalar fields are
-/// untouched.
+/// A result of the canonical run in the objective's native order: every array over the coordinates,
+/// and every coordinate that the certificate names by its index.
 pub(crate) fn outer_result_to_native(mut result: OuterResult, perm: &[usize]) -> OuterResult {
-    if result.rho.len() == perm.len() {
-        result.rho = permute_to_native(&result.rho, perm);
-    }
-    let measurement_to_native = |measurement: OuterFirstOrderMeasurement| {
-        let (rho, value, gradient) = measurement.into_parts();
-        let to_native = |coordinates: Array1<f64>| {
-            if coordinates.len() == perm.len() {
-                permute_to_native(&coordinates, perm)
-            } else {
-                coordinates
-            }
-        };
-        OuterFirstOrderMeasurement::new(to_native(rho), value, to_native(gradient))
-    };
-    result.final_measurement = result.final_measurement.take().map(measurement_to_native);
-    if let Some(h) = result.final_hessian.as_ref()
-        && h.nrows() == perm.len()
-        && h.ncols() == perm.len()
-    {
-        // H_native[perm[a], perm[b]] = H_canon[a, b].
-        let mut hn = Array2::<f64>::zeros((perm.len(), perm.len()));
-        for (a, &ia) in perm.iter().enumerate() {
-            for (b, &ib) in perm.iter().enumerate() {
-                hn[[ia, ib]] = h[[a, b]];
-            }
-        }
-        result.final_hessian = Some(hn);
-    }
+    let inverse = inverse_order(perm);
+    let to_native = |canonical: &Array1<f64>| in_order(canonical.view(), &inverse);
+    result.rho = to_native(&result.rho);
+    result.final_measurement = result.final_measurement.map(|measured| {
+        let (rho, gradient) = (to_native(measured.rho()), to_native(measured.gradient()));
+        OuterFirstOrderMeasurement::new(rho, measured.value(), gradient)
+    });
+    result.final_hessian = result.final_hessian.map(|hessian| hessian_in_order(hessian, &inverse));
     if let Some(certificate) = result.criterion_certificate.as_mut() {
         criterion_certificate_to_native(certificate, perm);
     }
-    let reseed = result.reseed.as_mut().into_iter().flat_map(|reseed| {
-        let bounds = reseed.bounds.as_mut().map(|(lower, upper)| [lower, upper]);
-        std::iter::once(&mut reseed.rho).chain(bounds.into_iter().flatten())
-    });
-    let plateau = result.dominated_plateau.as_mut().map(|plateau| &mut plateau.plateau_rho);
-    for point in reseed.chain(plateau) {
-        if point.len() == perm.len() {
-            *point = permute_to_native(point, perm);
+    if let Some(reseed) = result.reseed.as_mut() {
+        reseed.rho = to_native(&reseed.rho);
+        if let Some((lower, upper)) = reseed.bounds.as_mut() {
+            (*lower, *upper) = (to_native(lower), to_native(upper));
         }
+    }
+    if let Some(plateau) = result.dominated_plateau.as_mut() {
+        plateau.plateau_rho = to_native(&plateau.plateau_rho);
     }
     result
 }
@@ -692,58 +683,23 @@ pub(crate) fn outer_result_to_native(mut result: OuterResult, perm: &[usize]) ->
 /// order that would be another point with another value. The declined optimum of a plateau is
 /// mapped as well (#2953). The coordinates in `reason` are in native order already
 /// ([`native_coordinate`]).
-pub(crate) fn outer_error_to_native(error: EstimationError, perm: &[usize]) -> EstimationError {
-    let to_native = |rho: Vec<f64>| {
-        if rho.len() == perm.len() {
-            permute_to_native(&Array1::from_vec(rho), perm).to_vec()
-        } else {
-            rho
-        }
+pub(crate) fn outer_error_to_native(error: &mut EstimationError, perm: &[usize]) {
+    let reorder = |rho: &mut Vec<f64>| {
+        *rho = in_order(ndarray::aview1(rho), &inverse_order(perm)).to_vec();
     };
     match error {
-        EstimationError::RemlDidNotConverge {
-            context,
-            reason,
-            iterations,
-            final_value,
-            projected_grad_norm,
-            stationarity_standard,
-            rho_checkpoint,
-        } => EstimationError::RemlDidNotConverge {
-            context,
-            reason,
-            iterations,
-            final_value,
-            projected_grad_norm,
-            stationarity_standard,
-            rho_checkpoint: to_native(rho_checkpoint),
-        },
+        EstimationError::RemlDidNotConverge { rho_checkpoint, .. } => reorder(rho_checkpoint),
         EstimationError::DominatedCertifiedPlateau {
-            context,
-            kind,
             plateau_rho,
-            plateau_value,
             incumbent_rho,
-            incumbent_value,
-            incumbent_projected_grad_norm,
-            gap,
-            band,
-            continuation,
             terminal_refusal,
-        } => EstimationError::DominatedCertifiedPlateau {
-            context,
-            kind,
-            plateau_rho: to_native(plateau_rho),
-            plateau_value,
-            incumbent_rho: to_native(incumbent_rho),
-            incumbent_value,
-            incumbent_projected_grad_norm,
-            gap,
-            band,
-            continuation,
-            terminal_refusal: Box::new(outer_error_to_native(*terminal_refusal, perm)),
-        },
-        other => other,
+            ..
+        } => {
+            reorder(plateau_rho);
+            reorder(incumbent_rho);
+            outer_error_to_native(terminal_refusal, perm);
+        }
+        _ => {}
     }
 }
 
@@ -793,36 +749,20 @@ pub(crate) fn criterion_certificate_to_native(
 /// differs.
 pub(crate) struct CanonicalizedObjective<'a> {
     inner: &'a mut dyn OuterObjective,
-    /// Canonical→native map: `perm[c]` is the native index at canonical slot `c`.
+    /// `perm[c]` is the native coordinate in canonical slot `c`.
     perm: Vec<usize>,
+    /// `slots[i]` is the canonical slot of native coordinate `i`.
+    slots: Vec<usize>,
 }
 
 impl<'a> CanonicalizedObjective<'a> {
     pub(crate) fn new(inner: &'a mut dyn OuterObjective, perm: Vec<usize>) -> Self {
-        Self { inner, perm }
+        let slots = inverse_order(&perm);
+        Self { inner, perm, slots }
     }
 
-    #[inline]
     fn to_native(&self, canonical: &Array1<f64>) -> Array1<f64> {
-        if canonical.len() == self.perm.len() {
-            permute_to_native(canonical, &self.perm)
-        } else {
-            // Defensive: a length the permutation does not cover is forwarded
-            // verbatim rather than corrupted (should not occur for ρ-coords).
-            canonical.clone()
-        }
-    }
-
-    /// Map a native-order eval (gradient/Hessian) back into canonical order so
-    /// the optimizer sees a self-consistent canonical objective.
-    fn eval_to_canonical(&self, mut eval: OuterEval) -> OuterEval {
-        if eval.gradient.len() == self.perm.len() {
-            eval.gradient = permute_to_canonical(&eval.gradient, &self.perm);
-        }
-        eval.hessian = hessian_to_canonical(eval.hessian, &self.perm);
-        // `inner_beta_hint` is in the coefficient basis (not ρ-coordinate
-        // order), so it is forwarded unchanged.
-        eval
+        in_order(canonical.view(), &self.slots)
     }
 
     /// Asks the inner objective about `face` in its own order of the ρ-coordinates. The face it
@@ -851,7 +791,7 @@ impl<'a> CanonicalizedObjective<'a> {
         let native_rho = self.to_native(rho);
         let mut formed = ask(&mut *self.inner, &native_rho, &native_face)?;
         for coordinate in face_of(&mut formed).iter_mut() {
-            let Some(canonical) = self.perm.iter().position(|native| *native == *coordinate) else {
+            let Some(&canonical) = self.slots.get(*coordinate) else {
                 return Err(FaceDecline::FaceUnavailable(format!(
                     "the reported face names native coordinate {coordinate}, which the \
                      permutation does not cover"
@@ -861,30 +801,6 @@ impl<'a> CanonicalizedObjective<'a> {
         }
         Ok(formed)
     }
-}
-
-/// Reorder a native-layout dense Hessian into canonical order:
-/// `out[a, b] = native[perm[a], perm[b]]`.
-fn permute_dense_to_canonical(native: &Array2<f64>, perm: &[usize]) -> Array2<f64> {
-    let mut hc = Array2::<f64>::zeros((perm.len(), perm.len()));
-    for (a, &ia) in perm.iter().enumerate() {
-        for (b, &ib) in perm.iter().enumerate() {
-            hc[[a, b]] = native[[ia, ib]];
-        }
-    }
-    hc
-}
-
-/// Reorder a native-order outer Hessian into canonical order, the order of the
-/// gradient the optimizer pairs it with (#2735).
-fn hessian_to_canonical(hessian: Option<Array2<f64>>, perm: &[usize]) -> Option<Array2<f64>> {
-    hessian.map(|native| {
-        if native.dim() == (perm.len(), perm.len()) {
-            permute_dense_to_canonical(&native, perm)
-        } else {
-            native
-        }
-    })
 }
 
 impl<'a> OuterObjective for CanonicalizedObjective<'a> {
@@ -902,8 +818,11 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         order: OuterEvalOrder,
     ) -> Result<OuterEval, EstimationError> {
         let native = self.to_native(rho);
-        let eval = self.inner.eval_with_order(&native, order)?;
-        Ok(self.eval_to_canonical(eval))
+        let mut eval = self.inner.eval_with_order(&native, order)?;
+        eval.gradient = in_order(eval.gradient.view(), &self.perm);
+        eval.hessian = eval.hessian.map(|hessian| hessian_in_order(hessian, &self.perm));
+        // `inner_beta_hint` is in the basis of the coefficients and stays as it is.
+        Ok(eval)
     }
 
     fn rail_face_limit(
@@ -944,23 +863,17 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
     }
 
     fn criterion_invariant_directions(&mut self, rho: &Array1<f64>) -> Option<Array2<f64>> {
-        // The invariance columns are indexed by rho-coordinate, so their ROWS
-        // permute exactly like `eval_to_canonical` permutes the gradient. The
-        // columns index the invariance's own basis and do not permute. Getting
-        // this wrong would deflate the wrong coordinate pattern — a direction
-        // the criterion is NOT flat along — and silently hide real curvature.
+        // The rows belong to the coordinates and are permuted like the gradient, the columns to the
+        // invariance's own basis and are not. A wrong order would take out a direction along which
+        // the criterion is not flat, and hide real curvature.
         let native = self.to_native(rho);
         let directions = self.inner.criterion_invariant_directions(&native)?;
         if directions.nrows() != self.perm.len() {
             return None;
         }
-        let mut canonical = Array2::<f64>::zeros(directions.dim());
-        for (canonical_row, &native_row) in self.perm.iter().enumerate() {
-            for column in 0..directions.ncols() {
-                canonical[[canonical_row, column]] = directions[[native_row, column]];
-            }
-        }
-        Some(canonical)
+        Some(Array2::from_shape_fn(directions.dim(), |(row, column)| {
+            directions[[self.perm[row], column]]
+        }))
     }
 
     fn reset(&mut self) {

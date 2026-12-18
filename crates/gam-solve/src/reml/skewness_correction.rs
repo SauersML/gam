@@ -275,7 +275,7 @@ impl<'a> RemlState<'a> {
         let dense = design
             .try_to_dense_arc("the integral over skewed directions reads the design")
             .map_err(EstimationError::InvalidInput)?;
-        let phi = reml_fixed_glm_dispersion(likelihood)?;
+        let phi = crate::pirls::fixed_glm_dispersion(likelihood)?;
         let rows = Rows::new(self.y.view(), self.weights.view(), likelihood, phi)?;
         let strengths = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
         with(Objective::new(

@@ -1313,9 +1313,7 @@ pub fn calculate_null_deviance(
         // The null deviance is scale-free for several families, but accepting
         // contradictory family/metadata state here would let reporting bless a
         // fit that covariance and sampling correctly reject.
-        likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        likelihood.resolved_scale()?;
     }
     let response_mean =
         |domain: &'static str, valid: fn(f64) -> bool| -> Result<f64, EstimationError> {

@@ -69,9 +69,8 @@ fn above_the_stop(problem: &OuterProblem, objective: &mut dyn OuterObjective) ->
     let the_plan = plan(&capability);
     let stopped =
         run_outer_with_plan(objective, &config, "a well", &capability, &the_plan, false);
-    let PlanRunOutcome::Exhausted(stop) = stopped.expect("the search runs") else {
-        panic!("the budget doesn't bind");
-    };
+    let stop = stopped.expect("the search runs");
+    assert!(!stop.converged(), "the budget doesn't bind");
     OuterConfig {
         initial_rho: Some(Array1::zeros(stop.rho.len())),
         carried_checkpoint: Some(carried_checkpoint_of(&stop)),
@@ -208,9 +207,8 @@ fn a_saddle_that_cannot_be_left_is_reported_as_one_2953() {
         &plan(&capability),
         false,
     );
-    let PlanRunOutcome::Converged(saddle) = screened.expect("the search runs") else {
-        panic!("the gradient vanishes at the bottom of the well");
-    };
+    let saddle = screened.expect("the search runs");
+    assert!(saddle.converged(), "the gradient vanishes at the bottom of the well");
     assert!((saddle.rho[0] + 3.5).abs() < 1.0e-3 && saddle.rho[1] == 0.0, "{}", saddle.rho);
     assert!(saddle.iterations >= 2);
     let problem = problem.with_max_iter(saddle.iterations - 1);
@@ -386,9 +384,8 @@ fn a_carried_state_is_priced_by_the_criterion_that_judges_it_2953() {
     let config = OuterConfig { carried_checkpoint: Some(carried), ..problem.config() };
     let outcome =
         run_outer_with_plan(&mut objective, &config, "a well", &capability, &the_plan, true);
-    let PlanRunOutcome::Converged(found) = outcome.expect("the search runs") else {
-        panic!("the bottom of the well is below the top");
-    };
+    let found = outcome.expect("the search runs");
+    assert!(found.converged(), "the bottom of the well is below the top");
     assert!((found.rho[0] + 3.5).abs() < 1.0e-3, "{}", found.rho);
     assert_eq!(objective.asked.iter().filter(|(_, rho)| rho[0] == 0.0).count(), 1);
 }
@@ -416,10 +413,10 @@ fn a_lower_state_is_measured_where_it_stands_2953() {
             &the_plan,
             searched_on,
         );
-        let PlanRunOutcome::DominatedPlateau(beaten) = outcome.expect("the search runs") else {
-            panic!("one iteration doesn't reach the bottom of the well");
-        };
-        beaten.incumbent
+        let state = outcome.expect("the search runs");
+        assert!(!state.converged(), "one iteration doesn't reach the bottom of the well");
+        assert!(state.dominated_plateau.is_some(), "it is below the certified start");
+        state
     };
     let (stop, mut lower) = (lowest(false), lowest(true));
     assert!(lower.final_value < stop.final_value, "{} from {}", lower.rho, stop.rho);

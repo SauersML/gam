@@ -45,9 +45,6 @@ impl<'a> WorkingRowRule<'a> {
         if let Some(cell) = EdmCell::classify(response, link) {
             return Ok(Self::Generic { cell, phi: fixed_glm_dispersion(likelihood)? });
         }
-        let invalid = |error: gam_problem::InvalidLikelihoodScale| {
-            EstimationError::InvalidInput(error.to_string())
-        };
         Ok(match *response {
             ResponseFamily::Binomial => Self::Bernoulli(link),
             ResponseFamily::Gaussian => {
@@ -64,11 +61,11 @@ impl<'a> WorkingRowRule<'a> {
                 Self::StudentT(StudentTScale::from_likelihood(likelihood)?)
             }
             ResponseFamily::Beta { .. } => Self::BetaLogit {
-                phi: likelihood.resolved_beta_precision().map_err(invalid)?,
+                phi: likelihood.resolved_beta_precision()?,
             },
             ResponseFamily::Poisson => Self::LogLink(LogLinkRule::Poisson),
             ResponseFamily::Gamma => Self::LogLink(LogLinkRule::Gamma {
-                shape: likelihood.resolved_gamma_shape().map_err(invalid)?,
+                shape: likelihood.resolved_gamma_shape()?,
             }),
             ResponseFamily::Tweedie { p } => {
                 if !is_valid_tweedie_power(p) {
@@ -80,7 +77,7 @@ impl<'a> WorkingRowRule<'a> {
             }
             ResponseFamily::NegativeBinomial { .. } => {
                 Self::LogLink(LogLinkRule::NegativeBinomial {
-                    theta: likelihood.resolved_negbin_theta().map_err(invalid)?,
+                    theta: likelihood.resolved_negbin_theta()?,
                 })
             }
             ResponseFamily::InverseGaussian => Self::LogLink(LogLinkRule::InverseGaussian {

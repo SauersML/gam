@@ -714,14 +714,13 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
 #[test]
 fn the_held_precision_does_not_depend_on_a_start_2363() {
     let (y, w, x, cfg) = shares();
-    let scale = cfg.likelihood.resolved_scale().expect("a Beta scale");
     let held = |start: Option<Array1<f64>>| {
         let state = state(&y, &w, &x, &cfg);
         if let Some(start) = &start {
             state.setwarm_start_original_beta(Some(start.view()));
             assert!(state.current_original_basis_beta().is_some(), "the start is installed");
         }
-        freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, 0)
+        freeze_lambda_search_nuisance_at_canonical_anchor(&state, 0)
             .expect("a precision at the anchor");
         let beta = state.current_original_basis_beta().expect("a start for the search");
         (f64::from_bits(state.frozen_scale.load(Ordering::Relaxed)), beta.to_vec())
@@ -737,9 +736,8 @@ fn the_held_precision_does_not_depend_on_a_start_2363() {
 fn a_search_without_a_precision_does_not_start_2363() {
     let (y, w, x, cfg) = shares();
     let cfg = cfg.with_max_iterations(0);
-    let scale = cfg.likelihood.resolved_scale().expect("a Beta scale");
     let state = state(&y, &w, &x, &cfg);
-    let refused = freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, 0);
+    let refused = freeze_lambda_search_nuisance_at_canonical_anchor(&state, 0);
     let named = |reason: &str| {
         reason.contains("one beta precision") && reason.contains("without converging")
     };

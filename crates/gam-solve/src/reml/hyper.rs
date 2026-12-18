@@ -584,9 +584,7 @@ impl<'a> RemlState<'a> {
         } else if let gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
             theta,
             estimated: true,
-        } = likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+        } = likelihood.resolved_scale()?
         {
             let theta = theta.value();
             ParameterColumns::of(1, self.weights, |i| {
