@@ -183,10 +183,6 @@ fn a_start_does_not_change_the_fit() {
         let cold = problem.converged(Some(to.exp()), None);
         assert_same(&format!("rho {from} to {to}"), &warm, &cold);
     }
-
-    let gain = problem.converged(Some(1.0), None).final_accept_rho;
-    let gain = gain.expect("a gain ratio for the last accepted step");
-    assert!(gain.is_finite() && gain > 0.0, "the last accepted step has gain ratio {gain}");
 }
 
 /// With separated classes the likelihood has no maximum. As the ridge goes away the

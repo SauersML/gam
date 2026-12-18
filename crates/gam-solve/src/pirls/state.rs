@@ -240,9 +240,6 @@ pub struct WorkingModelPirlsResult {
     /// it can a reader tell a fit that stalled from one that was asked for more than the arithmetic
     /// gives (#2705). `None` for a closed form without iterations, which has nothing to certify.
     pub final_kkt_tolerance: Option<f64>,
-    /// Actual over predicted decrease at the last accepted step, near one where the quadratic model
-    /// is good. `None` when no step was accepted.
-    pub final_accept_rho: Option<f64>,
     /// The smallest penalized objective of all iterates, which says something even where the solver
     /// ran out of iterations. `f64::INFINITY` when none was computed.
     pub min_penalized_deviance: f64,
@@ -359,8 +356,6 @@ pub struct PirlsResult {
     pub last_step_halving: usize,
     pub hessian_curvature: HessianCurvatureKind,
     pub exported_laplace_curvature: ExportedLaplaceCurvature,
-    /// As in [`WorkingModelPirlsResult`].
-    pub final_accept_rho: Option<f64>,
     /// Optional KKT diagnostics when inequality constraints were active.
     pub constraint_kkt: Option<ConstraintKktDiagnostics>,
     /// The KKT tolerance the inner convergence certificate was decided

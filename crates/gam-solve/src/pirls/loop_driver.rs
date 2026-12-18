@@ -705,8 +705,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // certificate was evaluated, so there is no tolerance that decided
             // anything here.
             final_kkt_tolerance: None,
-            // Zero-iteration synthesis: no LM gain ratio was measured.
-            final_accept_rho: None,
             // Zero-iteration synthesis assembles the Hessian with prior
             // weights only; no observed-information re-evaluation has
             // happened. Label honestly as a Fisher-type surrogate so
@@ -743,7 +741,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             last_step_halving: 0,
             hessian_curvature: HessianCurvatureKind::Fisher,
             exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-            final_accept_rho: working_summary.final_accept_rho,
             constraint_kkt: None,
             final_kkt_tolerance: working_summary.final_kkt_tolerance,
             linear_constraints_transformed: None,
@@ -901,7 +898,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         last_step_halving: working_summary.last_step_halving,
         hessian_curvature: working_summary.state.hessian_curvature,
         exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-        final_accept_rho: working_summary.final_accept_rho,
         constraint_kkt: working_summary.constraint_kkt.clone(),
         final_kkt_tolerance: working_summary.final_kkt_tolerance,
         linear_constraints_transformed: linear_constraints,
