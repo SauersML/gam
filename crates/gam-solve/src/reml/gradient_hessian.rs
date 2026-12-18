@@ -36,7 +36,14 @@ impl<'a> RemlState<'a> {
         // one-step inner polish. Store it as the next warm start.
         let polished = solution_beta - polish_step;
         if self.is_a_start(polished.view()) {
-            self.start_next_solve_at(Some(polished));
+            // The step is what the solve's tolerance left, so the product at this mode serves the
+            // polished start too. That of another mode does not.
+            let mut start = held(&self.warm_start);
+            let is_this_mode = |start: &WarmStart| {
+                start.beta.0 == *solution_beta || start.beta.0 == polished
+            };
+            let gram = start.take().filter(is_this_mode).and_then(|start| start.gram);
+            *start = Some(WarmStart { beta: Coefficients::new(polished), gram });
         }
     }
 
@@ -184,11 +191,7 @@ impl<'a> RemlState<'a> {
     /// outer-seed restart, on a failed PIRLS solve, and on any other event after
     /// which it no longer belongs to the problem the next solve will see.
     pub(crate) fn clear_warm_start_mode(&self) {
-        self.start_next_solve_at(None);
-    }
-
-    fn start_next_solve_at(&self, beta: Option<Array1<f64>>) {
-        *held(&self.warm_start_beta) = beta.map(Coefficients::new);
+        *held(&self.warm_start) = None;
     }
 
     /// Whether `beta` belongs to the present design and is finite.
@@ -596,7 +599,7 @@ impl<'a> RemlState<'a> {
             rho_prior: RhoPrior::Flat,
             cache_manager: EvalCacheManager::new(pirls_cache_budget),
             arena: RemlArena::new(),
-            warm_start_beta: Mutex::new(None),
+            warm_start: Mutex::new(None),
             skewed_directions: Mutex::new(SkewedDirections::AtNextEvaluation),
             skewness_corrections: Default::default(),
             warm_start_enabled: AtomicBool::new(true),
@@ -605,7 +608,6 @@ impl<'a> RemlState<'a> {
             frozen_scale: Arc::new(AtomicU64::new(0)),
             gaussian_fixed_cache: OnceLock::new(),
             gaussian_cost_only_frozen_rows: OnceLock::new(),
-            flat_glm_first_step_gram: Mutex::new(None),
             gaussian_weight_log_sum_half_cache: OnceLock::new(),
             gaussian_dp_floor_scale_cache: OnceLock::new(),
             scale_log_normalizer_cache: Mutex::new(None),
@@ -644,9 +646,7 @@ impl<'a> RemlState<'a> {
         self.skewness_corrections = Default::default();
         self.linear_constraints = linear_constraints;
         self.penalty_unit_spectra = OnceLock::new();
-        // Both hold products of the design, and the second belongs to the warm start too.
         self.gaussian_fixed_cache = OnceLock::new();
-        self.flat_glm_first_step_gram = Mutex::new(None);
         self.forget_solves();
         // The frozen nuisances stay: they define the criterion for the whole search, a moving
         // design included (`ExternalJointHyperEvaluator::anchor_fit_nuisance`, #1074, #1082, #1477,
@@ -929,16 +929,13 @@ impl<'a> RemlState<'a> {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
-        // The entry outlives the trial, so its bytes are charged for as long as it lives. If
-        // they are refused, nothing is stored and the next trial forms the product again.
         let governor = gam_runtime::resource::MemoryGovernor::global();
-        *held(&self.flat_glm_first_step_gram) = self.data_gram_at(pr).and_then(|gram| {
-            governor
-                .try_reserve_dense_f64(self.p, self.p, "reml::flat_glm_first_step_gram")
-                .ok()
-                .map(|reservation| reservation.bind(Arc::new(gram)))
+        let gram = self.data_gram_at(pr).and_then(|gram| {
+            let bytes = governor.try_reserve_dense_f64(self.p, self.p, "reml::WarmStart::gram");
+            Some(Arc::new(bytes.ok()?.bind(gram)))
         });
-        self.start_next_solve_at(Some(self.sparse_exact_beta_original(pr)));
+        let beta = Coefficients::new(self.sparse_exact_beta_original(pr));
+        *held(&self.warm_start) = Some(WarmStart { beta, gram });
     }
 
     /// `XᵀWX` of the converged solve `pr` in the original basis, unless the fit has better products
@@ -979,12 +976,14 @@ impl<'a> RemlState<'a> {
                 self.p,
             );
         }
-        self.start_next_solve_at(taken.then(|| beta.to_owned()));
+        *held(&self.warm_start) =
+            taken.then(|| WarmStart { beta: Coefficients::new(beta.to_owned()), gram: None });
     }
 
     pub(crate) fn current_original_basis_beta(&self) -> Option<Array1<f64>> {
-        let start = held(&self.warm_start_beta);
-        start.as_ref().filter(|beta| self.is_a_start(beta.0.view())).map(|beta| beta.0.clone())
+        let start = held(&self.warm_start);
+        let beta = start.as_ref().map(|start| &start.beta.0);
+        beta.filter(|beta| self.is_a_start(beta.view())).cloned()
     }
 
     /// The inner problem an evaluation at ρ solves and prices, besides ρ itself
@@ -1042,7 +1041,7 @@ impl<'a> RemlState<'a> {
         let Some(eval) = self.cache_manager.cached_outer_eval(rho_key) else {
             return Ok(None);
         };
-        let no_warm_start = held(&self.warm_start_beta).is_none();
+        let no_warm_start = held(&self.warm_start).is_none();
         if no_warm_start && let Some(key) = rho_key {
             let problem = self.inner_problem_identity();
             let solved = {
@@ -1092,11 +1091,6 @@ impl<'a> RemlState<'a> {
         self.config.likelihood.spec.is_gaussian_identity()
             && !self.config.firth_bias_reduction
             && self.linear_constraints.is_none()
-    }
-
-    pub(crate) fn flat_glm_first_step_gram(&self) -> Option<Arc<ndarray::Array2<f64>>> {
-        let kept = held(&self.flat_glm_first_step_gram);
-        kept.as_ref().map(|governed| Arc::clone(governed.as_ref()))
     }
 
     /// The least-squares fit, each coefficient held by `√u` of its own curvature so that it
@@ -1351,7 +1345,7 @@ impl<'a> RemlState<'a> {
         // With no warm start held, the solve this call would run is a cold one
         // (#4595), so a cached seed-independent solve of the current problem IS
         // that solve; see `adopt_seed_independent_solve`.
-        let no_warm_start = held(&self.warm_start_beta).is_none();
+        let no_warm_start = held(&self.warm_start).is_none();
         let cold_problem = no_warm_start.then(|| self.inner_problem_identity());
         if let Some(key) = &key_opt
             && let Some((cached, replays_cold_solve)) = {
@@ -1389,8 +1383,7 @@ impl<'a> RemlState<'a> {
         let mut seed_independent_problem: Option<InnerProblemIdentity> = None;
         let pirls_result = {
             let enabled = self.warm_start_enabled.load(Ordering::Relaxed);
-            let warm_start = held(&self.warm_start_beta).clone().filter(|_| enabled);
-            let warm_start_ref = warm_start.as_ref();
+            let warm_start = held(&self.warm_start).clone().filter(|_| enabled);
             let mut pirls_config = self.config.as_pirls_config();
             // Every solve is as exact as the outer derivatives need, with the whole budget (#3536).
             // A looser mode puts an error of the order of its residual into the gradient, and a
@@ -1404,20 +1397,10 @@ impl<'a> RemlState<'a> {
             // links this returns None and the inner solver falls back to the
             // streaming GEMM.
             let cache_handle = self.gaussian_fixed_cache_if_eligible();
-            // At a flat warm start the first PIRLS curvature build evaluates at the
-            // previous solve's η, so its data-fit Gram is already known.
-            let glm_first_step_handle = if !self.config.firth_bias_reduction
-                && warm_start_ref.is_some()
-            {
-                self.flat_glm_first_step_gram()
-            } else {
-                None
-            };
-            // A solve that starts from no warm start and no first-step Gram
-            // reads nothing the search path left behind: it is a function of ρ
-            // and the problem alone (#4595). The problem is read here, before
+            // A solve without a warm start reads nothing the search path left behind: it is a
+            // function of ρ and the problem alone (#4595). The problem is read here, before
             // the solve can freeze a λ-search scale.
-            if warm_start_ref.is_none() && glm_first_step_handle.is_none() {
+            if warm_start.is_none() {
                 seed_independent_problem = Some(self.inner_problem_identity());
             }
             let problem = pirls::PirlsProblem {
@@ -1426,7 +1409,10 @@ impl<'a> RemlState<'a> {
                 y: self.y,
                 priorweights: self.weights,
                 gaussian_fixed_cache: cache_handle.as_deref(),
-                glm_first_step_gram: glm_first_step_handle.as_deref(),
+                glm_first_step_gram: warm_start
+                    .as_ref()
+                    .and_then(|start| start.gram.as_deref())
+                    .map(|gram| gram.as_ref()),
             };
             let penalty = pirls::PenaltyConfig {
                 canonical_penalties: &self.canonical_penalties,
@@ -1440,7 +1426,7 @@ impl<'a> RemlState<'a> {
                 problem,
                 penalty,
                 &pirls_config,
-                warm_start_ref,
+                warm_start.as_ref().map(|start| &start.beta),
                 // REML cost eval: never re-profile the family dispersion (Gamma
                 // shape / Beta precision) against the trial λ's residuals — that
                 // would couple the scale to λ and bias selection (#678, #769).

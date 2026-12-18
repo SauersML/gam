@@ -1072,6 +1072,20 @@ impl RemlArena {
     }
 }
 
+/// Where the next inner solve starts: the last converged mode, or coefficients that a caller gave.
+#[derive(Clone)]
+pub(crate) struct WarmStart {
+    /// In the conditioned original basis.
+    pub(crate) beta: Coefficients,
+    /// `XᵀWX` at `beta` in that basis, where a solve of a fit that is not Gaussian has just ended
+    /// there. The next one begins at the same `η = Xβ` with the same weights, so its first pass
+    /// over the rows is saved.
+    ///
+    /// Its bytes are charged for as long as it is kept. If they are refused it is not kept, and the
+    /// next solve forms it again.
+    gram: Option<Arc<gam_runtime::resource::Governed<Array2<f64>>>>,
+}
+
 pub(crate) struct RemlState<'a> {
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) x: DesignMatrix,
@@ -1093,9 +1107,8 @@ pub(crate) struct RemlState<'a> {
 
     pub(crate) cache_manager: EvalCacheManager,
     pub(crate) arena: RemlArena,
-    /// Where the next inner solve starts, in the original basis: the last converged mode, or `None`
-    /// for a cold start.
-    pub(crate) warm_start_beta: Mutex<Option<Coefficients>>,
+    /// `None` for a cold start.
+    pub(crate) warm_start: Mutex<Option<WarmStart>>,
     /// The directions whose integrals the criterion has in place of Laplace's parabola (#784).
     pub(crate) skewed_directions: Mutex<outer_eval::SkewedDirections>,
     pub(crate) skewness_corrections: outer_eval::CorrectionStore,
@@ -1122,14 +1135,6 @@ pub(crate) struct RemlState<'a> {
     /// nothing that moves, so all points share them. A final fit never uses them and forms its rows
     /// (#2435).
     pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianFrozenRows>>,
-    /// `XᵀWX` at the last converged mode of a fit that is not Gaussian, in the conditioned original
-    /// basis, keyed to `warm_start_beta`. A solve that starts from that mode begins at the same
-    /// `η = Xβ` with the same weights, so its first pass over the rows is saved.
-    ///
-    /// Its bytes are charged to the [`MemoryGovernor`] for as long as it is kept
-    /// ([`gam_runtime::resource::Governed`]). If they are refused it is not kept.
-    pub(crate) flat_glm_first_step_gram:
-        Mutex<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
     /// What is a sum over `(y, weights, offset)` and so never changes in the life of this state
     /// (#1033): `gaussian_weight_log_sum_half`, `gaussian_dp_floor_scale`, the number of rows with
     /// positive weight and `rho_weight_anchor`. No rayon inside `get_or_init`.
