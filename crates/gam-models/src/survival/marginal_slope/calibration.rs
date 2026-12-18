@@ -3,7 +3,7 @@
 //! intercept calibration evaluated over them.
 
 use super::*;
-use crate::bms::moving_law_rule::{MovingLawError, MovingLawRowLaw, log_grid_anchor_probabilities};
+use crate::bms::moving_law_rule::{MovingLawError, MovingLawRowLaw};
 
 impl SurvivalMarginalSlopeFamily {
     /// The closed-form flex program's anchoring residual at one survival anchor
@@ -27,10 +27,11 @@ impl SurvivalMarginalSlopeFamily {
             );
         }
         let (a, _) = self.solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, None)?;
-        let index = self.flex_index(slope, beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(slope);
         let mut probabilities = Vec::with_capacity(law.nodes.len());
         for &u in &law.nodes {
-            let [eta, ..] = index.at(a, u)?;
+            let [eta, ..] = index.at(a, u);
             probabilities.push(crate::bms::estimated_latent_law::survival_tail_probability(q, eta));
         }
         let (residual, law_sd, scale) =
@@ -50,8 +51,7 @@ impl SurvivalMarginalSlopeFamily {
 
     /// The moving-law certificate's `(ln S, ln(1 − S))` of one flex survival anchor
     /// under `law` (gam#2926, gam#4028): `S = E[Φ(−η(U))]` at the program's own
-    /// intercept. On a Gaussian law both tails are summed, each from positive terms, and the
-    /// larger is one less the smaller.
+    /// intercept.
     fn flex_survival_anchor_log_probabilities(
         &self,
         q: f64,
@@ -69,23 +69,8 @@ impl SurvivalMarginalSlopeFamily {
         let (a, _) = self
             .solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, None)
             .map_err(program)?;
-        let index = self.flex_index(slope, beta_h, beta_w).map_err(program)?;
-        match *law {
-            MovingLawRowLaw::Finite(ref law) => log_grid_anchor_probabilities(law, |u| {
-                index.at(a, u).map(|[eta, ..]| -eta).map_err(program)
-            }),
-            MovingLawRowLaw::Gaussian { mean, sd } => {
-                let gaussian = CalibrationLaw::Gaussian { mean, sd };
-                let tail = |sign: f64| index.log_tail(gaussian, a, sign).map(|[tail, ..]| tail);
-                let (survival, failure) =
-                    (tail(-1.0).map_err(program)?, tail(1.0).map_err(program)?);
-                Ok(if survival <= failure {
-                    (survival, (-survival.exp()).ln_1p())
-                } else {
-                    ((-failure.exp()).ln_1p(), failure)
-                })
-            }
-        }
+        let deviations = self.flex_deviations(beta_h, beta_w).map_err(program)?;
+        deviations.at_slope(slope).log_probabilities(law, a, -1.0)
     }
 
     /// The moving-law certificate's two anchors of `row` (gam#2926): the exit and

@@ -44,14 +44,9 @@ fn survival_ls_third_directional_all_axes_matches_difference_of_second_2677() {
             let moved_states =
                 survival_exact_newton_test_states(&family, moved[0], moved[1], moved[2]);
             family
-                .exact_newton_joint_hessian_second_directional_derivative_rescaled(
-                    &moved_states,
-                    &u,
-                    &v,
-                    0.0,
-                )
+                .derivatives(&moved_states)
+                .and_then(|loss| loss.hessian_along_both(&u, &v))
                 .expect("second directional derivative")
-                .expect("second directional derivative present")
         };
         let h = 1.0e-3;
         let mut largest = 0.0_f64;
@@ -184,12 +179,8 @@ fn a_rescaled_hessian_is_the_plain_one_times_its_factor() {
     let dynamic = family.build_dynamic_geometry(&states).expect("dynamic geometry");
     let hessian = |log_scale: f64| {
         family
-            .survival_ls_coefficient_hessian(
-                &dynamic,
-                log_scale,
-                SlsCoefficientHessianTarget::DenseFull,
-            )
-            .and_then(SlsCoefficientHessian::into_dense_full)
+            .derivatives_at(&dynamic, log_scale)
+            .and_then(|loss| loss.hessian())
             .expect("the joint Hessian")
     };
     let (plain, scaled) = (hessian(0.0), hessian(1.5));
@@ -243,10 +234,10 @@ fn with_time_wiggle(mut family: SurvivalLocationScaleFamily) -> SurvivalLocation
 }
 
 /// The rows of a family with a link wiggle, a time wiggle or both are derivatives of the
-/// log-likelihood that the fit maximizes: their gradient is that of the family's own
-/// evaluation, their Hessian the slope of that gradient, and the Hessian's first and second
-/// derivative the slopes of the Hessian and of the first. The rows that are left out one at a
-/// time add up to the same gradient and Hessian.
+/// log-likelihood that the fit maximizes: their gradient is the slope of the value that the
+/// line search reads, their Hessian the slope of that gradient, and the Hessian's first and
+/// second derivative the slopes of the Hessian and of the first. The rows that are left out
+/// one at a time add up to the same gradient and Hessian.
 ///
 /// The Hessian of a fit with a time wiggle once was `Jᵀ·∇²·J` with the bent transform's
 /// Jacobian `J` alone, without the curvature that the bend has itself (#932).
@@ -308,18 +299,13 @@ fn the_wiggle_rows_are_derivatives_of_the_log_likelihood_932() {
                 }
                 states
             };
-            let geometry = |beta: &Array1<f64>| {
-                family.build_dynamic_geometry(&states_at(beta)).expect("geometry")
+            let loss_at =
+                |beta: &Array1<f64>| family.derivatives(&states_at(beta)).expect("the rows");
+            let value = |beta: &Array1<f64>| {
+                array![-family.log_likelihood_only(&states_at(beta)).expect("log-likelihood")]
             };
-            let loss_gradient = |beta: &Array1<f64>| {
-                let (_, blocks) = family
-                    .evaluate_log_likelihood_and_block_gradients(&states_at(beta))
-                    .expect("log-likelihood and its gradient");
-                Array1::from_iter(blocks.iter().flatten().map(|entry| -entry))
-            };
-            let hessian = |beta: &Array1<f64>| {
-                family.joint_hessian(&geometry(beta), 0.0).expect("joint Hessian")
-            };
+            let loss_gradient = |beta: &Array1<f64>| loss_at(beta).gradient().expect("gradient");
+            let hessian = |beta: &Array1<f64>| loss_at(beta).hessian().expect("joint Hessian");
             let slope = |of: &dyn Fn(&Array1<f64>) -> Array1<f64>, d: &Array1<f64>| {
                 let central = |step: f64| {
                     let [up, down] = [step, -step].map(|step| of(&(&mode + &(d * step))));
@@ -329,17 +315,15 @@ fn the_wiggle_rows_are_derivatives_of_the_log_likelihood_932() {
             };
             let what = |of: &str| format!("{distribution:?}, time {time}, link {link}: {of}");
 
-            let (channels, rows) = family.wiggle_channels(&geometry(&mode), 0.0).expect("rows");
-            let gradient = channels.gradient::<SLS_WIGGLE_K, _>(&rows).expect("gradient");
-            close(what("gradient"), &gradient, &loss_gradient(&mode), 1e-11);
-
-            let at_mode = hessian(&mode);
+            let (gradient, at_mode) = (loss_gradient(&mode), hessian(&mode));
             assert_eq!(at_mode, at_mode.t(), "{}", what("the two triangles are one"));
             for c in 0..mode.len() {
                 let mut unit = Array1::zeros(mode.len());
                 unit[c] = 1.0;
-                let (column, slope) = (at_mode.column(c).to_owned(), slope(&loss_gradient, &unit));
-                close(what(&format!("Hessian column {c}")), &column, &slope, 1e-7);
+                let entry = array![gradient[c]];
+                close(what(&format!("gradient {c}")), &entry, &slope(&value, &unit), 1e-7);
+                let column = at_mode.column(c).to_owned();
+                close(what(&format!("Hessian column {c}")), &column, &slope(&loss_gradient, &unit), 1e-7);
             }
 
             let direction = |salt: usize| {
@@ -347,13 +331,13 @@ fn the_wiggle_rows_are_derivatives_of_the_log_likelihood_932() {
             };
             let (u, v) = (direction(2), direction(3));
             let along_u = |beta: &Array1<f64>| {
-                flat(family.joint_hessian_along(&geometry(beta), 0.0, &u).expect("D_u H"))
+                flat(loss_at(beta).hessian_along(&u).expect("D_u H"))
             };
-            let pair = family.joint_hessian_along_pair(&geometry(&mode), 0.0, &u, &v);
+            let pair = loss_at(&mode).hessian_along_both(&u, &v);
             close(what("D_u H"), &along_u(&mode), &slope(&|beta| flat(hessian(beta)), &u), 1e-6);
             close(what("D_v D_u H"), &flat(pair.expect("D_v D_u H")), &slope(&along_u, &v), 1e-6);
 
-            let dynamic = geometry(&mode);
+            let dynamic = family.build_dynamic_geometry(&states_at(&mode)).expect("geometry");
             let ends = [
                 (time, [&dynamic.h_base_entry, &dynamic.h_base_exit]),
                 (link, [&dynamic.q_base_entry, &dynamic.q_base_exit]),
@@ -449,18 +433,17 @@ fn link_shape_terms_are_the_partials_of_the_likelihood_in_the_shape_2904() {
         // `−ℓ`, its gradient, its Hessian and the Hessian's derivative, in one vector.
         let everything = |theta: &[f64]| {
             let family = family_at(theta);
-            let (log_likelihood, gradients) = family
-                .evaluate_log_likelihood_and_block_gradients(&states)
-                .expect("block gradients");
+            let (log_likelihood, gradient) =
+                family.log_likelihood_and_gradient(&states).expect("gradient");
             let hessian = CustomFamily::exact_newton_joint_hessian(&family, &states)
                 .expect("joint Hessian")
                 .expect("an exact joint Hessian");
             let drift = family
-                .exact_newton_joint_hessian_directional_derivative_rescaled(&states, &direction, 0.0)
-                .expect("the Hessian's derivative")
-                .expect("an exact derivative of the Hessian");
+                .derivatives(&states)
+                .and_then(|loss| loss.hessian_along(&direction))
+                .expect("the Hessian's derivative");
             let mut all = vec![-log_likelihood];
-            all.extend(gradients.iter().flatten().map(|value| -value));
+            all.extend(gradient.iter().map(|value| -value));
             all.extend(hessian.iter().chain(&drift));
             all
         };

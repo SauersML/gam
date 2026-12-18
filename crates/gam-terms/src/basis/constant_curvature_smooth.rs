@@ -37,9 +37,9 @@ use gam_problem::Gauge;
 
 use super::{
     BasisBuildResult, BasisError, BasisMetadata, BasisPsiDerivativeBundle,
-    BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult, CenterStrategy, CenterStrategyKind,
-    ConstructiveQuadratic, PenaltyCandidate, PenaltySource, center_strategy_kind,
-    filter_penalty_candidates, realized_center_strategy, select_centers_by_strategy,
+    BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult, CenterStrategy,
+    ConstructiveQuadratic, PenaltyCandidate, PenaltySource, filter_penalty_candidates,
+    realized_center_strategy, select_centers_by_strategy,
 };
 
 /// The coefficients of a constant-curvature smooth.
@@ -427,7 +427,8 @@ pub fn constant_curvature_realized_centers(
     if centers.nrows() < 2 {
         return Err(BasisError::InsufficientColumnsForConstraint { found: centers.nrows() });
     }
-    if center_strategy_kind(&spec.center_strategy) != CenterStrategyKind::UserProvided {
+    let given = realized_center_strategy(&spec.center_strategy);
+    if !matches!(given, CenterStrategy::UserProvided(_)) {
         let squared: Vec<f64> = centers.outer_iter().map(|center| center.dot(&center)).collect();
         let closest = (0..squared.len()).min_by(|&a, &b| squared[a].total_cmp(&squared[b]));
         if let Some(closest) = closest {

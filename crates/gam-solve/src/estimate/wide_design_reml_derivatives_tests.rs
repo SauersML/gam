@@ -27,6 +27,7 @@
 use super::*;
 use gam_problem::solver_contract::OuterEval;
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_terms::basis::{BasisOptions, Dense, KnotSource, create_basis};
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2};
 
@@ -54,76 +55,31 @@ impl SplitMix {
     }
 }
 
-/// Cubic B-spline design on `[0, 1]` with `n_basis` uniform-knot bases.
-fn cubic_bspline_design(xs: &[f64], n_basis: usize) -> Array2<f64> {
-    const DEGREE: usize = 3;
-    let n_knots = n_basis + DEGREE + 1;
-    let n_internal = n_basis - (DEGREE + 1);
-    let knots: Vec<f64> = (0..n_knots)
-        .map(|k| {
-            if k <= DEGREE {
-                0.0
-            } else if k >= n_knots - DEGREE - 1 {
-                1.0
-            } else {
-                (k - DEGREE) as f64 / (n_internal as f64 + 1.0)
-            }
-        })
-        .collect();
-    fn bspline(i: usize, degree: usize, x: f64, knots: &[f64]) -> f64 {
-        if degree == 0 {
-            let last = x == 1.0 && knots[i + 1] == 1.0 && knots[i] < knots[i + 1];
-            return if (knots[i] <= x && x < knots[i + 1]) || last {
-                1.0
-            } else {
-                0.0
-            };
-        }
-        let mut value = 0.0;
-        let left = knots[i + degree] - knots[i];
-        if left > 0.0 {
-            value += (x - knots[i]) / left * bspline(i, degree - 1, x, knots);
-        }
-        let right = knots[i + degree + 1] - knots[i + 1];
-        if right > 0.0 {
-            value += (knots[i + degree + 1] - x) / right * bspline(i + 1, degree - 1, x, knots);
-        }
-        value
-    }
-    Array2::from_shape_fn((xs.len(), n_basis), |(row, col)| {
-        bspline(col, DEGREE, xs[row], &knots)
-    })
-}
-
 /// The two penalties of one double-penalized block: the second-difference
 /// penalty `DᵀD` and the projector onto its null space `span{1, t}`.
 fn double_penalty(k: usize) -> [Array2<f64>; 2] {
-    let mut d = Array2::<f64>::zeros((k - 2, k));
-    for row in 0..k - 2 {
-        d[[row, row]] = 1.0;
-        d[[row, row + 1]] = -2.0;
-        d[[row, row + 2]] = 1.0;
-    }
     let ones = Array1::from_elem(k, 1.0 / (k as f64).sqrt());
     let mut t = Array1::from_iter((0..k).map(|i| i as f64));
     t -= t.mean().expect("nonempty");
     t /= t.dot(&t).sqrt();
     let null_projector =
         Array2::from_shape_fn((k, k), |(i, j)| ones[i] * ones[j] + t[i] * t[j]);
-    [d.t().dot(&d), null_projector]
+    [gam_linalg_test_support::coefficient_difference_penalty(k, 2), null_projector]
 }
 
 /// The wide design, its response, and its twelve penalties.
 fn fixture(family: &ResponseFamily) -> (Array2<f64>, Array1<f64>, Vec<PenaltySpec>) {
     let mut rng = SplitMix(2026);
-    let covariates: Vec<Vec<f64>> = (0..SMOOTHS)
-        .map(|_| (0..ROWS).map(|_| rng.unit()).collect())
-        .collect();
+    let covariates: Vec<Array1<f64>> =
+        (0..SMOOTHS).map(|_| Array1::from_shape_fn(ROWS, |_| rng.unit())).collect();
     let mut x = Array2::<f64>::zeros((ROWS, COLUMNS));
     x.column_mut(0).fill(1.0);
     let mut specs = Vec::with_capacity(2 * SMOOTHS);
     for (smooth, covariate) in covariates.iter().enumerate() {
-        let mut block = cubic_bspline_design(covariate, BASIS);
+        let knots = KnotSource::Generate { data_range: (0.0, 1.0), num_internal_knots: BASIS - 4 };
+        let (block, _) = create_basis::<Dense>(covariate.view(), knots, 3, BasisOptions::value())
+            .expect("cubic B-splines");
+        let mut block = (*block).clone();
         for mut column in block.columns_mut() {
             let mean = column.mean().expect("nonempty");
             column -= mean;
@@ -248,49 +204,12 @@ fn probe(shift: f64) -> Array1<f64> {
     Array1::from_iter((0..2 * SMOOTHS).map(|k| shift + 0.4 * ((k * 5) % 7) as f64 - 0.8))
 }
 
-/// Dense Cholesky `A = LLᵀ` of a symmetric positive definite matrix.
-fn cholesky(a: &Array2<f64>) -> Array2<f64> {
-    let n = a.nrows();
-    let mut l = Array2::<f64>::zeros((n, n));
-    for j in 0..n {
-        let mut diag = a[[j, j]];
-        for k in 0..j {
-            diag -= l[[j, k]] * l[[j, k]];
-        }
-        assert!(diag > 0.0, "the reference matrix is not positive definite");
-        l[[j, j]] = diag.sqrt();
-        for i in j + 1..n {
-            let mut value = a[[i, j]];
-            for k in 0..j {
-                value -= l[[i, k]] * l[[j, k]];
-            }
-            l[[i, j]] = value / l[[j, j]];
-        }
-    }
-    l
-}
-
 fn logdet(a: &Array2<f64>) -> f64 {
-    2.0 * cholesky(a).diag().mapv(f64::ln).sum()
+    2.0 * a.cholesky(Side::Lower).expect("a positive definite matrix").diag().mapv(f64::ln).sum()
 }
 
 fn solve(a: &Array2<f64>, b: &Array1<f64>) -> Array1<f64> {
-    let l = cholesky(a);
-    let n = b.len();
-    let mut z = b.clone();
-    for i in 0..n {
-        for k in 0..i {
-            z[i] -= l[[i, k]] * z[k];
-        }
-        z[i] /= l[[i, i]];
-    }
-    for i in (0..n).rev() {
-        for k in i + 1..n {
-            z[i] -= l[[k, i]] * z[k];
-        }
-        z[i] /= l[[i, i]];
-    }
-    z
+    a.cholesky(Side::Lower).expect("a positive definite matrix").solvevec(b)
 }
 
 /// `S_λ = Σ_k e^{ρ_k} S_k` embedded in the full coefficient space.

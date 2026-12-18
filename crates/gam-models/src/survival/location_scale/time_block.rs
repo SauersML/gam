@@ -694,8 +694,7 @@ pub(crate) fn prepare_identified_time_block(
     monotone_time_wiggle_ncols: usize,
 ) -> Result<TimeBlockPrepared, String> {
     let p = input.design_exit.ncols();
-    // Materialize to dense at the location-scale boundary — the hot path
-    // uses dense matrix operations (scale_dense_rows, weighted_crossprod_dense_with_parallelism).
+    // Dense from here on: the family keeps the time designs as dense matrices.
     let design_entry = input.design_entry.to_dense();
     let design_exit = input.design_exit.to_dense();
     let design_derivative_exit = input.design_derivative_exit.to_dense();

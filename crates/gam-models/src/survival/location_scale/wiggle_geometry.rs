@@ -100,198 +100,9 @@ pub fn survival_location_scale_time_wiggle_basis_authority(
     })
 }
 
-#[derive(Clone)]
-pub(crate) struct SurvivalWiggleGeometry {
-    pub(crate) basis: Array2<f64>,
-    pub(crate) basis_d1: Array2<f64>,
-    pub(crate) dq_dq0: Array1<f64>,
-    pub(crate) d2q_dq02: Array1<f64>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SurvivalBaseQScalars {
-    pub(crate) eta_t: f64,
-    pub(crate) q: f64,
-    pub(crate) q_t: f64,
-    pub(crate) q_ls: f64,
-    pub(crate) q_ll: f64,
-}
-
-pub(crate) struct SurvivalDynamicGeometryRowsMut<'a> {
-    pub(crate) q_exit: &'a mut [f64],
-    pub(crate) q_entry: &'a mut [f64],
-    pub(crate) qdot_exit: &'a mut [f64],
-    pub(crate) dq_t_exit: &'a mut [f64],
-    pub(crate) dq_t_entry: &'a mut [f64],
-    pub(crate) dq_ls_exit: &'a mut [f64],
-    pub(crate) dq_ls_entry: &'a mut [f64],
-    pub(crate) d2q_ls_exit: &'a mut [f64],
-    pub(crate) d2q_ls_entry: &'a mut [f64],
-    pub(crate) dqdot_t: &'a mut [f64],
-    pub(crate) dqdot_ls: &'a mut [f64],
-    pub(crate) dqdot_td: &'a mut [f64],
-    pub(crate) dqdot_lsd: &'a mut [f64],
-}
-
-impl<'a> SurvivalDynamicGeometryRowsMut<'a> {
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.q_exit.len()
-    }
-
-    pub(crate) fn split_at_mut(self, mid: usize) -> (Self, Self) {
-        let (q_exit_l, q_exit_r) = self.q_exit.split_at_mut(mid);
-        let (q_entry_l, q_entry_r) = self.q_entry.split_at_mut(mid);
-        let (qdot_exit_l, qdot_exit_r) = self.qdot_exit.split_at_mut(mid);
-        let (dq_t_exit_l, dq_t_exit_r) = self.dq_t_exit.split_at_mut(mid);
-        let (dq_t_entry_l, dq_t_entry_r) = self.dq_t_entry.split_at_mut(mid);
-        let (dq_ls_exit_l, dq_ls_exit_r) = self.dq_ls_exit.split_at_mut(mid);
-        let (dq_ls_entry_l, dq_ls_entry_r) = self.dq_ls_entry.split_at_mut(mid);
-        let (d2q_ls_exit_l, d2q_ls_exit_r) = self.d2q_ls_exit.split_at_mut(mid);
-        let (d2q_ls_entry_l, d2q_ls_entry_r) = self.d2q_ls_entry.split_at_mut(mid);
-        let (dqdot_t_l, dqdot_t_r) = self.dqdot_t.split_at_mut(mid);
-        let (dqdot_ls_l, dqdot_ls_r) = self.dqdot_ls.split_at_mut(mid);
-        let (dqdot_td_l, dqdot_td_r) = self.dqdot_td.split_at_mut(mid);
-        let (dqdot_lsd_l, dqdot_lsd_r) = self.dqdot_lsd.split_at_mut(mid);
-
-        (
-            Self {
-                q_exit: q_exit_l,
-                q_entry: q_entry_l,
-                qdot_exit: qdot_exit_l,
-                dq_t_exit: dq_t_exit_l,
-                dq_t_entry: dq_t_entry_l,
-                dq_ls_exit: dq_ls_exit_l,
-                dq_ls_entry: dq_ls_entry_l,
-                d2q_ls_exit: d2q_ls_exit_l,
-                d2q_ls_entry: d2q_ls_entry_l,
-                dqdot_t: dqdot_t_l,
-                dqdot_ls: dqdot_ls_l,
-                dqdot_td: dqdot_td_l,
-                dqdot_lsd: dqdot_lsd_l,
-            },
-            Self {
-                q_exit: q_exit_r,
-                q_entry: q_entry_r,
-                qdot_exit: qdot_exit_r,
-                dq_t_exit: dq_t_exit_r,
-                dq_t_entry: dq_t_entry_r,
-                dq_ls_exit: dq_ls_exit_r,
-                dq_ls_entry: dq_ls_entry_r,
-                d2q_ls_exit: d2q_ls_exit_r,
-                d2q_ls_entry: d2q_ls_entry_r,
-                dqdot_t: dqdot_t_r,
-                dqdot_ls: dqdot_ls_r,
-                dqdot_td: dqdot_td_r,
-                dqdot_lsd: dqdot_lsd_r,
-            },
-        )
-    }
-}
-
-pub(crate) struct SurvivalDynamicGeometryRowInputs<'a> {
-    pub(crate) eta_t_exit: ndarray::ArrayView1<'a, f64>,
-    pub(crate) eta_ls_exit: ndarray::ArrayView1<'a, f64>,
-    pub(crate) eta_t_entry: ndarray::ArrayView1<'a, f64>,
-    pub(crate) eta_ls_entry: ndarray::ArrayView1<'a, f64>,
-    pub(crate) eta_t_deriv_exit: &'a Array1<f64>,
-    pub(crate) eta_ls_deriv_exit: &'a Array1<f64>,
-    pub(crate) wiggle_exit: Option<&'a SurvivalWiggleGeometry>,
-    pub(crate) wiggle_entry: Option<&'a SurvivalWiggleGeometry>,
-    pub(crate) link_beta: Option<ndarray::ArrayView1<'a, f64>>,
-}
-
-pub(crate) const SURVIVAL_DYNAMIC_GEOMETRY_PAR_CHUNK: usize = 1024;
-
-pub(crate) fn fill_survival_dynamic_geometry_rows(
-    rows: SurvivalDynamicGeometryRowsMut<'_>,
-    row_start: usize,
-    inputs: &SurvivalDynamicGeometryRowInputs<'_>,
-) {
-    let len = rows.len();
-    if len <= SURVIVAL_DYNAMIC_GEOMETRY_PAR_CHUNK {
-        fill_survival_dynamic_geometry_rows_serial(rows, row_start, inputs);
-    } else {
-        let mid = len / 2;
-        let (left, right) = rows.split_at_mut(mid);
-        rayon::join(
-            || fill_survival_dynamic_geometry_rows(left, row_start, inputs),
-            || fill_survival_dynamic_geometry_rows(right, row_start + mid, inputs),
-        );
-    }
-}
-
-pub(crate) fn fill_survival_dynamic_geometry_rows_serial(
-    rows: SurvivalDynamicGeometryRowsMut<'_>,
-    row_start: usize,
-    inputs: &SurvivalDynamicGeometryRowInputs<'_>,
-) {
-    for offset in 0..rows.len() {
-        let i = row_start + offset;
-        let base_exit = survival_base_q_scalars(inputs.eta_t_exit[i], inputs.eta_ls_exit[i]);
-        let base_entry = survival_base_q_scalars(inputs.eta_t_entry[i], inputs.eta_ls_entry[i]);
-        let exit_dyn = if let (Some(wig), Some(beta_w)) = (inputs.wiggle_exit, inputs.link_beta) {
-            compose_survival_dynamic_q(
-                base_exit,
-                inputs.eta_t_deriv_exit[i],
-                inputs.eta_ls_deriv_exit[i],
-                wig.basis.row(i).dot(&beta_w),
-                wig.dq_dq0[i],
-                wig.d2q_dq02[i],
-            )
-        } else {
-            compose_survival_dynamic_q(
-                base_exit,
-                inputs.eta_t_deriv_exit[i],
-                inputs.eta_ls_deriv_exit[i],
-                0.0,
-                1.0,
-                0.0,
-            )
-        };
-        let entry_dyn = if let (Some(wig), Some(beta_w)) = (inputs.wiggle_entry, inputs.link_beta) {
-            compose_survival_dynamic_q(
-                base_entry,
-                0.0,
-                0.0,
-                wig.basis.row(i).dot(&beta_w),
-                wig.dq_dq0[i],
-                wig.d2q_dq02[i],
-            )
-        } else {
-            compose_survival_dynamic_q(base_entry, 0.0, 0.0, 0.0, 1.0, 0.0)
-        };
-        rows.q_exit[offset] = exit_dyn.q;
-        rows.q_entry[offset] = entry_dyn.q;
-        rows.qdot_exit[offset] = exit_dyn.qdot;
-        rows.dq_t_exit[offset] = exit_dyn.q_t;
-        rows.dq_t_entry[offset] = entry_dyn.q_t;
-        rows.dq_ls_exit[offset] = exit_dyn.q_ls;
-        rows.dq_ls_entry[offset] = entry_dyn.q_ls;
-        rows.d2q_ls_exit[offset] = exit_dyn.q_ll;
-        rows.d2q_ls_entry[offset] = entry_dyn.q_ll;
-        rows.dqdot_t[offset] = exit_dyn.qdot_t;
-        rows.dqdot_ls[offset] = exit_dyn.qdot_ls;
-        rows.dqdot_td[offset] = exit_dyn.qdot_td;
-        rows.dqdot_lsd[offset] = exit_dyn.qdot_lsd;
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SurvivalDynamicQScalars {
-    pub(crate) q: f64,
-    pub(crate) q_t: f64,
-    pub(crate) q_ls: f64,
-    pub(crate) q_ll: f64,
-    pub(crate) qdot: f64,
-    pub(crate) qdot_t: f64,
-    pub(crate) qdot_ls: f64,
-    pub(crate) qdot_td: f64,
-    pub(crate) qdot_lsd: f64,
-}
-
-#[derive(Clone)]
+/// The channels of every row at one set of block states: what its likelihood is evaluated at.
 pub(crate) struct SurvivalDynamicGeometry {
+    /// The time transform at exit and entry and its rate at exit, bent by the time wiggle.
     pub(crate) h_exit: Array1<f64>,
     pub(crate) h_entry: Array1<f64>,
     pub(crate) hdot_exit: Array1<f64>,
@@ -305,46 +116,102 @@ pub(crate) struct SurvivalDynamicGeometry {
     pub(crate) hs_exit: Array1<f64>,
     pub(crate) hs_entry: Array1<f64>,
     pub(crate) time_rate_exit: Array1<f64>,
-    /// The time transform at exit and entry and its rate at exit before the time wiggle
-    /// bends them. The rows of a family with a wiggle bend them themselves.
+    /// The time transform and its rate before the time wiggle bends them. The rows of a
+    /// family with a wiggle bend them themselves.
     pub(crate) h_base_exit: Array1<f64>,
     pub(crate) h_base_entry: Array1<f64>,
     pub(crate) time_base_derivative_exit: Array1<f64>,
-    /// The time wiggle's current coefficients, where the family has one.
-    pub(crate) time_wiggle_beta: Option<Array1<f64>>,
-    pub(crate) time_jac_entry: Array2<f64>,
-    pub(crate) time_jac_exit: Array2<f64>,
-    pub(crate) time_jac_deriv: Array2<f64>,
+    pub(crate) time_wiggle: Option<Wiggle>,
+    /// The location and log σ at exit and entry, and their rates at exit.
+    pub(crate) eta_t_exit: Array1<f64>,
+    pub(crate) eta_t_entry: Array1<f64>,
+    pub(crate) eta_t_deriv_exit: Array1<f64>,
     pub(crate) eta_ls_exit: Array1<f64>,
     pub(crate) eta_ls_entry: Array1<f64>,
-    /// Unwarped AFT index `q0 = -eta_t exp(-eta_ls)` at exit/entry. Link-wiggle
-    /// row jets compose the warp from these bases; `q_exit`/`q_entry` below are
-    /// the already-warped criterion values.
+    pub(crate) eta_ls_deriv_exit: Array1<f64>,
+    /// The location's index `q0 = -eta_t exp(-eta_ls)` before the link wiggle bends it.
     pub(crate) q_base_exit: Array1<f64>,
     pub(crate) q_base_entry: Array1<f64>,
-    /// Linear-predictor time derivatives before the link wiggle is composed.
-    pub(crate) eta_t_deriv_exit: Array1<f64>,
-    pub(crate) eta_ls_deriv_exit: Array1<f64>,
+    pub(crate) link_wiggle: Option<Wiggle>,
+    /// The bent index, and the location's share of the event rate at exit: the slope of the
+    /// bend times `eta_t·eta_ls' − eta_t'`, so that `dq/dt = e^{−eta_ls}·qdot`. No rate
+    /// carries the scale (#2695), and one fused multiply-add keeps the cancellation in that
+    /// difference exact however extreme `eta_t` is.
     pub(crate) q_exit: Array1<f64>,
     pub(crate) q_entry: Array1<f64>,
     pub(crate) qdot_exit: Array1<f64>,
-    pub(crate) inv_sigma_exit: Array1<f64>,
-    pub(crate) inv_sigma_entry: Array1<f64>,
-    pub(crate) dq_t_exit: Array1<f64>,
-    pub(crate) dq_t_entry: Array1<f64>,
-    pub(crate) dq_ls_exit: Array1<f64>,
-    pub(crate) dq_ls_entry: Array1<f64>,
-    pub(crate) d2q_ls_exit: Array1<f64>,
-    pub(crate) d2q_ls_entry: Array1<f64>,
-    pub(crate) dqdot_t: Array1<f64>,
-    pub(crate) dqdot_ls: Array1<f64>,
-    pub(crate) dqdot_td: Array1<f64>,
-    pub(crate) dqdot_lsd: Array1<f64>,
-    pub(crate) wiggle_basis_exit: Option<Array2<f64>>,
-    pub(crate) wiggle_basis_entry: Option<Array2<f64>>,
-    pub(crate) wiggle_qdot_basis_exit: Option<Array2<f64>>,
-    /// The link wiggle's current coefficients, where the family has one.
-    pub(crate) wiggle_beta: Option<Array1<f64>>,
+}
+
+impl SurvivalDynamicGeometry {
+    /// The nine primaries of a row, in the order of [`SLS_ROW_K`]'s table.
+    pub(super) fn primaries(&self, row: usize) -> [f64; SLS_ROW_K] {
+        [
+            &self.h_entry,
+            &self.h_exit,
+            &self.hdot_exit,
+            &self.eta_t_exit,
+            &self.eta_t_entry,
+            &self.eta_t_deriv_exit,
+            &self.eta_ls_exit,
+            &self.eta_ls_entry,
+            &self.eta_ls_deriv_exit,
+        ]
+        .map(|channel| channel[row])
+    }
+}
+
+/// A monotone wiggle with its coefficients `β`, which bends an index `x` into
+/// `x + Σ_j β_j B_j(x)`.
+pub(crate) struct Wiggle {
+    beta: Array1<f64>,
+    knots: Array1<f64>,
+    degree: usize,
+}
+
+impl Wiggle {
+    fn new(
+        name: &str,
+        beta: ArrayView1<'_, f64>,
+        knots: &Option<Array1<f64>>,
+        degree: Option<usize>,
+    ) -> Result<Self, String> {
+        let (Some(knots), Some(degree)) = (knots, degree) else {
+            return Err(SurvivalLocationScaleError::InvalidConfiguration {
+                reason: format!("a survival location-scale {name} needs its knots and its degree"),
+            }
+            .into());
+        };
+        Ok(Self { beta: beta.to_owned(), knots: knots.clone(), degree })
+    }
+
+    /// The basis at every row's `index` and its derivatives in order, and in the same order the
+    /// bent index and its derivatives in the plain one.
+    pub(super) fn bend<const ORDERS: usize>(
+        &self,
+        index: &Array1<f64>,
+    ) -> Result<([Array2<f64>; ORDERS], [Array1<f64>; ORDERS]), String> {
+        let basis: [Array2<f64>; ORDERS] =
+            survival_wiggle_derivatives(index.view(), &self.knots, self.degree)?;
+        if let Some(basis) = basis.iter().find(|basis| basis.ncols() != self.beta.len()) {
+            return Err(SurvivalLocationScaleError::DimensionMismatch {
+                reason: format!(
+                    "a survival location-scale wiggle of {} columns has {} coefficients",
+                    basis.ncols(),
+                    self.beta.len()
+                ),
+            }
+            .into());
+        }
+        let bent = std::array::from_fn(|order| {
+            let moved = fast_av(&basis[order], &self.beta);
+            match order {
+                0 => moved + index,
+                1 => moved + 1.0,
+                _ => moved,
+            }
+        });
+        Ok((basis, bent))
+    }
 }
 
 /// The composed warp basis and its derivatives in order, from the value on. Each
@@ -363,87 +230,23 @@ pub(crate) fn survival_wiggle_derivatives<const ORDERS: usize>(
     Ok(derivatives.map(|derivative| derivative.expect("every order was evaluated")))
 }
 
-pub(crate) fn survival_base_q_scalars(eta_t: f64, eta_ls: f64) -> SurvivalBaseQScalars {
-    let derivs = q_chain_derivs_scalar(eta_t, eta_ls);
-    SurvivalBaseQScalars {
-        eta_t,
-        q: survival_q0_from_eta(eta_t, eta_ls),
-        q_t: derivs.0,
-        q_ls: derivs.1,
-        q_ll: derivs.3,
-    }
-}
-
-/// The location channel's rate with the scale factored out,
-/// `r = eta_t·eta_ls' − eta_t'`, so that `dq0/dt = e^{−eta_ls}·r`. The scale's
-/// `−eta_ls` enters the event log-density linearly (#2695), so no rate channel
-/// carries it, and the single fused multiply-add keeps the local cancellation
-/// `eta_t·eta_ls' − eta_t'` exact however extreme `eta_t` is.
-#[inline]
-pub(crate) fn survival_q0dot_from_base(
-    base: SurvivalBaseQScalars,
-    eta_t_deriv: f64,
-    eta_ls_deriv: f64,
-) -> f64 {
-    base.eta_t.mul_add(eta_ls_deriv, -eta_t_deriv)
-}
-
-pub(crate) fn compose_survival_dynamic_q(
-    base: SurvivalBaseQScalars,
-    eta_t_deriv: f64,
-    eta_ls_deriv: f64,
-    wiggle_value: f64,
-    dq_dq0: f64,
-    d2q_dq02: f64,
-) -> SurvivalDynamicQScalars {
-    let a = base.q_t;
-    let b = base.q_ls;
-    let d = base.q_ll;
-    let m1 = dq_dq0;
-    let m2 = d2q_dq02;
-    let q_t = safe_product(m1, a);
-    let q_ls = safe_product(m1, b);
-    let q_ll = safe_sum2(safe_product(m2, safe_product(b, b)), safe_product(m1, d));
-    // The location channel's share `qdot = m1·r` of the unscaled event
-    // Jacobian and its partials in (eta_t, eta_ls, eta_t', eta_ls'). The scale
-    // reaches it only through the warp slope `m1(q0)`, whence the `m2` terms.
-    let r = survival_q0dot_from_base(base, eta_t_deriv, eta_ls_deriv);
-
-    SurvivalDynamicQScalars {
-        q: base.q + wiggle_value,
-        q_t,
-        q_ls,
-        q_ll,
-        qdot: safe_product(m1, r),
-        qdot_t: safe_sum2(safe_product(m2, safe_product(a, r)), safe_product(m1, eta_ls_deriv)),
-        qdot_ls: safe_product(m2, safe_product(b, r)),
-        qdot_td: -m1,
-        qdot_lsd: safe_product(m1, base.eta_t),
-    }
-}
-
 impl SurvivalLocationScaleFamily {
     pub(crate) fn build_dynamic_geometry(
         &self,
         block_states: &[ParameterBlockState],
     ) -> Result<SurvivalDynamicGeometry, String> {
-        let n = self.n;
-        let joint_states = self.validate_joint_states(block_states)?;
-        let h_base_entry = joint_states.0.to_owned();
-        let h_base_exit = joint_states.1.to_owned();
-        let d_base = joint_states.2.to_owned();
-        let eta_t_exit_view = joint_states.3;
-        let eta_ls_exit = joint_states.4;
-        let eta_t_entry_view = joint_states.5;
-        let eta_ls_entry = joint_states.6;
-        let eta_t_deriv_exit = joint_states.7;
-        let eta_ls_deriv_exit = joint_states.8;
-        let mut eta_t_deriv_exit = eta_t_deriv_exit
-            .map(|v| v.to_owned())
-            .unwrap_or_else(|| Array1::zeros(n));
-        let eta_ls_deriv_exit = eta_ls_deriv_exit
-            .map(|v| v.to_owned())
-            .unwrap_or_else(|| Array1::zeros(n));
+        let JointStates { time, location, log_sigma } = self.validate_joint_states(block_states)?;
+        let [h_base_entry, h_base_exit, time_base_derivative_exit] =
+            time.map(|channel| channel.to_owned());
+        let stacked = |[exit, entry]: [ArrayView1<'_, f64>; 2],
+                       rate: Option<ArrayView1<'_, f64>>| {
+            let rate = rate.map_or_else(|| Array1::zeros(self.n), |rate| rate.to_owned());
+            (exit.to_owned(), entry.to_owned(), rate)
+        };
+        let (mut eta_t_exit, mut eta_t_entry, mut eta_t_deriv_exit) =
+            stacked(location.ends, location.rate);
+        let (eta_ls_exit, eta_ls_entry, eta_ls_deriv_exit) =
+            stacked(log_sigma.ends, log_sigma.rate);
         // σ-scaled log-t AFT location baseline (issue #892). In the rank-1 reduced
         // parametric-AFT regime the time warp is removed (`h ≡ 0`); the `log t`
         // baseline instead shifts the effective location predictor on the σ-scaled
@@ -451,276 +254,79 @@ impl SurvivalLocationScaleFamily {
         // standardized residual is `u = inv_sigma·(log t − η_t) = (log t − μ)/σ`
         // and the unscaled event Jacobian gains `qdot = 1/t`, so
         // `log(du1/dt) = −η_ls − log t` carries the `−log σ` term that identifies σ
-        // (that term is the event log-density's linear one, #2695). Shifting the effective location here
-        // (before q0 / the q-row kernel) routes the whole σ coupling through the
-        // existing `q`-derivative/Hessian stack — no new time×log_sigma cross-terms.
-        let (eta_t_exit, eta_t_entry) = if let Some(loc) = self.location_log_time.as_ref() {
-            eta_t_deriv_exit += &loc.deriv_exit;
-            (
-                &eta_t_exit_view + &loc.value_exit,
-                &eta_t_entry_view + &loc.value_entry,
-            )
-        } else {
-            (eta_t_exit_view.to_owned(), eta_t_entry_view.to_owned())
-        };
-        let inv_sigma_exit = eta_ls_exit.mapv(exp_sigma_inverse_from_eta_scalar);
-        let inv_sigma_entry = eta_ls_entry.mapv(exp_sigma_inverse_from_eta_scalar);
-        let q0_exit = Array1::from_iter(
-            eta_t_exit
-                .iter()
-                .zip(eta_ls_exit.iter())
-                .map(|(&t, &ls)| survival_q0_from_eta(t, ls)),
-        );
-        let q0_entry = Array1::from_iter(
-            eta_t_entry
-                .iter()
-                .zip(eta_ls_entry.iter())
-                .map(|(&t, &ls)| survival_q0_from_eta(t, ls)),
-        );
-        let time_wiggle_range = self.time_wiggle_range();
-        let beta_time_w = if self.time_wiggle_ncols > 0 {
-            Some(
-                block_states[Self::BLOCK_TIME]
-                    .beta
-                    .slice(s![time_wiggle_range.start..time_wiggle_range.end]),
-            )
-        } else {
-            None
-        };
-        let time_wiggle_entry = if let Some(beta_w) = beta_time_w {
-            self.time_wiggle_geometry(h_base_entry.view(), beta_w)?
-        } else {
-            None
-        };
-        let time_wiggle_exit = if let Some(beta_w) = beta_time_w {
-            self.time_wiggle_geometry(h_base_exit.view(), beta_w)?
-        } else {
-            None
-        };
-        let beta_w = if self.x_link_wiggle.is_some() {
-            Some(block_states[Self::BLOCK_LINK_WIGGLE].beta.view())
-        } else {
-            None
-        };
-        let wiggle_exit = if let Some(beta_w) = beta_w {
-            self.wiggle_geometry(q0_exit.view(), beta_w)?
-        } else {
-            None
-        };
-        let wiggle_entry = if let Some(beta_w) = beta_w {
-            self.wiggle_geometry(q0_entry.view(), beta_w)?
-        } else {
-            None
-        };
-        if self.x_link_wiggle.is_some() && (wiggle_exit.is_none() || wiggle_entry.is_none()) {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: "survival location-scale linkwiggle requires dynamic knot/degree metadata"
-                    .to_string(),
-            }
-            .into());
-        }
-        if self.time_wiggle_ncols > 0 && (time_wiggle_exit.is_none() || time_wiggle_entry.is_none())
-        {
-            return Err(SurvivalLocationScaleError::InvalidConfiguration {
-                reason: "survival location-scale timewiggle requires dynamic knot/degree metadata"
-                    .to_string(),
-            }
-            .into());
+        // (that term is the event log-density's linear one, #2695).
+        if let Some(log_time) = &self.location_log_time {
+            eta_t_exit += &log_time.value_exit;
+            eta_t_entry += &log_time.value_entry;
+            eta_t_deriv_exit += &log_time.deriv_exit;
         }
 
-        let mut h_entry = h_base_entry.clone();
-        let mut h_exit = h_base_exit.clone();
-        let mut hdot_exit = d_base.clone();
-        let mut time_jac_entry = self.x_time_entry.as_ref().clone();
-        let mut time_jac_exit = self.x_time_exit.as_ref().clone();
-        let mut time_jac_deriv = self.x_time_deriv.as_ref().clone();
-
-        if let (Some(wig_entry), Some(wig_exit), Some(beta_w)) = (
-            time_wiggle_entry.as_ref(),
-            time_wiggle_exit.as_ref(),
-            beta_time_w,
-        ) {
-            h_entry = &h_base_entry + &fast_av(&wig_entry.basis, &beta_w);
-            h_exit = &h_base_exit + &fast_av(&wig_exit.basis, &beta_w);
-            hdot_exit = &wig_exit.dq_dq0 * &d_base;
-            time_jac_entry = scale_dense_rows(self.x_time_entry.as_ref(), &wig_entry.dq_dq0)?;
-            time_jac_exit = scale_dense_rows(self.x_time_exit.as_ref(), &wig_exit.dq_dq0)?;
-            time_jac_deriv = scale_dense_rows(
-                self.x_time_exit.as_ref(),
-                &safe_hadamard_product(&wig_exit.d2q_dq02, &d_base)?,
-            )? + &scale_dense_rows(self.x_time_deriv.as_ref(), &wig_exit.dq_dq0)?;
-            let wiggle_entry_full = embed_tail_columns(
-                &wig_entry.basis,
-                time_jac_entry.ncols(),
-                time_wiggle_range.clone(),
-            )?;
-            let wiggle_exit_full = embed_tail_columns(
-                &wig_exit.basis,
-                time_jac_exit.ncols(),
-                time_wiggle_range.clone(),
-            )?;
-            time_jac_entry
-                .slice_mut(s![.., time_wiggle_range.start..time_wiggle_range.end])
-                .assign(
-                    &wiggle_entry_full
-                        .slice(s![.., time_wiggle_range.start..time_wiggle_range.end]),
-                );
-            time_jac_exit
-                .slice_mut(s![.., time_wiggle_range.start..time_wiggle_range.end])
-                .assign(
-                    &wiggle_exit_full.slice(s![.., time_wiggle_range.start..time_wiggle_range.end]),
-                );
-            let wiggle_qdot = scale_dense_rows(&wig_exit.basis_d1, &d_base)?;
-            let wiggle_qdot_full = embed_tail_columns(
-                &wiggle_qdot,
-                time_jac_deriv.ncols(),
-                time_wiggle_range.clone(),
-            )?;
-            time_jac_deriv
-                .slice_mut(s![.., time_wiggle_range.start..time_wiggle_range.end])
-                .assign(
-                    &wiggle_qdot_full.slice(s![.., time_wiggle_range.start..time_wiggle_range.end]),
-                );
-        }
-
-        let mut q_exit = Array1::<f64>::zeros(n);
-        let mut q_entry = Array1::<f64>::zeros(n);
-        let mut qdot_exit = Array1::<f64>::zeros(n);
-        let mut dq_t_exit = Array1::<f64>::zeros(n);
-        let mut dq_t_entry = Array1::<f64>::zeros(n);
-        let mut dq_ls_exit = Array1::<f64>::zeros(n);
-        let mut dq_ls_entry = Array1::<f64>::zeros(n);
-        let mut d2q_ls_exit = Array1::<f64>::zeros(n);
-        let mut d2q_ls_entry = Array1::<f64>::zeros(n);
-        let mut dqdot_t = Array1::<f64>::zeros(n);
-        let mut dqdot_ls = Array1::<f64>::zeros(n);
-        let mut dqdot_td = Array1::<f64>::zeros(n);
-        let mut dqdot_lsd = Array1::<f64>::zeros(n);
-
-        let dynamic_row_inputs = SurvivalDynamicGeometryRowInputs {
-            eta_t_exit: eta_t_exit.view(),
-            eta_ls_exit,
-            eta_t_entry: eta_t_entry.view(),
-            eta_ls_entry,
-            eta_t_deriv_exit: &eta_t_deriv_exit,
-            eta_ls_deriv_exit: &eta_ls_deriv_exit,
-            wiggle_exit: wiggle_exit.as_ref(),
-            wiggle_entry: wiggle_entry.as_ref(),
-            link_beta: beta_w,
+        let index = |eta_t: &Array1<f64>, eta_ls: &Array1<f64>| -> Array1<f64> {
+            let rows = eta_t.iter().zip(eta_ls);
+            rows.map(|(&eta_t, &eta_ls)| survival_q0_from_eta(eta_t, eta_ls)).collect()
         };
-        let dynamic_rows = SurvivalDynamicGeometryRowsMut {
-            q_exit: q_exit.as_slice_mut().expect("q_exit must be contiguous"),
-            q_entry: q_entry.as_slice_mut().expect("q_entry must be contiguous"),
-            qdot_exit: qdot_exit
-                .as_slice_mut()
-                .expect("qdot_exit must be contiguous"),
-            dq_t_exit: dq_t_exit
-                .as_slice_mut()
-                .expect("dq_t_exit must be contiguous"),
-            dq_t_entry: dq_t_entry
-                .as_slice_mut()
-                .expect("dq_t_entry must be contiguous"),
-            dq_ls_exit: dq_ls_exit
-                .as_slice_mut()
-                .expect("dq_ls_exit must be contiguous"),
-            dq_ls_entry: dq_ls_entry
-                .as_slice_mut()
-                .expect("dq_ls_entry must be contiguous"),
-            d2q_ls_exit: d2q_ls_exit
-                .as_slice_mut()
-                .expect("d2q_ls_exit must be contiguous"),
-            d2q_ls_entry: d2q_ls_entry
-                .as_slice_mut()
-                .expect("d2q_ls_entry must be contiguous"),
-            dqdot_t: dqdot_t.as_slice_mut().expect("dqdot_t must be contiguous"),
-            dqdot_ls: dqdot_ls
-                .as_slice_mut()
-                .expect("dqdot_ls must be contiguous"),
-            dqdot_td: dqdot_td
-                .as_slice_mut()
-                .expect("dqdot_td must be contiguous"),
-            dqdot_lsd: dqdot_lsd
-                .as_slice_mut()
-                .expect("dqdot_lsd must be contiguous"),
-        };
-        fill_survival_dynamic_geometry_rows(dynamic_rows, 0, &dynamic_row_inputs);
-
-        let wiggle_qdot_basis_exit = wiggle_exit.as_ref().map(|wig| {
-            use rayon::prelude::*;
-
-            let mut out = wig.basis_d1.clone();
-            let r = Array1::from_vec(
-                (0..n)
-                    .into_par_iter()
-                    .map(|i| {
-                        let base_exit = survival_base_q_scalars(eta_t_exit[i], eta_ls_exit[i]);
-                        survival_q0dot_from_base(
-                            base_exit,
-                            eta_t_deriv_exit[i],
-                            eta_ls_deriv_exit[i],
-                        )
-                    })
-                    .collect(),
-            );
-            let ncols = out.ncols();
-            out.as_slice_mut()
-                .expect("wiggle qdot basis must be contiguous")
-                .par_chunks_mut(ncols)
-                .enumerate()
-                .for_each(|(i, row)| {
-                    for value in row {
-                        *value *= r[i];
-                    }
-                });
-            out
+        let q_base_exit = index(&eta_t_exit, &eta_ls_exit);
+        let q_base_entry = index(&eta_t_entry, &eta_ls_entry);
+        let mut qdot_exit = Array1::from_shape_fn(self.n, |i| {
+            eta_t_exit[i].mul_add(eta_ls_deriv_exit[i], -eta_t_deriv_exit[i])
         });
 
-        let hs_entry = &h_entry * &inv_sigma_entry;
-        let hs_exit = &h_exit * &inv_sigma_exit;
-        let time_rate_exit = &hdot_exit - &(&h_exit * &eta_ls_deriv_exit);
+        let time_wiggle = if self.time_wiggle_ncols > 0 {
+            let beta = block_states[Self::BLOCK_TIME].beta.slice(s![self.time_wiggle_range()]);
+            let (knots, degree) = (&self.time_wiggle_knots, self.time_wiggle_degree);
+            Some(Wiggle::new("time wiggle", beta, knots, degree)?)
+        } else {
+            None
+        };
+        let (h_entry, h_exit, hdot_exit) = match &time_wiggle {
+            Some(wiggle) => {
+                let (_, [h_entry]) = wiggle.bend::<1>(&h_base_entry)?;
+                let (_, [h_exit, slope]) = wiggle.bend::<2>(&h_base_exit)?;
+                (h_entry, h_exit, slope * &time_base_derivative_exit)
+            }
+            None => {
+                (h_base_entry.clone(), h_base_exit.clone(), time_base_derivative_exit.clone())
+            }
+        };
+        let link_wiggle = if self.x_link_wiggle.is_some() {
+            let beta = block_states[Self::BLOCK_LINK_WIGGLE].beta.view();
+            Some(Wiggle::new("link wiggle", beta, &self.wiggle_knots, self.wiggle_degree)?)
+        } else {
+            None
+        };
+        let (q_entry, q_exit) = match &link_wiggle {
+            Some(wiggle) => {
+                let (_, [q_entry]) = wiggle.bend::<1>(&q_base_entry)?;
+                let (_, [q_exit, slope]) = wiggle.bend::<2>(&q_base_exit)?;
+                qdot_exit *= &slope;
+                (q_entry, q_exit)
+            }
+            None => (q_base_entry.clone(), q_base_exit.clone()),
+        };
+
         Ok(SurvivalDynamicGeometry {
+            hs_exit: &h_exit * &eta_ls_exit.mapv(exp_sigma_inverse_from_eta_scalar),
+            hs_entry: &h_entry * &eta_ls_entry.mapv(exp_sigma_inverse_from_eta_scalar),
+            time_rate_exit: &hdot_exit - &(&h_exit * &eta_ls_deriv_exit),
             h_exit,
             h_entry,
             hdot_exit,
-            hs_exit,
-            hs_entry,
-            time_rate_exit,
             h_base_exit,
             h_base_entry,
-            time_base_derivative_exit: d_base,
-            time_wiggle_beta: beta_time_w.map(|beta| beta.to_owned()),
-            time_jac_entry,
-            time_jac_exit,
-            time_jac_deriv,
-            eta_ls_exit: eta_ls_exit.to_owned(),
-            eta_ls_entry: eta_ls_entry.to_owned(),
-            q_base_exit: q0_exit,
-            q_base_entry: q0_entry,
+            time_base_derivative_exit,
+            time_wiggle,
+            eta_t_exit,
+            eta_t_entry,
             eta_t_deriv_exit,
+            eta_ls_exit,
+            eta_ls_entry,
             eta_ls_deriv_exit,
+            q_base_exit,
+            q_base_entry,
+            link_wiggle,
             q_exit,
             q_entry,
             qdot_exit,
-            inv_sigma_exit,
-            inv_sigma_entry,
-            dq_t_exit,
-            dq_t_entry,
-            dq_ls_exit,
-            dq_ls_entry,
-            d2q_ls_exit,
-            d2q_ls_entry,
-            dqdot_t,
-            dqdot_ls,
-            dqdot_td,
-            dqdot_lsd,
-            wiggle_basis_exit: wiggle_exit.as_ref().map(|w| w.basis.clone()),
-            wiggle_basis_entry: wiggle_entry.as_ref().map(|w| w.basis.clone()),
-            wiggle_qdot_basis_exit,
-            wiggle_beta: if self.x_link_wiggle.is_some() {
-                Some(block_states[Self::BLOCK_LINK_WIGGLE].beta.to_owned())
-            } else {
-                None
-            },
         })
     }
 }

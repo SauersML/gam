@@ -28,7 +28,7 @@
 //!
 //! A law is a list of weighted nodes. A finite law brings its own. The standard
 //! normal's are the Gauss–Legendre nodes of its cells, as many on each as its integrand
-//! needs to be exact to rounding ([`visit_polynomial_log_quadrature`]).
+//! needs to be exact to rounding ([`FlexIndex::for_each_piece`]).
 //! A cell sums its nodes once, at the row's root, into the moments `E[φ(η)·t^k]/N`;
 //! its index is a polynomial in `t`, so every table above, at every order of
 //! differentiation, is algebra on those moments ([`FlexRow::cell_law`]).
@@ -43,15 +43,12 @@
 //! is [`FlexRow::third_trace`].
 
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
-use super::family::{BernoulliMarginalLinkMap, BernoulliMarginalSlopeFamily};
-use super::flex_index::score_edges;
+use super::family::BernoulliMarginalSlopeFamily;
+use super::flex_index::{CalibrationLaw, Deviations, FlexIndex, Piece};
 use super::hessian_paths::{
     BernoulliMarginalSlopeFlexRowScratch, BernoulliMarginalSlopeRowExactContext,
 };
-use super::{DeviationRuntime, EmpiricalZGrid};
-use crate::index_quadrature::{
-    interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
-};
+use super::DeviationRuntime;
 use crate::latent_anchor::CalibrationUnit;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
@@ -676,20 +673,15 @@ pub(super) struct FlexRow<'a> {
 
 /// The data a [`FlexRow`] is built from.
 pub(super) struct FlexRowInput<'a> {
-    pub(super) score_warp: Option<&'a DeviationRuntime>,
-    pub(super) link_dev: Option<&'a DeviationRuntime>,
-    /// The latent law where it is finite, else it is the standard normal.
-    pub(super) grid: Option<&'a EmpiricalZGrid>,
+    pub(super) index: FlexIndex<'a, TERMS>,
+    pub(super) law: CalibrationLaw<'a>,
     /// The degree of the moments the row is read through: [`GRADIENT_DEGREE`] and its
     /// kin.
     pub(super) degree: usize,
-    pub(super) marginal: BernoulliMarginalLinkMap,
-    pub(super) b: f64,
-    pub(super) beta_h: &'a [f64],
-    pub(super) beta_w: &'a [f64],
+    /// The marginal index.
+    pub(super) q: f64,
     /// The calibration's root.
     pub(super) a: f64,
-    pub(super) scale: f64,
     pub(super) z: f64,
     pub(super) y: f64,
     pub(super) weight: f64,
@@ -697,68 +689,58 @@ pub(super) struct FlexRowInput<'a> {
 
 impl<'a> FlexRow<'a> {
     pub(super) fn new(input: FlexRowInput<'a>) -> Result<Self, String> {
-        let FlexRowInput {
-            score_warp,
-            link_dev,
-            grid,
-            degree,
-            marginal,
-            b,
-            beta_h,
-            beta_w,
-            a,
-            scale,
-            z,
-            y,
-            weight,
-        } = input;
-        for (label, runtime, beta) in [("score warp", score_warp, beta_h), ("link", link_dev, beta_w)] {
-            let width = runtime.map_or(0, DeviationRuntime::basis_dim);
-            if width != beta.len() {
-                return Err(format!(
-                    "flex row: {label} has {} coefficients for {width} columns",
-                    beta.len()
-                ));
-            }
-        }
-        let unit = CalibrationUnit::new(marginal.q);
+        let FlexRowInput { index, law, degree, q, a, z, y, weight } = input;
+        let curves = [index.warp, index.link];
+        let [beta_h, beta_w] = curves.map(|curve| curve.map_or(&[][..], |curve| curve.beta));
+        let deviations = curves.map(|curve| curve.map(|curve| curve.runtime));
+        let [score_warp, link_dev] = deviations;
+        let b = index.slope;
+        let atoms = match law {
+            CalibrationLaw::Finite(grid) => grid.len(),
+            CalibrationLaw::Gaussian { .. } => 0,
+        };
+        let unit = CalibrationUnit::new(q);
         let mut row = Self {
             r: 2 + beta_h.len() + beta_w.len(),
-            q: marginal.q,
+            q,
             b,
             beta_h,
             beta_w,
             a,
-            scale,
+            scale: index.scale,
             z,
             marginal: unit.marginal_stack(),
             loss: [0.0; 5],
             score_spans: Vec::with_capacity(Span::room(score_warp)),
             link_spans: Vec::with_capacity(Span::room(link_dev)),
             cells: Vec::with_capacity(Span::room(score_warp) + Span::room(link_dev)),
-            nodes: Vec::with_capacity(grid.map_or(0, |grid| grid.nodes.len())),
+            nodes: Vec::with_capacity(atoms),
             kinks: Vec::new(),
             degree,
-            observed_spans: [
-                Span::at(score_warp, z)?,
-                Span::at(link_dev, a + b * z)?,
-            ],
+            observed_spans: [Span::at(score_warp, z)?, Span::at(link_dev, a + b * z)?],
         };
-        let deviations = [score_warp, link_dev];
-        match grid {
-            Some(grid) => {
-                for (z, weight) in grid.pairs() {
-                    let cell = row.enter(deviations, z)?;
-                    row.add_node(cell, &unit, z, weight.ln());
+        // The nodes are chosen for the smaller tail of `E[Φ(η)]`, whose density is `φ(η)` too.
+        let sign = if q >= 0.0 { -1.0 } else { 1.0 };
+        let mut link_before = None;
+        index.for_each_piece(law, a, sign, degree, |piece| {
+            if let (Some(before), Some(z)) = (link_before.replace(piece.link), piece.edge) {
+                let [third_before, third] =
+                    [before, piece.link].map(|link| link.derivatives::<4>(a + b * z)[3]);
+                if third != third_before {
+                    let log_density = -0.5 * (z * z + std::f64::consts::TAU.ln());
+                    let density = unit.weighted_density(log_density, index.at(a, z)[0]);
+                    let mass = density * index.scale * (third - third_before) / b;
+                    row.kinks.push(Kink { z, mass });
                 }
             }
-            None => row.add_standard_normal(deviations, &unit)?,
-        }
+            let cell = row.enter(deviations, &piece)?;
+            for &(z, log_weight) in piece.nodes {
+                row.add_node(cell, &unit, z, log_weight);
+            }
+            Ok(())
+        })?;
         let sign = 2.0 * y - 1.0;
-        let [score, link] = &row.observed_spans;
-        let u = a + b * z;
-        let warp = horner(&score.combine(beta_h), z - score.left);
-        let eta = scale * (u + b * warp + horner(&link.combine(beta_w), u - link.left));
+        let [eta, ..] = index.at(a, z);
         let stack = super::gradient_paths::signed_probit_neglog_unary_stack(sign * eta, weight);
         row.loss = [
             stack[0],
@@ -770,13 +752,14 @@ impl<'a> FlexRow<'a> {
         Ok(row)
     }
 
-    /// The index in `cells` of the one holding the score `z`. The scores are visited in
-    /// order, so it is the last one or a new one.
+    /// The index in `cells` of the one holding `piece`. The pieces are visited in the order of
+    /// the score, so it is the last one or a new one.
     fn enter(
         &mut self,
         [score_warp, link_dev]: [Option<&'a DeviationRuntime>; 2],
-        z: f64,
+        piece: &Piece<'_, TERMS>,
     ) -> Result<usize, String> {
+        let z = piece.probe;
         let score = Span::enter(&mut self.score_spans, score_warp, z)?;
         let link = Span::enter(&mut self.link_spans, link_dev, self.a + self.b * z)?;
         if !self.cells.last().is_some_and(|cell| cell.score == score && cell.link == link) {
@@ -784,8 +767,8 @@ impl<'a> FlexRow<'a> {
             self.cells.push(Cell {
                 score,
                 link,
-                h: self.score_spans[score].combine(self.beta_h),
-                w: self.link_spans[link].combine(self.beta_w),
+                h: piece.warp.coefficients,
+                w: piece.link.coefficients,
                 nodes: first..first,
                 moments: [0.0; MOMENTS],
             });
@@ -821,49 +804,6 @@ impl<'a> FlexRow<'a> {
         }
         cell.nodes.end += 1;
         self.nodes.push(Node { z, t, eta, density });
-    }
-
-    /// The standard normal's nodes, cell by cell. Each rule is chosen for the smaller tail
-    /// of `E[Φ(η)]`, whose density is `φ(η)` too.
-    fn add_standard_normal(
-        &mut self,
-        deviations: [Option<&'a DeviationRuntime>; 2],
-        unit: &CalibrationUnit,
-    ) -> Result<(), String> {
-        let sign = if self.q >= 0.0 { -1.0 } else { 1.0 };
-        let mut before: Option<usize> = None;
-        let [warp, link] =
-            deviations.map(|runtime| runtime.into_iter().flat_map(DeviationRuntime::breakpoints));
-        for ends in score_edges(warp, link, self.a, self.b).windows(2) {
-            let ends = [ends[0], ends[1]];
-            let inside = interval_probe_point(ends[0], ends[1])?;
-            let cell = self.enter(deviations, inside)?;
-            if let Some(before) = before
-                && self.cells[before].link != self.cells[cell].link
-            {
-                let [third_before, third] = [before, cell].map(|cell| {
-                    let cell = &self.cells[cell];
-                    let at = self.a + self.b * ends[0] - self.link_spans[cell.link].left;
-                    6.0 * shifted_polynomial(cell.w, at)[3]
-                });
-                let log_density = -0.5 * (ends[0] * ends[0] + std::f64::consts::TAU.ln());
-                let density = unit.weighted_density(log_density, self.index(cell, ends[0]));
-                self.kinks.push(Kink {
-                    z: ends[0],
-                    mass: density * self.scale * (third - third_before) / self.b,
-                });
-            }
-            before = Some(cell);
-            let Cell { score, h, w, .. } = &self.cells[cell];
-            let left = self.score_spans[*score].left;
-            let index = self.cell_point(cell, *h, *w, self.a, self.b).index(self.scale);
-            // From powers of `t = z − left` to powers of `z`.
-            let index = shifted_polynomial(index, -left).map(|c| sign * c);
-            visit_polynomial_log_quadrature(ends, index, self.degree, |z, log_weight| {
-                self.add_node(cell, unit, z, log_weight);
-            })?;
-        }
-        Ok(())
     }
 
     /// `cell` with the deviations' polynomials `h` and `w`, at the intercept `a` and the
@@ -1292,29 +1232,20 @@ impl<'a> FlexRow<'a> {
 
     /// Visits `d(−∇ℓ)/dz_k` for every node `k` of a finite law, in the law's order.
     ///
-    /// The node moves the row through its intercept alone: `∂ℓ/∂z_k = c·F_k` with
-    /// `c = −ℓ′·η_a/F_a` read at the observed score and `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, the
-    /// calibration's own derivative in the node. Differentiated along the primaries with the
-    /// intercept following, `D = ∂_x + a_x·∂_a`, that is `Dc·F_k + c·DF_k`.
+    /// Moving the node by one moves the calibration's target `M(q) = Φ(q)/N` by `−F_k`,
+    /// `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, so `∂ℓ/∂z_k = c·F_k` with `c = −ℓ_q/M′(q)`. Differentiated
+    /// along the primaries with the intercept following that is `Dc·F_k + c·DF_k`, and
+    /// `M″ = −q·M′` leaves `Dc = −∇ℓ_q/M′(q)`, with `q·c` more in `q` itself.
     pub(super) fn node_sensitivities(
         &self,
         mut visit: impl FnMut(usize, &[f64]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let [_, l1, l2, ..] = self.loss;
-        let (s, b, point) = (self.scale, self.b, self.at_root());
-        let calibration = self.calibration(&point, true);
-        let observed = self.observed(&point);
-        let inverse = calibration.inverse_a();
-        let a_x = self.intercept_gradient(&calibration);
-        let carried = -(l1 * observed.a * inverse);
-        let carried_x: Vec<f64> = (0..self.r)
-            .map(|i| {
-                let eta = observed.x[i] + observed.a * a_x[i];
-                let eta_a = observed.ax[i] + observed.aa * a_x[i];
-                let f_a = calibration.ax[i] + calibration.aa * a_x[i];
-                -inverse * (l2 * eta * observed.a + l1 * eta_a + carried * f_a)
-            })
-            .collect();
+        let (s, b) = (self.scale, self.b);
+        let RowDerivatives { gradient, hessian, intercept_gradient: a_x } = self.order2(true);
+        let c = -gradient[0] / self.marginal[1];
+        let mut c_x: Vec<f64> =
+            hessian[..self.r].iter().map(|by_q| -by_q / self.marginal[1]).collect();
+        c_x[0] += self.q * c;
         let (h, w) = (self.h(), self.w());
         // `Dη` and `Dη_z` at the node, then the node's row.
         let mut eta_x = vec![0.0; self.r];
@@ -1344,7 +1275,7 @@ impl<'a> FlexRow<'a> {
                 link.lift(&sigma[1].map(|power| s * b * power), &mut slope_x[w.clone()]);
                 for (i, out) in out.iter_mut().enumerate() {
                     let moved = slope_x[i] - eta * slope * eta_x[i];
-                    *out = -density * (carried_x[i] * slope + carried * moved);
+                    *out = -density * (c_x[i] * slope + c * moved);
                 }
                 visit(k, &out)?;
             }
@@ -1855,6 +1786,19 @@ impl IndexJet {
 }
 
 impl BernoulliMarginalSlopeFamily {
+    /// Both deviations at their coefficients.
+    pub(super) fn flex_deviations<'a>(
+        &'a self,
+        beta_h: Option<&'a Array1<f64>>,
+        beta_w: Option<&'a Array1<f64>>,
+    ) -> Result<Deviations<'a, TERMS>, String> {
+        Deviations::new(
+            self.probit_frailty_scale(),
+            self.score_warp.as_ref().zip(beta_h),
+            self.link_dev.as_ref().zip(beta_w),
+        )
+    }
+
     /// Read `row`'s lowering at its block states and solved intercept, through moments of
     /// degree `degree`.
     pub(super) fn with_flex_row<T>(
@@ -1896,32 +1840,22 @@ impl BernoulliMarginalSlopeFamily {
                 row_ctx.m_a
             ));
         }
-        let grid = self.training_row_grid(row)?;
-        fn coefficients(beta: Option<&Array1<f64>>) -> Result<&[f64], String> {
-            match beta {
-                Some(beta) => beta
-                    .as_slice()
-                    .ok_or_else(|| "flex row: deviation coefficients are not contiguous".to_string()),
-                None => Ok(&[]),
-            }
-        }
-        let lowered = FlexRow::new(FlexRowInput {
-            score_warp: self.score_warp.as_ref(),
-            link_dev: self.link_dev.as_ref(),
-            grid: grid.as_deref(),
-            degree,
-            marginal: self.marginal_link_map(q)?,
-            b,
-            beta_h: coefficients(beta_h)?,
-            beta_w: coefficients(beta_w)?,
-            a,
-            scale: self.probit_frailty_scale(),
-            z: self.z[row],
-            y: self.y[row],
-            weight: self.weights[row],
+        let q = self.marginal_link_map(q)?.q;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        self.with_row_law(row, |law| {
+            let lowered = FlexRow::new(FlexRowInput {
+                index: deviations.at_slope(b),
+                law,
+                degree,
+                q,
+                a,
+                z: self.z[row],
+                y: self.y[row],
+                weight: self.weights[row],
+            })?;
+            Ok(read(&lowered))
         })
-        .map_err(|error| format!("row {row}: {error}"))?;
-        Ok(read(&lowered))
+        .map_err(|error| format!("row {row}: {error}"))
     }
 
     /// Lower `row` into `scratch`: its objective, its gradient and, with
