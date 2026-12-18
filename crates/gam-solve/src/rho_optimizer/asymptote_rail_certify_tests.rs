@@ -93,7 +93,6 @@ fn a_proven_limit_certifies_a_rail_without_an_evaluation_2348() {
         slopes: vec![3.0],
         slope_bands: vec![1.0e-12],
         limit_beta: Array1::zeros(0),
-        limit_dispersion: 1.0,
         estimand_travel: 0.0,
     };
     let mut objective = unasked().with_zero_smoothing_face(
