@@ -399,15 +399,14 @@ impl<'a> LogHazardModel<'a> {
         Ok(surfaces)
     }
 
-    /// The covariance of each constraint of cause `cause` in `far` with `w`, as a part per time row
+    /// The covariance of each constraint in `far` with the single cause's `w`, as a part per time row
     /// and a part per data row.
     fn constraint_covariances(
         &self,
-        cause: usize,
         far: &FarConstraints,
         chunk: &Chunk,
     ) -> [Array2<f64>; 2] {
-        let block = &self.blocks[cause];
+        let block = &self.blocks[0];
         let split = block.start + self.time.width;
         let time = self.reported.rows(&chunk.exit);
         [
@@ -438,7 +437,7 @@ impl<'a> LogHazardModel<'a> {
             let context = QuadratureContext::new();
             let laws = self.index_laws(0, law, &chunk);
             let constraints =
-                far.as_ref().map(|far| (far, self.constraint_covariances(0, far, &chunk)));
+                far.as_ref().map(|far| (far, self.constraint_covariances(far, &chunk)));
             let mut out = Vec::with_capacity(laws.len());
             for row in 0..chunk.rows.len() {
                 let cells = self.reported.cells(chunk.rows.start + row);

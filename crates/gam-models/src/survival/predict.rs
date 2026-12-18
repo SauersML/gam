@@ -1009,121 +1009,60 @@ pub fn ipcw_brier_score(
     Some(acc / n_valid)
 }
 
-/// Per-subject scores read off a predicted survival path, from
-/// [`monotone_survival_and_hazard_scores`].
-#[derive(Clone, Debug, Default)]
-pub struct HazardPathScores {
-    /// `H(T_i) − δ_i·ln h(T_i)`: the negative log-likelihood of subject `i`
-    /// under the piecewise-constant hazard implied by its survival path.
-    pub log_losses: Vec<f64>,
-    /// `½∫₀^{T_i} h² − δ_i·h(T_i)`: a proper score for the hazard model, and
-    /// **not** a Brier score — see [`integrated_ipcw_brier_score`] for that.
-    pub hazard_quadratic_losses: Vec<f64>,
+/// `raw` as survival paths: each row is clamped into `[0, 1]`, forced non-increasing, and pinned to
+/// `1.0` in the first grid column.
+fn survival_paths(raw: ArrayView2<f64>) -> Array2<f64> {
+    let mut paths = raw.to_owned();
+    for mut row in paths.rows_mut() {
+        row[0] = 1.0;
+        let mut least = 1.0;
+        for value in row.iter_mut() {
+            *value = value.clamp(0.0, 1.0).min(least);
+            least = *value;
+        }
+    }
+    paths
 }
 
-/// Repair a predicted survival matrix into a valid survival path, then read the
-/// per-subject hazard scores off it.
+/// `H(T_i) − δ_i·ln h(T_i)`: the negative log-likelihood of each subject `i` under the hazard that
+/// its survival path implies, `(H(t_{k+1}) − H(t_k)) / Δt_k` with `H = −ln S` on interval `k` of
+/// `grid`. `observed[i]` is `δ_i`.
 ///
-/// Each row of `raw` is clamped into `[0, 1]`, forced non-increasing, and
-/// pinned to `1.0` in the first grid column. The piecewise-constant hazard on
-/// interval `k` is then `(H(t_{k+1}) − H(t_k)) / Δt_k` with `H = −ln S`, and
-/// each subject is scored at its own event time `T_i` — exactly on a grid point
-/// when one coincides, otherwise by linear accumulation inside the containing
-/// interval.
+/// A prediction the observation contradicts with certainty scores `+∞`, not a clipped finite
+/// number: a subject whose survival path reaches `0` by its time `T_i` has infinite cumulative
+/// hazard there, and an event at a time of zero predicted hazard has an infinite loss.
 ///
-/// A prediction the observation contradicts with certainty scores `+∞`, not a
-/// clipped finite number: a subject whose repaired survival reaches `0` by its
-/// time `T_i` has infinite cumulative hazard there, and an event at a time of
-/// zero predicted hazard has an infinite log-loss.
-///
-/// Returns the repaired matrix alongside the scores, because callers need the
-/// same repaired matrix for [`integrated_ipcw_brier_score`]; scoring a
-/// differently-repaired matrix would make the two metrics disagree about which
-/// prediction they scored.
-///
-/// `grid` must start at the time origin `0` (the only time where `S = 1`, which
-/// the pinned first column asserts) and be strictly increasing with at least two
-/// points, `observed[i]` is `δ_i`, and every `event_times[i]` must be finite and positive — callers
-/// validate that, since what to do about a malformed input is theirs to decide.
-pub fn monotone_survival_and_hazard_scores(
-    raw: ArrayView2<f64>,
+/// `grid` must start at `0`, the only time where `S = 1`, and be strictly increasing with at least
+/// two points, and every event time must be finite and positive.
+fn hazard_log_losses(
+    paths: &Array2<f64>,
     event_times: &[f64],
     observed: &[bool],
     grid: &[f64],
-) -> (Array2<f64>, HazardPathScores) {
-    let mut surv = raw.to_owned();
-    for mut row in surv.rows_mut() {
-        row[0] = 1.0;
-        let mut prev = 1.0;
-        for value in row.iter_mut() {
-            *value = value.clamp(0.0, 1.0).min(prev);
-            prev = *value;
-        }
-    }
-    let dt: Vec<f64> = grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let cumhaz = surv.mapv(|value| -value.ln());
-    let mut haz = Array2::<f64>::zeros((surv.nrows(), surv.ncols() - 1));
-    for row in 0..surv.nrows() {
-        for col in 0..surv.ncols() - 1 {
-            // Once the repaired survival has reached zero the cumulative hazard is
-            // infinite, and so is every later hazard; `∞ − ∞` has no other value.
-            haz[[row, col]] = if cumhaz[[row, col]].is_infinite() {
-                f64::INFINITY
-            } else {
-                ((cumhaz[[row, col + 1]] - cumhaz[[row, col]]) / dt[col]).max(0.0)
-            };
-        }
-    }
-    let mut haz_sq_prefix = Array2::<f64>::zeros((surv.nrows(), surv.ncols()));
-    for row in 0..surv.nrows() {
-        for col in 0..haz.ncols() {
-            haz_sq_prefix[[row, col + 1]] =
-                haz_sq_prefix[[row, col]] + haz[[row, col]] * haz[[row, col]] * dt[col];
-        }
-    }
-    let mut log_losses = vec![0.0; event_times.len()];
-    let mut hazard_quadratic_losses = vec![0.0; event_times.len()];
-    for (row, &time) in event_times.iter().enumerate() {
-        let mut j = grid.partition_point(|value| *value < time);
-        if j >= grid.len() {
-            j = grid.len() - 1;
-        }
-        let interval_idx = j.saturating_sub(1);
-        // An event time on a grid point reads the prefix sums there; any other time
-        // adds its interval's correction, which reaches the same values continuously.
-        let (h_z, h2_int, hcum_z) = if grid[j] == time {
-            (
-                haz[[row, interval_idx]],
-                haz_sq_prefix[[row, j]],
-                cumhaz[[row, j]],
-            )
+) -> Vec<f64> {
+    let loss = |(row, &time): (usize, &f64)| {
+        let cumulative = |column: usize| -paths[[row, column]].ln();
+        let end = grid.partition_point(|&point| point < time).min(grid.len() - 1);
+        let start = end - 1;
+        // Once the path has reached zero the cumulative hazard is infinite, and so is every later
+        // hazard; `∞ − ∞` has no other value.
+        let hazard = if cumulative(start).is_infinite() {
+            f64::INFINITY
         } else {
-            let elapsed = time - grid[interval_idx];
-            let h = haz[[row, interval_idx]];
-            (
-                h,
-                haz_sq_prefix[[row, interval_idx]] + h * h * elapsed,
-                cumhaz[[row, interval_idx]] + h * elapsed,
-            )
+            ((cumulative(end) - cumulative(start)) / (grid[end] - grid[start])).max(0.0)
         };
-        // A subject whose predicted survival is already zero at its own time is
-        // contradicted with certainty by being observed there: both scores are
-        // `+∞`, and the event terms `ln h` and `h` would otherwise form `∞ − ∞`.
-        if hcum_z.is_infinite() {
-            log_losses[row] = f64::INFINITY;
-            hazard_quadratic_losses[row] = f64::INFINITY;
-            continue;
+        let reached = if grid[end] == time {
+            cumulative(end)
+        } else {
+            cumulative(start) + hazard * (time - grid[start])
+        };
+        // The event term `ln h` would form `∞ − ∞` here.
+        if reached.is_infinite() {
+            return f64::INFINITY;
         }
-        log_losses[row] = hcum_z - if observed[row] { h_z.ln() } else { 0.0 };
-        hazard_quadratic_losses[row] = 0.5 * h2_int - if observed[row] { h_z } else { 0.0 };
-    }
-    (
-        surv,
-        HazardPathScores {
-            log_losses,
-            hazard_quadratic_losses,
-        },
-    )
+        reached - if observed[row] { hazard.ln() } else { 0.0 }
+    };
+    event_times.iter().enumerate().map(loss).collect()
 }
 
 /// Integrated IPCW Brier score (IBS) — the time-integrated [`ipcw_brier_score`],
@@ -1225,39 +1164,30 @@ pub fn survival_score_grid(train_times: &[f64]) -> Vec<f64> {
     grid
 }
 
-/// Held-out scores of a predicted survival matrix, and their skill relative to a
-/// null survival matrix when one is given. A field is `None` where the score has
-/// no value on this input.
+/// Held-out scores of a predicted survival matrix. A field is `None` where the score has no value on
+/// this input.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SurvivalPredictionScores {
     /// Integrated IPCW Brier score ([`integrated_ipcw_brier_score`]).
     pub brier: Option<f64>,
-    /// Mean hazard quadratic score `½∫h² − δ·h(T)` ([`HazardPathScores`]).
-    pub hazard_quadratic_score: Option<f64>,
-    /// Mean hazard-path negative log-likelihood ([`HazardPathScores`]).
-    pub logloss: Option<f64>,
-    /// `(null − model) / |null|` of the integrated IPCW Brier score.
+    /// `(null − model) / |null|` of that score, against the null survival matrix.
     pub lifted_brier: Option<f64>,
-    /// `(null − model) / |null|` of the mean hazard quadratic score.
-    pub lifted_hazard_quadratic_score: Option<f64>,
-    /// `(null − model) / |null|` of the mean hazard-path log-loss.
-    pub lifted_logloss: Option<f64>,
-    /// Nagelkerke R² of the hazard-path log-likelihood over the null matrix's.
-    pub nagelkerke_r2: Option<f64>,
+    /// Mean negative log-likelihood under the hazards that the survival paths imply, constant
+    /// between two grid points.
+    pub logloss: Option<f64>,
 }
 
 /// Score a predicted survival matrix against the observed `(event_times, events)`
-/// on `grid`, and against `null_survival` when it is given with the same shape.
+/// on `grid`, and against `null_survival`.
 ///
-/// Both matrices are repaired into survival paths by
-/// [`monotone_survival_and_hazard_scores`] before scoring. The censoring
-/// distribution is Kaplan–Meier on the evaluation set itself, so every model
-/// scored on the same fold gets the same IPCW weights, and integration stops at
+/// Both matrices are repaired into survival paths first: clamped, forced non-increasing, and `1` at
+/// the origin. The censoring distribution is Kaplan–Meier on the evaluation set itself, so every
+/// model scored on the same fold gets the same IPCW weights, and integration stops at
 /// the largest observed time, before the tail where those weights blow up.
 ///
 /// Every field is `None` when the shapes disagree, the grid does not start at
 /// the time origin `0` or is not strictly increasing with at least two points,
-/// or an event time is not finite and positive. The hazard-path scores integrate
+/// or an event time is not finite and positive. The log loss integrates the hazard
 /// from `t = 0`, where `S = 1`: a grid starting later has no column for the
 /// hazard accumulated before its first point, and no interval containing an
 /// event before it. What a malformed input means is decided here, once, for every front
@@ -1267,14 +1197,11 @@ pub fn survival_prediction_scores(
     events: &[f64],
     grid: &[f64],
     survival: ArrayView2<f64>,
-    null_survival: Option<ArrayView2<f64>>,
+    null_survival: ArrayView2<f64>,
 ) -> SurvivalPredictionScores {
-    fn mean(values: &[f64]) -> f64 {
-        values.iter().sum::<f64>() / values.len() as f64
-    }
     if event_times.len() != events.len()
-        || survival.nrows() != event_times.len()
-        || survival.ncols() != grid.len()
+        || survival.dim() != (event_times.len(), grid.len())
+        || null_survival.dim() != survival.dim()
         || grid.len() < 2
         || grid[0] != 0.0
         || grid.windows(2).any(|pair| pair[1] <= pair[0])
@@ -1285,50 +1212,20 @@ pub fn survival_prediction_scores(
     let observed: Vec<bool> = events.iter().map(|value| *value > 0.5).collect();
     let censoring = KaplanMeier::fit_censoring(event_times, events);
     let horizon = event_times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let score = |matrix: ArrayView2<f64>| {
-        let (repaired, path) =
-            monotone_survival_and_hazard_scores(matrix, event_times, &observed, grid);
-        let brier = integrated_ipcw_brier_score(
-            repaired.view(),
-            event_times,
-            events,
-            grid,
-            horizon,
-            &censoring,
-        );
-        (brier, path)
+    let brier_of = |paths: ArrayView2<f64>| {
+        integrated_ipcw_brier_score(paths, event_times, events, grid, horizon, &censoring)
     };
-    let (brier, path) = score(survival);
-    let hazard_quadratic_score = mean(&path.hazard_quadratic_losses);
-    let logloss = mean(&path.log_losses);
-    let mut scores = SurvivalPredictionScores {
-        brier,
-        hazard_quadratic_score: Some(hazard_quadratic_score),
-        logloss: Some(logloss),
-        ..SurvivalPredictionScores::default()
-    };
-    if let Some(null_matrix) = null_survival.filter(|matrix| matrix.dim() == survival.dim()) {
-        let (null_brier, null_path) = score(null_matrix);
-        // A relative skill over a null score of exactly zero, or over an infinite
-        // null score, has no value; it is not divided by a clipped denominator.
-        let relative_skill = |null: f64, model: f64| {
-            (null != 0.0 && null.is_finite()).then(|| (null - model) / null.abs())
-        };
-        scores.lifted_brier = brier
-            .zip(null_brier)
-            .and_then(|(model, null)| relative_skill(null, model));
-        scores.lifted_hazard_quadratic_score = relative_skill(
-            mean(&null_path.hazard_quadratic_losses),
-            hazard_quadratic_score,
-        );
-        scores.lifted_logloss = relative_skill(mean(&null_path.log_losses), logloss);
-        scores.nagelkerke_r2 = gam_problem::diagnostics::nagelkerke_r_squared_from_log_likelihoods(
-            -path.log_losses.iter().sum::<f64>(),
-            -null_path.log_losses.iter().sum::<f64>(),
-            event_times.len(),
-        );
-    }
-    scores
+    let paths = survival_paths(survival);
+    let brier = brier_of(paths.view());
+    let null_brier = brier_of(survival_paths(null_survival).view());
+    // A relative skill over a null score of exactly zero, or over an infinite
+    // null score, has no value; it is not divided by a clipped denominator.
+    let lifted_brier = brier.zip(null_brier).and_then(|(model, null)| {
+        (null != 0.0 && null.is_finite()).then(|| (null - model) / null.abs())
+    });
+    let losses = hazard_log_losses(&paths, event_times, &observed, grid);
+    let logloss = Some(losses.iter().sum::<f64>() / losses.len() as f64);
+    SurvivalPredictionScores { brier, lifted_brier, logloss }
 }
 
 /// Right-continuous Kaplan–Meier survival estimator `Ŝ(t) = ∏_{t_j ≤ t}(1 − d_j/n_j)`,
