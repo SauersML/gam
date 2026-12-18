@@ -26,6 +26,7 @@ use gam_solve::estimate::{
     UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
 };
 
+use gam_solve::constrained_posterior::ConstrainedPosteriorGeometry;
 use gam_solve::estimate::reml::DirectionalHyperParam;
 
 // #1521: `freeze_term_collection_from_design` relocated DOWN into gam_terms::smooth
@@ -172,6 +173,7 @@ include!("design_assembly_constraint_tests.rs");
 // here where its `build_term_collection_design` / freeze / link-state /
 // joint-hyper FD deps resolve post-#1521 carve. Self-contained `#[cfg(test)] mod`.
 include!("adaptive_bounded_duchon_tests.rs");
+include!("bounded_beside_constraints_tests.rs");
 
 // #2458: FD gates for the constant-curvature κ profile derivative jet. The
 // second derivative feeds a stationarity CERTIFICATE, so a wrong one is silent

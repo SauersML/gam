@@ -51,7 +51,7 @@ use gam_models::survival::{
     SurvivalTimeCovarInputs, WorkingModelSurvival, covariate_penalty_blocks,
     survival_event_code_from_value,
 };
-use gam_models::fit_orchestration::drivers::BoundedCoordinates;
+use gam_models::fit_orchestration::drivers::BoundedTangent;
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
 use gam_models::inference::model::FittedEstimator;
 use gam_models::inference::model_payload_builders::RealizedRawPenaltyTopology;
@@ -196,8 +196,8 @@ fn saved_event_codes(
 ///   training fit. Every other standard GLM runs Hamiltonian Monte Carlo on its
 ///   exact posterior, split around the saved mode and curvature, at the fitted
 ///   smoothing parameters and dispersion ([`crate::glm_posterior`]), inside the
-///   constraints of the fit, with a `bounded()` coefficient on its own scale, and together
-///   with the coefficients of a learned link.
+///   constraints of the fit, with a `bounded()` coefficient as its logit, and together with
+///   the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
 ///   event type. So does a location-scale fit on its own. Marginal-slope and latent
@@ -554,16 +554,9 @@ fn sample_standard(
         "standard posterior sampling requires a frozen fitted term specification; refit".to_string()
     })?;
     let has_bounded = saved_spec.has_bounded_linear_terms();
-    let constrained = saved_cone(model, &fit)
-        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?
-        .is_some();
-    if has_bounded && constrained {
-        return Err(
-            "standard posterior sampling does not support a model that combines bounded() latent \
-             coordinates with linear inequality constraints"
-                .to_string(),
-        );
-    }
+    let cone = saved_cone(model, &fit)
+        .map_err(|reason| format!("standard constrained-coefficient posterior: {reason}"))?;
+    let constrained = cone.is_some();
     let is_gaussian = model.likelihood().is_gaussian_identity();
     let is_normal = is_gaussian && !has_bounded && !constrained;
     // Everything but the plain normal draws from the Gaussian working likelihood's own
@@ -584,7 +577,7 @@ fn sample_standard(
         return sample_normal_approximation(model, cfg, "standard gaussian posterior");
     }
     // The quadratic expansion of a Gaussian posterior is the posterior.
-    if constrained && is_gaussian {
+    if constrained && is_gaussian && !has_bounded {
         return sample_saved_posterior(&fit, cfg, None);
     }
 
@@ -647,9 +640,10 @@ fn sample_standard(
     // The warp's penalties are matrix products, symmetric up to their rounding.
     let mut penalty = (&penalty + &penalty.t()) / 2.0;
     // The only penalty on a bounded coefficient is a ridge on its logit.
-    let bounded = BoundedCoordinates::of(&spec, design.intercept_range.end);
+    let mode = cone.map_or(&fit.beta, |law| &law.mode);
+    let bounded = BoundedTangent::new(&spec, design.intercept_range.end, mode, &fit.beta)?;
     let mut ridges = Array1::<f64>::zeros(p);
-    for column in bounded.iter().flat_map(BoundedCoordinates::columns) {
+    for column in bounded.columns() {
         ridges[column] = std::mem::take(&mut penalty[[column, column]]);
     }
 
@@ -673,9 +667,10 @@ fn sample_standard(
             warp: warp.as_ref(),
         },
     )?;
-    match bounded {
-        Some(bounded) => sample_bounded(&fit, cfg, &bounded, &ridges, &posterior),
-        None => sample_saved_posterior(&fit, cfg, Some(&|| posterior.log_density())),
+    if has_bounded {
+        sample_bounded(&fit, cfg, &bounded, &ridges, &posterior)
+    } else {
+        sample_saved_posterior(&fit, cfg, Some(&|| posterior.log_density()))
     }
 }
 
@@ -792,42 +787,27 @@ fn symmetric_function(
     scaled.dot(&eigenvectors.t())
 }
 
-/// `diag(factors)·matrix·diag(factors)`.
-fn scaled_both_ways(matrix: &Array2<f64>, factors: &Array1<f64>) -> Array2<f64> {
-    matrix * factors * factors.view().insert_axis(Axis(1))
-}
-
-/// Draws of a standard model with `bounded()` coefficients.
-///
-/// The chains move on the scale of the fit, where a bounded coefficient is a logit and has no
-/// bound to meet, and where the smoothing correction acts. `posterior` has the penalties of the
-/// free coefficients, and `ridges` those of the logits. A fit that armed its Jeffreys prior, a
-/// term this density does not have, is drawn from its normal approximation on the same scale.
+/// Draws of a standard model with `bounded()` coefficients, which have no bound to meet in the
+/// coordinates of `bounded`. `posterior` has the penalties of the other coefficients, and `ridges`
+/// those of the logits. A fit that armed its Jeffreys prior, a term this density does not have, is
+/// drawn from its normal approximation.
 fn sample_bounded(
     fit: &UnifiedFitResult,
     cfg: &SamplingConfig,
-    bounded: &BoundedCoordinates,
+    bounded: &BoundedTangent,
     ridges: &Array1<f64>,
     posterior: &GlmPosterior<'_>,
 ) -> Result<PosteriorSamples, String> {
-    const CONTEXT: &str = "posterior draws of bounded coefficients";
-    refuse_withheld_covariance(fit, CONTEXT)?;
-    let mode = bounded.to_latent(&fit.beta).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
-    let slopes = bounded.to_coefficients(mode.clone().view_mut());
-    let hessian = explicit_fit_hessian_for_whitening(fit, mode.len(), CONTEXT)?;
-    let sqrt_scale = sampling_sqrt_covariance_scale(fit, CONTEXT)?;
-    let ridges = ridges / sqrt_scale.powi(2);
+    let ridges = ridges / sampling_sqrt_covariance_scale(fit, "bounded coefficients")?.powi(2);
     let log_density = || -> LogDensity<'_> {
         let mut of_coefficients = posterior.log_density();
         let ridges = &ridges;
-        Box::new(move |latent, gradient| {
-            let mut beta = latent.clone();
+        Box::new(move |coordinates, gradient| {
+            let mut beta = coordinates.clone();
             let slopes = bounded.to_coefficients(beta.view_mut());
             let value = of_coefficients(&beta, gradient)?;
             *gradient *= &slopes;
-            let pull = ridges * latent;
-            *gradient -= &pull;
-            Some(value - 0.5 * pull.dot(latent) + bounded.log_prior(latent, gradient)?)
+            Some(value + bounded.log_prior(coordinates, ridges, gradient)?)
         })
     };
     let followed: Option<&dyn Fn() -> LogDensity<'_>> =
@@ -835,59 +815,12 @@ fn sample_bounded(
             Some(_) => None,
             None => Some(&log_density),
         };
-    let mut result = run_chains(
-        &GaussianReference {
-            center: &mode,
-            penalized_hessian: &scaled_both_ways(hessian, &slopes),
-            sqrt_scale,
-        },
-        &mode,
-        None,
-        followed,
-        cfg,
-    )?;
-    let rises = slopes.mapv(f64::recip);
-    let on_logits = |covariance: &Array2<f64>| scaled_both_ways(covariance, &rises);
-    recolor_to_smoothing_corrected_covariance(
-        &mut result,
-        fit.beta_covariance().map(on_logits).as_ref(),
-        fit.beta_covariance_corrected().map(on_logits).as_ref(),
-    )?;
-    let mut samples = result.samples.clone();
-    for draw in samples.rows_mut() {
-        bounded.to_coefficients(draw);
-    }
-    validate_all_finite(CONTEXT, samples.iter().copied())?;
-    result.set_samples(samples);
-    Ok(result)
-}
-
-/// Draws of the chains where they move. Without a `log_density` they follow `reference` itself.
-fn run_chains<'a>(
-    reference: &GaussianReference<'_>,
-    start: &Array1<f64>,
-    constraints: Option<&LinearInequalityConstraints>,
-    log_density: Option<&dyn Fn() -> LogDensity<'a>>,
-    cfg: &SamplingConfig,
-) -> Result<PosteriorSamples, String> {
-    let draws = sample_reflective_hmc(
-        reference,
-        start,
-        constraints,
-        log_density,
-        cfg.n_samples,
-        chain_stream_seed(cfg.seed, 0, 0x0F65_83B2_BC71_4D9E),
-    )
-    .map_err(|error| format!("posterior draws: {error}"))?;
-    let sampler = match (log_density, constraints) {
-        (Some(_), _) => PosteriorSampler::ReflectiveHmc {
-            accepted: draws.accepted,
-            proposals: CHAINS * cfg.n_samples,
-        },
-        (None, Some(_)) => PosteriorSampler::TruncatedLaplaceHmc,
-        (None, None) => PosteriorSampler::Laplace,
+    let to_coefficients = |mut draws: ArrayViewMut2<'_, f64>| {
+        for draw in draws.rows_mut() {
+            bounded.to_coefficients(draw);
+        }
     };
-    Ok(draws.into_result(sampler))
+    sample_bent_posterior(fit, cfg, followed, Some(&to_coefficients))
 }
 
 /// Draws from the posterior of a saved fit at its smoothing parameters.
@@ -907,19 +840,25 @@ fn sample_saved_posterior<'a>(
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
 ) -> Result<PosteriorSamples, String> {
-    sample_bent_posterior(fit, cfg, log_density, |_| ())
+    let cut = fit.geometry.as_ref().is_some_and(|saved| saved.constrained_posterior.is_some());
+    if !cut && log_density.is_none() {
+        return Err(
+            "posterior draws: the fit saved no posterior cut to its constraints; refit".to_string()
+        );
+    }
+    sample_bent_posterior(fit, cfg, log_density, None)
 }
 
-/// [`sample_saved_posterior`] for a density of `v`, where `to_coefficients` turns draws of `v`,
-/// one to a row, into draws of `β`.
+/// [`sample_saved_posterior`] for a density of `v`, where `bend` turns draws of `v`, one to a row,
+/// into draws of `β`. It leaves a draw that is not a number where `v` is outside the support.
 ///
-/// The map keeps volumes and constraints, and to first order it is the identity at the published
-/// coefficients, so the curvature the fit saved is that of the density of `v` too.
+/// The curvature and the constraints the fit saved are those of the density of `v`: to first order
+/// `bend` is the identity at the published coefficients, and it changes no value of a constraint.
 fn sample_bent_posterior<'a>(
     fit: &UnifiedFitResult,
     cfg: &SamplingConfig,
     log_density: Option<&dyn Fn() -> LogDensity<'a>>,
-    to_coefficients: impl Fn(ArrayViewMut2<'_, f64>),
+    bend: Option<&dyn Fn(ArrayViewMut2<'_, f64>)>,
 ) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "posterior draws";
     refuse_withheld_covariance(fit, CONTEXT)?;
@@ -937,11 +876,6 @@ fn sample_bent_posterior<'a>(
         ));
     }
     let law = geometry.constrained_posterior.as_ref();
-    if law.is_none() && log_density.is_none() {
-        return Err(
-            "posterior draws: the fit saved no posterior cut to its constraints; refit".to_string()
-        );
-    }
 
     // A constrained fit is drawn in the units of its solve, whose tolerance the start answers to.
     let p = gauge.reduced_total();
@@ -974,9 +908,7 @@ fn sample_bent_posterior<'a>(
             })
         }
     });
-    // Diagnosed where the chains move. A coefficient without a coordinate is constant among the
-    // saved ones, and has no R-hat.
-    let mut result = run_chains(
+    let draws = sample_reflective_hmc(
         &GaussianReference {
             center: &center,
             penalized_hessian: explicit_fit_hessian_for_whitening(fit, p, CONTEXT)?,
@@ -985,35 +917,58 @@ fn sample_bent_posterior<'a>(
         &start,
         constraints.as_ref(),
         evaluator.as_ref().map(|make| make as &dyn Fn() -> _),
-        cfg,
-    )?;
-    let to_saved = |active: &Array2<f64>| match &lift {
-        Some(lift) => active.dot(&lift.t()) + origin,
-        None => active + origin,
+        cfg.n_samples,
+        chain_stream_seed(cfg.seed, 0, 0x0F65_83B2_BC71_4D9E),
+    )
+    .map_err(|error| format!("posterior draws: {error}"))?;
+    let sampler = match (log_density, law) {
+        (Some(_), _) => PosteriorSampler::ReflectiveHmc {
+            accepted: draws.accepted,
+            proposals: CHAINS * cfg.n_samples,
+        },
+        (None, Some(_)) => PosteriorSampler::TruncatedLaplaceHmc,
+        (None, None) => PosteriorSampler::Laplace,
     };
-    let mut samples = to_saved(&result.samples);
-    to_coefficients(samples.view_mut());
-    validate_all_finite("posterior draws", samples.iter().copied())?;
+    // Diagnosed where the chains move. A coefficient without a coordinate is constant among the
+    // saved ones, and has no R-hat.
+    let mut result = draws.into_result(sampler);
     // The correction is a linear map, which would carry draws across a constraint (#3184). It acts
-    // on `θ`, because a saved coefficient without a coordinate has no variance.
+    // where the chains move, because a saved coefficient without a coordinate has no variance.
+    let drawn = bend.filter(|_| law.is_none()).map(|_| result.samples.clone());
     if law.is_none() {
         let back = lift.as_ref().map(left_inverse).transpose()?;
         let active = |covariance: &Array2<f64>| match &back {
             Some(back) => back.dot(covariance).dot(&back.t()),
             None => covariance.clone(),
         };
-        samples -= origin;
-        result.set_samples(match &back {
-            Some(back) => samples.dot(&back.t()),
-            None => samples,
-        });
         recolor_to_smoothing_corrected_covariance(
             &mut result,
             fit.beta_covariance().map(active).as_ref(),
             fit.beta_covariance_corrected().map(active).as_ref(),
         )?;
-        samples = to_saved(&result.samples);
     }
+    let to_saved = |active: &Array2<f64>| {
+        let mut samples = match &lift {
+            Some(lift) => active.dot(&lift.t()) + origin,
+            None => active + origin,
+        };
+        if let Some(bend) = bend {
+            bend(samples.view_mut());
+        }
+        samples
+    };
+    let mut samples = to_saved(&result.samples);
+    // Where the support ends, the correction can carry a draw beyond it. That one stays as drawn.
+    if let Some(drawn) = drawn {
+        let outside: Vec<usize> = (0..samples.nrows())
+            .filter(|&row| samples.row(row).iter().any(|value| !value.is_finite()))
+            .collect();
+        let kept = to_saved(&drawn.select(Axis(0), &outside));
+        for (&row, kept) in outside.iter().zip(kept.rows()) {
+            samples.row_mut(row).assign(&kept);
+        }
+    }
+    validate_all_finite("posterior draws", samples.iter().copied())?;
     result.set_samples(samples);
     Ok(result)
 }
@@ -1279,7 +1234,7 @@ fn sample_survival(
             Some(value)
         })
     };
-    sample_bent_posterior(&fit, cfg, Some(&log_density), |mut draws| {
+    let to_coefficients = |mut draws: ArrayViewMut2<'_, f64>| {
         draws.axis_chunks_iter_mut(Axis(0), cfg.n_samples).into_par_iter().for_each(|mut chain| {
             for (cause, hazard) in hazards.iter().enumerate() {
                 let mut workspace = hazard.workspace();
@@ -1289,7 +1244,8 @@ fn sample_survival(
                 }
             }
         });
-    })
+    };
+    sample_bent_posterior(&fit, cfg, Some(&log_density), Some(&to_coefficients))
 }
 
 /// The time wiggle's penalties on the saved knots, each with its nullspace
