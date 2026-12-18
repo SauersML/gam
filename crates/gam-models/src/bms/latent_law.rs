@@ -168,13 +168,9 @@ pub enum LatentLawConsumed {
     DeclaredGaussian {
         evidence: ConditionalLawEvidence,
         adequacy: Option<LatentNormalAdequacy>,
-        /// `None` when the screen passed, or between the gate and the family's
-        /// certificate pass, or where the measurement cannot be taken, which
-        /// `uncertified` then names; a model whose screen failed is never persisted
-        /// with neither.
+        /// `None` when the screen passed, or until the converged fit is measured: a model whose
+        /// screen failed is never saved without it.
         residual: Option<ClosedFormAnchorResidual>,
-        /// Why the excess anchoring loss of a failing declaration was not measured.
-        uncertified: Option<String>,
     },
 }
 
@@ -206,9 +202,9 @@ impl LatentLawConsumed {
     pub fn uncertified_reason(&self) -> Option<&str> {
         match self {
             Self::GaussianUncertified { missing, .. } => Some(missing),
-            Self::EstimatedMovingLaw { uncertified, .. }
-            | Self::DeclaredGaussian { uncertified, .. } => uncertified.as_deref(),
-            Self::EstimatedGaussianAdequate { .. }
+            Self::EstimatedMovingLaw { uncertified, .. } => uncertified.as_deref(),
+            Self::DeclaredGaussian { .. }
+            | Self::EstimatedGaussianAdequate { .. }
             | Self::EstimatedGlobalByResidual { .. }
             | Self::EstimatedGlobal { .. }
             | Self::RequestedGlobalEmpirical
@@ -236,22 +232,10 @@ impl LatentLawConsumed {
     /// which states no reason: the gate a saved model passes (gam#2926). A default
     /// the certificate cannot evaluate records why and is saved, uncertified.
     pub(crate) fn require_recorded(&self, context: &str) -> Result<(), String> {
-        if let Self::EstimatedGaussianAdequate { residual: None, .. } = self {
+        if self.awaits_closed_form_certificate() {
             return Err(format!(
-                "{context}: the closed form was chosen by the adequacy screen, and its anchoring \
-                 residual was never certified at the converged fit"
-            ));
-        }
-        if let Self::DeclaredGaussian {
-            adequacy: Some(_),
-            residual: None,
-            uncertified: None,
-            ..
-        } = self
-        {
-            return Err(format!(
-                "{context}: the declared Gaussian law failed the adequacy screen, and its excess \
-                 anchoring loss was never measured at the converged fit"
+                "{context}: the anchoring loss of the {} law was never measured at the converged fit",
+                self.label()
             ));
         }
         if let Self::EstimatedMovingLaw {
