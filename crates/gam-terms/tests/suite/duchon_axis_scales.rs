@@ -3,12 +3,12 @@
 
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_terms::basis::{
-    BasisMetadata, BasisWorkspace, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
+    BasisMetadata, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, FixedRowSpaceProjector, ImplicitDesignPsiDerivative,
     MaternLengthScale, OneDimensionalBoundary, PsiDerivative,
     PsiDerivative::{First, Second},
     SpatialIdentifiability, build_duchon_basis,
-    build_duchon_basis_log_kappa_aniso_derivatives, build_duchon_basiswithworkspace,
+    build_duchon_basis_log_kappa_aniso_derivatives, build_duchon_basis_within,
 };
 use ndarray::{Array1, Array2, Axis};
 
@@ -94,7 +94,6 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
             &spec,
             centers.view(),
             identifiability_transform.as_ref(),
-            &mut BasisWorkspace::default(),
         );
         let operator = operator.expect("derivatives").implicit_operator.expect("an operator");
         let projected = operator.clone().with_fixed_row_space_projection(projector.clone());
@@ -139,8 +138,7 @@ fn a_design_that_is_not_stored_has_orthonormal_radial_columns_1818() {
     let mut spec = spec(CenterStrategy::UserProvided(centers), 0.5, 0.7);
     // A constraint would turn the columns once more.
     spec.identifiability = SpatialIdentifiability::None;
-    let mut workspace = BasisWorkspace::with_dense_limit(1);
-    let basis = build_duchon_basiswithworkspace(data.view(), &spec, &mut workspace);
+    let basis = build_duchon_basis_within(data.view(), &spec, 1);
     let basis = basis.expect("a basis");
     let BasisMetadata::Duchon { radial_reparam: Some(radial), .. } = &basis.metadata else {
         panic!("the radial columns are not turned");

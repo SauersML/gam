@@ -17,7 +17,7 @@ use super::{
     TermCollectionSpec, WorkingData, build_single_local_smooth_term,
     plan_joint_spatial_centers_for_term_blocks, term_collection_has_global_intercept,
 };
-use crate::basis::{ActivePenalty, BasisBuildResult, BasisError, BasisWorkspace, PenaltySource};
+use crate::basis::{ActivePenalty, BasisBuildResult, BasisError, PenaltySource};
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
 use gam_linalg::matrix::LinearOperator;
@@ -294,9 +294,8 @@ impl LoneSmooth {
     ) -> Result<Self, BasisError> {
         let terms = std::slice::from_ref(&model.smooth_terms);
         let planned = plan_joint_spatial_centers_for_term_blocks(data, terms)?;
-        let mut workspace = BasisWorkspace::new();
         Ok(Self {
-            smooth: build_single_local_smooth_term(data, &planned[0][0], &mut workspace)?,
+            smooth: build_single_local_smooth_term(data, &planned[0][0])?,
             level: term_collection_has_global_intercept(model),
         })
     }

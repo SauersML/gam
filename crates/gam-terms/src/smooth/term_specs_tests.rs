@@ -772,7 +772,7 @@ mod pca_function_mass_tests {
 #[cfg(test)]
 mod factor_smooth_null_component_tests {
     use super::*;
-    use crate::basis::{BasisOptions, BasisWorkspace, Dense, KnotSource};
+    use crate::basis::{BasisOptions, Dense, KnotSource};
     use gam_linalg::faer_ndarray::FaerCholesky;
     use ndarray::{Array1, Array2};
 
@@ -822,7 +822,6 @@ mod factor_smooth_null_component_tests {
             grouped_data(n_levels).view(),
             &spec,
             "null_components",
-            &mut BasisWorkspace::new(),
             true,
         )
         .expect("build factor smooth")
@@ -1035,7 +1034,6 @@ mod factor_smooth_null_component_tests {
 #[cfg(test)]
 mod factor_smooth_heldout_group_tests {
     use super::*;
-    use crate::basis::BasisWorkspace;
     use ndarray::{Array1, array};
 
     fn pinned_marginal() -> BSplineBasisSpec {
@@ -1082,8 +1080,7 @@ mod factor_smooth_heldout_group_tests {
     fn fs_heldout_group_stays_strict() {
         let data = array![[0.1, 0.0], [0.5, 1.0], [0.9, 7.0]];
         let term = factor_smooth_term(Some(frozen_bits()));
-        let mut workspace = BasisWorkspace::default();
-        let err = match build_single_local_smooth_term(data.view(), &term, &mut workspace) {
+        let err = match build_single_local_smooth_term(data.view(), &term) {
             Ok(_) => panic!("fs must reject an unseen grouping level"),
             Err(err) => err,
         };

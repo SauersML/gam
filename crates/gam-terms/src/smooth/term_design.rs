@@ -75,8 +75,7 @@ fn build_planned_term_collection(
             spec.smooth_terms
                 .par_iter()
                 .map(|term| -> Result<_, BasisError> {
-                    let mut workspace = crate::basis::BasisWorkspace::new();
-                    build_single_local_smooth_term_for(data, term, &mut workspace, demand)
+                    build_single_local_smooth_term_for(data, term, demand)
                 })
                 .collect::<Result<Vec<_>, _>>()
         },

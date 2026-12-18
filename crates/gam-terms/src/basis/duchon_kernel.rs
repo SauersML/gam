@@ -649,7 +649,7 @@ mod slope_tests {
             for scales in [None, Some(&[0.4, -0.4][..])] {
                 let kernel =
                     DuchonKernel::new(centers.view(), None, 0.5, order, scales).expect("a kernel");
-                let z = duchon_kernel_constraint_nullspace(centers.view(), order).expect("Z");
+                let z = duchon_side_conditions(centers.view(), order).expect("Z");
                 let slopes = kernel.slopes(points.view(), &z).expect("slopes").expect("smooth");
                 let step = 1e-5;
                 for axis in 0..2 {
@@ -682,7 +682,7 @@ mod slope_tests {
         ] {
             let kernel =
                 DuchonKernel::new(grid.view(), None, power, order, None).expect("a kernel");
-            let z = duchon_kernel_constraint_nullspace(grid.view(), order).expect("Z");
+            let z = duchon_side_conditions(grid.view(), order).expect("Z");
             let slopes = kernel.slopes(grid.view(), &z).expect("no error");
             assert_eq!(slopes.is_some(), smooth);
             assert!(slopes.iter().flatten().all(|slope| slope.is_finite()));

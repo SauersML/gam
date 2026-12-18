@@ -1580,13 +1580,9 @@ mod duchon_hybrid_psd_tests {
                 centers[[i, 0]] = 2.0 * ((i as f64 * 0.754_877_666_246_692_7).fract()) - 1.0;
                 centers[[i, 1]] = 2.0 * ((i as f64 * 0.569_840_290_998_053_3).fract()) - 1.0;
             }
-            let mut workspace = crate::basis::BasisWorkspace::default();
-            let z = crate::basis::kernel_constraint_nullspace(
-                centers.view(),
-                DuchonNullspaceOrder::Linear,
-                &mut workspace.cache,
-            )
-            .expect("nullspace");
+            let z =
+                crate::basis::duchon_side_conditions(centers.view(), DuchonNullspaceOrder::Linear)
+                    .expect("nullspace");
             let kernel = DuchonKernel::new(
                 centers.view(),
                 Some(length_scale),
@@ -1909,8 +1905,7 @@ mod duchon_hybrid_psd_tests {
         let length_scale = Some(1.0_f64);
         let centers = fixture_centers(d, 4 * d);
 
-        let mut cache = BasisCacheContext::default();
-        let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
+        let z = duchon_side_conditions(centers.view(), nullspace_order)
             .expect("constraint null space");
 
         let omega = DuchonKernel::new(centers.view(), length_scale, power, nullspace_order, None)
@@ -2028,8 +2023,7 @@ mod duchon_hybrid_psd_tests {
         let d = 1usize;
         let nullspace_order = DuchonNullspaceOrder::Linear; // p = 2
         let centers = fixture_centers(d, 12);
-        let mut cache = BasisCacheContext::default();
-        let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
+        let z = duchon_side_conditions(centers.view(), nullspace_order)
             .expect("constraint null space");
         for &power in &[2.0f64, 3.0] {
             for &length_scale in &[0.5f64, 1.0, 10.0, 100.0] {
@@ -2243,8 +2237,7 @@ mod duchon_hybrid_psd_tests {
         let d = 1usize;
         let nullspace_order = DuchonNullspaceOrder::Linear; // p = 2
         let centers = fixture_centers(d, 12);
-        let mut cache = BasisCacheContext::default();
-        let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
+        let z = duchon_side_conditions(centers.view(), nullspace_order)
             .expect("constraint null space");
         let k = centers.nrows();
         // In `d = 1`, `r⁴ = x⁴ − 4x³y + 6x²y² − 4xy³ + y⁴`, and `Z` annihilates
@@ -2308,8 +2301,7 @@ mod duchon_hybrid_psd_tests {
         let power = 2.0_f64;
         let length_scale = 0.5_f64;
         let centers = fixture_centers(d, 12);
-        let mut cache = BasisCacheContext::default();
-        let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
+        let z = duchon_side_conditions(centers.view(), nullspace_order)
             .expect("constraint null space");
 
         let kernel =

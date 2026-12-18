@@ -53,7 +53,7 @@ fn standardize_resolved_centers(
 mod tests {
     use super::*;
     use crate::basis::{
-        BSplineBoundaryConditions, BasisWorkspace, DuchonNullspaceOrder,
+        BSplineBoundaryConditions, DuchonNullspaceOrder,
         DuchonOperatorPenaltySpec, MaternIdentifiability, MaternNu,
         OneDimensionalBoundary,
     };
@@ -185,7 +185,6 @@ mod tests {
                 basis,
                 shape: ShapeConstraint::None.into(),
             },
-            &mut BasisWorkspace::new(),
         )
         .expect("fixture must build")
     }

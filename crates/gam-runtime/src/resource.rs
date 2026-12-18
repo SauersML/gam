@@ -24,8 +24,6 @@ pub fn byte_balanced_row_chunk(cols: usize, n_rows: usize) -> usize {
         .min(n_rows.max(1))
 }
 
-pub const OWNED_DATA_CACHE_MAX_ENTRIES: usize = 2;
-
 /// Share of this process's memory **capacity** the governor hands out: 3/4.
 ///
 /// The ledger sees only the large, planned allocations that go through

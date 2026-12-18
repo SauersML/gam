@@ -3153,7 +3153,6 @@ pub(crate) fn build_factor_smooth(
     data: ArrayView2<'_, f64>,
     spec: &FactorSmoothSpec,
     term_name: &str,
-    workspace: &mut crate::basis::BasisWorkspace,
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
     use FactorSmoothFlavour::{Fs, Sz};
@@ -3193,7 +3192,6 @@ pub(crate) fn build_factor_smooth(
             },
             shape: ShapeSpec::None,
         },
-        workspace,
     )?;
     if marginal.affine_offset.is_some() && !matches!(spec.flavour, Fs) {
         crate::bail_invalid_basis!(
@@ -3339,9 +3337,8 @@ pub(crate) fn resolve_factor_smooth_levels(
 pub fn build_single_local_smooth_term(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
-    workspace: &mut crate::basis::BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
-    build_single_local_smooth_term_for(data, term, workspace, SmoothPenaltyDemand::Realize)
+    build_single_local_smooth_term_for(data, term, SmoothPenaltyDemand::Realize)
 }
 
 /// `length`, given in the data's units, on axes divided by `scale`.
@@ -3353,7 +3350,6 @@ fn standardized_length(scale: crate::IsotropicScale, length: f64) -> f64 {
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
-    workspace: &mut crate::basis::BasisWorkspace,
     demand: SmoothPenaltyDemand,
 ) -> Result<BasisBuildResult, BasisError> {
     term.basis.validate_axes()?;
@@ -3374,7 +3370,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             basis: inner_basis,
             shape: term.shape.clone(),
         };
-        let built = build_single_local_smooth_term_for(data, &inner_term, workspace, demand)?;
+        let built = build_single_local_smooth_term_for(data, &inner_term, demand)?;
         return apply_by_variable_to_local_build(built, data, *by_col, by, &term.name);
     }
 
@@ -3456,7 +3452,6 @@ pub(crate) fn build_single_local_smooth_term_for(
             let mut result = build_matern_basis_seeded(
                 x.view(),
                 &spec_local,
-                workspace,
                 AnisoSeedMode::AutoSeedFromGeometry,
                 realize_penalties,
             )?;
@@ -3500,7 +3495,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             ) {
                 spec_local.identifiability = SpatialIdentifiability::None;
             }
-            let mut result = build_duchon_basiswithworkspace(x.view(), &spec_local, workspace)?;
+            let mut result = build_duchon_basis(x.view(), &spec_local)?;
             if let BasisMetadata::Duchon { input_scale, length_scale, periodic, .. } =
                 &mut result.metadata
             {
@@ -3542,7 +3537,7 @@ pub(crate) fn build_single_local_smooth_term_for(
             );
         }
         SmoothBasisSpec::FactorSmooth { spec } => {
-            return build_factor_smooth(data, spec, &term.name, workspace, realize_penalties);
+            return build_factor_smooth(data, spec, &term.name, realize_penalties);
         }
     };
 

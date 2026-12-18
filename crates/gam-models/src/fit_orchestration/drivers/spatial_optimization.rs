@@ -1526,10 +1526,6 @@ struct FrozenTermCollectionIncrementalRealizer<'d> {
     fixed_blocks: Vec<DesignBlock>,
     /// Where each smooth's penalties are in `design.penalties`.
     penalty_ranges: Vec<Range<usize>>,
-    /// Persistent workspace for basis cache reuse across κ proposals.
-    /// Distance matrices are cached here so they're computed once and
-    /// reused across repeated `apply_log_kappa_to_term` calls.
-    basisworkspace: gam_terms::basis::BasisWorkspace,
     /// Per-term cached realization geometry for incremental κ updates.
     ///
     /// On the first κ-driven rebuild of term `i`, this slot is populated with a
@@ -1612,7 +1608,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             design,
             fixed_blocks,
             penalty_ranges,
-            basisworkspace: gam_terms::basis::BasisWorkspace::new(),
             spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
         })
@@ -1763,7 +1758,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         let local = build_single_local_smooth_term(
             self.data,
             &build_spec,
-            &mut self.basisworkspace,
         )
         .map_err(|e| {
             // A penalty Gram with an eigenvalue below its own rounding band is not

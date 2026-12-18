@@ -51,13 +51,13 @@ mod duchon_penalties;
 mod matern_basis;
 mod matern_operators;
 mod normalized_penalty;
+mod side_conditions;
 mod spatial_identifiability;
 mod sphere_basis;
 mod spline_eval_scalar;
 mod streaming_design;
 mod thin_plate_basis;
 mod types;
-mod workspace_cache;
 
 pub mod radial_profile;
 
@@ -117,13 +117,13 @@ pub use duchon_penalties::*;
 pub use matern_basis::*;
 pub(crate) use matern_operators::*;
 pub(crate) use normalized_penalty::*;
+pub(crate) use side_conditions::*;
 pub(crate) use spatial_identifiability::*;
 pub use sphere_basis::*;
 pub use spline_eval_scalar::*;
 pub use streaming_design::*;
 pub use thin_plate_basis::*;
 pub use types::*;
-pub use workspace_cache::*;
 
 #[cfg(test)]
 mod tests;

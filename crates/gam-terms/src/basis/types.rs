@@ -1578,9 +1578,14 @@ pub(crate) fn dense_design_bytes(n: usize, p: usize) -> usize {
         .saturating_mul(std::mem::size_of::<f64>())
 }
 
-/// Whether an `n × p` design is streamed where a matrix may take `dense_limit` bytes.
-pub(crate) fn should_use_lazy_spatial_design(n: usize, p: usize, dense_limit: usize) -> bool {
-    dense_design_bytes(n, p) > dense_limit
+/// The most bytes a matrix may take in this process.
+pub(crate) fn memory_budget() -> usize {
+    gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes()
+}
+
+/// Whether an `n × p` design is too large to be stored, and is streamed.
+pub(crate) fn exceeds_memory_budget(n: usize, p: usize) -> bool {
+    dense_design_bytes(n, p) > memory_budget()
 }
 
 pub(crate) fn wrap_dense_design_with_transform(

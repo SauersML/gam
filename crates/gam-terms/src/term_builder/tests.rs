@@ -1318,10 +1318,9 @@ fn factor_smooths_drawn_from_a_prior_are_exchangeable() {
 fn sz_has_a_curvature_penalty_per_level_and_the_pooled_ridges_of_fs() {
     let levels = 4;
     let ds = continuous_x_factor_dataset(180, levels);
-    let mut workspace = crate::basis::BasisWorkspace::new();
-    let mut build = |options: &str| {
+    let build = |options: &str| {
         let spec = factor_smooth_spec_for(&format!("y ~ s(x, g, k=8, {options})"), &ds);
-        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", &mut workspace, true)
+        crate::smooth::build_factor_smooth(ds.values.view(), &spec, "term", true)
             .unwrap_or_else(|error| panic!("{options}: {error}"))
     };
     let curvature = |built: &crate::basis::BasisBuildResult| {
@@ -1469,10 +1468,8 @@ fn factor_by_penalties_carry_full_expanded_null_geometry_2293() {
             SmoothBasisSpec::ByVariable { by: ByVariableSpec::Level { .. }, .. }
         );
         assert!(level, "{:?}", term.basis);
-        let mut workspace = crate::basis::BasisWorkspace::new();
-        let built =
-            crate::smooth::build_single_local_smooth_term(ds.values.view(), term, &mut workspace)
-                .expect("build level-gated factor-by smooth");
+        let built = crate::smooth::build_single_local_smooth_term(ds.values.view(), term)
+            .expect("build level-gated factor-by smooth");
         for (idx, penalty) in built.active_penalties.iter().enumerate() {
             let analysis = crate::basis::analyze_penalty_block(&penalty.matrix).expect("PSD block");
             assert_eq!(analysis.rank + penalty.nullity, built.design.ncols(), "penalty {idx}");
@@ -2541,7 +2538,6 @@ fn prediction_design_matches_full_build_without_realizing_penalties() {
             let design_only = crate::smooth::build_single_local_smooth_term_for(
                 new_rows.view(),
                 term,
-                &mut crate::basis::BasisWorkspace::default(),
                 crate::smooth::SmoothPenaltyDemand::DesignOnly,
             )
             .unwrap_or_else(|error| panic!("{terms}, {}: {error}", term.name));
