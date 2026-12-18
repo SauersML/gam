@@ -220,8 +220,6 @@ pub(crate) struct PenalizedRoot {
     /// Of a least-squares fit. Its objective is the quadratic that is integrated.
     deviance_rounding: Option<f64>,
     projected: Option<Arc<Vec<CanonicalPenalty>>>,
-    /// The first penalty that acts on a direction left out.
-    lost_penalty: Option<usize>,
     inverse: OnceLock<InverseRoot>,
 }
 
@@ -292,26 +290,13 @@ impl PenalizedRoot {
     ) -> Result<(Self, Array1<f64>), EstimationError> {
         let with = &rows.signed.with;
         let size = rows.column_sizes();
-        let own = row_lengths(&(with / &size));
         // `R` was rounded at the lengths of the design's columns, which are one in these units. Its
         // short rows carry that too, and it is no direction that the rows see.
-        let mut rounded_at = own.clone();
+        let mut rounded_at = row_lengths(&(with / &size));
         rounded_at.slice_mut(s![..rows.of_design]).mapv_inplace(|own| own.max(1.0));
         let fit = shortest_least_squares(with, target, &size, &rounded_at)
             .map_err(EstimationError::LinearSystemSolveFailed)?;
         let growth = accumulation_growth(with.len().max(1));
-        // Row `s` of `B` is rounded by `γ·l_s`, with `l_s` in `rounded_at`. The directions left out
-        // are off by `B⁺` times that, so a row `r` that acts on none of them still reaches
-        // `γ·Σ_s |Q_r·Q_s|·l_s` along them.
-        let lost_penalty = rows.penalties.iter().flatten().position(|(range, _)| {
-            range.clone().any(|row| {
-                let reach = fit.reach[row] - growth * own[row];
-                reach > 0.0 && {
-                    let shared = fit.range.dot(&fit.range.row(row)).mapv(f64::abs);
-                    reach > growth * shared.dot(&rounded_at)
-                }
-            })
-        });
         let mut root = Self {
             against: Array2::zeros((0, fit.factor.nrows())),
             range: fit.range,
@@ -324,7 +309,6 @@ impl PenalizedRoot {
             middle_error: 0.0,
             deviance_rounding: None,
             projected,
-            lost_penalty,
             inverse: OnceLock::new(),
             rows,
         };
@@ -407,12 +391,6 @@ impl PenalizedRoot {
         self.factor.nrows()
     }
 
-    /// The first penalty that acts on a direction left out. `log|S|₊` counts that direction and
-    /// `log|H|₊` doesn't, so no criterion can be read off this factorization.
-    pub(crate) fn lost_penalty(&self) -> Option<usize> {
-        self.lost_penalty
-    }
-
     /// The penalties the fit applied where its reparameterization projects them.
     pub(crate) fn projected_penalties(&self) -> Option<Arc<Vec<CanonicalPenalty>>> {
         self.projected.clone()
@@ -487,20 +465,25 @@ impl PenalizedRoot {
 
     /// To first order `Δ log|H| = 2·tr(W·(B·W)ᵀΔB) − 2·tr(W·(C·W)ᵀΔC)`. With the longest rows first
     /// and the columns pivoted, each row carries rounding of its own length (Cox and Higham, 1998).
-    /// The triangles of the design carry besides that the rounding of the design's.
+    /// The triangles of the design carry besides that the rounding of the design's. Which directions
+    /// they see is taken as found: along one that a penalty alone holds, `W` is as long as the
+    /// penalty is weak, and no row of the design has a share in that.
     fn logdet_error(&self) -> f64 {
-        let root = &self.inverse().factor;
-        let sized = root * &self.size.view().insert_axis(Axis(1));
-        let charge = |own: &Array2<f64>, range: &Array2<f64>| {
-            let reach = fast_abt(&sized, range);
+        let sized = &self.inverse().factor * &self.size.view().insert_axis(Axis(1));
+        let SignedRows { with, against } = &self.rows.signed;
+        let reaches = [fast_abt(&sized, &self.range), fast_abt(&sized, &self.against)];
+        let charge = |own: &Array2<f64>, reach: &Array2<f64>| {
             let lengths = row_lengths(&(own / &self.size));
             let charges = reach.columns().into_iter().zip(&lengths);
             charges.map(|(column, own)| own * length(column)).sum::<f64>()
         };
-        let SignedRows { with, against } = &self.rows.signed;
+        let of_design = reaches[0].slice(s![.., ..self.rows.of_design]);
+        let spread = Array1::from_shape_fn(self.dim(), |column| {
+            length(of_design.row(column)).hypot(length(reaches[1].row(column))) / self.size[column]
+        });
         2.0 * accumulation_growth((with.len() + against.len()).max(1))
-            * (charge(with, &self.range) + charge(against, &self.against))
-            + rows_logdet_error(&self.rows.column_norms, self.rows.source_rows, &row_lengths(root))
+            * (charge(with, &reaches[0]) + charge(against, &reaches[1]))
+            + rows_logdet_error(&self.rows.column_norms, self.rows.source_rows, &spread)
             + self.middle_error
     }
 
@@ -745,7 +728,6 @@ mod tests {
         let logdet: f64 = (0..5).map(|i| total(i).ln()).sum();
         assert!((root.logdet() - logdet).abs() < 1e-9, "{} for {logdet}", root.logdet());
         assert!(length(root.solve(&free.to_owned()).view()) < 1e-7);
-        assert_eq!(root.lost_penalty(), None);
         let left_out = root.left_out().expect("one direction");
         assert!((left_out.column(0).dot(&free).abs() - 1.0).abs() < 1e-7);
 
@@ -903,18 +885,18 @@ mod tests {
         assert!(stated < 1e-9 * exact, "{stated:e} of {exact}");
     }
 
-    /// At a strength far below the rounding of the rows, a third penalty is lost where nothing else
-    /// sees its direction, and only there. In the last case it shares a direction the rows hardly
-    /// see, along which the one left out is known to `1e-10` only.
+    /// A third penalty counts at any strength where nothing else sees its direction, also far below the
+    /// rounding of the rows. Where the rows see it, it only adds to them.
     #[test]
-    fn a_penalty_too_weak_to_be_kept_is_named() {
+    fn a_penalty_counts_at_any_strength() {
         let turn = turn(DATA.len());
         let ones = Array1::ones(5);
-        for (weakest, direction, strength, rank, lost) in [
-            (DATA[4], 5, 1e-6, 6, None),
-            (DATA[4], 5, 1e-34, 5, Some(2)),
-            (DATA[4], 4, 1e-34, 5, None),
-            (1e-10, 4, 1e-10, 5, None),
+        for (weakest, direction, strength, rank) in [
+            (DATA[4], 5, 1e-6, 6),
+            (DATA[4], 5, 1e-34, 6),
+            (DATA[4], 5, 1e-60, 6),
+            (DATA[4], 4, 1e-34, 5),
+            (1e-10, 4, 1e-10, 5),
         ] {
             let design = [&DATA[..4], &[weakest]].concat();
             let design = DesignMatrix::from(waves(&turn, &design));
@@ -930,12 +912,20 @@ mod tests {
             let components =
                 PenaltyComponents { canonical: &canonical, projected: None, lambdas: &lambdas };
             let (root, _) = PenalizedRoot::new(&rows, &components).expect("the factorization");
-            assert_eq!(
-                (root.rank(), root.lost_penalty()),
-                (rank, lost),
-                "direction {direction} at {strength:e}, the rows' weakest {weakest:e}, pivots {}",
-                root.factor.diag()
-            );
+            let case =
+                format!("direction {direction} at {strength:e}, the rows' weakest {weakest:e}");
+            assert_eq!(root.rank(), rank, "{case}, pivots {}", root.factor.diag());
+            let total = |i: usize| {
+                let of_rows = [&DATA[..4], &[weakest, 0.0]].concat()[i];
+                let alone = if i == direction { strength } else { 0.0 };
+                of_rows + share(0, i) + share(1, i) + alone
+            };
+            let logdet: f64 = (0..rank).map(|i| total(i).ln()).sum();
+            let error = root.logdet_forward_error().expect("a stated error");
+            assert!(error < 1e-3, "{case}: {error:e}");
+            assert!((root.logdet() - logdet).abs() <= error, "{case}: {} for {logdet}", root.logdet());
+            let held = root.penalty_range(2, strength).expect("the penalty's row").trace();
+            assert_close(&case, held, strength / total(direction), 1e-6);
         }
     }
 
