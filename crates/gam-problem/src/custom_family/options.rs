@@ -102,29 +102,6 @@ pub(crate) fn assert_block_index_matches_spec(
     );
 }
 
-/// Check a direction in the coefficient space of its block.
-pub(crate) fn assert_block_local_beta_direction(
-    states: &[ParameterBlockState],
-    block_index: usize,
-    direction: &Array1<f64>,
-    context: &str,
-) {
-    assert!(
-        block_index < states.len(),
-        "{context}: block index {block_index} out of range for {} blocks",
-        states.len()
-    );
-    assert_eq!(
-        direction.len(),
-        states[block_index].beta.len(),
-        "{context}: direction is not in block {block_index}'s coefficient space"
-    );
-    assert!(
-        direction.iter().all(|v| !v.is_nan()),
-        "{context}: NaN entry in block {block_index} coefficient direction"
-    );
-}
-
 /// Check that an outer coordinate, named by its index in the hyper-layout, is an axis of it.
 pub(crate) fn assert_psi_index_in_layout(
     hyper_layout: &CustomFamilyHyperLayout,

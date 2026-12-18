@@ -193,16 +193,23 @@ pub fn reported_covariance<'a>(
     ))
 }
 
-/// Why a curve of `fit` has no band, `None` where it has one: the data say too little for the mean
-/// of the posterior that the band would lie around. The curve itself needs no posterior.
-pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
-    let reason = match &fit.artifacts.posterior_center {
-        PosteriorCenter::NotFound(reason) => reason.clone(),
+/// Why `fit` has no posterior mean, `None` where it has one: the data say too little for it.
+pub(crate) fn posterior_mean_missing(fit: &UnifiedFitResult) -> Option<String> {
+    match &fit.artifacts.posterior_center {
+        PosteriorCenter::NotFound(reason) => Some(reason.clone()),
         PosteriorCenter::AtCoefficients | PosteriorCenter::Shifted { .. } => {
-            fit.posterior_moment_decline()?.summary()
+            fit.posterior_moment_decline().map(|decline| decline.summary())
         }
-    };
-    Some(format!("the curve has no standard errors and no band: {reason}"))
+    }
+}
+
+/// Why a curve of `fit` has no band, `None` where it has one: there is no posterior mean that the
+/// band would lie around. The curve is that of the fitted coefficients then.
+pub(crate) fn band_missing(fit: &UnifiedFitResult) -> Option<String> {
+    let reason = posterior_mean_missing(fit)?;
+    Some(format!(
+        "the curve is that of the fitted coefficients, with no standard errors and no band: {reason}"
+    ))
 }
 
 /// The normal law of a fit's coefficients behind every band whose covariance the caller does not

@@ -10,12 +10,10 @@ use gam_models::survival::{
 };
 use ndarray::Array1;
 
-#[path = "survival_acceptance/covariate_constant_slope_2930.rs"]
-mod covariate_constant_slope_2930;
+#[path = "survival_acceptance/constant_slope.rs"]
+mod constant_slope;
 #[path = "survival_acceptance/declared_latent_law_2923.rs"]
 mod declared_latent_law_2923;
-#[path = "survival_acceptance/joint_latent_law_2929.rs"]
-mod joint_latent_law_2929;
 #[path = "survival_acceptance/flex_blocks_predict_the_fit.rs"]
 mod flex_blocks_predict_the_fit;
 #[path = "survival_acceptance/follow_up_mode_response_fd_2765.rs"]
@@ -28,16 +26,20 @@ mod landmark_short_horizon_calibration_2336;
 mod latent_frailty_inner_solve_2714;
 #[path = "survival_acceptance/latent_loaded_vs_unloaded_chart_2714.rs"]
 mod latent_loaded_vs_unloaded_chart_2714;
-#[path = "survival_acceptance/location_scale_heteroscedastic_globalization_1569.rs"]
-mod location_scale_heteroscedastic_globalization_1569;
-#[path = "survival_acceptance/margslope_face_criterion_fd_2894.rs"]
-mod margslope_face_criterion_fd_2894;
+#[path = "survival_acceptance/location_scale.rs"]
+mod location_scale;
+#[path = "survival_acceptance/search_derivatives.rs"]
+mod search_derivatives;
 #[path = "survival_acceptance/moving_law_certificate_2926.rs"]
 mod moving_law_certificate_2926;
+#[path = "survival_acceptance/saved_likelihood.rs"]
+mod saved_likelihood;
 #[path = "survival_acceptance/score_units.rs"]
 mod score_units;
 #[path = "survival_acceptance/timewiggle_seed_3061.rs"]
 mod timewiggle_seed_3061;
+#[path = "survival_acceptance/two_scores.rs"]
+mod two_scores;
 #[path = "survival_acceptance/weibull_scaffold_direct_sum_1561.rs"]
 mod weibull_scaffold_direct_sum_1561;
 

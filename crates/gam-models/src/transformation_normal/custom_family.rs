@@ -162,37 +162,6 @@ impl CustomFamily for TransformationNormalFamily {
         false
     }
 
-    fn max_feasible_step_size(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_index: usize,
-        delta: &Array1<f64>,
-    ) -> Result<Option<f64>, String> {
-        if block_index != 0 {
-            return Ok(None);
-        }
-        crate::block_layout::block_count::validate_block_count::<TransformationNormalError>(
-            "TransformationNormalFamily",
-            1,
-            block_states.len(),
-        )?;
-        if delta.len() != block_states[0].beta.len() {
-            return Err(TransformationNormalError::InvalidInput {
-                reason: format!(
-                    "CTN line-search step length {} != beta length {}",
-                    delta.len(),
-                    block_states[0].beta.len()
-                ),
-            }
-            .into());
-        }
-        // Feasibility is owned by the factored Khatri-Rao cone returned from
-        // `block_linear_constraints`. The active-set solve computes a feasible
-        // delta before globalization, so a second derivative-grid scan here
-        // would repeat the same cone work on every line-search attempt.
-        Ok(None)
-    }
-
     fn block_linear_constraints(
         &self,
         block_states: &[ParameterBlockState],
