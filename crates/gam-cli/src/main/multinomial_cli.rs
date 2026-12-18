@@ -51,16 +51,14 @@ pub(crate) fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
              penalized-REML mode)"
         ),
     }
-    if let Some(edf) = saved.edf_per_class.as_ref() {
-        let per_class = saved
-            .class_levels
-            .iter()
-            .zip(edf.iter())
-            .map(|(level, e)| format!("{level}={e:.3}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        cli_out!("multinomial edf (per active class) | {}", per_class);
-    }
+    let per_class = saved
+        .class_levels
+        .iter()
+        .zip(&saved.edf_per_class)
+        .map(|(level, edf)| format!("{level}={edf:.3}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    cli_out!("multinomial edf (per active class) | {}", per_class);
 }
 
 /// `gam predict` on a multinomial model: one `prob_<class>` column per class, the posterior mean of
