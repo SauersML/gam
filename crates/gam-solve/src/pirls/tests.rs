@@ -745,6 +745,41 @@ fn the_reported_log_likelihood_is_the_log_density() {
     }
 }
 
+/// A row as far out as a double reaches keeps the log-likelihood and the score that it has there. A
+/// window of ±700 on `η` once cut the posterior off (`None`: the value holds constants of `y`).
+#[test]
+fn a_row_far_out_keeps_its_log_likelihood() {
+    use StandardLink::{CLogLog, Log, Logit, Probit};
+    let gamma = LikelihoodScaleMetadata::FixedGammaShape { shape: 1.0 };
+    let gamma = scaled(ResponseFamily::Gamma, Log, gamma);
+    let beta = canonical(ResponseFamily::Beta { phi: 8.0 }, &standard(Logit));
+    let poisson = canonical(ResponseFamily::Poisson, &standard(Log));
+    let binary = |link| canonical(ResponseFamily::Binomial, &standard(link));
+    let at = |likelihood: &GlmLikelihoodSpec, y: f64, eta: f64| {
+        let (y, eta, weights) = (array![y], array![eta], array![1.0]);
+        let mut score = array![0.0];
+        eta_log_likelihood_value_and_score_into(
+            y.view(), &eta, likelihood, weights.view(), &mut score,
+        )
+        .map(|value| (value, score[0]))
+    };
+    for (likelihood, y, eta, value, score) in [
+        (&poisson, 0.0, -1000.0, Some(0.0), 0.0),
+        (&binary(Probit), 1.0, -30.0, Some(-454.321_243_956_343_2), 30.033_259_667_433_677),
+        (&binary(CLogLog), 1.0, -1000.0, Some(-1000.0), 1.0),
+        (&gamma, 1.0, 1e308, Some(-1e308), -1.0),
+        (&canonical(negative_binomial(1.0), &standard(Log)), 2.0, 1e308, Some(-1e308), -1.0),
+        (&beta, 0.2, -1000.0, None, 1.0),
+    ] {
+        let label = format!("{} at {eta:e}", likelihood.spec.pretty_name());
+        let found = at(likelihood, y, eta).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(found.0.is_finite(), "{label}: {found:?}");
+        assert_close(found.0, value.unwrap_or(found.0), 1e-14, &label);
+        assert_close(found.1, score, 1e-14, &label);
+    }
+    assert!(at(&poisson, 3.0, 710.0).is_err(), "a mean past every double");
+}
+
 /// A Gaussian whose variance has not been set has no density, not one of variance one.
 #[test]
 fn a_gaussian_without_a_variance_has_no_log_likelihood() {
@@ -1248,8 +1283,8 @@ struct Objective<F> {
     rise: f64,
     /// The squared Newton decrement of a model that knows it better than from its Hessian.
     decrement_sq: Option<f64>,
-    /// Curvature that the Hessian holds and the objective doesn't have.
-    kept_back: Option<Array2<f64>>,
+    /// The curvature of a Jeffreys term, which the Hessian holds and the objective doesn't have.
+    jeffreys: Option<Array2<f64>>,
     decrements_asked: usize,
     kinds_asked: Vec<HessianCurvatureKind>,
 }
@@ -1261,10 +1296,24 @@ impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
             kind: HessianCurvatureKind::Fisher,
             rise: 0.0,
             decrement_sq: None,
-            kept_back: None,
+            jeffreys: None,
             decrements_asked: 0,
             kinds_asked: Vec::new(),
         }
+    }
+
+    fn state(
+        &self,
+        beta: &Coefficients,
+        curvature: HessianCurvatureKind,
+        rise: f64,
+    ) -> WorkingState {
+        let mut state = (self.at)(beta.as_ref()).state(curvature, rise);
+        if let Some(hessian) = self.jeffreys.clone() {
+            let eta_score = Array1::zeros(1);
+            state.firth = FirthDiagnostics::Active { jeffreys_logdet: 0.0, eta_score, hessian };
+        }
+        state
     }
 
     fn solve(
@@ -1294,7 +1343,7 @@ impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
         curvature: HessianCurvatureKind,
     ) -> Result<WorkingState, EstimationError> {
         self.kinds_asked.push(curvature);
-        Ok((self.at)(beta.as_ref()).state(curvature, 0.0))
+        Ok(self.state(beta, curvature, 0.0))
     }
 
     fn evaluate_candidate(
@@ -1303,16 +1352,11 @@ impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
         curvature: HessianCurvatureKind,
     ) -> Result<CandidateEvaluation, EstimationError> {
         self.kinds_asked.push(curvature);
-        let state = (self.at)(beta.as_ref()).state(curvature, self.rise);
-        Ok(CandidateEvaluation::Full(state))
+        Ok(CandidateEvaluation::Full(self.state(beta, curvature, self.rise)))
     }
 
     fn supports_observed_information_curvature(&self) -> bool {
         self.kind == HessianCurvatureKind::Observed
-    }
-
-    fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
-        self.kept_back.as_ref()
     }
 
     fn exact_unconstrained_decrement_sq(
@@ -1371,7 +1415,7 @@ fn a_decrement_below_the_rounding_of_the_objective_certifies_a_mode() {
         let state = Point { slope, curvature, ..incline(214.0, 0.0) }
             .state(HessianCurvatureKind::Observed, 0.0);
         let evidence =
-            exact_newton_decrement_evidence(&state, &at, bounded.then_some(&bound), None, 1.0);
+            exact_newton_decrement_evidence(&state, &at, bounded.then_some(&bound), 1.0);
         assert_eq!(evidence.certifies(), certified, "{label}: {evidence:?}");
         match (evidence.decrement_sq, decrement_sq) {
             (Some(got), Some(want)) => assert_close(got, want, 1e-6, label),
@@ -1442,17 +1486,17 @@ fn a_last_step_is_judged_by_its_slope_where_the_values_are_noise() {
     }
 }
 
-/// Curvature that a model keeps outside its Hessian, as it does the Jeffreys term's, is taken off
-/// once, and then one Newton step ends at the minimum of a quadratic. Taken off twice, a step went
-/// past it by a third of the way (#2273).
+/// The curvature of the Jeffreys term, kept beside the Hessian, is taken off once, and then one
+/// Newton step ends at the minimum of a quadratic. Taken off twice, a step went past it by a third
+/// of the way (#2273).
 #[test]
-fn curvature_kept_outside_the_hessian_is_taken_off_once() {
+fn the_curvature_of_the_jeffreys_term_is_taken_off_once() {
     let mut model = Objective::new(|beta: &Array1<f64>| Point {
         scale: 1.0,
         curvature: array![[1.25]],
         ..incline(1.0 + 0.5 * beta[0] * beta[0], beta[0])
     });
-    model.kept_back = Some(array![[0.25]]);
+    model.jeffreys = Some(array![[0.25]]);
     let end = model.solve(array![1.0], 20, 4, None);
     assert_eq!((end.status, end.iterations), (PirlsStatus::Converged, 1));
 }

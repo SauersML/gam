@@ -732,15 +732,11 @@ pub(crate) struct SparseRemlDecision {
 #[derive(Clone)]
 pub(crate) struct SparseExactEvalData {
     pub(crate) factor: Arc<SparseExactFactor>,
-    pub(crate) takahashi: Option<Arc<gam_linalg::sparse_exact::TakahashiInverse>>,
+    pub(crate) takahashi: Arc<gam_linalg::sparse_exact::TakahashiInverse>,
     /// The upper-triangular penalized Hessian `factor` factors, so trace
     /// kernels can read its sparsity pattern.
     pub(crate) hessian: Arc<faer::sparse::SparseColMat<usize, f64>>,
     pub(crate) logdet_h: f64,
-    pub(crate) logdet_s_pos: f64,
-    pub(crate) logdet_s_error: f64,
-    pub(crate) penalty_rank: usize,
-    pub(crate) det1_values: Arc<Array1<f64>>,
 }
 
 /// The eigenpairs of the `H` that the dense criterion prices at one point, read off the
@@ -882,6 +878,20 @@ pub(crate) fn projected_canonical_penalties(
     Ok(Some(Arc::new(applied)))
 }
 
+/// What `cell` holds, made at the first call. Where two callers make it at once, both get the one
+/// that was stored first, and neither waits for the other: rayon's workers could not run what a
+/// waiting one holds up.
+pub(crate) fn kept_or_made<T>(
+    cell: &std::sync::OnceLock<Arc<T>>,
+    make: impl FnOnce() -> Result<Arc<T>, EstimationError>,
+) -> Result<Arc<T>, EstimationError> {
+    if let Some(kept) = cell.get() {
+        return Ok(Arc::clone(kept));
+    }
+    let made = make()?;
+    Ok(Arc::clone(cell.get_or_init(|| made)))
+}
+
 impl EvalShared {
     pub(crate) fn matches(&self, key: &Option<Vec<u64>>) -> bool {
         match (&self.key, key) {
@@ -896,26 +906,13 @@ impl EvalShared {
         &self,
         canonical_penalties: &Arc<Vec<gam_terms::construction::CanonicalPenalty>>,
     ) -> Result<Arc<Vec<gam_terms::construction::CanonicalPenalty>>, EstimationError> {
-        if let Some(applied) = self.applied_canonical_penalties.get() {
-            return Ok(Arc::clone(applied));
-        }
-        let applied = match &self.pirls_result.penalized_root {
-            Some(root) => {
-                root.projected_penalties().unwrap_or_else(|| Arc::clone(canonical_penalties))
-            }
-            None => applied_canonical_penalties_for(
-                &self.pirls_result.reparam_result,
-                canonical_penalties,
-            )?,
-        };
-        match self.applied_canonical_penalties.set(Arc::clone(&applied)) {
-            Ok(()) => Ok(applied),
-            Err(_) => Ok(Arc::clone(
-                self.applied_canonical_penalties
-                    .get()
-                    .expect("OnceLock set raced, so it is initialized"),
-            )),
-        }
+        let solved = &self.pirls_result;
+        kept_or_made(&self.applied_canonical_penalties, || match &solved.penalized_root {
+            Some(root) => Ok(root
+                .projected_penalties()
+                .unwrap_or_else(|| Arc::clone(canonical_penalties))),
+            None => applied_canonical_penalties_for(&solved.reparam_result, canonical_penalties),
+        })
     }
 
     /// The [`PenaltyPseudologdet`](penalty_logdet::PenaltyPseudologdet) of `Σ λ_k S_k` in the
@@ -931,36 +928,17 @@ impl EvalShared {
         lambdas: &[f64],
         p: usize,
     ) -> Result<Arc<penalty_logdet::PenaltyPseudologdet>, EstimationError> {
-        if let Some(pld) = self.penalty_pseudologdet.get() {
-            if pld.dim() != p {
-                return Err(EstimationError::LayoutError(format!(
-                    "shared penalty pseudo-logdet frame mismatch: cached p={}, requested p={}",
-                    pld.dim(),
-                    p
-                )));
-            }
-            return Ok(Arc::clone(pld));
-        }
-        // `log|S|₊` is one half of the LAML ratio `½(log|H| − log|S|₊)`; the
-        // other half carries the split-projected penalty, so this one must too.
-        let applied = self.applied_canonical_penalties(canonical_penalties)?;
-        let pld = if spectra.serves(&applied) {
-            penalty_logdet::PenaltyPseudologdet::from_penalty_spectra(spectra, lambdas, p)
-        } else {
-            penalty_logdet::PenaltyPseudologdet::from_penalties(&applied, lambdas, p)
-        };
-        let pld = Arc::new(pld.map_err(EstimationError::InvalidInput)?);
-        match self.penalty_pseudologdet.set(Arc::clone(&pld)) {
-            Ok(()) => Ok(pld),
-            // A concurrent caller initialized the cell first; both objects
-            // were built from identical inputs — return the canonical winner
-            // so every consumer holds literally the same factorization.
-            Err(_) => Ok(Arc::clone(
-                self.penalty_pseudologdet
-                    .get()
-                    .expect("OnceLock set raced, so it is initialized"),
-            )),
-        }
+        kept_or_made(&self.penalty_pseudologdet, || {
+            // `log|S|₊` is one half of the LAML ratio `½(log|H| − log|S|₊)`; the
+            // other half carries the split-projected penalty, so this one must too.
+            let applied = self.applied_canonical_penalties(canonical_penalties)?;
+            let pld = if spectra.serves(&applied) {
+                penalty_logdet::PenaltyPseudologdet::from_penalty_spectra(spectra, lambdas, p)
+            } else {
+                penalty_logdet::PenaltyPseudologdet::from_penalties(&applied, lambdas, p)
+            };
+            pld.map(Arc::new).map_err(EstimationError::InvalidInput)
+        })
     }
 }
 
@@ -1140,62 +1118,6 @@ impl PirlsLruCache {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PenaltySubspaceCacheKey {
-    pub(crate) penalty_matrix_fingerprint: u64,
-}
-
-pub(crate) struct PenaltySubspaceCache {
-    pub(crate) entry: Option<(PenaltySubspaceCacheKey, Arc<outer_eval::PenaltySubspace>)>,
-}
-
-impl PenaltySubspaceCache {
-    pub(crate) fn new() -> Self {
-        Self { entry: None }
-    }
-
-    pub(crate) fn get(
-        &self,
-        key: &PenaltySubspaceCacheKey,
-    ) -> Option<Arc<outer_eval::PenaltySubspace>> {
-        self.entry
-            .as_ref()
-            .filter(|(cached_key, _)| cached_key == key)
-            .map(|(_, value)| value.clone())
-    }
-
-    pub(crate) fn insert(
-        &mut self,
-        key: PenaltySubspaceCacheKey,
-        value: Arc<outer_eval::PenaltySubspace>,
-    ) {
-        self.entry = Some((key, value));
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entry = None;
-    }
-}
-
-impl PenaltySubspaceCacheKey {
-    /// Build a cache key from the transformed-E matrix. `E` is hashed by exact
-    /// f64 bits (column-major), so the key is bit-exact and avoids float-Hash
-    /// issues. Two calls at the same `E` yield equal keys.
-    pub(crate) fn from_inputs(e_transformed: &ndarray::Array2<f64>) -> Self {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        e_transformed.nrows().hash(&mut hasher);
-        e_transformed.ncols().hash(&mut hasher);
-        for value in e_transformed.iter() {
-            value.to_bits().hash(&mut hasher);
-        }
-        Self {
-            penalty_matrix_fingerprint: hasher.finish(),
-        }
-    }
-}
-
 /// The bound of a fit's cache of inner solves, in bytes: the size of its dense design, or the
 /// newest solve where that is larger ([`PirlsLruCache::insert_with_provenance`]). A hit saves a
 /// solve, which costs passes over the design. A fixed bound of 128 MiB held 133 MB beside a design
@@ -1236,7 +1158,9 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
-        crate::pirls::FirthDiagnostics::Active { eta_score, .. } => eta_score.len(),
+        crate::pirls::FirthDiagnostics::Active { eta_score, hessian, .. } => {
+            eta_score.len() + hessian.len()
+        }
     };
     let constraints = result
         .linear_constraints_transformed
@@ -1370,12 +1294,10 @@ impl OuterEvalLru {
 /// All that is kept between evaluations: keys, shared bundles, and what makes them invalid.
 pub(crate) struct EvalCacheManager {
     pub(crate) pirls_cache: RwLock<PirlsLruCache>,
-    pub(crate) penalty_subspace_cache: RwLock<PenaltySubspaceCache>,
     pub(crate) current_eval_bundle: RwLock<Option<Arc<EvalShared>>>,
     /// The last outer evaluations by their ρ (#1575). Line searches and certificates come back to
     /// earlier points, and a value and a gradient at one point share their mode (#3536).
     pub(crate) outer_eval_lru: RwLock<OuterEvalLru>,
-    pub(crate) pirls_cache_enabled: AtomicBool,
 }
 
 impl EvalCacheManager {
@@ -1384,38 +1306,9 @@ impl EvalCacheManager {
     pub(crate) fn new(pirls_cache_byte_budget: usize) -> Self {
         Self {
             pirls_cache: RwLock::new(PirlsLruCache::new(pirls_cache_byte_budget)),
-            penalty_subspace_cache: RwLock::new(PenaltySubspaceCache::new()),
             current_eval_bundle: RwLock::new(None),
             outer_eval_lru: RwLock::new(OuterEvalLru::new(OUTER_EVAL_LRU_CAPACITY)),
-            pirls_cache_enabled: AtomicBool::new(true),
         }
-    }
-
-    /// The last `PenaltySubspace`. Rank, determinant and traces of one evaluation ask for the same
-    /// `E_transformed`, bit by bit.
-    pub(super) fn cached_penalty_subspace<F>(
-        &self,
-        e_transformed: &ndarray::Array2<f64>,
-        build: F,
-    ) -> Result<Arc<outer_eval::PenaltySubspace>, EstimationError>
-    where
-        F: FnOnce() -> Result<outer_eval::PenaltySubspace, EstimationError>,
-    {
-        let key = PenaltySubspaceCacheKey::from_inputs(e_transformed);
-        if let Some(hit) = self
-            .penalty_subspace_cache
-            .read()
-            .expect("penalty-subspace cache lock is poisoned: a writer panicked while holding it")
-            .get(&key)
-        {
-            return Ok(hit);
-        }
-        let value = Arc::new(build()?);
-        self.penalty_subspace_cache
-            .write()
-            .expect("penalty-subspace cache lock is poisoned: a writer panicked while holding it")
-            .insert(key, value.clone());
-        Ok(value)
     }
 
     /// The cached bundle at `key`, whichever rows it carries; callers that
@@ -1533,10 +1426,6 @@ impl EvalCacheManager {
             .write()
             .expect("PIRLS result cache lock poisoned")
             .clear();
-        self.penalty_subspace_cache
-            .write()
-            .expect("penalty-subspace cache lock is poisoned: a writer panicked while holding it")
-            .clear();
     }
 }
 
@@ -1582,9 +1471,6 @@ pub(crate) struct RemlState<'a> {
     pub(crate) cache_manager: EvalCacheManager,
     pub(crate) arena: RemlArena,
     pub(crate) warm_start_beta: RwLock<Option<Coefficients>>,
-    /// The ρ `warm_start_beta` was solved at, stored with it in the persistent
-    /// record.
-    pub(crate) warm_start_rho: RwLock<Option<Array1<f64>>>,
     /// The directions whose integrals the criterion has in place of Laplace's parabola (#784).
     pub(crate) skewed_directions: std::sync::Mutex<outer_eval::SkewedDirections>,
     pub(crate) skewness_corrections: outer_eval::CorrectionStore,

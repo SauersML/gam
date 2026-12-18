@@ -3313,8 +3313,7 @@ where
             // Declare the terminal evaluation order, which is what makes this
             // objective OWN its terminal coefficient mode.
             //
-            // `ClosureObjective::owns_terminal_coefficient_mode()` is exactly
-            // `terminal_eval_order.is_some()`. The declaration routes finalization
+            // The declaration routes finalization
             // through `eval_outer`, where `install_terminal_mode` and `store_eval`
             // sit together as one atomic pair, so certification reads the memo of
             // the mode the fit publishes instead of solving again.

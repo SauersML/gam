@@ -1940,7 +1940,7 @@ pub(crate) enum CertificationFidelity {
 /// so that the installed mode has the certified value to the last bit, also where the inner solve
 /// has two modes. Other objectives keep their state.
 pub(crate) fn terminal_state_is_reset(obj: &dyn OuterObjective, config: &OuterConfig) -> bool {
-    config.inner_progress.is_some() || obj.owns_terminal_coefficient_mode()
+    config.inner_progress.is_some() || obj.terminal_eval_order().is_some()
 }
 
 /// Certify the point of `result`, or say why it is none to publish.

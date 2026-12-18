@@ -64,18 +64,6 @@ pub trait WorkingModel {
         Ok(None)
     }
 
-    /// The curvature that `WorkingState::hessian` holds and the objective doesn't have, or `None`
-    /// where the two agree.
-    ///
-    /// Firth keeps the Jeffreys term's `HΦ` beside `XᵀWX + S`, because the outer Laplace layer
-    /// reads the two separately. The matrix is SUBTRACTED: the inner solve minimizes
-    /// `−ℓ − Φ + ½βᵀSβ`, whose curvature is `XᵀWX + S − HΦ`. The direction and the predicted
-    /// reduction both read it from here, or a step would not be Newton's for the objective that
-    /// judges it (#2273).
-    fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
-        None
-    }
-
     /// Dispersion factor `k` the inner working weight carries but the reported
     /// deviance (`state.deviance` / `CandidateRows::deviance`) does not, so the
     /// LM gain-ratio / stall-detection objective must be

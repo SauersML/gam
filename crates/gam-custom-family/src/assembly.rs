@@ -655,10 +655,6 @@ pub(crate) struct CertifiedCurvature {
 
 #[derive(Clone)]
 pub struct BlockwiseInnerResult {
-    /// Requested relative tolerance used by the producing coefficient solve.
-    /// A cached convergence verdict is valid only for an equally strict or
-    /// looser request; changing accuracy requires correcting the stored mode.
-    pub(crate) solved_inner_tol: f64,
     pub block_states: Vec<ParameterBlockState>,
     /// `∇F = S_λβ − ∇ℓ − ∇Φ` at `block_states`, before any projection.
     pub(crate) gradient: Array1<f64>,

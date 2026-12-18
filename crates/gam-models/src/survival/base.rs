@@ -1859,7 +1859,6 @@ impl WorkingModelSurvival {
             state,
             beta,
             monotonicity,
-            PirlsWorkingModel::objective_hessian_matrix_correction(self),
             PirlsWorkingModel::penalized_deviance_scale(self)?,
         );
         if projected_norm.is_finite()

@@ -25,11 +25,6 @@ pub(crate) const KKT_TOL_COMP: f64 = 1e-7;
 
 pub(crate) const KKT_TOL_STAT: f64 = 5e-6;
 
-pub(crate) struct PenaltySubspace {
-    pub(crate) evals: Array1<f64>,
-    pub(crate) rank: usize,
-}
-
 /// A term of the outer criterion computed beside the unified evaluator, over its (ρ, ext)
 /// coordinates.
 #[derive(Clone)]
