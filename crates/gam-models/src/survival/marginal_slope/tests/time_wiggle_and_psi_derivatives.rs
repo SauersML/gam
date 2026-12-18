@@ -35,7 +35,6 @@ fn timewiggle_scorewarp_family_supports_second_order_exact_outer_path() {
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_blockspec(5),
@@ -165,7 +164,7 @@ fn survival_marginal_slope_advertises_outer_hvp_at_large_psi_dim() {
 
 #[test]
 fn exact_outer_row_work_gate_keeps_large_timewiggle_link_models_under_linear_flex_budget() {
-    let link_runtime = test_deviation_runtime();
+    let link_runtime = test_link_deviation_runtime();
     let (time_wiggle_knots, time_wiggle_degree, time_wiggle_ncols) = standard_test_time_wiggle();
     let family = SurvivalMarginalSlopeFamily {
         jeffreys_armed: true,
@@ -194,7 +193,6 @@ fn exact_outer_row_work_gate_keeps_large_timewiggle_link_models_under_linear_fle
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let specs = vec![
         dummy_penalized_blockspec(12, 2),
@@ -240,7 +238,6 @@ fn timewiggle_scorewarp_beta_hessian_directional_derivative_returns_finite_matri
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -312,7 +309,6 @@ fn timewiggle_scorewarp_beta_hessian_second_directional_derivative_returns_finit
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     };
     let block_states = vec![
         ParameterBlockState {
@@ -390,7 +386,6 @@ fn timewiggle_marginal_slope_family(score_warp: Option<DeviationRuntime>) -> Sur
         time_wiggle_degree: Some(time_wiggle_degree),
         time_wiggle_ncols,
         intercept_warm_starts: None,
-        taylor_layout: SharedTaylorLayout::default(),
     }
 }
 
@@ -648,7 +643,7 @@ impl CompositionFrame {
             Self::RigidFollowUpSlope => family = timewiggle_follow_up_slope_family(),
             Self::RigidAnchored => family.latent_law = Some(skewed_latent_law(family.n)),
             Self::EveryFlexBlock | Self::EveryFlexBlockWithoutWiggle => {
-                family.link_dev = Some(test_deviation_runtime());
+                family.link_dev = Some(test_link_deviation_runtime());
             }
         }
         if matches!(self, Self::RigidWithoutWiggle | Self::EveryFlexBlockWithoutWiggle) {

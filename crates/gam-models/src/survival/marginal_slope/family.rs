@@ -4,7 +4,6 @@
 //! (which optional blocks are active, where each block's coefficients live).
 
 use super::*;
-pub(crate) use super::timepoint_exact::flex_jet::{FlexRowDerivatives, SharedTaylorLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurvivalMarginalSlopeFamilyHyperAxis {
@@ -174,7 +173,6 @@ pub(crate) struct SurvivalMarginalSlopeFamily {
     pub(crate) intercept_warm_starts: Option<Arc<SurvivalInterceptWarmStartCache>>,
     /// The monomial tables of the flexible rows' expansions, made once per fit: all its flexible
     /// families have the same primaries.
-    pub(crate) taylor_layout: SharedTaylorLayout,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).

@@ -306,6 +306,7 @@ impl ExtraBlocks {
             );
         }
         if let Some(config) = &spec.link_dev {
+            let config = &DeviationBlockConfig { degree: LINK_DEGREE, ..config.clone() };
             let argument = pilot.calibrated.link_argument();
             let mut deviation = build_link_deviation_block_from_knots_design_seed_and_weights(
                 &padded_deviation_seed(argument, 1.0, 0.5),
@@ -421,7 +422,6 @@ pub(super) struct SurvivalFitProblem {
     offset_exit: Arc<Array1<f64>>,
     derivative_offset_exit: Arc<Array1<f64>>,
     intercept_warm_starts: Arc<SurvivalInterceptWarmStartCache>,
-    taylor_layout: SharedTaylorLayout,
 }
 
 impl SurvivalFitProblem {
@@ -704,7 +704,6 @@ impl SurvivalFitProblem {
             offset_exit: Arc::new(spec.time_block.offset_exit.clone()),
             derivative_offset_exit: Arc::new(spec.time_block.derivative_offset_exit.clone()),
             intercept_warm_starts: new_intercept_warm_start_cache(n),
-            taylor_layout: SharedTaylorLayout::default(),
             sigma_is_learned: log_sigma_coordinate.is_some(),
             spec,
             marginal_spec,
@@ -828,12 +827,7 @@ impl SurvivalFitProblem {
             time_wiggle_degree: timewiggle.map(|wiggle| wiggle.degree),
             time_wiggle_ncols: self.time_wiggle_ncols,
             intercept_warm_starts: Some(Arc::clone(&self.intercept_warm_starts)),
-            taylor_layout: Arc::clone(&self.taylor_layout),
         };
-        if family.flex_active() {
-            // The outer Hessian reads the fourth order, so rows it does not fit in are refused here.
-            family.taylor_layout.through(4, flex_primary_slices(&family).total)?;
-        }
         family.memoize_operator_backed_designs();
         Ok(family)
     }

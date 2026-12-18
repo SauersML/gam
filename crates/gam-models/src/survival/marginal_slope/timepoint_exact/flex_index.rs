@@ -13,17 +13,24 @@ use crate::latent_anchor::{
 };
 
 /// The coefficients of a deviation's polynomial, whose degree is five at most.
-const TERMS: usize = 6;
+pub(super) const TERMS: usize = 6;
 
 /// The calibration's second derivative integrates `φ(z)·φ(η)·(∂χ/∂a − η·χ²)`, `χ = ∂η/∂a`, whose
 /// polynomial has at most this degree.
-const NODE_DEGREE: usize = 13;
+const TAIL_DEGREE: usize = 13;
 
-type Span = LocalPolynomial<TERMS>;
+pub(super) type Span = LocalPolynomial<TERMS>;
 
 /// The polynomial of `span` in powers of `x' − x`.
 fn about(span: &Span, x: f64) -> [f64; TERMS] {
     exact_kernel::shifted_polynomial(span.coefficients, x - span.left)
+}
+
+/// The polynomial of `span` and its derivatives at `x`.
+pub(super) fn derivatives(span: &Span, x: f64) -> [f64; TERMS] {
+    const FACTORIAL: [f64; TERMS] = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0];
+    let c = about(span, x);
+    std::array::from_fn(|k| FACTORIAL[k] * c[k])
 }
 
 /// The latent law a calibration sums over.
@@ -41,13 +48,15 @@ impl<'a> CalibrationLaw<'a> {
 }
 
 /// A stretch of the score axis on which `η` is one polynomial, or one atom of a finite law.
-struct Piece<'n> {
+pub(super) struct Piece<'n> {
     /// A score inside, at which the deviations' polynomials are read.
-    probe: f64,
-    warp: Span,
-    link: Span,
+    pub(super) probe: f64,
+    pub(super) warp: Span,
+    pub(super) link: Span,
+    /// The edge it shares with the piece before it.
+    pub(super) edge: Option<f64>,
     /// `(z, ln weight)`.
-    nodes: &'n [(f64, f64)],
+    pub(super) nodes: &'n [(f64, f64)],
 }
 
 /// A deviation and its coefficients.
@@ -116,8 +125,18 @@ impl ScaledSum {
 }
 
 impl FlexIndex<'_> {
+    /// The coefficients of the score warp and of the link deviation.
+    pub(super) fn widths(&self) -> [usize; 2] {
+        [self.warp, self.link].map(|deviation| deviation.map_or(0, |(runtime, _)| runtime.basis_dim()))
+    }
+
+    /// The score warp's basis at the score `z` and the link deviation's at `u(z)`.
+    pub(super) fn bases(&self, a: f64, z: f64) -> Result<[Vec<Span>; 2], String> {
+        Ok([basis(self.warp, z)?, basis(self.link, a + self.slope * z)?])
+    }
+
     /// Both deviations' polynomials at the score `z`.
-    fn spans(&self, a: f64, z: f64) -> Result<(Span, Span), String> {
+    pub(super) fn spans(&self, a: f64, z: f64) -> Result<(Span, Span), String> {
         let span = |deviation: Option<Deviation<'_>>, x: f64| match deviation {
             Some((runtime, beta)) => runtime.local_polynomial_at(beta.view(), x),
             None => Ok(Span { left: x, right: x, coefficients: [0.0; TERMS] }),
@@ -143,11 +162,6 @@ impl FlexIndex<'_> {
         let (warp, link) = self.spans(a, z)?;
         let [eta, eta_a, eta_b, _] = self.on_spans(a, z, &warp, &link);
         Ok([eta, eta_a, eta_b])
-    }
-
-    /// The score warp's basis at the score `z` and the link deviation's at `u(z)`.
-    fn bases(&self, a: f64, z: f64) -> Result<[Vec<Span>; 2], String> {
-        Ok([basis(self.warp, z)?, basis(self.link, a + self.slope * z)?])
     }
 
     /// `η`'s derivatives at the score `z` in the coefficients of the score warp, then of the link
@@ -181,19 +195,21 @@ impl FlexIndex<'_> {
         c.map(|coefficient| self.scale * coefficient)
     }
 
-    /// Visits the pieces of `E[Φ(sign·η(Z))]` at the intercept `a`.
-    fn for_each_piece(
+    /// Visits the pieces of `E[Φ(sign·η(Z))]` at the intercept `a`, in the order of the score. A cell's
+    /// nodes integrate `φ(z)·φ(η)` times a polynomial of degree `degree` at most.
+    pub(super) fn for_each_piece(
         &self,
         law: CalibrationLaw<'_>,
         a: f64,
         sign: f64,
+        degree: usize,
         mut visit: impl FnMut(Piece<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         let (mean, sd) = match law {
             CalibrationLaw::Finite(grid) => {
                 for (&z, &log_weight) in grid.nodes.iter().zip(grid.log_weights) {
                     let (warp, link) = self.spans(a, z)?;
-                    visit(Piece { probe: z, warp, link, nodes: &[(z, log_weight)] })?;
+                    visit(Piece { probe: z, warp, link, edge: None, nodes: &[(z, log_weight)] })?;
                 }
                 return Ok(());
             }
@@ -220,10 +236,11 @@ impl FlexIndex<'_> {
             let (warp, link) = self.spans(a, probe)?;
             let index = self.polynomial(a, mean, sd, &warp, &link).map(|c| sign * c);
             nodes.clear();
-            exact_kernel::visit_polynomial_log_quadrature(ends, index, NODE_DEGREE, |t, weight| {
+            exact_kernel::visit_polynomial_log_quadrature(ends, index, degree, |t, weight| {
                 nodes.push((mean + sd * t, weight));
             })?;
-            visit(Piece { probe, warp, link, nodes: &nodes })?;
+            let edge = cell[0].is_finite().then_some(cell[0]);
+            visit(Piece { probe, warp, link, edge, nodes: &nodes })?;
         }
         Ok(())
     }
@@ -251,7 +268,7 @@ impl FlexIndex<'_> {
         sign: f64,
     ) -> Result<[f64; 4], String> {
         let mut total = ScaledSum::ZERO;
-        self.for_each_piece(law, a, sign, |piece| {
+        self.for_each_piece(law, a, sign, TAIL_DEGREE, |piece| {
             let mut sum = ScaledSum::ZERO;
             for &(z, log_weight) in piece.nodes {
                 let [eta, eta_a, eta_b, eta_aa] = self.on_spans(a, z, &piece.warp, &piece.link);
@@ -287,9 +304,9 @@ impl FlexIndex<'_> {
         sign: f64,
         log_tail: f64,
     ) -> Result<Array1<f64>, String> {
-        let width = |deviation: Option<Deviation<'_>>| deviation.map_or(0, |(d, _)| d.basis_dim());
-        let mut sums = Array1::zeros(width(self.warp) + width(self.link));
-        self.for_each_piece(law, a, sign, |piece| {
+        let [warps, links] = self.widths();
+        let mut sums = Array1::zeros(warps + links);
+        self.for_each_piece(law, a, sign, TAIL_DEGREE, |piece| {
             let bases = self.bases(a, piece.probe)?;
             for &(z, log_weight) in piece.nodes {
                 let [eta, ..] = self.on_spans(a, z, &piece.warp, &piece.link);

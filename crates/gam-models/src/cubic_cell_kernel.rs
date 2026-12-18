@@ -117,8 +117,6 @@ impl LocalSpanCubic {
     }
 }
 
-pub const ANCHORED_DEVIATION_KERNEL: &str = "DenestedCubicTransport";
-
 const INV_TWO_PI: f64 = 1.0 / std::f64::consts::TAU;
 
 /// The largest Gauss–Legendre rule a cell is integrated with, and the one the GPU cubic-cell kernel
@@ -499,27 +497,6 @@ pub fn cell_first_derivative_from_moments(
 ) -> Result<f64, String> {
     let value = moment_dot_with_coefficients(derivative_coefficients, moments, "first derivative")?;
     Ok(value * INV_TWO_PI)
-}
-
-/// Maximum moment index required by `cell_second_derivative_from_moments`.
-///
-/// Mirrors the kernel's internal `needed = max(second_deg, product_deg) + 1`
-/// computation, but returned as `max_degree` (i.e. `needed - 1`) so it lines
-/// up with the `evaluate_cell_moments(cell, max_degree)` argument convention.
-/// The contraction folds an inner cubic `eta` (always degree 3) with the two
-/// first-coefficient slices and the second-coefficient slice; the +3 below is
-/// the cubic-cell eta polynomial.
-#[inline]
-pub fn cell_second_derivative_required_max_degree(
-    first_coefficients_r: &[f64],
-    first_coefficients_s: &[f64],
-    second_coefficients_rs: &[f64],
-) -> usize {
-    let second_degree = second_coefficients_rs.len().saturating_sub(1);
-    let product_degree = first_coefficients_r.len().saturating_sub(1)
-        + first_coefficients_s.len().saturating_sub(1)
-        + 3;
-    second_degree.max(product_degree)
 }
 
 /// Whether the running x86_64 CPU executes FMAs as instructions.
@@ -1516,22 +1493,6 @@ pub fn link_basis_cell_coefficient_partials(
         3.0 * alpha3 * b * b,
     ];
     (dc_da, dc_db)
-}
-
-#[inline]
-pub fn link_basis_cell_second_partials(
-    link_basis_span: LocalSpanCubic,
-    a: f64,
-    b: f64,
-) -> ([f64; 4], [f64; 4], [f64; 4]) {
-    link_cubic_second_partials(link_basis_span, a, b)
-}
-
-#[inline]
-pub fn link_basis_cell_third_partials(
-    link_basis_span: LocalSpanCubic,
-) -> ([f64; 4], [f64; 4], [f64; 4], [f64; 4]) {
-    link_cubic_third_partials(link_basis_span)
 }
 
 pub fn build_denested_partition_cells<FS, FL>(
@@ -2847,7 +2808,7 @@ mod tests {
             acc / h.powi((na + nb) as i32)
         };
 
-        let (p3_aaa, p3_aab, p3_abb, p3_bbb) = link_basis_cell_third_partials(span);
+        let (p3_aaa, p3_aab, p3_abb, p3_bbb) = link_cubic_third_partials(span);
 
         // (1) The analytic 3rd partials match FD (within FD truncation) — and at
         // least one is appreciably nonzero, so these are real signal that a wrong
@@ -3596,7 +3557,7 @@ mod tests {
         let a = 0.25;
         let b = -0.8;
         let (dc_da, dc_db) = link_basis_cell_coefficient_partials(link_basis_span, a, b);
-        let (dc_daa, dc_dab, dc_dbb) = link_basis_cell_second_partials(link_basis_span, a, b);
+        let (dc_daa, dc_dab, dc_dbb) = link_cubic_second_partials(link_basis_span, a, b);
         for &z in &[-0.6, -0.2, 0.15, 0.5] {
             let u = a + b * z;
             let eta_a = link_basis_span.first_derivative(u);
@@ -3646,7 +3607,7 @@ mod tests {
             c2: -0.02,
             c3: 0.01,
         };
-        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = link_basis_cell_third_partials(link_basis_span);
+        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = link_cubic_third_partials(link_basis_span);
         let link_third = 6.0 * link_basis_span.c3;
         for &z in &[-0.6, -0.2, 0.15, 0.5] {
             let eta_aaa = link_third;
@@ -4389,8 +4350,8 @@ mod tests {
         let coeff_w = link_basis_cell_coefficients(link_basis_span, a, b);
         let (coeff_aw, coeff_bw) = link_basis_cell_coefficient_partials(link_basis_span, a, b);
         let (coeff_aaw, coeff_abw, coeff_bbw) =
-            link_basis_cell_second_partials(link_basis_span, a, b);
-        let link_basis_third = link_basis_cell_third_partials(link_basis_span);
+            link_cubic_second_partials(link_basis_span, a, b);
+        let link_basis_third = link_cubic_third_partials(link_basis_span);
         let coeff_aaaw = link_basis_third.0;
         let coeff_bbbw = link_basis_third.3;
         let zero = [0.0; 4];
@@ -5122,7 +5083,7 @@ mod tests {
         let coeff_bh = score_basis_cell_coefficients(score_basis_span, 1.0);
         let coeff_w = link_basis_cell_coefficients(link_basis_span, a, b);
         let (coeff_aw, coeff_bw) = link_basis_cell_coefficient_partials(link_basis_span, a, b);
-        let (coeff_aaw, coeff_abw, _) = link_basis_cell_second_partials(link_basis_span, a, b);
+        let (coeff_aaw, coeff_abw, _) = link_cubic_second_partials(link_basis_span, a, b);
         let zero = [0.0; 4];
 
         let eta_a = |z: f64| 1.0 + link_span.first_derivative(a + b * z);

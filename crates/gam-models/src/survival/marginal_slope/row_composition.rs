@@ -532,7 +532,7 @@ impl ZetaRow<'_> {
 /// What the ℓ contractions read: the derivatives of a flexible row, or the rigid program at its
 /// resolved primary point (gam#3304).
 enum RowProgram<'f> {
-    Flex(FlexRowDerivatives),
+    Flex(FlexRow),
     Rigid {
         inputs: RigidRowInputs<'f>,
         primaries: Vec<f64>,
@@ -1039,7 +1039,7 @@ impl<'f> RowComposition<'f> {
     /// The row's negative log-likelihood with its primary gradient and Hessian.
     pub(crate) fn primary_terms(&self, row: usize, zeta: &ZetaRow<'_>) -> Result<JointTerms, String> {
         if self.family.flex_active() {
-            let row = self.flex_row::<2>(row, zeta)?;
+            let row = self.flex_row(row, zeta)?;
             Ok((row.value(), row.gradient(), row.hessian()))
         } else {
             self.family
@@ -1047,15 +1047,11 @@ impl<'f> RowComposition<'f> {
         }
     }
 
-    /// The derivatives of the flexible row `row` in its primaries through order `ORDER`.
-    fn flex_row<const ORDER: usize>(
-        &self,
-        row: usize,
-        zeta: &ZetaRow<'_>,
-    ) -> Result<FlexRowDerivatives, String> {
+    /// The flexible row `row` in its primaries.
+    fn flex_row(&self, row: usize, zeta: &ZetaRow<'_>) -> Result<FlexRow, String> {
         let q = zeta.q_values();
         let q = [q.q0, q.q1, q.qd1];
-        self.family.flex_row_derivatives::<ORDER>(row, self.states, &self.primary, q)
+        self.family.flex_row(row, self.states, &self.primary, q)
     }
 
     /// Row `row`'s calculus for ζ derivatives through order `order`.
@@ -1063,13 +1059,8 @@ impl<'f> RowComposition<'f> {
         let family = self.family;
         let zeta = self.row(row, order)?;
         let (gradient, hessian, third, program) = if family.flex_active() {
-            let derivatives = match order {
-                5 => self.flex_row::<5>(row, &zeta)?,
-                4 => self.flex_row::<4>(row, &zeta)?,
-                _ => self.flex_row::<3>(row, &zeta)?,
-            };
-            let (gradient, hessian) = (derivatives.gradient(), derivatives.hessian());
-            (gradient, hessian, Vec::new(), RowProgram::Flex(derivatives))
+            let row = self.flex_row(row, &zeta)?;
+            (row.gradient(), row.hessian(), Vec::new(), RowProgram::Flex(row))
         } else {
             let inputs =
                 rigid_row_inputs(family, self.states, row, "survival marginal-slope composition")?;
