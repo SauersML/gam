@@ -264,7 +264,8 @@ pub struct InnerSolution<'dp> {
     ///
     /// The exception is a family with a `CustomFamily::criterion_curvature_family` (gam#2748),
     /// whose Hessian has a term that can cancel the curvature at the mode without widening the
-    /// likelihood. This operator leaves that term out and [`Self::mode_response_op`] has it.
+    /// likelihood. This operator leaves that term out and [`Self::mode_response_op`] has it. A fit
+    /// with a learned link of one predictor is priced on the expected weight for the same reason.
     pub hessian_op: Arc<dyn HessianFactorization>,
 
     /// OPTIONAL distinct operator for the IFT mode response `v_k = ∂β̂/∂θ_k`.
@@ -334,6 +335,10 @@ pub struct InnerSolution<'dp> {
     /// `tr(K · Ḣ)` agrees with the cost's derivative.  See
     /// [`PenaltySubspaceTrace`] for the full derivation.
     pub penalty_subspace_trace: Option<Arc<PenaltySubspaceTrace>>,
+
+    /// The determinant of the coefficients no penalty reaches, which the criterion takes away from
+    /// `log|H|`. `None` takes nothing away.
+    pub free_curvature: Option<Arc<FreeCurvature>>,
 
     /// Uniform scale `s` applied to rho-coordinate penalty derivatives in the
     /// H-dependent trace / solve parts of the outer calculus.
@@ -539,6 +544,7 @@ impl<'dp> InnerSolution<'dp> {
             firth: None,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
+            free_curvature: None,
             rho_curvature_scale: 1.0,
             rho_prior: gam_problem::RhoPrior::Flat,
             n_observations,

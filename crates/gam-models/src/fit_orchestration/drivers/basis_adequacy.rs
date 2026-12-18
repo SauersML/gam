@@ -224,14 +224,17 @@ const GATHERED_DESIGN_BYTE_BUDGET: f64 = 2.56e8;
 /// `u64`; this one is the standard 64-bit Weyl increment.
 const ROW_SELECTION_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Strictly increasing rows the report is computed on: one from each of equally wide strata,
-/// so that rows sorted by time or by subject are covered evenly. The draw has a fixed seed,
-/// and the same fit always gets the same report.
-///
-/// `reference_cap` is the row count the reference law's own cost admits.
+/// The rows the report is computed on. `reference_cap` is the row count the reference law's own
+/// cost admits.
 fn report_rows(n_rows: usize, design_width: usize, reference_cap: usize) -> Vec<usize> {
     let byte_cap = (GATHERED_DESIGN_BYTE_BUDGET / (8.0 * design_width.max(1) as f64)) as usize;
-    let cap = REPORT_ROW_CAP.min(byte_cap).min(reference_cap).max(1);
+    evenly_drawn_rows(n_rows, REPORT_ROW_CAP.min(byte_cap).min(reference_cap).max(1))
+}
+
+/// Strictly increasing rows, at most `cap` of them: one from each of equally wide strata, so that
+/// rows sorted by time or by subject are covered evenly. The draw has a fixed seed, and the same
+/// fit always gets the same rows.
+pub(crate) fn evenly_drawn_rows(n_rows: usize, cap: usize) -> Vec<usize> {
     if n_rows <= cap {
         return (0..n_rows).collect();
     }

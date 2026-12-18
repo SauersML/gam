@@ -337,8 +337,8 @@ mod tests {
         )
         .expect("fixed plus joint layout must be valid");
 
-        // One fixed physical slot removes an outer coordinate while the new
-        // joint penalty adds one: the counts agree and the physical map has a hole.
+        // One fixed physical slot removes an outer coordinate and the joint
+        // penalty adds one: equal counts are not an identity.
         assert_eq!(layout.initial_rho.len(), layout.physical_count());
         assert_eq!(layout.physical_to_outer, vec![None, Some(0)]);
         assert_eq!(layout.joint_to_outer, vec![1]);
@@ -382,10 +382,8 @@ mod tests {
 
     #[test]
     fn a_shared_label_takes_one_initial_log_precision_2469() {
-        // A precision label names one outer coordinate, and a coordinate has one
-        // initial value. Producers that copy the value agree bit for bit; two that
-        // disagree even in the last bit are inconsistent, and the layout refuses
-        // them instead of silently keeping the first.
+        // A label names one outer coordinate, which has one initial value: two that
+        // differ in the last bit are refused, and neither is silently kept.
         let rho0 = -1.0_f64;
         let next = f64::from_bits(rho0.to_bits() + 1);
         assert!(next != rho0 && (next - rho0).abs() <= f64::EPSILON);

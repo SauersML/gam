@@ -212,21 +212,23 @@ impl FixedBasis {
                 Ok(std::sync::Arc::unwrap_or_clone(design).insert_axis(Axis(2)))
             }
             Self::ClosedBSpline {
-                domain,
+                domain: (start, end),
                 functions,
                 degree,
                 ..
             } => {
-                if order == 0 {
-                    let design = periodic_bspline_basis_dense_via_spec(
-                        points.column(0),
-                        *domain,
-                        *degree,
-                        *functions,
-                    )?;
-                    return Ok(design.insert_axis(Axis(2)));
+                if order > *degree {
+                    crate::bail_invalid_basis!(
+                        "a closed spline of degree {degree} has no derivative of order {order}"
+                    );
                 }
-                periodic_bspline_derivative_nd(points, *domain, *degree, *functions, order)
+                let points = points.column(0);
+                if points.iter().any(|x| !x.is_finite()) {
+                    crate::bail_invalid_basis!("the points of a closed spline must be finite");
+                }
+                let rows =
+                    PeriodicBsplineRows::new(*start, end - start, *degree, *functions, order)?;
+                Ok(rows.dense(points).insert_axis(Axis(2)))
             }
             Self::CubicRegression(basis) => {
                 Ok(basis.partials(points.column(0), order)?.insert_axis(Axis(2)))

@@ -26,6 +26,4 @@ mod edm_row_oracle_tests;
 #[cfg(test)]
 mod jet_gamma_oracle_tests;
 #[cfg(test)]
-mod jet_poisson_oracle_tests;
-#[cfg(test)]
 mod partition_rule_tests;

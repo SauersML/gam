@@ -19,7 +19,10 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use opt::{DecrementBands, ObjectiveEvalError, SecondOrderSample};
 
 mod affine_face;
+mod modal_fit;
 pub(crate) use affine_face::AffineFaceReml;
+pub(crate) use modal_fit::{FittedData, OutputCotangents};
+use modal_fit::{ModalFit, PenaltyBlock};
 
 const EIGEN_REL_TOL: f64 = 1.0e-10;
 
@@ -39,7 +42,6 @@ const EIGEN_REL_TOL: f64 = 1.0e-10;
 pub(crate) struct GaussianRemlBlocksDomain {
     p_total: usize,
     canonical_penalties: Vec<CanonicalPenalty>,
-    nullspace_dims: Vec<usize>,
 }
 
 impl GaussianRemlBlocksDomain {
@@ -55,7 +57,6 @@ impl GaussianRemlBlocksDomain {
         }
 
         let mut canonical_penalties = Vec::with_capacity(penalties.len());
-        let mut nullspace_dims = Vec::with_capacity(penalties.len());
         let mut expected_start = 0_usize;
         for (block, penalty) in penalties.iter().enumerate() {
             if penalty.col_range.start != expected_start
@@ -97,7 +98,6 @@ impl GaussianRemlBlocksDomain {
                     canonical.positive_eigenvalues.len()
                 )));
             }
-            nullspace_dims.push(canonical.nullity);
             canonical_penalties.push(canonical);
         }
         if expected_start != p_total {
@@ -110,13 +110,7 @@ impl GaussianRemlBlocksDomain {
         Ok(Self {
             p_total,
             canonical_penalties,
-            nullspace_dims,
         })
-    }
-
-    #[inline]
-    pub fn nullspace_dims(&self) -> &[usize] {
-        &self.nullspace_dims
     }
 
     fn local_penalties(&self) -> Vec<Array2<f64>> {
@@ -192,47 +186,14 @@ impl GaussianRemlBlocksDomain {
         Ok(normal)
     }
 
-    /// Moore-Penrose inverse on the canonical positive-curvature range: the derivative of the
-    /// REML penalty pseudo-determinant, built from the already classified root/eigenvalue
-    /// pairs.
-    fn penalty_pseudoinverses(&self) -> Result<Vec<Array2<f64>>, EstimationError> {
-        let mut out = Vec::with_capacity(self.canonical_penalties.len());
-        for (block, penalty) in self.canonical_penalties.iter().enumerate() {
-            let k = penalty.block_dim();
-            let mut pinv = Array2::<f64>::zeros((k, k));
-            for (row, &eigenvalue) in penalty.positive_eigenvalues.iter().enumerate() {
-                if !eigenvalue.is_finite() || eigenvalue <= 0.0 {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "block Gaussian REML penalty {block} has invalid canonical positive \
-                         eigenvalue {row}: {eigenvalue}"
-                    )));
-                }
-                let scale = 1.0 / (eigenvalue * eigenvalue);
-                for i in 0..k {
-                    for j in 0..k {
-                        pinv[[i, j]] += scale * penalty.root[[row, i]] * penalty.root[[row, j]];
-                    }
-                }
-            }
-            if pinv.iter().any(|value| !value.is_finite()) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "block Gaussian REML penalty {block} canonical pseudoinverse is not representable"
-                )));
-            }
-            out.push(pinv);
-        }
-        Ok(out)
-    }
-
     /// Certify that the supplied design and positive penalty scales determine
-    /// a unique coefficient vector, returning the exact normal matrix used by
-    /// the strict solve.
+    /// a unique coefficient vector.
     pub(crate) fn certify_joint_coefficient_map(
         &self,
         design: ArrayView2<'_, f64>,
         weights: ArrayView1<'_, f64>,
         lambdas: ArrayView1<'_, f64>,
-    ) -> Result<Array2<f64>, EstimationError> {
+    ) -> Result<(), EstimationError> {
         if design.ncols() != self.p_total || weights.len() != design.nrows() {
             return Err(EstimationError::InvalidInput(format!(
                 "block Gaussian REML domain shape mismatch: design={}x{}, weights={}, coefficients={}",
@@ -332,27 +293,31 @@ impl GaussianRemlBlocksDomain {
                 "block Gaussian REML requires an exact SPD penalized normal matrix: {error}"
             ))
         })?;
-        Ok(normal)
+        Ok(())
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct GaussianRemlBlocksResult {
+    /// Block after block, a column for each response.
     pub coefficients: Array2<f64>,
     pub fitted: Array2<f64>,
     pub lambdas: Array1<f64>,
     pub log_lambdas: Array1<f64>,
     pub reml_score: f64,
+    /// Of each block, for one response.
     pub edf: Array1<f64>,
 }
 
+/// The criterion of [`gaussian_reml_fit_blocks_exact`] as a function of the log strengths.
 struct GaussianRemlBlocksProfile {
     domain: GaussianRemlBlocksDomain,
     design: Array2<f64>,
     weights: Array1<f64>,
-    y: Array1<f64>,
+    y: Array2<f64>,
+    /// `XᵀWX` and `XᵀWY` in the eigenbasis of the penalties.
     xtwx: Array2<f64>,
-    xtwy: Array1<f64>,
+    xtwy: Array2<f64>,
     nu: f64,
     observation_measure: TermDerivs,
     penalty_basis: Array2<f64>,
@@ -364,15 +329,116 @@ struct GaussianRemlBlocksProfileEval {
     gradient: Array1<f64>,
     hessian: Array2<f64>,
     lambdas: Array1<f64>,
-    coefficients: Array1<f64>,
-    fitted: Array1<f64>,
+    coefficients: Array2<f64>,
+    fitted: Array2<f64>,
     edf: Array1<f64>,
     /// The rounding bands the Newton-decrement certificate decides this
     /// evaluation against (see [`GaussianRemlBlocksProfile::evaluate`]).
     bands: DecrementBands,
+    modal: ModalFit,
 }
 
 impl GaussianRemlBlocksProfile {
+    fn new(
+        designs: &[Array2<f64>],
+        penalties: &[Array2<f64>],
+        y: ArrayView2<'_, f64>,
+        weights: Option<ArrayView1<'_, f64>>,
+    ) -> Result<Self, EstimationError> {
+        if designs.is_empty() || penalties.len() != designs.len() {
+            crate::bail_invalid_estim!(
+                "block Gaussian REML requires equal non-zero design and penalty block counts; \
+                 got designs={}, penalties={}",
+                designs.len(),
+                penalties.len()
+            );
+        }
+        let (n, responses) = y.dim();
+        require_finite_shape("y", &y, &[n.max(1), responses.max(1)])?;
+        let offsets = block_offsets(designs, penalties, n)?;
+        let weights = gaussian_reml_weights(n, weights)?;
+        let p_total = offsets[designs.len()];
+        let mut design = Array2::<f64>::zeros((n, p_total));
+        let mut blockwise_penalties = Vec::with_capacity(designs.len());
+        for (block, penalty) in penalties.iter().enumerate() {
+            let columns = offsets[block]..offsets[block + 1];
+            design.slice_mut(s![.., columns.clone()]).assign(&designs[block]);
+            blockwise_penalties.push(BlockwisePenalty::new(columns, penalty.clone()));
+        }
+        let domain =
+            GaussianRemlBlocksDomain::from_blockwise_penalties(p_total, &blockwise_penalties)?;
+        let unit = Array1::<f64>::ones(designs.len());
+        domain.certify_joint_coefficient_map(design.view(), weights.view(), unit.view())?;
+        let nullity = domain.canonical_penalties.iter().map(|penalty| penalty.nullity).sum();
+        let nu = residual_degrees_of_freedom(weighted_row_count(weights.view()), nullity)?;
+        let (penalty_basis, penalty_spectrum) = domain.penalty_eigenbasis()?;
+        let rotated = design.dot(&penalty_basis);
+        Ok(Self {
+            xtwx: fast_xt_diag_x(&rotated, &weights),
+            xtwy: fast_xt_diag_y(&rotated, &weights, &y),
+            observation_measure: gaussian_reml_observation_measure(weights.view(), responses),
+            domain,
+            design,
+            weights,
+            y: y.to_owned(),
+            nu,
+            penalty_basis,
+            penalty_spectrum,
+        })
+    }
+
+    fn blocks(&self) -> Vec<std::ops::Range<usize>> {
+        self.domain.canonical_penalties.iter().map(|penalty| penalty.col_range.clone()).collect()
+    }
+
+    /// `values`, one for each block, at every coefficient of the block.
+    fn at_coefficients(&self, values: &Array1<f64>) -> Array1<f64> {
+        let mut out = Array1::<f64>::zeros(self.domain.p_total);
+        for (block, &value) in self.blocks().into_iter().zip(values) {
+            out.slice_mut(s![block]).fill(value);
+        }
+        out
+    }
+
+    /// The range of each log strength: what the weighted design and the penalty of its block resolve
+    /// (#2812), and further down for a response whose penalized coefficients are far from zero beside
+    /// its noise ([`lower_past_energy`](crate::estimate::rho_domain::lower_past_energy)).
+    fn rho_domain(&self) -> (Array1<f64>, Array1<f64>) {
+        let penalties = self.domain.local_penalties();
+        let (resolved, upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
+            &fast_xt_diag_x(&self.design, &self.weights),
+            self.blocks().into_iter().zip(&penalties),
+            penalties.len(),
+        );
+        let mut lower = resolved.clone();
+        // A corner that can't be factored moves no edge. The search meets the same refusal if it goes
+        // there.
+        if let Ok(free) = self.evaluate(resolved.view()) {
+            let square = |values: ArrayView1<'_, f64>| {
+                values.iter().zip(&self.weights).map(|(v, w)| w * v * v).sum::<f64>()
+            };
+            let residual = &self.y - &free.fitted;
+            for response in 0..self.y.ncols() {
+                let left = square(residual.column(response));
+                let total = square(self.y.column(response));
+                let rounding =
+                    gam_linalg::roundoff::accumulation_band(self.domain.p_total, total.sqrt());
+                if left.sqrt() > rounding {
+                    let beta = free.coefficients.column(response).to_owned();
+                    for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
+                        lower[block] =
+                            lower[block].min(crate::estimate::rho_domain::lower_past_energy(
+                                resolved[block],
+                                left / self.nu,
+                                penalty.quadratic(&beta, 1.0),
+                            ));
+                    }
+                }
+            }
+        }
+        (lower, upper)
+    }
+
     fn evaluate(
         &self,
         rhos: ArrayView1<'_, f64>,
@@ -392,15 +458,9 @@ impl GaussianRemlBlocksProfile {
         // then equilibrate each mode. The penalty is exactly diagonal in this
         // frame, so its range cannot contaminate data-scale null directions.
         let p = self.domain.p_total;
-        let mut scaled_penalty = Array1::<f64>::zeros(p);
-        let mut scales = Array1::<f64>::zeros(p);
-        for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
-            for index in penalty.col_range.clone() {
-                let curvature = lambdas[block] * self.penalty_spectrum[index];
-                scales[index] = (self.xtwx[[index, index]] + curvature).sqrt().recip();
-                scaled_penalty[index] = curvature * scales[index] * scales[index];
-            }
-        }
+        let curvature = self.at_coefficients(&lambdas) * &self.penalty_spectrum;
+        let scales = (&self.xtwx.diag() + &curvature).mapv(|value| value.sqrt().recip());
+        let scaled_penalty = &curvature * &scales * &scales;
         let mut normal =
             Array2::from_shape_fn((p, p), |(i, j)| self.xtwx[[i, j]] * scales[i] * scales[j]);
         for index in 0..p {
@@ -425,63 +485,40 @@ impl GaussianRemlBlocksProfile {
             });
         }
 
-        let scaled_rhs = &self.xtwy * &scales;
-        let scaled_coefficients = factor.solvevec(&scaled_rhs);
+        let modes = &self.penalty_basis * &scales;
+        let scaled_rhs = &self.xtwy * &scales.view().insert_axis(Axis(1));
+        let modal = factor.solve_mat(&scaled_rhs);
         // `q(s)` is quadratic in the scaled coefficients with Hessian `2N`, so the
         // solve's residual `ρ = N·ŝ − c` leaves `q(ŝ) = q* + ρᵀN⁻¹ρ` exactly.
-        let normal_residual = normal.dot(&scaled_coefficients) - &scaled_rhs;
-        let residual_excess = normal_residual.dot(&inverse.dot(&normal_residual));
-        let coefficients = self.penalty_basis.dot(&(&scaled_coefficients * &scales));
+        let normal_residual = normal.dot(&modal) - &scaled_rhs;
+        let residual_excess =
+            (&normal_residual * &inverse.dot(&normal_residual)).sum_axis(Axis(0));
+        let coefficients = modes.dot(&modal);
         let fitted = self.design.dot(&coefficients);
         let residual = &self.y - &fitted;
 
-        // q = y'Wy - b'K^-1b = r'Wr + beta'P beta.  The right-hand form is a
-        // sum of non-negative terms and remains representable for nearly
+        let mut logdet_penalty = 0.0_f64;
+        let mut logdet_penalty_magnitude = 0.0_f64;
+        let mut ranks = Array1::<f64>::zeros(f_blocks);
+        for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
+            ranks[block] = penalty.rank() as f64;
+            let logs = penalty.positive_eigenvalues.iter().map(|value| value.ln());
+            logdet_penalty += logs.clone().sum::<f64>() + ranks[block] * rhos[block];
+            logdet_penalty_magnitude +=
+                logs.map(f64::abs).sum::<f64>() + ranks[block] * rhos[block].abs();
+        }
+        let blocks: Vec<PenaltyBlock> = self
+            .blocks()
+            .into_iter()
+            .map(|block| PenaltyBlock { coefficients: block.clone(), modes: block })
+            .collect();
+        let energies = ModalFit::energies(&blocks, &scaled_penalty, &modal);
+        // q = y'Wy - b'K^-1b = r'Wr + beta'P beta, for each response.  The right-hand
+        // form is a sum of non-negative terms and remains representable for nearly
         // interpolating designs; replacing a non-positive q by a floor would
         // change both the objective and the VJP, so the profile is refused.
-        let mut q = residual
-            .iter()
-            .zip(self.weights.iter())
-            .map(|(&value, &weight)| weight * value * value)
-            .sum::<f64>();
-        let mut logdet_penalty = 0.0_f64;
-        let mut p_betas = Vec::with_capacity(f_blocks);
-        let mut rp_matrices = Vec::with_capacity(f_blocks);
-        let mut b_values = Array1::<f64>::zeros(f_blocks);
-        let mut t_values = Array1::<f64>::zeros(f_blocks);
-        let mut edf = Array1::<f64>::zeros(f_blocks);
-        for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
-            let start = penalty.col_range.start;
-            let end = penalty.col_range.end;
-            let mut p_beta = Array1::<f64>::zeros(self.domain.p_total);
-            for local in 0..penalty.block_dim() {
-                let index = start + local;
-                p_beta[index] = scaled_penalty[index] * scaled_coefficients[index];
-            }
-            let b_value = scaled_coefficients.dot(&p_beta);
-            q += b_value;
-            b_values[block] = b_value;
-
-            let mut rp = Array2::<f64>::zeros((self.domain.p_total, self.domain.p_total));
-            for index in start..end {
-                rp.column_mut(index)
-                    .assign(&(&inverse.column(index) * scaled_penalty[index]));
-            }
-            let trace = (0..penalty.block_dim())
-                .map(|local| rp[[start + local, start + local]])
-                .sum::<f64>();
-            t_values[block] = trace;
-            edf[block] = penalty.block_dim() as f64 - trace;
-            logdet_penalty += penalty
-                .positive_eigenvalues
-                .iter()
-                .map(|eigenvalue| eigenvalue.ln())
-                .sum::<f64>()
-                + penalty.rank() as f64 * rhos[block];
-            p_betas.push(p_beta);
-            rp_matrices.push(rp);
-        }
-        if !q.is_finite() || q <= 0.0 {
+        let q = self.weights.dot(&residual.mapv(|value| value * value)) + energies.sum_axis(Axis(0));
+        if let Some(q) = q.iter().find(|&&q| !(q.is_finite() && q > 0.0)) {
             return Err(EstimationError::TrialPointRefused {
                 reason: format!(
                     "block Gaussian REML profiled residual quadratic form must be finite and positive; got {q}"
@@ -493,50 +530,47 @@ impl GaussianRemlBlocksProfile {
                 "block Gaussian REML penalty pseudo-log-determinant is not finite".to_string(),
             ));
         }
+        let modal = ModalFit {
+            blocks,
+            modes,
+            inverse,
+            penalty: scaled_penalty,
+            modal,
+            energies,
+            deviances: q.clone(),
+            nu: self.nu,
+        };
+        let traces = modal.traces();
+        let edf = Array1::from_iter(
+            self.domain
+                .canonical_penalties
+                .iter()
+                .zip(&traces)
+                .map(|(penalty, trace)| penalty.block_dim() as f64 - trace),
+        );
 
         // The value reads `q` only through `½·ν·ln q`, so the excess the residual
         // leaves in it is `−½·ν·ln(1 − ρᵀN⁻¹ρ/q)`: exact, and infinite where the
         // residual bounds nothing.
-        let relative_excess = residual_excess / q;
-        let inner_residual_energy = if relative_excess < 1.0 {
-            -0.5 * self.nu * (-relative_excess).ln_1p()
-        } else {
-            f64::INFINITY
-        };
+        let inner_residual_energy = residual_excess
+            .iter()
+            .zip(&q)
+            .map(|(excess, q)| {
+                let relative = excess / q;
+                if relative < 1.0 { -0.5 * self.nu * (-relative).ln_1p() } else { f64::INFINITY }
+            })
+            .sum::<f64>();
 
-        let tau = self.nu / q;
-        let tau_q = -self.nu / (q * q);
+        let responses = self.y.ncols() as f64;
+        let precisions = modal.precisions();
+        let log_variances = q.mapv(|q| (2.0 * std::f64::consts::PI * q / self.nu).ln());
         let cost = 0.5
-            * (self.nu * (1.0 + (2.0 * std::f64::consts::PI * q / self.nu).ln()) + logdet_normal
-                - logdet_penalty)
+            * (self.nu * log_variances.mapv(|value| 1.0 + value).sum()
+                + responses * (logdet_normal - logdet_penalty))
             + self.observation_measure.value;
-        let mut gradient = Array1::<f64>::zeros(f_blocks);
-        for block in 0..f_blocks {
-            gradient[block] = 0.5
-                * (t_values[block] - self.domain.canonical_penalties[block].rank() as f64
-                    + tau * b_values[block]);
-        }
+        let gradient = 0.5 * (responses * (&traces - &ranks) + modal.energies.dot(&precisions));
 
-        let mut hessian = Array2::<f64>::zeros((f_blocks, f_blocks));
-        let mut hessian_magnitude = Array2::<f64>::zeros((f_blocks, f_blocks));
-        for k in 0..f_blocks {
-            for j in 0..f_blocks {
-                let trace_pair = gam_linalg::dense::trace_product(&rp_matrices[k], &rp_matrices[j]);
-                let beta_pk_r_pj_beta = p_betas[k].dot(&inverse.dot(&p_betas[j]));
-                let diagonal_trace = if k == j { t_values[k] } else { 0.0 };
-                let diagonal_energy = if k == j { b_values[k] } else { 0.0 };
-                hessian[[k, j]] = 0.5
-                    * (diagonal_trace - trace_pair
-                        + tau_q * b_values[k] * b_values[j]
-                        + tau * (diagonal_energy - 2.0 * beta_pk_r_pj_beta));
-                hessian_magnitude[[k, j]] = 0.5
-                    * (diagonal_trace
-                        + trace_pair.abs()
-                        + tau_q.abs() * b_values[k] * b_values[j]
-                        + tau * (diagonal_energy + 2.0 * beta_pk_r_pj_beta.abs()));
-            }
-        }
-        gam_linalg::matrix::symmetrize_in_place(&mut hessian);
+        let (hessian, hessian_magnitude) = modal.hessian();
 
         // The bands the Newton-decrement certificate decides against, each the growth factor of
         // this evaluation's longest accumulation (`n` rows into `XᵀWX` and `q`, `p²` products
@@ -547,56 +581,39 @@ impl GaussianRemlBlocksProfile {
         // (`gaussian_reml_fit_blocks_backward_analytic`) is the envelope-theorem derivative,
         // exact only where `∂V/∂ρ = 0`, so the criterion's statistical resolution `1/(2n)`
         // would be too coarse a bar: every VJP would be off by `(∂V/∂ρ)·dρ̂/d(input)`.
-        let growth = accumulation_growth(self.y.len() + p * p);
+        let growth = accumulation_growth(self.y.nrows() + p * p);
         // Each `y − Xβ` rounds in proportion to its terms, not to the residual they leave. Beside a
         // steep column the terms are a million times larger.
-        let residual_growth = accumulation_growth(p + 1)
-            * self
+        let residual_growth = Array1::from_shape_fn(q.len(), |response| {
+            let beta = coefficients.column(response);
+            let moved = self
                 .design
                 .outer_iter()
-                .zip(self.y.iter().zip(self.weights.iter().zip(residual.iter())))
-                .map(|(row, (&response, (&weight, &left)))| {
-                    let terms: f64 = row.iter().zip(&coefficients).map(|(x, beta)| (x * beta).abs()).sum();
-                    2.0 * weight * left.abs() * (response.abs() + terms)
+                .zip(self.y.column(response))
+                .zip(self.weights.iter().zip(residual.column(response)))
+                .map(|((row, value), (&weight, &left))| {
+                    let terms: f64 = row.iter().zip(&beta).map(|(x, beta)| (x * beta).abs()).sum();
+                    2.0 * weight * left.abs() * (value.abs() + terms)
                 })
-                .sum::<f64>()
-            / q;
+                .sum::<f64>();
+            accumulation_growth(p + 1) * moved / q[response]
+        });
         let logdet_normal_magnitude = 2.0
             * (factor.diag().iter().map(|value| value.ln().abs()).sum::<f64>()
                 + scales.iter().map(|value| value.ln().abs()).sum::<f64>());
-        let logdet_penalty_magnitude = self
-            .domain
-            .canonical_penalties
-            .iter()
-            .zip(rhos.iter())
-            .map(|(penalty, rho)| {
-                penalty
-                    .positive_eigenvalues
-                    .iter()
-                    .map(|eigenvalue| eigenvalue.ln().abs())
-                    .sum::<f64>()
-                    + penalty.rank() as f64 * rho.abs()
-            })
-            .sum::<f64>();
         let objective_band = growth
             * (0.5
-                * (self.nu * (1.0 + (2.0 * std::f64::consts::PI * q / self.nu).ln().abs())
-                    + logdet_normal_magnitude
-                    + logdet_penalty_magnitude)
+                * (self.nu * log_variances.mapv(|value| 1.0 + value.abs()).sum()
+                    + responses * (logdet_normal_magnitude + logdet_penalty_magnitude))
                 + self.observation_measure.value.abs())
-            + 0.5 * self.nu * residual_growth
+            + 0.5 * self.nu * residual_growth.sum()
             + inner_residual_energy;
-        let gradient_band = Array1::from_iter((0..f_blocks).map(|block| {
-            0.5 * (growth * (t_values[block] + self.domain.canonical_penalties[block].rank() as f64)
-                + (growth + residual_growth) * tau * b_values[block])
-        }));
-        let hessian_band = (growth + 2.0 * residual_growth) * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
-        let bands = DecrementBands {
-            objective: objective_band,
-            tolerance: objective_band,
-            gradient: gradient_band,
-            hessian: hessian_band,
-        };
+        let energy_growth = residual_growth.mapv(|value| growth + value) * &precisions;
+        let gradient_band =
+            0.5 * (growth * responses * (&traces + &ranks) + modal.energies.dot(&energy_growth));
+        let worst_growth = residual_growth.iter().fold(0.0_f64, |worst, &value| worst.max(value));
+        let hessian_band = (growth + 2.0 * worst_growth)
+            * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
         if !cost.is_finite()
             || coefficients.iter().any(|value| !value.is_finite())
             || fitted.iter().any(|value| !value.is_finite())
@@ -619,7 +636,13 @@ impl GaussianRemlBlocksProfile {
             coefficients,
             fitted,
             edf,
-            bands,
+            bands: DecrementBands {
+                objective: objective_band,
+                tolerance: objective_band,
+                gradient: gradient_band,
+                hessian: hessian_band,
+            },
+            modal,
         })
     }
 
@@ -674,66 +697,34 @@ fn block_offsets(
 }
 
 /// Exact profiled Gaussian REML for a joint additive design with one
-/// smoothing parameter per coefficient block.
+/// smoothing parameter per coefficient block. The columns of `y` are responses that share the
+/// smoothing parameters, each with a variance of its own.
 ///
 /// The scalar value, score, Hessian, and analytic backward all use the same
 /// criterion
 ///
-/// `V = 1/2 { nu [1 + log(2 pi q / nu)] + log|K| - log|P|_+ }`,
+/// `V = 1/2 { sum_o nu [1 + log(2 pi q_o / nu)] + d (log|K| - log|P|_+) }`,
 ///
-/// where `K = X'WX + P`, `P = blockdiag(lambda_k S_k)`, and
-/// `q = y'Wy - (X'Wy)' K^-1 (X'Wy)`.  The one-block case deliberately reduces
+/// where `K = X'WX + P`, `P = blockdiag(lambda_k S_k)`, `d` is the number of responses and
+/// `q_o = y_o'Wy_o - (X'Wy_o)' K^-1 (X'Wy_o)`.  The one-block case deliberately reduces
 /// through the established grid-free scalar solver, making that algebraic
 /// reduction exact rather than merely numerically close.
 pub fn gaussian_reml_fit_blocks_exact(
     designs: &[Array2<f64>],
     penalties: &[Array2<f64>],
-    y: ArrayView1<'_, f64>,
+    y: ArrayView2<'_, f64>,
     weights: Option<ArrayView1<'_, f64>>,
     init_rhos: Option<&[f64]>,
 ) -> Result<GaussianRemlBlocksResult, EstimationError> {
-    let f_blocks = designs.len();
-    if f_blocks == 0 || penalties.len() != f_blocks {
-        return Err(EstimationError::InvalidInput(format!(
-            "exact block Gaussian REML requires equal non-zero design and penalty block counts; \
-             got designs={}, penalties={}",
-            f_blocks,
-            penalties.len()
-        )));
-    }
-    let n = y.len();
-    require_finite_shape("y", &y, &[n.max(1)])?;
+    let profile = GaussianRemlBlocksProfile::new(designs, penalties, y, weights)?;
     if let Some(rhos) = init_rhos {
-        require_finite_shape("init_rhos", &ArrayView1::from(rhos), &[f_blocks])?;
+        require_finite_shape("init_rhos", &ArrayView1::from(rhos), &[designs.len()])?;
     }
-    let offsets = block_offsets(designs, penalties, n)?;
-    let p_total = offsets[f_blocks];
-
-    let weight = gaussian_reml_weights(n, weights)?;
-    let mut design = Array2::<f64>::zeros((n, p_total));
-    let mut blockwise_penalties = Vec::with_capacity(f_blocks);
-    for block in 0..f_blocks {
-        design
-            .slice_mut(s![.., offsets[block]..offsets[block + 1]])
-            .assign(&designs[block]);
-        blockwise_penalties.push(BlockwisePenalty::new(
-            offsets[block]..offsets[block + 1],
-            penalties[block].clone(),
-        ));
-    }
-    let domain = GaussianRemlBlocksDomain::from_blockwise_penalties(p_total, &blockwise_penalties)?;
-    let unit_lambdas = Array1::<f64>::ones(f_blocks);
-    domain.certify_joint_coefficient_map(design.view(), weight.view(), unit_lambdas.view())?;
-
-    let n_effective = weighted_row_count(weight.view());
-    let nullity = domain.nullspace_dims.iter().sum::<usize>();
-    let nu = residual_degrees_of_freedom(n_effective, nullity)?;
-
-    if f_blocks == 1 {
+    if designs.len() == 1 {
         // The scalar solver whitens by X'WX.  Certify that exact matrix before
         // delegating so this block entry point rejects a singular Gram with
         // the certified factorization's diagnosis.
-        let xtwx = fast_xt_diag_x(&design.view(), &weight.view());
+        let xtwx = fast_xt_diag_x(&profile.design, &profile.weights);
         // `fast_xt_diag_x` mirrors its Gram on every backend.
         gam_linalg::utils::certified_spd_factorize(
             &xtwx,
@@ -745,104 +736,53 @@ pub fn gaussian_reml_fit_blocks_exact(
                 "one-block Gaussian REML requires an exact SPD unpenalized normal matrix: {error}"
             ))
         })?;
-        let scalar = gaussian_reml_closed_form(
-            design.view(),
+        let one = gaussian_reml_multi_closed_form(
+            profile.design.view(),
             y,
             penalties[0].view(),
-            Some(weight.view()),
+            Some(profile.weights.view()),
             init_rhos.map(|rhos| rhos[0]),
         )?;
-        let lambdas = Array1::from_elem(1, scalar.lambda);
-        domain.certify_joint_coefficient_map(design.view(), weight.view(), lambdas.view())?;
+        let lambdas = Array1::from_elem(1, one.lambda);
+        profile.domain.certify_joint_coefficient_map(
+            profile.design.view(),
+            profile.weights.view(),
+            lambdas.view(),
+        )?;
         return Ok(GaussianRemlBlocksResult {
-            coefficients: scalar.coefficients.insert_axis(Axis(1)),
-            fitted: scalar.fitted.insert_axis(Axis(1)),
+            coefficients: one.coefficients,
+            fitted: one.fitted,
             lambdas,
-            log_lambdas: Array1::from_elem(1, scalar.rho),
-            reml_score: scalar.reml_score,
-            edf: Array1::from_elem(1, scalar.edf),
+            log_lambdas: Array1::from_elem(1, one.rho),
+            reml_score: one.reml_score,
+            edf: Array1::from_elem(1, one.edf),
         });
     }
 
-    let xtwx = fast_xt_diag_x(&design.view(), &weight.view());
-    let y_owned = y.to_owned();
-    let y_matrix = y_owned.view().insert_axis(Axis(1));
-    let xtwy = fast_xt_diag_y(&design.view(), &weight.view(), &y_matrix)
-        .column(0)
-        .to_owned();
-    // #2812: the ρ domain is derived per block from the weighted design Gram
-    // and the block's penalty; the outer start is clamped into the same domain.
-    let (mut rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
-        &xtwx,
-        blockwise_penalties
-            .iter()
-            .map(|penalty| (penalty.col_range.clone(), &penalty.local)),
-        f_blocks,
-    );
-    let (penalty_basis, penalty_spectrum) = domain.penalty_eigenbasis()?;
-    let rotated_design = design.dot(&penalty_basis);
-    let rotated_gram = fast_xt_diag_x(&rotated_design.view(), &weight.view());
-    let rotated_rhs = penalty_basis.t().dot(&xtwy);
-    let profile = GaussianRemlBlocksProfile {
-        domain,
-        design,
-        observation_measure: gaussian_reml_observation_measure(weight.view(), 1),
-        weights: weight,
-        y: y_owned,
-        xtwx: rotated_gram,
-        xtwy: rotated_rhs,
-        nu,
-        penalty_basis,
-        penalty_spectrum,
-    };
-
-    // A corner that can't be factored moves no edge. The search meets the same refusal if it goes
-    // there.
-    if let Ok(free) = profile.evaluate(rho_lower.view()) {
-        let square = |values: &Array1<f64>| {
-            values.iter().zip(&profile.weights).map(|(v, w)| w * v * v).sum::<f64>()
-        };
-        let (left, total) = (square(&(&profile.y - &free.fitted)), square(&profile.y));
-        let rounding = gam_linalg::roundoff::accumulation_band(p_total, total.sqrt());
-        if left.sqrt() > rounding {
-            for (edge, penalty) in rho_lower.iter_mut().zip(&profile.domain.canonical_penalties) {
-                *edge = crate::estimate::rho_domain::lower_past_energy(
-                    *edge,
-                    left / profile.nu,
-                    penalty.quadratic(&free.coefficients, 1.0),
-                );
-            }
-        }
-    }
-
+    let (rho_lower, rho_upper) = profile.rho_domain();
     // One start: the caller's ρ, else the commensurate-curvature start of each
     // block (its data-curvature trace against its penalty trace), clamped into
     // the block's resolvability domain. The certified outer search refines it.
-    let xtwx_diag = xtwx.diag();
     let start_rho = match init_rhos {
         Some(rhos) => Array1::from_iter(rhos.iter().copied()),
-        None => Array1::from_iter(blockwise_penalties.iter().map(|penalty| {
+        None => Array1::from_iter(profile.blocks().into_iter().map(|block| {
             crate::seeding::commensurate_curvature_rho(
-                xtwx_diag,
-                penalty.col_range.clone(),
-                penalty.local.diag().sum(),
+                profile.xtwx.diag(),
+                block.clone(),
+                profile.penalty_spectrum.slice(s![block]).sum(),
             )
             .unwrap_or(0.0)
         })),
     };
-    let start_rho = Array1::from_iter(start_rho.iter().enumerate().map(|(k, rho)| {
-        rho.clamp(
-            rho_lower.get(k).copied().unwrap_or(f64::NEG_INFINITY),
-            rho_upper.get(k).copied().unwrap_or(f64::INFINITY),
-        )
-    }));
+    let start_rho = Array1::from_iter(
+        start_rho.iter().enumerate().map(|(k, rho)| rho.clamp(rho_lower[k], rho_upper[k])),
+    );
     // The minimiser is `opt`'s Newton trust region on the exact profiled jet,
     // projected onto each strength's resolvability domain, certified by the
-    // Newton decrement against the jet's own rounding bands exactly as the
-    // block-orthogonal route is. No iteration budget and no step clamp; anything
-    // short of a certified stationary point is a typed error carrying the last
-    // iterate, resumable through `init_rhos`. A projection writes the bound
-    // itself, so a strength is on its face exactly when it equals it.
+    // Newton decrement against the jet's own rounding bands. No iteration budget
+    // and no step clamp; anything short of a certified stationary point is a typed
+    // error carrying the last iterate, resumable through `init_rhos`. A projection
+    // writes the bound itself, so a strength is on its face exactly when it equals it.
     let bounds = opt::Bounds::new(rho_lower, rho_upper, 0.0)
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     let solution = certified_newton_minimum(start_rho.clone(), Some(bounds), None, |rhos| {
@@ -861,8 +801,8 @@ pub fn gaussian_reml_fit_blocks_exact(
     )?;
 
     Ok(GaussianRemlBlocksResult {
-        coefficients: final_eval.coefficients.insert_axis(Axis(1)),
-        fitted: final_eval.fitted.insert_axis(Axis(1)),
+        coefficients: final_eval.coefficients,
+        fitted: final_eval.fitted,
         lambdas: final_eval.lambdas,
         log_lambdas: solution.final_point,
         reml_score: final_eval.cost,
@@ -995,16 +935,6 @@ pub struct GaussianRemlBackwardResult {
     pub grad_weights: Array1<f64>,
 }
 
-#[derive(Clone, Debug)]
-pub struct GaussianRemlBlockOrthogonalResult {
-    pub coefficients: Vec<Array2<f64>>,
-    pub fitted: Array2<f64>,
-    pub lambdas: Array1<f64>,
-    pub log_lambdas: Array1<f64>,
-    pub reml_score: f64,
-    pub edf: Array1<f64>,
-}
-
 #[derive(Clone)]
 struct GaussianRemlPrepared {
     cache: GaussianRemlEigenCache,
@@ -1096,7 +1026,7 @@ fn gaussian_reml_observation_measure(weights: ArrayView1<'_, f64>, n_outputs: us
 /// forward score, restricted to its fixed active support. There is no finite
 /// derivative through activation of an excluded observation: its logarithmic
 /// measure and the residual degrees of freedom both change at that boundary.
-pub(crate) fn finish_gaussian_reml_weight_vjp(
+fn finish_gaussian_reml_weight_vjp(
     weights: ArrayView1<'_, f64>,
     n_outputs: usize,
     upstream_score: f64,
@@ -1438,568 +1368,6 @@ pub fn gaussian_reml_multi_closed_form(
     gaussian_reml_multi_closed_form_with_cache(x, y, penalty, weights, init_lambda, None)
 }
 
-struct BlockOrthogonalEval {
-    beta: Array2<f64>,
-    logdet: f64,
-    /// `Σ v` over the penalty range, `rank − tr(H⁻¹λS)`, summed from its
-    /// non-negative modal terms so it keeps its relative precision where every
-    /// `v → 0` (`ρ → ∞`) instead of cancelling `rank` against the trace.
-    range_shrinkage: f64,
-    /// `Σ w = Σ uv`, `tr(H⁻¹λS) − tr((H⁻¹λS)²)`, summed the same way.
-    curvature_trace: f64,
-    penalty_energy: Array1<f64>,
-    curvature_energy: Array1<f64>,
-    /// `Σ_i c²_i·u_i`: the block's share of the profiled residual deviance
-    /// beyond the whole design's unpenalized residual (see
-    /// [`block_orthogonal_profiled_residual`]).
-    penalized_residual: Array1<f64>,
-    edf: f64,
-}
-
-/// Every block's eigen cache and projected response, and the whole design's
-/// unpenalized residual, read off ONE Householder factor of the concatenated
-/// weighted design `W½·[X_1 | … | X_B]`.
-///
-/// The blocks are W-orthogonal, so that factor's `R` is block diagonal: its
-/// diagonal blocks are the blocks' own triangular factors, the leading rows of
-/// `Qᵀ·W½y` split into the blocks' heads, and the trailing rows are the part of
-/// the response no block reaches. That last part is `r0` as a sum of squares
-/// (see [`rotated_weighted_response`]). A per-block factor cannot supply it: each
-/// block's tail still holds the other blocks' signal, and taking it back out is
-/// the `ywy − explained` subtraction this route replaces (#2280).
-struct BlockOrthogonalPrepared {
-    caches: Vec<GaussianRemlEigenCache>,
-    projected_rhs: Vec<Array2<f64>>,
-    unpenalized_residual: Array1<f64>,
-}
-
-fn prepare_block_orthogonal(
-    designs: &[Array2<f64>],
-    penalties: &[Array2<f64>],
-    weight: ArrayView1<'_, f64>,
-    y: ArrayView2<'_, f64>,
-) -> Result<BlockOrthogonalPrepared, EstimationError> {
-    let n = y.nrows();
-    let total_columns = designs.iter().map(|design| design.ncols()).sum::<usize>();
-    let mut concatenated = Array2::<f64>::zeros((n, total_columns));
-    let mut offset = 0;
-    for design in designs {
-        concatenated
-            .slice_mut(s![.., offset..offset + design.ncols()])
-            .assign(design);
-        offset += design.ncols();
-    }
-    let factor = weighted_design_qr(concatenated.view(), weight)?;
-    drop(concatenated);
-    let (head, unpenalized_residual) = rotated_weighted_response(&factor, weight, y);
-    let mut caches = Vec::with_capacity(designs.len());
-    let mut projected_rhs = Vec::with_capacity(designs.len());
-    let mut offset = 0;
-    for (design, penalty) in designs.iter().zip(penalties.iter()) {
-        let columns = offset..offset + design.ncols();
-        let lower = factor
-            .upper
-            .slice(s![columns.clone(), columns.clone()])
-            .t()
-            .to_owned();
-        let cache = gaussian_reml_eigen_cache_from_lower(
-            lower,
-            penalty.view(),
-            array2_bits_fingerprint(&dense_xt_diag_x(design.view(), weight)),
-        )?;
-        projected_rhs.push(dense_atb(
-            cache.eigenvectors.view(),
-            head.slice(s![columns, ..]),
-        ));
-        caches.push(cache);
-        offset += design.ncols();
-    }
-    Ok(BlockOrthogonalPrepared {
-        caches,
-        projected_rhs,
-        unpenalized_residual,
-    })
-}
-
-/// One block's closed-form quantities at `rho`, in the block's whitened penalty
-/// eigenbasis: with `c = Vᵀ·head` and the modal kernels `u = t/(1+t)`,
-/// `v = 1/(1+t)` of `t = λδ`, every energy is a sum of non-negative terms,
-/// `βᵀXᵀWy = Σ c²v`, `βᵀλSβ = Σ c²uv`, `(λSβ)ᵀH⁻¹(λSβ) = Σ c²u²v` and the
-/// penalized residual `Σ c²u`, and `log|H| = log|XᵀWX| + Σ log(1+t)`.
-fn block_orthogonal_eval(
-    cache: &GaussianRemlEigenCache,
-    projected_rhs: &Array2<f64>,
-    rho: f64,
-) -> Result<BlockOrthogonalEval, EstimationError> {
-    let lambda = gam_problem::checked_exp_log_strength(rho)
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    validate_initial_lambda(lambda)?;
-    let outputs = projected_rhs.ncols();
-    let mut logdet = cache.logdet_xtwx;
-    let mut range_shrinkage = 0.0;
-    let mut curvature_trace = 0.0;
-    let mut edf = 0.0;
-    let mut penalty_energy = Array1::<f64>::zeros(outputs);
-    let mut curvature_energy = Array1::<f64>::zeros(outputs);
-    let mut penalized_residual = Array1::<f64>::zeros(outputs);
-    let mut shrunk = projected_rhs.clone();
-    let spectrum = PenaltyRangeSpectrum::of(cache);
-    for eig in 0..spectrum.len() {
-        let mode = modal_kernels(rho, spectrum.get(eig));
-        logdet += mode.log_one_plus_t;
-        if spectrum.get(eig) > 0.0 {
-            range_shrinkage += mode.v;
-        }
-        curvature_trace += mode.w;
-        edf += mode.v;
-        for output in 0..outputs {
-            let c2 = projected_rhs[[eig, output]] * projected_rhs[[eig, output]];
-            penalty_energy[output] += c2 * mode.w;
-            curvature_energy[output] += c2 * mode.w * mode.u;
-            penalized_residual[output] += c2 * mode.u;
-            shrunk[[eig, output]] *= mode.v;
-        }
-    }
-    Ok(BlockOrthogonalEval {
-        beta: dense_ab(cache.coefficient_basis.view(), shrunk.view()),
-        logdet,
-        range_shrinkage,
-        curvature_trace,
-        penalty_energy,
-        curvature_energy,
-        penalized_residual,
-        edf,
-    })
-}
-
-/// The profiled residual deviance `q_o = r0_o + Σ_b Σ_i c²_{b,i,o}·u_{b,i}`: the whole design's
-/// unpenalized residual plus each block's penalized part, a sum of non-negative terms.
-///
-/// Its defining form `ywy_o − Σ_b rhs_bᵀ·(G_b + λ_bS_b)⁻¹·rhs_b` is a difference that loses
-/// `≈ γ·tr(H_b)·‖β_b‖²` to the Cholesky backward error, and `‖β_b‖` grows like `1/σ_min` when
-/// the response lies on a block's smallest singular directions. For a true residual of `1e-8`
-/// it is wrong by a factor of thousands at block condition 1e6 and negative at 1e8 (#2280).
-fn block_orthogonal_profiled_residual(
-    evals: &[BlockOrthogonalEval],
-    unpenalized_residual: ArrayView1<'_, f64>,
-) -> Array1<f64> {
-    let mut q = unpenalized_residual.to_owned();
-    for eval in evals {
-        q += &eval.penalized_residual;
-    }
-    q
-}
-
-/// One block's analytic ρ-gradient and ρ-Hessian of the fixed-scale REML
-/// objective `½d·log|H| − ½ Σ_o w_o ⟨y_o, fit_o⟩ − ½d·rank·ρ`, from ONE function
-/// body over `eval`'s cached energies.
-struct BlockOrthogonalScaleDerivs {
-    grad: f64,
-    hess: f64,
-}
-
-fn block_orthogonal_scale_objective(
-    eval: &BlockOrthogonalEval,
-    scale_precision: ArrayView1<'_, f64>,
-) -> BlockOrthogonalScaleDerivs {
-    let d = scale_precision.len() as f64;
-    // ρ-GRADIENT. The logdet term contributes ½d·(tr(H⁻¹λS) − rank) = −½d·Σv;
-    // the (data-independent-at-fixed-β envelope) fit term contributes
-    // +½ Σ_o w_o βᵀ(λS)β. Every term is a sum of non-negative modal terms, so
-    // the gradient keeps its relative precision as the block saturates.
-    let grad = -0.5 * d * eval.range_shrinkage
-        + 0.5
-            * scale_precision
-                .iter()
-                .zip(eval.penalty_energy.iter())
-                .map(|(scale, energy)| scale * energy)
-                .sum::<f64>();
-    // ρ-HESSIAN. Logdet term: ½d·(tr(H⁻¹λS) − tr((H⁻¹λS)²)) = ½d·Σw; penalty
-    // term: ½ Σ_o w_o (βᵀλSβ − 2 βᵀλS H⁻¹ λS β).
-    let hess = 0.5 * d * eval.curvature_trace
-        + 0.5
-            * scale_precision
-                .iter()
-                .zip(eval.penalty_energy.iter().zip(eval.curvature_energy.iter()))
-                .map(|(scale, (energy, curvature))| scale * (energy - 2.0 * curvature))
-                .sum::<f64>();
-    BlockOrthogonalScaleDerivs { grad, hess }
-}
-
-fn block_orthogonal_conditional_scale(
-    evals: &[BlockOrthogonalEval],
-    unpenalized_residual: ArrayView1<'_, f64>,
-    nu: f64,
-) -> Result<Array1<f64>, EstimationError> {
-    let q = block_orthogonal_profiled_residual(evals, unpenalized_residual);
-    if q.iter().any(|value| !value.is_finite() || *value <= 0.0) {
-        return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "block-orthogonal profiled residual",
-        });
-    }
-    let scale = q.mapv(|value| nu / value);
-    if scale
-        .iter()
-        .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "block-orthogonal conditional scale",
-        });
-    }
-    Ok(scale)
-}
-
-/// Verify the defining contract of the decomposed block objective.  For every
-/// pair of design columns this checks `x_a' W x_b = 0` against the standard
-/// `gamma_m` forward-error bound for the two multiplications and two
-/// accumulations performed per row.  The tolerance therefore scales with the
-/// actual product magnitudes and row count; it is not a data-scale knob.
-fn validate_weighted_block_orthogonality(
-    designs: &[Array2<f64>],
-    weight: ArrayView1<'_, f64>,
-) -> Result<(), EstimationError> {
-    let gamma = accumulation_growth(weight.len().saturating_mul(4));
-    if !gamma.is_finite() {
-        crate::bail_invalid_estim!(
-            "block-orthogonality verification has no finite floating-point error bound for {} rows",
-            weight.len()
-        );
-    }
-    for left_block in 0..designs.len() {
-        for right_block in (left_block + 1)..designs.len() {
-            let left = &designs[left_block];
-            let right = &designs[right_block];
-            for left_col in 0..left.ncols() {
-                for right_col in 0..right.ncols() {
-                    let mut cross_product = 0.0_f64;
-                    let mut magnitude_sum = 0.0_f64;
-                    for row in 0..weight.len() {
-                        let term = weight[row] * left[[row, left_col]] * right[[row, right_col]];
-                        cross_product += term;
-                        magnitude_sum += term.abs();
-                    }
-                    let roundoff = gamma * magnitude_sum;
-                    if !cross_product.is_finite()
-                        || !roundoff.is_finite()
-                        || cross_product.abs() > roundoff
-                    {
-                        crate::bail_invalid_estim!(
-                            "block-orthogonal Gaussian REML requires X[{left_block}]' W X[{right_block}] = 0, but columns ({left_col}, {right_col}) have weighted cross-product {cross_product:.6e} beyond the arithmetic bound {roundoff:.3e}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Analytic rho Hessian after profiling out the exact conditional scale.
-///
-/// With `tau_o = nu / q_o` and `e_bo = beta_bo' lambda_b S_b beta_bo`,
-/// eliminating the exact conditional scale block contributes the dense Schur
-/// correction
-///
-/// `H_profile[b,c] = 1[b=c] H_fixed_scale[b,b]
-///                    - (1/(2 nu)) sum_o tau_o^2 e_bo e_co`.
-///
-fn block_orthogonal_profile_hessian(
-    evals: &[BlockOrthogonalEval],
-    scale_precision: ArrayView1<'_, f64>,
-    nu: f64,
-) -> Result<Array2<f64>, EstimationError> {
-    let blocks = evals.len();
-    let mut hessian = Array2::<f64>::zeros((blocks, blocks));
-    for block in 0..blocks {
-        hessian[[block, block]] =
-            block_orthogonal_scale_objective(&evals[block], scale_precision.view()).hess;
-    }
-    for left in 0..blocks {
-        for right in 0..=left {
-            let correction = evals[left]
-                .penalty_energy
-                .iter()
-                .zip(evals[right].penalty_energy.iter())
-                .zip(scale_precision.iter())
-                .map(|((&left_energy, &right_energy), &scale)| {
-                    0.5 * scale * scale * left_energy * right_energy / nu
-                })
-                .sum::<f64>();
-            hessian[[left, right]] -= correction;
-            if left != right {
-                hessian[[right, left]] -= correction;
-            }
-        }
-    }
-    if hessian.iter().any(|value| !value.is_finite()) {
-        return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "block-orthogonal rho-Hessian",
-        });
-    }
-    Ok(hessian)
-}
-
-/// The scale-profiled REML objective at `rhos` with its exact gradient and
-/// Hessian, and the rounding bands its Newton-decrement certificate is decided
-/// against.
-///
-/// The value is `½d·Σ_b (log|H_b| − rank_b·ρ_b) + ½ν·Σ_o ln q_o`. The exact
-/// conditional scale `τ_o = ν/q_o` makes the scale block of the joint score
-/// vanish, so by the envelope theorem the profiled ρ-gradient is the partial
-/// ρ-gradient at that scale, and the profiled Hessian is the fixed-scale one
-/// less the Schur correction [`block_orthogonal_profile_hessian`] applies.
-///
-/// Every band is the growth factor `γ_m` (`accumulation_growth`) times the
-/// magnitude of the terms its quantity is summed from, at the longest
-/// accumulation any of them has: every block's modes and the unpenalized
-/// residual into one `q_o`, then the blocks and the outputs. A term is charged
-/// once per rounded factor it carries: `q_o` is a sum of non-negative terms, so
-/// `τ_o` and `ln q_o` inherit its relative rounding; a `τ·e` gradient term
-/// carries two factors and a `τ²·e·e/ν` Schur term four.
-struct BlockOrthogonalProfileJet {
-    sample: SecondOrderSample,
-    evals: Vec<BlockOrthogonalEval>,
-}
-
-fn block_orthogonal_profile_jet(
-    prepared: &BlockOrthogonalPrepared,
-    rhos: ArrayView1<'_, f64>,
-    ranks: &[usize],
-    nu: f64,
-    d: usize,
-) -> Result<BlockOrthogonalProfileJet, EstimationError> {
-    let evals = prepared
-        .caches
-        .iter()
-        .zip(prepared.projected_rhs.iter())
-        .zip(rhos.iter())
-        .map(|((cache, projected_rhs), &rho)| block_orthogonal_eval(cache, projected_rhs, rho))
-        .collect::<Result<Vec<_>, _>>()?;
-    let unpenalized_residual = prepared.unpenalized_residual.view();
-    let scale_precision = block_orthogonal_conditional_scale(&evals, unpenalized_residual, nu)?;
-    let q = block_orthogonal_profiled_residual(&evals, unpenalized_residual);
-    let outputs = d as f64;
-    let modes = prepared
-        .caches
-        .iter()
-        .map(|cache| cache.penalty_eigenvalues.len())
-        .sum::<usize>();
-    let growth = accumulation_growth(modes + evals.len() + d + 1);
-
-    let mut determinant_term = 0.0_f64;
-    let mut determinant_magnitude = 0.0_f64;
-    for (block, (eval, cache)) in evals.iter().zip(prepared.caches.iter()).enumerate() {
-        let rank_term = ranks[block] as f64 * rhos[block];
-        determinant_term += 0.5 * outputs * (eval.logdet - rank_term);
-        // `log|H_b| = log|XᵀWX| + Σ log(1+t)` with every `log(1+t) ≥ 0`.
-        determinant_magnitude += 0.5
-            * outputs
-            * (cache.logdet_xtwx.abs() + (eval.logdet - cache.logdet_xtwx).abs() + rank_term.abs());
-    }
-    let deviance_term = 0.5 * nu * q.iter().map(|value| value.ln()).sum::<f64>();
-    let deviance_magnitude = 0.5 * nu * q.iter().map(|value| value.ln().abs() + 1.0).sum::<f64>();
-    let value = determinant_term + deviance_term;
-
-    let blocks = evals.len();
-    let mut gradient = Array1::<f64>::zeros(blocks);
-    let mut gradient_band = Array1::<f64>::zeros(blocks);
-    for (block, eval) in evals.iter().enumerate() {
-        gradient[block] =
-            block_orthogonal_scale_objective(eval, scale_precision.view())
-                .grad;
-        let scaled_energy = scale_precision
-            .iter()
-            .zip(eval.penalty_energy.iter())
-            .map(|(scale, energy)| scale * energy)
-            .sum::<f64>();
-        gradient_band[block] = growth
-            * (0.5 * outputs * eval.range_shrinkage + scaled_energy);
-    }
-    let hessian =
-        block_orthogonal_profile_hessian(&evals, scale_precision.view(), nu)?;
-    let mut hessian_magnitude = Array2::<f64>::zeros((blocks, blocks));
-    for left in 0..blocks {
-        let fixed_scale = scale_precision
-            .iter()
-            .zip(
-                evals[left]
-                    .penalty_energy
-                    .iter()
-                    .zip(evals[left].curvature_energy.iter()),
-            )
-            .map(|(scale, (energy, curvature))| scale * (energy + 2.0 * curvature))
-            .sum::<f64>();
-        hessian_magnitude[[left, left]] +=
-            0.5 * outputs * evals[left].curvature_trace + fixed_scale;
-        for right in 0..blocks {
-            hessian_magnitude[[left, right]] += 2.0
-                * evals[left]
-                    .penalty_energy
-                    .iter()
-                    .zip(evals[right].penalty_energy.iter())
-                    .zip(scale_precision.iter())
-                    .map(|((left_energy, right_energy), scale)| {
-                        scale * scale * left_energy * right_energy / nu
-                    })
-                    .sum::<f64>();
-        }
-    }
-    let hessian_band = growth * hessian_magnitude.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let objective_band = growth * (determinant_magnitude + deviance_magnitude);
-    Ok(BlockOrthogonalProfileJet {
-        sample: SecondOrderSample {
-            value,
-            gradient,
-            hessian: Some(hessian),
-            // The certificate's bar is the profile's own rounding band: the
-            // decrement left to the minimum is certified once it is below what
-            // one evaluation of `V` can resolve.
-            decrement_bands: Some(DecrementBands {
-                objective: objective_band,
-                tolerance: objective_band,
-                gradient: gradient_band,
-                hessian: hessian_band,
-            }),
-        },
-        evals,
-    })
-}
-
-pub fn gaussian_reml_blocks_orthogonal_shared_scale(
-    designs: &[Array2<f64>],
-    penalties: &[Array2<f64>],
-    y: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_rhos: Option<&[f64]>,
-) -> Result<GaussianRemlBlockOrthogonalResult, EstimationError> {
-    if designs.is_empty() {
-        crate::bail_invalid_estim!("block-orthogonal Gaussian REML requires at least one block");
-    }
-    if designs.len() != penalties.len() {
-        crate::bail_invalid_estim!(
-            "block-orthogonal Gaussian REML block mismatch: {} designs, {} penalties",
-            designs.len(),
-            penalties.len()
-        );
-    }
-    let n = y.nrows();
-    let d = y.ncols();
-    if d == 0 {
-        crate::bail_invalid_estim!("block-orthogonal Gaussian REML requires at least one output");
-    }
-    if y.iter().any(|value| !value.is_finite()) {
-        crate::bail_invalid_estim!("block-orthogonal Gaussian REML response must be finite");
-    }
-    let weight = gaussian_reml_weights(n, weights)?;
-    if let Some(rhos) = init_rhos {
-        if rhos.len() != designs.len() {
-            crate::bail_invalid_estim!(
-                "block-orthogonal Gaussian REML init_rhos length mismatch: expected {}, got {}",
-                designs.len(),
-                rhos.len()
-            );
-        }
-        if rhos.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!("block-orthogonal Gaussian REML init_rhos must be finite");
-        }
-    }
-
-    let mut penalties_owned = Vec::with_capacity(penalties.len());
-    for (block, (design, penalty)) in designs.iter().zip(penalties.iter()).enumerate() {
-        let penalty_owned = canonicalize_penalty(penalty.view());
-        validate_gaussian_reml_design(design.view(), penalty_owned.view(), Some(weight.view()))?;
-        if design.nrows() != n {
-            crate::bail_invalid_estim!(
-                "block-orthogonal Gaussian REML designs[{block}] has {} rows, expected {n}",
-                design.nrows()
-            );
-        }
-        penalties_owned.push(penalty_owned);
-    }
-    validate_weighted_block_orthogonality(designs, weight.view())?;
-    let prepared = prepare_block_orthogonal(designs, &penalties_owned, weight.view(), y)?;
-    let ranks = prepared
-        .caches
-        .iter()
-        .map(|cache| cache.penalty_rank)
-        .collect::<Vec<_>>();
-    let nullity_total = prepared
-        .caches
-        .iter()
-        .map(|cache| cache.nullity)
-        .sum::<usize>();
-    let n_effective = weighted_row_count(weight.view());
-    let nu = residual_degrees_of_freedom(n_effective, nullity_total)?;
-    let seed = match init_rhos {
-        Some(values) => Array1::from_vec(values.to_vec()),
-        None => Array1::zeros(designs.len()),
-    };
-    // A rho checkpoint is sufficient to resume exactly because scale is a
-    // closed-form conditional block, so the smoothing search runs on the
-    // scale-profiled objective alone. An infeasible seed is the caller's
-    // input error, reported as such before any search.
-    block_orthogonal_profile_jet(&prepared, seed.view(), &ranks, nu, d)?;
-    // The minimiser is `opt`'s Newton trust region on the exact profiled
-    // jet, certified by the Newton decrement against the jet's own rounding
-    // bands: no iteration budget, no step clamp, and anything short of a
-    // certified stationary point with non-negative curvature is a typed error
-    // carrying the last iterate, resumable through `init_rhos`.
-    let solution = certified_newton_minimum(seed.clone(), None, None, |rhos| {
-        block_orthogonal_profile_jet(&prepared, rhos.view(), &ranks, nu, d)
-            .map(|jet| jet.sample)
-            .map_err(|error| ObjectiveEvalError::recoverable(error.to_string()))
-    })
-    .map_err(|error| EstimationError::BlockRemlDidNotConverge {
-        context: "block-orthogonal Gaussian REML",
-        rho_checkpoint: error.last_point().unwrap_or(&seed).to_vec(),
-        reason: error.to_string(),
-    })?;
-    let rhos = solution.final_point;
-    let evals = block_orthogonal_profile_jet(&prepared, rhos.view(), &ranks, nu, d)?.evals;
-    let unpenalized_residual = prepared.unpenalized_residual.view();
-
-    let coefficients = evals
-        .iter()
-        .map(|eval| eval.beta.clone())
-        .collect::<Vec<_>>();
-    let mut fitted = Array2::<f64>::zeros((n, d));
-    for (design, coef) in designs.iter().zip(coefficients.iter()) {
-        fitted += &fast_ab(&design.view(), &coef.view());
-    }
-    let q = block_orthogonal_profiled_residual(&evals, unpenalized_residual);
-    if q.iter().any(|value| !value.is_finite() || *value <= 0.0) {
-        return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "block-orthogonal profiled residual at the selected rho",
-        });
-    }
-    let lambdas = Array1::from_vec(gam_problem::checked_exp_log_strengths(
-        rhos.iter().copied(),
-    )?);
-    let edf = Array1::from_iter(evals.iter().map(|eval| eval.edf));
-    let logdet_term = evals
-        .iter()
-        .zip(prepared.caches.iter())
-        .enumerate()
-        .map(|(block, (eval, cache))| {
-            eval.logdet - cache.logdet_penalty_positive - (ranks[block] as f64) * rhos[block]
-        })
-        .sum::<f64>();
-    let scale_term = q
-        .iter()
-        .map(|value| nu * (1.0 + (2.0 * std::f64::consts::PI * value / nu).ln()))
-        .sum::<f64>();
-    Ok(GaussianRemlBlockOrthogonalResult {
-        coefficients,
-        fitted,
-        lambdas,
-        log_lambdas: rhos,
-        reml_score: 0.5 * (d as f64) * logdet_term
-            + 0.5 * scale_term
-            + gaussian_reml_observation_measure(weight.view(), d).value,
-        edf,
-    })
-}
-
 pub fn gaussian_reml_multi_closed_form_with_cache(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
@@ -2092,10 +1460,6 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
         upstream_edf,
     )?;
     validate_gaussian_reml_forward_fit(x, y, penalty, weights, fit)?;
-    let lambda = fit.lambda;
-    let n = x.nrows();
-    let p = x.ncols();
-    let d = y.ncols();
     // The implicit-function channel dλ̂/d(inputs) = −V_ρθ/V_ρρ is the derivative of an INTERIOR
     // stationary root only. Two selections break its premise:
     //
@@ -2116,130 +1480,43 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
             .reml_hess_rho_roundoff
             .is_some_and(|band| fit.reml_hess_rho.abs() > band)
         && !rho_at_bound;
-    let weight = gaussian_reml_weights(n, weights)?;
-    let inverse_hessian = gaussian_reml_inverse_hessian_from_cache(&fit.cache, lambda)?;
-    // Backward sees the same symmetric S the forward used. Canonicalize on
-    // entry so an asymmetric input (e.g. a single-entry gradcheck perturbation
-    // around a symmetric base) cannot leak into the per-helper VJPs.
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let beta = &fit.coefficients;
-    let residual = y.to_owned() - &fit.fitted;
-    // Match the forward's REML residual DoF: zero prior-weight rows are excluded
-    // from the effective sample size (see `weighted_row_count`), so the
-    // adjoint of `ν` uses the same count the forward used.
+    let weight = gaussian_reml_weights(x.nrows(), weights)?;
+    // The forward's residual degrees of freedom: a row of weight zero is not observed.
     let nu = weighted_row_count(weight.view()) as f64 - fit.cache.nullity as f64;
-
-    let mut grad_x = Array2::<f64>::zeros((n, p));
-    let mut grad_y = Array2::<f64>::zeros((n, d));
-    let mut grad_penalty = Array2::<f64>::zeros((p, p));
-    let mut grad_weights = Array1::<f64>::zeros(n);
-
-    let mut upstream_beta = Array2::<f64>::zeros((p, d));
-    if let Some(upstream_coefficients) = upstream_coefficients {
-        upstream_beta += &upstream_coefficients;
-    }
-    if let Some(upstream_fitted) = upstream_fitted {
-        upstream_beta += &dense_atb(x, upstream_fitted);
-        grad_x += &dense_ab(upstream_fitted, beta.t());
-    }
-
-    let mut lambda_adjoint = upstream_lambda;
-    if upstream_beta.iter().any(|value| *value != 0.0) {
-        // A downstream loss that explicitly uses beta_hat or fitted = X beta_hat
-        // cannot use the REML envelope shortcut.  Route those seeds through
-        // the fixed-rho KKT adjoint M u = upstream_beta, then differentiate
-        // X, y, weights, and S through the ridge solve.
-        add_ridge_profile_vjp_with_lambda_grad(
-            1.0,
-            x,
-            y,
-            penalty,
-            &weight,
-            lambda,
-            &inverse_hessian,
-            beta,
-            upstream_beta.view(),
-            &mut grad_x,
-            &mut grad_y,
-            &mut grad_penalty,
-            &mut grad_weights,
-            &mut lambda_adjoint,
-        );
-    }
-
-    if upstream_reml_score != 0.0 {
-        add_reml_score_vjp(
-            upstream_reml_score,
-            x,
-            &weight,
-            &inverse_hessian,
-            beta,
-            &residual,
-            &fit.sigma2,
-            nu,
-            lambda,
-            &fit.cache,
-            &mut grad_x,
-            &mut grad_y,
-            &mut grad_penalty,
-            &mut grad_weights,
-        )?;
-        lambda_adjoint += upstream_reml_score * fit.reml_grad_lambda;
-    }
-
-    if upstream_edf != 0.0 {
-        lambda_adjoint += add_edf_vjp(
-            upstream_edf,
-            x,
-            penalty,
-            &weight,
-            lambda,
-            &inverse_hessian,
-            &mut grad_x,
-            &mut grad_penalty,
-            &mut grad_weights,
-        );
-    }
-
-    if lambda_adjoint != 0.0 && implicit_rho_usable {
-        let root_scale = -lambda_adjoint * lambda / fit.reml_hess_rho;
-        add_reml_rho_gradient_vjp(
-            root_scale,
-            x,
-            y,
-            penalty,
-            &weight,
-            lambda,
-            &inverse_hessian,
-            beta,
-            &residual,
-            &fit.sigma2,
-            nu,
-            &mut grad_x,
-            &mut grad_y,
-            &mut grad_penalty,
-            &mut grad_weights,
-        );
-    }
-
-    // The forward consumes `S` only through `S_canon = 0.5 (S + Sᵀ)`, so by the chain rule the
-    // gradient with respect to the input `S` is `0.5 (G + Gᵀ)`, where `G = ∂L/∂S_canon` is what
-    // the per-helper VJPs accumulate.
-    let p = grad_penalty.nrows();
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let avg = 0.5 * (grad_penalty[[i, j]] + grad_penalty[[j, i]]);
-            grad_penalty[[i, j]] = avg;
-            grad_penalty[[j, i]] = avg;
-        }
-    }
-    finish_gaussian_reml_weight_vjp(weight.view(), d, upstream_reml_score, &mut grad_weights);
+    let xtwy = fast_xt_diag_y(&x, &weight, &y);
+    let modal = ModalFit::of_pencil(
+        &fit.cache,
+        fit.lambda,
+        &fit.cache.coefficient_basis.t().dot(&xtwy),
+        &fit.sigma2 * nu,
+        nu,
+    );
+    let residual = &y - &fit.fitted;
+    let mut inputs = modal.reverse(
+        &FittedData {
+            design: x,
+            weights: weight.view(),
+            coefficients: fit.coefficients.view(),
+            residual: residual.view(),
+            strengths: ArrayView1::from(&[fit.lambda]),
+        },
+        &OutputCotangents {
+            coefficients: upstream_coefficients,
+            fitted: upstream_fitted,
+            log_strengths: Array1::from_elem(1, upstream_lambda * fit.lambda),
+            reml_score: upstream_reml_score,
+            edf: Array1::from_elem(1, upstream_edf),
+        },
+        |alpha| {
+            Ok(if implicit_rho_usable { alpha * -fit.reml_hess_rho.recip() } else { Array1::zeros(1) })
+        },
+        |_| gaussian_reml_penalty_pseudoinverse_from_cache(&fit.cache),
+    )?;
     Ok(GaussianRemlBackwardResult {
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
+        grad_x: inputs.design,
+        grad_y: inputs.response,
+        grad_penalty: inputs.penalties.swap_remove(0),
+        grad_weights: inputs.weights,
     })
 }
 
@@ -2348,412 +1625,6 @@ fn validate_gaussian_reml_forward_fit(
         crate::bail_invalid_estim!("Gaussian REML backward forward-state X'WX mismatch");
     }
     Ok(())
-}
-
-fn gaussian_reml_inverse_hessian_from_cache(
-    cache: &GaussianRemlEigenCache,
-    lambda: f64,
-) -> Result<Array2<f64>, EstimationError> {
-    if !(lambda.is_finite() && lambda > 0.0) {
-        crate::bail_invalid_estim!(
-            "Gaussian REML lambda must be finite and positive; got {lambda}"
-        );
-    }
-    let (p, data_rank) = cache.coefficient_basis.dim();
-    let spectrum = PenaltyRangeSpectrum::of(cache);
-    let mut scaled_basis = cache.coefficient_basis.clone();
-    for eig in 0..data_rank {
-        // `H = XᵀWX + λS` must be assembled from the same `S` the objective
-        // scores; a direction the range predicate calls null carries no `λδ`
-        // here either (#2740).
-        let scale = 1.0 / (1.0 + lambda * spectrum.get(eig));
-        for row in 0..p {
-            scaled_basis[[row, eig]] *= scale;
-        }
-    }
-    let mut inverse = dense_ab(scaled_basis.view(), cache.coefficient_basis.t());
-    if cache.data_null_basis.ncols() > 0 {
-        // The data-null modes see only `λS`, and `B₀ᵀSB₀ = I`.
-        let data_null = dense_ab(cache.data_null_basis.view(), cache.data_null_basis.t());
-        inverse.scaled_add(1.0 / lambda, &data_null);
-    }
-    if inverse.iter().any(|value| !value.is_finite()) {
-        return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "penalized inverse at this smoothing strength",
-        });
-    }
-    Ok(inverse)
-}
-
-/// Side-effects of the ridge-profile VJP that are independent of λ.
-///
-/// Computes the KKT adjoint `m = M^{-1} u` for `u = upstream_beta` and accumulates
-/// the partials w.r.t. `X`, `y`, `S`, and `w` into the provided gradient buffers.
-/// Returns `m` so callers that also need `∂L/∂λ` can fold in the λ-adjoint dot
-/// product `−scale · ⟨m, S β⟩` without recomputing the adjoint solve.
-fn ridge_profile_vjp_data_partials(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    upstream_beta: ArrayView2<'_, f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) -> Array2<f64> {
-    let m = dense_ab(inverse_hessian.view(), upstream_beta);
-    let c = dense_ab(m.view(), beta.t());
-    let c_sym = &c + &c.t();
-    let ymt = dense_ab(y, m.t());
-    let xcs = dense_ab(x, c_sym.view());
-    for i in 0..x.nrows() {
-        let wi = weights[i] * scale;
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] += wi * (ymt[[i, k]] - xcs[[i, k]]);
-        }
-    }
-
-    let xm = dense_ab(x, m.view());
-    for i in 0..x.nrows() {
-        let wi = weights[i] * scale;
-        for j in 0..y.ncols() {
-            grad_y[[i, j]] += wi * xm[[i, j]];
-        }
-    }
-
-    let xc = dense_ab(x, c.view());
-    for i in 0..x.nrows() {
-        let mut from_b = 0.0;
-        for j in 0..y.ncols() {
-            from_b += y[[i, j]] * xm[[i, j]];
-        }
-        let mut from_a = 0.0;
-        for k in 0..x.ncols() {
-            from_a += x[[i, k]] * xc[[i, k]];
-        }
-        grad_weights[i] += scale * (from_b - from_a);
-    }
-
-    for row in 0..penalty.nrows() {
-        for col in 0..penalty.ncols() {
-            let mut value = 0.0;
-            for output in 0..beta.ncols() {
-                value += m[[row, output]] * beta[[col, output]];
-            }
-            grad_penalty[[row, col]] -= scale * lambda * value;
-        }
-    }
-    m
-}
-
-/// Ridge-profile VJP for callers that also need `∂L/∂λ`.
-///
-/// Accumulates the data/penalty/weight partials and adds the implicit-function
-/// λ-adjoint contribution `−scale · ⟨M^{-1} u, S β⟩` into `lambda_adjoint_out`.
-fn add_ridge_profile_vjp_with_lambda_grad(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    upstream_beta: ArrayView2<'_, f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-    lambda_adjoint_out: &mut f64,
-) {
-    let m = ridge_profile_vjp_data_partials(
-        scale,
-        x,
-        y,
-        penalty,
-        weights,
-        lambda,
-        inverse_hessian,
-        beta,
-        upstream_beta,
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-    );
-    let penalty_beta = dense_ab(penalty, beta.view());
-    let dot = m
-        .iter()
-        .zip(penalty_beta.iter())
-        .map(|(left, right)| left * right)
-        .sum::<f64>();
-    *lambda_adjoint_out += -scale * dot;
-}
-
-/// Ridge-profile VJP for callers that hold λ fixed (e.g. the implicit-root
-/// partial inside `add_reml_rho_gradient_vjp`). The λ-adjoint dot product is
-/// skipped entirely — it would be unused work in this branch.
-fn add_ridge_profile_vjp_fixed_lambda(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    upstream_beta: ArrayView2<'_, f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) {
-    ridge_profile_vjp_data_partials(
-        scale,
-        x,
-        y,
-        penalty,
-        weights,
-        lambda,
-        inverse_hessian,
-        beta,
-        upstream_beta,
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-    );
-}
-
-fn add_reml_score_vjp(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    residual: &Array2<f64>,
-    sigma2: &Array1<f64>,
-    nu: f64,
-    lambda: f64,
-    cache: &GaussianRemlEigenCache,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) -> Result<(), EstimationError> {
-    let d = beta.ncols() as f64;
-    let xp = dense_ab(x, inverse_hessian.view());
-    let penalty_pinv = gaussian_reml_penalty_pseudoinverse_from_cache(cache)?;
-    for row in 0..grad_penalty.nrows() {
-        for col in 0..grad_penalty.ncols() {
-            grad_penalty[[row, col]] +=
-                scale * 0.5 * d * (lambda * inverse_hessian[[col, row]] - penalty_pinv[[col, row]]);
-        }
-    }
-    for i in 0..x.nrows() {
-        let wi = weights[i] * scale * d;
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] += wi * xp[[i, k]];
-        }
-        let mut leverage = 0.0;
-        for k in 0..x.ncols() {
-            leverage += x[[i, k]] * xp[[i, k]];
-        }
-        grad_weights[i] += scale * 0.5 * d * leverage;
-    }
-
-    for j in 0..beta.ncols() {
-        let dp = sigma2[j] * nu;
-        let coef = scale * 0.5 * nu / dp;
-        add_deviance_profile_vjp(
-            coef,
-            j,
-            x,
-            weights,
-            beta,
-            residual,
-            grad_x,
-            grad_y,
-            grad_weights,
-        );
-        add_rank_one_penalty_vjp(coef * lambda, beta.column(j), grad_penalty);
-    }
-    Ok(())
-}
-
-/// VJP contribution from an upstream gradient on `edf`.
-///
-/// With `M = X^T W X + λ S`, `edf = trace(M^{-1} · X^T W X) = p - λ trace(M^{-1} S)`.
-/// Holding `λ` fixed, the direct partials are
-///   ∂edf/∂A = λ M^{-1} S M^{-1}      (A = X^T W X, symmetric)
-///   ∂edf/∂S = −λ M^{-1} A M^{-1} = −λ M^{-1} + λ² M^{-1} S M^{-1}
-///   ∂edf/∂λ = −trace(M^{-1} S) + λ trace((M^{-1} S)²)
-/// The λ-component is returned as the lambda_adjoint contribution and routed
-/// through the implicit-function chain by the caller (same path as
-/// `upstream_lambda` and `upstream_reml_score`).
-fn add_edf_vjp(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    grad_x: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) -> f64 {
-    // m_inv_s = M^{-1} S, then g_a = λ M^{-1} S M^{-1} = ∂edf/∂A.
-    let m_inv_s = dense_ab(inverse_hessian.view(), penalty);
-    let mut g_a = dense_ab(m_inv_s.view(), inverse_hessian.view());
-    g_a.mapv_inplace(|v| v * lambda);
-
-    // Chain ∂edf/∂A through A = X^T W X.
-    //   grad_X += scale · 2 · (W X) · G_A
-    //   grad_w_i += scale · (X G_A X^T)_{ii}
-    let xg = dense_ab(x, g_a.view());
-    // Row-scaled dense accumulate: grad_x[i,:] += (2·scale·weights[i]) · xg[i,:].
-    let leading_scale = 2.0 * scale;
-    for i in 0..xg.nrows() {
-        let row_scale = leading_scale * weights[i];
-        for k in 0..xg.ncols() {
-            grad_x[[i, k]] += row_scale * xg[[i, k]];
-        }
-    }
-    for i in 0..x.nrows() {
-        let mut quad = 0.0;
-        for k in 0..x.ncols() {
-            quad += x[[i, k]] * xg[[i, k]];
-        }
-        grad_weights[i] += scale * quad;
-    }
-
-    // ∂edf/∂S = -λ M^{-1} + λ² M^{-1} S M^{-1} = -λ M^{-1} + λ · g_a
-    // (since g_a = λ M^{-1} S M^{-1}, so λ · g_a = λ² M^{-1} S M^{-1}).
-    for row in 0..grad_penalty.nrows() {
-        for col in 0..grad_penalty.ncols() {
-            grad_penalty[[row, col]] +=
-                scale * (-lambda * inverse_hessian[[row, col]] + lambda * g_a[[row, col]]);
-        }
-    }
-
-    // ∂edf/∂λ (with A, S fixed) = -tr(M^{-1} S) + λ tr((M^{-1} S)²).
-    let p_dim = m_inv_s.nrows();
-    let mut tr_m_inv_s = 0.0;
-    for i in 0..p_dim {
-        tr_m_inv_s += m_inv_s[[i, i]];
-    }
-    let mut tr_squared = 0.0;
-    for i in 0..p_dim {
-        for j in 0..p_dim {
-            tr_squared += m_inv_s[[i, j]] * m_inv_s[[j, i]];
-        }
-    }
-    scale * (-tr_m_inv_s + lambda * tr_squared)
-}
-
-fn add_reml_rho_gradient_vjp(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    residual: &Array2<f64>,
-    sigma2: &Array1<f64>,
-    nu: f64,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) {
-    let d = beta.ncols() as f64;
-    let inverse_s = dense_ab(inverse_hessian.view(), penalty);
-    let trace_kernel = dense_ab(inverse_s.view(), inverse_hessian.view());
-    for row in 0..grad_penalty.nrows() {
-        for col in 0..grad_penalty.ncols() {
-            grad_penalty[[row, col]] += scale
-                * 0.5
-                * d
-                * lambda
-                * (inverse_hessian[[col, row]] - lambda * trace_kernel[[col, row]]);
-        }
-    }
-    let xt = dense_ab(x, trace_kernel.view());
-    for i in 0..x.nrows() {
-        let wi = -scale * d * lambda * weights[i];
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] += wi * xt[[i, k]];
-        }
-        let mut quad = 0.0;
-        for k in 0..x.ncols() {
-            quad += x[[i, k]] * xt[[i, k]];
-        }
-        grad_weights[i] -= scale * 0.5 * d * lambda * quad;
-    }
-
-    let s_beta = dense_ab(penalty, beta.view());
-    let mut upstream_beta = Array2::<f64>::zeros(beta.dim());
-    for j in 0..beta.ncols() {
-        let dp = sigma2[j] * nu;
-        let q = lambda * beta.column(j).dot(&s_beta.column(j));
-        let q_coef = scale * nu / dp;
-        for row in 0..beta.nrows() {
-            upstream_beta[[row, j]] = q_coef * lambda * s_beta[[row, j]];
-        }
-        let dp_coef = -scale * 0.5 * nu * q / (dp * dp);
-        add_rank_one_penalty_vjp(
-            (0.5 * q_coef + dp_coef) * lambda,
-            beta.column(j),
-            grad_penalty,
-        );
-        add_deviance_profile_vjp(
-            dp_coef,
-            j,
-            x,
-            weights,
-            beta,
-            residual,
-            grad_x,
-            grad_y,
-            grad_weights,
-        );
-    }
-    // The implicit-root VJP holds lambda fixed inside this partial; only the
-    // data, penalty, and weight side effects from the ridge solve are needed.
-    add_ridge_profile_vjp_fixed_lambda(
-        1.0,
-        x,
-        y,
-        penalty,
-        weights,
-        lambda,
-        inverse_hessian,
-        beta,
-        upstream_beta.view(),
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-    );
-}
-
-fn add_rank_one_penalty_vjp(
-    scale: f64,
-    beta_col: ArrayView1<'_, f64>,
-    grad_penalty: &mut Array2<f64>,
-) {
-    for row in 0..beta_col.len() {
-        for col in 0..beta_col.len() {
-            grad_penalty[[row, col]] += scale * beta_col[row] * beta_col[col];
-        }
-    }
 }
 
 /// Relative rank tolerance in the supplied penalty's coefficient frame.
@@ -2895,28 +1766,6 @@ fn gaussian_reml_penalty_pseudoinverse_from_cache(
     );
     let half = dense_ab(range_basis.view(), projected.view());
     Ok(canonicalize_penalty(dense_ab(half.view(), range_basis.t()).view()))
-}
-
-fn add_deviance_profile_vjp(
-    scale: f64,
-    output: usize,
-    x: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    beta: &Array2<f64>,
-    residual: &Array2<f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) {
-    for i in 0..x.nrows() {
-        let r = residual[[i, output]];
-        let wr_scale = scale * weights[i] * r;
-        grad_y[[i, output]] += 2.0 * wr_scale;
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] -= 2.0 * wr_scale * beta[[k, output]];
-        }
-        grad_weights[i] += scale * r * r;
-    }
 }
 
 /// Whether `rho` is a face of its search domain, to the rounding of a round trip
@@ -4639,9 +3488,8 @@ fn evaluate_reml_parts(
     eval
 }
 
-/// Vector–Jacobian products of the multi-block per-smooth-λ Gaussian REML
-/// forward fit ([`gaussian_reml_blocks_orthogonal_shared_scale`]), back to the
-/// design blocks, penalty blocks, response, and weights.
+/// Vector–Jacobian products of [`gaussian_reml_fit_blocks_exact`], back to the
+/// design blocks, penalty blocks, responses, and weights.
 pub struct GaussianRemlBlocksBackwardAnalytic {
     pub grad_designs: Vec<Array2<f64>>,
     pub grad_penalties: Vec<Array2<f64>>,
@@ -4651,18 +3499,17 @@ pub struct GaussianRemlBlocksBackwardAnalytic {
     pub grad_weights: Array1<f64>,
 }
 
-/// Analytic backward for the multi-block per-smooth-λ Gaussian REML forward.
+/// Analytic backward of [`gaussian_reml_fit_blocks_exact`].
 ///
 /// Computes VJPs of (coefficients, fitted, lambdas, log_lambdas, reml_score,
-/// edf) back to (design_blocks, penalty_blocks, y, weights). The VJP is
-/// assembled at the converged log-λ vector: fixed-ρ β/fitted/profiled-REML/EDF
-/// terms are accumulated first, then the smoothing-parameter sensitivity is
-/// routed through the F×F profiled REML score Hessian from the implicit optimum.
-/// Pairs with the forward [`gaussian_reml_blocks_orthogonal_shared_scale`].
+/// edf) back to (design_blocks, penalty_blocks, y, weights) at the converged log-λ vector, from
+/// the same evaluation as the forward. The losses at fixed strengths come first. How the strengths
+/// themselves follow the inputs is the implicit derivative of the criterion's stationary point: with
+/// `α = ∂L/∂ρ` it adds `Σ_k z_k·∂V/∂ρ_k` to the loss, `z = −(∂²V/∂ρ²)⁻¹α`.
 pub fn gaussian_reml_fit_blocks_backward_analytic(
     designs: &[Array2<f64>],
-    penalties_raw: &[Array2<f64>],
-    y: ArrayView1<'_, f64>,
+    penalties: &[Array2<f64>],
+    y: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
     rhos: &[f64],
     grad_coefficients: Option<ArrayView2<'_, f64>>,
@@ -4672,24 +3519,16 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     grad_reml_score: f64,
     grad_edf: Option<ArrayView1<'_, f64>>,
 ) -> Result<GaussianRemlBlocksBackwardAnalytic, EstimationError> {
-    let n = y.len();
-    let f_blocks = designs.len();
-    if f_blocks == 0 || penalties_raw.len() != f_blocks {
-        return Err(EstimationError::InvalidInput(format!(
-            "gaussian_reml_fit_blocks_backward requires equal non-zero design and penalty \
-             block counts; got designs={f_blocks}, penalties={}",
-            penalties_raw.len()
-        )));
-    }
-    let offsets = block_offsets(designs, penalties_raw, n)?;
-    let p_total = offsets[f_blocks];
-    require_finite_shape("y", &y, &[n.max(1)])?;
-    require_finite_shape("log_lambdas", &ArrayView1::from(rhos), &[f_blocks])?;
+    let profile = GaussianRemlBlocksProfile::new(designs, penalties, y, Some(weights))?;
+    let blocks = profile.blocks();
+    let (n, p) = profile.design.dim();
+    let responses = y.ncols();
+    require_finite_shape("log_lambdas", &ArrayView1::from(rhos), &[blocks.len()])?;
     if let Some(seed) = grad_coefficients {
-        require_finite_shape("grad_coefficients", &seed, &[p_total, 1])?;
+        require_finite_shape("grad_coefficients", &seed, &[p, responses])?;
     }
     if let Some(seed) = grad_fitted {
-        require_finite_shape("grad_fitted", &seed, &[n, 1])?;
+        require_finite_shape("grad_fitted", &seed, &[n, responses])?;
     }
     for (name, seed) in [
         ("grad_lambdas", grad_lambdas),
@@ -4697,60 +3536,34 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
         ("grad_edf", grad_edf),
     ] {
         if let Some(seed) = seed {
-            require_finite_shape(name, &seed, &[f_blocks])?;
+            require_finite_shape(name, &seed, &[blocks.len()])?;
         }
     }
     if !grad_reml_score.is_finite() {
-        return Err(EstimationError::InvalidInput(format!(
-            "grad_reml_score must be finite; got {grad_reml_score}"
-        )));
+        crate::bail_invalid_estim!("grad_reml_score must be finite; got {grad_reml_score}");
     }
-    let weight = gaussian_reml_weights(n, Some(weights))?;
-    let weights = weight.view();
-
-    let mut z = Array2::<f64>::zeros((n, p_total));
-    for k in 0..f_blocks {
-        z.slice_mut(s![.., offsets[k]..offsets[k + 1]])
-            .assign(&designs[k]);
-    }
-
-    let blockwise_penalties: Vec<BlockwisePenalty> = penalties_raw
-        .iter()
-        .enumerate()
-        .map(|(block, penalty)| {
-            BlockwisePenalty::new(offsets[block]..offsets[block + 1], penalty.clone())
-        })
-        .collect();
-    let domain = GaussianRemlBlocksDomain::from_blockwise_penalties(p_total, &blockwise_penalties)?;
-    let lambdas = Array1::from_vec(
-        gam_problem::checked_exp_log_strengths(rhos.iter().copied())
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?,
-    );
-    let k_matrix = domain.certify_joint_coefficient_map(z.view(), weights, lambdas.view())?;
 
     // The one-block forward is an exact algebraic reduction through the scalar closed-form
     // solver, so its VJP reduces through the same implementation and shares its root selection
     // and boundary semantics.
-    if f_blocks == 1 {
-        let mut upstream_lambda = grad_lambdas.map_or(0.0, |gradient| gradient[0]);
-        if let Some(gradient) = grad_log_lambdas {
-            upstream_lambda += gradient[0] / lambdas[0];
-        }
-        let y_owned = y.to_owned().insert_axis(Axis(1));
-        let weights_owned = weights.to_owned();
+    if blocks.len() == 1 {
+        let lambda = gam_problem::checked_exp_log_strength(rhos[0])
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        let upstream_lambda = grad_lambdas.map_or(0.0, |gradient| gradient[0])
+            + grad_log_lambdas.map_or(0.0, |gradient| gradient[0] / lambda);
         let fit = gaussian_reml_multi_closed_form_with_cache(
-            z.view(),
-            y_owned.view(),
-            penalties_raw[0].view(),
-            Some(weights_owned.view()),
-            Some(lambdas[0]),
+            profile.design.view(),
+            y,
+            penalties[0].view(),
+            Some(weights),
+            Some(lambda),
             None,
         )?;
         let backward = gaussian_reml_multi_closed_form_backward_from_fit(
-            z.view(),
-            y_owned.view(),
-            penalties_raw[0].view(),
-            Some(weights_owned.view()),
+            profile.design.view(),
+            y,
+            penalties[0].view(),
+            Some(weights),
             &fit,
             upstream_lambda,
             grad_coefficients,
@@ -4766,347 +3579,78 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
         });
     }
 
-    let penalties = domain.local_penalties();
-    let pinvs = domain.penalty_pseudoinverses()?;
-    // `certify_joint_coefficient_map` returns the symmetrized normal matrix.
-    let r = gam_linalg::utils::certified_spd_inverse(
-        &k_matrix,
-        gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-        "block Gaussian REML penalized normal matrix",
-    )
-    .map(gam_linalg::utils::CertifiedSpdInverse::into_inverse)
-    .map_err(|error| {
-        EstimationError::InvalidInput(format!(
-            "block Gaussian REML requires an exact SPD penalized normal matrix: {error}"
-        ))
-    })?;
-
-    let mut xtwy = Array1::<f64>::zeros(p_total);
-    for row in 0..n {
-        let wy = weights[row] * y[row];
-        for col in 0..p_total {
-            xtwy[col] += z[[row, col]] * wy;
-        }
+    let at = profile.evaluate(ArrayView1::from(rhos))?;
+    let mut log_strengths =
+        grad_log_lambdas.map_or_else(|| Array1::zeros(blocks.len()), |seed| seed.to_owned());
+    if let Some(seed) = grad_lambdas {
+        log_strengths += &(&seed * &at.lambdas);
     }
-    let beta = r.dot(&xtwy);
-    let fitted = z.dot(&beta);
-    if let Some((col, value)) = beta
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(EstimationError::InvalidInput(format!(
-            "solved coefficient {col} is non-finite: {value}"
-        )));
-    }
-    let residual = &y.to_owned() - &fitted;
-    let weighted_residual = &residual * &weights.to_owned();
-    let mut q = residual
-        .iter()
-        .zip(weights.iter())
-        .map(|(&value, &weight)| weight * value * value)
-        .sum::<f64>();
-    for block in 0..f_blocks {
-        let start = offsets[block];
-        let end = offsets[block + 1];
-        let beta_block = beta.slice(s![start..end]);
-        q += lambdas[block] * beta_block.dot(&penalties[block].dot(&beta_block));
-    }
-    if !q.is_finite() || q <= 0.0 {
-        return Err(EstimationError::InvalidInput(format!(
-            "Gaussian REML residual quadratic form must be finite and positive; got {q}"
-        )));
-    }
-    let nullity = domain.nullspace_dims().iter().sum::<usize>();
-    // Match the block-orthogonal forward's effective sample size: zero
-    // prior-weight rows are excluded from the residual degrees of freedom.
-    let nu = weighted_row_count(weights) as f64 - nullity as f64;
-    if !(nu.is_finite() && nu > 0.0) {
-        return Err(EstimationError::InvalidInput(format!(
-            "Gaussian REML residual degrees of freedom must be positive; got {nu}"
-        )));
-    }
-    let tau = nu / q;
-    let tau_q = -nu / (q * q);
-    if !(tau.is_finite() && tau_q.is_finite()) {
-        return Err(EstimationError::InvalidInput(format!(
-            "Gaussian REML scale derivatives are non-finite: tau={tau}, tau_q={tau_q}"
-        )));
-    }
-
-    let mut grad_z = Array2::<f64>::zeros((n, p_total));
-    let mut g_kernel = Array2::<f64>::zeros((p_total, p_total));
-    let mut h_kernel = Array1::<f64>::zeros(p_total);
-    let mut q_kernel = 0.0_f64;
-    let mut j_blocks: Vec<Array2<f64>> = penalties
-        .iter()
-        .map(|p| Array2::<f64>::zeros(p.dim()))
-        .collect();
-
-    let mut beta_tilde = Array1::<f64>::zeros(p_total);
-    if let Some(gc) = grad_coefficients {
-        beta_tilde += &gc.column(0).to_owned();
-    }
-    if let Some(gf) = grad_fitted {
-        let gf_col = gf.column(0).to_owned();
-        beta_tilde += &z.t().dot(&gf_col);
-        for row in 0..n {
-            for col in 0..p_total {
-                grad_z[[row, col]] += gf_col[row] * beta[col];
-            }
-        }
-    }
-
-    // Generic downstream losses that explicitly seed beta_hat or fitted
-    // values cannot use the REML envelope shortcut. Route those seeds through
-    // the fixed-rho KKT adjoint K u = beta_tilde before differentiating
-    // designs, penalties, y, weights, and rho.
-    let u = r.dot(&beta_tilde);
-    h_kernel += &u;
-    for i in 0..p_total {
-        for j in 0..p_total {
-            g_kernel[[i, j]] -= 0.5 * (beta[i] * u[j] + u[i] * beta[j]);
-        }
-    }
-
-    let mut alpha = Array1::<f64>::zeros(f_blocks);
-    if let Some(gl) = grad_lambdas {
-        for block in 0..f_blocks {
-            alpha[block] += gl[block] * lambdas[block];
-        }
-    }
-    if let Some(grho) = grad_log_lambdas {
-        alpha += &grho.to_owned();
-    }
-
-    let mut p_betas = Vec::with_capacity(f_blocks);
-    let mut m_vectors = Vec::with_capacity(f_blocks);
-    let mut rp_matrices = Vec::with_capacity(f_blocks);
-    let mut rpr_matrices = Vec::with_capacity(f_blocks);
-    let mut b_values = Array1::<f64>::zeros(f_blocks);
-    let mut t_values = Array1::<f64>::zeros(f_blocks);
-
-    for block in 0..f_blocks {
-        let start = offsets[block];
-        let end = offsets[block + 1];
-        let beta_k = beta.slice(s![start..end]).to_owned();
-        let s_beta = penalties[block].dot(&beta_k);
-        let lambda = lambdas[block];
-        let lambda_s_beta = s_beta.mapv(|value| lambda * value);
-        let mut p_beta = Array1::<f64>::zeros(p_total);
-        for local_i in 0..(end - start) {
-            p_beta[start + local_i] = lambda_s_beta[local_i];
-        }
-        let weighted_penalty = penalties[block].mapv(|value| lambda * value);
-        let rp_block = r.slice(s![.., start..end]).dot(&weighted_penalty);
-        let mut rp = Array2::<f64>::zeros((p_total, p_total));
-        rp.slice_mut(s![.., start..end]).assign(&rp_block);
-        let rpr = rp_block.dot(&r.slice(s![start..end, ..]));
-        let m = r.slice(s![.., start..end]).dot(&lambda_s_beta);
-        b_values[block] = beta.dot(&p_beta);
-        t_values[block] = (0..(end - start))
-            .map(|local_i| rp_block[[start + local_i, local_i]])
-            .sum::<f64>();
-        alpha[block] -= u.dot(&p_beta);
-        p_betas.push(p_beta);
-        m_vectors.push(m);
-        rp_matrices.push(rp);
-        rpr_matrices.push(rpr);
-    }
-
-    if grad_reml_score != 0.0 {
-        q_kernel += 0.5 * grad_reml_score * tau;
-        g_kernel += &(r.clone() * (0.5 * grad_reml_score));
-        for block in 0..f_blocks {
-            j_blocks[block] -= &(pinvs[block].clone() * (0.5 * grad_reml_score / lambdas[block]));
-        }
-    }
-
-    let mut trace_pairs = Array2::<f64>::zeros((f_blocks, f_blocks));
-    for i in 0..f_blocks {
-        for j in 0..f_blocks {
-            trace_pairs[[i, j]] =
-                gam_linalg::dense::trace_product(&rp_matrices[i], &rp_matrices[j]);
-        }
-    }
-
-    if let Some(ge) = grad_edf {
-        for edf_block in 0..f_blocks {
-            let scale = ge[edf_block];
-            if scale == 0.0 {
-                continue;
-            }
-            let start = offsets[edf_block];
-            let end = offsets[edf_block + 1];
-            g_kernel += &(rpr_matrices[edf_block].clone() * scale);
-            j_blocks[edf_block] -= &(r.slice(s![start..end, start..end]).to_owned() * scale);
-            for rho_block in 0..f_blocks {
-                alpha[rho_block] += scale * trace_pairs[[edf_block, rho_block]];
-                if rho_block == edf_block {
-                    alpha[rho_block] -= scale * t_values[edf_block];
-                }
-            }
-        }
-    }
-
-    if let Some((block, value)) = alpha
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(EstimationError::InvalidInput(format!(
-            "rho adjoint seed for block {block} is non-finite: {value}"
-        )));
-    }
-
     // A strength on a face of its ρ domain is the face itself, which does not follow
     // the response, so it has no implicit root. Its own curvature there is rounding,
     // and solving with it would amplify the seed by its inverse.
-    let (rho_lower, rho_upper) = crate::estimate::rho_domain::resolvability_domain_from_gram_blocks(
-        &fast_xt_diag_x(&z.view(), &weights),
-        blockwise_penalties
-            .iter()
-            .map(|penalty| (penalty.col_range.clone(), &penalty.local)),
-        f_blocks,
-    );
-    let free: Vec<usize> = (0..f_blocks)
+    let (rho_lower, rho_upper) = profile.rho_domain();
+    let free: Vec<usize> = (0..blocks.len())
         .filter(|&block| !rho_is_box_active(rhos[block], (rho_lower[block], rho_upper[block])))
         .collect();
-    if free.iter().any(|&block| alpha[block] != 0.0) {
-        let mut outer_h = Array2::<f64>::zeros((f_blocks, f_blocks));
-        for k in 0..f_blocks {
-            for j in 0..f_blocks {
-                let beta_pk_r_pj_beta = p_betas[k].dot(&m_vectors[j]);
-                outer_h[[k, j]] = 0.5 * trace_pairs[[k, j]] + tau * beta_pk_r_pj_beta
-                    - if k == j {
-                        0.5 * (t_values[k] + tau * b_values[k])
-                    } else {
-                        0.0
-                    }
-                    - 0.5 * tau_q * b_values[k] * b_values[j];
+    let residual = &profile.y - &at.fitted;
+    let inputs = at.modal.reverse(
+        &FittedData {
+            design: profile.design.view(),
+            weights: profile.weights.view(),
+            coefficients: at.coefficients.view(),
+            residual: residual.view(),
+            strengths: at.lambdas.view(),
+        },
+        &OutputCotangents {
+            coefficients: grad_coefficients,
+            fitted: grad_fitted,
+            log_strengths,
+            reml_score: grad_reml_score,
+            edf: grad_edf.map_or_else(|| Array1::zeros(blocks.len()), |seed| seed.to_owned()),
+        },
+        |alpha| {
+            let mut implicit = Array1::<f64>::zeros(blocks.len());
+            if free.iter().all(|&block| alpha[block] == 0.0) {
+                return Ok(implicit);
             }
-        }
-        // `outer_h` is the Jacobian of the negative profiled REML estimating
-        // equation. Preserve every signed curvature direction exactly; a
-        // singular Jacobian means this VJP is not identified and must fail,
-        // rather than silently replacing its spectrum with a floored one.
-        gam_linalg::matrix::symmetrize_in_place(&mut outer_h);
-        if let Some(((row, col), value)) =
-            outer_h.indexed_iter().find(|(_, value)| !value.is_finite())
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "outer rho curvature entry ({row},{col}) is non-finite: {value}"
-            )));
-        }
-        let free_adjoint = gam_linalg::utils::certified_symmetric_solve(
-            &outer_h.select(Axis(0), &free).select(Axis(1), &free),
-            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-            &alpha.select(Axis(0), &free),
-            "block Gaussian REML outer-rho adjoint",
-        )
-        .map(gam_linalg::utils::CertifiedSymmetricSolution::into_solution)
-        .map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "block Gaussian REML outer-rho adjoint is not exactly solvable: {error}"
-            ))
-        })?;
-        let mut rho_adj = Array1::<f64>::zeros(f_blocks);
-        for (&block, &value) in free.iter().zip(free_adjoint.iter()) {
-            rho_adj[block] = value;
-        }
-        let weighted_b_sum = rho_adj
-            .iter()
-            .zip(b_values.iter())
-            .map(|(&zk, &bk)| zk * bk)
-            .sum::<f64>();
-        q_kernel += 0.5 * tau_q * weighted_b_sum;
-        for block in 0..f_blocks {
-            let zk = rho_adj[block];
-            if zk == 0.0 {
-                continue;
+            // Preserve every signed curvature direction exactly; a singular Hessian
+            // means this VJP is not identified and must fail, rather than silently
+            // replacing its spectrum with a floored one.
+            let solution = gam_linalg::utils::certified_symmetric_solve(
+                &at.hessian.select(Axis(0), &free).select(Axis(1), &free),
+                gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+                &alpha.select(Axis(0), &free),
+                "block Gaussian REML outer-rho adjoint",
+            )
+            .map(gam_linalg::utils::CertifiedSymmetricSolution::into_solution)
+            .map_err(|error| {
+                EstimationError::InvalidInput(format!(
+                    "block Gaussian REML outer-rho adjoint is not exactly solvable: {error}"
+                ))
+            })?;
+            for (&block, &value) in free.iter().zip(&solution) {
+                implicit[block] = -value;
             }
-            g_kernel -= &(rpr_matrices[block].clone() * (0.5 * zk));
-            let m = &m_vectors[block];
-            for i in 0..p_total {
-                h_kernel[i] += tau * zk * m[i];
-                for j in 0..p_total {
-                    g_kernel[[i, j]] -= 0.5 * tau * zk * (beta[i] * m[j] + m[i] * beta[j]);
-                }
-            }
-            let start = offsets[block];
-            let end = offsets[block + 1];
-            j_blocks[block] += &(r.slice(s![start..end, start..end]).to_owned() * (0.5 * zk));
-            for i in 0..(end - start) {
-                for j in 0..(end - start) {
-                    j_blocks[block][[i, j]] += 0.5 * tau * zk * beta[start + i] * beta[start + j];
-                }
-            }
-        }
-    }
-
-    for row in 0..n {
-        for col in 0..p_total {
-            grad_z[[row, col]] += -2.0 * q_kernel * weighted_residual[row] * beta[col];
-        }
-    }
-    let zg = z.dot(&g_kernel);
-    for row in 0..n {
-        for col in 0..p_total {
-            grad_z[[row, col]] += 2.0 * weights[row] * zg[[row, col]];
-        }
-    }
-    let wy = y.to_owned() * &weights.to_owned();
-    for row in 0..n {
-        for col in 0..p_total {
-            grad_z[[row, col]] += wy[row] * h_kernel[col];
-        }
-    }
-
-    let mut grad_y = Array2::<f64>::zeros((n, 1));
-    let zh = z.dot(&h_kernel);
-    for row in 0..n {
-        grad_y[[row, 0]] = 2.0 * q_kernel * weighted_residual[row] + weights[row] * zh[row];
-    }
-
-    let mut grad_weights = Array1::<f64>::zeros(n);
-    for row in 0..n {
-        let diag_zgz = (0..p_total)
-            .map(|col| z[[row, col]] * zg[[row, col]])
-            .sum::<f64>();
-        grad_weights[row] = q_kernel * residual[row] * residual[row] + diag_zgz + y[row] * zh[row];
-    }
-    finish_gaussian_reml_weight_vjp(weights, 1, grad_reml_score, &mut grad_weights);
-
-    let mut grad_penalties = Vec::with_capacity(f_blocks);
-    for block in 0..f_blocks {
-        let start = offsets[block];
-        let end = offsets[block + 1];
-        let mut local = g_kernel.slice(s![start..end, start..end]).to_owned();
-        for i in 0..(end - start) {
-            for j in 0..(end - start) {
-                local[[i, j]] += q_kernel * beta[start + i] * beta[start + j];
-            }
-        }
-        local += &j_blocks[block];
-        local *= lambdas[block];
-        gam_linalg::matrix::symmetrize_in_place(&mut local);
-        grad_penalties.push(local);
-    }
-
-    let mut grad_designs = Vec::with_capacity(f_blocks);
-    for block in 0..f_blocks {
-        grad_designs.push(
-            grad_z
-                .slice(s![.., offsets[block]..offsets[block + 1]])
-                .to_owned(),
-        );
-    }
-
+            Ok(implicit)
+        },
+        |block| {
+            let own = blocks[block].clone();
+            let basis = profile.penalty_basis.slice(s![own.clone(), own.clone()]);
+            let inverted = profile
+                .penalty_spectrum
+                .slice(s![own])
+                .mapv(|delta| if delta > 0.0 { delta.recip() } else { 0.0 });
+            Ok((&basis * &inverted).dot(&basis.t()))
+        },
+    )?;
     Ok(GaussianRemlBlocksBackwardAnalytic {
-        grad_designs,
-        grad_penalties,
-        grad_y,
-        grad_weights,
+        grad_designs: blocks
+            .iter()
+            .map(|columns| inputs.design.slice(s![.., columns.clone()]).to_owned())
+            .collect(),
+        grad_penalties: inputs.penalties,
+        grad_y: inputs.response,
+        grad_weights: inputs.weights,
     })
 }
 
@@ -5621,11 +4165,12 @@ mod tests {
                 let noise = 0.14 * ((row * row) as f64 * 3.88).sin();
                 slope * designs[0][[row, 0]] + truth[row] + noise
             });
+            let y = y.insert_axis(Axis(1));
             let blocks = gaussian_reml_fit_blocks_exact(&designs, &penalties, y.view(), None, None)
                 .expect("the block solver");
             let shared = crate::gaussian_reml_multi_penalty::GaussianRemlMultiPenaltyProblem::new(
                 joint.view(),
-                y.view().insert_axis(Axis(1)),
+                y.view(),
                 &embedded,
                 0,
             )
@@ -5851,71 +4396,6 @@ mod tests {
         assert!((residual - reference).abs() <= band, "{residual:e} is not {reference:e}");
     }
 
-    /// The same for two blocks over disjoint DCT columns, with the response on every singular
-    /// direction, so that the free coefficients grow like the condition (#2280).
-    ///
-    /// One SVD of both blocks diagonalizes the joint problem under `S = I` at one `λ`:
-    /// `q = ‖y − UUᵀy‖² + Σ (uₖᵀy)²·λ/(σₖ² + λ)`. The penalized part adds its largest weight times
-    /// the rotation's `2γ(1 + √p)‖y‖²` to the band above.
-    #[test]
-    fn the_block_orthogonal_profiled_residual_survives_a_response_on_the_smallest_directions_2280()
-    {
-        let (n, p) = (40usize, 8usize);
-        let rho = -60.0_f64;
-        let lambda = rho.exp();
-        let y = Array2::from_shape_fn((n, 1), |(row, _)| {
-            (0..p).map(|k| dct(n, row, k)).sum::<f64>() + 1.0e-4 * dct(n, row, p)
-        });
-        let y_norm = y.iter().map(|value| value * value).sum::<f64>().sqrt();
-        for condition in [1.0e6, 1.0e8] {
-            let designs = [0, 4].map(|offset| conditioned_design(n, 4, offset, condition));
-            let fit = prepare_block_orthogonal(
-                &designs,
-                &[Array2::eye(4), Array2::eye(4)],
-                Array1::ones(n).view(),
-                y.view(),
-            )
-            .expect("orthogonal blocks");
-            let blocks: Vec<_> = (0..2)
-                .map(|block| {
-                    block_orthogonal_eval(&fit.caches[block], &fit.projected_rhs[block], rho)
-                        .expect("a block")
-                })
-                .collect();
-            let profiled =
-                block_orthogonal_profiled_residual(&blocks, fit.unpenalized_residual.view())[0];
-
-            let joint = ndarray::concatenate![Axis(1), designs[0], designs[1]];
-            let (outside, coordinates, sigma) = svd_residual(&joint, &y);
-            let penalized: f64 = coordinates
-                .iter()
-                .zip(&sigma)
-                .map(|(along, sigma)| along.powi(2) * lambda / (sigma * sigma + lambda))
-                .sum();
-            let reference = outside + penalized;
-
-            let (largest, smallest) = extremes(&sigma);
-            let frobenius = sigma.iter().map(|value| value * value).sum::<f64>().sqrt();
-            let coefficients = coordinates
-                .iter()
-                .zip(&sigma)
-                .map(|(along, sigma)| (along / sigma).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            let gamma = accumulation_growth(n * p);
-            let along = gamma * (frobenius * coefficients + y_norm);
-            let across = gamma * (largest / smallest) * outside.sqrt();
-            let weight = lambda / (smallest * smallest + lambda);
-            let band = 2.0
-                * (2.0 * along * outside.sqrt()
-                    + (across + along).powi(2)
-                    + weight * 2.0 * gamma * (1.0 + (p as f64).sqrt()) * y_norm * y_norm);
-            assert!(band < 1.0e-8, "a band of {band:e} hides the residual of 1e-8");
-            assert!((outside - 1.0e-8).abs() <= band, "{outside:e} within {band:e}");
-            assert!((profiled - reference).abs() <= band, "{profiled:e} is not {reference:e}");
-        }
-    }
-
     /// #2627: the weighted-design QR and its `Qᵀ` apply run at gam-linalg's per-call
     /// degree, so the prepared cache and the rotated residual carry the same words on
     /// pools of different width. faer's high-level `Qr` read the process-global degree,
@@ -5992,8 +4472,14 @@ mod tests {
             for (got, want) in fit.coefficients.iter().zip(&coefficients) {
                 assert!((got - want).abs() <= 1.0e-8 * largest, "{got} is not {want}");
             }
-            let from_cache = gaussian_reml_inverse_hessian_from_cache(&fit.cache, fit.lambda)
-                .expect("the inverse Hessian");
+            let from_cache = ModalFit::of_pencil(
+                &fit.cache,
+                fit.lambda,
+                &Array2::zeros((rank, 1)),
+                Array1::ones(1),
+                1.0,
+            )
+            .response_kernel();
             let largest = inverse.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
             for (got, want) in from_cache.iter().zip(&inverse) {
                 assert!((got - want).abs() <= 1.0e-9 * largest, "{got} is not {want}");
@@ -6149,12 +4635,12 @@ mod tests {
         let weights = Array1::<f64>::ones(n);
         let mut on_the_face = 0usize;
         for seed in 1..=12 {
-            let y = Array1::from_shape_fn(n, |row| {
+            let y = Array2::from_shape_fn((n, 1), |(row, _)| {
                 (3.0 * a(row)).sin()
                     + 0.5 * b(row)
                     + 0.3 * (1.7 * (seed * (row + 1) * (row + 3)) as f64).sin()
             });
-            let fit = |y: &Array1<f64>| {
+            let fit = |y: &Array2<f64>| {
                 gaussian_reml_fit_blocks_exact(
                     &designs, &penalties, y.view(), Some(weights.view()), None,
                 )
@@ -6175,8 +4661,8 @@ mod tests {
             };
             let step = 1e-3;
             let (mut up, mut down) = (y.clone(), y.clone());
-            up[17] += step;
-            down[17] -= step;
+            up[[17, 0]] += step;
+            down[[17, 0]] -= step;
             let (up, down) = (fit(&up), fit(&down));
             if rhos[1] != up[1] || rhos[1] != down[1] {
                 continue;
@@ -6195,35 +4681,15 @@ mod tests {
 
     // ---- A strength per block ----
 
-    /// The profile of two blocks of two columns, each under `penalty`, over unit weights.
+    /// The profile of the first two columns and the last two, each under `penalty`.
     fn two_block_profile(
         design: &Array2<f64>,
-        y: &Array1<f64>,
+        y: &Array2<f64>,
         penalty: &Array2<f64>,
     ) -> GaussianRemlBlocksProfile {
-        let domain = GaussianRemlBlocksDomain::from_blockwise_penalties(
-            4,
-            &[
-                BlockwisePenalty::new(0..2, penalty.clone()),
-                BlockwisePenalty::new(2..4, penalty.clone()),
-            ],
-        )
-        .expect("two blocks");
-        let (penalty_basis, penalty_spectrum) = domain.penalty_eigenbasis().expect("eigenbasis");
-        let rotated = design.dot(&penalty_basis);
-        let weights = Array1::ones(y.len());
-        GaussianRemlBlocksProfile {
-            nu: (y.len() - domain.nullspace_dims.iter().sum::<usize>()) as f64,
-            domain,
-            design: design.clone(),
-            observation_measure: gaussian_reml_observation_measure(weights.view(), 1),
-            weights,
-            y: y.clone(),
-            xtwx: rotated.t().dot(&rotated),
-            xtwy: rotated.t().dot(y),
-            penalty_basis,
-            penalty_spectrum,
-        }
+        let designs = [0, 2].map(|first| design.slice(s![.., first..first + 2]).to_owned());
+        let penalties = [penalty.clone(), penalty.clone()];
+        GaussianRemlBlocksProfile::new(&designs, &penalties, y.view(), None).expect("two blocks")
     }
 
     /// At large strengths the fit is that on the penalties' null spaces, one direction in each
@@ -6234,9 +4700,9 @@ mod tests {
         let design = Array2::from_shape_fn((n, 4), |(row, column)| {
             (-1.0 + 2.0 * row as f64 / (n - 1) as f64).powi(column as i32)
         });
-        let y = Array1::from_shape_fn(n, |row| {
+        let y = Array2::from_shape_fn((n, 2), |(row, response)| {
             let t = design[[row, 1]];
-            0.7 - 0.4 * t + 0.3 * t * t + 0.05 * (9.0 * t).sin()
+            0.7 - 0.4 * t + 0.3 * t * t + 0.05 * ((9 - 4 * response) as f64 * t).sin()
         });
         let profile = two_block_profile(&design, &y, &array![[1.0, -1.0], [-1.0, 1.0]]);
         let at = |rho: &Array1<f64>| profile.evaluate(rho.view()).expect("a profile");
@@ -6245,11 +4711,12 @@ mod tests {
             design[[row, 2 * block]] + design[[row, 2 * block + 1]]
         });
         let factor = sums.t().dot(&sums).cholesky(Side::Lower).expect("two free directions");
-        let free = factor.solvevec(&sums.t().dot(&y));
+        let free = factor.solve_mat(&sums.t().dot(&y));
         let high = at(&array![30.0, 30.0]);
-        let close = |values: Array1<f64>| values.iter().all(|value| value.abs() < 1e-10);
-        assert!(close(&high.fitted - &sums.dot(&free)));
-        assert!(close(high.edf - 1.0) && close(high.gradient));
+        let missed = &high.fitted - &sums.dot(&free);
+        assert!(missed.iter().all(|value| value.abs() < 1e-10));
+        assert!(high.edf.iter().all(|edf| (edf - 1.0).abs() < 1e-10));
+        assert!(high.gradient.iter().all(|slope| slope.abs() < 1e-10));
 
         let rho = array![0.2, -0.4];
         let center = at(&rho);
@@ -6278,7 +4745,7 @@ mod tests {
             let t = at(row);
             [1.0, t, (3.0 * t).sin(), (3.0 * t).cos()][column]
         });
-        let y = Array1::from_shape_fn(12, |row| {
+        let y = Array2::from_shape_fn((12, 1), |(row, _)| {
             0.4 + 1.2 * at(row) + 0.03 * (7.0 * at(row)).sin()
         });
         let penalty = array![[1.0, -1.0], [-1.0, 1.0]];
@@ -6299,245 +4766,191 @@ mod tests {
         assert!(top.cost - low.0 > top.bands.objective + low.1, "{} above {low:?}", top.cost);
     }
 
-    /// A block's eigen cache and projected response from an algebraic Gram `G = L·Lᵀ`
-    /// and right-hand side `XᵀWy = L·head`, the form a design's Householder factor
-    /// hands [`block_orthogonal_eval`]. Returns them with `‖head‖²` per output, the
-    /// response energy inside the block's column space.
-    fn block_orthogonal_parts_from_gram(
-        gram: &Array2<f64>,
-        rhs: &Array2<f64>,
-        penalty: &Array2<f64>,
-    ) -> (GaussianRemlEigenCache, Array2<f64>, Array1<f64>) {
-        let lower = gram.cholesky(Side::Lower).unwrap().lower_triangular();
-        let head = forward_substitution_lower_matrix(&lower, rhs);
-        let cache = gaussian_reml_eigen_cache_from_lower(
-            lower,
-            penalty.view(),
-            array2_bits_fingerprint(gram),
+    /// A block profile and its strengths to rounding, by Newton steps from `start`. The search stops
+    /// where one evaluation can't tell two criteria apart, too early for a difference quotient.
+    fn settled(
+        designs: &[Array2<f64>],
+        penalties: &[Array2<f64>],
+        y: &Array2<f64>,
+        weights: ArrayView1<'_, f64>,
+        start: &Array1<f64>,
+    ) -> (Array1<f64>, GaussianRemlBlocksProfileEval) {
+        let profile = GaussianRemlBlocksProfile::new(designs, penalties, y.view(), Some(weights))
+            .expect("a block profile");
+        let mut rhos = start.clone();
+        for _ in 0..5 {
+            let at = profile.evaluate(rhos.view()).expect("an evaluation");
+            let step = at
+                .hessian
+                .cholesky(Side::Lower)
+                .expect("a minimum")
+                .solve_mat(&at.gradient.insert_axis(Axis(1)));
+            rhos -= &step.column(0);
+        }
+        let at = profile.evaluate(rhos.view()).expect("an evaluation");
+        (rhos, at)
+    }
+
+    /// Two responses with two blocks: every output against every input, by central differences along
+    /// one direction for each input. The penalties keep their null spaces.
+    #[test]
+    fn the_gradient_of_a_block_fit_follows_every_input() {
+        use rand::SeedableRng;
+        use rand_distr::{Distribution, StandardNormal};
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let mut normal = |rows: usize, columns: usize| {
+            Array2::<f64>::from_shape_fn((rows, columns), |_| StandardNormal.sample(&mut rng))
+        };
+        let n = 48;
+        let at = |row: usize| row as f64 / n as f64;
+        let slow = Array2::from_shape_fn((n, 4), |(row, column)| match column {
+            0 => 1.0,
+            1 => at(row) - 0.5,
+            2 => (4.0 * at(row)).sin(),
+            _ => (9.0 * at(row) + 0.3).cos(),
+        });
+        let waves: [f64; 3] = [14.0, 19.0, 25.0];
+        let fast = Array2::from_shape_fn((n, 3), |(row, column)| (waves[column] * at(row)).sin());
+        let y = Array2::from_shape_fn((n, 2), |(row, response)| {
+            0.3 + at(row) + (3.0 * at(row) + response as f64).cos()
+        }) + fast.dot(&array![[0.4, 0.1], [-0.3, 0.5], [0.2, -0.2]])
+            + normal(n, 2) * 0.1;
+        let bend = array![
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.6, 0.1, 0.0],
+            [0.0, 0.1, 1.4, -0.2],
+            [0.0, 0.0, -0.2, 2.5]
+        ];
+        // The two designs, the two penalties, the responses, and the weights as one column.
+        let inputs = [
+            slow,
+            fast,
+            bend,
+            Array2::from_diag(&array![0.5, 1.0, 2.0]),
+            y,
+            Array2::from_shape_fn((n, 1), |(row, _)| 1.0 + 0.3 * (row as f64).sin()),
+        ];
+        let found = gaussian_reml_fit_blocks_exact(
+            &inputs[..2],
+            &inputs[2..4],
+            inputs[4].view(),
+            Some(inputs[5].column(0)),
+            None,
         )
-        .unwrap();
-        let projected = dense_atb(cache.eigenvectors.view(), head.view());
-        let energy = head.mapv(|value| value * value).sum_axis(Axis(0));
-        (cache, projected, energy)
-    }
-
-    #[test]
-    fn block_orthogonal_profile_jet_derivatives_match_its_value() {
-        let mut unpenalized_residual = array![8.0, 9.0];
-        let mut caches = Vec::new();
-        let mut projected_rhs = Vec::new();
-        for (gram, rhs, penalty) in [
-            (
-                array![[3.0, 0.4], [0.4, 2.0]],
-                array![[1.2, -0.3], [0.6, 0.9]],
-                array![[1.0, 0.2], [0.2, 0.8]],
-            ),
-            (
-                array![[2.5, -0.2], [-0.2, 1.8]],
-                array![[0.5, 0.8], [-0.4, 0.7]],
-                array![[0.9, -0.1], [-0.1, 1.1]],
-            ),
-        ] {
-            let (cache, projected, energy) = block_orthogonal_parts_from_gram(&gram, &rhs, &penalty);
-            unpenalized_residual -= &energy;
-            caches.push(cache);
-            projected_rhs.push(projected);
-        }
-        let prepared = BlockOrthogonalPrepared { caches, projected_rhs, unpenalized_residual };
-        let jet = |rhos: &Array1<f64>| {
-            block_orthogonal_profile_jet(&prepared, rhos.view(), &[2, 2], 7.0, 2).unwrap().sample
+        .expect("a fit")
+        .log_lambdas;
+        let fit = |inputs: &[Array2<f64>; 6]| {
+            settled(&inputs[..2], &inputs[2..4], &inputs[4], inputs[5].column(0), &found)
         };
-        let rhos = array![0.37, -0.21];
-        let center = jet(&rhos);
-        let hessian = center.hessian.unwrap();
-        for coordinate in 0..2 {
-            let [below, above] = [-1.0e-5, 1.0e-5].map(|step| {
-                let mut moved = rhos.clone();
-                moved[coordinate] += step;
-                jet(&moved)
-            });
-            let slope = center.gradient[coordinate];
-            let quotient = (above.value - below.value) / 2.0e-5;
-            assert!(
-                (slope - quotient).abs() <= 1.0e-7 * slope.abs().max(1.0),
-                "gradient[{coordinate}] {slope:.12e} is not {quotient:.12e}"
-            );
-            let quotients = (above.gradient - below.gradient) / 2.0e-5;
-            for other in 0..2 {
-                let (curvature, quotient) = (hessian[[other, coordinate]], quotients[other]);
+        let (rhos, _) = fit(&inputs);
+        assert!(
+            (&rhos - &found).iter().all(|moved| moved.abs() < 1e-4),
+            "the search stopped at {found}, the minimum is at {rhos}"
+        );
+        let (coefficients, fitted) = (normal(7, 2), normal(n, 2));
+        let (lambdas, edf) = (array![0.7, -0.4], array![-0.9, 0.6]);
+        for output in 0..5 {
+            let on = |own: usize| f64::from(u8::from(own == output));
+            let loss = |fit: &GaussianRemlBlocksProfileEval| {
+                on(0) * (&fit.coefficients * &coefficients).sum()
+                    + on(1) * (&fit.fitted * &fitted).sum()
+                    + on(2) * fit.lambdas.dot(&lambdas)
+                    + on(3) * fit.cost
+                    + on(4) * fit.edf.dot(&edf)
+            };
+            let backward = gaussian_reml_fit_blocks_backward_analytic(
+                &inputs[..2],
+                &inputs[2..4],
+                inputs[4].view(),
+                inputs[5].column(0),
+                rhos.as_slice().expect("contiguous"),
+                Some((&coefficients * on(0)).view()),
+                Some((&fitted * on(1)).view()),
+                Some((&lambdas * on(2)).view()),
+                None,
+                on(3),
+                Some((&edf * on(4)).view()),
+            )
+            .expect("a gradient");
+            let mut gradients = backward.grad_designs;
+            gradients.extend(backward.grad_penalties);
+            gradients.push(backward.grad_y);
+            gradients.push(backward.grad_weights.insert_axis(Axis(1)));
+            for (input, gradient) in gradients.iter().enumerate() {
+                let mut direction = normal(gradient.nrows(), gradient.ncols());
+                if input == 2 || input == 3 {
+                    let own = &inputs[input];
+                    direction = own.dot(&(&direction + &direction.t())).dot(own);
+                }
+                direction /= gam_linalg::utils::frobenius_norm(direction.view());
+                let step = 1e-4;
+                let moved = |sign: f64| {
+                    let mut moved = inputs.clone();
+                    moved[input].scaled_add(sign * step, &direction);
+                    loss(&fit(&moved).1)
+                };
+                let numeric = (moved(1.0) - moved(-1.0)) / (2.0 * step);
+                let analytic = (gradient * &direction).sum();
+                let size = gam_linalg::utils::frobenius_norm(gradient.view());
                 assert!(
-                    (curvature - quotient).abs() <= 1.0e-6 * curvature.abs().max(1.0),
-                    "hessian[{other},{coordinate}] {curvature:.12e} is not {quotient:.12e}"
+                    (analytic - numeric).abs() <= 1e-5 * (1.0 + size),
+                    "output {output}, input {input}: {analytic:e} against {numeric:e}"
                 );
             }
         }
     }
 
-    /// One randomised block-orthogonal problem: one to three blocks of three
-    /// to seven orthonormal columns at scales `10^{±2}`, second-difference or
-    /// ridge penalties, one or two outputs at a response scale `10^{±4}`, and
-    /// a start drawn from `[−15, 15]` per block.
-    fn random_block_orthogonal_case(
-        seed: u64,
-    ) -> (Vec<Array2<f64>>, Vec<Array2<f64>>, Array2<f64>, Vec<f64>) {
-        let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(17);
-        let mut uniform = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64)
-        };
-        let normal = |uniform: &mut dyn FnMut() -> f64| {
-            let u = uniform().max(1e-300);
-            let v = uniform();
-            (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
-        };
-        let blocks = 1 + (uniform() * 3.0) as usize;
-        let sizes = (0..blocks)
-            .map(|_| 3 + (uniform() * 5.0) as usize)
-            .collect::<Vec<_>>();
-        let total = sizes.iter().sum::<usize>();
-        let n = total + 5 + (uniform() * 60.0) as usize;
-        let d = 1 + (uniform() * 2.0) as usize;
-        let scale = 10f64.powf(uniform() * 8.0 - 4.0);
-        let mut q = Array2::<f64>::zeros((n, total));
-        for j in 0..total {
-            for i in 0..n {
-                q[[i, j]] = normal(&mut uniform);
-            }
-            for _ in 0..2 {
-                for k in 0..j {
-                    let dot = (0..n).map(|i| q[[i, j]] * q[[i, k]]).sum::<f64>();
-                    for i in 0..n {
-                        q[[i, j]] -= dot * q[[i, k]];
-                    }
-                }
-            }
-            let norm = (0..n).map(|i| q[[i, j]] * q[[i, j]]).sum::<f64>().sqrt();
-            for i in 0..n {
-                q[[i, j]] /= norm;
-            }
-        }
-        let mut designs = Vec::new();
-        let mut penalties = Vec::new();
-        let mut offset = 0;
-        for &p in &sizes {
-            let column_scale = 10f64.powf(uniform() * 4.0 - 2.0);
-            designs.push(
-                q.slice(ndarray::s![.., offset..offset + p])
-                    .mapv(|v| v * column_scale),
-            );
-            penalties.push(if uniform() < 0.5 {
-                let mut difference = Array2::<f64>::zeros((p - 2, p));
-                for r in 0..p - 2 {
-                    difference[[r, r]] = 1.0;
-                    difference[[r, r + 1]] = -2.0;
-                    difference[[r, r + 2]] = 1.0;
-                }
-                difference.t().dot(&difference)
-            } else {
-                Array2::eye(p)
-            });
-            offset += p;
-        }
-        let mut y = Array2::<f64>::zeros((n, d));
-        for o in 0..d {
-            for (b, design) in designs.iter().enumerate() {
-                let strength = 10f64.powf(uniform() * 4.0 - 2.0) * (b as f64 + 1.0);
-                for j in 0..design.ncols() {
-                    let coef =
-                        strength * normal(&mut uniform) * (j as f64 / design.ncols() as f64);
-                    for i in 0..n {
-                        y[[i, o]] += coef * design[[i, j]];
-                    }
-                }
-            }
-            for i in 0..n {
-                y[[i, o]] = scale * (y[[i, o]] + 0.1 * normal(&mut uniform));
-            }
-        }
-        let start = (0..blocks)
-            .map(|_| uniform() * 30.0 - 15.0)
-            .collect::<Vec<_>>();
-        (designs, penalties, y, start)
-    }
-
-    /// Problems on which a clamped fixed-point iteration stalls with the score residual already
-    /// at roundoff. `opt`'s Newton trust region minimises them on the exact profiled jet: each
-    /// fit is a stationary point the Newton decrement certifies against the jet's own rounding
-    /// bands, and the default start and a far one reach the same score.
+    /// A column whose coefficient is far from zero has its strength below what the design and the
+    /// ridge alone resolve. That is no bound: the strength follows the response, and so does the
+    /// gradient.
     #[test]
-    fn block_orthogonal_fits_where_fixed_points_stall_are_certified_minima() {
-        for seed in [0u64, 1, 2, 3, 8, 12, 23, 27] {
-            let (designs, penalties, y, start) = random_block_orthogonal_case(seed);
-            let n = y.nrows();
-            let weight = Array1::<f64>::ones(n);
-            let prepared =
-                prepare_block_orthogonal(&designs, &penalties, weight.view(), y.view()).unwrap();
-            let ranks = prepared
-                .caches
-                .iter()
-                .map(|cache| cache.penalty_rank)
-                .collect::<Vec<_>>();
-            let nullity = prepared
-                .caches
-                .iter()
-                .map(|cache| cache.nullity)
-                .sum::<usize>();
-            let nu = (n - nullity) as f64;
-            let mut scores = Vec::new();
-            for init in [None, Some(start.as_slice())] {
-                let fit = gaussian_reml_blocks_orthogonal_shared_scale(
-                    &designs,
-                    &penalties,
-                    y.view(),
-                    None,
-                    init,
-                )
-                .unwrap_or_else(|error| panic!("seed {seed} from {init:?}: {error}"));
-                let jet = block_orthogonal_profile_jet(
-                    &prepared,
-                    fit.log_lambdas.view(),
-                    &ranks,
-                    nu,
-                    y.ncols(),
-                )
-                .unwrap()
-                .sample;
-                let verdict = opt::newton_decrement_verdict(
-                    jet.hessian.as_ref().unwrap(),
-                    &jet.gradient,
-                    None,
-                    jet.decrement_bands.as_ref().unwrap(),
-                );
-                assert!(
-                    verdict.is_certified(),
-                    "seed {seed} from {init:?}: {:?} is not certified: {verdict:?}",
-                    fit.log_lambdas
-                );
-                scores.push(fit.reml_score);
-            }
-            assert!(
-                (scores[0] - scores[1]).abs() <= 1e-9 * (1.0 + scores[0].abs()),
-                "seed {seed}: the two starts reach scores {scores:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn block_orthogonal_solver_rejects_cross_block_signal() {
-        let designs = [Array2::ones((6, 1)), array![[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]]];
-        let penalties = [Array2::eye(1), Array2::eye(1)];
-        let y = array![[0.2], [0.8], [1.7], [3.1], [3.9], [5.2]];
-        let error = gaussian_reml_blocks_orthogonal_shared_scale(
+    fn a_strength_beside_a_steep_column_has_a_gradient() {
+        let n = 60;
+        let at = |row: usize| (row as f64 + 0.5) / n as f64 - 0.5;
+        let designs = [
+            Array2::from_shape_fn((n, 1), |(row, _)| at(row * 17 % n)),
+            Array2::from_shape_fn((n, 3), |(row, wave)| {
+                (std::f64::consts::PI * (wave + 1) as f64 * at(row)).cos()
+            }),
+        ];
+        let penalties = [array![[1.0]], Array2::from_diag(&array![1.0, 16.0, 81.0])];
+        let weights = Array1::<f64>::ones(n);
+        let y = Array2::from_shape_fn((n, 1), |(row, _)| {
+            let noise = 0.14 * ((row * row) as f64 * 3.88).sin();
+            1e7 * designs[0][[row, 0]] + 0.5 * designs[1][[row, 1]] + noise
+        });
+        let found =
+            gaussian_reml_fit_blocks_exact(&designs, &penalties, y.view(), None, None)
+                .expect("a fit")
+                .log_lambdas;
+        let fit = |y: &Array2<f64>| settled(&designs, &penalties, y, weights.view(), &found).0;
+        let rhos = fit(&y);
+        // Where the ridge has the energy of one variance of the noise, `λ = σ²/β²`.
+        assert!(rhos[0] < -35.0, "the ridge has the strength exp({})", rhos[0]);
+        let backward = gaussian_reml_fit_blocks_backward_analytic(
             &designs,
             &penalties,
             y.view(),
+            weights.view(),
+            rhos.as_slice().expect("contiguous"),
             None,
+            None,
+            None,
+            Some(array![1.0, 0.0].view()),
+            0.0,
             None,
         )
-        .unwrap_err();
-        assert!(matches!(error, EstimationError::InvalidInput(_)), "{error}");
-        assert!(error.to_string().contains("weighted cross-product"), "{error}");
+        .expect("a gradient");
+        let direction = Array2::from_shape_fn((n, 1), |(row, _)| (row as f64 * 2.3).sin());
+        let step = 1e-3;
+        let moved = |sign: f64| fit(&(&y + &(&direction * (sign * step))))[0];
+        let numeric = (moved(1.0) - moved(-1.0)) / (2.0 * step);
+        let analytic = (&backward.grad_y * &direction).sum();
+        assert!(numeric.abs() > 1e-2, "the direction doesn't move the strength: {numeric:e}");
+        assert!(
+            (analytic - numeric).abs() <= 1e-2 * (1.0 + numeric.abs()),
+            "{analytic:e} against {numeric:e}"
+        );
     }
 }

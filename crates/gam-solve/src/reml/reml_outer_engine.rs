@@ -129,6 +129,7 @@ mod corrected_covariance;
 mod dense_spectral;
 mod derivative_providers;
 mod error;
+mod free_curvature;
 #[path = "reml_outer_engine/hessian_operator_trait.rs"]
 mod hessian_factorization;
 mod hyper_operator;
@@ -151,6 +152,7 @@ pub(crate) use corrected_covariance::*;
 pub use dense_spectral::*;
 pub use derivative_providers::*;
 pub use error::*;
+pub use free_curvature::*;
 pub use hessian_factorization::*;
 pub use hyper_operator::*;
 pub use inner_solution::*;

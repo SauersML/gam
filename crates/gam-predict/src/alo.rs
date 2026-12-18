@@ -489,13 +489,12 @@ fn compute_saved_standard_alo(
             prior.to_owned()
         }
     };
-    let [score, curvature, expected] =
-        gam_solve::pirls::row_likelihood_derivatives(response, &eta, weights.view(), &likelihood)?;
+    let rows = gam_solve::pirls::likelihood_rows(response, &eta, weights.view(), &likelihood)?;
     let coordinates = vec![coordinate("eta", &input.design, &(0..beta.len()))];
     let mut alo = multicoordinate_alo(model, eta.len(), coordinates, |row| {
         Ok(AloRowGeometry {
-            nll_score: arr1(&[score[row]]),
-            observed_hessian: arr2(&[[curvature[row]]]),
+            nll_score: arr1(&[-rows.score[row]]),
+            observed_hessian: arr2(&[[rows.observed[0][row]]]),
             coordinate_values: arr1(&[eta[row]]),
         })
     })?;
@@ -505,7 +504,7 @@ fn compute_saved_standard_alo(
     for (row, variance) in diagnostics.predictive_variance.iter_mut().enumerate() {
         *variance *= scale;
         let deletion = diagnostics.eta_tilde[row][0] - eta[row];
-        diagnostics.cook_distance[row] = expected[row] / scale * deletion * deletion;
+        diagnostics.cook_distance[row] = rows.expected[row] / scale * deletion * deletion;
     }
     Ok(alo)
 }

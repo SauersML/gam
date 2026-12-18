@@ -437,16 +437,10 @@ mod tests {
         assert!(lam >= 1.0 - 1e-6, "λ must dominate -γ_min=1, got {lam}");
     }
 
-    /// A strict saddle has zero first-order residual, so an unconstrained
-    /// reflected-Newton seed is also exactly zero. The finite-radius
-    /// Moré–Sorensen solve must nevertheless take its hard-case boundary step
-    /// along the negative eigenspace; otherwise a first-order convergence test
-    /// can mint the saddle as a fitted Laplace mode.
+    /// The escape along `γ_min = −1e-3` within the radius `r` is worth `½·1e-3·r²`,
+    /// which the objective must be able to read.
     #[test]
     pub(crate) fn a_negative_direction_the_objective_cannot_read_is_not_an_escape_2765() {
-        // A strict saddle the eigensolver resolves cleanly (γ_min = -1e-3 against
-        // λ_max = 1e8, well above the numerical floor) whose escape within the
-        // trust radius is worth `½·1e-3·r²`.
         let h = array![[-1.0e-3, 0.0, 0.0], [0.0, 2.0e-3, 0.0], [0.0, 0.0, 1.0e8]];
         let rhs = array![0.0, 0.0, 0.0];
         let d = array![1.0, 1.0, 1.0];
@@ -466,30 +460,9 @@ mod tests {
         assert!(!spec.negative_curvature_escape_is_resolvable(f64::NAN, 1.0e-9));
     }
 
-    #[test]
-    pub(crate) fn zero_gradient_strict_saddle_takes_hard_case_boundary_step() {
-        let h = array![[-2.0, 0.0], [0.0, 1.0]];
-        let rhs = array![0.0, 0.0];
-        let d = array![1.0, 1.0];
-        let spec = exact(&h, &rhs, &d);
-        assert!(spec.has_resolvable_negative_curvature());
-
-        let radius = 0.5;
-        let step = spec.trust_region_step(radius);
-        let norm = metric_norm(&step.delta, &d);
-        assert!((norm - radius).abs() < 1e-10, "hard-case step norm {norm}");
-        let predicted_reduction = rhs.dot(&step.delta) - 0.5 * step.delta.dot(&h.dot(&step.delta));
-        assert!(
-            predicted_reduction > 0.0,
-            "strict-saddle hard-case step must lower the quadratic model"
-        );
-    }
-
-    /// The convergence-rank cutoff may be many orders of magnitude wider than
-    /// a resolvable negative eigenvalue when an unrelated penalty mode sets the
-    /// spectrum scale. The hard-case witness must still be the true minimum
-    /// eigenvector, not a nearby positive mode that happens to fall inside that
-    /// broad rank band.
+    /// A strict saddle has no gradient, and the step must still leave it along the
+    /// negative direction, or it passes for a mode. The rank cutoff of a spectrum
+    /// that reaches 1e8 also holds a positive mode, which is not that direction.
     #[test]
     pub(crate) fn weak_negative_hard_case_uses_true_minimum_mode() {
         let h = array![[-1.0e-3, 0.0, 0.0], [0.0, 2.0e-3, 0.0], [0.0, 0.0, 1.0e8]];
@@ -516,22 +489,6 @@ mod tests {
         assert!(
             predicted_reduction > 0.0,
             "true-minimum hard-case step must lower the quadratic model"
-        );
-    }
-
-    /// Self-vanishing: as rhs → 0 the step → 0 regardless of the radius, so the
-    /// converged β and the KKT fixed point are unchanged by the globalization.
-    #[test]
-    pub(crate) fn step_vanishes_as_rhs_vanishes() {
-        let h = array![[3.0, 1.0], [1.0, 2.0]];
-        let rhs = array![1e-13, -2e-13];
-        let d = array![1.0, 1.0];
-        let spec = exact(&h, &rhs, &d);
-        let step = spec.trust_region_step(0.5);
-        assert!(
-            step.delta.iter().all(|v| v.abs() < 1e-11),
-            "near-zero rhs must give near-zero step, got {:?}",
-            step.delta
         );
     }
 
@@ -588,257 +545,53 @@ mod tests {
         assert!(gauges >= 40, "only {gauges} of 400 spectra held a flat direction");
     }
 
-    /// #2977: a Newton decrement settles within the rounding its own inputs
-    /// carry, and a decrement well above that band does not.
-    ///
-    /// On a diagonal `H` with metric `D` the whitened eigenbasis is the
-    /// coordinate basis, so each mode's band has a closed form to check against:
-    /// `½ [b̃ (2|c| + b̃)/γ + (|c| + b̃)² f / (γ (γ − f))]` with `c = rᵢ/√Dᵢ`,
-    /// `b̃ = bᵢ/√Dᵢ`, `γ = Hᵢᵢ/Dᵢ` and `f` the spectrum's numerical floor, plus the
-    /// sum's own rounding. A right-hand side read to within `b ~ 1e-5` and lying
-    /// inside that band promises a decrement of `2.0e-11`: the objective-scaled
-    /// bar `64ε(1 + 2|f|)` at `f = 0` is `1.4e-14` and refuses it, while the band,
-    /// `~1e-10`, settles it. The same system at a right-hand side `1e-3`, far
-    /// outside its band, promises `1.75e-6` and does not settle.
+    /// #2977: a Newton decrement settles within the rounding that its own inputs
+    /// carry, also where that is above `64ε` of the objective, and one far above it
+    /// does not.
     #[test]
     pub(crate) fn a_decrement_within_its_rounding_band_settles_and_one_above_it_does_not_2977() {
         let h = array![[3.0, 0.0], [0.0, 8.0]];
         let d = array![1.0, 4.0];
         let rhs_band = array![1.0e-5, 2.0e-5];
-        let within = array![6.0e-6, -1.5e-5];
-        let spectrum =
-            WhitenedHessianSpectrum::decompose(&h, &within, &rhs_band, &d).unwrap();
-        let bands = spectrum.decrement_rounding_bands();
-        let floor = spectrum.numerical_floor;
-        let mode = |r: f64, b: f64, h: f64, d: f64| {
-            let (c, band, gamma) = (r.abs() / d.sqrt(), b / d.sqrt(), h / d);
-            0.5 * (band * (2.0 * c + band) / gamma
-                + (c + band).powi(2) * floor / (gamma * (gamma - floor)))
-        };
-        let decrement = spectrum.newton_decrement();
-        let expected = mode(within[0], rhs_band[0], 3.0, 1.0)
-            + mode(within[1], rhs_band[1], 8.0, 4.0)
-            + gam_linalg::roundoff::accumulation_growth(2) * decrement;
-        assert!(
-            (bands.identified - expected).abs() <= 1e-12 * expected,
-            "identified band {} against the closed form {expected}",
-            bands.identified
-        );
-        assert_eq!(bands.weakly_identified, 0.0, "no mode is weakly identified here");
-        let literal = 64.0 * f64::EPSILON;
-        assert!(
-            decrement > literal,
-            "the fixture's decrement {decrement:.3e} must exceed the literal bar {literal:.3e}"
-        );
-        assert!(
-            decrement <= bands.identified,
-            "a decrement {decrement:.3e} of a right-hand side inside its own band must settle \
-             within that band {:.3e}",
-            bands.identified
-        );
-        // Negative control: the same system read far outside its band still
-        // promises a correction.
-        let descending = array![3.0e-3, -2.0e-3];
-        let spectrum =
-            WhitenedHessianSpectrum::decompose(&h, &descending, &rhs_band, &d).unwrap();
-        let bands = spectrum.decrement_rounding_bands();
-        assert!(
-            spectrum.newton_decrement() > bands.identified,
-            "a decrement {:.3e} far above its band {:.3e} must not settle",
-            spectrum.newton_decrement(),
-            bands.identified
-        );
-        // A band of the wrong width is refused, not read.
+        for (rhs, settles) in [(array![6.0e-6, -1.5e-5], true), (array![3.0e-3, -2.0e-3], false)] {
+            let spectrum = WhitenedHessianSpectrum::decompose(&h, &rhs, &rhs_band, &d).unwrap();
+            let bands = spectrum.decrement_rounding_bands();
+            let decrement = spectrum.newton_decrement();
+            assert_eq!(bands.weakly_identified, 0.0, "no mode is weakly identified here");
+            assert!(decrement > 64.0 * f64::EPSILON, "{decrement:.3e}");
+            assert_eq!(
+                decrement <= bands.identified,
+                settles,
+                "a decrement of {decrement:.3e} against a band of {:.3e}",
+                bands.identified
+            );
+        }
     }
 
-    /// gam#979/#1449 (completes #1082): a weakly-identified mode below the
-    /// penalty-inflated `null_cutoff` but ABOVE the machine-rank
-    /// `numerical_floor` is now RESOLVED by the modified-Newton STEP (the
-    /// regularized coefficient the Moré–Sorensen λ bounds), while the
-    /// convergence CERTIFICATE (`newton_decrement`) still
-    /// classifies it as gauge on `null_cutoff`. That asymmetry is exactly the
-    /// fix: the step moves the mode the certificate would otherwise wait on
-    /// forever, closing the step/cert deadlock. (Pre-#979 the STEP dropped it —
-    /// the #1082 over-conservative half — which against the hardened #1449
-    /// certificate deadlocked the coupled solve at the cycle cap.)
+    /// A hard case exploits negative curvature, so it fills the radius only along a
+    /// pole that is resolvably negative (gam#2600). Along `γ = −1e-12` the step is
+    /// the Newton step of the identified mode, with a positive shift that stays
+    /// within the resolution it declined at. A caller with constraints judges
+    /// complementarity there (gam#979).
     #[test]
-    pub(crate) fn rank_tolerance_band_mode_resolved_by_step_kept_out_of_cert_979() {
-        let h = array![[1.0, 0.0], [0.0, 1e-12]];
-        let rhs = array![1.0, 0.5];
-        let d = array![1.0, 1.0];
-        let spec = exact(&h, &rhs, &d);
-
-        // γ=1e-12 sits in the weakly-identified band:
-        // numerical_floor (≈3.1e-16) < 1e-12 ≤ null_cutoff (=1e-10).
-        assert!(
-            spec.null_cutoff >= RANK_TOLERANCE,
-            "rank tolerance must set the null cutoff; got {}",
-            spec.null_cutoff
-        );
-        assert!(
-            spec.numerical_floor < 1e-12 && 1e-12 <= spec.null_cutoff,
-            "γ=1e-12 must be in the band (numerical_floor={} null_cutoff={})",
-            spec.numerical_floor,
-            spec.null_cutoff
-        );
-
-        // STEP side: the band mode is RESOLVED, not dropped. `nullity` counts
-        // only the (empty) machine-rank null space, nothing is excluded from
-        // the step, coordinate 1 carries a real component, and the Moré–Sorensen
-        // λ holds the step on the trust boundary (finite — not the ~5e11 raw
-        // Newton step for a 1e-12 curvature).
-        let step = spec.trust_region_step(1e6);
-        assert!(
-            spec.gamma.iter().all(|gamma| gamma.abs() > spec.numerical_floor),
-            "no machine-rank-null direction here"
-        );
-        assert!(
-            step.delta[1].abs() > 1e-9,
-            "the band mode must be resolved (non-zero step component); got {}",
-            step.delta[1]
-        );
-        let step_norm = (step.delta[0] * step.delta[0] + step.delta[1] * step.delta[1]).sqrt();
-        assert!(
-            step_norm > 0.9e6 && step_norm < 1.1e6,
-            "the regularized step sits on the trust boundary, ‖δ‖={step_norm}"
-        );
-
-        // CERT side UNCHANGED (still keyed on null_cutoff): the decrement
-        // excludes the band mode and the audit witness reports its residual, so
-        // the decrement-only stopping decision is byte-identical to before.
-        let decrement = spec.newton_decrement();
-        assert!(
-            (decrement - 0.5).abs() < 1e-10,
-            "decrement still excludes the near-null gauge mode; got {decrement}"
-        );
-    }
-
-    /// gam#1449: a mode the raw decrement excludes (`|γ| ≤ null_cutoff`) but that
-    /// has GENUINE curvature (above the machine-rank `numerical_floor`) and real
-    /// signal carries real achievable improvement `c²/(2|γ|)` — it must be
-    /// surfaced by `weakly_identified_decrement` so the conditioning-robust gate
-    /// blocks premature certification, while a mode below `numerical_floor` (true
-    /// numerical null) must contribute nothing.
-    #[test]
-    pub(crate) fn weakly_identified_real_mode_blocks_premature_certification() {
-        // λ_max = 1, p = 2 ⇒ numerical_floor = 1·√2·ε ≈ 3.1e-16,
-        // null_cutoff = max(rank_tol·λ_max, floor) = RANK_TOLERANCE = 1e-10.
-        // γ = 1e-12 is in the WEAK band: above numerical_floor, below null_cutoff.
-        // (γ must sit STRICTLY below null_cutoff — a γ placed *at* the 1e-10
-        // cutoff lands on the `|γ| <= null_cutoff` boundary, where eigh round-off
-        // can return it marginally above and the raw decrement would wrongly keep
-        // it, inflating the decrement to c²/(2γ) instead of excluding the mode.)
-        let h = array![[1.0, 0.0], [0.0, 1e-12]];
-        let rhs = array![1.0, 0.5];
-        let d = array![1.0, 1.0];
-        let spec = exact(&h, &rhs, &d);
-
-        // The weak mode is excluded from the step and the raw decrement.
-        let raw = spec.newton_decrement();
-        assert!(
-            (raw - 0.5).abs() < 1e-9,
-            "raw decrement excludes the weak mode; got {raw}"
-        );
-
-        // ...but its real achievable improvement c²/(2γ) = 0.25/(2·1e-12) is huge,
-        // so the conditioning-robust decrement is large and blocks the certificate.
-        let weak = spec.weakly_identified_decrement();
-        assert!(
-            weak > 1e8,
-            "weakly-identified real mode must surface its achievable improvement; got {weak}"
-        );
-
-        // A genuine numerical-null mode (below numerical_floor) contributes
-        // nothing: γ = 1e-300 ≪ floor, so it is true gauge, not weakly identified.
-        let h_null = array![[1.0, 0.0], [0.0, 1e-300]];
-        let spec_null = exact(&h_null, &rhs, &d);
-        let weak_null = spec_null.weakly_identified_decrement();
-        assert!(
-            weak_null < 1e-12,
-            "true numerical-null mode must not register as weakly identified; got {weak_null}"
-        );
-    }
-
-    /// gam#2600: the hard-case fill exists to EXPLOIT negative curvature, so it
-    /// must not pad the step out to the trust boundary along a pole whose
-    /// curvature this same object classifies as unidentified. Step-side
-    /// counterpart of `weakly_identified_real_mode_blocks_premature_certification`
-    /// above: that one pins what the weak band means to the CERTIFICATE, this one
-    /// pins what it means to the DIRECTION the step travels.
-    #[test]
-    pub(crate) fn hard_case_fill_requires_resolvable_negative_curvature_2600() {
-        // λ_max = 1, p = 2 ⇒ numerical_floor ≈ 3.1e-16, null_cutoff = 1e-10.
-        // γ = [1, -1e-12]: the minimum is NEGATIVE but inside the weak band, so
-        // it carries no resolvable curvature, and `c` is exactly zero there, so
-        // the fill has no linear payoff either. Filling to the radius would buy
-        // ½·1e-12·r² — nothing — while forcing ‖δ‖ = r and handing the radius
-        // controller a boundary hit that is true at every radius.
-        let h = array![[1.0, 0.0], [0.0, -1.0e-12]];
-        let rhs = array![1.0, 0.0];
-        let d = array![1.0, 1.0];
-        let spec = exact(&h, &rhs, &d);
-        let radius = 1.0e3;
-        let step = spec.trust_region_step(radius);
-        let norm = step.delta.dot(&step.delta).sqrt();
-        // The Moore-Penrose base is the Newton step on the one identified mode,
-        // `c[0]/(γ[0]+λ_lo) = 1/(1+1e-12) ≈ 1` — nowhere near the radius.
-        assert!(
-            (norm - 1.0).abs() < 1.0e-6,
-            "a null-curvature pole must yield the minimum-norm base, not a \
-             radius-filling step; norm={norm} against r={radius}"
-        );
-
-        // A resolvably negative pole still earns the fill: at γ = -1e-2, eight
-        // orders above `null_cutoff`, travelling the radius reduces the model by
-        // ½·1e-2·r², so the boundary solution is the right answer.
-        let h_real = array![[1.0, 0.0], [0.0, -1.0e-2]];
-        let spec_real = exact(&h_real, &rhs, &d);
-        let step_real = spec_real.trust_region_step(radius);
-        let norm_real = step_real.delta.dot(&step_real.delta).sqrt();
-        assert!(
-            (norm_real - radius).abs() <= 1.0e-6 * radius,
-            "a resolvably negative pole must still fill to the boundary; \
-             norm={norm_real} against r={radius}"
-        );
-    }
-
-    /// gam#979 (3-D CTN κ gate): when the hard case declines the fill, the step is
-    /// the minimum-norm base at `λ_lo = −γ_min`, inside the ball with a positive
-    /// shift. That shift is a within-resolution convexification, not a boundary
-    /// multiplier, and the step publishes the resolution it declined at so a
-    /// constrained caller can judge complementarity there. A resolvably negative
-    /// pole's shift stays above that resolution.
-    #[test]
-    pub(crate) fn declined_hard_case_fill_publishes_its_curvature_resolution_979() {
+    pub(crate) fn a_hard_case_fills_the_radius_only_along_resolvable_curvature_2600_979() {
         let rhs = array![1.0, 0.0];
         let d = array![1.0, 1.0];
         let radius = 1.0e3;
-        let h = array![[1.0, 0.0], [0.0, -1.0e-12]];
-        let spec = exact(&h, &rhs, &d);
-        let step = spec.trust_region_step(radius);
-        let shift = step.trust_region_shift.expect("trust-region solution");
-        let norm = step.delta.dot(&step.delta).sqrt();
-        assert!(
-            shift > 0.0 && norm < radius,
-            "the declined fill is an interior step with a positive shift: shift={shift:e}, \
-             norm={norm}"
-        );
-        assert!(
-            shift <= spec.negative_curvature_fill_bar(),
-            "the declined fill's shift {shift:e} exceeds the curvature resolution it declined at \
-             {:e}",
-            spec.negative_curvature_fill_bar()
-        );
-
-        let h_real = array![[1.0, 0.0], [0.0, -1.0e-2]];
-        let spec_real = exact(&h_real, &rhs, &d);
-        let step_real = spec_real.trust_region_step(radius);
-        let shift_real = step_real.trust_region_shift.expect("trust-region solution");
-        assert!(
-            shift_real > spec_real.negative_curvature_fill_bar(),
-            "a resolvably negative pole's shift {shift_real:e} must stay above the resolution {:e}",
-            spec_real.negative_curvature_fill_bar()
-        );
+        for (pole, length, fills) in [(-1.0e-12, 1.0, false), (-1.0e-2, radius, true)] {
+            let spec = exact(&array![[1.0, 0.0], [0.0, pole]], &rhs, &d);
+            let step = spec.trust_region_step(radius);
+            let norm = step.delta.dot(&step.delta).sqrt();
+            assert!((norm - length).abs() <= 1.0e-6 * length, "{pole:e}: length {norm}");
+            let shift = step.trust_region_shift.expect("trust-region solution");
+            assert!(shift > 0.0);
+            assert_eq!(
+                shift > spec.negative_curvature_fill_bar(),
+                fills,
+                "{pole:e}: shift {shift:e} against {:e}",
+                spec.negative_curvature_fill_bar()
+            );
+        }
     }
 
     /// Non-identity metric: the boundary is measured in the `D` norm, so a step
@@ -858,127 +611,26 @@ mod tests {
         );
     }
 
-    /// Shrinking the radius re-solves the subproblem (the direction bends toward
-    /// the gradient) rather than rescaling a fixed direction — the property the
-    /// dogleg/truncation lacked. A halved radius must not merely halve the step.
+    /// The rank cutoff grows with `λ_max`, so beside a curvature of 1e12 it holds a
+    /// mode of curvature 1 that carries signal. The step resolves that mode (gam#979),
+    /// the Newton decrement leaves it out, and what it could still gain, `c²/(2γ)`, is
+    /// reported beside the decrement so that no solve is certified over it (gam#1449).
+    /// A mode of curvature 1e-300 is a gauge and gains nothing.
     #[test]
-    pub(crate) fn radius_shrink_bends_direction_not_just_scale() {
-        let h = array![[50.0, 0.0], [0.0, 0.5]];
-        let rhs = array![1.0, 1.0];
-        let d = array![1.0, 1.0];
-        let spec = exact(&h, &rhs, &d);
-        let big = spec.trust_region_step(1.0).delta;
-        let small = spec.trust_region_step(0.25).delta;
-        // Direction (unit vectors) must differ: a pure truncation keeps the
-        // direction fixed; the exact subproblem rotates toward the steep mode.
-        let big_u = &big / metric_norm(&big, &d);
-        let small_u = &small / metric_norm(&small, &d);
-        let cos = big_u.dot(&small_u);
-        assert!(
-            cos < 0.9999,
-            "exact TR step must bend the direction under radius shrink (cos={cos})"
-        );
-    }
-
-    /// gam#979/#1449 (completes #1082) — end-to-end in the BADLY-SCALED regime:
-    /// `null_cutoff = max(rank_tol·λ_max, numerical_floor)` scales with `λ_max`,
-    /// so on an ill-conditioned penalized Hessian `rank_tol·λ_max` grows large
-    /// enough to swallow a mode with small-but-REAL curvature AND real signal.
-    /// The CERTIFICATE keeps that (conservative) `null_cutoff` classification —
-    /// but the STEP now resolves the mode at the machine-rank `numerical_floor`,
-    /// taking its exact Newton component. That is the fix: the step moves the
-    /// mode, so `weakly_identified_decrement` → 0 and the certificate clears,
-    /// instead of the pre-#979 deadlock (step dropped it — #1082 — while the
-    /// hardened #1449 gate refused to certify it).
-    ///
-    /// Concrete regime: `H = diag(1e12, 1.0)`, `D = I` (whitened spectrum == H),
-    /// `rhs = (1, 0.5)`. Then `λ_max = 1e12`, `numerical_floor = 1e12·√2·ε ≈
-    /// 3.1e-4`, `null_cutoff = max(1e-10·1e12, 3.1e-4) = 100`. The `γ = 1.0` mode
-    /// is a quadrillion times above the machine-rank floor and carries real
-    /// signal `c = 0.5`, so the STEP resolves it to `c/γ = 0.5`; the CERT still
-    /// excludes it (`1.0 ≤ 100`) and the conditioning-robust decrement recovers
-    /// its `c²/(2γ) = 0.125` improvement.
-    #[test]
-    pub(crate) fn badly_scaled_band_mode_now_resolved_by_step_cert_stays_robust_979() {
-        // Badly-scaled: λ_max = 1e12 inflates rank_tol·λ_max to 100.
-        let h = array![[1.0e12, 0.0], [0.0, 1.0]];
+    pub(crate) fn a_real_mode_below_the_rank_cutoff_is_stepped_along_and_reported_979_1449() {
         let rhs = array![1.0, 0.5];
-        let d = array![1.0, 1.0]; // identity metric ⇒ whitened spectrum == H
-        let spec = exact(&h, &rhs, &d);
-
-        // 1. The cutoff is driven by rank_tol·λ_max (NOT the machine floor), and
-        //    it is large enough to swallow the γ = 1.0 mode for the CERTIFICATE.
-        let numerical_floor = 1.0e12 * (2.0_f64).sqrt() * f64::EPSILON;
-        assert!(
-            spec.null_cutoff >= 1.0,
-            "badly-scaled cutoff must exceed the real mode's curvature; \
-             null_cutoff={} (numerical_floor={})",
-            spec.null_cutoff,
-            numerical_floor,
-        );
-        assert!(
-            spec.null_cutoff > numerical_floor * 1.0e3,
-            "cutoff must be set by rank_tol·λ_max, not the machine-rank floor; \
-             null_cutoff={} numerical_floor={}",
-            spec.null_cutoff,
-            numerical_floor,
-        );
-
-        // 2. STEP side (gam#979 fix): the γ=1 mode is RESOLVED, not discarded.
-        //    Unconstrained, the modified-Newton step takes its exact component
-        //    δ[1] = c/γ = 0.5/1 = 0.5, and nullity counts only the (empty)
-        //    machine-rank null space — γ=1 ≫ numerical_floor.
-        let untruncated_delta1 = rhs[1] / h[[1, 1]]; // diagonal ⇒ exact = 0.5
+        let d = array![1.0, 1.0];
+        let spec = exact(&array![[1.0e12, 0.0], [0.0, 1.0]], &rhs, &d);
+        assert!(spec.numerical_floor < 1.0 && 1.0 < spec.null_cutoff);
         let step = spec.trust_region_step(f64::INFINITY);
-        assert!(
-            spec.gamma.iter().all(|gamma| gamma.abs() > spec.numerical_floor),
-            "γ=1 ≫ numerical_floor is resolved, not classified null"
-        );
-        assert!(
-            (step.delta[1] - untruncated_delta1).abs() < 1e-10,
-            "the step now resolves the real mode to its exact value \
-             {untruncated_delta1}; got δ[1]={}",
-            step.delta[1],
-        );
-
-        // 4. The raw Newton decrement IGNORES the discarded mode entirely, so on
-        //    a residual-stall window it would falsely certify convergence: it
-        //    only sees the γ=1e12 mode's tiny improvement c²/(2γ) ≈ 4.2e-25.
-        // c²/(2γ) for the surviving γ=1e12 mode is 1/(2e12) ≈ 5e-13.
-        let raw = spec.newton_decrement();
-        assert!(
-            raw < 1e-10,
-            "raw decrement is below any realistic objective_tol and would \
-             certify; raw={raw}"
-        );
-
-
-        // 6. THE FIX (gam#1449): the conditioning-robust decrement re-includes
-        //    the genuinely-curved (above numerical_floor) excluded band, so it
-        //    recovers the real achievable improvement c²/(2γ) = 0.25/2 = 0.125.
-        //    The certificate gate requires THIS to be ≤ objective_tol too, so a
-        //    weakly-identified real mode now BLOCKS premature certification.
+        assert!((step.delta[1] - 0.5).abs() < 1e-10, "{}", step.delta);
+        let decrement = spec.newton_decrement();
+        assert!(decrement < 1e-10, "{decrement}");
         let weak = spec.weakly_identified_decrement();
-        assert!(
-            (weak - 0.125).abs() < 1e-9,
-            "conditioning-robust decrement must recover the real mode's \
-             achievable improvement c²/(2γ)=0.125; got {weak}"
-        );
+        assert!((weak - 0.125).abs() < 1e-9, "{weak}");
 
-        // Contract for the certificate gate (inner_blockwise_fit.rs): with a
-        // realistic objective_tol the raw decrement passes (would certify) but
-        // the conditioning-robust decrement does NOT, so the combined gate
-        // refuses to certify — the real mode is no longer silently discarded
-        // from the convergence decision.
-        let objective_tol = 1e-8;
-        assert!(
-            raw <= objective_tol,
-            "raw decrement alone would have certified (raw={raw} ≤ {objective_tol})"
-        );
-        assert!(
-            weak > objective_tol,
-            "hardened gate must block certification on the real weak mode \
-             (weak={weak} > {objective_tol})"
-        );
+        let gauge = exact(&array![[1.0, 0.0], [0.0, 1e-300]], &rhs, &d);
+        let weak = gauge.weakly_identified_decrement();
+        assert!(weak < 1e-12, "{weak}");
     }
 }

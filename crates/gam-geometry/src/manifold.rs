@@ -985,224 +985,78 @@ pub(crate) fn matrix_det(a: &Array2<f64>) -> f64 {
 }
 
 #[cfg(test)]
-mod matrix_log_tests {
-    use super::{matrix_exp, orthonormal_completion, skew_log_orthogonal};
-    use ndarray::Array2;
+mod matrix_tests {
+    use super::{
+        GeometryError, matrix_exp, orthonormal_completion, skew_log_orthogonal, symmetric_eigen,
+    };
+    use ndarray::{Array2, arr1, array, s};
 
-    /// `exp(skew_log_orthogonal(V)) = V` for a block-diagonal rotation built
-    /// from two planes — including one with angle θ > π/2, which an
-    /// `arcsin`-only scheme (no `cos θ` disambiguation) would get wrong.
+    /// One plane turns by more than `π/2`, where the sine alone gives another angle.
     #[test]
     fn log_then_exp_recovers_rotation() {
-        // 5×5 orthogonal: rotation by 2.3 rad in (0,1), by 0.4 rad in (2,3),
-        // identity on axis 4.
-        let mut v = Array2::<f64>::zeros((5, 5));
-        let (c0, s0) = (2.3_f64.cos(), 2.3_f64.sin());
-        let (c1, s1) = (0.4_f64.cos(), 0.4_f64.sin());
-        v[[0, 0]] = c0;
-        v[[0, 1]] = -s0;
-        v[[1, 0]] = s0;
-        v[[1, 1]] = c0;
-        v[[2, 2]] = c1;
-        v[[2, 3]] = -s1;
-        v[[3, 2]] = s1;
-        v[[3, 3]] = c1;
-        v[[4, 4]] = 1.0;
-        let s = skew_log_orthogonal(&v).expect("log of rotation");
-        // S must be skew.
-        for i in 0..5 {
-            for j in 0..5 {
-                assert!(
-                    (s[[i, j]] + s[[j, i]]).abs() < 1e-12,
-                    "log not skew at ({i},{j})"
-                );
-            }
+        let mut v = Array2::<f64>::eye(5);
+        for (at, angle) in [(0, 2.3_f64), (2, 0.4)] {
+            v[[at, at]] = angle.cos();
+            v[[at, at + 1]] = -angle.sin();
+            v[[at + 1, at]] = angle.sin();
+            v[[at + 1, at + 1]] = angle.cos();
         }
-        let back = matrix_exp(&s).expect("exp of skew");
-        let mut worst = 0.0_f64;
-        for i in 0..5 {
-            for j in 0..5 {
-                worst = worst.max((back[[i, j]] - v[[i, j]]).abs());
-            }
-        }
-        assert!(worst < 1e-10, "exp∘log != id for rotation: {worst:.3e}");
+        let log = skew_log_orthogonal(&v).expect("log of rotation");
+        assert!((&log + &log.t()).iter().all(|gap| gap.abs() < 1e-12), "not skew: {log}");
+        let back = matrix_exp(&log).expect("exp of skew");
+        assert!((&back - &v).iter().all(|gap| gap.abs() < 1e-10), "{back} is not {v}");
     }
 
-    /// A rotation by exactly π (eigenvalue −1) is the cut locus: the logarithm
-    /// is not single-valued and must be refused, not silently dropped.
+    /// Half a turn is the cut locus: it has two logarithms.
     #[test]
     fn log_refuses_pi_rotation() {
-        // Rotation by π in the (0,1) plane: diag block [[-1,0],[0,-1]].
-        let mut v = Array2::<f64>::zeros((3, 3));
-        v[[0, 0]] = -1.0;
-        v[[1, 1]] = -1.0;
-        v[[2, 2]] = 1.0;
-        assert!(
-            skew_log_orthogonal(&v).is_err(),
-            "π rotation must be refused as the cut locus"
-        );
+        let half_turn = Array2::from_diag(&array![-1.0_f64, -1.0, 1.0]);
+        assert!(skew_log_orthogonal(&half_turn).is_err());
     }
 
-    /// Completing an `m×p` orthonormal block must yield an `SO(m)` matrix whose
-    /// first `p` columns are the input, and a square (`p==m`) input must be
-    /// returned untouched (never sign-flipped).
+    /// The given columns stay as they are, in a square block with determinant −1 too.
     #[test]
     fn completion_is_orthogonal_and_preserves_input() {
-        // 4×2 orthonormal block.
-        let mut cols = Array2::<f64>::zeros((4, 2));
-        cols[[0, 0]] = 1.0;
-        cols[[1, 1]] = 1.0;
-        let full = orthonormal_completion(&cols);
+        let columns = array![[1.0_f64, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]];
+        let full = orthonormal_completion(&columns);
         let gram = full.t().dot(&full);
-        for i in 0..4 {
-            for j in 0..4 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!((gram[[i, j]] - want).abs() < 1e-12, "not orthogonal");
-            }
-        }
-        for j in 0..2 {
-            for i in 0..4 {
-                assert!(
-                    (full[[i, j]] - cols[[i, j]]).abs() < 1e-14,
-                    "input column changed"
-                );
-            }
-        }
-        // Square input with det −1 must be returned verbatim (no flip).
-        let mut sq = Array2::<f64>::zeros((2, 2));
-        sq[[0, 0]] = 1.0;
-        sq[[1, 1]] = -1.0; // det = −1
-        let out = orthonormal_completion(&sq);
-        assert!(
-            (out[[1, 1]] + 1.0).abs() < 1e-14,
-            "square input was modified"
-        );
+        assert!((&gram - &Array2::<f64>::eye(4)).iter().all(|gap| gap.abs() < 1e-12));
+        assert!((&full.slice(s![.., ..2]) - &columns).iter().all(|gap| gap.abs() < 1e-14));
+        let mirror = array![[1.0_f64, 0.0], [0.0, -1.0]];
+        assert!((&orthonormal_completion(&mirror) - &mirror).iter().all(|gap| gap.abs() < 1e-14));
     }
-}
 
-#[cfg(test)]
-mod jacobi_tests {
-    use super::{GeometryError, symmetric_eigen};
-    use ndarray::Array2;
-
-    /// A large-norm SPD matrix has off-diagonal residuals after
-    /// diagonalization that scale with `||A||_F`, so they sit far above the
-    /// old *absolute* `1e-13` cutoff even when the decomposition is, in fact,
-    /// fully converged. The relative threshold (`1e-13 * ||A||_F`) recognizes
-    /// convergence here and returns the correct spectrum instead of grinding
-    /// through `max_iter` sweeps and silently returning a partial diagonal.
+    /// Convergence is judged against the size of the matrix, and equal eigenvalues still have
+    /// orthonormal vectors.
     #[test]
-    fn symmetric_eigen_converges_on_large_norm_spd() {
-        // Q diag(1e8, 2e8, 3e8) Qᵀ for an orthogonal Q built from a planar
-        // rotation in the (0,1) plane; eigenvalues are huge so the matrix
-        // norm is ~1e8 and any absolute 1e-13 off-diagonal test is hopeless.
-        let theta = 0.7_f64;
-        let (c, s) = (theta.cos(), theta.sin());
-        let mut q = Array2::<f64>::eye(3);
-        q[[0, 0]] = c;
-        q[[0, 1]] = -s;
-        q[[1, 0]] = s;
-        q[[1, 1]] = c;
-        let lambda = [1.0e8_f64, 2.0e8, 3.0e8];
-        let mut diag = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            diag[[i, i]] = lambda[i];
-        }
-        let a = q.dot(&diag).dot(&q.t());
-
-        let (evals, evecs) = symmetric_eigen(&a).expect("large-norm SPD must converge");
-        let mut sorted: Vec<f64> = evals.to_vec();
-        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        // Bound source: `JACOBI_REL_TOL = 1.0e-13`, the solver's OWN convergence
-        // gate (largest off-diagonal ≤ 1e-13·‖A‖_F), relaxed 10× to 1e-12
-        // relative for the eigenvalue roundoff floor ε·‖A‖ ≈ 8e-8 absolute here
-        // (≈ 8e-16 relative). The old `1.0e-6 * want` was ±100..±300 ABSOLUTE,
-        // six orders above the gate, so it could not make the distinction this
-        // test's doc comment claims to make: real convergence versus grinding
-        // through `max_iter` and silently returning a partial diagonal.
-        for (got, want) in sorted.iter().zip(lambda.iter()) {
-            assert!(
-                (got - want).abs() <= 1.0e-12 * want,
-                "eigenvalue mismatch: got {got}, want {want}"
-            );
-        }
-        // V diag(evals) Vᵀ must reconstruct A (relative to its scale).
-        let mut diag_e = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            diag_e[[i, i]] = evals[i];
-        }
-        let recon = evecs.dot(&diag_e).dot(&evecs.t());
-        // Bound source: as above -- 10× the solver's own
-        // `JACOBI_REL_TOL = 1.0e-13`, times the matrix scale 3.0e8. The realized
-        // reconstruction error is the orthogonal-similarity roundoff
-        // ε·‖A‖ ≈ 1e-7 absolute, so 1e-12·3e8 = 3e-4 keeps ~3 orders of
-        // headroom. The old `1.0e-6 * 3.0e8` was ±300 ABSOLUTE on entries of
-        // size ~2e8: a 1.5e-6 relative check dressed up as a precision test.
-        for i in 0..3 {
-            for j in 0..3 {
-                assert!(
-                    (recon[[i, j]] - a[[i, j]]).abs() <= 1.0e-12 * 3.0e8,
-                    "reconstruction mismatch at ({i},{j})"
-                );
+    fn symmetric_eigen_recovers_large_and_repeated_eigenvalues() {
+        for (spectrum, other, angle) in [([1.0e8, 2.0e8, 3.0e8], 1, 0.7_f64), ([0.2, 1.0, 1.0], 2, 0.4)] {
+            let mut q = Array2::<f64>::eye(3);
+            q[[0, 0]] = angle.cos();
+            q[[0, other]] = -angle.sin();
+            q[[other, 0]] = angle.sin();
+            q[[other, other]] = angle.cos();
+            let a = (&q * &arr1(&spectrum)).dot(&q.t());
+            let (values, vectors) = symmetric_eigen(&a).expect("eigenvalues");
+            let mut sorted = values.to_vec();
+            sorted.sort_by(f64::total_cmp);
+            for (got, want) in sorted.iter().zip(&spectrum) {
+                assert!((got - want).abs() <= 1.0e-12 * want, "{got} is not {want}");
             }
+            let back = (&vectors * &values).dot(&vectors.t());
+            let bound = 1.0e-12 * spectrum[2];
+            assert!((&back - &a).iter().all(|gap| gap.abs() <= bound), "{back} is not {a}");
+            let gram = vectors.t().dot(&vectors);
+            assert!((&gram - &Array2::<f64>::eye(3)).iter().all(|gap| gap.abs() <= 1.0e-12));
         }
     }
 
-    /// A clustered/degenerate spectrum (two coincident eigenvalues) must still
-    /// converge and reproduce the multiplicity. This guards against the
-    /// relative threshold being so tight that ordinary near-degenerate SPD
-    /// inputs trip the new non-convergence error.
-    #[test]
-    fn symmetric_eigen_handles_clustered_spectrum() {
-        // diag(5, 5, 1) rotated in the (0,2) plane; the degenerate pair stays
-        // degenerate under rotation.
-        let theta = 0.4_f64;
-        let (c, s) = (theta.cos(), theta.sin());
-        let mut q = Array2::<f64>::eye(3);
-        q[[0, 0]] = c;
-        q[[0, 2]] = -s;
-        q[[2, 0]] = s;
-        q[[2, 2]] = c;
-        let lambda = [5.0_f64, 5.0, 1.0];
-        let mut diag = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            diag[[i, i]] = lambda[i];
-        }
-        let a = q.dot(&diag).dot(&q.t());
-
-        let (evals, evecs) = symmetric_eigen(&a).expect("clustered SPD must converge");
-        let mut sorted: Vec<f64> = evals.to_vec();
-        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        assert!((sorted[0] - 1.0).abs() <= 1.0e-12);
-        assert!((sorted[1] - 5.0).abs() <= 1.0e-12);
-        assert!((sorted[2] - 5.0).abs() <= 1.0e-12);
-        // Eigenvectors must remain orthonormal even across the degenerate pair.
-        let gram = evecs.t().dot(&evecs);
-        for i in 0..3 {
-            for j in 0..3 {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-12,
-                    "eigenvectors not orthonormal at ({i},{j})"
-                );
-            }
-        }
-    }
-
-    /// Non-convergence must now surface as `GeometryError::Singular` instead
-    /// of a silently-returned partial diagonal. A symmetric input carrying a
-    /// non-finite off-diagonal can never drive the largest off-diagonal
-    /// magnitude below `1e-13 * ||A||_F` (the norm itself is non-finite), so
-    /// the sweep exhausts `max_iter` and the solver must error rather than
-    /// hand back the un-diagonalized matrix's diagonal.
+    /// A matrix that cannot be diagonalized is an error, not the diagonal it stopped at.
     #[test]
     fn jacobi_errors_on_non_convergence() {
         let mut a = Array2::<f64>::eye(3);
         a[[0, 1]] = f64::NAN;
         a[[1, 0]] = f64::NAN;
-        match symmetric_eigen(&a) {
-            Err(GeometryError::Singular(_)) => {}
-            other => panic!("expected Singular non-convergence error, got {other:?}"),
-        }
+        assert!(matches!(symmetric_eigen(&a), Err(GeometryError::Singular(_))));
     }
 }

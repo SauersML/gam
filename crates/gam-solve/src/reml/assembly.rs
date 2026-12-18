@@ -9,7 +9,7 @@
 
 use super::reml_outer_engine::{
     ConeNormalizerTerm, ContractedPsiSecondOrderFn, DispersionHandling,
-    EvalMode, FixedDriftDerivFn, GaussianDerivatives, HessianDerivativeProvider,
+    EvalMode, FixedDriftDerivFn, FreeCurvature, GaussianDerivatives, HessianDerivativeProvider,
     HessianFactorization, HyperCoord, HyperCoordPairFn, HyperCoordPairResult, InnerSolution,
     PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
     RemlLamlResult, SharedFixedDriftDerivFn, factor_joint_hessian, factor_penalized_curvature,
@@ -64,6 +64,8 @@ pub struct InnerAssembly<'dp> {
     pub rho_prior: gam_problem::RhoPrior,
     pub hessian_logdet_correction: f64,
     pub penalty_subspace_trace: Option<Arc<PenaltySubspaceTrace>>,
+    /// See [`InnerSolution::free_curvature`].
+    pub free_curvature: Option<Arc<FreeCurvature>>,
 
     // === Optional decorations (sensible defaults when None/zero) ===
     pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
@@ -119,6 +121,7 @@ impl<'dp> InnerAssembly<'dp> {
             rho_prior: gam_problem::RhoPrior::Flat,
             hessian_logdet_correction: 0.0,
             penalty_subspace_trace: None,
+            free_curvature: None,
             deriv_provider: None,
             firth: None,
             nullspace_dim: None,
@@ -317,6 +320,7 @@ impl<'dp> InnerAssembly<'dp> {
             rho_prior: self.rho_prior,
             hessian_logdet_correction: self.hessian_logdet_correction,
             penalty_subspace_trace: self.penalty_subspace_trace,
+            free_curvature: self.free_curvature,
             deriv_provider: self.deriv_provider.unwrap_or_else(|| Box::new(GaussianDerivatives)),
             firth: self.firth,
             nullspace_dim: self.nullspace_dim.unwrap_or(plain.nullspace_dim),
