@@ -5,6 +5,7 @@
 
 use super::*;
 use gam_solve::estimate::reml::reml_outer_engine::formed_second_derivative_corrections_applied;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::sync::PoisonError;
 
 /// `D_βH[δ]` along one direction.
@@ -207,6 +208,36 @@ fn as_columns<'v>(
 }
 
 impl JointDerivProvider {
+    /// `D_βH[δ]` of each direction: one pass over the rows for several, where the family has one.
+    fn along(
+        &self,
+        directions: &[Array1<f64>],
+    ) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> {
+        match self.compute_dh_many.as_ref() {
+            Some(many) if directions.len() > 1 => many(directions),
+            _ => directions
+                .par_iter()
+                .map(|direction| {
+                    gam_problem::with_nested_parallel(|| (self.compute_dh)(direction))
+                })
+                .collect(),
+        }
+    }
+
+    /// `D²_βH[u, v]` of each pair, by the rule of [`Self::along`].
+    fn along_pairs(
+        &self,
+        pairs: &[(Array1<f64>, Array1<f64>)],
+    ) -> Result<Vec<Option<DriftDerivResult>>, CustomFamilyError> {
+        match self.compute_d2h_many.as_ref() {
+            Some(many) if pairs.len() > 1 => many(pairs),
+            _ => pairs
+                .par_iter()
+                .map(|(u, v)| gam_problem::with_nested_parallel(|| (self.compute_d2h)(u, v)))
+                .collect(),
+        }
+    }
+
     /// The corrections `D_βH[u_kl] + D²_βH[v_l, v_k]` of
     /// [`HessianDerivativeProvider::hessian_second_derivative_correction_result`],
     /// each applied to every load `x`, from `1 + K` drifts per load instead of two per triple
@@ -245,22 +276,9 @@ impl JointDerivProvider {
             let Some(drift_at_x) = (self.compute_dh)(&x)? else {
                 return Ok(None);
             };
-            let second_drifts: Vec<Option<DriftDerivResult>> = match self.compute_d2h_many.as_ref() {
-                Some(many) => {
-                    let pairs: Vec<(Array1<f64>, Array1<f64>)> =
-                        firsts.iter().map(|(v_k, _)| (x.clone(), (*v_k).clone())).collect();
-                    many(&pairs)?
-                }
-                None => {
-                    use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-                    firsts
-                        .par_iter()
-                        .map(|(v_k, _)| {
-                            gam_problem::with_nested_parallel(|| (self.compute_d2h)(&x, v_k))
-                        })
-                        .collect::<Result<_, CustomFamilyError>>()?
-                }
-            };
+            let pairs: Vec<(Array1<f64>, Array1<f64>)> =
+                firsts.iter().map(|(v_k, _)| (x.clone(), (*v_k).clone())).collect();
+            let second_drifts = self.along_pairs(&pairs)?;
             if second_drifts.len() != firsts.len() {
                 return Err(CustomFamilyError::trial_point(format!(
                     "second-derivative drifts: {} returned for {} directions",
@@ -317,14 +335,7 @@ impl HessianDerivativeProvider for JointDerivProvider {
         v_ks: &[Array1<f64>],
     ) -> Result<Vec<Option<DriftDerivResult>>, String> {
         let neg_vs: Vec<Array1<f64>> = v_ks.iter().map(|v_k| -v_k).collect();
-        if let Some(compute_dh_many) = self.compute_dh_many.as_ref() {
-            compute_dh_many(&neg_vs).map_err(|error| error.to_string())
-        } else {
-            neg_vs
-                .iter()
-                .map(|neg_v| (self.compute_dh)(neg_v).map_err(|error| error.to_string()))
-                .collect()
-        }
+        self.along(&neg_vs).map_err(|error| error.to_string())
     }
 
     fn has_batched_hessian_derivative_corrections(&self) -> bool {
@@ -365,37 +376,22 @@ impl HessianDerivativeProvider for JointDerivProvider {
         &self,
         triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)],
     ) -> Result<Vec<Option<DriftDerivResult>>, String> {
-        if let Some(compute_d2h_many) = self.compute_d2h_many.as_ref() {
-            let u_kls: Vec<Array1<f64>> = triples.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
-            let term1s = self.hessian_derivative_corrections_result(
-                &u_kls.iter().map(|u| -u).collect::<Vec<_>>(),
-            )?;
-            let pairs: Vec<(Array1<f64>, Array1<f64>)> =
-                triples.iter().map(|(v_k, v_l, _)| (-v_l, -v_k)).collect();
-            let term2s = compute_d2h_many(&pairs).map_err(|error| error.to_string())?;
-            triples
-                .iter()
-                .enumerate()
-                .map(|(idx, (_, _, u_kl))| match (&term1s[idx], &term2s[idx]) {
-                    (Some(t1), Some(t2)) => {
-                        let op = CompositeHyperOperator {
-                            dense: None,
-                            operators: vec![t1.clone().into_operator(), t2.clone().into_operator()],
-                            dim_hint: u_kl.len(),
-                        };
-                        Ok(Some(DriftDerivResult::Operator(Arc::new(op))))
-                    }
-                    _ => Ok(None),
-                })
-                .collect()
-        } else {
-            triples
-                .iter()
-                .map(|(v_k, v_l, u_kl)| {
-                    self.hessian_second_derivative_correction_result(v_k, v_l, u_kl)
-                })
-                .collect()
-        }
+        let seconds: Vec<_> = triples.iter().map(|(_, _, u_kl)| u_kl.clone()).collect();
+        let pairs: Vec<_> = triples.iter().map(|(v_k, v_l, _)| (-v_l, -v_k)).collect();
+        let along_seconds = self.along(&seconds).map_err(|error| error.to_string())?;
+        let along_pairs = self.along_pairs(&pairs).map_err(|error| error.to_string())?;
+        Ok(along_seconds
+            .into_iter()
+            .zip(along_pairs)
+            .zip(&seconds)
+            .map(|((first, second), u_kl)| {
+                Some(DriftDerivResult::Operator(Arc::new(CompositeHyperOperator {
+                    dense: None,
+                    operators: vec![first?.into_operator(), second?.into_operator()],
+                    dim_hint: u_kl.len(),
+                })))
+            })
+            .collect())
     }
 
     fn has_batched_hessian_second_derivative_corrections(&self) -> bool {
@@ -561,7 +557,7 @@ impl HessianDerivativeProvider for JeffreysAwareJointDerivatives<'_> {
     }
 
     fn has_batched_hessian_derivative_corrections(&self) -> bool {
-        self.inner.has_batched_hessian_derivative_corrections()
+        true
     }
 
     fn hessian_second_derivative_correction(
