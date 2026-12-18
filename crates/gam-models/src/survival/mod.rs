@@ -13,6 +13,7 @@
 
 pub mod base;
 pub mod construction;
+pub(crate) mod hazard_row;
 pub mod latent;
 pub mod location_scale;
 pub mod lognormal_kernel;

@@ -2,16 +2,21 @@ use crate::custom_family::{
     BlockWorkingSet, CustomFamily, FamilyEvaluation, ParameterBlockState,
     projected_linear_constraint_stationarity_vector,
 };
+use super::hazard_row::{ENTRY, EXIT, HazardRow, SLOPE};
+use crate::gamlss::SharedDesign;
+use crate::gamlss::channel_rows::{Channels, RowLoss};
+use crate::gamlss::likelihood_rows::{PointDerivatives, PointRows};
 use crate::model_types::EstimationError;
 use gam_linalg::faer_ndarray::{fast_atv, fast_av, fast_av_into, fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::matrix::SymmetricMatrix;
-use gam_problem::{Coefficients, LinearPredictor};
+use gam_problem::{Coefficients, HyperOperator, LinearPredictor};
 use gam_row_macros::row_atom;
 use gam_solve::pirls::{
     ConstraintSet, LinearInequalityConstraints, WorkingModel as PirlsWorkingModel, WorkingState,
     array1_l2_norm,
 };
 use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use smallvec::smallvec;
 use std::ops::Range;
 use std::sync::Arc;
 use thiserror::Error;
@@ -1181,9 +1186,9 @@ pub fn cause_count_from_event_codes(
 /// the derivative.
 #[derive(Debug, Clone)]
 struct SurvivalDesign {
-    time_entry: Array2<f64>,
-    time_exit: Array2<f64>,
-    time_derivative: Array2<f64>,
+    time_entry: Arc<Array2<f64>>,
+    time_exit: Arc<Array2<f64>>,
+    time_derivative: Arc<Array2<f64>>,
     covariates: Arc<Array2<f64>>,
 }
 
@@ -1211,45 +1216,11 @@ impl SurvivalDesign {
     }
 }
 
-/// Pre-allocated workspace buffers for `update_state` to avoid per-iteration allocations.
-#[derive(Debug, Clone)]
-struct SurvivalWorkspace {
-    w_event: Array1<f64>,
-    w_event_inv_deriv: Array1<f64>,
-    w_event_outer: Array1<f64>,
-    w_hess_exit: Array1<f64>,
-    w_hess_entry: Array1<f64>,
-}
-
-impl SurvivalWorkspace {
-    fn new(n: usize) -> Self {
-        Self {
-            w_event: Array1::zeros(n),
-            w_event_inv_deriv: Array1::zeros(n),
-            w_event_outer: Array1::zeros(n),
-            w_hess_exit: Array1::zeros(n),
-            w_hess_entry: Array1::zeros(n),
-        }
-    }
-
-    fn reset(&mut self, n: usize) {
-        if self.w_event.len() != n {
-            *self = Self::new(n);
-        } else {
-            self.w_event.fill(0.0);
-            self.w_event_inv_deriv.fill(0.0);
-            self.w_event_outer.fill(0.0);
-            self.w_hess_exit.fill(0.0);
-            self.w_hess_entry.fill(0.0);
-        }
-    }
-}
-
 /// Buffers of [`WorkingModelSurvival::log_posterior_and_gradient`]. Each thread
 /// that evaluates the posterior owns one.
 #[derive(Debug)]
 pub struct SurvivalPosteriorWorkspace {
-    rows: SurvivalWorkspace,
+    rows: Vec<HazardRow>,
     covariate_predictor: Array1<f64>,
     eta_entry: Array1<f64>,
     eta_exit: Array1<f64>,
@@ -1343,7 +1314,7 @@ pub struct OffsetChannelCurvatures {
     pub rows: Vec<[[f64; 3]; 3]>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkingModelSurvival {
     age_entry: Array1<f64>,
     age_exit: Array1<f64>,
@@ -1360,33 +1331,6 @@ pub struct WorkingModelSurvival {
     /// `κ` of the term `½κ(Σθ − 1)²` over the structural time coefficients, for
     /// a model made by [`Self::with_rise_held`].
     rise_stiffness: Option<f64>,
-    workspace: std::sync::Mutex<SurvivalWorkspace>,
-}
-
-impl Clone for WorkingModelSurvival {
-    fn clone(&self) -> Self {
-        let workspace = self
-            .workspace
-            .lock()
-            .expect("survival workspace mutex was not poisoned by a panicking holder")
-            .clone();
-        Self {
-            age_entry: self.age_entry.clone(),
-            age_exit: self.age_exit.clone(),
-            entry_at_origin: self.entry_at_origin.clone(),
-            event_target: self.event_target.clone(),
-            sampleweight: self.sampleweight.clone(),
-            design: self.design.clone(),
-            offset_eta_entry: self.offset_eta_entry.clone(),
-            offset_eta_exit: self.offset_eta_exit.clone(),
-            offset_derivative_exit: self.offset_derivative_exit.clone(),
-            penalties: self.penalties.clone(),
-            structurally_monotonic: self.structurally_monotonic,
-            structural_time_columns: self.structural_time_columns,
-            rise_stiffness: self.rise_stiffness,
-            workspace: std::sync::Mutex::new(workspace),
-        }
-    }
 }
 
 impl WorkingModelSurvival {
@@ -1458,34 +1402,33 @@ impl WorkingModelSurvival {
         covariates.fill(0.0);
     }
 
-    fn derivative_xt_diag_x(&self, weights: &Array1<f64>) -> Array2<f64> {
-        let p = self.coefficient_dim();
-        let p_time = self.design.time_derivative.ncols();
-        let mut out = Array2::<f64>::zeros((p, p));
-        out.slice_mut(ndarray::s![..p_time, ..p_time])
-            .assign(&fast_xt_diag_x(&self.design.time_derivative, weights));
-        out
+    /// The loss of `rows` in the coefficients. The covariates move the hazard at entry and at exit.
+    fn loss(&self, rows: Vec<HazardRow>) -> PointRows<3, HazardRow> {
+        let SurvivalDesign { time_entry, time_exit, time_derivative, covariates } = &self.design;
+        let shared = |design: &Arc<Array2<f64>>| SharedDesign::new(Arc::clone(design));
+        let channels = Channels::moving([
+            (0, shared(time_exit), smallvec![EXIT]),
+            (0, shared(time_entry), smallvec![ENTRY]),
+            (0, shared(time_derivative), smallvec![SLOPE]),
+            (time_exit.ncols(), shared(covariates), smallvec![EXIT, ENTRY]),
+        ]);
+        PointRows { channels, rows }
     }
 
-    /// The Hessian of the interval terms, `X_exitᵀ diag(w_exit) X_exit − X_entryᵀ diag(w_entry) X_entry`,
-    /// from the products of the design's blocks.
-    fn interval_hessian_blas(&self, w_exit: &Array1<f64>, w_entry: &Array1<f64>) -> Array2<f64> {
-        let SurvivalDesign { time_entry, time_exit, covariates, .. } = &self.design;
-        let p = self.coefficient_dim();
-        let p_time = time_exit.ncols();
-        let mut h = Array2::<f64>::zeros((p, p));
-        let mut time_block = fast_xt_diag_x(time_exit, w_exit);
-        time_block -= &fast_xt_diag_x(time_entry, w_entry);
-        h.slice_mut(ndarray::s![..p_time, ..p_time]).assign(&time_block);
-        if covariates.ncols() > 0 {
-            let mut cross = fast_xt_diag_y(time_exit, w_exit, &**covariates);
-            cross -= &fast_xt_diag_y(time_entry, w_entry, &**covariates);
-            h.slice_mut(ndarray::s![..p_time, p_time..]).assign(&cross);
-            h.slice_mut(ndarray::s![p_time.., ..p_time]).assign(&cross.t());
-            let covariate_block = fast_xt_diag_x(&**covariates, &(w_exit - w_entry));
-            h.slice_mut(ndarray::s![p_time.., p_time..]).assign(&covariate_block);
+    /// The loss at `beta`, the size of its pieces, the predictor at exit and the rows.
+    fn rows_at(
+        &self,
+        beta: &Array1<f64>,
+    ) -> Result<(f64, f64, Array1<f64>, Vec<HazardRow>), EstimationError> {
+        if beta.len() != self.coefficient_dim() {
+            crate::bail_invalid_estim!("survival beta dimension mismatch");
         }
-        h
+        let (eta_entry, eta_exit, derivative) = self.row_predictors(beta);
+        let bands = self.predictor_bands(beta);
+        let mut rows = Vec::new();
+        let (nll, magnitude) =
+            self.accumulate_rows(&eta_entry, &eta_exit, &derivative, &bands, &mut rows)?;
+        Ok((nll, magnitude, eta_exit, rows))
     }
 
     /// The structural derivative `dη/dt` against its own rounding band, for a
@@ -1696,7 +1639,6 @@ impl WorkingModelSurvival {
         offset_derivative_exit: Array1<f64>,
         penalties: PenaltyBlocks,
     ) -> Self {
-        let n = age_entry.len();
         Self {
             age_entry: age_entry.to_owned(),
             age_exit: age_exit.to_owned(),
@@ -1711,7 +1653,6 @@ impl WorkingModelSurvival {
             structurally_monotonic: false,
             structural_time_columns: 0,
             rise_stiffness: None,
-            workspace: std::sync::Mutex::new(SurvivalWorkspace::new(n)),
         }
     }
 
@@ -1757,9 +1698,9 @@ impl WorkingModelSurvival {
             inputs.event_target,
             inputs.sampleweight,
             SurvivalDesign {
-                time_entry: inputs.time_entry,
-                time_exit: inputs.time_exit,
-                time_derivative: inputs.time_derivative,
+                time_entry: Arc::new(inputs.time_entry),
+                time_exit: Arc::new(inputs.time_exit),
+                time_derivative: Arc::new(inputs.time_derivative),
                 covariates: inputs.covariates,
             },
             offset_eta_entry,
@@ -1925,7 +1866,8 @@ impl WorkingModelSurvival {
         let columns = self.structural_time_columns;
         let SurvivalDesign { time_entry, time_exit, time_derivative, .. } = &mut held.design;
         for design in [time_entry, time_exit, time_derivative] {
-            design.slice_mut(ndarray::s![.., ..columns]).mapv_inplace(|value| value * rise);
+            let mut time = Arc::make_mut(design).slice_mut(ndarray::s![.., ..columns]);
+            time.mapv_inplace(|value| value * rise);
         }
         for block in &mut held.penalties.blocks {
             let shared = columns.saturating_sub(block.range.start).min(block.range.len());
@@ -2059,7 +2001,7 @@ impl WorkingModelSurvival {
         let p = self.coefficient_dim();
         let p_time = time_exit.ncols();
         let mut gram = Array2::<f64>::zeros((p, p));
-        gram.slice_mut(ndarray::s![..p_time, ..p_time]).assign(&time_exit.t().dot(time_exit));
+        gram.slice_mut(ndarray::s![..p_time, ..p_time]).assign(&time_exit.t().dot(&**time_exit));
         let cross = time_exit.t().dot(&**covariates);
         gram.slice_mut(ndarray::s![..p_time, p_time..]).assign(&cross);
         gram.slice_mut(ndarray::s![p_time.., ..p_time]).assign(&cross.t());
@@ -2080,28 +2022,21 @@ impl WorkingModelSurvival {
 
     /// The unpenalized NLL at one set of row predictors, and the absolute sum of
     /// its pieces before they cancel: the `w·exp(η)` cumulative-hazard pieces and
-    /// each event row's log terms. The per-row weights of the score and of the
-    /// curvature are left in `rows`. A row whose hazard or cumulative hazard is
-    /// not one of a survival function is refused.
+    /// each event row's log terms. `rows` is overwritten. A row whose hazard or
+    /// cumulative hazard is not one of a survival function is refused.
     fn accumulate_rows(
         &self,
         eta_entry: &Array1<f64>,
         eta_exit: &Array1<f64>,
         derivative_raw: &Array1<f64>,
         bands: &PredictorBands,
-        rows: &mut SurvivalWorkspace,
+        rows: &mut Vec<HazardRow>,
     ) -> Result<(f64, f64), EstimationError> {
         let n = self.nrows();
         let mut nll = 0.0;
         let mut nll_magnitude = 0.0_f64;
-        rows.reset(n);
-        let SurvivalWorkspace {
-            w_event,
-            w_event_inv_deriv,
-            w_event_outer,
-            w_hess_exit,
-            w_hess_entry,
-        } = rows;
+        rows.clear();
+        rows.resize(n, HazardRow::default());
         for i in 0..n {
             let w = self.sampleweight[i];
             if w <= 0.0 {
@@ -2173,9 +2108,6 @@ impl WorkingModelSurvival {
             }
             nll += w * interval;
 
-            // Per-observation weights for BLAS phase.
-            // scaled_exp_component(interval_scale, h_e_scaled * x[r]) = exp(interval_scale) * h_e_scaled * x[r]
-            // so the Hessian weight is w * exp(interval_scale) * h_e_scaled = w * exp(eta_exit).
             let w_exit_i = w * eta_exit[i].exp();
             let w_entry_i = if has_entry_interval {
                 w * eta_entry[i].exp()
@@ -2187,20 +2119,18 @@ impl WorkingModelSurvival {
                     "survival interval term exceeds f64 range at row {i} (w*exp(eta_exit)={w_exit_i:.3e})"
                 );
             }
-            w_hess_exit[i] = w_exit_i;
-            w_hess_entry[i] = w_entry_i;
+            rows[i].exit = w_exit_i;
+            rows[i].entry = w_entry_i;
             nll_magnitude += w_exit_i + w_entry_i;
 
             if d > 0.0 {
                 // `deriv_slope` is the derivative of the structural clamp: on
                 // the floored branch the NLL's `ln(deriv)` term is locally
                 // constant in β, so its score and curvature channels vanish.
-                let inv_deriv = deriv_slope / deriv;
+                rows[i].event = w;
+                rows[i].per_slope = deriv_slope / deriv;
                 nll += -w * (eta_exit[i] + deriv.ln());
                 nll_magnitude += w * (eta_exit[i].abs() + deriv.ln().abs());
-                w_event[i] = w;
-                w_event_inv_deriv[i] = w * inv_deriv;
-                w_event_outer[i] = w * inv_deriv * inv_deriv;
             }
         }
         Ok((nll, nll_magnitude))
@@ -2218,7 +2148,7 @@ impl WorkingModelSurvival {
         time.assign(&self.design.time_exit.t().dot(&events));
         covariates.assign(&self.design.covariates.t().dot(&events));
         SurvivalPosteriorWorkspace {
-            rows: SurvivalWorkspace::new(n),
+            rows: Vec::with_capacity(n),
             covariate_predictor: Array1::zeros(n),
             eta_entry: Array1::zeros(n),
             eta_exit: Array1::zeros(n),
@@ -2296,30 +2226,36 @@ impl WorkingModelSurvival {
         )?;
 
         // `log L = Σ δw·(η_exit + ln s) − G`, with `∂G/∂η_exit = w·e^{η_exit}` and
-        // `∂G/∂η_entry = −w·e^{η_entry}`.
+        // `∂G/∂η_entry = −w·e^{η_entry}`. The predictors are read no more, and their buffers take
+        // these derivatives.
         let SurvivalDesign { time_entry, time_exit, time_derivative, covariates } = &self.design;
         let SurvivalPosteriorWorkspace {
             rows,
             covariate_predictor: collected,
+            eta_exit: after,
+            eta_entry: before,
+            derivative: events,
             event_score,
             exposure,
             exposure_gradient,
             ..
         } = workspace;
-        collected.assign(&rows.w_hess_exit);
-        *collected -= &rows.w_hess_entry;
+        for (i, row) in rows.iter().enumerate() {
+            (after[i], before[i], events[i]) = (row.exit, row.entry, -row.slope_score());
+            collected[i] = row.exit - row.entry;
+        }
         *exposure = collected.sum();
         let (mut time, mut levels) =
             exposure_gradient.view_mut().split_at(Axis(0), time_exit.ncols());
-        time.assign(&fast_atv(time_exit, &rows.w_hess_exit));
-        time -= &fast_atv(time_entry, &rows.w_hess_entry);
+        time.assign(&fast_atv(time_exit, after));
+        time -= &fast_atv(time_entry, before);
         if covariates.ncols() > 0 {
             levels.assign(&fast_atv(covariates, collected));
         }
         gradient.assign(event_score);
         *gradient -= &*exposure_gradient;
         let mut time = gradient.slice_mut(ndarray::s![..time_exit.ncols()]);
-        time += &fast_atv(time_derivative, &rows.w_event_inv_deriv);
+        time += &fast_atv(time_derivative, events);
         let (penalty_energy, penalty_gradient) = self.penalty_energy_and_gradient(beta);
         *gradient -= &penalty_gradient;
         Ok(-nll - penalty_energy)
@@ -2339,11 +2275,6 @@ impl WorkingModelSurvival {
     }
 
     pub fn update_state(&self, beta: &Array1<f64>) -> Result<WorkingState, EstimationError> {
-        if beta.len() != self.coefficient_dim() {
-            crate::bail_invalid_estim!("survival beta dimension mismatch");
-        }
-
-        let n = self.nrows();
         let p = self.coefficient_dim();
 
         // Royston-Parmar contract used throughout the engine:
@@ -2371,31 +2302,8 @@ impl WorkingModelSurvival {
         // Total predictor = target offset + learned deviation.
         // This is the same architecture used for flexible binary links:
         // principled default, plus penalized wiggle/deviation.
-        let (eta_entry, eta_exit, derivative_raw) = self.row_predictors(beta);
-        let bands = self.predictor_bands(beta);
-        let mut workspace = self
-            .workspace
-            .lock()
-            .expect("survival workspace mutex was not poisoned by a panicking holder");
-        let (nll, nll_magnitude) = self.accumulate_rows(
-            &eta_entry,
-            &eta_exit,
-            &derivative_raw,
-            &bands,
-            &mut workspace,
-        )?;
-        let SurvivalWorkspace {
-            w_event,
-            w_event_inv_deriv,
-            w_event_outer,
-            w_hess_exit,
-            w_hess_entry,
-        } = &mut *workspace;
+        let (nll, nll_magnitude, eta_exit, rows) = self.rows_at(beta)?;
 
-        // Phase 2: BLAS-accelerated Hessian and gradient via faer.
-        //   H_interval = X_exit^T diag(w_exit) X_exit - X_entry^T diag(w_entry) X_entry
-        //   grad_interval = X_exit^T w_exit - X_entry^T w_entry
-        let mut h = self.interval_hessian_blas(w_hess_exit, w_hess_entry);
         // At large smoothing penalties the event-Jacobian score nearly cancels
         // the interval score. Compensated row accumulation keeps the final KKT
         // residual accurate enough for the outer LAML envelope check.
@@ -2411,26 +2319,17 @@ impl WorkingModelSurvival {
         let mut row_exit = vec![0.0_f64; p];
         let mut row_entry = vec![0.0_f64; p];
         let mut row_derivative = vec![0.0_f64; p];
-        for i in 0..n {
-            let w_interval_exit = w_hess_exit[i];
-            let w_interval_entry = w_hess_entry[i];
-            let w_event_exit = w_event[i];
-            let w_event_derivative = w_event_inv_deriv[i];
-            if w_interval_exit == 0.0
-                && w_interval_entry == 0.0
-                && w_event_exit == 0.0
-                && w_event_derivative == 0.0
-            {
+        for (i, row) in rows.iter().enumerate() {
+            if *row == HazardRow::default() {
                 continue;
             }
+            let per_slope = -row.slope_score();
             self.fill_exit_row(i, &mut row_exit);
             self.fill_entry_row(i, &mut row_entry);
             self.fill_derivative_row(i, &mut row_derivative);
             for j in 0..p {
-                let interval_part =
-                    w_interval_exit * row_exit[j] - w_interval_entry * row_entry[j];
-                let event_part =
-                    w_event_exit * row_exit[j] + w_event_derivative * row_derivative[j];
+                let interval_part = row.exit * row_exit[j] - row.entry * row_entry[j];
+                let event_part = row.event * row_exit[j] + per_slope * row_derivative[j];
                 interval_score[j] += interval_part;
                 event_score[j] += event_part;
                 let contribution = interval_part - event_part;
@@ -2445,7 +2344,7 @@ impl WorkingModelSurvival {
         }
         grad += &grad_comp;
 
-        h += &self.derivative_xt_diag_x(w_event_outer);
+        let mut h = self.loss(rows).hessian().map_err(EstimationError::InvalidInput)?;
 
         // The score's operands, for the scale-invariant convergence
         // certificate (||interval||_2 + ||event||_2 + ||S*beta||_2).
@@ -2491,66 +2390,16 @@ impl WorkingModelSurvival {
 
     /// The derivative of the unpenalized NLL Hessian in β: `D_β H[u]` along one
     /// direction, `D²_β H[u, v]` along two (#2912).
-    ///
-    /// On the Royston-Parmar row
-    /// `w·[exp(η1) − 1{has_entry}·exp(η0) − δ·(η1 + log s)]` the Hessian is
-    /// `exp(η1)·a1a1ᵀ − 1{has_entry}·exp(η0)·a0a0ᵀ + δ·ddᵀ/s²`, so each
-    /// direction multiplies the interval terms by its own `a1ᵀu` and `a0ᵀu`, and
-    /// the event term becomes `−2δ·(dᵀu)·ddᵀ/s³` and then
-    /// `6δ·(dᵀu)(dᵀv)·ddᵀ/s⁴`. On the floored clamp branch (slope 0) the event
-    /// term of the Hessian is zero in a neighborhood of β, and so are these.
     pub(crate) fn hessian_drift(
         &self,
         beta: &Array1<f64>,
         u: &Array1<f64>,
         v: Option<&Array1<f64>>,
     ) -> Result<Array2<f64>, EstimationError> {
-        let p = beta.len();
-        let (eta_entry, eta_exit, derivative_raw) = self.row_predictors(beta);
-        let derivative_band = self.predictor_bands(beta).derivative;
-        let along = |weight: f64, row: &[f64]| {
-            let first = weight * survival_row_dot(row, u);
-            v.map_or(first, |v| first * survival_row_dot(row, v))
-        };
-
-        let mut row = vec![0.0_f64; p];
-        let mut drift = Array2::<f64>::zeros((p, p));
-        for i in 0..self.nrows() {
-            let w = self.sampleweight[i];
-            if w <= 0.0 {
-                continue;
-            }
-            self.fill_exit_row(i, &mut row);
-            add_scaled_row_outer(&mut drift, &row, along(w * eta_exit[i].exp(), &row));
-            if !self.entry_at_origin[i] {
-                self.fill_entry_row(i, &mut row);
-                add_scaled_row_outer(&mut drift, &row, -along(w * eta_entry[i].exp(), &row));
-            }
-
-            let band = derivative_band[i];
-            let (s, slope) = self
-                .stabilized_structural_derivative(derivative_raw[i], band)
-                .unwrap_or((derivative_raw[i], 1.0));
-            let curved = self.event_target[i] > 0 && slope != 0.0;
-            if !s.is_finite() || (curved && s < Self::derivative_floor(true, band)) {
-                return Err(EstimationError::ParameterConstraintViolation(format!(
-                    "survival monotonicity violated in the Hessian drift at row {i}: \
-                     d_eta/dt={s:.3e} <= tolerance={:.3e} (band {band:.3e})",
-                    Self::derivative_floor(curved, band)
-                )));
-            }
-            if curved {
-                self.fill_derivative_row(i, &mut row);
-                let inv_s = 1.0 / s;
-                let inv_s2 = 1.0 / (s * s);
-                let scale = match v {
-                    None => along(-2.0 * w, &row) * inv_s * inv_s * inv_s,
-                    Some(_) => along(6.0 * w, &row) * inv_s2 * inv_s2,
-                };
-                add_scaled_row_outer(&mut drift, &row, scale);
-            }
-        }
-        Ok(drift)
+        let (.., rows) = self.rows_at(beta)?;
+        let along: Vec<&Array1<f64>> = std::iter::once(u).chain(v).collect();
+        let drift = self.loss(rows).drift(&along).map_err(EstimationError::InvalidInput)?;
+        Ok(drift.to_dense())
     }
 
     /// Per-observation gradients of the unpenalized survival NLL with respect
@@ -2608,33 +2457,27 @@ impl WorkingModelSurvival {
         &self,
         beta: &Array1<f64>,
     ) -> Result<(OffsetChannelResiduals, OffsetChannelCurvatures), EstimationError> {
-        if beta.len() != self.coefficient_dim() {
-            crate::bail_invalid_estim!(
-                "survival beta dimension mismatch in offset_channel_derivatives"
-            );
-        }
-        let n = self.nrows();
-        let (eta_entry, eta_exit, derivative_raw) = self.row_predictors(beta);
-        let bands = self.predictor_bands(beta);
-        let mut rows = SurvivalWorkspace::new(n);
-        self.accumulate_rows(&eta_entry, &eta_exit, &derivative_raw, &bands, &mut rows)?;
-        let curvatures = (0..n)
-            .map(|i| {
-                [
-                    [-rows.w_hess_entry[i], 0.0, 0.0],
-                    [0.0, rows.w_hess_exit[i], 0.0],
-                    [0.0, 0.0, rows.w_event_outer[i]],
-                ]
-            })
-            .collect();
+        let (.., rows) = self.rows_at(beta)?;
+        let scores: Vec<[f64; 3]> = rows
+            .iter()
+            .map(RowLoss::<3>::gradient)
+            .collect::<Result<_, _>>()
+            .map_err(EstimationError::InvalidInput)?;
+        let score = |primary: usize| scores.iter().map(|score| score[primary]).collect();
+        let curvatures = rows.iter().map(|row| {
+            let [[exit, ..], [_, entry, _], [.., slope]] = row.curvature(&[])?;
+            Ok::<_, String>([[entry, 0.0, 0.0], [0.0, exit, 0.0], [0.0, 0.0, slope]])
+        });
         Ok((
             OffsetChannelResiduals {
-                exit: &rows.w_hess_exit - &rows.w_event,
-                entry: -&rows.w_hess_entry,
-                derivative: -&rows.w_event_inv_deriv,
-                right: Array1::zeros(n),
+                exit: score(EXIT),
+                entry: score(ENTRY),
+                derivative: score(SLOPE),
+                right: Array1::zeros(rows.len()),
             },
-            OffsetChannelCurvatures { rows: curvatures },
+            OffsetChannelCurvatures {
+                rows: curvatures.collect::<Result<_, _>>().map_err(EstimationError::InvalidInput)?,
+            },
         ))
     }
 
@@ -3406,24 +3249,6 @@ impl PirlsWorkingModel for WorkingModelSurvival {
             state.hessian_curvature = gam_solve::pirls::HessianCurvatureKind::Fisher;
         }
         Ok(state)
-    }
-}
-
-/// `rowᵀ direction` for one dense design row of the survival working model.
-fn survival_row_dot(row: &[f64], direction: &Array1<f64>) -> f64 {
-    row.iter().zip(direction.iter()).map(|(a, b)| a * b).sum::<f64>()
-}
-
-/// `target += scale · row rowᵀ` for one dense design row.
-fn add_scaled_row_outer(target: &mut Array2<f64>, row: &[f64], scale: f64) {
-    for (r, &row_r) in row.iter().enumerate() {
-        let scaled = scale * row_r;
-        if scaled == 0.0 {
-            continue;
-        }
-        for (c, &row_c) in row.iter().enumerate() {
-            target[[r, c]] += scaled * row_c;
-        }
     }
 }
 
