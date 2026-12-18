@@ -165,12 +165,13 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             Arc::new(base_op),
         ));
-        let identifiability_transform = thin_plate_identifiability_transform_from_design_matrix(
-            &base_design,
-            reduced_kernel_transform.ncols(),
-            poly_cols,
-            &spec.identifiability,
-        )?;
+        let identifiability_transform =
+            spec.identifiability.transform(base_design.ncols(), "ThinPlate", || {
+                let rows = base_design.nrows();
+                let sums = base_design.apply_transpose(&Array1::<f64>::ones(rows));
+                let kernel_cols = reduced_kernel_transform.ncols();
+                thin_plate_frame_beside_intercept(sums, rows, kernel_cols, poly_cols)
+            })?;
         let design = if let Some(transform) = identifiability_transform.as_ref() {
             wrap_dense_design_with_transform(base_design, transform, "ThinPlate")?
         } else {
@@ -226,12 +227,12 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 2.0 * bending_order,
             )?;
         }
-        let identifiability_transform = thin_plate_identifiability_transform_from_design(
-            tps.basis.view(),
-            tps.num_kernel_basis,
-            tps.num_polynomial_basis,
-            &spec.identifiability,
-        )?;
+        let identifiability_transform =
+            spec.identifiability.transform(tps.basis.ncols(), "ThinPlate", || {
+                let sums = tps.basis.sum_axis(Axis(0));
+                let (kernel_cols, poly_cols) = (tps.num_kernel_basis, tps.num_polynomial_basis);
+                thin_plate_frame_beside_intercept(sums, tps.basis.nrows(), kernel_cols, poly_cols)
+            })?;
         let design = if let Some(z) = identifiability_transform.as_ref() {
             transform_leading_columns(tps.basis, z)?
         } else {
@@ -361,90 +362,34 @@ pub(crate) fn build_thin_plate_penalty_matrices(
     Ok((penalty_bending, penalty_ridge))
 }
 
-pub(crate) fn thin_plate_intercept_transform_from_column_means(
-    column_means: &Array1<f64>,
+/// The frame of a thin plate's functions that average to zero over the rows: from every function its
+/// mean is taken, with the constant, the first of the `poly_cols` polynomials.
+fn thin_plate_frame_beside_intercept(
+    column_sums: Array1<f64>,
+    rows: usize,
     kernel_cols: usize,
     poly_cols: usize,
 ) -> Result<Array2<f64>, BasisError> {
+    if rows == 0 {
+        crate::bail_invalid_basis!("thin-plate identifiability requires at least one row");
+    }
     let total_cols = kernel_cols + poly_cols;
-    if column_means.len() != total_cols {
+    if column_sums.len() != total_cols {
         crate::bail_dim_basis!(
             "thin-plate column-mean length mismatch: got {}, expected {total_cols}",
-            column_means.len()
+            column_sums.len()
         );
     }
     if poly_cols == 0 {
         return Ok(Array2::<f64>::eye(total_cols));
     }
-    let out_cols = total_cols
-        .checked_sub(1)
-        .ok_or_else(|| BasisError::InvalidInput("thin-plate basis has no columns".to_string()))?;
-    let mut transform = Array2::<f64>::zeros((total_cols, out_cols));
-
-    for j in 0..kernel_cols {
-        transform[[j, j]] = 1.0;
-        transform[[kernel_cols, j]] = -column_means[j];
-    }
-    for poly_j in 1..poly_cols {
-        let src = kernel_cols + poly_j;
-        let dst = kernel_cols + poly_j - 1;
-        transform[[src, dst]] = 1.0;
-        transform[[kernel_cols, dst]] = -column_means[src];
+    let mut transform = Array2::<f64>::zeros((total_cols, total_cols - 1));
+    for column in (0..total_cols).filter(|&column| column != kernel_cols) {
+        let free = if column < kernel_cols { column } else { column - 1 };
+        transform[[column, free]] = 1.0;
+        transform[[kernel_cols, free]] = -(column_sums[column] / rows as f64);
     }
     Ok(transform)
-}
-
-pub(crate) fn thin_plate_identifiability_transform_from_design(
-    design: ArrayView2<'_, f64>,
-    kernel_cols: usize,
-    poly_cols: usize,
-    identifiability: &SpatialIdentifiability,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    match identifiability {
-        SpatialIdentifiability::None => Ok(None),
-        SpatialIdentifiability::OrthogonalToParametric => {
-            let n = design.nrows();
-            if n == 0 {
-                crate::bail_invalid_basis!("thin-plate identifiability requires at least one row");
-            }
-            let means = design.sum_axis(Axis(0)).mapv(|v| v / n as f64);
-            Ok(Some(thin_plate_intercept_transform_from_column_means(
-                &means,
-                kernel_cols,
-                poly_cols,
-            )?))
-        }
-        SpatialIdentifiability::FrozenTransform { .. } => {
-            frozen_spatial_identifiability_transform(identifiability, design.ncols(), "ThinPlate")
-        }
-    }
-}
-
-pub(crate) fn thin_plate_identifiability_transform_from_design_matrix(
-    design: &DesignMatrix,
-    kernel_cols: usize,
-    poly_cols: usize,
-    identifiability: &SpatialIdentifiability,
-) -> Result<Option<Array2<f64>>, BasisError> {
-    match identifiability {
-        SpatialIdentifiability::None => Ok(None),
-        SpatialIdentifiability::OrthogonalToParametric => {
-            let n = design.nrows();
-            if n == 0 {
-                crate::bail_invalid_basis!("thin-plate identifiability requires at least one row");
-            }
-            let ones = Array1::<f64>::ones(n);
-            let means = design.apply_transpose(&ones).mapv(|v| v / n as f64);
-            Ok(Some(thin_plate_intercept_transform_from_column_means(
-                &means,
-                kernel_cols,
-                poly_cols,
-            )?))
-        }
-        SpatialIdentifiability::FrozenTransform { .. } => {
-            frozen_spatial_identifiability_transform(identifiability, design.ncols(), "ThinPlate")
-        }
-    }
 }
 
 #[cfg(test)]
