@@ -11,7 +11,7 @@
 
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
-    CustomFamily, CustomFamilyWarmStart, EvalMode,
+    CustomFamily, EvalMode,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
@@ -450,7 +450,7 @@ pub use residual_repair::{
 
 // pub(crate) re-exports for internal callers:
 pub(crate) use block_specs::push_deviation_aux_blockspecs;
-pub use block_specs::{BmsMarginalJacobian, BmsSlopeJacobian};
+pub use block_specs::{BmsSurfaceJacobian, BmsSurfaces};
 pub(crate) use family::{
     BernoulliMarginalLinkMap, bernoulli_marginal_link_map,
     build_link_deviation_block_from_knots_design_seed_and_weights,
