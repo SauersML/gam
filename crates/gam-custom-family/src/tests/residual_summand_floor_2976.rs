@@ -170,7 +170,7 @@ fn a_mode_settles_on_the_measured_rounding_of_its_row_sum_2976_2977() {
             assert_eq!(residual <= band, settles, "{case}");
         } else {
             assert!(result.cycles < budget, "{case}");
-            let Some(gam_problem::InnerConvergenceTerminalState::JointNewton {
+            let Some(gam_problem::InnerConvergenceTerminalState {
                 termination_reason, ..
             }) = &result.terminal_convergence_state
             else {

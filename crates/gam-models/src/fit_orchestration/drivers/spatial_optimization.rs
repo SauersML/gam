@@ -2374,7 +2374,7 @@ mod exact_joint_refusal_3467_tests {
     fn stalled_on_closable_ray() -> CustomFamilyError {
         CustomFamilyError::InnerSolveNotConverged {
             cycles: 44,
-            terminal: Some(InnerConvergenceTerminalState::JointNewton {
+            terminal: Some(InnerConvergenceTerminalState {
                 cycle: 43,
                 stationarity_residual: 2.667373e3,
                 residual_tol: 3.412203e-3,

@@ -270,61 +270,57 @@ pub fn relative_stationarity(stationarity_residual: f64, stationarity_scale: f64
     stationarity_residual / (1.0 + stationarity_scale)
 }
 
-/// The quantities on which an inner loop's last convergence verdict was taken.
+/// The last cycle of an inner joint-Newton solve: the quantities on which its convergence verdict was
+/// taken.
 #[derive(Debug, Clone, PartialEq)]
-pub enum InnerConvergenceTerminalState {
-    /// The last cycle of the exact joint-Newton route, which has a true stationarity residual.
-    /// `resolvable_negative_curvature` marks a strict saddle: the score and the Newton proposal
-    /// vanish, but the exact penalized Hessian has negative curvature beyond its resolution.
-    /// Convergence is then refused whatever the budget.
-    JointNewton {
-        cycle: usize,
-        stationarity_residual: f64,
-        residual_tol: f64,
-        /// `max(‖∇L‖∞, ‖Sβ‖∞, ‖∇Φ‖∞)` at the terminal iterate, the `scale` in
-        /// `residual_tol = inner_tol · (1 + scale)`. [`relative_stationarity`] needs it.
-        stationarity_scale: f64,
-        step_inf: f64,
-        step_tol: f64,
-        resolvable_negative_curvature: bool,
-        /// The smallest stationarity residual of this solve, and the cycles since it was reached.
-        /// They tell a solve that never came close from one that came within reach of its tolerance
-        /// and then drifted away (#2600).
-        best_stationarity_residual: f64,
-        cycles_since_best_residual: usize,
-        termination_reason: JointNewtonTerminalReason,
-    },
+pub struct InnerConvergenceTerminalState {
+    pub cycle: usize,
+    pub stationarity_residual: f64,
+    pub residual_tol: f64,
+    /// `max(‖∇L‖∞, ‖Sβ‖∞, ‖∇Φ‖∞)` at the terminal iterate, the `scale` in
+    /// `residual_tol = inner_tol · (1 + scale)`. [`relative_stationarity`] needs it.
+    pub stationarity_scale: f64,
+    pub step_inf: f64,
+    pub step_tol: f64,
+    /// A strict saddle: the score and the Newton proposal vanish, but the exact penalized Hessian has
+    /// negative curvature beyond its resolution. Convergence is then refused whatever the budget.
+    pub resolvable_negative_curvature: bool,
+    /// The smallest stationarity residual of this solve, and the cycles since it was reached.
+    /// They tell a solve that never came close from one that came within reach of its tolerance
+    /// and then drifted away (#2600).
+    pub best_stationarity_residual: f64,
+    pub cycles_since_best_residual: usize,
+    pub termination_reason: JointNewtonTerminalReason,
 }
 
 impl std::fmt::Display for InnerConvergenceTerminalState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::JointNewton {
-                cycle,
-                stationarity_residual,
-                residual_tol,
-                stationarity_scale,
-                step_inf,
-                step_tol,
-                resolvable_negative_curvature,
-                best_stationarity_residual,
-                cycles_since_best_residual,
-                termination_reason,
-            } => write!(
-                f,
-                "joint-Newton terminal cycle {cycle}: \
-                 stationarity_residual={stationarity_residual:.6e} (tol={residual_tol:.6e}), \
-                 relative_stationarity={:.6e} \
-                 (= residual/(1+scale), scale={stationarity_scale:.6e}; \
-                 THIS is the comparable column, not residual/tol), \
-                 step_inf={step_inf:.6e} (tol={step_tol:.6e}), \
-                 resolvable_negative_curvature={resolvable_negative_curvature}, \
-                 best_stationarity_residual={best_stationarity_residual:.6e} \
-                 (last improved {cycles_since_best_residual} cycle(s) before this one), \
-                 termination={termination_reason}",
-                relative_stationarity(*stationarity_residual, *stationarity_scale),
-            ),
-        }
+        let Self {
+            cycle,
+            stationarity_residual,
+            residual_tol,
+            stationarity_scale,
+            step_inf,
+            step_tol,
+            resolvable_negative_curvature,
+            best_stationarity_residual,
+            cycles_since_best_residual,
+            termination_reason,
+        } = self;
+        write!(
+            f,
+            "joint-Newton terminal cycle {cycle}: \
+             stationarity_residual={stationarity_residual:.6e} (tol={residual_tol:.6e}), \
+             relative_stationarity={:.6e} \
+             (= residual/(1+scale), scale={stationarity_scale:.6e}; \
+             THIS is the comparable column, not residual/tol), \
+             step_inf={step_inf:.6e} (tol={step_tol:.6e}), \
+             resolvable_negative_curvature={resolvable_negative_curvature}, \
+             best_stationarity_residual={best_stationarity_residual:.6e} \
+             (last improved {cycles_since_best_residual} cycle(s) before this one), \
+             termination={termination_reason}",
+            relative_stationarity(*stationarity_residual, *stationarity_scale),
+        )
     }
 }
 
@@ -374,11 +370,7 @@ impl InnerConvergenceTerminalState {
     /// The label of the reason.
     #[must_use]
     pub fn reason_label(&self) -> &'static str {
-        match self {
-            Self::JointNewton {
-                termination_reason, ..
-            } => termination_reason.label(),
-        }
+        self.termination_reason.label()
     }
 }
 
@@ -588,7 +580,7 @@ impl CustomFamilyError {
     pub fn descending_ray_exit(&self) -> Option<DescendingRayExit<'_>> {
         let Self::InnerSolveNotConverged {
             terminal:
-                Some(InnerConvergenceTerminalState::JointNewton {
+                Some(InnerConvergenceTerminalState {
                     termination_reason,
                     ..
                 }),
@@ -641,7 +633,7 @@ mod tests {
     ) -> CustomFamilyError {
         CustomFamilyError::InnerSolveNotConverged {
             cycles: 8,
-            terminal: reason.map(|termination_reason| InnerConvergenceTerminalState::JointNewton {
+            terminal: reason.map(|termination_reason| InnerConvergenceTerminalState {
                 cycle: 8,
                 stationarity_residual: 1.081e3,
                 residual_tol: 1.338e-2,
@@ -771,7 +763,7 @@ mod tests {
     /// can be ranked, which residual over tolerance cannot (gam#2713).
     #[test]
     fn a_joint_newton_ending_reports_its_best_and_its_relative_residual_2600_2713() {
-        let msg = InnerConvergenceTerminalState::JointNewton {
+        let msg = InnerConvergenceTerminalState {
             cycle: 52,
             stationarity_residual: 1.906428e0,
             residual_tol: 8.307952e-4,
