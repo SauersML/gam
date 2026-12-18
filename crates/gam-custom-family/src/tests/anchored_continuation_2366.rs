@@ -1181,10 +1181,16 @@ fn an_average_is_the_same_on_any_number_of_threads() {
                 ModeLine::through_two_solutions(&point, &[Some(&shallow), Some(&deep)])
                     .expect("both wells solve")
                     .expect("both wells count");
-            assert!(first.along.len() > 1, "there are places to fit side by side");
+            // Only an average knows its places, and the next one fits those side by side.
+            let start = line
+                .average(&point, Some(&first), EvalMode::ValueOnly)
+                .expect("a first average")
+                .evaluation()
+                .warm_start;
+            assert!(start.along.len() > 1, "there are places to fit side by side");
             begin_certificate_parts_capture();
             let found = line
-                .average(&point, Some(&first), EvalMode::ValueGradientHessian)
+                .average(&point, Some(&start), EvalMode::ValueGradientHessian)
                 .expect("an average")
                 .evaluation();
             let evidence = take_certificate_evidence();
