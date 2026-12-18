@@ -64,13 +64,11 @@ pub use internal::{
 };
 
 pub use constant_curvature_smooth::{
-    ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, ConstantCurvatureKernelPsiJets,
-    ConstantCurvaturePsiJets, build_constant_curvature_basis,
-    build_constant_curvature_basis_kappa_derivatives,
+    ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, ConstantCurvaturePsiJets,
+    build_constant_curvature_basis, build_constant_curvature_basis_kappa_derivatives,
     build_constant_curvature_basis_psi_derivatives, constant_curvature_evaluated_scale_span,
-    constant_curvature_kernel_matrix, constant_curvature_kernel_psi_jets,
-    constant_curvature_length_scale_bounds, constant_curvature_realized_centers,
-    realized_constant_curvature_length_scale,
+    constant_curvature_kernel_matrix, constant_curvature_length_scale_bounds,
+    constant_curvature_realized_centers, realized_constant_curvature_length_scale,
 };
 
 pub(crate) use constant_curvature_smooth::constant_curvature_chart_radius2;

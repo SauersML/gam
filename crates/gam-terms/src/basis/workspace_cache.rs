@@ -460,38 +460,6 @@ pub(crate) fn build_matern_operator_penalty_candidates(
     .collect()
 }
 
-pub(crate) fn weighted_coefficient_sum_to_zero_transform(
-    weights: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let k = weights.len();
-    if k < 2 {
-        return Err(BasisError::InsufficientColumnsForConstraint { found: k });
-    }
-    if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-        crate::bail_invalid_basis!(
-            "sphere coefficient constraint weights must be finite and non-negative"
-        );
-    }
-    let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
-    if norm <= 0.0 {
-        crate::bail_invalid_basis!("sphere coefficient constraint weights cannot all be zero");
-    }
-    let c = Array2::from_shape_vec((k, 1), weights.iter().map(|w| *w / norm).collect())
-        .map_err(|e| BasisError::InvalidInput(format!("invalid sphere constraint weights: {e}")))?;
-    let (z, rank) = rrqr_nullspace_basis(&c).map_err(BasisError::LinalgError)?;
-    if rank >= k {
-        return Err(BasisError::ConstraintNullspaceCollapsed {
-            site: "weighted_coefficient_sum_to_zero_transform",
-            cross_rank: rank,
-            coeff_dim: k,
-            cross_frobenius: 1.0,
-            gram_spectrum: "not computed (structural rank collapse before Gram eigendecomposition)"
-                .to_string(),
-        });
-    }
-    Ok(z)
-}
-
 /// Streaming row chunk for dense basis evaluation, or `None` to materialize.
 ///
 /// A basis streams exactly when its would-be dense buffer
