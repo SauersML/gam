@@ -1,30 +1,20 @@
 use super::*;
 use gam_linalg::matrix::DenseDesignOperator;
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Dense spectral HessianFactorization implementation
-// ═══════════════════════════════════════════════════════════════════════════
+// ════ The Hessian as its eigenpairs
 
-/// Dense spectral Hessian operator using eigendecomposition.
-///
-/// Computes logdet, trace, and solve from a single eigendecomposition,
-/// guaranteeing spectral consistency. Indefinite or near-singular eigenvalues
-/// are handled via smooth spectral regularization `r_ε(σ)` rather than hard
-/// clamping, ensuring that logdet and inverse use the same smooth mapping.
+/// A dense symmetric Hessian as its eigenpairs. Log-determinant, traces and solves read one
+/// spectrum, smoothed by `r_ε(σ)` where the mode allows it, so they are parts of one function.
 pub struct DenseSpectralOperator {
     /// The symmetric matrix `H` this operator decomposed. `V·diag(σ)·Vᵀ` reproduces it only to
     /// `p·ε·‖H‖₂`, which on a graded `H` is far above the rounding of its small entries.
     pub(crate) matrix: Array2<f64>,
     /// Regularized eigenvalues: `r_ε(σ_i)` for each raw eigenvalue `σ_i`.
     pub(crate) reg_eigenvalues: Vec<f64>,
-    /// Per-eigenvalue mask: `true` if the eigenpair participates in all
-    /// traces, solves, and logdet contributions.  Under
-    /// [`PseudoLogdetMode::Smooth`] every entry is `true`.  Under
-    /// [`PseudoLogdetMode::HardPseudo`] entries with
-    /// `σ_j ≤ max(ε, p·ε_mach·‖H‖₂)` (`gam_linalg::roundoff::symmetric_spectrum_rounding_band`) are `false`,
-    /// so the numerical null space is excluded consistently from
-    /// `log|H|_+`, its gradient, its cross-traces, AND `H⁻¹` solves
-    /// (`H⁺` on the active subspace).
+    /// Whether an eigenpair takes part in log-determinant, traces and solves: all of them under
+    /// [`PseudoLogdetMode::Smooth`]. Under [`PseudoLogdetMode::HardPseudo`] those with
+    /// `σ_j ≤ max(ε, p·ε_mach·‖H‖₂)` do not, so `log|H|_+`, its derivatives and `H⁺` share one null
+    /// space.
     pub(crate) active_mask: Vec<bool>,
     /// Eigenvectors of H (columns).
     pub(crate) eigenvectors: Array2<f64>,
@@ -42,10 +32,8 @@ pub struct DenseSpectralOperator {
     pub(crate) projected_factor_cache: ProjectedFactorCache,
     /// Full dimension.
     pub(crate) n_dim: usize,
-    /// Raw (unregularized) eigenvalues σ_i of H, in eigenpair order. These can
-    /// come from the assembled matrix or its root SVD. The fused
-    /// second-order reductions need `σ` itself (not `r_ε(σ)`) to reassociate
-    /// the logdet-Hessian diagonal cancellation-free.
+    /// The eigenvalues σ_i of H themselves, from the matrix or from the SVD of its root. The fused
+    /// second derivatives need them and not `r_ε(σ)`.
     pub(crate) raw_eigenvalues: Vec<f64>,
     /// The spectral regularization scale ε used to build every kernel.
     pub(crate) epsilon: f64,
@@ -82,23 +70,15 @@ fn column_energies(matrix: ndarray::ArrayView2<'_, f64>) -> Array1<f64> {
 }
 
 impl DenseSpectralOperator {
-    /// Create from a symmetric matrix (may be indefinite or singular).
-    ///
-    /// The eigendecomposition is computed once. Eigenvalues are smoothly
-    /// regularized via `r_ε(σ)`. All subsequent operations (logdet, trace,
-    /// solve) use the regularized spectrum, ensuring mathematical consistency.
+    /// Of a symmetric matrix, also an indefinite or singular one, with the smoothed spectrum
+    /// `r_ε(σ)`.
     pub fn from_symmetric(h: &Array2<f64>) -> Result<Self, String> {
         Self::from_symmetric_with_mode(h, PseudoLogdetMode::Smooth)
     }
 
-    /// Variant of [`from_symmetric`](Self::from_symmetric) that selects the
-    /// log-determinant convention.
-    ///
-    /// See [`PseudoLogdetMode`] for the derivation and the exact set of
-    /// kernels that differ between the modes. At a high level: `Smooth` keeps
-    /// every eigenpair in play with a soft floor; `HardPseudo` masks a
-    /// numerical null space; and `PositiveDefinite` rejects any non-positive
-    /// eigenvalue and uses the exact, unregularized positive spectrum.
+    /// [`from_symmetric`](Self::from_symmetric) under a chosen [`PseudoLogdetMode`]: `Smooth` keeps
+    /// every eigenpair, `HardPseudo` leaves out a numerical null space, and `PositiveDefinite`
+    /// refuses an eigenvalue that is not positive and uses the spectrum as it is.
     pub fn from_symmetric_with_mode(
         h: &Array2<f64>,
         mode: PseudoLogdetMode,
@@ -202,11 +182,9 @@ impl DenseSpectralOperator {
             None
         };
 
-        // A Laplace approximation is defined at a local mode, whose observed
-        // penalized Hessian is positive definite on the fitted coefficient
-        // space. Do not turn a saddle into a different objective by discarding
-        // its negative directions, and do not floor an identifiable positive
-        // direction out of the implicit mode response.
+        // A Laplace approximation belongs to a local mode, where the Hessian is positive definite.
+        // Dropping the negative directions of a saddle would price another objective, and a floor
+        // under a small positive one would take it out of the mode's response.
         if mode == PseudoLogdetMode::PositiveDefinite {
             for (index, &sigma) in eigenvalues.iter().enumerate() {
                 if structural_mask.as_ref().is_some_and(|mask| !mask[index]) {
@@ -220,9 +198,8 @@ impl DenseSpectralOperator {
                 }
             }
         }
-        // epsilon=0 makes every existing spectral formula exact on a strictly
-        // positive spectrum: r_0(sigma)=sigma, phi'(sigma)=1/sigma, and the
-        // divided-difference kernel is -1/(sigma_a sigma_b).
+        // At ε = 0 every formula is exact on a positive spectrum: `r_0(σ) = σ`, `φ'(σ) = 1/σ`, and
+        // the divided difference is `-1/(σ_a σ_b)`.
         let epsilon = if mode == PseudoLogdetMode::PositiveDefinite {
             0.0
         } else {
@@ -231,25 +208,13 @@ impl DenseSpectralOperator {
             })?)
         };
 
-        // `active[j]` selects which eigenpairs participate in every trace
-        // and in the cached logdet.
+        // Which eigenpairs count in the log-determinant, every trace and every solve.
         //
-        // `Smooth` is the regularized full-spectrum mode: every eigenpair stays
-        // active and singular directions are handled only through
-        // `r_ε(σ)`. The standard dense REML/LAML assemblies do not use it: they
-        // price H on the directions its rows see (`PenalizedRoot`).
-        //
-        // `HardPseudo` is the identified-subspace mode: numerically singular
-        // eigenpairs are excluded consistently from logdet, traces, and solves.
-        // Families that need exact pseudo-determinant behaviour opt into this
-        // mode explicitly through `pseudo_logdet_mode()`.
-        //
-        // The exclusion floor is `max(ε, p·ε_mach·‖H‖₂)`: the smooth
-        // regularization scale or `H`'s rounding band (`gam_linalg::roundoff::symmetric_spectrum_rounding_band`, the band
-        // `identified_rank` resolves eigenvalues at), whichever is larger. An
-        // eigenvalue at or below it is not resolved from zero by the decomposition
-        // that produced it, so it is excluded from the logdet, the traces and `H⁺`
-        // alike; an eigenvalue above it is curvature and stays.
+        // `Smooth` keeps all; `r_ε(σ)` alone takes care of singular directions. The standard dense
+        // assemblies don't use it: they price H on the directions its rows see (`PenalizedRoot`).
+        // `HardPseudo`, which a family asks for through `pseudo_logdet_mode()`, leaves out what the
+        // decomposition does not resolve from zero: at or below the larger of ε and the rounding
+        // band `p·ε_mach·‖H‖₂` of `H`, the band of `identified_rank`.
         let rounding_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(eigenvalues.as_slice().ok_or_else(|| {
             "dense spectral pseudo-logdet: the eigenvalue array is not contiguous".to_string()
         })?);
@@ -263,10 +228,8 @@ impl DenseSpectralOperator {
             }
         });
 
-        // Apply smooth regularization to all eigenvalues (even inactive ones:
-        // `reg_eigenvalues[j]` is still consulted by `trace_hinv_product`
-        // when using `w_factor[:, j]`, but we zero-out `w_factor[:, j]` for
-        // inactive eigenpairs so those entries never enter any sum).
+        // Smoothed for the inactive ones too: `trace_hinv_product` reads `reg_eigenvalues[j]`, and
+        // their columns of `w_factor` are zero.
         let reg_eigenvalues: Vec<f64> = eigenvalues
             .iter()
             .map(|&sigma| spectral_regularize(sigma, epsilon))
@@ -285,10 +248,8 @@ impl DenseSpectralOperator {
             }
         }
 
-        // Build G factor for logdet gradient traces: G[:, j] = u_j / sqrt(√(σ_j² + 4ε²))
-        // φ'(σ) = 1/√(σ² + 4ε²), so we need 1/√(φ'(σ)) = (σ² + 4ε²)^{1/4}
-        // Actually: tr(G_ε A) = Σ_j φ'(σ_j) u_jᵀ A u_j = Σ (AG ⊙ G)
-        // where G[:, j] = u_j · √(φ'(σ_j)) = u_j / (σ_j² + 4ε²)^{1/4}
+        // `tr(G_ε A) = Σ_j φ'(σ_j) u_jᵀ A u_j = Σ (AG ⊙ G)` with `φ'(σ) = 1/√(σ² + 4ε²)` and
+        // `G[:, j] = u_j·√φ'(σ_j) = u_j / (σ_j² + 4ε²)^{1/4}`.
         let four_eps_sq = 4.0 * epsilon * epsilon;
         let mut g_factor = Array2::zeros((n, n));
         for j in 0..n {
@@ -370,41 +331,29 @@ impl DenseSpectralOperator {
         })
     }
 
-    /// This operator with `log|H|` priced by an LLT of `h`, the matrix it
-    /// decomposes, wherever the LLT's forward-error bound is the tighter one
-    /// (#1561).
+    /// This operator with `log|H|` from an LLT of `h`, the matrix it decomposes, where the LLT's
+    /// error bound is the tighter one (#1561).
     ///
-    /// A backward-stable eigensolver perturbs `H` normwise, `‖E‖₂ ≤ p·ε·‖H‖₂`, so
-    /// on a graded Hessian (a smoothing strength of `10¹⁰` beside unit data
-    /// curvature) every small eigenvalue carries an absolute error of order
-    /// `ε·‖H‖₂` and `Σ ln σ_i` moves by `p·ε·‖H‖₂·Σ 1/σ_i`: measured at `1.3·10⁻⁷`
-    /// on the survival Weibull AFT curved arm, where the LLT of the same matrix
-    /// reproduces warm- and cold-started modes to `5·10⁻¹³`. The LLT's error is
-    /// componentwise, `|δH| ≤ γ_(p+1)·|L||Lᵀ|` (Higham, Thm 10.3), so diagonal
-    /// grading costs it nothing (`DenseCholeskyOperator`'s bound).
+    /// An eigensolver perturbs `H` by its norm, `‖E‖₂ ≤ p·ε·‖H‖₂`. Beside a smoothing strength of
+    /// `10¹⁰` every small eigenvalue then has an error of order `ε·‖H‖₂`, and `Σ ln σ_i` moves by
+    /// `p·ε·‖H‖₂·Σ 1/σ_i`: `1.3·10⁻⁷` on a survival Weibull fit whose LLT repeats to `5·10⁻¹³`. The
+    /// LLT's error is componentwise, `|δH| ≤ γ_(p+1)·|L||Lᵀ|` (Higham, Thm 10.3), so a graded
+    /// diagonal costs it nothing.
     ///
-    /// Only the value changes. Traces, solves and the logdet derivatives stay on
-    /// the eigenpairs, whose cancellation-free rail forms need them; both price
-    /// the one `Σ ln r_ε(σ_i)`. Admitted only for a fully active spectrum on a
-    /// positive-definite `H`; any other operator is returned unchanged, as is one
-    /// whose LLT fails or whose bound is not the tighter.
+    /// Only the value changes. Traces, solves and derivatives stay on the eigenpairs, whose forms
+    /// without cancellation need them. Only for a positive definite `H` with a fully active
+    /// spectrum; any other operator stays as it is.
     ///
-    /// A smooth spectrum (`ε > 0`) prices `ln r_ε(σ) = ln σ + δ(σ)`, with
-    /// `δ(σ) = ln(r_ε(σ)/σ) ≈ ε²/σ²` for `σ ≫ ε`. Its value is then the LLT's
-    /// `ln|H|` plus `Σ δ(σ_i)` from the eigenvalues, and its bound adds what the
-    /// eigenvalues' own rounding band moves `Σ δ` by, `Σ |δ'(σ_i)|·band`, so the
-    /// smooth criterion stays exactly the one its traces differentiate. Without
-    /// it the smooth mode published only the normwise Weyl bound, which a
-    /// diagonal rescaling of one coefficient moves while the criterion does not:
-    /// a binomial location-scale noise covariate recorded in units 1000× smaller
-    /// grew it from 5.3e-11 to 6.1e-2 and the outer search stopped on a coarser
-    /// rung at a different point (gam#3879).
+    /// A smooth spectrum (`ε > 0`) prices `ln r_ε(σ) = ln σ + δ(σ)` with
+    /// `δ(σ) = ln(r_ε(σ)/σ) ≈ ε²/σ²`. Its value is the LLT's `ln|H|` plus `Σ δ(σ_i)`, and its bound
+    /// adds `Σ |δ'(σ_i)|·band`, so it stays the criterion its traces differentiate. The
+    /// eigensolver's bound moves when a covariate changes its unit although the criterion doesn't,
+    /// and the search then stopped elsewhere (gam#3879).
     ///
-    /// The LLT also bounds the softest eigenvalue from below. It is exact for
-    /// `LLᵀ = H + δH` with `‖L⁻¹ δH L⁻ᵀ‖₂` at most its log-determinant error `δ`, so
-    /// `H ⪰ (1 − δ)·LLᵀ`, whose smallest eigenvalue is at least
-    /// `(1 − δ)/‖L⁻¹‖_F²`. With `δ < 1` that proves `H` positive definite where the
-    /// eigensolver's band `p·ε·‖H‖₂` is above its smallest eigenvalue.
+    /// The LLT also bounds the softest eigenvalue from below. It is exact for `LLᵀ = H + δH` with
+    /// `‖L⁻¹ δH L⁻ᵀ‖₂` at most its log-determinant error `δ`, so `H ⪰ (1 − δ)·LLᵀ`, whose smallest
+    /// eigenvalue is at least `(1 − δ)/‖L⁻¹‖_F²`. With `δ < 1` that proves `H` positive definite
+    /// where the band `p·ε·‖H‖₂` is above its smallest eigenvalue.
     pub fn with_cholesky_logdet(mut self, h: &Array2<f64>) -> Self {
         if !self.active_mask.iter().all(|&active| active) || h.nrows() != self.n_dim {
             return self;
@@ -484,14 +433,12 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// Penalty `penalty`'s per-mode terms of `tr(H⁻¹·λ S)` at `λ = scale`, read off
-    /// the root's left singular vectors: `λ·v_jᵀ S v_j / σ_j = ‖U_k[:, j]‖²`.
+    /// The terms of `tr(H⁻¹·λ S)` for this penalty at `λ = scale`, one for each mode, from the
+    /// root's left singular vectors: `λ·v_jᵀ S v_j / σ_j = ‖U_k[:, j]‖²`.
     ///
-    /// The same terms formed from the eigenvectors, `λ·g_jᵀ S g_j`, carry `v_j`'s
-    /// error through `√λ·R` and divide it by `σ_j`. On #2959 M4's fixture that put
-    /// the analytic `½log|H|` gradient 2.595e-3 from its central difference at
-    /// ρ₁ = 17.2, with a penalty railed at λ = 2.95e7
-    /// beside a mode at σ ≈ 3e-7.
+    /// From the eigenvectors, `λ·g_jᵀ S g_j` carries `v_j`'s error through `√λ·R` and divides it by
+    /// `σ_j`. That moved a gradient by 2.6e-3 with a penalty at λ = 2.95e7 beside a mode at σ ≈
+    /// 3e-7 (#2959).
     pub(crate) fn root_penalty_mode_terms(&self, penalty: usize, scale: f64) -> Option<Array1<f64>> {
         Some(column_energies(self.penalty_range(penalty, scale)?.rows()))
     }
@@ -557,41 +504,28 @@ impl DenseSpectralOperator {
         (self.penalty_mode_terms(penalty, drift) - column_energies(within.view())).sum()
     }
 
-    /// [`Self::fused_logdet_gradient_minus_rank`] for a penalty that overlaps others (a full-span
-    /// stabilization ridge, coalesced same-span pairs), whose det derivative
-    /// `det1[k] = λ_k·tr(S_λ⁺ S_k)` is no integer.
+    /// [`Self::fused_logdet_gradient_minus_rank`] for a penalty that overlaps others, whose
+    /// `det1[k] = λ_k·tr(S_λ⁺ S_k)` is no whole number.
     ///
-    /// The correct per-H-eigenpair `−det1[k]` distribution uses the range chart of
-    /// the JOINT penalty `S_λ = Σ_l λ_l S_l`, supplied as its whitening factor
-    /// `W_S` (p × rank(S_λ), with `W_S W_Sᵀ = S_λ⁺`):
+    /// The share of `det1[k]` that belongs to an eigenpair is read in the range of the joint
+    /// penalty `S_λ = Σ_l λ_l S_l`, through its whitening factor `W_S` with `W_S W_Sᵀ = S_λ⁺`:
     ///
     /// ```text
-    ///   w_jk = λ_k · u_jᵀ S_λ⁺ S_k u_j = λ_k · (W_Sᵀ u_j)·(W_Sᵀ S_k u_j)
+    ///   w_jk = λ_k · u_jᵀ S_λ⁺ S_k u_j = λ_k · (R_k W_S W_Sᵀ u_j)·(R_k u_j),   S_k = R_kᵀR_k
     ///   fused_k = Σ_j [ φ'(σ_j)·(u_jᵀ λ_k S_k u_j) − w_jk ]
     /// ```
     ///
-    /// `Σ_j w_jk = λ_k·tr(S_λ⁺ S_k) = det1[k]` identically over the complete
-    /// eigenbasis, so `fused_k = tr(G_ε λ_k S_k) − det1[k]` — the same quantity the
-    /// naive `trace − det1` path forms, reassociated with the subtraction matched
-    /// eigenpair-by-eigenpair. At the over-smoothing rail `H → S_λ`, so
-    /// `u_jᵀ[φ'(σ_j)I − S_λ⁺] → 0` per direction and each term stays at the true
-    /// O(1/λ_k) scale. For `S_λ = λ_k S_k`, `W_S W_Sᵀ` acts on `S_k` as `P_{S_k}/λ_k`.
+    /// Over the complete eigenbasis `Σ_j w_jk = det1[k]`, so this is `tr(G_ε λ_k S_k) − det1[k]`,
+    /// subtracted eigenpair by eigenpair. Where a strong penalty makes `H → S_λ`,
+    /// `u_jᵀ[φ'(σ_j)I − S_λ⁺] → 0` in every direction and each term stays at the true O(1/λ_k). The
+    /// root keeps the error at the order of `W_S`'s own. `W_S` covers the coefficients from
+    /// `whitening_start` on.
     ///
-    /// `S_k = R_kᵀR_k` enters through its root, `w_jk = λ_k·(R_k W_S W_Sᵀ u_j)·(R_k u_j)`,
-    /// so the sum is `λ_k·‖R_k W_S‖_F²` with an error of the order of `W_S`'s own.
-    /// `W_S` covers the coefficients from `whitening_start` on.
+    /// Under a masked null space the weights still run over all eigenvectors and the trace over the
+    /// active ones, which gives `trace_active − det1[k]`.
     ///
-    /// Returns `(fused_k, Σ_j w_jk)`. The caller compares the returned weight sum
-    /// against the cost's own `det1[k]` and only trusts the fused value when they
-    /// agree — the runtime self-consistency gate that keeps this off any lane
-    /// whose `det1` is not this exact joint quantity.
-    ///
-    /// Valid under a masked numerical null space too (`active_rank() < dim()`,
-    /// `HardPseudo`): the weight sum runs over the complete (unmasked)
-    /// `eigenvectors`, so `Σ_j w_jk = det1[k]` still holds (and the
-    /// self-consistency gate still passes), while the `+` trace reads the masked
-    /// `g_factor`, giving `trace_active − det1[k]` — the masked naive pairing,
-    /// cancellation-free.
+    /// Returns `(fused_k, Σ_j w_jk)`. The caller uses the first only where the second agrees with
+    /// the cost's own `det1[k]`: elsewhere `det1` is not this joint quantity.
     pub(crate) fn fused_logdet_gradient_weighted_block(
         &self,
         penalty: usize,
@@ -609,53 +543,35 @@ impl DenseSpectralOperator {
         ((self.penalty_mode_terms(penalty, drift) - &weights).sum(), weights.sum())
     }
 
-    /// Cancellation-free logdet-HESSIAN diagonal reduction for a block-local
-    /// penalty coordinate: computes `tr(G_ε Ḧ_kk) + Γ-cross(Ḣ_k, Ḣ_k)` — the
-    /// full `2·L_kk` logdet contribution of `∂²_{ρ_k} ½log|H|` — with the
-    /// second-order trace pair reassociated eigenpair-by-eigenpair.
+    /// `tr(G_ε Ḧ_kk) + Γ-cross(Ḣ_k, Ḣ_k)`, twice the share of `½log|H|` in the second derivative
+    /// along one `ρ_k`, without cancellation.
     ///
-    /// For a pure penalty coordinate (`Ḣ_k = Ḧ_kk = A = λ_k S_k`, no family
-    /// curvature correction) the naive assembly forms
-    ///
-    /// ```text
-    ///   base  =  tr(G_ε A)          = Σ_a φ'_a Ã_aa            → rank  (rail)
-    ///   cross =  Σ_{ab} Γ_ab Ã_ab²                              → −rank (rail)
-    /// ```
-    ///
-    /// (`Ã = Uᵀ A U`, `φ'(σ) = 1/√(σ²+4ε²)`, `Γ` the divided-difference kernel
-    /// with `Γ_aa = −σ_a/(σ_a²+4ε²)^{3/2}`).  At the over-smoothing rail
-    /// (`H ≈ λ_k S_k`) each aggregate approaches `rank(S_k)` and their sum's
-    /// true value is the O(1/λ_k) tail curvature `+c·e^{−ρ}` — which the naive
-    /// difference of two rank-sized sums surrenders to summation-order noise.
-    /// This is the SECOND-ORDER instance of the #2298 rail trace−rank
-    /// cancellation (first order fixed by the fused gradient reductions above);
-    /// it is why deep-λ outer Hessian diagonals came back `≈ g` with the
-    /// gradient's own sign (`hessian_psd=NO` at every deep-λ point, #2348).
-    ///
-    /// The reassociation pairs each diagonal eigenterm with its own cross
-    /// share.  Exactly, per active eigenpair `a`:
+    /// For a pure penalty coordinate `Ḣ_k = Ḧ_kk = A = λ_k S_k`, and with `Ã = Uᵀ A U`,
+    /// `φ'(σ) = 1/√(σ²+4ε²)` and the divided differences `Γ`, `Γ_aa = −σ_a/(σ_a²+4ε²)^{3/2}`, the
+    /// two sums
     ///
     /// ```text
-    ///   φ'_a Ã_aa + Γ_aa Ã_aa²  =  φ'_a · Ã_aa · (σ_a·b_a + 4ε²) / (σ_a²+4ε²),
-    ///   b_a = σ_a − Ã_aa
+    ///   Σ_a φ'_a Ã_aa  → rank(S_k)        Σ_{ab} Γ_ab Ã_ab²  → −rank(S_k)
     /// ```
     ///
-    /// (algebraic identity: substitute `Γ_aa = −σ_a φ'_a/(σ_a²+4ε²)`).  The
-    /// residual `b_a` is the mass of `H − A` on eigendirection `a` — O(1) at
-    /// the rail while `σ_a, Ã_aa` are O(λ_k) — so every term stays at the true
-    /// O(1/λ_k) scale.  Off-diagonal cross terms `Γ_ab Ã_ab²` (a ≠ b) are kept
-    /// as-is: for in-block pairs `Ã_ab = −u_aᵀ(H−A)u_b` is already O(1) and
-    /// `Γ_ab = O(1/λ²)`, so they are single products with no cancellation.
+    /// nearly cancel where `H ≈ λ_k S_k`. The truth there is the tail `+c·e^{−ρ}`, of order 1/λ_k,
+    /// and the plain difference is rounding: outer Hessian diagonals came back with the gradient's
+    /// sign (#2348). So each diagonal term is paired with its own cross term,
     ///
-    /// Value-identical to `trace_logdet_block_local(S_k, λ_k, ..) +
-    /// trace_logdet_hessian_cross(A, A)`, the kept–dropped share of a rank-deficient
-    /// spectrum included.
+    /// ```text
+    ///   φ'_a Ã_aa + Γ_aa Ã_aa²  =  φ'_a · Ã_aa · (σ_a·b_a + 4ε²) / (σ_a²+4ε²),   b_a = σ_a − Ã_aa
+    /// ```
     ///
-    /// `Ã` is read through the penalty's root. The squared block's rounding is linear in
-    /// `ε·λ_k‖S_k‖`, which a soft mode divides by its `σ²`: at `λ = 1.2e15` that gave
-    /// `-5.96e4` for a curvature of zero. An operator priced from a root that carries
-    /// this penalty reads the same number off the root's left factor as a sum of
-    /// squares, so it can neither cancel nor change sign.
+    /// where `b_a`, the share of `H − A`, is O(1) while `σ_a` and `Ã_aa` are O(λ_k). The terms
+    /// `a ≠ b` are single products without cancellation: `Ã_ab = −u_aᵀ(H−A)u_b` within the block.
+    /// The result is that of `trace_logdet_block_local(S_k, λ_k, ..) +
+    /// trace_logdet_hessian_cross(A, A)`, the share between kept and dropped eigenpairs included.
+    ///
+    /// `Ã` is read through the penalty's root. The rounding of the squared block is linear in
+    /// `ε·λ_k‖S_k‖`, which a soft mode divides by its `σ²`: at `λ = 1.2e15` that gave `-5.96e4` for
+    /// a curvature of zero. An operator priced from a root that carries this penalty reads the
+    /// number off the root's left factor as a sum of squares, which can neither cancel nor change
+    /// sign.
     pub(crate) fn fused_logdet_hessian_diagonal_block(
         &self,
         penalty: usize,
@@ -719,21 +635,17 @@ impl DenseSpectralOperator {
         result
     }
 
-    /// Every pairwise [`Self::trace_logdet_hessian_cross_rotated`] over the
-    /// rotated drifts `R_0 … R_{m−1}`, as the symmetric `m × m` matrix whose
-    /// `(i, j)` entry (`i ≤ j`, mirrored below the diagonal) is
-    /// `Σ_{a,b} K[a,b] · R_i[a,b] · R_j[b,a]`.
+    /// Every pairwise [`Self::trace_logdet_hessian_cross_rotated`] of the rotated drifts
+    /// `R_0 … R_{m−1}`: the symmetric matrix of `Σ_{a,b} K[a,b] · R_i[a,b] · R_j[b,a]`.
     ///
-    /// Pair by pair that is `m(m+1)/2` sweeps over `p²` entries, each reading
-    /// `R_j` down its columns. Slicing the double sum by the row index `a`
-    /// instead gives, for every pair at once,
+    /// Pair by pair that is `m(m+1)/2` sweeps over `p²` entries. Row by row `a` it is one product
+    /// for all pairs,
     ///
     /// ```text
     ///   T += W_a · C_aᵀ,   W_a[i, b] = K[a,b] · R_i[a,b],   C_a[j, b] = R_j[b,a],
     /// ```
     ///
-    /// one `m × p × m` GEMM per row: the same `m² p²` products, contracted
-    /// on contiguous operands, with `O(m p)` scratch.
+    /// the same `m² p²` multiplications on contiguous operands with `O(m p)` scratch.
     pub(crate) fn trace_logdet_hessian_crosses_rotated(
         &self,
         rotated: &[Array2<f64>],
@@ -1028,12 +940,9 @@ impl HessianFactorization for DenseSpectralOperator {
     }
 
     fn solve(&self, rhs: &Array1<f64>) -> Array1<f64> {
-        // H_reg⁻¹ v = Σ_j (1/r_ε(σ_j)) (uⱼᵀv) uⱼ.  Inactive eigenpairs
-        // (σ_j ≤ ε under `HardPseudo`) are skipped so the returned vector
-        // lives entirely in the active subspace — otherwise v_k picks up a
-        // huge spurious component along the numerical null space direction
-        // (coefficient ~ 1/r_ε(σ_j) for σ_j ≈ 0) that is not part of the
-        // IFT mode response `dβ̂/dρ` and would leak into the REML gradient.
+        // `H_reg⁻¹ v = Σ_j (1/r_ε(σ_j)) (uⱼᵀv) uⱼ` over the active eigenpairs. An inactive one
+        // would add a huge component along the numerical null space, which is no part of the mode's
+        // response `dβ̂/dρ`.
         let mut result = Array1::zeros(self.n_dim);
         for j in 0..self.n_dim {
             if !self.active_mask[j] {
@@ -1079,14 +988,9 @@ impl HessianFactorization for DenseSpectralOperator {
     }
 
     fn xt_logdet_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
-        // h^G_i = ‖(X G)_{i,:}‖² where G_ε = G Gᵀ and G = self.g_factor.
-        // The dominant cost at large scale is the (n × p)·(p × rank) matmul
-        // — for matern60 with n=320K, p=101 that's ~3.3 GFLOPs and the
-        // ndarray default `.dot()` runs single-threaded (no BLAS feature
-        // enabled in this crate's build), so we route through faer's parallel
-        // SIMD GEMM. For operator-backed (Lazy) designs we additionally
-        // stream by row chunk so we never materialize the full (n×p) block
-        // at large scale.
+        // `h^G_i = ‖(X G)_{i,:}‖²` with `G_ε = G Gᵀ`, `G = self.g_factor`. The product `X G` is the
+        // largest cost at many rows, so it goes through faer's parallel kernel, in chunks of rows:
+        // an operator-backed design is never written out.
         let n = x.nrows();
         let p = x.ncols();
         let rank = self.g_factor.ncols();
@@ -1199,14 +1103,11 @@ impl HessianFactorization for DenseSpectralOperator {
         self.n_dim
     }
 
-    /// Weyl (#2954): a backward-stable symmetric eigensolver returns the exact
-    /// spectrum of `H + E` with `‖E‖₂ ≤ p·ε·‖H‖₂`
-    /// ([`gam_linalg::roundoff::symmetric_spectrum_rounding_band`]), so each
-    /// eigenvalue moves by at most that much and `log|H|₊ = Σ_active ln σ_i` by at
-    /// most `p·ε·‖H‖₂·Σ_active 1/σ_i` to first order. The error is normwise, so
-    /// no diagonal equilibration tightens it; where an LLT's componentwise bound
-    /// is tighter, [`DenseSpectralOperator::with_cholesky_logdet`] prices the
-    /// value and this reports that bound. So does an operator read off a root.
+    /// Weyl (#2954): the eigensolver returns the exact spectrum of `H + E` with `‖E‖₂ ≤ p·ε·‖H‖₂`,
+    /// so each eigenvalue moves by at most that and `log|H|₊ = Σ_active ln σ_i` by at most
+    /// `p·ε·‖H‖₂·Σ_active 1/σ_i` to first order. No scaling of the diagonal tightens it. An
+    /// operator whose value comes from an LLT ([`DenseSpectralOperator::with_cholesky_logdet`]) or
+    /// from a root reports that bound instead.
     fn logdet_forward_error(&self) -> Option<f64> {
         let bound = match self.factored_logdet {
             Some((_, bound)) => bound,
