@@ -973,78 +973,41 @@ impl TermCollectionSpec {
     /// Refuse a spec with a knot, center, transform or level that a rebuild would have to find
     /// again, or with an impossible bound.
     pub fn validate_frozen(&self, label: &str) -> Result<(), String> {
-        for linear in &self.linear_terms {
-            if let (Some(min), Some(max)) = (linear.coefficient_min, linear.coefficient_max)
-                && (!min.is_finite() || !max.is_finite() || min >= max)
-            {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} linear term '{}' has invalid coefficient constraint [{min}, {max}]",
-                    linear.name
-                ))
-                .into());
+        let refuse = |kind: &str, name: &str, defect: String| -> Result<(), String> {
+            Err(SmoothError::invalid_config(format!("{label} {kind}term '{name}' {defect}")).into())
+        };
+        for LinearTermSpec {
+            name, coefficient_min, coefficient_max, coefficient_geometry, ..
+        } in &self.linear_terms
+        {
+            let given = [coefficient_min, coefficient_max];
+            let low = coefficient_min.unwrap_or(f64::NEG_INFINITY);
+            let high = coefficient_max.unwrap_or(f64::INFINITY);
+            if given.into_iter().flatten().any(|bound| !bound.is_finite()) || low >= high {
+                refuse("linear ", name, format!("has invalid bounds [{low}, {high}]"))?;
             }
-            if let Some(min) = linear.coefficient_min
-                && !min.is_finite()
-            {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} linear term '{}' has non-finite coefficient minimum {min}",
-                    linear.name
-                ))
-                .into());
-            }
-            if let Some(max) = linear.coefficient_max
-                && !max.is_finite()
-            {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} linear term '{}' has non-finite coefficient maximum {max}",
-                    linear.name
-                ))
-                .into());
-            }
-            if let LinearCoefficientGeometry::Bounded { min, max, prior } =
-                &linear.coefficient_geometry
-            {
+            if let LinearCoefficientGeometry::Bounded { min, max, prior } = coefficient_geometry {
                 if !min.is_finite() || !max.is_finite() || min >= max {
-                    return Err(SmoothError::invalid_config(format!(
-                        "{label} bounded term '{}' has invalid bounds [{min}, {max}]",
-                        linear.name
-                    ))
-                    .into());
+                    refuse("bounded ", name, format!("has invalid bounds [{min}, {max}]"))?;
                 }
-                match prior {
-                    BoundedCoefficientPriorSpec::Shrinkage => {}
-                    BoundedCoefficientPriorSpec::Beta { a, b } => {
-                        if !a.is_finite() || !b.is_finite() || *a < 1.0 || *b < 1.0 {
-                            return Err(SmoothError::invalid_config(format!(
-                                "{label} bounded term '{}' has invalid Beta prior ({a}, {b})",
-                                linear.name
-                            ))
-                            .into());
-                        }
-                    }
+                if let BoundedCoefficientPriorSpec::Beta { a, b } = prior
+                    && [a, b].into_iter().any(|shape| !shape.is_finite() || *shape < 1.0)
+                {
+                    refuse("bounded ", name, format!("has invalid Beta prior ({a}, {b})"))?;
                 }
             }
         }
-        for st in &self.smooth_terms {
-            if let Err(defect) = st.basis.validate_frozen() {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} term '{}' {defect}",
-                    st.name
-                ))
-                .into());
+        for smooth in &self.smooth_terms {
+            if let Err(defect) = smooth.basis.validate_frozen() {
+                refuse("", &smooth.name, defect)?;
             }
         }
-
-        for rt in &self.random_effect_terms {
-            if rt.frozen.is_none() {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} random-effect term '{}' is not frozen: missing its levels",
-                    rt.name
-                ))
-                .into());
+        for effect in &self.random_effect_terms {
+            if effect.frozen.is_none() {
+                let defect = "is not frozen: missing its levels".to_string();
+                refuse("random-effect ", &effect.name, defect)?;
             }
         }
-
         Ok(())
     }
 
@@ -1166,25 +1129,12 @@ impl PenaltyStructureHint {
 }
 
 /// A penalty of the coefficients in `col_range`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct BlockwisePenalty {
     pub col_range: Range<usize>,
     pub local: Array2<f64>,
     /// What is known of the matrix, so that nobody has to find it out from the numbers.
     pub structure_hint: Option<PenaltyStructureHint>,
-}
-
-impl std::fmt::Debug for BlockwisePenalty {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BlockwisePenalty")
-            .field("col_range", &self.col_range)
-            .field(
-                "local",
-                &format_args!("{}×{}", self.local.nrows(), self.local.ncols()),
-            )
-            .field("structure_hint", &self.structure_hint)
-            .finish()
-    }
 }
 
 impl BlockwisePenalty {
@@ -1215,34 +1165,18 @@ impl BlockwisePenalty {
     }
 
     pub fn ridge(col_range: Range<usize>, scale: f64) -> Self {
-        let block_size = col_range.len();
-        let mut local = Array2::<f64>::zeros((block_size, block_size));
-        for i in 0..block_size {
-            local[[i, i]] = scale;
-        }
+        let local = Array2::from_diag_elem(col_range.len(), scale);
         Self {
-            col_range,
-            local,
             structure_hint: Some(PenaltyStructureHint::Ridge(scale)),
+            ..Self::new(col_range, local)
         }
     }
 
     /// The penalty as a matrix for all `p_total` coefficients, mostly zeros.
     pub fn to_global(&self, p_total: usize) -> Array2<f64> {
         let mut g = Array2::<f64>::zeros((p_total, p_total));
-        let r = &self.col_range;
-        assert!(
-            r.end <= p_total && self.local.nrows() == r.len() && self.local.ncols() == r.len(),
-            "BlockwisePenalty::to_global shape invariant violated: \
-             col_range={}..{}, local={}x{}, p_total={}",
-            r.start,
-            r.end,
-            self.local.nrows(),
-            self.local.ncols(),
-            p_total,
-        );
-        g.slice_mut(s![r.start..r.end, r.start..r.end])
-            .assign(&self.local);
+        let columns = self.col_range.clone();
+        g.slice_mut(s![columns.clone(), columns]).assign(&self.local);
         g
     }
 
@@ -1274,22 +1208,13 @@ pub fn weighted_blockwise_penalty_sum(
     for (idx, &lam) in lambdas.iter().enumerate() {
         assert!(
             lam.is_finite() && lam >= 0.0,
-            "weighted_blockwise_penalty_sum: lambdas[{idx}] = {lam} is invalid (must be finite and non-negative; negative smoothing parameters violate S_λ ⪰ 0)",
-        );
-    }
-    for (idx, bp) in penalties.iter().enumerate() {
-        let r = &bp.col_range;
-        assert!(
-            r.end <= p_total,
-            "weighted_blockwise_penalty_sum: penalties[{idx}] col_range {:?} exceeds p_total = {p_total}",
-            r,
+            "smoothing parameter {idx} is {lam}, and must be finite and not negative",
         );
     }
     let mut out = Array2::<f64>::zeros((p_total, p_total));
-    for (bp, &lam) in penalties.iter().zip(lambdas.iter()) {
-        let r = &bp.col_range;
-        let mut slice = out.slice_mut(s![r.start..r.end, r.start..r.end]);
-        slice.scaled_add(lam, &bp.local);
+    for (penalty, &lam) in penalties.iter().zip(lambdas) {
+        let columns = penalty.col_range.clone();
+        out.slice_mut(s![columns.clone(), columns]).scaled_add(lam, &penalty.local);
     }
     out
 }
@@ -1348,33 +1273,26 @@ pub struct TermCollectionLayout {
 }
 
 impl TermCollectionLayout {
-    pub fn ncols(&self) -> usize {
+    /// The name and the columns of every term, in the order of the columns.
+    fn terms(&self) -> impl Iterator<Item = &(String, Range<usize>)> {
         self.linear_ranges
             .iter()
             .chain(&self.random_effect_ranges)
             .chain(&self.smooth_ranges)
-            .map(|(_, range)| range.end)
-            .fold(self.intercept_range.end, usize::max)
+    }
+
+    pub fn ncols(&self) -> usize {
+        self.terms().map(|(_, range)| range.end).fold(self.intercept_range.end, usize::max)
     }
 
     /// The columns of the term `term`.
     pub fn term_range(&self, term: &str) -> Option<Range<usize>> {
-        self.linear_ranges
-            .iter()
-            .chain(&self.random_effect_ranges)
-            .chain(&self.smooth_ranges)
-            .find(|(name, _)| name == term)
-            .map(|(_, range)| range.clone())
+        self.terms().find(|(name, _)| name == term).map(|(_, range)| range.clone())
     }
 
     /// The names of all terms in the order of their columns.
     pub fn term_names(&self) -> Vec<&str> {
-        self.linear_ranges
-            .iter()
-            .chain(&self.random_effect_ranges)
-            .chain(&self.smooth_ranges)
-            .map(|(name, _)| name.as_str())
-            .collect()
+        self.terms().map(|(name, _)| name.as_str()).collect()
     }
 }
 
@@ -1545,40 +1463,20 @@ impl TermCollectionDesign {
             return Ok(None);
         }
 
+        let count = |smooths: &[SmoothTerm]| -> usize {
+            smooths.iter().map(|smooth| smooth.active_penalties.len()).sum()
+        };
         let leading = self.leading_penalty_blocks_before_smooth();
-        let smooth_count = self
-            .smooth
-            .terms
-            .iter()
-            .map(|smooth| smooth.active_penalties.len())
-            .sum::<usize>();
-        let expected = leading
-            .checked_add(smooth_count)
-            .ok_or_else(|| "term-collection penalty count overflow".to_string())?;
-        if expected != self.penalties.len() || self.penaltyinfo.len() != self.penalties.len() {
+        let of_smooths = count(&self.smooth.terms);
+        let [penalties, records] = [self.penalties.len(), self.penaltyinfo.len()];
+        if leading + of_smooths != penalties || records != penalties {
             return Err(format!(
-                "term-collection penalty layout is inconsistent: {leading} leading blocks + \
-                 {smooth_count} smooth blocks = {expected}, but there are {} penalties and {} \
-                 metadata records",
-                self.penalties.len(),
-                self.penaltyinfo.len()
+                "a design with {leading} penalties before the smooths and {of_smooths} of the \
+                 smooths has {penalties} matrices and {records} records"
             ));
         }
-
-        let local_offset = self
-            .smooth
-            .terms
-            .iter()
-            .take(term_idx)
-            .map(|smooth| smooth.active_penalties.len())
-            .sum::<usize>();
-        let start = leading
-            .checked_add(local_offset)
-            .ok_or_else(|| "smooth penalty offset overflow".to_string())?;
-        let end = start
-            .checked_add(term.active_penalties.len())
-            .ok_or_else(|| "smooth penalty range overflow".to_string())?;
-        Ok(Some(start..end))
+        let start = leading + count(&self.smooth.terms[..term_idx]);
+        Ok(Some(start..start + term.active_penalties.len()))
     }
 
     /// The penalties as the solver takes them.
@@ -2155,30 +2053,19 @@ pub fn set_spatial_length_scale(
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
     match &mut term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => {
-            spec.length_scale = length_scale;
-            Ok(())
-        }
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.length_scale.set_resolved(length_scale);
-            Ok(())
-        }
+        SmoothBasisSpec::ThinPlate { spec, .. } => spec.length_scale = length_scale,
+        SmoothBasisSpec::Matern { spec, .. } => spec.length_scale.set_resolved(length_scale),
         // A length scale would make another kernel of one without.
         SmoothBasisSpec::Duchon { spec, .. } => match spec.length_scale.as_mut() {
-            Some(scale) => {
-                scale.set_resolved(length_scale);
-                Ok(())
-            }
-            None => Err(EstimationError::InvalidInput(format!(
+            Some(scale) => scale.set_resolved(length_scale),
+            None => crate::bail_invalid_estim!(
                 "term '{}' is a scale-free (pure) Duchon smooth and has no length scale to set",
                 term.name
-            ))),
+            ),
         },
-        _ => Err(EstimationError::InvalidInput(format!(
-            "term '{}' does not expose a spatial length scale",
-            term.name
-        ))),
+        _ => crate::bail_invalid_estim!("term '{}' has no spatial length scale", term.name),
     }
+    Ok(())
 }
 
 pub fn get_spatial_length_scale(spec: &TermCollectionSpec, term_idx: usize) -> Option<f64> {
@@ -2653,41 +2540,25 @@ pub fn set_spatial_aniso_log_scales(
         crate::bail_invalid_estim!("spatial aniso_log_scales term index {term_idx} out of range");
     };
     match &mut term.basis {
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.aniso_log_scales = Some(eta);
-            Ok(())
-        }
-        SmoothBasisSpec::Duchon { spec, .. } => {
-            spec.aniso_log_scales = Some(eta);
-            Ok(())
-        }
-        _ => Err(EstimationError::InvalidInput(format!(
+        SmoothBasisSpec::Matern { spec, .. } => spec.aniso_log_scales = Some(eta),
+        SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales = Some(eta),
+        _ => crate::bail_invalid_estim!(
             "term '{}' does not support aniso_log_scales",
             term.name
-        ))),
+        ),
     }
+    Ok(())
 }
 
 /// Take over the scales of the axes that the first build found, for a search to start from.
 pub fn sync_aniso_contrasts_from_metadata(spec: &mut TermCollectionSpec, design: &SmoothDesign) {
     for (term_idx, term) in design.terms.iter().enumerate() {
-        let meta_aniso = match &term.metadata {
-            BasisMetadata::Matern {
-                aniso_log_scales, ..
-            } => aniso_log_scales.clone(),
-            BasisMetadata::Duchon {
-                aniso_log_scales, ..
-            } => aniso_log_scales.clone(),
-            _ => None,
-        };
-        if let Some(eta) = meta_aniso
+        if let BasisMetadata::Matern { aniso_log_scales: Some(eta), .. }
+        | BasisMetadata::Duchon { aniso_log_scales: Some(eta), .. } = &term.metadata
             && eta.len() > 1
+            && let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta.clone())
         {
-            if let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta) {
-                log::trace!(
-                    "term {term_idx}: anisotropic log-scale sync skipped, keeping the existing scales: {err}"
-                );
-            }
+            log::trace!("term {term_idx} keeps the scales of its axes: {err}");
         }
     }
 }
@@ -2771,9 +2642,7 @@ pub(crate) fn try_build_sparse_design_from_blocks(
     };
     let mut nnz = 0usize;
     for block in blocks {
-        let block_nnz = if let Some(block_nnz) = sparse_compatible_block_nnz(block) {
-            block_nnz
-        } else {
+        let Some(block_nnz) = sparse_compatible_block_nnz(block) else {
             return Ok(None);
         };
         nnz = nnz.saturating_add(block_nnz);
@@ -2885,16 +2754,6 @@ pub fn select_columns(
     Ok(out)
 }
 
-pub(crate) fn nonfinite_value_label(value: f64) -> &'static str {
-    if value.is_nan() {
-        "NaN"
-    } else if value.is_sign_positive() {
-        "+Inf"
-    } else {
-        "-Inf"
-    }
-}
-
 pub(crate) fn validate_term_feature_column_finite(
     data: ArrayView2<'_, f64>,
     term_kind: &str,
@@ -2907,15 +2766,13 @@ pub(crate) fn validate_term_feature_column_finite(
             "{term_kind} term '{term_name}' feature column {feature_col} out of bounds for {p} columns"
         );
     }
-    for (row, &value) in data.column(feature_col).iter().enumerate() {
-        if !value.is_finite() {
-            crate::bail_invalid_basis!(
-                "{term_kind} term '{term_name}' feature column {feature_col} row {row} contains non-finite value {}",
-                nonfinite_value_label(value)
-            );
-        }
+    match data.column(feature_col).iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        Some((row, value)) => crate::bail_invalid_basis!(
+            "{term_kind} term '{term_name}' feature column {feature_col} row {row} contains \
+             non-finite value {value}"
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn validate_smooth_terms_finite_inputs(
@@ -2987,25 +2844,8 @@ fn pca_function_mass_penalty(
     use gam_linalg::faer_ndarray::FaerEigh;
 
     let k = raw_score_gram.ncols();
-    if raw_score_gram.nrows() != k {
-        crate::bail_dim_basis!(
-            "Pca score Gram must be square, got {}x{}",
-            raw_score_gram.nrows(),
-            k
-        );
-    }
-    if n_rows == 0 {
-        crate::bail_invalid_basis!("Pca basis requires at least one score row");
-    }
-    if k == 0 {
-        crate::bail_invalid_basis!("Pca basis requires at least one score column");
-    }
-    if k > n_rows {
-        crate::bail_invalid_basis!(
-            "Pca score design is rank deficient: {} score columns cannot have full column rank with only {} rows; remove redundant components",
-            k,
-            n_rows
-        );
+    if n_rows == 0 || k == 0 {
+        crate::bail_invalid_basis!("a Pca basis needs rows and components, and has {n_rows} and {k}");
     }
     if raw_score_gram.iter().any(|value| !value.is_finite()) {
         crate::bail_invalid_basis!("Pca score design produced a non-finite function Gram");
