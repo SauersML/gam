@@ -1,59 +1,18 @@
-//! REML/LAML at `p > n`: the criterion, its gradient and its Hessian on a
-//! design with more coefficients than rows.
-//!
-//! A penalized GAM is identified by its sample size when `n > M_p`, the
-//! dimension of the unpenalized space, not when `n > p`. Every penalized
-//! direction is pinned by its penalty, so the inner system `XᵀWX + S_λ` is
-//! positive definite however wide `X` is, and the Laplace criterion is taken
-//! over the penalized range: `½·log|XᵀWX + S_λ| − ½·log|S_λ|₊`, with the
-//! Gaussian scale profiled from the `n − M_p` residual contrasts.
-//!
-//! The fixture is six double-penalized cubic B-spline smooths of ten columns
-//! each plus an intercept: `p = 61` columns against `n = 40` rows, `M_p = 1`.
-//! Each block is centred, so it also carries an exact null direction of `X`
-//! (the within-block constant) that only its null-space penalty identifies.
-//! These tests pin, on that design,
-//!
-//! * the criterion's value against the textbook formula assembled here from a
-//!   dense Cholesky of the same `XᵀWX + S_λ` and `S_λ` (compared as differences
-//!   between two `ρ`, which cancels every additive constant and the intercept
-//!   column's conditioning scale);
-//! * the analytic gradient against a central difference of the value;
-//! * the analytic Hessian against a central difference of the gradient;
-//!
-//! for the Gaussian profiled REML and the binomial-logit LAML.
-#![cfg(test)]
+//! The criterion of a fit with more coefficients than rows. Every direction but the intercept is
+//! held by a penalty, so `XᵀWX + S_λ` is positive definite however wide `X` is, and what identifies
+//! the fit is that the rows outnumber the unpenalized directions.
 
+use super::criterion_fixture::{CriterionFixture, Probe};
 use super::*;
-use gam_problem::solver_contract::OuterEval;
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use crate::rho_optimizer::OuterEvalOrder;
 use gam_terms::basis::{BasisOptions, Dense, KnotSource, create_basis};
-use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand_distr::{Distribution, StandardNormal};
 
 const ROWS: usize = 40;
 const SMOOTHS: usize = 6;
 const BASIS: usize = 10;
 const COLUMNS: usize = 1 + SMOOTHS * BASIS;
-
-/// SplitMix64: a dependency-free deterministic stream for the fixture.
-struct SplitMix(u64);
-
-impl SplitMix {
-    fn unit(&mut self) -> f64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn normal(&mut self) -> f64 {
-        let u1 = 1.0 - self.unit();
-        let u2 = self.unit();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-    }
-}
 
 /// The two penalties of one double-penalized block: the second-difference
 /// penalty `DᵀD` and the projector onto its null space `span{1, t}`.
@@ -67,140 +26,50 @@ fn double_penalty(k: usize) -> [Array2<f64>; 2] {
     [gam_linalg_test_support::coefficient_difference_penalty(k, 2), null_projector]
 }
 
-/// The wide design, its response, and its twelve penalties.
-fn fixture(family: &ResponseFamily) -> (Array2<f64>, Array1<f64>, Vec<PenaltySpec>) {
-    let mut rng = SplitMix(2026);
-    let covariates: Vec<Array1<f64>> =
-        (0..SMOOTHS).map(|_| Array1::from_shape_fn(ROWS, |_| rng.unit())).collect();
-    let mut x = Array2::<f64>::zeros((ROWS, COLUMNS));
-    x.column_mut(0).fill(1.0);
-    let mut specs = Vec::with_capacity(2 * SMOOTHS);
-    for (smooth, covariate) in covariates.iter().enumerate() {
+/// An intercept and six cubic B-spline smooths, each under a bend penalty and one on what that
+/// leaves free. A block is centred, so the design does not see its constant, which only the second
+/// penalty identifies.
+fn wide(response: ResponseFamily) -> CriterionFixture {
+    let mut rng = StdRng::seed_from_u64(2026);
+    let mut x = Array2::<f64>::ones((ROWS, COLUMNS));
+    let mut penalties = Vec::new();
+    let mut first = Array1::zeros(ROWS);
+    for smooth in 0..SMOOTHS {
+        let covariate = Array1::from_shape_fn(ROWS, |_| rng.random::<f64>());
         let knots = KnotSource::Generate { data_range: (0.0, 1.0), num_internal_knots: BASIS - 4 };
         let (block, _) = create_basis::<Dense>(covariate.view(), knots, 3, BasisOptions::value())
             .expect("cubic B-splines");
-        let mut block = (*block).clone();
-        for mut column in block.columns_mut() {
-            let mean = column.mean().expect("nonempty");
-            column -= mean;
-        }
-        let start = 1 + smooth * BASIS;
-        x.slice_mut(ndarray::s![.., start..start + BASIS])
-            .assign(&block);
-        for local in double_penalty(BASIS) {
-            specs.push(PenaltySpec::Block {
-                local,
-                col_range: start..start + BASIS,
-                structure_hint: None,
-            });
+        let columns = 1 + smooth * BASIS..1 + (smooth + 1) * BASIS;
+        let centred = &*block - &block.mean_axis(Axis(0)).expect("forty rows");
+        x.slice_mut(s![.., columns.clone()]).assign(&centred);
+        let both = double_penalty(BASIS);
+        penalties.extend(both.map(|local| (BlockwisePenalty::new(columns.clone(), local), 0)));
+        if smooth == 0 {
+            first = covariate;
         }
     }
-    let y = Array1::from_iter(covariates[0].iter().map(|&x0| {
-        let signal = (2.0 * std::f64::consts::PI * x0).sin();
-        match family {
+    let y = first.mapv(|at| {
+        let signal = (std::f64::consts::TAU * at).sin();
+        let noise: f64 = StandardNormal.sample(&mut rng);
+        match response {
             ResponseFamily::Binomial => {
-                let prob = 1.0 / (1.0 + (-1.5 * signal).exp());
-                if rng.unit() < prob { 1.0 } else { 0.0 }
+                let mean = 1.0 / (1.0 + (-1.5 * signal).exp());
+                f64::from(u8::from(gam_math::probability::normal_cdf(noise) < mean))
             }
-            _ => signal + 0.3 * rng.normal(),
+            _ => signal + 0.3 * noise,
         }
-    }));
-    (x, y, specs)
-}
-
-fn likelihood(family: &ResponseFamily) -> LikelihoodSpec {
-    let link = match family {
+    });
+    let link = match response {
         ResponseFamily::Binomial => StandardLink::Logit,
         _ => StandardLink::Identity,
     };
-    LikelihoodSpec::new(family.clone(), InverseLink::Standard(link))
+    let likelihood = LikelihoodSpec::new(response, InverseLink::Standard(link));
+    CriterionFixture::new(x, y, penalties, likelihood)
 }
 
-/// One REML/LAML state per call, so no evaluation is answered from a bundle
-/// cached at another point.
-fn with_state<T>(
-    family: &ResponseFamily,
-    run: impl FnOnce(&RemlState<'_>, &[CanonicalPenalty], &Array2<f64>, &Array1<f64>) -> T,
-) -> T {
-    let (x, y, specs) = fixture(family);
-    let weights = Array1::<f64>::ones(ROWS);
-    let offset = Array1::<f64>::zeros(ROWS);
-    let ext = ExternalOptimOptions {
-        family: likelihood(family),
-        fit: FitOptions {
-            max_iter: 300,
-            tol: 1e-10,
-            nullspace_dims: vec![0; specs.len()],
-            ..FitOptions::default()
-        },
-    };
-    let cfg = super::external_options::resolved_external_config(&ext)
-        .expect("the external config resolves")
-        .0;
-    let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
-        &specs,
-        &ext.fit.nullspace_dims,
-        COLUMNS,
-        "wide_design_reml_derivatives",
-    )
-    .expect("the double penalties canonicalize");
-    let x_dm: DesignMatrix = x.clone().into();
-    let conditioning = ParametricColumnConditioning::for_fit(&x_dm, &mut specs.clone());
-    let x_fit = conditioning.apply_to_design(&x_dm);
-    let mut state = RemlState::newwith_offset(
-        y.view(),
-        x_fit,
-        weights.view(),
-        offset.view(),
-        canonical.clone(),
-        COLUMNS,
-        &cfg,
-        Some(active_nullspace_dims),
-        None,
-    )
-    .expect("the REML state builds on a p > n design");
-    state.set_rho_prior(ext.fit.rho_prior.clone());
-    run(&state, &canonical, &x, &y)
-}
-
-fn evaluate(
-    family: &ResponseFamily,
-    rho: &Array1<f64>,
-    order: crate::rho_optimizer::OuterEvalOrder,
-) -> OuterEval {
-    with_state(family, |state, _, _, _| {
-        state
-            .compute_outer_eval_with_order(rho, order)
-            .expect("the criterion evaluates at p > n")
-    })
-}
-
-fn cost(family: &ResponseFamily, rho: &Array1<f64>) -> f64 {
-    evaluate(family, rho, crate::rho_optimizer::OuterEvalOrder::Value).cost
-}
-
-fn gradient(family: &ResponseFamily, rho: &Array1<f64>) -> Array1<f64> {
-    evaluate(
-        family,
-        rho,
-        crate::rho_optimizer::OuterEvalOrder::ValueAndGradient,
-    )
-    .gradient
-}
-
-fn hessian(family: &ResponseFamily, rho: &Array1<f64>) -> Array2<f64> {
-    let eval = evaluate(
-        family,
-        rho,
-        crate::rho_optimizer::OuterEvalOrder::ValueGradientHessian,
-    );
-    eval.hessian.expect("ValueGradientHessian must return the analytic outer Hessian")
-}
-
-/// A probe away from both rails, different in every coordinate so no symmetry
-/// of the fixture can hide a transposed or misassigned derivative.
-fn probe(shift: f64) -> Array1<f64> {
-    Array1::from_iter((0..2 * SMOOTHS).map(|k| shift + 0.4 * ((k * 5) % 7) as f64 - 0.8))
+/// Different in every coordinate, so that a derivative in the wrong place shows.
+fn strengths(shift: f64) -> Array1<f64> {
+    Array1::from_shape_fn(2 * SMOOTHS, |k| shift + 0.4 * ((k * 5) % 7) as f64 - 0.8)
 }
 
 fn logdet(a: &Array2<f64>) -> f64 {
@@ -273,97 +142,37 @@ fn textbook_criterion(
     }
 }
 
-fn relative_error(estimate: &Array1<f64>, reference: &Array1<f64>) -> f64 {
-    let diff = estimate - reference;
-    diff.dot(&diff).sqrt() / reference.dot(reference).sqrt()
-}
-
-const FAMILIES: [ResponseFamily; 2] = [ResponseFamily::Gaussian, ResponseFamily::Binomial];
-
-/// Central-difference step on `ρ`.
-const STEP: f64 = 1e-4;
-
-/// A central difference with step `h` carries an `O(h²)` truncation error
-/// (`1e-8` here) plus an `O(ε·|V|/h)` rounding error (`~1e-11`), so an exact
-/// analytic derivative agrees with it to about `h²`; ten times that is the bar.
-const FINITE_DIFFERENCE_BAR: f64 = 10.0 * STEP * STEP;
-
-/// The engine and the reference build the same factors in different orders
-/// (and on differently conditioned intercept columns), so their criterion
-/// changes agree to accumulated rounding over `p = 61` log-pivots, not to `ε`.
-const CRITERION_BAR: f64 = 1e3 * COLUMNS as f64 * f64::EPSILON;
-
-/// The criterion at `p > n` is the textbook Laplace criterion over the
-/// penalized range: between two `ρ` its change matches the one assembled
-/// here from dense Cholesky factors of the same matrices.
+/// Between two points the criterion changes as the one assembled here does. The factors are built
+/// in another order, so the two agree to the rounding accumulated over the pivots.
 #[test]
 fn wide_design_criterion_is_the_penalized_range_laplace_criterion() {
-    let (a, b) = (probe(0.0), probe(1.5));
-    for family in FAMILIES {
-        let engine = cost(&family, &b) - cost(&family, &a);
-        let reference = with_state(&family, |_, penalties, x, y| {
-            textbook_criterion(&family, penalties, x, y, &b)
-                - textbook_criterion(&family, penalties, x, y, &a)
+    let (a, b) = (strengths(0.0), strengths(1.5));
+    for response in [ResponseFamily::Gaussian, ResponseFamily::Binomial] {
+        let fit = wide(response.clone());
+        let penalties = fit.canonical_penalties();
+        let [(cost_a, book_a), (cost_b, book_b)] = [&a, &b].map(|rho| {
+            let read = fit.state().compute_outer_eval_with_order(rho, OuterEvalOrder::Value);
+            let book = textbook_criterion(&response, &penalties, &fit.x, &fit.y, rho);
+            (read.expect("a criterion with more coefficients than rows").cost, book)
         });
-        let scale = cost(&family, &a).abs().max(1.0);
-        assert!(
-            (engine - reference).abs() <= CRITERION_BAR * scale,
-            "{family:?}: V(b) − V(a) = {engine:.12e} but the penalized-range Laplace \
-             criterion changes by {reference:.12e}"
-        );
+        let (engine, book) = (cost_b - cost_a, book_b - book_a);
+        let bar = 1e3 * COLUMNS as f64 * f64::EPSILON * cost_a.abs().max(1.0);
+        assert!((engine - book).abs() <= bar, "{response:?}: {engine:.12e} but {book:.12e}");
     }
 }
 
-/// The analytic outer gradient at `p > n` matches a central difference of the
-/// criterion.
+/// A central difference is off by about the square of its step; ten times that is the bar.
 #[test]
-fn wide_design_outer_gradient_matches_finite_difference() {
-    let rho = probe(0.5);
-    for family in FAMILIES {
-        let analytic = gradient(&family, &rho);
-        assert_eq!(analytic.len(), rho.len());
-        let step = STEP;
-        let fd = Array1::from_iter((0..rho.len()).map(|k| {
-            let (mut plus, mut minus) = (rho.clone(), rho.clone());
-            plus[k] += step;
-            minus[k] -= step;
-            (cost(&family, &plus) - cost(&family, &minus)) / (2.0 * step)
-        }));
-        let error = relative_error(&analytic, &fd);
-        assert!(
-            error < FINITE_DIFFERENCE_BAR,
-            "{family:?}: outer gradient relative error {error:.3e} at p = {COLUMNS} > n = \
-             {ROWS}\n analytic {analytic:.9e}\n central difference {fd:.9e}"
-        );
-    }
-}
-
-/// The analytic outer Hessian at `p > n` matches a central difference of the
-/// analytic gradient.
-#[test]
-fn wide_design_outer_hessian_matches_finite_difference() {
-    let rho = probe(0.5);
-    for family in FAMILIES {
-        let analytic = hessian(&family, &rho);
-        let dim = rho.len();
-        assert_eq!(analytic.dim(), (dim, dim));
-        let step = STEP;
-        let mut fd = Array2::<f64>::zeros((dim, dim));
-        for k in 0..dim {
-            let (mut plus, mut minus) = (rho.clone(), rho.clone());
-            plus[k] += step;
-            minus[k] -= step;
-            let column = (gradient(&family, &plus) - gradient(&family, &minus)) / (2.0 * step);
-            fd.column_mut(k).assign(&column);
+fn wide_design_derivatives_are_exact() {
+    for response in [ResponseFamily::Gaussian, ResponseFamily::Binomial] {
+        Probe {
+            name: format!("{response:?} with more coefficients than rows"),
+            fit: wide(response),
+            searched: None,
+            at: strengths(0.5).to_vec(),
+            gradient: (1e-4, 5e-8),
+            hessian: Some((1e-4, 1e-7)),
         }
-        let fd = 0.5 * (&fd + &fd.t());
-        let diff = &analytic - &fd;
-        let error = diff.iter().map(|v| v * v).sum::<f64>().sqrt()
-            / fd.iter().map(|v| v * v).sum::<f64>().sqrt();
-        assert!(
-            error < FINITE_DIFFERENCE_BAR,
-            "{family:?}: outer Hessian relative error {error:.3e} at p = {COLUMNS} > n = \
-             {ROWS}\n analytic {analytic:.6e}\n central difference {fd:.6e}"
-        );
+        .check();
     }
 }
