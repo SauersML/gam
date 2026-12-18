@@ -31,7 +31,7 @@ pub use coefficient_transform::CoefficientTransformOperator;
 pub use conditioned::ConditionedDesign;
 pub use dense_design::{DenseDesignMatrix, LazyDense};
 pub use design::DesignMatrix;
-pub use embedded::{DenseRightProductView, EmbeddedColumnBlock, EmbeddedSquareBlock};
+pub use embedded::{EmbeddedColumnBlock, EmbeddedSquareBlock};
 pub use fingerprint::array2_bits_fingerprint;
 pub use kronecker::{
     RowwiseKroneckerOperator, TensorProductDesignOperator, dense_rowwise_kronecker,

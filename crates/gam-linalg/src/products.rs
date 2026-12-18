@@ -517,12 +517,6 @@ pub fn fast_ata<S: Data<Elem = f64>>(a: &ArrayBase<S, Ix2>) -> Array2<f64> {
     RowContraction::gram(a.view(), None).compute(pool_parallelism())
 }
 
-/// Compute `AᵀA` into `out`.
-#[inline]
-pub fn fast_ata_into<S: Data<Elem = f64>>(a: &ArrayBase<S, Ix2>, out: &mut Array2<f64>) {
-    RowContraction::gram(a.view(), None).write(out, Accum::Replace, pool_parallelism());
-}
-
 /// Compute `AᵀB`.
 #[inline]
 pub fn fast_atb<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
