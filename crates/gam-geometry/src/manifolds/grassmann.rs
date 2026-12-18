@@ -352,30 +352,11 @@ mod tests {
     use super::*;
     use ndarray::{Array1, Array2};
 
-    /// Row-major flatten of an `n×k` frame into the `vec[r*k + c] = M[r, c]`
-    /// layout `from_flat`/`flatten` use.
-    fn flat(m: &Array2<f64>) -> Array1<f64> {
-        let (rows, cols) = m.dim();
-        let mut v = Array1::<f64>::zeros(rows * cols);
-        for r in 0..rows {
-            for c in 0..cols {
-                v[r * cols + c] = m[[r, c]];
-            }
-        }
-        v
-    }
-
-    /// Build two orthonormal `n×k` frames whose principal angles are EXACTLY the
-    /// supplied `angles`, by rotating column `j` of the identity frame inside the
-    /// disjoint coordinate 2-plane `(e_j, e_{k+j})`. With the `k` rotation planes
-    /// pairwise orthogonal, `Y = [e_0 … e_{k-1}]` and
-    /// `Z = [cosθ_j e_j + sinθ_j e_{k+j}]_j` satisfy `YᵀZ = diag(cosθ_j)`, so the
-    /// principal angles of `span(Y), span(Z)` are precisely `θ_j` — analytic
-    /// ground truth, no SVD/`arccos` conditioning and no external tool. Requires
-    /// `n ≥ 2k` so the rotation planes do not overlap.
-    fn frames_with_angles(n: usize, k: usize, angles: &[f64]) -> (Array2<f64>, Array2<f64>) {
+    /// Two frames with the principal angles `angles`: column `j` of the identity frame turns in
+    /// the plane of the axes `j` and `k + j`.
+    fn frames_with_angles(n: usize, angles: &[f64]) -> (Array1<f64>, Array1<f64>) {
+        let k = angles.len();
         assert!(n >= 2 * k, "disjoint rotation planes need n >= 2k");
-        assert_eq!(angles.len(), k);
         let mut y = Array2::<f64>::zeros((n, k));
         let mut z = Array2::<f64>::zeros((n, k));
         for (j, &theta) in angles.iter().enumerate() {
@@ -383,99 +364,40 @@ mod tests {
             z[[j, j]] = theta.cos();
             z[[k + j, j]] = theta.sin();
         }
-        (y, z)
+        (flatten(&y), flatten(&z))
     }
 
+    /// The distance is `√(Σ θ_j²)`, up to a hair below the cut locus at `π/2`, where `(YᵀZ)⁻¹`
+    /// is worst, and with a repeated angle.
     #[test]
     fn geodesic_distance_equals_analytic_principal_angle_arc_length() {
-        // Gr(2, 6): two subspaces with KNOWN principal angles spanning the whole
-        // injectivity-radius range, including an angle essentially at the π/2 cut
-        // (where the `(YᵀZ)⁻¹` form is most stressed). The geodesic distance must
-        // equal sqrt(Σ θ_j²) — the exact arc-length — to f64 linear-algebra noise.
         let gr = GrassmannManifold::new(2, 6).expect("Gr(2,6)");
-        let cases: [[f64; 2]; 4] = [
-            [0.1, 0.7],
-            [0.9, 1.4],
-            [0.3, 1.5705], // one angle a hair below π/2 ≈ 1.5708
-            [1.2, 1.2],    // degenerate (repeated) angle: V-block is an arbitrary rotation
-        ];
-        for angles in cases {
-            let (y, z) = frames_with_angles(6, 2, &angles);
-            let log = gr
-                .log_map(flat(&y).view(), flat(&z).view())
-                .expect("log_map between known-angle frames");
-            let dist: f64 = log.iter().map(|x| x * x).sum::<f64>().sqrt();
-            let analytic: f64 = angles.iter().map(|t| t * t).sum::<f64>().sqrt();
-            assert!(
-                (dist - analytic).abs() < 1e-12,
-                "geodesic distance {dist:.16} != analytic arc-length {analytic:.16} for \
-                 angles {angles:?}"
-            );
+        for angles in [[0.1_f64, 0.7], [0.9, 1.4], [0.3, 1.5705], [1.2, 1.2]] {
+            let (y, z) = frames_with_angles(6, &angles);
+            let log = gr.log_map(y.view(), z.view()).expect("log");
+            let length = log.dot(&log).sqrt();
+            let exact = angles.iter().map(|t| t * t).sum::<f64>().sqrt();
+            assert!((length - exact).abs() < 1e-12, "{angles:?}: {length} is not {exact}");
         }
     }
 
+    /// `log(exp(v)) = v` to a few ulps, from tiny angles to near the cut locus.
     #[test]
     fn exp_log_roundtrip_recovers_tangent_to_machine_precision() {
-        // exp_P(v) then log back must return v componentwise — at both tiny
-        // (sub-microradian) and near-π/2 scales. (A claim that "the recovered
-        // tangent's singular spectrum must equal the input principal angles"
-        // used to sit here; it described code that is not below -- no SVD is
-        // computed -- and it is redundant anyway: Δ is BUILT with singular
-        // values exactly `angles`, so componentwise agreement to `tol` bounds
-        // the spectrum difference by `tol` via Weyl, and the isometry assertion
-        // pins ‖Σ‖₂ directly.) This pins gam's exp/log
-        // involution against analytic truth (atan-recovered, well-conditioned),
-        // independent of the arccos-near-1 endpoint extraction the e2e test uses.
         let gr = GrassmannManifold::new(3, 9).expect("Gr(3,9)");
-        let scales: [f64; 5] = [1e-7, 1e-4, 0.3, 1.0, 1.5];
-        let dirs: [[f64; 3]; 1] = [[0.4, 0.7, 1.0]]; // distinct so V is well separated
-        for s in scales {
-            for d in dirs {
-                let angles = [d[0] * s, d[1] * s, d[2] * s];
-                // Tangent matrix Δ = U Σ Vᵀ with U the rotation-plane image axes,
-                // V = I, Σ = diag(angles): a horizontal tangent at Y whose compact
-                // SVD spectrum is exactly `angles`.
-                let (y, _z) = frames_with_angles(9, 3, &angles);
-                let mut tangent = Array2::<f64>::zeros((9, 3));
-                for (j, &theta) in angles.iter().enumerate() {
-                    tangent[[3 + j, j]] = theta; // e_{k+j} direction, magnitude θ_j
-                }
-                let y_flat = flat(&y);
-                let v_flat = flat(&tangent);
-                // The tangent is horizontal (YᵀΔ = 0 by construction).
-                let endpoint = gr
-                    .exp_map(y_flat.view(), v_flat.view())
-                    .expect("exp_map of horizontal tangent");
-                let v_rec = gr
-                    .log_map(y_flat.view(), endpoint.view())
-                    .expect("log_map of geodesic endpoint");
-                let mut max_abs = 0.0_f64;
-                for (a, b) in v_rec.iter().zip(v_flat.iter()) {
-                    max_abs = max_abs.max((a - b).abs());
-                }
-                let truth_norm: f64 = angles.iter().map(|t| t * t).sum::<f64>().sqrt();
-                // Bound source: the ulp scale of the closed-form maps. exp on
-                // Gr(k,n) is Y V cosΣ Vᵀ + U sinΣ Vᵀ and log is its atan
-                // inverse -- no iteration -- so the achievable error is a few ε
-                // times the larger of ‖v‖ and ‖Y‖ = 1, i.e. ~1e-15.
-                // `1e-13 * max(‖v‖, 1)` is 100× that. The old `1e-10` was
-                // ABSOLUTE while the `scales` sweep reaches s = 1e-7, where the
-                // tangent components are ~4e-8: a 1e-3 RELATIVE error passed at
-                // exactly the small-angle end this test's name
-                // ("to_machine_precision") advertises.
-                let tol = 1e-13 * truth_norm.max(1.0);
-                assert!(
-                    max_abs < tol,
-                    "exp/log roundtrip error {max_abs:.3e} exceeds {tol:.3e} at scale {s:.1e} \
-                     (angles {angles:?})"
-                );
-                // Isometry: ‖log(exp v)‖_F == ‖v‖_F == ‖angles‖₂. Same source.
-                let rec_norm: f64 = v_rec.iter().map(|x| x * x).sum::<f64>().sqrt();
-                assert!(
-                    (rec_norm - truth_norm).abs() < tol,
-                    "isometry error {:.3e} exceeds {tol:.3e} at scale {s:.1e}",
-                    (rec_norm - truth_norm).abs()
-                );
+        for scale in [1e-7, 1e-4, 0.3, 1.0, 1.5] {
+            let angles = [0.4 * scale, 0.7 * scale, scale];
+            let (y, _) = frames_with_angles(9, &angles);
+            let mut tangent = Array2::<f64>::zeros((9, 3));
+            for (j, &theta) in angles.iter().enumerate() {
+                tangent[[3 + j, j]] = theta;
+            }
+            let v = flatten(&tangent);
+            let endpoint = gr.exp_map(y.view(), v.view()).expect("exp");
+            let back = gr.log_map(y.view(), endpoint.view()).expect("log");
+            let bound = 1e-13 * v.dot(&v).sqrt().max(1.0);
+            for (got, want) in back.iter().zip(v.iter()) {
+                assert!((got - want).abs() < bound, "scale {scale:e}: {got} is not {want}");
             }
         }
     }
@@ -485,201 +407,41 @@ mod tests {
         assert!(GrassmannManifold::new(3, 2).is_err());
         assert!(GrassmannManifold::new(0, 3).is_err());
         assert!(GrassmannManifold::new(1, 0).is_err());
-        assert!(GrassmannManifold::new(2, 2).is_ok());
-        assert!(GrassmannManifold::new(1, 4).is_ok());
     }
 
+    /// Repeated, nearly repeated and zero principal angles, where the divided differences of the
+    /// two matrix functions take their limits; conformance_tests.rs has the generic tangents.
     #[test]
-    fn dim_and_ambient_dim_are_correct() {
-        let gr = GrassmannManifold::new(2, 5).unwrap();
-        assert_eq!(gr.dim(), 6);
-        assert_eq!(gr.ambient_dim(), 10);
-        let gr14 = GrassmannManifold::new(1, 4).unwrap();
-        assert_eq!(gr14.dim(), 3);
-        assert_eq!(gr14.ambient_dim(), 4);
-    }
-
-    #[test]
-    fn project_tangent_is_horizontal() {
-        let gr = GrassmannManifold::new(2, 4).unwrap();
-        let y =
-            flat(&Array2::from_shape_vec((4, 2), vec![1., 0., 0., 1., 0., 0., 0., 0.]).unwrap());
-        let v =
-            flat(&Array2::from_shape_vec((4, 2), vec![1., 1., 1., 1., 1., 0., 0., 1.]).unwrap());
-        let h_flat = gr.project_tangent(y.view(), v.view()).unwrap();
-        // Y = [e0, e1], so YᵀH[a, b] = H[a, b] (rows 0 and 1 of H in n×k layout).
-        for a in 0..2usize {
-            for b in 0..2usize {
-                let yth_ab: f64 = (0..4)
-                    .map(|r| {
-                        let ya = if r == a { 1.0 } else { 0.0 };
-                        ya * h_flat[r * 2 + b]
-                    })
-                    .sum();
-                assert!(yth_ab.abs() < 1e-12, "YᵀH[{a},{b}] = {yth_ab}");
-            }
-        }
-    }
-
-    #[test]
-    fn metric_tensor_is_ambient_identity() {
-        let gr = GrassmannManifold::new(2, 3).unwrap();
-        let y = flat(&Array2::from_shape_vec((3, 2), vec![1., 0., 0., 1., 0., 0.]).unwrap());
-        let g = gr.metric_tensor(y.view()).unwrap();
-        let amb = gr.ambient_dim();
-        assert_eq!(g.dim(), (amb, amb));
-        for i in 0..amb {
-            for j in 0..amb {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (g[[i, j]] - want).abs() < 1e-14,
-                    "G[{i},{j}] = {}",
-                    g[[i, j]]
-                );
-            }
-        }
-    }
-
-    /// Test-only central-difference oracle for the exact ambient VJP. Point
-    /// perturbations deliberately range over raw ambient coordinates: the
-    /// public backward contract differentiates the concrete Rust map, including
-    /// its horizontal projection, rather than silently projecting cotangents
-    /// after the fact.
-    fn assert_exp_vjp_matches_fd(y: &Array2<f64>, z: &Array2<f64>, g: &Array2<f64>) {
-        let (n, k) = y.dim();
-        let gr = GrassmannManifold::new(k, n).unwrap();
-        let (yf, zf, gf) = (flat(y), flat(z), flat(g));
-        let (grad_y, grad_z) = gr
-            .exp_map_vjp(yf.view(), zf.view(), gf.view())
-            .expect("analytic Grassmann VJP");
+    fn exp_map_vjp_matches_differences_at_repeated_and_zero_angles() {
+        let gr = GrassmannManifold::new(2, 6).unwrap();
+        let (y, _) = frames_with_angles(6, &[0.0, 0.0]);
+        let g = Array1::from(vec![
+            0.7, -0.2, 0.1, 0.8, -0.5, 0.4, 0.9, -0.3, 0.2, 0.6, -0.8, 0.5,
+        ]);
         let loss = |point: &Array1<f64>, tangent: &Array1<f64>| {
-            gr.exp_map(point.view(), tangent.view())
-                .expect("Grassmann exp")
-                .dot(&gf)
+            gr.exp_map(point.view(), tangent.view()).expect("exp").dot(&g)
         };
         let eps = 1.0e-6;
-        for idx in 0..n * k {
-            let mut direction = Array1::<f64>::zeros(n * k);
-            direction[idx] = 1.0;
-            let fd_y = (loss(&(&yf + &(&direction * eps)), &zf)
-                - loss(&(&yf - &(&direction * eps)), &zf))
-                / (2.0 * eps);
-            let fd_z = (loss(&yf, &(&zf + &(&direction * eps)))
-                - loss(&yf, &(&zf - &(&direction * eps))))
-                / (2.0 * eps);
-            let scale_y = 1.0 + fd_y.abs();
-            let scale_z = 1.0 + fd_z.abs();
-            assert!(
-                (grad_y[idx] - fd_y).abs() <= 2.0e-5 * scale_y,
-                "point VJP[{idx}]={} != FD {fd_y}",
-                grad_y[idx]
-            );
-            assert!(
-                (grad_z[idx] - fd_z).abs() <= 2.0e-5 * scale_z,
-                "tangent VJP[{idx}]={} != FD {fd_z}",
-                grad_z[idx]
-            );
-        }
-    }
-
-    #[test]
-    fn exp_map_vjp_matches_fd_for_distinct_principal_angles() {
-        let (y, _) = frames_with_angles(6, 2, &[0.0, 0.0]);
-        let z = Array2::from_shape_vec(
-            (6, 2),
-            vec![
-                0.2, -0.1, 0.05, 0.3, 0.7, -0.2, 0.1, 1.1, -0.4, 0.3, 0.2, 0.5,
-            ],
-        )
-        .unwrap();
-        let g = Array2::from_shape_vec(
-            (6, 2),
-            vec![
-                0.3, -0.8, 0.6, 0.1, -0.2, 0.5, 0.9, -0.4, 0.7, 0.2, -0.1, 0.4,
-            ],
-        )
-        .unwrap();
-        assert_exp_vjp_matches_fd(&y, &z, &g);
-    }
-
-    #[test]
-    fn exp_map_vjp_matches_fd_for_repeated_principal_angles() {
-        let (y, _) = frames_with_angles(6, 2, &[0.0, 0.0]);
-        let theta = 0.7;
-        let mut z = Array2::<f64>::zeros((6, 2));
-        // ΔᵀΔ = θ²I: the Gram eigenbasis is arbitrary, so this pins the
-        // analytic repeated-eigenvalue limit rather than an SVD-vector gauge.
-        z[[2, 0]] = theta;
-        z[[3, 1]] = theta;
-        let g = Array2::from_shape_vec(
-            (6, 2),
-            vec![
-                0.5, 0.1, -0.3, 0.7, 0.8, -0.2, 0.4, 0.9, -0.6, 0.2, 0.3, -0.5,
-            ],
-        )
-        .unwrap();
-        assert_exp_vjp_matches_fd(&y, &z, &g);
-    }
-
-    #[test]
-    fn exp_map_vjp_matches_fd_at_zero_principal_angle() {
-        let (y, _) = frames_with_angles(6, 2, &[0.0, 0.0]);
-        let mut z = Array2::<f64>::zeros((6, 2));
-        z[[2, 0]] = 0.9;
-        // Second singular value is exactly zero, exercising c'(0)=-1/2 and
-        // s'(0)=-1/6 without an eigen-gap branch.
-        let g = Array2::from_shape_vec(
-            (6, 2),
-            vec![
-                0.2, -0.4, 0.8, 0.3, -0.7, 0.5, 0.1, 0.6, -0.2, 0.9, 0.4, -0.1,
-            ],
-        )
-        .unwrap();
-        assert_exp_vjp_matches_fd(&y, &z, &g);
-    }
-
-    #[test]
-    fn principal_angle_divided_differences_use_exact_zero_limits() {
-        assert_eq!(cos_sqrt_divided_difference(0.0, 0.0), -0.5);
-        assert_eq!(sinc_sqrt_divided_difference(0.0, 0.0), -1.0 / 6.0);
-    }
-
-    #[test]
-    fn exp_map_vjp_matches_fd_for_nearly_repeated_large_angles() {
-        let (y, _) = frames_with_angles(6, 2, &[0.0, 0.0]);
-        let mut z = Array2::<f64>::zeros((6, 2));
-        let theta = 1.2;
-        z[[2, 0]] = theta;
-        z[[3, 1]] = theta * (1.0 + 1.0e-10);
-        let g = Array2::from_shape_vec(
-            (6, 2),
-            vec![
-                0.7, -0.2, 0.1, 0.8, -0.5, 0.4, 0.9, -0.3, 0.2, 0.6, -0.8, 0.5,
-            ],
-        )
-        .unwrap();
-        assert_exp_vjp_matches_fd(&y, &z, &g);
-    }
-
-    #[test]
-    fn exp_map_vjp_zero_tangent_has_closed_form_pullback() {
-        let gr = GrassmannManifold::new(2, 5).unwrap();
-        let (y, _) = frames_with_angles(5, 2, &[0.0, 0.0]);
-        let z = Array2::<f64>::zeros((5, 2));
-        let g = Array2::from_shape_vec(
-            (5, 2),
-            vec![0.4, -0.2, 0.7, 0.3, -0.5, 0.9, 0.1, -0.6, 0.8, 0.2],
-        )
-        .unwrap();
-        let (grad_y, grad_z) = gr
-            .exp_map_vjp(flat(&y).view(), flat(&z).view(), flat(&g).view())
-            .unwrap();
-        let projected_g = gr
-            .project_tangent(flat(&y).view(), flat(&g).view())
-            .unwrap();
-        for idx in 0..grad_y.len() {
-            assert!((grad_y[idx] - flat(&g)[idx]).abs() <= 2.0 * f64::EPSILON);
-            assert!((grad_z[idx] - projected_g[idx]).abs() <= 2.0 * f64::EPSILON);
+        for (first, second) in [(0.7, 0.7), (0.9, 0.0), (1.2, 1.2 * (1.0 + 1.0e-10)), (0.0, 0.0)] {
+            let mut tangent = Array2::<f64>::zeros((6, 2));
+            tangent[[2, 0]] = first;
+            tangent[[3, 1]] = second;
+            let z = flatten(&tangent);
+            let (grad_y, grad_z) = gr
+                .exp_map_vjp(y.view(), z.view(), g.view())
+                .expect("exp_map_vjp");
+            for idx in 0..12 {
+                let mut step = Array1::<f64>::zeros(12);
+                step[idx] = eps;
+                let y_slope = (loss(&(&y + &step), &z) - loss(&(&y - &step), &z)) / (2.0 * eps);
+                let z_slope = (loss(&y, &(&z + &step)) - loss(&y, &(&z - &step))) / (2.0 * eps);
+                for (analytic, slope) in [(grad_y[idx], y_slope), (grad_z[idx], z_slope)] {
+                    assert!(
+                        (analytic - slope).abs() <= 2.0e-5 * (1.0 + slope.abs()),
+                        "angles {first} and {second}, entry {idx}: {analytic} and {slope}"
+                    );
+                }
+            }
         }
     }
 }

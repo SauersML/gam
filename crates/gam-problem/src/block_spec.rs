@@ -273,6 +273,7 @@ mod gauge_composed_jacobian_tests {
     use super::*;
     use ndarray::array;
 
+    /// Takes raw coefficients only, and depends on them.
     struct BetaScaledJacobian {
         design: Array2<f64>,
     }
@@ -283,12 +284,12 @@ mod gauge_composed_jacobian_tests {
             state: &FamilyLinearizationState<'_>,
             rows: Range<usize>,
         ) -> Result<Array2<f64>, String> {
-            let n = self.design.nrows();
-            let rows = rows.start.min(n)..rows.end.min(n);
+            if state.beta.len() != self.design.ncols() {
+                return Err(format!("expected a raw beta, got length {}", state.beta.len()));
+            }
             let mut out = self.design.slice(ndarray::s![rows, ..]).to_owned();
-            for col in 0..out.ncols() {
-                let scale = 1.0 + state.beta.get(col).copied().unwrap_or(0.0);
-                out.column_mut(col).mapv_inplace(|v| v * scale);
+            for (mut column, &beta) in out.columns_mut().into_iter().zip(state.beta) {
+                column.mapv_inplace(|v| v * (1.0 + beta));
             }
             Ok(out)
         }
@@ -298,100 +299,29 @@ mod gauge_composed_jacobian_tests {
         }
     }
 
+    /// The inner callback sees `T·θ`, also where the reduced coefficients are
+    /// zero; coefficients of neither width are refused, not guessed at.
     #[test]
     fn gauge_composed_jacobian_lifts_reduced_block_beta_before_delegating() {
         let inner: Arc<dyn BlockEffectiveJacobian> = Arc::new(BetaScaledJacobian {
             design: array![[2.0, 3.0], [5.0, 7.0]],
         });
-        let t_block = Arc::new(array![[0.0], [1.0]]);
-        let wrapped = GaugeComposedJacobian::new(inner, Arc::clone(&t_block));
-
-        let theta = [4.0];
-        let reduced_state = FamilyLinearizationState {
-            beta: &theta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
-        };
-        let reduced = wrapped
-            .effective_jacobian_rows(&reduced_state, 0..2)
-            .expect("reduced beta should be lifted through T before inner callback");
-
-        let raw_beta = [0.0, 4.0];
-        let raw_state = FamilyLinearizationState {
-            beta: &raw_beta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
-        };
-        let raw = wrapped
-            .effective_jacobian_rows(&raw_state, 0..2)
-            .expect("raw beta state remains valid");
-
-        assert_eq!(reduced, raw);
-        assert_eq!(reduced, array![[15.0], [35.0]]);
-    }
-
-    struct StrictRawWidthJacobian {
-        design: Array2<f64>,
-    }
-
-    impl BlockEffectiveJacobian for StrictRawWidthJacobian {
-        fn effective_jacobian_rows(
-            &self,
-            state: &FamilyLinearizationState<'_>,
-            rows: Range<usize>,
-        ) -> Result<Array2<f64>, String> {
-            if state.beta.len() != self.design.ncols() {
-                return Err(format!(
-                    "StrictRawWidthJacobian expected raw beta len {}, got {}",
-                    self.design.ncols(),
-                    state.beta.len(),
-                ));
-            }
-            Ok(self.design.slice(ndarray::s![rows, ..]).to_owned())
-        }
-    }
-
-    #[test]
-    fn gauge_composed_jacobian_lifts_zero_reduced_beta_before_delegating() {
-        let inner: Arc<dyn BlockEffectiveJacobian> = Arc::new(StrictRawWidthJacobian {
-            design: array![[2.0, 3.0], [5.0, 7.0]],
-        });
         let wrapped = GaugeComposedJacobian::new(inner, Arc::new(array![[0.0], [1.0]]));
-
-        let theta = [0.0];
-        let reduced_state = FamilyLinearizationState {
-            beta: &theta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
+        let at = |beta: &[f64]| {
+            wrapped.effective_jacobian_rows(
+                &FamilyLinearizationState {
+                    beta,
+                    family_scalars: None,
+                    probit_frailty_scale: 1.0,
+                },
+                0..2,
+            )
         };
-
-        let reduced = wrapped
-            .effective_jacobian_rows(&reduced_state, 0..2)
-            .expect("zero reduced beta must still be lifted to raw width");
-
-        assert_eq!(reduced, array![[3.0], [7.0]]);
-    }
-
-    #[test]
-    fn gauge_composed_jacobian_rejects_nonzero_unknown_beta_layout() {
-        let inner: Arc<dyn BlockEffectiveJacobian> = Arc::new(BetaScaledJacobian {
-            design: array![[2.0, 3.0]],
-        });
-        let wrapped = GaugeComposedJacobian::new(inner, Arc::new(array![[0.0], [1.0]]));
-        let joint_like_beta = [1.0, 0.0, 0.0];
-        let state = FamilyLinearizationState {
-            beta: &joint_like_beta,
-            family_scalars: None,
-            probit_frailty_scale: 1.0,
-        };
-
-        let err = wrapped
-            .effective_jacobian_rows(&state, 0..1)
-            .expect_err("nonzero joint-layout beta cannot be inferred from one block T");
-        assert!(
-            err.contains("cannot infer a block slice"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(at(&[4.0]).expect("reduced beta"), array![[15.0], [35.0]]);
+        assert_eq!(at(&[0.0, 4.0]).expect("raw beta"), array![[15.0], [35.0]]);
+        assert_eq!(at(&[0.0]).expect("zero reduced beta"), array![[3.0], [7.0]]);
+        let err = at(&[1.0, 0.0, 0.0]).expect_err("a joint-layout beta");
+        assert!(err.contains("cannot infer a block slice"), "{err}");
     }
 }
 

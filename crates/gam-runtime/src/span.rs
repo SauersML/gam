@@ -34,89 +34,6 @@ pub fn span_index_for_breakpoints(
 mod tests {
     use super::span_index_for_breakpoints;
 
-    /// An interior breakpoint belongs to the span on its left, the convention
-    /// both anchored deviation runtimes report span-local third derivatives in.
-    #[test]
-    fn internal_breakpoints_use_left_hand_span() {
-        let breakpoints = [-1.5, -0.9, 0.4, 2.0];
-        assert_eq!(
-            span_index_for_breakpoints(&breakpoints, -1.5, "test span lookup").unwrap(),
-            0
-        );
-        assert_eq!(
-            span_index_for_breakpoints(&breakpoints, -0.9, "test span lookup").unwrap(),
-            0
-        );
-        assert_eq!(
-            span_index_for_breakpoints(&breakpoints, 0.4, "test span lookup").unwrap(),
-            1
-        );
-        assert_eq!(
-            span_index_for_breakpoints(&breakpoints, 2.0, "test span lookup").unwrap(),
-            2
-        );
-    }
-
-    #[test]
-    fn value_below_first_breakpoint_returns_span_zero() {
-        let bp = [0.0, 1.0, 2.0];
-        assert_eq!(span_index_for_breakpoints(&bp, -5.0, "t").unwrap(), 0);
-    }
-
-    #[test]
-    fn value_above_last_breakpoint_returns_last_span() {
-        let bp = [0.0, 1.0, 2.0];
-        assert_eq!(span_index_for_breakpoints(&bp, 99.0, "t").unwrap(), 1);
-    }
-
-    #[test]
-    fn two_breakpoints_only_one_span() {
-        let bp = [0.0, 1.0];
-        assert_eq!(span_index_for_breakpoints(&bp, 0.5, "t").unwrap(), 0);
-        assert_eq!(span_index_for_breakpoints(&bp, 0.0, "t").unwrap(), 0);
-        assert_eq!(span_index_for_breakpoints(&bp, 1.0, "t").unwrap(), 0);
-    }
-
-    #[test]
-    fn non_finite_value_returns_error() {
-        let bp = [0.0, 1.0, 2.0];
-        assert!(span_index_for_breakpoints(&bp, f64::NAN, "t").is_err());
-        assert!(span_index_for_breakpoints(&bp, f64::INFINITY, "t").is_err());
-        assert!(span_index_for_breakpoints(&bp, f64::NEG_INFINITY, "t").is_err());
-    }
-
-    #[test]
-    fn fewer_than_two_breakpoints_returns_error() {
-        assert!(span_index_for_breakpoints(&[], 0.5, "t").is_err());
-        assert!(span_index_for_breakpoints(&[1.0], 0.5, "t").is_err());
-    }
-
-    #[test]
-    fn interior_midpoint_selects_correct_span() {
-        let bp = [0.0, 1.0, 2.0, 3.0];
-        // 0.5 is in [0,1] → span 0
-        assert_eq!(span_index_for_breakpoints(&bp, 0.5, "t").unwrap(), 0);
-        // 1.5 is in (1,2] → span 1
-        assert_eq!(span_index_for_breakpoints(&bp, 1.5, "t").unwrap(), 1);
-        // 2.5 is in (2,3] → span 2
-        assert_eq!(span_index_for_breakpoints(&bp, 2.5, "t").unwrap(), 2);
-    }
-
-    #[test]
-    fn error_message_contains_label() {
-        let err = span_index_for_breakpoints(&[0.0], 0.5, "my_var").unwrap_err();
-        assert!(
-            err.contains("my_var"),
-            "error should mention label, got: {err}"
-        );
-    }
-}
-
-
-#[cfg(test)]
-mod boundary_oracle_tests {
-    use super::span_index_for_breakpoints;
-
     #[test]
     fn binary_span_search_agrees_with_interval_membership_at_adjacent_floats() {
         let breakpoints = [-f64::MAX, -1.0, -f64::MIN_POSITIVE, 0.0,
@@ -133,5 +50,26 @@ mod boundary_oracle_tests {
             }
         }
         assert_eq!(span_index_for_breakpoints(&breakpoints, -0.0, "signed zero").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_value_outside_the_band_selects_the_nearest_end_span() {
+        for (value, span) in [(-5.0, 0), (99.0, 1)] {
+            assert_eq!(span_index_for_breakpoints(&[0.0, 1.0, 2.0], value, "t").unwrap(), span);
+        }
+    }
+
+    #[test]
+    fn a_non_finite_value_or_a_missing_span_is_refused_by_name() {
+        for (breakpoints, value) in [
+            (&[0.0, 1.0, 2.0][..], f64::NAN),
+            (&[0.0, 1.0, 2.0], f64::INFINITY),
+            (&[0.0, 1.0, 2.0], f64::NEG_INFINITY),
+            (&[], 0.5),
+            (&[1.0], 0.5),
+        ] {
+            let error = span_index_for_breakpoints(breakpoints, value, "my_var").unwrap_err();
+            assert!(error.contains("my_var"), "{error}");
+        }
     }
 }

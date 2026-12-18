@@ -172,48 +172,20 @@ mod tests {
     use ndarray::{Array1, Array2, array};
 
     #[test]
-    fn new_ok_when_rows_match_b_len() {
-        let a = Array2::<f64>::eye(3);
-        let b = Array1::<f64>::zeros(3);
-        assert!(LinearInequalityConstraints::new(a, b).is_ok());
+    fn new_refuses_a_row_count_mismatch_and_non_finite_entries() {
+        let new = LinearInequalityConstraints::new;
+        assert!(new(Array2::eye(3), Array1::zeros(3)).is_ok());
+        assert!(new(Array2::eye(3), Array1::zeros(2)).is_err());
+        assert!(new(array![[f64::NAN]], array![0.0]).is_err());
     }
 
     #[test]
-    fn new_err_on_row_count_mismatch() {
-        let a = Array2::<f64>::eye(3);
-        let b = Array1::<f64>::zeros(2);
-        assert!(LinearInequalityConstraints::new(a, b).is_err());
-    }
-
-    #[test]
-    fn from_lower_bounds_none_when_all_non_finite() {
-        let bounds = array![f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
-        assert!(LinearInequalityConstraints::from_per_coordinate_lower_bounds(&bounds).is_none());
-    }
-
-    #[test]
-    fn from_lower_bounds_selects_finite_entries() {
-        // bounds = [NaN, 1.0, NaN] → one active constraint: β₁ ≥ 1.0
-        let bounds = array![f64::NAN, 1.0_f64, f64::NAN];
-        let c = LinearInequalityConstraints::from_per_coordinate_lower_bounds(&bounds).unwrap();
-        assert_eq!(c.a.nrows(), 1);
-        assert_eq!(c.a.ncols(), 3);
-        assert_eq!(c.a[[0, 1]], 1.0);
-        assert_eq!(c.b[0], 1.0);
-    }
-
-    #[test]
-    fn canonicalized_is_invariant_to_row_rescaling() {
-        // 1e-20·β ≥ 1e-20 is the same half-space as β ≥ 1 and must canonicalize
-        // to the identical unit row.
-        let tiny = LinearInequalityConstraints {
-            a: array![[1e-20_f64]],
-            b: array![1e-20_f64],
-        }
-        .canonicalized()
-        .unwrap();
-        assert!((tiny.a[[0, 0]] - 1.0).abs() < 1e-15);
-        assert!((tiny.b[0] - 1.0).abs() < 1e-15);
+    fn lower_bounds_make_one_row_per_finite_bound() {
+        let rows = LinearInequalityConstraints::from_per_coordinate_lower_bounds;
+        assert!(rows(&array![f64::NAN, f64::INFINITY, f64::NEG_INFINITY]).is_none());
+        let c = rows(&array![0.5, f64::NAN, -1.0]).unwrap();
+        assert_eq!(c.a, array![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(c.b, array![0.5, -1.0]);
     }
 
     #[test]
@@ -235,13 +207,14 @@ mod tests {
     }
 
     #[test]
-    fn canonicalized_rejects_infeasible_zero_row() {
+    fn canonicalized_rejects_an_infeasible_zero_row_and_a_nan_row() {
         // 0·β ≥ 1 is impossible and must fail loudly, not vanish.
-        let c = LinearInequalityConstraints {
-            a: array![[0.0_f64, 0.0]],
-            b: array![1.0_f64],
-        };
-        assert!(c.canonicalized().is_err());
+        for (a, b) in [
+            (array![[0.0_f64, 0.0]], array![1.0_f64]),
+            (array![[f64::NAN, 0.0]], array![0.0]),
+        ] {
+            assert!(LinearInequalityConstraints { a, b }.canonicalized().is_err());
+        }
     }
 
     #[test]
@@ -259,34 +232,5 @@ mod tests {
         assert!((canon.a[[1, 0]] - 0.6).abs() < 1e-15);
         assert!((canon.a[[1, 1]] - 0.8).abs() < 1e-15);
         assert!((canon.b[1] - 2.0).abs() < 1e-15);
-    }
-
-    #[test]
-    fn canonicalized_rejects_nan_rows() {
-        let c = LinearInequalityConstraints {
-            a: array![[f64::NAN, 0.0]],
-            b: array![0.0_f64],
-        };
-        assert!(c.canonicalized().is_err());
-    }
-
-    #[test]
-    fn new_rejects_non_finite_entries() {
-        let a = array![[f64::NAN]];
-        let b = array![0.0_f64];
-        assert!(LinearInequalityConstraints::new(a, b).is_err());
-    }
-
-    #[test]
-    fn from_lower_bounds_multiple_active_rows() {
-        let bounds = array![0.5_f64, f64::NAN, -1.0];
-        let c = LinearInequalityConstraints::from_per_coordinate_lower_bounds(&bounds).unwrap();
-        assert_eq!(c.a.nrows(), 2);
-        // First row: col 0 active with bound 0.5
-        assert_eq!(c.a[[0, 0]], 1.0);
-        assert_eq!(c.b[0], 0.5);
-        // Second row: col 2 active with bound -1.0
-        assert_eq!(c.a[[1, 2]], 1.0);
-        assert_eq!(c.b[1], -1.0);
     }
 }

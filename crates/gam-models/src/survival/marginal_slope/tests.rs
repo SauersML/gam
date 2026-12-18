@@ -2616,11 +2616,12 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     // The resolution is the solve's own.
     let log_target = crate::probability::normal_logcdf(q1v);
     let log_slope = rate_cold.abs();
-    let terms = cold
+    let [.., summed] = cold
         .flex_index(gv, Some(&beta_h), Some(&beta_w))
         .expect("row index")
-        .summed_terms(CalibrationLaw::declared(law));
-    let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, terms);
+        .log_tail(CalibrationLaw::declared(law), a_cold, 1.0)
+        .expect("row calibration at its root");
+    let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, 0) + summed;
     let resolution = crate::latent_anchor::anchor_residual_resolution(a_cold, log_slope, rounding);
     let bound = 2.0 * resolution / log_slope;
     let gap = (a_warm - a_cold).abs();

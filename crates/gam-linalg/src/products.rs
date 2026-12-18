@@ -6,7 +6,7 @@
 //! every thread count.
 
 use crate::faer_ndarray::{
-    FaerArrayView, FaerColView, array1_to_col_matmut, array2_to_matmut, in_nested_parallel_region,
+    FaerArrayView, array1_to_col_matmut, array2_to_matmut, in_nested_parallel_region,
     pool_parallelism,
 };
 use crate::gpu_hook::gpu_dispatch;
@@ -200,7 +200,7 @@ fn av_into(a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>, mut out: ArrayViewMut
         array1_to_col_matmut(&mut out),
         Accum::Replace,
         FaerArrayView::new(&a).as_ref(),
-        FaerColView::new(&v).as_ref(),
+        FaerArrayView::new(&v.insert_axis(Axis(1))).as_ref(),
         1.0,
         matmul_parallelism(n, 1, p),
     );
@@ -312,7 +312,7 @@ pub(crate) fn fast_atv_into<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
         array1_to_col_matmut(out),
         Accum::Replace,
         FaerArrayView::new(a).as_ref().transpose(),
-        FaerColView::new(v).as_ref(),
+        FaerArrayView::new(&v.view().insert_axis(Axis(1))).as_ref(),
         1.0,
         matmul_parallelism(p, 1, n),
     );

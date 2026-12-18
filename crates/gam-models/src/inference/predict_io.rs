@@ -1039,7 +1039,7 @@ impl BernoulliMarginalSlopePredictor {
     ) -> Result<FlexibleRow, String> {
         let intercept = self.flexible_intercept(index, law, q)?;
         let sign = if q >= 0.0 { -1.0 } else { 1.0 };
-        let [log_tail, tail_by_a, _, tail_by_b] = index.log_tail(law, intercept, sign)?;
+        let [log_tail, tail_by_a, _, tail_by_b, _] = index.log_tail(law, intercept, sign)?;
         let [value, by_a, by_b] = index.at(intercept, z)?;
         let by_tail = by_a / tail_by_a;
         let (_, mills) = signed_probit_logcdf_and_mills_ratio(sign * q);

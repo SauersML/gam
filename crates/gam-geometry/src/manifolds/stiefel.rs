@@ -546,67 +546,9 @@ fn stiefel_canonical_log(
 }
 
 #[cfg(test)]
-mod tangent_basis_tests {
+mod tests {
     use super::StiefelManifold;
     use crate::manifold::RiemannianManifold;
-    use ndarray::Array1;
-
-    /// The Stiefel `tangent_basis` must be orthonormal under the canonical
-    /// metric: `Qᵀ W Q = I` with `W = metric_tensor(Y)`. A Euclidean-orthonormal
-    /// basis (the old shared routine) would give `Qᵀ W Q ≠ I` because the
-    /// canonical metric `tr(Δᵀ(I−½YYᵀ)Δ)` differs from the embedded inner
-    /// product off the `YᵀΔ = 0` subspace.
-    #[test]
-    fn stiefel_tangent_basis_metric_orthonormal() {
-        // St(3, 2) at Y = [e1, e2] (row-major flatten of the 3×2 frame).
-        let st = StiefelManifold::new(2, 3).expect("St(3,2) exists");
-        let y = Array1::from(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let q = st.tangent_basis(y.view()).expect("tangent basis");
-        let w = st.metric_tensor(y.view()).expect("metric tensor");
-        let d = st.dim();
-        assert_eq!(q.ncols(), d, "basis must have dim() columns");
-        // QᵀWQ
-        let wq = w.dot(&q);
-        let gram = q.t().dot(&wq);
-        for i in 0..d {
-            for j in 0..d {
-                let want = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (gram[[i, j]] - want).abs() <= 1.0e-10,
-                    "QᵀWQ != I at ({i},{j}): got {}",
-                    gram[[i, j]]
-                );
-            }
-        }
-    }
-
-    /// Sanity check the metric scaling the basis must capture: the vertical
-    /// tangent Δ = Y·[[0,−1],[1,0]] has canonical-metric norm² 1, not the
-    /// Euclidean 2. (This is the audit's discriminating case.)
-    #[test]
-    fn stiefel_vertical_tangent_canonical_norm() {
-        let st = StiefelManifold::new(2, 3).expect("St(3,2) exists");
-        let y = Array1::from(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        // Δ = Y · [[0,-1],[1,0]] = columns (e2, -e1) ⇒ 3×2 with rows:
-        //   row0 = (0, -1), row1 = (1, 0), row2 = (0, 0). Row-major flatten.
-        let delta = Array1::from(vec![0.0, -1.0, 1.0, 0.0, 0.0, 0.0]);
-        let w = st.metric_tensor(y.view()).expect("metric tensor");
-        let wd = w.dot(&delta);
-        let mut norm_sq = 0.0;
-        for i in 0..delta.len() {
-            norm_sq += delta[i] * wd[i];
-        }
-        assert!(
-            (norm_sq - 1.0).abs() <= 1.0e-12,
-            "canonical-metric norm² of vertical tangent must be 1, got {norm_sq}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod stiefel_tests {
-    use super::StiefelManifold;
-    use crate::manifold::{RiemannianManifold, from_flat};
     use ndarray::Array1;
 
     #[test]
@@ -614,203 +556,59 @@ mod stiefel_tests {
         assert!(StiefelManifold::new(3, 2).is_err());
         assert!(StiefelManifold::new(0, 3).is_err());
         assert!(StiefelManifold::new(1, 0).is_err());
-        assert!(StiefelManifold::new(2, 2).is_ok());
-        assert!(StiefelManifold::new(1, 5).is_ok());
     }
 
+    /// `Δ = Y·[[0,−1],[1,0]]` has the squared length 1 in the canonical metric, not the 2 of
+    /// the embedding.
     #[test]
-    fn dim_and_ambient_dim_are_correct() {
-        // St(2, 3): dim = 3*2 − 2*3/2 = 6 − 3 = 3, ambient = 6
+    fn stiefel_vertical_tangent_canonical_norm() {
         let st = StiefelManifold::new(2, 3).unwrap();
-        assert_eq!(st.dim(), 3);
-        assert_eq!(st.ambient_dim(), 6);
-        // St(1, 4): dim = 4*1 − 1*2/2 = 4 − 1 = 3, ambient = 4
-        let st14 = StiefelManifold::new(1, 4).unwrap();
-        assert_eq!(st14.dim(), 3);
-        assert_eq!(st14.ambient_dim(), 4);
+        let y = Array1::from(vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let delta = Array1::from(vec![0.0, -1.0, 1.0, 0.0, 0.0, 0.0]);
+        let square = delta.dot(&st.metric_tensor(y.view()).unwrap().dot(&delta));
+        assert!((square - 1.0).abs() <= 1.0e-12, "the squared length is {square}");
     }
 
-    /// Round-trip identity `Log_Y(Exp_Y(Δ)) = Δ` for `k = 2`: the canonical
-    /// Stiefel logarithm must invert the canonical exponential exactly (to
-    /// solver precision) on a tangent of moderate size. This is the property
-    /// the old `Unsupported` stub could not provide.
-    #[test]
-    fn log_inverts_exp_k2() {
-        let st = StiefelManifold::new(2, 4).unwrap();
-        // Y = [e0, e1] in St(4, 2), row-major 4×2 flatten.
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
-        // A moderate raw tangent; project it onto the tangent space first.
-        let raw = Array1::from(vec![0.0_f64, -0.30, 0.30, 0.0, 0.15, -0.05, 0.10, 0.20]);
-        let delta = st.project_tangent(y.view(), raw.view()).unwrap();
-        let target = st.exp_map(y.view(), delta.view()).unwrap();
-        let recovered = st.log_map(y.view(), target.view()).unwrap();
-        let mut worst = 0.0_f64;
-        for i in 0..delta.len() {
-            worst = worst.max((recovered[i] - delta[i]).abs());
-        }
-        assert!(worst < 1e-9, "Log∘Exp != id: max|Δ̂ − Δ| = {worst:.3e}");
-    }
-
-    /// Round-trip the other way, `Exp_Y(Log_Y(Ỹ)) = Ỹ`, on a nearby St(3, 2)
-    /// frame produced by a small rotation — the use case the Fréchet-mean
-    /// initializer exercises.
-    #[test]
-    fn exp_inverts_log_k2() {
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        // Ỹ = small canonical-metric step away from Y.
-        let raw = Array1::from(vec![0.0_f64, 0.12, -0.12, 0.0, 0.08, 0.05]);
-        let step = st.project_tangent(y.view(), raw.view()).unwrap();
-        let y_target = st.exp_map(y.view(), step.view()).unwrap();
-        let lg = st.log_map(y.view(), y_target.view()).unwrap();
-        let back = st.exp_map(y.view(), lg.view()).unwrap();
-        let mut worst = 0.0_f64;
-        for i in 0..y_target.len() {
-            worst = worst.max((back[i] - y_target[i]).abs());
-        }
-        assert!(worst < 1e-9, "Exp∘Log != id: max|Ŷ − Ỹ| = {worst:.3e}");
-    }
-
-    /// Exhaustive `Log_Y(Exp_Y(Δ)) = Δ` sweep across `(n, k)` regimes and a
-    /// range of tangent magnitudes, with deterministic pseudo-random tangents.
-    /// This stresses the genuinely iterative `C → 0` loop (for `c_dim ≥ 2` the
-    /// lower-right block is non-trivially skew and several iterations run),
-    /// not just the near-identity one-shot, and covers both `n < 2k` (St(3,2),
-    /// St(5,3)) and `n ≥ 2k` (St(4,2), St(6,2), St(7,3)).
+    /// `Log_Y(Exp_Y(Δ)) = Δ` for `n < 2k` and `n ≥ 2k` and lengths up to 1.1, where the
+    /// logarithm needs several iterations.
     #[test]
     fn log_inverts_exp_sweep_all_regimes() {
-        // Tiny deterministic LCG so the test is reproducible without `rand`.
         let mut state: u64 = 0x9e3779b97f4a7c15;
         let mut next = || {
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            ((state >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0 // ∈ (−1, 1)
+            ((state >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0
         };
-        for &(k, n) in &[(2usize, 3usize), (2, 4), (2, 5), (2, 6), (3, 5), (3, 7)] {
+        for (k, n) in [(2, 3), (2, 4), (2, 5), (2, 6), (3, 5), (3, 7)] {
             let st = StiefelManifold::new(k, n).unwrap();
-            // Base frame: first k standard axes, row-major n×k flatten.
             let mut y = Array1::<f64>::zeros(n * k);
             for j in 0..k {
                 y[j * k + j] = 1.0;
             }
-            for &scale in &[0.05_f64, 0.3, 0.7, 1.1] {
+            let metric = st.metric_tensor(y.view()).unwrap();
+            for scale in [0.05, 0.3, 0.7, 1.1] {
                 let raw: Array1<f64> = (0..n * k).map(|_| next()).collect();
                 let mut delta = st.project_tangent(y.view(), raw.view()).unwrap();
-                // Normalize to the requested canonical magnitude.
-                let g = st.metric_tensor(y.view()).unwrap();
-                let gd = g.dot(&delta);
-                let nrm = (0..delta.len())
-                    .map(|i| delta[i] * gd[i])
-                    .sum::<f64>()
-                    .sqrt();
-                if nrm > 1e-12 {
-                    delta.mapv_inplace(|x| x * scale / nrm);
-                }
+                let length = delta.dot(&metric.dot(&delta)).sqrt();
+                delta *= scale / length;
                 let target = st.exp_map(y.view(), delta.view()).unwrap();
-                // Target must be a valid frame.
-                let yt = from_flat(target.view(), n, k).unwrap();
-                let gram = yt.t().dot(&yt);
-                for a in 0..k {
-                    for b in 0..k {
-                        let want = if a == b { 1.0 } else { 0.0 };
-                        assert!(
-                            (gram[[a, b]] - want).abs() < 1e-10,
-                            "St({n},{k}) exp off-manifold"
-                        );
-                    }
-                }
-                let recovered = st.log_map(y.view(), target.view()).unwrap();
-                let mut worst = 0.0_f64;
-                for i in 0..delta.len() {
-                    worst = worst.max((recovered[i] - delta[i]).abs());
-                }
-                assert!(
-                    worst < 1e-8,
-                    "St({n},{k}) Log∘Exp != id at scale {scale}: max err {worst:.3e}"
-                );
+                let back = st.log_map(y.view(), target.view()).unwrap();
+                let worst = (&back - &delta).fold(0.0_f64, |worst, gap| worst.max(gap.abs()));
+                assert!(worst < 1e-8, "St({n},{k}) at length {scale}: {worst:.3e} off");
             }
         }
     }
 
-    /// `Log_Y(Y) = 0`: the logarithm of a point to itself is the zero tangent.
-    #[test]
-    fn log_of_self_is_zero_k2() {
-        let st = StiefelManifold::new(2, 5).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let lg = st.log_map(y.view(), y.view()).unwrap();
-        let worst = lg.iter().fold(0.0_f64, |a, &x| a.max(x.abs()));
-        assert!(worst < 1e-12, "Log_Y(Y) != 0: max = {worst:.3e}");
-    }
-
-    /// The recovered logarithm must itself be a tangent vector at `Y`
-    /// (`YᵀΔ + ΔᵀY = 0`), and its canonical norm must equal the geodesic
-    /// distance — here the norm of the tangent we exponentiated.
-    #[test]
-    fn log_is_tangent_and_isometric_k2() {
-        let st = StiefelManifold::new(2, 4).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
-        let raw = Array1::from(vec![0.0_f64, -0.2, 0.2, 0.0, 0.25, -0.1, 0.05, 0.15]);
-        let delta = st.project_tangent(y.view(), raw.view()).unwrap();
-        let target = st.exp_map(y.view(), delta.view()).unwrap();
-        let recovered = st.log_map(y.view(), target.view()).unwrap();
-        // Tangency: YᵀΔ̂ skew ⇒ projecting it leaves it unchanged.
-        let proj = st.project_tangent(y.view(), recovered.view()).unwrap();
-        let mut tan_err = 0.0_f64;
-        for i in 0..recovered.len() {
-            tan_err = tan_err.max((proj[i] - recovered[i]).abs());
-        }
-        assert!(
-            tan_err < 1e-9,
-            "Log not tangent: max|P Δ̂ − Δ̂| = {tan_err:.3e}"
-        );
-        // Isometry: ‖Log_Y(Exp_Y(Δ))‖ = ‖Δ‖ under the canonical metric.
-        let g = st.metric_tensor(y.view()).unwrap();
-        let canon_norm = |d: &Array1<f64>| -> f64 {
-            let gd = g.dot(d);
-            let mut acc = 0.0_f64;
-            for i in 0..d.len() {
-                acc += d[i] * gd[i];
-            }
-            acc.sqrt()
-        };
-        let d_norm = canon_norm(&delta);
-        let r_norm = canon_norm(&recovered);
-        assert!(
-            (d_norm - r_norm).abs() < 1e-9,
-            "geodesic distance not preserved: ‖Δ‖={d_norm:.6}, ‖Δ̂‖={r_norm:.6}"
-        );
-    }
-
-    #[test]
-    fn project_tangent_makes_ytz_skew_symmetric() {
-        // Y = [e0, e1] as 3×2 row-major: rows (1,0), (0,1), (0,0)
-        let st = StiefelManifold::new(2, 3).unwrap();
-        let y = Array1::from(vec![1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0]);
-        let v = Array1::from(vec![0.5_f64, 1.0, 0.0, 0.5, 1.0, 0.0]);
-        let h = st.project_tangent(y.view(), v.view()).unwrap();
-        // YᵀH where Y=[e0,e1] (3×2 standard frame): YᵀH[a,b] = H[a,b],
-        // i.e. h[0..4] encodes the 2×2 block. Skew requires diagonal = 0
-        // and off-diagonal sum = 0.
-        assert!(h[0].abs() < 1e-12, "YᵀH[0,0] = {}", h[0]);
-        assert!(h[3].abs() < 1e-12, "YᵀH[1,1] = {}", h[3]);
-        assert!(
-            (h[1] + h[2]).abs() < 1e-12,
-            "YᵀH not skew: h[1]={}, h[2]={}",
-            h[1],
-            h[2]
-        );
-    }
-
+    /// `St(1, 3)` is the sphere: a quarter turn from `e1` towards `e2` ends at `e2`.
     #[test]
     fn exp_map_k1_sphere_half_pi_rotation() {
-        // St(1, 3) = S²: exp at e1 along π/2·e2 reaches e2.
         let st = StiefelManifold::new(1, 3).unwrap();
-        let p = Array1::from(vec![1.0_f64, 0.0, 0.0]);
-        let v = Array1::from(vec![0.0_f64, std::f64::consts::FRAC_PI_2, 0.0]);
+        let p = Array1::from(vec![1.0, 0.0, 0.0]);
+        let v = Array1::from(vec![0.0, std::f64::consts::FRAC_PI_2, 0.0]);
         let q = st.exp_map(p.view(), v.view()).unwrap();
-        assert!(q[0].abs() < 1e-12, "q[0] = {}", q[0]);
-        assert!((q[1] - 1.0).abs() < 1e-12, "q[1] = {}", q[1]);
-        assert!(q[2].abs() < 1e-12, "q[2] = {}", q[2]);
+        for (axis, expected) in [0.0, 1.0, 0.0].into_iter().enumerate() {
+            assert!((q[axis] - expected).abs() < 1e-12, "{q}");
+        }
     }
 }

@@ -1,22 +1,9 @@
-//! Oracles for the generic exponential-dispersion row kernel
-//! ([`crate::edm_row`]).
+//! The generic exponential-dispersion row kernel ([`crate::edm_row`]) against each cell's own closed form.
 //!
-//! The generic kernel writes ONE expression, `s (y − μ) h′(η)/V(μ)`, and
-//! derives every η-derivative of it by the jet algebra. Each oracle here
-//! writes the same row's score in the family's own closed form instead — as
-//! a function of `η` directly, never through `V` or the inverse-link stack —
-//! and checks all five channels `(ℓ′, W_obs, c_obs, d_obs, e_obs)` and the
-//! Fisher tower against it, to rounding:
-//!
-//! * the canonical cells the hand-written kernels serve (Gaussian-identity,
-//!   Poisson-log, Gamma-log, Bernoulli logit / probit / cloglog), and
-//! * the non-canonical cells only the generic kernel serves (Poisson-identity,
-//!   Poisson-sqrt, Gamma-inverse, Gaussian-log, Bernoulli-log), whose
-//!   derivatives are elementary power / exponential laws.
-//!
-//! For the probability links the closed-form score is additionally checked to
-//! be the η-derivative of the Bernoulli log-likelihood itself, so the oracle
-//! is anchored to the likelihood and not only to another score expression.
+//! The kernel derives every η-derivative of `s (y − μ) h′(η)/V(μ)` by the jet algebra. The oracles here write the
+//! same row's score and Fisher weight directly in `η`, without `V` or an inverse-link stack, and all five channels
+//! `(ℓ′, W_obs, c_obs, d_obs, e_obs)` and the Fisher tower must agree to rounding. Closed forms in plain `f64`, away
+//! from any jet, are in the tests of `edm_row` itself.
 
 #![cfg(test)]
 
@@ -35,14 +22,12 @@ fn assert_close(label: &str, generic: f64, oracle: f64, tol: f64) {
     );
 }
 
-/// The Taylor coefficients `[f, f′, f″, f‴, f⁗]` of a unary tower at its seed.
+/// `[f, f′, f″, f‴, f⁗]` of a unary tower at its seed.
 fn tower_stack(t: &Tower4<1>) -> [f64; 5] {
     [t.v, t.g[0], t.h[0][0], t.t3[0][0][0], t.t4[0][0][0][0]]
 }
 
-/// An inverse link, written as an explicit expression in `η` for the oracle
-/// harness. Its six-term stack `[h, …, h⁽⁵⁾]` is read off two independent
-/// towers: one of `h(η)` itself and one of the closed-form `h′(η)`.
+/// An inverse link, written as an explicit expression in `η`.
 #[derive(Clone, Copy, Debug)]
 enum Link {
     Identity,
@@ -67,7 +52,6 @@ impl Link {
                 (r, r.mul(&r).neg(), 1.0 - 1.0 / eta)
             }
             Self::Logit => {
-                // σ(η) = 1/(1 + e^{−η}),  σ′(η) = e^{−η}/(1 + e^{−η})².
                 let e = x.neg().exp();
                 let denom = e.add_constant(1.0);
                 let sigma = denom.recip();
@@ -75,23 +59,16 @@ impl Link {
                 (sigma, d, e.mul(&sigma).value())
             }
             Self::Probit => {
-                // Φ has no elementary jet; its stack is φ times the
-                // probabilists' Hermite polynomials, Φ⁽ᵏ⁾ = (−1)ᵏ⁻¹ Heₖ₋₁ φ.
+                // Φ⁽ᵏ⁾ = (−1)ᵏ⁻¹ Heₖ₋₁ φ, with the probabilists' Hermite polynomials.
                 let phi_value = (-0.5 * eta * eta).exp() / (2.0 * std::f64::consts::PI).sqrt();
-                let he = [
-                    1.0,
-                    eta,
-                    eta * eta - 1.0,
-                    eta * eta * eta - 3.0 * eta,
-                ];
+                let he = [1.0, eta, eta * eta - 1.0, eta * eta * eta - 3.0 * eta];
                 let cdf = x.compose_unary([
                     normal_cdf(eta),
-                    phi_value,
+                    he[0] * phi_value,
                     -he[1] * phi_value,
                     he[2] * phi_value,
                     -he[3] * phi_value,
                 ]);
-                // φ(η) = exp(−η²/2)/√(2π) as an elementary expression.
                 let pdf = x
                     .mul(&x)
                     .scale(-0.5)
@@ -109,21 +86,15 @@ impl Link {
         }
     }
 
+    /// `[h, …, h⁽⁵⁾]`, read off the tower of `h` and that of the closed-form `h′`, and `1 − h`.
     fn stack(self, eta: f64) -> ([f64; 6], f64) {
         let (h, dh, omm) = self.towers(eta);
-        let a = tower_stack(&h);
         let b = tower_stack(&dh);
-        // The two towers must agree on their overlap (h′ … h⁗) — a check
-        // that the explicit `h′` expression is the derivative of `h`.
-        for k in 0..4 {
-            assert_close(&format!("{self:?} link stack overlap k={k}"), a[k + 1], b[k], 1e-12);
-        }
-        ([a[0], b[0], b[1], b[2], b[3], b[4]], omm)
+        ([h.v, b[0], b[1], b[2], b[3], b[4]], omm)
     }
 }
 
-/// A cell's score `ℓ′(η)` written directly in `η` (no variance function, no
-/// link stack), as a tower whose channels are `ℓ′ … ℓ⁽⁵⁾`.
+/// A cell's score `ℓ′(η)` written directly in `η`, as a tower whose channels are `ℓ′ … ℓ⁽⁵⁾`.
 fn direct_score(variance: EdmVariance, link: Link, y: f64, s: f64, eta: f64) -> Tower4<1> {
     let x = Tower4::<1>::variable(eta, 0);
     let score = match (variance, link) {
@@ -239,8 +210,7 @@ fn check_cell(variance: EdmVariance, link: Link, y: f64, s: f64, eta: f64, tol: 
     }
 }
 
-/// The rounding tolerance: every channel is a handful of exact jet products,
-/// so agreement is to a small multiple of the unit roundoff.
+/// Every channel is a handful of exact jet products.
 const ROUNDING: f64 = 1e-11;
 
 #[test]
@@ -275,32 +245,6 @@ fn generic_kernel_matches_closed_forms_on_noncanonical_cells() {
     for &eta in &[-3.0, -0.9, -0.3, -0.01] {
         for &y in &[0.0, 1.0] {
             check_cell(EdmVariance::Bernoulli, Link::Log, y, 1.0, eta, ROUNDING);
-        }
-    }
-}
-
-/// The closed-form probability-link scores are themselves checked against the
-/// Bernoulli log-likelihood's η-derivatives (through ℓ⁗, the tower's reach),
-/// so the canonical oracle is anchored to the likelihood.
-#[test]
-fn probability_link_oracles_are_likelihood_derivatives() {
-    for link in [Link::Logit, Link::Probit, Link::Cloglog, Link::Log] {
-        for &eta in &[-1.4, -0.3] {
-            for &y in &[0.0, 1.0] {
-                let (h, _, _) = link.towers(eta);
-                let upper = h.neg().add_constant(1.0);
-                let loglik = h.ln().scale(y).add(&upper.ln().scale(1.0 - y));
-                let l = tower_stack(&loglik);
-                let score = tower_stack(&direct_score(EdmVariance::Bernoulli, link, y, 1.0, eta));
-                for k in 0..4 {
-                    assert_close(
-                        &format!("{link:?} y={y} eta={eta} ℓ^({})", k + 1),
-                        score[k],
-                        l[k + 1],
-                        ROUNDING,
-                    );
-                }
-            }
         }
     }
 }

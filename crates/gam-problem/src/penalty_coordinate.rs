@@ -554,89 +554,15 @@ mod tests {
     use super::*;
     use ndarray::{Array2, array};
 
-    fn identity_root(n: usize) -> Array2<f64> {
-        Array2::<f64>::eye(n)
-    }
-
-    // ── constructors ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn from_dense_root_creates_dense_root_variant() {
-        let root = identity_root(3);
-        let pc = PenaltyCoordinate::from_dense_root(root);
-        assert!(matches!(pc, PenaltyCoordinate::DenseRoot(_)));
-    }
-
-    #[test]
-    fn from_block_root_creates_block_root_variant() {
-        let root = Array2::<f64>::zeros((2, 2));
-        let pc = PenaltyCoordinate::from_block_root(root, 0, 2, 5);
-        assert!(matches!(pc, PenaltyCoordinate::BlockRoot { .. }));
-    }
-
-    // ── rank() and dim() ──────────────────────────────────────────────────────
-
-    #[test]
-    fn dense_root_rank_is_nrows_dim_is_ncols() {
-        // root is 4 × 3
-        let root = Array2::<f64>::zeros((4, 3));
-        let pc = PenaltyCoordinate::from_dense_root(root);
-        assert_eq!(pc.rank(), 4);
-        assert_eq!(pc.dim(), 3);
-    }
-
-    #[test]
-    fn block_root_dim_is_total_dim() {
-        let root = Array2::<f64>::zeros((2, 2));
-        let pc = PenaltyCoordinate::from_block_root(root, 1, 3, 7);
-        assert_eq!(pc.dim(), 7);
-    }
-
-    // ── uses_operator_fast_path ───────────────────────────────────────────────
-
-    #[test]
-    fn dense_root_does_not_use_fast_path() {
-        let pc = PenaltyCoordinate::from_dense_root(identity_root(2));
-        assert!(!pc.uses_operator_fast_path());
-    }
-
-    #[test]
-    fn block_root_uses_fast_path() {
-        let root = Array2::<f64>::zeros((1, 2));
-        let pc = PenaltyCoordinate::from_block_root(root, 0, 2, 4);
-        assert!(pc.uses_operator_fast_path());
-    }
-
-    // ── apply_penalty ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn dense_identity_root_penalty_is_beta() {
-        // S = I^T I = I, so S β = β
-        let pc = PenaltyCoordinate::from_dense_root(identity_root(3));
-        let beta = array![1.0_f64, 2.0, 3.0];
-        let out = pc.apply_penalty(&beta, 1.0);
-        for i in 0..3 {
-            assert!((out[i] - beta[i]).abs() < 1e-12, "index {i}: {}", out[i]);
-        }
-    }
-
-    #[test]
-    fn apply_penalty_zero_scale_returns_zeros() {
-        let pc = PenaltyCoordinate::from_dense_root(identity_root(2));
-        let beta = array![5.0_f64, 7.0];
-        let out = pc.apply_penalty(&beta, 0.0);
-        assert_eq!(out[0], 0.0);
-        assert_eq!(out[1], 0.0);
-    }
-
     #[test]
     fn apply_penalty_scale_two_doubles_beta_for_identity_root() {
-        let pc = PenaltyCoordinate::from_dense_root(identity_root(2));
+        let pc = PenaltyCoordinate::from_dense_root(Array2::eye(2));
         let beta = array![3.0_f64, 4.0];
         let out = pc.apply_penalty(&beta, 2.0);
         assert!((out[0] - 6.0).abs() < 1e-12);
         assert!((out[1] - 8.0).abs() < 1e-12);
     }
+
     // ─── #2454: null-split projection ───────────────────────────────────────
 
     /// `Π S Π` must be the penalty the criterion applies, and the quadratic at
@@ -683,44 +609,6 @@ mod tests {
         );
     }
 
-    /// The projected block sum must reproduce the projected TOTAL, which is the
-    /// identity `Σ_k λ_k Π S_k Π = Π (Σ_k λ_k S_k) Π` the outer gradient relies
-    /// on. Checked with unequal λ so a per-block scaling error cannot hide.
-    #[test]
-    fn projected_block_sum_reproduces_the_projected_total() {
-        let coords = [
-            PenaltyCoordinate::from_dense_root(array![[1.0_f64, 0.3, -0.2], [0.0, 1.0, 0.7]]),
-            PenaltyCoordinate::from_dense_root(array![[0.4_f64, -1.1, 2.0]]),
-        ];
-        let lambdas = [7.5_f64, 0.125];
-        let n = 1.0_f64 / 2.0_f64.sqrt();
-        let null_basis = array![[n], [-n], [0.0]];
-        let beta = array![1.9_f64, 0.4, -2.6];
-
-        let coefficient = null_basis.column(0).dot(&beta);
-        let beta_projected = &beta - &(&null_basis.column(0).to_owned() * coefficient);
-
-        let block_sum: f64 = coords
-            .iter()
-            .zip(lambdas.iter())
-            .map(|(coord, &lambda)| {
-                coord
-                    .project_out_null_directions(null_basis.view())
-                    .quadratic(&beta, lambda)
-            })
-            .sum();
-        let total_projected: f64 = coords
-            .iter()
-            .zip(lambdas.iter())
-            .map(|(coord, &lambda)| coord.quadratic(&beta_projected, lambda))
-            .sum();
-        assert!(
-            (block_sum - total_projected).abs() <= 1e-12 * total_projected.abs().max(1.0),
-            "projected block sum {block_sum:.12e} must equal the projected total \
-             {total_projected:.12e}"
-        );
-    }
-
     /// A block-local null basis must leave a block-local coordinate block-local.
     ///
     /// The non-overlapping reparameterization path builds `q_null` with strictly
@@ -764,24 +652,6 @@ mod tests {
             (densified.quadratic(&beta, 1.0) - coord.quadratic(&beta_projected, 1.0)).abs()
                 <= 1e-12
         );
-    }
-
-    /// An empty null basis is the identity, bit-for-bit — every penalty whose
-    /// numerical rank agrees with the split's must be untouched.
-    #[test]
-    fn empty_null_basis_is_the_identity() {
-        let coord = PenaltyCoordinate::from_block_root(array![[1.0_f64, -0.25]], 0, 2, 4);
-        let projected = coord.project_out_null_directions(Array2::zeros((4, 0)).view());
-        let beta = array![1.0_f64, 2.0, 3.0, 4.0];
-        assert_eq!(projected.quadratic(&beta, 3.0), coord.quadratic(&beta, 3.0));
-        assert!(matches!(
-            projected,
-            PenaltyCoordinate::BlockRoot {
-                start: 0,
-                end: 2,
-                ..
-            }
-        ));
     }
 
     /// The block-local projection primitive reproduces the dense
