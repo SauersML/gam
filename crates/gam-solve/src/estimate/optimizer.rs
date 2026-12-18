@@ -32,6 +32,7 @@ mod averaged_law;
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
+mod jeffreys_average;
 mod posterior_center;
 mod response_units;
 mod search;
@@ -409,7 +410,6 @@ pub(crate) fn optimize_external_design_with_specs(
         }
         if nearest.is_none()
             && cfg.likelihood.spec.has_curved_mean()
-            && !cfg.firth_bias_reduction
             && !dispersion.is_zero
         {
             posterior_center = posterior_center::posterior_center(
