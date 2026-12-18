@@ -309,7 +309,7 @@ pub(crate) fn build_thin_plate_penalty_matrices(
         // congruence transform preserves the thin-plate PSD construction.
         // Symmetrize to remove roundoff asymmetry without paying for a full EVD
         // on the large lazy-path penalty.
-        symmetrize_penalty(&kernel_gauge.restrict_penalty(&omega))
+        symmetrize(&kernel_gauge.restrict_penalty(&omega))
     };
     let mut penalty_bending = Array2::<f64>::zeros((total_cols, total_cols));
     penalty_bending
@@ -328,7 +328,7 @@ pub(crate) fn build_thin_plate_penalty_matrices(
         center_design
             .slice_mut(s![.., kernel_cols..])
             .assign(&center_poly);
-        let function_gram = symmetrize_penalty(&fast_ata(&center_design));
+        let function_gram = symmetrize(&fast_ata(&center_design));
         function_space_nullspace_shrinkage(&penalty_bending, &function_gram)?
     } else {
         None
@@ -413,7 +413,7 @@ mod thin_plate_function_metric_tests {
             .slice_mut(s![.., 0..kernel_cols])
             .assign(&center_kernel);
         center_design.slice_mut(s![.., kernel_cols..]).assign(&poly);
-        let gram = symmetrize_penalty(&fast_ata(&center_design));
+        let gram = symmetrize(&fast_ata(&center_design));
         let mut polynomial_frame = Array2::<f64>::zeros((center_design.ncols(), poly_cols));
         for column in 0..poly_cols {
             polynomial_frame[[kernel_cols + column, column]] = 1.0;

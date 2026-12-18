@@ -1,16 +1,4 @@
-//! The custom-family block-role heuristic and the fit-level blockspec
-//! validator for the blockwise carrier.
-//!
-//! The block data-model types (`ParameterBlockSpec`, `ParameterBlockState`,
-//! `BlockWorkingSet`) and the
-//! effective-Jacobian / channel-Hessian abstractions live in `gam-problem`
-//! (#1521) and reach this module through the parent `use super::*` prelude
-//! (`pub use gam_problem::*`), so existing `crate::*` paths stay
-//! stable. The internal-consistency validator `validate_blockspec_consistency`
-//! also lives in `gam-problem` (`custom_family_blockwise`) and is likewise
-//! pulled in via the prelude. `custom_family_block_role` and the fit-level
-//! `validate_blockspecs` precondition stay here because they depend on
-//! `BlockRole` and `CustomFamilyError`.
+//! The role of a block in the fitted model, and the check of the blocks before a fit.
 
 use super::*;
 

@@ -1939,7 +1939,7 @@ mod duchon_hybrid_psd_tests {
     /// Smallest symmetric eigenvalue of `matrix` (the matrix is symmetrized
     /// first; the constrained Duchon penalty is symmetric by construction).
     fn lambda_min(matrix: &Array2<f64>) -> f64 {
-        let sym = symmetrize_penalty(matrix);
+        let sym = symmetrize(matrix);
         let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).expect("symmetric eigendecomposition");
         evals.iter().copied().fold(f64::INFINITY, f64::min)
     }

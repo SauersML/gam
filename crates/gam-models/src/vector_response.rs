@@ -1,34 +1,12 @@
-//! The multinomial-logit likelihood and the validation of its inputs.
-//!
-//! Conventions:
-//! - `Y` is shape `(N, M)`: `N` rows, `M` output dimensions.
-//! - `eta` is shape `(N, M)`: the linear predictor with one column per output.
-//!
-//! The Hessian is block-structured: `N` independent per-row blocks, each of
-//! size `(M, M)`.
+//! The multinomial-logit likelihood row by row, and the validation of its inputs.
 
 use crate::model_types::EstimationError;
-use crate::multinomial_reml::{MultinomialLogitRowProgram, multinomial_logit_probabilities_into};
+use crate::multinomial_reml::{MultinomialLogitRow, multinomial_logit_probabilities_into};
 use ndarray::{Array1, Array2, Array3, ArrayView2};
 
-/// Validate that every row of a multinomial target `y ∈ ℝ^{N×K}` is a point on
-/// the probability simplex: `y_{n,c} ≥ 0` for all entries and
-/// `Σ_c y_{n,c} = 1` for every row, up to the rounding band `γ_K·Σ_c y_{n,c}`
-/// of the row's own `K`-term sum. This is the precondition under which
-/// [`MultinomialLogitLikelihood`]'s residual gradient and Fisher block are the
-/// exact derivatives of its log-likelihood.
-///
-/// The multinomial-logit log-likelihood `ℓ = Σ_c y_c log p_c` has the canonical
-/// residual gradient `y_a − p_a` and Fisher block `p_a δ_{ab} − p_a p_b` **only**
-/// when each target row is a probability vector. For a general row mass
-/// `s = Σ_c y_c` the true derivatives are `y_a − s p_a` and
-/// `s (p_a δ_{ab} − p_a p_b)`, so any row whose mass deviates from 1 makes the
-/// implemented gradient/Hessian disagree with the implemented objective. Simplex
-/// rows are therefore required at every construction boundary; the band admits
-/// only the round-off of an otherwise exact one-hot or label-smoothed row (a sum
-/// of `K` rationals), never genuine count or proportional data. Finiteness is
-/// checked first so the message points at the offending entry rather than at a
-/// NaN-poisoned row sum.
+/// Refuses a response `(N, K)` with a row that is no point of the simplex. For a row that sums to `s`
+/// the derivatives of `Σ_c y_c log p_c` are `y_a − s p_a` and `s (p_a δ_ab − p_a p_b)`, and the
+/// likelihood has them for `s = 1`. The band admits the rounding of a sum of `K` shares, no counts.
 pub(crate) fn validate_multinomial_simplex(
     y: ArrayView2<f64>,
     context: &str,
@@ -77,63 +55,23 @@ fn validate_row_weights(weights: &Array1<f64>, n: usize) -> Result<(), Estimatio
     Ok(())
 }
 
-/// Multinomial-logit (softmax) likelihood with explicit reference class.
+/// `log L = Σ_n w_n Σ_c y_nc log p_nc` with `p = softmax(η)` over `K` classes, of which the last is the
+/// reference with `η = 0`. The predictors `eta` are `(N, M)`, `M = K − 1`, and the response `y` is
+/// `(N, K)` with rows on the simplex ([`validate_multinomial_simplex`]).
 ///
-/// Conventions:
-/// - `K` is the total number of classes; the linear predictor has `M = K - 1`
-///   columns corresponding to the *active* classes. Class `K - 1` is the
-///   reference class with η_{K-1} ≡ 0 (so the gauge is fixed by construction
-///   and no additional sum-to-zero projection is required at the η level).
-/// - `y` is the categorical response with shape `(N, K)`. Each row must be a
-///   point on the probability simplex (`y_c ≥ 0`, `Σ_c y_c = 1`): a one-hot
-///   indicator for hard-label classification, or a label-smoothed probability
-///   vector. The row *weight* `w_n` scales the whole row's likelihood
-///   contribution and is independent of the row mass — it is **not** the row
-///   sum. Callers enforce the simplex precondition via
-///   `validate_multinomial_simplex` at every construction boundary; under it
-///   the residual gradient `y_a − p_a` and Fisher block `p_a δ_ab − p_a p_b`
-///   below are the exact derivatives of the log-likelihood `Σ_c y_c log p_c`.
-/// - `eta` is the active linear predictor with shape `(N, M = K - 1)`.
-///
-/// Softmax with baseline:
 /// ```text
-///     p_a   = exp(η_a) / (1 + Σ_b exp(η_b))           for a ∈ [0, K-1)
-///     p_{K-1} = 1 / (1 + Σ_b exp(η_b))
+/// ∂ log L / ∂η_na = w_n (y_na − p_na),     −∂² log L / ∂η_na ∂η_nb = w_n (p_na δ_ab − p_na p_nb)
 /// ```
-///
-/// Log-likelihood (rows with weight `w_n`, default 1.0):
-/// ```text
-///     log L = Σ_n w_n · ( Σ_{a < K-1} y_{n,a} · η_{n,a} − log(1 + Σ_b exp(η_{n,b})) )
-///           = Σ_n w_n · Σ_{c ∈ [0, K)} y_{n,c} · log p_{n,c}
-/// ```
-///
-/// Per-row gradient w.r.t. the active η is the canonical Bernoulli/softmax
-/// residual:
-/// ```text
-///     ∂ log L / ∂η_{n,a} = w_n · (y_{n,a} − p_{n,a})       for a ∈ [0, K-1)
-/// ```
-///
-/// Per-row Fisher (= observed, since logit is canonical for the multinomial)
-/// information block, shape `(M, M)`:
-/// ```text
-///     H_{n,a,b} = w_n · ( p_{n,a} · δ_{ab} − p_{n,a} · p_{n,b} )
-/// ```
-///
-/// This is the standard reference-coded multinomial-logit GLM. The dense
-/// per-row block flows through `Self::value_gradient_hessian` into
-/// [`gam_solve::pirls::dense_block_xtwx`], which builds the stacked
-/// `XᵀWX` in output-major coefficient ordering `β = [β_0; β_1; …; β_{K-2}]`
-/// with each per-class block of size `(P, P)`.
 #[derive(Clone, Debug)]
 pub struct MultinomialLogitLikelihood {
-    /// Number of active classes `M = K − 1`. Cached for shape checks.
+    /// `M = K − 1`.
     pub active_classes: usize,
-    /// Optional row weights (length N), or `None` for uniform 1.0.
+    /// `None` where every row counts once.
     pub row_weights: Option<Array1<f64>>,
 }
 
 impl MultinomialLogitLikelihood {
-    /// Construct from the total number of classes `K ≥ 2`.
+    /// `total_classes` counts the reference.
     pub(crate) fn with_classes(total_classes: usize) -> Result<Self, EstimationError> {
         if total_classes < 2 {
             crate::bail_invalid_estim!(
@@ -146,14 +84,13 @@ impl MultinomialLogitLikelihood {
         })
     }
 
-    /// Attach per-row weights (length N, finite and non-negative).
+    /// One weight per row, finite and not negative.
     pub fn with_row_weights(mut self, w: Array1<f64>) -> Result<Self, EstimationError> {
         validate_row_weights(&w, w.len())?;
         self.row_weights = Some(w);
         Ok(self)
     }
 
-    /// Total class count `K = M + 1`.
     #[inline]
     pub(crate) fn total_classes(&self) -> usize {
         self.active_classes + 1
@@ -164,21 +101,7 @@ impl MultinomialLogitLikelihood {
         self.row_weights.as_ref().map_or(1.0, |w| w[n])
     }
 
-    /// Numerically-stable softmax with implicit reference column (η_{K-1} = 0).
-    ///
-    /// Writes `K` probabilities into `out` (length `M + 1`). The shift uses
-    /// `max(0, max(eta_active))` so the reference class is included in the
-    /// max and the denominator stays bounded. This is the canonical
-    /// reference implementation; the FFI surface and any direct
-    /// matrix-free callers route through this method rather than carrying
-    /// their own softmax.
-    pub(crate) fn softmax_with_baseline(eta_active: &[f64], out: &mut [f64]) {
-        multinomial_logit_probabilities_into(eta_active, out);
-    }
-
-    /// Convenience: compute the full (N, K) probability matrix from
-    /// (N, K-1) active linear predictor. This is the multinomial inverse
-    /// link used by prediction.
+    /// The probabilities `(N, K)` at the predictors `eta`, the reference last.
     pub fn probabilities(&self, eta: ArrayView2<f64>) -> Array2<f64> {
         let n = eta.nrows();
         let m = self.active_classes;
@@ -192,26 +115,13 @@ impl MultinomialLogitLikelihood {
         let probs_values = probs
             .as_slice_mut()
             .expect("fresh multinomial probabilities are contiguous");
-        let mut eta_row = vec![0.0_f64; m];
-        let mut probs_row = vec![0.0_f64; k];
         for row in 0..n {
-            eta_row.copy_from_slice(&eta_values[row * m..(row + 1) * m]);
-            Self::softmax_with_baseline(&eta_row, &mut probs_row);
-            probs_values[row * k..(row + 1) * k].copy_from_slice(&probs_row);
+            multinomial_logit_probabilities_into(
+                &eta_values[row * m..(row + 1) * m],
+                &mut probs_values[row * k..(row + 1) * k],
+            );
         }
         probs
-    }
-
-    #[inline]
-    fn row_program<'row>(
-        &self,
-        row: usize,
-        eta: &'row [f64],
-        response: &'row [f64],
-    ) -> Result<MultinomialLogitRowProgram<'row>, EstimationError> {
-        MultinomialLogitRowProgram::new(eta, response, self.row_weight(row)).map_err(|error| {
-            EstimationError::InvalidInput(format!("invalid multinomial row {row}: {error}"))
-        })
     }
 
     /// The log-likelihood and its gradient in `eta`, for callers that do not need the curvature.
@@ -274,18 +184,18 @@ impl MultinomialLogitLikelihood {
         let mut gradient_nll = vec![0.0_f64; m];
         let mut negative_log_likelihood = 0.0_f64;
         for row in 0..n {
-            let program = self.row_program(
-                row,
-                &eta_values[row * m..(row + 1) * m],
-                &response_values[row * k..(row + 1) * k],
-            )?;
+            let one = MultinomialLogitRow {
+                eta: &eta_values[row * m..(row + 1) * m],
+                response: &response_values[row * k..(row + 1) * k],
+                weight: self.row_weight(row),
+            };
             negative_log_likelihood += match &mut hessian_values {
-                Some(values) => program.value_gradient_hessian_into(
+                Some(values) => one.value_gradient_hessian_into(
                     &mut probabilities,
                     &mut gradient_nll,
                     &mut values[row * m * m..(row + 1) * m * m],
                 ),
-                None => program.value_gradient_into(&mut probabilities, &mut gradient_nll),
+                None => one.value_gradient_into(&mut probabilities, &mut gradient_nll),
             };
             for axis in 0..m {
                 gradient_values[row * m + axis] = -gradient_nll[axis];

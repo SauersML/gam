@@ -14,13 +14,6 @@ pub(crate) fn effective_predict_offset_columns<'a>(
     )
 }
 
-pub(crate) fn validate_level(level: f64) -> Result<(), String> {
-    if !(level.is_finite() && level > 0.0 && level < 1.0) {
-        return Err(format!("--level must be in (0,1), got {level}"));
-    }
-    Ok(())
-}
-
 /// `gam predict --conformal`: the full-conformal set on `--training-data`, or the split-conformal band
 /// calibrated on `--calibration`, at coverage `--level`.
 fn predict_conformal(
@@ -29,71 +22,44 @@ fn predict_conformal(
     table: &Dataset,
     extras: &[String],
     options: &PredictOptions<'_>,
-) -> Result<Prediction, String> {
-    let labeled = |flag: &str, path: &Path| {
+) -> CliResult<Prediction> {
+    let labeled = |path: &Path| -> CliResult<Dataset> {
         let response =
             gam::terms::inference::formula_dsl::formula_response_column(&model.payload().formula)
-                .ok_or_else(|| {
-                    format!("{flag}: could not resolve the response column from the saved formula")
-                })?;
-        let columns = [extras, &[response]].concat();
-        let rows = load_datasetwith_model_schema_extra(path, model, &columns)?;
-        require_dataset_rows(&format!("predict {flag}"), path, rows.values.nrows())?;
-        Ok::<_, String>(rows)
+                .ok_or("could not resolve the response column from the saved formula")?;
+        load_datasetwith_model_schema_extra(path, model, &[extras, &[response]].concat())
     };
     match (args.training_data.as_deref(), args.calibration.as_deref()) {
         (None, None) => Err(
             "predict --conformal needs its labeled rows: pass --training-data <the table the \
              model was fit on> for the exact full-conformal set, or --calibration <a held-out \
              labeled table> for the split-conformal band"
-                .to_string(),
+                .into(),
         ),
-        (Some(_), Some(_)) => {
-            Err("--training-data and --calibration are mutually exclusive".to_string())
-        }
-        (Some(path), None) => {
-            full_conformal_prediction(model, table, &labeled("--training-data", path)?, options)
-                .map_err(|error| error.to_string())
-        }
+        // The parser refuses both together.
+        (Some(path), _) => Ok(full_conformal_prediction(model, table, &labeled(path)?, options)?),
         (None, Some(path)) => {
-            split_conformal_prediction(model, table, &labeled("--calibration", path)?, options)
+            Ok(split_conformal_prediction(model, table, &labeled(path)?, options)?)
         }
     }
 }
 
 pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
-    validate_level(args.level)?;
-    // The observation band is priced at `--level` beside the posterior band, so
-    // it is an addition to `--uncertainty`, never a band of its own (and never
-    // a conformal band, which `--conformal` already is).
-    if args.observation_interval && !args.uncertainty {
-        return Err("--observation-interval requires --uncertainty: the observation \
-                    (prediction) band is published at --level beside the posterior band"
-            .to_string()
-            .into());
-    }
-    if args.observation_interval && args.conformal {
-        return Err("--observation-interval and --conformal are two different bands; \
-                    --conformal already publishes the conformal prediction set"
-            .to_string()
-            .into());
-    }
     if saved_model_kind(&args.model).as_deref() == Some(SAVED_RESPONSE_GEOMETRY_KIND) {
         return run_predict_response_geometry(&args);
     }
     let model = match Model::load(&args.model)? {
         Model::Formula(model) => model,
         Model::Multinomial(saved) => {
-            if args.conformal {
-                return Err("--conformal supports standard models only".to_string().into());
+            for (given, option) in [
+                (args.conformal, "--conformal"),
+                (args.observation_interval, "--observation-interval"),
+            ] {
+                if given {
+                    return Err(format!("{option} does not apply to a multinomial model").into());
+                }
             }
-            if args.observation_interval {
-                return Err("--observation-interval supports standard models only: a \
-                            multinomial prediction publishes no observation band"
-                    .to_string()
-                    .into());
-            }
-            return Ok(run_predict_multinomial(&args, &saved)?);
+            return run_predict_multinomial(&args, &saved);
         }
     };
     let (offset_column, noise_offset_column) = effective_predict_offset_columns(&model, &args);
@@ -110,7 +76,6 @@ pub(crate) fn run_predict(args: PredictArgs) -> CliResult<()> {
         .collect();
     let ds = load_datasetwith_model_schema_extra(&args.new_data, &model, &extras)?;
     let rows = ds.values.nrows();
-    require_dataset_rows("predict", &args.new_data, rows)?;
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), rows)?;
     let options = PredictOptions {
         level: (args.uncertainty || args.conformal).then_some(args.level),
@@ -179,11 +144,6 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
         extras.push(offset_column.to_string());
     }
     let dataset = load_datasetwith_model_schema_extra(&args.labelled_data, &model, &extras)?;
-    require_dataset_rows(
-        "transformation-score",
-        &args.labelled_data,
-        dataset.values.nrows(),
-    )?;
     let ids = IdColumn::read(
         &args.labelled_data,
         args.id_column.as_deref(),
@@ -221,7 +181,6 @@ pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
         .into_iter()
         .collect::<Vec<_>>();
     let dataset = load_datasetwith_model_schema_columns(&args.data, &model, &columns)?;
-    require_dataset_rows("latent-residual", &args.data, dataset.values.nrows())?;
     let ids = IdColumn::read(
         &args.data,
         args.id_column.as_deref(),

@@ -1,13 +1,6 @@
-//! Penalty-label layout and labeled log-λ (de)aggregation helpers for the
-//! custom-family outer objective.
-//!
-//! These functions translate between the *physical* per-block penalty
-//! coordinates and the *outer* (label-tied) ρ coordinates: penalties sharing a
-//! `precision_label` collapse to one outer coordinate, fixed penalties drop out
-//! of the outer vector entirely, and gradients aggregate back the other way.
-//! Extracted from `outer_objective` so that module stays under the tracked-file
-//! line limit; the items are re-exported through the parent module, so existing
-//! `use super::*` callers are unaffected.
+//! The outer coordinates of the search. Penalties that share a label share one strength, and a fixed
+//! penalty has none ([`PenaltyLabelLayout`]). What the evaluator returns per penalty is summed per
+//! label here, and the prior on the strengths is added once.
 
 use super::*;
 use ndarray::{Array1, Array2};
@@ -269,7 +262,6 @@ pub(crate) fn expand_labeled_log_lambdas(
     Ok(expanded)
 }
 
-
 pub(crate) fn aggregate_labeled_gradient(
     gradient: &Array1<f64>,
     layout: &PenaltyLabelLayout,
@@ -289,6 +281,250 @@ pub(crate) fn aggregate_labeled_gradient(
         if let Some(outer) = outer {
             out[outer] += value;
         }
+    }
+    Ok(out)
+}
+
+/// `exp` of each log-strength. One that does not give a finite strength is an error.
+pub(crate) fn exact_lambdas_from_log_strengths(
+    log_strengths: &Array1<f64>,
+    label: &str,
+) -> Result<Array1<f64>, CustomFamilyError> {
+    gam_problem::checked_exp_log_strengths(log_strengths.iter().copied())
+        .map(Array1::from_vec)
+        .map_err(|error| CustomFamilyError::ConstraintViolation {
+            reason: format!("{label}: {error}"),
+        })
+}
+
+pub(crate) fn aggregate_labeled_hessian(
+    hessian: &Array2<f64>,
+    layout: &PenaltyLabelLayout,
+) -> Result<Array2<f64>, CustomFamilyError> {
+    let to_outer = layout.all_to_outer();
+    if hessian.dim() != (to_outer.len(), to_outer.len()) {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "the evaluator's Hessian is {:?} for a layout of {} coordinates",
+                hessian.dim(),
+                to_outer.len(),
+            ),
+        });
+    }
+    let mut out = Array2::<f64>::zeros((layout.initial_rho.len(), layout.initial_rho.len()));
+    for (i, oi) in to_outer.iter().enumerate() {
+        let Some(oi) = *oi else { continue };
+        for (j, oj) in to_outer.iter().enumerate() {
+            if let Some(oj) = *oj {
+                out[[oi, oj]] += hessian[[i, j]];
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Adapter over the shared [`rho_prior_eval`](gam_solve::rho_prior_eval)
+/// engine using the custom-family invalid-prior policy
+/// (`HardError`): the prior math is shared with the REML/LAML runtime, and a
+/// malformed prior surfaces as a structured [`CustomFamilyError`] rather than
+/// being folded into the objective.
+pub(crate) fn rho_prior_cost_gradient_hessian(
+    prior: &gam_problem::RhoPrior,
+    rho: &Array1<f64>,
+) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), CustomFamilyError> {
+    use gam_solve::rho_prior_eval::{InvalidPriorPolicy, RhoPriorError};
+    match gam_solve::rho_prior_eval::evaluate(prior, rho, InvalidPriorPolicy::HardError) {
+        Ok(eval) => Ok((eval.cost, eval.gradient, eval.hessian)),
+        Err(RhoPriorError::DimensionMismatch { reason }) => {
+            Err(CustomFamilyError::DimensionMismatch { reason })
+        }
+        Err(RhoPriorError::ConstraintViolation { reason }) => {
+            Err(CustomFamilyError::ConstraintViolation { reason })
+        }
+    }
+}
+
+pub(crate) fn add_labeled_rho_prior_to_outer_eval(
+    mut result: OuterObjectiveEvalResult,
+    rho: &Array1<f64>,
+    rho_prior: &gam_problem::RhoPrior,
+    eval_mode: EvalMode,
+) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    // The prior is on the labeled strength, so it is added once, after the pullback from the
+    // physical penalties: `V_label(ρ) = V_base(Eρ) + π(ρ)`. A family's own parameters, which
+    // follow the strengths, have none.
+    if matches!(rho_prior, gam_problem::RhoPrior::Flat) {
+        return Ok(result);
+    }
+    let strengths = rho.slice(ndarray::s![..rho.len() - result.hyper_values.len()]).to_owned();
+    let (cost, gradient, hessian) = rho_prior_cost_gradient_hessian(rho_prior, &strengths)?;
+    result.objective += cost;
+    result.criterion_components[0] += cost;
+    if eval_mode != EvalMode::ValueOnly {
+        if gradient.len() != strengths.len() {
+            return Err(CustomFamilyError::DimensionMismatch {
+                reason: format!(
+                    "rho prior gradient length mismatch: got {}, expected {}",
+                    gradient.len(),
+                    strengths.len()
+                ),
+            });
+        }
+        let mut own = result.gradient.slice_mut(ndarray::s![..strengths.len()]);
+        own += &gradient;
+    }
+    if eval_mode == EvalMode::ValueGradientHessian
+        && let Some(prior_hessian) = hessian
+    {
+        gam_solve::objective_base::add_rho_block_dense_to_hessian(
+            &mut result.outer_hessian,
+            &prior_hessian,
+        )?;
+    }
+    Ok(result)
+}
+
+pub(crate) fn pullback_labeled_outer_eval(
+    mut result: OuterObjectiveEvalResult,
+    rho: &Array1<f64>,
+    layout: &PenaltyLabelLayout,
+    rho_prior: &gam_problem::RhoPrior,
+    eval_mode: EvalMode,
+) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    if eval_mode == EvalMode::ValueOnly {
+        result.gradient = Array1::<f64>::zeros(layout.initial_rho.len());
+    } else {
+        result.gradient = aggregate_labeled_gradient(&result.gradient, layout)?;
+        gam_solve::estimate::outer_eval_capture::fold_certificate_parts(
+            &layout.all_to_outer(),
+            layout.initial_rho.len(),
+        );
+    }
+    if let Some(hessian) = &mut result.outer_hessian {
+        *hessian = aggregate_labeled_hessian(hessian, layout)?;
+    }
+    result.warm_start.rho = rho.clone();
+    add_labeled_rho_prior_to_outer_eval(result, rho, rho_prior, eval_mode)
+}
+
+/// `options` with the joint penalties at the strengths `rho` gives them.
+pub(crate) fn labeled_options_for_rho<'a>(
+    options: &'a BlockwiseFitOptions,
+    specs: &[ParameterBlockSpec],
+    layout: &PenaltyLabelLayout,
+    rho: &Array1<f64>,
+) -> Result<std::borrow::Cow<'a, BlockwiseFitOptions>, CustomFamilyError> {
+    if layout.joint_specs.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(options));
+    }
+    let total_compiled: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+    let joint_log_lambdas = layout.joint_log_lambdas(rho);
+    let mut bundle = gam_problem::JointPenaltyBundle::from_validated_geometry(
+        std::sync::Arc::clone(&layout.joint_specs),
+        std::sync::Arc::clone(&layout.joint_roots),
+        joint_log_lambdas,
+        total_compiled,
+    )?;
+    if let Some(held) = options.joint_penalties.as_deref().and_then(|bundle| bundle.held()) {
+        bundle = bundle.holding(held.clone())?;
+    }
+    let mut owned = options.clone();
+    owned.joint_penalties = Some(std::sync::Arc::new(bundle));
+    Ok(std::borrow::Cow::Owned(owned))
+}
+
+/// The certified coefficient mode at a labeled ρ, and the warm start it leaves.
+pub(crate) fn correct_labeled_mode<F: CustomFamily + Clone + Send + Sync + 'static>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    layout: &PenaltyLabelLayout,
+    rho: &Array1<f64>,
+    warm_start: Option<&ConstrainedWarmStart>,
+) -> Result<(BlockwiseInnerResult, ConstrainedWarmStart), CustomFamilyError> {
+    let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
+    let per_block = split_log_lambdas(&physical_rho, &layout.penalty_counts)?;
+    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
+    let inner = inner_blockwise_fit(
+        &*layout.family_at(family, rho)?,
+        specs,
+        &per_block,
+        labeled_options.as_ref(),
+        warm_start,
+    )?;
+    if !inner.converged {
+        let mut refusal = inner_solve_not_converged_error(
+            &inner,
+            labeled_options.as_ref(),
+            physical_rho.len(),
+            layout.family_parameters,
+        );
+        refusal.restate_descending_ray(&|ray| {
+            ray.rho_indices = layout.outer_coordinates(&ray.rho_indices);
+        });
+        return Err(refusal);
+    }
+    checked_penalizedobjective(
+        inner.log_likelihood,
+        inner.penalty_value,
+        0.0,
+        "continuation coefficient corrector",
+    )?;
+    let warm_start = constrained_warm_start_from_inner(rho, &inner);
+    Ok((inner, warm_start))
+}
+
+/// The criterion at `rho` in `eval_mode`, at a mode solved there.
+pub(crate) fn outerobjective_from_coefficient_mode_labeled<
+    F: CustomFamily + Clone + Send + Sync + 'static,
+>(
+    family: &F,
+    specs: &[ParameterBlockSpec],
+    options: &BlockwiseFitOptions,
+    layout: &PenaltyLabelLayout,
+    rho: &Array1<f64>,
+    rho_prior: &gam_problem::RhoPrior,
+    inner: BlockwiseInnerResult,
+    eval_mode: EvalMode,
+) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
+    let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
+    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
+    let base = evaluate_custom_family_hyper_from_coefficient_mode(
+        &*layout.family_at(family, rho)?,
+        specs,
+        labeled_options.as_ref(),
+        &layout.penalty_counts,
+        &physical_rho,
+        layout.parameters_of(rho),
+        inner,
+        eval_mode,
+    )?;
+    pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)
+}
+
+pub(crate) fn split_log_lambdas(
+    flat: &Array1<f64>,
+    penalty_counts: &[usize],
+) -> Result<Vec<Array1<f64>>, CustomFamilyError> {
+    let expected: usize = penalty_counts.iter().sum();
+    if flat.len() != expected {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "log-lambda length mismatch: got {}, expected {expected}",
+                flat.len()
+            ),
+        });
+    }
+    gam_problem::validate_log_strengths(flat.iter().copied()).map_err(|error| {
+        CustomFamilyError::ConstraintViolation {
+            reason: format!("log-smoothing vector: {error}"),
+        }
+    })?;
+    let mut out = Vec::with_capacity(penalty_counts.len());
+    let mut at = 0usize;
+    for &k in penalty_counts {
+        out.push(flat.slice(ndarray::s![at..at + k]).to_owned());
+        at += k;
     }
     Ok(out)
 }
