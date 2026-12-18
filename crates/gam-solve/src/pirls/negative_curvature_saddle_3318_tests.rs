@@ -63,7 +63,6 @@ fn pirls_leaves_an_exact_symmetric_saddle_3318() {
         firth_bias_reduction: false,
         coefficient_lower_bounds: None,
         linear_constraints: None,
-        initial_lm_lambda: None,
     };
     let result = runworking_model_pirls(
         &mut SymmetricSaddleModel,
@@ -104,7 +103,6 @@ fn pirls_certifies_a_positive_definite_minimum_unchanged_3318() {
         firth_bias_reduction: false,
         coefficient_lower_bounds: None,
         linear_constraints: None,
-        initial_lm_lambda: None,
     };
     let result = runworking_model_pirls(
         &mut SymmetricSaddleModel,

@@ -2045,7 +2045,6 @@ fn structural_survival_fit_is_time_unit_invariant() {
                 firth_bias_reduction: false,
                 coefficient_lower_bounds: Some(lb),
                 linear_constraints: None,
-                initial_lm_lambda: None,
             },
             None,
         )
