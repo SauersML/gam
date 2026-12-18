@@ -335,7 +335,12 @@ impl PenalizedRoot {
     /// rows is left is used up, and has no share in the pivots that follow. One of these can be a
     /// direction that a weak penalty alone holds, and the rounding divided by it is a share of any size.
     /// What is left behind the last pivot is a direction that no row of `B` sees.
+    ///
+    /// A difference that is not positive belongs to these strengths, not to the data: a search refuses
+    /// the trial point and takes a shorter step.
     fn take_away(&mut self, growth: f64, rounded_at: &RowRounding) -> Result<(), EstimationError> {
+        let not_positive =
+            || EstimationError::HessianNotPositiveDefinite { min_eigenvalue: f64::NAN };
         let rank = self.rank();
         let against = &self.rows.signed.against;
         let taken = Array2::from_shape_fn(against.dim(), |(row, pivot)| {
@@ -372,9 +377,8 @@ impl PenalizedRoot {
                     break;
                 }
                 if pivot == rank {
-                    return Err(refused(
-                        "is negative along a direction that only rows of negative weight see".into(),
-                    ));
+                    // Only rows of negative weight see this direction.
+                    return Err(not_positive());
                 }
                 let part = left[pivot - clear] / self.factor[[pivot, pivot]];
                 share[pivot] = part;
@@ -384,7 +388,6 @@ impl PenalizedRoot {
         }
         let mut middle = -fast_ata(&shares);
         middle.diag_mut().mapv_inplace(|value| value + 1.0);
-        let not_positive = || refused("is not positive definite".into());
         let lower = middle.cholesky(faer::Side::Lower).map_err(|_| not_positive())?;
         let upper = lower.lower_triangular().reversed_axes();
         let undo = inverse_of_upper(&upper);
@@ -864,15 +867,12 @@ mod tests {
     #[test]
     fn a_curvature_that_is_not_positive_is_refused() {
         let turn = turn(DATA.len());
-        for (third, sixth, said) in [
-            (-1.2, 5.0e-3, "is not positive definite"),
-            (8.1, -1.0e-4, "only rows of negative weight see"),
-        ] {
-            let reason = match curved(&turn, &[105.0, 15.5, third, 3.3, 1.03, sixth]) {
+        for (third, sixth) in [(-1.2, 5.0e-3), (8.1, -1.0e-4)] {
+            match curved(&turn, &[105.0, 15.5, third, 3.3, 1.03, sixth]) {
                 Ok(root) => panic!("priced at {}", root.logdet()),
-                Err(error) => error.to_string(),
-            };
-            assert!(reason.contains(said), "{third} and {sixth}: {reason}");
+                Err(EstimationError::HessianNotPositiveDefinite { .. }) => {}
+                Err(error) => panic!("{third} and {sixth} end the search: {error}"),
+            }
         }
     }
 
