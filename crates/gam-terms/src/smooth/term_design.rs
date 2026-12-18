@@ -1088,7 +1088,8 @@ fn penalty_balanced_collection_chart(
                 "collection chart for term '{termname}': a penalty or the design is not finite on the kept span"
             );
         }
-        let (eigenvalues, _) = matrix.eigh(faer::Side::Lower).map_err(BasisError::LinalgError)?;
+        let eigenvalues =
+            matrix.eigenvalues(faer::Side::Lower).map_err(BasisError::LinalgError)?;
         Ok(eigenvalues.iter().copied().fold(0.0_f64, f64::max))
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
