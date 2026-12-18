@@ -8,20 +8,15 @@ fn slope_part<const P: usize>(vector: &[f64; P]) -> [f64; P] {
 }
 
 /// The first derivative in `log σ` of one row's value, primary gradient and primary Hessian, or with
-/// `second` the second. `rates` are the two derivatives of `log s` in `log σ`.
-///
-/// The frailty enters a row only as `s·g` on its slope primaries, so in `t = log s` the row is
-/// `ℓ(q, eᵗg)` and `∂_t` is the scaling `E = Σ g_a·∂_a` over them. A derivative taken `m` times in a
-/// slope primary carries `e^{mt}` as well: there `∂_t = m + E` and `∂_t² = m² + 2m·E + E²`. On any
-/// `f`, `E²f = g·∇f + gᵀ∇²f·g`.
+/// `second` the second.
 fn row_log_sigma_terms<const P: usize, G: SlopeRowGeometry<P>>(
     primaries: &[f64; P],
     inputs: &RigidRowInputs,
-    rates: [f64; 2],
+    frailty: &LogFrailtyDerivative,
     second: bool,
 ) -> Result<JointTerms, String> {
     let slopes = slope_part(primaries);
-    let times = |axis: usize| f64::from(axis >= PRIMARY_SLOPE);
+    let times = |axis: usize| usize::from(axis >= PRIMARY_SLOPE);
     let along = |vector: &[f64; P]| vector.iter().zip(&slopes).map(|(v, g)| v * g).sum::<f64>();
     let list = |order| rigid_row_derivative::<P, G>(order, primaries, inputs);
     let (_, gradient, hessian) = rigid_row_order2::<P, G>(primaries, inputs)?;
@@ -31,16 +26,12 @@ fn row_log_sigma_terms<const P: usize, G: SlopeRowGeometry<P>>(
     } else {
         [[0.0; P]; P]
     };
-    let [by_t, by_tt] = if second { [rates[1], rates[0] * rates[0]] } else { [rates[0], 0.0] };
-    let derivative = |m: f64, f: f64, once: f64, twice: f64| {
-        by_t * (m * f + once) + by_tt * (m * (m * f + 2.0 * once) + once + twice)
-    };
     let moved = hessian.map(|row| along(&row));
     Ok((
-        derivative(0.0, 0.0, along(&gradient), along(&moved)),
-        Array1::from_shape_fn(P, |a| derivative(times(a), gradient[a], moved[a], along(&third[a]))),
+        frailty.of(0, 0.0, along(&gradient), along(&moved)),
+        Array1::from_shape_fn(P, |a| frailty.of(times(a), gradient[a], moved[a], along(&third[a]))),
         Array2::from_shape_fn((P, P), |(a, b)| {
-            derivative(times(a) + times(b), hessian[a][b], third[a][b], fourth[a][b])
+            frailty.of(times(a) + times(b), hessian[a][b], third[a][b], fourth[a][b])
         }),
     ))
 }
@@ -128,17 +119,6 @@ impl SurvivalMarginalSlopeFamily {
         .map(|opt| opt.unwrap_or(0.0))
     }
 
-    /// The first two derivatives in `log σ` of `log s`, `s² = 1/(1 + σ²)`: `−α` and `−2α·s²`, with
-    /// `α = σ²·s²`.
-    fn log_scale_rates(&self) -> Result<[f64; 2], String> {
-        let sigma = self.gaussian_frailty_sd.ok_or_else(|| {
-            "survival marginal-slope log-sigma derivatives need a Gaussian-shift frailty".to_string()
-        })?;
-        let kept = 1.0 / (1.0 + sigma * sigma);
-        let share = sigma * sigma * kept;
-        Ok([-share, -2.0 * share * kept])
-    }
-
     /// Row `row`'s primaries and scalar inputs in the frame `G`.
     fn log_sigma_row<'a, const P: usize, G: SlopeRowGeometry<P>>(
         &'a self,
@@ -169,12 +149,12 @@ impl SurvivalMarginalSlopeFamily {
         second: bool,
     ) -> Result<JointTerms, String> {
         self.refuse_flex_sigma_derivatives()?;
-        let rates = self.log_scale_rates()?;
+        let frailty = LogFrailtyDerivative::new(self.gaussian_frailty_sd, second)?;
         self.row_composition(block_states)?
             .sum_primary_terms(|row, _| {
                 in_slope_frame!(self, P, Frame, {
                     let (primaries, inputs) = self.log_sigma_row::<P, Frame>(block_states, row)?;
-                    row_log_sigma_terms::<P, Frame>(&primaries, &inputs, rates, second)
+                    row_log_sigma_terms::<P, Frame>(&primaries, &inputs, &frailty, second)
                 })
             })
     }
@@ -187,13 +167,13 @@ impl SurvivalMarginalSlopeFamily {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
         self.refuse_flex_sigma_derivatives()?;
-        let rates = self.log_scale_rates()?;
+        let frailty = LogFrailtyDerivative::new(self.gaussian_frailty_sd, false)?;
         self.row_composition(block_states)?
             .sum_primary_drift(d_beta_flat, |row, motion| {
                 in_slope_frame!(self, P, Frame, {
                     let (primaries, inputs) = self.log_sigma_row::<P, Frame>(block_states, row)?;
                     let (_, gradient, hessian) =
-                        row_log_sigma_terms::<P, Frame>(&primaries, &inputs, rates, false)?;
+                        row_log_sigma_terms::<P, Frame>(&primaries, &inputs, &frailty, false)?;
                     // `(m + E)∇²ℓ` along the motion, which moves the slopes in `E` too.
                     let motion = primary_direction::<P>(motion.view())?;
                     let list = |order| rigid_row_derivative::<P, Frame>(order, &primaries, &inputs);
@@ -202,10 +182,10 @@ impl SurvivalMarginalSlopeFamily {
                     let scaled = third.contract(&slope_part(&motion)).matrix();
                     let fourth =
                         list(4)?.contract(&motion).contract(&slope_part(&primaries)).matrix();
-                    let times = |axis: usize| f64::from(axis >= PRIMARY_SLOPE);
+                    let times = |axis: usize| usize::from(axis >= PRIMARY_SLOPE);
                     let along = Array2::from_shape_fn((P, P), |(a, b)| {
-                        rates[0]
-                            * ((times(a) + times(b)) * moved[a][b] + scaled[a][b] + fourth[a][b])
+                        let once = scaled[a][b] + fourth[a][b];
+                        frailty.of(times(a) + times(b), moved[a][b], once, 0.0)
                     });
                     Ok((gradient, hessian, along))
                 })
