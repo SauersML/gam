@@ -983,7 +983,6 @@ impl<'a> RemlState<'a> {
                 _ => None,
             },
             rho_prior: self.rho_prior.clone(),
-            skewed_directions: self.skewed_directions(),
             penalties: PenaltySurface(Arc::clone(&self.canonical_penalties)),
         }
     }

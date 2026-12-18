@@ -119,7 +119,13 @@ impl<'a> RemlState<'a> {
         self.skewed_directions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// Another choice is another criterion: what the last one priced goes. The inner solves stay,
+    /// since no direction enters them (#4595).
     pub(crate) fn set_skewed_directions(&self, to: SkewedDirections) {
+        if self.skewed_directions() != to {
+            self.cache_manager.forget_outer_evaluations();
+            self.skewness_corrections.forget();
+        }
         *self.skewed_directions.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = to;
     }
 
@@ -510,6 +516,10 @@ impl CorrectionStore {
             }
             None => *held = Some((problem, HashMap::from([(rho, entry)]))),
         }
+    }
+
+    fn forget(&self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
