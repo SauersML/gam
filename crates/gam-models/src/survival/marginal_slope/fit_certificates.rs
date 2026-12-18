@@ -1,6 +1,5 @@
 //! What is checked at the converged survival marginal-slope fit: the declared law's
-//! compression, the latent law the fit was anchored on, and whether prediction can
-//! rebuild the conditioning span.
+//! compression and the latent law the fit was anchored on.
 
 use super::fit_problem::SurvivalFitProblem;
 use super::*;
@@ -324,38 +323,4 @@ pub(super) fn certify_moving_law(
         hints.link_dev_beta = None;
     }
     Ok(Some(SurvivalReSolve { law: arms.choice(certificate)?, hints }))
-}
-
-/// Whether prediction, which rebuilds the conditioning span `a(C)` from the resolved
-/// marginal spec, gets the span the latent law was conditioned on; a length-scale
-/// search can move that design after the gate ran (gam#2768, gam#2929).
-pub(super) fn conditioning_is_reproducible(
-    problem: &SurvivalFitProblem,
-    resolved_marginal: &TermCollectionDesign,
-) -> Result<bool, FitFailure> {
-    let latent = &problem.latent;
-    let joint_law_conditions = latent
-        .joint
-        .as_ref()
-        .is_some_and(|law| law.conditional.is_some());
-    let Some(gate) = latent.calibration.conditioning.as_ref() else {
-        return Ok(true);
-    };
-    if latent.calibration.primary_conditional().is_none() && !joint_law_conditions {
-        return Ok(true);
-    }
-    let resolved = resolved_marginal
-        .design
-        .try_to_dense_arc("survival marginal-slope resolved conditioning check")
-        .map_err(FitFailure::input)?;
-    // An unmoved design is rebuilt to within the rounding of the rotation of its
-    // columns, `γ_q·Σ|row|`; a moved one differs far beyond that.
-    Ok(gate.shape() == resolved.shape()
-        && gate.rows().into_iter().zip(resolved.rows()).all(|(gate, resolved)| {
-            let magnitude: f64 = resolved.iter().map(|value| value.abs()).sum();
-            let band = gam_linalg::roundoff::accumulation_band(resolved.len(), magnitude);
-            gate.iter()
-                .zip(resolved.iter())
-                .all(|(gate, value)| (gate - value).abs() <= band)
-        }))
 }

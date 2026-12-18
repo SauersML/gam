@@ -13,6 +13,8 @@ pub enum JointNewtonTerminalReason {
     FullyRejectedAtTrustRegionFloor {
         joint_trust_radius: f64,
         rejection_counts: [usize; 4],
+        /// What the family said about the last trial it had no likelihood for.
+        no_likelihood: Option<String>,
     },
     /// The residual still contracted over the window (`rate_per_cycle < 1`), but too slowly for
     /// the cycles left, and the accepted step descended no ray. A slow rate alone does not say
@@ -146,11 +148,19 @@ impl std::fmt::Display for JointNewtonTerminalReason {
             Self::FullyRejectedAtTrustRegionFloor {
                 joint_trust_radius,
                 rejection_counts,
-            } => write!(
-                f,
-                "every trial step was rejected down to the absolute trust-region floor {joint_trust_radius:.6e}; rejects \
-                 [model,likelihood,objective,feasibility]={rejection_counts:?}"
-            ),
+                no_likelihood,
+            } => {
+                write!(
+                    f,
+                    "every trial step was rejected down to the absolute trust-region floor \
+                     {joint_trust_radius:.6e}; rejects \
+                     [model,likelihood,objective,feasibility]={rejection_counts:?}"
+                )?;
+                match no_likelihood {
+                    Some(why) => write!(f, "; the last trial without a likelihood: {why}"),
+                    None => Ok(()),
+                }
+            }
             Self::SlowGeometricRate {
                 rate_per_cycle,
                 window_cycles,

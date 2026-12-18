@@ -24,13 +24,13 @@ fn walk(
     let ledger: Arc<AcceptedStepLedger> = Arc::default();
     let exit: Arc<Mutex<Option<CostStallExit>>> = Arc::default();
     let mut guard = CostStallGuard::new(&claim_band_config(1.0e-3), Arc::clone(&exit));
-    let (mut at, mut cost) = (start, criterion(start));
-    guard.observe_seed(&array![at], cost, value_representation_band(cost), SLOPE);
+    let mut cost = criterion(start);
+    guard.observe_seed(&array![start], cost, value_representation_band(cost), SLOPE);
     let mut bridge = OuterFirstOrderBridge {
         cost_stall: Some(guard),
         cost_stall_bounds: Some((array![-30.0], array![30.0])),
         accepted_steps: Arc::clone(&ledger),
-        incumbent: Some(OuterIncumbent { rho: array![at], cost, gradient: array![SLOPE] }),
+        incumbent: Some(OuterIncumbent { rho: array![start], cost, gradient: array![SLOPE] }),
         ..first_order_bridge(&mut objective, 1)
     };
     let (mut answered, mut stop) = (0, None);
@@ -43,12 +43,10 @@ fn walk(
         if let Some(step) = accepted(iter) {
             let decrease = cost - criterion(trials[step]);
             ledger.push(AcceptedOuterStep {
-                iter,
-                step_norm: (trials[step] - at).abs(),
                 actual_decrease: decrease,
                 predicted_decrease: decrease,
             });
-            (at, cost) = (trials[step], criterion(trials[step]));
+            cost = criterion(trials[step]);
         }
     }
     let published = exit.lock().expect("no panic").take().expect("the start is published");

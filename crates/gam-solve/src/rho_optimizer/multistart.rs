@@ -671,20 +671,6 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.capability()
     }
 
-    fn eval_cost(&mut self, rho: &Array1<f64>) -> Result<f64, EstimationError> {
-        self.admit()?;
-        let cost = self.inner.eval_cost(rho)?;
-        self.note_value(cost);
-        Ok(cost)
-    }
-
-    fn eval(&mut self, rho: &Array1<f64>) -> Result<OuterEval, EstimationError> {
-        self.admit()?;
-        let eval = self.inner.eval(rho)?;
-        self.note_derivatives(rho, &eval);
-        Ok(eval)
-    }
-
     fn eval_with_order(
         &mut self,
         rho: &Array1<f64>,

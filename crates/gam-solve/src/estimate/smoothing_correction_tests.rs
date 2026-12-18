@@ -15,6 +15,11 @@ fn gaussian() -> LikelihoodSpec {
     LikelihoodSpec::new(ResponseFamily::Gaussian, InverseLink::Standard(StandardLink::Identity))
 }
 
+/// The inner mode at one log strength.
+fn mode_at(state: &RemlState<'_>, rho: f64) -> Arc<PirlsResult> {
+    Arc::clone(&state.obtain_eval_bundle(&array![rho]).expect("a fit").pirls_result)
+}
+
 fn length(of: &Array2<f64>) -> f64 {
     of.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
@@ -46,7 +51,7 @@ fn the_correction_moves_with_the_square_of_the_response() {
             if slope(middle)[0] > 0.0 { above = middle } else { below = middle }
         }
         let rho = array![below];
-        let solved = state.execute_pirls_stateless_for_test(&rho).expect("a fit");
+        let solved = mode_at(&state, below);
         let judged = judged.map(|value| array![[value]]);
         let correction = first_order_correction(
             &state,
@@ -100,7 +105,7 @@ fn the_coefficients_beside_a_bound_follow_the_strength_as_without_it() {
                 .expect("one bound on one coefficient");
         let bounded = CriterionFixture { constraints: Some(bound), ..free.clone() };
         let (alone, beside) = (free.state(), bounded.state());
-        let at = |rho: f64| alone.execute_pirls_stateless_for_test(&array![rho]).expect("a fit");
+        let at = |rho: f64| mode_at(&alone, rho);
         let coefficients = |rho: f64| {
             let fit = at(rho);
             let turned: &Array1<f64> = fit.beta_transformed.as_ref();
@@ -141,7 +146,7 @@ fn separated_coefficients_follow_the_strength_under_a_jeffreys_prior() {
     let config = RemlConfig::external(GlmLikelihoodSpec::canonical(binary), 1e-10, true);
     let with_prior = CriterionFixture { config, ..plain.clone() };
     let state = with_prior.state();
-    let at = |rho: f64| state.execute_pirls_stateless_for_test(&array![rho]).expect("a fit");
+    let at = |rho: f64| mode_at(&state, rho);
     let coefficients = |rho: f64| {
         let fit = at(rho);
         let turned: &Array1<f64> = fit.beta_transformed.as_ref();

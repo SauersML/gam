@@ -19,10 +19,10 @@ use crate::index_quadrature::{
     interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
 };
 use crate::latent_anchor::{
-    AnchorGrid, LINEAR_RESIDUAL_FLOOR, LogTailResidual, LogTailRoot, anchor_residual_rounding,
-    log_derivatives, smaller_tail_log_target, solve_log_tail_root,
+    AnchorGrid, LINEAR_RESIDUAL_FLOOR, LogTailResidual, LogTailRoot, TOGETHER,
+    anchor_residual_rounding, log_derivatives, smaller_tail_log_target, solve_log_tail_root,
 };
-use gam_math::probability::{normal_cdf_and_pdf, signed_probit_logcdf_and_mills_ratio};
+use gam_math::probability::{normal_cdfs_and_pdfs, signed_probit_logcdf_and_mills_ratio};
 use gam_math::special::logaddexp;
 use ndarray::Array1;
 use smallvec::SmallVec;
@@ -162,6 +162,51 @@ impl ScaledSum {
                 *sum += scale * term;
             }
         }
+    }
+}
+
+/// `Σ w·[Φ(x), φ(x)·s]` over nodes `x` of weight `w`, whose `Φ` and `φ` are formed in groups.
+#[derive(Default)]
+struct TailNodes {
+    /// The nodes that wait for their group to be full.
+    waiting: usize,
+    x: [f64; TOGETHER],
+    weights: [f64; TOGETHER],
+    slopes: [[f64; 4]; TOGETHER],
+    /// The groups in `sums`.
+    settled: usize,
+    sums: [f64; 5],
+}
+
+impl TailNodes {
+    #[inline]
+    fn add(&mut self, x: f64, weight: f64, slopes: [f64; 4]) {
+        if self.waiting == TOGETHER {
+            self.settle();
+        }
+        self.x[self.waiting] = x;
+        self.weights[self.waiting] = weight;
+        self.slopes[self.waiting] = slopes;
+        self.waiting += 1;
+    }
+
+    /// Adds the waiting nodes to the sums, as one group.
+    fn settle(&mut self) {
+        let [mut probabilities, mut densities] = [[0.0; TOGETHER]; 2];
+        let waiting = ..self.waiting;
+        normal_cdfs_and_pdfs(&self.x[waiting], &mut probabilities[waiting], &mut densities[waiting]);
+        let mut own = [0.0; 5];
+        for k in 0..self.waiting {
+            own[0] += self.weights[k] * probabilities[k];
+            let density = self.weights[k] * densities[k];
+            for (sum, slope) in own[1..].iter_mut().zip(self.slopes[k]) {
+                *sum += density * slope;
+            }
+        }
+        for (sum, own) in self.sums.iter_mut().zip(own) {
+            *sum += own;
+        }
+        (self.waiting, self.settled) = (0, self.settled + 1);
     }
 }
 
@@ -352,7 +397,7 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
     /// `[ln T, T_a/T, T_aa/T, T_aaa/T, T_b/T, r]` of `T = E[Φ(sign·η(Z))]` at the intercept `a`: the event's
     /// probability for `sign = 1` and its complement's for `sign = −1`. Every term is a positive
     /// probability, so nothing subtracts probabilities near one. `r` bounds the relative error of
-    /// `T` as a sum: the rounding of the longest piece and of the pieces' sum, and the mass that the
+    /// `T` as a sum: the rounding of the groups of nodes and of their sum, and the mass that the
     /// windows leave out.
     ///
     /// The terms are summed as they are, for one exponential each beside their weight's, and in the
@@ -363,26 +408,17 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
         a: f64,
         sign: f64,
     ) -> Result<[f64; 6], String> {
-        let (mut pieces, mut longest) = (0_usize, 0_usize);
-        let mut sums = [0.0; 5];
+        let mut nodes = TailNodes::default();
         let log_dropped = self.for_each_piece(law, a, sign, Self::TAIL_DEGREE, |piece| {
-            (pieces, longest) = (pieces + 1, longest.max(piece.nodes.len()));
-            let mut own = [0.0; 5];
             for &(z, log_weight) in piece.nodes {
                 let on_spans = self.on_spans(a, z, &piece.warp, &piece.link);
-                let (probability, density) = normal_cdf_and_pdf(sign * on_spans[0]);
-                let weight = log_weight.exp();
-                let density = sign * weight * density;
-                own[0] += weight * probability;
-                for (sum, by) in own[1..].iter_mut().zip(probability_derivatives(on_spans)) {
-                    *sum += density * by;
-                }
-            }
-            for (sum, own) in sums.iter_mut().zip(own) {
-                *sum += own;
+                let slopes = probability_derivatives(on_spans).map(|by| sign * by);
+                nodes.add(sign * on_spans[0], log_weight.exp(), slopes);
             }
             Ok(())
         })?;
+        nodes.settle();
+        let TailNodes { settled, mut sums, .. } = nodes;
         let mut log_unit = 0.0;
         if sums[0] < LINEAR_RESIDUAL_FLOOR {
             let mut total = ScaledSum::ZERO;
@@ -418,7 +454,8 @@ impl<const TERMS: usize> FlexIndex<'_, TERMS> {
         } else {
             (log_dropped - log_tail).exp()
         };
-        Ok([log_tail, by_a, by_aa, by_aaa, by_b, f64::EPSILON * (pieces + longest) as f64 + dropped])
+        let rounded = f64::EPSILON * (settled + TOGETHER) as f64;
+        Ok([log_tail, by_a, by_aa, by_aaa, by_b, rounded + dropped])
     }
 
     /// `T`'s derivatives over `T` at the fixed intercept `a`, in the coefficients of the score warp,

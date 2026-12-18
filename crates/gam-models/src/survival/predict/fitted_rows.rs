@@ -96,8 +96,13 @@ pub struct MarginalSlopeRows {
 
 /// What a marginal-slope likelihood reads of the scores.
 pub(crate) enum ScoreRows {
-    /// One score as the table has it, and the covariates a local latent law mixes over.
-    One { score: Array1<f64>, local_law_conditioning: Option<Array2<f64>> },
+    /// One score as the table has it, the columns it was conditioned on, and the covariates a local
+    /// latent law mixes over.
+    One {
+        score: Array1<f64>,
+        span: Option<Array2<f64>>,
+        local_law_conditioning: Option<Array2<f64>>,
+    },
     /// Several scores on the axes of the fit, one column each, and their joint law at these rows
     /// (gam#2929).
     Joint { scores: Array2<f64>, law: JointLawAtRows },
