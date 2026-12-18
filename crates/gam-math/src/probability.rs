@@ -407,9 +407,9 @@ fn finish_normal_density(x: f64, parts: NormalDensityParts) -> f64 {
     parts.head.mul_add(-0.5 * residual, parts.head)
 }
 
-/// Standard normal density φ(x), within `3.3e-16` relative. The squared argument is carried
-/// exactly (see `square_residual`); `exp(-½·fl(x*x))` alone errs by up to `5.7e-14` before
-/// `φ` underflows.
+/// Standard normal density φ(x). The squared argument is carried exactly (see
+/// `square_residual`), which holds the relative error at `3.3e-16`; `exp(-½·fl(x*x))` alone
+/// reaches `5.7e-14` before `φ` underflows. [`normal_pdf_bounded`] has the proven bound.
 #[inline]
 pub fn normal_pdf(x: f64) -> f64 {
     finish_normal_density(x, normal_density_parts(x))
@@ -921,8 +921,8 @@ fn temme_table() -> &'static TemmeTable {
 /// `ln(1 + μ) − μ` for `μ > −1`, without cancellation near `μ = 0`. With `t = μ / (2 + μ)`,
 /// `ln(1 + μ) = 2 artanh t = 2 Σ_{n odd} tⁿ/n` and `μ = 2t / (1 − t) = 2 Σ_{n≥1} tⁿ`, so
 /// `ln(1 + μ) − μ = −Σ_{n≥2} c_n tⁿ` with `c_n = 2` for even `n` and `2 − 2/n` for odd `n`.
-/// The terms share a sign and `c_n ≤ 2`, so the tail after `tⁿ` is at most
-/// `2|t|^{n+1}/(1 − |t|)`: the sum stops on that bound. For `|t| > ½` (`μ` outside `(−⅔, 2)`)
+/// Since `0 < c_n ≤ 2`, the tail after `tⁿ` is at most `2|t|^{n+1}/(1 − |t|)` for either sign of
+/// `t`: the sum stops on that bound. For `|t| > ½` (`μ` outside `(−⅔, 2)`)
 /// the direct form subtracts unequal magnitudes and is used.
 fn ln_1p_minus(mu: f64) -> f64 {
     let t = mu / (2.0 + mu);
@@ -1594,7 +1594,7 @@ fn negative_normal_logcdf_from_scaled_tail(u: f64, scaled_tail: f64) -> f64 {
 ///
 /// `φ(t)/Φ(-t) = t + 1/(t + 2/(t + 3/(...)))`, `t = -x`,
 ///
-/// ([`mills_correction`]), so `f'' -> -1` and the higher derivatives approach zero without
+/// (`mills_correction`), so `f'' -> -1` and the higher derivatives approach zero without
 /// subtracting nearly equal `f64`s. In the right tail, signed log-magnitude sums keep
 /// polynomially weighted derivatives after `φ(x)/Φ(x)` itself has rounded to zero.
 #[inline]

@@ -3,7 +3,8 @@
 //!
 //! Every kernel walks a unit-step recurrence up to `ASYMPTOTIC_MIN_X`, then sums a Bernoulli
 //! series. A difference of two such functions (a shifted gap, `x ln x − x − lnΓ(x)`) is taken in
-//! closed form term by term, so nothing cancels in floating point.
+//! closed form term by term, not by subtracting two values; where something still cancels, the
+//! function says so.
 
 use crate::roundoff::UNIT_ROUNDOFF;
 use crate::special::atanh_excess;

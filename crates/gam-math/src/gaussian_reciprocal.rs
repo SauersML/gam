@@ -10,8 +10,8 @@
 //!   `∫₀^∞ x^{-1/2} φ_s(x − m) dx`.
 //!
 //! Each reduces to the plug-in `g⁻¹(m)` at `s = 0` and agrees, to every order in `s/m`, with the
-//! moment expansion of `g⁻¹` about `m` (`1/m + s²/m³ + 3s⁴/m⁵ + …` for the inverse link). Every
-//! routine returns the value and its first three derivatives in `m`.
+//! moment expansion of `g⁻¹` about `m` (`1/m + s²/m³ + 3s⁴/m⁵ + …` for the inverse link). Both are
+//! returned with their first three derivatives in `m`.
 //!
 //! Near the pole neither is the mean of a law on `η > 0`, whose mass is less than one there.
 //! [`crate::half_line_normal`] builds that law's moments from them.
@@ -29,8 +29,8 @@ const FRAC_1_SQRT_2PI: f64 = 0.5 * FRAC_2_SQRT_PI / SQRT_2;
 const DAWSON_SERIES_MAX: f64 = 0.2;
 
 /// From this `|x|` the asymptotic series `F(x) ~ Σ (2k−1)!!/(2^{k+1} x^{2k+1})` is used. Its
-/// optimally truncated error is of order `e^{-x²}`, at `x = 7` `5·10⁻²²` relative to `F`, below
-/// double precision even after three derivatives. The Rybicki branch loses digits to the
+/// optimally truncated error is of order `e^{-x²}`: relative to `F` that is `5·10⁻²²` at `x = 7`,
+/// below double precision even after three derivatives. The Rybicki branch loses digits to the
 /// cancellation in `F' = 1 − 2xF` as `x` grows.
 const DAWSON_ASYMPTOTIC_MIN: f64 = 7.0;
 

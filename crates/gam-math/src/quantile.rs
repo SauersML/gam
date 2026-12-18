@@ -42,7 +42,8 @@ pub(crate) fn order_statistic_from_sorted(sorted: &[f64], rank: usize) -> f64 {
     sorted[rank - 1]
 }
 
-/// The `rank`-th smallest value (from 1) of an unsorted slice, as [`order_statistic_from_sorted`].
+/// The `rank`-th smallest value (from 1) of an unsorted slice, without interpolation; `NaN` when
+/// `rank` is zero or exceeds the number of observations.
 pub fn order_statistic(values: &[f64], rank: usize) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
