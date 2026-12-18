@@ -24,8 +24,8 @@
 //! `−H⁻¹ ∂g/∂t`; the smoothing correction reads `∂β̂/∂ρ` from it.
 //!
 //! What is deliberately NOT folded in: the matrix-free `hop.solve_multi`
-//! (PCG/GPU), the constrained kernel `K_T = K_S − K_S Aᵀ(A K_S Aᵀ)⁻¹A K_S`,
-//! and `alo.rs`'s zero-copy `StableSolver` loop. Those are distinct inverse
+//! (PCG/GPU) and the constrained kernel `K_T = K_S − K_S Aᵀ(A K_S Aᵀ)⁻¹A K_S`.
+//! Those are distinct inverse
 //! *representations*, not duplicate spellings of the same factored inverse —
 //! routing them through here would regress performance and couple unrelated
 //! concerns rather than remove the bug class.

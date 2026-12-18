@@ -600,13 +600,11 @@ pub trait LinearOperator {
                 system[[diagonal, diagonal]] += ridge;
             }
         }
-        let factor = crate::utils::StableSolver::new()
-            .factorize(&system)
-            .map_err(|error| {
-                format!(
-                    "solve_system_with_ridge_floor exact factorization failed at ridge {ridge:.3e}: {error:?}"
-                )
-            })?;
+        // Unpenalized columns that repeat each other leave a direction the rows do not see. The
+        // caller wants a start for a fit, so such a system is solved like any other.
+        let factor = crate::faer_ndarray::factorize_signed_symmetric(&system).map_err(|error| {
+            format!("solve_system_with_ridge_floor: ridge {ridge:.3e}: {error}")
+        })?;
         let mut solution = rhs.clone();
         let mut solution_matrix = crate::faer_ndarray::array1_to_col_matmut(&mut solution);
         factor.solve_in_place(solution_matrix.as_mut());

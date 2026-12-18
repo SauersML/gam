@@ -1,42 +1,28 @@
 //! Products, factors and sums that the fits are built on, against plain references.
 
-use faer::{Mat, Side};
+use faer::Side;
 use gam::faer_ndarray::{FaerEigh, fast_xt_diag_y};
-use gam::linalg::faer_ndarray::factorize_symmetricwith_fallback;
+use gam::linalg::faer_ndarray::{array1_to_col_matmut, factorize_signed_symmetric};
 use gam::linalg::matrix::FactorizedSystem;
 use gam::linalg::pairwise_reduce::{BASE_CHUNK, pairwise_sum};
 use gam::linalg::sparse_exact::{assemble_sparse_factor_h_dense, factorize_sparse_spd};
 use gam::test_support::dense_to_upper_csc;
-use ndarray::{Array1, Array2, Axis};
+use ndarray::{Array1, Array2, Axis, arr1, arr2};
 
-/// Where Cholesky refuses, the solve must still be exact up to rounding. Without pivots the
-/// second system gave (0, 1), which misses the right side by 1 (#3519).
+/// The solve is exact up to rounding. Without pivots the second system gave (0, 1), which misses
+/// the right side by 1 (#3519).
 #[test]
 fn an_indefinite_system_is_solved_to_rounding_3519() {
     for (a, b) in [
         ([[0.0, 1.0], [1.0, 0.0]], [2.0, -3.0]),
         ([[1e-17, 1.0], [1.0, 1.0]], [1.0, 2.0]),
     ] {
-        let matrix = Mat::from_fn(2, 2, |i, j| a[i][j]);
-        let right = Mat::from_fn(2, 1, |i, _| b[i]);
-        let factor = factorize_symmetricwith_fallback(matrix.as_ref(), Side::Lower)
-            .expect("an invertible matrix");
-        let x = factor.solve(right.as_ref());
-        for i in 0..2 {
-            let gap = a[i][0] * x[(0, 0)] + a[i][1] * x[(1, 0)] - b[i];
-            assert!(gap.abs() <= 1e-14, "{a:?}: row {i} misses by {gap:e}");
-        }
-    }
-}
-
-/// Two negative eigenvalues have a positive product, and still no log-determinant (#3519).
-#[test]
-fn a_matrix_with_a_negative_eigenvalue_has_no_log_determinant_3519() {
-    for a in [[[1e-17, 1.0], [1.0, 1.0]], [[-1.0, 0.0], [0.0, -1.0]]] {
-        let matrix = Mat::from_fn(2, 2, |i, j| a[i][j]);
-        let factor = factorize_symmetricwith_fallback(matrix.as_ref(), Side::Lower)
-            .expect("an invertible matrix");
-        assert!(factor.logdet().is_nan(), "{a:?}: {}", factor.logdet());
+        let mut x = arr1(&b);
+        factorize_signed_symmetric(&arr2(&a))
+            .expect("a finite matrix")
+            .solve_in_place(array1_to_col_matmut(&mut x));
+        let gap = arr2(&a).dot(&x) - arr1(&b);
+        assert!(gap.iter().all(|gap| gap.abs() <= 1e-14), "{a:?} misses by {gap:e}");
     }
 }
 

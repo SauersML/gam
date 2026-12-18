@@ -1753,22 +1753,16 @@ fn survival_edf_from_dense_hessian(
     // `tr(H⁻¹ λS)` is still defined wherever `H` is nonsingular, and #2901
     // publishes an indefinite `H`'s trace raw with its rank bound uncertified.
     // `SymmetricMatrix::factorize` is the strict SPD gate (#3696) and refuses
-    // exactly that `H`, so the trace solves go through the backward-stable
-    // symmetric factor instead: Cholesky where `H` is positive definite,
-    // Bunch–Kaufman otherwise. The trace band below is measured from each solve's
-    // own residual, so it prices either factor.
+    // exactly that `H`, so the trace solves go through Bunch–Kaufman, which is
+    // backward stable for either sign. The trace band below is measured from each
+    // solve's own residual.
     //
     // The matrix factored is the Hessian's symmetric part, formed once here: a
     // PSD-accumulation symmetry band would rest on every piece being PSD, which
     // the signed `X'W_HX` is not.
     let symmetric_part = (h_dense + &h_dense.t()) * 0.5;
-    let factor = gam_linalg::faer_ndarray::factorize_symmetricwith_fallback(
-        gam_linalg::faer_ndarray::FaerArrayView::new(&symmetric_part).as_ref(),
-        faer::Side::Lower,
-    )
-    .map_err(|error| {
-        format!("survival edf: exact penalized-Hessian factorization failed: {error:?}")
-    })?;
+    let factor = gam_linalg::faer_ndarray::factorize_signed_symmetric(&symmetric_part)
+        .map_err(|error| format!("survival edf: penalized-Hessian factorization failed: {error}"))?;
     let solve_columns = |rhs: &Array2<f64>| -> Result<Array2<f64>, String> {
         let solved = factor.solve(gam_linalg::faer_ndarray::FaerArrayView::new(rhs).as_ref());
         let solved = Array2::from_shape_fn(rhs.dim(), |(row, column)| solved[(row, column)]);
@@ -3965,14 +3959,9 @@ mod survival_edf_tests {
     // constant column), so `survival_edf_from_dense_hessian` is back to the exact
     // factorize + trace-solve path. The earlier rank-certified-pseudoinverse gauge
     // tests are therefore obsolete and dropped; the exact-solve contract retained
-    // here is a correct exact trace on a well-conditioned Hessian. The singular-H
-    // refusal (carrying the a0a9771ca flat-direction naming on the non-finite
-    // trace-solve branch) is NOT unit-testable: `factorize_symmetricwith_fallback`
-    // lifts any synthetic singular matrix by a √ε·‖H‖ ridge, so a small singular
-    // fixture yields a finite (lifted) solve rather than the non-finite refusal the
-    // real 1e12-conditioned anchor-gauge fit hit. That refusal path stays exercised
-    // only by genuinely catastrophic real fits; the end-to-end healthy-fit gate is
-    // the Weibull ALO regression (tests/bug_hunt_2301_diagnose_alo_multiclass_test.rs).
+    // here is a correct exact trace on a well-conditioned Hessian. The end-to-end
+    // healthy-fit gate is the Weibull ALO regression
+    // (tests/bug_hunt_2301_diagnose_alo_multiclass_test.rs).
     use super::*;
     use crate::survival::PenaltyBlock;
     use ndarray::array;

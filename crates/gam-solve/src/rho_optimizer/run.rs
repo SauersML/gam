@@ -1846,28 +1846,27 @@ pub(crate) fn certificate_hessian_is_psd_off_railed_at_resolution(
 ///   spends.
 ///
 /// Both are certified LOWER bounds on `‖δH‖₂`, so their maximum is the strongest
-/// available fact. Returns `0.0` when neither can be taken, which leaves the
-/// historical `√ε` shift in force unchanged.
+/// available fact. `None` when a measurement fails, and then the curvature has no
+/// verdict: a zero in its place would say that the assembly is exact.
 pub(crate) fn measured_outer_curvature_resolution(
     hessian: &Array2<f64>,
     railed: &[usize],
     gradient: &Array1<f64>,
     invariance: Option<&Array2<f64>>,
-) -> f64 {
+) -> Option<f64> {
     let n = hessian.nrows();
-    if n == 0 || hessian.ncols() != n {
-        return 0.0;
-    }
-    let symmetrization = gam_linalg::matrix::symmetrization_defect_2norm(hessian);
+    let symmetrization = gam_linalg::matrix::symmetrization_defect_2norm(hessian).ok()?;
     let deflate = invariance.filter(|basis| basis.nrows() == n && basis.ncols() > 0);
-    let invariance_residual = deflate
+    let removed = deflate
         .and_then(|basis| crate::penalty_invariance::judged_subspace_basis(n, railed, Some(basis)))
-        .and_then(|judged| crate::penalty_invariance::deflated_directions(n, &judged))
-        .and_then(|removed| {
-            crate::penalty_invariance::invariance_residual_2norm(hessian, gradient, &removed)
-        })
-        .unwrap_or(0.0);
-    symmetrization.max(invariance_residual).max(0.0)
+        .and_then(|judged| crate::penalty_invariance::deflated_directions(n, &judged));
+    let along_flat = match removed {
+        Some(removed) => {
+            crate::penalty_invariance::invariance_residual_2norm(hessian, gradient, &removed).ok()?
+        }
+        None => 0.0,
+    };
+    Some(symmetrization.max(along_flat))
 }
 
 /// Interior-PSD verdict judged ABOVE the per-coordinate gradient-residue noise
@@ -1965,7 +1964,7 @@ pub(crate) fn certificate_hessian_is_psd_off_railed_above_gradient_floor(
     // the assembly, and the identities that measure `‖δH‖₂` are identities
     // about `(H, g)` as evaluated (#2748).
     let measured_resolution =
-        measured_outer_curvature_resolution(hessian, excluded, gradient, invariance);
+        measured_outer_curvature_resolution(hessian, excluded, gradient, invariance)?;
     certificate_hessian_is_psd_off_railed_at_resolution(
         &floored,
         excluded,
@@ -2082,7 +2081,7 @@ pub(crate) fn interior_curvature_floor_clearance(
             .fold(f64::INFINITY, |acc, v| acc.min(*v))
     };
     let measured_resolution =
-        measured_outer_curvature_resolution(hessian, excluded, gradient, invariance);
+        measured_outer_curvature_resolution(hessian, excluded, gradient, invariance)?;
     Some(CurvatureFloorClearance {
         interior_min_eigenvalue,
         gradient_floor,

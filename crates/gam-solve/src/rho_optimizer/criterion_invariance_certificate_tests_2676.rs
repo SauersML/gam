@@ -160,7 +160,8 @@ fn the_outer_certificate_measures_its_own_assembly_error_2748() {
     };
 
     let (consistent, gradient, invariance) = fixture(1.0e-6, 0.0);
-    let clean = measured_outer_curvature_resolution(&consistent, &[], &gradient, Some(&invariance));
+    let clean = measured_outer_curvature_resolution(&consistent, &[], &gradient, Some(&invariance))
+        .unwrap();
     // Judged against the arithmetic this measurement itself runs at, not
     // against literal zero: the residual is a Rayleigh quotient of a matrix
     // whose scale is 1, so its own round-off is what a clean pair returns.
@@ -178,7 +179,7 @@ fn the_outer_certificate_measures_its_own_assembly_error_2748() {
     let injected = 1.0e-6_f64;
     let (perturbed, gradient, invariance) = fixture(1.0e-6, injected);
     let measured =
-        measured_outer_curvature_resolution(&perturbed, &[], &gradient, Some(&invariance));
+        measured_outer_curvature_resolution(&perturbed, &[], &gradient, Some(&invariance)).unwrap();
     assert!(
         (measured - injected).abs() <= 64.0 * f64::EPSILON,
         "expected the injected {injected:.6e}, measured {measured:.6e}"
@@ -189,7 +190,7 @@ fn the_outer_certificate_measures_its_own_assembly_error_2748() {
     // guarantee for every model without a redundant penalty map.
     assert_eq!(
         measured_outer_curvature_resolution(&perturbed, &[], &gradient, None),
-        0.0
+        Some(0.0)
     );
 }
 
