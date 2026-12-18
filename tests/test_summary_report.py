@@ -63,6 +63,32 @@ def test_the_program_and_a_saved_model_give_the_same_report(model, tmp_path, gam
         assert part in text, (part, text)
 
 
+def test_the_page_of_a_fit_has_the_numbers_of_its_summary(data, tmp_path):
+    """Its ``REML / LAML`` was once the criterion of the search, which cannot be compared between
+    models, and not the one that the summary has under this name."""
+    path = tmp_path / "report.html"
+    for formula in ("y ~ s(z)", "y ~ x + noise + s(z)"):
+        fit = gamfit.fit(data, formula)
+        fit.report(str(path))
+        cells = re.sub(r"<[^>]+>", "|", path.read_text().split("</style>")[-1])
+        cells = re.sub(r"(\|\s*)+", "|", cells)
+
+        def printed(label):
+            found = re.search(re.escape(label) + r"\|(-?[0-9][0-9.eE+-]*)", cells)
+            assert found is not None, f"{formula}: no row {label!r}"
+            return float(found.group(1))
+
+        summary = fit.summary()
+        assert abs(summary.reml_score - summary.raw_reml_score) > 1e-2, formula
+        for label, value in (
+            ("Deviance", summary.deviance),
+            ("REML / LAML", summary.reml_score),
+            ("EDF (total)", summary.edf_total),
+            ("Observations", 400.0),
+        ):
+            assert printed(label) == pytest.approx(value, rel=5e-4, abs=5e-4), (formula, label)
+
+
 def test_a_gaussian_summary_follows_from_the_fitted_values(data, model):
     y, summary = data["y"], model.summary()
     rss = np.sum((y - np.asarray(model.predict(data))) ** 2)
@@ -111,6 +137,21 @@ def test_every_smooth_has_a_row_of_its_own(data, model):
     tensor = gamfit.fit(data, "y ~ te(x, z, k=[6, 6])").summary()
     (row,) = tensor.smooth_terms
     assert row["edf"] <= min(tensor.edf_total, 35.0) + 1e-6
+
+
+@pytest.mark.parametrize("seed", [2, 10])
+def test_a_smooth_has_no_more_degrees_of_freedom_than_its_model(seed):
+    """For these two samples the model once had 1.0 and its only smooth 70.9 (#1356)."""
+    rng = np.random.default_rng(seed)
+    x, z = (rng.uniform(-1.0, 1.0, 300) for _ in range(2))
+    truth = np.sin(2.0 * x) + np.cos(1.5 * z) + 0.5 * x * z
+    rows = {"x": x, "z": z, "y": truth + rng.normal(0.0, 0.1, 300)}
+    fit = gamfit.fit(rows, "y ~ tps(x, z)")
+    summary = fit.summary()
+    (row,) = summary.smooth_terms
+    assert 5.0 < row["edf"] <= summary.edf_total + 1e-6
+    error = np.asarray(fit.predict(rows)) - truth
+    assert np.mean(error**2) < 0.1 * np.var(truth)
 
 
 def test_a_fit_without_smooths_has_an_empty_table_and_no_search(data):

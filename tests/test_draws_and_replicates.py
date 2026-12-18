@@ -2,7 +2,10 @@
 responses (``sample_replicates``) follow the law that the fit reports.
 """
 
+import subprocess
+
 import numpy as np
+import pandas as pd
 import pytest
 
 import gamfit
@@ -44,6 +47,83 @@ def test_the_draws_spread_as_far_as_the_summary_says(formula, options):
         )
     )
     assert drawn == pytest.approx(band, rel=0.03)
+
+
+def test_the_draws_of_a_beta_fit_are_centred_and_spread_as_its_table():
+    """The information has the precision in it already. The draws were once scaled by it a second
+    time and were a fifth as wide as the standard errors, with every diagnostic in order."""
+    rng = np.random.default_rng(0)
+    x = rng.uniform(-1.0, 1.0, 4000)
+    mean = 1.0 / (1.0 + np.exp(-0.2 - 0.9 * x))
+    data = {"x": x, "y": rng.beta(20.0 * mean, 20.0 * (1.0 - mean))}
+    model = gamfit.fit(data, "y ~ x", family="beta")
+    estimate, error = (
+        np.array([row[name] for row in model.summary().coefficients])
+        for name in ("estimate", "std_error")
+    )
+    posterior = model.sample(data, samples=4000, seed=1)
+    draws = np.asarray(posterior.samples)
+    assert 0.0 < posterior.ess <= len(draws)
+    # Four and a half Monte-Carlo errors of a mean and of a standard deviation, and 1/n for the
+    # difference between the posterior and its normal approximation.
+    noise = 4.5 / np.sqrt(posterior.ess)
+    assert np.all(np.abs(draws.mean(axis=0) - estimate) <= noise * error)
+    ratio = draws.std(axis=0, ddof=1) / error
+    assert np.all(np.abs(ratio - 1.0) <= noise / np.sqrt(2.0) + 1.0 / 4000.0), ratio
+
+
+@pytest.mark.parametrize(
+    "family, method, exact",
+    [("gaussian", "laplace", False), ("binomial", "hmc", True), ("poisson", "hmc", True)],
+)
+def test_the_draws_name_the_sampler_that_made_them(family, method, exact):
+    """A closed form has no chains, so its ``rhat`` and ``ess`` are constants, not measurements."""
+    rng, x, mean = _wave(400, 5)
+    y = {
+        "gaussian": mean + 0.3 * rng.standard_normal(400),
+        "binomial": (rng.random(400) < 1.0 / (1.0 + np.exp(-mean))).astype(float),
+        "poisson": rng.poisson(np.exp(0.4 + mean)).astype(float),
+    }[family]
+    data = {"x": x, "y": y}
+    posterior = gamfit.fit(data, "y ~ s(x)", family=family).sample(data, seed=3, samples=800)
+    assert (posterior.method, posterior.exact) == (method, exact)
+    if method == "laplace":
+        assert (posterior.rhat, posterior.ess) == (1.0, posterior.n_draws)
+        assert posterior.acceptance_rate is None
+    else:
+        assert posterior.rhat != 1.0
+        assert 0.0 < posterior.acceptance_rate <= 1.0
+
+
+def test_the_program_draws_coefficients_and_responses(tmp_path, gam_program):
+    """``gam sample`` had no sampler for a beta fit. ``gam generate`` drew from a transformation
+    model on the scale of its scores, where the mean fell as the covariate rose."""
+
+    def run(*arguments):
+        done = subprocess.run(
+            [gam_program, *map(str, arguments)], capture_output=True, text=True, cwd=tmp_path
+        )
+        assert done.returncode == 0, done.stderr
+
+    rng = np.random.default_rng(3)
+    x = rng.uniform(-2.0, 2.0, 1500)
+    chance = 1.0 / (1.0 + np.exp(-0.3 - 1.1 * x))
+    share = np.clip(rng.beta(25.0 * chance, 25.0 * (1.0 - chance)), 1e-4, 1.0 - 1e-4)
+    rows = pd.DataFrame({"x": x, "share": share, "y": 2.0 + 0.9 * x + rng.normal(0.0, 0.5, 1500)})
+    rows.to_csv(tmp_path / "rows.csv", index=False)
+    run("fit", "rows.csv", "share ~ x", "--family", "beta", "--out", "beta.gam")
+    run("sample", "beta.gam", "rows.csv", "--samples", "200", "--out", "draws.csv")
+    draws = pd.read_csv(tmp_path / "draws.csv").to_numpy()
+    assert len(draws) >= 200 and np.all(np.isfinite(draws))
+    assert np.all(draws.std(axis=0) > 0.0)
+
+    normal = ("--family", "transformation-normal")
+    run("fit", "rows.csv", "y ~ s(x, k=6)", *normal, "--out", "normal.gam")
+    pd.DataFrame({"x": [-1.0, 0.0, 1.0]}).to_csv(tmp_path / "at.csv", index=False)
+    run("generate", "normal.gam", "at.csv", "--n-draws", "3000", "--seed", "2", "--out", "new.csv")
+    drawn = pd.read_csv(tmp_path / "new.csv")
+    assert list(drawn.columns) == ["draw", "row", "value"] and len(drawn) == 9000
+    np.testing.assert_allclose(drawn.groupby("row")["value"].mean(), [1.1, 2.0, 2.9], atol=0.15)
 
 
 def test_a_change_of_the_offset_moves_every_draw():
