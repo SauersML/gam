@@ -92,7 +92,10 @@ def checkout(sha):
         p = here("fetch", "-q", "--depth=1", ORIGIN, sha)
         if p.returncode: return p.stderr
     p = here("checkout", "-q", "--force", "--detach", sha)
-    return p.stderr if p.returncode else here("clean", "-ffdxq", "-e", "/target").stderr
+    if p.returncode: return p.stderr
+    for left in here("ls-files", "-z", "--others", "--directory").stdout.split("\0"):  # what the last question left, but not its build
+        if left.endswith("/") and left != "target/" and not os.path.islink(left[:-1]): shutil.rmtree(left)
+        elif left and left != "target/": os.unlink(left.rstrip("/"))
 
 
 def answer(name, oid, old):

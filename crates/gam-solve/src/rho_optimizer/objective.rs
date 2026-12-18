@@ -3,7 +3,7 @@ use super::rail_face::RailFaceLimitOutcome;
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
 
 // Re-exported here while the shared EFS contract lives in `gam-problem`.
-pub use gam_problem::{EfsEval, FixedPointCertificateEval, FixedPointCoordinateCertificate};
+pub use gam_problem::EfsEval;
 
 /// Outcome of [`OuterObjective::seed_inner_state`].
 ///
@@ -20,20 +20,10 @@ pub use gam_problem::{EfsEval, FixedPointCertificateEval, FixedPointCoordinateCe
 /// Genuine seeding failures (wrong dimension when a slot exists, internal
 /// allocation faults, …) are reported via `Err(EstimationError)`.
 ///
-/// The two non-error variants exist because the two real callers want
-/// opposite behavior on the no-slot path:
-///
-/// - The outer cache warm-start path (`OuterProblem::run`) reads a `(ρ, β)`
-///   pair from disk; if the objective has no β slot it must log loudly
-///   ("β-bearing checkpoint silently degraded to ρ-only resume") so cache
-///   provenance is auditable.
-/// - The typed reactive continuation path forwards `inner_beta_hint` from the
-///   previous solved waypoint; if the objective has no β slot the path
-///   simply proceeds cold — no log, no error.
-///
-/// Encoding the distinction in the return type lets each caller branch on
-/// the variant without inspecting error message strings (the previous
-/// brittle approach, see git history for `is_no_hook` in continuation.rs).
+/// The non-error variants are distinct because the outer cache warm-start path
+/// (`OuterProblem::run`) reads a `(ρ, β)` pair from disk; if the objective has
+/// no β slot it must log loudly ("β-bearing checkpoint silently degraded to
+/// ρ-only resume") so cache provenance is auditable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedOutcome {
     /// The objective installed the provided β into its inner-β slot.
@@ -178,24 +168,6 @@ pub trait OuterObjective {
     fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
         Err(EstimationError::RemlOptimizationFailed(format!(
             "EFS evaluation not implemented for this objective at rho_dim={}",
-            rho.len()
-        )))
-    }
-
-    /// Re-evaluate the terminal fixed point and provide an explicit analytic
-    /// residual for every optimized coordinate.
-    ///
-    /// This is a proof surface, not an alias for [`Self::eval_efs`]: iteration
-    /// steps may contain guarded or structurally unsupported zeros. The default
-    /// refuses certification so an EFS-capable objective must deliberately
-    /// describe complete, root-equivalent coordinate coverage before a fixed-
-    /// point result can mint a fit.
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(format!(
-            "fixed-point certification not implemented for this objective at rho_dim={}",
             rho.len()
         )))
     }
@@ -373,28 +345,14 @@ pub trait OuterObjective {
     /// semantics.
     ///
     /// The default is `false`: an objective that owns no terminal coefficient
-    /// mode (the reactive-domain fixture among them) retains the very state its
-    /// evaluation at `result.rho` depends on and must not be reset.
+    /// mode retains the very state its evaluation at `result.rho` depends on and
+    /// must not be reset.
     fn owns_terminal_coefficient_mode(&self) -> bool {
         false
     }
 
-    /// Transition an objective that actually used an approximate derivative
-    /// pilot to its exact full-data measure.
-    ///
-    /// The runner calls this once after the pilot solver returns a checkpoint.
-    /// `true` means the objective changed measure and must be optimized again
-    /// from that checkpoint before analytic certification. Exact objectives and
-    /// pilots that never installed a sample return `false`.
-    fn begin_exact_polish(&mut self) -> bool {
-        false
-    }
-
     /// Seed the inner-solver iterate before the first eval, e.g. when the
-    /// outer-iterate cache restored a `(ρ, β)` pair from a prior run, or
-    /// when a typed reactive continuation path forwards
-    /// `OuterEval::inner_beta_hint`
-    /// from the previous step.
+    /// outer-iterate cache restored a `(ρ, β)` pair from a prior run.
     ///
     /// Objectives make an explicit choice via the [`SeedOutcome`] return:
     /// implementations with an inner β slot return [`SeedOutcome::Installed`]
@@ -404,99 +362,8 @@ pub trait OuterObjective {
     ///
     /// Callers that need to distinguish "no slot" from "installed" (the
     /// outer cache warm-start path, which logs cache provenance) branch on
-    /// the variant. Callers that don't care (the reactive continuation path,
-    /// which only proceeds cold when the hint is unusable) ignore it and only
-    /// propagate `Err`.
+    /// the variant.
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError>;
-
-    /// Optional objective-owned hard upper domain for the outer coordinates.
-    ///
-    /// The generic optimizer intersects this vector with its configured box
-    /// before projecting seeds, constructing a solver, or opening reactive
-    /// continuation. Consequently the exact same upper endpoint is both the
-    /// solver's legal box face and the continuation path's literal rho entry.
-    /// `None` means the objective has no domain narrower than the configured
-    /// generic box. An advertised vector must have `capability().n_params`
-    /// finite entries; malformed contracts are typed runner errors.
-    fn outer_domain_upper_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
-    }
-
-    /// Optional objective-owned hard lower domain for the outer coordinates.
-    ///
-    /// This is intersected with the caller's configured box at the same single
-    /// runner seam as [`Self::outer_domain_upper_bound`], before any seed,
-    /// continuation waypoint, solver evaluation, or stationarity certificate can
-    /// observe an out-of-domain coordinate.
-    fn outer_domain_lower_bound(&self) -> Result<Option<Array1<f64>>, EstimationError> {
-        Ok(None)
-    }
-
-    /// Typed scalar continuation contract for repairing a non-finite literal
-    /// outer seed through [`crate::continuation_path::ContinuationPath`].
-    ///
-    /// This is a typed domain-entry capability, not a fallback objective. The
-    /// objective supplies both the smoother entry state and its literal target
-    /// state. `None` means this objective has no such domain homotopy. The
-    /// runner always probes the real seed first, so merely supplying a contract
-    /// performs no waypoint installation or heavy work on a finite seed.
-    fn reactive_domain_scalar_contract(
-        &self,
-    ) -> Result<Option<crate::continuation_path::ContinuationScalarContract>, EstimationError> {
-        Ok(None)
-    }
-
-    /// Install one scalar waypoint before the continuation rho spine evaluates
-    /// the objective. Objectives that return `Some` from
-    /// [`Self::reactive_domain_scalar_contract`] must override this method; the
-    /// default is a typed contract refusal, never a silent no-op.
-    fn install_reactive_domain_scalar_state(
-        &mut self,
-        state: &crate::continuation_path::ContinuationScalarState,
-    ) -> Result<(), EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(format!(
-            "objective supplied a reactive-domain scalar contract but cannot install its \
-             waypoint (temperature={}, isometry_dim={})",
-            state.assignment_temperature,
-            state.isometry_weights.len(),
-        )))
-    }
-
-    /// Snapshot the objective's complete accepted inner state before a reactive
-    /// coupled waypoint is installed. Contract-advertising objectives must make
-    /// this transactional: a failed trial is restored by
-    /// [`Self::rollback_reactive_domain_waypoint`].
-    fn begin_reactive_domain_waypoint(&mut self) -> Result<(), EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(
-            "objective supplied a reactive-domain scalar contract but cannot checkpoint a waypoint"
-                .to_string(),
-        ))
-    }
-
-    /// Commit the converged full inner state produced by the value evaluation
-    /// at `rho`. A coefficient-only handoff is insufficient: latent coordinates,
-    /// routing logits, decoder frames, loss, and scalar state must advance as one
-    /// accepted waypoint.
-    fn commit_reactive_domain_waypoint(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(format!(
-            "objective supplied a reactive-domain scalar contract but cannot commit a waypoint \
-             (rho_dim={})",
-            rho.len(),
-        )))
-    }
-
-    /// Restore the full accepted state saved by
-    /// [`Self::begin_reactive_domain_waypoint`] after an errored or non-finite
-    /// trial.
-    fn rollback_reactive_domain_waypoint(&mut self) -> Result<(), EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(
-            "objective supplied a reactive-domain scalar contract but cannot roll back a waypoint"
-                .to_string(),
-        ))
-    }
 
     /// Optional analytic evaluation order that must own the final installed
     /// objective state, independently of the solver plan that found `rho`.
@@ -567,12 +434,6 @@ pub struct ClosureObjective<
     /// Optional EFS evaluation closure. When `None`, the default
     /// `OuterObjective::eval_efs` returns an error.
     pub(crate) efs_fn: Option<Fefs>,
-    pub(crate) fixed_point_certificate_fn: Option<
-        Box<dyn FnMut(&mut S, &Array1<f64>) -> Result<FixedPointCertificateEval, EstimationError>>,
-    >,
-    /// Optional single-shot transition from an approximate derivative pilot to
-    /// the exact objective measure.
-    pub(crate) exact_polish_fn: Option<Box<dyn FnMut(&mut S) -> bool>>,
     /// Optional analytic λ→∞ rail-face limit hook (#2348 Inc 5). Installed by
     /// objectives whose criterion has an exact closed-form limit at an
     /// infinite-smoothing face; `None` means the outer certificate falls back
@@ -665,18 +526,6 @@ where
             Some(f) => f(&mut self.state, rho),
             None => Err(EstimationError::RemlOptimizationFailed(
                 "EFS evaluation not implemented for this objective".to_string(),
-            )),
-        }
-    }
-
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        match self.fixed_point_certificate_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho),
-            None => Err(EstimationError::RemlOptimizationFailed(
-                "fixed-point certification not implemented for this closure objective".to_string(),
             )),
         }
     }
@@ -787,8 +636,7 @@ where
         match self.seed_fn.as_mut() {
             Some(f) => f(&mut self.state, beta),
             // No hook installed — the objective owns no inner-β slot.
-            // The caller decides whether this is a loud cache-provenance
-            // event or a silent continuation-walk degradation.
+            // The caller logs the cache-provenance event.
             None => Ok(SeedOutcome::NoSlot),
         }
     }
@@ -811,27 +659,12 @@ where
         // existing, single-source-of-truth marker that this closure objective
         // owns a terminal coefficient mode — no separate flag to keep in sync.
         // Only the custom-family builder sets it; every other closure objective
-        // (REML search proxies, reactive fixtures) leaves it `None` and keeps
-        // the default `false`.
+        // leaves it `None` and keeps the default `false`.
         self.terminal_eval_order.is_some()
-    }
-
-    fn begin_exact_polish(&mut self) -> bool {
-        self.exact_polish_fn
-            .as_mut()
-            .is_some_and(|transition| transition(&mut self.state))
     }
 }
 
 impl<S, Fc, Fe, Fr, Fefs, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo, Fseed> {
-    pub fn with_exact_polish<Fpolish>(mut self, transition: Fpolish) -> Self
-    where
-        Fpolish: FnMut(&mut S) -> bool + 'static,
-    {
-        self.exact_polish_fn = Some(Box::new(transition));
-        self
-    }
-
     /// Force final state installation through one analytic evaluator order.
     /// Search-time solver selection remains unchanged.
     pub fn with_terminal_eval_order(mut self, order: OuterEvalOrder) -> Self {
@@ -935,8 +768,6 @@ where
             eval_order_fn: self.eval_order_fn,
             reset_fn: self.reset_fn,
             efs_fn: self.efs_fn,
-            fixed_point_certificate_fn: self.fixed_point_certificate_fn,
-            exact_polish_fn: self.exact_polish_fn,
             rail_face_limit_fn: self.rail_face_limit_fn,
             zero_smoothing_face_fn: self.zero_smoothing_face_fn,
             criterion_invariance_fn: self.criterion_invariance_fn,
@@ -1547,22 +1378,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         Ok(efs)
     }
 
-    fn eval_fixed_point_certificate(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<FixedPointCertificateEval, EstimationError> {
-        let native = self.to_native(rho);
-        let mut evaluation = self.inner.eval_fixed_point_certificate(&native)?;
-        if evaluation.coordinates.len() == self.perm.len() {
-            evaluation.coordinates = self
-                .perm
-                .iter()
-                .map(|&native_index| evaluation.coordinates[native_index].clone())
-                .collect();
-        }
-        Ok(evaluation)
-    }
-
     fn rail_face_limit(
         &mut self,
         rho: &Array1<f64>,
@@ -1695,42 +1510,9 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         self.inner.reset();
     }
 
-    fn begin_exact_polish(&mut self) -> bool {
-        self.inner.begin_exact_polish()
-    }
-
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError> {
         // β is in the coefficient basis, not ρ-coordinate order — forward as-is.
         self.inner.seed_inner_state(beta)
-    }
-
-    fn reactive_domain_scalar_contract(
-        &self,
-    ) -> Result<Option<crate::continuation_path::ContinuationScalarContract>, EstimationError> {
-        self.inner.reactive_domain_scalar_contract()
-    }
-
-    fn install_reactive_domain_scalar_state(
-        &mut self,
-        state: &crate::continuation_path::ContinuationScalarState,
-    ) -> Result<(), EstimationError> {
-        self.inner.install_reactive_domain_scalar_state(state)
-    }
-
-    fn begin_reactive_domain_waypoint(&mut self) -> Result<(), EstimationError> {
-        self.inner.begin_reactive_domain_waypoint()
-    }
-
-    fn commit_reactive_domain_waypoint(
-        &mut self,
-        rho: &Array1<f64>,
-    ) -> Result<(), EstimationError> {
-        let native = self.to_native(rho);
-        self.inner.commit_reactive_domain_waypoint(&native)
-    }
-
-    fn rollback_reactive_domain_waypoint(&mut self) -> Result<(), EstimationError> {
-        self.inner.rollback_reactive_domain_waypoint()
     }
 
     fn finalize_outer_result(

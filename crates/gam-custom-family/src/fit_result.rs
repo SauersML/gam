@@ -202,10 +202,24 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         likelihood,
     } = compute_joint_posterior(family, specs, &inner, options)
     .map_err(|error| refused("terminal posterior", error.to_string()))?;
+    // A family's own curvature may have a term with the sign of the residuals, which can take away
+    // from what the penalties give. A penalty then spends more than its rank, also where no bound
+    // is active. The curvature that the criterion reads instead has no such term (gam#2748), and
+    // the corrected degrees of freedom read that one too.
+    let counted = likelihood.criterion_gram.as_ref().map(|gram| {
+        let mut precision = gram.clone();
+        crate::covariance::add_joint_penalty_to_matrix(
+            &mut precision,
+            &block_param_ranges(specs),
+            inner.penalties.s_lambdas(),
+            joint_penalties,
+        );
+        precision
+    });
     // The trace is invariant under the gauge, so it is taken in the reduced frame, where
     // the Hessian has full rank.
     let edf = custom_family_blockwise_edf(
-        geometry.penalized_hessian.as_array(),
+        counted.as_ref().unwrap_or(geometry.penalized_hessian.as_array()),
         &canonical.reduced_specs,
         &lambdas.view(),
         joint_penalties,
