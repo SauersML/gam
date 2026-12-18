@@ -679,6 +679,39 @@ pub fn parsed_term_column_names(terms: &[ParsedTerm], out: &mut BTreeSet<String>
     }
 }
 
+/// What the terms ask of their columns: those in `factors` are written in `group()` or
+/// `factor()`, and of those in `numbers` a term uses the value.
+///
+/// A `by=` and a product take a column as it is and ask for nothing. Nor does the group of a
+/// curve or a line per level: the second column of `fs(x, g)` and `s(x, g, bs="re")`, and either
+/// one of `sz(g, x)`, which is written in both orders.
+pub fn parsed_term_column_roles(
+    terms: &[ParsedTerm],
+    factors: &mut BTreeSet<String>,
+    numbers: &mut BTreeSet<String>,
+) {
+    for term in terms {
+        match term {
+            ParsedTerm::RandomEffect { name, .. } => {
+                factors.insert(name.clone());
+            }
+            ParsedTerm::Linear { name, .. } | ParsedTerm::BoundedLinear { name, .. } => {
+                numbers.insert(name.clone());
+            }
+            ParsedTerm::Smooth { vars, kind, options, .. } => {
+                let basis = options.get("bs").map(|basis| basis.to_ascii_lowercase());
+                let coordinates = match (kind, basis.as_deref()) {
+                    (SmoothKind::S, Some("sz")) => 0,
+                    (SmoothKind::S, Some("fs" | "re")) => 1,
+                    _ => vars.len(),
+                };
+                numbers.extend(vars.iter().take(coordinates).cloned());
+            }
+            ParsedTerm::Interaction { .. } | ParsedTerm::NoIntercept => {}
+        }
+    }
+}
+
 fn parsed_terms_reference_column(terms: &[ParsedTerm], column_name: &str) -> bool {
     let mut columns = BTreeSet::new();
     parsed_term_column_names(terms, &mut columns);

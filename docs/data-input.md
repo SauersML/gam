@@ -18,7 +18,12 @@ pass their tables.
 - A column holding any string, or a pandas categorical, is a factor. Labels such
   as `"0"` and `"1"` stay labels.
 - To treat a numeric column as a factor, write `factor(year)` or `group(year)` in
-  the formula.
+  the formula. It is then a factor in the whole fit, so `s(x, by=year)` and
+  `x:year` have a curve and a slope per year. `3` and `3.0` are the same level.
+- If another term needs its numbers, as in `s(year) + group(year)` or
+  `year + group(year)`, the column stays numeric: a trend, and an effect per year
+  around it. With such a column `s(x, by=year)` and `x:year` could mean either, and
+  are refused. Add a second column with the years as text for the groups.
 - Dates, times and complex numbers are refused in the columns the model uses.
   Turn them into numbers first.
 

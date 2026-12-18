@@ -2041,6 +2041,14 @@ pub(crate) fn penalized_multinomial_formula_parts(
             );
         }
     };
+    // A formula's front door reads a response of numbers as classes. A measurement then has a
+    // class for every row, and nothing to learn about any of them.
+    if class_levels.len() == data.values.nrows() {
+        crate::bail_invalid_estim!(
+            "multinomial fit: every row has a value of '{response_name}' of its own, so it is a \
+             measurement and not a class; use family='gaussian' or another family for numbers"
+        );
+    }
     // A Binary response is promoted to a 2-level categorical for the
     // multinomial driver: the caller explicitly asked for multinomial, so we
     // route through the K-1 = 1 active-class softmax (equivalent math to
