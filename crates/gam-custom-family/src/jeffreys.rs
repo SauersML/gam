@@ -257,7 +257,7 @@ impl FittedJeffreysPrior {
 
     /// `ℓ + Φ` and its slopes at `states`, from those of the log likelihood `ℓ`. `None` where the
     /// posterior has no density ([`JointJeffreysPlan::density`]).
-    pub fn add_to<F: CustomFamily>(
+    pub fn add_to<F: CustomFamily + Sync>(
         &self,
         family: &F,
         states: &[ParameterBlockState],
