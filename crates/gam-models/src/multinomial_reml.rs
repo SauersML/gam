@@ -695,6 +695,19 @@ pub struct MultinomialFamily {
     joint_jeffreys_span: Option<Arc<Array2<f64>>>,
 }
 
+/// `X·F_a` for each class' block `F_a` of a stacked factor, one class under the other, `(M·N, rank)`.
+fn projected_by_class(design: &Array2<f64>, factor: ArrayView2<'_, f64>, m: usize) -> Array2<f64> {
+    let (n, p) = design.dim();
+    let mut projected = Array2::<f64>::zeros((m * n, factor.ncols()));
+    for class in 0..m {
+        let block = factor.slice(ndarray::s![class * p..(class + 1) * p, ..]);
+        projected
+            .slice_mut(ndarray::s![class * n..(class + 1) * n, ..])
+            .assign(&fast_ab(design, &block));
+    }
+    projected
+}
+
 /// The stacked coefficients `[a·P + i]` as a matrix with a column for each of `m` classes.
 fn by_class(stacked: &Array1<f64>, m: usize) -> Array2<f64> {
     let p = stacked.len() / m;
@@ -1098,17 +1111,12 @@ impl MultinomialFamily {
         })?;
         let covariance =
             directions.dot(&information.solve_mat(&directions.t().to_owned()));
-        let (p, m) = (self.design.ncols(), self.active_classes());
-        for a in 0..m {
-            for b in 0..m {
-                let block = covariance.slice(ndarray::s![a * p..(a + 1) * p, b * p..(b + 1) * p]);
-                let images = self.design.dot(&block);
-                for (row, total) in leverage.iter_mut().enumerate() {
-                    *total += fisher[[row, a, b]] * images.row(row).dot(&self.design.row(row));
-                }
-            }
+        let forms = self.row_forms(&covariance);
+        for (row, total) in leverage.iter_mut().enumerate() {
+            let of = |blocks: &Array3<f64>| blocks.index_axis(ndarray::Axis(0), row).to_owned();
+            *total = (of(&fisher) * of(&forms)).sum();
         }
-        Ok(leverage * (0.5 * self.total_classes as f64 / m as f64))
+        Ok(leverage * (0.5 * self.total_classes as f64 / self.active_classes() as f64))
     }
 
     /// Assemble the per-block gradient `∂(−log L)/∂β_a = X^T (p_a − y_a)`
@@ -1216,6 +1224,23 @@ impl MultinomialFamily {
         Ok(rows)
     }
 
+    /// `x_rᵀ A_cd x_r` for every row and pair of classes, `(N, M, M)`.
+    fn row_forms(&self, matrix: &Array2<f64>) -> Array3<f64> {
+        let (n, p) = self.design.dim();
+        let m = self.active_classes();
+        let mut forms = Array3::<f64>::zeros((n, m, m));
+        for c in 0..m {
+            for d in 0..m {
+                let block = matrix.slice(ndarray::s![c * p..(c + 1) * p, d * p..(d + 1) * p]);
+                let images = fast_ab(self.design.as_ref(), &block);
+                for row in 0..n {
+                    forms[[row, c, d]] = images.row(row).dot(&self.design.row(row));
+                }
+            }
+        }
+        forms
+    }
+
     fn predictor_moves(&self, along: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String> {
         along.iter().map(|direction| self.d_eta_from_d_beta(direction)).collect()
     }
@@ -1289,35 +1314,14 @@ impl MultinomialFamily {
             );
         }
         let probabilities = self.row_probabilities(eta);
-        let design = self.design.view();
+        let forms = self.row_forms(trace_weight);
         let mut eta_hessian = Array3::<f64>::zeros((n, m, m));
-        let mut coefficient_contraction = vec![0.0_f64; m * m];
         let mut kernel = FisherDerivative::new(m, 2);
         let mut fisher_second = vec![0.0_f64; m * m];
         for row in 0..n {
             let row_weight = self.weights[row];
             if row_weight == 0.0 {
                 continue;
-            }
-            coefficient_contraction.fill(0.0);
-            for c in 0..m {
-                let coefficient_row = c * p;
-                for d in 0..m {
-                    let coefficient_column = d * p;
-                    let mut contraction = 0.0_f64;
-                    for i in 0..p {
-                        let x_i = design[[row, i]];
-                        if x_i == 0.0 {
-                            continue;
-                        }
-                        for j in 0..p {
-                            contraction += x_i
-                                * trace_weight[[coefficient_row + i, coefficient_column + j]]
-                                * design[[row, j]];
-                        }
-                    }
-                    coefficient_contraction[c * m + d] = contraction;
-                }
             }
             for a in 0..m {
                 for b in a..m {
@@ -1327,10 +1331,11 @@ impl MultinomialFamily {
                         |class, d| f64::from(class == [a, b][d]),
                         &mut fisher_second,
                     );
-                    let value = coefficient_contraction
+                    let value = forms
+                        .slice(ndarray::s![row, .., ..])
                         .iter()
-                        .zip(fisher_second.iter())
-                        .map(|(&coefficient, &second)| coefficient * second)
+                        .zip(&fisher_second)
+                        .map(|(form, second)| form * second)
                         .sum::<f64>();
                     eta_hessian[[row, a, b]] = value;
                     eta_hessian[[row, b, a]] = value;
@@ -1360,8 +1365,9 @@ impl MultinomialFamily {
     /// Uᵀ A_a U = Σ_row X[row, column] · Σ_{c,d} kernel_cd(row) · Z_c[row]ᵀ Z_d[row],
     /// ```
     ///
-    /// so no `(M·P) × (M·P)` axis matrix is formed (#1082): `O(n·M²·r²)` row work per moving
-    /// class and one `P × n × r²` product.
+    /// so no `(M·P) × (M·P)` axis matrix is formed (#1082). The kernel is symmetric in the classes
+    /// and the sum over them in `r × r`, so the upper triangle is formed: per moving class
+    /// `O(n·M·r·(M + r))` row work and one `P × n × r(r+1)/2` product.
     fn rotated_axis_derivatives(
         &self,
         probabilities: &Array2<f64>,
@@ -1378,68 +1384,49 @@ impl MultinomialFamily {
                 "multinomial rotated Jeffreys derivative basis has {basis_rows} rows, expected (K-1)·P = {dim}"
             ));
         }
-        let squared = r * r;
-        let projected: Vec<Array2<f64>> = (0..m)
-            .map(|class| {
-                fast_ab(
-                    self.design.as_ref(),
-                    &basis.slice(ndarray::s![class * p..(class + 1) * p, ..]),
-                )
-            })
-            .collect();
+        let projected = projected_by_class(self.design.as_ref(), basis, m);
         let moves = self.predictor_moves(along)?;
-        let mut derivative = FisherDerivative::new(m, along.len() + 1);
-        let mut rows = Array2::<f64>::zeros((dim, squared));
-        let mut weighted = Array2::<f64>::zeros((n, squared));
-        let mut row_kernel = vec![0.0_f64; m * m];
+        let pairs = move || (0..r).flat_map(move |s| (s..r).map(move |t| (s, t)));
+        let mut rows = Array2::<f64>::zeros((dim, r * r));
+        let mut weighted = Array2::<f64>::zeros((n, pairs().count()));
         for moving_class in 0..m {
-            let weighted_values = weighted
-                .as_slice_mut()
-                .expect("row-weighted basis products are contiguous");
-            for row in 0..n {
-                let output = &mut weighted_values[row * squared..(row + 1) * squared];
-                output.fill(0.0);
-                if self.weights[row] == 0.0 {
-                    continue;
-                }
-                derivative.write(
-                    self.weights[row],
-                    |class| probabilities[[row, class]],
-                    |class, d| match moves.get(d) {
-                        Some(direction) => direction[[row, class]],
-                        None => f64::from(class == moving_class),
-                    },
-                    &mut row_kernel,
-                );
-                for c in 0..m {
-                    for d in 0..m {
-                        let kernel = row_kernel[c * m + d];
-                        if kernel == 0.0 {
-                            continue;
+            weighted.outer_iter_mut().into_par_iter().enumerate().for_each_init(
+                || {
+                    let derivative = FisherDerivative::new(m, along.len() + 1);
+                    (derivative, vec![0.0_f64; m * m], Array1::<f64>::zeros(r))
+                },
+                |(derivative, kernel, turned), (row, mut output)| {
+                    output.fill(0.0);
+                    if self.weights[row] == 0.0 {
+                        return;
+                    }
+                    derivative.write(
+                        self.weights[row],
+                        |class| probabilities[[row, class]],
+                        |class, d| match moves.get(d) {
+                            Some(direction) => direction[[row, class]],
+                            None => f64::from(class == moving_class),
+                        },
+                        kernel,
+                    );
+                    for c in 0..m {
+                        turned.fill(0.0);
+                        for d in 0..m {
+                            turned.scaled_add(kernel[c * m + d], &projected.row(d * n + row));
                         }
-                        for s in 0..r {
-                            let scale = kernel * projected[c][[row, s]];
-                            let target = &mut output[s * r..(s + 1) * r];
-                            for (entry, &z_t) in target.iter_mut().zip(projected[d].row(row).iter()) {
-                                *entry += scale * z_t;
-                            }
+                        let own = projected.row(c * n + row);
+                        for (entry, (s, t)) in output.iter_mut().zip(pairs()) {
+                            *entry += own[s] * turned[t];
                         }
                     }
-                }
-            }
+                },
+            );
             let moments = fast_atb(self.design.as_ref(), &weighted);
-            rows.slice_mut(ndarray::s![moving_class * p..(moving_class + 1) * p, ..])
-                .assign(&moments);
-        }
-        let values = rows
-            .as_slice_mut()
-            .expect("rotated axis rows are contiguous");
-        for axis in values.chunks_exact_mut(squared) {
-            for s in 0..r {
-                for t in (s + 1)..r {
-                    let average = 0.5 * (axis[s * r + t] + axis[t * r + s]);
-                    axis[s * r + t] = average;
-                    axis[t * r + s] = average;
+            for (column, upper) in moments.outer_iter().enumerate() {
+                let mut axis = rows.row_mut(moving_class * p + column);
+                for (&entry, (s, t)) in upper.iter().zip(pairs()) {
+                    axis[s * r + t] = entry;
+                    axis[t * r + s] = entry;
                 }
             }
         }
@@ -2074,14 +2061,8 @@ struct MultinomialClassProjection {
 
 impl MultinomialClassProjection {
     fn new(design: &Array2<f64>, factor: &Array2<f64>, m: usize) -> Self {
-        let (n, p) = design.dim();
-        let mut projected = Array2::<f64>::zeros((m * n, factor.ncols()));
-        for class in 0..m {
-            let block = factor.slice(ndarray::s![class * p..(class + 1) * p, ..]);
-            projected
-                .slice_mut(ndarray::s![class * n..(class + 1) * n, ..])
-                .assign(&fast_ab(design, &block));
-        }
+        let n = design.nrows();
+        let projected = projected_by_class(design, factor.view(), m);
         let mut row_products = Array3::<f64>::zeros((n, m, m));
         row_products.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(
             |(row, mut products)| {
