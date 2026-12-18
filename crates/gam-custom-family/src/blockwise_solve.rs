@@ -875,7 +875,7 @@ fn penalty_root(
     width: usize,
 ) -> Result<(Array2<f64>, std::ops::Range<usize>), String> {
     let of_matrix = |matrix: &Array2<f64>| {
-        gam_problem::structural_penalty_root(matrix, declared_nullity, 0.0)
+        gam_problem::structural_penalty_root(matrix, declared_nullity)
             .map_err(|error| error.to_string())
     };
     match penalty {

@@ -238,7 +238,7 @@ fn pulled_back_nullspace_dims(
         .zip(&spec.nullspace_dims)
         .enumerate()
         .map(|(index, (penalty, &declared))| {
-            gam_problem::pulled_back_declared_nullity(penalty, declared, selection, 0.0).map_err(
+            gam_problem::pulled_back_declared_nullity(penalty, declared, selection).map_err(
                 |error| CustomFamilyError::InvalidInput {
                     context: "canonicalize: declared penalty nullity pullback",
                     reason: format!("block '{}' penalty {index}: {error}", spec.name),

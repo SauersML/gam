@@ -729,7 +729,7 @@ pub(crate) fn strengths_with_penalties(
         // Roots on the same columns share directions, and an average needs a row for each once.
         let root = if terms.len() > 1 {
             let sum = stacked.t().dot(&stacked);
-            gam_problem::structural_penalty_root(&sum, None, 0.0)
+            gam_problem::structural_penalty_root(&sum, None)
                 .map_err(|error| CustomFamilyError::trial_point(error.to_string()))?
         } else {
             stacked
