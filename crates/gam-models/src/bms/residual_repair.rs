@@ -332,7 +332,7 @@ impl ResidualBlockRuntime {
                     row,
                 });
             }
-            let (mean, var) = weighted_mean_and_variance(column, weights, total_weight);
+            let (_, var) = weighted_mean_and_variance(column, weights, total_weight);
             let magnitude = column.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
             let resolution = gam_linalg::roundoff::accumulation_growth(n) * magnitude;
             if !(var.is_finite() && var.sqrt() > resolution) {

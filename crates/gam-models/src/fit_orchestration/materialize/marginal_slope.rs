@@ -23,7 +23,7 @@ fn validate_bernoulli_marginal_slope_z_column_variance(
             ),
         });
     }
-    let (mean, var) = crate::bms::weighted_mean_and_variance(z, weights, weight_sum);
+    let (_, var) = crate::bms::weighted_mean_and_variance(z, weights, weight_sum);
     let weighted_sd = var.sqrt();
     // A spread inside the weighted mean's own rounding band `γ_n·max|z|` is
     // arithmetic, not variation: the score is numerically constant.

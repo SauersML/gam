@@ -397,6 +397,7 @@ impl<'a> RowInputs<'a> {
             &self.noise_offset.slice(s![rows]).to_owned(),
             self.noise_offset_supplied,
         )
+        .map_err(String::from)
     }
 
     /// The prediction of a transformation-normal model at `rows`, with the quantiles of a fresh
