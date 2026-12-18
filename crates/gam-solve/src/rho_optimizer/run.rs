@@ -1150,12 +1150,6 @@ pub struct OuterResult {
     termination: OuterTermination,
     /// Which plan was actually used (may differ from initial if fallback fired).
     pub plan_used: OuterPlan,
-    /// Why the internal operator trust-region solver stopped.
-    ///
-    /// Derived from `Self::termination` in
-    /// `bridges::solution_into_outer_result`; do not set it independently
-    /// or the two can disagree.
-    pub operator_stop_reason: Option<OperatorTrustRegionStopReason>,
     /// Which test the underlying `opt` solver stopped on, and the
     /// quantity it was decided against.
     ///
@@ -1319,7 +1313,6 @@ impl OuterResult {
             final_parts: Vec::new(),
             termination: OuterTermination::from_solver_claim(solver_claimed_convergence),
             plan_used,
-            operator_stop_reason: None,
             solver_termination: None,
             criterion_certificate: None,
             line_search_failure: None,
@@ -2350,24 +2343,22 @@ pub(super) fn outer_nonconvergence_error(
     // iteration(s)" — and the 7 is the whole mystery. `converged` distinguishes
     // a solver that CLAIMED convergence (a tolerance desync, and the only case
     // the #2273/#2374 resume will retry) from one that ran out of budget;
-    // `operator_stop_reason` separates a trust-region reject floor from a
-    // flat-valley cost stall from an iteration budget. All three are already on
-    // the result and cost nothing to print.
+    // `solver_termination` separates a trust-region reject floor from a
+    // flat-valley cost stall from an iteration budget.
     let reason = format!(
-        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}{}",
+        "{reason}; solver provenance: origin={:?}, plan={}, claimed_converged={}{}{}",
         // #2465 at a fifth site. `termination=<no opt solver produced this
         // result>` says an `opt` solver did not decide this, and stops there;
         // `origin` says WHICH lane did. Both are already on the result.
         result.origin,
         result.plan_used,
         result.solver_claimed_convergence(),
-        // #2547: `stop_reason` is the coarse projection. `termination` is
-        // the test the solver actually applied plus the quantity it was
-        // judged against, so a reader gets "the L-infinity window fired at
-        // a threshold of 8.9e-1" rather than "it stopped". A stop that
-        // made no stationarity claim at all (an iteration budget, a
-        // collapsed trust region) says so, instead of leaving that to be
-        // inferred from a bare gradient norm nothing compared it to.
+        // #2547: `termination` is the test the solver actually applied plus the
+        // quantity it was judged against, so a reader gets "the L-infinity window
+        // fired at a threshold of 8.9e-1" rather than "it stopped". A stop that
+        // made no stationarity claim at all (an iteration budget, a collapsed
+        // trust region) says so, instead of leaving that to be inferred from a
+        // bare gradient norm nothing compared it to.
         result
             .solver_termination
             .map(|t| {
@@ -2381,10 +2372,6 @@ pub(super) fn outer_nonconvergence_error(
                 format!(", termination={t}{evidence}")
             })
             .unwrap_or_else(|| ", termination=<no opt solver produced this result>".to_string()),
-        result
-            .operator_stop_reason
-            .map(|stop| format!(", stop_reason={stop:?}"))
-            .unwrap_or_default(),
         result
             .converged_via()
             .map(|via| format!(", converged_via={via:?}"))
@@ -3014,34 +3001,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     let band_at_point = outer_certificate_band_at(config, &projected_gradient, &terminal_evidence);
     let solver_bound = band_at_point.bound;
     let mut bound_source = band_at_point.source;
-    // #2458: this used to open with a rung gated on
-    // `operator_stop_reason == CostStallFlatValley` that installed the guard's
-    // score-relative term — `1e-3·(1 + |score|)` capped at `1.0`, deleted with the
-    // guard's own copy by #2817. Two things were wrong with it, and they compound.
-    //
-    // First, the gate is an EXIT REASON and the bound is a pure function of the
-    // criterion value. The same point, with the same criterion, the same
-    // gradient and the same curvature, was judged against two different
-    // standards depending on which stop reason the operator happened to record.
-    // That is this issue's thesis in its purest form: a predicate answering
-    // "how did the loop stop?" consumed where a property of the objective is
-    // needed.
-    //
-    // Second, and worse, the constant overruled the measurement taken in the same
-    // regime exactly where that measurement had declined: the certificate
-    // substituted a number that was never measured.
-    //
-    // #2817 then deleted the measurement's own rung. A cost-stall exit used to
-    // carry the guard's `σ̂/Δ` here as a widening (#2241), but that ratio bounds
-    // the gradient only along the directions the window's steps spanned, and
-    // the directional version needs a Hessian no route publishing a guard claim
-    // holds. Census on #2817 and #2241: every fit the rung certified certifies
-    // through curvature resolvability instead.
-    //
-    // What remains in the ladder below is, in every rung: the configured band,
-    // a measurement (gradient reproducibility), or a derivation
-    // (`|Pg|·√(τ/Δpred)`). No rung is a magic relative constant, and none is
-    // selected by how the search exited.
+    // Every rung of the ladder below is the configured band, a measurement
+    // (gradient reproducibility) or a derivation (`|Pg|·√(τ/Δpred)`). How the
+    // search stopped selects none of them: the bound is a property of the
+    // criterion at this point, and the same point must meet the same standard
+    // whichever way it was reached (#2458). A stalled window's `σ̂/Δ` is no rung
+    // either: it bounds the gradient only along the directions the window's steps
+    // spanned (#2817).
     let mut stationarity_bound = solver_bound;
     audit_outer_value_agreement(
         context,
@@ -5180,46 +5146,6 @@ fn build_and_assess_rail_coordinate(
         "k={native}: no settled tail window ({last_reason}); probes {}",
         rail_probe_rows(side, &probes)
     )))
-}
-
-/// Why the operator trust-region outer loop stopped.
-///
-/// The inhabitants of this enum are exactly the image of
-/// `bridges::stop_reason_from`, which is its ONE producer: a value only ever
-/// reaches a `RhoOptimizerResult` by mapping an `opt::TerminationReason`.
-/// Adding a variant that map cannot emit adds a label, not a state — that is
-/// how `RoutingMismatch` ("family returned a non-operator Hessian mid-flight")
-/// came to sit here unreachable, and it was deleted for it (#2670).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OperatorTrustRegionStopReason {
-    Converged,
-    RejectFloor,
-    IterationBudget,
-    /// The objective stopped changing on a criterion-flat surface. The
-    /// in-loop guard may already have certified the score-relative residual or
-    /// may have returned a non-stationary floor; either way the final analytic
-    /// certificate needs this provenance to reproduce the guard's derived
-    /// stationarity band exactly.
-    CostStallFlatValley,
-    /// The solver stopped because something failed, not because a test it
-    /// stands behind was satisfied: the line search gave up, an objective
-    /// evaluation failed, or the arithmetic went non-finite.
-    ///
-    /// These used to map to [`Self::Converged`], on the stated premise that
-    /// they are "a hard failure the caller sees through the `Err` arm". That
-    /// premise is false for the line-search case on the path it actually
-    /// takes: `run_plan` turns a `BfgsError::LineSearchFailed` whose last
-    /// iterate is finite into `Ok(non-converged)`, because that iterate is a
-    /// usable checkpoint. The caller therefore sees no `Err`, and the coarse
-    /// reason it does see said `Converged` — which is how a binomial/logit
-    /// REML fit that never accepted a single step came to report
-    /// `stop_reason=Converged after 1 outer iteration(s)` (#2614).
-    ///
-    /// Reporting-only today: no consumer branches on `Converged`, so this
-    /// splits a label without moving a decision. Kept separate from
-    /// [`Self::IterationBudget`] because "ran out of budget" and "could not
-    /// take a step" call for different repairs.
-    SolverFailure,
 }
 
 /// Roundoff-relative scale below which a drop in the certified objective between
