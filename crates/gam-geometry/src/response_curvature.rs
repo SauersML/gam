@@ -34,6 +34,7 @@ use gam_math::probability::chi_square_sf;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 
 use crate::curvature_estimand::{chi2_1_quantile, chi2_1_sf};
+use crate::manifolds::constant_curvature::arc_ratio;
 
 /// What [`estimate_curvature`] finds.
 #[derive(Clone, Debug)]
@@ -51,28 +52,6 @@ pub struct CurvatureEstimate {
     pub center: Array1<f64>,
     /// The standard deviation of the distance from the center in each direction.
     pub spread: f64,
-}
-
-/// `T(u) = arctan(√u)/√u` and its first three derivatives; for `u < 0` it is `artanh(√−u)/√−u`.
-fn arc_ratio(u: f64) -> [f64; 4] {
-    if u.abs() < 0.05 {
-        // The closed form divides by `u` three times. This is `Σ (−u)ᵏ/(2k + 1)`.
-        return (0..16_i32).rev().fold([0.0; 4], |[value, first, second, third], k| {
-            let coefficient = (1 - 2 * (k % 2)) as f64 / (2 * k + 1) as f64;
-            [
-                value * u + coefficient,
-                first * u + value,
-                second * u + 2.0 * first,
-                third * u + 3.0 * second,
-            ]
-        });
-    }
-    let root = u.abs().sqrt();
-    let value = if u > 0.0 { root.atan() } else { root.atanh() } / root;
-    let first = (1.0 / (1.0 + u) - value) / (2.0 * u);
-    let second = (-(1.0 + u).powi(-2) - 3.0 * first) / (2.0 * u);
-    let third = (2.0 * (1.0 + u).powi(-3) - 5.0 * second) / (2.0 * u);
-    [value, first, second, third]
 }
 
 /// `T(u)²` and `ln(1 + u) − across·ln T(u)`, each with its first three derivatives.
@@ -546,23 +525,6 @@ mod tests {
             row /= length;
         }
         values
-    }
-
-    #[test]
-    fn the_arc_ratio_and_its_derivatives() {
-        assert_eq!(arc_ratio(0.0), [1.0, -1.0 / 3.0, 2.0 / 5.0, -6.0 / 7.0]);
-        assert!((arc_ratio(1.0)[0] - std::f64::consts::FRAC_PI_4).abs() < 1.0e-15);
-        assert!((arc_ratio(-0.25)[0] - 3.0_f64.ln()).abs() < 1.0e-15);
-        // On both sides of the change from the series to the closed form too.
-        for u in [-0.8, -0.0501, -0.0499, 0.01, 0.0499, 0.0501, 3.0, 400.0] {
-            let step = 1.0e-5 * f64::max(1.0, u);
-            let (below, at, above) = (arc_ratio(u - step), arc_ratio(u), arc_ratio(u + step));
-            for order in 0..3 {
-                let slope = (above[order] - below[order]) / (2.0 * step);
-                let error = (slope - at[order + 1]).abs();
-                assert!(error < 1.0e-7 * (1.0 + slope.abs()), "u = {u}, order {order}: {error:.1e}");
-            }
-        }
     }
 
     /// The density of a response is the normal density of its tangent vector over the stretch of

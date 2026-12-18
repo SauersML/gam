@@ -2997,9 +2997,16 @@ impl WorkingModelSurvival {
             .as_ref()
             .filter(|_| self.rise_stiffness.is_some())
             .map(|inequalities| {
+                // A coefficient on its bound has no slack in its own coordinates. In the frame of
+                // `Q_s` it has the rounding of `Q_s` for one, which the term would take for a row
+                // off its bound, whose multiplier it does not read. So the bounds are set there to
+                // the slack the mode has here.
+                let rows = inequalities.a.dot(&reparam_inner.qs);
+                let slack = inequalities.a.dot(beta) - &inequalities.b;
+                let bounds = rows.dot(&reparam_inner.beta_transformed) - slack;
                 std::sync::Arc::new(ConeNormalizerInput {
-                    rows: inequalities.a.dot(&reparam_inner.qs),
-                    bounds: inequalities.b.clone(),
+                    rows,
+                    bounds,
                     gradient: reparam_inner.qs.t().dot(&state.gradient),
                     constraint_motion: None,
                     profiled_scale: None,
