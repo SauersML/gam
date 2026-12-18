@@ -27,6 +27,7 @@ The runner is given back after 20 minutes without a question, before five hours 
 import json, os, re, shutil, signal, subprocess, sys, time, urllib.request
 
 IDLE, LONGEST, ROOM = 20 * 60, 4.6 * 3600, 6e9
+STAY = 30 * 60  # seconds at one commit while questions about others wait
 BUILD = 15  # minutes at most for the build before a question that measures time
 START, RUN = time.time(), os.environ.get("GITHUB_RUN_ID", "0")
 ORIGIN = os.environ.get("ORIGIN") or f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
@@ -110,9 +111,9 @@ def look():
             if alive: elsewhere.add(s["sha"]); theirs.add(word(name)); continue
         found.append((name, oid, old))
     if TIMED: found = [f for f in found if word(f[0]) == at or word(f[0]) not in theirs]
-    def turn(question):  # among equals first what is built here, last what another runner is building; else the oldest
+    def turn(question):  # among equals first what is built here, but no longer than STAY; last what another runner is building; else the oldest
         sha = mail("show", question[1] + ":sha").stdout.strip()
-        return mail("show", question[1] + ":order").stdout.strip() or "2", TIMED and word(question[0]) != at, 0 if sha == here else 2 if sha in elsewhere else 1
+        return mail("show", question[1] + ":order").stdout.strip() or "2", TIMED and word(question[0]) != at, 0 if sha == here and time.time() - came < STAY else 2 if sha in elsewhere and sha != here else 1
     return sorted(found, key=turn)
 
 
@@ -163,10 +164,10 @@ def end(p, grace):
 
 def ahead():
     """Starts the usual test builds at the newest main, unless they are there; the process, if one is needed."""
-    global built, here
+    global built, here, came
     main = mail("ls-remote", ORIGIN, "refs/heads/main").stdout[:40]
     if not main or main == built or checkout(main): return None
-    built = here = main; print(f"builds main {main} ahead", flush=True)
+    built = here = main; came = time.time(); print(f"builds main {main} ahead", flush=True)
     return subprocess.Popen(asker("bash", "-c", USUAL), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -178,7 +179,7 @@ def processors():
 
 
 def answer(name, oid, old):
-    global here, at
+    global here, at, came
     part = lambda f: mail("show", f"{oid}:{f}").stdout
     sha, minutes, asked = part("sha").strip(), min(int(part("minutes") or 15), 15), int(mail("show", "-s", "--format=%ct", oid).stdout)
     facts = {"sha": sha, "minutes": minutes, "waited": int(time.time()) - asked}
@@ -187,12 +188,14 @@ def answer(name, oid, old):
     at = word(name); began = time.time(); busy, idle = processors(); print(f"== {name} at {sha}, waited {facts['waited']} s", flush=True)
     folder = state(name, state="answered", **facts); out = TEMP + "/out"; tmp = TEMP + "/tmp"
     for d in (out, tmp): shutil.rmtree(d, ignore_errors=True); os.makedirs(d); own(d, AS)
-    here = sha
+    if sha != here: here, came = sha, time.time()
     trouble = checkout(sha) if re.fullmatch("[0-9a-f]{40}", sha) else "not a full commit number"
+    script = mail("show", oid + ":question.sh")  # an empty file would end with 0, as if all were well
     with open(folder + "/log", "w") as log:
         if trouble: log.write(f"the commit can't be checked out: {trouble}"); code = 128
+        elif script.returncode or not script.stdout.strip(): log.write(f"the script can't be read, nothing was run: {script.stderr.strip() or 'it is empty'}"); code = 128
         else:
-            with open(TEMP + "/question.sh", "w") as f: f.write(part("question.sh"))
+            with open(TEMP + "/question.sh", "w") as f: f.write(script.stdout)
             with open(TEMP + "/prelude.sh", "w") as f: f.write(PRELUDE)
             if TIMED:
                 start = time.time(); p = subprocess.Popen(asker("cargo", "build", "--locked", "--profile", "release-dev", "-p", "gam-cli"),
@@ -236,7 +239,7 @@ if "--give-back" in sys.argv:  # this runner was ended in the middle of a questi
         if (s.get("state"), s.get("run")) == ("started", RUN):
             mail("push", "-q", f"--force-with-lease={ref}:{oid}", ORIGIN, ":" + ref); print("given back:", s["name"])
     sys.exit()
-sweep(); last, here, at, built, build = time.time(), "", "", "", None
+sweep(); last, came, here, at, built, build = time.time(), 0, "", "", "", None
 while time.time() - last < IDLE and time.time() - START < LONGEST and shutil.disk_usage(".").free > ROOM:
     waiting = look()
     if waiting:
