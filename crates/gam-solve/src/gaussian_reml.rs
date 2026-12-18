@@ -573,7 +573,7 @@ pub fn gaussian_reml_fit_blocks_exact(
             y,
             penalties[0].view(),
             Some(profile.weights.view()),
-            init_rhos.map(|rhos| rhos[0].exp().ln()),
+            init_rhos.map(|rhos| rhos[0]),
         )?;
         let lambdas = Array1::from_elem(1, one.lambda);
         profile.require_identified(lambdas.view())?;
