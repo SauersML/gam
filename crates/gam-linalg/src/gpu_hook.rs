@@ -1,4 +1,4 @@
-use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
+use ndarray::{Array2, ArrayView1, ArrayView2};
 use std::sync::OnceLock;
 
 pub trait GpuGemmDispatch: Send + Sync {
@@ -23,23 +23,6 @@ pub trait GpuGemmDispatch: Send + Sync {
         w_ab: ArrayView1<'_, f64>,
         w_bb: ArrayView1<'_, f64>,
     ) -> Option<Array2<f64>>;
-
-    /// The batch length at which [`Self::try_fast_ab_broadcast_b_batched`]
-    /// splits its batch across devices, when the runtime pool holds more than
-    /// one usable device; `None` when no split can happen (no runtime, or a
-    /// single device). Geometry's multi-GPU row tiling cuts a tall product into
-    /// this many tiles, so the split threshold has one owner.
-    fn multi_gpu_batch_floor(&self) -> Option<usize>;
-
-    /// Broadcast-`B` strided-batched GEMM: each `tiles × rows × k` slab of `a3`
-    /// is multiplied by the shared `k × n` `b`, yielding a `tiles × rows × n`
-    /// batch. Returns `None` when the workload is below the multi-GPU floor or
-    /// the runtime declines, so the caller falls back to the single-device GEMM.
-    fn try_fast_ab_broadcast_b_batched(
-        &self,
-        a3: ArrayView3<'_, f64>,
-        b: ArrayView2<'_, f64>,
-    ) -> Option<Array3<f64>>;
 }
 
 static GPU_DISPATCH: OnceLock<Box<dyn GpuGemmDispatch>> = OnceLock::new();

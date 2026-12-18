@@ -105,47 +105,6 @@ impl OuterThetaLayout {
         }
         Ok::<(), _>(())
     }
-
-    pub(crate) fn validate_efs_eval(
-        &self,
-        eval: &EfsEval,
-        context: &str,
-    ) -> Result<(), ObjectiveEvalError> {
-        if eval.steps.len() != self.n_params {
-            return Err(ObjectiveEvalError::recoverable(format!(
-                "{context}: outer EFS step length mismatch: got {}, expected {} (rho_dim={}, psi_dim={})",
-                eval.steps.len(),
-                self.n_params,
-                self.rho_dim(),
-                self.psi_dim
-            )));
-        }
-        if let Some(ref psi_gradient) = eval.psi_gradient
-            && psi_gradient.len() != self.psi_dim
-        {
-            return Err(ObjectiveEvalError::recoverable(format!(
-                "{context}: outer EFS psi-gradient length mismatch: got {}, expected {}",
-                psi_gradient.len(),
-                self.psi_dim
-            )));
-        }
-        if let Some(ref psi_indices) = eval.psi_indices {
-            if psi_indices.len() != self.psi_dim {
-                return Err(ObjectiveEvalError::recoverable(format!(
-                    "{context}: outer EFS psi-index count mismatch: got {}, expected {}",
-                    psi_indices.len(),
-                    self.psi_dim
-                )));
-            }
-            if psi_indices.iter().any(|&idx| idx >= self.n_params) {
-                return Err(ObjectiveEvalError::recoverable(format!(
-                    "{context}: outer EFS psi index out of range for n_params={}",
-                    self.n_params
-                )));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Declares what a specific model path can provide to the outer optimizer.
@@ -164,35 +123,12 @@ pub struct OuterCapability {
     /// Number of smoothing (+ any auxiliary hyper-) parameters being optimized.
     pub n_params: usize,
     /// Number of ψ (design-moving) coordinates among the extended
-    /// hyperparameter coordinates. When 0, all coords are penalty-like and
-    /// pure EFS is eligible (given `fixed_point_available`). When > 0,
-    /// hybrid EFS is eligible instead: EFS for ρ + preconditioned gradient
-    /// for ψ.
-    ///
-    /// # Hybrid EFS strategy (when `psi_dim > 0`)
-    ///
-    /// Enabled when `psi_dim > 0`, `fixed_point_available`, and either the
-    /// analytic gradient is unavailable or the problem is above the small-
-    /// dimensional BFGS crossover.
-    /// Combines:
-    /// - Standard EFS multiplicative fixed-point updates for ρ coordinates
-    /// - Safeguarded preconditioned gradient steps for ψ coordinates:
-    ///   `Δψ = -α G⁺ g_ψ` where G is the trace Gram matrix
-    ///
-    /// Mathematically necessary because no EFS-type fixed-point iteration
-    /// exists for indefinite B_ψ (see response.md Section 2). The structural
-    /// requirement for EFS is `H^{-1/2} B_d H^{-1/2} ≽ 0` (PSD) plus fixed
-    /// nullspace — exactly what penalty-like coords satisfy and design-moving
-    /// coords do not.
-    ///
-    /// The hybrid is O(1) H⁻¹ solves per iteration (same as pure EFS),
-    /// compared to O(dim(θ)) for BFGS.
+    /// hyperparameter coordinates.
     pub psi_dim: usize,
-    /// Whether the objective actually implements `eval_efs()` for fixed-point
-    /// plans. Structural eligibility (`psi_dim == 0` / `psi_dim > 0`)
-    /// is not sufficient by itself: if this is false, the planner must stay on
-    /// Newton/BFGS-style plans even when EFS or Hybrid-EFS would otherwise be
-    /// mathematically admissible.
+    /// Whether the objective implements `eval_efs()`, the step of the per-atom
+    /// fixed point that takes over at [`PER_ATOM_EFS_MIN_RHO_DIM`] strengths.
+    ///
+    /// [`PER_ATOM_EFS_MIN_RHO_DIM`]: crate::estimate::reml::per_atom_efs::PER_ATOM_EFS_MIN_RHO_DIM
     pub fixed_point_available: bool,
     /// Reserve analytic Hessian work for the terminal mint certificate.
     ///
@@ -204,18 +140,10 @@ pub struct OuterCapability {
     /// Hessian does not consume an order-four family tower may set this false
     /// and use ARC during search.
     pub prefer_gradient_only: bool,
-    /// Policy hint: even when the objective implements `eval_efs()` and the
-    /// coordinate structure is penalty-like, the planner must NOT select
-    /// EFS/HybridEfs for this problem.
-    ///
-    /// Set by the caller for problem classes where the Wood-Fasiolo structural
-    /// property (`H^{-1/2} B_k H^{-1/2} ≽ 0` plus parameter-independent
-    /// nullspace) is known not to hold — e.g. GAMLSS/location-scale families
-    /// where the joint Hessian is β-dependent and cross-block smoothers
-    /// induce non-diagonal curvature that the EFS multiplicative fixed-point
-    /// cannot resolve. Also set by the automatic fallback cascade when an
-    /// EFS/HybridEfs attempt failed to converge, so the next attempt falls
-    /// back to analytic-gradient BFGS rather than retrying EFS.
+    /// The caller's word that the fixed point's step does not hold for this
+    /// criterion: the Wood–Fasiolo property (`H^{-1/2} B_k H^{-1/2} ≽ 0` and a null
+    /// space that does not move) fails, for instance under a joint Hessian that
+    /// moves with β across blocks.
     pub disable_fixed_point: bool,
 }
 
@@ -231,35 +159,6 @@ impl OuterCapability {
     /// True when all coordinates are penalty-like (no ψ coords).
     pub(crate) const fn all_penalty_like(&self) -> bool {
         self.psi_dim == 0
-    }
-    /// True when ψ (design-moving) coordinates are present.
-    pub(crate) const fn has_psi_coords(&self) -> bool {
-        self.psi_dim > 0
-    }
-
-    /// A fixed-point-capable, all-penalty-like objective routes to EFS at
-    /// every dimension; no coordinate count decides it.
-    ///
-    /// HISTORY: a former ≤8-coordinate crossover routed every small problem
-    /// WITH an analytic gradient to BFGS on the theory that a dense
-    /// quasi-Newton is cheaper below the cutoff. On the criteria that actually
-    /// fail (the SAE manifold Laplace evidence: 2–7 ρ coordinates,
-    /// piecewise-smooth basin-envelope value, inner-solve truncation noise),
-    /// BFGS is not cheaper — its Strong-Wolfe line search is the consumer of
-    /// the entire probe-lane / wall / escape / rescue apparatus, and every cost
-    /// probe is a full inner re-convergence. EFS is the declared canonical
-    /// REML method, needs only the traces `tr(H⁻¹S_k)` (no line search, no
-    /// Wolfe, no value/gradient-lane agreement), and already drives every
-    /// large fit. BFGS remains the plan for objectives with no fixed-point
-    /// hook (or after `disable_fixed_point`).
-    fn efs_plan_eligible(&self) -> bool {
-        self.fixed_point_available && !self.disable_fixed_point && self.all_penalty_like()
-    }
-
-    /// ψ-carrying fixed-point objectives route to HybridEfs at every
-    /// dimension, for the same reason as `efs_plan_eligible`.
-    fn hybrid_efs_plan_eligible(&self) -> bool {
-        self.fixed_point_available && !self.disable_fixed_point && self.has_psi_coords()
     }
 
     fn declared_hessian_for_planning(&self) -> Derivative {
@@ -278,30 +177,6 @@ pub enum Solver {
     Arc,
     /// BFGS; gradient only, builds a dense curvature approximation.
     Bfgs,
-    /// Extended Fellner-Schall; multiplicative fixed-point iteration.
-    /// Only valid when all hyperparameter coordinates are penalty-like.
-    /// Needs no gradient or Hessian — only traces tr(H^{-1} A_k) and
-    /// Frobenius norms from the inner solution.
-    Efs,
-    /// Hybrid EFS + preconditioned gradient.
-    ///
-    /// Used when ψ (design-moving) coordinates are present alongside ρ
-    /// (penalty-like) coordinates. Combines:
-    /// - Standard EFS multiplicative fixed-point steps for ρ coords
-    /// - Safeguarded preconditioned gradient steps for ψ coords:
-    ///   `Δψ = -α G⁺ g_ψ` where `G_{de} = tr(H⁻¹ B_d H⁻¹ B_e)`
-    ///
-    /// This hybrid exists because no EFS-type fixed-point iteration can
-    /// guarantee convergence for indefinite B_ψ (proven by counterexample
-    /// in response.md Section 2). The key structural property that EFS
-    /// needs — `H^{-1/2} B_d H^{-1/2} ≽ 0` plus parameter-independent
-    /// nullspace — holds for penalty-like coords but fails for
-    /// design-moving coords where B_ψ has mixed inertia.
-    ///
-    /// The preconditioned gradient uses the same trace Gram matrix that
-    /// EFS already computes, so the cost is O(1) H⁻¹ solves per iteration
-    /// (same as pure EFS), compared to O(dim(θ)) for full BFGS.
-    HybridEfs,
 }
 
 /// How the Hessian will be obtained for the outer optimizer.
@@ -312,12 +187,6 @@ pub enum HessianSource {
     /// No explicit Hessian; BFGS builds a rank-2 approximation from
     /// gradient history.
     BfgsApprox,
-    /// No explicit Hessian or gradient needed. EFS uses traces and
-    /// Frobenius norms from the inner solution directly.
-    EfsFixedPoint,
-    /// Hybrid EFS + preconditioned gradient for ψ coordinates.
-    /// EFS traces for ρ coords, trace Gram matrix + gradient for ψ coords.
-    HybridEfsFixedPoint,
 }
 
 /// Requested derivative order for an outer objective evaluation.
@@ -337,61 +206,6 @@ pub struct OuterPlan {
     /// certificate. A gradient-only BFGS search can still be audited by the
     /// objective's exact analytic Hessian at mint time (#2359, #2641).
     pub hessian_source: HessianSource,
-}
-
-/// A fixed-point evaluator's typed request to hand the current outer attempt
-/// to a joint first-order solver.
-///
-/// This is control flow, not a trial-point failure category. It therefore
-/// travels as the source of an [`ObjectiveEvalError`] and is recognized by
-/// downcast; neither its wording nor any sentinel embedded in that wording can
-/// change which plan runs next.
-#[derive(Clone, Debug)]
-pub(crate) struct FirstOrderFallbackRequest {
-    reason: String,
-    /// Iterations the plan attempt had spent when the request left it: every
-    /// seed it started before the one whose evaluation asked (#2817).
-    spent_iterations: usize,
-}
-
-impl FirstOrderFallbackRequest {
-    pub(crate) fn new(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-            spent_iterations: 0,
-        }
-    }
-
-    pub(crate) fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    pub(crate) fn with_spent_iterations(mut self, spent_iterations: usize) -> Self {
-        self.spent_iterations = spent_iterations;
-        self
-    }
-
-    pub(crate) fn spent_iterations(&self) -> usize {
-        self.spent_iterations
-    }
-}
-
-impl std::fmt::Display for FirstOrderFallbackRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.reason)
-    }
-}
-
-impl std::error::Error for FirstOrderFallbackRequest {}
-
-pub(crate) fn first_order_fallback_error(reason: impl Into<String>) -> ObjectiveEvalError {
-    ObjectiveEvalError::recoverable_from(FirstOrderFallbackRequest::new(reason))
-}
-
-pub(crate) fn first_order_fallback_request(
-    error: &ObjectiveEvalError,
-) -> Option<&FirstOrderFallbackRequest> {
-    error.downcast_ref::<FirstOrderFallbackRequest>()
 }
 
 /// Whether outer_strategy should automatically derive a retry ladder from the
@@ -446,49 +260,13 @@ pub fn plan(cap: &OuterCapability) -> OuterPlan {
             solver: S::Arc,
             hessian_source: H::Analytic,
         },
-        // EFS: all penalty-like coords and no analytic Hessian. With an
-        // analytic gradient this is the many-parameter fast path; without one
-        // it is the only declared analytic solver at any dimension.
-        // Multiplicative fixed-point needs only traces — no gradient evals.
-        // Much cheaper than BFGS for k=10-50 smoothing parameters.
-        (D::Analytic, D::Unavailable) if cap.efs_plan_eligible() => OuterPlan {
-            solver: S::Efs,
-            hessian_source: H::EfsFixedPoint,
-        },
-        (D::Unavailable, D::Unavailable) if cap.efs_plan_eligible() => OuterPlan {
-            solver: S::Efs,
-            hessian_source: H::EfsFixedPoint,
-        },
-
-        // Hybrid EFS: ψ (design-moving) coords present alongside ρ coords.
-        //
-        // When ψ coords are present, pure EFS is invalid because B_ψ can be
-        // indefinite (see response.md Section 2 for the counterexample). But
-        // falling back to full BFGS wastes the cheap EFS structure for ρ coords.
-        //
-        // The hybrid strategy uses EFS for ρ-coords and a safeguarded
-        // preconditioned gradient step for ψ-coords:
-        //   Δψ = -α G⁺ g_ψ,  G_{de} = tr(H⁻¹ B_d H⁻¹ B_e)
-        //
-        // This stays O(1) H⁻¹ solves per iteration (vs O(dim(θ)) for BFGS)
-        // and uses the same trace Gram matrix that EFS already computes.
-        (D::Analytic, D::Unavailable) if cap.hybrid_efs_plan_eligible() => OuterPlan {
-            solver: S::HybridEfs,
-            hessian_source: H::HybridEfsFixedPoint,
-        },
-        (D::Unavailable, D::Unavailable) if cap.hybrid_efs_plan_eligible() => OuterPlan {
-            solver: S::HybridEfs,
-            hessian_source: H::HybridEfsFixedPoint,
-        },
-
         // Gradient-only problems should use a gradient-only optimizer.
         (D::Analytic, D::Unavailable) => OuterPlan {
             solver: S::Bfgs,
             hessian_source: H::BfgsApprox,
         },
-        // No analytic gradient (with or without a declared Hessian), and the
-        // EFS/HybridEFS fixed-point lane ruled out above. Every outer objective
-        // in the tree now supplies an analytic gradient, so a cost-only
+        // No analytic gradient (with or without a declared Hessian). Every outer
+        // objective in the tree now supplies an analytic gradient, so a cost-only
         // capability is a programming error. Emit a BFGS plan so it surfaces
         // loudly with context: the runner rejects it because BFGS requires the
         // analytic gradient this capability declares is absent. We deliberately
@@ -510,17 +288,12 @@ pub(crate) fn log_plan(context: &str, cap: &OuterCapability, the_plan: &OuterPla
         }
         _ => String::new(),
     };
-    let hybrid_note = if the_plan.solver == Solver::HybridEfs {
-        " [hybrid EFS(ρ) + preconditioned-gradient(ψ)]"
-    } else {
-        ""
-    };
     // Promoted to info: this fires once per outer optimization dispatch and
-    // tells the user immediately whether ARC, BFGS, EFS, etc. was selected
+    // tells the user immediately whether ARC or BFGS was selected
     // and why. That information is otherwise inferred only from the per-iter
     // log tag prefix once the loop has started.
     log::debug!(
-        "[OUTER] {context}: n_params={}, gradient={:?}, hessian={:?} -> {} [{}]{hess_warning}{hybrid_note}",
+        "[OUTER] {context}: n_params={}, gradient={:?}, hessian={:?} -> {} [{}]{hess_warning}",
         cap.n_params,
         cap.gradient,
         cap.hessian,
@@ -529,26 +302,11 @@ pub(crate) fn log_plan(context: &str, cap: &OuterCapability, the_plan: &OuterPla
     );
 }
 
-/// Disable the EFS/HybridEfs planner path, forcing BFGS-class solvers on the
-/// next attempt. Returns `None` if fixed-point is already disabled.
-pub(crate) fn disable_fixed_point(cap: &OuterCapability) -> Option<OuterCapability> {
-    (!cap.disable_fixed_point && (cap.efs_plan_eligible() || cap.hybrid_efs_plan_eligible())).then(
-        || {
-            let mut degraded = cap.clone();
-            degraded.disable_fixed_point = true;
-            degraded
-        },
-    )
-}
-
 pub(crate) fn automatic_fallback_attempts(cap: &OuterCapability) -> Vec<OuterCapability> {
     // Production fallback ladder is strictly analytic-gradient.
     //
     // The cascade is:
-    //   1. If the primary plan is EFS/HybridEFS AND an analytic gradient is
-    //      available, retry with fixed-point disabled so the analytic
-    //      derivative declaration is evaluated directly.
-    //   2. If the primary plan is Arc (declared (Analytic, Analytic)
+    //   1. If the primary plan is Arc (declared (Analytic, Analytic)
     //      capability), do NOT add a degraded fallback. Demoting to
     //      BFGS+BfgsApprox in this case discards the analytic outer Hessian
     //      ARC was using — a strictly weaker geometry — and silently masks
@@ -557,22 +315,13 @@ pub(crate) fn automatic_fallback_attempts(cap: &OuterCapability) -> Vec<OuterCap
     //      ARC retries are handled by the per-attempt budget-bump retry
     //      ladder in `run_outer_with_strategy`; once that is exhausted, the
     //      caller surfaces the underlying ARC failure verbatim.
-    //   3. If the primary plan is BFGS only because the capability prefers
+    //   2. If the primary plan is BFGS only because the capability prefers
     //      gradient-only search over a declared analytic Hessian (#2359), retry
     //      with that preference cleared, i.e. ARC on the declared curvature.
-    //   4. Otherwise (e.g. (Analytic, Unavailable) without EFS eligibility,
-    //      which is the BFGS primary), there is nothing to degrade further
-    //      — the caller surfaces the RemlOptimizationFailed error so the
+    //   3. Otherwise ((Analytic, Unavailable), the BFGS primary), there is
+    //      nothing to degrade further — the caller surfaces the RemlOptimizationFailed error so the
     //      non-convergence is visible.
     let mut attempts = Vec::new();
-
-    if cap.gradient == Derivative::Analytic
-        && matches!(plan(cap).solver, Solver::Efs | Solver::HybridEfs)
-        && let Some(no_fp_cap) = disable_fixed_point(cap)
-    {
-        attempts.push(no_fp_cap.clone());
-        return attempts;
-    }
 
     // Gradient-only primary over a declared analytic Hessian: the search keeps
     // order four out of every fit it certifies, and a search that exhausts
@@ -601,35 +350,11 @@ pub(crate) fn automatic_fallback_attempts(cap: &OuterCapability) -> Vec<OuterCap
     attempts
 }
 
-pub(crate) fn disabled_fallback_hybrid_efs_has_standalone_bfgs_primary(
-    cap: &OuterCapability,
-    config: &OuterConfig,
-) -> bool {
-    config.fallback_policy == FallbackPolicy::Disabled
-        && cap.gradient == Derivative::Analytic
-        && matches!(plan(cap).solver, Solver::HybridEfs)
-}
-
 pub(crate) fn primary_capability_for_config(
     mut cap: OuterCapability,
     config: &OuterConfig,
     context: &str,
 ) -> OuterCapability {
-    if disabled_fallback_hybrid_efs_has_standalone_bfgs_primary(&cap, config) {
-        // HybridEFS is not a standalone first-order method for ψ coordinates:
-        // when ψ backtracking proves non-descent, the bridge intentionally
-        // surfaces a typed `FirstOrderFallbackRequest` so the runner can switch
-        // to a joint gradient solver that enforces ∇ψ V = 0. With fallback
-        // disabled and an analytic gradient available, selecting HybridEFS as
-        // the only primary attempt is internally inconsistent; BFGS is the
-        // standalone first-order primary for that capability.
-        log::debug!(
-            "[OUTER] {context}: HybridEFS requires the automatic first-order \
-             escape path for ψ coordinates; fallback is disabled, so routing the \
-             primary attempt to analytic-gradient BFGS"
-        );
-        cap.disable_fixed_point = true;
-    }
     if config.curvature_search_latched
         && cap.prefer_gradient_only
         && cap.gradient == Derivative::Analytic
@@ -646,25 +371,4 @@ pub(crate) fn primary_capability_for_config(
         cap.prefer_gradient_only = false;
     }
     cap
-}
-
-#[cfg(test)]
-mod typed_fallback_tests {
-    use super::*;
-
-    #[test]
-    fn first_order_fallback_routing_depends_on_source_type_not_message_2658() {
-        let typed = first_order_fallback_error("arbitrary human-readable reason");
-        let request =
-            first_order_fallback_request(&typed).expect("typed request must survive opt boundary");
-        assert_eq!(request.reason(), "arbitrary human-readable reason");
-
-        let marker_shaped_prose = ObjectiveEvalError::recoverable(
-            "[outer-efs-first-order-fallback] legacy-looking prose",
-        );
-        assert!(
-            first_order_fallback_request(&marker_shaped_prose).is_none(),
-            "prose must have no authority to select a solver"
-        );
-    }
 }

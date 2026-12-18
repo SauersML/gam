@@ -92,59 +92,6 @@ fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExac
     }
 }
 
-/// Fill one deviation-basis column of the *score-warp* coefficient jet.
-///
-/// Shared body of the many `for_each_deviation_basis_cubic_at` visitor
-/// closures over a score (`h_range`) deviation basis: the value coefficient
-/// scales the local cubic by the slope `b`, and the `b`-partial scales it by
-/// `1.0`. Identical across every score-warp call site (cell-loop and observed,
-/// gradient / trace / trace-gradient / batched), which only differ in the
-/// target arrays and the label string passed to the iterator.
-#[inline]
-pub(super) fn fill_score_basis_cell_coeff_jet(
-    idx: usize,
-    basis_span: super::exact_kernel::LocalSpanCubic,
-    b: f64,
-    scale: f64,
-    c0: &mut [[f64; 4]],
-    cb: &mut [[f64; 4]],
-) {
-    c0[idx] = scale_coeff4(
-        super::exact_kernel::score_basis_cell_coefficients(basis_span, b),
-        scale,
-    );
-    cb[idx] = scale_coeff4(
-        super::exact_kernel::score_basis_cell_coefficients(basis_span, 1.0),
-        scale,
-    );
-}
-
-/// Fill one deviation-basis column of the *link-wiggle* coefficient jet to
-/// first order only (value plus the `a`/`b`-partials).
-///
-/// The device row kernel's packing reads these; its second partials come from
-/// the moving edges.
-#[inline]
-pub(super) fn fill_link_basis_cell_coeff_gradient(
-    idx: usize,
-    basis_span: super::exact_kernel::LocalSpanCubic,
-    a: f64,
-    b: f64,
-    scale: f64,
-    c0: &mut [[f64; 4]],
-    ca: &mut [[f64; 4]],
-    cb: &mut [[f64; 4]],
-) {
-    c0[idx] = scale_coeff4(
-        super::exact_kernel::link_basis_cell_coefficients(basis_span, a, b),
-        scale,
-    );
-    let (dc_aw_raw, dc_bw_raw) =
-        super::exact_kernel::link_basis_cell_coefficient_partials(basis_span, a, b);
-    ca[idx] = scale_coeff4(dc_aw_raw, scale);
-    cb[idx] = scale_coeff4(dc_bw_raw, scale);
-}
-
 impl BernoulliMarginalSlopeFamily {
     #[inline]
     pub(super) fn probit_frailty_scale(&self) -> f64 {
@@ -1426,18 +1373,6 @@ impl BernoulliMarginalSlopeFamily {
             beta_w,
             self.probit_frailty_scale(),
         )
-    }
-
-    pub(super) fn max_denested_partition_cells_per_row(&self) -> usize {
-        let score_splits = self
-            .score_warp
-            .as_ref()
-            .map_or(0usize, |runtime| runtime.breakpoints().len());
-        let link_splits = self
-            .link_dev
-            .as_ref()
-            .map_or(0usize, |runtime| runtime.breakpoints().len());
-        score_splits.saturating_add(link_splits).saturating_add(1)
     }
 
     #[inline]
@@ -3534,48 +3469,6 @@ mod empirical_flex_jet_oracle_tests {
                     directions.len(),
                     pair_indices.len(),
                 );
-            }
-        }
-    }
-
-    /// The index and its intercept derivatives, read off the deviations' curves,
-    /// against the cubic-cell partials, inside and outside the support.
-    #[test]
-    fn flex_index_matches_the_cubic_cell_partials_2337() {
-        use crate::marginal_slope_shared::observed_denested_cell_partials;
-        for is_score_warp in [true, false] {
-            let fx = make_fixture(is_score_warp);
-            let beta = Array1::from_iter(fx.beta_dev.iter().copied());
-            let (beta_h, beta_w) = if is_score_warp {
-                (Some(&beta), None)
-            } else {
-                (None, Some(&beta))
-            };
-            let family = &fx.family;
-            let index = family.flex_index(beta_h, beta_w).expect("flex index");
-            let b = 0.35;
-            for a in [-4.0, -0.3, 0.2, 4.0] {
-                for &z in fx.grid.nodes.iter().chain(&[-6.0, 6.0]) {
-                    let partials = observed_denested_cell_partials(
-                        z,
-                        a,
-                        b,
-                        family.score_warp.as_ref(),
-                        beta_h,
-                        family.link_dev.as_ref(),
-                        beta_w,
-                        family.probit_frailty_scale(),
-                    )
-                    .expect("cubic-cell partials");
-                    let expected = [partials.coeff, partials.dc_da, partials.dc_daa]
-                        .map(|coefficients| eval_coeff4_at(&coefficients, z));
-                    for (value, expected) in index.at(a, b, z).into_iter().zip(expected) {
-                        assert!(
-                            (value - expected).abs() <= 1e-11 * (1.0 + expected.abs()),
-                            "kind={is_score_warp} a={a} z={z}: {value:e} vs {expected:e}"
-                        );
-                    }
-                }
             }
         }
     }

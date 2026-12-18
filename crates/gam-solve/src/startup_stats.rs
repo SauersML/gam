@@ -56,15 +56,6 @@ impl SeedRejection {
             failure: classify_estimation_error(error, error.to_string()),
         }
     }
-
-    /// Record a rejection that reaches startup accounting only as prose.
-    pub(crate) fn from_message(seed_idx: usize, phase: &'static str, message: String) -> Self {
-        Self {
-            seed_idx,
-            phase,
-            failure: classify_inner_error(message),
-        }
-    }
 }
 
 /// Per-category counters built from a collection of [`SeedRejection`].
@@ -109,35 +100,9 @@ impl StartupStats {
                     stats.rejected_by_budget += 1
                 }
                 InnerFailure::IdentifiabilityFailure { .. } => stats.rejected_by_identifiability += 1,
-                // `Other` is the variant `classify_inner_error` reaches when
-                // none of its sentinels matched: "still rejected, the cascade
-                // cannot say why". Counting it under a bucket that names a
-                // cause re-asserts by substring exactly what the classifier
-                // just declined to conclude.
-                //
-                // The bucket this used to feed, `rejected_by_objective`, is
-                // gone rather than repaired, because it had no correct
-                // producer to repair it for (gam#2651):
-                //
-                //   * `non-finite` / `not finite` were unreachable here —
-                //     `classify_inner_error` routes both to `LikelihoodFailure`
-                //     before this point, i.e. to `rejected_by_domain`, which is
-                //     where a genuinely non-finite objective has always been
-                //     counted;
-                //   * `Infinity` is subsumed by `inf`, which is tested first;
-                //   * `inf` matched EVERY joint-Newton refusal, because the
-                //     terminal-state Display renders the field NAME `step_inf=`.
-                //     Measured on the binomial location-scale wiggle spatial
-                //     fixture: four non-convergences with finite beta and finite
-                //     objective reported as `rejected_by_objective=4`, which sent
-                //     a reader hunting a non-finite objective that never existed.
-                //
-                // So the test could never separate anything: `rejected_other`
-                // was unreachable for that whole family and the bucket was a
-                // confident wrong label. This is the same defect
-                // `classify_inner_error` records thirty lines above for
-                // `rejected_by_budget`, and it gets the same answer — an honest
-                // "unclassified" beats a confident wrong label.
+                // `Other` means that `classify_inner_error` could not name a cause. It is counted
+                // as unclassified: a bucket with a cause, chosen from a substring of the message,
+                // would be a wrong label (gam#2651).
                 InnerFailure::Other(_) => stats.rejected_other += 1,
             }
         }
@@ -153,36 +118,13 @@ impl StartupStats {
     }
 }
 
-/// One line naming the stage that actually failed, when the counters say it
-/// unambiguously.
+/// One line naming the stage that failed, when the counters say it unambiguously.
 ///
-/// The headline of this refusal is "no candidate seeds passed outer startup
-/// validation", which points a reader at seed GENERATION. That is often not
-/// where the failure is, and the counters printed directly beneath it say so —
-/// but only if the reader knows to divide them.
-///
-/// MEASURED 2026-09-05, `bench/gha_results/python-contracts/py1512_junit.xml`
-/// (CI run 33941725421): six of the eight tests carrying this refusal report
-///
-/// ```text
-/// generated=13, screened=13, exact_validated=13, solver_started=0
-/// rejected_by_identifiability=0, rejected_by_domain=13, rejected_by_nonconvergence=0,
-/// rejected_by_budget=0, rejected_other=0
-/// all 13 seeds, phase=validation:
-///     "outer eval failed: objective returned a non-finite cost"
-/// ```
-///
-/// Every seed was generated, screened AND exact-validated, and the objective
-/// then returned a non-finite cost at all thirteen. Nothing about seeding
-/// failed. Reading that took someone an hour of auditing seed generation
-/// because the headline named the stage that REPORTED the failure rather than
-/// the stage that CAUSED it.
-///
-/// This is deliberately conservative: it speaks only when the evidence is
-/// unambiguous — every seed survived to the same stage, no seed reached the
-/// solver, every rejection fell in ONE category, and every per-seed reason is
-/// the SAME string. Any heterogeneity and it says nothing, because a summary
-/// that guesses is worse than a summary that is absent.
+/// "No candidate seeds passed outer startup validation" points a reader at the generation of seeds,
+/// the stage that reported the failure and often not the one that caused it. This speaks only when
+/// every seed survived to the same stage, none reached the solver, every rejection fell in one
+/// category and every seed gives the same reason. Otherwise it says nothing: a summary that guesses
+/// is worse than none.
 fn uniform_failure_attribution(stats: &StartupStats, rejections: &[SeedRejection]) -> Option<String> {
     if stats.generated == 0 || stats.solver_started > 0 {
         return None;
@@ -293,6 +235,17 @@ pub(crate) fn format_no_seeds_passed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl SeedRejection {
+        /// A rejection known only by its prose.
+        fn from_message(seed_idx: usize, phase: &'static str, message: String) -> Self {
+            Self {
+                seed_idx,
+                phase,
+                failure: classify_inner_error(message),
+            }
+        }
+    }
 
     /// The refusal names its counters, the category and every start's own reason.
     #[test]

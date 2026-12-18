@@ -681,100 +681,6 @@ pub(crate) fn fit_standard_model(
     Ok(result)
 }
 
-/// Broken-out pieces of a location-scale fit request, family-agnostic.
-///
-/// Both the Gaussian and binomial location-scale requests are structurally the
-/// same — a borrowed data matrix, a family-specific term spec, an optional link
-/// wiggle config, and the two option bundles. The shared wiggle-pilot engine
-/// ([`fit_location_scale_with_optional_wiggle`]) consumes these parts; each
-/// family's request type lowers itself into them via
-/// [`LocationScaleWorkflowAdapter::into_parts`].
-struct LocationScaleWorkflowParts<'a, S, C> {
-    data: ArrayView2<'a, f64>,
-    spec: S,
-    /// Spec-derived quantities the assembled result records alongside the fit.
-    context: C,
-    wiggle: Option<LinkWiggleFormulaSpec>,
-    options: BlockwiseFitOptions,
-    kappa_options: SpatialLengthScaleOptimizationOptions,
-}
-
-/// Family-specific glue for the shared location-scale wiggle-pilot workflow.
-///
-/// The workflow policy (pilot fit — which also enforces any family wiggle
-/// compatibility guard — → select link wiggle basis from the pilot → refit with
-/// the selected wiggle → extract `beta_link_wiggle` and assemble; otherwise the
-/// plain non-wiggle fit) is identical across Gaussian and binomial
-/// location-scale models — only the family fit/select/refit functions and result
-/// type differ (#430). An adapter supplies exactly those family-specific
-/// operations; the engine owns the policy.
-trait LocationScaleWorkflowAdapter {
-    /// The owned term spec for this family (`GaussianLocationScaleTermSpec` /
-    /// `BinomialLocationScaleTermSpec`).
-    type Spec;
-    /// The borrowed request type the public model entry point receives.
-    type Request<'a>;
-    /// The family-specific fit result the engine assembles.
-    type Result;
-    /// Spec-derived quantities the assembled result records alongside the fit
-    /// (the Gaussian σ floor), computed once in [`Self::into_parts`] before any
-    /// solve.
-    type Context;
-
-    /// Lower the borrowed request into the family-agnostic workflow parts,
-    /// deriving the [`Self::Context`] from the spec the fits consume.
-    fn into_parts<'a>(
-        request: Self::Request<'a>,
-    ) -> Result<LocationScaleWorkflowParts<'a, Self::Spec, Self::Context>, FitFailure>;
-
-    /// Pilot fit on the bare (non-wiggle) spec, used to seed the wiggle-basis
-    /// selector. This is the first work the wiggle path performs, so any
-    /// family-specific wiggle compatibility guard (e.g. the binomial inverse
-    /// link must support a joint wiggle refit) is enforced here before fitting.
-    /// The adapter clones whatever spec fields the pilot consumes so the caller
-    /// retains ownership of `spec` for the subsequent refit.
-    fn fit_pilot(
-        data: ArrayView2<'_, f64>,
-        spec: &Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure>;
-
-    /// Select the link-wiggle basis from the pilot, then refit the full model
-    /// with that selected wiggle block. Consumes `spec`.
-    fn refit_with_selected_wiggle(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleFormulaSpec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>;
-
-    /// Plain non-wiggle fit, used when no wiggle config is present. Consumes
-    /// `spec`.
-    fn fit_plain(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure>;
-
-    /// Assemble the family result from a non-wiggle fit (knots/degree/wiggle
-    /// coefficients all absent).
-    fn assemble_plain(context: Self::Context, fit: BlockwiseTermFitResult) -> Self::Result;
-
-    /// Assemble the family result from a wiggle refit, carrying the selected
-    /// knots/degree and the extracted `beta_link_wiggle` block.
-    fn assemble_with_wiggle(
-        context: Self::Context,
-        fit: BlockwiseTermFitResult,
-        wiggle_knots: Array1<f64>,
-        wiggle_degree: usize,
-        beta_link_wiggle: Option<Vec<f64>>,
-    ) -> Self::Result;
-}
-
 /// A location-scale solve without covariance is acceptable only when the
 /// constrained-posterior layer retained an explicit moment decline. That is a
 /// converged diagnostic fit, not a predictive model: saved-model assembly and
@@ -803,301 +709,58 @@ fn require_location_scale_covariance_or_decline(
     ))
 }
 
-/// Shared wiggle-pilot workflow for Gaussian and binomial location-scale models
-/// (#430). The single source of truth for the policy; families differ only via
-/// their [`LocationScaleWorkflowAdapter`].
-fn fit_location_scale_with_optional_wiggle<A: LocationScaleWorkflowAdapter>(
-    request: A::Request<'_>,
-) -> Result<A::Result, FitFailure> {
-    let LocationScaleWorkflowParts {
-        data,
-        spec,
-        context,
-        wiggle,
-        options,
-        kappa_options,
-    } = A::into_parts(request)?;
+/// A location-scale fit, with its link wiggle where one was asked for.
+struct FittedLocationScale {
+    fit: BlockwiseTermFitResult,
+    wiggle_knots: Option<Array1<f64>>,
+    wiggle_degree: Option<usize>,
+    beta_link_wiggle: Option<Vec<f64>>,
+}
 
-    let Some(wiggle_cfg) = wiggle else {
-        // A location-scale model has two coupled predictors. For binomial
-        // location-scale, default response prediction integrates their
-        // nonlinear map over the joint Laplace posterior; for Gaussian
-        // location-scale, second-channel/delta-method uncertainty needs that
-        // same joint posterior. The fitted coefficient mode alone is therefore
-        // not a complete model. Request covariance at the final plain fit
-        // rather than making every low-level pilot pay for it.
-        let mut fit_options = options.clone();
-        fit_options.compute_covariance = true;
-        let fit = A::fit_plain(data, spec, &fit_options, &kappa_options)?;
-        require_location_scale_covariance_or_decline(
-            &fit.fit,
-            "plain location-scale fit",
-        )?;
-        return Ok(A::assemble_plain(context, fit));
+/// Fits a location-scale model. With a link wiggle, the plain fit is the pilot that selects the
+/// wiggle's basis, and `refit` fits the full model on it.
+///
+/// The published fit carries its joint posterior covariance, which the pilot has no use for: a
+/// binomial prediction integrates the nonlinear map of its two predictors over it, a Gaussian one
+/// needs it for the uncertainty of the scale, and a wiggle bends the response of either.
+fn fit_location_scale_with_optional_wiggle<S: Clone>(
+    spec: S,
+    wiggle: Option<LinkWiggleFormulaSpec>,
+    options: &BlockwiseFitOptions,
+    fit: impl Fn(S, &BlockwiseFitOptions) -> Result<BlockwiseTermFitResult, FitFailure>,
+    refit: impl FnOnce(
+        S,
+        &BlockwiseTermFitResult,
+        &LinkWiggleFormulaSpec,
+        &BlockwiseFitOptions,
+    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure>,
+) -> Result<FittedLocationScale, FitFailure> {
+    let mut published = options.clone();
+    published.compute_covariance = true;
+    let Some(wiggle) = wiggle else {
+        let fit = fit(spec, &published)?;
+        require_location_scale_covariance_or_decline(&fit.fit, "plain location-scale fit")?;
+        return Ok(FittedLocationScale {
+            fit,
+            wiggle_knots: None,
+            wiggle_degree: None,
+            beta_link_wiggle: None,
+        });
     };
-
-    let pilot = A::fit_pilot(data, &spec, &options, &kappa_options)?;
-    let mut refit_options = options.clone();
-    // Link-wiggle response geometry is curved even when the surrounding
-    // location model uses an identity link. Its posterior mean therefore
-    // requires the complete cross-block covariance at prediction time.
-    refit_options.compute_covariance = true;
-    let solved = A::refit_with_selected_wiggle(
-        data,
-        spec,
-        &pilot,
-        &wiggle_cfg,
-        &refit_options,
-        &kappa_options,
-    )?;
-
-    // The selected link-wiggle basis is appended as the third blockwise term
-    // (after the mean/threshold and log-σ blocks), so its coefficients live in
-    // block 2 of the refit.
+    let pilot = fit(spec.clone(), options)?;
+    let solved = refit(spec, &pilot, &wiggle, &published)?;
     require_location_scale_covariance_or_decline(
         &solved.fit.fit,
         "location-scale link-wiggle fit",
     )?;
-    let beta_link_wiggle = solved
-        .fit
-        .fit
-        .block_states
-        .get(2)
-        .map(|b| b.beta.to_vec());
-    Ok(A::assemble_with_wiggle(
-        context,
-        solved.fit,
-        solved.wiggle_knots,
-        solved.wiggle_degree,
-        beta_link_wiggle,
-    ))
-}
-
-/// Gaussian location-scale adapter for the shared wiggle-pilot workflow.
-struct GaussianLocationScaleWorkflow;
-
-impl LocationScaleWorkflowAdapter for GaussianLocationScaleWorkflow {
-    type Spec = GaussianLocationScaleTermSpec;
-    type Request<'a> = GaussianLocationScaleFitRequest<'a>;
-    type Result = GaussianLocationScaleFitResult;
-    type Context = f64;
-
-    /// The context is the σ floor of the response the fits consume
-    /// (`gaussian_resolution_sigma_floor`).
-    fn into_parts<'a>(
-        request: Self::Request<'a>,
-    ) -> Result<LocationScaleWorkflowParts<'a, Self::Spec, f64>, FitFailure> {
-        let sigma_floor = crate::sigma_link::gaussian_resolution_sigma_floor(
-            request.spec.y.view(),
-            request.spec.weights.view(),
-        )
-        .map_err(crate::gamlss::input_failure)?;
-        Ok(LocationScaleWorkflowParts {
-            data: request.data,
-            spec: request.spec,
-            context: sigma_floor,
-            wiggle: request.wiggle,
-            options: request.options,
-            kappa_options: request.kappa_options,
-        })
-    }
-
-    fn fit_pilot(
-        data: ArrayView2<'_, f64>,
-        spec: &Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        // Gaussian location-scale uses an identity mean link; the joint wiggle
-        // refit is always admissible, so the pilot fits with no extra guard.
-        fit_gaussian_location_scale_terms(
-            data,
-            GaussianLocationScaleTermSpec {
-                y: spec.y.clone(),
-                weights: spec.weights.clone(),
-                meanspec: spec.meanspec.clone(),
-                log_sigmaspec: spec.log_sigmaspec.clone(),
-                mean_offset: spec.mean_offset.clone(),
-                log_sigma_offset: spec.log_sigma_offset.clone(),
-            },
-            options,
-            kappa_options,
-        )
-    }
-
-    fn refit_with_selected_wiggle(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleFormulaSpec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
-        let selected_wiggle_basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
-            pilot,
-            &WiggleBlockConfig::from(wiggle_cfg),
-            &wiggle_cfg.penalty_orders,
-        )?;
-        fit_gaussian_location_scale_terms_with_selected_wiggle(
-            data,
-            spec,
-            pilot,
-            selected_wiggle_basis,
-            options,
-            kappa_options,
-        )
-    }
-
-    fn fit_plain(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        fit_gaussian_location_scale_terms(data, spec, options, kappa_options)
-    }
-
-    fn assemble_plain(sigma_floor: f64, fit: BlockwiseTermFitResult) -> Self::Result {
-        GaussianLocationScaleFitResult {
-            fit,
-            wiggle_knots: None,
-            wiggle_degree: None,
-            beta_link_wiggle: None,
-            // The wiggle-pilot workflow fits in standardized response units; the
-            // Gaussian model wrapper (`fit_gaussian_location_scale_model`) maps
-            // the coefficients back to raw units and overwrites this with the
-            // applied factor. `1.0` here is the identity (no standardization).
-            response_scale: 1.0,
-            sigma_floor,
-        }
-    }
-
-    fn assemble_with_wiggle(
-        sigma_floor: f64,
-        fit: BlockwiseTermFitResult,
-        wiggle_knots: Array1<f64>,
-        wiggle_degree: usize,
-        beta_link_wiggle: Option<Vec<f64>>,
-    ) -> Self::Result {
-        GaussianLocationScaleFitResult {
-            fit,
-            wiggle_knots: Some(wiggle_knots),
-            wiggle_degree: Some(wiggle_degree),
-            beta_link_wiggle,
-            // See `assemble_plain`: raw-unit remapping happens in the Gaussian
-            // model wrapper, which overwrites this with the applied factor.
-            response_scale: 1.0,
-            sigma_floor,
-        }
-    }
-}
-
-/// Binomial location-scale adapter for the shared wiggle-pilot workflow.
-struct BinomialLocationScaleWorkflow;
-
-impl LocationScaleWorkflowAdapter for BinomialLocationScaleWorkflow {
-    type Spec = BinomialLocationScaleTermSpec;
-    type Request<'a> = BinomialLocationScaleFitRequest<'a>;
-    type Result = BinomialLocationScaleFitResult;
-    type Context = ();
-
-    fn into_parts<'a>(
-        request: Self::Request<'a>,
-    ) -> Result<LocationScaleWorkflowParts<'a, Self::Spec, ()>, FitFailure> {
-        Ok(LocationScaleWorkflowParts {
-            data: request.data,
-            spec: request.spec,
-            context: (),
-            wiggle: request.wiggle,
-            options: request.options,
-            kappa_options: request.kappa_options,
-        })
-    }
-
-    fn fit_pilot(
-        data: ArrayView2<'_, f64>,
-        spec: &Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        // Binomial location-scale requires an inverse link that supports the
-        // joint link-wiggle refit; gate it before any fitting work (the pilot
-        // runs only on the wiggle path).
-        require_inverse_link_supports_joint_wiggle(
-            &spec.link_kind,
-            "binomial location-scale link wiggle",
-        )
-        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Input, reason))?;
-        fit_binomial_location_scale_terms(
-            data,
-            BinomialLocationScaleTermSpec {
-                y: spec.y.clone(),
-                weights: spec.weights.clone(),
-                link_kind: spec.link_kind.clone(),
-                thresholdspec: spec.thresholdspec.clone(),
-                log_sigmaspec: spec.log_sigmaspec.clone(),
-                threshold_offset: spec.threshold_offset.clone(),
-                log_sigma_offset: spec.log_sigma_offset.clone(),
-            },
-            options,
-            kappa_options,
-        )
-    }
-
-    fn refit_with_selected_wiggle(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        pilot: &BlockwiseTermFitResult,
-        wiggle_cfg: &LinkWiggleFormulaSpec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermWiggleFitResult, FitFailure> {
-        let selected_wiggle_basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
-            pilot,
-            &WiggleBlockConfig::from(wiggle_cfg),
-            &wiggle_cfg.penalty_orders,
-        )?;
-        fit_binomial_location_scale_terms_with_selected_wiggle(
-            data,
-            spec,
-            selected_wiggle_basis,
-            options,
-            kappa_options,
-        )
-    }
-
-    fn fit_plain(
-        data: ArrayView2<'_, f64>,
-        spec: Self::Spec,
-        options: &BlockwiseFitOptions,
-        kappa_options: &SpatialLengthScaleOptimizationOptions,
-    ) -> Result<BlockwiseTermFitResult, FitFailure> {
-        fit_binomial_location_scale_terms(data, spec, options, kappa_options)
-    }
-
-    fn assemble_plain((): (), fit: BlockwiseTermFitResult) -> Self::Result {
-        BinomialLocationScaleFitResult {
-            fit,
-            wiggle_knots: None,
-            wiggle_degree: None,
-            beta_link_wiggle: None,
-        }
-    }
-
-    fn assemble_with_wiggle(
-        (): (),
-        fit: BlockwiseTermFitResult,
-        wiggle_knots: Array1<f64>,
-        wiggle_degree: usize,
-        beta_link_wiggle: Option<Vec<f64>>,
-    ) -> Self::Result {
-        BinomialLocationScaleFitResult {
-            fit,
-            wiggle_knots: Some(wiggle_knots),
-            wiggle_degree: Some(wiggle_degree),
-            beta_link_wiggle,
-        }
-    }
+    // The wiggle is the third block, after the location and the log scale.
+    let wiggle_block = solved.fit.fit.block_states.get(2);
+    Ok(FittedLocationScale {
+        beta_link_wiggle: wiggle_block.map(|block| block.beta.to_vec()),
+        fit: solved.fit,
+        wiggle_knots: Some(solved.wiggle_knots),
+        wiggle_degree: Some(solved.wiggle_degree),
+    })
 }
 
 /// Population standard deviation of a response column (divide by `n`, not
@@ -1580,8 +1243,42 @@ pub(crate) fn fit_gaussian_location_scale_model(
         }
     }
 
-    let mut result =
-        fit_location_scale_with_optional_wiggle::<GaussianLocationScaleWorkflow>(request)?;
+    let sigma_floor = crate::sigma_link::gaussian_resolution_sigma_floor(
+        request.spec.y.view(),
+        request.spec.weights.view(),
+    )
+    .map_err(crate::gamlss::input_failure)?;
+    let (data, kappa_options) = (request.data, request.kappa_options);
+    let fitted = fit_location_scale_with_optional_wiggle(
+        request.spec,
+        request.wiggle,
+        &request.options,
+        |spec, options| fit_gaussian_location_scale_terms(data, spec, options, &kappa_options),
+        |spec, pilot, wiggle, options| {
+            let basis = select_gaussian_location_scale_link_wiggle_basis_from_pilot(
+                pilot,
+                &WiggleBlockConfig::from(wiggle),
+                &wiggle.penalty_orders,
+            )?;
+            fit_gaussian_location_scale_terms_with_selected_wiggle(
+                data,
+                spec,
+                pilot,
+                basis,
+                options,
+                &kappa_options,
+            )
+        },
+    )?;
+    let mut result = GaussianLocationScaleFitResult {
+        fit: fitted.fit,
+        wiggle_knots: fitted.wiggle_knots,
+        wiggle_degree: fitted.wiggle_degree,
+        beta_link_wiggle: fitted.beta_link_wiggle,
+        // Still in standardized units; the remap below sets the factor it applies.
+        response_scale: 1.0,
+        sigma_floor,
+    };
     if noise_has_intercept == result.fit.noise_design.intercept_range.is_empty() {
         return Err(crate::gamlss::assembly_failure(format!(
             "gaussian location-scale raw remap: the log-σ spec {} a global intercept but its \
@@ -1702,7 +1399,40 @@ pub(crate) fn fit_dispersion_location_scale_model(
 pub(crate) fn fit_binomial_location_scale_model(
     request: BinomialLocationScaleFitRequest<'_>,
 ) -> Result<BinomialLocationScaleFitResult, FitFailure> {
-    fit_location_scale_with_optional_wiggle::<BinomialLocationScaleWorkflow>(request)
+    if request.wiggle.is_some() {
+        require_inverse_link_supports_joint_wiggle(
+            &request.spec.link_kind,
+            "binomial location-scale link wiggle",
+        )
+        .map_err(|reason| FitFailure::raised(gam_problem::FailureCategory::Input, reason))?;
+    }
+    let (data, kappa_options) = (request.data, request.kappa_options);
+    let fitted = fit_location_scale_with_optional_wiggle(
+        request.spec,
+        request.wiggle,
+        &request.options,
+        |spec, options| fit_binomial_location_scale_terms(data, spec, options, &kappa_options),
+        |spec, pilot, wiggle, options| {
+            let basis = select_binomial_location_scale_link_wiggle_basis_from_pilot(
+                pilot,
+                &WiggleBlockConfig::from(wiggle),
+                &wiggle.penalty_orders,
+            )?;
+            fit_binomial_location_scale_terms_with_selected_wiggle(
+                data,
+                spec,
+                basis,
+                options,
+                &kappa_options,
+            )
+        },
+    )?;
+    Ok(BinomialLocationScaleFitResult {
+        fit: fitted.fit,
+        wiggle_knots: fitted.wiggle_knots,
+        wiggle_degree: fitted.wiggle_degree,
+        beta_link_wiggle: fitted.beta_link_wiggle,
+    })
 }
 
 /// Penalized effective degrees of freedom for a survival transformation fit.
@@ -3542,7 +3272,7 @@ pub(crate) fn fit_survival_transformation_model(
                     .event_target
                     .mapv(|observed| u8::from(usize::from(observed) == cause));
                 survival_first_inner_start(
-                    &model.with_events(events),
+                    &model.clone().with_events(events),
                     &beta0,
                     intercept_column,
                     lower_bounds.as_ref(),

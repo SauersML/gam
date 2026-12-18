@@ -1061,9 +1061,12 @@ fn representer_section_chart(
             .recip();
         // Sign gauge: a singular vector is defined up to sign, and the sign a
         // decomposition happens to return is not a property of the geometry.
-        // Pin it on the entry of largest magnitude so the realized chart is
-        // reproducible across faer revisions and platforms.
-        let sign = gam_linalg::decompose::canonical_sign((0..z_rbf.ncols()).map(|row| right[(index, row)]));
+        // Pin it on the entry of largest magnitude, the first of several, so the
+        // realized chart is reproducible across faer revisions and platforms.
+        let largest = right.row(index).iter().fold(0.0_f64, |largest, &entry| {
+            if entry.abs() > largest.abs() { entry } else { largest }
+        });
+        let sign = if largest < 0.0 { -1.0 } else { 1.0 };
         for row in 0..z_rbf.ncols() {
             transform[(row, column)] = sign * right[(index, row)] * inverse;
         }

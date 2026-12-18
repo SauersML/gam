@@ -8,26 +8,16 @@ use super::{coordinate_rail_margin, native_coordinate};
 use crate::model_types::RailedCoordinateFact;
 use ndarray::Array1;
 
-/// Is outer coordinate `k` pinned within [`coordinate_rail_margin`] of either
-/// of its own box bounds?
+/// Is outer coordinate `k` pinned within [`coordinate_rail_margin`] of either of its own box
+/// bounds?
 ///
-/// Factored out so the λ-block REPORT and the θ-wide certificate FACE below
-/// cannot drift apart about what "railed" means for the same coordinate: they
-/// differ only in which coordinates they scan, never in the test.
+/// The one test behind both the λ-block report and the θ-wide certificate face below, which differ
+/// only in the coordinates they scan.
 ///
-/// The margin is the shared width-capped one, so this is the exact-bound test on
-/// [`rail_relaxed_bounds`]' relaxed endpoints. It used to be a flat
-/// [`CERTIFICATE_RAIL_MARGIN`] while the residual projector capped the same
-/// constant at a quarter-width, and a box narrower than `2 ×
-/// CERTIFICATE_RAIL_MARGIN` — the raw-κ chart window on any standardised
-/// feature set — was then covered end to end by its own two margin bands: every
-/// κ read railed, flat κ = 0 included, and the certificate's reduced Hessian
-/// lost every row it was supposed to judge (#2462).
-///
-/// Comparing against the relaxed endpoints rather than `|θ_k − bound|` also
-/// keeps an infeasible coordinate railed. Under the absolute-value form a point
-/// *outside* the box by more than the margin reported interior, which is the one
-/// reading that can never be right.
+/// It is the exact-bound test on the relaxed endpoints of [`rail_relaxed_bounds`], whose margin is
+/// capped by the box's width: a flat [`CERTIFICATE_RAIL_MARGIN`] would cover a box narrower than
+/// twice that from end to end and call every point of it railed (#2462). A point outside the box
+/// counts as railed, which `|θ_k − bound|` would call interior.
 pub(crate) fn outer_coordinate_is_railed(
     theta: &Array1<f64>,
     k: usize,
@@ -36,19 +26,9 @@ pub(crate) fn outer_coordinate_is_railed(
     RailTest::evaluate(theta, k, config).is_railed()
 }
 
-/// One coordinate's rail test: the verdict together with the interval and the
-/// margin it was decided against (#2465).
-///
-/// The predicate above computed `(lo, hi)`, derived a margin from them, compared
-/// against the relaxed endpoints, and returned a bare `bool` — so `railed=[3]`
-/// reached the reader with everything that produced it already destroyed, and
-/// recovering the interval on #2462 took a thirteen-point seeding sweep.
-///
-/// #2462 made carrying it necessary rather than merely useful: the margin is now
-/// [`coordinate_rail_margin`], **width-capped per coordinate**, so two
-/// coordinates in the same fit can be judged railed against different margins.
-/// `railed=[1, 3]` is no longer even one statement, and the flag alone cannot
-/// say which band either coordinate met.
+/// One coordinate's rail test: the verdict with the interval and the margin it was decided against.
+/// The margin is capped by the width of each coordinate's box, so the verdict alone doesn't say
+/// which band the coordinate met (#2465, #2462).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RailTest {
     /// Index into the θ vector.
@@ -184,42 +164,23 @@ pub(crate) fn certificate_railed_lambdas(
         .collect()
 }
 
-/// **Every** outer coordinate railed against its own box bound — the ρ block
-/// *and* the trailing non-ρ blocks that a joint search carries in the same θ
-/// vector under the same box: the spatial log-κ ψ coordinates and the
-/// auxiliary coordinates.
+/// Every outer coordinate railed against its own box bound: the ρ block and the coordinates behind
+/// it in the same θ vector, spatial log-κ and auxiliary ones.
 ///
-/// This is the set every *decision* in [`certify_outer_optimality`] must use,
-/// and using the λ-only report there instead was a real defect. The active-set
-/// reasoning at a box-constrained optimum is a statement about coordinates, not
-/// about what a coordinate happens to parameterize:
+/// Every decision in [`certify_outer_optimality`] uses this set and not the λ-only report. What
+/// holds at a box-constrained optimum is a statement about coordinates, not about what they
+/// parameterize:
 ///
-/// * the second-order condition only has to hold on the **feasible tangent
-///   subspace**, so `certificate_hessian_is_psd_off_railed` deletes the railed
-///   rows and columns. `layout.rho_dim()` is `n_params − psi_dim`, so a ψ
-///   coordinate pinned on its data-derived κ window stayed *inside* that
-///   sub-block and its saturated (and, near a window edge, routinely negative)
-///   curvature row decided `hessian_psd = false` for the whole fit. That is
-///   precisely the failure the block's own comment says must not happen — "a
-///   rail-caused indefiniteness would disable the very certificate that exists
-///   to certify a railed optimum (#2299)" — it was simply never extended past
-///   the ρ block;
-/// * the same omission hid the coordinate from the asymptote-rail mint
-///   (#2348 Inc 1), from tail-snap, from `interior_curvature_floor_clearance`,
-///   from the #2155 saddle escape, and from the #2392 wrong-rail pull-back and
-///   active-set reduction. A κ search whose rail is a ψ coordinate could
-///   therefore never be certified *by construction*, no matter how correct its
-///   gradient was;
-/// * and it made the refusal message actively misleading, because
-///   `project_gradient_vector` DOES project every coordinate against its own
-///   bound. So `|g|` could collapse to a small `|Pg|` while `railed=[]`
-///   reported nothing responsible for the collapse — the exact disagreement
-///   #979 measured from the other side and could not explain.
+/// - The second-order condition has to hold only on the feasible tangent subspace, so
+///   `certificate_hessian_is_psd_off_railed` deletes the railed rows and columns. A κ pinned at the
+///   edge of its window would otherwise decide `hessian_psd = false` for the whole fit (#2299).
+/// - The asymptote mint (#2348), the tail snap, `interior_curvature_floor_clearance`, the saddle
+///   escape (#2155) and the wrong-rail pull-back (#2392) need the coordinate as well.
+/// - `project_gradient_vector` projects every coordinate, so a λ-only set would report `railed=[]`
+///   beside a `|Pg|` that a railed κ has made small.
 ///
-/// Relaxing nothing: a coordinate near a bound whose gradient still points
-/// *into* the box keeps its feasible-descent component in `|Pg|`
-/// ([`project_gradient_vector`] zeros only the outward half), so a genuinely
-/// unconverged interior direction is still refused.
+/// Nothing is relaxed: a coordinate near a bound whose gradient points into the box keeps that
+/// component in `|Pg|` ([`project_gradient_vector`] zeros only the outward half).
 pub(crate) fn certificate_railed_coordinates(
     theta: &Array1<f64>,
     config: &OuterConfig,

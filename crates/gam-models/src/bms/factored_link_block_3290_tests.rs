@@ -11,7 +11,6 @@
 use super::family::*;
 use super::flex_row::FOURTH_DEGREE;
 use super::flex_row_program::BmsFlexRowProgram;
-use super::hessian_paths::*;
 use super::*;
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_math::jet_scalar::{DynamicJetArena, DynamicOneSeed, DynamicTwoSeed};
@@ -160,7 +159,7 @@ pub(super) fn empirical_flex_fixture(
 pub(super) const SLOPES: [f64; 2] = [0.32, -2.2];
 
 /// The production and dense contractions of one fixture row: the third along
-/// `u`, and the ordered fourth along `(u, v)`, with the time each route took.
+/// `u`, and the ordered fourth along `(u, v)`.
 struct RowContractions {
     r: usize,
     /// Whether the index at the grid's first and last node lies past the link's support.
@@ -168,12 +167,9 @@ struct RowContractions {
     link_width: usize,
     third: [Array2<f64>; 2],
     fourth: [Array2<f64>; 2],
-    elapsed: [[std::time::Duration; 2]; 2],
-    /// The intercept solve with the row's gradient and Hessian, and the third trace.
-    order_two_and_trace: [std::time::Duration; 2],
 }
 
-fn row_contractions(link_internal_knots: usize, slope: f64, repetitions: usize) -> RowContractions {
+fn row_contractions(link_internal_knots: usize, slope: f64) -> RowContractions {
     let row = 0usize;
     let (family, states) = empirical_flex_fixture(link_internal_knots, slope);
     let cache = family
@@ -203,91 +199,39 @@ fn row_contractions(link_internal_knots: usize, slope: f64, repetitions: usize) 
     let dir_v = Array1::from_shape_fn(r, |i| -0.4 + 0.3 * (((i + 1) % 4) as f64) - 0.1 * ((i % 2) as f64));
     assert!(dir_u[h_range.start] != 0.0 && dir_v[w_range.start] != 0.0);
 
-    let third_call = || {
-        family
-            .row_thirds(row, &states, &cache, std::slice::from_ref(&dir_u))
-            .expect("production third contraction")
-            .remove(0)
-    };
-    let fourth_call = || {
-        family
-            .row_fourths(row, &states, &cache, &[(&dir_u, &dir_v)])
-            .expect("production fourth contraction")
-            .remove(0)
-    };
+    let third = family
+        .row_thirds(row, &states, &cache, std::slice::from_ref(&dir_u))
+        .expect("production third contraction")
+        .remove(0);
+    let fourth = family
+        .row_fourths(row, &states, &cache, &[(&dir_u, &dir_v)])
+        .expect("production fourth contraction")
+        .remove(0);
     let (q, b) = (states[0].eta[row], states[1].eta[row]);
     let (beta_h, beta_w) = (&states[2].beta, &states[3].beta);
     let primary_point = BernoulliMarginalSlopeFamily::intercept_primary_point(q, b, Some(beta_h), Some(beta_w));
-    // The dense route compiles the row program on every contraction, as its
-    // production callers did, so its time includes the compile.
-    let plan = || {
-        family
-            .compile_empirical_bms_row_program(
-                row,
-                &primary,
-                q,
-                b,
-                Some(beta_h),
-                Some(beta_w),
-                row_ctx.intercept,
-                &grid,
-            )
-            .expect("canonical empirical-flex row plan")
-    };
-    let dense_third_call = || {
-        dense_third_contracted(&plan(), &primary_point, &dir_u).expect("dense third contraction")
-    };
-    let dense_fourth_call = || {
-        dense_fourth_contracted(&plan(), &primary_point, &dir_u, &dir_v)
-            .expect("dense fourth contraction")
-    };
-    let third = third_call();
-    let fourth = fourth_call();
-    let dense_third = dense_third_call();
-    let dense_fourth = dense_fourth_call();
-    let order_two_call = || {
-        let (intercept, m_a) = family
-            .solve_row_intercept_base(row, q, b, Some(beta_h), Some(beta_w))
-            .expect("intercept solve");
-        let ctx = BernoulliMarginalSlopeRowExactContext { intercept, m_a };
-        family
-            .compute_row_primary_gradient_hessian(row, &states, &primary, &ctx)
-            .expect("row gradient and Hessian")
-            .2
-    };
-    let gram: Vec<f64> = (0..r * r).map(|index| (1.0 + 0.7 * index as f64).sin()).collect();
-    let trace_call = || {
-        let trace = family
-            .row_third_trace_gradient(row, &states, &cache, &gram)
-            .expect("third trace");
-        Array2::from_shape_fn((1, r), |(_, c)| trace[c])
-    };
-    // After those warm calls, the median of `repetitions` calls per route.
-    let median = |call: &dyn Fn() -> Array2<f64>| -> std::time::Duration {
-        let mut times: Vec<std::time::Duration> = (0..repetitions)
-            .map(|repetition| {
-                let started = std::time::Instant::now();
-                let value = call();
-                let elapsed = started.elapsed();
-                assert!(value.iter().all(|entry| entry.is_finite()), "repetition {repetition}");
-                elapsed
-            })
-            .collect();
-        times.sort_unstable();
-        times[times.len() / 2]
-    };
-    let elapsed = [
-        [median(&third_call), median(&dense_third_call)],
-        [median(&fourth_call), median(&dense_fourth_call)],
-    ];
+    let plan = family
+        .compile_empirical_bms_row_program(
+            row,
+            &primary,
+            q,
+            b,
+            Some(beta_h),
+            Some(beta_w),
+            row_ctx.intercept,
+            &grid,
+        )
+        .expect("canonical empirical-flex row plan");
+    let dense_third =
+        dense_third_contracted(&plan, &primary_point, &dir_u).expect("dense third contraction");
+    let dense_fourth = dense_fourth_contracted(&plan, &primary_point, &dir_u, &dir_v)
+        .expect("dense fourth contraction");
     RowContractions {
         r,
         ends_past_support: ends.map(|end| end < left || end > right),
         link_width: w_range.len(),
         third: [third, dense_third],
         fourth: [fourth, dense_fourth],
-        elapsed,
-        order_two_and_trace: [median(&order_two_call), median(&trace_call)],
     }
 }
 
@@ -316,7 +260,7 @@ fn assert_matches_dense(label: &str, production: &Array2<f64>, dense: &Array2<f6
 fn empirical_row_contractions_match_the_dense_row_program_3290() {
     let grid_nodes = grid().nodes.len();
     for (link_internal_knots, slope) in [2usize, 4].into_iter().flat_map(|k| SLOPES.map(|s| (k, s))) {
-        let result = row_contractions(link_internal_knots, slope, 1);
+        let result = row_contractions(link_internal_knots, slope);
         let label = format!("r={} link width={} slope={slope}", result.r, result.link_width);
         assert_eq!(result.ends_past_support, [slope < 0.0; 2], "{label}");
         assert_matches_dense(
@@ -391,25 +335,4 @@ fn check_fourth_trace(slope: f64) {
         .reduce(|sum, fourth| sum + fourth)
         .expect("a nonempty root");
     assert_matches_dense(&format!("fourth trace slope={slope}"), &traced, &dense, rank * grid.nodes.len());
-}
-
-/// The per-contraction cost record for gam#3290: production and the dense
-/// row program from the issue's link width (`internal_knots = 2`) past the
-/// eight-knot default, one row, the median of nine warm calls per route, the
-/// dense one including the row-program compile its callers paid per
-/// contraction. Diagnostic only: wall time on
-/// a shared runner is not asserted here; the acceptance measurement is the
-/// #3011 fit's per-evaluation wall on its own hardware.
-#[test]
-fn zz_measure_3290_production_and_dense_contraction_cost() {
-    for link_internal_knots in [0usize, 2, 4, 8, 16] {
-        let result = row_contractions(link_internal_knots, SLOPES[0], 201);
-        let [order_two, trace] = result.order_two_and_trace;
-        let [[third, dense_third], [fourth, dense_fourth]] = result.elapsed;
-        eprintln!(
-            "gam#3290 cost r={} link width={}: order two {order_two:?} trace {trace:?}; third {third:?} dense {dense_third:?}; \
-             fourth {fourth:?} dense {dense_fourth:?}",
-            result.r, result.link_width
-        );
-    }
 }

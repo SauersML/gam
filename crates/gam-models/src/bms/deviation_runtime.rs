@@ -798,16 +798,6 @@ impl DeviationRuntime {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn local_cubic_on_span(
-        &self,
-        beta: ArrayView1<'_, f64>,
-        span_idx: usize,
-    ) -> Result<exact_kernel::LocalSpanCubic, String> {
-        self.validate_beta_shape(beta, "deviation local cubic coefficients")?;
-        Ok(self.rows_on_span::<4>(span_idx)?.read(|row| row.dot(&beta)).into())
-    }
-
     pub fn basis_span_cubic(
         &self,
         span_idx: usize,

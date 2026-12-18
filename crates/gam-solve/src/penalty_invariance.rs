@@ -1,101 +1,60 @@
-//! The exact invariance a penalized criterion has in its own smoothing
-//! parameters, and the subspace a curvature certificate must therefore refuse
-//! to judge (#2676).
+//! The exact invariance a penalized criterion has in its own smoothing parameters, and the subspace
+//! a curvature certificate must therefore refuse to judge (#2676).
 //!
 //! # The invariance
 //!
-//! Every criterion in this crate — REML, LAML, the profiled Gaussian score,
-//! their Firth/Jeffreys variants — depends on the smoothing parameters
-//! `lambda` ONLY through the assembled penalty
+//! Every criterion in this crate depends on the smoothing parameters only through the assembled
+//! penalty
 //!
 //! ```text
 //!     P_lambda(beta) = sum_i lambda_i beta' S_i beta.
 //! ```
 //!
-//! So if a vector `w` satisfies `sum_i w_i S_i = 0`, then
-//! `P_{lambda + s w} = P_lambda` identically in `s`, and the criterion is
-//! EXACTLY constant along that line of `lambda`. Nothing about the fit, the
-//! data, or the family enters: it is a property of the penalty map alone.
+//! If `sum_i w_i S_i = 0`, then `P_{lambda + s w} = P_lambda` for every `s`, and the criterion is
+//! exactly constant along that line. It is a property of the penalty map alone, not of the data or
+//! the family.
 //!
-//! Such a `w` is precisely a null vector of the Gram matrix
-//! `G_ij = <A_i, A_j>_F` of the penalty operators `A_i = S_i`, because
-//! `w' G w = ||sum_i w_i A_i||_F^2`.
-//!
-//! That identity is the definition and NOT the algorithm. It carries the
-//! defect `||sum_i w_i A_i||_F` squared, so asking an `f64` eigensolver for
-//! `null(G)` decides at `sqrt(eps)`: every map within `1.5e-8` of dependent
-//! reads as exactly dependent. `DoubleDouble` carries the measurement that
-//! makes this concrete and the arithmetic that removes it.
+//! Such a `w` is a null vector of the Gram matrix `G_ij = <S_i, S_j>_F`, because
+//! `w' G w = ||sum_i w_i S_i||_F^2`. That is the definition and not the algorithm: it carries the
+//! defect squared, so an `f64` eigensolver would call every map within `sqrt(eps)` of dependent
+//! exactly dependent. `DoubleDouble` is the arithmetic that removes this.
 //!
 //! # Why the certificate has to know
 //!
 //! `rho = log lambda` is a nonlinear reparameterisation, so for any smooth `V`
 //!
 //! ```text
-//!     H_rho = diag(lambda) H_lambda diag(lambda) + diag(g_rho)          (*)
+//!     H_rho = diag(lambda) H_lambda diag(lambda) + diag(g_rho),
 //! ```
 //!
-//! holds exactly — the second term is pure chain rule and carries no curvature.
-//! Lift `w` to rho by `t = diag(lambda)^{-1} w`. Then `H_lambda w = 0` gives
+//! where the second term is pure chain rule. With `t = diag(lambda)^{-1} w`, `H_lambda w = 0` gives
 //!
 //! ```text
-//!     t' H_rho t = sum_k (g_rho)_k t_k^2        EXACTLY, at every point,
+//!     t' H_rho t = sum_k (g_rho)_k t_k^2        exactly, at every point.
 //! ```
 //!
-//! whose magnitude is bounded by `sum_k |(g_rho)_k| t_k^2` — which is
-//! *verbatim* the per-direction gradient floor
-//! `crate::estimate::smoothing_correction::invert_identified_rho_hessian`
-//! and the `H + diag(|g|)` test in `crate::rho_optimizer::run` compare
-//! against. A direction of this subspace does not sit NEAR the decision
-//! boundary of those gates; it sits ON it, by identity, and which side it
-//! lands on is decided by the disagreement between the gradient evaluation and
-//! the Hessian evaluation.
+//! Its size is bounded by `sum_k |(g_rho)_k| t_k^2`, the very floor that
+//! `crate::estimate::smoothing_correction::invert_identified_rho_hessian` and the `H + diag(|g|)`
+//! test in `crate::rho_optimizer::run` compare against. So a direction of this subspace sits on the
+//! decision boundary of those tests by identity, and the disagreement between the gradient and the
+//! Hessian evaluation would decide its side. A wider floor doesn't help. The subspace is deflated,
+//! and the unchanged rule is applied to its complement.
 //!
-//! Measured on `geo_disease_matern` (the #2676 repro):
-//! `sigma = 2.0930992e-5`, `sum_k g_k v_k^2 = 2.0946774e-5`, intrinsic
-//! `-1.578e-8` — the identity holding to `7.5e-4` relative, with the gate's
-//! whole verdict riding on the sign of that residual.
+//! # A near-invariance is not one
 //!
-//! # ⚠ And this does NOT apply to a near-invariance
+//! Where `||sum_i w_i S_i||_F = delta` is only small, the criterion carries real curvature of order
+//! `delta^2` along the lift, and deflating the direction would hide a measurement. The redundancy
+//! of the `geo_disease_*_matern` penalties is of this kind: it vanishes with the length scale and
+//! is large at the geometry the fit settles on, so there is nothing to deflate there.
 //!
-//! Everything above is an identity, and it holds only where `sum_i w_i A_i` is
-//! EXACTLY zero. Where it is merely small — `||sum_i w_i A_i||_F = delta` — the
-//! criterion carries genuine curvature of order `delta^2` along the lift, the
-//! residual of `t'H_rho t - sum_k g_k t_k^2` is that curvature and NOT the
-//! assembly's error, and deflating the direction hides a measurement instead of
-//! a rounding. Measured (#2676 penalty-map probe): the
-//! `geo_disease_*_matern` cells' redundancy is a small-length-scale limit —
-//! `delta = 2.079e-15` below `4e-2`, `1.874e-5` at the cold `Auto` geometry,
-//! `3.396e-1` at the geometry the fit settles on — so on those cells there is
-//! nothing here to deflate, and a certification that said otherwise was reading
-//! `delta^2` against `eps`.
+//! # What deflating can't hide
 //!
-//! The repair is therefore NOT a wider floor. The comparison is degenerate, not
-//! under-resolved: **deflate the subspace, then apply the existing, unchanged
-//! rule to its complement**, so that no direction is judged by a test whose
-//! boundary it occupies identically.
+//! - Genuine curvature. On the deflated subspace the curvature is `sum_k g_k t_k^2`, a function of
+//!   the gradient, which the outer loop has certified against its own bound.
+//! - The curvature of a prior on `rho`. Every prior this crate offers is convex in `rho`, so it
+//!   adds something nonnegative, and a refusal there could only come from the rounding.
 //!
-//! # What deflating cannot hide
-//!
-//! * *Genuine curvature.* On the deflated subspace the ρ-curvature is
-//!   `sum_k g_k t_k^2` — a pure function of the gradient, which the outer loop
-//!   has already certified against its own stationarity bound. There is no
-//!   second-order information there to lose. #2665's `lambda_min = -1.6e3`
-//!   saddle is not in it and still refuses.
-//! * *A rho-prior's curvature.* When a prior on `rho` is present the criterion
-//!   is no longer exactly flat along the lift, and (*) picks up the prior's own
-//!   second derivative. Every prior this crate offers — `Normal`,
-//!   `GammaPrecision` (`rate·e^rho`), and the PC prior
-//!   (`rho/2 + theta·e^{-rho/2}`) — is CONVEX in rho, so that addition is
-//!   positive semidefinite. Deflating can only discard a direction whose
-//!   curvature was `artifact + (something >= 0)`; the only way it could have
-//!   refused is if the artifact dominated, which is the very round-off verdict
-//!   this module exists to remove.
-//!
-//! # What it does NOT claim
-//!
-//! Nothing here says the deflated directions are minima. It says they are not
-//! MEASUREMENTS (#2614).
+//! The deflated directions are not claimed to be minima. They are not measurements (#2614).
 
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2};
@@ -372,18 +331,11 @@ impl PenaltyMapInvariance {
             }
         }
 
-        // ── The rank boundary, in the DEFECT's own units ──
-        //
-        // `floor(r)` is the size of a residual that `r + 1` operators of this
-        // size could produce out of their own construction arithmetic alone.
-        // Each operator is an accumulation over its `m = block^2` entries, so
-        // its own error is `sqrt(m) * eps * ||A||_F`; a residual against `r`
-        // accepted columns combines `r + 1` such independent errors, which add
-        // in quadrature. Nothing is chosen: the model is the arithmetic, and it
-        // is calibrated by the two populations it has to separate — measured on
-        // `geo_disease_matern`, a pair known equal sits at `2.079e-15` against
-        // a `sqrt(m) * eps` of `2.220e-15`, and the nearest pair known distinct
-        // sits at `8.75e-9`, six orders the other side.
+        // The rank boundary, in the units of the defect. `floor(r)` is the size of a residual that
+        // `r + 1` operators of this size can produce from the rounding of their own construction.
+        // Each is an accumulation over its `m = block^2` entries with error
+        // `sqrt(m) * eps * ||A||_F`, and a residual against `r` accepted columns combines `r + 1`
+        // independent ones, which add in quadrature.
         let entries = canonical
             .iter()
             .map(|penalty| penalty.local.len())
@@ -523,16 +475,11 @@ impl PenaltyMapInvariance {
 
     /// Lift the invariance to the outer coordinate vector.
     ///
-    /// `t = diag(lambda)^{-1} w` is the tangent, at `lambda`, of the curve in
-    /// `rho` that the straight line `lambda + s w` traces. `rho` leads the outer
-    /// vector of length `theta_dimension` (the exact-joint spatial route
-    /// optimises `theta = (rho, psi)`; a mixture/SAS route appends link
-    /// coordinates), and every coordinate after it stays zero:
-    /// those coordinates are not part of the invariance, and the identity above
-    /// holds for the embedded vector because its non-`rho` components vanish.
+    /// `t = diag(lambda)^{-1} w` is the tangent, at `lambda`, of the curve in `rho` that the line
+    /// `lambda + s w` traces. `rho` leads the outer vector of length `theta_dimension`; the
+    /// coordinates after it (ψ, or a link's shape) are not part of the invariance and stay zero.
     ///
-    /// Returns `None` when there is nothing to deflate, so callers stay on the
-    /// bit-identical legacy path.
+    /// Returns `None` when there is nothing to deflate.
     pub(crate) fn theta_directions(
         &self,
         lambdas: &Array1<f64>,
@@ -772,45 +719,29 @@ pub(crate) fn deflated_directions(dimension: usize, basis: &Array2<f64>) -> Opti
     Some(removed)
 }
 
-/// The **measured** `‖δH_ρ‖₂` this site is entitled to, read off the one
-/// identity the penalty map guarantees is exactly zero (#2748).
+/// A measured lower bound on `‖δH_ρ‖₂`, read off the one identity the penalty map guarantees to be
+/// exactly zero (#2748).
 ///
-/// # The identity
-///
-/// Let `T` have orthonormal columns lying inside the criterion's certified
-/// invariance, lifted to `ρ` (the subspace [`PenaltyMapInvariance`] certifies
-/// and `judged_subspace_basis` deflates). Along any `t` in it the criterion
-/// is exactly constant in `λ`, so with `w = diag(λ)t` and `ρ(s) = log(λ + sw)`
+/// Let `T` have orthonormal columns inside the criterion's certified invariance, lifted to `ρ`.
+/// Along any `t` in it the criterion is constant in `λ`, so with `w = diag(λ)t` and
+/// `ρ(s) = log(λ + sw)`
 ///
 /// ```text
 ///     0 = d²/ds² V(ρ(s)) = t' H_ρ t + g_ρ · ρ''(0),   ρ''(0)_k = -t_k²
 /// ```
 ///
-/// and the same argument on a mixed second difference gives the full block
-/// statement
+/// and with a mixed second difference
 ///
 /// ```text
-///     T' H_ρ T  -  T' diag(g_ρ) T  =  0      EXACTLY, at every ρ.
+///     T' H_ρ T  -  T' diag(g_ρ) T  =  0      exactly, at every ρ.
 /// ```
 ///
-/// # What its residual therefore is
+/// Whatever comes back is error of the (Hessian, gradient) pair as evaluated here. The curvature
+/// gate compares a Hessian eigenvalue with a floor built from the gradient, so this inconsistency
+/// is its resolution limit. It can be many orders above the eigensolver's backward error.
 ///
-/// Whatever comes back is error, and only error: no property of the data, the
-/// family or the fit can move it off zero. It is a **certified lower bound on
-/// `‖δH_ρ‖₂` for the (Hessian, gradient) pair as evaluated here**, which is
-/// exactly the currency the ρ-curvature gate spends — that gate compares a
-/// Hessian eigenvalue against a gradient-built floor, so an inconsistency
-/// between the two evaluations is precisely its resolution limit.
-///
-/// Measured on `geo_disease_eas_matern_k6` (#2748): `9.872e-8`, against an
-/// eigensolver backward error of `8.342e-19` on the same matrix at the same ρ
-/// — eleven orders apart, because the two answer different questions. The
-/// curvature the gate refused there was `-2.010e-8`, i.e. **inside** the
-/// assembly's own demonstrated inconsistency.
-///
-/// Refused when the shapes do not fit or the residual is not finite: an absent
-/// measurement must not become a zero, which would silently assert that the
-/// assembly is exact.
+/// Refused when the shapes don't fit or the residual is not finite: a missing measurement must not
+/// become a zero, which would claim that the assembly is exact.
 pub(crate) fn invariance_residual_2norm(
     hessian_rho: &Array2<f64>,
     outer_gradient: &Array1<f64>,

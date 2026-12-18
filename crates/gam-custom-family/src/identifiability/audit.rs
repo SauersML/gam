@@ -22,8 +22,7 @@
 use std::ops::Range;
 
 use faer::Side;
-use gam_linalg::decompose::{QrMode, qr};
-use gam_linalg::faer_ndarray::FaerEigh;
+use gam_linalg::faer_ndarray::{FaerEigh, householder_r};
 use gam_linalg::roundoff::{
     FactorRankPartition, factor_rank_partition, factor_singular_band, resolved_eigenvalue_band,
     symmetric_spectrum_rounding_band_at_dim,
@@ -31,7 +30,7 @@ use gam_linalg::roundoff::{
 use gam_problem::{
     CustomFamilyError, FamilyLinearizationState, JointPenaltySpec, ParameterBlockSpec,
 };
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, concatenate, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, ShapeBuilder, concatenate, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
 pub use gam_problem::{BlockIdentity, DroppedColumn, IdentifiabilityAudit};
@@ -137,24 +136,26 @@ impl Information {
                     block_rows(&specs[block], &state, rows.clone())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut joint = Array2::<f64>::zeros((outputs * rows.len(), width));
+            // The triangle so far on top of the new rows; column-major, as the factorization wants.
+            let known = factor.nrows();
+            let mut stacked = Array2::<f64>::zeros((known + outputs * rows.len(), width).f());
+            stacked.slice_mut(s![..known, ..]).assign(&factor);
             for (block, values) in blocks.iter().enumerate() {
                 let channels = output_count(&specs[block]);
                 let local = values.nrows() / channels;
                 for channel in 0..channels {
-                    let top = channel * rows.len();
-                    joint
+                    let top = known + channel * rows.len();
+                    stacked
                         .slice_mut(s![top..top + local, offsets[block]..offsets[block + 1]])
                         .assign(&values.slice(s![channel * local..(channel + 1) * local, ..]));
                 }
             }
             if let Some(((_, column), _)) =
-                joint.indexed_iter().find(|(_, value)| !value.is_finite())
+                stacked.indexed_iter().find(|(_, value)| !value.is_finite())
             {
                 return Err(unusable(column));
             }
-            let stacked = concatenate![Axis(0), factor, joint];
-            factor = qr(stacked.view(), QrMode::R).map_err(undecided)?.r;
+            factor = householder_r(stacked);
         }
         let norms = factor.map_axis(Axis(0), |column| {
             column.iter().fold(0.0_f64, |norm, value| norm.hypot(*value))
@@ -319,7 +320,7 @@ impl Information {
         }
         // Below the span, the triangle holds what the dropped columns have outside it.
         let both = concatenate![Axis(1), span, self.factor.select(Axis(1), dropped)];
-        let triangle = qr(both.view(), QrMode::R).map_err(undecided)?.r;
+        let triangle = householder_r(both);
         let rest = triangle.slice(s![rank.., rank..]).to_owned();
         let limit = solver_limit(&data);
         let sizes = factor_rank_partition(&rest, 0.0).map_err(undecided)?.singular_values;
@@ -982,7 +983,7 @@ mod tests {
             let covered = penalized(design.clone(), &[first.clone(), second]);
             assert_clean(&[covered.clone()]);
             let canonical =
-                crate::canonical::canonicalize_for_identifiability_with_operating_scalars(
+                crate::identifiability::canonical::canonicalize_for_identifiability_with_operating_scalars(
                     &[covered],
                     &[gam_problem::CoefficientCoordinate::Spanning],
                     None,

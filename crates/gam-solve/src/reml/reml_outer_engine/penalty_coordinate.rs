@@ -96,25 +96,14 @@ pub struct PenaltySubspaceTrace {
     /// carries `d = 0`.
     pub dropped_basis: Array2<f64>,
     pub dropped_eigenvalues: Array1<f64>,
-    /// The additive scalar that turns the operator's own `logdet()` into the
-    /// pseudo-log-determinant THIS kernel is the derivative kernel of (#2765).
+    /// The scalar that, added to the operator's own `logdet()`, gives the pseudo-log-determinant
+    /// this kernel is the derivative kernel of (#2765).
     ///
-    /// Both producers compute the corrected value and the kernel from one
-    /// decomposition of one matrix, and both used to hand them back as two
-    /// unrelated things: the scalar into `InnerSolution::hessian_logdet_
-    /// correction` (whose documented meaning is a UNIFORM RESCALE `−p·log s`,
-    /// nothing else) and the kernel into `penalty_subspace_trace`. Two fields
-    /// travelling separately can be separated, and the tangent-projection entry
-    /// separated them: it drops the kernel (correctly — a p-space subspace
-    /// kernel does not act on an m-dimensional face) while KEEPING the scalar,
-    /// rescaled by the rank ratio `m/p` as though it were the uniform rescale it
-    /// is not. The criterion's value then carried a θ-varying term with no
-    /// kernel anywhere to differentiate it, and the outer gradient was short by
-    /// exactly that term's derivative — measured on the #2765 fixture as the
-    /// DOMINANT half of the `logdet_h` disagreement on every θ coordinate.
-    ///
-    /// Carrying the scalar HERE makes the pairing structural: a lane that drops
-    /// the kernel drops the correction with it, because they are one object.
+    /// It lives here and not in `InnerSolution::hessian_logdet_correction`, which is a uniform
+    /// rescale `−p·log s` and nothing else. Value and kernel come from one decomposition, and a
+    /// caller that drops the kernel must drop the correction with it: a value that keeps a term
+    /// varying with θ, without a kernel to differentiate it, makes the outer gradient wrong by that
+    /// term's derivative.
     pub logdet_correction: f64,
 }
 
@@ -514,42 +503,23 @@ impl ProjectedKktResidual {
             KktResidualSubspace::ActiveProjected => {
                 let reduced_residual = kernel.project_onto_subspace(&self.residual);
                 let dropped = &self.residual - &reduced_residual;
-                // Validity invariant for reducing `r_A → r_R = U_S U_Sᵀ r_A`
-                // before the projected IFT correction `−½ rᵀ K r`, `K = U_S
-                // H_proj⁻¹ U_Sᵀ`.
+                // When `r_A` may be reduced to `r_R = U_S U_Sᵀ r_A` before the correction
+                // `−½ rᵀ K r`, `K = U_S H_proj⁻¹ U_Sᵀ`.
                 //
-                // Since #901 the kernel's `U_S` is the ORTHONORMAL eigenbasis of
-                // the full LAML Hessian `M = H + Sλ (+ H_Φ)` over its identifiable
-                // range (`|σ| > positive_eigenvalue_threshold`), the SAME kept-set
-                // that defines the cost's pseudo-logdet `½ log|M|₊`. The dropped component
-                // `r_A − r_R = (I − U_S U_Sᵀ) r_A` therefore lives in `ker(M)` —
-                // the genuine gauge of the cost surface — and is ANNIHILATED by the
-                // kernel: `K (r_A − r_R) = U_S H_proj⁻¹ (U_Sᵀ(I − U_S U_Sᵀ) r_A) = 0`
-                // because `U_Sᵀ(I − U_S U_Sᵀ) = 0` for orthonormal `U_S`. Dropping
-                // it leaves the correction `−½ rᵀ K r` (and every `tr(K·)` trace)
-                // bit-identical, so a gauge-direction residual of ANY magnitude is
-                // valid to reduce.
+                // `U_S` is the orthonormal eigenbasis of the full LAML Hessian `M` over its
+                // identified range, the set kept in the cost's `½ log|M|₊` (#901). The dropped part
+                // `(I − U_S U_Sᵀ) r_A` lies in `ker(M)` and `K` annihilates it, so a residual of
+                // any size there may be dropped.
                 //
-                // The magnitude the inner solver leaves in `ker(M)` is NOT bounded
-                // by the KKT stationarity tolerance: those are the weakly-/un-
-                // identified directions where `M`'s curvature is below threshold, so
-                // a Newton step to resolve their residual is `r/σ` — far outside the
-                // trust region — and the inner correctly leaves them unmoved
-                // (gam#1040 gauge/plateau exit), the outer projected pseudo-inverse
-                // correctly discards them, and the cost `½ log|M|₊` never included
-                // them. Comparing that gauge mass to `residual_tol` (the previous
-                // gate) is a category error inherited from the pre-#901 `range(Sλ)`
-                // kernel, whose dropped subspace `null(Sλ)` DID contain likelihood-
-                // identified curvature; it rejected every oversmoothed marginal-slope
-                // fit as a false "unresolved mass" contract violation.
+                // Its size is not bounded by the KKT tolerance: in those directions a Newton step
+                // is `r/σ`, far outside the trust region, and the inner solve leaves them unmoved
+                // (gam#1040). Comparing it with `residual_tol` would refuse oversmoothed fits for
+                // nothing.
                 //
-                // The one property that IS required — and that this reduction must
-                // certify — is that the dropped component is genuinely invisible to
-                // the kernel, i.e. carries no RETAINED-range mass. For an orthonormal
-                // `U_S` the leakage `U_Sᵀ(r_A − r_R)` is identically zero; a nonzero
-                // value can only mean `U_S` is not orthonormal / the kernel and
-                // residual desynced (the actual failure class the guard exists to
-                // catch), in which case reducing WOULD alter the correction.
+                // What must hold is that the dropped part is invisible to the kernel:
+                // `U_Sᵀ(r_A − r_R)` is zero for an orthonormal `U_S`. A nonzero value means that
+                // the kernel and the residual don't belong together, and then the reduction would
+                // change the correction.
                 let retained_leak = gam_linalg::faer_ndarray::fast_atv(&kernel.u_s, &dropped);
                 let leak_inf = retained_leak
                     .iter()
@@ -619,8 +589,8 @@ impl PenaltyEnergies {
         let mut rho_rates = Vec::with_capacity(coords.len());
         let mut scores = Vec::with_capacity(coords.len());
         for (idx, (coord, &lambda)) in coords.iter().zip(lambdas).enumerate() {
-            let rate = 0.5 * lambda * coord.shifted_quadratic(beta, 1.0);
-            let score = coord.apply_shifted_penalty(beta, lambda);
+            let rate = 0.5 * lambda * coord.quadratic(beta, 1.0);
+            let score = coord.apply_penalty(beta, lambda);
             if !rate.is_finite() || score.iter().any(|value| !value.is_finite()) {
                 return Err(format!(
                     "penalty coordinate {idx} at lambda {lambda} has a non-finite energy or score"

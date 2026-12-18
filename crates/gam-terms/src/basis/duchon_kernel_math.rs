@@ -2612,11 +2612,8 @@ pub fn initial_aniso_contrasts(centers: ArrayView2<'_, f64>) -> Vec<f64> {
 /// design, to the `None` path through `η = 0`, and is continuous across it —
 /// `[1e-9, -1e-9]` and `[0, 0]` map to neighboring designs, not a jump.
 ///
-/// The Matérn input-location jet/Hessian (`matern_metric_weights`, the public
-/// `matern_input_location_first_jet`/`_hessian` FFI) and the `UserProvided`-center
-/// forward design both apply *this* transform, so the jet differentiates exactly
-/// the function the public design evaluates (#437), and an explicit isotropic
-/// request reduces to the closed-form isotropic Matérn kernel rather than a
+/// The `UserProvided`-center forward design applies *this* transform, so an explicit
+/// isotropic request is the closed-form isotropic Matérn kernel rather than a
 /// data-driven anisotropic one (#1042).
 ///
 /// Auto-initialization of `η` from knot-cloud geometry is a *separate* concern

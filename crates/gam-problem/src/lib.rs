@@ -46,7 +46,6 @@ mod pseudo_logdet;
 pub mod psi_design_contract;
 pub mod psi_terms;
 pub mod roundoff;
-pub mod row_measure;
 pub mod saved_model;
 // JSON has no non-finite float: `serde_finite` refuses each one structurally,
 // naming its path (#2601).
@@ -61,8 +60,6 @@ pub mod solver_contract;
 // the model-layer `gam-test-support` crate.
 pub mod test_support;
 pub mod types;
-
-pub use row_measure::RowSubsampleMask;
 
 pub use basis_error::{BasisError, CovariateSpan};
 pub use block_count_error::BlockCountMismatch;
@@ -182,8 +179,6 @@ pub use solver_contract::{
     DeclaredHessianForm,
     Derivative,
     EfsEval,
-    FixedPointCertificateEval,
-    FixedPointCoordinateCertificate,
     HessianMaterialization,
     HessianOperator,
     HessianValue,

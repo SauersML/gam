@@ -10,9 +10,8 @@
 //!     non-Gaussian models (e.g., Logit), this is the Laplace Approximate
 //!     Marginal Likelihood (LAML). The concrete solver is chosen centrally by
 //!     `rho_optimizer` from the derivative capability of the model path:
-//!     ARC with analytic Hessian when available, BFGS for gradient-only
-//!     problems, and EFS / hybrid EFS when the hyperparameter geometry
-//!     admits those fixed-point updates.
+//!     ARC with analytic Hessian when available, and BFGS for gradient-only
+//!     problems.
 //!
 //! 2.  Inner Loop (P-IRLS): For each set of trial smoothing parameters from the
 //!     outer loop, this routine finds the corresponding model coefficients (`beta`) by
@@ -87,6 +86,7 @@ pub use crate::model_types::{
     saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
     validate_dense_hessian_export, validate_explicit_dense_hessian_for_whitening,
 };
+pub use active_face::penalty_root_on_face;
 pub use edf_accounting::{
     EdfBundle, EdfRankBound, EdfRankCertificate, numerical_rank_bound,
     penalized_edf_bundle_within_bands, sparse_numerical_rank_bound,

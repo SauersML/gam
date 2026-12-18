@@ -281,17 +281,6 @@ where
     combine(left, right)
 }
 
-/// Parallel, bit-reproducible pairwise sum of `f(0), f(1), …, f(n-1)`.
-///
-/// Bit-identical to `pairwise_sum(&(0..n).map(f).collect::<Vec<_>>())` and to
-/// itself across any thread count. See [`par_pairwise_map_reduce`].
-pub fn par_pairwise_sum<M>(n: usize, f: M) -> f64
-where
-    M: Fn(usize) -> f64 + Sync,
-{
-    par_pairwise_map_reduce(n, f, |a, b| a + b, 0.0)
-}
-
 /// Parallel, deterministic block fold for non-`Copy` accumulators (matrix /
 /// vector partials).
 ///
@@ -585,7 +574,7 @@ mod tests {
     // ── parallel deterministic reductions ────────────────────────────────────
 
     #[test]
-    fn par_pairwise_sum_bit_identical_to_sequential() {
+    fn a_parallel_sum_is_bit_identical_to_sequential() {
         for n in [
             0usize,
             1,
@@ -598,22 +587,22 @@ mod tests {
             let f = |i: usize| ((i as f64) * 0.7318 - 41.0).sin() * 1e6 / ((i + 1) as f64);
             let xs: Vec<f64> = (0..n).map(f).collect();
             let expected = pairwise_sum(&xs);
-            let got = par_pairwise_sum(n, f);
+            let got = par_pairwise_map_reduce(n, f, |a, b| a + b, 0.0);
             assert_eq!(got.to_bits(), expected.to_bits(), "n={n}");
         }
     }
 
     #[test]
-    fn par_pairwise_sum_bit_stable_across_thread_counts() {
+    fn a_parallel_sum_is_bit_stable_across_thread_counts() {
         let n = 7 * BASE_CHUNK + 13;
         let f = |i: usize| (1.0 / ((i + 1) as f64)).ln_1p() * if i % 3 == 0 { -1.0 } else { 1.0 };
-        let reference = par_pairwise_sum(n, f);
+        let reference = par_pairwise_map_reduce(n, f, |a, b| a + b, 0.0);
         for threads in [1usize, 2, 3, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("pool");
-            let got = pool.install(|| par_pairwise_sum(n, f));
+            let got = pool.install(|| par_pairwise_map_reduce(n, f, |a, b| a + b, 0.0));
             assert_eq!(got.to_bits(), reference.to_bits(), "threads={threads}");
         }
     }

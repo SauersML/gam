@@ -3785,29 +3785,6 @@ fn collection_gauge_placement_error(
     }
 }
 
-fn evaluate_joint_reml_efs_at_theta(
-    evaluator: &mut gam_solve::estimate::ExternalJointHyperEvaluator<'_>,
-    design: &TermCollectionDesign,
-    theta: &Array1<f64>,
-    rho_dim: usize,
-    hyper_dirs: Vec<gam_solve::estimate::reml::DirectionalHyperParam>,
-    warm_start_beta: Option<ArrayView1<'_, f64>>,
-    design_revision: Option<u64>,
-) -> Result<gam_problem::EfsEval, EstimationError> {
-    evaluator.evaluate_efs(
-        &design.design,
-        &design.penalties,
-        &design.nullspace_dims,
-        design.linear_constraints.as_ref(),
-        theta,
-        rho_dim,
-        hyper_dirs,
-        warm_start_beta,
-        "evaluate_joint_reml_efs_at_theta",
-        design_revision,
-    )
-}
-
 fn try_build_spatial_term_log_kappa_derivativeinfo(
     data: ArrayView2<'_, f64>,
     resolvedspec: &TermCollectionSpec,

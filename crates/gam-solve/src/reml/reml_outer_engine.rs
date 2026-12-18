@@ -38,7 +38,7 @@
 //!   helpers and the tangent-projected evaluation path.
 //! - `objective`: the single LAML/REML objective `reml_laml_evaluate`.
 //! - `outer_derivatives`: the outer Hessian and its KKT-residual addend.
-//! - `efs`: the Extended Fellner–Schall and hybrid-EFS hyperparameter updates.
+//! - `efs`: the Extended Fellner–Schall update of the strengths.
 //! - `corrected_covariance`: the smooth spectral-regularization helpers
 //!   (`spectral_regularize`, `spectral_epsilon`).
 //! - `dense_spectral`: the dense spectral [`DenseSpectralOperator`] backend.

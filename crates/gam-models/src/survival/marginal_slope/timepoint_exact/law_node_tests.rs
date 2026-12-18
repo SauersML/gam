@@ -366,28 +366,22 @@ fn assert_row_matches_finite_differences(family: &SurvivalMarginalSlopeFamily) {
                 theta.slice(s![w_range.clone()]).to_owned(),
             )
         };
+        fn point<'a>(
+            theta: &Array1<f64>,
+            beta_h: &'a Array1<f64>,
+            beta_w: &'a Array1<f64>,
+        ) -> FlexRowPoint<'a> {
+            let [q0, q1, qd1, slope] = [0, 1, 2, 3].map(|axis| theta[axis]);
+            FlexRowPoint { q: [q0, q1, qd1], slope, beta_h: Some(beta_h), beta_w: Some(beta_w) }
+        }
         let value = |theta: &Array1<f64>| -> f64 {
             let (bh, bw) = coefficients(theta);
-            family
-                .row_neglog_flex_value_from_parts(
-                    row,
-                    theta[primary.q0],
-                    theta[primary.q1],
-                    theta[primary.qd1],
-                    theta[primary.g],
-                    Some(&bh),
-                    Some(&bw),
-                )
-                .expect("row value")
+            let point = point(theta, &bh, &bw);
+            family.flex_row_value_at(row, &point).expect("row value")
         };
         let parts = |theta: &Array1<f64>| -> (f64, Array1<f64>, Array2<f64>) {
             let (bh, bw) = coefficients(theta);
-            let point = FlexRowPoint {
-                q: [theta[primary.q0], theta[primary.q1], theta[primary.qd1]],
-                slope: theta[primary.g],
-                beta_h: Some(&bh),
-                beta_w: Some(&bw),
-            };
+            let point = point(theta, &bh, &bw);
             let parts = family
                 .flex_row_at(row, &primary, &point)
                 .expect("row gradient and Hessian");

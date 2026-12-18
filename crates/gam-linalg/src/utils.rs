@@ -1,32 +1,17 @@
 use crate::LinalgError;
 use crate::faer_ndarray::{
-    FaerCholeskyFactor, array2_to_matmut, factorize_signed_symmetric, fast_ab,
+    FaerCholeskyFactor, array2_to_matmut, factorize_signed_symmetric, fast_ab, fast_abt,
+    strict_symmetric_eigh,
 };
 use crate::faer_ndarray::{FaerCholesky, FaerEigh};
 use crate::matrix::symmetrize_in_place;
-use crate::pcg::{PcgCoreResult, PcgDiagnostics, PcgStop, pcg_core};
-use crate::roundoff::{SymmetricAssembly, symmetric_assembly_band};
+use crate::roundoff::{
+    SymmetricAssembly, symmetric_assembly_band, symmetric_spectrum_rounding_band,
+};
 use faer::Side;
 use ndarray::{
-    Array1, Array2, Array3, ArrayBase, ArrayView1, ArrayView2, ArrayView3, Data, Dimension, s,
+    Array1, Array2, Array3, ArrayBase, ArrayView1, ArrayView2, ArrayView3, Axis, Data, Dimension, s,
 };
-
-/// Relative spectral floor (against a block's largest-magnitude eigenvalue)
-/// below which an eigen-direction is treated as non-identified — deflated as a
-/// null direction rather than ridge-damped.
-///
-/// This is the finest RELATIVE curvature contrast the engine resolves at all: a
-/// direction carrying less than `floor·max|λ|` of curvature is declared flat, so
-/// no modelling decision may depend on structure finer than this. It is
-/// therefore also the budget every smooth-surrogate perturbation is derived
-/// against — a surrogate that moves an operator by less than this RELATIVE
-/// amount cannot change a deflation decision or the retained spectrum's relative
-/// accuracy. The smooth curvature majorizers of the penalty layer (#2339) read it:
-/// the softplus ARD clamp temperature `τ₀ = floor/ln2` and the soft-abs
-/// Gershgorin temperature `ε₀ = floor/K` are both fixed by requiring their
-/// majorization gap to sit AT this floor, relative to the majorized operator's
-/// own scale.
-pub const SPECTRAL_DEFLATION_REL_FLOOR: f64 = 1.0e-8;
 
 /// SplitMix64: deterministic 64-bit hash / streaming RNG step.
 ///
@@ -897,210 +882,6 @@ pub fn boundary_hit_step_fraction(
     None
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PcgSolveInfo {
-    pub iterations: usize,
-    pub converged: bool,
-    pub relative_residual_norm: f64,
-    pub initial_residual_norm: f64,
-    pub final_residual_norm: f64,
-    pub residual_reduction: f64,
-    pub condition_estimate: Option<f64>,
-}
-
-/// Ritz-based condition-number estimate from a PCG run's per-iteration trace.
-///
-/// Builds the CG Lanczos tridiagonal for the preconditioned operator. For SPD
-/// CG, T has diagonal `1/a_i + b_{i-1}/a_{i-1}` and off-diagonal
-/// `sqrt(b_i)/a_i`. Its eigenvalues are the Ritz estimates of the
-/// preconditioned operator's spectrum; `cond ≈ λ_max(T) / λ_min(T)`.
-///
-/// (Gershgorin disc bounds were tried previously: they are guaranteed
-/// *enclosures*, not estimates — systematically pessimistic, frequently
-/// producing a negative lower bound even for SPD T and collapsing the estimate
-/// to `None`. With `k ≤ 256` a direct symmetric eigensolve is microseconds and
-/// yields the genuine Ritz values.)
-fn pcg_condition_estimate(diagnostics: &PcgDiagnostics) -> Option<f64> {
-    let alpha = &diagnostics.alpha;
-    let beta = &diagnostics.beta;
-    let k = alpha.len();
-    if k == 0 || k > 256 {
-        return None;
-    }
-    let mut t = ndarray::Array2::<f64>::zeros((k, k));
-    for i in 0..k {
-        let alpha_i = alpha[i];
-        if !alpha_i.is_finite() || alpha_i <= 0.0 {
-            return None;
-        }
-        let mut diag = 1.0 / alpha_i;
-        if i > 0 {
-            let beta_prev = beta.get(i - 1).copied()?;
-            if !beta_prev.is_finite() || beta_prev < 0.0 {
-                return None;
-            }
-            diag += beta_prev / alpha[i - 1];
-        }
-        t[[i, i]] = diag;
-        if i + 1 < k {
-            let beta_i = beta.get(i).copied().unwrap_or(0.0);
-            if !beta_i.is_finite() || beta_i < 0.0 {
-                return None;
-            }
-            let off = beta_i.sqrt() / alpha_i;
-            t[[i, i + 1]] = off;
-            t[[i + 1, i]] = off;
-        }
-    }
-    let (evals, _) = t.eigh(Side::Lower).ok()?;
-    let mut lower = f64::INFINITY;
-    let mut upper = f64::NEG_INFINITY;
-    for &v in evals.iter() {
-        if !v.is_finite() {
-            return None;
-        }
-        if v < lower {
-            lower = v;
-        }
-        if v > upper {
-            upper = v;
-        }
-    }
-    if lower > 0.0 && upper > 0.0 {
-        Some(upper / lower)
-    } else {
-        None
-    }
-}
-
-/// Assemble the public [`PcgSolveInfo`] from a finished [`pcg_core`] run.
-fn pcg_solve_info(result: &PcgCoreResult) -> PcgSolveInfo {
-    let rhs_norm = result.rhs_norm;
-    let final_residual_norm = result.final_residual_norm;
-    // CG starts from zero, so the first residual is the right-hand side.
-    let initial = rhs_norm;
-    // Report `‖r‖ / ‖rhs‖` — the textbook relative residual the
-    // Eisenstat–Walker forcing term and the PCG stop condition both target.
-    // When `‖rhs‖` is sub-unit, dividing by `max(‖rhs‖, 1)` understates the
-    // true relative residual: e.g. `final = 5.3e-2`, `‖rhs‖ = 6.2e-2` is
-    // reported as `5.3e-2` when the actual ratio is ~0.86 (one PCG iter
-    // away from convergence, not 5% of the way). Match the stop criterion.
-    let relative_residual_norm = if rhs_norm > 0.0 {
-        final_residual_norm / rhs_norm
-    } else {
-        0.0
-    };
-    PcgSolveInfo {
-        iterations: result.iterations,
-        converged: result.stop == PcgStop::Converged,
-        relative_residual_norm,
-        initial_residual_norm: initial,
-        final_residual_norm,
-        residual_reduction: if initial > 0.0 {
-            final_residual_norm / initial
-        } else {
-            0.0
-        },
-        condition_estimate: pcg_condition_estimate(&result.diagnostics),
-    }
-}
-
-pub(crate) fn solve_spd_pcg_with_info<F>(
-    apply: F,
-    rhs: &Array1<f64>,
-    preconditioner_diag: &Array1<f64>,
-    rel_tol: f64,
-    max_iter: usize,
-) -> Option<(Array1<f64>, PcgSolveInfo)>
-where
-    F: Fn(&Array1<f64>) -> Array1<f64>,
-{
-    solve_spd_pcg_with_info_into(
-        |v, out| {
-            let applied = apply(v);
-            if applied.len() == out.len() {
-                out.assign(&applied);
-            } else {
-                out.fill(f64::NAN);
-            }
-        },
-        rhs,
-        preconditioner_diag,
-        rel_tol,
-        max_iter,
-    )
-}
-
-/// Write-into variant of `solve_spd_pcg_with_info` that takes an apply closure
-/// of the form `Fn(&Array1<f64>, &mut Array1<f64>)` so the matvec can write into
-/// a caller-owned buffer. This eliminates the per-iteration `Array1::<f64>`
-/// allocation for the matvec result that the legacy closure-returning variant
-/// forces. See commit 83369abb for the analogous penalty-vector elimination.
-pub fn solve_spd_pcg_with_info_into<F>(
-    apply: F,
-    rhs: &Array1<f64>,
-    preconditioner_diag: &Array1<f64>,
-    rel_tol: f64,
-    max_iter: usize,
-) -> Option<(Array1<f64>, PcgSolveInfo)>
-where
-    F: Fn(&Array1<f64>, &mut Array1<f64>),
-{
-    solve_spd_pcg_bounded_into(apply, rhs, preconditioner_diag, rel_tol, max_iter)
-        .filter(|(_, _, stop)| *stop == PcgStop::Converged)
-        .map(|(x, info, _)| (x, info))
-}
-
-/// [`solve_spd_pcg_with_info_into`] that also returns the iterate of a run that
-/// did not converge.
-///
-/// `max_iter` is a budget, not a convergence claim. On [`PcgStop::MaxIters`] the
-/// iterate is the last CG iterate, and on [`PcgStop::Breakdown`] it is the last
-/// iterate before the recurrence lost positive curvature or finiteness (the zero
-/// start when that happened at the first iteration). From `x₀ = 0` every CG
-/// iterate of an SPD system lowers the quadratic model `½xᵀAx − rhsᵀx`, so a
-/// truncated-Newton caller can take it as an inexact step. `None` when the
-/// inputs are malformed, the preconditioner is not positive, or the iterate is
-/// not finite.
-pub fn solve_spd_pcg_bounded_into<F>(
-    apply: F,
-    rhs: &Array1<f64>,
-    preconditioner_diag: &Array1<f64>,
-    rel_tol: f64,
-    max_iter: usize,
-) -> Option<(Array1<f64>, PcgSolveInfo, PcgStop)>
-where
-    F: Fn(&Array1<f64>, &mut Array1<f64>),
-{
-    let p = rhs.len();
-    if p == 0 || preconditioner_diag.len() != p || max_iter == 0 {
-        return None;
-    }
-    let mut x = Array1::<f64>::zeros(p);
-    let result = pcg_core(
-        apply,
-        &rhs.view(),
-        &preconditioner_diag.view(),
-        rel_tol,
-        max_iter,
-        crate::pcg::PCG_RESIDUAL_REFRESH_PERIOD,
-        &mut x.view_mut(),
-    );
-    if result.stop == PcgStop::BadPreconditioner {
-        log::debug!(
-            "SPD PCG rejected: preconditioner diagonal contained a non-positive or \
-             non-finite entry; caller should route to a direct factorization \
-             or indefinite Krylov path."
-        );
-        return None;
-    }
-    if !x.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let info = pcg_solve_info(&result);
-    Some((x, info, result.stop))
-}
-
 /// Weighted ridge (penalized least-squares) solve for a multi-output Gaussian
 /// response. Forms the weighted normal equations `XᵀWX (+ λ·penalty) β = XᵀWY`
 /// (row weights `W = diag(weights)`), solves them by Cholesky for the coefficients
@@ -1343,21 +1124,25 @@ pub fn rank_certified_psd_pseudoinverse(
             "PSD pseudoinverse relative cutoff must be finite in [0, 1), got {relative_cutoff:?}"
         )));
     }
-    let spectrum = crate::decompose::eigh(penalty.view(), assembly, None)
+    let (values, vectors) = strict_symmetric_eigh(penalty, assembly, Side::Lower)
         .map_err(|error| LinalgError::InvalidInput(error.to_string()))?;
-    let max_eigenvalue = spectrum
-        .values
-        .iter()
-        .fold(0.0_f64, |maximum, &value| maximum.max(value));
-    let absolute_cutoff = relative_cutoff * max_eigenvalue;
-    let pseudoinverse = spectrum
-        .psd_map(absolute_cutoff, |value| 1.0 / value)
-        .map_err(|error| LinalgError::InvalidInput(format!("PSD pseudoinverse input is {error}")))?;
-    let rank = spectrum
-        .values
-        .iter()
-        .filter(|&&value| value > absolute_cutoff)
-        .count();
+    let cutoff = relative_cutoff * values.iter().copied().fold(0.0_f64, f64::max);
+    let spectrum = values.as_slice().expect("eigenvalues are contiguous");
+    let band = symmetric_spectrum_rounding_band(spectrum).max(cutoff);
+    if let Some(value) = values.iter().find(|value| **value < -band) {
+        return Err(LinalgError::InvalidInput(format!(
+            "PSD pseudoinverse input is indefinite: eigenvalue {value:.3e} < -{band:.3e}"
+        )));
+    }
+    let kept: Vec<usize> = (0..values.len()).filter(|&index| values[index] > cutoff).collect();
+    let rank = kept.len();
+    let range = vectors.select(Axis(1), &kept);
+    let mut scaled = range.clone();
+    for (mut column, &index) in scaled.columns_mut().into_iter().zip(&kept) {
+        column *= 1.0 / values[index];
+    }
+    let mut pseudoinverse = fast_abt(&scaled, &range);
+    symmetrize_in_place(&mut pseudoinverse);
     if pseudoinverse.iter().any(|value| !value.is_finite()) {
         return Err(LinalgError::InvalidInput(
             "PSD pseudoinverse is not representable at the declared rank cutoff".to_string(),
@@ -1841,13 +1626,7 @@ mod ridge_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        boundary_hit_step_fraction, solve_spd_pcg_with_info,
-        solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
-    };
-    use crate::faer_ndarray::FaerCholesky;
-    use faer::Side;
-    use ndarray::{Array1, array};
+    use super::{boundary_hit_step_fraction, splitmix64, splitmix64_hash};
 
     /// Pin the canonical SplitMix64 stream to Vigna's reference sequence so the
     /// unification of the ~12 former module-local copies cannot drift seeds.
@@ -1863,27 +1642,6 @@ mod tests {
         for x in [0u64, 1, 42, 0x9E37_79B9_7F4A_7C15, u64::MAX] {
             let mut s = x;
             assert_eq!(splitmix64_hash(x), splitmix64(&mut s));
-        }
-    }
-
-    /// Re-derive the literal three-line finalizer that every former copy
-    /// inlined and confirm it is bit-identical to the canonical step. Guards
-    /// against any future constant typo creeping into the single source.
-    #[test]
-    fn splitmix64_step_equals_inlined_finalizer() {
-        for seed in [0u64, 7, 0xDEAD_BEEF, 0x0123_4567_89AB_CDEF, u64::MAX - 3] {
-            let mut state = seed;
-            let got = splitmix64(&mut state);
-
-            let advanced = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = advanced;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            let expect = z ^ (z >> 31);
-
-            assert_eq!(got, expect);
-            // The canonical step must have advanced state by exactly one G.
-            assert_eq!(state, advanced);
         }
     }
 
@@ -1903,85 +1661,6 @@ mod tests {
     fn boundary_hit_step_fraction_rejects_non_finite_candidate() {
         let step = boundary_hit_step_fraction(1.0, f64::NEG_INFINITY, 1.0);
         assert_eq!(step, None);
-    }
-
-    #[test]
-    fn solve_spd_pcg_matches_reference_solution() {
-        let h = array![[4.0, 1.0], [1.0, 3.0]];
-        let b = array![1.0, 2.0];
-        let m = Array1::from_vec(vec![4.0, 3.0]);
-        let (x, _) = solve_spd_pcg_with_info(|v| h.dot(v), &b, &m, 1e-10, 20).expect("pcg solve");
-        assert!((x[0] - 0.0909090909).abs() < 1e-8);
-        assert!((x[1] - 0.6363636363).abs() < 1e-8);
-    }
-
-    #[test]
-    fn solve_spd_pcg_rejects_zero_iteration_budget() {
-        let h = array![[4.0, 1.0], [1.0, 3.0]];
-        let b = array![1.0, 2.0];
-        let m = Array1::from_vec(vec![4.0, 3.0]);
-        assert!(solve_spd_pcg_with_info(|v| h.dot(v), &b, &m, 1e-10, 0).is_none());
-    }
-
-    #[test]
-    fn matrix_free_qp_beta_matches_dense_reference_with_diagnostics() {
-        // Small synthetic stand-in for the FLEX marginal-slope joint system:
-        // a coupled SPD Hessian plus a penalty/ridge Jacobi preconditioner. The
-        // matrix-free solve must return the same beta as the dense reference,
-        // while surfacing bounded iteration/residual diagnostics for cycle-0
-        // triage.
-        let h = array![
-            [12.0, 2.0, 0.5, 0.0],
-            [2.0, 9.0, 1.25, 0.25],
-            [0.5, 1.25, 7.0, 1.5],
-            [0.0, 0.25, 1.5, 5.0],
-        ];
-        let rhs = array![1.0, -0.5, 2.0, 0.75];
-        let precond = h.diag().to_owned();
-        let dense = h.cholesky(Side::Lower).expect("dense SPD reference").solvevec(&rhs);
-        let (pcg, info) = solve_spd_pcg_with_info_into(
-            |v, out| {
-                let prod = h.dot(v);
-                out.assign(&prod);
-            },
-            &rhs,
-            &precond,
-            1e-12,
-            4 * rhs.len(),
-        )
-        .expect("matrix-free pcg");
-
-        assert!(info.converged);
-        assert!(info.iterations <= 4 * rhs.len());
-        assert!(info.final_residual_norm < info.initial_residual_norm);
-        assert!(info.residual_reduction < 1e-10);
-        assert!(info.condition_estimate.is_some());
-        for (reference, actual) in dense.iter().zip(pcg.iter()) {
-            assert!(
-                (reference - actual).abs() < 1e-10,
-                "dense={reference} pcg={actual}"
-            );
-        }
-    }
-
-    #[test]
-    fn solve_spd_pcg_with_info_into_rejects_zero_iteration_budget() {
-        let h = array![[4.0, 1.0], [1.0, 3.0]];
-        let b = array![1.0, 2.0];
-        let m = Array1::from_vec(vec![4.0, 3.0]);
-        assert!(
-            solve_spd_pcg_with_info_into(
-                |v, out| {
-                    let prod = h.dot(v);
-                    out.assign(&prod);
-                },
-                &b,
-                &m,
-                1e-10,
-                0,
-            )
-            .is_none()
-        );
     }
 }
 

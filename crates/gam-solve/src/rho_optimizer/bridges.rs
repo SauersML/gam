@@ -1,14 +1,13 @@
 use super::*;
-use opt::{BacktrackConfig, backtracking_line_search};
 
 pub(crate) struct OuterFirstOrderBridge<'a> {
     pub(crate) obj: &'a mut dyn OuterObjective,
     pub(crate) layout: OuterThetaLayout,
     /// Inner-PIRLS progress channel (see `InnerProgressFeedback`). The bridge
     /// reads the last inner solve's convergence report for the stationarity
-    /// certificate and raises the STUCK-stall cold re-evaluation pulse; it
-    /// never truncates the inner solve (#3536), so the line-search cost and
-    /// the gradient are evaluated at the same converged-inner objective.
+    /// certificate. It never truncates the inner solve (#3536), so the
+    /// line-search cost and the gradient are evaluated at the same
+    /// converged-inner objective.
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
     /// Counts gradient EVALUATIONS, which is not the same thing as outer
     /// iterations and is why this is no longer called `iter_count` (#2613): the
@@ -1359,16 +1358,11 @@ impl OuterFirstOrderBridge<'_> {
         if self.cost_stall.is_none() || steps.is_empty() {
             return Ok(());
         }
-        let mut stuck = Ok(false);
         for step in &steps {
             match self.resolve_accepted_iterate(step) {
                 Some(sample) => {
                     self.incumbent = Some(OuterIncumbent::at(&sample));
-                    let folded = self.fold_accepted_iterate(&sample, step.predicted_decrease);
-                    stuck = folded.map(|now| now || matches!(stuck, Ok(true)));
-                    if stuck.is_err() {
-                        break;
-                    }
+                    self.fold_accepted_iterate(&sample, step.predicted_decrease)?;
                 }
                 None => log::trace!(
                     "[OUTER] accepted outer step {} (step_norm={:.3e}, actual_decrease={:.3e}) \
@@ -1382,13 +1376,6 @@ impl OuterFirstOrderBridge<'_> {
             }
         }
         self.pending_first_order.clear();
-        // Raise the cold-reeval pulse once no step of the batch stopped the search. It
-        // reaches objectives that subscribe to it (today the custom family, through
-        // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is inert on every
-        // other route (`InnerProgressFeedback::force_cold`).
-        if stuck? && let Some(feedback) = self.inner_progress.as_ref() {
-            feedback.force_cold.store(true, Ordering::Relaxed);
-        }
         Ok(())
     }
 
@@ -1462,15 +1449,14 @@ impl OuterFirstOrderBridge<'_> {
     /// gradient still exceeds the outer gradient tolerance is a flat-valley
     /// floor (`converged = false`), a stationary one is a real optimum
     /// (`converged = true`). Both share the sentinel; the verdict rides on the
-    /// published `CostStallExit.claim`. `Ok(true)` is a stuck stall the search
-    /// continues from.
+    /// published `CostStallExit.claim`.
     fn fold_accepted_iterate(
         &mut self,
         sample: &PendingOuterEval,
         predicted_decrease: f64,
-    ) -> Result<bool, ObjectiveEvalError> {
+    ) -> Result<(), ObjectiveEvalError> {
         let Some(guard) = self.cost_stall.as_mut() else {
-            return Ok(false);
+            return Ok(());
         };
             match guard.observe(
                 StallSample {
@@ -1492,11 +1478,10 @@ impl OuterFirstOrderBridge<'_> {
                     // above tolerance — a stuck stall from an inconsistent
                     // (non-converged inner solve) objective/gradient, NOT a flat
                     // valley. Do NOT halt: keep descending so the optimizer can
-                    // climb out toward the well-penalized optimum. Every inner
-                    // solve already runs to its residual tolerance (#3536), so
-                    // the remaining inconsistency is warm-start hysteresis on a
-                    // near-flat inner ridge (#2349), and the search goes on with
-                    // cold inner solves.
+                    // climb out toward the well-penalized optimum. The
+                    // criterion stays the one the search has descended: what an
+                    // inner solve leaves over is priced into its value and
+                    // gradient, so another inner start would not change them.
                     log::debug!(
                         "[OUTER] cost-stall STUCK (NOT a flat valley): an accepted outer step \
                          bought no decrease past the resolution {:.3e} and its linear model \
@@ -1522,7 +1507,6 @@ impl OuterFirstOrderBridge<'_> {
                             COST_STALL_CONVERGED_SENTINEL.to_string(),
                         ));
                     }
-                    return Ok(true);
                 }
                 CostStallVerdict::Converged => {
                     // Report the band the claim was judged by, the certificate's
@@ -1556,7 +1540,7 @@ impl OuterFirstOrderBridge<'_> {
                     return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
                 }
             }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -1803,7 +1787,6 @@ impl OuterSecondOrderBridge<'_> {
         };
         let verdict = guard.observe(sample, predicted_decrease);
         let stalled = !matches!(verdict, CostStallVerdict::Continue);
-        let stuck = matches!(verdict, CostStallVerdict::StuckKeepDescending { .. });
         match verdict {
             CostStallVerdict::Continue => {}
             CostStallVerdict::StuckKeepDescending {
@@ -1900,11 +1883,6 @@ impl OuterSecondOrderBridge<'_> {
             && let Some(stop) = self.unprogressing_stall_exit()
         {
             return Some(stop);
-        }
-        // #2349: a stuck search goes on with cold inner solves, as on the
-        // first-order route.
-        if stuck && let Some(feedback) = self.inner_progress.as_ref() {
-            feedback.force_cold.store(true, Ordering::Relaxed);
         }
         None
     }
@@ -3101,9 +3079,8 @@ impl OuterOperatorBridge<'_> {
     /// predicted `predicted_decrease` (#3018), into the stall guard, and stop
     /// the run when a stall has bought nothing since the previous one (#2817).
     ///
-    /// A stall is handled as the dense route handles a deferred one: a stuck
-    /// stall asks for a cold inner re-evaluation, and continuing needs
-    /// [`opt::StallMonitor::license_continuation`]. This route holds only a
+    /// A stall is handled as the dense route handles a deferred one: continuing
+    /// needs [`opt::StallMonitor::license_continuation`]. This route holds only a
     /// Hessian operator at the bridge, so there is no second-order adjudication
     /// to run first; the terminal certificate judges whatever point this stops
     /// at.
@@ -3130,20 +3107,14 @@ impl OuterOperatorBridge<'_> {
     /// since the previous one (#2817).
     fn act_on_stall(&mut self, verdict: CostStallVerdict) -> Option<ObjectiveEvalError> {
         let guard = self.cost_stall.as_mut()?;
-        let stuck = match verdict {
+        match verdict {
             CostStallVerdict::Continue => return None,
-            CostStallVerdict::StuckKeepDescending { .. } => true,
+            CostStallVerdict::StuckKeepDescending { .. } => {}
             CostStallVerdict::Converged | CostStallVerdict::FlatValleyStall { .. } => {
                 guard.defer_finite_second_order_stall();
-                false
             }
-        };
-        let Some(stop) = guard.unprogressing_stop() else {
-            if stuck && let Some(feedback) = self.inner_progress.as_ref() {
-                feedback.force_cold.store(true, Ordering::Relaxed);
-            }
-            return None;
-        };
+        }
+        let stop = guard.unprogressing_stop()?;
         if let Ok(mut slot) = self.unprogressing_stop.lock() {
             *slot = Some(stop);
         }
@@ -3644,13 +3615,8 @@ pub(crate) fn project_to_bounds(
 /// the runtime contradicted the seed-time decision, which is the same
 /// kind of mismatch we treat as fatal.
 ///
-/// For `HessianSource::BfgsApprox`, `EfsFixedPoint`, and
-/// `HybridEfsFixedPoint` we deliberately return `None`: those routes do
-/// not consume an analytic Hessian and feed the Hessian into a
-/// quasi-Newton/fixed-point update instead. (Today these `HessianSource`
-/// variants don't actually drive `opt`'s second-order solvers, but the
-/// match preserves the original behavior in case a future routing
-/// reuses this bridge.)
+/// For `HessianSource::BfgsApprox` this returns `None`: BFGS builds its own
+/// curvature from gradients.
 pub(crate) fn build_bridge_hessian_for_source(
     source: HessianSource,
     hessian: HessianValue,
@@ -3675,9 +3641,7 @@ pub(crate) fn build_bridge_hessian_for_source(
                           Hessian"
                     .to_string())),
         },
-        HessianSource::BfgsApprox
-        | HessianSource::EfsFixedPoint
-        | HessianSource::HybridEfsFixedPoint => Ok(None),
+        HessianSource::BfgsApprox => Ok(None),
     }
 }
 
@@ -3704,7 +3668,7 @@ pub(crate) fn build_bridge_hessian_for_source(
 /// An evaluation that buys neither stops the walk: the map is not contracting
 /// there and the criterion saw no resolvable progress, so no evidence says
 /// another step would. The stop is no convergence claim; the runner judges the
-/// best iterate and continues on the analytic gradient where one is declared.
+/// best iterate.
 ///
 /// Termination needs no count. The criterion is bounded below on the declared
 /// domain and each resolved improvement strictly lowers the floating-point
@@ -3714,7 +3678,6 @@ pub(crate) fn build_bridge_hessian_for_source(
 pub(crate) struct FixedPointProgress {
     best_value: f64,
     previous_step_norm: f64,
-    evaluations: usize,
 }
 
 impl FixedPointProgress {
@@ -3722,7 +3685,6 @@ impl FixedPointProgress {
         Self {
             best_value: f64::INFINITY,
             previous_step_norm: f64::INFINITY,
-            evaluations: 0,
         }
     }
 
@@ -3730,7 +3692,6 @@ impl FixedPointProgress {
     /// improvement of the incumbent nor a contraction of the step, so the walk
     /// should stop.
     pub(crate) fn observe(&mut self, value: f64, step_norm: f64) -> bool {
-        self.evaluations = self.evaluations.saturating_add(1);
         if !value.is_finite() || !step_norm.is_finite() {
             return false;
         }
@@ -3744,447 +3705,6 @@ impl FixedPointProgress {
         self.best_value = self.best_value.min(value);
         self.previous_step_norm = step_norm;
         !(improved || contracted)
-    }
-
-    /// Evaluations folded in so far.
-    pub(crate) fn evaluations(&self) -> usize {
-        self.evaluations
-    }
-}
-
-pub(crate) struct OuterFixedPointBridge<'a> {
-    pub(crate) obj: &'a mut dyn OuterObjective,
-    pub(crate) layout: OuterThetaLayout,
-    /// The outer configuration: the ψ stall guard reads the certificate band
-    /// it applies at a point's cost (#2817).
-    pub(crate) config: &'a super::run::OuterConfig,
-    /// Exact coefficient state produced by the most recent finite EFS
-    /// evaluation, bound to the outer coordinate that produced it.
-    ///
-    /// The fixed-point driver owns this bridge while it runs.  Publishing the
-    /// pair through a shared slot lets the runner preserve the inner basin when
-    /// a later trial rho is refused and the analytic-gradient fallback resumes
-    /// from the last finite fixed-point incumbent.
-    pub(crate) evaluated_inner_seed: Arc<Mutex<Option<BoundInnerSeed>>>,
-    /// Restore streak reported by the previous fixed-point evaluation.  Keeping
-    /// this in the bridge requires the certificate to recur across two distinct
-    /// outer evaluations; multiple inner-refinement chunks at one rho cannot
-    /// terminate the outer walk by themselves.
-    pub(crate) last_restored_incumbent_streak: Option<usize>,
-    /// Publication slot for the recurrent-restored-incumbent stop (#2235
-    /// verdict 2). The bridge is moved into the `opt::FixedPoint` driver, so
-    /// when the model-state fixed point fires the streak count is handed back
-    /// to `run_fixed_point_outer_solver` through this shared cell and stamped
-    /// onto the returned [`OuterResult`] as
-    /// [`OuterConvergedVia::RecurrentIncumbent`]. `None` slot after the run
-    /// means the walk stopped through the ordinary step-norm test instead.
-    pub(crate) recurrent_incumbent_exit: Arc<Mutex<Option<usize>>>,
-    /// The progress certificate that stops a walk that has bought nothing since
-    /// its previous window (#2817).
-    pub(crate) progress: FixedPointProgress,
-    /// Publication slot for that stop: the evaluations folded in when it fired.
-    /// `None` after the run means the walk stopped some other way.
-    pub(crate) unprogressing_exit: Arc<Mutex<Option<usize>>>,
-}
-
-impl OuterFixedPointBridge<'_> {
-    /// Refuse a HybridEFS iterate whose ψ block has stopped moving while its
-    /// gradient has not.
-    ///
-    /// "Stopped moving" is the map's own arithmetic: every ψ component of the
-    /// step is at or below `√ε·(1 + |ψ_i|)`, below which a proposal computed from
-    /// traces and logs cannot be told from roundoff. "Has not" is the
-    /// declared band `outer_stationarity_band_and_rung`, which no criterion
-    /// value scales (#2954). Both used to be the absolute `config.tolerance`,
-    /// a raw gradient bound applied in step currency as well (#2817).
-    fn reject_nonstationary_tiny_psi_step(
-        &self,
-        x: &Array1<f64>,
-        step: &Array1<f64>,
-        psi_indices: Option<&[usize]>,
-        psi_gradient: Option<&Array1<f64>>,
-        cost: f64,
-    ) -> Result<(), ObjectiveEvalError> {
-        let Some(psi_indices) = psi_indices else {
-            return Ok(());
-        };
-        let Some(psi_gradient) = psi_gradient else {
-            return Ok(());
-        };
-        let psi_step_at_resolution = psi_indices
-            .iter()
-            .all(|&idx| step[idx].abs() <= f64::EPSILON.sqrt() * (1.0 + x[idx].abs()));
-        let psi_grad_inf = psi_gradient.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-        let band = super::run::outer_stationarity_band_and_rung(self.config).bound;
-        if psi_step_at_resolution && psi_grad_inf > band {
-            let psi_step_inf = psi_indices
-                .iter()
-                .map(|&idx| step[idx].abs())
-                .fold(0.0_f64, f64::max);
-            return Err(first_order_fallback_error(format!(
-                "HybridEFS ψ nonstationary: every ψ step is at its coordinate's arithmetic \
-                 resolution (||Δψ||∞={:.3e}) but raw ||gψ||∞={:.3e} exceeds the certificate \
-                 band {:.3e} (rho_dim={}, psi_dim={}, n_params={}, cost={:.6e})",
-                psi_step_inf,
-                psi_grad_inf,
-                band,
-                self.layout.rho_dim(),
-                self.layout.psi_dim,
-                self.layout.n_params,
-                cost,
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Contraction of the EFS cost line search: each rejected trial halves α.
-const EFS_BACKTRACK_CONTRACTION: f64 = 0.5;
-
-/// Whether every component of `α·step` is at the fixed-point map's own
-/// arithmetic resolution at `x`.
-///
-/// An EFS step is computed from traces and logs, so its roundoff is `√ε`
-/// relative to the coordinate it moves: a component at or below
-/// `√ε·(1 + |x_i|)` cannot be told from the map's arithmetic (the same test
-/// [`OuterFixedPointBridge::reject_nonstationary_tiny_psi_step`] and
-/// `run::fixed_point_step_resolution` read).
-fn efs_step_at_resolution(x: &Array1<f64>, step: &Array1<f64>, alpha: f64) -> bool {
-    x.iter()
-        .zip(step.iter())
-        .all(|(value, delta)| (alpha * delta).abs() <= f64::EPSILON.sqrt() * (1.0 + value.abs()))
-}
-
-/// The number of trials `α ∈ {1, 1/2, 1/4, …}` along `step` that the EFS cost
-/// line search can take (#3539).
-///
-/// Wood–Fasiolo prove the EFS direction is an ascent direction for REML/LAML on
-/// penalty-like coordinates but not full-step monotonicity, so the step is
-/// contracted until its cost is within the criterion's resolution of the
-/// current value. The search ends at the first contraction whose every
-/// component is at the map's arithmetic resolution
-/// ([`efs_step_at_resolution`]), not after a picked count of halvings: such a
-/// trial is a step the map cannot distinguish from its own roundoff, so it
-/// carries no evidence about the direction.
-fn efs_resolvable_trials(x: &Array1<f64>, step: &Array1<f64>) -> usize {
-    let mut alpha = 1.0_f64;
-    let mut trials = 0usize;
-    while alpha > 0.0 && !efs_step_at_resolution(x, step, alpha) {
-        trials += 1;
-        alpha *= EFS_BACKTRACK_CONTRACTION;
-    }
-    trials
-}
-
-impl FixedPointObjective for OuterFixedPointBridge<'_> {
-    fn eval_step(&mut self, x: &Array1<f64>) -> Result<FixedPointSample, ObjectiveEvalError> {
-        self.layout.validate_point_len(x, "outer EFS eval failed")?;
-        let eval = match self.obj.eval_efs(x) {
-            Ok(eval) => eval,
-            Err(err @ EstimationError::GradientUnavailable { .. })
-                if self.obj.capability().gradient == Derivative::Analytic =>
-            {
-                log::debug!(
-                    "[STAGE] EFS -> gradient fallback: gradient unavailable at \
-                     fixed-point dispatch; retrying with fixed-point disabled \
-                     (rho_dim={}, psi_dim={}, n_params={})",
-                    self.layout.rho_dim(),
-                    self.layout.psi_dim,
-                    self.layout.n_params,
-                );
-                return Err(first_order_fallback_error(format!(
-                    "outer EFS eval failed: {err}"
-                )));
-            }
-            // A REML/inner-solve failure is POINT-LOCAL evidence about this ρ —
-            // another seed can solve fine — so it must surface as recoverable:
-            // at seed evaluation the driver maps it to SeedRejected and the
-            // seed cascade tries the next candidate without spending the
-            // rejected slot's budget (#2367). Blanket-classifying it fatal
-            // turned one invalid startup seed into a whole-fit
-            // "Fatal outer-objective evaluation failure". Structural errors
-            // (dimension mismatches, invalid layouts) remain fatal below.
-            Err(err @ EstimationError::RemlOptimizationFailed(_)) => {
-                return Err(
-                    ObjectiveEvalError::recoverable_from(err).with_context("outer EFS eval failed")
-                );
-            }
-            Err(err) => return Err(into_objective_error("outer EFS eval failed", err)),
-        };
-        self.layout
-            .validate_efs_eval(&eval, "outer EFS eval failed")?;
-        if !eval.cost.is_finite() {
-            return Err(ObjectiveEvalError::recoverable(
-                "outer EFS eval failed: objective returned a non-finite cost".to_string(),
-            ));
-        }
-        // Reject non-finite EFS step components at the bridge boundary with
-        // full diagnostic context (which coord, its value, and whether it is
-        // a ρ or ψ coord). Without this, a NaN/Inf step flows into the
-        // hybrid-EFS backtrack loop, which halves it via `NaN * 0.5^k = NaN`
-        // until backtracking exhausts, then silently zeros the ψ block and
-        // applies only the ρ step — masking the analytic-gradient bug that
-        // produced the NaN. The opt crate's FixedPoint::run also detects
-        // this downstream (opt 0.2.2 lib.rs:4949) but surfaces only the bare
-        // `NonFiniteStep` variant with no context, which is not actionable.
-        if let Some((idx, value)) = eval.steps.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-            let psi_indices = eval.psi_indices.as_deref();
-            let coord_kind = match psi_indices {
-                Some(indices) if indices.contains(&idx) => "ψ",
-                Some(_) => "ρ/τ",
-                None => "ρ",
-            };
-            return Err(ObjectiveEvalError::recoverable(format!(
-                "outer EFS eval failed: non-finite {coord_kind} step at coord {idx} \
-                 (step[{idx}]={value}, rho_dim={}, psi_dim={}, n_params={}, cost={:.6e})",
-                self.layout.rho_dim(),
-                self.layout.psi_dim,
-                self.layout.n_params,
-                eval.cost,
-            )));
-        }
-        *self
-            .evaluated_inner_seed
-            .lock()
-            .expect("fixed-point inner-state publication lock poisoned") = eval
-            .beta
-            .as_ref()
-            .filter(|beta| beta.iter().all(|value| value.is_finite()))
-            .map(|beta| BoundInnerSeed {
-                theta: x.clone(),
-                beta: beta.clone(),
-            });
-        let status = FixedPointStatus::Continue;
-
-        let raw_step = Array1::from_vec(eval.steps);
-        let psi_indices = eval.psi_indices.clone();
-        self.reject_nonstationary_tiny_psi_step(
-            x,
-            &raw_step,
-            psi_indices.as_deref(),
-            eval.psi_gradient.as_ref(),
-            eval.cost,
-        )?;
-        // The EFS step arrives whole, with no box on its length (#2902). The
-        // only bound on it is the outer domain, the same box opt's fixed-point
-        // loop projects every applied step onto, so the step is clipped to that
-        // domain here and the progress test, the resolution test and the cost
-        // line search all read the step that can actually be taken.
-        let raw_step = {
-            let (lower, upper) =
-                super::run::outer_search_bounds_template(self.config, self.layout.n_params);
-            if lower.len() != x.len() || upper.len() != x.len() {
-                return Err(ObjectiveEvalError::fatal(format!(
-                    "outer EFS eval failed: outer domain dimension mismatch \
-                     (parameters={}, lower={}, upper={})",
-                    x.len(),
-                    lower.len(),
-                    upper.len(),
-                )));
-            }
-            let mut clipped = raw_step;
-            for (i, delta) in clipped.iter_mut().enumerate() {
-                *delta = (x[i] + *delta).max(lower[i]).min(upper[i]) - x[i];
-            }
-            clipped
-        };
-        let current_cost = eval.cost;
-        // #2241 — an objective may certify that consecutive inner solves
-        // returned to the same banked incumbent after non-monotone boundary
-        // mutations. One restore is merely a repair; a second consecutive
-        // restore is the first possible recurrence and proves that another outer
-        // update did not change the fitted state. Terminate on that model-state
-        // certificate instead of guessing flatness from a relative-cost scalar
-        // or exhausting an iteration budget. The current rho/cost is retained;
-        // `FixedPointStatus::Stop` prevents the non-stationary proposal from
-        // being applied.
-        let restored_incumbent_recurred = match (
-            self.last_restored_incumbent_streak,
-            eval.consecutive_restored_incumbents,
-        ) {
-            (Some(previous), Some(current)) => current > previous && current > 1,
-            _ => false,
-        };
-        self.last_restored_incumbent_streak = eval.consecutive_restored_incumbents;
-        if restored_incumbent_recurred {
-            let restores = eval.consecutive_restored_incumbents.unwrap_or_default();
-            if let Ok(mut slot) = self.recurrent_incumbent_exit.lock() {
-                *slot = Some(restores);
-            }
-            log::debug!(
-                "[OUTER] fixed-point convergence by recurrent restored incumbent: \
-                 consecutive_restores={} cost={current_cost:.6e} rho_dim={} psi_dim={}",
-                restores,
-                self.layout.rho_dim(),
-                self.layout.psi_dim,
-            );
-            return Ok(FixedPointSample {
-                value: current_cost,
-                step: raw_step,
-                status: FixedPointStatus::Stop,
-            });
-        }
-        // #2817/#3176 — an evaluation that bought neither a resolved
-        // improvement nor a smaller step stops the walk, rather than walking
-        // until an iteration count runs out.
-        if self
-            .progress
-            .observe(current_cost, raw_step.dot(&raw_step).sqrt())
-        {
-            let evaluations = self.progress.evaluations();
-            if let Ok(mut slot) = self.unprogressing_exit.lock() {
-                *slot = Some(evaluations);
-            }
-            log::debug!(
-                "[OUTER] fixed-point walk stopping at an unprogressing stall after \
-                 {evaluations} evaluation(s): the evaluation bought no resolved improvement of \
-                 the incumbent and no contraction of the step; the terminal certificate judges \
-                 the best iterate (#2817, #3176). cost={current_cost:.6e}"
-            );
-            return Ok(FixedPointSample {
-                value: current_cost,
-                step: raw_step,
-                status: FixedPointStatus::Stop,
-            });
-        }
-        // A raw step at the map's own arithmetic resolution in every coordinate
-        // (which includes a step that no longer moves the iterate at all): the
-        // iteration is at a fixed point to the map's precision and no
-        // contraction of it is a resolvable trial. Pass it through so opt's
-        // step-norm test (`run::fixed_point_step_resolution`, the same
-        // per-coordinate bound) stops the walk and the runner screens the point
-        // (#2817, #2469).
-        if efs_step_at_resolution(x, &raw_step, 1.0) {
-            return Ok(FixedPointSample {
-                value: current_cost,
-                step: raw_step,
-                status,
-            });
-        }
-
-        // Every EFS step passes the sufficient-decrease test (#3539). A
-        // small-step exemption (‖Δθ‖∞ below a picked radius in log λ) assumed the
-        // multiplicative update is inside its quadratic basin there, but that
-        // radius depends on the problem's curvature and the Wood–Fasiolo
-        // monotonicity assumptions fail on the HybridEFS / non-Gaussian LAML
-        // routes this bridge serves, so an uphill step inside it was applied
-        // with no test at all.
-        //
-        // Wood–Fasiolo give ascent in the EFS direction but not full-step
-        // monotonicity, so the *whole* step vector (ρ and ψ alike) is
-        // contracted until its cost is within the criterion's resolution of the
-        // current value.
-        if let Some(scaled) = self.efs_backtrack(x, &raw_step, current_cost)? {
-            return Ok(FixedPointSample {
-                value: current_cost,
-                step: scaled,
-                status,
-            });
-        }
-
-        // No resolvable contraction of the EFS direction stays within the
-        // criterion's resolution of the current cost: the direction is not a
-        // descent direction here, which the ratio-of-traces map cannot repair.
-        // Surface the typed request so the runner continues on a joint
-        // gradient-based solver, where stationarity in every coordinate (ψ
-        // included) is part of the optimality condition. A ψ-zeroed retry used
-        // to run here, but every outcome of it surfaced this same request, so it
-        // only spent inner solves.
-        let kind = if psi_indices.is_some() { "HybridEFS" } else { "EFS" };
-        log::debug!(
-            "[STAGE] {kind} -> gradient fallback: no resolvable contraction of the \
-             step stays within the criterion resolution of the current cost \
-             (rho_dim={}, psi_dim={}, n_params={}, cost={:.6e})",
-            self.layout.rho_dim(),
-            self.layout.psi_dim,
-            self.layout.n_params,
-            current_cost,
-        );
-        Err(first_order_fallback_error(format!(
-            "{kind} step rejected: no resolvable contraction of the step stays within \
-             the criterion resolution of the current cost \
-             (rho_dim={}, psi_dim={}, n_params={}, cost={:.6e})",
-            self.layout.rho_dim(),
-            self.layout.psi_dim,
-            self.layout.n_params,
-            current_cost,
-        )))
-    }
-}
-
-impl OuterFixedPointBridge<'_> {
-    /// Backtrack the cost along `raw_step` by halving α ∈ {1, 1/2, …} while the
-    /// trial is resolvable ([`efs_resolvable_trials`]).
-    /// Returns `Some(α·raw_step)` for the first α whose finite cost is within
-    /// the criterion resolution `τ` of the current cost, or `None` when every
-    /// evaluable trial is rejected. A typed objective error means the evaluation
-    /// artifact could not be constructed and is propagated without further probes.
-    fn efs_backtrack(
-        &mut self,
-        x: &Array1<f64>,
-        raw_step: &Array1<f64>,
-        current_cost: f64,
-    ) -> Result<Option<Array1<f64>>, ObjectiveEvalError> {
-        // Accept `c(x + αs) ≤ c(x) + τ` with `τ` the criterion's own resolution
-        // (`outer_criterion_resolution`), the band BFGS/ARC and the cost-stall
-        // guard use for "not resolvably worse" (#3539). A cost difference under
-        // `τ` is not evidence the step went uphill. With no resolution declared
-        // (`τ = 0`) the test is plain non-increase.
-        let cost_floor = current_cost + super::run::outer_criterion_resolution(self.config);
-        // `bt` counts trials so the accepted step can report its halving count
-        // (trial `bt` runs at α = 2^-bt). A refusal arrives as a typed error
-        // (`is_trial_point_infeasible`) and is contracted as `Ok(None)` without an
-        // accept test, so the search keeps halving; any other error is a broken
-        // evaluation artifact and leaves the search immediately (#2735).
-        let mut bt = 0usize;
-        let accepted = backtracking_line_search::<_, ObjectiveEvalError>(
-            BacktrackConfig {
-                initial_step: 1.0,
-                contraction: EFS_BACKTRACK_CONTRACTION,
-                max_steps: efs_resolvable_trials(x, raw_step),
-            },
-            |alpha| {
-                bt += 1;
-                let trial_step = raw_step * alpha;
-                let trial = x + &trial_step;
-                let cost = match self.obj.eval_cost(&trial) {
-                    Ok(cost) => cost,
-                    Err(error) if error.is_trial_point_infeasible() => {
-                        log::debug!(
-                            "[EFS] backtrack α=2^-{bt}={alpha:.4e}: trial refused ({error}), halving",
-                            bt = bt - 1,
-                        );
-                        return Ok(None);
-                    }
-                    Err(error) => {
-                        return Err(into_objective_error(
-                            "EFS backtracking cost evaluation failed",
-                            error,
-                        ));
-                    }
-                };
-                if !(cost.is_finite() && cost <= cost_floor) {
-                    log::trace!(
-                        "[EFS] backtrack α=2^-{bt}={alpha:.4e}: trial cost {cost:.6e} not below current {current_cost:.6e}, halving",
-                        bt = bt - 1,
-                    );
-                }
-                Ok(Some((cost, trial_step)))
-            },
-            |_, c| c.is_finite() && c <= cost_floor,
-        )?;
-        Ok(accepted.map(|step| {
-            let halvings = bt - 1;
-            if halvings > 0 {
-                log::trace!(
-                    "[EFS] backtrack accepted at α=2^-{halvings}={alpha:.4e} \
-                     after {halvings} halvings (cost: {current_cost:.6e} → {c:.6e})",
-                    alpha = step.step,
-                    c = step.value,
-                );
-            }
-            step.payload
-        }))
     }
 }
 
@@ -4213,7 +3733,7 @@ pub(crate) fn solution_into_outer_result(
     // #2547: carry the solver's own verdict instead of reconstructing one.
     // Every route that produces an `opt::Solution` funnels through here,
     // so populating the stop reason at this single site is what makes it
-    // present on the BFGS / ARC / Newton / fixed-point routes at all — it
+    // present on the BFGS / ARC / Newton routes at all — it
     // used to be hand-set on the matrix-free branch only, leaving `None`
     // everywhere else and making "why did it stop" unanswerable.
     result.operator_stop_reason = Some(stop_reason_from(solution.termination));
@@ -4252,10 +3772,6 @@ pub(crate) fn stop_reason_from(reason: TerminationReason) -> OperatorTrustRegion
             OperatorTrustRegionStopReason::RejectFloor
         }
         TerminationReason::IterationBudget { .. } => OperatorTrustRegionStopReason::IterationBudget,
-        // The fixed-point map proposed a small step. That is not a stationarity
-        // test, so it is not `Converged`: `run_fixed_point_outer_solver` judges
-        // the stop with the screening certificate (#2817).
-        TerminationReason::StepNormTolerance { .. } => OperatorTrustRegionStopReason::StepNormStall,
         // A stop the solver stands behind: it applied a test and the test
         // passed. Not a trust-region event, so it reports as converged.
         TerminationReason::GradientTolerance { .. }
@@ -4265,8 +3781,7 @@ pub(crate) fn stop_reason_from(reason: TerminationReason) -> OperatorTrustRegion
         // The caller's own resolution rung: the solver stopped because the
         // model's interior Newton decrement fell below the tolerance THIS
         // crate handed it — the certificate's own test, applied online.
-        | TerminationReason::ModelDecrementTolerance { .. }
-        | TerminationReason::FixedPointRequestedStop { .. } => {
+        | TerminationReason::ModelDecrementTolerance { .. } => {
             OperatorTrustRegionStopReason::Converged
         }
         // A failure. These used to join the arm above, on the premise that

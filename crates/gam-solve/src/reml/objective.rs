@@ -412,8 +412,8 @@ impl<'a> RemlState<'a> {
     ///   derivatives smooth and consistent with the transformed penalty basis used by PIRLS.
     ///
     /// This is the core gradient evaluator for outer optimization. The
-    /// centralized planner may feed it to ARC, BFGS, or an EFS variant,
-    /// depending on available curvature information.
+    /// centralized planner may feed it to ARC or BFGS, depending on available
+    /// curvature information.
     /// The calculation differs significantly between the Gaussian (REML) and non-Gaussian (LAML) cases.
     ///
     /// # Mathematical Basis (Gaussian/REML Case)
@@ -1489,9 +1489,6 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
         assembly: super::assembly::InnerAssembly<'static>,
     ) -> Result<gam_problem::EfsEval, EstimationError> {
-        use super::reml_outer_engine::{compute_efs_update, compute_hybrid_efs_update};
-
-        let has_psi = assembly.ext_coords.iter().any(|c| !c.is_penalty_like);
         // Always evaluate cost + gradient: the EFS update uses the
         // universal-form `Δρ = log(1 − 2·g_full / q_eff)` for ρ and τ
         // coordinates, which folds both Laplace refinements, smoothing-
@@ -1514,55 +1511,20 @@ impl<'a> RemlState<'a> {
                     mode: "ValueAndGradient",
                 })?;
 
-        let efs_eval = if has_psi {
-            let hybrid = compute_hybrid_efs_update(
-                &inner_solution,
-                rho.as_slice()
-                    .expect("rho is an owned standard-layout 1-D array"),
-                gradient
-                    .as_slice()
-                    .expect("the outer gradient is an owned standard-layout 1-D array"),
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            let psi_gradient = if hybrid.psi_indices.is_empty() {
-                None
-            } else {
-                Some(ndarray::Array1::from_vec(hybrid.psi_gradient))
-            };
-            let psi_indices = if hybrid.psi_indices.is_empty() {
-                None
-            } else {
-                Some(hybrid.psi_indices)
-            };
-            gam_problem::EfsEval {
-                cost: cost_result.cost,
-                steps: hybrid.steps,
-                beta: Some(inner_solution.beta),
-                psi_gradient,
-                psi_indices,
-                consecutive_restored_incumbents: None,
-            }
-        } else {
-            let steps = compute_efs_update(
-                &inner_solution,
-                rho.as_slice()
-                    .expect("rho is an owned standard-layout 1-D array"),
-                gradient
-                    .as_slice()
-                    .expect("the outer gradient is an owned standard-layout 1-D array"),
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            gam_problem::EfsEval {
-                cost: cost_result.cost,
-                steps,
-                beta: Some(inner_solution.beta),
-                psi_gradient: None,
-                psi_indices: None,
-                consecutive_restored_incumbents: None,
-            }
-        };
-
-        Ok(efs_eval)
+        let steps = super::reml_outer_engine::compute_efs_update(
+            &inner_solution,
+            rho.as_slice()
+                .expect("rho is an owned standard-layout 1-D array"),
+            gradient
+                .as_slice()
+                .expect("the outer gradient is an owned standard-layout 1-D array"),
+        )
+        .map_err(EstimationError::InvalidInput)?;
+        Ok(gam_problem::EfsEval {
+            cost: cost_result.cost,
+            steps,
+            beta: Some(inner_solution.beta),
+        })
     }
 
     /// Evaluate the REML/LAML objective (and optionally gradient) through the
@@ -1671,12 +1633,8 @@ impl<'a> RemlState<'a> {
         Ok(result)
     }
 
-    /// Compute EFS (Extended Fellner-Schall) evaluation: runs the inner solve
-    /// at the given rho, computes the REML/LAML cost, and returns the EFS
-    /// step vector from `compute_efs_update`.
-    ///
-    /// This is the entry point called by the EFS branch of `run_outer` via
-    /// the `OuterObjective::eval_efs` method.
+    /// One inner solve at `p` and the per-atom fixed point's step from it
+    /// (`compute_efs_update`), for `OuterObjective::eval_efs`.
     pub(crate) fn compute_efs_steps(
         &self,
         p: &Array1<f64>,
@@ -1685,24 +1643,13 @@ impl<'a> RemlState<'a> {
             .obtain_eval_bundle(p)
             .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
 
-        let assembly = self.build_efs_assembly(p, &bundle)?;
+        let assembly = self.build_auto_assembly(
+            p,
+            &bundle,
+            super::reml_outer_engine::EvalMode::ValueOnly,
+            true,
+        )?;
         self.assemble_and_evaluate_efs(p, &bundle, assembly)
-    }
-
-    /// EFS evaluation with anisotropic or isotropic ψ ext_coords injected.
-    pub(crate) fn compute_efs_steps_with_psi_ext(
-        &self,
-        rho: &Array1<f64>,
-        hyper_dirs: &[crate::estimate::reml::DirectionalHyperParam],
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        let bundle = self
-            .obtain_eval_bundle(rho)
-            .inspect_err(|_| self.cache_manager.invalidate_eval_bundle())?;
-
-        let tau = self.build_tau_objects(rho, &bundle, hyper_dirs, false)?;
-        let mut assembly = self.build_efs_assembly(rho, &bundle)?;
-        tau.install(&mut assembly)?;
-        self.assemble_and_evaluate_efs(rho, &bundle, assembly)
     }
 
     pub(crate) fn compute_gradient(&self, p: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
@@ -1816,9 +1763,9 @@ impl<'a> RemlState<'a> {
         // Genuinely value-only fulfilment (#979). A `Value` request never needs
         // the outer gradient. The inner solve above (`obtain_outer_eval_bundle`) has
         // already established its owned mode, so assemble only the scalar cost,
-        // return a zero-length gradient, and surface the coefficient hint for a
-        // typed reactive waypoint when one is active. Line-search, screening,
-        // and domain probes therefore avoid the k²·n·p² LAML gradient assembly.
+        // return a zero-length gradient, and surface the coefficient hint.
+        // Line-search, screening, and domain probes therefore avoid the k²·n·p²
+        // LAML gradient assembly.
         // ValueAndGradient and ValueGradientHessian are unchanged.
         if matches!(order, crate::rho_optimizer::OuterEvalOrder::Value) {
             let t_assemble = std::time::Instant::now();
@@ -2037,37 +1984,6 @@ impl<'a> RemlState<'a> {
             assert!(ext_dim > 0);
         }
         self.assemble_and_evaluate(rho, &bundle, mode, assembly)
-    }
-
-    /// EFS evaluation with link-parameter ext_coords injected.
-    pub(crate) fn compute_efs_steps_with_link_ext(
-        &self,
-        rho: &Array1<f64>,
-    ) -> Result<gam_problem::EfsEval, EstimationError> {
-        self.reject_firth_link_ext()?;
-        let bundle = self.obtain_eval_bundle(rho)?;
-        let ext_coords = self.build_link_ext_coords(&bundle)?;
-
-        if ext_coords.is_empty() {
-            return self.compute_efs_steps(rho);
-        }
-
-        let mut assembly = self.build_efs_assembly(rho, &bundle)?;
-        assembly.ext_coords = ext_coords;
-        self.assemble_and_evaluate_efs(rho, &bundle, assembly)
-    }
-
-    fn build_efs_assembly(
-        &self,
-        rho: &Array1<f64>,
-        bundle: &EvalShared,
-    ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        self.build_auto_assembly(
-            rho,
-            bundle,
-            super::reml_outer_engine::EvalMode::ValueOnly,
-            true,
-        )
     }
 }
 

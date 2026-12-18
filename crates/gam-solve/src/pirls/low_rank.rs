@@ -57,21 +57,15 @@ pub fn dense_block_xtwx(
     let fisher_values = fisher_standard
         .as_slice()
         .expect("standard-layout Fisher blocks must be contiguous");
-    // Coupled multi-output Gram `Σ_row (W_row ⊗ x_row x_rowᵀ)` of dimension
-    // `(M·k) × (M·k)`. Its `(a,b)` coefficient block is exactly the ordinary
-    // weighted Gram `Xᵀ diag(W[:,a,b]) X`. Decomposing by output pair routes
-    // every block through the shared streaming weighted-crossproduct kernel
-    // (tuned matmul, bounded workspace, deterministic chunk association)
-    // instead of interpreting the O(n·M²·k²) scalar loop in debug builds.
+    // The coupled Gram `Σ_row (W_row ⊗ x_row x_rowᵀ)` over several outputs, of dimension
+    // `(M·k) × (M·k)`. Its coefficient block `(a,b)` is the ordinary weighted Gram
+    // `Xᵀ diag(W[:,a,b]) X`, so every block goes through the shared streaming kernel.
     //
-    // Only the symmetric part of each Fisher block contributes to the Hessian:
-    // the old kernel accumulated both `(a,b)` and `(b,a)` and averaged the
-    // completed matrix. Computing the average row weight up front is the same
-    // linear operation and halves the off-diagonal Gram work.
+    // Only the symmetric part of each Fisher block contributes to the Hessian, so the row weights
+    // of `(a,b)` and `(b,a)` are averaged first, which halves the off-diagonal work.
     //
-    // Finiteness is validated up front in a cheap `O(n · M²)` parallel scan so
-    // the weighted-Gram kernels receive their documented finite-weight input
-    // and errors retain the offending `(row, a, b)` index.
+    // Finiteness is checked first in a parallel scan of `O(n · M²)`: the kernels need finite
+    // weights, and an error names the offending `(row, a, b)`.
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
     let nonfinite = (0..n)
         .into_par_iter()

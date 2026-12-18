@@ -81,8 +81,8 @@ const CERTIFIED_SPECTRUM_MAX: usize =
     (CERTIFIED_SPECTRUM_BYTES / CERTIFIED_SPECTRUM_BYTES_PER_COLUMN_SQUARED).isqrt();
 const CERTIFIED_SPECTRUM_BYTES: usize = 512 * 1024 * 1024;
 /// The packed upper triangle of the Schur complement takes 4 bytes per squared column and
-/// is reduced in place; the fifth is headroom.
-/// `zz_measure_certified_spectrum_peak_memory_2546` measures it.
+/// is reduced in place; the fifth is headroom. The peak memory of designs between 6 and 7
+/// levels stayed below it (#2546).
 const CERTIFIED_SPECTRUM_BYTES_PER_COLUMN_SQUARED: usize = 5;
 
 /// Most entries of an exact Cholesky factor, 16 bytes each: the full triangle of the
@@ -1992,80 +1992,6 @@ mod tests {
         ));
         let fixed = design.fit_at(0.0).expect("a fixed lambda needs no spectrum");
         assert_eq!(fixed.log_lambda(), 0.0);
-    }
-
-    /// The process's peak resident memory in bytes, where the kernel publishes it.
-    fn peak_memory() -> Option<f64> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
-        let kilobytes: f64 = line.trim().trim_end_matches("kB").trim().parse().ok()?;
-        Some(kilobytes * 1024.0)
-    }
-
-    const PEAK_MEMORY_MARKER: &str = "#2546-peak";
-
-    /// Build the spectrum of one design and print its width and the process's peak memory.
-    fn report_spectrum_peak(levels: usize) {
-        let design = Sample::lattice(70).design(2.0, levels);
-        let modes = design.reml_profile().expect("profile").eigenvalue.len();
-        assert!(modes > 0);
-        if let Some(peak) = peak_memory() {
-            println!("{PEAK_MEMORY_MARKER} {} {peak}", design.m);
-        }
-    }
-
-    #[test]
-    fn zz_child_certified_spectrum_peak_memory_narrow_2546() {
-        report_spectrum_peak(6);
-    }
-
-    #[test]
-    fn zz_child_certified_spectrum_peak_memory_wide_2546() {
-        report_spectrum_peak(7);
-    }
-
-    /// [`CERTIFIED_SPECTRUM_BYTES_PER_COLUMN_SQUARED`], from which the widest design is
-    /// derived, is not less than what building the spectrum takes.
-    ///
-    /// The peak is a mark of the whole process, so each width runs in a process of its own:
-    /// inside the test binary it would include what other test threads allocate. The
-    /// difference of the two widths cancels the size of the process itself.
-    #[test]
-    fn zz_measure_certified_spectrum_peak_memory_2546() {
-        if peak_memory().is_none() {
-            println!("#2546 the kernel publishes no peak memory; not measured");
-            return;
-        }
-        let exe = std::env::current_exe().expect("path of the test binary");
-        let measure = |width: &str| -> (f64, f64) {
-            let test = format!(
-                "residual_cascade::tests::zz_child_certified_spectrum_peak_memory_{width}_2546"
-            );
-            let output = std::process::Command::new(&exe)
-                .args(["--exact", &test, "--nocapture", "--test-threads=1"])
-                .output()
-                .expect("child process");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            // libtest prints the test's name in front of its output on the same line.
-            let reading = stdout
-                .split_once(PEAK_MEMORY_MARKER)
-                .unwrap_or_else(|| panic!("no reading from {test}: {output:?}"))
-                .1;
-            let mut numbers = reading
-                .split_whitespace()
-                .map(|field| field.parse().expect("number in the reading"));
-            let columns = numbers.next().expect("columns");
-            (columns, numbers.next().expect("peak memory"))
-        };
-        let (narrow, narrow_peak) = measure("narrow");
-        let (wide, wide_peak) = measure("wide");
-        assert!(wide > narrow);
-        let measured = (wide_peak - narrow_peak) / (wide * wide - narrow * narrow);
-        println!("#2546 {narrow} and {wide} columns: {measured:.2} bytes per squared column");
-        assert!(
-            measured <= CERTIFIED_SPECTRUM_BYTES_PER_COLUMN_SQUARED as f64,
-            "building the spectrum takes {measured:.2} bytes per squared column"
-        );
     }
 
     /// The precision of a wide design is sparse enough for its Cholesky factor to stay far

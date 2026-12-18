@@ -24,19 +24,15 @@ fn stratum_run_end(
     }
 }
 
-/// The non-converged checkpoint a trust-region run leaves when it stops without a
-/// convergence claim but with the iterate it stopped at: its budget ran out, or its
-/// region (or cubic regularisation) reached the reject floor with no accepted step.
+/// The non-converged checkpoint a trust-region run leaves when it stops without a convergence
+/// claim: its budget ran out, or its region (or cubic regularisation) reached the reject floor with
+/// no accepted step.
 ///
-/// The run measured that iterate, and it is resumable work: the checkpoint slot
-/// retains it and the terminal certificate judges it from a fresh evaluation. A stop
-/// is never a failure that discards what the run measured (#2953: a dense ARC run
-/// whose regularisation saturated next to the prior mode, 7e4 below the point the fit
-/// then returned, used to end in `RemlOptimizationFailed` and lose its iterate). When
-/// the cost-stall guard saw a feasible iterate below the last one, that iterate is the
-/// checkpoint instead, so a degenerate box corner the trajectory wandered to does not
-/// over-shrink a supported penalty direction (#1371). Either way it is non-converged,
-/// so only the certify/reseed ladder can mint it (#1476).
+/// The run measured that iterate, so a stop never discards it (#2953): the checkpoint slot retains
+/// it and the terminal certificate judges it from a fresh evaluation. When the cost-stall guard saw
+/// a feasible iterate below the last one, that one is the checkpoint, so a degenerate box corner
+/// the trajectory wandered to doesn't over-shrink a supported penalty direction (#1371). Only the
+/// certify/reseed ladder can mint it (#1476).
 fn stopped_run_checkpoint(
     context: &str,
     stop: &str,
@@ -327,67 +323,6 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// Require a continuation arrival to certify the literal outer seed itself.
-///
-/// Only a state whose rho is bit-identical to the bounded literal seed and
-/// whose real-objective value is finite may authorize the outer solver to
-/// start.
-pub(crate) fn reactive_arrival_postcondition(
-    state: &crate::estimate::reml::continuation::ContinuationState,
-    literal_seed: &Array1<f64>,
-) -> Result<(), String> {
-    let at_literal_seed = state.last_rho.len() == literal_seed.len()
-        && state
-            .last_rho
-            .iter()
-            .zip(literal_seed.iter())
-            .all(|(actual, expected)| actual.to_bits() == expected.to_bits());
-    if !at_literal_seed {
-        return Err(format!(
-            "reactive domain entry refused: continuation reported arrival at rho {:?}, not the literal seed {:?}",
-            state.last_rho, literal_seed
-        ));
-    }
-    if !state.last_eval.cost.is_finite() {
-        return Err(format!(
-            "reactive domain entry refused: continuation arrival at the literal seed retained non-finite evidence {}",
-            state.last_eval.cost
-        ));
-    }
-    Ok(())
-}
-
-/// A transferred dense outer Hessian is eligible as a BFGS seed only when the
-/// current objective itself declares analytic second-order geometry. Shape and
-/// finiteness are necessary but cannot establish provenance (#2253).
-pub(crate) fn eligible_transferred_outer_hessian<'a>(
-    hessian: Option<&'a Array2<f64>>,
-    declared: DeclaredHessianForm,
-    n_params: usize,
-) -> Option<&'a Array2<f64>> {
-    if !declared.is_analytic() {
-        return None;
-    }
-    hessian.filter(|h| {
-        h.nrows() == n_params && h.ncols() == n_params && h.iter().all(|v| v.is_finite())
-    })
-}
-
-/// The continuation's exact start curvature, only at the start it was measured
-/// at and only in this layout's dimension; see [`OuterConfig::initial_curvature`].
-pub(crate) fn bound_initial_curvature<'a>(
-    bound: Option<&'a BoundOuterCurvature>,
-    start: &Array1<f64>,
-    n_params: usize,
-) -> Option<&'a Array2<f64>> {
-    bound
-        .filter(|bound| outer_theta_bitwise_eq(&bound.theta, start))
-        .map(|bound| &bound.hessian)
-        .filter(|h| {
-            h.nrows() == n_params && h.ncols() == n_params && h.iter().all(|v| v.is_finite())
-        })
-}
-
 /// The solver's claimed stop, once it has cleared the analytic outer certificate.
 ///
 /// Keeping the winner slot typed this way prevents a solver status bit from
@@ -549,11 +484,6 @@ pub(crate) fn run_outer_with_plan(
     // Consumed once, after the search, for a single retry seeded off the saddle
     // ridge so the outer search descends to the true PSD minimum.
     let mut saddle_escape_reseed_point: Option<Array1<f64>> = None;
-    // A reactive domain-entry path is created only after the objective's exact
-    // start cost is non-finite. An already-feasible start therefore stays on
-    // the zero-heavy-entry path.
-    let reactive_domain_scalar_contract = obj.reactive_domain_scalar_contract()?;
-    let reactive_domain_entry_available = reactive_domain_scalar_contract.is_some();
     // Sole owner of every start refusal. Objective failures enter this ledger
     // while their `ObjectiveEvalError` still carries the originating typed
     // `EstimationError`; there is no parallel prose ledger to reconcile later.
@@ -573,8 +503,6 @@ pub(crate) fn run_outer_with_plan(
             "[OUTER] {context}: entering the outer search from the single derived start on \
              {the_plan}"
         );
-        // Domain entry is a property of this literal start.
-        let mut continuation_path: Option<crate::continuation_path::ContinuationPath> = None;
         obj.reset();
         if let Some(observer) =
             crate::estimate::outer_eval_capture::take_outer_seed_observer(cap.psi_dim)
@@ -618,22 +546,12 @@ pub(crate) fn run_outer_with_plan(
             obj.reset();
         }
         install_matching_initial_inner_seed(obj, config, seed, context)?;
-        // Zero-iteration acceptance, decided HERE rather than in the objective.
-        //
-        // Whether a start is already stationary is the outer certificate's
-        // question, judged on the same ladder that minted the prior fit, not
-        // the objective's.
-        //
-        // #2363/#3312: a fit resumed from a prior fit's terminal certificate is
-        // at a point that certificate already accepted for this criterion.
-        // Searching on from it re-derives a point it was handed and lands
-        // somewhere else, so a warm cache would change WHERE the fit landed.
-        //
-        // The branch CERTIFIES what it claims through
-        // `CertifiedOuterCandidate::from_solver_claim` and, when that fails,
-        // runs the ordinary search from the same start, so an over-eager
-        // claim costs nothing; and it fires only for a rho a previous outer
-        // run already certified as terminal.
+        // Whether a start is already stationary is the certificate's question, not the objective's.
+        // A fit resumed from a prior fit's terminal certificate is at a point that was accepted for
+        // this criterion, and searching on from it would let a warm cache change where the fit
+        // lands (#2363,
+        // #3312). The claim goes through `CertifiedOuterCandidate::from_solver_claim`; when that fails, the
+        // ordinary search runs from the same start.
         if let Some(seed_cost) = claim_prior_terminal_certificate(
             obj,
             config,
@@ -657,207 +575,6 @@ pub(crate) fn run_outer_with_plan(
                     );
                     obj.reset();
                     install_matching_initial_inner_seed(obj, config, seed, context)?;
-                }
-            }
-        }
-        // Typed, reactive domain entry. The literal seed is always evaluated
-        // first on the real objective. A finite value keeps the converged probe
-        // handoff and pays no continuation work. Only an undefined criterion
-        // activates the certified heavy-smoothing path; a hard evaluation error
-        // remains a seed refusal and is never converted into a pseudo-value.
-        let mut reactive_domain_entry_requested = false;
-        if reactive_domain_entry_available {
-            match obj.eval_cost(seed) {
-                Ok(cost) if cost.is_finite() => {
-                    log::trace!(
-                        "[OUTER] {context}: exact seed {seed_idx} is inside the objective domain; \
-                         reactive continuation entry not needed"
-                    );
-                }
-                Ok(_) => {
-                    reactive_domain_entry_requested = true;
-                    log::debug!(
-                        "[OUTER] {context}: exact seed {seed_idx} has undefined criterion; \
-                         entering through certified heavy-smoothing continuation"
-                    );
-                    // The failed cold probe may have left objective-owned
-                    // trial state. Re-enter from the pristine baseline;
-                    // successful path evaluations establish a fresh
-                    // exact-seed handoff.
-                    obj.reset();
-                    continuation_path = Some(
-                        crate::continuation_path::ContinuationPath::heavy_entry_for_rho(
-                            seed.clone(),
-                            bounds_template.1.clone(),
-                            reactive_domain_scalar_contract
-                                .clone()
-                                .expect("reactive scalar contract checked above"),
-                        )?,
-                    );
-                }
-                Err(err) => {
-                    log::debug!(
-                        "[OUTER] {context}: rejecting seed {seed_idx}: reactive domain-entry \
-                         seed probe failed before continuation: {err}"
-                    );
-                    seed_rejections.push(SeedRejection::from_estimation_error(
-                        seed_idx,
-                        "domain-entry",
-                        &err,
-                    ));
-                    break 'seed_attempt;
-                }
-            }
-        }
-        // Reactive domain entry (SAE-manifold dense K>=2 joint fit): DRIVE the
-        // coupled `ContinuationPath` homotopy explicitly. Each step installs
-        // the objective-owned scalar state and evaluates its matching log-ρ
-        // waypoint exactly once inside a full-state transaction. The committed
-        // term/rho/loss and beta hint warm the next waypoint; arrival hands the
-        // exact target state to the normal solver. A failed attempted waypoint refines the step from the last
-        // successful state; representability exhaustion becomes a typed domain
-        // refusal rather than a false arrival.
-        //
-        // The heavy-smoothing walk warms the cold inner solve after the literal
-        // `eval_cost` demonstrated that its Laplace evidence is undefined (the
-        // K>=2 routing-collapse failure Object 1 exists to repair).
-        let mut continuation_arrived = continuation_path.is_none();
-        let mut continuation_arrival_refusal: Option<String> = None;
-        if continuation_path.is_some() {
-            {
-                let path = continuation_path
-                    .as_mut()
-                    .expect("reactive continuation path checked above");
-                let walk_start = std::time::Instant::now();
-                // Only the first path call is cold. After it commits, the path
-                // and objective own the complete accepted state transactionally.
-                let cold_entry_beta: Array1<f64> = Array1::zeros(0);
-                let mut legs_descended = 0usize;
-                // The path controls its own progress from solver evidence. It
-                // can only report arrival after a successful exact-target leg;
-                // inability to refine a failed leg is returned as a typed
-                // refusal, so this loop needs no unrelated iteration ceiling.
-                loop {
-                    let step = match path.step(obj, &cold_entry_beta) {
-                        Ok(step) => step,
-                        Err(err) => {
-                            continuation_arrival_refusal = Some(format!(
-                                "reactive domain entry refused before exact-target arrival: {err}"
-                            ));
-                            break;
-                        }
-                    };
-                    match step {
-                        crate::continuation_path::ContinuationStep::Entered { state } => {
-                            if !state.last_eval.cost.is_finite() {
-                                continuation_arrival_refusal = Some(format!(
-                                    "reactive domain entry committed a non-finite entry-waypoint cost {}",
-                                    state.last_eval.cost
-                                ));
-                                break;
-                            }
-                            legs_descended += 1;
-                        }
-                        crate::continuation_path::ContinuationStep::Descended { s, state } => {
-                            if !state.last_eval.cost.is_finite() {
-                                continuation_arrival_refusal = Some(format!(
-                                    "reactive domain entry committed a non-finite waypoint cost {} at s={s}",
-                                    state.last_eval.cost
-                                ));
-                                break;
-                            }
-                            if !(s.is_finite() && s > 0.0) {
-                                continuation_arrival_refusal = Some(format!(
-                                    "reactive domain entry reported an invalid descended waypoint s={s}"
-                                ));
-                                break;
-                            }
-                            legs_descended += 1;
-                        }
-                        crate::continuation_path::ContinuationStep::Arrived { state } => {
-                            // Leave the objective in the path-warmed state.
-                            // The exact-value verification below owns the
-                            // full-state handoff; replacing it with a copied
-                            // coefficient-only seed here would discard it.
-                            legs_descended += 1;
-                            let scalar_at_target = path.current_scalar_targets().bitwise_eq(
-                                reactive_domain_scalar_contract
-                                    .as_ref()
-                                    .expect("reactive scalar contract checked above")
-                                    .target(),
-                            );
-                            if !scalar_at_target {
-                                continuation_arrival_refusal = Some(
-                                    "reactive domain entry reported arrival away from the literal scalar target"
-                                        .to_string(),
-                                );
-                            } else {
-                                match reactive_arrival_postcondition(&state, seed) {
-                                    Ok(()) => continuation_arrived = true,
-                                    Err(reason) => continuation_arrival_refusal = Some(reason),
-                                }
-                            }
-                            break;
-                        }
-                        crate::continuation_path::ContinuationStep::Refined { s, reason } => {
-                            use crate::continuation_path::RefinementReason;
-                            // The accepted waypoint remains unchanged while the
-                            // next attempted distance is refined. Consume the
-                            // reason for diagnostics, then continue.
-                            let RefinementReason::WaypointStruggled(failure) = reason;
-                            log::debug!(
-                                "[OUTER] {context}: continuation seed {seed_idx} coupled \
-                                 waypoint struggled below accepted s={s:.4} ({}); refining the \
-                                 next attempted distance",
-                                failure.message(),
-                            );
-                        }
-                    }
-                }
-                log::debug!(
-                    "[OUTER] {context}: continuation-path walk seed {seed_idx} legs={legs_descended} \
-                     arrived={continuation_arrived} accepted_s={:.4} elapsed={:.3}s",
-                    path.s(),
-                    walk_start.elapsed().as_secs_f64(),
-                );
-            }
-        }
-        if reactive_domain_entry_requested {
-            if !continuation_arrived {
-                let msg = continuation_arrival_refusal.take().unwrap_or_else(|| {
-                    "reactive domain entry refused before a solved exact-target waypoint"
-                        .to_string()
-                });
-                log::debug!("[OUTER] {context}: rejecting seed {seed_idx}: {msg}");
-                seed_rejections.push(SeedRejection::from_message(seed_idx, "domain-entry", msg));
-                break 'seed_attempt;
-            }
-            // Independently re-evaluate the literal target and require a finite
-            // exact criterion before any optimizer can start.
-            match obj.eval_cost(seed) {
-                Ok(cost) if cost.is_finite() => {
-                    log::debug!(
-                        "[OUTER] {context}: reactive continuation seed {seed_idx} arrived with \
-                         finite exact criterion {cost:.6e}"
-                    );
-                }
-                Ok(_) => {
-                    let msg = "reactive domain entry refused: exact seed criterion remained \
-                               non-finite after certified continuation arrival"
-                        .to_string();
-                    log::debug!("[OUTER] {context}: rejecting seed {seed_idx}: {msg}");
-                    seed_rejections.push(SeedRejection::from_message(
-                        seed_idx,
-                        "domain-entry",
-                        msg,
-                    ));
-                    break 'seed_attempt;
-                }
-                Err(err) => {
-                    return Err(EstimationError::fatal_outer_evaluation(
-                        "reactive continuation target verification",
-                        err,
-                    ));
                 }
             }
         }
@@ -1035,36 +752,18 @@ pub(crate) fn run_outer_with_plan(
                         .with_gradient_tolerance(grad_tol)
                         .with_max_iterations(max_iter)
                         .with_initial_sample(seed.clone(), initial_op_sample)
-                        // Stop the search on the test that will judge it.
+                        // The search stops on the test that judges it (#2817). The certificate
+                        // accepts a point whose Newton decrement `½gᵀH⁻¹g` is below the criterion's
+                        // statistical resolution `τ_stat = 1/(2n)`. An absolute bound on the
+                        // projected gradient is far stricter on a flat REML valley, and no search
+                        // could stop itself there.
                         //
-                        // The certificate accepts a point when the Newton
-                        // decrement ½gᵀH⁻¹g at it is below the criterion's
-                        // statistical resolution `τ_stat = 1/(2n)` — the
-                        // curvature-resolvability rung, which is what mgcv
-                        // means by convergence and which the certificate
-                        // computes for itself at the end. The solver was
-                        // driven instead to an absolute projected-gradient
-                        // band, which on a flat REML valley is a far stricter
-                        // and unrelated standard: measured on a gaussian
-                        // n=50 000, p=93, K=11 fit, the band was 7.451e-4
-                        // while the certificate accepted 2.173e-2 — 29× wider
-                        // — so no seed could ever stop itself. All six runs
-                        // (three seeds, then the whole sweep again through the
-                        // budget-exhaustion retry) burned their 200-iteration
-                        // budget, 1200 outer evaluations, for a last-100
-                        // improvement of 4e-4 in a criterion of 5.3e4 (#2817).
-                        //
-                        // opt's Steihaug–Toint subsolve already computes the
-                        // decrement: on an interior step its predicted decrease
-                        // IS ½gᵀH⁻¹g. Handing it the certificate's tolerance
-                        // makes the stopping rule and the acceptance rule one
-                        // standard. opt takes ONE number for the run, so the
-                        // stop decides at the criterion's resolution at the
-                        // seed's value (`outer_resolution` of its band, #3286):
-                        // `τ_stat` less that band, or on a route that declares
-                        // no size, which has no statistical slack, the band
-                        // itself. Passing the bare `τ_stat` handed such a route
-                        // 0, which opt reads as "no decrement stop".
+                        // On an interior step the predicted decrease of opt's Steihaug–Toint
+                        // subsolve is `½gᵀH⁻¹g`. opt takes one number for the run, so it gets the
+                        // criterion's resolution at the seed's value (`outer_resolution` of its
+                        // band, #3286): `τ_stat` less that band, or the band itself on a route that
+                        // declares no size. The bare `τ_stat` would be 0 there, which opt reads as
+                        // "no decrement stop".
                         .with_model_decrement_tolerance(super::decrement_bands::outer_resolution(
                             super::run::outer_criterion_resolution(config),
                             super::decrement_bands::outer_value_band(
@@ -1084,12 +783,6 @@ pub(crate) fn run_outer_with_plan(
                         accepted_steps: Arc::clone(&accepted_steps),
                         census: Some(Arc::clone(&census)),
                     });
-                    if let Some(r) = sanitized_operator_trust_restart_radius(
-                        config.operator_initial_trust_radius,
-                    ) {
-                        solver = solver.with_initial_trust_radius(r);
-                    }
-
                     let mf_start = std::time::Instant::now();
                     let report = solver.run_report();
                     let mf_elapsed = mf_start.elapsed().as_secs_f64();
@@ -1112,20 +805,11 @@ pub(crate) fn run_outer_with_plan(
                     // Translate the structured report into an `OuterResult`.
                     // `operator_stop_reason` wiring (read by the gam-side
                     // retry orchestrator in `run_outer_with_plan`) maps
-                    // directly from `OptimizationStatus`. opt 0.4.1
-                    // populates `final_trust_radius` so the
-                    // `operator_trust_radius` warm-start hook now works
-                    // for matrix-free retries: the budget-bumped retry
-                    // resumes from the geometry the previous attempt
-                    // already learned instead of redoing the trust-radius
-                    // adaptation from the configured initial radius.
+                    // directly from `OptimizationStatus`.
                     let outcome = match report.status {
                         OptimizationStatus::Converged
                         | OptimizationStatus::NumericallyConverged => {
-                            let mut result =
-                                solution_into_outer_result(report.solution, true, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, true, *the_plan))
                         }
                         OptimizationStatus::MaxIterations => {
                             log::debug!(
@@ -1138,10 +822,7 @@ pub(crate) fn run_outer_with_plan(
                                     None => "n/a".to_string(),
                                 },
                             );
-                            let mut result =
-                                solution_into_outer_result(report.solution, false, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, false, *the_plan))
                         }
                         OptimizationStatus::TrustRegionRejectFloor => {
                             log::debug!(
@@ -1155,15 +836,13 @@ pub(crate) fn run_outer_with_plan(
                             );
                             // The guard's own best feasible iterate is not published on
                             // this route, so the stopped iterate is the checkpoint.
-                            let mut result = stopped_run_checkpoint(
+                            Ok(stopped_run_checkpoint(
                                 context,
                                 "matrix-free TR reject-floor",
                                 report.solution,
                                 None,
                                 *the_plan,
-                            );
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            ))
                         }
                         // opt 0.5.13 native cost-stall exits: `CostStallConverged`
                         // means the cost flatlined AND the bound-projected
@@ -1177,10 +856,7 @@ pub(crate) fn run_outer_with_plan(
                         // (estimate/optimizer.rs) can still upgrade a
                         // score-relative near-stationary floor.
                         OptimizationStatus::CostStallConverged => {
-                            let mut result =
-                                solution_into_outer_result(report.solution, true, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, true, *the_plan))
                         }
                         OptimizationStatus::CostStallFloor => {
                             log::debug!(
@@ -1189,10 +865,7 @@ pub(crate) fn run_outer_with_plan(
                                 report.solution.final_value,
                                 report.solution.final_gradient_norm.unwrap_or(f64::NAN),
                             );
-                            let mut result =
-                                solution_into_outer_result(report.solution, false, *the_plan);
-                            result.operator_trust_radius = final_radius;
-                            Ok(result)
+                            Ok(solution_into_outer_result(report.solution, false, *the_plan))
                         }
                         // `opt` reports an objective failure without its
                         // message, so the bridge's stop slot is what tells the
@@ -1211,7 +884,6 @@ pub(crate) fn run_outer_with_plan(
                                     result.origin =
                                         OuterResultOrigin::OperatorUnprogressingStallCheckpoint;
                                     result.domain_wall_refusals = exit.wall_refusals;
-                                    result.operator_trust_radius = final_radius;
                                     Ok(result)
                                 }
                                 None => Err(EstimationError::fatal_outer_evaluation(
@@ -1329,20 +1001,9 @@ pub(crate) fn run_outer_with_plan(
                         last_value_grad_rho: None,
                         cost_stall: Some(cost_stall_guard),
                         cost_stall_bounds: Some((lo.clone(), hi.clone())),
-                        // #2817 — the search stops on the test that judges it.
-                        // The certificate accepts a point whose Newton
-                        // decrement ½gᵀH⁻¹g is at or below the criterion's
-                        // statistical resolution `τ_stat = 1/(2n)`; the dense ARC
-                        // route was driven instead to an absolute
-                        // projected-gradient band, which on a flat REML valley
-                        // is a far stricter and unrelated standard, so no seed
-                        // could stop itself and every fit ran to its iteration
-                        // cap. Handing the bridge the same resolution the
-                        // certificate uses makes the stopping rule and the
-                        // acceptance rule one standard. The matrix-free route
-                        // already does this through opt's own decrement rung
-                        // (`with_model_decrement_tolerance` above); this is the
-                        // dense route's half of the same repair.
+                        // The dense route's half of the rule above
+                        // (`with_model_decrement_tolerance`): the bridge stops at the resolution
+                        // the certificate accepts a Newton decrement at (#2817).
                         curvature_stationary_resolution: Some(criterion_resolution),
                         accepted_trials: AcceptedTrialGate::new(Arc::clone(&accepted_steps)),
                         // #2954 — and on the rung it judges on. Where the route
@@ -1425,19 +1086,12 @@ pub(crate) fn run_outer_with_plan(
                                     .describe()
                                     .unwrap_or_else(|| "no step observed".to_string()),
                             );
-                            // Budget exhaustion (#1371): the optimizer hands back
-                            // its LAST iterate, which on a flat REML valley can be
-                            // a degenerate box corner the trajectory wandered to
-                            // on an indefinite ρ-Hessian step — e.g. `ρ_nullspace
-                            // → +∞` on a `bs="ps"` double-penalty smooth, which
-                            // shrinks the null-space ridge `Z Zᵀ` so hard that a
-                            // genuine, strongly-supported linear trend is
-                            // annihilated and the fit collapses to a flat constant
-                            // (edf_total→1). The cost-stall guard tracked the best
-                            // FEASIBLE iterate the trajectory actually evaluated
-                            // and published it to `cost_stall_exit`; never return
-                            // an iterate whose REML objective is worse than one the
-                            // optimizer already passed through (#1355).
+                            // Budget exhaustion (#1371): the last iterate can be a degenerate box
+                            // corner that an indefinite Hessian step led to, such as
+                            // `ρ_nullspace → +∞` on a double-penalty smooth, which shrinks a
+                            // supported linear trend to nothing. The cost-stall guard published the
+                            // best feasible iterate the trajectory evaluated, and none with a worse
+                            // objective is returned (#1355).
                             let best_exit =
                                 cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
                             // The best-feasible-iterate substitution produces this
@@ -1551,19 +1205,14 @@ pub(crate) fn run_outer_with_plan(
                         Err(ArcError::ObjectiveFailed { message })
                             if message == ARC_CURVATURE_STATIONARY_SENTINEL =>
                         {
-                            // #2817 — the bridge stopped ARC at a point its own
-                            // terminal certificate accepts: PSD reduced Hessian,
-                            // and a Newton decrement at or below the criterion's
-                            // resolution, or (#1082) a strict-saddle incumbent
-                            // inside the solver band whose negative curvature the
-                            // criterion contradicts. Unlike the infeasible-stall
-                            // sentinel above, the bridge held a synchronized analytic
-                            // Hessian AT this point and evaluated the
-                            // certificate's rung on it, so the rebuilt result is
-                            // reported converged. The mandatory final analytic
-                            // certificate still re-derives its verdict from a
-                            // fresh evaluation, so nothing here exempts the
-                            // point from being judged.
+                            // The bridge stopped ARC at a point its own certificate accepts
+                            // (#2817): positive semidefinite reduced Hessian and a Newton decrement
+                            // within the criterion's resolution, or a strict-saddle incumbent
+                            // inside the solver band whose negative curvature the criterion
+                            // contradicts (#1082). It held the analytic Hessian at this point,
+                            // unlike the infeasible-stall sentinel above, so the result is reported
+                            // converged. The final certificate still judges the point from a fresh
+                            // evaluation.
                             let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
                             match exit {
                                 Some(exit) => {
@@ -1781,110 +1430,18 @@ pub(crate) fn run_outer_with_plan(
                         // gate claim convergence while a different interior
                         // coordinate still has measurable descent (#2524).
                         .without_relative_stall();
-                    // First-step scaling. `opt::Bfgs` begins with an
-                    // UNSCALED identity inverse-Hessian (`B_inv = I`) on iter 0:
-                    // the search direction is the raw `d = -g`, so the unit
-                    // line-search step (`α = 1`) is `-g` in ρ-space. The
-                    // optimizer's Barzilai-Borwein self-scaling (`γ = sᵀy/yᵀy`)
-                    // only fires AFTER the first line search completes. When a
-                    // seed's residual gradient has a large component along a
-                    // weakly-curved (heavily penalized) log-lambda direction, the
-                    // raw `-g` step overshoots and the StrongWolfe search has to
-                    // bracket/zoom; in the SAE manifold objective each bracketing
-                    // probe is a full inner joint-Newton re-solve. K=1 circle
-                    // fits hit this especially hard because the saturated single
-                    // assignment gate leaves the outer objective nearly flat in
-                    // one direction but still returns a large scale gradient at
-                    // the seed.
-                    //
-                    // Seed the iter-0 metric with the one-point magnitude estimate
-                    // the `InitialMetric::Scalar` API is designed for ("a previous
-                    // run's gradient norm"): `H₀⁻¹ = (1/‖g₀‖)·I` makes the first
-                    // direction `d = -g₀/‖g₀‖` a unit-ℓ²-norm ρ step — bounded,
-                    // still exactly steepest-descent (so still a descent
-                    // direction), and almost always Wolfe-acceptable at `α = 1`.
-                    // This changes only the LINE-SEARCH PATH, never the accepted
-                    // optimum: BFGS converges to the same stationary point
-                    // `∇_ρ V(ρ*) = 0` under any symmetric-positive-definite initial
-                    // metric, and the gradient/KKT convergence tests are unchanged.
-                    // This scalar normalization is safe for every finite seed:
-                    // it changes only the line-search path, not the stationary
-                    // point. Dense transferred curvature stays gated on true warm
-                    // starts, because it is local to the parent fit. Every
-                    // warm-start mechanism pins `initial_rho`, so seed identity
-                    // is the complete authority for transferred curvature. The
-                    // scalar scale is clamped
-                    // to the same `[1e-3, 1e3]` band the optimizer applies to its
-                    // own BB estimate so a pathological seed gradient cannot
-                    // produce a degenerate metric.
-                    let is_warm_seed = config
-                        .initial_rho
-                        .as_ref()
-                        .is_some_and(|initial| outer_theta_bitwise_eq(initial, &stratum_start));
-                    let mut installed_initial_metric = false;
-                    if is_warm_seed {
-                        // Prefer the outer curvature transferred from the
-                        // sampled pilot: its inverse makes the first outer
-                        // direction the quasi-Newton step `d = -H⁻¹g₀` rather
-                        // than the unscaled `-g₀`. Only an exact SPD Hessian
-                        // can seed the metric; an indefinite or singular one is
-                        // rejected without perturbing it and the scalar metric
-                        // is selected. Either way the converged optimum is
-                        // unchanged: BFGS reaches ∇V=0 under any SPD initial
-                        // metric, and the gradient/KKT tests are identical.
-                        let dense_metric = eligible_transferred_outer_hessian(
-                            config.warm_start_outer_hessian.as_ref(),
-                            cap.hessian,
-                            layout.n_params,
-                        )
-                            .or_else(|| {
-                                bound_initial_curvature(
-                                    config.initial_curvature.as_ref(),
-                                    &stratum_start,
-                                    layout.n_params,
-                                )
-                            })
-                            .and_then(|h| {
-                                // A BFGS metric is the symmetric part of the
-                                // transferred ρ-Hessian (Clairaut): its two
-                                // triangles may come from different derivative
-                                // formulas, so the metric is symmetrized here
-                                // and certified as mirrored (#4350).
-                                let mut metric = h.clone();
-                                gam_linalg::matrix::symmetrize_in_place(&mut metric);
-                                match gam_linalg::utils::certified_spd_inverse(
-                                    &metric,
-                                    gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-                                    "transferred outer-Hessian BFGS metric",
-                                ) {
-                                    Ok(inverse) => Some(inverse.into_inverse()),
-                                    Err(error) => {
-                                        log::debug!(
-                                            "[OUTER] {context}: rejected transferred BFGS metric: {error}"
-                                        );
-                                        None
-                                    }
-                                }
-                            });
-                        if let Some(h_inv) = dense_metric {
-                            log::debug!(
-                                "[OUTER] {context}: warm-start BFGS metric = transferred \
-                                 H(θ̂)⁻¹ (dim={}); quasi-Newton first step",
-                                layout.n_params,
-                            );
-                            optimizer = optimizer
-                                .with_initial_metric(InitialMetric::DenseInverseHessian(h_inv));
-                            installed_initial_metric = true;
-                        }
-                    }
-                    if !installed_initial_metric {
-                        let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
-                        // `H_0^{-1} = I/‖g₀‖` makes the first trial step unit length in
-                        // ρ; a norm with no finite positive reciprocal keeps opt's default.
-                        let scale = 1.0 / g0_norm;
-                        if scale.is_finite() && scale > 0.0 {
-                            optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
-                        }
+                    // First-step scaling. `opt::Bfgs` begins with `B_inv = I`, so the
+                    // first direction is the raw `-g` and its unit step overshoots
+                    // along a weakly curved (heavily penalized) log-λ direction; the
+                    // Barzilai-Borwein scaling fires only after the first line
+                    // search. `H₀⁻¹ = I/‖g₀‖` is still steepest descent and makes the
+                    // first trial step unit length in ρ. It changes the path of the
+                    // line search, never the stationary point. A norm with no finite
+                    // positive reciprocal keeps opt's default.
+                    let g0_norm = stratum_eval.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+                    let scale = 1.0 / g0_norm;
+                    if scale.is_finite() && scale > 0.0 {
+                        optimizer = optimizer.with_initial_metric(InitialMetric::Scalar(scale));
                     }
                     // The observer is installed UNCONDITIONALLY on this route
                     // (#2613). It used to be gated on `inner_progress`, the
@@ -2070,19 +1627,12 @@ pub(crate) fn run_outer_with_plan(
                                 .as_ref()
                                 .is_none_or(|g| g.iter().all(|v| v.is_finite()))
                         {
-                            // Carry the line search's own verdict (#2465).
-                            //
-                            // This arm turns a line-search failure with a
-                            // finite last iterate into `Ok(non-converged)`,
-                            // which is right -- the iterate is usable as a
-                            // checkpoint -- but it means the caller NEVER
-                            // sees the `Err` that holds `failure_reason` and
-                            // `max_attempts`. Downstream the certificate
-                            // could say only `termination=line_search_failed`,
-                            // and `StepSizeTooSmall` (the direction descended
-                            // but nothing improved the objective) and
-                            // `MaxAttempts` (the bracket never closed) are
-                            // different defects with different repairs.
+                            // A line search that fails with a finite last iterate leaves a usable
+                            // checkpoint, but the caller then never sees the `Err` with
+                            // `failure_reason` and `max_attempts`. They travel along, because
+                            // `StepSizeTooSmall` (nothing along the direction improved the
+                            // objective) and `MaxAttempts` (the bracket never closed) are different
+                            // defects (#2465).
                             let wall_refusals = published_wall_refusals(
                                 &cost_stall_exit,
                                 &last_solution.final_point,
@@ -2108,20 +1658,11 @@ pub(crate) fn run_outer_with_plan(
                     Err(BfgsError::ObjectiveFailed { message })
                         if message == COST_STALL_CONVERGED_SENTINEL =>
                     {
-                        // The bridge's cost-stall guard halted BFGS because
-                        // the REML score stopped decreasing (#1089). Rebuild
-                        // the outer result from the best iterate it
-                        // published. Whether the run is CONVERGED is decided
-                        // by the guard's stationarity test and rides on
-                        // `exit.claim.converged()`: `true` only when the projected
-                        // gradient at the best iterate cleared the outer
-                        // gradient tolerance (a stationary optimum on a flat
-                        // surface); `false` for a flat-valley floor with
-                        // residual non-stationarity. A non-converged
-                        // cost-stall flows into the same non-convergence
-                        // reporting as MaxIterations / line-search-failed
-                        // (best-so-far returned, `converged = false`), not a
-                        // panic and not a silently-relabeled optimum.
+                        // The cost-stall guard halted BFGS because the criterion stopped decreasing
+                        // (#1089), and the result is rebuilt from the best iterate it published.
+                        // `exit.claim.converged()` is true only when the projected gradient there
+                        // cleared the outer tolerance. Otherwise the best iterate is reported as
+                        // non-converged, like an exhausted budget.
                         let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
                         match exit {
                             Some(exit) => {
@@ -2181,112 +1722,6 @@ pub(crate) fn run_outer_with_plan(
                     result
                 })
             }
-            Solver::Efs => {
-                match run_fixed_point_outer_solver(
-                    obj,
-                    layout,
-                    config,
-                    context,
-                    seed,
-                    *the_plan,
-                    "EFS",
-                    "fixed-point solver failed",
-                ) {
-                    Ok(result) => {
-                        started_seeds += 1;
-                        Ok(result)
-                    }
-                    Err(FixedPointOuterRunError::SeedRejected(err)) => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(FixedPointOuterRunError::IterationRejected(mut request)) => {
-                        log::debug!(
-                            "[OUTER] {context}: EFS trial refused after {} finite iteration(s) \
-                             at cost={:.6e}; continuing the exact incumbent with the \
-                             analytic-gradient fallback: {}",
-                            request.checkpoint.iterations,
-                            request.checkpoint.sample.value,
-                            request.refusal,
-                        );
-                        // The attempt's earlier seeds spent iterations too (#2817).
-                        request.checkpoint.iterations =
-                            request.checkpoint.iterations.saturating_add(spent_seed_iterations);
-                        return Ok(PlanRunOutcome::FixedPointContinuationRequested(request));
-                    }
-                    Err(FixedPointOuterRunError::ImmediateFallback(request)) => {
-                        // This seed's own evaluation asked, but the attempt's earlier
-                        // seeds already spent iterations (#2817).
-                        return Ok(PlanRunOutcome::FirstOrderFallbackRequested(
-                            request.with_spent_iterations(spent_seed_iterations),
-                        ));
-                    }
-                    Err(FixedPointOuterRunError::Failed(err)) => {
-                        started_seeds += 1;
-                        Err(err)
-                    }
-                }
-            }
-            Solver::HybridEfs => {
-                match run_fixed_point_outer_solver(
-                    obj,
-                    layout,
-                    config,
-                    context,
-                    seed,
-                    *the_plan,
-                    "HybridEFS",
-                    "hybrid EFS solver failed",
-                ) {
-                    Ok(result) => {
-                        started_seeds += 1;
-                        Ok(result)
-                    }
-                    Err(FixedPointOuterRunError::SeedRejected(err)) => {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    Err(FixedPointOuterRunError::IterationRejected(mut request)) => {
-                        log::debug!(
-                            "[OUTER] {context}: HybridEFS trial refused after {} finite \
-                             iteration(s) at cost={:.6e}; continuing the exact incumbent \
-                             with the analytic-gradient fallback: {}",
-                            request.checkpoint.iterations,
-                            request.checkpoint.sample.value,
-                            request.refusal,
-                        );
-                        // The attempt's earlier seeds spent iterations too (#2817).
-                        request.checkpoint.iterations =
-                            request.checkpoint.iterations.saturating_add(spent_seed_iterations);
-                        return Ok(PlanRunOutcome::FixedPointContinuationRequested(request));
-                    }
-                    Err(FixedPointOuterRunError::ImmediateFallback(request)) => {
-                        // This seed's own evaluation asked, but the attempt's earlier
-                        // seeds already spent iterations (#2817).
-                        return Ok(PlanRunOutcome::FirstOrderFallbackRequested(
-                            request.with_spent_iterations(spent_seed_iterations),
-                        ));
-                    }
-                    Err(FixedPointOuterRunError::Failed(err)) => {
-                        started_seeds += 1;
-                        Err(err)
-                    }
-                }
-            }
         };
 
         let seed_elapsed = t_seed_start.elapsed().as_secs_f64();
@@ -2339,34 +1774,22 @@ pub(crate) fn run_outer_with_plan(
         }
     }
 
-    // #2596, #2627 — a certified winner that an evaluated state of this attempt
-    // beats does not publish.
+    // A certified winner that an evaluated state of this attempt beats does not publish (#2596,
+    // #2627).
     //
-    // A certificate answers "is this ρ stationary?". It does not answer "is this
-    // the best ρ we found?". The two come apart on a face of the declared domain:
-    // the criterion is flat there and the box-KKT projection leaves |Pg|
-    // negligible whatever the criterion scores, so a face seed certifies in zero
-    // iterations while the interior searches that already reached far lower
-    // values end on a refused certificate or an exhausted budget. Publishing the
-    // face shipped an intercept-only fit on #2596 (110.94 over a refused 4.19),
-    // #561 seed 201 (315.15 over 230.68) and the penguins species fit (272.66
-    // over an evaluated 21.44). The warning that named each inversion published
-    // anyway.
+    // A certificate says that ρ is stationary, not that it is the best ρ found. The two come apart
+    // on a face of the domain: the criterion is flat there and the projected gradient negligible
+    // whatever the value, so a start on a face certifies at once, while interior searches that
+    // reached far lower end on a refused certificate or an exhausted budget.
     //
-    // The incumbent is the lowest checkpoint the attempt kept. Its stored value is
-    // where a search stopped, so it is re-evaluated at its own ρ before it can
-    // outrank anything. The gap is judged at the resolution the winner was
-    // certified at, [`super::run::outer_dominance_band`]: the certificate admits a
-    // remaining decrease up to the criterion's statistical resolution, plus the
-    // rounding of the two values, so a state lower by less than that is consistent
-    // with the certificate and ranks nothing (#4024). Beyond it the winner loses.
-    // The search continues once from the incumbent, with the same one-shot reseed
-    // the saddle-escape retry uses. If that does not certify, the
-    // attempt returns the typed [`PlanRunOutcome::DominatedPlateau`], and the
-    // incumbent is the resume checkpoint. When the objective refuses to
-    // re-evaluate the incumbent, its stored value, the criterion's own evaluation
-    // at that ρ, decides the gap, and no search continues from a point the
-    // objective refuses (#2953).
+    // The incumbent is the lowest checkpoint the attempt kept, evaluated again at its own ρ. The
+    // gap is judged at the resolution the winner was certified at,
+    // [`super::run::outer_dominance_band`]: the criterion's statistical resolution plus the
+    // rounding of the two values (#4024). Beyond it the winner loses, and the search continues once
+    // from the incumbent, with the one-shot reseed of the saddle escape. If that doesn't certify,
+    // the attempt returns [`PlanRunOutcome::DominatedPlateau`] and the incumbent is the resume
+    // checkpoint. When the objective refuses to evaluate the incumbent again, its stored value
+    // decides, and no search continues from there (#2953).
     let mut dominance: Option<(f64, f64)> = None;
     // Why the incumbent could not be re-evaluated at its own ρ, when it could not.
     let mut reevaluation_refusal: Option<EstimationError> = None;
@@ -2500,9 +1923,6 @@ pub(crate) fn run_outer_with_plan(
                         spent_seed_iterations,
                     ));
                 }
-                Ok(outcome) => {
-                    return Ok(with_enclosing_attempt_ledger(outcome, spent_seed_iterations));
-                }
                 Err(retry_error) => {
                     log::debug!(
                         "[OUTER] {context}: the retry from the dominating incumbent failed \
@@ -2530,31 +1950,14 @@ pub(crate) fn run_outer_with_plan(
         // Certification attaches a certificate and changes no count, so the
         // winner's total is the ledger, its own run included.
         result.iterations = spent_seed_iterations;
-        // NO mint audit here (#2359). Every candidate above was screened at
-        // order three, and the winner's order-four audit is paid EXACTLY ONCE —
-        // but it is paid by `run_outer`, not here.
+        // No mint audit here (#2359). Every way into this function comes from `run_outer`, which
+        // ends with `certify_diagnose_and_install`, the one certification at order four. That one
+        // must run last, because its evaluation installs the final objective state, which the
+        // sealed fit is bound to bit for bit. The winner leaves with its screening certificate,
+        // which is first-order evidence only.
         //
-        // The three production paths into this function
-        // (`run.rs:5034`, and the two retries at `:1962`/`:1993` below) are all
-        // reached from `run_outer_uncertified`, whose only callers are inside
-        // `run_outer` — and `run_outer` finishes with
-        // `certify_diagnose_and_install`, a `CertificationFidelity::Mint`
-        // certification that must run LAST so the certificate's own evaluation
-        // is the final objective-state installer (that is what makes the sealed
-        // terminal fit bind bitwise on a bimodal inner solve). Minting here as
-        // well spent the order-four derivative tower TWICE on every
-        // analytic-Hessian fit, and on the sampled-pilot path three times —
-        // which is exactly what #2359 exists to prevent. Measured on
-        // `optimize_three_certify_four_exactly_once_at_mint_2359`:
-        // `ValueGradientHessian` calls 2 → 1, and the last order seen is the
-        // mint's, by construction.
-        //
-        // The winner therefore leaves this function carrying its SCREENING
-        // certificate, which is first-order evidence only. That is the correct
-        // provenance: nothing downstream of here treats a plan result as minted
-        // until `run_outer` replaces the certificate with its own.
-        // The finalize evaluation re-installs the selected outer result by
-        // re-running the inner P-IRLS at θ̂.
+        // The finalize evaluation installs the selected result by running the inner P-IRLS again at
+        // θ̂.
         if config.inner_progress.is_some() {
             // Certification evaluated trial points after the search ended.
             // Clear every search-state cache before installing the selected
@@ -2681,9 +2084,6 @@ mod zz_ray_restoration_reasons_2695_tests;
 #[path = "run_plan_tests.rs"]
 mod run_plan_tests;
 
-#[cfg(test)]
-#[path = "run_fixed_point_continuation_tests.rs"]
-mod run_fixed_point_continuation_tests;
 
 #[cfg(test)]
 #[path = "run_trial_inner_nonconvergence_retreat_2943_tests.rs"]

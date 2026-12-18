@@ -26,98 +26,49 @@ use std::collections::BTreeMap;
 mod stand_in_tests;
 
 impl<'a> RemlState<'a> {
-    /// Adaptive, block-local Laplace-to-sampling fallback for the inner
-    /// marginalization loop (issue #784).
+    /// The block-local correction of the Laplace approximation (issue #784) at `rho`, integrated
+    /// once per ρ of the fit.
     ///
-    /// The unified evaluator summarizes the coefficient posterior by its Laplace
-    /// (Gaussian) moments. This method audits that summary per curvature
-    /// direction and, where the Gaussian approximation is *not* trustworthy,
-    /// replaces it with a sampling-based block marginal — keeping the cheap
-    /// Laplace summary everywhere else:
+    /// The evaluator summarizes the coefficient posterior by its Laplace moments. This audits the
+    /// summary per curvature direction and replaces it by the integrated block marginal where the
+    /// Gaussian approximation can't be trusted:
     ///
-    /// 1. Run the directional cubic non-Gaussianity diagnostic on the observed
-    ///    penalized Hessian + the third-derivative weights `solve_c_array`,
-    ///    yielding per-eigendirection standardized skewness `γ_r`.
-    /// 2. Convert `γ_r` into a block-local activation set via the auto-derived
-    ///    threshold `τ(n_eff)` (no flag). The flagged eigenvectors span the
-    ///    curvature-heavy subspace `V_b`.
-    /// 3. Importance-sample the true block marginal against the local Laplace
-    ///    Gaussian (reusing the whitening) and return the additive correction
-    ///    `Δ_b` to the marginal log-likelihood, together with its consistent
-    ///    ρ-gradient, so the outer REML/LAML stays consistent.
+    /// - The cubic diagnostic on the penalized Hessian and the third-derivative weights
+    ///   `solve_c_array` gives a standardized skewness `γ_r` per eigendirection.
+    /// - The directions above the derived threshold `τ(n_eff)` span the subspace `V_b`.
+    /// - The true block marginal is integrated against the local Laplace Gaussian. That gives the
+    ///   correction `Δ_b` to the marginal log-likelihood with its consistent ρ-gradient.
     ///
-    /// Returns `CriterionCorrection` whose `value` is added to the REML cost.
-    /// Because `Δ_b` is added to the *marginal log-likelihood* it is subtracted
-    /// from the cost, so the returned `value` is `−Δ_b` (likewise the gradient).
-    /// The gradient is laid out over the ρ coordinates and zero-extended over
-    /// external coordinates to match the unified evaluator's coordinate set in
-    /// [`Self::add_correction`].
+    /// The returned `CriterionCorrection` is added to the REML cost, so its `value` is `−Δ_b`, and
+    /// the gradient likewise. The gradient is laid out over ρ and zero-extended over external
+    /// coordinates, as [`Self::add_correction`] expects. It is zero for Gaussian-identity fits,
+    /// where Laplace is exact, and where no direction passes the threshold.
     ///
-    /// A no-op (zeros) is returned for Gaussian-identity fits (Laplace is
-    /// exact), when no direction trips the threshold, or when the importance
-    /// estimate is not trustworthy (low ESS) — in which case the plain Laplace
-    /// summary is retained rather than splicing in a noisy correction.
+    /// # The criterion must stay one function of ρ
     ///
-    /// # Outer-consistency / continuity
+    /// The admission belongs to the model: it is latched once and held for the fit
+    /// ([`RemlState::block_correction_admission`]), and the block is the directions at the spectral
+    /// positions the admission integrated ([`BlockQuadratureLatch::block_positions`]). A threshold
+    /// tested at each ρ would switch the full remainder on and off, not only the cubic term
+    /// `(5/24)γ_r²` that `τ` is defined by. The criterion would jump by `Δ_b`, no line search
+    /// passes across that, and the descent is drawn to the jump (#2748). The gradient
+    /// differentiates `Δ_b` at a fixed block and has no term for a block that changes with ρ.
     ///
-    /// **The activation used to be a predicate evaluated at ρ, and the argument
-    /// that this was harmless is measured false (#2748).** It read:
+    /// A search decides the admission once, at its certified Laplace optimum
+    /// ([`RemlState::block_correction_decision`], #1082). Decided at the first evaluation, the
+    /// criterion would depend on where the search started.
     ///
-    /// > a direction crosses the threshold only at `|γ_r| ≈ τ = O(n^{−1/2})`,
-    /// > so its contribution to `Δ_b` is `O(γ_r²) = O(1/n)` — the same order as
-    /// > the Laplace floor error the criterion already carries. The correction
-    /// > value therefore vanishes continuously as a direction approaches the
-    /// > threshold.
+    /// # Cost
     ///
-    /// `(5/24)γ_r²` is the CUBIC term, and `τ` is defined as the `γ` at which
-    /// exactly that term equals `1/n_eff`. But the quadrature integrates the
-    /// FULL non-Gaussian remainder, so what the predicate switches is the cubic
-    /// term plus every higher one. Measured on `haberman_5yr` at the crossing:
-    /// `1/n_eff = 3.268e-3`, `(5/24)γ² = 3.26e-3` as designed — and
-    /// `Δ_b = 3.1144e-2`, **9.5× the floor the argument bounds it by.** The
-    /// correction does not vanish as a direction approaches `τ`; it arrives at
-    /// full size.
+    /// A fit evaluates its criterion at one ρ many times: for the value, the gradient and the
+    /// Hessian, and again in the certificate, the finalization and the inference, each from an
+    /// inner solve of its own. [`BlockCorrectionStore`] hands them one correction (#784, #1082).
     ///
-    /// The consequence is not a bias, it is a fit that cannot exist. `V` jumped
-    /// `1.744282e2 → 1.744593e2` — exactly `Δ_b` — between two adjacent
-    /// line-search trial points at `|g| = 2.045e-2`, and no sufficient-decrease
-    /// test can pass across a jump larger than `c₁·α·|gᵀd|` for any `α`. Worse,
-    /// the ON region's minimum SITS on the switching surface (declining the
-    /// correction raises the cost by `Δ_b`, so the descent is drawn to the
-    /// boundary and stays there): `max|γ|` walked `0.141 → 0.126 → 0.125` onto
-    /// `τ = 0.125` and stopped. Eleven `matern` scenarios died of a different
-    /// cause; `haberman_5yr` died of this one.
+    /// `want_hessian` says whether the evaluation asks for the ρ-Hessian. Its second-order pass
+    /// over the nodes is paid only then: a line search never reads it.
     ///
-    /// So the admission is now a property of the MODEL, latched on first
-    /// admission and held for the fit
-    /// ([`RemlState::block_correction_admission`]), and the block is the
-    /// directions at the spectral positions the admission integrated
-    /// ([`BlockQuadratureLatch::block_positions`]) at each ρ rather than a set
-    /// re-selected by a threshold crossing or a `|γ_r|` ranking. The spliced
-    /// objective is a function of ρ again, and the spliced gradient stays exact: the four
-    /// channels differentiate `Δ_b` at a fixed block, and a ρ-dependent
-    /// admission would contribute a term they do not carry — the same
-    /// objective↔gradient desync this site already declines the splice over for
-    /// ψ coordinates and for the Beta family.
-    ///
-    /// Where the admission is decided is [`RemlState::block_correction_decision`]
-    /// (#1082). A search decides it once, at its certified Laplace optimum,
-    /// because a latch on the first engaged evaluation made the fitted criterion
-    /// a function of where the search started.
-    ///
-    /// The correction at `rho`, integrated once per ρ of the fit.
-    ///
-    /// A fit evaluates its criterion at one ρ many times: for the value, the
-    /// gradient and the Hessian, and again in the certificate, the
-    /// finalization and the inference, each from an inner solve of its own.
-    /// [`BlockCorrectionStore`] hands them one correction (#784, #1082).
-    ///
-    /// `want_hessian` says whether the evaluation asks for the ρ-Hessian. Its
-    /// second-order pass over the nodes is paid only then: a value or
-    /// value+gradient evaluation (a line search) never reads it.
-    ///
-    /// `laplace` is the evaluation this correction splices into. Its band is the
-    /// order target wherever the admission certified none (#3004).
+    /// `laplace` is the evaluation this correction splices into. Its band is the order target
+    /// wherever the admission certified none (#3004).
     pub(crate) fn block_local_quadrature_correction(
         &self,
         rho: &Array1<f64>,
@@ -369,23 +320,10 @@ impl<'a> RemlState<'a> {
             gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes(),
         )?;
 
-        // ── Unconditional declines, BEFORE any evidence is bought ────────────
-        //
-        // The predicate below and the family declines above decline the whole
-        // correction, and none consults a single number the diagnostic
-        // produces: this one reads the hyper-layout, the others the configured
-        // response family. All are therefore constant across the entire fit.
-        //
-        // They used to sit AFTER `directional_cubic_diagnostic` — an `O(p³)`
-        // dense factorization plus `O(n·p)` cubic contractions — so every
-        // ψ-carrying model and every Beta fit paid that sweep on EVERY outer
-        // evaluation and then discarded it, guaranteed, with the decline logged
-        // as though it had been decided on evidence (gam#2584). Evidence is
-        // worth buying only when the verdict can depend on it.
-        //
-        // Hoisting them is exactly value-preserving: no predicate reads
-        // `sampler`, `max_abs`, `directional` or `verdict`, and every path they
-        // guard returns the same `zero()` it returned before.
+        // The declines that no evidence can change come before any is bought. This one reads the
+        // hyper-layout and those above the response family, both constant for the fit, while the
+        // diagnostic below costs an `O(p³)` factorization and `O(n·p)` contractions at every outer
+        // evaluation (gam#2584).
 
         // External (ψ) hyper-coordinates present: the exact gradient of the
         // realized estimator along ψ requires the field motion of `X(ψ)`,
@@ -717,51 +655,29 @@ impl<'a> RemlState<'a> {
             base_absolute_half_deviance,
         };
 
-        // THE ORDER TARGET IS THE CERTIFICATE'S OWN VALUE RESOLUTION (#3004).
+        // The order target is the certificate's own value resolution (#3004).
         //
-        // Each axis's Gauss–Hermite order is selected ONCE, at admission, as the
-        // smallest order whose paired difference with the next lower rule
-        // resolves `min(|Δ|, target)`, and latched beside the block dimension.
-        // Under a latched admission the orders are the model's, so every ρ
-        // integrates against the same nodes and the value, gradient and moments
-        // share one measure. The paired lower rules then switch nothing (#2748),
-        // so a latched evaluation integrates the fine rule alone and carries the
-        // admission's paired errors as its certificate: on a three-axis block the
-        // lower rules are five times the fine rule's nodes. A one-axis piece
+        // Each axis's Gauss–Hermite order is selected once, at admission, as the smallest order
+        // whose paired difference with the next lower rule resolves `min(|Δ|, target)`, and latched
+        // beside the block dimension. So every ρ integrates against the same nodes, and value,
+        // gradient and moments share one measure (#2748). A latched evaluation integrates the fine
+        // rule alone and carries the admission's paired errors as its certificate. A one-axis piece
         // latches its composite partition the same way (below).
         //
-        // The target used to be `1/n_eff²`, the next-order remainder of the
-        // Laplace expansion the correction removes the `O(1/n_eff)` term of. That
-        // is a STATISTICAL accuracy target, and nothing reads the criterion
-        // statistically: every consumer reads it through a certificate that
-        // cannot distinguish two values closer than `band_f`. On the measured
-        // n = 10k binomial fit the two were five decades apart — the search drove
-        // the paired error to 7.2e-10 against a `band_f` of 1.429e-3 — and paid
-        // for it in nodes, which is 95% of every outer evaluation once the
-        // correction engages. Resolving below `band_f` cannot change a verdict,
-        // a comparison of two values, or a stall decision, because each of those
-        // is decided against `band_f` itself.
+        // Every consumer reads the criterion through a certificate that can't tell two values
+        // closer than `band_f` apart, so resolving `Δ_b` below that changes no verdict, and the
+        // nodes are most of the cost of an evaluation. The statistical target `1/n_eff²` can be
+        // decades finer. The certificate charges this rule's error in the same `band_f`
+        // (`ObjectiveBand::quadrature`), so a looser rule widens the band it is judged against.
         //
-        // The certificate now CHARGES this rule's error in that same `band_f`
-        // (`ObjectiveBand::quadrature`), so the target is not a licence to be
-        // sloppy: a looser rule widens the band it is judged against, and the
-        // decrement verdict tightens with it. That is the ordering this change
-        // depends on — the charge exists before the target moves.
+        // Where the admission certified no value bound, on a route that evaluates the criterion at
+        // a ρ of its own choosing, the target is the band the evaluated Laplace value carries at
+        // this ρ, from the channels it was summed from and its inner mode's residual
+        // ([`LaplaceValue`]). It omits the inner factor's forward error, so it is never looser than
+        // the certificate's band. Only a band that is not finite and positive declines.
         //
-        // Where the admission certified no value bound — a route that evaluates
-        // the criterion at a ρ of its own choosing, with no certified optimum
-        // behind it — the target is the band the evaluated Laplace value carries
-        // at THIS ρ, formed from the channels it was summed from and its inner
-        // mode's residual ([`LaplaceValue`]). That is the same quantity the
-        // certificate charges, read at the evaluation instead of at an optimum;
-        // it omits the inner factor's forward error, so it is never looser than
-        // the certificate's band. Declining there made every such route price
-        // the plain Laplace criterion however non-Gaussian the block (#3004's
-        // open question). Only a band that is not finite and positive declines,
-        // returning the exact Laplace criterion.
-        // The Laplace term the correction removes, reported beside the target so
-        // a reader can see how far apart the statistical and the arithmetic
-        // scales are on this fit.
+        // The Laplace term the correction removes is reported beside the target, to show how far
+        // apart the statistical and the arithmetic scales are on this fit.
         let laplace_floor = if n_eff > 0.0 {
             1.0 / n_eff
         } else {
@@ -991,22 +907,14 @@ impl<'a> RemlState<'a> {
             f64::INFINITY
         };
 
-        // Trust gate: splice `Δ_b` only when every axis's paired rules agree
-        // finely enough to resolve both its piece of the correction and the
-        // next-order remainder the correction leaves behind. This makes admission
-        // a deterministic accuracy certificate, not a Monte-Carlo efficiency
-        // heuristic, and the order selection above only returns orders that pass
-        // it.
+        // Splice `Δ_b` only when every axis's paired rules agree finely enough to resolve its piece
+        // of the correction and the next-order remainder the correction leaves behind. The order
+        // selection above only returns orders that pass this.
         //
-        // It decides ADMISSION and nothing else (#2748). Once the fit has
-        // latched an admission, the latched evaluations carry the admission's
-        // errors, which this test resolved, and it no longer switches: a rule that drops the whole `Δ_b` whenever the paired rules disagree
-        // is a second predicate on ρ, and it re-introduces exactly the jump the
-        // latch exists to remove — measured toggling 143 times against 235
-        // admissions inside ONE `haberman_5yr` fit. A quadrature error that
-        // varies with ρ perturbs the criterion CONTINUOUSLY, which the outer
-        // loop's noise-floor machinery is built for; a criterion that drops a
-        // 3e-2 term and picks it up again is not a function.
+        // It decides the admission and nothing else (#2748). A latched evaluation carries the
+        // admission's errors and never drops `Δ_b`: a quadrature error that varies with ρ moves the
+        // criterion continuously, which the outer loop can handle, but a term that comes and goes
+        // is no function of ρ.
         let unresolved = pieces.iter().find(|piece| {
             !piece
                 .quadrature
@@ -1171,36 +1079,17 @@ impl<'a> RemlState<'a> {
                 },
             });
         }
-        // When is `λ_r − σ_q` a MEASUREMENT rather than a rounding residue?
+        // When is `λ_r − σ_q` a measurement and not a rounding residue?
         //
-        // This tolerance used to be `1e-10 · max|λ|` — 4.5e5 machine epsilons
-        // against the LARGEST eigenvalue, compared with gaps between the
-        // SMALLEST ones. `H_pen = XᵀWX + S_λ` spans the λ range the outer search
-        // drives, so at `ρ = 21` (`λ = 1.3e9`) `max|λ|` reached `3.78e11` here
-        // and the tolerance became an ABSOLUTE `37.8`: gaps of `1.3`, `37.1`,
-        // `0.49` — resolved by the eigensolver to twelve significant digits —
-        // were all declared degenerate. Measured on `haberman_5yr` fold 2
-        // (#2748): the splice declined **10305 times against 10603
-        // admissions** inside one fit, toggling a `Δ_b` of the same size the τ
-        // gate used to toggle, and the fit died with `|Pg| = 6.700e-1` after
-        // 362.6 s.
+        // `‖H v_r − λ_r v_r‖` is a backward error of that eigenpair, and by Weyl the eigenvalue is
+        // uncertain by at most that much. So a gap is a measurement when it exceeds the errors of
+        // its own two pairs. At a genuine crossing the eigenframe is not differentiable and the
+        // splice declines.
         //
-        // The question the tolerance is about is the eigendecomposition's own
-        // accuracy, and this repo measures that rather than declaring it:
-        // `‖H v_r − λ_r v_r‖` is a backward error, and by Weyl each eigenvalue
-        // carries at most that much uncertainty, so a gap is a measurement when
-        // it exceeds TWO of them. Nothing is chosen; at a genuine crossing the
-        // eigenframe really is non-differentiable and the splice still declines.
-        // PER PAIR, not the maximum over the spectrum. `‖H v_q − σ_q v_q‖` is
-        // the backward error of THAT eigenpair, and Weyl bounds `|σ_q − true|`
-        // by it alone. `H_pen` spans the whole λ range the outer search drives,
-        // so the worst pair (a fully-railed penalty direction at `λ = e^30`) is
-        // no statement at all about a curvature-heavy direction at the small
-        // end — and taking the max makes every gap down there unresolvable by
-        // an eigenvalue that has nothing to do with it.
-        // Each pair's residual is certified against its OWN evaluation error,
-        // which is what bounds a residual that rounds to zero, so nothing is
-        // chosen here either.
+        // The bound is per pair and not the maximum over the spectrum, nor relative to `max|λ|`:
+        // `H_pen` spans the whole range of λ the outer search drives, and the error at a railed
+        // penalty direction says nothing about a direction at the small end (#2748). Each residual
+        // is certified against its own evaluation error, which bounds one that rounds to zero.
         let pair_resolution =
             match crate::estimate::smoothing_correction::eigenpair_residual_bounds(
                 &sym_h, &evals, &evecs,

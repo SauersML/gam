@@ -25,6 +25,8 @@ use super::*;
 use smallvec::SmallVec;
 use std::ops::{Add, Mul, Sub};
 
+pub(crate) mod trace;
+
 /// A row's Hessian integrates `φ(z)·φ(η)` times a polynomial in `z` of at most this degree:
 /// `(η² − 1)·χ·∇η·∇ηᵀ` of the density normalization, where `η` has degree five and `χ` four.
 const NODE_DEGREE: usize = 24;
@@ -692,6 +694,11 @@ impl FlexRow {
         Array2::from_shape_fn((p, p), |(i, j)| hessian[at(i.max(j), i.min(j))].contraction())
     }
 
+    /// The derivatives of the event's `½q₁²`.
+    fn marginal_stack(&self) -> [f64; 6] {
+        [0.5 * self.q1 * self.q1, self.q1, 1.0, 0.0, 0.0, 0.0].map(|d| self.event * d)
+    }
+
     fn jet<T: Along>(&self, directions: &[&Array1<f64>]) -> Jet<T> {
         let [entry_stack, exit_stack, chi_stack, density_stack, rate_stack] = &self.stacks;
         let mut nll = Jet::zero(self.exit.primaries);
@@ -707,10 +714,8 @@ impl FlexRow {
                 let motion: SmallVec<[f64; 3]> = directions.iter().map(|d| d[axis]).collect();
                 T::moving(value, &motion)
             };
-            let squared = [0.5 * self.q1 * self.q1, self.q1, 1.0, 0.0, 0.0, 0.0];
-            let squared = squared.map(|derivative| self.event * derivative);
             for (value, axis, stack) in [
-                (self.q1, self.q1_axis, &squared),
+                (self.q1, self.q1_axis, &self.marginal_stack()),
                 (self.qd1, self.qd1_axis, rate_stack),
             ] {
                 let argument = moving(value, axis);
@@ -722,6 +727,19 @@ impl FlexRow {
         }
         nll
     }
+}
+
+/// Refuses an event whose index does not rise with the intercept at its own score.
+pub(super) fn require_positive_chi(row: usize, chi: f64) -> Result<(), String> {
+    if !chi.is_finite() || chi <= 0.0 {
+        return Err(SurvivalMarginalSlopeError::NumericalFailure {
+            reason: format!(
+                "survival marginal-slope row {row} produced non-positive observed chi1={chi:.3e}"
+            ),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 impl SurvivalMarginalSlopeFamily {
@@ -796,13 +814,36 @@ impl SurvivalMarginalSlopeFamily {
         primary: &FlexPrimarySlices,
         q: [f64; 3],
     ) -> Result<FlexRow, String> {
-        let point = FlexRowPoint {
+        self.flex_row_at(row, primary, &self.flex_row_point(row, block_states, q)?)
+    }
+
+    /// Where row `row` is read at the fit's current states and the marginal indices `q`.
+    pub(super) fn flex_row_point<'a>(
+        &self,
+        row: usize,
+        block_states: &'a [ParameterBlockState],
+        q: [f64; 3],
+    ) -> Result<FlexRowPoint<'a>, String> {
+        Ok(FlexRowPoint {
             q,
             slope: block_states[2].eta[row],
             beta_h: self.flex_score_beta(block_states)?,
             beta_w: self.flex_link_beta(block_states)?,
-        };
-        self.flex_row_at(row, primary, &point)
+        })
+    }
+
+    /// Refuses a row whose marginal index does not rise at its exit.
+    pub(super) fn require_rising_index(&self, row: usize, qd1: f64) -> Result<(), String> {
+        if survival_derivative_guard_violated(qd1, self.derivative_guard) {
+            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
+                reason: format!(
+                    "survival marginal-slope monotonicity violated at row {row}: qd1={qd1:.3e} < guard={:.3e}",
+                    self.derivative_guard
+                ),
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// [`Self::flex_row`] at an explicit point.
@@ -813,15 +854,7 @@ impl SurvivalMarginalSlopeFamily {
         point: &FlexRowPoint<'_>,
     ) -> Result<FlexRow, String> {
         let [_, q1, qd1] = point.q;
-        if survival_derivative_guard_violated(qd1, self.derivative_guard) {
-            return Err(SurvivalMarginalSlopeError::MonotonicityViolation {
-                reason: format!(
-                    "survival marginal-slope monotonicity violated at row {row}: qd1={qd1:.3e} < guard={:.3e}",
-                    self.derivative_guard
-                ),
-            }
-            .into());
-        }
+        self.require_rising_index(row, qd1)?;
         let entry_weight = self.entry_weight(row);
         let event = self.weights[row] * self.event[row];
         let censored = self.weights[row] * (1.0 - self.event[row]);
@@ -845,14 +878,7 @@ impl SurvivalMarginalSlopeFamily {
         let mut constant = 0.0;
         if event != 0.0 {
             let (eta, chi) = (observed.eta, exit.observed.scale * (1.0 + observed.link[1]));
-            if !chi.is_finite() || chi <= 0.0 {
-                return Err(SurvivalMarginalSlopeError::NumericalFailure {
-                    reason: format!(
-                        "survival marginal-slope row {row} produced non-positive observed chi1={chi:.3e}"
-                    ),
-                }
-                .into());
-            }
+            require_positive_chi(row, chi)?;
             for (slot, term) in stacks[1].iter_mut().zip([0.5 * eta * eta, eta, 1.0]) {
                 *slot += event * term;
             }
