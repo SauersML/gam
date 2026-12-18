@@ -90,21 +90,29 @@ fn joint_rho_domain_around(
 /// How many e-folds longer than in `incumbent` the length scale of a Matérn term can get before the
 /// rounding of its kernel shows in the criterion. `None` for a term without a Matérn kernel.
 ///
-/// The values of a long kernel are close to `1` and rounded by `ε`. Rounding `δ` moves the criterion
-/// by `Σ s_i δ_ij β_j`, with `s` the score of the rows and `β` the coefficients of the kernel. The
-/// score has the size `√(Σw/φ)`, so the error is `ε·√(Σw/φ)·‖β‖`. A longer kernel needs larger
-/// coefficients for the same function: at a frequency `ω` they go as `κ^{−2ν}(2νκ² + ω²)^{ν+d/2}`,
-/// which grows at most with the power `2ν` of the length. The end is where an error growing that fast
-/// reaches `1/(2n)`, the difference in the criterion that a search still acts on. Beyond it a search
-/// follows noise: on a surface with 150 rows the criterion scattered by 2.5 at one point, at 28
-/// times the length of [`psi_of_half_the_digits`] (#2668).
+/// The values of the kernel are rounded by `ε` times their size `v`
+/// ([`matern_value_size`](gam_terms::basis::matern_value_size)), anew at every length. Rounding `δ`
+/// moves the criterion by `Σ s_i δ_ij β_j`, with `s` the score of the rows and `β` the coefficients
+/// of the kernel. The score has the size `√(Σw/φ)`, so this error is `ε·v·√(Σw/φ)·‖β‖`. A penalty `S`
+/// is rounded by `ε‖S‖`, which moves its energy `λβ'Sβ/(2φ)` by `ε·λ‖S‖·‖β‖²/(2φ)`.
+///
+/// A longer kernel needs larger coefficients for the same function: at a frequency `ω` they go as
+/// `κ^{−2ν}(2νκ² + ω²)^{ν+d/2}`, which grows at most with the power `2ν` of the length, while `v` and
+/// the root of `S` fall. The second error grows with twice the power of the first. A comparison of two
+/// lengths carries the error `e` of both and still decides `1/(2n)`, the difference in the criterion
+/// that a search acts on, while `1/(2n) − 2e ≥ 2e`. The end is where the first of the two errors
+/// reaches that. With an end at four times this error the search was refused on two of 41 tables: a
+/// tiny step in the length moved the criterion by more than the step was to bring (#2668).
 fn resolved_lengthening(
     incumbent: &FittedTermCollection,
     term_idx: usize,
 ) -> Result<Option<f64>, EstimationError> {
     let FittedTermCollection { fit, design } = incumbent;
     let term = &design.smooth.terms[term_idx];
-    let BasisMetadata::Matern { nu, identifiability_transform, .. } = &term.metadata else {
+    let size = gam_terms::basis::matern_value_size(&term.metadata)?;
+    let (BasisMetadata::Matern { nu, identifiability_transform, .. }, Some((value_size, fall))) =
+        (&term.metadata, size)
+    else {
         return Ok(None);
     };
     let Some(working) = fit.geometry.as_ref().and_then(|geometry| geometry.working.as_ref()) else {
@@ -114,15 +122,32 @@ fn resolved_lengthening(
         );
     };
     let columns = design.column_layout().smooth_ranges[term_idx].1.clone();
-    let own = fit.beta.slice(s![columns]);
+    let own = fit.beta.slice(s![columns.clone()]);
     let coefficients = match identifiability_transform {
         Some(chart) => chart.dot(&own.slice(s![..chart.ncols()])),
         None => own.to_owned(),
     };
-    let information = working.weights.sum() / fit.coefficient_covariance_scale()?;
-    let error = f64::EPSILON * (information * coefficients.dot(&coefficients)).sqrt();
-    let resolution = 0.5 / fit.training_sample_size() as f64;
-    Ok(Some(((resolution / error).ln() / (2.0 * nu.half_integer_value())).max(0.0)))
+    let dispersion = fit.coefficient_covariance_scale()?;
+    let information = working.weights.sum() / dispersion;
+    let of_values = value_size * (information * coefficients.dot(&coefficients)).sqrt();
+    let strengths: f64 = fit
+        .log_lambdas
+        .iter()
+        .zip(&design.penalties)
+        .filter(|(_, penalty)| {
+            columns.start <= penalty.col_range.start && penalty.col_range.end <= columns.end
+        })
+        .map(|(rho, penalty)| {
+            rho.exp() * penalty.local.iter().map(|value| value * value).sum::<f64>().sqrt()
+        })
+        .sum();
+    let of_energy = 0.5 * strengths * own.dot(&own) / dispersion;
+    let resolved = 0.5 / fit.training_sample_size() as f64 / (4.0 * f64::EPSILON);
+    let growth = 2.0 * nu.half_integer_value() - fall;
+    Ok([(of_values, growth), (of_energy, 2.0 * growth)]
+        .map(|(error, growth)| ((resolved / error).ln() / growth).max(0.0))
+        .into_iter()
+        .reduce(f64::min))
 }
 
 /// `(lower, upper)`, a strengths' domain at one set of length scales, widened by the domains at

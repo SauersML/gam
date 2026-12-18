@@ -333,39 +333,66 @@ pub(crate) fn matern_kernel_from_distance(
     nu: MaternNu,
 ) -> Result<f64, BasisError> {
     validate_matern_inputs(r, length_scale)?;
+    let (a, polynomial) = matern_value_polynomial(r, length_scale, nu);
+    Ok(stable_nonnegative_poly_times_exp_neg(a, polynomial))
+}
 
-    // Parameterization used here:
-    //   x = r / length_scale
-    //   a = sqrt(2ν) * x
-    // and the half-integer Matérn closed forms are in terms of `a`:
-    //   ν=1/2: exp(-a)
-    //   ν=3/2: (1+a) exp(-a)
-    //   ν=5/2: (1+a+a^2/3) exp(-a)
-    // (for ν=1/2, a=x since sqrt(2ν)=1).
-    let x = r / length_scale;
-    let k = match nu {
-        MaternNu::Half => stable_nonnegative_poly_times_exp_neg(x, &[1.0]),
-        MaternNu::ThreeHalves => {
-            let a = 3.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[1.0, 1.0])
-        }
-        MaternNu::FiveHalves => {
-            let a = 5.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[1.0, 1.0, 1.0 / 3.0])
-        }
-        MaternNu::SevenHalves => {
-            let a = 7.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(a, &[1.0, 1.0, 2.0 / 5.0, 1.0 / 15.0])
-        }
-        MaternNu::NineHalves => {
-            let a = 9.0_f64.sqrt() * x;
-            stable_nonnegative_poly_times_exp_neg(
-                a,
-                &[1.0, 1.0, 3.0 / 7.0, 2.0 / 21.0, 1.0 / 105.0],
-            )
-        }
+/// `a = √(2ν)·r/ℓ` and the coefficients of `P` in the kernel `φ(r) = P(a)·e^{−a}`.
+#[inline(always)]
+fn matern_value_polynomial(r: f64, length_scale: f64, nu: MaternNu) -> (f64, &'static [f64]) {
+    let coefficients: &[f64] = match nu {
+        MaternNu::Half => &[1.0],
+        MaternNu::ThreeHalves => &[1.0, 1.0],
+        MaternNu::FiveHalves => &[1.0, 1.0, 1.0 / 3.0],
+        MaternNu::SevenHalves => &[1.0, 1.0, 2.0 / 5.0, 1.0 / 15.0],
+        MaternNu::NineHalves => &[1.0, 1.0, 3.0 / 7.0, 2.0 / 21.0, 1.0 / 105.0],
     };
-    Ok(k)
+    ((2.0 * nu.half_integer_value()).sqrt() * (r / length_scale), coefficients)
+}
+
+/// Whether the coefficients that `chart` makes sum to zero, up to the rounding of a chart that comes
+/// from a factorization.
+pub(crate) fn sums_to_zero(chart: Option<ArrayView2<'_, f64>>) -> bool {
+    chart.is_some_and(|chart| {
+        let growth = gam_linalg::roundoff::accumulation_growth(chart.nrows() * chart.nrows());
+        chart.columns().into_iter().all(|column| {
+            column.sum().abs() <= growth * column.iter().map(|value| value.abs()).sum::<f64>()
+        })
+    })
+}
+
+/// The value of a Matérn kernel in a smooth: `φ(r) − 1` where its coefficients are `summed` to zero
+/// ([`sums_to_zero`]), and `φ(r)` otherwise.
+///
+/// With such coefficients a constant added to the kernel changes nothing. `φ` is rounded by `ε`
+/// however close to `1` it is, and a kernel far longer than `r` differs from `1` by no more than
+/// about `(r/ℓ)²`. `φ − 1` keeps the digits that `φ` loses there. As the length scale moved, that
+/// loss moved the criterion by as much as it can resolve, and the search for the length ended at it
+/// (#2668).
+///
+/// `φ − 1 = −e^{−a}·(e^a − P(a))`. No coefficient of `P` is larger than the `1/j!` of `e^a`, so the
+/// series of the difference has terms of one sign. From `a = 1` on `φ` is far enough from `1`.
+#[inline(always)]
+pub(crate) fn matern_kernel_value(
+    r: f64,
+    length_scale: f64,
+    nu: MaternNu,
+    summed: bool,
+) -> Result<f64, BasisError> {
+    validate_matern_inputs(r, length_scale)?;
+    let (a, polynomial) = matern_value_polynomial(r, length_scale, nu);
+    if summed && a < 1.0 {
+        let (mut power, mut inverse_factorial, mut difference) = (1.0_f64, 1.0_f64, 0.0_f64);
+        // 1/21! is below the rounding of the first term.
+        for j in 1_u32..=20 {
+            power *= a;
+            inverse_factorial /= f64::from(j);
+            let own = polynomial.get(j as usize).copied().unwrap_or(0.0);
+            difference += (inverse_factorial - own) * power;
+        }
+        return Ok(-difference * (-a).exp());
+    }
+    Ok(stable_nonnegative_poly_times_exp_neg(a, polynomial) - f64::from(summed))
 }
 
 #[inline(always)]
@@ -1409,6 +1436,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
         }
     }
     let metric_weights = centered_aniso_metric_weights(eta);
+    let summed = sums_to_zero(z_opt.map(|z| z.view()));
     let decay = nearest_decay(centers, Some(eta), length_scale, nu);
     // The third-order operator's rows, compressed over the symmetric index
     // triples, under the same (ν, d) gate as the forward collocation builder, so
@@ -1465,7 +1493,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                 let cj: Vec<f64> = (0..d).map(|a| centers[[j, a]]).collect();
                 let (r, s_vec) = aniso_distance_and_components(&ci, &cj, eta);
 
-                let (phi, q, t, dt_dr, d2t_dr2) =
+                let (_, q, t, dt_dr, d2t_dr2) =
                     matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
                 // The tension and the third-order rows are zero at a coincidence.
                 let (_, far_q, far_t, far_dt_dr, far_d2t_dr2) = if r > 0.0 {
@@ -1497,7 +1525,7 @@ pub(crate) fn build_matern_operator_penalty_aniso_derivatives(
                 }
 
                 // --- D₀ ---
-                d0[j] = phi;
+                d0[j] = matern_kernel_value(r, length_scale, nu, summed)?;
 
                 // --- D₁ (gradient) ---
                 for axis in 0..d {
@@ -2420,6 +2448,7 @@ pub(crate) fn build_matern_collocation_operator_matrices(
     let mut d1_raw = Array2::<f64>::zeros((p * d, p));
     let mut d2_raw = Array2::<f64>::zeros((p * d * d, p));
     let metric_weights = aniso_log_scales.map(centered_aniso_metric_weights);
+    let summed = sums_to_zero(identifiability_transform);
     let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
     // Row blocks are independent: output rows [k] in d0, [k*d..(k+1)*d] in d1,
     // and [k*d*d..(k+1)*d*d] in d2 are disjoint for each collocation row k.
@@ -2448,16 +2477,16 @@ pub(crate) fn build_matern_collocation_operator_matrices(
                         "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
                     );
                 }
-                let (phi, _, phi_rr, phi_r_over_r) =
+                let (_, _, phi_rr, phi_r_over_r) =
                     if matches!(nu, MaternNu::Half) && r == 0.0 && d == 1 {
                         // In 1D: Delta phi = phi'' and the singular phi'/r term is absent.
                         let s = 1.0 / length_scale;
-                        let e = 1.0;
-                        (e, -s * e, s * s * e, 0.0)
+                        (1.0, -s, s * s, 0.0)
                     } else {
                         matern_kernel_radial_tripletwith_safe_ratio(r, length_scale, nu)?
                     };
-                d0_chunk[[local_k, j]] = scale_k * phi;
+                d0_chunk[[local_k, j]] =
+                    scale_k * matern_kernel_value(r, length_scale, nu, summed)?;
                 // Zero at a coincidence, and without the decay that all other entries share.
                 if r > 0.0 {
                     let (_, ratio, _, _, _) =

@@ -874,12 +874,13 @@ pub fn build_matern_basiswithworkspace(
     build_matern_basis_seeded(data, spec, workspace, AnisoSeedMode::AutoSeedFromGeometry, true)
 }
 
-/// `k(|A(x − c)|)` for one data row and one center, `A = diag(e^{η_a})` when
-/// contrasts `η` are given.
+/// [`matern_kernel_value`] at `|A(x − c)|` for one data row and one center, `A = diag(e^{η_a})`
+/// when contrasts `η` are given.
 fn matern_row_kernel(
     length_scale: f64,
     nu: MaternNu,
     aniso_log_scales: Option<&[f64]>,
+    summed: bool,
 ) -> impl Fn(&[f64], &[f64]) -> f64 + Send + Sync + 'static {
     let axis_scales = aniso_log_scales.map(aniso_axis_scales);
     move |x, center| {
@@ -889,7 +890,7 @@ fn matern_row_kernel(
             ),
             None => stable_euclidean_norm(x.iter().zip(center).map(|(x, c)| x - c)),
         };
-        matern_kernel_from_distance(r, length_scale, nu)
+        matern_kernel_value(r, length_scale, nu, summed)
             .expect("validated Matérn inputs should not fail")
     }
 }
@@ -1012,7 +1013,8 @@ pub(crate) fn build_matern_basis_seeded(
             crate::bail_invalid_basis!("aniso_log_scales must contain finite values");
         }
     }
-    let kernel = matern_row_kernel(length_scale, spec.nu, aniso.as_deref());
+    let summed = sums_to_zero(z_opt.as_ref().map(|z| z.view()));
+    let kernel = matern_row_kernel(length_scale, spec.nu, aniso.as_deref(), summed);
     let operator = ChunkedKernelDesignOperator::new(
         shared_owned_data_matrix(data, &workspace.cache),
         Arc::new(centers.clone()),
@@ -1079,30 +1081,6 @@ pub(crate) fn eval_polywith_derivatives(coeffs: &[f64], a: f64) -> (f64, f64, f6
         }
     }
     (p, p1, p2)
-}
-
-#[inline(always)]
-pub(crate) fn maternvalue_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<(f64, f64, f64), BasisError> {
-    // `φ(r) = P(a)·e^{−a}` with `a = s·r` and `s = √(2ν)·κ`, differentiated in `ψ = ln κ`.
-    validate_matern_inputs(r, length_scale)?;
-
-    let kappa = 1.0 / length_scale;
-    let (s, p): (f64, &[f64]) = match nu {
-        MaternNu::Half => (kappa, &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0, 1.0]),
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0, 1.0, 1.0 / 3.0]),
-        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0, 1.0, 2.0 / 5.0, 1.0 / 15.0]),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0, 1.0, 3.0 / 7.0, 2.0 / 21.0, 1.0 / 105.0],
-        ),
-    };
-    let a = s * r;
-    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0, 0.0))
 }
 
 /// `y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a)` with its first two derivatives in `ψ = ln κ`. Here
@@ -1238,7 +1216,7 @@ pub(crate) fn matern_operator_psi_triplet(
     //
     // Then psi-derivatives are obtained exactly through
     // exp_poly_scaled_power_psi_triplet.
-    let (phi, phi_psi, phi_psi_psi) = maternvalue_psi_triplet(r, length_scale, nu)?;
+    let phi = matern_kernel_from_distance(r, length_scale, nu)?;
     let d = dimension as f64;
     let (s, _) = matern_ratio_polynomial(length_scale, nu);
     let rr: &[f64] = match nu {
@@ -1273,6 +1251,8 @@ pub(crate) fn matern_operator_psi_triplet(
     } else {
         matern_ratio_psi_triplet(r, length_scale, nu, 0.0)
     };
+    // `κ·∂φ(κr)/∂κ = r·φ'(r)`. The ratio has no terms that cancel in a long kernel.
+    let [phi_psi, phi_psi_psi] = [ratio, ratio_psi].map(|ratio| ratio * r * r);
 
     let lap = phi_rr + (d - 1.0) * ratio;
     let lap_psi = phi_rr_psi + (d - 1.0) * ratio_psi;
@@ -1377,6 +1357,7 @@ pub fn build_matern_operator_penalty_psi_derivatives(
     let metric_weights = aniso_log_scales
         .map(centered_aniso_metric_weights)
         .unwrap_or_else(|| vec![1.0; d]);
+    let summed = sums_to_zero(z_opt.map(|z| z.view()));
     let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
 
     // The operators of order 0, 1 and 2 have 1, `d` and `d²` rows a center. Each row holds the
@@ -1391,8 +1372,9 @@ pub fn build_matern_operator_penalty_psi_derivatives(
         .try_for_each(|(k, ((mut mass, mut tension), mut stiffness))| -> Result<(), BasisError> {
             for j in 0..p {
                 let r = center_distance(centers, k, j, aniso_log_scales);
-                let (phi, phi_psi, phi_psi_psi, q, q_psi, q_psi_psi, _, lap_psi, lap_psi_psi) =
+                let (_, phi_psi, phi_psi_psi, q, q_psi, q_psi_psi, _, lap_psi, lap_psi_psi) =
                     matern_operator_psi_triplet(r, length_scale, nu, d)?;
+                let phi = matern_kernel_value(r, length_scale, nu, summed)?;
                 let (_, _, t, _, _) =
                     matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
                 // `t = (Δφ − d·q)/r²`, and `r` stays where it is as ψ moves. At a coincidence the

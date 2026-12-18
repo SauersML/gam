@@ -396,6 +396,36 @@ pub fn matern_operator_penalty_triplet_from_metadata(
     )
 }
 
+/// How large the values of a Matérn smooth's kernel are (`matern_kernel_value`), as a root mean
+/// square over the pairs of its centers, and the power of the length scale by which they fall in a
+/// long kernel. `None` for another basis.
+pub fn matern_value_size(metadata: &BasisMetadata) -> Result<Option<(f64, f64)>, BasisError> {
+    let BasisMetadata::Matern {
+        centers,
+        length_scale,
+        periodic,
+        nu,
+        identifiability_transform,
+        aniso_log_scales,
+        input_scale,
+        ..
+    } = metadata
+    else {
+        return Ok(None);
+    };
+    let summed = sums_to_zero(identifiability_transform.as_ref().map(|z| z.view()));
+    let centers = expand_periodic_centers(centers, periodic.as_deref())?;
+    let length_scale = input_scale.to_standardized_units(*length_scale).standardized_value();
+    let k = centers.nrows();
+    let mut squares = 0.0;
+    for (row, column) in (0..k).flat_map(|row| (0..k).map(move |column| (row, column))) {
+        let r = center_distance(centers.view(), row, column, aniso_log_scales.as_deref());
+        squares += matern_kernel_value(r, length_scale, *nu, summed)?.powi(2);
+    }
+    let fall = if summed { (2.0 * nu.half_integer_value()).min(2.0) } else { 0.0 };
+    Ok(Some((squares.sqrt() / k as f64, fall)))
+}
+
 /// The mass, tension, stiffness and, from ν = 5/2 on, third-order energies of a Matérn smooth
 /// at its centers, each normalized and with a strength of its own.
 ///

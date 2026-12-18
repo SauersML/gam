@@ -284,7 +284,7 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
     assert!((limit.expect("a limit").3 + 3.0 / (1.7 * 1.7)).abs() < 1e-12);
     let polynomial = [0.0, 0.0, -2.0 / 7.0, -2.0 / 7.0, -3.0 / 35.0, 1.0 / 105.0, 1.0 / 105.0];
     let expected = polynomial.iter().rev().fold(0.0_f64, |sum, c| sum * 3.0 + c) * (-3.0_f64).exp();
-    let got = maternvalue_psi_triplet(1.0, 1.0, MaternNu::NineHalves).expect("the triplet").2;
+    let got = matern_operator_psi_triplet(1.0, 1.0, MaternNu::NineHalves, 1).expect("φ_ψψ").2;
     assert!((got - expected).abs() < 1e-14, "{got} is not {expected}");
 }
 
@@ -292,9 +292,69 @@ fn matern_kernels_are_polynomials_times_an_exponential() {
 fn matern_kernels_vanish_far_away() {
     let (r, nu) = (1e308, MaternNu::NineHalves);
     assert_eq!(matern_kernel_from_distance(r, 1.0, nu).expect("the kernel"), 0.0);
-    assert_eq!(maternvalue_psi_triplet(r, 1.0, nu).expect("the triplet"), (0.0, 0.0, 0.0));
     let t = matern_operator_psi_triplet(r, 1.0, nu, 3).expect("the operators");
     assert_eq!([t.0, t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8], [0.0; 9]);
+}
+
+/// `(1 + a + a²/3)·e^{−a} − 1 = −a²/6 + a⁴/24 − a⁵/45 + …`, and `exp(−a) − 1` has all its powers.
+#[test]
+fn a_long_matern_kernel_keeps_its_distance_from_one() {
+    for a in [1e-9_f64, 1e-6, 1e-4] {
+        let value = |nu: MaternNu, root: f64| {
+            matern_kernel_value(a, root, nu, true).expect("the kernel less one")
+        };
+        let smooth = -a * a / 6.0 * (1.0 - a * a / 4.0);
+        let got = value(MaternNu::FiveHalves, 5.0_f64.sqrt());
+        assert!((got - smooth).abs() <= 1e-11 * smooth.abs(), "{a}: {got} is not {smooth}");
+        let rough = (-a).exp_m1();
+        let got = value(MaternNu::Half, 1.0);
+        assert!((got - rough).abs() <= 2e-15 * rough.abs(), "{a}: {got} is not {rough}");
+    }
+    let every = [
+        MaternNu::Half,
+        MaternNu::ThreeHalves,
+        MaternNu::FiveHalves,
+        MaternNu::SevenHalves,
+        MaternNu::NineHalves,
+    ];
+    for (nu, r) in every.into_iter().flat_map(|nu| [0.0, 0.1, 0.3, 0.6, 1.0, 4.0].map(|r| (nu, r))) {
+        let value = matern_kernel_from_distance(r, 1.0, nu).expect("the kernel");
+        let less_one = matern_kernel_value(r, 1.0, nu, true).expect("the kernel less one");
+        assert!((value - 1.0 - less_one).abs() < 2e-15, "{nu:?} at {r}: {less_one}");
+        assert_eq!(matern_kernel_value(r, 1.0, nu, false).expect("the kernel"), value);
+    }
+}
+
+/// `ℓ²·K(ℓ)Z` has a limit as the length scale grows. Values rounded beside `1` miss it by `ε·ℓ²`,
+/// a part in a hundred here (#2668).
+#[test]
+fn the_columns_of_a_very_long_matern_smooth_are_exact() {
+    let data = Array2::from_shape_fn((40, 1), |(row, _)| row as f64 / 39.0);
+    let centers = data.slice(s![..;8, ..]).to_owned();
+    let chart =
+        matern_identifiability_transform(centers.view(), &MaternIdentifiability::CenterSumToZero)
+            .expect("the chart")
+            .expect("coefficients that sum to zero");
+    assert!(sums_to_zero(Some(chart.view())));
+    assert!(!sums_to_zero(Some(Array2::eye(5).view())));
+    let columns = |length_scale: f64| {
+        // A frozen chart keeps every center, however alike they are at this length scale.
+        let spec = MaternBasisSpec {
+            periodic: None,
+            center_strategy: CenterStrategy::UserProvided(centers.clone()),
+            length_scale: MaternLengthScale::fixed(length_scale),
+            nu: MaternNu::FiveHalves,
+            include_intercept: false,
+            identifiability: MaternIdentifiability::FrozenTransform { transform: chart.clone() },
+            aniso_log_scales: None,
+        };
+        let built = build_matern_basis(data.view(), &spec).expect("the smooth");
+        built.design.to_dense() * (length_scale * length_scale)
+    };
+    let (long, longer) = (columns(1e6), columns(1e7));
+    let largest = long.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    let apart = (&long - &longer).iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    assert!(apart < 1e-9 * largest, "{apart} of {largest}");
 }
 
 /// `exp(−r)` has a cusp at a center, where `φ'(r)/r` has no limit. It was once the value at a
