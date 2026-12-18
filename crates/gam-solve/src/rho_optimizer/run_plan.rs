@@ -1923,9 +1923,6 @@ pub(crate) fn run_outer_with_plan(
                         spent_seed_iterations,
                     ));
                 }
-                Ok(outcome) => {
-                    return Ok(with_enclosing_attempt_ledger(outcome, spent_seed_iterations));
-                }
                 Err(retry_error) => {
                     log::debug!(
                         "[OUTER] {context}: the retry from the dominating incumbent failed \
