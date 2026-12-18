@@ -1,26 +1,38 @@
-//! One orthogonal factorization of a penalized least-squares problem, for the fit and for the
-//! criterion.
+//! One orthogonal factorization of a penalized curvature, for the fit and for the criterion.
 //!
-//! The coefficients minimize `‖B·β − b‖` with `B = [R; √λ₁·R₁; …; √λ_K·R_K]`, where `R` is the
-//! triangle of the weighted rows and `R_k` the root of penalty `k`. The criterion prices `log|H|`
-//! of `H = BᵀB`. With orthonormal columns in `Q`, `B = Q·Nᵀ` gives both:
+//! The curvature is `H = BᵀB` with `B = [R; √λ₁·R₁; …; √λ_K·R_K]`, where `R` is the triangle of the
+//! weighted rows and `R_k` the root of penalty `k`. With orthonormal columns in `Q`, `B = Q·Nᵀ`
+//! gives
 //!
-//! - the coefficients, the deviance and the penalty from `Qᵀb`, without the rounding of `β`,
+//! - for a least-squares fit, which minimizes `‖B·β − b‖`, the coefficients, the deviance and the
+//!   penalty from `Qᵀb`, without the rounding of `β`,
 //! - `log|H|₊` from the pivots, and `H₊⁻¹ = W·Wᵀ` with `B·W = Q`,
 //! - `λ_k·tr(H₊⁻¹S_k) = ‖Q_k‖²` from penalty `k`'s rows of `Q`, and the second derivatives from the
 //!   products of those rows. Through `W` they would carry its error times `√λ_k`.
+//!
+//! The formed sum `XᵀWX + S_λ` gives none of this at a large strength: it is rounded at its largest
+//! entry, which is above the curvature of the directions that only the data see.
+//!
+//! The observed curvature of a likelihood also has rows of negative weight, `H = BᵀB − CᵀC`. With
+//! `C = VᵀNᵀ` and `1 − V·Vᵀ = L·Lᵀ` it is `NL·(NL)ᵀ`. So `NL` takes the place of `N` and `Q·L⁻ᵀ`
+//! that of `Q`, and `C·W = VᵀL⁻ᵀ`. Without an `L` the curvature is not positive definite, and no
+//! mode is there.
 
 use super::laml_logdet::{rows_logdet_error, weighted_row_root};
 use super::reml_outer_engine::{
-    DenseSpectralOperator, HessianFactorization, InverseRoot, PseudoLogdetMode, RootRange,
+    DenseSpectralOperator, HessianFactorization, HessianRoot, InverseRoot, InvertedSpan,
+    PseudoLogdetMode, RootRange, SignedRows,
 };
 use crate::estimate::EstimationError;
 use gam_linalg::faer_ndarray::{
-    FaerQr, FaerSvd, fast_ab, fast_abt, fast_atb, inverse_of_upper, shortest_least_squares,
+    FaerCholesky, FaerQr, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, inverse_of_upper,
+    rows_over_upper, shortest_least_squares,
 };
 use gam_linalg::matrix::DesignMatrix;
+use gam_math::roundoff::accumulation_growth;
+use gam_runtime::resource::MemoryGovernor;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, Axis, concatenate, s};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -28,12 +40,22 @@ fn length(line: ArrayView1<'_, f64>) -> f64 {
     line.dot(&line).sqrt()
 }
 
-/// `√W·[X z] = Q·[R q; 0 ρ]` with orthonormal columns in `Q`: all that a penalized Gaussian fit
-/// needs of the rows, at their own rounding and not at that of `XᵀWX`.
+fn row_lengths(rows: &Array2<f64>) -> Array1<f64> {
+    rows.map_axis(Axis(1), length)
+}
+
+fn refused(reason: String) -> EstimationError {
+    EstimationError::InvalidInput(format!("the penalized curvature at the mode {reason}"))
+}
+
+/// `√W·[X z] = Q·[R q; 0 ρ]` with orthonormal columns in `Q`: all that a penalized fit needs of the
+/// rows, at their own rounding and not at that of `XᵀWX`.
 #[derive(Debug)]
 pub(crate) struct RowTriangle {
     /// `R`.
     root: Array2<f64>,
+    /// The same for the rows of negative weight, each with the absolute value of its weight.
+    against: Array2<f64>,
     /// `q`.
     response: Array1<f64>,
     /// `ρ²`, the weighted sum of squares that no coefficients reach.
@@ -47,19 +69,45 @@ impl RowTriangle {
         weights: ArrayView1<'_, f64>,
         response: ArrayView1<'_, f64>,
     ) -> Result<Self, EstimationError> {
-        let (factor, _) = weighted_row_root(
-            design,
-            weights,
-            Some(response),
-            gam_runtime::resource::MemoryGovernor::global(),
-        )
-        .map_err(EstimationError::InvalidInput)?;
+        let (factor, _) =
+            weighted_row_root(design, weights, Some(response), MemoryGovernor::global())
+                .map_err(EstimationError::InvalidInput)?;
         let p = design.ncols();
         let kept = factor.nrows().min(p);
         Ok(Self {
             root: factor.slice(s![..kept, ..p]).to_owned(),
+            against: Array2::zeros((0, p)),
             response: factor.slice(s![..kept, p]).to_owned(),
             unreachable: factor.slice(s![kept.., p]).iter().map(|v| v * v).sum(),
+            source_rows: design.nrows(),
+        })
+    }
+
+    /// The rows of `XᵀWX` alone, with weights of either sign.
+    pub(crate) fn of_curvature(
+        design: &DesignMatrix,
+        weights: ArrayView1<'_, f64>,
+    ) -> Result<Self, EstimationError> {
+        if let Some(row) = weights.iter().position(|weight| !weight.is_finite()) {
+            return Err(refused(format!("has the weight {} in row {row}", weights[row])));
+        }
+        let triangle = |sign: f64| {
+            let held = weights.mapv(|weight| (sign * weight).max(0.0));
+            weighted_row_root(design, held.view(), None, MemoryGovernor::global())
+                .map(|(factor, _)| factor)
+                .map_err(EstimationError::InvalidInput)
+        };
+        let root = triangle(1.0)?;
+        let against = if weights.iter().any(|&weight| weight < 0.0) {
+            triangle(-1.0)?
+        } else {
+            Array2::zeros((0, design.ncols()))
+        };
+        Ok(Self {
+            response: Array1::zeros(root.nrows()),
+            root,
+            against,
+            unreachable: 0.0,
             source_rows: design.nrows(),
         })
     }
@@ -92,11 +140,73 @@ pub(crate) struct PenalizedFit {
     pub(crate) edf: f64,
 }
 
+/// The rows of `H = BᵀB − CᵀC`.
+#[derive(Clone)]
+struct CurvatureRows {
+    /// `B` and `C`.
+    signed: SignedRows,
+    /// How many rows of `B` are those of the triangle `R`. They come first.
+    of_design: usize,
+    /// The length of each column of the weighted design, that of its rows of negative weight added.
+    column_norms: Array1<f64>,
+    source_rows: usize,
+    /// Each penalty's rows of `B` and its strength.
+    penalties: Vec<Option<(Range<usize>, f64)>>,
+}
+
+impl CurvatureRows {
+    fn new(rows: &RowTriangle, components: &PenaltyComponents<'_>) -> Self {
+        let (of_design, p) = rows.root.dim();
+        let applied = components.projected.as_deref().map_or(components.canonical, Vec::as_slice);
+        let mut end = of_design;
+        let penalties: Vec<_> = applied
+            .iter()
+            .zip(components.lambdas)
+            .map(|(penalty, &lambda)| {
+                let start = end;
+                end += penalty.root.nrows();
+                Some((start..end, lambda))
+            })
+            .collect();
+        let mut with = Array2::<f64>::zeros((end, p));
+        with.slice_mut(s![..of_design, ..]).assign(&rows.root);
+        for (penalty, (own, lambda)) in applied.iter().zip(penalties.iter().flatten()) {
+            with.slice_mut(s![own.clone(), penalty.col_range.clone()])
+                .assign(&(&penalty.root * lambda.sqrt()));
+        }
+        Self {
+            signed: SignedRows { with, against: rows.against.clone() },
+            of_design,
+            column_norms: rows.root.map_axis(Axis(0), length)
+                + rows.against.map_axis(Axis(0), length),
+            source_rows: rows.source_rows,
+            penalties,
+        }
+    }
+
+    /// What each column is measured by: what it has in the triangle, so that what is left of one the
+    /// data don't see is no direction of its own. A column that the triangle doesn't touch is
+    /// measured by the other rows.
+    fn column_sizes(&self) -> Array1<f64> {
+        let with = &self.signed.with;
+        let of_design = with.slice(s![..self.of_design, ..]);
+        Array1::from_shape_fn(with.ncols(), |column| {
+            [length(of_design.column(column)), length(with.column(column)), 1.0]
+                .into_iter()
+                .find(|&own| own > 0.0)
+                .unwrap_or(1.0)
+        })
+    }
+}
+
 /// `B = Q·Nᵀ`, the penalized root and its factors.
 pub(crate) struct PenalizedRoot {
-    /// `Q`, a row for each row of `B` and a column for each unit of its rank.
+    rows: CurvatureRows,
+    /// `B·W`, a row for each row of `B` and a column for each unit of its rank.
     range: Array2<f64>,
-    /// The pivoted triangle of `B` with its columns divided by `size`, upper trapezoidal.
+    /// `C·W`.
+    against: Array2<f64>,
+    /// The pivoted triangle of `H` with its columns divided by `size`, upper trapezoidal.
     factor: Array2<f64>,
     order: Vec<usize>,
     size: Array1<f64>,
@@ -105,14 +215,10 @@ pub(crate) struct PenalizedRoot {
     /// `N = V·L` with orthonormal `V` and upper triangular `L`, where `B` has not full rank.
     turned: Option<(Array2<f64>, Array2<f64>)>,
     logdet: f64,
-    /// The length of each row of `B`, its columns divided by `size`.
-    row_lengths: Array1<f64>,
-    /// The length of each column of `R`, which is that of the weighted design.
-    column_norms: Array1<f64>,
-    deviance_rounding: f64,
-    source_rows: usize,
-    /// Each penalty's rows of `B` and its strength.
-    penalties: Vec<Option<(Range<usize>, f64)>>,
+    /// How far the rounding of `1 − V·Vᵀ` can move `log|H|₊`.
+    middle_error: f64,
+    /// Of a least-squares fit. Its objective is the quadratic that is integrated.
+    deviance_rounding: Option<f64>,
     projected: Option<Arc<Vec<CanonicalPenalty>>>,
     /// The first penalty that acts on a direction left out.
     lost_penalty: Option<usize>,
@@ -124,75 +230,82 @@ impl PenalizedRoot {
         rows: &RowTriangle,
         components: &PenaltyComponents<'_>,
     ) -> Result<(Self, PenalizedFit), EstimationError> {
-        let (seen, p) = rows.root.dim();
-        let applied = components.projected.as_deref().map_or(components.canonical, Vec::as_slice);
-        let mut end = seen;
-        let penalties: Vec<_> = applied
-            .iter()
-            .zip(components.lambdas)
-            .map(|(penalty, &lambda)| {
-                let start = end;
-                end += penalty.root.nrows();
-                Some((start..end, lambda))
-            })
-            .collect();
-        let mut stacked = Array2::<f64>::zeros((end, p));
-        stacked.slice_mut(s![..seen, ..]).assign(&rows.root);
-        for (penalty, (own, lambda)) in applied.iter().zip(penalties.iter().flatten()) {
-            stacked
-                .slice_mut(s![own.clone(), penalty.col_range.clone()])
-                .assign(&(&penalty.root * lambda.sqrt()));
-        }
-        let mut target = Array1::<f64>::zeros(end);
+        let stacked = CurvatureRows::new(rows, components);
+        let seen = stacked.of_design;
+        let mut target = Array1::<f64>::zeros(stacked.signed.with.nrows());
         target.slice_mut(s![..seen]).assign(&rows.response);
-        // A column is measured by what it has in the rows, so that what is left of one the rows
-        // don't see is no direction of its own. A column that no row touches is measured by its
-        // penalties.
-        let column_norms = rows.root.map_axis(Axis(0), length);
-        let size = Array1::from_shape_fn(p, |column| {
-            [column_norms[column], length(stacked.column(column)), 1.0]
-                .into_iter()
-                .find(|&own| own > 0.0)
-                .unwrap_or(1.0)
-        });
-        let row_lengths = (&stacked / &size).map_axis(Axis(1), length);
-        // `R` was rounded at the lengths of the design's columns, which are one in these units. Its
-        // short rows carry that too, and it is no direction that the rows see.
-        let mut rounded_at = row_lengths.clone();
-        rounded_at.slice_mut(s![..seen]).mapv_inplace(|own| own.max(1.0));
-        let fit = shortest_least_squares(&stacked, &target, &size, &rounded_at)
-            .map_err(EstimationError::LinearSystemSolveFailed)?;
+        let (mut root, solution) =
+            Self::factored(stacked, &target, components.projected.clone())?;
 
-        let fitted = fit.range.dot(&fit.range.t().dot(&target));
+        let fitted = root.range.dot(&root.range.t().dot(&target));
         let (of_rows, of_penalty) = fitted.view().split_at(Axis(0), seen);
         let miss = &of_rows - &rows.response;
+        let penalized = root.rows.signed.with.slice(s![seen.., ..]);
         let solved = PenalizedFit {
             weighted_rss: rows.unreachable + miss.dot(&miss),
             penalty: of_penalty.dot(&of_penalty),
             data_score: rows.root.t().dot(&miss),
             response_score: rows.root.t().dot(&rows.response),
-            penalty_score: stacked.slice(s![seen.., ..]).t().dot(&of_penalty),
-            edf: fit.range.slice(s![..seen, ..]).iter().map(|v| v * v).sum(),
-            beta: fit.solution,
+            penalty_score: penalized.t().dot(&of_penalty),
+            edf: root.range.slice(s![..seen, ..]).iter().map(|v| v * v).sum(),
+            beta: solution,
         };
         // Rounding `ΔB` moves the least sum of squares by `2·(Bβ − b)ᵀΔB·β` to first order. Each of
         // the `p` reflections rounds an entry of the design once, by either sign, and the row's
         // residual is taken to have nothing to do with it. The rows of `B` are rounded at their own
         // lengths. A bound that adds up the largest rounding of every step is a thousand times larger
         // and would hide what the search still has to gain.
-        let of_design = (p as f64 / rows.source_rows.max(1) as f64 * solved.weighted_rss).sqrt();
+        let of_design =
+            (root.dim() as f64 / rows.source_rows.max(1) as f64 * solved.weighted_rss).sqrt();
         let left = &fitted - &target;
-        let deviance_rounding = 2.0
-            * gam_math::roundoff::UNIT_ROUNDOFF
-            * length((&solved.beta * &size).view())
-            * of_design.hypot(length((&left * &row_lengths).view()));
-        let growth = gam_math::roundoff::accumulation_growth(end.max(1) * p);
+        let own = row_lengths(&(&root.rows.signed.with / &root.size));
+        root.deviance_rounding = Some(
+            2.0 * gam_math::roundoff::UNIT_ROUNDOFF
+                * length((&solved.beta * &root.size).view())
+                * of_design.hypot(length((&left * &own).view())),
+        );
+        Ok((root, solved))
+    }
+
+    /// The factorization of `XᵀWX + S_λ`, or an error where that is not positive definite on what the
+    /// rows and the penalties see.
+    pub(crate) fn of_curvature(
+        rows: &RowTriangle,
+        components: &PenaltyComponents<'_>,
+    ) -> Result<Self, EstimationError> {
+        Self::of_rows(CurvatureRows::new(rows, components), components.projected.clone())
+    }
+
+    fn of_rows(
+        rows: CurvatureRows,
+        projected: Option<Arc<Vec<CanonicalPenalty>>>,
+    ) -> Result<Self, EstimationError> {
+        let nothing = Array1::zeros(rows.signed.with.nrows());
+        Self::factored(rows, &nothing, projected).map(|(root, _)| root)
+    }
+
+    /// The factorization, and the shortest `β` that minimizes `‖Bβ − target‖`.
+    fn factored(
+        rows: CurvatureRows,
+        target: &Array1<f64>,
+        projected: Option<Arc<Vec<CanonicalPenalty>>>,
+    ) -> Result<(Self, Array1<f64>), EstimationError> {
+        let with = &rows.signed.with;
+        let size = rows.column_sizes();
+        let own = row_lengths(&(with / &size));
+        // `R` was rounded at the lengths of the design's columns, which are one in these units. Its
+        // short rows carry that too, and it is no direction that the rows see.
+        let mut rounded_at = own.clone();
+        rounded_at.slice_mut(s![..rows.of_design]).mapv_inplace(|own| own.max(1.0));
+        let fit = shortest_least_squares(with, target, &size, &rounded_at)
+            .map_err(EstimationError::LinearSystemSolveFailed)?;
+        let growth = accumulation_growth(with.len().max(1));
         // Row `s` of `B` is rounded by `γ·l_s`, with `l_s` in `rounded_at`. The directions left out
         // are off by `B⁺` times that, so a row `r` that acts on none of them still reaches
         // `γ·Σ_s |Q_r·Q_s|·l_s` along them.
-        let lost_penalty = penalties.iter().flatten().position(|(own, _)| {
-            own.clone().any(|row| {
-                let reach = fit.reach[row] - growth * row_lengths[row];
+        let lost_penalty = rows.penalties.iter().flatten().position(|(range, _)| {
+            range.clone().any(|row| {
+                let reach = fit.reach[row] - growth * own[row];
                 reach > 0.0 && {
                     let shared = fit.range.dot(&fit.range.row(row)).mapv(f64::abs);
                     reach > growth * shared.dot(&rounded_at)
@@ -200,6 +313,7 @@ impl PenalizedRoot {
             })
         });
         let mut root = Self {
+            against: Array2::zeros((0, fit.factor.nrows())),
             range: fit.range,
             factor: fit.factor,
             order: fit.order,
@@ -207,31 +321,85 @@ impl PenalizedRoot {
             unseen: fit.unseen,
             turned: None,
             logdet: 0.0,
-            row_lengths,
-            column_norms,
-            deviance_rounding,
-            source_rows: rows.source_rows,
-            penalties,
-            projected: components.projected.clone(),
+            middle_error: 0.0,
+            deviance_rounding: None,
+            projected,
             lost_penalty,
             inverse: OnceLock::new(),
+            rows,
         };
-        let rank = root.rank();
+        if root.rows.signed.against.iter().any(|&value| value != 0.0) {
+            root.take_away(growth, &rounded_at)?;
+        }
+        root.price()?;
+        Ok((root, fit.solution))
+    }
+
+    /// Goes from `BᵀB` to `BᵀB − CᵀC`.
+    fn take_away(&mut self, growth: f64, rounded_at: &Array1<f64>) -> Result<(), EstimationError> {
+        let rank = self.rank();
+        let against = &self.rows.signed.against;
+        let taken = Array2::from_shape_fn(against.dim(), |(row, pivot)| {
+            let column = self.order[pivot];
+            against[[row, column]] / self.size[column]
+        });
+        // `C = VᵀNᵀ` over the pivots. What the other columns then leave is a direction that no row of
+        // `B` sees, or the rounding of all rows.
+        let shares = rows_over_upper(
+            &taken.slice(s![.., ..rank]).to_owned(),
+            &self.factor.slice(s![.., ..rank]).to_owned(),
+        );
+        let beyond =
+            &taken.slice(s![.., rank..]) - &shares.dot(&self.factor.slice(s![.., rank..]));
+        let whole = length(row_lengths(&taken).view());
+        for (share, beyond) in shares.rows().into_iter().zip(beyond.rows()) {
+            let shared = self.range.dot(&share).mapv(f64::abs);
+            if length(beyond) > growth * (whole + shared.dot(rounded_at)) {
+                return Err(refused(
+                    "is negative along a direction that only rows of negative weight see".into(),
+                ));
+            }
+        }
+        let mut middle = -fast_ata(&shares);
+        middle.diag_mut().mapv_inplace(|value| value + 1.0);
+        let not_positive = || refused("is not positive definite".into());
+        let lower = middle.cholesky(faer::Side::Lower).map_err(|_| not_positive())?;
+        let upper = lower.lower_triangular().reversed_axes();
+        let undo = inverse_of_upper(&upper);
+        // An entry of `1 − V·Vᵀ` is a sum of products that are at most one, and so is one of `L·Lᵀ`.
+        // To first order the rounding `Δ` moves the logarithm by `tr((L·Lᵀ)⁻¹Δ)`.
+        let inverse_trace: f64 = undo.iter().map(|value| value * value).sum();
+        self.middle_error = 2.0
+            * accumulation_growth(taken.nrows() + rank + 2)
+            * rank as f64
+            * inverse_trace;
+        if !(self.middle_error < 1.0) {
+            return Err(not_positive());
+        }
+        self.factor = fast_ab(&upper, &self.factor);
+        self.range = fast_ab(&self.range, &undo);
+        self.against = fast_ab(&shares, &undo);
+        Ok(())
+    }
+
+    /// `log|H|₊` from the pivots.
+    fn price(&mut self) -> Result<(), EstimationError> {
+        let (p, rank) = (self.dim(), self.rank());
         let log_sum =
             |triangle: &Array2<f64>| triangle.diag().iter().map(|v| v.abs().ln()).sum::<f64>();
-        root.logdet = if rank == p {
-            2.0 * (log_sum(&root.factor) + root.size.iter().map(|v| v.ln()).sum::<f64>())
+        self.logdet = if rank == p {
+            2.0 * (log_sum(&self.factor) + self.size.iter().map(|v| v.ln()).sum::<f64>())
         } else if rank == 0 {
-            root.turned = Some((Array2::zeros((p, 0)), Array2::zeros((0, 0))));
+            self.turned = Some((Array2::zeros((p, 0)), Array2::zeros((0, 0))));
             0.0
         } else {
-            let turned = root
+            let turned = self
                 .coefficients_of_the_range()
                 .qr()
                 .map_err(EstimationError::LinearSystemSolveFailed)?;
-            2.0 * log_sum(&root.turned.insert(turned).1)
+            2.0 * log_sum(&self.turned.insert(turned).1)
         };
-        Ok((root, solved))
+        Ok(())
     }
 
     /// How many directions the rows and the penalties see.
@@ -250,7 +418,8 @@ impl PenalizedRoot {
         self.projected.clone()
     }
 
-    /// `N`, whose row `j` holds column `j` of `B` in the basis `Q`.
+    /// `N`, with `H = N·Nᵀ`. Without rows of negative weight, row `j` holds column `j` of `B` in the
+    /// basis `Q`.
     fn coefficients_of_the_range(&self) -> Array2<f64> {
         let mut coefficients = Array2::<f64>::zeros((self.dim(), self.rank()));
         for (pivot, &column) in self.factor.columns().into_iter().zip(&self.order) {
@@ -279,34 +448,68 @@ impl PenalizedRoot {
         self.inverse.get_or_init(|| InverseRoot::new(factor))
     }
 
-    /// The eigenpairs of `h = BᵀB`, for the readers of single directions. Those left out have an
-    /// eigenvalue of zero.
+    /// The eigenpairs of `H`, for the readers of single directions, and `h`, the matrix they are
+    /// asked to give back. Those left out have an eigenvalue of zero.
+    ///
+    /// They come from `W = U·S·Zᵀ`, so the softest directions are the exact ones, and those are what
+    /// is divided by. The value and the penalties' rows stay those of this factorization, the rows as
+    /// `B·U·S = B·W·Z`.
     pub(crate) fn spectral(&self, h: &Array2<f64>) -> Result<DenseSpectralOperator, String> {
         let (p, rank) = (self.dim(), self.rank());
         // With columns of zeros the left factor is complete.
         let mut square = Array2::<f64>::zeros((p, p));
-        square.slice_mut(s![.., ..rank]).assign(&self.coefficients_of_the_range());
-        let (vectors, singular, _) = square
-            .svd(true, false)
-            .map_err(|error| format!("the singular values of the penalized root: {error}"))?;
-        let vectors = vectors.ok_or("the penalized root came back without its directions")?;
+        square.slice_mut(s![.., ..rank]).assign(&self.inverse().factor);
+        let (vectors, singular, turned) = square
+            .svd(true, true)
+            .map_err(|error| format!("the singular values of the inverse root: {error}"))?;
+        let (vectors, turned) =
+            vectors.zip(turned).ok_or("the inverse root came back without its directions")?;
         let eigenvalues = singular
             .indexed_iter()
-            .map(|(index, sigma)| if index < rank { sigma * sigma } else { 0.0 })
+            .map(|(index, size)| if index < rank { (size * size).recip() } else { 0.0 })
             .collect();
-        DenseSpectralOperator::from_eigenpairs(
+        let modes = turned.slice(s![.., ..rank]);
+        let operator = DenseSpectralOperator::from_eigenpairs(
             h,
             eigenvalues,
             vectors,
             PseudoLogdetMode::PositiveDefinite,
             Some(rank),
-        )
+        )?;
+        Ok(operator.with_root(HessianRoot {
+            left: fast_abt(&self.range, &modes),
+            against: fast_abt(&self.against, &modes),
+            penalties: self.rows.penalties.clone(),
+            logdet: self.logdet,
+            logdet_error: self.logdet_error(),
+        }))
+    }
+
+    /// To first order `Δ log|H| = 2·tr(W·(B·W)ᵀΔB) − 2·tr(W·(C·W)ᵀΔC)`. With the longest rows first
+    /// and the columns pivoted, each row carries rounding of its own length (Cox and Higham, 1998).
+    /// The triangles of the design carry besides that the rounding of the design's.
+    fn logdet_error(&self) -> f64 {
+        let root = &self.inverse().factor;
+        let sized = root * &self.size.view().insert_axis(Axis(1));
+        let charge = |own: &Array2<f64>, range: &Array2<f64>| {
+            let reach = fast_abt(&sized, range);
+            let lengths = row_lengths(&(own / &self.size));
+            let charges = reach.columns().into_iter().zip(&lengths);
+            charges.map(|(column, own)| own * length(column)).sum::<f64>()
+        };
+        let SignedRows { with, against } = &self.rows.signed;
+        2.0 * accumulation_growth((with.len() + against.len()).max(1))
+            * (charge(with, &self.range) + charge(against, &self.against))
+            + rows_logdet_error(&self.rows.column_norms, self.rows.source_rows, &row_lengths(root))
+            + self.middle_error
     }
 
     /// What the caches that hold this fit are charged for it.
     pub(crate) fn resident_bytes(&self) -> usize {
         let inverse = self.dim() * self.rank();
-        let numbers = self.range.len() + self.factor.len() + self.unseen.len() + inverse;
+        let rows = self.rows.signed.with.len() + self.rows.signed.against.len();
+        let ranges = self.range.len() + self.against.len();
+        let numbers = rows + ranges + self.factor.len() + self.unseen.len() + inverse;
         numbers * std::mem::size_of::<f64>()
     }
 }
@@ -335,11 +538,48 @@ impl HessianFactorization for PenalizedRoot {
     }
 
     fn root_range(&self) -> Option<RootRange<'_>> {
-        Some((&self.range, self.penalties.as_slice()))
+        Some(RootRange {
+            basis: &self.range,
+            against: &self.against,
+            penalties: &self.rows.penalties,
+        })
     }
 
     fn left_out(&self) -> Option<&Array2<f64>> {
         (self.unseen.ncols() > 0).then_some(&self.unseen)
+    }
+
+    /// `None` for a least-squares fit: a quadratic has one mode, and that is at no fold.
+    fn inverted_span(&self) -> Option<InvertedSpan> {
+        match self.deviance_rounding {
+            Some(_) => None,
+            None => self.inverse().span(self.logdet_error()),
+        }
+    }
+
+    fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
+        let coefficients = self.coefficients_of_the_range();
+        Ok(fast_abt(&coefficients, &coefficients))
+    }
+
+    fn with_added(
+        &self,
+        scale: f64,
+        added: &SignedRows,
+    ) -> Result<Arc<dyn HessianFactorization>, String> {
+        let mut rows = self.rows.clone();
+        let below = |above: &Array2<f64>, added: &Array2<f64>| {
+            concatenate![Axis(0), above.view(), (added * scale.sqrt()).view()]
+        };
+        rows.signed = SignedRows {
+            with: below(&rows.signed.with, &added.with),
+            against: below(&rows.signed.against, &added.against),
+        };
+        let root = Self::of_rows(rows, self.projected.clone()).map_err(|error| error.to_string())?;
+        if root.rank() < root.dim() {
+            return Err(format!("it has rank {} of {}", root.rank(), root.dim()));
+        }
+        Ok(Arc::new(root))
     }
 
     fn active_rank(&self) -> usize {
@@ -351,33 +591,19 @@ impl HessianFactorization for PenalizedRoot {
     }
 
     fn deviance_rounding(&self) -> f64 {
-        self.deviance_rounding
+        self.deviance_rounding.unwrap_or(0.0)
     }
 
-    /// To first order `Δ log|H| = 2·tr(B⁺ΔB)` with `B⁺ = W·Qᵀ`. With the longest rows first and
-    /// the columns pivoted, each row of `B` carries rounding of its own length (Cox and Higham,
-    /// 1998). The rows of `R` carry besides that the rounding of the design's.
     fn logdet_forward_error(&self) -> Option<f64> {
-        let root = &self.inverse().factor;
-        let reach = fast_abt(&(root * &self.size.view().insert_axis(Axis(1))), &self.range);
-        let charge: f64 = reach
-            .columns()
-            .into_iter()
-            .zip(&self.row_lengths)
-            .map(|(column, own)| own * length(column))
-            .sum();
-        let growth =
-            gam_math::roundoff::accumulation_growth(self.range.nrows().max(1) * self.dim());
-        let spread = root.map_axis(Axis(1), length);
-        let bound = 2.0 * growth * charge
-            + rows_logdet_error(&self.column_norms, self.source_rows, &spread);
-        bound.is_finite().then_some(bound)
+        Some(self.logdet_error()).filter(|error| error.is_finite())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::reml_outer_engine::{DriftDerivResult, factor_cross_traces};
+    use super::super::reml_outer_engine::{
+        BlockRootDrift, DriftDerivResult, EigenbasisDrift, factor_cross_traces, grade_inner_mode_fold,
+    };
     use super::*;
     use ndarray::array;
 
@@ -423,6 +649,32 @@ mod tests {
             PenaltyComponents { canonical: &canonical, projected: None, lambdas: &STRENGTHS };
         let (root, fit) = PenalizedRoot::new(&rows, &components).expect("the factorization");
         (root, fit, response)
+    }
+
+    /// `Σ_i curvature_i·t_i·t_iᵀ` over the columns of `turn`.
+    fn formed(turn: &Array2<f64>, curvature: &[f64]) -> Array2<f64> {
+        let mut sum = Array2::<f64>::zeros(turn.dim());
+        for (direction, &curvature) in turn.columns().into_iter().zip(curvature) {
+            let direction = direction.insert_axis(Axis(1));
+            sum.scaled_add(curvature, &direction.dot(&direction.t()));
+        }
+        sum
+    }
+
+    /// The curvature with the rows `√|data_i|·t_iᵀ` and the penalties, without a response.
+    fn curved(turn: &Array2<f64>, data: &[f64]) -> Result<PenalizedRoot, EstimationError> {
+        let p = turn.nrows();
+        let sizes: Vec<f64> = data.iter().map(|own| own.abs()).collect();
+        let signs = data.iter().map(|own| own.signum()).collect::<Array1<f64>>();
+        let design = DesignMatrix::from(waves(turn, &sizes));
+        let canonical: Vec<CanonicalPenalty> = PENALTIES
+            .iter()
+            .map(|penalty| CanonicalPenalty::from_dense_root(waves(turn, penalty), p))
+            .collect();
+        PenalizedRoot::of_curvature(
+            &RowTriangle::of_curvature(&design, signs.view())?,
+            &PenaltyComponents { canonical: &canonical, projected: None, lambdas: &STRENGTHS },
+        )
     }
 
     fn share(penalty: usize, i: usize) -> f64 {
@@ -497,14 +749,135 @@ mod tests {
         let left_out = root.left_out().expect("one direction");
         assert!((left_out.column(0).dot(&free).abs() - 1.0).abs() < 1e-7);
 
-        let mut h = Array2::<f64>::zeros((6, 6));
-        for i in 0..5 {
-            let direction = turn.column(i).to_owned().insert_axis(Axis(1));
-            h.scaled_add(total(i), &direction.dot(&direction.t()));
-        }
+        let h = formed(&turn, &(0..5).map(total).collect::<Vec<_>>());
         let spectral = root.spectral(&h).expect("the eigenpairs");
         assert_eq!(spectral.active_rank(), 5);
-        assert!((spectral.logdet() - root.logdet()).abs() < 1e-6);
+        assert_eq!(spectral.logdet(), root.logdet());
+    }
+
+    /// Rows of negative weight in the directions that a penalty holds at `2.5·0.44` and at
+    /// `1.2e15·0.7`, and one that a row of the same size and the other sign leaves at `0.4`. The
+    /// formed sum is rounded at 0.1, which hides the last direction, `5e-3`.
+    #[test]
+    fn rows_of_negative_weight_are_taken_from_the_factor() {
+        let turn = turn(6);
+        let with = [105.0, 0.0, 0.0, 3.3, 1.03, 5.0e-3];
+        let against = [0.0, 15.5, 0.6, 2.9, 0.0, 0.0];
+        let rows = concatenate![Axis(0), waves(&turn, &with), waves(&turn, &against)];
+        let weights = Array1::from_shape_fn(12, |row| if row < 6 { 1.0 } else { -1.0 });
+        let rows = RowTriangle::of_curvature(&DesignMatrix::from(rows), weights.view())
+            .expect("the rows");
+        let canonical: Vec<CanonicalPenalty> = PENALTIES
+            .iter()
+            .map(|penalty| CanonicalPenalty::from_dense_root(waves(&turn, penalty), 6))
+            .collect();
+        let components =
+            PenaltyComponents { canonical: &canonical, projected: None, lambdas: &STRENGTHS };
+        let root = PenalizedRoot::of_curvature(&rows, &components).expect("a mode");
+
+        let total = |i: usize| with[i] - against[i] + share(0, i) + share(1, i);
+        let sum = |term: &dyn Fn(usize) -> f64| (0..6).map(term).sum::<f64>();
+        let logdet = sum(&|i| total(i).ln());
+        let error = root.logdet_forward_error().expect("a stated error");
+        assert!(error < 1e-8, "{error:e}");
+        assert!((root.logdet() - logdet).abs() <= error, "{} for {logdet}", root.logdet());
+        for i in 0..6 {
+            let direction = turn.column(i).to_owned();
+            let solved = root.solve(&direction);
+            let gap = length((&solved - &(&direction / total(i))).view());
+            assert!(gap < 1e-9 / total(i).min(1.0), "direction {i}: {gap:e}");
+        }
+
+        let h = formed(&turn, &(0..6).map(total).collect::<Vec<_>>());
+        let spectral = root.spectral(&h).expect("the eigenpairs");
+        assert_eq!(spectral.logdet(), root.logdet());
+        let drift = |k: usize| BlockRootDrift {
+            root: canonical[k].root.view(),
+            start: 0,
+            end: 6,
+            scale: STRENGTHS[k],
+        };
+        for k in 0..2 {
+            let trace = sum(&|i| share(k, i) / total(i));
+            let curvature = sum(&|i| share(k, i) * (total(i) - share(k, i)) / total(i).powi(2));
+            for (what, range) in [
+                ("factor", root.penalty_range(k, STRENGTHS[k])),
+                ("eigenpairs", spectral.penalty_range(k, STRENGTHS[k])),
+            ] {
+                let range = range.expect("the penalty's rows");
+                assert_close(what, range.trace(), trace, 1e-9);
+                let gap = (range.curvature() - curvature).abs();
+                assert!(gap <= 1e-9, "{what}: {:e} against {curvature:e}", range.curvature());
+            }
+            let fused = spectral.fused_logdet_hessian_diagonal_block(k, &drift(k));
+            assert!((fused - curvature).abs() <= 1e-9, "{fused:e} against {curvature:e}");
+        }
+        let crosses = [0, 1].map(|k| EigenbasisDrift::Root { penalty: Some(k), root: drift(k) });
+        let cross = spectral.trace_logdet_hessian_crosses(crosses.into())[[0, 1]];
+        assert_close("cross", cross, -sum(&|i| share(0, i) * share(1, i) / total(i).powi(2)), 1e-6);
+    }
+
+    /// A curvature that is negative along one direction, whether other rows see it or none do.
+    #[test]
+    fn a_curvature_that_is_not_positive_is_refused() {
+        let turn = turn(DATA.len());
+        for (third, sixth, said) in [
+            (-1.2, 5.0e-3, "is not positive definite"),
+            (8.1, -1.0e-4, "only rows of negative weight see"),
+        ] {
+            let reason = match curved(&turn, &[105.0, 15.5, third, 3.3, 1.03, sixth]) {
+                Ok(root) => panic!("priced at {}", root.logdet()),
+                Err(error) => error.to_string(),
+            };
+            assert!(reason.contains(said), "{third} and {sixth}: {reason}");
+        }
+    }
+
+    /// The constraint term adds rows of either sign after the fit. The factorization with them is
+    /// that of all rows at once.
+    #[test]
+    fn rows_can_be_added_later() {
+        let turn = turn(DATA.len());
+        let root = curved(&turn, &DATA).expect("a mode");
+        let added = [0.0, 0.0, -0.4, 7.0, 0.0, 2.0e-3];
+        let rows = SignedRows::of(&Array1::from_vec(added.to_vec()), &turn.t().to_owned());
+        assert_eq!((rows.with.nrows(), rows.against.nrows()), (2, 1));
+        let scale = 0.5;
+        let total = |i: usize| DATA[i] + share(0, i) + share(1, i) + scale * added[i];
+        let sum = root.with_added(scale, &rows).expect("still positive definite");
+        let logdet: f64 = (0..DATA.len()).map(|i| total(i).ln()).sum();
+        let error = sum.logdet_forward_error().expect("a stated error");
+        assert!(error < 1e-8, "{error:e}");
+        assert!((sum.logdet() - logdet).abs() <= error, "{} for {logdet}", sum.logdet());
+        let unmoved = root.assemble_h_dense_for_tangent_projection().expect("the matrix");
+        let exact = formed(&turn, &(0..6).map(|i| total(i) - scale * added[i]).collect::<Vec<_>>());
+        let gap = (&unmoved - &exact).mapv(f64::abs).sum();
+        assert!(gap <= 1e-13 * exact.mapv(f64::abs).sum(), "{gap:e}");
+        let fourth = turn.column(3).to_owned().insert_axis(Axis(0));
+        let too_much = SignedRows::of(&Array1::from_elem(1, -3.4), &fourth);
+        assert!(root.with_added(1.0, &too_much).is_err());
+    }
+
+    /// A strength of `1.2e15` puts the rounding of the formed sum above one, and a direction that no
+    /// penalty reaches has the curvature 5e-5. It is a mode and no fold.
+    #[test]
+    fn a_direction_below_the_rounding_of_the_sum_is_no_fold() {
+        let turn = turn(DATA.len());
+        let data = [105.0, 15.5, 8.1, 3.3, 1.03, 5.0e-5];
+        let root = curved(&turn, &data).expect("a mode");
+        let total = |i: usize| data[i] + share(0, i) + share(1, i);
+        let h = formed(&turn, &(0..6).map(total).collect::<Vec<_>>());
+        let spectral = root.spectral(&h).expect("the eigenpairs");
+        for (what, span) in
+            [("factor", root.inverted_span()), ("eigenpairs", spectral.inverted_span())]
+        {
+            let grade = grade_inner_mode_fold(&span.expect("the span"), 1.0, None)
+                .expect("a span that is not empty");
+            assert!(grade.is_valid(), "{what}: {grade}");
+            assert_close(what, grade.sigma, 5.0e-5, 1e-6);
+        }
+        let (fitted, ..) = factored(&turn, &data);
+        assert!(fitted.inverted_span().is_none(), "a least-squares fit has one mode");
     }
 
     /// A constant beside a column that is `2^26` larger than it varies: the deviance is that of a line
