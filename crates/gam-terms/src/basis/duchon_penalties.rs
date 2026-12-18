@@ -1,44 +1,22 @@
 use super::*;
 
-/// Relative native-penalty ridge kept on Duchon's affine trend directions.
+/// The ridge on the slopes in the bending penalty of a Duchon spline, as a part of the mean
+/// diagonal of the curvature.
 ///
-/// The affine block is also exposed as a `DoublePenaltyNullspace` component so
-/// REML can shrink unused slopes.  Letting that component be driven all the way
-/// to zero, however, can make the realized unpenalized design rank-deficient
-/// after `OrthogonalToParametric` has projected constants/trends against the
-/// constrained kernel block: the slopes then count as unpenalized columns even
-/// when they are aliased by the realized design.  A machine-scale ridge in the
-/// always-present native penalty keeps those slope directions structurally
-/// penalized without changing the Duchon Hilbert scale at statistical scale.
+/// The slopes have a penalty of their own that REML can take to 0. After the spline is made
+/// orthogonal to other terms a slope can be a copy of their columns, and without any penalty the
+/// fit would then be singular.
 ///
-/// This is a RELATIVE coefficient (`√ε ≈ 2⁻²⁶`): the ridge placed on each affine
-/// slope column is this fraction of the curvature block's mean diagonal, NOT an
-/// absolute constant. An absolute floor over-penalizes a low-magnitude curvature
-/// Gram (few centers / small support): once the whole penalty is Frobenius-
-/// normalized the absolute ridge no longer sits below the curvature scale, so the
-/// affine slopes leave the penalty's null space and the smooth loses the affine
-/// trend it is supposed to leave free at statistical scale (gam#880). Scaling by
-/// the curvature magnitude keeps the ridge machine-scale relative to the penalty
-/// in every configuration, so the affine trend stays in the effective null space
-/// while the slopes remain structurally (non-zero) penalized.
+/// It is relative because a curvature on few centers or a small support is small. Under a fixed
+/// ridge the slopes would count as charged there, and the spline would lose its trend (gam#880).
 pub(crate) const DUCHON_AFFINE_NATIVE_RIDGE_REL: f64 = 1.490_116_119_384_765_6e-8;
 
-/// The magic *request-layer* default `(nullspace_order, power)` for a
-/// non-periodic Euclidean Duchon basis of dimension `d`: the cubic polyharmonic
-/// kernel in every dimension.
+/// The null space and the power of a Duchon spline of `d` variables for which nobody gives a power:
+/// lines and `s = (d − 1)/2`. With `m = p + s = 2 + (d−1)/2` the kernel `r^{2m−d}` is `r³` for
+/// every `d`, and never has a logarithm.
 ///
-/// Returns an affine (`Linear`, `d+1` polynomial columns) null space and the
-/// fractional spectral power `s = (d − 1)/2`. With `m = p + s = 2 + (d−1)/2` the
-/// pure kernel exponent `2m − d = 3`, i.e. `φ(r) = r³` for every `d` — no order
-/// escalation, no even/odd-`d` log special case. The smoothing structure is the
-/// analytic native reproducing-norm Gram (`PenaltySource::Primary`) plus a
-/// null-space ridge; only the global mean is left free.
-///
-/// This is applied by the FRONT-ENDS (formula / CLI / pyffi) when the user gives
-/// no explicit `power`. The basis builder itself treats `spec.power` literally,
-/// so an explicit `power = 0` is honored as `s = 0` — the integer-order Duchon
-/// kernel `r²·log r` (≡ the thin-plate kernel) in even `d` — rather than being
-/// upgraded to the cubic default.
+/// The formula, the command line and Python ask for it. A `spec.power` counts as it stands: 0 is
+/// `s = 0`, in an even `d` the kernel `r²·ln r` of a thin plate.
 pub fn duchon_cubic_default(dim: usize) -> (DuchonNullspaceOrder, f64) {
     (DuchonNullspaceOrder::Linear, (dim as f64 - 1.0) / 2.0)
 }
@@ -115,23 +93,16 @@ pub(crate) fn duchon_curvature_factor(
     Ok(factor)
 }
 
-/// The STRUCTURAL null frame of the Duchon curvature seminorm, in the chart
-/// the emitted penalties live in (#2445).
+/// The free functions of the curvature of a Duchon spline, in the coefficients of its penalties
+/// (#2445).
 ///
-/// The seminorm annihilates every polynomial-block direction — a theorem of
-/// the RKHS construction, not a property of the shipped matrix, which
-/// deliberately carries a `√ε`-relative conditioning ridge on the affine
-/// slope columns (gam#880/#1816). In the raw `(kernel | poly)` frame the null
-/// space is therefore exactly the `poly_cols` trailing coordinate axes. Under
-/// an outer identifiability transform `T` it becomes
-/// `{γ : Tγ ∈ span(poly axes)} = null(T[..kernel_cols, :])` — the null space
-/// of the KERNEL-block rows of the chart, a rank decision on an orthonormal
-/// matrix whose gaps are principal-angle-sized, never the Gram's conditioning.
+/// The curvature is 0 on all of the polynomials, by theory. The matrix can't say so, as it has the
+/// ridge on the slopes (gam#880, #1816). In the coefficients `(kernel | polynomials)` these are the
+/// last `poly_cols`. After a transform `T` they are the null space of the rows of `T` for the
+/// kernel, whose rank is clear, as `T` is orthonormal.
 ///
-/// The full polynomial block (constant AND slopes) is what must be carried:
-/// intersecting the chart with the trend (slope-only) subspace is generically
-/// `{0}`, while the chart itself is what removes the constant when an
-/// intercept constraint is present.
+/// The constant belongs to it too. `T` takes it out where there is an intercept, and the slopes
+/// alone would in general have nothing in common with `T`.
 pub(crate) fn duchon_structural_trend_null_frame(
     kernel_cols: usize,
     total_cols: usize,
@@ -468,32 +439,15 @@ mod axis_relevance_factor_rank_2735_tests {
     use super::*;
     use ndarray::Array2;
 
-    /// The rank flip #2735's seed 0 hit, rebuilt on a factor whose
-    /// spectrum is set instead of searched for. On the stress term's 500-column
-    /// relevance Gram of axis 1, `λ₄₈₃/λ_max` was 5.057e-8, 5.013e-8 and
-    /// 4.958e-8 at ℓ = 1.0004, 0.9970 and 0.9929 (builds 1, 6 and 7). The dense
-    /// bridge then cut at `500·1e-10·λ_max = 5.000e-8`, so it kept 484, 484 and
-    /// then 483 modes, and every trial on the short side was refused at the
-    /// frozen rank.
+    /// The rank of the penalty on one axis at three length scales, where a count on its matrix once
+    /// changed (#2735).
     ///
-    /// Here `D = U·Σ·Vᵀ` has 500 columns and eight modes, and the eighth mode's
-    /// `σ²/σ²_max` takes the three measured ratios. The shipped block is emitted
-    /// from its collocation factor, and its rank is classified at the spectrum's
-    /// own rounding band `dim·ε·λ_max = 1.1e-13` (`0f72c1e70e`, #2901). All
-    /// three ratios sit five decades above that band, so the shipped rank must
-    /// be eight at every ℓ, equal to the factor's.
-    ///
-    /// The control is the rule that failed. A spectrum count at the incident's
-    /// relative cutoff `500·1e-10` must split the three builds 8, 8, 7, or this
-    /// fixture could not have caught the flip.
-    ///
-    /// An earlier sibling placed a mode between the factor's band and the dense
-    /// band to separate the factor route from the dense bridge. After #2901 both
-    /// cut at the dense rounding band, and every consumer of the shipped block
-    /// (`nullspace_dims`, `log|S|₊`) reads that dense spectrum. A mode below the
-    /// band is not resolved by any of them, so no route exists that could keep
-    /// it, and that fixture measured nothing. Its normalization check is kept
-    /// here.
+    /// In the fit that failed, an eigenvalue at the end of 484 was 5.057e-8, 5.013e-8 and 4.958e-8
+    /// of the largest at ℓ = 1.0004, 0.9970 and 0.9929. A cutoff at `500·1e-10` kept 484, 484 and
+    /// 483 of them, and all steps to that side were refused. Here
+    /// `D = U·Σ·Vᵀ` has 500 columns and eight modes, the last with these three ratios. The rank has
+    /// to be 8 each time, and the old cutoff has to give 8, 8, 7, or this test could not have seen
+    /// the fault.
     #[test]
     fn axis_relevance_rank_is_continuous_across_the_seed0_length_scales_2735() {
         let rows_per_axis = 12usize;

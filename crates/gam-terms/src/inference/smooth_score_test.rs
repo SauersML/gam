@@ -1,182 +1,143 @@
-//! Variance-component test of one term, from its score.
+//! Test of one term as a variance component, from its score.
 //!
-//! A penalized smooth `f_j(x) = X_j·β_j` is the random effect
-//! `β_j ~ N(0, φτ·K)` with `K` the fixed covariance direction below, and "no
-//! effect" is the boundary null `τ = 0`. So are the levels of a factor and a
-//! linear slope under its ridge, with `K = I`: one column is then the partial `t`
-//! test of the unpenalized slope, and a balanced factor its analysis-of-variance
-//! `F` test. The data enter through the term's score vector
+//! # The two laws
+//!
+//! A penalized smooth `f_j(x) = X_j·β_j` is a random effect `β_j ~ N(0, φτ·K)`, with a fixed
+//! covariance `K` (below), and "no effect" is `τ = 0`. So are the levels of a factor and a slope
+//! with a ridge, with `K = I`: one column gives the `t` test of the unpenalized slope, and a
+//! balanced factor the `F` test of the analysis of variance.
+//!
+//! With `o` for all other coefficients, `z` for the working response, `G = XᵀWX`, `b = XᵀWz` and
+//! `A = (G_oo + P)⁻ G_oj`, the score of the term and its variance are
 //!
 //! ```text
-//! s = X_jᵀ W (z − X_o β̃_o),
+//! s = X_jᵀ W (z − X_o β̃_o) = b_j − Aᵀ b_o,        C = Var(s)/φ = G_jj − G_jo A.
 //! ```
 //!
-//! where `o` is every other coefficient and `z` the working response.
+//! With `K^½ C K^½ = V·diag(κ)·Vᵀ` the vector `u = κ^(−½) Vᵀ K^½ s` is `N(0, φI)` without an
+//! effect, exactly so for a Gaussian response, and `N(0, φ(I + τ·diag(κ)))` with one. The p-value
+//! is that of the integrated likelihood ratio of the two (`variance_component_lr`).
 //!
-//! `β̃_o` is the UNPENALIZED fit of `z` on the other columns, so `s` is blind to
-//! them: whatever the other terms' true curves are, they move `s` by nothing.
-//! Their fitted smoothing parameters must not enter. A penalized `β̃_o` leaves
-//! the shrinkage bias of the other curves in `s`, and that bias correlates with
-//! `X_j` as soon as the covariates do. Worse, the full fit chooses `λ_o` with the
-//! tested term present, so in some samples the null term absorbs a real
-//! neighbour, `λ_o` runs to its rail, and the score then rejects with certainty
-//! (at latent correlation 0.9 the size at the 5% level was about 15%).
+//! A Wald test on `β̂_j` has no such law. Without an effect the term's own `λ_j` runs to its limit
+//! in many samples, which puts an atom at `p ≈ 1`. This test reads no strength of the tested
+//! smooth.
 //!
-//! Projecting out a direction costs a degree of freedom, and a basis can have nearly as many as
-//! there are rows: 27 columns for one curve left 11 of 40, and a slope of three standard errors
-//! passed for noise. So the roughest bends of another smooth keep the prior of the fit
-//! ([`KeptPrior`]), and a larger basis costs the test nothing. Rough is told by the smooth's
-//! penalties on shape and not by the ridge on what they leave free; several of them count at their
-//! fitted strengths. Projected out are, from the smoothest on, the functions they leave free, at
-//! least as many bends as [`crate::smooth::starting_bends`] says, and every bend up to the last
-//! that the data determine more than the prior does. What is left of a real curve in the others is
-//! below their noise.
+//! # What the other terms keep of their prior
 //!
-//! The other exception is a genuine random effect (`group(g)`). Its levels are
-//! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior
-//! `P` on them and `C` below carries their variance. Projecting them out would
-//! leave no score for any covariate that is constant within a group. The curves of `fs(x, g)` are
-//! such draws too, or `s(x)` beside them would have no score.
+//! `β̃_o` is the fit of `z` on the other columns without penalties, `P = 0`, so whatever their true
+//! curves are, they don't move `s`. A penalized fit would leave its bias in `s`, which goes along
+//! with `X_j` when the covariates do. And `λ_o` was chosen with the tested term in the model: at a
+//! correlation of 0.9 a test at 5 % rejected 15 % of the true nulls.
 //!
-//! Their average over the levels is not a draw around zero: the levels can share a curve that the
-//! model has no term for, and a covariate that follows `x` would take it over. So the test of a
-//! term that has no covariate of theirs projects the average out
-//! ([`crate::smooth::CurveAverage`]), and only what the levels differ by keeps the prior. A term
-//! of `x` describes that average, which stays in its test. The strengths and the scale of such a
-//! test are those of its own model, not of the fit, whose prior also covers the average.
+//! Three kinds of coefficients keep the prior of the fit:
 //!
-//! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
-//! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
-//! variance between groups, however many rows a group has. Taking that variance as known would
-//! reject too many true nulls. So the reference law has the degrees of freedom of the
-//! variance `v = φ/tr(K C)` that the fit judges the score by (Satterthwaite), with `ρ_k` the log
-//! strengths of the random effects' priors and `P_k` their shares of `P`:
+//! * **The roughest bends of another smooth** ([`KeptPrior`]). Every direction projected out costs
+//!   a degree of freedom, and 27 columns for one curve left 11 of 40, so that a slope of three
+//!   standard errors passed for noise. Rough is what the penalties on shape charge most, at their
+//!   fitted strengths where there are several. Projected out are the free functions, at least as
+//!   many bends as [`crate::smooth::starting_bends`] says, and all up to the last one that the data
+//!   determine more than the prior does. What is left of a real curve is below the noise of the
+//!   others.
+//! * **The levels of a random effect** `group(g)`. They are draws from the fitted prior, and `C`
+//!   has their variance. Without them no covariate that is constant within the groups would have a
+//!   score.
+//! * **The curves of `fs(x, g)`**, which are draws too. Their mean over the levels isn't one around
+//!   0: the levels can share a curve that no term has, and a covariate that follows `x` would get
+//!   it. So a term without a covariate of theirs is tested with that mean projected out
+//!   ([`crate::smooth::CurveAverage`]), and with the strengths and the scale of that model. A term
+//!   of `x` describes the mean, which stays in its test.
+//!
+//! # Degrees of freedom
+//!
+//! The fit estimates that prior and `φ` from the data. Ten groups have eight degrees of freedom for
+//! the variance between them beside a slope, however many rows each has. Taken as known, that
+//! variance would reject too many true nulls. The law therefore has the degrees of freedom of
+//! `v = φ/tr(K C)`, by which the score is judged (Satterthwaite), with the log strengths `ρ_k` of
+//! the random effects' priors and their shares `P_k` of `P`:
 //!
 //! ```text
 //! 2/df = Var(log v̂) = 2/ν + 2 gᵀ Cov(ρ̂, log φ̂) + gᵀ Var(ρ̂) g,
 //! g_k = −tr(K Aᵀ P_k A) / tr(K C),
 //! ```
 //!
-//! and `2/ν` is absent for a known `φ`. Beside a free average `D′` below holds the charges of these
-//! priors too, as shares `b_k`. `log φ̂` then moves with `ρ̂` by `b`, and the variance is
-//! `2/ν + (g + b)ᵀ Var(ρ̂) (g + b)`. `v` grows as `C` falls because the score is the
-//! generalized least-squares one: `s` carries `C` twice, its variance once. A term that lies
-//! within groups has `g = 0` and keeps `ν`. In a balanced design a slope between groups gets the
-//! `t` test of the group means. A strength at its limit is a variance fitted at zero. Its `g`
-//! is zero as well, and nothing is corrected.
+//! without `2/ν` for a known `φ`. `v` grows as `C` falls because `s` has `C` twice and its variance
+//! has it once. Beside a free mean of curves, `D′` below has the charges of these priors as shares
+//! `b_k`, `log φ̂` moves by `b` with `ρ̂`, and the variance is `2/ν + (g + b)ᵀ Var(ρ̂) (g + b)`. A
+//! term within the groups has `g = 0` and keeps `ν`, and in a balanced design a slope between
+//! groups gets the `t` test of the group means. For a strength at its limit, a variance of 0, `g`
+//! is 0 too.
 //!
-//! With `G = XᵀWX`, `b = XᵀWz` and `A = (G_oo + P)⁻ G_oj`,
+//! # The scale
 //!
-//! ```text
-//! s = b_j − Aᵀ b_o,        C = Var(s)/φ = G_jj − G_jo A,
-//! ```
+//! An estimated `φ` is judged by the residual of the whole model without penalties,
+//! `D′ = min_β ‖z − Xβ‖²_W` with `ν = n⁺ − rank(G)`. It is orthogonal to the span of `X`, which has
+//! the score, so `s` and `D′` are independent and `D′/φ ~ χ²_ν`. The residual of the penalized fit
+//! is neither, and rejects too often (gam#3832). Bends that keep their prior `P` add `βᵀPβ` to `D′`
+//! and their number to `ν`.
 //!
-//! and in the eigenbasis of `K^½ C K^½ = V·diag(κ)·Vᵀ` the whitened score
-//! `u = κ^(−½) Vᵀ K^½ s` is `N(0, φI)` under the null, exactly for a Gaussian
-//! response, and `N(0, φ(I + τ·diag(κ)))` under the alternative. The p-value is
-//! the integrated likelihood-ratio test of those two laws
-//! (`variance_component_lr`).
+//! No rows are needed. With `d = XᵀW(z − Xβ̂)` the fit without penalties is `β̂ + G⁻d` and
+//! `D′ = ‖z − Xβ̂‖²_W − dᵀG⁻d`. A fit records `b`, `d`, `‖z − Xβ̂‖²_W` and `n⁺` ([`WorkingModel`]).
+//! `b = Hβ̂` holds only at an optimum without constraints.
 //!
-//! When `φ` is estimated, it is judged by the residual of the full model fit
-//! unpenalized, `D′ = min_β ‖z − Xβ‖²_W` on `ν = n⁺ − rank(G)`. Bends that keep their prior `P` add
-//! `βᵀPβ` to it and their number to `ν`: they are noise of a known covariance. That residual is
-//! `W`-orthogonal to `span(X)`, which holds the score, so `s` and `D′` are
-//! independent and `D′/φ ~ χ²_ν`. The penalized fit's residual has neither
-//! property and makes the test anti-conservative (gam#3832).
+//! Other families take the Pearson term `u_i²/W_F,i` with the expected weight, whose mean is `φ`
+//! for every link. With the observed one of `G` it isn't: for a Gamma response with a log link
+//! `W_H = y/μ`, and `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)`.
 //!
-//! `D′` and `b` need no rows. The unpenalized fit is one Newton step from the
-//! fitted `β̂` in the same `W`: with `d = XᵀW(z − Xβ̂)` it is `β̂ + G⁻d`, and
-//! `D′ = ‖z − Xβ̂‖²_W − dᵀG⁻d`. A standard fit records `b`, `d`, `‖z − Xβ̂‖²_W` and
-//! `n⁺` ([`WorkingModel`]), which hold wherever `β̂` is; only at an unconstrained
-//! penalized optimum is `b = Hβ̂`.
+//! Two kinds of fits need another variance:
 //!
-//! Beyond the Gaussian the row norm is the Pearson term `u_i²/W_F,i` in the
-//! expected (Fisher) weight, whose null mean is `φ` per row whatever the link,
-//! and not `u_i²/W_H,i` in the observed curvature of `G`: for a Gamma log link
-//! `W_H = y/μ`, so `E[(y/μ − 1)²·μ/y] = φ/(1 − φ)` overstates `φ̂`.
+//! * **A Gaussian location-scale fit.** Its observed curvature couples the mean and log σ: the
+//!   block of a row with the residual `r` has the determinant `−2r²w²/σ⁴`, so without the penalties
+//!   `G` is no covariance. The expected information has no such entry ([`ExpectedInformation`]),
+//!   and neither predictor is projected out of the other. The mean is a regression
+//!   `y ~ N(Xβ, φσ̂²/w)` with an estimated `φ`, as `σ̂` is fitted to the residuals. In log σ the
+//!   level is known.
+//! * **An expectile fit** has a loss and no likelihood. Its weights are no inverse variances, so
+//!   the second moment of the row scores, `V = Xᵀdiag(u²)X/φ`, takes the place of `G` in
+//!   `C = V_jj − V_jo A − Aᵀ V_oj + Aᵀ(V_oo + P)A`.
 //!
-//! A Gaussian location-scale fit has two predictors, and its observed curvature couples them: in a
-//! row with residual `r` the block of the mean and log σ has determinant `−2r²w²/σ⁴`, so `G` is no
-//! covariance once the penalties are off, and near that point its smallest directions make any score
-//! look large. The expected information has no such entry ([`ExpectedInformation`]): neither predictor
-//! is projected out of the other's score. The mean is a weighted regression `y ~ N(Xβ, φσ̂²/w)` of its
-//! own, with `φ` estimated because `σ̂` is fitted to the residuals of `s`. In log σ the level is known.
+//! # The covariance `K` of a smooth
 //!
-//! An expectile fit has a loss and no likelihood: its weights are the loss's
-//! asymmetry, not inverse variances, so `Var(s)` is not `φC`. There the row
-//! scores' own second moment `V = Xᵀdiag(u²)X/φ` replaces `G` in `C`, and only
-//! there: `C = V_jj − V_jo A − Aᵀ V_oj + Aᵀ(V_oo + P)A`, which is the `C` above at
-//! `V = G`.
-//!
-//! Why not a Wald test on `β̂_j`: under the null the term's own `λ_j` goes to its
-//! boundary in a large share of samples, which puts an atom at `p ≈ 1` in the
-//! Wald statistic's law and no fixed reference fits. This test looks at no
-//! smoothing parameter of a smooth, so its law holds across the whole unit
-//! interval.
-//!
-//! For a smooth, `K` is the covariance direction of the linear variance-component model
-//! `β_j = Σ_l β_l`, one independent component `β_l ~ N(0, φ·τ_l·K_l)` per
-//! structural penalty `S_l` of the term. The score for component `l` is
-//! `U_l = sᵀ K_l s / φ`, with null mean `t_l = tr(K_l C)`, and the test
-//! combines the components with equal weight once each is put on its own null
-//! scale:
+//! `β_j = Σ_l β_l` with one part `β_l ~ N(0, φ·τ_l·K_l)` for each penalty `S_l`. The score of a
+//! part is `U_l = sᵀ K_l s / φ` with the mean `t_l = tr(K_l C)`, and all parts count alike on their
+//! own scales:
 //!
 //! ```text
 //! K = Σ_l K_l / t_l.
 //! ```
 //!
-//! `K_l` is penalty `l`'s share of the prior covariance. With the penalties at
-//! the base precision `P = Σ_l a_l S_l`, `a_l = 1/tr(G_jj⁺ S_l)`, the prior
-//! covariance is `P⁻¹` and
+//! At `P = Σ_l a_l S_l` with `a_l = 1/tr(G_jj⁺ S_l)`, which puts each penalty on the scale of the
+//! data it charges, `P⁻¹` is the covariance of the prior and `K_l` the share of penalty `l`:
 //!
 //! ```text
-//! K_l = P⁻¹ (a_l S_l) P⁻¹ = −∂(Σ_k λ_k S_k)⁻¹/∂ log λ_l  at λ = a,
+//! K_l = P⁻¹ (a_l S_l) P⁻¹ = −∂(Σ_k λ_k S_k)⁻¹/∂ log λ_l  at λ = a,        Σ_l K_l = P⁻¹.
 //! ```
 //!
-//! so `Σ_l K_l = P⁻¹`. Every ingredient moves with a change of coefficient
-//! chart `β = T·γ` (`S_l → TᵀS_lT`, `G_jj → TᵀG_jjT`, `a_l` fixed, `P → TᵀPT`,
-//! `K_l → T⁻¹K_lT⁻ᵀ`, `s → Tᵀs`), so `sᵀK_ls` and `t_l` — and the test — do
-//! not depend on the chart. The base `a_l` puts every penalty on the scale of
-//! the data it penalizes. When the directions each penalty alone charges,
-//! `N_l = null(Σ_{k≠l} S_k)`, together make up the block (a smooth with its
-//! null-space penalty, whatever functional that penalty charges), `P` is block
-//! diagonal on them and `K_l = N_l(N_lᵀS_lN_l)⁻¹N_lᵀ / a_l`: the exact
-//! covariance of the component penalty `l` alone governs, whatever the base.
-//! The base only matters for genuinely overlapping penalties (a tensor product
-//! whose marginal penalties share directions), where no exact split exists and
-//! the derivative above is the local split at a data-scaled prior. The
-//! Euclidean pseudo-inverse `S_l⁺` is none of this once the ranges are not
-//! orthogonal: for a ridge that charges a functional of the curve (the
-//! B-spline ridge charges the mean slope through the end values) it points
-//! along the functional's row, a curve concentrated at the ends, and leaves a
-//! linear effect nearly invisible; and it moves with the chart.
+//! * In other coefficients `β = T·γ` all of these move along, and `sᵀK_ls`, `t_l` and the test
+//!   stay. They don't depend on the scale of a penalty either.
+//! * Where the directions `N_l` that penalty `l` alone charges make up the whole block, as for a
+//!   smooth with a ridge on its free functions, `K_l = N_l(N_lᵀS_lN_l)⁻¹N_lᵀ / a_l`: the covariance
+//!   of that part exactly, whatever the `a_l`. They matter only for penalties that share
+//!   directions, as in a tensor product.
+//! * A linear effect has the same weight as a curve. With `K = P⁻¹` the few smoothest curves would
+//!   rule, and a line would hardly be seen. `S_l⁺` in place of `K_l` depends on the coefficients,
+//!   and a line is hardly seen there as well: for the ridge of a B-spline it is a curve at the two
+//!   ends.
 //!
-//! That choice does not depend on the scale any penalty was built at
-//! (rescaling `S_l` by `c` divides `a_l` by `c` and leaves `a_l S_l`, and so
-//! `K_l`, unchanged), and it gives
-//! the null space the same standing as the wiggly part: an alternative that is
-//! linear in `x` enters through the null-space component with the same weight
-//! as a curve enters through the wiggly one. Taking the whole prior
-//! covariance `P⁻¹` as `K` does not: it weights directions by the reciprocal of the
-//! summed curvature, so the few smoothest wiggly directions dominate `K` and a
-//! null-space effect is nearly invisible to the test. Any fixed `K` gives an
-//! exact null law, so the choice decides power, never size.
+//! Any fixed `K` gives an exact law without an effect. The choice decides the power and never the
+//! size.
 //!
-//! "No effect" is the null of the whole term, also of the directions `N` that no
-//! penalty shrinks, such as the straight line of a smooth without its null-space
-//! penalty. They get a component of their own from the penalty
+//! The null is that of the whole term, with the directions `N` that no penalty charges, such as the
+//! line of a smooth without a ridge. They are a part of their own by the penalty
 //!
 //! ```text
 //! S_0 = G_jj N (NᵀG_jj N)⁻¹ NᵀG_jj,
 //! ```
 //!
-//! which moves with the chart as the others do. It alone charges `N`, so
-//! `K_0 = N(NᵀG_jj N)⁻¹Nᵀ` up to scale: `N` on the scale of the data. A term with no
-//! penalty at all is this one component.
+//! which gives `K_0 = N(NᵀG_jj N)⁻¹Nᵀ` up to its scale. A term without any penalty is this part
+//! alone.
 //!
-//! A component whose null mean `t_l` is lost in rounding against `tr(K_l G_jj)`
-//! lies inside the span of the other terms; it carries no score and is left out
-//! of `K`.
+//! A part whose `t_l` is only rounding beside `tr(K_l G_jj)` lies in the span of the other terms.
+//! It has no score and is left out.
 
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, strict_symmetric_eigh};
@@ -546,11 +507,10 @@ impl WorkingModel {
             *gradient.to_mut() -= &pull;
             *gram.to_mut() += &precision;
         }
-        // `rank(G)` is the column rank of `X`, which no column's units change, so
-        // it is decided on the Jacobi-equilibrated Gram: judged against the raw
-        // `λ_max(G)`, a calendar-year column beside a spline basis sent the basis's
-        // real small directions to the null space (gam#4415). `d` lies in
-        // `range(G)`, so `dᵀG⁻d` is the same for every generalized inverse.
+        // The rank of `X` doesn't depend on the units of its columns, so it is that of `G` with a
+        // diagonal of ones. Beside the largest eigenvalue of the raw `G`, that of a column of
+        // calendar years, small but real directions of a spline counted as zero (gam#4415). `d` is
+        // in the range of `G`, so `dᵀG⁻d` is the same for every generalized inverse.
         let inverse = equilibrated_pseudo_inverse(&gram).ok_or(SmoothScoreTestRefusal::InconsistentFit)?;
         let explained = gradient.dot(&inverse.inverse.dot(&*gradient));
         let df = terms as f64 - inverse.rank as f64;
@@ -664,17 +624,15 @@ pub fn smooth_score_test(
             + (&reach * &spread.mapv(f64::abs).dot(&reach)).sum();
         (score, symmetrize(&cov), a, summed)
     };
-    // `C` is a covariance whenever `G` is; a likelihood curvature that is not (an
-    // observed information away from a likelihood maximum) gives the score no
-    // variance law, and testing on the positive part of `C` would test a
-    // different statistic.
+    // `C` is a covariance if `G` is. An observed information away from the maximum may not be, and
+    // then the score has no law. Its positive part would be another test.
     let (score_cov_evals, score_cov_evecs) = score_cov
         .eigh(faer::Side::Lower)
         .map_err(|_| SmoothScoreTestRefusal::InconsistentFit)?;
     let score_cov_tolerance = crate::basis::spectral_noise_tolerance(&score_cov_evals);
-    // A direction the other columns span leaves the rounding of the sum behind `C`, not
-    // zero. It carries no score: `s` and `C` are both restricted to the resolved ones.
-    // Among nearly equal columns `A` is large, and what the sum cancels is far above `V_jj`.
+    // A direction in the span of the other columns leaves the rounding of the sum behind `C` and
+    // not 0, and it has no score. Among nearly equal columns `A` is large, and the terms of that
+    // sum are far above `V_jj`.
     let resolution = p as f64 * f64::EPSILON * summed;
     if score_cov_evals.iter().any(|&e| e < -score_cov_tolerance.max(resolution)) {
         return Err(SmoothScoreTestRefusal::IndefiniteCurvature);
@@ -819,13 +777,12 @@ impl SpectralRange {
     }
 }
 
-/// A root `K_l^½ = P⁻¹(√a_l L_l)` of each variance component's covariance direction
-/// `K_l = P⁻¹(a_l S_l)P⁻¹`, at the base precision `P = Σ_l a_l S_l`, `a_l = 1/tr(G_jj⁺ S_l)`, from the
-/// roots `L_l` of the penalties; see the module docs.
+/// The roots `K_l^½ = P⁻¹(√a_l L_l)` of the covariances of the parts, from the roots `L_l` of the
+/// penalties (see the module).
 ///
-/// With `M` the `√a_l L_l` side by side, `P = MMᵀ` and the roots side by side are `(M⁺)ᵀ`. `P` itself
-/// is never formed: it holds the squares of `M`'s singular values, and where one penalty sits on a
-/// far larger data scale than another, the other's directions are under the rounding of `P`.
+/// With `M` the `√a_l L_l` side by side, `P = MMᵀ`, and these roots side by side are `(M⁺)ᵀ`. `P`
+/// itself is never formed. It has the squares of the singular values, and beside a penalty of a
+/// much larger scale the directions of another one would be below its rounding.
 fn component_roots(
     mut charges: Vec<Array2<f64>>,
     data: &SpectralRange,
@@ -887,18 +844,13 @@ pub struct PseudoInverse {
     pub indefinite: bool,
 }
 
-/// Moore-Penrose inverse of a symmetric positive semi-definite Gram, taken on
-/// its Jacobi-equilibrated form `C = D^{-1/2} G D^{-1/2}` (`D = diag(G)`) so the
-/// rank decision is made on a matrix whose diagonal is one: a design mixing a
-/// raw intercept with a smooth basis of a very different column scale would
-/// otherwise have its small-but-real directions judged against the largest
-/// column's norm. A zero-diagonal column is a column with no weight on any row;
-/// it is left unscaled and falls below the floor. The floor is the rounding of
-/// the eigen-solve, `dim·ε·λ_max(C)`.
+/// A generalized inverse of a Gram matrix: `D^{-1/2} C⁺ D^{-1/2}` with `D = diag(G)` and
+/// `C = D^{-1/2} G D^{-1/2}`, whose diagonal is 1.
 ///
-/// `D^{-1/2} C⁺ D^{-1/2}` is a generalized inverse of `G` (not its Moore-Penrose
-/// inverse when `G` is singular), which is all a projection and a residual sum
-/// of squares require: `G G⁻ G = G` makes both invariant to the choice.
+/// The rank is counted on `C`, against the rounding `dim·ε·λ_max(C)`. On `G` a small but real
+/// direction of a spline would be measured by the largest column. A column of zeros stays as it is
+/// and counts as zero. For a singular `G` this is not the inverse of Moore and Penrose, but
+/// `G G⁻ G = G` is all that a projection or a residual needs.
 pub fn equilibrated_pseudo_inverse(gram: &Array2<f64>) -> Option<PseudoInverse> {
     let dim = gram.nrows();
     if dim == 0 || gram.ncols() != dim || gram.iter().any(|v| !v.is_finite()) {
