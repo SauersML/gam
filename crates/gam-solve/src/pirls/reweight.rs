@@ -9,7 +9,6 @@ use super::{
     compute_lm_d2, constraint_geometry_is_certified,
     constrained_stationarity_norm,
     project_coefficients_to_lower_bounds,
-    objective_curvature_for_direction,
     newton_solve::gershgorin_min_eigenvalue_lower_bound,
     solve_newton_direction_dense, solve_newton_directionwith_linear_constraints,
     solve_newton_directionwith_lower_bounds,
@@ -59,10 +58,7 @@ fn exact_newton_decrement_threshold(state: &WorkingState, dev_scale: f64) -> f64
 /// factorization of its own. A bound from the damped step says nothing where the Hessian is stiff
 /// and the damping large. `None` where the Hessian is indefinite, since `gᵀH⁻¹g` can be zero on a
 /// slope there, or does not factorize; the loop then goes on.
-pub(super) fn exact_newton_decrement_sq(
-    state: &WorkingState,
-    correction: Option<&Array2<f64>>,
-) -> Option<f64> {
+fn exact_newton_decrement_sq(state: &WorkingState) -> Option<f64> {
     if !state.gradient.iter().all(|value| value.is_finite()) {
         return None;
     }
@@ -72,13 +68,13 @@ pub(super) fn exact_newton_decrement_sq(
             if !hessian.iter().all(|value| value.is_finite()) {
                 return None;
             }
-            let curvature = objective_curvature_for_direction(hessian, correction).ok()?;
+            let curvature = state.firth.objective_curvature(hessian).ok()?;
             solution = curvature.cholesky(Side::Lower).ok()?.solvevec(&state.gradient);
         }
         SymmetricMatrix::Sparse(hessian) => {
-            // A correction is dense, and a model that has one assembles densely. If that changes,
-            // no decrement is better than one in the wrong metric.
-            correction.is_none().then_some(())?;
+            // `HΦ` is dense, and a model that has one assembles densely. If that changes, no
+            // decrement is better than one in the wrong metric.
+            state.firth.hessian().is_none().then_some(())?;
             let factor = factorize_sparse_spd(hessian).ok()?;
             solution = solve_sparse_spd(&factor, &state.gradient).ok()?;
         }
@@ -122,8 +118,7 @@ where
     {
         return Ok(None);
     }
-    let correction = model.objective_hessian_matrix_correction().cloned();
-    let curvature = objective_curvature_for_direction(hessian, correction.as_ref())?;
+    let curvature = state.firth.objective_curvature(hessian)?;
     if gam_linalg::faer_ndarray::FaerCholesky::cholesky(curvature.as_ref(), faer::Side::Lower)
         .is_ok()
     {
@@ -290,7 +285,6 @@ pub(crate) fn active_face_newton_direction(
 /// curvature does not factorize.
 fn exact_newton_decrement_sq_on_face(
     state: &WorkingState,
-    correction: Option<&Array2<f64>>,
     beta: &Array1<f64>,
     inequalities: &LinearInequalityConstraints,
 ) -> Option<f64> {
@@ -299,7 +293,7 @@ fn exact_newton_decrement_sq_on_face(
         return None;
     }
     let rows = crate::active_set::binding_constraint_rows(beta, &state.gradient, inequalities)?;
-    let curvature = objective_curvature_for_direction(hessian, correction).ok()?;
+    let curvature = state.firth.objective_curvature(hessian).ok()?;
     let direction = if rows.nrows() > 0 {
         active_face_newton_direction(&curvature, &state.gradient, &rows)?
     } else {
@@ -345,22 +339,18 @@ impl ExactNewtonDecrementEvidence {
 /// accept what the inner solver accepted uses this and not the gradient alone: under a stiff
 /// penalty the gradient can stay above every band while `H⁻¹g` is below rounding (#2705).
 ///
-/// `inequalities` is the system the solve ran under, with lower bounds as unit rows, `correction`
-/// the model's [`WorkingModel::objective_hessian_matrix_correction`], and `dev_scale` its
-/// [`WorkingModel::penalized_deviance_scale`]. A model with its own
+/// `inequalities` is the system the solve ran under, with lower bounds as unit rows, and
+/// `dev_scale` the model's [`WorkingModel::penalized_deviance_scale`]. A model with its own
 /// [`WorkingModel::exact_unconstrained_decrement_sq`] certifies by that and not here.
 pub fn exact_newton_decrement_evidence(
     state: &WorkingState,
     beta: &Array1<f64>,
     inequalities: Option<&LinearInequalityConstraints>,
-    correction: Option<&Array2<f64>>,
     dev_scale: f64,
 ) -> ExactNewtonDecrementEvidence {
     let decrement_sq = match inequalities {
-        Some(inequalities) => {
-            exact_newton_decrement_sq_on_face(state, correction, beta, inequalities)
-        }
-        None => exact_newton_decrement_sq(state, correction),
+        Some(inequalities) => exact_newton_decrement_sq_on_face(state, beta, inequalities),
+        None => exact_newton_decrement_sq(state),
     };
     ExactNewtonDecrementEvidence {
         decrement_sq,
@@ -386,8 +376,7 @@ fn decrement_evidence_of_model<M: WorkingModel + ?Sized>(
             threshold: exact_newton_decrement_threshold(state, dev_scale),
         });
     }
-    let correction = model.objective_hessian_matrix_correction();
-    Ok(exact_newton_decrement_evidence(state, beta.as_ref(), inequalities, correction, dev_scale))
+    Ok(exact_newton_decrement_evidence(state, beta.as_ref(), inequalities, dev_scale))
 }
 
 /// Certify that the observed Hessian at the mode is positive definite within its
@@ -702,12 +691,7 @@ where
                             .to_string(),
                     )
                 })?;
-                // The curvature kept outside the stored Hessian is taken off here, once for all
-                // three solves (#2273).
-                let dense_reg = objective_curvature_for_direction(
-                    dense_reg,
-                    model.objective_hessian_matrix_correction(),
-                )?;
+                let dense_reg = state.firth.objective_curvature(dense_reg)?;
                 let dense_reg = dense_reg.as_ref();
                 if let Some(lin) = options.linear_constraints.as_ref() {
                     solve_newton_directionwith_linear_constraints(
@@ -777,8 +761,7 @@ where
 
             // 2. The predicted reduction `−(gᵀδ + ½δᵀHδ)`, with the Hessian itself: the damping is
             // no part of the objective. `regularized` holds `H + λD²`, so
-            // `δᵀHδ = δᵀ(H + λD²)δ − λ·Σᵢ D²ᵢδᵢ²` (#295). The model adds the curvature it keeps
-            // outside the state, Jeffreys' `−HΦ`.
+            // `δᵀHδ = δᵀ(H + λD²)δ − λ·Σᵢ D²ᵢδᵢ²` (#295), and Jeffreys' `−HΦ` is added.
             let lin = state.gradient.dot(direction);
             // `step_rayleigh_curvature` is `δᵀHδ / δᵀD²δ`, by which a rejected step's new radius
             // becomes a damping (`DampingSchedule::grow_from_rejected_trial`).
@@ -790,11 +773,10 @@ where
                     .zip(lm_d2.iter())
                     .map(|(di, d2i)| d2i * di * di)
                     .sum();
-                let model_curvature_correction = model
-                    .objective_hessian_matrix_correction()
-                    .map_or(0.0, |kept_back| -direction.dot(&kept_back.dot(direction)));
-                let bare_quadratic = direction.dot(&q_term) - loop_lambda * d2_weighted_sq
-                    + model_curvature_correction;
+                let jeffreys = state.firth.hessian();
+                let jeffreys = jeffreys.map_or(0.0, |own| direction.dot(&own.dot(direction)));
+                let bare_quadratic =
+                    direction.dot(&q_term) - loop_lambda * d2_weighted_sq - jeffreys;
                 (
                     -(lin + 0.5 * bare_quadratic),
                     bare_quadratic / d2_weighted_sq,
@@ -1124,12 +1106,6 @@ where
     // - the point is kept only for a smaller residual or a decrease beyond rounding. A fit that is
     //   stationary to rounding does not move.
     {
-        // `HΦ` is read from the model, which holds the point it evaluated last. After a rejection
-        // that is not `beta`, and the step would be Newton's for no point at all (#2273). So the
-        // model is evaluated at `beta` first.
-        if model.objective_hessian_matrix_correction().is_some() {
-            state = model.update(&beta, state.hessian_curvature)?;
-        }
         // Newton's steps converge quadratically here. A polish that has not certified after 8 is
         // not converging, and the caller's certificate decides, never this count.
         const MAX_UNDAMPED_POLISH_STEPS: usize = 8;
@@ -1161,13 +1137,8 @@ where
                 );
                 break;
             }
-            // `state.hessian` carries no damping, but it lacks `HΦ`, without which the step is
-            // Newton's for another objective (#2273).
-            let curvature = objective_curvature_for_direction(
-                bare_h,
-                model.objective_hessian_matrix_correction(),
-            )?
-            .into_owned();
+            // `state.hessian` carries no damping.
+            let curvature = state.firth.objective_curvature(bare_h)?;
             // The active set is a property of THIS iterate — a committed
             // polish step can change it — so it is re-read on every pass.
             let active_rows = inequalities

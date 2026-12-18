@@ -1242,7 +1242,9 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
-        crate::pirls::FirthDiagnostics::Active { eta_score, .. } => eta_score.len(),
+        crate::pirls::FirthDiagnostics::Active { eta_score, hessian, .. } => {
+            eta_score.len() + hessian.len()
+        }
     };
     let constraints = result
         .linear_constraints_transformed

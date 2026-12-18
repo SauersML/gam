@@ -24,19 +24,6 @@ fn size_buffer(buffer: &mut Array1<f64>, n: usize) {
     }
 }
 
-fn augmented_root_represents_working_system(
-    curvature: HessianCurvatureKind,
-    firth_bias_reduction: bool,
-    stiff_penalty: bool,
-    hessian_weights: &Array1<f64>,
-) -> bool {
-    curvature == HessianCurvatureKind::Fisher
-        && (firth_bias_reduction || stiff_penalty)
-        && hessian_weights
-            .iter()
-            .all(|&weight| weight.is_finite() && weight >= 0.0)
-}
-
 pub(crate) struct GamWorkingModel<'a> {
     pub(crate) x_original: DesignMatrix,
     /// `Qs` when the iteration runs in the penalty's coordinates, nothing when in the design's.
@@ -86,11 +73,6 @@ pub(crate) struct GamWorkingModel<'a> {
     /// diagnostic build and reused thereafter; a fresh working model is built
     /// per inner solve so it refreshes naturally when the design changes.
     pub(crate) firth_design_factor: Option<Arc<FirthDesignFactor>>,
-    /// Exact `HΦ = ∇²β Φ` for the same state as the mutable Firth working
-    /// arrays.  The inner objective curvature is `H₀ - HΦ`; keeping this beside
-    /// the row-space score operands prevents the inner and outer Jeffreys
-    /// geometries from diverging.
-    pub(crate) last_firth_hessian: Option<Array2<f64>>,
     /// Whether the penalty has to stay in root form in a solve
     /// ([`PirlsPenalty::requires_root_solve`]).
     stiff_penalty: bool,
@@ -145,16 +127,13 @@ impl<'a> GamWorkingModel<'a> {
         if self.state_root_at(beta, state).is_some() {
             return Ok(true);
         }
-        if !(self.firth_bias_reduction || self.stiff_penalty) {
+        if state.hessian_curvature != HessianCurvatureKind::Fisher
+            || !(self.firth_bias_reduction || self.stiff_penalty)
+        {
             return Ok(false);
         }
         self.refresh_working_arrays_for_state(beta, state, operation)?;
-        Ok(augmented_root_represents_working_system(
-            state.hessian_curvature,
-            self.firth_bias_reduction,
-            self.stiff_penalty,
-            &self.lasthessian_weights,
-        ))
+        Ok(self.lasthessian_weights.iter().all(|&weight| weight.is_finite() && weight >= 0.0))
     }
 
     fn working_arrays_match_state(
@@ -253,7 +232,6 @@ impl<'a> GamWorkingModel<'a> {
             scale_held: false,
             glm_first_step_gram,
             firth_design_factor: None,
-            last_firth_hessian: None,
             stiff_penalty,
             state_root: None,
             working_array_beta_bits: Vec::new(),
@@ -649,7 +627,6 @@ impl<'a> GamWorkingModel<'a> {
         // evaluation must never leave a key that certifies partially-updated
         // row-space operands as belonging to the prior successful state.
         self.working_array_beta_bits.clear();
-        self.last_firth_hessian = None;
         let n = self.offset.len();
         let mut eta = std::mem::take(&mut self.workspace.eta_buf);
         size_buffer(&mut eta, n);
@@ -762,13 +739,12 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             // exact Jeffreys coefficient Hessian. The factor is built in the
             // correct (transformed) coefficient basis.
             let factor = self.ensure_firth_design_factor()?;
-            let (jeffreys_logdet, eta_score, firth_hessian) =
+            let (jeffreys_logdet, eta_score, hessian) =
                 jeffreys_pirls_diagnostics_and_hessian_from_factor(
                     &factor,
                     &self.likelihood.spec.link,
                     self.workspace.eta_buf.view(),
                 )?;
-            self.last_firth_hessian = Some(firth_hessian);
             // Turn the Jeffreys linear-predictor score `g_i = ∂Φ/∂η_i = ½ w'_i h_diag_i` into a
             // shift of the working response. P-IRLS forms its score as `Xᵀ W (η − z)` with
             // `W_i = lastweights_i`, so the shift `Δ_i = g_i / W_i` adds exactly `Xᵀ g = ∂Φ/∂β`,
@@ -792,6 +768,7 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             firth = FirthDiagnostics::Active {
                 jeffreys_logdet,
                 eta_score,
+                hessian,
             };
         }
 
@@ -991,28 +968,15 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
         if !self.prepare_root_solve(beta, state, "square-root operand")? {
             return Ok(false);
         }
-        let firth_hessian = if self.firth_bias_reduction {
-            Some(self.last_firth_hessian.as_ref().ok_or_else(|| {
-                EstimationError::InvalidInput(
-                    "Firth root solve is missing the state-local Jeffreys Hessian".to_string(),
-                )
-            })?)
-        } else {
-            None
-        };
         self.solve_fisher_direction_from_root(
             beta,
             state,
             loop_lambda,
             lm_d2,
-            firth_hessian,
+            state.firth.hessian(),
             direction_out,
         )?;
         Ok(true)
-    }
-
-    fn objective_hessian_matrix_correction(&self) -> Option<&Array2<f64>> {
-        self.last_firth_hessian.as_ref()
     }
 
     fn exact_unconstrained_decrement_sq(
@@ -1034,44 +998,5 @@ impl<'a> WorkingModel for GamWorkingModel<'a> {
             &mut direction,
         )
         .map(Some)
-    }
-}
-
-#[cfg(test)]
-mod augmented_root_route_tests {
-    use super::*;
-
-    #[test]
-    fn firth_fisher_scoring_uses_root_before_penalty_becomes_stiff() {
-        let weights = ndarray::array![0.25, 0.1, 0.0];
-        assert!(augmented_root_represents_working_system(
-            HessianCurvatureKind::Fisher,
-            true,
-            false,
-            &weights,
-        ));
-        assert!(!augmented_root_represents_working_system(
-            HessianCurvatureKind::Fisher,
-            false,
-            false,
-            &weights,
-        ));
-    }
-
-    #[test]
-    fn root_route_requires_the_exact_psd_working_curvature() {
-        let positive = ndarray::array![0.25, 0.1];
-        assert!(!augmented_root_represents_working_system(
-            HessianCurvatureKind::Observed,
-            true,
-            true,
-            &positive,
-        ));
-        assert!(!augmented_root_represents_working_system(
-            HessianCurvatureKind::Fisher,
-            true,
-            true,
-            &ndarray::array![0.25, -0.1],
-        ));
     }
 }

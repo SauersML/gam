@@ -137,15 +137,12 @@ impl<'a> Hazard<'a> {
                 // #2705).
                 if !summary.status.is_converged() {
                     // The exact decrement is the half of the certificate a plateau exit
-                    // misses by, so the refusal reports it on the same monotonicity rows,
-                    // curvature correction and deviance scale the LAML gate uses.
+                    // misses by, so the refusal reports it on the same monotonicity rows and
+                    // deviance scale the LAML gate uses.
                     let decrement = gam_solve::pirls::exact_newton_decrement_evidence(
                         &summary.state,
                         summary.beta.as_ref(),
                         candidate.monotonicity_linear_constraints().as_ref(),
-                        gam_solve::pirls::WorkingModel::objective_hessian_matrix_correction(
-                            &candidate,
-                        ),
                         gam_solve::pirls::WorkingModel::penalized_deviance_scale(&candidate)?,
                     );
                     let decrement_note = match decrement.decrement_sq {
