@@ -1532,8 +1532,13 @@ impl EvalCacheManager {
             .clear();
     }
 
-    pub(crate) fn clear_eval_and_factor_caches(&self) {
+    /// Forget every evaluation and every inner solve.
+    pub(crate) fn clear(&self) {
         self.invalidate_eval_bundle();
+        self.pirls_cache
+            .write()
+            .expect("PIRLS result cache lock poisoned")
+            .clear();
         self.penalty_subspace_cache
             .write()
             .expect("penalty-subspace cache lock is poisoned: a writer panicked while holding it")

@@ -201,15 +201,10 @@ impl<'a> RemlState<'a> {
         Ok(result)
     }
 
-    fn invalidate_link_dependent_state(&self) {
-        self.cache_manager.clear_eval_and_factor_caches();
-        self.cache_manager
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .clear();
-        // Another link has other working weights: β, damping and iteration count of the last solve
-        // no longer fit.
+    /// Forget every solve of another link or surface. Its working weights were others, so β,
+    /// damping and iteration count of the last one no longer fit either.
+    fn forget_solves(&self) {
+        self.cache_manager.clear();
         self.clear_warm_start_mode();
         self.clear_warm_start_adaptive_signals();
     }
@@ -263,7 +258,7 @@ impl<'a> RemlState<'a> {
             return;
         }
         Arc::make_mut(&mut self.config).likelihood = likelihood.clone();
-        self.invalidate_link_dependent_state();
+        self.forget_solves();
     }
 
     /// `W` and its derivatives `c = dW/dη`, `d = d²W/dη²` on the Hessian surface PIRLS accepted
@@ -721,15 +716,7 @@ impl<'a> RemlState<'a> {
             .flat_glm_first_step_gram
             .write()
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-        self.cache_manager.clear_eval_and_factor_caches();
-        self.cache_manager
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .clear();
-        // On another surface every start of the last one is stale.
-        self.clear_warm_start_mode();
-        self.clear_warm_start_adaptive_signals();
+        self.forget_solves();
         // The frozen nuisances stay: they define the criterion for the whole search, a moving
         // design included (`ExternalJointHyperEvaluator::anchor_fit_nuisance`, #1074, #1082, #1477,
         // #2369). Frozen again on each surface, the value would read `ν(ψ)` while the ψ-gradient
