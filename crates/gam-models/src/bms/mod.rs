@@ -3380,15 +3380,10 @@ fn normal_screen_bounds(n: f64) -> Result<NormalScreenBounds, String> {
 /// decreasing survival function.
 fn kolmogorov_upper_quantile(alpha: f64) -> f64 {
     // `P(K > λ) = 2 Σ_{j≥1} (−1)^{j−1} e^{−2j²λ²}` alternates with strictly
-    // decreasing terms, so the tail after term `j` is bounded by term `j + 1`.
-    // The series is therefore summed to COMPLETION rather than truncated at a
-    // chosen size: once a term no longer resolves against the partial sum it
-    // would be added to, the addition is the identity and every later term is
-    // smaller still, so the computed sum cannot move again. `e^{−2j²λ²}` falls
-    // under that bar at a finite `j` for every `λ > 0`, which is what
-    // terminates the loop; the bisection below only ever evaluates this on
-    // `(0.2, 5)`. The former fixed term count did the same job by accident and
-    // silently truncated whenever the bar was not reached inside it.
+    // decreasing terms, so the tail after term `j` is bounded by term `j + 1`,
+    // and the series is summed until a term no longer resolves against the
+    // partial sum: every later one is smaller still. `e^{−2j²λ²}` gets there at a
+    // finite `j` for every `λ > 0`; the bisection below evaluates it on `(0.2, 5)`.
     let survival = |lambda: f64| {
         let mut sum = 0.0_f64;
         let mut j = 1_u32;

@@ -58,49 +58,39 @@ impl OuterWalkSignals {
 /// when the inner minimizer is reached from a start that does not depend on
 /// which outer trials happened to be evaluated before it. A warm start taken
 /// from the last *trial* breaks that: a rejected line-search probe would then
-/// choose the basin of the next probe, and the value at one `θ` would depend on
-/// the order in which the line search visited its candidates.
-///
-/// The previous answer was a cold solve at every trial after the first
-/// derivative-bearing evaluation. That keeps the value history-free but throws
-/// away the one thing the outer walk knows — the certified mode of the iterate
-/// it is stepping from — and far from the seed the cold solve is the fragile
-/// one (gam#2765: at `ρ = 12` with the Jeffreys term armed, every cold start
-/// took one trust-region step into a region where the reduced information is
-/// singular and stalled there, so every line-search probe was refused as
-/// infeasible and the outer search halted with `|g| = 7.5` while the accepted
-/// iterates had been solving fine).
+/// choose the basin of the next probe. A cold solve at every trial keeps the value
+/// history-free, but far from the seed it is the fragile one (gam#2765: at
+/// `ρ = 12` with the Jeffreys term armed, every cold start took one step into a
+/// region where the reduced information is singular and stalled there, while the
+/// accepted iterates solved fine).
 ///
 /// This branch therefore carries ONE anchor: the certified mode of the current
 /// accepted outer iterate, and every evaluation warm-starts from it. Value-only
 /// probes read the anchor and never write it. A derivative-bearing evaluation is
 /// not evidence of acceptance either: the Strong-Wolfe line search evaluates the
-/// gradient at every trial that clears Armijo (#2613), so a trial allowed to
-/// replace the anchor chose the basin of every later probe, and at one outer
-/// point two certified modes alternated in the published criterion (#2973). The
-/// latest converged derivative-bearing evaluation is therefore held pending, and
-/// it becomes the anchor only when the optimizer reports its step accepted — the
-/// rule `CustomOuterState` applies to the custom-family outer loop (#2668). The
-/// first derivative-bearing evaluation after a walk reset is that walk's starting
-/// iterate and anchors at once. Before it there is no accepted iterate, so the
-/// value-only seed probes carry their converged mode forward.
+/// gradient at every trial that clears Armijo (#2613), and with trials that replace
+/// the anchor two certified modes alternated in the published criterion at one
+/// outer point (#2973). The latest converged derivative-bearing evaluation is
+/// therefore held pending, and it becomes the anchor only when the optimizer
+/// reports its step accepted — the rule `CustomOuterState` applies to the
+/// custom-family outer loop (#2668). The first derivative-bearing evaluation after
+/// a walk reset is that walk's starting iterate and anchors at once. Before it
+/// there is no accepted iterate, so the value-only seed probes carry their
+/// converged mode forward.
 ///
 /// An evaluation at a `θ` the walk has already accepted is solved from that
 /// iterate's own certified mode, not from the anchor. After a multi-start the
 /// anchor belongs to whichever walk accepted an iterate last, while the terminal
-/// certification re-evaluates the winning walk's iterate. Solving that
-/// evaluation from another walk's mode is a different inner problem at the
-/// certified `θ` (gam#2765: seed 0 certified, a later seed moved the anchor, and
-/// the terminal `ValueGradientHessian` evaluation at seed 0's `θ` started from
-/// `|β|∞ = 9.46` and diverged onto the singular Jeffreys face). The certified
-/// modes are keyed by the bits of the full `θ`, so a ψ move is a different
-/// iterate even where `ρ` did not move.
+/// certification re-evaluates the winning walk's iterate; from another walk's mode
+/// that is a different inner problem at the certified `θ` (gam#2765: it diverged
+/// onto the singular Jeffreys face). The certified modes are keyed by the bits of
+/// the full `θ`, so a ψ move is a different iterate even where `ρ` did not move.
 ///
 /// The anchor is the evaluation's INCUMBENT start, not its only one. A driver
 /// that publishes through `evaluate_custom_family_joint_hyper_best_mode_shared`
 /// has that start completed there with the fit's fixed start, and the certified
-/// mode with the lowest penalized objective `f` is published (gam#3173). Without that completion the anchor
-/// alone names the basin: an outer walk that follows a mode into its saddle-node
+/// mode with the lowest penalized objective `f` is published (gam#3173). Without that completion the
+/// anchor alone names the basin: an outer walk that follows a mode into its saddle-node
 /// fold prices `½log σ → −∞` at a `θ` that no longer moves, with no lower mode to
 /// hand over to, and the search does not terminate (gam#3173, gam#3209,
 /// gam#3005). The two location-scale drivers take this branch's one start and call
