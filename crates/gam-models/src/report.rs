@@ -84,10 +84,6 @@ pub struct EdfBlockRow {
 }
 
 /// First-order optimality evidence carried into a rendered report.
-///
-/// Matrix-free EFS fits are certified by explicit root-equivalent fixed-point
-/// equations rather than a gradient. Keeping the proof kind in the report row
-/// prevents those residuals from being mislabeled as gradient evidence.
 pub enum CriterionStationarityRow {
     AnalyticGradient {
         grad_norm: f64,
@@ -97,16 +93,6 @@ pub enum CriterionStationarityRow {
         /// (#2530). Beside the bound, because the bound alone spans nine orders
         /// across the outer subsystem and names nothing on its own.
         rung: (String, bool),
-    },
-    FixedPoint {
-        residual_inf_norm: f64,
-        projected_residual_inf_norm: f64,
-        bound: f64,
-        /// Which standard produced `bound`, as `(label, derived_standard)`
-        /// (#2530). Beside the bound, because the bound alone spans nine orders
-        /// across the outer subsystem and names nothing on its own.
-        rung: (String, bool),
-        covered_coordinates: usize,
     },
     /// Stationary-at-asymptote (#2348): the interior (non-railed) coordinates
     /// are gradient-stationary, and every railed coordinate is certified on a
@@ -148,17 +134,6 @@ impl CriterionStationarityRow {
                 rung,
             } => format!(
                 "|g|={grad_norm:.3e}, |Pg|={projected_grad_norm:.3e} {relation} bound={bound:.3e} (rung={}, derived_standard={})",
-                rung.0,
-                rung.1
-            ),
-            Self::FixedPoint {
-                residual_inf_norm,
-                projected_residual_inf_norm,
-                bound,
-                rung,
-                covered_coordinates,
-            } => format!(
-                "fixed-point |r|\u{221e}={residual_inf_norm:.3e}, |Pr|\u{221e}={projected_residual_inf_norm:.3e} {relation} bound={bound:.3e}, coordinates={covered_coordinates} (rung={}, derived_standard={})",
                 rung.0,
                 rung.1
             ),
@@ -1587,30 +1562,6 @@ mod tests {
         });
         let html = render_html(&input).unwrap();
         assert!(html.contains("|g|=2.000e-9"));
-        assert!(!html.contains("fixed-point"));
-    }
-
-    #[test]
-    fn render_html_names_fixed_point_certificate_as_residual() {
-        let mut input = minimal_input("y ~ s(x)");
-        input.criterion_certificate = Some(CriterionCertificateRow {
-            stationarity: CriterionStationarityRow::FixedPoint {
-                residual_inf_norm: 2.0e-9,
-                projected_residual_inf_norm: 1.0e-9,
-                bound: 1.0e-8,
-                rung: ("solver-band".to_string(), false),
-                covered_coordinates: 7,
-            },
-            hessian_psd: None,
-            lambdas_railed: Vec::new(),
-            railed_facts: Vec::new(),
-            stationary: true,
-            clean: true,
-        });
-        let html = render_html(&input).unwrap();
-        assert!(html.contains("fixed-point"));
-        assert!(html.contains("coordinates=7"));
-        assert!(!html.contains("|g|="));
     }
 
     #[test]

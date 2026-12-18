@@ -644,7 +644,6 @@ fn summary_convergence(fit: &gam_solve::estimate::UnifiedFitResult) -> SummaryCo
         // travels with the numbers rather than being inferred from them.
         kind: match &certificate.stationarity {
             OuterStationarityCertificate::AnalyticGradient { .. } => "analytic_gradient",
-            OuterStationarityCertificate::FixedPoint { .. } => "fixed_point",
             OuterStationarityCertificate::AsymptoteRail { .. } => "asymptote_rail",
         }
         .to_string(),
@@ -1454,12 +1453,12 @@ impl SummaryEstimator {
 /// directly, or impose a tolerance of their own without parsing a log.
 #[derive(Serialize)]
 pub struct SummaryOuterCertificate {
-    /// Which stationarity equation was certified: `"analytic_gradient"`,
-    /// `"fixed_point"`, or `"asymptote_rail"`. The residual means different
-    /// things across the three, so the kind travels with the numbers.
+    /// Which stationarity equation was certified: `"analytic_gradient"` or
+    /// `"asymptote_rail"`. The residual means different things in the two, so
+    /// the kind travels with the numbers.
     pub kind: String,
-    /// Unprojected residual norm (gradient norm, fixed-point residual, or the
-    /// interior projected gradient for an asymptote rail).
+    /// Unprojected residual norm (gradient norm, or the interior projected
+    /// gradient for an asymptote rail).
     pub gradient_norm: f64,
     /// Residual after projecting onto the feasible directions at the optimum.
     pub projected_gradient_norm: f64,
@@ -1550,19 +1549,6 @@ pub fn saved_model_report_input(
                 projected_grad_norm: *projected_grad_norm,
                 bound: *bound,
                 rung: (rung.label.clone(), rung.derived_standard),
-            },
-            OuterStationarityCertificate::FixedPoint {
-                residual_inf_norm,
-                projected_residual_inf_norm,
-                bound,
-                rung,
-                covered_coordinates,
-            } => CriterionStationarityRow::FixedPoint {
-                residual_inf_norm: *residual_inf_norm,
-                projected_residual_inf_norm: *projected_residual_inf_norm,
-                bound: *bound,
-                rung: (rung.label.clone(), rung.derived_standard),
-                covered_coordinates: *covered_coordinates,
             },
             OuterStationarityCertificate::AsymptoteRail {
                 interior_projected_grad_norm,
