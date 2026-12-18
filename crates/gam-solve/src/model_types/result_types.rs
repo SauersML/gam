@@ -2119,35 +2119,17 @@ pub(crate) fn validate_fitted_link_estimation(
     match fitted_link {
         FittedLinkState::Standard(_) => Ok(()),
         FittedLinkState::LatentCLogLog { state } => {
-            ensure_finite_scalar_estimation("fit_result.latent_cloglog.latent_sd", state.latent_sd)
+            finite("latent_cloglog.latent_sd", [&state.latent_sd])
         }
         FittedLinkState::Mixture { state, covariance } => {
-            validate_all_finite_estimation(
-                "fit_result.mixture_link_rho",
-                state.rho.iter().copied(),
-            )?;
-            validate_all_finite_estimation(
-                "fit_result.mixture_linkweights",
-                state.pi.iter().copied(),
-            )?;
-            if let Some(v) = covariance.as_ref() {
-                validate_all_finite_estimation(
-                    "fit_result.mixture_link_param_covariance",
-                    v.iter().copied(),
-                )?;
-            }
-            Ok(())
+            finite("mixture_link_rho", &state.rho)?;
+            finite("mixture_linkweights", &state.pi)?;
+            finite("mixture_link_param_covariance", covariance.iter().flatten())
         }
         FittedLinkState::BetaLogistic { state, covariance } => {
-            ensure_finite_scalar_estimation("fit_result.beta_logistic_epsilon", state.epsilon)?;
-            ensure_finite_scalar_estimation("fit_result.beta_logistic_log_delta", state.log_delta)?;
-            if let Some(v) = covariance.as_ref() {
-                validate_all_finite_estimation(
-                    "fit_result.beta_logistic_param_covariance",
-                    v.iter().copied(),
-                )?;
-            }
-            Ok(())
+            finite("beta_logistic_epsilon", [&state.epsilon])?;
+            finite("beta_logistic_log_delta", [&state.log_delta])?;
+            finite("beta_logistic_param_covariance", covariance.iter().flatten())
         }
     }
 }
@@ -2385,40 +2367,45 @@ impl FitConvergenceEvidence {
             ));
         }
 
-        let no_smoothing_coordinate =
-            has_no_smoothing_coordinate(&parts.log_lambdas, &parts.artifacts);
-        let (outer_iterations, outer) = if no_smoothing_coordinate {
-            // A zero-dimensional analytic certificate (|g|=|Pg|=bound=0) proves no equation:
-            // there was no smoothing coordinate to optimize, whatever the outer driver counted.
-            (0, FitOuterConvergenceEvidence::Fixed)
-        } else {
-            let outer = match parts.artifacts.criterion_certificate.as_ref() {
-                Some(certificate) if certificate.certifies() => {
-                    FitOuterConvergenceEvidence::Analytic(certificate.clone())
-                }
-                Some(certificate) => {
-                    return Err(Self::assembly_error(
-                        parts,
-                        format!("analytic certificate failed: {}", certificate.summary()),
-                    ));
-                }
-                None if parts.outer_iterations == 0 => FitOuterConvergenceEvidence::Fixed,
-                None => {
-                    return Err(Self::assembly_error(
-                        parts,
-                        "outer iterations ran without an analytic stationarity certificate"
-                            .to_string(),
-                    ));
-                }
-            };
-            (parts.outer_iterations, outer)
-        };
-
+        let (outer_iterations, outer) = FitOuterConvergenceEvidence::of(
+            parts.outer_iterations,
+            &parts.log_lambdas,
+            &parts.artifacts,
+        )
+        .map_err(|reason| Self::assembly_error(parts, reason))?;
         Ok(Self {
             inner_status: parts.pirls_status,
             outer_iterations,
             outer,
         })
+    }
+}
+
+impl FitOuterConvergenceEvidence {
+    /// The proof in a fit's fields and the number of outer iterations it covers, or why they hold
+    /// none.
+    fn of(
+        outer_iterations: usize,
+        log_lambdas: &Array1<f64>,
+        artifacts: &FitArtifacts,
+    ) -> Result<(usize, Self), String> {
+        if has_no_smoothing_coordinate(log_lambdas, artifacts) {
+            // A zero-dimensional analytic certificate (|g|=|Pg|=bound=0) proves no equation:
+            // there was no smoothing coordinate to optimize, whatever the outer driver counted.
+            return Ok((0, Self::Fixed));
+        }
+        match artifacts.criterion_certificate.as_ref() {
+            Some(certificate) if certificate.certifies() => {
+                Ok((outer_iterations, Self::Analytic(certificate.clone())))
+            }
+            Some(certificate) => {
+                Err(format!("analytic certificate failed: {}", certificate.summary()))
+            }
+            None if outer_iterations == 0 => Ok((0, Self::Fixed)),
+            None => Err(
+                "outer iterations ran without an analytic stationarity certificate".to_string(),
+            ),
+        }
     }
 }
 
@@ -2648,53 +2635,79 @@ pub struct UnifiedFitResult {
     pub inner_pirls_solves: usize,
 }
 
-pub(crate) use gam_problem::ensure_finite_scalar_estimation;
+/// Refuse a fit result that violates its own consistency contract. These
+/// checks describe the engine's assembly, not the caller's data, so they carry
+/// [`EstimationError::FitResultInvariantViolated`] rather than `InvalidInput`
+/// (#2937).
+macro_rules! bail_fit_result_invariant {
+    ($fmt:literal $(, $($arg:tt)*)?) => {
+        return Err(EstimationError::FitResultInvariantViolated(format!($fmt $(, $($arg)*)?)))
+    };
+}
 
 fn validate_likelihood_scale_estimation(
     scale: LikelihoodScaleMetadata,
 ) -> Result<(), EstimationError> {
-    match scale {
-        LikelihoodScaleMetadata::ProfiledGaussian | LikelihoodScaleMetadata::Unspecified => Ok(()),
+    let (name, value) = match scale {
+        LikelihoodScaleMetadata::ProfiledGaussian | LikelihoodScaleMetadata::Unspecified => {
+            return Ok(());
+        }
         LikelihoodScaleMetadata::FixedDispersion { phi }
         | LikelihoodScaleMetadata::EstimatedBetaPhi { phi }
         | LikelihoodScaleMetadata::FixedBetaPhi { phi }
         | LikelihoodScaleMetadata::EstimatedTweediePhi { phi }
-        | LikelihoodScaleMetadata::EstimatedDispersion { phi } => {
-            ensure_finite_scalar_estimation("fit_result.likelihood_scale.phi", phi)?;
-            if phi > 0.0 {
-                Ok(())
-            } else {
-                Err(EstimationError::InvalidInput(format!(
-                    "fit_result.likelihood_scale.phi must be > 0, got {phi}"
-                )))
-            }
-        }
+        | LikelihoodScaleMetadata::EstimatedDispersion { phi } => ("phi", phi),
         LikelihoodScaleMetadata::FixedGammaShape { shape }
-        | LikelihoodScaleMetadata::EstimatedGammaShape { shape } => {
-            ensure_finite_scalar_estimation("fit_result.likelihood_scale.shape", shape)?;
-            if shape > 0.0 {
-                Ok(())
-            } else {
-                Err(EstimationError::InvalidInput(format!(
-                    "fit_result.likelihood_scale.shape must be > 0, got {shape}"
-                )))
-            }
-        }
-        // A user-fixed θ (#983) carries the identical positivity contract as an
-        // estimated one — only the PIRLS refresh gate differs, not the validity
-        // of the recorded value.
+        | LikelihoodScaleMetadata::EstimatedGammaShape { shape } => ("shape", shape),
         LikelihoodScaleMetadata::EstimatedNegBinTheta { theta }
-        | LikelihoodScaleMetadata::FixedNegBinTheta { theta } => {
-            ensure_finite_scalar_estimation("fit_result.likelihood_scale.theta", theta)?;
-            if theta > 0.0 {
-                Ok(())
-            } else {
-                Err(EstimationError::InvalidInput(format!(
-                    "fit_result.likelihood_scale.theta must be > 0, got {theta}"
-                )))
-            }
-        }
+        | LikelihoodScaleMetadata::FixedNegBinTheta { theta } => ("theta", theta),
+    };
+    if value.is_finite() && value > 0.0 {
+        return Ok(());
     }
+    Err(EstimationError::InvalidInput(format!(
+        "fit_result.likelihood_scale.{name} must be finite and > 0, got {value}"
+    )))
+}
+
+/// Refuses values of the fit that are not finite, by their name in it.
+fn finite<'a>(
+    name: &str,
+    values: impl IntoIterator<Item = &'a f64>,
+) -> Result<(), EstimationError> {
+    validate_all_finite_estimation(&format!("fit_result.{name}"), values.into_iter().copied())
+}
+
+/// The same for what `H⁻¹` gives at the fitted mode. It is not finite where the curvature at this ρ
+/// is singular, which is a property of the trial point, and the error's type says so (#2593).
+fn finite_at_trial_point(name: &str, matrix: &Option<Array2<f64>>) -> Result<(), EstimationError> {
+    gam_problem::validate_all_finite_trial_point(
+        &format!("fit_result.{name}"),
+        matrix.iter().flatten().copied(),
+    )
+}
+
+fn require_shape(
+    name: &str,
+    matrix: &Option<Array2<f64>>,
+    shape: (usize, usize),
+) -> Result<(), EstimationError> {
+    if let Some(matrix) = matrix
+        && matrix.dim() != shape
+    {
+        bail_fit_result_invariant!(
+            "UnifiedFitResult {name} shape mismatch: got {:?}, expected {shape:?}",
+            matrix.dim()
+        );
+    }
+    Ok(())
+}
+
+fn require_nonnegative(name: &str, values: &Array1<f64>) -> Result<(), EstimationError> {
+    if let Some((index, value)) = values.iter().enumerate().find(|&(_, &value)| value < 0.0) {
+        bail_fit_result_invariant!("UnifiedFitResult {name} {index} is negative: {value:?}");
+    }
+    Ok(())
 }
 
 pub(crate) use gam_problem::validate_all_finite_estimation;
@@ -2707,10 +2720,7 @@ impl FitGeometry {
                 "fit_result.geometry.coefficient_gauge is invalid: {reason}"
             ))
         })?;
-        validate_all_finite_estimation(
-            "fit_result.geometry.penalized_hessian",
-            self.penalized_hessian.iter().copied(),
-        )?;
+        finite("geometry.penalized_hessian", self.penalized_hessian.iter())?;
         if let Some(constrained) = self.constrained_posterior.as_ref() {
             constrained
                 .validate_for_dimension(self.coefficient_gauge.reduced_total())
@@ -2736,14 +2746,8 @@ impl WorkingGeometry {
                 self.response.len(),
             )));
         }
-        validate_all_finite_estimation(
-            "fit_result.geometry.working.weights",
-            self.weights.iter().copied(),
-        )?;
-        validate_all_finite_estimation(
-            "fit_result.geometry.working.response",
-            self.response.iter().copied(),
-        )?;
+        finite("geometry.working.weights", &self.weights)?;
+        finite("geometry.working.response", &self.response)?;
         Ok(())
     }
 }
@@ -2757,80 +2761,33 @@ impl FitInference {
     }
 
     pub fn validate_numeric_finiteness(&self) -> Result<(), EstimationError> {
-        ensure_finite_scalar_estimation("fit_result.edf_total", self.edf_total)?;
-        validate_all_finite_estimation(
-            "fit_result.edf_by_block",
-            self.edf_by_block.iter().copied(),
-        )?;
-        validate_all_finite_estimation(
-            "fit_result.penalty_block_trace",
-            self.penalty_block_trace.iter().copied(),
-        )?;
-        validate_all_finite_estimation(
-            "fit_result.penalized_hessian",
-            self.penalized_hessian.iter().copied(),
-        )?;
-        if let Some(v) = self.factorized_standard_errors.as_ref() {
-            validate_all_finite_estimation(
-                "fit_result.factorized_standard_errors",
-                v.iter().copied(),
-            )?;
-        }
+        finite("edf_total", [&self.edf_total])?;
+        finite("edf_by_block", &self.edf_by_block)?;
+        finite("penalty_block_trace", &self.penalty_block_trace)?;
+        finite("penalized_hessian", self.penalized_hessian.iter())?;
+        finite("factorized_standard_errors", self.factorized_standard_errors.iter().flatten())?;
         if let Some(factorized) = self.smoothing_correction_factorized.as_ref() {
             let SmoothingFactors { noise, narrowing, spread } = &factorized.factors;
-            validate_all_finite_estimation(
-                "fit_result.smoothing_correction_factorized.factors",
-                narrowing.iter().chain(spread).copied().chain([*noise]),
+            finite(
+                "smoothing_correction_factorized.factors",
+                narrowing.iter().chain(spread).chain([noise]),
             )?;
-            validate_all_finite_estimation(
-                "fit_result.smoothing_correction_factorized.standard_errors",
-                factorized.standard_errors.iter().copied(),
-            )?;
-        }
-        // These three are INFERENCE-ONLY objects derived from `H⁻¹` at the
-        // fitted mode, not the fitted mean coefficients. They go non-finite
-        // when the curvature at THIS rho is singular or unstable, which is a
-        // property of the trial point, so they refuse with the variant that
-        // says so (#2593). The message text is unchanged.
-        if let Some(v) = self.beta_covariance_frequentist.as_ref() {
-            gam_problem::validate_all_finite_trial_point(
-                "fit_result.beta_covariance_frequentist",
-                v.iter().copied(),
+            finite(
+                "smoothing_correction_factorized.standard_errors",
+                &factorized.standard_errors,
             )?;
         }
-        if let Some(v) = self.coefficient_influence.as_ref() {
-            gam_problem::validate_all_finite_trial_point(
-                "fit_result.coefficient_influence",
-                v.iter().copied(),
-            )?;
-        }
+        finite_at_trial_point("beta_covariance_frequentist", &self.beta_covariance_frequentist)?;
+        finite_at_trial_point("coefficient_influence", &self.coefficient_influence)?;
         if let Some(subspace) = self.identified_subspace.as_ref() {
-            validate_all_finite_estimation(
-                "fit_result.identified_subspace.unidentified_basis",
-                subspace.unidentified_basis.iter().copied(),
-            )?;
+            finite("identified_subspace.unidentified_basis", &subspace.unidentified_basis)?;
         }
-        if let Some(v) = self.weighted_gram.as_ref() {
-            gam_problem::validate_all_finite_trial_point(
-                "fit_result.weighted_gram",
-                v.iter().copied(),
-            )?;
-        }
-        if let Some(v) = self.beta_covariance_frequentist.as_ref() {
-            validate_all_finite_estimation(
-                "fit_result.beta_covariance_frequentist",
-                v.iter().copied(),
-            )?;
-        }
-        if let Some(v) = self.smoothing_correction.as_ref() {
-            validate_all_finite_estimation("fit_result.smoothing_correction", v.iter().copied())?;
-        }
-        if let Some(v) = self.smoothing_correction_first_order.as_ref() {
-            validate_all_finite_estimation(
-                "fit_result.smoothing_correction_first_order",
-                v.iter().copied(),
-            )?;
-        }
+        finite_at_trial_point("weighted_gram", &self.weighted_gram)?;
+        finite("smoothing_correction", self.smoothing_correction.iter().flatten())?;
+        finite(
+            "smoothing_correction_first_order",
+            self.smoothing_correction_first_order.iter().flatten(),
+        )?;
         Ok(())
     }
 }
@@ -2979,19 +2936,6 @@ pub fn is_zero_dispersion_boundary(
     likelihood_family.is_some_and(|family| family.is_gaussian_identity())
         && matches!(likelihood_scale, LikelihoodScaleMetadata::ProfiledGaussian)
         && standard_deviation == 0.0
-}
-
-/// Refuse a fit result that violates its own consistency contract. These
-/// checks describe the engine's assembly, not the caller's data, so they carry
-/// [`EstimationError::FitResultInvariantViolated`] rather than `InvalidInput`
-/// (#2937).
-macro_rules! bail_fit_result_invariant {
-    ($fmt:literal $(, $($arg:tt)*)?) => {
-        return Err(EstimationError::FitResultInvariantViolated(format!($fmt $(, $($arg)*)?)))
-    };
-    ($msg:expr $(,)?) => {
-        return Err(EstimationError::FitResultInvariantViolated($msg))
-    };
 }
 
 /// [`UnifiedFitResult::search_seed_log_lambdas`] over a fit's `log λ` and its
@@ -3238,210 +3182,168 @@ impl UnifiedFitResult {
         }
     }
 
-    pub fn try_from_parts(parts: UnifiedFitResultParts) -> Result<Self, EstimationError> {
+    /// Assemble a fit from parts that prove a converged one and agree with each other.
+    pub fn try_from_parts(mut parts: UnifiedFitResultParts) -> Result<Self, EstimationError> {
         let convergence = FitConvergenceEvidence::try_from_parts(&parts)?;
-        let UnifiedFitResultParts {
-            blocks,
-            training_sample_size,
-            training_response_fingerprint,
-            log_lambdas,
-            lambdas,
-            likelihood_family,
-            likelihood_scale,
-            log_likelihood_normalization,
-            log_likelihood,
-            deviance,
-            reml_score,
-            stable_penalty_term,
-            penalized_objective,
-            outer_iterations,
-            outer_converged: _,
-            outer_gradient_norm,
-            standard_deviation,
-            covariance_conditional,
-            covariance_corrected,
-            inference,
-            fitted_link,
-            geometry,
-            block_states,
-            pirls_status: _,
-            max_abs_eta,
-            constraint_kkt,
-            artifacts,
-            inner_cycles,
-        } = parts;
-        let mut artifacts = artifacts;
-        let no_smoothing_coordinate = has_no_smoothing_coordinate(&log_lambdas, &artifacts);
-        let outer_iterations = if no_smoothing_coordinate {
-            0
-        } else {
-            outer_iterations
-        };
-        let outer_gradient_norm = if no_smoothing_coordinate {
-            // Keep the stored artifacts in the same semantic frame as the
-            // sealed evidence. A zero-length gradient/certificate is vacuous,
-            // not a measured stationary outer equation.
-            artifacts.criterion_certificate = None;
-            None
-        } else {
-            outer_gradient_norm
-        };
-
-        let training_sample_size =
-            std::num::NonZeroUsize::new(training_sample_size).ok_or_else(|| {
-                EstimationError::FitResultInvariantViolated(
-                    "UnifiedFitResult training_sample_size must be positive".to_string(),
-                )
-            })?;
-        if blocks.is_empty() {
-            bail_fit_result_invariant!("UnifiedFitResult requires at least one coefficient block");
+        if has_no_smoothing_coordinate(&parts.log_lambdas, &parts.artifacts) {
+            // The stored fields say what the sealed evidence says. The gradient of no coordinate
+            // and its certificate are vacuous, not a measured stationary outer equation.
+            parts.outer_iterations = 0;
+            parts.outer_gradient_norm = None;
+            parts.artifacts.criterion_certificate = None;
         }
-        if log_lambdas.len() != lambdas.len() {
+        let Some(training_sample_size) = std::num::NonZeroUsize::new(parts.training_sample_size)
+        else {
+            bail_fit_result_invariant!("UnifiedFitResult training_sample_size must be positive");
+        };
+        let fit = Self {
+            beta: flatten_block_betas(&parts.blocks),
+            blocks: parts.blocks,
+            training_sample_size,
+            training_response_fingerprint: parts.training_response_fingerprint,
+            log_lambdas: parts.log_lambdas,
+            lambdas: parts.lambdas,
+            likelihood_family: parts.likelihood_family,
+            likelihood_scale: parts.likelihood_scale,
+            log_likelihood_normalization: parts.log_likelihood_normalization,
+            log_likelihood: parts.log_likelihood,
+            deviance: parts.deviance,
+            reml_score: parts.reml_score,
+            stable_penalty_term: parts.stable_penalty_term,
+            penalized_objective: parts.penalized_objective,
+            outer_iterations: parts.outer_iterations,
+            convergence,
+            outer_gradient_norm: parts.outer_gradient_norm,
+            standard_deviation: parts.standard_deviation,
+            covariance_conditional: parts.covariance_conditional,
+            covariance_corrected: parts.covariance_corrected,
+            inference: parts.inference,
+            fitted_link: parts.fitted_link,
+            geometry: parts.geometry,
+            block_states: parts.block_states,
+            max_abs_eta: parts.max_abs_eta,
+            constraint_kkt: parts.constraint_kkt,
+            artifacts: parts.artifacts,
+            inner_cycles: parts.inner_cycles,
+            // The external REML fit path (`fit.rs`) fills both in from the optimizer's counters
+            // (#1575).
+            outer_cost_evals: 0,
+            inner_pirls_solves: 0,
+        };
+        fit.validate_fields()?;
+        Ok(fit)
+    }
+
+    /// Whether the fit still holds what its assembly established: its fields are public, and a
+    /// saved one was written elsewhere.
+    pub fn validate_numeric_finiteness(&self) -> Result<(), EstimationError> {
+        if self.outer_iterations != self.convergence.outer_iterations() {
             bail_fit_result_invariant!(
-                "UnifiedFitResult lambda mismatch: log_lambdas={}, lambdas={}",
-                log_lambdas.len(),
-                lambdas.len()
+                "UnifiedFitResult outer iteration count does not match its sealed convergence \
+                 evidence"
             );
         }
-        for (idx, block) in blocks.iter().enumerate() {
-            validate_all_finite_estimation(
-                &format!("fit_result.blocks[{idx}].beta"),
-                block.beta.iter().copied(),
-            )?;
-            ensure_finite_scalar_estimation(&format!("fit_result.blocks[{idx}].edf"), block.edf)?;
-            validate_all_finite_estimation(
-                &format!("fit_result.blocks[{idx}].lambdas"),
-                block.lambdas.iter().copied(),
-            )?;
+        if self.beta != flatten_block_betas(&self.blocks) {
+            bail_fit_result_invariant!(
+                "UnifiedFitResult decoded beta must match coefficient blocks concatenated in \
+                 block order"
+            );
         }
-        let beta = flatten_block_betas(&blocks);
-        if let PosteriorCenter::Shifted { shift, roots } = &artifacts.posterior_center {
-            validate_all_finite_estimation("fit_result.posterior_center", shift.iter().copied())?;
-            if let Some(CovarianceRoots { conditional, corrected }) = roots {
-                for root in [conditional, corrected].into_iter().flatten() {
-                    validate_all_finite_estimation(
-                        "fit_result.posterior_center",
-                        root.iter().copied(),
-                    )?;
-                    if root.nrows() != beta.len() {
-                        bail_fit_result_invariant!(
-                            "UnifiedFitResult has a nearest normal of {} coefficients for {}",
-                            root.nrows(),
-                            beta.len()
-                        );
-                    }
-                }
-                if conditional.is_none() || (covariance_corrected.is_some() && corrected.is_none()) {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult has a nearest normal without one of its covariances"
-                    );
-                }
-            }
-            if shift.len() != beta.len() {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult posterior centre has {} coordinates for {} coefficients",
-                    shift.len(),
-                    beta.len()
-                );
-            }
+        let evidence = FitOuterConvergenceEvidence::of(
+            self.outer_iterations,
+            &self.log_lambdas,
+            &self.artifacts,
+        );
+        let certified = match evidence {
+            Ok((_, outer)) => matches!(outer, FitOuterConvergenceEvidence::Analytic(_)),
+            Err(reason) => bail_fit_result_invariant!(
+                "UnifiedFitResult holds no evidence of its convergence: {reason}"
+            ),
+        };
+        if self.convergence.outer_certificate().is_some() != certified {
+            bail_fit_result_invariant!(
+                "UnifiedFitResult convergence evidence kind does not match its \
+                 smoothing-coordinate geometry"
+            );
         }
-        let roots = &artifacts.covariance_roots;
-        for (label, root, covariance) in [
-            ("conditional", &roots.conditional, &covariance_conditional),
-            ("corrected", &roots.corrected, &covariance_corrected),
-        ] {
-            let Some(root) = root else { continue };
-            validate_all_finite_estimation("fit_result.covariance_roots", root.iter().copied())?;
-            if covariance.is_none() || root.nrows() != beta.len() {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult has a root of its {label} covariance with {} rows for {} \
-                     coefficients, and the covariance itself is {}",
-                    root.nrows(),
-                    beta.len(),
-                    if covariance.is_some() { "there" } else { "missing" }
-                );
-            }
+        self.validate_fields()
+    }
+
+    /// Whether every field is finite and agrees with the others.
+    fn validate_fields(&self) -> Result<(), EstimationError> {
+        if self.blocks.is_empty() {
+            bail_fit_result_invariant!("UnifiedFitResult requires at least one coefficient block");
         }
-        let block_lambdas = flatten_block_lambdas(&blocks);
-        if block_lambdas != lambdas {
-            bail_fit_result_invariant!("UnifiedFitResult top-level lambdas must match block lambdas concatenated in block order"
-                    .to_string(),);
+        if self.log_lambdas.len() != self.lambdas.len() {
+            bail_fit_result_invariant!(
+                "UnifiedFitResult lambda mismatch: log_lambdas={}, lambdas={}",
+                self.log_lambdas.len(),
+                self.lambdas.len()
+            );
         }
-        validate_all_finite_estimation("fit_result.log_lambdas", log_lambdas.iter().copied())?;
-        validate_all_finite_estimation("fit_result.lambdas", lambdas.iter().copied())?;
-        if !log_lambdas_match_lambdas(&log_lambdas, &lambdas) {
+        for (idx, block) in self.blocks.iter().enumerate() {
+            finite(&format!("blocks[{idx}].beta"), &block.beta)?;
+            finite(&format!("blocks[{idx}].edf"), [&block.edf])?;
+            finite(&format!("blocks[{idx}].lambdas"), &block.lambdas)?;
+        }
+        self.validate_centre_and_roots()?;
+        if flatten_block_lambdas(&self.blocks) != self.lambdas {
+            bail_fit_result_invariant!(
+                "UnifiedFitResult top-level lambdas must match block lambdas concatenated in \
+                 block order"
+            );
+        }
+        finite("log_lambdas", &self.log_lambdas)?;
+        finite("lambdas", &self.lambdas)?;
+        if !log_lambdas_match_lambdas(&self.log_lambdas, &self.lambdas) {
             bail_fit_result_invariant!(
                 "UnifiedFitResult log_lambdas must equal ln(lambdas) elementwise"
             );
         }
-        validate_likelihood_scale_estimation(likelihood_scale)?;
-        if let Some(spec) = likelihood_family.as_ref() {
-            GlmLikelihoodSpec {
-                spec: spec.clone(),
-                scale: likelihood_scale,
-            }
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+        validate_likelihood_scale_estimation(self.likelihood_scale)?;
+        if let Some(spec) = self.likelihood_family.as_ref() {
+            GlmLikelihoodSpec { spec: spec.clone(), scale: self.likelihood_scale }
+                .resolved_scale()
+                .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
         }
-        ensure_finite_scalar_estimation("fit_result.log_likelihood", log_likelihood)?;
-        ensure_finite_scalar_estimation("fit_result.deviance", deviance)?;
-        // A criterion that is PRESENT must still be finite: `None` is the only
-        // legal way to report "no criterion", and `inf`/`NaN` remain rejected.
-        if let Some(reml_score) = reml_score {
-            ensure_finite_scalar_estimation("fit_result.reml_score", reml_score)?;
-        }
-        ensure_finite_scalar_estimation("fit_result.stable_penalty_term", stable_penalty_term)?;
-        if let Some(penalized_objective) = penalized_objective {
-            ensure_finite_scalar_estimation("fit_result.penalized_objective", penalized_objective)?;
-        }
-        // The two are the same objective under different names for every REML /
-        // LAML fit, so one cannot exist without the other. Allowing the pair to
-        // disagree on presence would let a consumer that reads only one of them
-        // silently recover the value the other declined to state.
-        if reml_score.is_none() != penalized_objective.is_none() {
+        finite("log_likelihood", [&self.log_likelihood])?;
+        finite("deviance", [&self.deviance])?;
+        finite("stable_penalty_term", [&self.stable_penalty_term])?;
+        finite("standard_deviation", [&self.standard_deviation])?;
+        finite("outer_gradient_norm", &self.outer_gradient_norm)?;
+        // `None` is the one way to say that there is no criterion. The two are one objective under
+        // two names, so a reader of either must learn that it is absent.
+        finite("reml_score", &self.reml_score)?;
+        finite("penalized_objective", &self.penalized_objective)?;
+        if self.reml_score.is_none() != self.penalized_objective.is_none() {
             bail_fit_result_invariant!(
                 "UnifiedFitResult reml_score and penalized_objective must be present or absent \
-                 together; got reml_score={reml_score:?}, penalized_objective={penalized_objective:?}"
+                 together; got reml_score={:?}, penalized_objective={:?}",
+                self.reml_score,
+                self.penalized_objective
             );
         }
-        // The exact-fit Gaussian boundary is not a place a criterion can exist:
-        // `φ̂ = 0` makes the profiled restricted likelihood unbounded, so any
-        // number offered here is a stand-in for `−∞`. Enforcing it at the ONE
-        // constructor means no present or future route can reintroduce the
-        // placeholder that #2595 traced `Summary.raw_reml_score = 0.0` to,
-        // whether it arrives from a fast path, a saved payload, or a re-stamp.
-        let at_boundary = is_zero_dispersion_boundary(
-            likelihood_family.as_ref(),
-            likelihood_scale,
-            standard_deviation,
-        );
-        if at_boundary && let Some(reml_score) = reml_score {
+        // At the exact-fit Gaussian boundary `φ̂ = 0` makes the restricted likelihood unbounded, so
+        // a number here stands in for `−∞`. Refused here, no route can bring back the placeholder
+        // 0.0 that a summary once printed as a criterion (#2595).
+        if let Some(reml_score) = self.reml_score
+            && self.at_zero_dispersion_boundary()
+        {
             bail_fit_result_invariant!(
                 "UnifiedFitResult reports a REML/LAML criterion {reml_score} at the exact-fit \
                  Gaussian boundary (profiled scale sigma_hat = 0), where the restricted \
                  likelihood is unbounded and no finite criterion exists; report `None`"
             );
         }
-        if let Some(g) = outer_gradient_norm {
-            ensure_finite_scalar_estimation("fit_result.outer_gradient_norm", g)?;
-        }
-        ensure_finite_scalar_estimation("fit_result.standard_deviation", standard_deviation)?;
-        if let Some(v) = covariance_conditional.as_ref() {
-            validate_all_finite_estimation("fit_result.beta_covariance", v.iter().copied())?;
-        }
-        if let Some(v) = covariance_corrected.as_ref() {
-            validate_all_finite_estimation(
-                "fit_result.beta_covariance_corrected",
-                v.iter().copied(),
-            )?;
-        }
-        // The published standard errors derive from these stores (#2955), so a
-        // store whose diagonal `se_from_covariance` refuses is refused here, by
-        // name, and the derived standard errors need no `Result`.
-        for (label, covariance) in [
-            ("conditional", covariance_conditional.as_ref()),
-            ("smoothing-corrected", covariance_corrected.as_ref()),
+        let p = self.beta.len();
+        for (label, name, covariance) in [
+            ("conditional", "beta_covariance", &self.covariance_conditional),
+            ("smoothing-corrected", "beta_covariance_corrected", &self.covariance_corrected),
         ] {
+            finite(name, covariance.iter().flatten())?;
+            require_shape(&format!("{label} covariance"), covariance, (p, p))?;
+            // The published standard errors derive from these (#2955), so a diagonal that has none
+            // is refused here, by name, and they need no `Result`.
             if let Some(covariance) = covariance {
                 gam_problem::dispersion_cov::se_from_covariance(covariance).map_err(|reason| {
                     EstimationError::InvalidInput(format!(
@@ -3450,322 +3352,199 @@ impl UnifiedFitResult {
                 })?;
             }
         }
-        if let Some(inf) = inference.as_ref() {
-            inf.validate_numeric_finiteness()?;
+        for (idx, state) in self.block_states.iter().enumerate() {
+            finite(&format!("block_states[{idx}].beta"), &state.beta)?;
+            finite(&format!("block_states[{idx}].eta"), &state.eta)?;
         }
-        if let Some(geom) = geometry.as_ref() {
-            geom.validate_numeric_finiteness()?;
-            if let Some(working) = geom.working.as_ref()
-                && working.response.len() < training_sample_size.get()
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult has {} working rows for a training_sample_size of {}",
-                    working.response.len(),
-                    training_sample_size.get()
-                );
-            }
-        }
-        for (idx, state) in block_states.iter().enumerate() {
-            validate_all_finite_estimation(
-                &format!("fit_result.block_states[{idx}].beta"),
-                state.beta.iter().copied(),
-            )?;
-            validate_all_finite_estimation(
-                &format!("fit_result.block_states[{idx}].eta"),
-                state.eta.iter().copied(),
-            )?;
-        }
-        validate_fitted_link_estimation(&fitted_link)?;
-
-        let p = beta.len();
-        if let Some(cov) = covariance_conditional.as_ref()
-            && (cov.nrows() != p || cov.ncols() != p)
-        {
-            bail_fit_result_invariant!(
-                "UnifiedFitResult conditional covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                p,
-                p
-            );
-        }
-        if let Some(cov) = covariance_corrected.as_ref()
-            && (cov.nrows() != p || cov.ncols() != p)
-        {
-            bail_fit_result_invariant!(
-                "UnifiedFitResult corrected covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                p,
-                p
-            );
-        }
-        let penalized_hessian_dim = if let Some(geom) = geometry.as_ref() {
-            let gauge = &geom.coefficient_gauge;
-            if gauge.n_blocks() != blocks.len() {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult geometry coefficient gauge block count mismatch: gauge={}, fitted blocks={}",
-                    gauge.n_blocks(),
-                    blocks.len(),
-                );
-            }
-            for (block_index, (raw_width, block)) in gauge
-                .raw_widths()
-                .into_iter()
-                .zip(blocks.iter())
-                .enumerate()
-            {
-                if raw_width != block.beta.len() {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult geometry coefficient gauge raw block {block_index} has width {raw_width}, expected saved beta width {}",
-                        block.beta.len(),
-                    );
-                }
-            }
-            let active_dim = gauge.reduced_total();
-            validate_dense_hessian_export(
-                "UnifiedFitResult geometry active-coordinate penalized Hessian",
-                &geom.penalized_hessian,
-                active_dim,
-            )?;
-            active_dim
-        } else {
-            p
-        };
-        if let Some(inf) = inference.as_ref() {
-            if inf.edf_by_block.len() != lambdas.len() {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult EDF smoothing-parameter count mismatch: edf_by_block={}, lambdas={}",
-                    inf.edf_by_block.len(),
-                    lambdas.len()
-                );
-            }
-            if inf.penalty_block_trace.len() != lambdas.len() {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult EDF smoothing-parameter count mismatch: penalty_block_trace={}, lambdas={}",
-                    inf.penalty_block_trace.len(),
-                    lambdas.len()
-                );
-            }
-            validate_dense_hessian_export(
-                "UnifiedFitResult inference penalized Hessian",
-                &inf.penalized_hessian,
-                penalized_hessian_dim,
-            )?;
-            if let Some(se) = inf.factorized_standard_errors.as_ref() {
-                if se.len() != p {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult factorized standard error length mismatch: got {}, expected {}",
-                        se.len(),
-                        p
-                    );
-                }
-                if let Some((index, value)) = se.iter().copied().enumerate().find(|&(_, v)| v < 0.0) {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult factorized standard error {index} is negative: {value:?}"
-                    );
-                }
-                // The standard errors of a published covariance derive from it;
-                // a second diagonal beside it is a copy that can go stale (#2955).
-                if covariance_conditional.is_some() {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult carries factorized standard errors beside a conditional \
-                         covariance; the standard errors of a published covariance derive from it"
-                    );
-                }
-            }
-            if let Some(factorized) = inf.smoothing_correction_factorized.as_ref() {
-                // #3283: the factorized branch's correction is solved with the
-                // standard errors beside it; a fit that publishes a covariance
-                // carries its correction and corrected covariance instead.
-                if inf.factorized_standard_errors.is_none() || covariance_corrected.is_some() {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult carries a factorized smoothing correction beside a \
-                         published covariance; it exists only beside factorized standard errors"
-                    );
-                }
-                let SmoothingFactors { noise, narrowing, spread } = &factorized.factors;
-                if spread.nrows() != p
-                    || factorized.standard_errors.len() != p
-                    || narrowing.nrows() != penalized_hessian_dim
-                {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult factorized smoothing correction shape mismatch: spread \
-                         {:?}, standard errors {}, expected {p} coefficients; narrowing {:?}, \
-                         expected {penalized_hessian_dim} rows",
-                        spread.dim(),
-                        factorized.standard_errors.len(),
-                        narrowing.dim()
-                    );
-                }
-                if !(*noise > 0.0) {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult factorized smoothing correction scales the noise by \
-                         {noise:?}"
-                    );
-                }
-                if let Some((index, value)) = factorized
-                    .standard_errors
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .find(|&(_, v)| v < 0.0)
-                {
-                    bail_fit_result_invariant!(
-                        "UnifiedFitResult factorized corrected standard error {index} is negative: \
-                         {value:?}"
-                    );
-                }
-            }
-            if let Some(cov) = inf.beta_covariance_frequentist.as_ref()
-                && (cov.nrows() != p || cov.ncols() != p)
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult frequentist covariance shape mismatch: got {}x{}, expected {}x{}",
-                    cov.nrows(),
-                    cov.ncols(),
-                    p,
-                    p
-                );
-            }
-            // `X'WX` is a covariant quadratic form exactly like `H`, so it lives
-            // in `H`'s active frame (gam#3346).
-            if let Some(gram) = inf.weighted_gram.as_ref()
-                && gram.dim() != (penalized_hessian_dim, penalized_hessian_dim)
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult weighted Gram shape mismatch: got {}x{}, expected the \
-                     penalized Hessian's active frame {}x{}",
-                    gram.nrows(),
-                    gram.ncols(),
-                    penalized_hessian_dim,
-                    penalized_hessian_dim
-                );
-            }
-            if let Some(f_mat) = inf.coefficient_influence.as_ref()
-                && (f_mat.nrows() != p || f_mat.ncols() != p)
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult coefficient influence shape mismatch: got {}x{}, expected {}x{}",
-                    f_mat.nrows(),
-                    f_mat.ncols(),
-                    p,
-                    p
-                );
-            }
-            if let Some(corr) = inf.smoothing_correction.as_ref()
-                && (corr.nrows() != p || corr.ncols() != p)
-            {
-                bail_fit_result_invariant!(
-                    "UnifiedFitResult smoothing correction shape mismatch: got {}x{}, expected {}x{}",
-                    corr.nrows(),
-                    corr.ncols(),
-                    p,
-                    p
-                );
-            }
-        }
-        if let Some(geom) = geometry.as_ref() {
-            if let Some(inf) = inference.as_ref() {
-                if geom.penalized_hessian != inf.penalized_hessian {
-                    bail_fit_result_invariant!("UnifiedFitResult geometry penalized Hessian must match inference.penalized_hessian"
-                            .to_string(),);
-                }
-            }
-        }
-        if !block_states.is_empty() && block_states.len() != blocks.len() {
+        if !self.block_states.is_empty() && self.block_states.len() != self.blocks.len() {
             bail_fit_result_invariant!(
                 "UnifiedFitResult block state count mismatch: blocks={}, block_states={}",
-                blocks.len(),
-                block_states.len()
+                self.blocks.len(),
+                self.block_states.len()
             );
         }
-
-        Ok(Self {
-            blocks,
-            training_sample_size,
-            training_response_fingerprint,
-            log_lambdas,
-            lambdas,
-            likelihood_family,
-            likelihood_scale,
-            log_likelihood_normalization,
-            log_likelihood,
-            deviance,
-            reml_score,
-            stable_penalty_term,
-            penalized_objective,
-            outer_iterations,
-            convergence,
-            outer_gradient_norm,
-            standard_deviation,
-            covariance_conditional,
-            covariance_corrected,
-            inference,
-            fitted_link,
-            geometry,
-            block_states,
-            beta,
-            max_abs_eta,
-            constraint_kkt,
-            artifacts,
-            inner_cycles,
-            // Populated post-construction by the external REML fit path
-            // (`fit.rs`) from the optimizer's outer cost-eval counter. The
-            // parts builder does not carry it, so it defaults to 0 here.
-            outer_cost_evals: 0,
-            // Likewise populated post-construction from the optimizer's inner
-            // P-IRLS solve counter (#1575); defaults to 0 here.
-            inner_pirls_solves: 0,
-        })
+        validate_fitted_link_estimation(&self.fitted_link)?;
+        let active_dim = match self.geometry.as_ref() {
+            Some(geometry) => self.validate_geometry(geometry)?,
+            None => p,
+        };
+        if let Some(inference) = self.inference.as_ref() {
+            self.validate_inference(inference, active_dim)?;
+        }
+        Ok(())
     }
-    pub fn validate_numeric_finiteness(&self) -> Result<(), EstimationError> {
-        if self.outer_iterations != self.convergence.outer_iterations() {
-            bail_fit_result_invariant!(
-                "UnifiedFitResult outer iteration count does not match its sealed convergence evidence"
-            );
+
+    /// The posterior's centre and the roots of the covariances have the coefficients' coordinates.
+    fn validate_centre_and_roots(&self) -> Result<(), EstimationError> {
+        let p = self.beta.len();
+        if let PosteriorCenter::Shifted { shift, roots } = &self.artifacts.posterior_center {
+            finite("posterior_center", shift)?;
+            if let Some(CovarianceRoots { conditional, corrected }) = roots {
+                for root in [conditional, corrected].into_iter().flatten() {
+                    finite("posterior_center", root)?;
+                    if root.nrows() != p {
+                        bail_fit_result_invariant!(
+                            "UnifiedFitResult has a nearest normal of {} coefficients for {p}",
+                            root.nrows()
+                        );
+                    }
+                }
+                let lacks_corrected = self.covariance_corrected.is_some() && corrected.is_none();
+                if conditional.is_none() || lacks_corrected {
+                    bail_fit_result_invariant!(
+                        "UnifiedFitResult has a nearest normal without one of its covariances"
+                    );
+                }
+            }
+            if shift.len() != p {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult posterior centre has {} coordinates for {p} coefficients",
+                    shift.len()
+                );
+            }
         }
-        let expected_beta = flatten_block_betas(&self.blocks);
-        if self.beta != expected_beta {
-            bail_fit_result_invariant!("UnifiedFitResult decoded beta must match coefficient blocks concatenated in block order"
-                    .to_string(),);
+        let roots = &self.artifacts.covariance_roots;
+        for (label, root, covariance) in [
+            ("conditional", &roots.conditional, &self.covariance_conditional),
+            ("corrected", &roots.corrected, &self.covariance_corrected),
+        ] {
+            let Some(root) = root else { continue };
+            finite("covariance_roots", root)?;
+            if covariance.is_none() || root.nrows() != p {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult has a root of its {label} covariance with {} rows for {p} \
+                     coefficients, and the covariance itself is {}",
+                    root.nrows(),
+                    if covariance.is_some() { "there" } else { "missing" }
+                );
+            }
         }
-        let reconstructed = Self::try_from_parts(UnifiedFitResultParts {
-            blocks: self.blocks.clone(),
-            training_sample_size: self.training_sample_size.get(),
-            training_response_fingerprint: self.training_response_fingerprint,
-            log_lambdas: self.log_lambdas.clone(),
-            lambdas: self.lambdas.clone(),
-            likelihood_family: self.likelihood_family.clone(),
-            likelihood_scale: self.likelihood_scale,
-            log_likelihood_normalization: self.log_likelihood_normalization,
-            log_likelihood: self.log_likelihood,
-            deviance: self.deviance,
-            reml_score: self.reml_score,
-            stable_penalty_term: self.stable_penalty_term,
-            penalized_objective: self.penalized_objective,
-            outer_iterations: self.outer_iterations,
-            outer_converged: true,
-            outer_gradient_norm: self.outer_gradient_norm,
-            standard_deviation: self.standard_deviation,
-            covariance_conditional: self.covariance_conditional.clone(),
-            covariance_corrected: self.covariance_corrected.clone(),
-            inference: self.inference.clone(),
-            fitted_link: self.fitted_link.clone(),
-            geometry: self.geometry.clone(),
-            block_states: self.block_states.clone(),
-            pirls_status: self.convergence.inner_status(),
-            max_abs_eta: self.max_abs_eta,
-            constraint_kkt: self.constraint_kkt.clone(),
-            artifacts: self.artifacts.clone(),
-            inner_cycles: self.inner_cycles,
-        })?;
-        if self.convergence.outer_certificate().is_some()
-            != reconstructed.convergence.outer_certificate().is_some()
+        Ok(())
+    }
+
+    /// The geometry lifts to these blocks. Returns the number of its active coordinates, the frame
+    /// of the penalized Hessian.
+    fn validate_geometry(&self, geometry: &FitGeometry) -> Result<usize, EstimationError> {
+        geometry.validate_numeric_finiteness()?;
+        let sample_size = self.training_sample_size.get();
+        if let Some(working) = geometry.working.as_ref()
+            && working.response.len() < sample_size
         {
             bail_fit_result_invariant!(
-                "UnifiedFitResult convergence evidence kind does not match its smoothing-coordinate geometry"
+                "UnifiedFitResult has {} working rows for a training_sample_size of {sample_size}",
+                working.response.len()
             );
+        }
+        let gauge = &geometry.coefficient_gauge;
+        let raw_widths = gauge.raw_widths();
+        if !raw_widths.iter().copied().eq(self.blocks.iter().map(|block| block.beta.len())) {
+            bail_fit_result_invariant!(
+                "UnifiedFitResult geometry coefficient gauge has raw blocks of widths \
+                 {raw_widths:?}, not those of the {} fitted blocks",
+                self.blocks.len()
+            );
+        }
+        let active_dim = gauge.reduced_total();
+        validate_dense_hessian_export(
+            "UnifiedFitResult geometry active-coordinate penalized Hessian",
+            &geometry.penalized_hessian,
+            active_dim,
+        )?;
+        Ok(active_dim)
+    }
+
+    fn validate_inference(
+        &self,
+        inference: &FitInference,
+        active_dim: usize,
+    ) -> Result<(), EstimationError> {
+        inference.validate_numeric_finiteness()?;
+        let p = self.beta.len();
+        for (name, count) in [
+            ("edf_by_block", inference.edf_by_block.len()),
+            ("penalty_block_trace", inference.penalty_block_trace.len()),
+        ] {
+            if count != self.lambdas.len() {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult EDF smoothing-parameter count mismatch: {name}={count}, \
+                     lambdas={}",
+                    self.lambdas.len()
+                );
+            }
+        }
+        validate_dense_hessian_export(
+            "UnifiedFitResult inference penalized Hessian",
+            &inference.penalized_hessian,
+            active_dim,
+        )?;
+        if let Some(geometry) = self.geometry.as_ref()
+            && geometry.penalized_hessian != inference.penalized_hessian
+        {
+            bail_fit_result_invariant!(
+                "UnifiedFitResult geometry penalized Hessian must match inference.penalized_hessian"
+            );
+        }
+        if let Some(errors) = inference.factorized_standard_errors.as_ref() {
+            if errors.len() != p {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult factorized standard error length mismatch: got {}, expected \
+                     {p}",
+                    errors.len()
+                );
+            }
+            require_nonnegative("factorized standard error", errors)?;
+            // Beside a covariance they would be a second copy of its diagonal, which can go stale
+            // (#2955).
+            if self.covariance_conditional.is_some() {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult carries factorized standard errors beside a conditional \
+                     covariance; the standard errors of a published covariance derive from it"
+                );
+            }
+        }
+        if let Some(factorized) = inference.smoothing_correction_factorized.as_ref() {
+            // It is solved with the standard errors beside it. A fit that publishes a covariance
+            // carries the correction and the corrected covariance themselves (#3283).
+            if inference.factorized_standard_errors.is_none() || self.covariance_corrected.is_some()
+            {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult carries a factorized smoothing correction beside a \
+                     published covariance; it exists only beside factorized standard errors"
+                );
+            }
+            let SmoothingFactors { noise, narrowing, spread } = &factorized.factors;
+            if spread.nrows() != p
+                || factorized.standard_errors.len() != p
+                || narrowing.nrows() != active_dim
+            {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult factorized smoothing correction shape mismatch: spread \
+                     {:?}, standard errors {}, expected {p} coefficients; narrowing {:?}, \
+                     expected {active_dim} rows",
+                    spread.dim(),
+                    factorized.standard_errors.len(),
+                    narrowing.dim()
+                );
+            }
+            if !(*noise > 0.0) {
+                bail_fit_result_invariant!(
+                    "UnifiedFitResult factorized smoothing correction scales the noise by {noise:?}"
+                );
+            }
+            require_nonnegative(
+                "factorized corrected standard error",
+                &factorized.standard_errors,
+            )?;
+        }
+        // `XᵀWX` is a covariant quadratic form like `H`, so it lives in `H`'s active frame
+        // (gam#3346).
+        for (name, matrix, dim) in [
+            ("frequentist covariance", &inference.beta_covariance_frequentist, p),
+            ("weighted Gram", &inference.weighted_gram, active_dim),
+            ("coefficient influence", &inference.coefficient_influence, p),
+            ("smoothing correction", &inference.smoothing_correction, p),
+        ] {
+            require_shape(name, matrix, (dim, dim))?;
         }
         Ok(())
     }
