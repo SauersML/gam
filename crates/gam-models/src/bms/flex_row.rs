@@ -830,7 +830,9 @@ impl<'a> FlexRow<'a> {
     ) -> Result<(), String> {
         let sign = if self.q >= 0.0 { -1.0 } else { 1.0 };
         let mut before: Option<usize> = None;
-        for ends in score_edges(deviations, self.a, self.b).windows(2) {
+        let [warp, link] =
+            deviations.map(|runtime| runtime.into_iter().flat_map(DeviationRuntime::breakpoints));
+        for ends in score_edges(warp, link, self.a, self.b).windows(2) {
             let ends = [ends[0], ends[1]];
             let inside = exact_kernel::interval_probe_point(ends[0], ends[1])?;
             let cell = self.enter(deviations, inside)?;
