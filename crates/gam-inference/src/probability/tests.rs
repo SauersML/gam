@@ -107,30 +107,37 @@ fn a_band_leaves_its_share_in_each_tail() {
     assert!((found.0 - edges.0).abs() < 1.0e-6 && (found.1 - edges.1).abs() < 1.0e-6, "{found:?}");
 }
 
-/// The edges of a band of counts are quantiles: the probability up to an edge reaches its tail
-/// probability, and the probability below the edge doesn't. So the band holds more than its level.
+/// An atom at an edge lies inside, so the band holds more than its level: a Tweedie band from zero
+/// holds everything below its upper edge.
 #[test]
-fn the_edges_of_a_band_of_counts_are_quantiles_3534() {
+fn what_a_band_holds_counts_its_atoms_3534() {
     for mu in [0.4_f64, 3.0, 7.5, 40.0] {
         for excess in [0.0, 0.5 * mu] {
             let (lower, upper) = count(mu, mu + excess).expect("a band of counts");
+            let found = poisson_moment_matched_content(mu, mu + excess, lower, upper);
+            let found = found.expect("what the band holds");
             // The probabilities by their ratios, for the dispersion `θ = 1/spread`.
             let spread = excess / (mu * mu);
             let none = if spread == 0.0 { mu } else { (mu * spread).ln_1p() / spread };
-            let (mut probability, mut below, mut k) = ((-none).exp(), 0.0, 0.0);
+            let (mut probability, mut held, mut k) = ((-none).exp(), 0.0, 0.0);
             while k <= upper {
-                for (edge, tail) in [(lower, LOW), (upper, HIGH)] {
-                    if k == edge {
-                        let through = below + probability;
-                        assert!(below < tail && tail <= through, "mean {mu}, excess {excess}, {edge}");
-                    }
-                }
-                below += probability;
+                held += if k >= lower { probability } else { 0.0 };
                 probability *= (1.0 + k * spread) * mu / ((k + 1.0) * (1.0 + mu * spread));
                 k += 1.0;
             }
+            assert!((found - held).abs() < 1.0e-12, "mean {mu}, excess {excess}: {found}, {held}");
+            assert!(found > HIGH - LOW, "mean {mu}, excess {excess}: {found}");
         }
     }
+    for (mu, want) in [(0.3, HIGH), (6.0, HIGH - LOW)] {
+        let variance = f64::powf(mu, 1.5);
+        let (lower, upper) = tweedie(mu, 1.0, 1.5).expect("a band");
+        let found = tweedie_moment_matched_content(mu, 1.0, 1.5, variance, lower, upper);
+        let found = found.expect("what the band holds");
+        assert!((found - want).abs() < 1.0e-12, "mean {mu}: {found} for {want}");
+    }
+    assert_eq!(poisson_moment_matched_content(0.0, 0.0, 0.0, 0.0), Some(1.0));
+    assert_eq!(tweedie_moment_matched_content(0.0, 1.0, 1.5, 0.0, 0.0, 0.0), Some(1.0));
 }
 
 /// A mean of zero without a variance is what a mean too small for a double leaves.
