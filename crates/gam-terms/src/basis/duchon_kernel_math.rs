@@ -646,13 +646,11 @@ pub(crate) fn validate_duchon_kernel_orders(
     }
     let spectral_order = 2.0 * (p_order as f64 + s_order);
     if spectral_order <= k_dim as f64 {
-        return Err(BasisError::duchon_smoothness_insufficient(
-            "pointwise kernel values",
-            0,
-            k_dim,
-            p_order,
-            s_order,
-        ));
+        return Err(BasisError::DuchonSmoothnessInsufficient {
+            dimension: k_dim,
+            nullspace_order: p_order,
+            power: s_order,
+        });
     }
     Ok(())
 }

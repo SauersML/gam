@@ -1194,18 +1194,16 @@ fn cli_error_carries_the_typed_advice_of_a_duchon_smoothness_refusal() {
     // The Duchon admissibility message mentions "dimension=N" literally; the
     // advice comes from the variant, so no text lookalike can misroute it.
     let err = CliError::from(gam::estimate::EstimationError::BasisError(
-        gam::basis::BasisError::duchon_smoothness_insufficient(
-            "collision derivative phi^(2) psi triplet",
-            2,
-            16,
-            1,
-            8.0,
-        ),
+        gam::basis::BasisError::DuchonSmoothnessInsufficient {
+            dimension: 16,
+            nullspace_order: 1,
+            power: 7.0,
+        },
     ));
     let advice = err.advice().expect("a Duchon smoothness refusal carries advice");
     assert!(advice.contains("power"), "{advice}");
-    assert!(advice.contains("at least 9"), "{advice}");
-    assert!(err.to_string().contains("2*(p+s)=18"), "{err}");
+    assert!(advice.contains("at least 8"), "{advice}");
+    assert!(err.to_string().contains("2*(p+s)=16"), "{err}");
 }
 
 #[test]
