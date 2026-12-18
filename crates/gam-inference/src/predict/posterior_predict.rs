@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use gam_data::EncodedDataset;
 use gam_math::quantile::quantile_from_sorted;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::survival::predict::saved_fit_result;
 use gam_problem::{BlockRole, Gauge};
@@ -36,7 +37,7 @@ pub fn predict_posterior_draws(
     model: &FittedModel,
     table: &EncodedDataset,
     draws: ArrayView2<'_, f64>,
-) -> Result<PosteriorDrawMatrices, String> {
+) -> Result<PosteriorDrawMatrices, WorkflowError> {
     DrawReplay::new(model, table, &table.column_map(), draws)?.rows(0..table.values.nrows())
 }
 
@@ -47,7 +48,7 @@ pub fn predict_posterior_draw_bands(
     table: &EncodedDataset,
     draws: ArrayView2<'_, f64>,
     level: f64,
-) -> Result<Prediction, String> {
+) -> Result<Prediction, WorkflowError> {
     let col_map = table.column_map();
     let mut replay = DrawReplay::new(model, table, &col_map, draws)?;
     let (count, width) = draws.dim();
@@ -71,19 +72,20 @@ pub fn draw_bands(
     eta: ArrayView2<'_, f64>,
     mean: ArrayView2<'_, f64>,
     level: f64,
-) -> Result<Prediction, String> {
+) -> Result<Prediction, WorkflowError> {
     if !(level > 0.0 && level < 1.0) {
-        return Err(format!("interval level must lie in (0, 1); got {level}"));
+        return Err(format!("interval level must lie in (0, 1); got {level}").into());
     }
     if eta.nrows() == 0 {
-        return Err("posterior bands unavailable: zero draws".to_string());
+        return Err(FitFailure::input("posterior bands unavailable: zero draws").into());
     }
     if eta.dim() != mean.dim() {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "posterior draw matrix shape mismatch: eta is {:?}, mean is {:?}",
             eta.dim(),
             mean.dim()
-        ));
+        ))
+        .into());
     }
     let [linear, linear_lower, linear_upper] =
         column_bands(eta, level, "linear-predictor", f64::is_finite)?;
@@ -112,17 +114,17 @@ fn column_bands(
     level: f64,
     scale: &str,
     ordered: impl Fn(f64) -> bool + Sync,
-) -> Result<[Vec<f64>; 3], String> {
+) -> Result<[Vec<f64>; 3], FitFailure> {
     let tail = (1.0 - level) / 2.0;
     let bands = (0..draws.ncols())
         .into_par_iter()
         .map(|row| {
             let mut column = draws.column(row).to_vec();
             if let Some(draw) = column.iter().position(|&value| !ordered(value)) {
-                return Err(format!(
+                return Err(FitFailure::numerical(format!(
                     "posterior {scale} draw is invalid at draw {draw}, row {row}: {}",
                     column[draw]
-                ));
+                )));
             }
             let mean = column.iter().sum::<f64>() / column.len() as f64;
             column.sort_unstable_by(f64::total_cmp);
@@ -132,7 +134,7 @@ fn column_bands(
                 quantile_from_sorted(&column, 1.0 - tail),
             ])
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<Result<Vec<_>, FitFailure>>()?;
     Ok([0, 1, 2].map(|end| bands.iter().map(|band| band[end]).collect()))
 }
 
@@ -150,33 +152,35 @@ impl<'a> DrawReplay<'a> {
         table: &'a EncodedDataset,
         col_map: &'a HashMap<String, usize>,
         draws: ArrayView2<'a, f64>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WorkflowError> {
         let fit = saved_fit_result(model)?;
         if draws.nrows() == 0 {
-            return Err("posterior prediction needs at least one draw".to_string());
+            return Err(FitFailure::input("posterior prediction needs at least one draw").into());
         }
         if draws.ncols() != fit.beta.len() {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "a draw of this {} model has {} coefficients, got {}; draws must come from the \
                  fitted model",
                 model.predict_model_class().name(),
                 fit.beta.len(),
                 draws.ncols()
-            ));
+            ))
+            .into());
         }
         if let Some(((draw, coefficient), value)) =
             draws.indexed_iter().find(|(_, value)| !value.is_finite())
         {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "posterior draw {draw} coefficient {coefficient} is non-finite: {value}"
-            ));
+            ))
+            .into());
         }
         require_feasible(model, fit, draws)?;
         let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
         // The predictor is rebuilt for every draw from the coefficient blocks alone, so a replica
         // drops the matrices of the fit, and the penalty record that `model` is checked against here.
         if model.predict_model_class() != PredictModelClass::TransformationNormal {
-            model.predictor()?;
+            model.predictor().map_err(FitFailure::input)?;
         }
         let mut replica = model.clone();
         replica.linkwiggle_penalty_metadata = None;
@@ -194,8 +198,9 @@ impl<'a> DrawReplay<'a> {
     }
 
     /// The draws of the table's rows `rows`.
-    fn rows(&mut self, rows: Range<usize>) -> Result<PosteriorDrawMatrices, String> {
-        let failed = |error: String| format!("posterior prediction failed: {error}");
+    fn rows(&mut self, rows: Range<usize>) -> Result<PosteriorDrawMatrices, WorkflowError> {
+        let failed =
+            |error: WorkflowError| FitFailure::from(error).context("posterior prediction failed");
         let shape = (self.draws.nrows(), rows.len());
         let mut mean = Array2::<f64>::zeros(shape);
         // The input of a transformation-normal prediction is the predicted law itself. The draws
@@ -207,7 +212,7 @@ impl<'a> DrawReplay<'a> {
                 .zip(self.draws.axis_iter(Axis(0)))
                 .try_for_each(|(mut mean, draw)| {
                     mean.assign(&law.at(&draw.to_owned())?);
-                    Ok::<(), String>(())
+                    Ok::<(), WorkflowError>(())
                 })
                 .map_err(failed)?;
             return Ok(PosteriorDrawMatrices { eta: mean.clone(), mean });
@@ -230,13 +235,13 @@ impl<'a> DrawReplay<'a> {
                         set_coefficients(fit, draw);
                     }
                     let prediction = replica
-                        .predictor()?
-                        .predict_plugin_response(&input)
-                        .map_err(|error| error.to_string())?;
+                        .predictor()
+                        .map_err(FitFailure::input)?
+                        .predict_plugin_response(&input)?;
                     eta.assign(&prediction.eta);
                     mean.assign(&prediction.mean);
                 }
-                Ok::<(), String>(())
+                Ok::<(), WorkflowError>(())
             })
             .map_err(failed)?;
         Ok(PosteriorDrawMatrices { eta, mean })
@@ -260,16 +265,17 @@ fn require_feasible(
     model: &FittedModel,
     fit: &UnifiedFitResult,
     draws: ArrayView2<'_, f64>,
-) -> Result<(), String> {
+) -> Result<(), WorkflowError> {
     let mut start = 0;
     for block in &fit.blocks {
         let end = start + block.beta.len();
         if block.role == BlockRole::LinkWiggle {
             let link = model
-                .saved_link_wiggle()
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "the fit has a link block, but the model saved no link".to_string())?;
-            let cone = link.never_falling().map_err(|error| error.to_string())?.canonicalized()?;
+                .saved_link_wiggle()?
+                .ok_or_else(|| {
+                    FitFailure::input("the fit has a link block, but the model saved no link")
+                })?;
+            let cone = link.never_falling()?.canonicalized().map_err(FitFailure::input)?;
             let slack = draws.slice(s![.., start..end]).dot(&cone.a.t()) - &cone.b;
             require_nonnegative(slack.view(), ACTIVE_SET_PRIMAL_FEASIBILITY_TOL)?;
         }
@@ -283,33 +289,36 @@ fn require_feasible(
 fn require_inside_fitted_cone(
     geometry: &FitGeometry,
     draws: ArrayView2<'_, f64>,
-) -> Result<(), String> {
+) -> Result<(), WorkflowError> {
     let Some(posterior) = geometry.constrained_posterior.as_ref() else {
         return Ok(());
     };
-    let constraints = posterior.constraints.canonicalized()?;
+    let constraints = posterior.constraints.canonicalized().map_err(FitFailure::input)?;
     let active = active_coordinates(&geometry.coefficient_gauge, draws)?;
     let slack = active.dot(&constraints.a.t()) - &constraints.b;
-    require_nonnegative(slack.view(), posterior.feasibility_tolerance())
+    Ok(require_nonnegative(slack.view(), posterior.feasibility_tolerance())?)
 }
 
 /// Refuses a constraint slack below the fit's own feasibility tolerance.
-fn require_nonnegative(slack: ArrayView2<'_, f64>, tolerance: f64) -> Result<(), String> {
+fn require_nonnegative(slack: ArrayView2<'_, f64>, tolerance: f64) -> Result<(), FitFailure> {
     match slack
         .indexed_iter()
         .find(|(_, slack)| **slack < -tolerance)
     {
-        Some(((draw, constraint), slack)) => Err(format!(
+        Some(((draw, constraint), slack)) => Err(FitFailure::input(format!(
             "posterior draw {draw} violates fitted inequality row {constraint} by {:.3e}, more \
              than the fit's tolerance {tolerance:.3e}",
             -slack
-        )),
+        ))),
         None => Ok(()),
     }
 }
 
 /// The active coordinates `θ` of draws `β = Tθ + a`, which must lie in that affine section.
-fn active_coordinates(gauge: &Gauge, draws: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
+fn active_coordinates(
+    gauge: &Gauge,
+    draws: ArrayView2<'_, f64>,
+) -> Result<Array2<f64>, FitFailure> {
     if gauge.is_identity() {
         return Ok(draws.to_owned());
     }
@@ -324,7 +333,7 @@ fn active_coordinates(gauge: &Gauge, draws: ArrayView2<'_, f64>) -> Result<Array
     .and_then(|factor| {
         factor.solve_matrix(&gauge.t_full.t().dot(&(&draws - &gauge.affine_shift).t()))
     })
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| FitFailure::numerical(error.to_string()))?;
     let active = active.reversed_axes();
     let lifted = active.dot(&gauge.t_full.t()) + &gauge.affine_shift;
     // Lifting back costs `raw + reduced` operations per entry.
@@ -333,10 +342,10 @@ fn active_coordinates(gauge: &Gauge, draws: ArrayView2<'_, f64>) -> Result<Array
         let back = lifted[[draw, coefficient]];
         let size = value.abs().max(back.abs()).max(gauge.affine_shift[coefficient].abs());
         if (back - value).abs() > roundoff * size.max(1.0) {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "posterior draw {draw} is outside the fitted coefficient gauge at coefficient \
                  {coefficient}: {value} against {back}"
-            ));
+            )));
         }
     }
     Ok(active)
@@ -441,7 +450,7 @@ mod tests {
 
             let short = draws.slice(s![.., 1..]);
             let error = predict_posterior_draws(&model, table, short).expect_err("short draws");
-            assert!(error.contains("draws must come from the fitted model"), "{error}");
+            assert!(error.to_string().contains("draws must come from the fitted model"), "{error}");
         }
     }
 
@@ -493,7 +502,7 @@ mod tests {
         let falling = &cone.a.row(0) * (4.0 * cone.b[0]);
         draws.slice_mut(s![3, index_width..]).assign(&falling);
         let error = predict_posterior_draws(&model, &table, draws.view()).expect_err("a falling link");
-        assert!(error.contains("violates fitted inequality row 0"), "{error}");
+        assert!(error.to_string().contains("violates fitted inequality row 0"), "{error}");
     }
 
     #[test]
@@ -516,7 +525,8 @@ mod tests {
             working: None,
         };
         let refusal = |draw: Array2<f64>| {
-            require_inside_fitted_cone(&geometry, draw.view()).expect_err("refused draw")
+            let refused = require_inside_fitted_cone(&geometry, draw.view());
+            refused.expect_err("refused draw").to_string()
         };
         require_inside_fitted_cone(&geometry, array![[1.5, 3.0, 2.0]].view())
             .expect("θ = (1, 2) is in the gauge and the cone");
@@ -532,8 +542,7 @@ mod tests {
     fn a_negative_monotone_coefficient_is_refused_beyond_the_fits_tolerance() {
         let check = |last: f64| require_nonnegative(array![[0.0, 2.0], [0.75, last]].view(), 1e-8);
         check(-0.5e-8).expect("feasible draws");
-        let error = check(-0.25)
-            .expect_err("a negative warp coefficient");
+        let error = check(-0.25).expect_err("a negative warp coefficient").to_string();
         assert!(error.contains("draw 1") && error.contains("row 1"), "{error}");
     }
 

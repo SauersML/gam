@@ -164,8 +164,7 @@ pub fn transformation_scores(
         .into());
     }
     let table = project_labelled_to_model_schema(model, source)?;
-    let scores = observed_scores(model, table.values.view(), &table.column_map());
-    Ok(scores.map_err(FitFailure::input)?)
+    Ok(observed_scores(model, table.values.view(), &table.column_map())?)
 }
 
 /// As [`project_to_model_schema`], for a command that reads exactly `columns`
