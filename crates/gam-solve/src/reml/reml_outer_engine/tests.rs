@@ -2190,7 +2190,8 @@ pub(crate) fn design_drift_trace_projected_factor_matches_column_matvecs() {
 /// different points. The cases share a cache, so products kept for one must not reach another.
 #[test]
 pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_2735() {
-    use crate::estimate::reml::{HyperDesignDerivative, ImplicitDerivLevel};
+    use crate::estimate::reml::HyperDesignDerivative;
+    use gam_problem::PsiDerivative;
     use gam_linalg::matrix::{DenseDesignMatrix, SignedWeightsArc};
     use std::sync::Arc;
 
@@ -2213,8 +2214,8 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
         0,
         n_axes,
     ));
-    let derivative = |level: ImplicitDerivLevel| {
-        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), level, 1..4, p))
+    let derivative = |which: PsiDerivative| {
+        Arc::new(HyperDesignDerivative::from_implicit(Arc::clone(&implicit), which, 1..4, p))
     };
     let weights = |base: f64, size: f64, step: f64| {
         SignedWeightsArc::from_array(wave(n, base, size, step))
@@ -2234,16 +2235,16 @@ pub(crate) fn design_drift_through_implicit_rows_matches_the_written_out_matrix_
     };
 
     let one = |axis: usize| {
-        vec![(derivative(ImplicitDerivLevel::First(axis)), Some(weights(0.8, 0.1, 0.5)))]
+        vec![(derivative(PsiDerivative::First(axis)), Some(weights(0.8, 0.1, 0.5)))]
     };
     let mixed = vec![
-        (derivative(ImplicitDerivLevel::First(0)), Some(weights(-0.1, 0.3, 0.7))),
-        (derivative(ImplicitDerivLevel::First(1)), Some(weights(0.2, 0.4, 0.3))),
-        (derivative(ImplicitDerivLevel::SecondCross(0, 1)), Some(weights(0.8, 0.1, 0.5))),
+        (derivative(PsiDerivative::First(0)), Some(weights(-0.1, 0.3, 0.7))),
+        (derivative(PsiDerivative::First(1)), Some(weights(0.2, 0.4, 0.3))),
+        (derivative(PsiDerivative::Second(0, 1)), Some(weights(0.8, 0.1, 0.5))),
     ];
     let square = vec![
-        (derivative(ImplicitDerivLevel::First(1)), None),
-        (derivative(ImplicitDerivLevel::SecondDiag(1)), Some(weights(0.8, 0.1, 0.5))),
+        (derivative(PsiDerivative::First(1)), None),
+        (derivative(PsiDerivative::Second(1, 1)), Some(weights(0.8, 0.1, 0.5))),
     ];
     let cache = ProjectedFactorCache::default();
     for (name, moved, cross) in [

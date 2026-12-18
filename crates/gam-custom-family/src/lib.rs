@@ -71,7 +71,6 @@ pub(crate) use faer::Side;
 pub(crate) use gam_linalg::faer_ndarray::FaerEigh;
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator, symmetrize_in_place};
 pub(crate) use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1, s};
-pub(crate) use std::any::Any;
 pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Mutex, OnceLock};
 
@@ -112,6 +111,7 @@ pub use gam_problem::{
     ParameterBlockSpec,
     ParameterBlockState,
     PenaltyMatrix,
+    PsiDerivative,
     SharedCustomFamilyHyperLayout,
 };
 
