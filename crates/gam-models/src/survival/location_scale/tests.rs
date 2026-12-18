@@ -4,6 +4,7 @@
 //! coefficients and the designs.
 
 use super::*;
+use crate::custom_family::evaluate_custom_family_joint_hyper_owned;
 use gam_math::probability::normal_logsf;
 use gam_problem::test_support::spec_from_dense;
 use gam_problem::{BetaLogisticState, EvalMode, LinkComponent, MixtureLinkSpec};

@@ -49,9 +49,8 @@ pub(crate) fn coordinate_parts<'e>(
 ///   is bounded entry by entry (Higham, Theorem 10.3), so `δ_logdet = p·γ_(p+1)·‖H̃⁻¹‖_F` for the
 ///   equilibrated `H̃ = D⁻¹HD⁻¹`, `D = diag(H)^(1/2)`. A factor without a bound beside a part that
 ///   isn't zero takes no verdict.
-/// - `B_quadrature` is the certified error of the block-local correction `Δ_b`
-///   ([`QuadratureCharge`], #784). The nodes are chosen to resolve just `band_f` (#3004), so it is
-///   as large as the rest. It is zero without a correction.
+/// - `B_quadrature` is the bound of the error of the skewness correction ([`QuadratureCharge`],
+///   #784). It is zero without one.
 /// - `E_r = ½·rᵀH_β⁻¹r` is what the residual `r` of the inner mode does to `V`
 ///   ([`InnerResidualCharge`]): the last penalized gradient of the inner Newton, or
 ///   `(XᵀWX + S_λ)β̂ − XᵀWz` of a direct solve, with the response of the log-determinant where the
@@ -176,11 +175,9 @@ pub(crate) fn outer_objective_band(
             .filter(|band| band.is_finite())
             .unwrap_or(0.0),
         inner_residual,
-        // An evaluation with no #784 splice publishes no charge, and the exact
-        // error of a correction that was not taken is zero. An evaluation whose
-        // splice engaged always publishes one, from the single seam every
-        // spliced evaluation passes through, so "absent" never means "unmeasured"
-        // here (#3004).
+        // An evaluation without integrals over skewed directions (#784) has no such
+        // error. One with them always publishes it, from the one place that all of them
+        // pass, so "absent" never means "unmeasured" here (#3004).
         quadrature: evidence
             .quadrature
             .map(|charge| charge.error.abs())
@@ -318,8 +315,8 @@ pub(crate) struct ObjectiveBand {
     pub(crate) factor: f64,
     /// `|½·rᵀH_β⁻¹r|`, the error the inner mode's residual leaves in `V`.
     pub(crate) inner_residual: f64,
-    /// The #784 block-local quadrature's certified error in `Δ_b`, which `V`
-    /// carries as `−Δ_b`. Exactly zero where no correction is spliced (#3004).
+    /// The bound of the error of the integrals over skewed directions (#784). Exactly
+    /// zero without them (#3004).
     pub(crate) quadrature: f64,
 }
 

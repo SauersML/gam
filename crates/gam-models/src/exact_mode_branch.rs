@@ -1,6 +1,6 @@
 use crate::custom_family::{
     CustomFamily, CustomFamilyError, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart,
-    EvalMode, JointPoint,
+    EvalMode, JointPoint, ModeLine,
 };
 use crate::fit_orchestration::drivers::ExactJointEvaluation;
 use ndarray::Array1;
@@ -14,28 +14,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// (#2613, #2668). `walk_resets` is advanced by the objective's reset, which the
 /// driver fires before each seed's walk and before terminal certification.
 /// `mode_was_followed` is the branch's answer: whether the latest evaluation solved its
-/// mode from the incumbent alone (gam#3173). It is `pub` because the `pub` spatial
-/// exact-joint drivers take it as a parameter.
+/// mode from the incumbent alone (gam#3173). `search_has_ended` is the driver's question whether the
+/// posterior at the next point has a second solution that counts, and `averages` the branch's answer:
+/// whether its criterion is the average over two. It is `pub` because the `pub` spatial exact-joint
+/// drivers take it as a parameter.
 #[derive(Clone, Default)]
 pub struct OuterWalkSignals {
     pub(crate) accepted_steps: Arc<AtomicUsize>,
     pub(crate) walk_resets: Arc<AtomicUsize>,
     pub(crate) mode_was_followed: Arc<AtomicBool>,
+    pub(crate) search_has_ended: Arc<AtomicBool>,
+    pub(crate) averages: Arc<AtomicBool>,
 }
 
 impl OuterWalkSignals {
     /// `problem` with its accept observer advancing `accepted_steps`, as in the
     /// custom-family outer loop (#2668).
     pub(crate) fn subscribe(
-        signals: Option<&Self>,
+        &self,
         problem: gam_solve::rho_optimizer::OuterProblem,
     ) -> gam_solve::rho_optimizer::OuterProblem {
-        match signals {
-            Some(signals) => {
-                problem.with_accepted_step_counter(Arc::clone(&signals.accepted_steps))
-            }
-            None => problem,
-        }
+        problem.with_accepted_step_counter(Arc::clone(&self.accepted_steps))
     }
 
     /// The objective's reset callback: it advances `walk_resets` so the branch
@@ -88,9 +87,11 @@ impl OuterWalkSignals {
 /// [`Self::evaluate`] completes this start with the fit's fixed start, and publishes the certified
 /// mode with the lowest penalized objective. The anchor alone names the basin: a walk that follows a
 /// mode into its saddle-node fold prices `½log σ → −∞` at a `θ` that no longer moves, with no lower
-/// mode to hand over to, and does not terminate (gam#3173, gam#3209, gam#3005). The two
-/// location-scale drivers take the start and call `evaluate_custom_family_joint_hyper_owned`, which
-/// solves it alone.
+/// mode to hand over to, and does not terminate (gam#3173, gam#3209, gam#3005).
+///
+/// Where a search has ended, the branch looks for a second solution that counts. If there is one, its
+/// criterion is from then on the average over both ([`ModeLine`]), and the driver searches on from
+/// there.
 pub(crate) struct ExactCoefficientModeBranch {
     /// The incumbent mode every evaluation is solved from, beside the fit's
     /// fixed start.
@@ -116,6 +117,8 @@ pub(crate) struct ExactCoefficientModeBranch {
     /// The latest converged derivative-bearing evaluation since the last accepted
     /// step, held until the optimizer reports that step accepted.
     pending_iterate: Option<(Vec<u64>, CustomFamilyWarmStart)>,
+    /// The line through two solutions along which every evaluation is averaged.
+    line: Option<ModeLine>,
 }
 
 fn theta_bits(theta: &Array1<f64>) -> Vec<u64> {
@@ -136,6 +139,7 @@ impl ExactCoefficientModeBranch {
             walk_started: false,
             walk_has_stepped: false,
             pending_iterate: None,
+            line: None,
         }
     }
 
@@ -192,15 +196,50 @@ impl ExactCoefficientModeBranch {
     ) -> Result<ExactJointEvaluation<CustomFamilyJointHyperModeSelection>, CustomFamilyError> {
         let selection = match priced {
             Some(priced) => point.with_derivatives(priced, eval_mode)?,
-            None => point.lowest_mode(&[self.start(theta, point.rho())], eval_mode)?,
+            None => {
+                let start = self.start(theta, point.rho());
+                match &self.line {
+                    Some(line) => point.along(line, start.as_ref(), eval_mode)?,
+                    None => point.lowest_mode(&[start], eval_mode)?,
+                }
+            }
         };
-        self.record(eval_mode, theta, selection.result.warm_start.clone());
+        let selection = if self.signals.search_has_ended.swap(false, Ordering::Relaxed) {
+            self.averaged_over_two(point, theta, selection)?
+        } else {
+            self.record(eval_mode, theta, selection.result.warm_start.clone());
+            selection
+        };
         Ok(ExactJointEvaluation {
             objective: selection.result.objective,
             gradient: selection.result.gradient.clone(),
             hessian: selection.result.outer_hessian.clone(),
             mode: selection,
         })
+    }
+
+    /// The value at `theta` as the average over two solutions of the coefficients, which is the
+    /// branch's criterion from then on. `found`, the evaluation a search ended with, where no second
+    /// solution counts.
+    fn averaged_over_two<F: CustomFamily + Clone + Send + Sync + 'static>(
+        &mut self,
+        point: &JointPoint<'_, F>,
+        theta: &Array1<f64>,
+        found: CustomFamilyJointHyperModeSelection,
+    ) -> Result<CustomFamilyJointHyperModeSelection, CustomFamilyError> {
+        let starts = [
+            Some(found.result.warm_start.clone()),
+            self.start(theta, point.rho()),
+            self.pending_iterate.as_ref().map(|(_, mode)| mode.clone()),
+        ];
+        let Some((line, first)) = point.line_through_two_solutions(&starts)? else {
+            return Ok(found);
+        };
+        let average = point.along(&line, Some(&first), EvalMode::ValueOnly)?;
+        *self = Self { line: Some(line), ..Self::new(self.signals.clone()) };
+        self.record(EvalMode::ValueOnly, theta, average.result.warm_start.clone());
+        self.signals.averages.store(true, Ordering::Relaxed);
+        Ok(average)
     }
 
     /// The incumbent's start for an evaluation at `theta`: the certified mode of the accepted

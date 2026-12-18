@@ -123,16 +123,16 @@ mod spatial_aniso_psi_layout_2760_tests {
         );
 
         // And the count the joint route validates against θ.
-        let info_list = try_build_spatial_log_kappa_derivativeinfo_list(
+        let directions = try_build_spatial_log_kappa_hyper_dirs(
             x.view(),
             cache.spec(),
             cache.design(),
             &spatial_terms,
         )
-        .expect("the per-axis ψ derivative list builds on the replay")
+        .expect("the per-axis ψ derivatives build on the replay")
         .expect("the joint κ route is available for an enrolled per-axis term");
         assert_eq!(
-            info_list.len(),
+            directions.len(),
             psi_dim,
             "one hyper direction per ψ coordinate, or the joint route refuses on the shape"
         );

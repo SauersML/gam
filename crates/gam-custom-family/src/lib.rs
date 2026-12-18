@@ -141,7 +141,8 @@ pub use jeffreys::{FittedJeffreysPrior, build_joint_jeffreys_subspace, unpenaliz
 pub use jeffreys_calculus::*;
 pub use joint_derivatives::*;
 pub use joint_newton::*;
-pub(crate) use mode_average::ModeLine;
+pub(crate) use mode_average::HeldFits;
+pub use mode_average::{ModeLine, end_of_the_search};
 pub(crate) use mode_selection::*;
 pub(crate) use outer_objective::*;
 pub(crate) use outer_search::*;

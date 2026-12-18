@@ -777,11 +777,14 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
         kappa_options,
         &joint_setup,
         true,
-        Some(walk_signals),
+        walk_signals,
         // The final coefficient fit: the solver's error is carried whole (#2937). Its blocks are
         // built from designs the engine built from a validated spec, so failing to build them is an
         // engine defect.
-        |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
+        |theta,
+         _: &[TermCollectionSpec],
+         designs: &[TermCollectionDesign],
+         provenance: SpatialFitProvenance<'_, CustomFamilyJointHyperModeSelection>| {
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
             let blocks = blocks_at(&rho, designs).map_err(assembly_failure)?;
             let family = family_at(designs);
@@ -794,6 +797,7 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
                             .to_string(),
                     ));
                 };
+                let mode = mode.into_posterior(&family, &blocks, options)?;
                 fit_custom_family_fixed_log_lambdas_from_owned_mode(
                     &family, &blocks, options, mode, theta, outer,
                 )?
@@ -808,8 +812,7 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
          specs: &[TermCollectionSpec],
          designs: &[TermCollectionDesign],
          eval_mode,
-         _| {
-            use gam_problem::EvalMode;
+         value_mode| {
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
             let blocks = blocks_at(&rho, designs)?;
             let family = family_at(designs);
@@ -818,32 +821,9 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
                 Vec::new(),
                 theta.slice(s![joint_setup.rho_dim()..]).to_owned(),
             )?;
-            let start = exact_mode_branch.borrow_mut().start(theta, &rho);
-            let owned = evaluate_custom_family_joint_hyper_owned(
-                &family,
-                &blocks,
-                options,
-                &rho,
-                &hyper_layout,
-                start.as_ref(),
-                eval_mode,
-            )?;
-            let mode = owned.result.warm_start.clone();
-            exact_mode_branch.borrow_mut().record(eval_mode, theta, mode);
-            if matches!(eval_mode, EvalMode::ValueGradientHessian)
-                && owned.result.outer_hessian.is_none()
-            {
-                return Err(
-                    "exact two-block spatial objective requires a full joint [rho, psi] hessian"
-                    .to_string().into(),
-                );
-            }
-            Ok(ExactJointEvaluation {
-                objective: owned.result.objective,
-                gradient: owned.result.gradient,
-                hessian: owned.result.outer_hessian,
-                mode: owned.mode,
-            })
+            let point =
+                JointPoint::new(&family, &blocks, options, &rho, Arc::new(hyper_layout))?;
+            Ok(exact_mode_branch.borrow_mut().evaluate(&point, theta, eval_mode, value_mode)?)
         },
     )
     .map_err(|failure| failure.context("exact two-block spatial optimization failed"))?;

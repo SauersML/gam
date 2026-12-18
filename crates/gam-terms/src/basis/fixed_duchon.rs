@@ -267,6 +267,11 @@ impl FixedDuchonBasis {
     }
 }
 
+/// `α(α − 1)…`, `order` factors.
+fn falling_factorial(alpha: f64, order: usize) -> f64 {
+    (0..order).fold(1.0, |product, factor| product * (alpha - factor as f64))
+}
+
 /// The derivative of `Π point[a]^exponents[a]` in `axes`.
 pub(super) fn monomial_partial(
     exponents: &[usize],

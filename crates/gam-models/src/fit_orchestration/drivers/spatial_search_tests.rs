@@ -477,7 +477,7 @@ mod spatial_search_tests {
             let design = design_at(axis, step);
             let search = search.borrow();
             let cache = &search.cache;
-            let of_axes = try_build_spatial_log_kappa_derivativeinfo_list(
+            let (designs, _) = collection_motion(
                 search.data,
                 cache.spec(),
                 cache.design(),
@@ -485,12 +485,12 @@ mod spatial_search_tests {
             )
             .expect("derivatives")
             .expect("every smooth has them");
-            let (first, mut out) = (&of_axes[one].design, Array2::zeros(design.dim()));
+            let (first, mut out) = (&designs[one], Array2::zeros(design.dim()));
             let which = match other {
                 None => PsiDerivative::First(first.axis),
                 Some(other) => {
-                    assert_eq!(first.group, of_axes[other].design.group, "one follows the other");
-                    PsiDerivative::Second(first.axis, of_axes[other].design.axis)
+                    assert_eq!(first.group, designs[other].group, "one follows the other");
+                    PsiDerivative::Second(first.axis, designs[other].axis)
                 }
             };
             let columns = first.operator.row_chunk(which, 0..design.nrows()).expect("rows");

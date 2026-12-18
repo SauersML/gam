@@ -1086,7 +1086,7 @@ pub struct FitOptions {
     /// it plain REML/LAML.
     pub rho_prior: gam_problem::RhoPrior,
     /// Fit for the evidence alone: the search ends at its certified Laplace
-    /// optimum and admits no block correction there. A fit under inequality
+    /// optimum and integrates no skewed directions. A fit under inequality
     /// constraints stays at its mode and forms no moments of its posterior. The
     /// basis-growth loop compares sizes by that evidence and returns none of
     /// these fits.
@@ -1101,7 +1101,7 @@ pub struct FitOptions {
     /// parameters of its likelihood, beside the strengths, it starts from the values there.
     pub start_likelihood: Option<LikelihoodSpec>,
     /// The fit is only where another search starts. Its own search stops at the first
-    /// certified point. It admits no block correction there and does not follow the
+    /// certified point. It integrates no skewed directions and does not follow the
     /// criterion along level smoothing parameters: the later search does that at its own
     /// end, on the model that is published.
     pub preliminary: bool,

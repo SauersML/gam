@@ -587,7 +587,7 @@ fn the_observed_beta_weight_keeps_its_order_in_the_tails() {
 }
 
 /// Every family that isn't canonical is priced with its observed information, and that is the slope
-/// of its score wherever the row has one. The nodes of the block correction reach `|η|` near 1700,
+/// of its score wherever the row has one. The integrals of the criterion reach `|η|` near 1700,
 /// where `μ` and `1 − μ` have long left the doubles. A large residual turns the curvature of a
 /// mixture of links negative, which is an ordinary row (#1598).
 #[test]
