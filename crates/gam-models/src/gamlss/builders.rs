@@ -1457,41 +1457,13 @@ pub(crate) fn fit_binomial_mean_wiggle_terms_with_selected_basis(
         })
     };
 
-    let mut obj = problem.build_objective_with_eval_order(
-        MeanWiggleOuterState {
-            warm_cache: None,
-            last_eval: None,
-        },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            if let Some((cached_theta, cached_cost, _, _, cached_warm)) = &state.last_eval
-                && cached_theta == theta
-            {
-                state.warm_cache = Some(cached_warm.clone());
-                return Ok(*cached_cost);
-            }
-            let eval = build_eval(theta, state.warm_cache.as_ref(), false)
-                .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
-            if !eval.inner_converged {
-                state.warm_cache = Some(eval.warm_start);
-                return Err(EstimationError::TrialPointRefused {
-                    reason: "binomial mean-wiggle exact spatial cost inner solve did not converge"
-                        .to_string(),
-                });
-            }
-            state.warm_cache = Some(eval.warm_start);
-            Ok(eval.objective)
-        },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>| {
-            eval_outer(state, theta, OuterEvalOrder::ValueGradientHessian)
-        },
-        |state: &mut MeanWiggleOuterState, theta: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(state, theta, order)
-        },
-        Some(|state: &mut MeanWiggleOuterState| {
+    let start = MeanWiggleOuterState { warm_cache: None, last_eval: None };
+    let mut obj = problem
+        .objective(start, eval_outer)
+        .with_reset(|state: &mut MeanWiggleOuterState| {
             state.warm_cache = None;
             state.last_eval = None;
-        }),
-    );
+        });
 
     let outer = problem
         .run(&mut obj, "binomial mean wiggle exact spatial hyper")

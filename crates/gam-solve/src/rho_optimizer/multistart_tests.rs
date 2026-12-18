@@ -410,15 +410,10 @@ fn a_multistart_follows_the_criterion_once_from_its_winner() {
     {
         let ends = Mutex::new(Vec::new());
         let outcome = multistart(&problem, &[29.0, 27.5], |_, start| {
-            let mut objective = start.build_objective(
-                (),
-                |_: &mut (), rho: &Array1<f64>| Ok(contradicted_penalty(rho[0]).cost),
-                move |_: &mut (), rho: &Array1<f64>| {
-                    let told = contradicted_penalty(rho[0]);
-                    Ok(if rho[0] < wall { OuterEval::infeasible(1) } else { told })
-                },
-                None::<fn(&mut ())>,
-            );
+            let mut objective = start.objective((), move |_: &mut (), rho: &Array1<f64>, order| {
+                let walled = order != OuterEvalOrder::Value && rho[0] < wall;
+                Ok(if walled { OuterEval::infeasible(1) } else { contradicted_penalty(rho[0]) })
+            });
             let last = ends.lock().expect("ends").len() == 3;
             let found = if fails && last {
                 Err(not_certified(3))

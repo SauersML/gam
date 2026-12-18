@@ -1586,20 +1586,15 @@ fn refit_at(
         .with_gradient(Derivative::Analytic)
         .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(Array1::from_elem(1, lower), Array1::from_elem(1, upper));
-    let mut objective = problem.build_objective(
-        (),
-        |_: &mut (), rho: &Array1<f64>| at(rho[0]).map(|(value, ..)| value),
-        |_: &mut (), rho: &Array1<f64>| {
-            let (value, grad, hess, _) = at(rho[0])?;
-            Ok(OuterEval {
-                cost: value,
-                gradient: Array1::from_vec(vec![grad]),
-                hessian: Some(Array2::from_elem((1, 1), hess)),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-    );
+    let mut objective = problem.objective((), |_: &mut (), rho: &Array1<f64>, _| {
+        let (value, grad, hess, _) = at(rho[0])?;
+        Ok(OuterEval {
+            cost: value,
+            gradient: Array1::from_vec(vec![grad]),
+            hessian: Some(Array2::from_elem((1, 1), hess)),
+            inner_beta_hint: None,
+        })
+    });
     let result = match problem.run(&mut objective, &context) {
         Ok(result) => result,
         // The objective refused every trial point it was offered: the

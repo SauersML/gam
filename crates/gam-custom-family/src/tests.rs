@@ -1426,33 +1426,21 @@ pub(crate) fn certified_test_outer(
         "certificate fixture requires one real outer coordinate"
     );
     let dimension = theta.len();
-    let cost_center = theta.clone();
-    let gradient_center = theta.clone();
+    let center = theta.clone();
     let problem = gam_solve::rho_optimizer::OuterProblem::new(dimension)
         .with_gradient(gam_problem::Derivative::Analytic)
         .with_hessian(gam_problem::Derivative::Analytic)
         .with_fallback_policy(gam_solve::rho_optimizer::FallbackPolicy::Disabled)
         .with_initial_rho(theta);
-    let mut outer_objective = problem.build_objective(
-        (),
-        move |_: &mut (), point: &Array1<f64>| {
-            let displacement = point - &cost_center;
-            Ok(objective + displacement.dot(&displacement))
-        },
-        move |_: &mut (), point: &Array1<f64>| {
-            let displacement = point - &gradient_center;
-            Ok(gam_problem::OuterEval {
-                cost: objective + displacement.dot(&displacement),
-                gradient: displacement.mapv(|value| 2.0 * value),
-                hessian: Some(Array2::from_shape_fn(
-                    (dimension, dimension),
-                    |(row, column)| if row == column { 2.0 } else { 0.0 },
-                )),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-    );
+    let mut outer_objective = problem.objective((), move |_: &mut (), point: &Array1<f64>, _| {
+        let displacement = point - &center;
+        Ok(gam_problem::OuterEval {
+            cost: objective + displacement.dot(&displacement),
+            gradient: displacement.mapv(|value| 2.0 * value),
+            hessian: Some(Array2::from_diag_elem(dimension, 2.0)),
+            inner_beta_hint: None,
+        })
+    });
     problem
         .run_certified(&mut outer_objective, "custom-family certificate fixture")
         .expect("a real convex outer solve should issue the test certificate")

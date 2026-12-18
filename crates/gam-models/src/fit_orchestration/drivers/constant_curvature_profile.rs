@@ -568,7 +568,7 @@ impl<'a> ConstantCurvatureProfile<'a> {
             let jet = self.evaluate_psi(kappa, self.eta_seed)?;
             return Ok((self.eta_seed, jet, RangeSolveOutcome::Pinned));
         };
-        use gam_problem::{Derivative, OuterEval};
+        use gam_problem::{Derivative, OuterEval, OuterEvalOrder};
         use gam_solve::rho_optimizer::OuterProblem;
         let context = format!("constant-curvature range solve at κ = {kappa}");
         // A kernel that cannot be evaluated at a trial η is a property of that
@@ -583,20 +583,19 @@ impl<'a> ConstantCurvatureProfile<'a> {
             .with_hessian(gam_problem::Derivative::Analytic)
             .with_bounds(Array1::from_vec(vec![lo]), Array1::from_vec(vec![hi]))
             .with_initial_rho(Array1::from_vec(vec![seed.clamp(lo, hi)]));
-        let mut objective = problem.build_objective(
-            (),
-            |_: &mut (), rho: &Array1<f64>| self.evaluate_value(kappa, rho[0]).map_err(refuse),
-            |_: &mut (), rho: &Array1<f64>| {
-                let jet = self.evaluate_psi(kappa, rho[0]).map_err(refuse)?;
-                Ok(OuterEval {
-                    cost: jet.value,
-                    gradient: Array1::from_vec(vec![jet.gradient[1]]),
-                    hessian: Some(Array2::from_elem((1, 1), jet.hessian[1][1])),
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut ())>,
-        );
+        let mut objective = problem.objective((), |_: &mut (), rho: &Array1<f64>, order| {
+            if order == OuterEvalOrder::Value {
+                let value = self.evaluate_value(kappa, rho[0]).map_err(refuse)?;
+                return Ok(OuterEval::value_only(value, 1, None));
+            }
+            let jet = self.evaluate_psi(kappa, rho[0]).map_err(refuse)?;
+            Ok(OuterEval {
+                cost: jet.value,
+                gradient: Array1::from_vec(vec![jet.gradient[1]]),
+                hessian: Some(Array2::from_elem((1, 1), jet.hessian[1][1])),
+                inner_beta_hint: None,
+            })
+        });
         let result = problem.run(&mut objective, &context)?;
         let eta = result.rho[0];
         let jet = self.evaluate_psi(kappa, eta)?;
@@ -911,23 +910,17 @@ fn solve_constant_curvature_kappa_profile(
     term_idx: usize,
 ) -> Result<ConstantCurvatureOptimum, EstimationError> {
     let problem = constant_curvature_kappa_problem(n_obs, &profile, options, kappa_min, kappa_max);
-    let mut objective = problem.build_objective(
+    let mut objective = problem.objective(
         profile,
-        |profile: &mut ConstantCurvatureProfile<'_>, theta: &Array1<f64>| {
-            profile.evaluate(theta[0]).map(|(value, _, _)| value)
-        },
-        |profile: &mut ConstantCurvatureProfile<'_>, theta: &Array1<f64>| {
+        |profile: &mut ConstantCurvatureProfile<'_>, theta: &Array1<f64>, _| {
             let (cost, derivative, curvature) = profile.evaluate(theta[0])?;
             Ok(gam_problem::OuterEval {
                 cost,
                 gradient: Array1::from_vec(vec![derivative]),
-                hessian: Some(
-                    Array2::from_shape_vec((1, 1), vec![curvature]).expect("1x1 from one element"),
-                ),
+                hessian: Some(Array2::from_elem((1, 1), curvature)),
                 inner_beta_hint: None,
             })
         },
-        None::<fn(&mut ConstantCurvatureProfile<'_>)>,
     );
     let result = problem.run(
         &mut objective,

@@ -184,7 +184,6 @@ impl<'a> RemlState<'a> {
     fn forget_solves(&self) {
         self.cache_manager.clear();
         self.clear_warm_start_mode();
-        self.clear_warm_start_adaptive_signals();
     }
 
     /// Drop the stored mode. Called on link change, on surface reset, on
@@ -210,13 +209,6 @@ impl<'a> RemlState<'a> {
             return None;
         }
         (!self.prices_constrained_laplace(bundle.pirls_result.as_ref())).then(|| cols.clone())
-    }
-
-    /// Forget what the previous inner solve reported: its iteration count and its
-    /// convergence.
-    pub(crate) fn clear_warm_start_adaptive_signals(&self) {
-        self.last_inner_iters.store(0, Ordering::Relaxed);
-        self.last_inner_converged.store(false, Ordering::Relaxed);
     }
 
     /// Take every later evaluation at what `cfg` has of the parameters that are searched with ρ:
@@ -603,8 +595,6 @@ impl<'a> RemlState<'a> {
             skewed_directions: Mutex::new(SkewedDirections::AtNextEvaluation),
             skewness_corrections: Default::default(),
             warm_start_enabled: AtomicBool::new(true),
-            last_inner_iters: Arc::new(AtomicUsize::new(0)),
-            last_inner_converged: Arc::new(AtomicBool::new(false)),
             frozen_scale: Arc::new(AtomicU64::new(0)),
             gaussian_fixed_cache: OnceLock::new(),
             gaussian_cost_only_frozen_rows: OnceLock::new(),
@@ -966,7 +956,6 @@ impl<'a> RemlState<'a> {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
-        self.clear_warm_start_adaptive_signals();
         let taken = self.is_a_start(beta);
         if !taken {
             log::debug!(
@@ -1013,27 +1002,12 @@ impl<'a> RemlState<'a> {
             // The first solve of the new search starts cold.
             self.clear_warm_start_mode();
         }
-        // The previous trajectory's adaptive signals would mislead the adaptive
-        // warm-start policies of the next one.
-        self.clear_warm_start_adaptive_signals();
-    }
-
-    /// Take a cached seed-independent solve at `rho` as the cold solve this
-    /// state would otherwise run there (#4595), with the same effect on the
-    /// state: the warm start and the inner-progress
-    /// feedback are what a converged solve leaves behind, so the evaluations
-    /// after it proceed exactly as after the solve itself.
-    fn adopt_seed_independent_solve(&self, solved: &PirlsResult) {
-        self.updatewarm_start_from(solved);
-        self.last_inner_iters
-            .store(solved.iteration, Ordering::Relaxed);
-        self.last_inner_converged.store(true, Ordering::Relaxed);
     }
 
     /// The cached outer evaluation at `rho_key`, if any. With no warm start held,
     /// a hit replays the cold solve this state would run there (#4595), so
-    /// the solve it was built on is adopted as that solve's effect on the state
-    /// ([`Self::adopt_seed_independent_solve`]).
+    /// it leaves the warm start behind that the solve would leave, and the
+    /// evaluations after it proceed as after the solve itself.
     pub(crate) fn cached_outer_eval_at(
         &self,
         rho_key: &Option<Vec<u64>>,
@@ -1054,7 +1028,7 @@ impl<'a> RemlState<'a> {
             };
             if let Some(solved) = solved {
                 let solved = self.with_rows(solved)?;
-                self.adopt_seed_independent_solve(solved.as_ref());
+                self.updatewarm_start_from(solved.as_ref());
             }
         }
         Ok(Some(eval))
@@ -1072,8 +1046,8 @@ impl<'a> RemlState<'a> {
 
     /// Whether the inner mode at a key is a function of that key and the frozen
     /// state alone. An eligible Gaussian-identity fit has no inner iteration: its
-    /// mode is one direct penalized least-squares solve, which no warm start or
-    /// adaptive signal reaches.
+    /// mode is one direct penalized least-squares solve, which no warm start
+    /// reaches.
     fn inner_mode_is_seed_independent(&self) -> bool {
         self.gaussian_fixed_cache_eligible()
     }
@@ -1344,7 +1318,7 @@ impl<'a> RemlState<'a> {
         let key_opt = self.rhokey_sanitized(rho);
         // With no warm start held, the solve this call would run is a cold one
         // (#4595), so a cached seed-independent solve of the current problem IS
-        // that solve; see `adopt_seed_independent_solve`.
+        // that solve and leaves the same warm start behind.
         let no_warm_start = held(&self.warm_start).is_none();
         let cold_problem = no_warm_start.then(|| self.inner_problem_identity());
         if let Some(key) = &key_opt
@@ -1360,7 +1334,7 @@ impl<'a> RemlState<'a> {
             // modes are farther away.
             let cached = self.with_rows(cached)?;
             if replays_cold_solve {
-                self.adopt_seed_independent_solve(cached.as_ref());
+                self.updatewarm_start_from(cached.as_ref());
             }
             return Ok((cached, BundleRows::Observed));
         }
@@ -1507,12 +1481,6 @@ impl<'a> RemlState<'a> {
                 // constraints, and the search could not recover.
                 self.enforce_constraint_kkt(pirls_result.as_ref())?;
                 self.updatewarm_start_from(pirls_result.as_ref());
-                // Inner-PIRLS feedback signal for the adaptive cap
-                // schedule: record actual iteration count and
-                // converged flag.
-                self.last_inner_iters
-                    .store(pirls_result.iteration, Ordering::Relaxed);
-                self.last_inner_converged.store(true, Ordering::Relaxed);
                 // Cache only if key is valid (not NaN).
                 if cost_only_gaussian_rows.is_none()
                     && let Some(key) = key_opt
@@ -1550,9 +1518,6 @@ impl<'a> RemlState<'a> {
                     pirls_result.iteration,
                     configured_cap,
                 );
-                self.last_inner_iters
-                    .store(pirls_result.iteration, Ordering::Relaxed);
-                self.last_inner_converged.store(false, Ordering::Relaxed);
                 Err(EstimationError::PirlsDidNotConverge {
                     iterations: pirls_result.iteration,
                     budget: configured_cap,
@@ -1665,10 +1630,9 @@ mod stateless_pirls_tests {
 mod tests_single_fidelity_inner_solve_3536 {
     use super::super::super::RemlConfig;
     use super::super::super::tests::{binomial_logit_glm_spec, build_logit_state};
-    use super::BundleRows;
-    use super::INNER_KKT_REML_DIVISOR;
+    use super::{BundleRows, INNER_KKT_REML_DIVISOR, held};
     use ndarray::{Array1, array};
-    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     /// The tolerance of every inner solve, `min(pirls_tol, reml_tol / INNER_KKT_REML_DIVISOR)`: a
     /// value and a gradient at one point come from one mode (#3536).
@@ -1708,9 +1672,12 @@ mod tests_single_fidelity_inner_solve_3536 {
             "the value probe's inner solve must be certified at the outer-derivative tolerance"
         );
 
-        // A fresh solve records its iteration count; a cache answer does not.
-        let untouched = usize::MAX;
-        state.last_inner_iters.store(untouched, Ordering::Relaxed);
+        // A second solve would take the place of the kept one.
+        let kept = || {
+            let key = state.rhokey_sanitized(&rho).expect("a key");
+            held(&state.cache_manager.pirls_cache).get(&key).expect("a kept solve")
+        };
+        let solved = kept();
         state
             .compute_outer_eval_with_order(
                 &rho,
@@ -1721,9 +1688,8 @@ mod tests_single_fidelity_inner_solve_3536 {
             .execute_pirls_if_needed(&rho, BundleRows::Observed)
             .expect("gradient mode is cached")
             .0;
-        assert_eq!(
-            state.last_inner_iters.load(Ordering::Relaxed),
-            untouched,
+        assert!(
+            Arc::ptr_eq(&solved, &kept()),
             "the gradient request re-ran P-IRLS instead of reusing the value probe's mode"
         );
         assert_eq!(
