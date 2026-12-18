@@ -616,7 +616,10 @@ fn refit_start(
     let mut start = current.log_strengths()?;
     let certificate = current.fit.artifacts.criterion_certificate.as_ref();
     for &railed in certificate.iter().flat_map(|certificate| &certificate.lambdas_railed) {
-        start[railed] = f64::NAN;
+        // The dispersion that a fit searches with its strengths comes after them.
+        if let Some(strength) = start.get_mut(railed) {
+            *strength = f64::NAN;
+        }
     }
     for refinement in refinements {
         let term = Some(refinement.term_name.as_str());
