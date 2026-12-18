@@ -6,7 +6,6 @@ use crate::common::{
     config, dataset, eta_at, fit_standard, grid, numbers, prediction_input, saved, table,
 };
 use gam::data::EncodedDataset;
-use gam::pirls::PirlsStatus;
 use gam::predict::{FittedModelPredictExt, PredictOptions, predict_table};
 use gam::test_support::reference::{pearson, rmse};
 use gam::test_support::rng::{Distributions, TestRng};
@@ -477,7 +476,7 @@ fn well_posed_models_take_few_steps_1082() {
         let fitted = fit.design.design.dot(&fit.fit.beta).mapv(logistic);
         let error = (&fitted - &chance).mapv(|gap| gap * gap).mean().expect("rows");
         eprintln!("{outer} outer and {inner} inner steps, error {error:.1e}, {status:?}");
-        assert!(matches!(status, PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum));
+        assert!(status.is_converged());
         assert!(outer <= 50 && inner < 60, "`{formula}`: {outer} outer, {inner} inner steps");
         // The variance of an estimated chance is about 0.25 * 15 / 2000.
         assert!(error < 0.004, "`{formula}`: mean squared error {error}");

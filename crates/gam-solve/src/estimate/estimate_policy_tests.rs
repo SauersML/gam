@@ -679,20 +679,39 @@ fn a_solve_beside_the_search_holds_its_precision_2632() {
 fn the_held_precision_does_not_depend_on_a_start_2363() {
     let (y, w, x, cfg) = shares();
     let scale = cfg.likelihood.resolved_scale().expect("a Beta scale");
-    let held = |start: Option<Array1<f64>>, log_lambda: Option<&[f64]>| {
+    let held = |start: Option<Array1<f64>>| {
         let state = state(&y, &w, &x, &cfg);
         if let Some(start) = &start {
             state.setwarm_start_original_beta(Some(start.view()));
             assert!(state.current_original_basis_beta().is_some(), "the start is installed");
         }
-        freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, log_lambda, 0)
+        freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, 0)
             .expect("a precision at the anchor");
         let beta = state.current_original_basis_beta().expect("a start for the search");
         (f64::from_bits(state.frozen_scale.load(Ordering::Relaxed)), beta.to_vec())
     };
-    let cold = held(None, None);
+    let cold = held(None);
     assert!(cold.0.is_finite() && cold.0 > 0.0, "precision {}", cold.0);
-    assert_eq!(held(Some(array![0.35, -1.7, 2.4]), Some(&[3.0])), cold);
+    assert_eq!(held(Some(array![0.35, -1.7, 2.4])), cold);
+}
+
+/// Where the solve that fixes the precision finds no minimum, the fit ends with that reason. It
+/// used to go on without a precision, and the first later solve that converged gave it one.
+#[test]
+fn a_search_without_a_precision_does_not_start_2363() {
+    let (y, w, x, cfg) = shares();
+    let cfg = cfg.with_max_iterations(0);
+    let scale = cfg.likelihood.resolved_scale().expect("a Beta scale");
+    let state = state(&y, &w, &x, &cfg);
+    let refused = freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, 1, 0);
+    let named = |reason: &str| {
+        reason.contains("one beta precision") && reason.contains("without converging")
+    };
+    assert!(
+        matches!(&refused, Err(EstimationError::RemlOptimizationFailed(reason)) if named(reason)),
+        "{refused:?}"
+    );
+    assert_eq!(state.frozen_scale.load(Ordering::Relaxed), 0);
 }
 
 /// A start outside the link's range fails before the first step. That is a fact about the start,
