@@ -600,6 +600,7 @@ impl<'a> SurvivalModel<'a, '_> {
         } else {
             HazardLoading::Full.into()
         };
+        let target = self.baseline.target;
         let baseline_chart = self.baseline_chart(scale, &stack)?;
         let request = SurvivalLocationScaleFitRequest {
             data: self.data.values.view(),
