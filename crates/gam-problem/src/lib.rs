@@ -412,17 +412,18 @@ pub(crate) fn projected_factor_value_fingerprint(factor: ArrayView2<'_, f64>) ->
     (h1, h2)
 }
 
-/// Projected factor products, kept by `(design, factor)` up to a budget in bytes. The entry used
-/// longest ago goes first.
+/// Projected factor products, kept by `(design, factor)` up to 2 GiB. The entry used longest ago
+/// goes first. A single product above that is kept as well, and displaces nothing.
+#[derive(Default)]
 pub struct ProjectedFactorCache {
     pub(crate) inner: Mutex<ProjectedFactorCacheInner>,
 }
 
+#[derive(Default)]
 pub(crate) struct ProjectedFactorCacheInner {
     pub(crate) entries: HashMap<ProjectedFactorKey, ProjectedFactorEntry>,
     pub(crate) next_seq: u64,
     pub(crate) total_bytes: usize,
-    pub(crate) budget_bytes: usize,
 }
 
 pub(crate) struct ProjectedFactorEntry {
@@ -441,25 +442,8 @@ impl ProjectedFactorCacheInner {
     }
 }
 
-impl Default for ProjectedFactorCache {
-    fn default() -> Self {
-        Self::with_budget(Self::DEFAULT_BUDGET_BYTES)
-    }
-}
-
 impl ProjectedFactorCache {
-    pub(crate) const DEFAULT_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-    pub fn with_budget(budget_bytes: usize) -> Self {
-        Self {
-            inner: Mutex::new(ProjectedFactorCacheInner {
-                entries: HashMap::new(),
-                next_seq: 0,
-                total_bytes: 0,
-                budget_bytes,
-            }),
-        }
-    }
+    const BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
     fn lock(&self) -> MutexGuard<'_, ProjectedFactorCacheInner> {
         self.inner.lock().expect("projected factor cache lock poisoned")
@@ -486,8 +470,8 @@ impl ProjectedFactorCache {
         if let Some(first) = inner.touch(&key) {
             return first;
         }
-        if bytes <= inner.budget_bytes {
-            while inner.total_bytes.saturating_add(bytes) > inner.budget_bytes {
+        if bytes <= Self::BUDGET_BYTES {
+            while inner.total_bytes.saturating_add(bytes) > Self::BUDGET_BYTES {
                 let oldest = inner.entries.iter().min_by_key(|(_, entry)| entry.last_used);
                 let Some(oldest) = oldest.map(|(key, _)| *key) else { break };
                 if let Some(removed) = inner.entries.remove(&oldest) {
@@ -503,24 +487,6 @@ impl ProjectedFactorCache {
         inner.entries.insert(key, entry);
         inner.total_bytes = inner.total_bytes.saturating_add(bytes);
         value
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|inner| inner.entries.len())
-            .unwrap_or(0)
-    }
-
-    pub fn total_bytes(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|inner| inner.total_bytes)
-            .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
