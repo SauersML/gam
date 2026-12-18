@@ -1074,6 +1074,26 @@ impl SymbolicJet {
         (held, read)
     }
 
+    /// The value and every derivative that `support` names, each with what a local `prefix` calls it.
+    fn channels(&self, prefix: &str, support: &SymbolicSupport) -> Vec<(String, &str)> {
+        let dimension = self.gradient.len();
+        let mut out = vec![(format!("{prefix}_v"), self.value.as_str())];
+        for axis in 0..dimension {
+            if support.gradient[axis] {
+                let component = symbolic_component(&self.gradient[axis]);
+                out.push((format!("{prefix}_g{axis}"), component));
+            }
+            for other in axis..dimension {
+                let index = axis * dimension + other;
+                if support.hessian[index] {
+                    let component = symbolic_component(&self.hessian[index]);
+                    out.push((format!("{prefix}_h{axis}_{other}"), component));
+                }
+            }
+        }
+        out
+    }
+
     /// The channels that `support` names, of a local that a gate may reassign.
     fn reference(name: &str, support: &SymbolicSupport, dimension: usize) -> Self {
         let mut out = Self::zero(dimension);
@@ -1318,159 +1338,21 @@ struct ScaledAlias {
     scalar: Expr,
 }
 
-fn symbolic_expression(
-    expression: &ProgramExpr,
-    owner: &str,
-    leaves: &[Leaf],
-    constants: &HashSet<String>,
-    signs: &HashSet<String>,
-    bindings: &HashMap<String, SymbolicJet>,
-    aliases: &HashMap<String, ScaledAlias>,
-    dimension: usize,
-    stack_index: &mut usize,
-    preludes: &mut Vec<String>,
-) -> Result<SymbolicJet> {
-    let mut child = |expression: &ProgramExpr| {
-        symbolic_expression(
-            expression,
-            owner,
-            leaves,
-            constants,
-            signs,
-            bindings,
-            aliases,
-            dimension,
-            stack_index,
-            preludes,
-        )
-    };
-    match expression {
-        ProgramExpr::Path(ident) => bindings.get(&ident.to_string()).cloned().ok_or_else(|| {
-            syn::Error::new_spanned(ident, "symbolic row_program binding is not defined")
-        }),
-        ProgramExpr::Zero => Ok(SymbolicJet::zero(dimension)),
-        ProgramExpr::Neg(value) => {
-            Ok(symbolic_negate_jet(child(value)?))
-        }
-        ProgramExpr::Scale(value, scalar) => {
-            let value = child(value)?;
-            Ok(symbolic_scale_jet(value, &symbolic_scalar(scalar, constants)?))
-        }
-        ProgramExpr::AddConstant(value, scalar) => {
-            let mut value = child(value)?;
-            value.value = symbolic_add(&value.value, &symbolic_scalar(scalar, constants)?);
-            Ok(value)
-        }
-        ProgramExpr::Add(left, right) => Ok(symbolic_add_jets(child(left)?, child(right)?)),
-        ProgramExpr::Mul(left, right) => Ok(symbolic_multiply_jets(child(left)?, child(right)?)),
-        ProgramExpr::Compose {
-            leaf,
-            value,
-            arguments,
-            information,
-        } => {
-            let input = bindings.get(&value.to_string()).cloned().ok_or_else(|| {
-                syn::Error::new_spanned(value, "symbolic compose input is not defined")
-            })?;
-            let suffix = *stack_index;
-            *stack_index += 1;
-            let stack = format!("{owner}_stack{suffix}");
-            let mut leaf_arguments = Vec::new();
-            for argument in arguments {
-                leaf_arguments.push(symbolic_scalar(argument, constants)?);
-            }
-            let application = leaves[*leaf].rust_application_source(&input.value, &leaf_arguments);
-            preludes.push(format!("let {stack} = {application};"));
-
-            // A scaled composition point: the scalar goes into the outer
-            // stack once, and the chain rule reads the unscaled binding.
-            let entries = leaves[*leaf].stack_entries(&stack, &leaf_arguments);
-            let (input, first, second) = match aliases
-                .get(&value.to_string())
-                .filter(|_| !*information)
-                .and_then(|alias| bindings.get(&alias.inner).map(|inner| (alias, inner)))
-            {
-                Some((alias, inner)) => {
-                    let first = format!("{stack}_u1");
-                    let second = format!("{stack}_u2");
-                    let is_sign = match &alias.scalar {
-                        Expr::Path(path) => {
-                            path_ident(path).is_ok_and(|ident| signs.contains(&ident.to_string()))
-                        }
-                        _ => false,
-                    };
-                    let scalar = symbolic_scalar(&alias.scalar, constants)?;
-                    let first_value = symbolic_multiply(&entries[1], &scalar);
-                    // A sign squares to one: `f''` is read as is.
-                    let second_value = if is_sign {
-                        entries[2].clone()
-                    } else {
-                        symbolic_multiply(&symbolic_multiply(&entries[2], &scalar), &scalar)
-                    };
-                    preludes.push(format!("let {first}: f64 = {first_value};"));
-                    preludes.push(format!("let {second}: f64 = {second_value};"));
-                    (inner.clone(), first, second)
-                }
-                // The information's weight is its stack's value entry.
-                None if *information => (input, "0.0".to_string(), entries[0].clone()),
-                None => (input, entries[1].clone(), entries[2].clone()),
-            };
-            // The curvature term of the chain rule, `f''·g_a·g_b`, is emitted as
-            // `(f''·g_a)·g_b` with `f''·g_a` hoisted ONCE per present axis, so a
-            // Hessian entry costs one multiply instead of two. LLVM cannot do
-            // this itself: without fast-math it may not re-associate
-            // `f''·(g_a·g_b)`. Over a support of `s` axes this removes
-            // `s(s-1)/2` multiplies per composition; a hand kernel that writes
-            // `second * g_a * g_b` per entry carries them all.
-            // Axes whose `g_a` differ in sign alone share one.
-            let mut curvature_coefficient: Vec<Option<String>> = vec![None; dimension];
-            let mut hoisted = HashMap::<String, String>::new();
-            for axis in 0..dimension {
-                if let Some(product) = symbolic_scale_component(&input.gradient[axis], &second) {
-                    let (negative, magnitude) = symbolic_sign(&product);
-                    let name = hoisted.entry(magnitude.to_string()).or_insert_with(|| {
-                        let name = format!("{stack}_c{axis}");
-                        preludes.push(format!("let {name}: f64 = {magnitude};"));
-                        name
-                    });
-                    curvature_coefficient[axis] = Some(symbolic_signed(negative, name));
-                }
-            }
-            let mut gradient = vec![None; dimension];
-            let mut hessian = vec![None; dimension * dimension];
-            for axis in 0..dimension {
-                gradient[axis] = symbolic_scale_component(&input.gradient[axis], &first);
-                for other in axis..dimension {
-                    let index = axis * dimension + other;
-                    let inherited = symbolic_scale_component(&input.hessian[index], &first);
-                    let curvature = symbolic_multiply_component(
-                        &curvature_coefficient[axis],
-                        &input.gradient[other],
-                    );
-                    hessian[index] = symbolic_add_component(&inherited, &curvature);
-                }
-            }
-            Ok(SymbolicJet {
-                value: if *information {
-                    "0.0".to_string()
-                } else {
-                    entries[0].clone()
-                },
-                gradient,
-                hessian,
-            })
-        }
-    }
-}
-
 /// The name of each channel of a [`DirectionalJet`]: bit 0 of its index is the seed `u`, bit 1
 /// `v`, bit 2 `w`.
 const SEED_CHANNELS: [&str; 8] = ["base", "u", "vdir", "uv", "wdir", "uw", "vw", "uvw"];
 
+/// What generated code calls `name` in a lowering along `seeds` directions. The leading
+/// underscores tell the compiler that a channel may go unread; without directions
+/// [`schedule_direct_lowering`] leaves the unread ones out.
+fn generated_name(name: &str, seeds: usize) -> String {
+    if seeds == 0 { name.to_string() } else { format!("__row_program_{name}") }
+}
+
 /// A second-order symbolic jet for every set of nilpotent seeds, in the order of
 /// [`SEED_CHANNELS`]. Each seed is one contracted direction: the Hessian of the channel of all
-/// seeds is `Σ ℓ_abc u_c` for one, `Σ ℓ_abcd u_c v_d` for two and `Σ ℓ_abcde u_c v_d w_e` for
-/// three.
+/// seeds is `ℓ_ab` without any, `Σ ℓ_abc u_c` for one, `Σ ℓ_abcd u_c v_d` for two and
+/// `Σ ℓ_abcde u_c v_d w_e` for three.
 #[derive(Clone)]
 struct DirectionalJet(Vec<SymbolicJet>);
 
@@ -1500,13 +1382,39 @@ impl DirectionalJet {
         out
     }
 
+    fn seeds(&self) -> usize {
+        self.0.len().ilog2() as usize
+    }
+
     /// [`SymbolicJet::named`] for every channel.
     fn named(self, name: &str) -> (Self, Self) {
-        let channels = self.0.into_iter().zip(SEED_CHANNELS);
-        let (held, read) = channels
-            .map(|(jet, channel)| jet.named(&directional_prefix(name, channel)))
-            .unzip();
+        let prefixes = channel_prefixes(name, self.seeds());
+        let named = self.0.into_iter().zip(&prefixes).map(|(jet, prefix)| jet.named(prefix));
+        let (held, read) = named.unzip();
         (Self(held), Self(read))
+    }
+
+    /// Defines the local `name` as this jet, and is the jet that its readers see.
+    fn defined(self, name: &str, preludes: &mut Vec<String>) -> Self {
+        let (held, read) = self.named(name);
+        let support = held.support();
+        let channels = held.channels(name, &support).into_iter();
+        preludes.extend(channels.map(|(channel, value)| format!("let {channel}: f64 = {value};")));
+        read
+    }
+
+    /// [`SymbolicJet::channels`] of every channel.
+    fn channels(&self, name: &str, support: &DirectionalSupport) -> Vec<(String, &str)> {
+        let prefixes = channel_prefixes(name, self.seeds());
+        let jets = self.0.iter().zip(&support.0).zip(&prefixes);
+        jets.flat_map(|((jet, support), prefix)| jet.channels(prefix, support)).collect()
+    }
+
+    /// [`SymbolicJet::reference`] for every channel.
+    fn reference(name: &str, support: &DirectionalSupport, dimension: usize) -> Self {
+        let prefixes = channel_prefixes(name, support.0.len().ilog2() as usize);
+        let jets = support.0.iter().zip(&prefixes);
+        Self(jets.map(|(support, prefix)| SymbolicJet::reference(prefix, support, dimension)).collect())
     }
 
     fn map(self, channel: impl Fn(SymbolicJet) -> SymbolicJet) -> Self {
@@ -1515,6 +1423,15 @@ impl DirectionalJet {
 
     fn support(&self) -> DirectionalSupport {
         DirectionalSupport(self.0.iter().map(SymbolicJet::support).collect())
+    }
+}
+
+/// What the channels of a local `name` are called.
+fn channel_prefixes(name: &str, seeds: usize) -> Vec<String> {
+    let name = generated_name(name, seeds);
+    match seeds {
+        0 => vec![name],
+        _ => SEED_CHANNELS[..1 << seeds].iter().map(|channel| format!("{name}_{channel}")).collect(),
     }
 }
 
@@ -1545,31 +1462,36 @@ fn directional_multiply(
     DirectionalJet((0..left.0.len()).map(channel).collect())
 }
 
-/// `f ∘ input` through `depth` derivatives in the primaries and through the sets of at most `seeds`
-/// seeds, with `stack` the derivatives `(f, f′, …)` at the input's value.
+/// `f⁽ˡ⁾ ∘ input` for `level` l, through `depth` derivatives in the primaries and through the sets of
+/// at most `seeds` seeds, with `stack` the derivatives `(f, f′, …)` at the input's value.
 ///
 /// The derivative of `f(q)` is `f′(q) ∂q`, along a primary and along a seed alike. So every
 /// channel is a sum of channels of `q`, each times a value or a slope of `f′ ∘ q`, and `f′ ∘ q`
-/// is formed once and `materialize`d, by the same rule. A pair of axes then pays one product for
+/// is formed once, by the same rule, as `{name}_d1`. A pair of axes then pays one product for
 /// each split of the seeds. A chain of products of whole jets, `(f″(q) · q_u) · q_v`, forms the
 /// scalars that all pairs share again for every pair, and LLVM may not re-associate them.
 fn directional_compose(
     input: &DirectionalJet,
     stack: &[String],
+    level: usize,
     depth: usize,
     seeds: usize,
-    materialize: &mut dyn FnMut(DirectionalJet) -> DirectionalJet,
+    name: &str,
+    preludes: &mut Vec<String>,
 ) -> DirectionalJet {
     let dimension = input.0[0].gradient.len();
     let mut out = input.clone().map(|_| SymbolicJet::zero(dimension));
-    out.0[0].value = stack[0].clone();
+    out.0[0].value = stack[level].clone();
     let (slope_depth, slope_seeds) = match (depth, seeds) {
         (0, 0) => return out,
         (0, _) => (0, seeds - 1),
         _ => (depth - 1, seeds),
     };
-    let slope = directional_compose(input, &stack[1..], slope_depth, slope_seeds, materialize);
-    let slope = materialize(slope);
+    let next = level + 1;
+    let slope =
+        directional_compose(input, stack, next, slope_depth, slope_seeds, name, preludes);
+    let mut slope = slope.defined(&format!("{name}_d{next}"), preludes);
+    slope.0[0].value = stack[next].clone();
     let sum = |terms: Vec<Option<String>>| {
         terms.iter().fold(None, |sum, term| symbolic_add_component(&sum, term))
     };
@@ -1607,8 +1529,8 @@ fn directional_compose(
                     seed_subsets(set).map(term).filter(Option::is_some).collect()
                 };
                 let (forward, reverse) = (curvature(axis, other), curvature(other, axis));
-                let mut terms = if reverse.len() < forward.len() { reverse } else { forward };
-                terms.extend(inherited(&|jet| jet.hessian[index].clone()));
+                let mut terms = inherited(&|jet| jet.hessian[index].clone());
+                terms.extend(if reverse.len() < forward.len() { reverse } else { forward });
                 channel.hessian[index] = sum(terms);
             }
         }
@@ -1616,26 +1538,287 @@ fn directional_compose(
     out
 }
 
-fn materialize_directional(
-    value: DirectionalJet,
-    owner: &str,
-    temporary_index: &mut usize,
-    preludes: &mut Vec<String>,
-) -> DirectionalJet {
-    let name = format!("{owner}_directional_tmp{}", *temporary_index);
-    *temporary_index += 1;
-    let (held, read) = value.named(&name);
-    let mut source = String::new();
-    push_directional_declaration(&mut source, "", &name, "", &held, &held.support());
-    preludes.push(source);
-    read
-}
-
-struct DirectionalExpressionEnvironment<'a> {
+/// The walk that lowers a program to scalar code: its value, gradient and Hessian without seeds, and
+/// with them the Hessian contracted along as many directions.
+struct SymbolicWalk<'a> {
     leaves: &'a [Leaf],
     constants: &'a HashSet<String>,
+    signs: &'a HashSet<String>,
     dimension: usize,
     seeds: usize,
+    bindings: HashMap<String, DirectionalJet>,
+    aliases: HashMap<String, ScaledAlias>,
+    // Counted over the whole program, so repeated assignments to one local can't collide.
+    stacks: usize,
+    temporaries: usize,
+}
+
+impl SymbolicWalk<'_> {
+    fn binding(&self, name: &Ident) -> Result<DirectionalJet> {
+        self.bindings.get(&name.to_string()).cloned().ok_or_else(|| {
+            syn::Error::new_spanned(name, "symbolic row_program binding is not defined")
+        })
+    }
+
+    /// `value` under a name of its own.
+    fn temporary(
+        &mut self,
+        value: DirectionalJet,
+        owner: &str,
+        preludes: &mut Vec<String>,
+    ) -> DirectionalJet {
+        let name = format!("{owner}_tmp{}", self.temporaries);
+        self.temporaries += 1;
+        value.defined(&name, preludes)
+    }
+
+    /// The jet of an operand, by name.
+    fn operand(
+        &mut self,
+        expression: &ProgramExpr,
+        owner: &str,
+        preludes: &mut Vec<String>,
+    ) -> Result<DirectionalJet> {
+        let value = self.jet(expression, owner, preludes)?;
+        Ok(match expression {
+            ProgramExpr::Path(_) | ProgramExpr::Zero => value,
+            _ => self.temporary(value, owner, preludes),
+        })
+    }
+
+    /// The jet of `expression`, which becomes `owner`. What it reads twice stands in `preludes`.
+    fn jet(
+        &mut self,
+        expression: &ProgramExpr,
+        owner: &str,
+        preludes: &mut Vec<String>,
+    ) -> Result<DirectionalJet> {
+        let (constants, dimension, seeds) = (self.constants, self.dimension, self.seeds);
+        match expression {
+            ProgramExpr::Path(ident) => self.binding(ident),
+            ProgramExpr::Zero => Ok(DirectionalJet::zero(dimension, seeds)),
+            ProgramExpr::Neg(value) => {
+                Ok(self.operand(value, owner, preludes)?.map(symbolic_negate_jet))
+            }
+            ProgramExpr::Scale(value, scalar) => {
+                let value = self.operand(value, owner, preludes)?;
+                let scalar = symbolic_scalar(scalar, constants)?;
+                Ok(value.map(|channel| symbolic_scale_jet(channel, &scalar)))
+            }
+            ProgramExpr::AddConstant(value, scalar) => {
+                let mut value = self.operand(value, owner, preludes)?;
+                let scalar = symbolic_scalar(scalar, constants)?;
+                value.0[0].value = symbolic_add(&value.0[0].value, &scalar);
+                Ok(value)
+            }
+            ProgramExpr::Add(left, right) => {
+                let left = self.operand(left, owner, preludes)?;
+                Ok(directional_add(left, self.operand(right, owner, preludes)?))
+            }
+            ProgramExpr::Mul(left, right) => {
+                let left = self.operand(left, owner, preludes)?;
+                let right = self.operand(right, owner, preludes)?;
+                Ok(directional_multiply(&left, &right, symbolic_multiply_jets))
+            }
+            ProgramExpr::Compose {
+                leaf,
+                value,
+                arguments,
+                information,
+            } => {
+                let leaf = &self.leaves[*leaf];
+                let mut input = self.binding(value)?;
+                let name = format!("{owner}_stack{}", self.stacks);
+                let stack = generated_name(&name, seeds);
+                self.stacks += 1;
+                let mut leaf_arguments = Vec::new();
+                for argument in arguments {
+                    leaf_arguments.push(symbolic_scalar(argument, constants)?);
+                }
+                // Along three directions the Hessian reads the stack's sixth entry, so
+                // that lowering requires a certified six-entry leaf; the others call
+                // the order-four builder and pay nothing for it.
+                let order = if seeds == 3 { 5 } else { 4 };
+                let point = &input.0[0].value;
+                let application =
+                    leaf.rust_application_source_at_order(point, &leaf_arguments, order)?;
+                preludes.push(format!("let {stack} = {application};"));
+
+                let mut entries = leaf.stack_entries(&stack, &leaf_arguments);
+                if *information {
+                    // `f(x)·x_a·x_b` keeps its two gradients apart, so moving the row
+                    // moves the weight and each gradient but never adds the `f·x_ab`
+                    // a composition's next channel would (#2353). The weight joins
+                    // the first gradient once, for every column that reads it.
+                    let weight = directional_compose(&input, &entries, 0, 0, seeds, &name, preludes);
+                    let weight = self.temporary(weight, owner, preludes);
+                    let gradient = input.map(|channel| SymbolicJet {
+                        gradient: channel.gradient,
+                        ..SymbolicJet::zero(dimension)
+                    });
+                    let weighted = directional_multiply(&weight, &gradient, symbolic_multiply_jets);
+                    let weighted = self.temporary(weighted, owner, preludes);
+                    return Ok(directional_multiply(&weighted, &gradient, symbolic_outer_product));
+                }
+                // A scaled composition point: the scalar goes into the outer
+                // stack once, and the chain rule reads the unscaled binding.
+                if let Some(alias) = self.aliases.get(&value.to_string()) {
+                    let is_sign = match &alias.scalar {
+                        Expr::Path(path) => path_ident(path)
+                            .is_ok_and(|ident| self.signs.contains(&ident.to_string())),
+                        _ => false,
+                    };
+                    let scalar = symbolic_scalar(&alias.scalar, constants)?;
+                    for order in 1..=seeds + 2 {
+                        // A sign squares to one.
+                        let factors = if is_sign { order % 2 } else { order };
+                        let scaled = (0..factors).fold(entries[order].clone(), |entry, _| {
+                            symbolic_multiply(&entry, &scalar)
+                        });
+                        let (negative, magnitude) = symbolic_sign(&scaled);
+                        let scaled = format!("{stack}_u{order}");
+                        preludes.push(format!("let {scaled}: f64 = {magnitude};"));
+                        entries[order] = symbolic_signed(negative, &scaled);
+                    }
+                    input = self.bindings[&alias.inner].clone();
+                }
+                Ok(directional_compose(&input, &entries, 0, 2, seeds, &name, preludes))
+            }
+        }
+    }
+
+    fn schedule(
+        mut self,
+        statements: &[Statement],
+        result: &ProgramExpr,
+        witnesses: &[Ident],
+    ) -> Result<SymbolicSchedule> {
+        let dimension = self.dimension;
+        let mut mutable_support = HashMap::<String, DirectionalSupport>::new();
+        let mut assigned = HashSet::new();
+        let mut scheduled = Vec::new();
+        let is_mutable = |ident: &Ident| {
+            statements.iter().any(|statement| {
+                matches!(statement, Statement::Local { name, mutable: true, .. } if name == ident)
+            })
+        };
+        for statement in statements {
+            let mut preludes = Vec::new();
+            match statement {
+                Statement::Local {
+                    name,
+                    mutable,
+                    value,
+                } => {
+                    // An immutable scalar multiple of another binding that no gate
+                    // reassigns is an alias a later compose absorbs.
+                    if !*mutable
+                        && let ProgramExpr::Scale(inner, scalar) = value
+                        && let ProgramExpr::Path(inner) = inner.as_ref()
+                        && !is_mutable(inner)
+                    {
+                        let (inner, scalar) = (inner.to_string(), scalar.clone());
+                        self.aliases.insert(name.to_string(), ScaledAlias { inner, scalar });
+                    }
+                    let name = name.to_string();
+                    let value = self.jet(value, &name, &mut preludes)?;
+                    let (value, read) = if *mutable {
+                        let support = value.support();
+                        let read = DirectionalJet::reference(&name, &support, dimension);
+                        mutable_support.insert(name.clone(), support);
+                        (value, read)
+                    } else {
+                        value.named(&name)
+                    };
+                    self.bindings.insert(name.clone(), read);
+                    scheduled.push(SymbolicStatement::Local(SymbolicAssignment {
+                        target: name,
+                        value,
+                        preludes,
+                    }));
+                }
+                Statement::If {
+                    condition,
+                    assignments,
+                } => {
+                    let mut gated = Vec::new();
+                    for (target, value) in assignments {
+                        let target = target.to_string();
+                        let mut preludes = Vec::new();
+                        let mut value = self.jet(value, &target, &mut preludes)?;
+                        let support = mutable_support
+                            .get_mut(&target)
+                            .expect("validated mutable symbolic target");
+                        support.include(&value);
+                        let read = DirectionalJet::reference(&target, support, dimension);
+                        // The channels are assigned one after the other. So one that
+                        // reads another of its own target is formed before the first.
+                        let crossed = {
+                            let channels = value.channels(&target, support);
+                            let names: HashSet<&str> =
+                                channels.iter().map(|(channel, _)| channel.as_str()).collect();
+                            channels.iter().any(|(channel, value)| {
+                                let mut tokens = identifier_tokens(value).into_iter();
+                                tokens.any(|token| token != *channel && names.contains(&*token))
+                            })
+                        };
+                        if crossed {
+                            value = self.temporary(value, &target, &mut preludes);
+                        }
+                        self.bindings.insert(target.clone(), read);
+                        assigned.insert(target.clone());
+                        gated.push(SymbolicAssignment {
+                            target,
+                            value,
+                            preludes,
+                        });
+                    }
+                    scheduled.push(SymbolicStatement::If {
+                        condition: symbolic_scalar(condition, self.constants)?,
+                        assignments: gated,
+                    });
+                }
+            }
+        }
+        let witness_values = witnesses
+            .iter()
+            .map(|witness| Ok(self.binding(witness)?.0[0].value.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut result_preludes = Vec::new();
+        let result = self.jet(result, "result", &mut result_preludes)?;
+        Ok(SymbolicSchedule {
+            statements: scheduled,
+            result,
+            result_preludes,
+            mutable_support,
+            assigned,
+            witness_values,
+        })
+    }
+}
+
+/// `target` takes the value `value`, which reads `preludes`.
+struct SymbolicAssignment {
+    target: String,
+    value: DirectionalJet,
+    preludes: Vec<String>,
+}
+
+enum SymbolicStatement {
+    Local(SymbolicAssignment),
+    If {
+        condition: String,
+        assignments: Vec<SymbolicAssignment>,
+    },
+}
+
+struct SymbolicSchedule {
+    statements: Vec<SymbolicStatement>,
+    result: DirectionalJet,
+    result_preludes: Vec<String>,
+    mutable_support: HashMap<String, DirectionalSupport>,
+    assigned: HashSet<String>,
+    witness_values: Vec<String>,
 }
 
 /// An exact rational carried beside a dense Taylor coefficient's emitted
@@ -2241,147 +2424,6 @@ fn dense_taylor_expression(
         temporary_index,
         preludes,
     ))
-}
-
-fn directional_expression(
-    expression: &ProgramExpr,
-    owner: &str,
-    environment: &DirectionalExpressionEnvironment<'_>,
-    bindings: &HashMap<String, DirectionalJet>,
-    stack_index: &mut usize,
-    preludes: &mut Vec<String>,
-) -> Result<DirectionalJet> {
-    let leaves = environment.leaves;
-    let constants = environment.constants;
-    let dimension = environment.dimension;
-    let seeds = environment.seeds;
-    let mut child = |expression: &ProgramExpr| {
-        directional_expression(
-            expression,
-            owner,
-            environment,
-            bindings,
-            stack_index,
-            preludes,
-        )
-    };
-    match expression {
-        ProgramExpr::Path(ident) => bindings.get(&ident.to_string()).cloned().ok_or_else(|| {
-            syn::Error::new_spanned(ident, "directional row_program binding is not defined")
-        }),
-        ProgramExpr::Zero => Ok(DirectionalJet::zero(dimension, seeds)),
-        ProgramExpr::Neg(value) => {
-            let value = child(value)?.map(symbolic_negate_jet);
-            Ok(materialize_directional(value, owner, stack_index, preludes))
-        }
-        ProgramExpr::Scale(value, scalar) => {
-            let value = child(value)?;
-            let scalar = symbolic_scalar(scalar, constants)?;
-            let value = value.map(|channel| symbolic_scale_jet(channel, &scalar));
-            Ok(materialize_directional(value, owner, stack_index, preludes))
-        }
-        ProgramExpr::AddConstant(value, scalar) => {
-            let mut value = child(value)?;
-            value.0[0].value =
-                symbolic_add(&value.0[0].value, &symbolic_scalar(scalar, constants)?);
-            Ok(materialize_directional(value, owner, stack_index, preludes))
-        }
-        ProgramExpr::Add(left, right) => {
-            let left = child(left)?;
-            let right = child(right)?;
-            let value = directional_add(left, right);
-            Ok(materialize_directional(value, owner, stack_index, preludes))
-        }
-        ProgramExpr::Mul(left, right) => {
-            let left = child(left)?;
-            let right = child(right)?;
-            let value = directional_multiply(&left, &right, symbolic_multiply_jets);
-            Ok(materialize_directional(value, owner, stack_index, preludes))
-        }
-        ProgramExpr::Compose {
-            leaf,
-            value,
-            arguments,
-            information,
-        } => {
-            let input = bindings.get(&value.to_string()).cloned().ok_or_else(|| {
-                syn::Error::new_spanned(value, "directional compose input is not defined")
-            })?;
-            let suffix = *stack_index;
-            *stack_index += 1;
-            let stack = format!("__row_program_{owner}_stack{suffix}");
-            let mut leaf_arguments = Vec::new();
-            for argument in arguments {
-                leaf_arguments.push(symbolic_scalar(argument, constants)?);
-            }
-            // The fifth order reads the stack's sixth entry through the
-            // compose's third derivative jet, so it requires a certified
-            // six-entry leaf; the lower orders keep calling the order-four
-            // builder and pay nothing for it.
-            let application = if seeds == 3 {
-                leaves[*leaf].rust_application_source_at_order(
-                    &input.0[0].value,
-                    &leaf_arguments,
-                    5,
-                )?
-            } else {
-                leaves[*leaf].rust_application_source(&input.0[0].value, &leaf_arguments)
-            };
-            preludes.push(format!("let {stack} = {application};"));
-
-            let entries = leaves[*leaf].stack_entries(&stack, &leaf_arguments);
-            let mut materialize =
-                |jet| materialize_directional(jet, owner, stack_index, preludes);
-            let value = if *information {
-                // `f(x)·x_a·x_b` keeps its two gradients apart, so moving the row
-                // moves the weight and each gradient but never adds the `f·x_ab`
-                // a composition's next channel would (#2353). The weight joins
-                // the first gradient once, for every column that reads it.
-                let gradient = input.clone().map(|channel| SymbolicJet {
-                    gradient: channel.gradient,
-                    ..SymbolicJet::zero(dimension)
-                });
-                let weight = directional_compose(&input, &entries, 0, seeds, &mut materialize);
-                let weight = materialize(weight);
-                let weighted = directional_multiply(&weight, &gradient, symbolic_multiply_jets);
-                let weighted = materialize(weighted);
-                directional_multiply(&weighted, &gradient, symbolic_outer_product)
-            } else {
-                directional_compose(&input, &entries, 2, seeds, &mut materialize)
-            };
-            Ok(materialize(value))
-        }
-    }
-}
-
-struct SymbolicLocal {
-    name: String,
-    mutable: bool,
-    value: SymbolicJet,
-    preludes: Vec<String>,
-}
-
-struct SymbolicAssignment {
-    target: String,
-    value: SymbolicJet,
-    preludes: Vec<String>,
-}
-
-enum SymbolicStatement {
-    Local(SymbolicLocal),
-    If {
-        condition: String,
-        assignments: Vec<SymbolicAssignment>,
-    },
-}
-
-struct SymbolicSchedule {
-    statements: Vec<SymbolicStatement>,
-    result: SymbolicJet,
-    result_preludes: Vec<String>,
-    mutable_support: HashMap<String, SymbolicSupport>,
-    assigned: HashSet<String>,
-    witness_values: Vec<String>,
 }
 
 struct DenseTaylorLocal {
@@ -3125,407 +3167,6 @@ fn symbolic_component(component: &Option<String>) -> &str {
     component.as_deref().unwrap_or("0.0")
 }
 
-fn symbolic_schedule(
-    primaries: &[Ident],
-    constants: &HashSet<String>,
-    signs: &HashSet<String>,
-    leaves: &[Leaf],
-    statements: &[Statement],
-    result: &ProgramExpr,
-    witnesses: &[Ident],
-) -> Result<SymbolicSchedule> {
-    let dimension = primaries.len();
-    let mut bindings = HashMap::<String, SymbolicJet>::new();
-    for (axis, primary) in primaries.iter().enumerate() {
-        bindings.insert(
-            primary.to_string(),
-            SymbolicJet::primary(&primary.to_string(), axis, dimension),
-        );
-    }
-    let mut mutable_support = HashMap::<String, SymbolicSupport>::new();
-    let mut assigned = HashSet::new();
-    let mut symbolic_statements = Vec::new();
-    let mutable_names = statements
-        .iter()
-        .filter_map(|statement| match statement {
-            Statement::Local {
-                name,
-                mutable: true,
-                ..
-            } => Some(name.to_string()),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
-    let mut aliases = HashMap::<String, ScaledAlias>::new();
-    // One source-wide namespace makes temporary declarations collision-free,
-    // including repeated assignments to the same mutable local in one scope.
-    let mut stack_index = 0;
-    for statement in statements {
-        match statement {
-            Statement::Local {
-                name,
-                mutable,
-                value,
-            } => {
-                let mut preludes = Vec::new();
-                // An immutable scalar multiple of another binding that no gate
-                // reassigns is an alias a later compose absorbs.
-                if !*mutable
-                    && let ProgramExpr::Scale(inner, scalar) = value
-                    && let ProgramExpr::Path(inner) = inner.as_ref()
-                    && !mutable_names.contains(&inner.to_string())
-                {
-                    let alias = ScaledAlias { inner: inner.to_string(), scalar: scalar.clone() };
-                    aliases.insert(name.to_string(), alias);
-                }
-                let value = symbolic_expression(
-                    value,
-                    &name.to_string(),
-                    leaves,
-                    constants,
-                    signs,
-                    &bindings,
-                    &aliases,
-                    dimension,
-                    &mut stack_index,
-                    &mut preludes,
-                )?;
-                let (value, read) = if *mutable {
-                    let support = value.support();
-                    let read = SymbolicJet::reference(&name.to_string(), &support, dimension);
-                    mutable_support.insert(name.to_string(), support);
-                    (value, read)
-                } else {
-                    value.named(&name.to_string())
-                };
-                bindings.insert(name.to_string(), read);
-                symbolic_statements.push(SymbolicStatement::Local(SymbolicLocal {
-                    name: name.to_string(),
-                    mutable: *mutable,
-                    value,
-                    preludes,
-                }));
-            }
-            Statement::If {
-                condition,
-                assignments,
-            } => {
-                let mut symbolic_assignments = Vec::new();
-                for (target_name, value) in assignments {
-                    assigned.insert(target_name.to_string());
-                    let mut preludes = Vec::new();
-                    let value = symbolic_expression(
-                        value,
-                        &target_name.to_string(),
-                        leaves,
-                        constants,
-                        signs,
-                        &bindings,
-                        &aliases,
-                        dimension,
-                        &mut stack_index,
-                        &mut preludes,
-                    )?;
-                    let support = mutable_support
-                        .get_mut(&target_name.to_string())
-                        .expect("validated mutable symbolic target");
-                    support.include(&value);
-                    bindings.insert(
-                        target_name.to_string(),
-                        SymbolicJet::reference(&target_name.to_string(), support, dimension),
-                    );
-                    symbolic_assignments.push(SymbolicAssignment {
-                        target: target_name.to_string(),
-                        value,
-                        preludes,
-                    });
-                }
-                symbolic_statements.push(SymbolicStatement::If {
-                    condition: symbolic_scalar(condition, constants)?,
-                    assignments: symbolic_assignments,
-                });
-            }
-        }
-    }
-    let witness_values = witnesses
-        .iter()
-        .map(|witness| {
-            bindings
-                .get(&witness.to_string())
-                .map(|jet| jet.value.clone())
-                .ok_or_else(|| {
-                    syn::Error::new_spanned(witness, "symbolic witness binding is not defined")
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut result_preludes = Vec::new();
-    let result = symbolic_expression(
-        result,
-        "result",
-        leaves,
-        constants,
-        signs,
-        &bindings,
-        &aliases,
-        dimension,
-        &mut stack_index,
-        &mut result_preludes,
-    )?;
-    Ok(SymbolicSchedule {
-        statements: symbolic_statements,
-        result,
-        result_preludes,
-        mutable_support,
-        assigned,
-        witness_values,
-    })
-}
-
-struct DirectionalLocal {
-    name: String,
-    mutable: bool,
-    value: DirectionalJet,
-    preludes: Vec<String>,
-}
-
-struct DirectionalAssignment {
-    target: String,
-    value: DirectionalJet,
-    preludes: Vec<String>,
-}
-
-enum DirectionalStatement {
-    Local(DirectionalLocal),
-    If {
-        condition: String,
-        assignments: Vec<DirectionalAssignment>,
-    },
-}
-
-struct DirectionalSchedule {
-    statements: Vec<DirectionalStatement>,
-    result: DirectionalJet,
-    result_preludes: Vec<String>,
-    mutable_support: HashMap<String, DirectionalSupport>,
-    assigned: HashSet<String>,
-}
-
-fn directional_prefix(name: &str, component: &str) -> String {
-    format!("__row_program_{name}_{component}")
-}
-
-fn directional_reference(
-    name: &str,
-    support: &DirectionalSupport,
-    dimension: usize,
-) -> DirectionalJet {
-    let channels = support.0.iter().zip(SEED_CHANNELS);
-    let reference = |(support, channel)| {
-        SymbolicJet::reference(&directional_prefix(name, channel), support, dimension)
-    };
-    DirectionalJet(channels.map(reference).collect())
-}
-
-fn directional_schedule(
-    primaries: &[Ident],
-    constants: &HashSet<String>,
-    leaves: &[Leaf],
-    statements: &[Statement],
-    result: &ProgramExpr,
-    seeds: usize,
-) -> Result<DirectionalSchedule> {
-    let dimension = primaries.len();
-    let expression_environment = DirectionalExpressionEnvironment {
-        leaves,
-        constants,
-        dimension,
-        seeds,
-    };
-    let mut bindings = HashMap::<String, DirectionalJet>::new();
-    for (axis, primary) in primaries.iter().enumerate() {
-        bindings.insert(
-            primary.to_string(),
-            DirectionalJet::primary(&primary.to_string(), axis, dimension, seeds),
-        );
-    }
-    let mut mutable_support = HashMap::<String, DirectionalSupport>::new();
-    let mut assigned = HashSet::new();
-    let mut directional_statements = Vec::new();
-    let mut stack_index = 0;
-    for statement in statements {
-        match statement {
-            Statement::Local {
-                name,
-                mutable,
-                value,
-            } => {
-                let mut preludes = Vec::new();
-                let value = directional_expression(
-                    value,
-                    &name.to_string(),
-                    &expression_environment,
-                    &bindings,
-                    &mut stack_index,
-                    &mut preludes,
-                )?;
-                let (value, read) = if *mutable {
-                    let support = value.support();
-                    let read = directional_reference(&name.to_string(), &support, dimension);
-                    mutable_support.insert(name.to_string(), support);
-                    (value, read)
-                } else {
-                    value.named(&name.to_string())
-                };
-                bindings.insert(name.to_string(), read);
-                directional_statements.push(DirectionalStatement::Local(DirectionalLocal {
-                    name: name.to_string(),
-                    mutable: *mutable,
-                    value,
-                    preludes,
-                }));
-            }
-            Statement::If {
-                condition,
-                assignments,
-            } => {
-                let mut directional_assignments = Vec::new();
-                for (target_name, value) in assignments {
-                    assigned.insert(target_name.to_string());
-                    let mut preludes = Vec::new();
-                    let value = directional_expression(
-                        value,
-                        &target_name.to_string(),
-                        &expression_environment,
-                        &bindings,
-                        &mut stack_index,
-                        &mut preludes,
-                    )?;
-                    let support = mutable_support
-                        .get_mut(&target_name.to_string())
-                        .expect("validated mutable directional target");
-                    support.include(&value);
-                    bindings.insert(
-                        target_name.to_string(),
-                        directional_reference(&target_name.to_string(), support, dimension),
-                    );
-                    directional_assignments.push(DirectionalAssignment {
-                        target: target_name.to_string(),
-                        value,
-                        preludes,
-                    });
-                }
-                directional_statements.push(DirectionalStatement::If {
-                    condition: symbolic_scalar(condition, constants)?,
-                    assignments: directional_assignments,
-                });
-            }
-        }
-    }
-    let mut result_preludes = Vec::new();
-    let result = directional_expression(
-        result,
-        "result",
-        &expression_environment,
-        &bindings,
-        &mut stack_index,
-        &mut result_preludes,
-    )?;
-    Ok(DirectionalSchedule {
-        statements: directional_statements,
-        result,
-        result_preludes,
-        mutable_support,
-        assigned,
-    })
-}
-
-fn push_symbolic_declaration(
-    source: &mut String,
-    indentation: &str,
-    prefix: &str,
-    mutable: &str,
-    value: &SymbolicJet,
-    support: &SymbolicSupport,
-) {
-    let dimension = value.gradient.len();
-    source.push_str(&format!(
-        "{indentation}let {mutable}{prefix}_v: f64 = {};\n",
-        value.value
-    ));
-    for axis in 0..dimension {
-        if support.gradient[axis] {
-            source.push_str(&format!(
-                "{indentation}let {mutable}{prefix}_g{axis}: f64 = {};\n",
-                symbolic_component(&value.gradient[axis]),
-            ));
-        }
-        for other in axis..dimension {
-            let index = axis * dimension + other;
-            if support.hessian[index] {
-                source.push_str(&format!(
-                    "{indentation}let {mutable}{prefix}_h{axis}_{other}: f64 = {};\n",
-                    symbolic_component(&value.hessian[index]),
-                ));
-            }
-        }
-    }
-}
-
-fn push_symbolic_assignment(
-    source: &mut String,
-    indentation: &str,
-    prefix: &str,
-    value: &SymbolicJet,
-    support: &SymbolicSupport,
-) {
-    let dimension = value.gradient.len();
-    source.push_str(&format!("{indentation}{prefix}_v = {};\n", value.value));
-    for axis in 0..dimension {
-        if support.gradient[axis] {
-            source.push_str(&format!(
-                "{indentation}{prefix}_g{axis} = {};\n",
-                symbolic_component(&value.gradient[axis]),
-            ));
-        }
-        for other in axis..dimension {
-            let index = axis * dimension + other;
-            if support.hessian[index] {
-                source.push_str(&format!(
-                    "{indentation}{prefix}_h{axis}_{other} = {};\n",
-                    symbolic_component(&value.hessian[index]),
-                ));
-            }
-        }
-    }
-}
-
-fn push_directional_declaration(
-    source: &mut String,
-    indentation: &str,
-    name: &str,
-    mutable: &str,
-    value: &DirectionalJet,
-    support: &DirectionalSupport,
-) {
-    for ((jet, support), channel) in value.0.iter().zip(&support.0).zip(SEED_CHANNELS) {
-        let prefix = directional_prefix(name, channel);
-        push_symbolic_declaration(source, indentation, &prefix, mutable, jet, support);
-    }
-}
-
-fn push_directional_assignment(
-    source: &mut String,
-    indentation: &str,
-    name: &str,
-    value: &DirectionalJet,
-    support: &DirectionalSupport,
-) {
-    for ((jet, support), channel) in value.0.iter().zip(&support.0).zip(SEED_CHANNELS) {
-        let prefix = directional_prefix(name, channel);
-        push_symbolic_assignment(source, indentation, &prefix, jet, support);
-    }
-}
-
 fn dense_taylor_derivative(value: &DenseTaylorJet, axes: &[usize]) -> Option<String> {
     let mut counts = vec![0usize; value.dimension];
     for axis in axes {
@@ -3915,92 +3556,9 @@ fn rust_dense_taylor_uncontracted_body(
     generated_block(&source, &format!("uncontracted order-{order}"))
 }
 
-/// The Hessian contracted along `seeds` directions, one to three.
-fn rust_directional_body(
-    primaries: &[Ident],
-    constants: &HashSet<String>,
-    leaves: &[Leaf],
-    statements: &[Statement],
-    result: &ProgramExpr,
-    seeds: usize,
-) -> Result<syn::Block> {
-    let dimension = primaries.len();
-    let schedule = directional_schedule(primaries, constants, leaves, statements, result, seeds)?;
-    let mut source = "{\n".to_string();
-    for statement in &schedule.statements {
-        match statement {
-            DirectionalStatement::Local(local) => {
-                push_preludes(&mut source, &local.preludes, "    ");
-                let mutable = if schedule.assigned.contains(&local.name) {
-                    "mut "
-                } else {
-                    ""
-                };
-                let support = if local.mutable {
-                    schedule
-                        .mutable_support
-                        .get(&local.name)
-                        .expect("mutable directional support exists")
-                        .clone()
-                } else {
-                    local.value.support()
-                };
-                push_directional_declaration(
-                    &mut source,
-                    "    ",
-                    &local.name,
-                    mutable,
-                    &local.value,
-                    &support,
-                );
-            }
-            DirectionalStatement::If {
-                condition,
-                assignments,
-            } => {
-                source.push_str(&format!("    if {condition} {{\n"));
-                for assignment in assignments {
-                    push_preludes(&mut source, &assignment.preludes, "        ");
-                    let support = schedule
-                        .mutable_support
-                        .get(&assignment.target)
-                        .expect("mutable directional assignment support exists");
-                    push_directional_assignment(
-                        &mut source,
-                        "        ",
-                        &assignment.target,
-                        &assignment.value,
-                        support,
-                    );
-                }
-                source.push_str("    }\n");
-            }
-        }
-    }
-    push_preludes(&mut source, &schedule.result_preludes, "    ");
-    let contracted = schedule.result.0.last().expect("the channel of all seeds");
-    source.push_str("    [\n");
-    for axis in 0..dimension {
-        source.push_str("        [");
-        for other in 0..dimension {
-            if other != 0 {
-                source.push_str(", ");
-            }
-            let (row, column) = if axis <= other {
-                (axis, other)
-            } else {
-                (other, axis)
-            };
-            let index = row * dimension + column;
-            source.push_str(symbolic_component(&contracted.hessian[index]));
-        }
-        source.push_str("],\n");
-    }
-    source.push_str("    ]\n}\n");
-    generated_block(&source, &format!("order-{} contracted", seeds + 2))
-}
-
-fn rust_order2_body(
+/// The value, gradient, Hessian and witnesses of a program for `seeds` zero, otherwise its Hessian
+/// contracted along `seeds` directions, up to three.
+fn rust_symbolic_body(
     primaries: &[Ident],
     constants: &HashSet<String>,
     signs: &HashSet<String>,
@@ -4008,18 +3566,26 @@ fn rust_order2_body(
     statements: &[Statement],
     result: &ProgramExpr,
     witnesses: &[Ident],
+    seeds: usize,
 ) -> Result<syn::Block> {
     let dimension = primaries.len();
-    let schedule = symbolic_schedule(
-        primaries,
+    let primary = |(axis, primary): (usize, &Ident)| {
+        let name = primary.to_string();
+        (name.clone(), DirectionalJet::primary(&name, axis, dimension, seeds))
+    };
+    let walk = SymbolicWalk {
+        leaves,
         constants,
         signs,
-        leaves,
-        statements,
-        result,
-        witnesses,
-    )?;
-    let mut source = "{\n".to_string();
+        dimension,
+        seeds,
+        bindings: primaries.iter().enumerate().map(primary).collect(),
+        aliases: HashMap::new(),
+        stacks: 0,
+        temporaries: 0,
+    };
+    let schedule = walk.schedule(statements, result, witnesses)?;
+    let mut source = String::new();
     // Channels whose value is `0.0` on EVERY path reaching the statement being
     // emitted. A mutable channel starts here when its declaration is `0.0`, and
     // stays here only while every gate that assigns it assigns `0.0` too, so a
@@ -4033,48 +3599,13 @@ fn rust_order2_body(
         match statement {
             SymbolicStatement::Local(local) => {
                 push_preludes(&mut source, &local.preludes, "    ");
-                let mutable = if schedule.assigned.contains(&local.name) {
-                    "mut "
-                } else {
-                    ""
-                };
-                let support = if local.mutable {
-                    schedule
-                        .mutable_support
-                        .get(&local.name)
-                        .expect("mutable symbolic support exists")
-                        .clone()
-                } else {
-                    local.value.support()
-                };
-                let mut declare = |source: &mut String, channel: String, value: &str| {
-                    if value == "0.0" {
-                        known_zero.insert(channel.clone());
-                    }
+                let mutable = if schedule.assigned.contains(&local.target) { "mut " } else { "" };
+                let support = schedule.mutable_support.get(&local.target).cloned();
+                let support = support.unwrap_or_else(|| local.value.support());
+                for (channel, value) in local.value.channels(&local.target, &support) {
                     source.push_str(&format!("    let {mutable}{channel}: f64 = {value};\n"));
-                };
-                declare(
-                    &mut source,
-                    format!("{}_v", local.name),
-                    &local.value.value,
-                );
-                for axis in 0..dimension {
-                    if support.gradient[axis] {
-                        declare(
-                            &mut source,
-                            format!("{}_g{axis}", local.name),
-                            symbolic_component(&local.value.gradient[axis]),
-                        );
-                    }
-                    for other in axis..dimension {
-                        let index = axis * dimension + other;
-                        if support.hessian[index] {
-                            declare(
-                                &mut source,
-                                format!("{}_h{axis}_{other}", local.name),
-                                symbolic_component(&local.value.hessian[index]),
-                            );
-                        }
+                    if symbolic_is_zero(value) {
+                        known_zero.insert(channel);
                     }
                 }
             }
@@ -4085,10 +3616,7 @@ fn rust_order2_body(
                 source.push_str(&format!("    if {condition} {{\n"));
                 for assignment in assignments {
                     push_preludes(&mut source, &assignment.preludes, "        ");
-                    let support = schedule
-                        .mutable_support
-                        .get(&assignment.target)
-                        .expect("mutable symbolic assignment support exists");
+                    let support = &schedule.mutable_support[&assignment.target];
                     // An assignment a gate does not need to make. `channel =
                     // channel` restates the value the channel already holds on
                     // both edges, and `channel = 0.0` where the channel is `0.0`
@@ -4099,44 +3627,12 @@ fn rust_order2_body(
                     // value the skipped statement would have written, so the
                     // emitted schedule is unchanged in what it computes and is
                     // two thirds shorter on a three-term row program (#932).
-                    let mut assign = |source: &mut String, channel: String, value: &str| {
-                        if value == channel {
-                            return;
-                        }
-                        if value == "0.0" {
-                            if known_zero.contains(&channel) {
-                                return;
-                            }
-                            // Zero on the taken edge only: the channel is no
-                            // longer known-zero after the branch.
+                    for (channel, value) in assignment.value.channels(&assignment.target, support) {
+                        let stays_zero = symbolic_is_zero(value) && known_zero.contains(&channel);
+                        if value != channel && !stays_zero {
+                            // Zero on the taken edge only is not known to be zero.
                             known_zero.remove(&channel);
-                        } else {
-                            known_zero.remove(&channel);
-                        }
-                        source.push_str(&format!("        {channel} = {value};\n"));
-                    };
-                    assign(
-                        &mut source,
-                        format!("{}_v", assignment.target),
-                        &assignment.value.value,
-                    );
-                    for axis in 0..dimension {
-                        if support.gradient[axis] {
-                            assign(
-                                &mut source,
-                                format!("{}_g{axis}", assignment.target),
-                                symbolic_component(&assignment.value.gradient[axis]),
-                            );
-                        }
-                        for other in axis..dimension {
-                            let index = axis * dimension + other;
-                            if support.hessian[index] {
-                                assign(
-                                    &mut source,
-                                    format!("{}_h{axis}_{other}", assignment.target),
-                                    symbolic_component(&assignment.value.hessian[index]),
-                                );
-                            }
+                            source.push_str(&format!("        {channel} = {value};\n"));
                         }
                     }
                 }
@@ -4145,61 +3641,41 @@ fn rust_order2_body(
         }
     }
     push_preludes(&mut source, &schedule.result_preludes, "    ");
-    source.push_str(&format!(
-        "    let __row_program_value: f64 = {};\n",
-        schedule.result.value
-    ));
+    let rows = |entry: &dyn Fn(usize, usize) -> String| {
+        let row = |axis: usize| {
+            let entries = (0..dimension).map(|other| entry(axis.min(other), axis.max(other)));
+            format!("            [{}],\n", entries.collect::<Vec<_>>().join(", "))
+        };
+        (0..dimension).map(row).collect::<String>()
+    };
+    if seeds > 0 {
+        let contracted = schedule.result.0.last().expect("the channel of all seeds");
+        let rows = rows(&|axis, other| {
+            symbolic_component(&contracted.hessian[axis * dimension + other]).to_string()
+        });
+        let source = format!("{{\n{source}    [\n{rows}    ]\n}}\n");
+        return generated_block(&source, &format!("order-{} contracted", seeds + 2));
+    }
+    let result = &schedule.result.0[0];
+    source.push_str(&format!("    let __row_program_value: f64 = {};\n", result.value));
     for axis in 0..dimension {
-        source.push_str(&format!(
-            "    let __row_program_g{axis}: f64 = {};\n",
-            symbolic_component(&schedule.result.gradient[axis]),
-        ));
+        let component = symbolic_component(&result.gradient[axis]);
+        source.push_str(&format!("    let __row_program_g{axis}: f64 = {component};\n"));
         for other in axis..dimension {
-            let index = axis * dimension + other;
-            source.push_str(&format!(
-                "    let __row_program_h{axis}_{other}: f64 = {};\n",
-                symbolic_component(&schedule.result.hessian[index]),
-            ));
+            let component = symbolic_component(&result.hessian[axis * dimension + other]);
+            source.push_str(&format!("    let __row_program_h{axis}_{other}: f64 = {component};\n"));
         }
     }
-    source.push_str("    (\n        __row_program_value,\n        [");
-    for axis in 0..dimension {
-        if axis != 0 {
-            source.push_str(", ");
-        }
-        source.push_str(&format!("__row_program_g{axis}"));
-    }
-    source.push_str("],\n        [\n");
-    for axis in 0..dimension {
-        source.push_str("            [");
-        for other in 0..dimension {
-            if other != 0 {
-                source.push_str(", ");
-            }
-            let (row, column) = if axis <= other {
-                (axis, other)
-            } else {
-                (other, axis)
-            };
-            source.push_str(&format!("__row_program_h{row}_{column}"));
-        }
-        source.push_str("],\n");
-    }
-    source.push_str("        ],\n        [");
-    for (index, witness) in schedule.witness_values.iter().enumerate() {
-        if index != 0 {
-            source.push_str(", ");
-        }
-        source.push_str(witness);
-    }
-    source.push_str("]\n    )\n}\n");
+    let gradient = (0..dimension).map(|axis| format!("__row_program_g{axis}"));
+    source.push_str(&format!(
+        "    (\n        __row_program_value,\n        [{}],\n        [\n{}        ],\n        [{}]\n    )\n}}\n",
+        gradient.collect::<Vec<_>>().join(", "),
+        rows(&|axis, other| format!("__row_program_h{axis}_{other}")),
+        schedule.witness_values.join(", "),
+    ));
     // The result tuple is scheduled with the body: its lines are the anchors
     // that keep every channel and witness value live.
-    let (open, body) = source
-        .split_once('\n')
-        .expect("the order-2 body opens with a brace");
-    let source = format!("{open}\n{}", schedule_direct_lowering(body));
-    generated_block(&source, "order-2")
+    generated_block(&format!("{{\n{}", schedule_direct_lowering(&source)), "order-2")
 }
 
 pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
@@ -4405,17 +3881,15 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
         quote!()
     };
 
+    let symbolic_body = |witnesses: &[Ident], seeds: usize| {
+        let (constants, signs) = (&constant_names, &sign_names);
+        rust_symbolic_body(
+            &primaries, constants, signs, &leaves, &statements, &result, witnesses, seeds,
+        )
+    };
     let order2_function = if emissions.order2 {
         let order2_name = format_ident!("{}_order2", name);
-        let order2_body = rust_order2_body(
-            &primaries,
-            &constant_names,
-            &sign_names,
-            &leaves,
-            &statements,
-            &result,
-            &witnesses,
-        )?;
+        let order2_body = symbolic_body(&witnesses, 0)?;
         let order2_primaries = primary_parameters(&primaries, &quote!(#order2_body));
         quote! {
             #[inline(always)]
@@ -4445,14 +3919,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 false,
             )?
         } else {
-            rust_directional_body(
-                &primaries,
-                &constant_names,
-                &leaves,
-                &statements,
-                &result,
-                1,
-            )?
+            symbolic_body(&[], 1)?
         };
         let third_primaries = primary_parameters(&primaries, &quote!(#third_body));
         quote! {
@@ -4479,14 +3946,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
                 true,
             )?
         } else {
-            rust_directional_body(
-                &primaries,
-                &constant_names,
-                &leaves,
-                &statements,
-                &result,
-                2,
-            )?
+            symbolic_body(&[], 2)?
         };
         let fourth_primaries = primary_parameters(&primaries, &quote!(#fourth_body));
         quote! {
@@ -4532,14 +3992,7 @@ pub(crate) fn expand(input: Input) -> Result<TokenStream2> {
     // `emit [fifth]` is only affordable for two primaries.
     let fifth_contracted_function = if emissions.fifth_contracted {
         let fifth_name = format_ident!("{}_fifth_contracted", name);
-        let fifth_body = rust_directional_body(
-            &primaries,
-            &constant_names,
-            &leaves,
-            &statements,
-            &result,
-            3,
-        )?;
+        let fifth_body = symbolic_body(&[], 3)?;
         let fifth_primaries = primary_parameters(&primaries, &quote!(#fifth_body));
         quote! {
             #[inline(always)]
@@ -4945,12 +4398,12 @@ mod tests {
             "letproduct_g1:f64=x;",
             "letcurved_stack0=curve_stack(product_v);",
             "letcurved_g0:f64=(product_g0*curved_stack0[1]);",
-            "letcurved_stack0_c0:f64=(product_g0*curved_stack0[2]);",
-            "letcurved_stack0_c1:f64=(product_g1*curved_stack0[2]);",
-            "letcurved_h0_0:f64=(curved_stack0_c0*product_g0);",
-            "letcurved_h0_1:f64=(curved_stack0[1]+(curved_stack0_c0*product_g1));",
+            "letcurved_stack0_d1_g0:f64=(product_g0*curved_stack0[2]);",
+            "letcurved_stack0_d1_g1:f64=(product_g1*curved_stack0[2]);",
+            "letcurved_h0_0:f64=(curved_stack0_d1_g0*product_g0);",
+            "letcurved_h0_1:f64=(curved_stack0[1]+(curved_stack0_d1_g0*product_g1));",
             "letcurved_g1:f64=(product_g1*curved_stack0[1]);",
-            "letcurved_h1_1:f64=(curved_stack0_c1*product_g1);",
+            "letcurved_h1_1:f64=(curved_stack0_d1_g1*product_g1);",
             "letmutout_g0:f64=1.0;",
             "letmutout_h0_1:f64=0.0;",
             "if(take>0.0){",
@@ -5217,15 +4670,15 @@ mod tests {
         for formula in [
             "letproduct_g0:f64=y;",
             "letproduct_g1:f64=x;",
-            // The curvature coefficient `f''·g_a` is hoisted once per axis, so
+            // The slope `f''·g_a` of `f'` is formed once per axis, so
             // every Hessian entry is one multiply.
-            "letcurved_stack0_c0:f64=(product_g0*curved_stack0[2]);",
-            "letcurved_stack0_c1:f64=(product_g1*curved_stack0[2]);",
+            "letcurved_stack0_d1_g0:f64=(product_g0*curved_stack0[2]);",
+            "letcurved_stack0_d1_g1:f64=(product_g1*curved_stack0[2]);",
             "letcurved_g0:f64=(product_g0*curved_stack0[1]);",
-            "letcurved_h0_0:f64=(curved_stack0_c0*product_g0);",
-            "letcurved_h0_1:f64=(curved_stack0[1]+(curved_stack0_c0*product_g1));",
+            "letcurved_h0_0:f64=(curved_stack0_d1_g0*product_g0);",
+            "letcurved_h0_1:f64=(curved_stack0[1]+(curved_stack0_d1_g0*product_g1));",
             "letcurved_g1:f64=(product_g1*curved_stack0[1]);",
-            "letcurved_h1_1:f64=(curved_stack0_c1*product_g1);",
+            "letcurved_h1_1:f64=(curved_stack0_d1_g1*product_g1);",
             "letmutout_g0:f64=1.0;",
             "letmutout_h0_0:f64=0.0;",
             "letmutout_h0_1:f64=0.0;",
@@ -5369,7 +4822,7 @@ mod tests {
         assert!(!matrix.contains("q_h0_1"), "{matrix}");
         assert!(!matrix.contains("linear_stack"), "{matrix}");
         assert!(
-            matrix.contains("let__row_program_h2_2:f64=result_stack1_c2;"),
+            matrix.contains("let__row_program_h2_2:f64=result_tmp3_g2;"),
             "{matrix}"
         );
         let moved = emitted_function(program(quote!(third)), "weighed_third_contracted");
@@ -5704,7 +5157,7 @@ mod tests {
         assert!(rust.contains("exp_stack(-(negated_v))"), "{rust}");
         assert!(rust.contains("letscale_g2:f64=scale_stack0[1];"), "{rust}");
         assert!(rust.contains("letindex_g0:f64=scale_v;"), "{rust}");
-        for shared in ["letindex_g1", "letindex_h1_2", "letbent_g1", "letresult_stack1_c1"] {
+        for shared in ["letindex_g1", "letindex_h1_2", "letbent_g1", "letresult_stack1_d1_g1"] {
             assert!(!rust.contains(shared), "{shared} is computed again:\n{rust}");
         }
         let gradients = ["result_stack1[1]);", "-((bent_g0*result_stack1[1]));"];
@@ -5785,8 +5238,8 @@ mod tests {
             },
             "repeated_order2",
         );
-        // `let out_stack0 =` (the leaf call), not `let out_stack0_c0` (the
-        // hoisted curvature coefficient that follows it).
+        // `let out_stack0 =` (the leaf call), not `let out_stack0_d1_g0` (the
+        // slope of its derivative that follows it).
         assert_eq!(rust.matches("let out_stack0 =").count(), 1);
         assert_eq!(rust.matches("let out_stack1 =").count(), 1);
         assert_eq!(rust.matches("log_stack (out_v)").count(), 2);

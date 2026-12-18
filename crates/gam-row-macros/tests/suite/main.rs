@@ -14,6 +14,8 @@ mod binomial_ls_codegen_perf;
 #[cfg(test)]
 mod cause_specific_codegen_perf;
 #[cfg(test)]
+mod gate_assignments;
+#[cfg(test)]
 mod gaussian_codegen_perf;
 #[cfg(test)]
 mod rigid_bms_codegen_perf;
