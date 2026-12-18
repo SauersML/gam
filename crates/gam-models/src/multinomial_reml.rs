@@ -2620,9 +2620,6 @@ mod tests {
         }
     }
 
-    /// Classes that a threshold separates leave the likelihood without a maximum. There the prior is
-    /// finite, bends upward along the least determined direction, and costs more than the likelihood
-    /// gains when the slope doubles, so the mode is finite (#753).
     /// Where groups have their own parameters, the prior is half an observation of every class in
     /// every group, whatever the number of its rows, their weights and the probabilities are.
     #[test]
@@ -2649,6 +2646,9 @@ mod tests {
         }
     }
 
+    /// Classes that a threshold separates leave the likelihood without a maximum. There the prior is
+    /// finite, bends upward along the least determined direction, and costs more than the likelihood
+    /// gains when the slope doubles, so the mode is finite (#753).
     #[test]
     fn the_prior_bounds_a_separated_fit() {
         use gam_linalg::faer_ndarray::FaerEigh;

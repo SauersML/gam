@@ -2976,7 +2976,6 @@ mod formula_fit_tests {
             &separated_states,
             separated_span.view(),
             &[],
-            0,
             None,
         )
         .expect("exact Fisher certification")
@@ -2999,7 +2998,6 @@ mod formula_fit_tests {
                 &identified_states,
                 identified_span.view(),
                 &[],
-                0,
                 None,
             )
             .expect("exact Fisher certification")
@@ -3065,7 +3063,6 @@ mod formula_fit_tests {
             &states,
             span.view(),
             &[],
-            0,
             None,
         )
         .expect("certification")
@@ -3099,7 +3096,6 @@ mod formula_fit_tests {
             &states,
             span.view(),
             std::slice::from_ref(&spec),
-            1,
             Some(&selected),
         )
         .expect("certification");
