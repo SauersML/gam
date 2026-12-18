@@ -878,7 +878,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         &self,
         at: &Iterate,
         model: &FaceModel,
-        block_constraints: &[Option<ConstraintSet>],
+        constraints: Option<&ConstraintSet>,
         delta: &mut Array1<f64>,
         search: &mut Search,
         first: bool,
@@ -887,9 +887,13 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         // face model already satisfies the rows.
         match compute_joint_feasibility_alpha(self.family, &at.states, &self.ranges, delta) {
             Ok((fraction, block)) if fraction <= 0.0 => {
-                let stated_as_rows = block
-                    .and_then(|index| block_constraints.get(index))
-                    .is_some_and(Option::is_some);
+                let stated_as_rows = match block {
+                    Some(b) => self
+                        .family
+                        .block_linear_constraints(&at.states, b, &self.specs[b])?
+                        .is_some(),
+                    None => false,
+                };
                 if !stated_as_rows {
                     return Ok(Err(Refusal::Feasibility));
                 }
@@ -911,18 +915,30 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         let half_digits = f64::EPSILON.sqrt() * (1.0 + start.abs());
         let by_slopes = predicted <= half_digits;
         let mut states = at.states.clone();
+        let (mut change, mut largest) = (Array1::<f64>::zeros(self.total_p), 0.0_f64);
         for (b, &(start, end)) in self.ranges.iter().enumerate() {
             let raw = &at.states[b].beta + &delta.slice(s![start..end]);
             let updated =
                 self.family.post_update_block_beta(&states, b, &self.specs[b], raw.clone())?;
-            reject_constrained_post_update_repair(
-                b,
-                &self.specs[b],
-                &raw,
-                &updated,
-                block_constraints[b].as_ref(),
-            )?;
+            if updated.len() != raw.len() {
+                return Err(CustomFamilyError::DimensionMismatch {
+                    reason: format!(
+                        "block '{}': the family's update of {} coefficients has {}",
+                        self.specs[b].name,
+                        raw.len(),
+                        updated.len(),
+                    ),
+                });
+            }
+            if updated != raw {
+                largest =
+                    raw.iter().chain(&updated).fold(largest, |top, value| top.max(value.abs()));
+                change.slice_mut(s![start..end]).assign(&(&updated - &raw));
+            }
             states[b].beta.assign(&updated);
+        }
+        if let Some(constraints) = constraints.filter(|_| change.iter().any(|&way| way != 0.0)) {
+            reject_constrained_post_update_repair(constraints, &change, largest)?;
         }
         refresh_all_block_etas(self.family, self.specs, &mut states)?;
         let penalty = self.roots.value(&states);
@@ -1019,11 +1035,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> Problem<'_, F> {
         terminal_convergence_state: Option<gam_problem::InnerConvergenceTerminalState>,
         cycles: usize,
     ) -> Result<BlockwiseInnerResult, CustomFamilyError> {
-        let block_constraints =
-            collect_block_linear_constraints(self.family, &at.states, self.specs)?;
-        let constraints =
-            assemble_joint_linear_constraints(&block_constraints, &self.ranges, self.total_p)?;
-        let active_constraints = match constraints {
+        let active_constraints = match joint_constraint_set(self.family, &at.states, self.specs)? {
             Some(constraints) => {
                 tight_face(&constraints, &flatten_state_betas(&at.states, self.specs))?.map(Arc::new)
             }
@@ -1201,8 +1213,7 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let objective = at.objective.value;
         let beta = flatten_state_betas(&at.states, specs);
         let penalty = problem.penalty_at(&beta);
-        let block_constraints = collect_block_linear_constraints(family, &at.states, specs)?;
-        let constraints = assemble_joint_linear_constraints(&block_constraints, ranges, total_p)?;
+        let constraints = joint_constraint_set(family, &at.states, specs)?;
         let likelihood = match at.hessian.take() {
             Some(hessian) => hessian,
             None => problem.hessian(&at)?,
@@ -1374,8 +1385,8 @@ pub(super) fn fit_exact_joint<F: CustomFamily + Clone + Send + Sync + 'static>(
         let accepted = loop {
             let mut delta = step_within(search.radius)?;
             let first = refusals == [0; 4];
-            match problem.try_step(&at, &model, &block_constraints, &mut delta, &mut search, first)?
-            {
+            let walls = constraints.as_ref();
+            match problem.try_step(&at, &model, walls, &mut delta, &mut search, first)? {
                 Ok(next) => break Some((next, inf_norm(&delta))),
                 Err(refusal) => refusals[refusal as usize] += 1,
             }

@@ -91,6 +91,8 @@ fn the_outer_gradient_is_the_objectives_derivative_also_on_a_face_2366() {
     let blocks = ["first", "second"].map(penalized_coefficient);
     let family = on_a_face(array![[1.0, 0.4], [0.4, 1.0]]);
     assert_outer_gradient("coupled by the likelihood", &family, &blocks, array![0.2, -0.1]);
+    let family = Quadratic { lower: None, total: Some(1.5), ..family };
+    assert_outer_gradient("coupled by a row", &family, &blocks, array![0.2, -0.1]);
 }
 
 /// Coupled blocks are solved together: a quadratic takes one step, where block by block it would

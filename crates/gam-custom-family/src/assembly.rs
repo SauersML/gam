@@ -482,9 +482,11 @@ pub(crate) fn assemble_block_local_s_psi_psi(
     block_penalty_motion(parts, per_block_lambdas, p_block)
 }
 
-/// A block that declares linear inequality rows: how many, and over which joint coefficients.
+/// Inequality rows of one block, or those that read several: how many, and over which joint
+/// coefficients.
 struct ConedBlock {
-    block: usize,
+    /// `None` for the rows that read several blocks, which don't move with ψ.
+    block: Option<usize>,
     rows: usize,
     columns: std::ops::Range<usize>,
 }
@@ -504,7 +506,7 @@ fn stack_cone_rows(
         if let Some(system) = system {
             if system.a.dim() != (coned.rows, coned.columns.len()) {
                 return Err(format!(
-                    "block {} has a {:?} constraint rate for a system of {} rows over {} \
+                    "block {:?} has a {:?} constraint rate for a system of {} rows over {} \
                      coefficients",
                     coned.block,
                     system.a.dim(),
@@ -551,7 +553,10 @@ impl<F> CustomFamilyConeRowMotion<F> {
         let rates = self
             .blocks
             .iter()
-            .map(|coned| rate(coned.block)?.map(|set| set.to_dense()).transpose())
+            .map(|coned| {
+                let moved = coned.block.map_or(Ok(None), &rate)?;
+                moved.map(|set| set.to_dense()).transpose()
+            })
             .collect::<Result<Vec<_>, String>>()?;
         if rates.iter().all(Option::is_none) {
             return Ok(None);
@@ -618,8 +623,13 @@ pub(crate) fn custom_family_cone_normalizer_input<F: CustomFamily + Clone + Send
     for (block, (set, &(start, end))) in sets.iter().zip(&ranges).enumerate() {
         let Some(set) = set else { continue };
         let system = set.to_dense()?;
-        blocks.push(ConedBlock { block, rows: system.a.nrows(), columns: start..end });
+        let rows = system.a.nrows();
+        blocks.push(ConedBlock { block: Some(block), rows, columns: start..end });
         systems.push(Some(system));
+    }
+    if let Some(joint) = family.joint_linear_constraints(states, specs)? {
+        blocks.push(ConedBlock { block: None, rows: joint.a.nrows(), columns: 0..total });
+        systems.push(Some(joint));
     }
     if blocks.is_empty() {
         return Ok(None);

@@ -24,9 +24,8 @@ pub fn padded_deviation_seed(seed: &Array1<f64>, min_iqr: f64, pad_fraction: f64
     Array1::from_vec(out)
 }
 
-/// A threshold on the latent score that separates the binary outcomes: every
-/// weighted success lies on one side of it and every weighted failure on the
-/// other, ties at the threshold allowed (quasi-complete separation).
+/// A threshold on the latent score with every weighted success on one side and every weighted failure on
+/// the other, ties at the threshold allowed (quasi-complete separation).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PooledScoreSeparation {
     pub(super) threshold: f64,
@@ -71,14 +70,10 @@ impl From<String> for PooledPilotRefusal {
 
 /// The threshold on `z` that separates the weighted outcomes, if one does.
 ///
-/// The pooled probit likelihood `Σ −wᵢ log Φ(sᵢ(a + b·zᵢ))`, `sᵢ = 2yᵢ − 1`,
-/// has no finite mode exactly when some `(a, b) ≠ 0` has `sᵢ(a + b·zᵢ) ≥ 0` on
-/// every weighted row and `> 0` on one: the objective then falls strictly along
-/// that ray and never turns. With both outcomes weighted, `b = 0` admits no such
-/// direction, and `b = ±1` does exactly when the failures' largest `z` is at most
-/// the successes' smallest (or the reverse), with some row off the threshold,
-/// i.e. `z` is not constant. The comparison is exact, so the certificate carries
-/// no tolerance.
+/// `Σ −wᵢ log Φ(sᵢ(a + b·zᵢ))`, `sᵢ = 2yᵢ − 1`, has no finite mode exactly when some `(a, b) ≠ 0` has
+/// `sᵢ(a + b·zᵢ) ≥ 0` on every weighted row and `> 0` on one: it falls along that ray for ever. With both
+/// outcomes weighted, `b = 0` can't, and `b = ±1` does when the failures' largest `z` is at most the
+/// successes' smallest (or the reverse) and `z` is not constant. The comparison is exact.
 fn pooled_score_separation(
     y: &Array1<f64>,
     z: &Array1<f64>,
@@ -118,25 +113,18 @@ fn pooled_score_separation(
     }
 }
 
-/// Pooled 2-parameter (intercept, slope) probit pilot, by descent on the
-/// negative log-likelihood, or, on a Jeffreys-armed fit, on the negative log
-/// posterior under the Jeffreys prior `|I(a, b)|^½` of the same pooled model.
+/// The pooled probit pilot (intercept, slope): the mode of the likelihood or, on a Jeffreys-armed fit, of
+/// the posterior under the prior `|I(a, b)|^½` of the same model.
 ///
-/// The armed fit solves the Jeffreys-penalized objective, so its pilot is that
-/// objective's pooled mode: the prior's density vanishes along every ray (the
-/// expected information decays with the margins' probit densities), so the
-/// mode is finite even where `z` separates the outcomes. The unarmed pilot
-/// refuses such a `z` up front with its separating threshold, which is the
-/// evidence that arms the fit (#3217).
+/// The prior's density vanishes along every ray, so the armed mode is finite also where `z` separates the
+/// outcomes. The unarmed pilot refuses such a `z` with its threshold, and that is the evidence that arms
+/// the fit (#3217).
 ///
-/// Every exit is a statement of the arithmetic rather than a budget: the iterate
-/// is stationary to its gradient's rounding band, or no representable step along
-/// the descent direction lowers the objective by more than the rounding bands of
-/// the two evaluations. The unarmed direction is Newton's on the convex
-/// likelihood, whose information may be rank one (a Moore–Penrose step then
-/// moves only along the direction the data inform); the armed direction is the
-/// expected information's scoring step, a descent direction because that
-/// information is positive definite wherever the prior is proper.
+/// No budget of steps: it ends when the gradient lies inside its rounding band, or when no step along the
+/// descent direction lowers the objective by more than the bands of its two evaluations. The unarmed
+/// direction is Newton's on the convex likelihood, whose information may have rank one (a Moore–Penrose
+/// step then moves only where the data inform). The armed one is the scoring step of the expected
+/// information, which is positive definite wherever the prior is proper.
 pub(super) fn pooled_probit_baseline(
     y: &Array1<f64>,
     z: &Array1<f64>,
@@ -166,9 +154,8 @@ pub(super) fn pooled_probit_baseline(
         .map(|(&yi, &wi)| yi * wi)
         .sum::<f64>()
         / weight_sum;
-    // The pooled probit has a finite intercept only when both outcomes carry
-    // weight the prevalence can resolve: at exactly 0 or 1 the likelihood has no
-    // finite mode, and a clamped prevalence would seed a mode that is not there.
+    // At a prevalence of 0 or 1 the likelihood has no finite mode, and a clamped one would seed a mode
+    // that is not there.
     if !(prevalence > 0.0 && prevalence < 1.0) {
         return Err(format!(
             "pooled bernoulli-marginal-slope pilot requires both outcomes to carry weight; \
@@ -201,8 +188,7 @@ pub(super) fn pooled_probit_baseline(
     let mut beta0 = standard_normal_quantile(prevalence).map_err(|e| {
         format!("failed to initialize pooled bernoulli-marginal-slope pilot intercept: {e}")
     })?;
-    // A `z` whose spread sits inside its mean's rounding band `γ_{n+1}·max|z|` has no
-    // slope to regress on.
+    // A spread inside the rounding band `γ_{n+1}·max|z|` of the mean gives no slope to regress on.
     let z_magnitude = z.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
     let mut beta1 = if z_var.sqrt()
         > gam_linalg::roundoff::accumulation_growth(z.len() + 1) * z_magnitude
@@ -216,12 +202,9 @@ pub(super) fn pooled_probit_baseline(
     // operations after the log-CDF jet.
     let growth = |formation: usize| gam_linalg::roundoff::accumulation_growth(y.len() + formation);
 
-    // The objective, its gradient and the descent metric at one iterate, each
-    // carried with the rounding band its exits compare against. The metric is
-    // divided by its largest diagonal `scale`: the step is invariant to that
-    // common scale, and along a separating direction the raw entries decay like
-    // the margins' probit densities until their products are not representable.
-    // PSD bounds `|m01|` by the largest diagonal, so every scaled entry is in [-1, 1].
+    // The objective, its gradient and the descent metric at one iterate, with their rounding bands. The
+    // metric is divided by its largest diagonal `scale`, which leaves the step as it is: along a separating
+    // direction the raw entries decay until their products underflow. Every scaled entry is in [-1, 1].
     struct PooledProbitEval {
         obj: f64,
         obj_band: f64,
@@ -235,19 +218,16 @@ pub(super) fn pooled_probit_baseline(
         m01_abs: f64,
         m11: f64,
     }
-    // The determinant of a scaled PSD 2×2 metric and its rounding band: what the
-    // entries' accumulations and their division propagate into its two products,
-    // plus their own rounding and the subtraction's.
+    // The determinant of a scaled 2×2 metric and its rounding band: from the sums behind the entries, their
+    // division, the two products and the subtraction.
     let determinant = |m00: f64, m01: f64, m01_abs: f64, m11: f64| {
         let det = m00 * m11 - m01 * m01;
         let band = growth(4) * 2.0 * (m00 * m11 + m01.abs() * m01_abs)
             + gam_linalg::roundoff::accumulation_growth(3) * (m00 * m11 + m01 * m01);
         (det, band)
     };
-    // The unarmed evaluation: the negative log-likelihood, whose terms and whose
-    // information's terms are non-negative (`−log Φ ≥ 0`, and `−∂² log Φ ≥ 0` by
-    // log-concavity), so their absolute sums are their values, except the mixed
-    // entry, whose sign follows `z`.
+    // Unarmed: the negative log-likelihood. Its terms and those of its information are not negative (`log Φ`
+    // is concave), so they are their own absolute sums, except in the mixed entry, which follows `z`.
     let likelihood_eval = |intercept: f64, slope: f64| -> Option<PooledProbitEval> {
         let (mut obj, mut g0, mut g0_abs, mut g1, mut g1_abs) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut h00, mut h01, mut h01_abs, mut h11) = (0.0, 0.0, 0.0, 0.0);
@@ -284,13 +264,10 @@ pub(super) fn pooled_probit_baseline(
             m11: h11 / scale,
         })
     };
-    // The armed evaluation: the negative log-likelihood less `½ log|I|`, with
-    // `I = Σ wᵢ ω(ηᵢ) xᵢxᵢᵀ`, `xᵢ = (1, zᵢ)`, the pooled expected information.
-    // `ω = φ²/(Φ(1−Φ)) = λ(η)·λ(−η)` with `λ = (log Φ)'`, formed from the log-CDF
-    // jet at `±η` so no tail probability is formed, and `∂_k ½ log|I| =
-    // ½ Σ wᵢ ω'(ηᵢ) x_ik hᵢ`, `hᵢ = xᵢᵀ I⁻¹ xᵢ`. `None` where `I` is singular
-    // to its rounding band: the prior's density vanishes there, so the objective
-    // is `+∞`, not a point the descent can stand on.
+    // Armed: less `½ log|I|`, with `I = Σ wᵢ ω(ηᵢ) xᵢxᵢᵀ`, `xᵢ = (1, zᵢ)`. `ω = φ²/(Φ(1−Φ)) = λ(η)·λ(−η)`
+    // with `λ = (log Φ)'`, from the log-CDF jet at `±η`, so that no tail probability is formed, and
+    // `∂_k ½ log|I| = ½ Σ wᵢ ω'(ηᵢ) x_ik hᵢ`, `hᵢ = xᵢᵀ I⁻¹ xᵢ`. `None` where `I` is singular to its
+    // rounding band: the objective is `+∞` there.
     let jeffreys_eval = |intercept: f64, slope: f64| -> Option<PooledProbitEval> {
         let (mut nll, mut g0, mut g0_abs, mut g1, mut g1_abs) = (0.0, 0.0, 0.0, 0.0, 0.0);
         let (mut i00, mut i01, mut i01_abs, mut i11) = (0.0, 0.0, 0.0, 0.0);
@@ -324,8 +301,7 @@ pub(super) fn pooled_probit_baseline(
         if !(det > det_band) {
             return None;
         }
-        // `½ ∂_k log|I|`, each term's `hᵢ` carrying the determinant's relative
-        // band on top of its own formation.
+        // `½ ∂_k log|I|`; each `hᵢ` also carries the relative band of the determinant.
         let (mut a0, mut a0_abs, mut a1, mut a1_abs) = (0.0, 0.0, 0.0, 0.0);
         for (&zi, &wi) in z.iter().zip(weights.iter()) {
             if wi == 0.0 {
@@ -368,14 +344,9 @@ pub(super) fn pooled_probit_baseline(
         }
     };
 
-    // The descent step `M⁻¹g` on the metric and its decrement `gᵀM⁻¹g ≥ 0`,
-    // solved on the metric and the gradient divided by the metric's largest
-    // diagonal (the step is invariant to that common scale; the raw products
-    // are not representable). A metric whose determinant sits inside its
-    // rounding band is rank one, `trace·vvᵀ` with `v` its dominant column
-    // normalised, and the step is its Moore–Penrose solve rather than a ridged
-    // one. The armed metric is never rank one here: its evaluation refused a
-    // singular information.
+    // The step `M⁻¹g` and its decrement `gᵀM⁻¹g ≥ 0`, both on the scaled metric. A metric whose determinant
+    // lies inside its rounding band has rank one, `trace·vvᵀ` with `v` its dominant column normalised, and
+    // gets its Moore–Penrose solve and no ridge. The armed one never does: its evaluation refused it.
     let descent_step = |e: &PooledProbitEval| -> Result<(f64, f64, f64), PooledPilotRefusal> {
         if e.scale == 0.0 {
             return Err(
@@ -426,14 +397,11 @@ pub(super) fn pooled_probit_baseline(
             break;
         }
         let (step0, step1, decrement) = descent_step(&e)?;
-        // Halve until a trial lowers the objective by more than the two evaluations'
-        // rounding bands, or, not raising it, lowers the decrement `gᵀM⁻¹g`: near
-        // the mode the objective's change is below its resolution while the
-        // gradient's is not, so the gradient decides there. The objective never
-        // rises, so no sequence of accepted steps returns to an iterate: one that
-        // kept it level throughout would have lowered the decrement at every step.
-        // An iterate no representable length improves by either is at its minimum
-        // to working precision.
+        // Halve until a trial lowers the objective by more than the bands of the two evaluations, or, not
+        // raising it, lowers the decrement `gᵀM⁻¹g`: near the mode the change of the objective is below its
+        // resolution and that of the gradient is not. No iterate comes back, since the objective never rises
+        // and a level run lowers the decrement at every step. One that no length improves is the minimum to
+        // working precision.
         let mut length = 1.0_f64;
         let accepted = loop {
             let cand0 = beta0 - length * step0;
@@ -467,45 +435,12 @@ pub(super) fn pooled_probit_baseline(
     Ok((beta0 / (1.0 + beta1 * beta1).sqrt(), beta1))
 }
 
-// Compute a non-degenerate pilot η for the link-deviation cross-block
-// identifiability orthogonalisation.
-//
-// The rigid pooled probit pilot from `pooled_probit_baseline` is a scalar
-// pair `(a₀, b₀)`, so the rigid observed-scale linear predictor
-// `η_rigid[i] = a₀·√(1 + (s_f·b₀)²) + s_f·b₀·z[i]` is **exactly affine in z**
-// when the per-row offsets are zero. A degree-3 I-spline of an affine
-// function of `z` spans the same column space at training rows as a
-// degree-3 I-spline of `z` directly, so evaluating the link-deviation basis
-// at `η_rigid` and orthogonalising it against the score-warp basis (built
-// on `z`) produces a structurally singular cross-Gram — the candidate is
-// fully aliased even though at PIRLS time the link-deviation runtime is
-// re-evaluated at the current β-dependent η which carries genuine PC / age
-// structure that the score-warp cannot represent.
-//
-// One probit Gauss-Newton step from the rigid pilot, projected onto the
-// full marginal design at the W-IRLS working response, picks up that PC /
-// age structure cheaply (one `p_marg × p_marg` Cholesky plus a few matvecs
-// — `<<1 s` at large scale because `p_marg` is `O(10²)` whereas the
-// PIRLS dense Hessian build is `O(n·p²)` per cycle). The resulting
-// `η_pilot[i]` has the same row-by-row variation pattern PIRLS will see at
-// any non-degenerate β, so the orthogonalisation transform `T` drops only
-// the directions that are aliased *across all* β, not those that are
-// aliased only at the rigid (rank-1-in-z) pilot.
-/// IRLS Hessian row metric for the probit-style data Hessian at a fixed
-/// linear predictor `eta`: `w[i] = sample_weights[i] · φ(η_i)² / (μ_i·(1−μ_i))`.
+/// The probit's row weights in the Hessian at `eta`: `sample_weights[i] · φ(η_i)² / (μ_i·(1−μ_i))`.
 ///
-/// This is the canonical row metric that the joint penalised Hessian sees
-/// during PIRLS for a probit GLM (and the dominant term for
-/// BernoulliMarginalSlope's data Hessian). Cross-block orthogonalisation
-/// against parametric anchors must use **this** metric — not a uniform
-/// W=spec.weights — for the joint Hessian to be block-orthogonal between
-/// parametric and flex spans. With a uniform W the orthogonalisation only
-/// kills the Euclidean alias; at PIRLS time `Aᵀ W_pirls C̃ ≠ 0` and the
-/// joint Hessian carries a near-null direction along the W-metric alias,
-/// which REML can drive to arbitrarily small eigenvalue by shrinking the
-/// flex block's smoothing parameter — β then runs away along the alias
-/// (the failure mode that manifests as `rho≈2.0`, constant `step_inf`,
-/// and `beta_inf` growing without bound during PIRLS).
+/// A flexible block has to be orthogonal to the parametric anchors in **this** metric, the one the joint
+/// Hessian has. Orthogonal in the sample weights alone, it leaves a direction that is nearly null in the
+/// Hessian; REML can shrink its eigenvalue by the smoothing parameter of the block, and β runs away along
+/// it.
 pub(super) fn pilot_irls_hessian_row_metric_at_eta(
     eta_pilot: &Array1<f64>,
     sample_weights: &Array1<f64>,
@@ -514,10 +449,8 @@ pub(super) fn pilot_irls_hessian_row_metric_at_eta(
     let mut w = Array1::<f64>::zeros(n);
     for i in 0..n {
         let eta = eta_pilot[i];
-        // `V = Φ(η)·Φ(−η)` is formed from both tails, so it has no `1 − μ`
-        // cancellation. `phi` underflows to 0 for |η| > 38.6 and `V` a little
-        // later. A row whose density or variance has underflowed carries no
-        // curvature, so `w = 0` is its honest weight.
+        // `V = Φ(η)·Φ(−η)` from both tails has no cancellation `1 − μ`. Past |η| ≈ 38.6 `phi` underflows,
+        // and `V` a little later: such a row has no curvature, and its weight is zero.
         let phi = normal_pdf(eta);
         let var = normal_cdf(eta) * normal_cdf(-eta);
         w[i] = if phi > 0.0 && var > 0.0 {
@@ -529,12 +462,8 @@ pub(super) fn pilot_irls_hessian_row_metric_at_eta(
     w
 }
 
-/// Per-row rigid pooled-probit pilot η used to seed the IRLS Hessian
-/// metric for score-warp cross-block orthogonalisation. Score-warp's
-/// basis is evaluated at `z` (β-independent) so there is no GN-stepped
-/// pilot to share with the link-deviation path; the rigid pooled-probit
-/// pilot is a sensible β-independent reference at which to evaluate
-/// `W = p(1−p)·spec.weights` for the W-metric orthogonalisation.
+/// The linear predictor of the rigid pooled-probit pilot, row by row, at which the metric for the score
+/// warp's orthogonalisation is taken. The warp's basis stands at `z`, which no β moves.
 pub(super) fn rigid_pooled_probit_pilot_eta(
     base_link: &InverseLink,
     z: &Array1<f64>,
@@ -576,18 +505,11 @@ pub(crate) fn signed_probit_neglog_derivatives_up_to_fourth(
     Ok((k1, k2, k3, k4))
 }
 
-/// Fused exact value+derivative stack for the signed-probit negative-log
-/// kernel: returns `[-w·logΦ(m), w·k1, w·k2, w·k3, w·k4]` in the `[f64; 5]`
-/// shape [`Tower4::compose_unary`] consumes.
+/// `[-w·logΦ(m), w·k1, w·k2, w·k3, w·k4]`, the negative log of the signed probit and its derivatives as
+/// [`Tower4::compose_unary`] takes them, from one evaluation of the tail (`normal_logcdf_derivatives`).
 ///
-/// The tail kernel is evaluated once for all five. `normal_logcdf_derivatives`
-/// owns the cancellation-free left-tail continued fraction and right-tail
-/// log-magnitude recurrence shared by every probit consumer.
-///
-/// `+∞` is the saturated zero tail. At `−∞`, a positive weight has the exact
-/// limit `[+∞, −∞, +w, −0, −0]`; a negative signed contribution reverses the
-/// infinite and zero signs through ordinary scalar multiplication. `NaN`
-/// propagates unless the row is inactive (`weight == 0`).
+/// `+∞` is the saturated zero tail. At `−∞` a positive weight has the exact limit `[+∞, −∞, +w, −0, −0]`,
+/// and a negative one reverses the signs. `NaN` passes through unless `weight == 0`.
 #[inline]
 pub(crate) fn signed_probit_neglog_unary_stack(signed_margin: f64, weight: f64) -> [f64; 5] {
     if weight == 0.0 || signed_margin == f64::INFINITY {
@@ -606,17 +528,10 @@ pub(crate) fn signed_probit_neglog_unary_stack(signed_margin: f64, weight: f64) 
     ]
 }
 
-/// The OBSERVED slope `b = s·g`. Identity in `g`, exactly as in the survival
-/// family — see `survival::marginal_slope::row_math::rigid_observed_slope` for
-/// why the block's former `logslope` name was the thing that was wrong here
-/// and not the map (gam#2764).
-///
-/// One argument is even shorter on this side. The survival lane carries a score
-/// covariance, so "rescale `z`" is a reparameterisation there and the invariance
-/// has to be checked. This kernel is the STANDARD-NORMAL lowering: the
-/// latent-measure gate pins the axis at `N(0,1)` before the kernel ever sees it,
-/// so there is no rescaling to be invariant to, and the only thing a penalty on
-/// `log b` would buy is the loss of the sign.
+/// The OBSERVED slope `b = s·g`, linear in `g` as in the survival family: see
+/// `survival::marginal_slope::row_math::rigid_observed_slope` for why it is no exponential (gam#2764).
+/// Here the latent axis is `N(0,1)`, so there is no scale of `z` to be invariant to, and a penalty on
+/// `log b` would only lose the sign.
 #[inline]
 pub(super) fn rigid_observed_slope(slope: f64, probit_scale: f64) -> f64 {
     probit_scale * slope
@@ -696,14 +611,11 @@ enum MarginalSlopeCovarianceStorage {
     },
 }
 
-/// Immutable, validated covariance geometry for the physical slope vector.
+/// The covariance of the scores, checked when it is made and never again.
 ///
-/// Admission is the single validation boundary. Diagonal covariance entries
-/// remain the sole authority for their quadratic forms. Full covariances cache
-/// an eigensquare-root factor so subsequent quadratic forms are exact sums of
-/// squares; runtime code never repeats an eigendecomposition or applies a
-/// negative-value tolerance. The exact `1ᵀΣ1` shared-slope geometry is cached
-/// at the same boundary.
+/// A diagonal one is its entries. A full one keeps a square root from its eigenvalues, so that every
+/// quadratic form is a sum of squares and needs no tolerance. `1ᵀΣ1`, for a slope that the scores share, is
+/// kept too.
 #[derive(Clone, Debug)]
 pub struct MarginalSlopeCovariance {
     storage: MarginalSlopeCovarianceStorage,
@@ -776,21 +688,12 @@ impl MarginalSlopeCovariance {
             format!("marginal-slope covariance eigendecomposition failed: {error}")
         })?;
         let dimension = covariance.nrows();
-        // A rank-deficient score geometry (collinear scores — a real, expected
-        // input) is PSD with EXACT ZEROS in its spectrum, and a symmetric
-        // eigensolver returns those zeros with either sign: its computed
-        // eigenvalues are exact for `C + E` with `‖E‖₂ ≤ p(k)·ε·‖C‖₂`, so a true
-        // zero lands anywhere in `±p(k)·ε·max|λ̂|`. Deciding definiteness against
-        // an EXACT zero therefore refuses honest collinear scores whenever
-        // roundoff happens to fall on the negative side — a host- and
-        // BLAS-dependent refusal of a valid covariance, not a geometry defect.
-        // Decide against the eigensolver's own band instead, in the
-        // dimension-scaled form `128·k·ε·max|λ̂|`. The coefficient is not the
-        // owner band `gam_linalg::roundoff::symmetric_spectrum_rounding_band`
-        // (`k·ε·max|λ̂|`), which `rank_certified_psd_pseudoinverse` now reads;
-        // it is kept here only because `conditional_score_covariance` floors its
-        // innovation at the same number (#4000). Material
-        // indefiniteness outside the band is still an error.
+        // Collinear scores are an expected input, and their spectrum has EXACT ZEROS. An eigensolver
+        // returns them with either sign, anywhere in `±p(k)·ε·max|λ̂|`; decided against zero, a valid
+        // covariance would be refused depending on the host. So it is decided against a band,
+        // `128·k·ε·max|λ̂|`. That is wider than `gam_linalg::roundoff::symmetric_spectrum_rounding_band`
+        // (`k·ε·max|λ̂|`) only because `conditional_score_covariance` floors its innovation at the same
+        // number (#4000).
         let spectral_magnitude = eigenvalues
             .iter()
             .fold(0.0_f64, |magnitude, &value| magnitude.max(value.abs()));
@@ -802,10 +705,7 @@ impl MarginalSlopeCovariance {
                     "marginal-slope full covariance must be positive semidefinite; eigenvalue {eigen_axis} is {eigenvalue} (admissible eigensolver band -{psd_roundoff:.3e})"
                 ));
             }
-            // Clamp inside the band: a direction whose true eigenvalue is
-            // indistinguishable from zero contributes no spread, and this keeps
-            // the square-root factor real (`sqrt` of a tiny negative is NaN,
-            // which would silently poison every downstream quadratic form).
+            // Inside the band an eigenvalue is zero. The root of a tiny negative one is NaN.
             let scale = eigenvalue.max(0.0).sqrt();
             for axis in 0..dimension {
                 square_root_factor[[eigen_axis, axis]] = scale * eigenvectors[[axis, eigen_axis]];
@@ -1061,8 +961,7 @@ impl SymmetricQuadraticCoefficients for MarginalSlopeCovariance {
                 total
             }
             MarginalSlopeCovarianceStorage::LowRank { factor } => {
-                // Sigma = L L'. Evaluate x' Sigma x as ||L' x||^2 so the
-                // primal runtime scalar remains matrix free and O(KR).
+                // x' Sigma x = ||L' x||^2, in O(KR) and without the matrix.
                 let mut total = 0.0;
                 for rank in 0..factor.ncols() {
                     let mut projection = 0.0;
@@ -1077,32 +976,18 @@ impl SymmetricQuadraticCoefficients for MarginalSlopeCovariance {
     }
 }
 
-// Marginal-slope probit identity.
-//
-// For a row with latent scores z | a ~ N(0, Sigma(a)) and probit index
-//
-//     eta = c(a) q(t, a) + r(a)' z,
-//
-// the preservation target is
-//
-//     E_z[Phi(-eta) | a] = Phi(-q(t, a)).
-//
-// If X = r' z is N(0, v) with v = r' Sigma r, then for independent
-// E ~ N(0, 1),
-//
-//     E[Phi(-(c q + X))]
-//       = P(E <= -c q - X)
-//       = P(E + X <= -c q)
-//       = Phi(-c q / sqrt(1 + v)).
-//
-// Thus the target holds for every q exactly when
-//
-//     c(a) = sqrt(1 + r(a)' Sigma(a) r(a)).
-//
-// `probit_scale` maps the raw slope surface to the observed probit
-// gradient r(a). K=1 with diagonal variance 1 gives the original scalar
-// formula sqrt(1 + r^2); full and low-rank covariances differ only in the
-// shape-specific evaluation of the same quadratic form.
+/// The weighted covariance of the scores, pooled over the rows.
+///
+/// It enters the marginal-slope identity. For `z | a ~ N(0, Σ(a))` and the index
+/// `η = c(a) q(t, a) + r(a)' z`, the target is `E_z[Φ(−η) | a] = Φ(−q(t, a))`. `X = r' z` is `N(0, v)` with
+/// `v = r' Σ r`, so for an independent `E ~ N(0, 1)`
+///
+/// ```text
+///   E[Φ(−(c q + X))] = P(E + X ≤ −c q) = Φ(−c q / √(1 + v)),
+/// ```
+///
+/// and the target holds for every `q` exactly when `c(a) = √(1 + r(a)' Σ(a) r(a))`. `probit_scale` takes
+/// the slope surface to `r(a)`. One score of variance 1 gives `√(1 + r²)`.
 pub fn marginal_slope_covariance_from_scores(
     scores: ArrayView2<'_, f64>,
     weights: &Array1<f64>,
@@ -1156,9 +1041,7 @@ pub fn marginal_slope_covariance_from_scores(
         }
     }
 
-    // Representation is geometry, not a statistical model-selection decision:
-    // only an exactly diagonal matrix may discard its off-diagonal entries.
-    // Every nonzero coupling is retained in the exact dense covariance.
+    // Only an exactly diagonal matrix may drop its other entries.
     let is_diagonal = (0..k).all(|row| ((row + 1)..k).all(|column| cov[[row, column]] == 0.0));
     if is_diagonal {
         MarginalSlopeCovariance::diagonal(cov.diag().to_owned())
@@ -1167,15 +1050,10 @@ pub fn marginal_slope_covariance_from_scores(
     }
 }
 
-/// The empirical-law intercept `a(q, g)`: the root of
-/// `Σᵢ wᵢ Φ(a + s·g·zᵢ) = Φ(q)` at the observed slope `s·g`.
+/// The intercept `a(q, g)` under an empirical law: the root of `Σᵢ wᵢ Φ(a + s·g·zᵢ) = Φ(q)`.
 ///
-/// Since the weights sum to one this is the anchoring equation
-/// `Σᵢ wᵢ Φ(−(a + s·g·zᵢ)) = Φ(−q)`, solved by the anchor's bracketed Halley
-/// iteration on the log of whichever marginal tail is the smaller
-/// ([`crate::latent_anchor::solve_anchor`]). It is read from the marginal
-/// index `q` alone, never from a probability, so every finite `q` has a
-/// certified root however deep into a tail it sits (gam#2978).
+/// [`crate::latent_anchor::solve_anchor`] solves `Σᵢ wᵢ Φ(−(a + s·g·zᵢ)) = Φ(−q)` on the log of the smaller
+/// tail. It reads the index `q` and never a probability, so every finite `q` has a root (gam#2978).
 pub(crate) fn empirical_intercept(
     q: f64,
     slope: f64,
@@ -1241,15 +1119,12 @@ row_program! {
     )
     emit [generic, order2, full];
     leaves {
-        // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
-        // constructor evaluated it at the same `eta` the program composes at.
+        // `[q, q1, q2, q3, q4]`, which the map's constructor evaluated at this `eta`.
         supplied_link => supplied,
         observed_scale => rigid_observed_scale_stack,
         signed_probit => signed_probit_neglog_unary_stack,
     }
-    // The signed margin is the one intermediate a caller must inspect (a NaN or
-    // `-inf` margin is a domain error, not a curvature to erase), so the program
-    // reports the value it composed rather than making the caller recompute it.
+    // Reported, because a caller has to refuse a margin that is NaN or `-inf`.
     witnesses [signed_margin];
     {
         let q = compose(
@@ -1272,43 +1147,23 @@ row_program! {
     }
 }
 
-/// The rigid standard-normal Bernoulli row negative log-likelihood, written
-/// ONCE over the generic [`JetScalar`] interface (#932 scalar cutover).
+/// The negative log-likelihood of a rigid standard-normal row, written ONCE over [`JetScalar`] (#932):
+/// `ℓ = −w·logΦ((2y−1)·η)`, `η = q(η_marg)·√(1+(s·g)²) + (s·g)·z`, in the primaries
+/// `p = [marginal η, slope g]`. The value and every derivative come from this expression:
 ///
-/// Primaries `p = [q_eta = marginal η, g = slope]`. The body is exactly the
-/// production likelihood — `ℓ = −w·logΦ((2y−1)·η)`, `η = q(η_marg)·√(1+(s·g)²)
-/// + (s·g)·z` — composed with ONLY [`JetScalar`] ops, so it re-instantiates at
-/// whatever order / representation a consumer needs:
+/// * [`Order2`](super::super::jet_scalar::Order2) gives `(v, g, H)`
+///   ([`rigid_standard_normal_row_kernel`], the inner Newton path);
+/// * [`OneSeed`](super::super::jet_scalar::OneSeed) the contracted third `Σ_c ℓ_{abc} dir_c`;
+/// * [`TwoSeed`](super::super::jet_scalar::TwoSeed) the contracted fourth `Σ_{cd} ℓ_{abcd} u_c v_d`;
+/// * [`Tower4`] every channel (`rigid_standard_normal_tower`).
 ///
-/// * [`Order2`](super::super::jet_scalar::Order2) → `(v, g, H)`
-///   ([`rigid_standard_normal_row_kernel`], the inner-Newton path);
-/// * [`OneSeed`](super::super::jet_scalar::OneSeed) → contracted third
-///   `Σ_c ℓ_{abc} dir_c` without materialising `t3` (the directional gate);
-/// * [`TwoSeed`](super::super::jet_scalar::TwoSeed) → contracted fourth
-///   `Σ_{cd} ℓ_{abcd} u_c v_d` without materialising `t4`;
-/// * full [`Tower4`] → every uncontracted channel
-///   (`rigid_standard_normal_tower`, feeding the `third_full` / `fourth_full`
-///   caches).
+/// The link's stack `[q, q1, q2, q3, q4]` and [`signed_probit_neglog_unary_stack`] are composed as they
+/// are: their numerical care is written by hand, the combinatorics is the algebra's.
 ///
-/// Every consumer derives from THIS one expression, so the value channel and
-/// every derivative channel cannot desync (the #736 / #948 bug genus).
-///
-/// The marginal index `q(η_marg)` enters by composing the hand-certified link
-/// derivative stack `[q, q1, q2, q3, q4]` onto the η primary (slot 0); the
-/// margin transcendental enters by composing the certified
-/// [`signed_probit_neglog_unary_stack`] onto the assembled signed margin — the
-/// stability discipline of #932 (humans own primitive stability, the algebra
-/// owns combinatorics). A NaN or `-inf` signed margin on an active row is a
-/// domain error and is reported as `Err`. The guard reads the VALUE channel
-/// the program returns anyway: every leaf is total on non-finite input, and
-/// the probit stack carries a `NaN` margin as `NaN` and a `-inf` margin as
-/// its `+inf` limit, so a non-finite row value is exactly a non-finite margin
-/// on a row of nonzero weight. Checking the program's `signed_margin` witness
-/// instead cost one spill and one reload per row: the margin is consumed by
-/// the probit leaf before the call and was kept live across it only for the
-/// guard (measured on the release binary, and the whole 2% by which the
-/// shipped kernel lost to the hand schedule). A row of zero weight is inactive
-/// and its margin is not inspected, which is the leaf's own rule.
+/// A margin that is NaN or `-inf` on a row of nonzero weight is an error. The probit stack carries the
+/// first as `NaN` and the second as `+inf`, so the guard reads the row's VALUE. Reading the program's
+/// `signed_margin` instead kept it live across the probit call, which cost a spill and a reload per row
+/// and all of the 2% by which the kernel lost to the hand-written one.
 #[inline]
 pub(crate) fn rigid_standard_normal_row_nll_generic<S: gam_math::jet_scalar::JetScalar<2>>(
     p: &[S; 2],
@@ -1332,9 +1187,7 @@ pub(crate) fn rigid_standard_normal_row_nll_generic<S: gam_math::jet_scalar::Jet
         outcome_sign,
         w,
     );
-    // A finite value is a margin in the domain (finite or `+inf`, the certain
-    // outcome); `NaN` or `+inf` here is a `NaN` or `-inf` margin on an active
-    // row, one compare on a value that is live regardless.
+    // Finite for every margin in the domain, `+inf` among them.
     if !nll.value().is_finite() {
         return Err(non_finite_signed_margin(
             marginal,
@@ -1355,18 +1208,12 @@ fn g_value<S: gam_math::jet_scalar::JetScalar<2>>(p: &[S; 2]) -> f64 {
     p[1].value()
 }
 
-/// The shipped value/gradient/Hessian kernel for one rigid standard-normal row.
+/// Value, gradient and Hessian of one rigid standard-normal row.
 ///
-/// `#[inline(always)]`: this is a per-row kernel whose whole body is the
-/// generated straight-line program plus one compare, and it is called from the
-/// per-row loops of every consumer. Left to the heuristics, the `Result`
-/// return and the error path made it an out-of-line call — measured on the
-/// release binary as a `call`, a discriminant test and a copy of all seven
-/// channels through the stack per row, while the hand kernel it is raced
-/// against inlined completely; that call boundary, not the arithmetic, was the
-/// 6% by which production lost (`median_ratio = 0.937`, unanimous over
-/// fifteen paired repetitions). The error constructor is out of line and cold
-/// for the same reason: the hot path must be small enough to inline.
+/// `#[inline(always)]`: the body is straight-line code and one compare, called in the row loops. The
+/// compiler left it out of line for its `Result` and its error path, and copied seven channels through the
+/// stack per row; that was the 6% by which it lost to the hand-written kernel (`median_ratio = 0.937`,
+/// fifteen paired repetitions). The error is made out of line for the same reason.
 #[inline(always)]
 pub(super) fn rigid_standard_normal_row_kernel(
     marginal: BernoulliMarginalLinkMap,
@@ -1390,9 +1237,7 @@ pub(super) fn rigid_standard_normal_row_kernel(
         outcome_sign,
         w,
     );
-    // A finite value is a margin in the domain; see the generic kernel. The
-    // witness is not read here: reading it after the probit call kept the
-    // margin live across the call, one spill and one reload per row.
+    // The value and not the witness: see the generic kernel.
     if !value.is_finite() {
         return Err(non_finite_signed_margin(marginal, g, z, y, w, probit_scale));
     }
@@ -1417,40 +1262,17 @@ fn non_finite_signed_margin(
     )
 }
 
-/// Mixed `(primary, z)` second derivative of the rigid standard-normal row
-/// LOG-LIKELIHOOD score: the per-row 2-vector
-/// `[∂²(log L)/∂q∂z, ∂²(log L)/∂g∂z]` in the primary coordinates `(q = marginal η,
-/// g = slope)`, evaluated at this row's converged `(q, g)` and calibrated
-/// latent score `z = ζ`.
+/// `[∂²(log L)/∂q∂z, ∂²(log L)/∂g∂z]` of a rigid standard-normal row, in the primaries `q` (marginal η) and
+/// `g` (slope), at the calibrated score `z = ζ`: the row's part in the Murphy–Topel correction (#1028).
+/// The caller contracts it with the rows of the designs, `s_i = ∂score_β,i/∂ζ_i = J_iᵀ·(this)`.
 ///
-/// SIGN CONVENTION (#1131). This returns the mixed partial of the
-/// LOG-LIKELIHOOD score `score_β,i = ∂(log L_i)/∂β`, NOT of the negative
-/// log-likelihood `ℓ = −log L`. Concretely the row jet evaluates the NLL
-/// `ℓ = −w·log Φ(sign·η)` and we NEGATE its mixed `(primary, z)` Hessian entries,
-/// so the returned 2-vector is `+∂²(log L_i)/∂(q,g)∂ζ_i = −∂²ℓ_i/∂(q,g)∂ζ_i`.
-/// This is the convention under which the Murphy–Topel chain
-/// `G = Σ_i s_i·(∂ζ_i/∂θ₁)` with `s_i = ∂score_β,i/∂ζ_i` and `Vb = H_β⁻¹`
-/// (the NLL-Hessian inverse) gives the SIGNED sensitivity with the right sign:
-/// the implicit-function theorem on the stationarity `∂(log L)/∂β = 0` yields
-/// `∂β̂/∂θ₁ = −(∂²log L/∂β²)⁻¹·∂²(log L)/∂β∂θ₁ = +H_β⁻¹·G = +Vb·G`. (Had we
-/// returned the NLL mixed partial instead, `Vb·G` would equal `−∂β̂/∂θ₁` — a
-/// benign sign flip for the PSD quadratic SE `(Vb·G)V₁(Vb·G)ᵀ`, but wrong for
-/// any signed consumer of the sensitivity.)
+/// SIGN (#1131). This is the mixed derivative of the LOG-LIKELIHOOD and not of `ℓ = −log L`, which the row
+/// program evaluates. Then `G = Σ_i s_i·(∂ζ_i/∂θ₁)` and `Vb = H_β⁻¹` give
+/// `∂β̂/∂θ₁ = −(∂²log L/∂β²)⁻¹·∂²(log L)/∂β∂θ₁ = +Vb·G`. The standard error `(Vb·G)V₁(Vb·G)ᵀ` does not see
+/// the sign; whoever reads the sensitivity itself does.
 ///
-/// This is the #1028 Murphy–Topel generated-regressor channel: `score_β,i =
-/// ∂(log L_i)/∂β = J_iᵀ·(∂(log L_i)/∂(q,g))`, so the per-row slope-score
-/// sensitivity to the calibrated score is
-/// `s_i = ∂score_β,i/∂ζ_i = J_iᵀ·(∂²(log L_i)/∂(q,g)∂ζ_i)`, and the primary
-/// 2-vector returned here is exactly `∂²(log L_i)/∂(q,g)∂ζ_i`. The block-level
-/// contraction `J_iᵀ` (marginal+slope design rows) is applied by the caller.
-///
-/// It is computed by seeding `z` as a THIRD jet variable (index 2) in the SAME
-/// order-≤2 jet algebra the value/gradient/Hessian path uses, `Order2<3>`. The
-/// rigid standard-normal observed index is `η = q·c(g) + g·(s·z)` with
-/// `c(g) = √(1 + (s·g)²)`, `s = probit_scale`, and `ℓ = −w·log Φ(sign·η)`. The
-/// converged-frame mixed partials of the NLL are the off-diagonal Hessian
-/// entries `tower.h[q][z]` and `tower.h[g][z]`, read off in one composition and
-/// NEGATED to the log-likelihood-score convention.
+/// `z` is a THIRD variable of the jet that gives value, gradient and Hessian, in
+/// `η = q·c(g) + g·(s·z)`, `c(g) = √(1 + (s·g)²)`, and the two entries are read off its Hessian.
 #[inline]
 pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
     marginal: BernoulliMarginalLinkMap,
@@ -1460,10 +1282,8 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
     w: f64,
     probit_scale: f64,
 ) -> Result<[f64; 2], String> {
-    // Three jet axes: q = marginal η (0), g = slope (1), z = latent score (2).
-    //
-    // Only `h[0][2]` and `h[1][2]` are read, so second order is enough, and the marginal
-    // link's third and fourth derivatives don't enter.
+    // The axes are q (0), g (1) and z (2). Only `h[0][2]` and `h[1][2]` are read, so second order is enough
+    // and the marginal link's third and fourth derivatives don't enter.
     use gam_math::jet_scalar::{JetField, JetScalar, Order2};
     let mut q = Order2::<3>::constant(marginal.q);
     q.g[0] = marginal.q1;
@@ -1472,12 +1292,8 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
     let z_var = Order2::<3>::variable(z, 2);
     let observed_slope = slope * probit_scale;
     let c = (observed_slope * observed_slope + 1.0).sqrt();
-    // η = q·c + g·(s·z): z enters linearly through the slope×z product, so the
-    // mixed (q,z)/(g,z) curvature is carried entirely by the unary NLL chain and
-    // the η-bilinear, exactly as in the Tower4<2> production path.
     let eta = q * c + slope * (z_var * probit_scale);
     let signed = eta * (2.0 * y - 1.0);
-    // ONE transcendental per row (see `rigid_standard_normal_tower`).
     if !(signed.v.is_finite() || signed.v == f64::INFINITY) {
         return Err(format!(
             "rigid probit mixed-z sensitivity: non-finite signed margin {} at q={}, g={g}, z={z}, y={y}",
@@ -1492,12 +1308,7 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
         ));
     }
     let tower = signed.compose_unary(stack);
-    // #1131: `tower` is the NLL `ℓ = −w·log Φ`, so `tower.h[·][z]` is the mixed
-    // partial of the NLL. Negate to the LOG-LIKELIHOOD-score convention
-    // `s = ∂²(log L)/∂(primary)∂z = −∂²ℓ/∂(primary)∂z`, under which the
-    // downstream Murphy–Topel chain `Vb·G = +∂β̂/∂θ₁` carries the correct sign
-    // (see the function doc). The SE is the PSD quadratic `(Vb·G)V₁(Vb·G)ᵀ` and
-    // is invariant to this sign, so the reported standard errors are unchanged.
+    // From the negative log-likelihood to the log-likelihood (#1131, see above).
     let s_q = -tower.h[0][2];
     let s_g = -tower.h[1][2];
     if !(s_q.is_finite() && s_g.is_finite()) {
@@ -1509,29 +1320,18 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
     Ok([s_q, s_g])
 }
 
-/// Assemble the #1028 Murphy–Topel slope-score sensitivity matrix
-/// `score_zeta_sensitivity` (`n × p_β`, row `i` = `s_i = ∂score_β,i/∂ζ_i`) for
-/// the rigid standard-normal BMS kernel — the kernel the conditional
-/// location-scale gate ALWAYS selects (`LatentMeasureKind::StandardNormal`).
-///
-/// where `s_i = ∂score_β,i/∂ζ_i` is the LOG-LIKELIHOOD-score sensitivity (see
-/// the sign convention in [`rigid_standard_normal_mixed_z_sensitivity`], #1131).
-/// For each row `i` the primary 2-vector `∂²(log L_i)/∂(q,g)∂ζ_i` is read off the
-/// z-augmented row jet ([`rigid_standard_normal_mixed_z_sensitivity`]) at the
-/// converged marginal index `q_i` (`marginal_eta[i]`) and slope `g_i`
-/// (`slope_eta[i]`) and calibrated score `ζ_i` (`z[i]`), then contracted through
-/// the block Jacobian `J_iᵀ` (the same marginal+slope design-row scatter the
-/// row kernel exposes via `jacobian_transpose_action`):
+/// `S` (`n × p_β`) with the rows `s_i = ∂score_β,i/∂ζ_i` of the rigid standard-normal kernel, for the
+/// Murphy–Topel correction (#1028):
 ///
 /// ```text
 ///   s_i[marginal_range]  = (∂²(log L_i)/∂q∂ζ_i) · marginal_design.row(i)
-///   s_i[slope_range]  = (∂²(log L_i)/∂g∂ζ_i) · slope_design.row(i)
+///   s_i[slope_range]     = (∂²(log L_i)/∂g∂ζ_i) · slope_design.row(i)
 /// ```
 ///
-/// `slope_design` MUST be the reduced-basis design `G·T` actually fitted and
-/// `p_beta` MUST equal `p_marginal + r`. Flex models use the separate exact
-/// cubic-jet channel that includes score_warp/link_dev coordinates; this rigid
-/// helper never accepts or zero-pads a wider covariance frame (#2303).
+/// with the row's pair from [`rigid_standard_normal_mixed_z_sensitivity`], which also sets the sign.
+///
+/// `slope_design` MUST be the reduced design `G·T` that was fitted, and `p_beta` MUST be `p_marginal + r`.
+/// A flexible model has further coordinates and its own channel (#2303).
 pub(super) fn rigid_standard_normal_score_zeta_sensitivity(
     base_link: &InverseLink,
     marginal_eta: &Array1<f64>,
@@ -1581,8 +1381,6 @@ pub(super) fn rigid_standard_normal_score_zeta_sensitivity(
             weights[i],
             probit_scale,
         )?;
-        // J_iᵀ scatter into the reduced-frame coordinates: marginal block first,
-        // then the reduced slope block.
         if s_q != 0.0 {
             let m_row = marginal_design.row(i);
             for (j, &mij) in m_row.iter().enumerate() {
@@ -1599,11 +1397,7 @@ pub(super) fn rigid_standard_normal_score_zeta_sensitivity(
     Ok(s)
 }
 
-/// Full symmetric third-order tensor emitted from the canonical row program.
-///
-/// The compiler evaluates only the four distinct two-primary components and
-/// expands symmetry in the return value; no dense tower or directional replay
-/// is present in production.
+/// The full symmetric third derivatives of the row program, from its four distinct components.
 #[inline]
 pub(super) fn rigid_standard_normal_third_full(
     marginal: BernoulliMarginalLinkMap,
@@ -1616,9 +1410,7 @@ pub(super) fn rigid_standard_normal_third_full(
     let outcome_sign = 2.0 * y - 1.0;
     let signed_margin =
         outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    // The domain is `signed_margin > -inf` (finite or `+inf`; `+inf` is the
-    // certain outcome, `-inf` and NaN are not a margin), one compare that is
-    // false for NaN because comparisons with NaN are.
+    // True for `+inf`, the certain outcome; false for `-inf` and for NaN.
     if !(signed_margin > f64::NEG_INFINITY) {
         return Err(format!(
             "non-finite signed margin in rigid probit row NLL: {signed_margin}"
@@ -1639,10 +1431,7 @@ pub(super) fn rigid_standard_normal_third_full(
     ))
 }
 
-/// Contract a symmetric 3-tensor on its third index with a primary-space
-/// direction `d = (d_eta, d_g)`, producing the symmetric 2×2 contracted
-/// matrix the outer-derivative pipeline consumes:
-///   `M[a][b] = Σ_c T[a][b][c] · d[c]`.
+/// `M[a][b] = Σ_c T[a][b][c] · d[c]` of a symmetric tensor, `d = (d_eta, d_g)`.
 #[inline]
 pub(super) fn contract_third_full(t: &[[[f64; 2]; 2]; 2], d_eta: f64, d_g: f64) -> [[f64; 2]; 2] {
     [
@@ -1657,10 +1446,7 @@ pub(super) fn contract_third_full(t: &[[[f64; 2]; 2]; 2], d_eta: f64, d_g: f64) 
     ]
 }
 
-/// Full symmetric fourth-order tensor emitted from the canonical row program.
-///
-/// Only the five distinct two-primary components are evaluated; the generated
-/// return reconstructs tensor symmetry without a dense `Tower4` in production.
+/// The full symmetric fourth derivatives of the row program, from its five distinct components.
 #[inline]
 pub(super) fn rigid_standard_normal_fourth_full(
     marginal: BernoulliMarginalLinkMap,
@@ -1670,15 +1456,10 @@ pub(super) fn rigid_standard_normal_fourth_full(
     w: f64,
     probit_scale: f64,
 ) -> Result<[[[[f64; 2]; 2]; 2]; 2], String> {
-    // The generated schedule evaluates the five distinct symmetric components
-    // directly from the one row expression. The Tower4 path remains an
-    // independent exact oracle in tests, not a production lowering.
     let outcome_sign = 2.0 * y - 1.0;
     let signed_margin =
         outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    // The domain is `signed_margin > -inf` (finite or `+inf`; `+inf` is the
-    // certain outcome, `-inf` and NaN are not a margin), one compare that is
-    // false for NaN because comparisons with NaN are.
+    // True for `+inf`, the certain outcome; false for `-inf` and for NaN.
     if !(signed_margin > f64::NEG_INFINITY) {
         return Err(format!(
             "non-finite signed margin in rigid probit row NLL: {signed_margin}"
@@ -1699,10 +1480,7 @@ pub(super) fn rigid_standard_normal_fourth_full(
     ))
 }
 
-/// Contract a symmetric 4-tensor on its last two indices with two
-/// primary-space directions `u = (u_eta, u_g)` and `v = (v_eta, v_g)`,
-/// producing the symmetric 2×2 matrix the outer-Hessian pipeline expects:
-///   `M[a][b] = Σ_{c,d} T[a][b][c][d] · u[c] · v[d]`.
+/// `M[a][b] = Σ_{c,d} T[a][b][c][d] · u[c] · v[d]` of a symmetric tensor.
 #[inline]
 pub(super) fn contract_fourth_full(
     t: &[[[[f64; 2]; 2]; 2]; 2],
@@ -1726,8 +1504,7 @@ pub(super) fn contract_fourth_full(
 }
 
 pub(crate) fn unary_derivatives_sqrt(x: f64) -> [f64; 5] {
-    // One reciprocal: with `s = √x`, `1/x = r²` for `r = 1/s`, so every
-    // derivative is a power of `r` times a constant.
+    // One reciprocal `r = 1/√x`; every derivative is a power of it times a constant.
     let s = x.sqrt();
     let r = 1.0 / s;
     let r2 = r * r;
@@ -1736,23 +1513,16 @@ pub(crate) fn unary_derivatives_sqrt(x: f64) -> [f64; 5] {
     let r7 = r5 * r2;
     [s, 0.5 * r, -0.25 * r3, 0.375 * r5, -0.9375 * r7]
 }
-/// Derivatives of `x^(-1/2)` through 4th order.
+/// `x^(-1/2)` and its derivatives through the 4th.
 ///
-/// The marginalization-preserving correction `c = √(1 + s²·V)` and its
-/// reciprocal both appear in the survival marginal-slope row program: `c`
-/// rescales the location index so the *marginal* survival curve is invariant to
-/// the slope, and `1/c` appears in `dc/dt = s²·(dV/dt)/(2c)` once the slope is
-/// allowed to move along the follow-up axis (gam#2765, gam#2767). Declaring it
-/// as its own leaf keeps the row program division-free, which is what the
-/// `row_program!` SSA vocabulary supports.
+/// `c = √(1 + s²·V)` rescales the location index of the survival marginal slope so that the *marginal*
+/// curve does not depend on the slope. `1/c` enters `dc/dt = s²·(dV/dt)/(2c)` when the slope moves along
+/// follow-up (gam#2765, gam#2767). A leaf of its own, because `row_program!` has no division.
 ///
-/// The argument is `1 + s²·V ≥ 1` on every reachable path (`V = gᵀΣg ≥ 0` by
-/// the covariance admission check), so no floor is applied: a corrupted argument
-/// surfaces as a non-finite derivative, which the row program's finiteness
-/// checks refuse with provenance instead of receiving a fabricated finite value.
+/// The argument is `1 + s²·V ≥ 1`, so there is no floor: a corrupted one gives a derivative that is not
+/// finite, which the row program refuses.
 pub(crate) fn unary_derivatives_inverse_sqrt(x: f64) -> [f64; 5] {
-    // One reciprocal: `1/x = r²` for `r = 1/√x`, so the stack is odd powers
-    // of `r` (the previous body divided five times).
+    // One reciprocal `r = 1/√x`; the stack is its odd powers.
     let s = x.sqrt();
     let r = 1.0 / s;
     let r2 = r * r;
@@ -1764,33 +1534,16 @@ pub(crate) fn unary_derivatives_inverse_sqrt(x: f64) -> [f64; 5] {
 }
 
 pub(crate) fn unary_derivatives_neglog_phi(x: f64, weight: f64) -> [f64; 5] {
-    // Single source of truth for the signed-probit value+derivative stack:
-    // one Mills-ratio transcendental feeds both logΦ and k1..k4 (the prior
-    // body evaluated `signed_probit_logcdf_and_mills_ratio` twice). The
-    // ±∞/NaN/zero-weight boundary limits are handled identically inside.
     signed_probit_neglog_unary_stack(x, weight)
 }
 
-/// Derivatives of `log(x)` through 4th order.
+/// `log(x)` and its derivatives through the 4th, for `x > 0`.
 ///
-/// # Contract
-///
-/// `x` must be strictly positive. `log` and its derivatives are undefined at
-/// and below the boundary, so this function does NOT clamp: a previous version
-/// silently replaced `x` by `x.max(1e-300)`, which fabricated enormous finite
-/// derivatives (`1/1e-300` etc.) that are the derivatives of neither `log(x)`
-/// nor `log(max(x, floor))`. Such a non-positive argument signals an upstream
-/// domain failure (e.g. a monotonicity violation) that must surface, not be
-/// masked. Every caller guarantees `x > 0` before invoking this:
-/// the survival marginal-slope kernels evaluate `log` of the transformed time
-/// derivative `q'(t)·√(1+b²)` only after passing `survival_derivative_guard`
-/// (`q'(t) >= derivative_guard > 0`, `√(1+b²) > 0`). A non-positive `x`
-/// therefore never reaches here on any supported path; were one to, the
-/// function returns the honest IEEE result (`-inf`/`NaN`) — identical in debug
-/// and release — rather than a finite fabrication.
+/// No clamp: `x.max(1e-300)` would return the derivatives of no function, and hide a failure of the caller.
+/// The survival kernels take the log of `q'(t)·√(1+b²)` only after `survival_derivative_guard`. For any
+/// other `x` the result is `-inf` or `NaN`.
 pub(crate) fn unary_derivatives_log(x: f64) -> [f64; 5] {
-    // One reciprocal, then powers: the form the hand time-derivative chain
-    // always used (four divisions before #932's release measurement).
+    // One reciprocal, then its powers.
     let inv = 1.0 / x;
     let inv2 = inv * inv;
     [x.ln(), inv, -inv2, 2.0 * inv2 * inv, -6.0 * inv2 * inv2]
