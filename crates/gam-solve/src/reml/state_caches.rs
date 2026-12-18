@@ -767,6 +767,7 @@ impl BlockAxisTruncation for BoundedDomainAxis<'_> {
 #[cfg(test)]
 mod block_target_tests {
     use super::*;
+    use gam_problem::{LikelihoodSpec, StandardLink};
     use ndarray::{Array2, Axis, array, concatenate};
 
     fn target(

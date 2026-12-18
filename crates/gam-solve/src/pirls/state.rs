@@ -220,17 +220,6 @@ pub enum PirlsStatus {
 }
 
 impl PirlsStatus {
-    /// Whether the inner loop concluded without producing a usable mode.
-    /// Both the iteration-cap and LM-exhausted exits should be treated the
-    /// same by callers that just want to know "did we get a valid solution?".
-    #[inline]
-    pub(crate) const fn is_failed_max_iterations(self) -> bool {
-        matches!(
-            self,
-            PirlsStatus::MaxIterationsReached | PirlsStatus::LmStepSearchExhausted
-        )
-    }
-
     /// Short human-readable label for reports and diagnostics. Stable text
     /// (not the `Debug` rendering) so report output does not silently change if
     /// the variant identifiers are ever renamed.

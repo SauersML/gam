@@ -1303,6 +1303,7 @@ pub(crate) fn positive_penalty_rank_and_logdet(eigenvalues: &[f64]) -> (usize, f
 mod tests {
     use super::*;
     use faer::Side;
+    use gam_problem::{LikelihoodSpec, StandardLink};
     use ndarray::array;
 
     #[test]

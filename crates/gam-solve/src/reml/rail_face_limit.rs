@@ -369,6 +369,7 @@ impl RemlState<'_> {
 mod rail_face_limit_tests {
     use super::*;
     use crate::rho_optimizer::OuterEvalOrder;
+    use gam_problem::{LikelihoodSpec, StandardLink};
     use crate::rho_optimizer::rail_face::{
         FaceCoordinateKind, RailFaceLimit, RailFaceProof, RailFaceVerdict, certify_rail_face,
     };

@@ -18,7 +18,7 @@
 //! quantiles of the rule's own `D`-dimensional nodes would not do: the 2.5% level lies between two
 //! nodes 0.9 standard deviations apart.
 
-use super::{QuadratureContext, SQRT_2, cholesky_static, for_each_tensor_node, lower_times};
+use super::{QuadratureContext, cholesky_static, for_each_tensor_node, lower_times};
 use gam_linalg::roundoff::accumulation_band;
 use gam_math::probability::{normal_cdf, normal_pdf};
 
@@ -343,6 +343,7 @@ where
 mod tests {
     use super::*;
     use gam_math::probability::standard_normal_quantile;
+    use std::f64::consts::SQRT_2;
 
     const LEVEL: f64 = 0.95;
 
