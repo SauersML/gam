@@ -126,6 +126,18 @@ fn fit_term_collection_on_realized_design(
         .compose_offset(offset, "term-collection fit")
         .map_err(EstimationError::BasisError)?;
     let offset = effective_offset.view();
+    let carried_start = options
+        .start_log_strengths
+        .as_ref()
+        .filter(|start| start.len() == design.penaltyinfo.len())
+        .map(|start| {
+            start
+                .iter()
+                .zip(&design.penaltyinfo)
+                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
+                .collect::<Vec<_>>()
+        });
+    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     if spec.has_bounded_linear_terms() {
         return fit_bounded_term_collection_with_design(
             y,
@@ -139,18 +151,6 @@ fn fit_term_collection_on_realized_design(
         );
     }
     let base_fit_opts = adaptive_fit_options_base(options, design);
-    let carried_start = options
-        .start_log_strengths
-        .as_ref()
-        .filter(|start| start.len() == design.penaltyinfo.len())
-        .map(|start| {
-            start
-                .iter()
-                .zip(&design.penaltyinfo)
-                .map(|(strength, block)| strength + block.penalty.normalization_scale.ln())
-                .collect::<Vec<_>>()
-        });
-    let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
     let fitted = FittedTermCollection {
         fit: fit_gamwith_heuristic_log_lambdas(
             design.design.clone(),
@@ -2741,8 +2741,10 @@ fn fit_bounded_term_collection_with_design(
         initial_beta[term.col_idx] = 0.0;
     }
 
+    // A start that is not finite is not known, and the search places it as in a first fit.
+    let placed = |&start: &f64| if start.is_finite() { start } else { 0.0 };
     let initial_log_lambdas = heuristic_log_lambdas
-        .map(|vals| Array1::from_vec(vals.to_vec()))
+        .map(|starts| starts.iter().map(placed).collect())
         .unwrap_or_else(|| Array1::zeros(fit_penalties.len()));
     if initial_log_lambdas.len() != fit_penalties.len() {
         crate::bail_invalid_estim!(
