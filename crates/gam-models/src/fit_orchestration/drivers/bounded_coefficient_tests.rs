@@ -408,36 +408,37 @@ mod bounded_coefficient_tests {
         }
     }
 
-    /// A penalty that shrinks its block away leaves no degree of freedom in it, only those of the
-    /// straight line that it doesn't hold, and the number keeps its digits at every strength.
+    /// `z` separates the yes/no rows, which arms the Jeffreys prior. A limit on its coefficient that
+    /// is far out of reach says nothing, so with it and without it the fit has the same curvature,
+    /// that of the prior included.
     #[test]
-    fn exact_bounded_edf_keeps_its_digits_under_a_strong_penalty() {
-        let bend = Array2::from_shape_fn((12, 14), |(row, col)| match col.checked_sub(row) {
-            Some(0 | 2) => 1.0,
-            Some(1) => -2.0,
-            _ => 0.0,
+    fn a_limit_out_of_reach_changes_nothing_in_a_separated_bounded_fit() {
+        let n = 40;
+        let data = Array2::from_shape_fn((n, 2), |(i, j)| {
+            if j == 0 { noise(i) } else { 2.0 * (i as f64 + 0.5) / n as f64 - 1.0 }
         });
-        let rows = Array2::from_shape_fn((60, 14), |(row, col)| {
-            (0.21 * ((row + 1) * (col + 1)) as f64).sin()
+        let y = Array1::from_shape_fn(n, |i| if 2 * i < n { 0.0 } else { 1.0 });
+        let [free, limited] = [None, Some(-1.0e4)].map(|coefficient_min| {
+            let z = LinearTermSpec { coefficient_min, ..linear("z", 1) };
+            let fit = fit_term_collection_forspec(
+                data.view(),
+                y.view(),
+                Array1::ones(n).view(),
+                Array1::zeros(n).view(),
+                &model(vec![slope(between(-1.0, 1.0, HUMP)), z], vec![]),
+                LikelihoodSpec::binomial_probit(),
+                &FitOptions { compute_inference: true, ..FitOptions::default() },
+            )
+            .expect("a separated bounded fit")
+            .fit;
+            assert!(fit.artifacts.jeffreys_arming_evidence.is_some(), "the prior was not armed");
+            let covariance = fit.beta_covariance().expect("a covariance");
+            let mut numbers = covariance.diag().to_vec();
+            numbers.push(fit.edf_total().expect("degrees of freedom"));
+            numbers
         });
-        let penalty = bend.t().dot(&bend);
-        for lambda in [1e6, 1e8, 1e10, 1e12] {
-            let mut precision = rows.t().dot(&rows) + &penalty * lambda;
-            gam_linalg::matrix::symmetrize_in_place(&mut precision);
-            let penalties = [BlockwisePenalty::new(0..14, penalty.clone())];
-            let edf = exact_bounded_edf(&penalties, &[lambda], &precision)
-                .expect("a positive definite precision has an EDF");
-            let curve = edf.edf_by_block[0];
-            assert!((0.0..1e5 / lambda + 1e-9).contains(&curve), "{lambda:e}: {curve:e}");
-            assert!((edf.edf_total - 2.0 - curve).abs() < 1e-9, "{lambda:e}: {}", edf.edf_total);
+        for (a, b) in free.iter().zip(&limited) {
+            assert!((a - b).abs() < 1e-4 * a.abs(), "without {free:?}, with it {limited:?}");
         }
-        // One coefficient, half of whose precision is the penalty's.
-        let half = exact_bounded_edf(
-            &[BlockwisePenalty::new(0..1, Array2::eye(1))],
-            &[0.25],
-            &array![[0.5]],
-        )
-        .expect("an EDF");
-        assert!((half.edf_total - 0.5).abs() < 1e-12, "{}", half.edf_total);
     }
 }

@@ -46,6 +46,11 @@ impl PenaltySpending {
     /// Penalty `k` spends `λ_k·tr(H⁻¹S_k)`. With `free`, orthonormal columns `Z` for the directions
     /// that bounds leave free, `Z(ZᵀHZ)⁻¹Zᵀ` takes the place of `H⁻¹`. The spending of the penalty
     /// `split` is also given on each coefficient, as the diagonal of that trace.
+    ///
+    /// The trace is `λ_k·Σ_c r_cᵀH⁻¹r_c` over the rows of the root, each solved for. A finished
+    /// inverse can't give it: beside `1/λ_k` it has the large eigenvalues of the directions no
+    /// penalty holds, rounds on their scale, and `λ_k` multiplies that. A block of rank 12 spent
+    /// `12 + 2.6e-6` that way.
     pub fn of(
         penalized_hessian: &Array2<f64>,
         free: Option<&Array2<f64>>,
@@ -186,6 +191,31 @@ mod tests {
         assert!((edf.penalty_block_trace[0] - trace).abs() < 1e-9, "{:?}", edf.penalty_block_trace);
         assert!((edf.edf_by_block[0] - (2.0 - trace)).abs() < 1e-9, "{:?}", edf.edf_by_block);
         assert!((edf.edf_total - (3.0 - trace)).abs() < 1e-9, "{}", edf.edf_total);
+    }
+
+    /// A penalty that shrinks its block away leaves no degree of freedom in it, only those of the
+    /// straight line that it doesn't hold, and the number keeps its digits at every strength.
+    #[test]
+    fn a_strong_penalty_spends_its_rank_to_the_last_digits() {
+        let bend = Array2::from_shape_fn((12, 14), |(row, col)| match col.checked_sub(row) {
+            Some(0 | 2) => 1.0,
+            Some(1) => -2.0,
+            _ => 0.0,
+        });
+        let rows = Array2::from_shape_fn((60, 14), |(row, col)| {
+            (0.21 * ((row + 1) * (col + 1)) as f64).sin()
+        });
+        let shape = bend.t().dot(&bend);
+        for strength in [1e6, 1e8, 1e10, 1e12] {
+            let hessian = rows.t().dot(&rows) + &shape * strength;
+            let penalty = ChargedPenalty::new(0, strength, shape.clone()).expect("a root");
+            let edf = PenaltySpending::of(&hessian, None, &[penalty], None)
+                .expect("the Hessian is regular")
+                .accounts;
+            let curve = edf.edf_by_block[0];
+            assert!((0.0..1e5 / strength + 1e-9).contains(&curve), "{strength:e}: {curve:e}");
+            assert!((edf.edf_total - 2.0 - curve).abs() < 1e-9, "{strength:e}: {edf:?}");
+        }
     }
 
     /// `H ⪰ λS` is what bounds a trace by the penalty's rank (#2901). `λS = 4I` is not below `H = ±I`,
