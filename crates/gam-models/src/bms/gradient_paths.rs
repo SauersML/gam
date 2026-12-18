@@ -557,67 +557,32 @@ pub(super) fn rigid_pooled_probit_pilot_eta(
     Ok(out)
 }
 
-#[inline]
-pub(crate) fn signed_probit_neglog_derivatives_up_to_fourth_numeric(
-    signed_margin: f64,
-    weight: f64,
-) -> (f64, f64, f64, f64) {
-    if weight == 0.0 || signed_margin == f64::INFINITY {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-    if signed_margin.is_nan() {
-        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
-    }
-    let d = normal_logcdf_derivatives(signed_margin);
-    (
-        -weight * d[1],
-        -weight * d[2],
-        -weight * d[3],
-        -weight * d[4],
-    )
-}
-
-/// Exact probit derivative helper used by analytic jet code paths.
+/// The four derivatives of [`signed_probit_neglog_unary_stack`], for callers that must refuse a
+/// margin outside the domain.
 ///
-/// `+inf` is the saturated zero tail and is allowed. `-inf` and `NaN` are
-/// rejected instead of being silently collapsed, so exact callers fail fast
-/// rather than erasing curvature or domain errors. Numeric boundary behavior
-/// that needs to preserve `-inf` / `NaN` values lives in
-/// `signed_probit_neglog_derivatives_up_to_fourth_numeric`.
+/// `+inf` is the saturated zero tail and is allowed. `-inf` and `NaN` on a row of nonzero weight are
+/// refused, where the stack carries them on: a caller without a check of its own would erase
+/// curvature or a domain error.
 pub(crate) fn signed_probit_neglog_derivatives_up_to_fourth(
     signed_margin: f64,
     weight: f64,
 ) -> Result<(f64, f64, f64, f64), String> {
-    if weight == 0.0 || signed_margin == f64::INFINITY {
-        return Ok((0.0, 0.0, 0.0, 0.0));
-    }
-    if !signed_margin.is_finite() {
+    if weight != 0.0 && !(signed_margin.is_finite() || signed_margin == f64::INFINITY) {
         return Err(format!(
             "non-finite signed margin in exact probit derivative helper: {signed_margin}"
         ));
     }
-    Ok(signed_probit_neglog_derivatives_up_to_fourth_numeric(
-        signed_margin,
-        weight,
-    ))
+    let [_, k1, k2, k3, k4] = signed_probit_neglog_unary_stack(signed_margin, weight);
+    Ok((k1, k2, k3, k4))
 }
 
 /// Fused exact value+derivative stack for the signed-probit negative-log
 /// kernel: returns `[-w·logΦ(m), w·k1, w·k2, w·k3, w·k4]` in the `[f64; 5]`
 /// shape [`Tower4::compose_unary`] consumes.
 ///
-/// This is the single-source replacement for the two-call pattern
-///
-/// ```text
-/// let (logcdf, _) = signed_probit_logcdf_and_mills_ratio(m);
-/// let (k1, k2, k3, k4) = signed_probit_neglog_derivatives_up_to_fourth(m, w)?;
-/// // → [-w*logcdf, k1, k2, k3, k4]
-/// ```
-///
-/// which evaluated the tail kernel twice on the same `m`. The centralized
-/// derivative stack evaluates it once and owns the cancellation-free left-tail
-/// continued fraction and right-tail log-magnitude recurrence shared by every
-/// probit consumer.
+/// The tail kernel is evaluated once for all five. `normal_logcdf_derivatives`
+/// owns the cancellation-free left-tail continued fraction and right-tail
+/// log-magnitude recurrence shared by every probit consumer.
 ///
 /// `+∞` is the saturated zero tail. At `−∞`, a positive weight has the exact
 /// limit `[+∞, −∞, +w, −0, −0]`; a negative signed contribution reverses the
