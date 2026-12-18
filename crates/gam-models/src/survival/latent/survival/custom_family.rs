@@ -70,10 +70,6 @@ macro_rules! latent_family_hooks {
             true
         }
 
-        fn has_explicit_joint_hessian(&self) -> bool {
-            true
-        }
-
         fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
             self.evaluate_blocks(block_states)
         }
@@ -443,10 +439,8 @@ impl CustomFamily for LatentSurvivalFamily {
         specs: &[ParameterBlockSpec],
         weight: &Array2<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
+        if specs.len() != block_states.len() {
+            return Err("the specs and the states have different block counts".into());
         }
         self.jeffreys_information_contracted_trace_hessian_dense(block_states, weight)
             .map(Some)

@@ -99,8 +99,7 @@ pub(crate) fn evaluate_labeled_lowest_mode<F: CustomFamily + Clone + Send + Sync
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let criterion_options =
-        criterion_inner_solve_options(family, options, layout.family_parameters);
+    let criterion_options = criterion_inner_solve_options(options, layout.family_parameters);
     let solve_options = criterion_options.as_ref().unwrap_or(options);
     let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
     let rho_dim = layout.penalty_counts.iter().sum::<usize>();

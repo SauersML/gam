@@ -438,7 +438,8 @@ fn coupled_blocks_without_a_joint_hessian_are_refused() {
     .err()
     .expect("a refusal")
     .to_string();
-    assert!(error.contains("must supply its joint Hessian"), "{error}");
+    let named = "WithoutJointHessian couples its 2 blocks and must supply its joint Hessian";
+    assert!(error.contains(named), "{error}");
 }
 
 #[test]

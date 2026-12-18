@@ -301,10 +301,6 @@ impl CustomFamily for GaussianLocationScaleFamily {
         Ok(ll)
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     joint_hessian_hooks!(stored: mu_design, log_sigma_design);
 
     design_motion_hooks!();
