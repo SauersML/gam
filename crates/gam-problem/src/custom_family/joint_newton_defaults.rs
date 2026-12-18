@@ -1,6 +1,6 @@
 use crate::custom_family::family_trait::CustomFamily;
 use gam_linalg::faer_ndarray::fast_atb;
-use gam_linalg::matrix::{FiniteSignedWeightsView, LinearOperator};
+use gam_linalg::matrix::LinearOperator;
 use crate::{BlockWorkingSet, CustomFamilyError, ParameterBlockSpec, ParameterBlockState};
 use ndarray::{Array1, Array2, Axis, s};
 use std::ops::Range;
@@ -94,9 +94,7 @@ pub(crate) fn block_diagonal_hessian<F: CustomFamily + ?Sized>(
             | BlockWorkingSet::NaturalDiagonal {
                 observed_curvature: working_weights,
                 ..
-            } => specs[index]
-                .design
-                .xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(working_weights)?)?,
+            } => specs[index].design.diag_xtw_x(working_weights)?,
         }))
     })
 }
@@ -209,8 +207,7 @@ fn weighted_block_drift<F: CustomFamily + ?Sized>(
     else {
         return Ok(None);
     };
-    let mut drift =
-        design.xt_diag_x_signed_op(FiniteSignedWeightsView::try_from_array(&d_weights)?)?;
+    let mut drift = design.diag_xtw_x(&d_weights)?;
     if let Some(moved) = moved_design {
         let weighted = design.to_dense() * &weights.view().insert_axis(Axis(1));
         let half = fast_atb(&moved, &weighted);

@@ -1841,11 +1841,9 @@ impl<'a> RemlState<'a> {
         let mut wz = self.y.to_owned();
         wz -= &self.offset;
         wz *= &weights_owned;
-        let finite_weights =
-            match gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned) {
-                Ok(weights) => weights,
-                Err(_) => return None,
-            };
+        if gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned).is_err() {
+            return None;
+        }
         // The sparse path keeps the product in sparse storage too, and one pass over
         // the rows gives both.
         let products = match self.x.as_sparse() {
@@ -1853,7 +1851,7 @@ impl<'a> RemlState<'a> {
                 let kept = Arc::new(upper.clone());
                 (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
             }),
-            None => gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(&self.x, finite_weights)
+            None => gam_linalg::matrix::LinearOperator::diag_xtw_x(&self.x, &weights_owned)
                 .map(|dense| (dense, None)),
         };
         let (xtwx, xtwx_sparse_orig) = match products {

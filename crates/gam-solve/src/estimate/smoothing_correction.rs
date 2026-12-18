@@ -415,10 +415,8 @@ pub(crate) fn data_curvature(
         return Ok(data.xtwx_orig.clone());
     }
     if matches!(fit.firth, pirls::FirthDiagnostics::Inactive) {
-        return gam_linalg::matrix::FiniteSignedWeightsView::try_new(fit.finalweights.view())
-            .and_then(|weights| {
-                gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(reml_state.x(), weights)
-            })
+        let weights = fit.finalweights.to_owned();
+        return gam_linalg::matrix::LinearOperator::diag_xtw_x(reml_state.x(), &weights)
             .map_err(EstimationError::InvalidInput);
     }
     // The curvature of the Firth term is not in the row weights, so the difference stays, and with it

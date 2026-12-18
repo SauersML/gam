@@ -25,7 +25,7 @@ use super::reml_outer_engine::{
     DenseSpectralOperator, FreeCurvature, ModeResponseRhsCorrectionFn, SinglePredictorGlmDerivatives,
 };
 use super::*;
-use gam_linalg::matrix::{DesignMatrix, FiniteSignedWeightsView, LinearOperator as _};
+use gam_linalg::matrix::{DesignMatrix, LinearOperator as _};
 use gam_terms::construction::PenaltyFrame;
 
 /// The rows' curvature at one mode, prior weights included.
@@ -159,9 +159,8 @@ impl<'a> RemlState<'a> {
         penalties: &[CanonicalPenalty],
         lambdas: &[f64],
     ) -> Result<Array2<f64>, EstimationError> {
-        let mut hessian = FiniteSignedWeightsView::try_from_array(&expected.weight)
-            .and_then(|weight| self.x().xt_diag_x_signed_op(weight))
-            .map_err(EstimationError::InvalidInput)?;
+        let mut hessian =
+            self.x().diag_xtw_x(&expected.weight).map_err(EstimationError::InvalidInput)?;
         for (penalty, &lambda) in penalties.iter().zip(lambdas) {
             penalty.accumulate_weighted(&mut hessian, lambda);
         }
