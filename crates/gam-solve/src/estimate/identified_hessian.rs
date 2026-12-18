@@ -77,15 +77,6 @@ impl IdentifiedHessianInverse {
         self.reduced_inverse.nrows()
     }
 
-    /// The same inverse for `Qs·H·Qsᵀ` with orthogonal `Qs`: the eigenvalues are
-    /// unchanged and every kept eigenvector maps through `Qs`.
-    pub(crate) fn rotated(&self, qs: &Array2<f64>) -> Self {
-        Self {
-            basis: qs.dot(&self.basis),
-            reduced_inverse: self.reduced_inverse.clone(),
-        }
-    }
-
     /// `Z`, one column a direction, with `Z·Zᵀ = H⁺`.
     pub(crate) fn root(&self) -> Array2<f64> {
         &self.basis * &self.reduced_inverse.diag().mapv(f64::sqrt)
@@ -94,16 +85,6 @@ impl IdentifiedHessianInverse {
     /// The IFT sensitivity operator `U·M⁻¹·Uᵀ`.
     pub(crate) fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
         crate::sensitivity::FitSensitivity::from_projected(&self.basis, &self.reduced_inverse)
-    }
-
-    /// `H⁺·B`.
-    pub(crate) fn apply(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        self.apply_and_project(rhs).0
-    }
-
-    /// `U·Uᵀ·B`, the part of `B` that lies in the identified subspace.
-    pub(crate) fn project(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        self.basis.dot(&self.basis.t().dot(rhs))
     }
 
     /// `(H⁺·B, U·Uᵀ·B)` from one set of coordinates `C = Uᵀ·B`: the solve is
@@ -122,7 +103,7 @@ impl IdentifiedHessianInverse {
         (self.basis.dot(&scaled), projected)
     }
 
-    /// The η band of [`Self::apply`] against `hessian` (#4038): the spectral
+    /// The η band of [`Self::certified_solve`] against `hessian` (#4038): the spectral
     /// solve band at this basis's own measured orthonormality defect
     /// `‖UᵀU − I‖₂` and eigen-residual `‖H·U − U·Σ̃‖₂`, `Σ̃ = diag(1/s_a)` for
     /// the stored reciprocals `s_a`. Both are measured against the `hessian`
@@ -181,33 +162,6 @@ impl IdentifiedHessianInverse {
         Ok(solution)
     }
 
-    /// `H⁺` itself, certified by `H·H⁺ = U·Uᵀ`.
-    ///
-    /// The certificate is taken on the solved identity columns, then they are
-    /// projected onto the symmetric matrices. `H⁺` is symmetric, so the
-    /// projected error `(E + Eᵀ)/2` is no larger than `E` in the max norm: the
-    /// returned inverse is at least as accurate as the certified columns.
-    pub(crate) fn certified_inverse(
-        &self,
-        hessian: &Array2<f64>,
-        label: &str,
-    ) -> Result<Array2<f64>, CertifiedSymmetricSolveError> {
-        let identity = Array2::<f64>::eye(hessian.nrows());
-        let (mut inverse, projector) = self.apply_and_project(&identity);
-        let matrix_max_abs = max_abs_entry(hessian);
-        let residual = hessian.dot(&inverse) - &projector;
-        certify_linear_system_residual(
-            hessian.nrows(),
-            matrix_max_abs,
-            &projector,
-            &inverse,
-            &residual,
-            self.solve_band(hessian, matrix_max_abs),
-            label,
-        )?;
-        gam_linalg::matrix::symmetrize_in_place(&mut inverse);
-        Ok(inverse)
-    }
 }
 
 fn max_abs_entry(matrix: &Array2<f64>) -> f64 {
@@ -1201,8 +1155,9 @@ mod tests {
         let inverse = IdentifiedHessianInverse::from_dense(&hessian, 2).unwrap();
         assert_eq!(inverse.rank(), 2);
         let rhs = array![[1.0], [2.0], [5.0]];
+        let root = inverse.root();
         for (found, expected) in [
-            (inverse.certified_inverse(&hessian, "inverse").unwrap(), expected.clone()),
+            (root.dot(&root.t()), expected.clone()),
             (inverse.certified_solve(&hessian, &rhs, "solve").unwrap(), expected.dot(&rhs)),
         ] {
             let off = (&found - &expected).iter().fold(0.0_f64, |off, value| off.max(value.abs()));
