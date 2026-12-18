@@ -533,7 +533,7 @@ fn slope_row(fit: &StandardFitResult, name: &str) -> f64 {
 }
 
 /// Random curves are draws around zero, and a curve that all of them share is none. It went into
-/// `w`, and most of these tables had p < 0.05.
+/// `w`, and about half of such tables had p < 0.05.
 #[test]
 fn a_curve_that_the_groups_share_is_no_effect_of_another_covariate() {
     let formula = "y ~ w + s(z, g, bs=fs)";
