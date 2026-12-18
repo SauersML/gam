@@ -155,7 +155,7 @@ fn sls_wiggle_row_order2_matches_jet_oracle_932() {
             }
             if label == "censored" {
                 let mut corrupted = kernel;
-                corrupted.dr1 *= 1.0 + 1e-6;
+                corrupted.u1[2] *= 1.0 + 1e-6;
                 sls_wiggle_row_order2(&p, &betaw, &corrupted, &basis, &mut scratch);
                 for a in 0..kw {
                     for b in 0..kw {
@@ -417,7 +417,7 @@ fn sls_wiggle_row_third_matches_jet_oracle_932() {
             }
             if label == "censored" {
                 let mut corrupted = kernel;
-                corrupted.ddr1 *= 1.0 + 1e-6;
+                corrupted.u1[3] *= 1.0 + 1e-6;
                 sls_wiggle_row_third(&p, &betaw, &corrupted, &basis, &dir, &mut scratch);
                 for a in 0..kw {
                     for b in 0..kw {
@@ -573,7 +573,7 @@ fn sls_wiggle_row_fourth_matches_jet_oracle_932() {
             }
             if label == "censored" {
                 let mut corrupted = kernel;
-                corrupted.dddr1 *= 1.0 + 1e-6;
+                corrupted.u1[4] *= 1.0 + 1e-6;
                 sls_wiggle_row_fourth(&p, &betaw, &corrupted, &basis, &u, &v, &mut scratch);
                 for a in 0..kw {
                     for b in 0..kw {
