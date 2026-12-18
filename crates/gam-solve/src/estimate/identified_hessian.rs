@@ -1,14 +1,11 @@
-//! Post-fit inference on the penalized Hessian's identified subspace (#2901 V22).
+//! The penalized Hessian's identified subspace, and whether its rank holds (#2901 V22).
 //!
 //! `H = XᵀWX + S_λ` with both terms PSD is singular exactly on
 //! `null(X) ∩ null(S_λ)`: coefficient directions no observation and no penalty
 //! pins down, such as an intercept column that every partition-of-unity spline
 //! block reproduces. PIRLS solves such an `H` min-norm, and the criterion scores
-//! `½log|H|₊` over the eigenvectors that
-//! `RemlState::intrinsic_hessian_pseudo_logdet_parts_from_eigensystem` keeps.
-//! When the strict Cholesky of `H` refuses, post-fit inference takes its traces,
-//! covariances, influence and IFT solves against `H⁺ = U·M⁻¹·Uᵀ` over that same
-//! kept set, so a fit is summarized on the subspace it was scored on.
+//! `½log|H|₊` over the eigenvectors that [`DenseSpectralOperator::identified_rank`]
+//! counts.
 //!
 //! That kept set is a step function of ρ: `½log|H|₊` jumps by `½ln σ` where a
 //! direction crosses the rounding band. [`certify_fitted_identified_rank`]
@@ -16,159 +13,11 @@
 //! certificate's own Newton step, so the derivative certificate at ρ̂ describes
 //! a criterion that is smooth where the certificate applies.
 
-use gam_linalg::utils::frobenius_norm;
 use super::EstimationError;
-use super::reml::RemlState;
 use super::reml::reml_outer_engine::DenseSpectralOperator;
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
-use gam_linalg::utils::{CertifiedSymmetricSolveError, certify_linear_system_residual};
 use ndarray::{Array1, Array2, ArrayView1, s};
-
-/// `H⁺` in spectral form over the identified subspace of a dense penalized Hessian.
-pub(crate) struct IdentifiedHessianInverse {
-    /// The kept eigenvectors `U`, one column per identified direction.
-    basis: Array2<f64>,
-    /// `M⁻¹ = diag(1/σ_a)` over the kept eigenvalues `σ_a`.
-    reduced_inverse: Array2<f64>,
-}
-
-impl IdentifiedHessianInverse {
-    /// Decompose `hessian` and keep exactly the directions the criterion keeps
-    /// for a penalty of rank `penalty_rank`. An eigenvalue below `−p·ε·‖H‖₂`,
-    /// PIRLS's own rounding band, is material indefiniteness that `XᵀWX + S_λ`
-    /// cannot have, so it is refused rather than dropped.
-    pub(crate) fn from_dense(
-        hessian: &Array2<f64>,
-        penalty_rank: usize,
-    ) -> Result<Self, EstimationError> {
-        let mut symmetric = hessian.clone();
-        gam_linalg::matrix::symmetrize_in_place(&mut symmetric);
-        let (eigenvalues, eigenvectors) = symmetric
-            .eigh(Side::Lower)
-            .map_err(EstimationError::EigendecompositionFailed)?;
-        let eigenvalues = eigenvalues.to_vec();
-        let rounding_band = gam_linalg::roundoff::symmetric_spectrum_rounding_band(&eigenvalues);
-        let min_eigenvalue = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
-        if !(min_eigenvalue >= -rounding_band) {
-            return Err(EstimationError::HessianNotPositiveDefinite { min_eigenvalue });
-        }
-        let kept = RemlState::intrinsic_hessian_pseudo_logdet_parts_from_eigensystem(
-            &eigenvalues,
-            &eigenvectors,
-            penalty_rank,
-        )?
-        .1
-        .ok_or_else(|| {
-            EstimationError::RemlOptimizationFailed(
-                "the penalized Hessian has no positive curvature, so no coefficient direction \
-                 is identified"
-                    .to_string(),
-            )
-        })?;
-        Ok(Self {
-            basis: kept.u_s,
-            reduced_inverse: kept.h_proj_inverse,
-        })
-    }
-
-    /// The number of identified directions.
-    pub(crate) fn rank(&self) -> usize {
-        self.reduced_inverse.nrows()
-    }
-
-    /// `Z`, one column a direction, with `Z·Zᵀ = H⁺`.
-    pub(crate) fn root(&self) -> Array2<f64> {
-        &self.basis * &self.reduced_inverse.diag().mapv(f64::sqrt)
-    }
-
-    /// `H⁺·B`.
-    pub(crate) fn apply(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        self.apply_and_project(rhs).0
-    }
-
-    /// `(H⁺·B, U·Uᵀ·B)` from one set of coordinates `C = Uᵀ·B`: the solve is
-    /// `U·(S·C)` and the right-hand side it is certified against is `U·C`.
-    fn apply_and_project(&self, rhs: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
-        let coordinates = self.basis.t().dot(rhs);
-        let projected = self.basis.dot(&coordinates);
-        let mut scaled = coordinates;
-        for (mut row, &inverse) in scaled
-            .rows_mut()
-            .into_iter()
-            .zip(self.reduced_inverse.diag().iter())
-        {
-            row *= inverse;
-        }
-        (self.basis.dot(&scaled), projected)
-    }
-
-    /// The η band of [`Self::certified_solve`] against `hessian` (#4038): the spectral
-    /// solve band at this basis's own measured orthonormality defect
-    /// `‖UᵀU − I‖₂` and eigen-residual `‖H·U − U·Σ̃‖₂`, `Σ̃ = diag(1/s_a)` for
-    /// the stored reciprocals `s_a`. Both are measured against the `hessian`
-    /// the residual is formed with, so a rotated basis and an asymmetric
-    /// assembly are charged exactly what they cost.
-    fn solve_band(&self, hessian: &Array2<f64>, matrix_max_abs: f64) -> f64 {
-        let dimension = hessian.nrows();
-        let rank = self.rank();
-        let orthonormality_defect =
-            gam_linalg::roundoff::basis_orthonormality_defect(self.basis.view());
-        let mut eigen_residual = hessian.dot(&self.basis);
-        let mut max_abs_eigenvalue = 0.0_f64;
-        for (index, &reciprocal) in self.reduced_inverse.diag().iter().enumerate() {
-            max_abs_eigenvalue = max_abs_eigenvalue.max((1.0 / reciprocal).abs());
-            for row in 0..dimension {
-                eigen_residual[[row, index]] -= self.basis[[row, index]] / reciprocal;
-            }
-        }
-        let eigen_residual_two_norm = gam_linalg::roundoff::eigen_residual_two_norm_bound(
-            frobenius_norm(&eigen_residual),
-            dimension,
-            rank,
-            orthonormality_defect,
-            matrix_max_abs,
-            gam_math::roundoff::inflated(max_abs_eigenvalue, 1),
-        );
-        gam_linalg::roundoff::spectral_solve_backward_band(
-            dimension,
-            rank,
-            matrix_max_abs,
-            eigen_residual_two_norm,
-            orthonormality_defect,
-        )
-    }
-
-    /// Solve `H·X = U·Uᵀ·B` min-norm and certify the residual against `U·Uᵀ·B`,
-    /// the right-hand side a solve on the identified subspace can represent.
-    pub(crate) fn certified_solve(
-        &self,
-        hessian: &Array2<f64>,
-        rhs: &Array2<f64>,
-        label: &str,
-    ) -> Result<Array2<f64>, CertifiedSymmetricSolveError> {
-        let (solution, projected) = self.apply_and_project(rhs);
-        let matrix_max_abs = max_abs_entry(hessian);
-        let residual = hessian.dot(&solution) - &projected;
-        certify_linear_system_residual(
-            hessian.nrows(),
-            matrix_max_abs,
-            &projected,
-            &solution,
-            &residual,
-            self.solve_band(hessian, matrix_max_abs),
-            label,
-        )?;
-        Ok(solution)
-    }
-
-}
-
-fn max_abs_entry(matrix: &Array2<f64>) -> f64 {
-    matrix
-        .iter()
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-}
 
 /// How far the curvature weights can move over a smoothing-parameter step
 /// (#2901 V22).
@@ -885,8 +734,7 @@ impl FittedHessianSpectrum {
 
     /// An orthonormal basis, `p × (p − rank)`, of the directions the criterion
     /// dropped: the eigenvectors of the `p − rank` smallest eigenvalues, the
-    /// complement of the kept set
-    /// `RemlState::intrinsic_hessian_pseudo_logdet_parts_from_eigensystem` scores.
+    /// complement of the kept set.
     pub(crate) fn unidentified_basis(&self) -> Array2<f64> {
         let mut order: Vec<usize> = (0..self.eigenvalues.len()).collect();
         order.sort_by(|&left, &right| self.eigenvalues[right].total_cmp(&self.eigenvalues[left]));
@@ -1142,27 +990,6 @@ mod tests {
     ) -> Result<usize, usize> {
         let rank = DenseSpectralOperator::identified_rank(spectrum, penalty_rank);
         held(spectrum, rank, penalty_rank, None, bounds)
-    }
-
-    /// A Hessian of rank two in three dimensions, off the axes: the inverse is its pseudo-inverse,
-    /// and a right-hand side with a part in the null space has the shortest solution.
-    #[test]
-    fn the_inverse_of_a_singular_hessian_is_its_pseudo_inverse() {
-        let s = 0.5_f64.sqrt();
-        let axes = array![[s, s, 0.0], [-s, s, 0.0], [0.0, 0.0, 1.0]];
-        let with = |spectrum: &[f64]| axes.dot(&diagonal(spectrum)).dot(&axes.t());
-        let (hessian, expected) = (with(&[3.0, 1.0, 0.0]), with(&[1.0 / 3.0, 1.0, 0.0]));
-        let inverse = IdentifiedHessianInverse::from_dense(&hessian, 2).unwrap();
-        assert_eq!(inverse.rank(), 2);
-        let rhs = array![[1.0], [2.0], [5.0]];
-        let root = inverse.root();
-        for (found, expected) in [
-            (root.dot(&root.t()), expected.clone()),
-            (inverse.certified_solve(&hessian, &rhs, "solve").unwrap(), expected.dot(&rhs)),
-        ] {
-            let off = (&found - &expected).iter().fold(0.0_f64, |off, value| off.max(value.abs()));
-            assert!(off < 1e-12, "{found} and not {expected}");
-        }
     }
 
     /// A rank holds over a step where no direction can cross the rounding band `p·ε·‖H‖₂` of the
