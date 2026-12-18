@@ -1,19 +1,6 @@
 use super::*;
 use gam_linalg::matrix::DenseDesignOperator;
 
-pub(crate) trait DriftDerivTraceExt {
-    fn trace_logdet(&self, hop: &dyn HessianFactorization) -> f64;
-}
-
-impl DriftDerivTraceExt for DriftDerivResult {
-    fn trace_logdet(&self, hop: &dyn HessianFactorization) -> f64 {
-        match self {
-            Self::Dense(matrix) => hop.trace_logdet_gradient(matrix),
-            Self::Operator(operator) => hop.trace_logdet_operator(operator.as_ref()),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct CompositeHyperOperator {
     pub dense: Option<Array2<f64>>,

@@ -372,10 +372,6 @@ impl HessianFactorization for PenalizedCholeskyOperator {
         Ok(self.parts.sum())
     }
 
-    fn trace_hinv_product(&self, a: &Array2<f64>) -> f64 {
-        self.inverse_root.trace(a)
-    }
-
     fn inverse_root(&self) -> Option<&InverseRoot> {
         Some(&self.inverse_root)
     }
