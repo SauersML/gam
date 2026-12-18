@@ -1816,9 +1816,9 @@ impl<'a> RemlState<'a> {
         // Genuinely value-only fulfilment (#979). A `Value` request never needs
         // the outer gradient. The inner solve above (`obtain_outer_eval_bundle`) has
         // already established its owned mode, so assemble only the scalar cost,
-        // return a zero-length gradient, and surface the coefficient hint for a
-        // typed reactive waypoint when one is active. Line-search, screening,
-        // and domain probes therefore avoid the k²·n·p² LAML gradient assembly.
+        // return a zero-length gradient, and surface the coefficient hint.
+        // Line-search, screening, and domain probes therefore avoid the k²·n·p²
+        // LAML gradient assembly.
         // ValueAndGradient and ValueGradientHessian are unchanged.
         if matches!(order, crate::rho_optimizer::OuterEvalOrder::Value) {
             let t_assemble = std::time::Instant::now();

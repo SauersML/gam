@@ -327,36 +327,6 @@ fn eval_seed_restoring_rays(
     }
 }
 
-/// Require a continuation arrival to certify the literal outer seed itself.
-///
-/// Only a state whose rho is bit-identical to the bounded literal seed and
-/// whose real-objective value is finite may authorize the outer solver to
-/// start.
-pub(crate) fn reactive_arrival_postcondition(
-    state: &crate::estimate::reml::continuation::ContinuationState,
-    literal_seed: &Array1<f64>,
-) -> Result<(), String> {
-    let at_literal_seed = state.last_rho.len() == literal_seed.len()
-        && state
-            .last_rho
-            .iter()
-            .zip(literal_seed.iter())
-            .all(|(actual, expected)| actual.to_bits() == expected.to_bits());
-    if !at_literal_seed {
-        return Err(format!(
-            "reactive domain entry refused: continuation reported arrival at rho {:?}, not the literal seed {:?}",
-            state.last_rho, literal_seed
-        ));
-    }
-    if !state.last_eval.cost.is_finite() {
-        return Err(format!(
-            "reactive domain entry refused: continuation arrival at the literal seed retained non-finite evidence {}",
-            state.last_eval.cost
-        ));
-    }
-    Ok(())
-}
-
 /// A transferred dense outer Hessian is eligible as a BFGS seed only when the
 /// current objective itself declares analytic second-order geometry. Shape and
 /// finiteness are necessary but cannot establish provenance (#2253).
@@ -549,11 +519,6 @@ pub(crate) fn run_outer_with_plan(
     // Consumed once, after the search, for a single retry seeded off the saddle
     // ridge so the outer search descends to the true PSD minimum.
     let mut saddle_escape_reseed_point: Option<Array1<f64>> = None;
-    // A reactive domain-entry path is created only after the objective's exact
-    // start cost is non-finite. An already-feasible start therefore stays on
-    // the zero-heavy-entry path.
-    let reactive_domain_scalar_contract = obj.reactive_domain_scalar_contract()?;
-    let reactive_domain_entry_available = reactive_domain_scalar_contract.is_some();
     // Sole owner of every start refusal. Objective failures enter this ledger
     // while their `ObjectiveEvalError` still carries the originating typed
     // `EstimationError`; there is no parallel prose ledger to reconcile later.
@@ -573,8 +538,6 @@ pub(crate) fn run_outer_with_plan(
             "[OUTER] {context}: entering the outer search from the single derived start on \
              {the_plan}"
         );
-        // Domain entry is a property of this literal start.
-        let mut continuation_path: Option<crate::continuation_path::ContinuationPath> = None;
         obj.reset();
         if let Some(observer) =
             crate::estimate::outer_eval_capture::take_outer_seed_observer(cap.psi_dim)
@@ -657,207 +620,6 @@ pub(crate) fn run_outer_with_plan(
                     );
                     obj.reset();
                     install_matching_initial_inner_seed(obj, config, seed, context)?;
-                }
-            }
-        }
-        // Typed, reactive domain entry. The literal seed is always evaluated
-        // first on the real objective. A finite value keeps the converged probe
-        // handoff and pays no continuation work. Only an undefined criterion
-        // activates the certified heavy-smoothing path; a hard evaluation error
-        // remains a seed refusal and is never converted into a pseudo-value.
-        let mut reactive_domain_entry_requested = false;
-        if reactive_domain_entry_available {
-            match obj.eval_cost(seed) {
-                Ok(cost) if cost.is_finite() => {
-                    log::trace!(
-                        "[OUTER] {context}: exact seed {seed_idx} is inside the objective domain; \
-                         reactive continuation entry not needed"
-                    );
-                }
-                Ok(_) => {
-                    reactive_domain_entry_requested = true;
-                    log::debug!(
-                        "[OUTER] {context}: exact seed {seed_idx} has undefined criterion; \
-                         entering through certified heavy-smoothing continuation"
-                    );
-                    // The failed cold probe may have left objective-owned
-                    // trial state. Re-enter from the pristine baseline;
-                    // successful path evaluations establish a fresh
-                    // exact-seed handoff.
-                    obj.reset();
-                    continuation_path = Some(
-                        crate::continuation_path::ContinuationPath::heavy_entry_for_rho(
-                            seed.clone(),
-                            bounds_template.1.clone(),
-                            reactive_domain_scalar_contract
-                                .clone()
-                                .expect("reactive scalar contract checked above"),
-                        )?,
-                    );
-                }
-                Err(err) => {
-                    log::debug!(
-                        "[OUTER] {context}: rejecting seed {seed_idx}: reactive domain-entry \
-                         seed probe failed before continuation: {err}"
-                    );
-                    seed_rejections.push(SeedRejection::from_estimation_error(
-                        seed_idx,
-                        "domain-entry",
-                        &err,
-                    ));
-                    break 'seed_attempt;
-                }
-            }
-        }
-        // Reactive domain entry (SAE-manifold dense K>=2 joint fit): DRIVE the
-        // coupled `ContinuationPath` homotopy explicitly. Each step installs
-        // the objective-owned scalar state and evaluates its matching log-ρ
-        // waypoint exactly once inside a full-state transaction. The committed
-        // term/rho/loss and beta hint warm the next waypoint; arrival hands the
-        // exact target state to the normal solver. A failed attempted waypoint refines the step from the last
-        // successful state; representability exhaustion becomes a typed domain
-        // refusal rather than a false arrival.
-        //
-        // The heavy-smoothing walk warms the cold inner solve after the literal
-        // `eval_cost` demonstrated that its Laplace evidence is undefined (the
-        // K>=2 routing-collapse failure Object 1 exists to repair).
-        let mut continuation_arrived = continuation_path.is_none();
-        let mut continuation_arrival_refusal: Option<String> = None;
-        if continuation_path.is_some() {
-            {
-                let path = continuation_path
-                    .as_mut()
-                    .expect("reactive continuation path checked above");
-                let walk_start = std::time::Instant::now();
-                // Only the first path call is cold. After it commits, the path
-                // and objective own the complete accepted state transactionally.
-                let cold_entry_beta: Array1<f64> = Array1::zeros(0);
-                let mut legs_descended = 0usize;
-                // The path controls its own progress from solver evidence. It
-                // can only report arrival after a successful exact-target leg;
-                // inability to refine a failed leg is returned as a typed
-                // refusal, so this loop needs no unrelated iteration ceiling.
-                loop {
-                    let step = match path.step(obj, &cold_entry_beta) {
-                        Ok(step) => step,
-                        Err(err) => {
-                            continuation_arrival_refusal = Some(format!(
-                                "reactive domain entry refused before exact-target arrival: {err}"
-                            ));
-                            break;
-                        }
-                    };
-                    match step {
-                        crate::continuation_path::ContinuationStep::Entered { state } => {
-                            if !state.last_eval.cost.is_finite() {
-                                continuation_arrival_refusal = Some(format!(
-                                    "reactive domain entry committed a non-finite entry-waypoint cost {}",
-                                    state.last_eval.cost
-                                ));
-                                break;
-                            }
-                            legs_descended += 1;
-                        }
-                        crate::continuation_path::ContinuationStep::Descended { s, state } => {
-                            if !state.last_eval.cost.is_finite() {
-                                continuation_arrival_refusal = Some(format!(
-                                    "reactive domain entry committed a non-finite waypoint cost {} at s={s}",
-                                    state.last_eval.cost
-                                ));
-                                break;
-                            }
-                            if !(s.is_finite() && s > 0.0) {
-                                continuation_arrival_refusal = Some(format!(
-                                    "reactive domain entry reported an invalid descended waypoint s={s}"
-                                ));
-                                break;
-                            }
-                            legs_descended += 1;
-                        }
-                        crate::continuation_path::ContinuationStep::Arrived { state } => {
-                            // Leave the objective in the path-warmed state.
-                            // The exact-value verification below owns the
-                            // full-state handoff; replacing it with a copied
-                            // coefficient-only seed here would discard it.
-                            legs_descended += 1;
-                            let scalar_at_target = path.current_scalar_targets().bitwise_eq(
-                                reactive_domain_scalar_contract
-                                    .as_ref()
-                                    .expect("reactive scalar contract checked above")
-                                    .target(),
-                            );
-                            if !scalar_at_target {
-                                continuation_arrival_refusal = Some(
-                                    "reactive domain entry reported arrival away from the literal scalar target"
-                                        .to_string(),
-                                );
-                            } else {
-                                match reactive_arrival_postcondition(&state, seed) {
-                                    Ok(()) => continuation_arrived = true,
-                                    Err(reason) => continuation_arrival_refusal = Some(reason),
-                                }
-                            }
-                            break;
-                        }
-                        crate::continuation_path::ContinuationStep::Refined { s, reason } => {
-                            use crate::continuation_path::RefinementReason;
-                            // The accepted waypoint remains unchanged while the
-                            // next attempted distance is refined. Consume the
-                            // reason for diagnostics, then continue.
-                            let RefinementReason::WaypointStruggled(failure) = reason;
-                            log::debug!(
-                                "[OUTER] {context}: continuation seed {seed_idx} coupled \
-                                 waypoint struggled below accepted s={s:.4} ({}); refining the \
-                                 next attempted distance",
-                                failure.message(),
-                            );
-                        }
-                    }
-                }
-                log::debug!(
-                    "[OUTER] {context}: continuation-path walk seed {seed_idx} legs={legs_descended} \
-                     arrived={continuation_arrived} accepted_s={:.4} elapsed={:.3}s",
-                    path.s(),
-                    walk_start.elapsed().as_secs_f64(),
-                );
-            }
-        }
-        if reactive_domain_entry_requested {
-            if !continuation_arrived {
-                let msg = continuation_arrival_refusal.take().unwrap_or_else(|| {
-                    "reactive domain entry refused before a solved exact-target waypoint"
-                        .to_string()
-                });
-                log::debug!("[OUTER] {context}: rejecting seed {seed_idx}: {msg}");
-                seed_rejections.push(SeedRejection::from_message(seed_idx, "domain-entry", msg));
-                break 'seed_attempt;
-            }
-            // Independently re-evaluate the literal target and require a finite
-            // exact criterion before any optimizer can start.
-            match obj.eval_cost(seed) {
-                Ok(cost) if cost.is_finite() => {
-                    log::debug!(
-                        "[OUTER] {context}: reactive continuation seed {seed_idx} arrived with \
-                         finite exact criterion {cost:.6e}"
-                    );
-                }
-                Ok(_) => {
-                    let msg = "reactive domain entry refused: exact seed criterion remained \
-                               non-finite after certified continuation arrival"
-                        .to_string();
-                    log::debug!("[OUTER] {context}: rejecting seed {seed_idx}: {msg}");
-                    seed_rejections.push(SeedRejection::from_message(
-                        seed_idx,
-                        "domain-entry",
-                        msg,
-                    ));
-                    break 'seed_attempt;
-                }
-                Err(err) => {
-                    return Err(EstimationError::fatal_outer_evaluation(
-                        "reactive continuation target verification",
-                        err,
-                    ));
                 }
             }
         }

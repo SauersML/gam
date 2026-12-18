@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 pub mod assembly;
-pub(crate) mod continuation;
 pub(crate) mod eval;
 mod firth;
 mod firth_laplace;

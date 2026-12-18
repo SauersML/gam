@@ -6041,9 +6041,7 @@ pub(crate) fn run_outer(
         // `terminal_state_is_reset`, forces a real installation from the same
         // clean baseline the certifying re-eval uses instead of an LRU value
         // hit. It is not unconditional: stateful objectives outside that gate
-        // (reactive-domain entries among them) retain the very state their
-        // evaluation at `result.rho` depends on, and an unconditional reset
-        // made the certification evaluation non-finite on the reactive fixture.
+        // retain the very state their evaluation at `result.rho` depends on.
         if terminal_state_is_reset(obj, config) {
             obj.reset();
         }
