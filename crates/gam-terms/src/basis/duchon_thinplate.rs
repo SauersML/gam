@@ -476,22 +476,12 @@ fn build_duchon_basis_uncached(
         let make_kernel = || {
             let coeffs = coeffs.clone();
             let pure_poly_coeff = pure_poly_coeff;
-            let metric_weights = aniso.as_ref().map(|eta| {
-                eta.iter()
-                    .map(|&value| (2.0 * value).exp())
-                    .collect::<Vec<_>>()
-            });
+            let axis_scales = aniso.as_deref().map(aniso_axis_scales);
             Arc::new(move |data_row: &[f64], center_row: &[f64]| -> f64 {
-                let r = if let Some(weights) = metric_weights.as_ref() {
-                    let mut squared_radius = 0.0_f64;
-                    for axis in 0..data_row.len() {
-                        let delta = data_row[axis] - center_row[axis];
-                        squared_radius += weights[axis] * delta * delta;
-                    }
-                    squared_radius.sqrt()
-                } else {
-                    stable_euclidean_norm((0..d).map(|axis| data_row[axis] - center_row[axis]))
-                };
+                let r = stable_euclidean_norm((0..d).map(|axis| {
+                    let step = data_row[axis] - center_row[axis];
+                    axis_scales.as_ref().map_or(step, |scales| scales[axis] * step)
+                }));
                 let raw = if let Some(ppc) = pure_poly_coeff {
                     ppc.eval(r)
                 } else {
