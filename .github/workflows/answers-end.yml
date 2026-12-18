@@ -1,0 +1,54 @@
+name: End answering runners
+run-name: At most ${{ inputs.most }} open runs from ${{ inputs.at }} UTC
+
+# All repositories of an account share GitHub's runners. When they are needed for something
+# larger, this waits for the given time and then ends answering runners (answers.yml), the
+# oldest first, until no more than the given number of runs is open here. What they were at
+# waits again. Two more looks, 5 and 9 minutes later, catch what has started meanwhile.
+
+on:
+  workflow_dispatch:
+    inputs:
+      at:
+        description: "When, in UTC: 2026-12-18T06:58"
+        required: true
+      most:
+        description: "How many runs may be open then, this one not counted"
+        required: true
+
+permissions:
+  actions: write # ends runs
+  contents: write # takes back what an ended runner had claimed under refs/ask
+
+jobs:
+  end:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Wait, then end what is too many
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AT: ${{ inputs.at }}
+          MOST: ${{ inputs.most }}
+        run: |
+          set -uo pipefail
+          here=repos/$GITHUB_REPOSITORY
+          at=$(date -u -d "$AT" +%s) && [[ $MOST =~ ^[0-9]+$ ]] || exit 2
+          for later in 0 300 540; do
+            now=$(date +%s); [ $((at + later)) -le "$now" ] || sleep $((at + later - now))
+            open=$(for state in in_progress queued pending waiting requested; do
+              gh api "$here/actions/runs?status=$state&per_page=100" --jq '.workflow_runs[] | "\(.run_started_at) \(.id) \(.path)"'
+            done | grep -v " $GITHUB_RUN_ID " | sort -u)
+            many=$(grep -c . <<< "$open"); echo "$(date -u +%T): $many open"
+            ended=$(grep 'workflows/answers.yml' <<< "$open" | head -n $((many > MOST ? many - MOST : 0)) | cut -d' ' -f2)
+            [ -n "$ended" ] || continue
+            for run in $ended; do gh api -X POST "$here/actions/runs/$run/cancel" > /dev/null && echo "ended $run"; done
+            sleep 60
+            gh api --paginate "$here/git/matching-refs/ask/answers/" --jq '.[] | "\(.ref) \(.object.sha)"' | while read -r ref sha; do
+              claim=$(gh api "$here/contents/state.json?ref=$sha" --jq '.content | @base64d | fromjson | select(.state == "started") | .run')
+              if [ -n "$claim" ] && grep -qx "$claim" <<< "$ended"; then
+                gh api -X DELETE "$here/git/$ref" > /dev/null && echo "waits again: ${ref##*/}"
+              fi
+            done
+          done

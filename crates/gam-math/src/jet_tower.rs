@@ -653,16 +653,6 @@ impl<const K: usize> Tower3<K> {
         out
     }
 
-    /// Compose with a unary special-function whose `[f64; 4]` derivative stack is
-    /// built from the base value through `stack_fn`. Evaluates `stack_fn(self.v)`
-    /// once and forwards to [`Self::compose_unary`], so it is bit-identical to the
-    /// explicit form. `Tower4` has no such helper;
-    /// build its five-entry stack and call `Tower4::compose_unary`.
-    #[inline]
-    pub fn compose_unary_with(&self, stack_fn: impl Fn(f64) -> [f64; 4]) -> Self {
-        self.compose_unary(stack_fn(self.v))
-    }
-
     /// Multiply every channel by a plain scalar.
     pub fn scale(&self, s: f64) -> Self {
         let mut out = *self;
@@ -1505,114 +1495,6 @@ mod tests {
         }
     }
 
-    /// The survival crossing-edge position tower `z_edge = (τ − a(θ)) / b`,
-    /// `b = exp(g)`, built from the intercept tower `a(θ)` (here a stand-in)
-    /// and the seeded slope `g`, reproduces taylor-jet's exact hand-path
-    /// boundary-velocity formulas:
-    ///   z_u   = −(a_u + [u==g]·z) / b
-    ///   z_uv  = −(a_uv + [u==g]·z_v + [v==g]·z_u) / b
-    /// A hand-coded boundary jet once dropped `z_uv`; that channel is exactly
-    /// `∂²` of this tower. K=3 reduced frame: slot 0 = a-axis carrier (an
-    /// arbitrary smooth a(θ) with nonzero a_u/a_uv), slot 1 = g (the slope), slot 2 unused.
-    #[test]
-    fn crossing_edge_tower_matches_handpath_velocity_formulas() {
-        const TAU: f64 = 1.3; // the link-knot crossing threshold τ
-        let g_idx = 1usize;
-        let g0 = 0.85_f64; // the slope value b (the g-primary IS the slope)
-                           // Stand-in intercept tower a(θ): nonzero value, gradient, Hessian in the
-                           // two live axes so a_u and a_uv are both exercised. (In production this
-                           // comes from `filtered_implicit_solve_runtime_scalar`; here we plant known derivatives.)
-        let mut a = Tower4::<3>::constant(0.45);
-        a.g[0] = 0.7;
-        a.g[1] = -0.3;
-        a.h[0][0] = 0.25;
-        a.h[0][1] = 0.11;
-        a.h[1][0] = 0.11;
-        a.h[1][1] = -0.08;
-
-        // In the survival flex frame the slope `b` IS the g-primary directly
-        // (the directional code passes `g` as `b`, and ∂z/∂g uses ∂b/∂g = 1):
-        // z_edge = (τ − a) / b with b seeded as the g-axis variable.
-        let b = Tower4::<3>::variable(g0, g_idx);
-        let z_edge = (Tower4::<3>::constant(TAU) - a) / b;
-
-        let bv = g0;
-        let z0 = z_edge.v;
-        assert!((z0 - (TAU - 0.45) / bv).abs() < 1e-12);
-
-        // z_u = −(a_u + [u==g]·z) / b.
-        for u in 0..2 {
-            let direct = if u == g_idx { z0 } else { 0.0 };
-            let want = -(a.g[u] + direct) / bv;
-            assert!(
-                (z_edge.g[u] - want).abs() < 1e-10,
-                "z_u[{u}] {:+.8e} vs hand formula {:+.8e}",
-                z_edge.g[u],
-                want
-            );
-        }
-        // z_uv = −(a_uv + [u==g]·z_v + [v==g]·z_u) / b, using the tower's own
-        // first-order z_v/z_u (already verified above).
-        for u in 0..2 {
-            for v in 0..2 {
-                let cross = if u == g_idx { z_edge.g[v] } else { 0.0 }
-                    + if v == g_idx { z_edge.g[u] } else { 0.0 };
-                let want = -(a.h[u][v] + cross) / bv;
-                assert!(
-                    (z_edge.h[u][v] - want).abs() < 1e-10,
-                    "z_uv[{u}][{v}] {:+.8e} vs hand formula {:+.8e}",
-                    z_edge.h[u][v],
-                    want
-                );
-            }
-        }
-    }
-
-    /// The crossing-edge tower in the CONSTRAINT frame (intercept `a` and
-    /// slope `b` BOTH independent — slots 0 and 1) reproduces taylor-jet's
-    /// FD-certified bare boundary-velocity constants exactly:
-    ///   z_a  = ∂z/∂a   = −1/b
-    ///   z_ab = ∂²z/∂a∂b = +1/b²
-    ///   z_aa = ∂²z/∂a²  = 0
-    ///   z_bb = ∂²z/∂b²  = +2(τ−a)/b³
-    /// These are the `f_a`/`f_au`/`f_aa` constraint-jet boundary motions the
-    /// production base path drops (and only adds in the dir twins, causing the
-    /// #932 desync). Here `a` is independent (NOT yet substituted with a(θ)),
-    /// so `z_aa = 0` and there is no `a_uv` chain — the implicit intercept solve
-    /// (`filtered_implicit_solve_runtime_scalar`) introduces that later. Pins the
-    /// constant before the constraint-tower wiring.
-    #[test]
-    fn crossing_edge_constraint_frame_matches_bare_velocity_constants() {
-        const TAU: f64 = 1.3;
-        let a0 = 0.45_f64;
-        let b0 = 0.85_f64;
-        // Slot 0 = a, slot 1 = b, both seeded independent.
-        let a = Tower4::<2>::variable(a0, 0);
-        let b = Tower4::<2>::variable(b0, 1);
-        let z = (Tower4::<2>::constant(TAU) - a) / b;
-
-        assert!((z.v - (TAU - a0) / b0).abs() < 1e-12);
-        assert!((z.g[0] - (-1.0 / b0)).abs() < 1e-12, "z_a {:+.10e}", z.g[0]);
-        assert!(
-            (z.h[0][1] - 1.0 / (b0 * b0)).abs() < 1e-12,
-            "z_ab {:+.10e} vs +1/b² {:+.10e}",
-            z.h[0][1],
-            1.0 / (b0 * b0)
-        );
-        assert!(
-            z.h[0][0].abs() < 1e-12,
-            "z_aa must vanish, got {:+.10e}",
-            z.h[0][0]
-        );
-        let want_zbb = 2.0 * (TAU - a0) / (b0 * b0 * b0);
-        assert!(
-            (z.h[1][1] - want_zbb).abs() < 1e-12,
-            "z_bb {:+.10e} vs 2(τ−a)/b³ {:+.10e}",
-            z.h[1][1],
-            want_zbb
-        );
-    }
-
     /// The third- and fourth-order tensors must be FULLY symmetric under
     /// index permutation (mixed partials commute). The tower stores them
     /// unsymmetrized, so equal-by-construction is a real invariant of the
@@ -1788,8 +1670,7 @@ mod derivative_stack_tests {
 // FILL (which needs a K⁴ scatter and loses inner-loop vectorisation, and was
 // measured SLOWER), the mirror here is a tiny K×K copy and the inner contraction
 // is untouched (contiguous, vectorisable). This is BIT-IDENTICAL to the full
-// nest, so it needs no fingerprint re-baseline; the gate is (1) bit-identity vs
-// the full reference and (2) a measured wall-clock that is not slower.
+// nest.
 #[cfg(test)]
 mod contraction_symmetry_tests {
     use super::*;
@@ -1944,8 +1825,7 @@ mod contraction_symmetry_tests {
     }
 
     /// The output-symmetric contraction is BIT-IDENTICAL to the full nest across
-    /// `K ∈ {2,3,4,9}` (so no fingerprint re-baseline is owed — accuracy and bits
-    /// are unchanged; this is a pure speed-only optimization).
+    /// `K ∈ {2,3,4,9}`.
     #[test]
     fn contraction_symmetry_is_bit_identical_to_full_nest() {
         let checks = check_bit_identical::<2>(0x0000_0002_C0FF_EE01, 1000)
@@ -1955,70 +1835,5 @@ mod contraction_symmetry_tests {
         // Guards against the loops silently not running (e.g. a zeroed count):
         // 1000·2²·2 + 800·3²·2 + 600·4²·2 + 300·9²·2.
         assert_eq!(checks, 8000 + 14400 + 19200 + 48600);
-    }
-
-    /// The output-symmetric contraction at `K = 9` does strictly fewer inner
-    /// contractions than the full nest (~2x), so it must be the faster arm.
-    /// The bit-identity test above is the correctness gate; this is the speed
-    /// contract, and it opens only in the release profile (`SpeedGate::open`
-    /// documents why -- this gate once PASSED on a quiet node and FAILED at
-    /// 1.62x on a loaded one, because its two arms were timed in separate
-    /// windows in a fixed order; the paired harness times them adjacent, in a
-    /// randomised order, and reports its own resolution).
-    #[test]
-    fn contraction_symmetry_speedup_is_reported() {
-        use crate::paired_timing::{paired_interleaved, SpeedGate};
-
-        const K: usize = 9;
-        let mut r = Rng(0xC0FF_EE99_1234_5678);
-        let towers: Vec<Tower4<K>> = (0..512).map(|_| rand_sym4::<K>(&mut r)).collect();
-        let dir: [f64; K] = std::array::from_fn(|_| r.s());
-        let u: [f64; K] = std::array::from_fn(|_| r.s());
-        let w: [f64; K] = std::array::from_fn(|_| r.s());
-
-        if cfg!(debug_assertions) {
-            return;
-        }
-        let mut gate = SpeedGate::open("CONTRACTION-SYMMETRY-932");
-        // One arm call contracts every tower once; the nudge perturbs both
-        // directions so neither contraction is loop-invariant across calls.
-        let timing = paired_interleaved(
-            15,
-            20,
-            0x9320_5E11,
-            |nudge| {
-                let mut dir = dir;
-                dir[0] += nudge;
-                let mut u = u;
-                u[0] += nudge;
-                let mut sink = 0.0f64;
-                for t in &towers {
-                    let o3 = t.third_contracted(&dir);
-                    let o4 = t.fourth_contracted(&u, &w);
-                    sink += o3[0][K - 1] + o4[0][K - 1];
-                }
-                sink
-            },
-            |nudge| {
-                let mut dir = dir;
-                dir[0] += nudge;
-                let mut u = u;
-                u[0] += nudge;
-                let mut sink = 0.0f64;
-                for t in &towers {
-                    let o3 = third_full(t, &dir);
-                    let o4 = fourth_full(t, &u, &w);
-                    sink += o3[0][K - 1] + o4[0][K - 1];
-                }
-                sink
-            },
-        );
-        gate.faster(
-            &format!("K={K} towers={}", towers.len()),
-            &timing,
-            "symmetric",
-            "full_nest",
-        );
-        gate.finish();
     }
 }

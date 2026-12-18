@@ -4,7 +4,7 @@
 
 use super::*;
 
-use gam_math::jet_scalar::{JetScalar, RuntimeJetScalar, RuntimeValue};
+use gam_math::jet_scalar::{JetScalar, Order2};
 use gam_row_macros::row_program;
 
 // ── Closed-form row kernel ─────────────────────────────────────────────
@@ -17,7 +17,7 @@ use gam_row_macros::row_program;
 // c = √(1 + (s_f g)²), s_f = 1/√(1+σ²).
 //
 // The K=1 value/gradient/Hessian is lowered symbolically from the same
-// `row_program!` SSA graph as `rigid_row_nll` and CUDA. It remains stack-only
+// `row_program!` SSA graph as `rigid_row_nll`. It remains stack-only
 // without constructing a forward jet or duplicating the mathematical program.
 
 /// The OBSERVED slope `b = s_f·g`: the coefficient the latent score enters the
@@ -462,16 +462,14 @@ pub fn survival_marginal_slope_vector_neglog(
     }
     let linear = probit_scale * linear_dot;
     let variance = validated_vector_variance(workspace.quadratic_value(row, slopes), probit_scale)?;
-    let features = static_slope_feature_frame(q0, q1, qd1, linear, variance, 0.0)
-        .map(|value| RuntimeValue::constant(value, RIGID_FEATURE_DIMENSION, &()));
-    Ok(rigid_feature_runtime_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(
-        &features, &inputs, RIGID_FEATURE_DIMENSION, &(),
-    )?.value())
+    let features = static_slope_feature_frame(q0, q1, qd1, linear, variance, 0.0);
+    rigid_feature_value::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(&features, &inputs)
 }
 
 #[cfg(test)]
 mod vector_hand_oracle_tests {
     use super::*;
+    use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
     /// Derivatives of neglog(x) = -log(x): [-1/x, 1/x², -2/x³, 6/x⁴].
     #[inline]
@@ -853,10 +851,9 @@ pub(crate) fn static_slope_feature_frame<T: Clone>(
 // consumer is emitted from this parsed SSA in the nine semantic features
 // `(q0, q1, qd1, L0, L1, dL1, V0, V1, dV1)`: generic jets carry any
 // compile-time derivative width, runtime jets carry the vector oracle's
-// dynamic width, direct order two feeds the universal feature pullback, the
-// sliced witness surface owns admission, and CUDA feeds the mechanical
-// device pullback. No family likelihood expression exists outside this
-// declaration.
+// dynamic width, direct order two feeds the universal feature pullback, and
+// the sliced witness surface owns admission. No family likelihood expression
+// exists outside this declaration.
 //
 // # Why the slope index carries three time channels (gam#2765, gam#2767)
 //
@@ -891,13 +888,13 @@ row_program! {
         q0, q1, qd1, linear0, linear1, dlinear1, variance0, variance1, dvariance1;
         wi, wi_entry, di, probit_scale, follow_up_varying
     )
-    emit [generic, runtime, order2, third, fourth, witnesses, cuda];
+    emit [generic, order2, third, fourth, witnesses];
     leaves {
-        sqrt => unary_derivatives_sqrt => d_sqrt,
-        inverse_sqrt => unary_derivatives_inverse_sqrt => d_inverse_sqrt,
-        neglog_phi => unary_derivatives_neglog_phi => neglog_phi_stack,
-        log_normal_pdf => unary_derivatives_log_normal_pdf => d_lognormpdf,
-        log => unary_derivatives_log => d_log,
+        sqrt => unary_derivatives_sqrt,
+        inverse_sqrt => unary_derivatives_inverse_sqrt,
+        neglog_phi => unary_derivatives_neglog_phi,
+        log_normal_pdf => unary_derivatives_log_normal_pdf,
+        log => unary_derivatives_log,
     }
     witnesses [neg_eta0, neg_eta1, adjusted_derivative];
     {
@@ -1093,7 +1090,7 @@ pub(crate) fn rigid_feature_frame_fourth_contracted(
 /// The three scalar witnesses of the sole rigid row program: the two signed
 /// probit margins and `η′₁`, the follow-up derivative of the exit index.
 ///
-/// Not gated on the GPU host any more (gam#2765): the follow-up-varying frame's
+/// The follow-up-varying frame's (gam#2765)
 /// likelihood domain is `η′₁ > 0`, and the joint fraction-to-boundary rule that
 /// keeps every trial coefficient inside it needs the SAME witness the row
 /// program admits on — reading it from anywhere else would be a second copy of
@@ -1148,43 +1145,30 @@ fn validated_vector_variance(raw_variance: f64, probit_scale: f64) -> Result<f64
     Ok(raw_variance)
 }
 
+/// The row's negative log-likelihood at its features: the program in a jet over no primary, which
+/// carries the value alone.
 #[inline(always)]
-fn rigid_feature_runtime_nll<'arena, const P: usize, G: SlopeRowGeometry<P>, S>(
-    features: &[S; RIGID_FEATURE_DIMENSION],
+fn rigid_feature_value<const P: usize, G: SlopeRowGeometry<P>>(
+    features: &[f64; RIGID_FEATURE_DIMENSION],
     inputs: &RigidRowInputs,
-    dimension: usize,
-    workspace: &'arena S::Workspace,
-) -> Result<S, String>
-where
-    S: RuntimeJetScalar<'arena>,
-{
+) -> Result<f64, String> {
     validate_vector_probit_scale(inputs)?;
-    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) = rigid_feature_program_runtime(
-        &features[0],
-        &features[1],
-        &features[2],
-        &features[3],
-        &features[4],
-        &features[5],
-        &features[6],
-        &features[7],
-        &features[8],
+    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) = rigid_feature_frame_program::<0, Order2<0>>(
+        &features.map(Order2::<0>::constant),
         inputs.wi,
         inputs.wi_entry,
         inputs.di,
         inputs.probit_scale,
         follow_up_varying_flag::<P, G>(),
-        dimension,
-        workspace,
     );
     validate_rigid_row_admission::<P, G>(
-        features[FEATURE_QD1].value(),
+        features[FEATURE_QD1],
         inputs,
         neg_eta0,
         neg_eta1,
         adjusted_derivative,
     )?;
-    Ok(nll)
+    Ok(nll.0.v)
 }
 
 /// Evaluate the canonical row expression without constructing the feature
@@ -1196,11 +1180,7 @@ pub(crate) fn rigid_row_value<const P: usize, G: SlopeRowGeometry<P>>(
     primaries: &[f64; P],
     inputs: &RigidRowInputs,
 ) -> Result<f64, String> {
-    let features = G::feature_frame(primaries, inputs)
-        .map(|value| RuntimeValue::constant(value, RIGID_FEATURE_DIMENSION, &()));
-    Ok(rigid_feature_runtime_nll::<P, G, _>(
-        &features, inputs, RIGID_FEATURE_DIMENSION, &(),
-    )?.value())
+    rigid_feature_value::<P, G>(&G::feature_frame(primaries, inputs), inputs)
 }
 
 #[inline]
@@ -1812,34 +1792,6 @@ pub(crate) fn row_primary_closed_form_vector_into(
     Ok(value)
 }
 
-/// Standardise every latent-score column under `policy` and return the map
-/// applied to each column, in column order. A vector score carries one unit
-/// map per coordinate (gam#4331): dropping the maps of columns `1..` would
-/// leave their standardised axes unrecoverable at save and predict time.
-pub(crate) fn standardize_latent_z_matrix_with_policy(
-    z: &Array2<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-    policy: &LatentZPolicy,
-) -> Result<(Array2<f64>, Vec<LatentZNormalization>), String> {
-    if z.ncols() == 0 {
-        return Err(SurvivalMarginalSlopeError::InvalidInput {
-            reason: format!("{context} requires at least one z column"),
-        }
-        .into());
-    }
-    let mut out = Array2::<f64>::zeros(z.raw_dim());
-    let mut normalizations = Vec::with_capacity(z.ncols());
-    for col in 0..z.ncols() {
-        let input = z.column(col).to_owned();
-        let (standardized, normalization) =
-            standardize_latent_z_with_policy(&input, weights, context, policy)?;
-        normalizations.push(normalization);
-        out.column_mut(col).assign(&standardized);
-    }
-    Ok((out, normalizations))
-}
-
 /// Derivatives of c(g) = √(1 + (s_f g)^2) up to 4th order in the raw slope g.
 #[inline]
 pub(crate) fn c_derivatives(g: f64, probit_scale: f64) -> (f64, f64, f64, f64, f64) {
@@ -1901,6 +1853,7 @@ pub(crate) fn row_primary_closed_form(
 #[cfg(test)]
 mod test_support {
     use super::*;
+    use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
     /// Historical hand-expanded K=1 V/G/H schedule, retained only as an
     /// independent strongest-hand test and performance witness for the generated
@@ -2400,8 +2353,7 @@ mod tests {
         ];
         let mut gate = (!cfg!(debug_assertions)).then(|| SpeedGate::open("RIGID-SCALAR-932"));
         for &(q0, q1, qd1, g, z, w, d, scale) in &cases {
-            // Parity pin on the exact benchmarked inputs (the richer sweep
-            // lives in `canonical_rigid_order2_matches_strongest_hand_schedule_932`).
+            // Parity pin on the exact benchmarked inputs.
             let canonical = row_primary_closed_form(q0, q1, qd1, g, z, 1.0, w, w, d, 1.0e-8, scale)
                 .expect("canonical rigid row");
             let hand = test_support::row_primary_closed_form_hand_reference(
@@ -2451,6 +2403,109 @@ mod tests {
         }
         if let Some(gate) = gate {
             gate.finish();
+        }
+    }
+
+    /// The gradient and the Hessian of a row are the differences of its value and of its gradient,
+    /// in every form of the covariance.
+    #[test]
+    fn row_derivatives_are_the_differences_of_the_value_in_every_covariance_form() {
+        let scores = [-1.1, 0.7, 0.4];
+        let factor = ndarray::array![[0.8, -0.1], [0.25, 0.7], [-0.45, 0.35]];
+        let full = factor.dot(&factor.t()) + Array2::<f64>::eye(3) * 0.3;
+        for covariance in [
+            MarginalSlopeCovariance::diagonal(ndarray::array![1.2, 0.8, 1.5]),
+            MarginalSlopeCovariance::full(full),
+            MarginalSlopeCovariance::low_rank(factor),
+        ] {
+            let covariance = covariance.expect("covariance");
+            let shape = covariance.shape();
+            let field = ScoreCovarianceField::pooled(covariance);
+            let values = RigidVectorValueWorkspace::new(&field);
+            let mut workspace = RigidVectorRowWorkspace::new(&field).expect("workspace");
+            for (event, at) in [
+                (0.0, [-0.28, 0.53, 1.18, 0.6, -0.4, 0.3]),
+                (1.0, [-0.28, 0.53, 1.18, 0.6, -0.4, 0.3]),
+                (0.0, [5.8, 6.2, 0.9, -0.5, 0.2, 0.7]),
+                (1.0, [-6.1, -5.5, 0.9, -0.5, 0.2, 0.7]),
+            ] {
+                let mut row = |p: [f64; 6]| {
+                    let value = row_primary_closed_form_vector_into(
+                        0, p[0], p[1], p[2], &p[3..], &scores, 1.2, 0.9, event, 1e-8, 0.87,
+                        &mut workspace,
+                    )
+                    .expect("row");
+                    let (gradient, hessian) = workspace.derivatives();
+                    (value, gradient.to_owned(), hessian.to_owned())
+                };
+                let value = |p: [f64; 6]| {
+                    survival_marginal_slope_vector_neglog(
+                        0, p[0], p[1], p[2], &p[3..], &scores, &values, 1.2, 0.9, event, 1e-8, 0.87,
+                    )
+                    .expect("value")
+                };
+                let (own, gradient, hessian) = row(at);
+                assert!((own - value(at)).abs() <= 1e-13 * (1.0 + own.abs()), "{shape:?}: value");
+                for axis in 0..6 {
+                    let mut central = |step: f64| {
+                        let [above, below] = [step, -step].map(|by| {
+                            let mut p = at;
+                            p[axis] += by;
+                            (value(p), row(p).1)
+                        });
+                        ((above.0 - below.0) / (2.0 * step), (above.1 - below.1) / (2.0 * step))
+                    };
+                    let (coarse, fine) = (central(1e-3), central(5e-4));
+                    let slope = (4.0 * fine.0 - coarse.0) / 3.0;
+                    let column = (fine.1 * 4.0 - coarse.1) / 3.0;
+                    let label = format!("{shape:?}, event {event}, primary {axis}");
+                    assert!(
+                        (gradient[axis] - slope).abs() <= 1e-9 * (1.0 + slope.abs()),
+                        "{label}: gradient {:e} against {slope:e}",
+                        gradient[axis]
+                    );
+                    for (other, &expected) in column.iter().enumerate() {
+                        assert!(
+                            (hessian[[axis, other]] - expected).abs() <= 1e-9 * (1.0 + expected.abs()),
+                            "{label}: Hessian with {other} {:e} against {expected:e}",
+                            hessian[[axis, other]]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row with one score is the same row in the scalar and in the vector lowering.
+    #[test]
+    fn a_row_with_one_score_is_the_scalar_row() {
+        let field = ScoreCovarianceField::pooled(
+            MarginalSlopeCovariance::diagonal(ndarray::array![1.3]).expect("covariance"),
+        );
+        let mut workspace = RigidVectorRowWorkspace::new(&field).expect("workspace");
+        for event in [0.0, 1.0] {
+            for [q0, q1, qd1, g, z] in [[-0.7, 0.4, 0.8, -0.3, 0.6], [6.2, 7.0, 0.15, 1.7, -2.0]] {
+                let (value, gradient, hessian) = row_primary_closed_form(
+                    q0, q1, qd1, g, z, 1.3, 1.2, 0.9, event, 1e-8, 0.75,
+                )
+                .expect("scalar row");
+                let vector = row_primary_closed_form_vector_into(
+                    0, q0, q1, qd1, &[g], &[z], 1.2, 0.9, event, 1e-8, 0.75, &mut workspace,
+                )
+                .expect("vector row");
+                let (vector_gradient, vector_hessian) = workspace.derivatives();
+                let close = |a: f64, b: f64| (a - b).abs() <= 1e-11 * (1.0 + a.abs());
+                assert!(close(value, vector), "event {event}: value {value:e} against {vector:e}");
+                for a in 0..N_PRIMARY {
+                    assert!(close(gradient[a], vector_gradient[a]), "event {event}: gradient {a}");
+                    for b in 0..N_PRIMARY {
+                        assert!(
+                            close(hessian[a][b], vector_hessian[[a, b]]),
+                            "event {event}: Hessian {a}, {b}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

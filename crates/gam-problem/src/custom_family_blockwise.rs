@@ -1,32 +1,17 @@
-//! Neutral blockwise custom-family contract primitives shared by the
-//! `CustomFamily` trait layer and the solver
-//! (`gam-solve`): the block-spec consistency validator and the
-//! exact-Newton outer-curvature payload.
-//!
-//! These carry no dependency on the `CustomFamily` trait itself, so they live
-//! in the neutral `gam-problem` crate and are re-exported upward, keeping a
-//! single definition shared across crates.
+//! The check of a family's block specifications, and the curvature it hands to the outer criterion.
 
 use crate::{CustomFamilyError, ParameterBlockSpec};
 use ndarray::Array2;
 use std::collections::BTreeMap;
 
-/// # Why this returns the typed error and not a rendered `String`
+/// Check that the blocks are consistent and return the number of penalties of each.
 ///
-/// Every refusal below is STRUCTURAL: a duplicate block name, a design/offset
-/// dimension mismatch, a penalty that is not `p x p`. None of them becomes true
-/// or false by moving `theta`. This function used to build each one as its
-/// proper `ConstraintViolation` / `DimensionMismatch` and then `Into::into` it
-/// to text at the `return` -- ten typed errors flattened at the point of
-/// construction, which is the most expensive place to lose a variant and the
-/// least visible.
+/// # Errors
 ///
-/// Any caller that carried the result back into a
-/// `Result<_, CustomFamilyError>` then got the blanket `From<String>`, which
-/// answers `TrialPointRefused` for everything. So ten FATAL validation
-/// failures arrived graded recoverable, and the outer smoothing search was
-/// invited to "step away" from a block spec that is wrong at every `theta`.
-/// That is gam#2590's mistake with the sign reversed (gam#2667).
+/// Every refusal is structural (a duplicate name, a dimension mismatch, a penalty that isn't
+/// `p × p`) and so holds at every `θ`. It must stay a typed [`CustomFamilyError`]: a `String`
+/// converts to `TrialPointRefused`, and the outer search would try to step away from a block that
+/// is wrong everywhere (#2667).
 pub fn validate_blockspec_consistency(
     specs: &[ParameterBlockSpec],
 ) -> Result<Vec<usize>, CustomFamilyError> {
@@ -53,10 +38,7 @@ pub fn validate_blockspec_consistency(
                 ),
             });
         }
-        // `stacked_design` and `stacked_offset` must be `Some` together
-        // and their row/length must agree.  This enforces the contract
-        // that `solver_design()` and `solver_offset()` always return a
-        // matched pair.
+        // `solver_design()` and `solver_offset()` must return a matched pair.
         match (&spec.stacked_design, &spec.stacked_offset) {
             (Some(sd), Some(so)) => {
                 if sd.nrows() != so.len() {
@@ -110,10 +92,8 @@ pub fn validate_blockspec_consistency(
                 ),
             });
         }
-        // `nullspace_dims` is either empty (eigenvalue rank detection) or one
-        // structural nullity per penalty. Any other length is not a third
-        // mode: the penalty-root assembly would silently drop the declared
-        // nullities and fall back to numerical rank detection.
+        // With another length, the penalty-root assembly would drop the declared nullities and
+        // silently detect the rank numerically.
         if !spec.nullspace_dims.is_empty() && spec.nullspace_dims.len() != spec.penalties.len() {
             return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
@@ -138,9 +118,7 @@ pub fn validate_blockspec_consistency(
                     reason: format!("block {b} penalty {k} must be {p}x{p}, got {r}x{c}"),
                 });
             }
-            // Establish the full quadratic-penalty contract (finite, symmetric,
-            // PSD, consistent embedding) once at the boundary; every downstream
-            // gradient, root, and pseudo-logdet assumes it without re-checking.
+            // Checked once here; every later gradient, root and pseudo-logdet relies on it.
             if let Err(reason) = s.validate(p) {
                 return Err(CustomFamilyError::ConstraintViolation {
                     reason: format!("block {b} penalty {k}: {reason}"),
@@ -152,7 +130,7 @@ pub fn validate_blockspec_consistency(
     Ok(penalty_counts)
 }
 
-/// Scale-aware exact joint curvature payload for the outer REML evaluator.
+/// The joint curvature a family supplies for the outer criterion, with its scale.
 pub struct ExactNewtonOuterCurvature {
     pub hessian: Array2<f64>,
     pub rho_curvature_scale: f64,

@@ -73,15 +73,65 @@ impl InverseRoot {
     }
 }
 
-/// An orthonormal basis of the range of a root `B` with `H = BᵀB`, a row for each row of `B`, and
-/// each penalty's rows there with its strength.
-pub type RootRange<'a> = (&'a Array2<f64>, &'a [Option<(std::ops::Range<usize>, f64)>]);
+/// The rows `B` and `C` of a curvature `BᵀB − CᵀC`.
+#[derive(Clone, Debug)]
+pub struct SignedRows {
+    pub with: Array2<f64>,
+    pub against: Array2<f64>,
+}
 
-/// A penalty's rows `Q_k` of an orthonormal basis of the range of a root `B` with `H = BᵀB`, whose
-/// rows hold `√λ·R_k`: `λ·tr(H₊⁻¹S_k) = ‖Q_k‖²`.
+impl SignedRows {
+    /// `Σ_i weights_i·r_iᵀr_i` over the rows `r_i`.
+    pub fn of(weights: &Array1<f64>, rows: &Array2<f64>) -> Self {
+        let side = |sign: f64| {
+            let held: Vec<usize> =
+                (0..weights.len()).filter(|&row| sign * weights[row] > 0.0).collect();
+            let mut side = rows.select(ndarray::Axis(0), &held);
+            for (mut row, &source) in side.rows_mut().into_iter().zip(&held) {
+                row *= weights[source].abs().sqrt();
+            }
+            side
+        };
+        Self { with: side(1.0), against: side(-1.0) }
+    }
+
+    /// The sum of both curvatures.
+    pub fn and(&self, other: &Self) -> Self {
+        let below = |above: &Array2<f64>, below: &Array2<f64>| {
+            ndarray::concatenate![ndarray::Axis(0), above.view(), below.view()]
+        };
+        Self {
+            with: below(&self.with, &other.with),
+            against: below(&self.against, &other.against),
+        }
+    }
+
+    pub fn times(mut self, scale: f64) -> Self {
+        self.with *= scale.sqrt();
+        self.against *= scale.sqrt();
+        self
+    }
+
+    pub fn curvature(&self) -> Array2<f64> {
+        use gam_linalg::faer_ndarray::fast_ata;
+        fast_ata(&self.with) - fast_ata(&self.against)
+    }
+}
+
+/// `B·W` for a root `H₊⁻¹ = W·Wᵀ` of `H = BᵀB − CᵀC`, a row for each row of `B`, and `C·W`. Each
+/// penalty's rows are named with its strength.
+pub struct RootRange<'a> {
+    pub basis: &'a Array2<f64>,
+    pub against: &'a Array2<f64>,
+    pub penalties: &'a [Option<(std::ops::Range<usize>, f64)>],
+}
+
+/// A penalty's rows `Q_k` of a [`RootRange`], where `B` holds them as `√λ·R_k`:
+/// `λ·tr(H₊⁻¹S_k) = ‖Q_k‖²`.
 pub struct PenaltyRange<'a> {
-    /// A row for each row of `B`.
+    /// A row for each row of `B` and of `C`.
     pub(crate) basis: &'a Array2<f64>,
+    pub(crate) against: &'a Array2<f64>,
     pub(crate) own: std::ops::Range<usize>,
 }
 
@@ -94,14 +144,18 @@ impl PenaltyRange<'_> {
         self.rows().iter().map(|value| value * value).sum()
     }
 
-    /// `tr L − tr L²` with `L = Q_kᵀQ_k`, the second derivative of `log|H|₊` in `log λ`. The Gram of
-    /// all other rows is `I − L`, so it is a sum of squares, which neither cancels nor changes sign.
+    /// `tr L − tr L²` with `L = Q_kᵀQ_k`, the second derivative of `log|H|₊` in `log λ`. As
+    /// `Wᵀ(BᵀB − CᵀC)W = I`, the other rows of `B` give `I − L` with those of `C` taken off. Without
+    /// a `C` that is a sum of squares, which neither cancels nor changes sign.
     pub(crate) fn curvature(&self) -> f64 {
-        gam_linalg::faer_ndarray::fast_abt(&self.rows(), self.basis)
+        use gam_linalg::faer_ndarray::fast_abt;
+        let rows = self.rows();
+        let others: f64 = fast_abt(&rows, self.basis)
             .indexed_iter()
             .filter(|((_, row), _)| !self.own.contains(row))
             .map(|(_, value)| value * value)
-            .sum()
+            .sum();
+        others - fast_abt(&rows, self.against).iter().map(|value| value * value).sum::<f64>()
     }
 }
 
@@ -118,7 +172,7 @@ impl PenaltyRange<'_> {
 /// - `DenseSpectralOperator`: eigendecomposition of dense H
 /// - `DenseCholeskyOperator`: exact LLT of dense positive-definite H
 /// - `PenalizedCholeskyOperator`: the same for `H = C + EᵀE` from its parts
-/// - `PenalizedRoot`: the orthogonal factorization a Gaussian fit was solved with
+/// - `PenalizedRoot`: the orthogonal factorization of the rows `H` is made of
 /// - `SparseCholeskyOperator`: sparse LLT of positive-definite H
 /// - `FaceModeResponse`: the mode response on an active constraint face
 pub trait HessianFactorization: Send + Sync {
@@ -154,12 +208,20 @@ pub trait HessianFactorization: Send + Sync {
             .map(|spectral| (spectral.logdet_gradient_factor(), &spectral.projected_factor_cache))
     }
 
-    /// The parts `H = C + EᵀE` that this operator was built from, where it was.
-    fn penalized_parts(&self) -> Option<&PenalizedCurvature> {
-        None
+    /// `H + scale·(BᵀB − CᵀC)` for the rows `added`, factored as positive definite. A backend that
+    /// holds the parts of `H` adds them there, so that the rounding of a strong penalty stays out of
+    /// the sum (gam#3209).
+    fn with_added(
+        &self,
+        scale: f64,
+        added: &SignedRows,
+    ) -> Result<Arc<dyn HessianFactorization>, String> {
+        let mut sum = self.assemble_h_dense_for_tangent_projection()?;
+        sum.scaled_add(scale, &added.curvature());
+        factor_joint_hessian(&sum, PseudoLogdetMode::PositiveDefinite)
     }
 
-    /// The orthonormal factor of the root of `H`, where this backend factored one.
+    /// The rows of the root of `H` through the inverse root, where this backend factored them.
     fn root_range(&self) -> Option<RootRange<'_>> {
         None
     }
@@ -167,9 +229,9 @@ pub trait HessianFactorization: Send + Sync {
     /// Penalty `penalty`'s rows of [`Self::root_range`], or `None` without one that holds the
     /// penalty at the strength `scale`.
     fn penalty_range(&self, penalty: usize, scale: f64) -> Option<PenaltyRange<'_>> {
-        let (basis, penalties) = self.root_range()?;
+        let RootRange { basis, against, penalties } = self.root_range()?;
         let (own, lambda) = penalties.get(penalty)?.as_ref()?;
-        (*lambda == scale).then(|| PenaltyRange { basis, own: own.clone() })
+        (*lambda == scale).then(|| PenaltyRange { basis, against, own: own.clone() })
     }
 
     /// An orthonormal basis of the directions that [`Self::inverse_root`] leaves out.

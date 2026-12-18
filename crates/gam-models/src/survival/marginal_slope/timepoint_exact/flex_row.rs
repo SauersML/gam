@@ -21,11 +21,12 @@
 //! line of basis values enter, so a contraction costs one symmetric update per node. Contractions
 //! that differ in their last direction only share that pass ([`Fan`]).
 
-use super::flex_index::{FlexIndex, Piece, TERMS, derivatives};
 use super::*;
+use crate::bms::flex_index;
 use smallvec::SmallVec;
 use std::ops::{Add, Mul, Sub};
 
+pub(crate) mod scores;
 pub(crate) mod trace;
 
 /// A row's Hessian integrates `φ(z)·φ(η)` times a polynomial in `z` of at most this degree:
@@ -35,6 +36,12 @@ const NODE_DEGREE: usize = 24;
 /// The least degree of a link deviation whose fourth derivative is continuous. With a lower one, the
 /// mass that a moving edge passes would enter the row's higher derivatives.
 pub(crate) const LINK_DEGREE: usize = 5;
+
+/// The coefficients of a deviation's polynomial, whose degree is [`LINK_DEGREE`] at most.
+pub(crate) const TERMS: usize = LINK_DEGREE + 1;
+
+type FlexIndex<'a> = flex_index::FlexIndex<'a, TERMS>;
+type Piece<'a> = flex_index::Piece<'a, TERMS>;
 
 /// How many directions, or pairs of them, one pass over a row's nodes carries.
 pub(crate) const LANES: usize = 8;
@@ -384,7 +391,7 @@ impl Nodes {
             fifth = 120.0 * piece.link.coefficients[5];
             let jump = before - fifth;
             if let Some(z) = piece.edge.filter(|_| jump != 0.0) {
-                let [eta, ..] = index.at(a, z)?;
+                let [eta, ..] = index.at(a, z);
                 let density = (-0.5 * (z * z + eta * eta) - ln_tau - log_target).exp();
                 let weight = -density * index.scale * jump / (6.0 * index.slope);
                 nodes.kinks.push(Kink { z, weight });
@@ -399,7 +406,7 @@ impl Nodes {
     /// The one score `z`.
     fn observed(index: &FlexIndex<'_>, a: f64, z: f64) -> Result<Self, String> {
         let mut nodes = Self::empty(index);
-        let (warp, link) = index.spans(a, z)?;
+        let [warp, link] = index.spans(a, z);
         let piece = Piece { probe: z, warp, link, edge: None, nodes: &[(z, 0.0)] };
         nodes.push(index, a, &piece, |_, _| 1.0)?;
         Ok(nodes)
@@ -428,11 +435,11 @@ impl Nodes {
         let [warps, links] = index.bases(a, piece.probe)?;
         for &(z, log_weight) in piece.nodes {
             let u = a + index.slope * z;
-            let (warp, link) = (derivatives(&piece.warp, z)[0], derivatives(&piece.link, u));
+            let ([warp], link) = (piece.warp.derivatives(z), piece.link.derivatives::<TERMS>(u));
             let eta = index.scale * (u + index.slope * warp + link[0]);
             self.nodes.push(Node { z, eta, density: density(log_weight, eta), warp, link });
-            self.warp_basis.extend(warps.iter().map(|span| derivatives(span, z)[0]));
-            self.link_basis.extend(links.iter().map(|span| derivatives(span, u)));
+            self.warp_basis.extend(warps.iter().map(|span| span.derivatives::<1>(z)[0]));
+            self.link_basis.extend(links.iter().map(|span| span.derivatives::<TERMS>(u)));
         }
         Ok(())
     }
@@ -647,6 +654,8 @@ struct TimepointJets<T> {
     chi: Jet<T>,
     /// `∂F/∂a` over the target.
     density: Option<Jet<T>>,
+    /// The intercept's gradient.
+    root: Vec<T>,
 }
 
 impl Timepoint {
@@ -685,7 +694,7 @@ impl Timepoint {
         }
         let [eta, chi] = self.observed.index(&position).map(|jet| jet.on_primaries(&root, g));
         let density = density.map(|jet| jet.on_primaries(&root, g));
-        TimepointJets { eta, chi, density }
+        TimepointJets { eta, chi, density, root: root.gradient }
     }
 }
 
@@ -855,16 +864,17 @@ impl SurvivalMarginalSlopeFamily {
         let FlexRowPoint { slope: b, beta_h, beta_w, .. } = *point;
         let (a, _) =
             self.solve_row_survival_intercept_with_slot(q, b, beta_h, beta_w, Some((row, slot)))?;
-        let index = self.flex_index(b, beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(b);
         let grid = self.flex_law_grid(Some(row))?;
-        if let (None, Some((link, _))) = (grid, index.link)
-            && link.degree() < LINK_DEGREE
+        if let (None, Some(link)) = (grid, index.link)
+            && link.runtime.degree() < LINK_DEGREE
         {
             return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration {
                 reason: format!(
                     "a flexible survival row on a Gaussian score needs a link deviation of degree \
                      {LINK_DEGREE}, got one of degree {}",
-                    link.degree()
+                    link.runtime.degree()
                 ),
             }
             .into());

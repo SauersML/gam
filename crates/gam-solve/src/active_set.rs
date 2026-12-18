@@ -6,7 +6,7 @@ use gam_linalg::faer_ndarray::{
 use gam_linalg::gram_schmidt::ReorthogonalizedRowBasis;
 use gam_linalg::roundoff::{factor_singular_band, resolved_singular_count};
 use gam_linalg::utils::array_is_finite;
-use gam_math::sparse_grid::CompensatedSum;
+use gam_math::roundoff::CompensatedSum;
 use gam_problem::{ConstraintSet, LinearInequalityConstraints};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use serde::{Deserialize, Serialize};
@@ -1568,52 +1568,6 @@ pub fn project_point_strictly_into_feasible_constraint_set(
             Ok(beta)
         }
     }
-}
-
-/// Project `point` onto the feasible polyhedron of `set` in the diagonal metric `metric_diag`
-/// (the Euclidean metric when `None`), landing ON the face that binds, and return the rows that
-/// bind there.
-///
-/// This is the projection of a trial step.
-/// [`project_point_strictly_into_feasible_constraint_set`] retreats
-/// `ACTIVE_SET_INTERIOR_SEED_MARGIN` into the interior to seed a solve; applied to a trial step
-/// it would move the iterate off the row that clipped it, so the accepted face would stay empty
-/// and the next step be clipped on the same row again (gam#2695, gam#2714).
-///
-/// It is the same strictly convex QP the constrained Newton step solves (`½‖β − point‖²_D`
-/// subject to the rows), so it has no margin to choose. `warm_active_set` seeds the dual active
-/// set; rows in it that are not tight at `point` are ignored.
-pub fn project_point_onto_constraint_set_in_metric(
-    point: &Array1<f64>,
-    metric_diag: Option<&Array1<f64>>,
-    set: &ConstraintSet,
-    warm_active_set: Option<&[usize]>,
-) -> Result<(Array1<f64>, Vec<usize>), EstimationError> {
-    let p = point.len();
-    if set.ncols() != p {
-        crate::bail_invalid_estim!(
-            "metric projection dimension mismatch: point length {p} != constraint columns {}",
-            set.ncols()
-        );
-    }
-    if !array_is_finite(point) {
-        crate::bail_invalid_estim!("metric projection received a non-finite point");
-    }
-    if let Some(diag) = metric_diag
-        && (diag.len() != p || diag.iter().any(|value| !value.is_finite() || *value <= 0.0))
-    {
-        crate::bail_invalid_estim!(
-            "metric projection needs a finite positive diagonal metric of length {p}"
-        );
-    }
-    let mut hessian = Array2::<f64>::zeros((p, p));
-    let mut rhs = Array1::<f64>::zeros(p);
-    for index in 0..p {
-        let weight = metric_diag.map_or(1.0, |diag| diag[index]);
-        hessian[[index, index]] = weight;
-        rhs[index] = weight * point[index];
-    }
-    solve_quadratic_with_constraint_set(&hessian, &rhs, point, set, warm_active_set)
 }
 
 /// Re-derive the face's minimizer without the drift of the walk's steps, releasing rows whose
@@ -3339,27 +3293,6 @@ mod tests {
     }
 
     // ---- The point a solve starts from ----
-
-    /// A step cut short by a row has to land on that row and name it, or the next one is cut
-    /// short there again (#2695).
-    #[test]
-    fn a_metric_projection_lands_on_the_binding_face_and_names_it_2695() {
-        let rows = array![[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-        let set = ConstraintSet::Dense(half_spaces(rows, array![0.0, 0.0, 1.0]));
-        for (point, metric, landed, face) in [
-            (array![0.0, 0.0], None, array![0.5, 0.5], vec![2]),
-            (array![0.0, 0.0], Some(array![1.0, 4.0]), array![0.8, 0.2], vec![2]),
-            (array![0.7, 0.9], Some(array![3.0, 0.5]), array![0.7, 0.9], vec![]),
-            (array![-1.0, 0.2], None, array![0.0, 1.0], vec![0, 2]),
-        ] {
-            let (nearest, mut bound) =
-                project_point_onto_constraint_set_in_metric(&point, metric.as_ref(), &set, None)
-                    .expect("a projection");
-            bound.sort_unstable();
-            assert_near(&nearest, &landed, 1e-12);
-            assert_eq!(bound, face, "{point}");
-        }
-    }
 
     /// The rows `β₁ ≥ 0`, `β₂ ≥ 0`, `β₁ + β₂ ≤ 0` leave the origin alone, so nothing keeps a
     /// margin from them and a start moved inside does not exist. The nearest point does.

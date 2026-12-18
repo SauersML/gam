@@ -40,10 +40,8 @@ pub(crate) fn name_thin_plate_term(
     }
 }
 
-/// Put the unresolvable-bulk thin-plate refusal in the term's own units: name
-/// the smooth and, for each covariate, the full range the centres had to span
-/// next to the interquartile range where the bulk of the rows sit, so the
-/// outlying span is visible and the remedy is actionable.
+/// Say which smooth a thin plate was refused for, and how far each covariate reaches beside where
+/// the middle half of its rows lies, so that the outlying rows can be seen.
 pub(crate) fn name_thin_plate_outlier_span(
     err: BasisError,
     termname: &str,
@@ -125,8 +123,7 @@ pub(crate) fn parse_shape_constraint(raw: &str) -> Result<ShapeConstraint, Strin
 }
 
 impl ShapeConstraint {
-    /// Canonical formula-DSL spelling, i.e. the text emitted into
-    /// `s(x, shape=...)`. Round-trips through [`parse_shape_constraint`].
+    /// The name in a formula, which [`parse_shape_constraint`] reads back.
     pub(crate) fn dsl_str(&self) -> &'static str {
         match self {
             ShapeConstraint::None => "none",
@@ -141,9 +138,8 @@ impl ShapeConstraint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SmoothBasisSpec {
-    /// A `by=` smooth: the inner smooth times a numeric column, or the inner
-    /// smooth on the rows of one level of a factor. A factor `by=` is one such
-    /// term per level.
+    /// A smooth with `by=`: times a numeric column, or on the rows of one level of a factor, which
+    /// makes one such term for every level.
     ByVariable {
         inner: Box<SmoothBasisSpec>,
         by_col: usize,
@@ -153,24 +149,20 @@ pub enum SmoothBasisSpec {
         feature_col: usize,
         spec: BSplineBasisSpec,
     },
-    /// Factor-smooth interaction families (`bs="fs"`, `bs="sz"`).
+    /// A curve for every level, `bs="fs"` or `bs="sz"`.
     FactorSmooth { spec: FactorSmoothSpec },
     ThinPlate {
         feature_cols: Vec<usize>,
         spec: ThinPlateBasisSpec,
-        /// Uniform coordinate scale estimated on a fresh build and persisted
-        /// for exact frozen replay.
+        /// The scale of the columns, found by the first build and saved.
         input_scale: Option<crate::IsotropicScale>,
     },
     Sphere {
         feature_cols: Vec<usize>,
         spec: SphericalSplineBasisSpec,
     },
-    /// Constant-curvature (`M_κ`) geodesic-kernel smooth over κ-stereographic
-    /// chart coordinates (#944): one construction interpolating
-    /// S^d → ℝ^d → H^d through the spec's fixed κ. The Wahba S² smooth is the
-    /// structural template; the geometry comes from
-    /// `geometry::constant_curvature::ConstantCurvature`.
+    /// A smooth of geodesic distances on a space of constant curvature, in stereographic
+    /// coordinates (#944).
     ConstantCurvature {
         feature_cols: Vec<usize>,
         spec: ConstantCurvatureBasisSpec,
@@ -193,10 +185,7 @@ pub enum SmoothBasisSpec {
         centered: bool,
         center_mean: Option<Array1<f64>>,
     },
-    /// Tensor-product smooth built from 1D B-spline marginals.
-    ///
-    /// This is the `te()`-style construction used when axes have different units/scales
-    /// (for example, space x time) and isotropic radial kernels are not appropriate.
+    /// A tensor product of splines, for covariates with different units.
     TensorBSpline {
         feature_cols: Vec<usize>,
         spec: TensorBSplineSpec,
@@ -220,14 +209,9 @@ impl SmoothBasisSpec {
         }
     }
 
-    /// True for a tensor-product smooth that is only *marginally* centered
-    /// (`ti(...)`, [`TensorBSplineIdentifiability::MarginalSumToZero`]): its
-    /// per-margin sum-to-zero reparameterization `(B_xZ_x)⊗(B_zZ_z)` has ALREADY
-    /// removed each axis's main effect analytically (mgcv-identical), so its
-    /// main-effect removal is complete and it must take NO additional
-    /// owner-residualization block. Residualizing it a second time against the
-    /// realized main-effect designs is a grid-fragile no-op on an exact tensor
-    /// grid but eats genuine pure-interaction curvature off-grid (#1470).
+    /// Whether this is `ti()`. Its margins are centered, so it holds no main effect, and it gives
+    /// up no columns to the smooths of its covariates. Off a grid the residuals on those would take
+    /// real interaction from it (#1470).
     pub(crate) fn is_marginally_centered_tensor(&self) -> bool {
         matches!(
             self,
@@ -236,22 +220,9 @@ impl SmoothBasisSpec {
         )
     }
 
-    /// A sum-to-zero factor smooth (`bs="sz"`) has ALREADY removed the
-    /// cross-group main effect analytically, in coefficient space, via its
-    /// `Σ_g d_g(x) ≡ 0` reparameterization (`L-1` deviation blocks with the
-    /// reference level the negative sum of the others) — exactly mgcv's `sz`
-    /// construction, which is self-identifiable against an overlapping `s(x)`
-    /// with no further constraint. Residualizing it a SECOND time against the
-    /// realized B-spline span of the explicit `s(x)` smooth is redundant in
-    /// exact arithmetic (the common-to-all-groups component is zero by
-    /// construction) and actively HARMFUL on finite data: each deviation block
-    /// is a B-spline in `x` whose realized columns share `s(x)`'s span, so the
-    /// joint residualization collapses the full `L·k`-column deviation design to
-    /// `L·k − rank(s(x))` columns and eats the within-group curvature `s(x)`
-    /// cannot represent. REML then rails the deviation smoothing parameter and
-    /// the factor smooth under-recovers (#1605). This is the exact analogue of
-    /// the marginally-centered tensor (`ti`) exemption (#1470), so such a term
-    /// takes NO owner-residualization block.
+    /// Whether this is `bs="sz"`. Its curves sum to zero over the levels, so it holds no common
+    /// curve, and it gives up no columns to an `s(x)` beside it. Every one of its blocks has the
+    /// span of `s(x)`, and the residuals on that would take curvature from the levels (#1605).
     pub(crate) fn is_sum_to_zero_factor_smooth(&self) -> bool {
         matches!(
             self,
@@ -278,8 +249,43 @@ impl SmoothBasisSpec {
         }
     }
 
-    /// The covariate columns of the smooth, without its `by=` or grouping
-    /// column (see [`smooth_term_feature_cols`] for all of them).
+    /// What a thin plate, a Matérn and a Duchon smooth have in common, `None` for the others.
+    pub(crate) fn radial(&self) -> Option<RadialTerm<'_>> {
+        let (feature_cols, input_scale, centers, length_scale, axis_log_scales) = match self {
+            Self::ThinPlate { feature_cols, spec, input_scale } => {
+                (feature_cols, input_scale, &spec.center_strategy, Some(spec.length_scale), None)
+            }
+            Self::Matern { feature_cols, spec, input_scale } => (
+                feature_cols,
+                input_scale,
+                &spec.center_strategy,
+                spec.length_scale.resolved(),
+                spec.aniso_log_scales.as_deref(),
+            ),
+            Self::Duchon { feature_cols, spec, input_scale } => (
+                feature_cols,
+                input_scale,
+                &spec.center_strategy,
+                spec.length_scale.and_then(|scale| scale.resolved()),
+                spec.aniso_log_scales.as_deref(),
+            ),
+            _ => return None,
+        };
+        let input_scale = *input_scale;
+        Some(RadialTerm { feature_cols, input_scale, centers, length_scale, axis_log_scales })
+    }
+
+    /// The centers of a [`Self::radial`] smooth.
+    fn centers_mut(&mut self) -> Option<&mut CenterStrategy> {
+        match self {
+            Self::ThinPlate { spec, .. } => Some(&mut spec.center_strategy),
+            Self::Matern { spec, .. } => Some(&mut spec.center_strategy),
+            Self::Duchon { spec, .. } => Some(&mut spec.center_strategy),
+            _ => None,
+        }
+    }
+
+    /// The covariates, without a `by=` or grouping column ([`smooth_term_feature_cols`] has all).
     pub fn structural_feature_cols(&self) -> Vec<usize> {
         match self {
             Self::ByVariable { inner, .. } => inner.structural_feature_cols(),
@@ -294,6 +300,18 @@ impl SmoothBasisSpec {
             | Self::TensorBSpline { feature_cols, .. } => feature_cols.clone(),
         }
     }
+}
+
+/// A smooth on a kernel of the distance to centers, in columns that share one scale.
+pub(crate) struct RadialTerm<'a> {
+    pub(crate) feature_cols: &'a [usize],
+    /// The scale of the columns, once the smooth was built.
+    pub(crate) input_scale: Option<crate::IsotropicScale>,
+    pub(crate) centers: &'a CenterStrategy,
+    /// `None` for a kernel without one, and before an automatic one was found.
+    pub(crate) length_scale: Option<f64>,
+    /// The logarithm of each axis' own scale. A thin plate has none.
+    pub(crate) axis_log_scales: Option<&'a [f64]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,16 +341,13 @@ pub struct FactorSmoothSpec {
     pub marginal: BSplineBasisSpec,
     pub flavour: FactorSmoothFlavour,
     pub group_frozen_levels: Option<Vec<u64>>,
-    /// `true` when nobody chose the shared marginal's size: it is the formula
-    /// default's starting resolution, which the standard formula workflow
-    /// refines from the converged fit's own evidence. An explicit `k=` is
-    /// `false` and honoured verbatim.
+    /// Whether nobody chose the size of the curves, so the fit may refine them.
     pub adaptive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FactorSmoothFlavour {
-    /// Random factor smooth (`bs='fs'`).
+    /// Random curves, `bs="fs"`.
     Fs,
     Sz,
 }
@@ -344,8 +359,7 @@ pub struct TensorBSplineSpec {
     pub double_penalty: bool,
     pub identifiability: TensorBSplineIdentifiability,
     pub penalty_decomposition: TensorBSplinePenaltyDecomposition,
-    /// Whether nobody chose the margin sizes, so the standard workflow's
-    /// resolution loop may refine them
+    /// Whether nobody chose the sizes of the margins, so the fit may refine them
     /// ([`crate::smooth::AdaptiveResolution::TensorIntervals`]).
     pub adaptive: bool,
 }
@@ -372,15 +386,8 @@ pub enum TensorBSplineIdentifiability {
     None,
     #[default]
     SumToZero,
-    /// mgcv `ti(...)` semantics: a *tensor interaction* smooth that excludes the
-    /// marginal main effects. A sum-to-zero constraint is applied to **each
-    /// marginal basis independently** before forming the tensor product, so the
-    /// resulting column space contains no function of a single variable alone —
-    /// only the pure interaction survives. The realized identifiability
-    /// transform is the Kronecker product `Z = Z₀ ⊗ Z₁ ⊗ … ⊗ Z_{d-1}` of the
-    /// per-margin sum-to-zero null-space bases, which is exactly the
-    /// reparameterization that turns the full-tensor design into the tensor
-    /// product of the centered margins.
+    /// `ti()`: every margin sums to zero, so the product has no function of one covariate alone.
+    /// The transform is the Kronecker product of those of the margins.
     MarginalSumToZero,
     FrozenTransform {
         transform: Array2<f64>,
@@ -389,13 +396,11 @@ pub enum TensorBSplineIdentifiability {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TensorBSplinePenaltyDecomposition {
-    /// mgcv `te(...)`: one overlapping Kronecker-product penalty per margin,
-    /// `S_j` embedded against identities in the other tensor factors.
+    /// `te()`: one penalty for every margin, times identities in the others.
     #[default]
     MarginalKroneckerSum,
-    /// mgcv `t2(...)`: split every marginal coefficient space into penalized
-    /// range and penalty-null subspaces, then emit one disjoint tensor-subspace
-    /// penalty for every non-empty penalized/null combination.
+    /// `t2()`: every margin is split into its penalized and its free functions, and every
+    /// combination with a penalized part has its own penalty.
     Separable,
 }
 
@@ -404,9 +409,7 @@ pub struct SmoothTermSpec {
     pub name: String,
     pub basis: SmoothBasisSpec,
     pub shape: ShapeSpec,
-    /// The span-preserving parametric orthogonalization this term carries
-    /// (#2747), when it takes that arm. Persisted so `save → load → predict`
-    /// rebuilds the design the fitted coefficients belong to.
+    /// What keeps the smooth orthogonal to other terms (#2747), saved for predictions.
     pub frozen_parametric_residualization: Option<ParametricResidualizationChart>,
 }
 
@@ -457,13 +460,10 @@ pub struct SmoothTerm {
     pub name: String,
     pub coeff_range: Range<usize>,
     pub shape: ShapeSpec,
-    /// Active local penalty identities. Numerical and semantic channels are
-    /// inseparable, including after a preceding candidate is dropped.
     pub active_penalties: Vec<ActivePenalty>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
     pub metadata: BasisMetadata,
-    /// Optional term-local inequality constraints in local coefficient coordinates.
-    /// `A_local * beta_local >= b_local`.
+    /// The rows `A·β ≥ b` of a shape, in the coefficients of this smooth.
     pub linear_constraints_local: Option<LinearInequalityConstraints>,
     /// What the collection took from this smooth, or `None` when it took nothing. The freeze
     /// saves its chart; a rebuild of the smooth goes through [`place_smooth_term`] with it.
@@ -471,47 +471,24 @@ pub struct SmoothTerm {
 }
 
 impl SmoothTerm {
-    /// Dimension of the **joint** null space of this term's active penalties:
-    /// the coefficient directions penalized by *no* penalty.
+    /// How many directions no penalty of the term touches.
     ///
-    /// Because every penalty block `S_k` is positive semi-definite,
-    /// `vᵀ(Σ_k S_k)v = Σ_k vᵀ S_k v = 0` iff `S_k v = 0` for *every* `k`; the
-    /// joint null space is therefore exactly `null(Σ_k S_k)`, of dimension
-    /// `p_local − rank(Σ_k S_k)`. This is the **intersection** of the per-penalty
-    /// null spaces, not their sum.
-    ///
-    /// Summing the per-penalty `nullspace_dims` instead (the historical defect
-    /// behind #1360) *unions* the null spaces and badly over-counts: a
-    /// double-penalty smooth carries a bending penalty (null space = its
-    /// polynomial part) plus a complementary null-space ridge (which penalizes
-    /// exactly that polynomial part), so the two null spaces are disjoint and the
-    /// joint null space is empty — yet the per-penalty dims sum to nearly
-    /// `p_local`. Feeding that inflated count to the Wald test makes it test
-    /// almost the whole shrunk block at full rank, manufacturing overwhelming
-    /// "significance" for a term the fit drove to ~0 EDF.
+    /// This is the null space of the sum of the penalties, not the sum of their null spaces. The
+    /// double penalty has a ridge on just what the curvature leaves free, so nothing is free, while
+    /// the null spaces sum to nearly all coefficients. A Wald test with that number called terms
+    /// significant that the fit had shrunk to nothing (#1360).
     pub fn wald_unpenalized_dim(&self) -> usize {
         joint_unpenalized_dim(self.coeff_range.len(), &self.active_penalties)
     }
 }
 
-/// Numeric core of [`SmoothTerm::wald_unpenalized_dim`]: the dimension of the
-/// joint null space `∩_k null(S_k) = null(Σ_k S_k)` of a term's local penalty
-/// blocks.
-///
-/// Every active penalty is stored as its full `p_local × p_local` block: the
-/// filter keeps the symmetrized dense matrix of the certified
-/// `ConstructiveQuadratic` (a tensor penalty is the materialized Kronecker
-/// product, its factors ride along only as a spectral hint), and the design
-/// builder places each one with `BlockwisePenalty::new`, which asserts that
-/// shape. A block of any other shape is a construction defect, not a case with
-/// a sensible default, so it is asserted here too rather than guessed.
+/// See [`SmoothTerm::wald_unpenalized_dim`].
 pub(crate) fn joint_unpenalized_dim(p_local: usize, active_penalties: &[ActivePenalty]) -> usize {
     use gam_linalg::faer_ndarray::FaerEigh;
     if p_local == 0 {
         return 0;
     }
     if active_penalties.is_empty() {
-        // No penalty ⇒ a wholly unpenalized (fixed-effect) block.
         return p_local;
     }
     let mut s_total = Array2::<f64>::zeros((p_local, p_local));
@@ -536,12 +513,9 @@ pub(crate) fn joint_unpenalized_dim(p_local: usize, active_penalties: &[ActivePe
         .expect("symmetric eigendecomposition of a sum of certified PSD penalties");
     let max_abs = evals.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     if max_abs == 0.0 {
-        // All penalties identically zero ⇒ unpenalized block.
         return p_local;
     }
-    // The joint null space is read at the crate's one penalty-spectrum rank
-    // cutoff, so this dimension agrees with the ranks the term's penalties
-    // carry everywhere else.
+    // The cutoff that the ranks of the penalties are read with.
     let tol = crate::basis::spectral_tolerance(&evals);
     let rank = evals.iter().filter(|&&v| v > tol).count();
     p_local.saturating_sub(rank)
@@ -596,31 +570,20 @@ impl SmoothDesign {
     }
 }
 
-/// Penalty-source tag of the latent-scale ridge a `bounded()` coefficient
-/// carries under [`BoundedCoefficientPriorSpec::Shrinkage`].
+/// The source of the ridge of [`BoundedCoefficientPriorSpec::Shrinkage`].
 pub const BOUNDED_SHRINKAGE_PENALTY_SOURCE: &str = "BoundedShrinkage";
 
-/// The prior a `bounded()` coefficient carries on its interval chart.
+/// The prior of a `bounded()` coefficient on the logit scale of its interval.
 ///
-/// There is no flat-chart variant: a flat prior on the logit chart is improper,
-/// because the likelihood tends to a positive constant as the chart runs to
-/// either rail (gam#3923). Nor is there a log-Jacobian variant, flat on the box
-/// pulled back to the chart: its mode on the chart is not the box posterior's
-/// mean (gam#3479). `bounded(x, min, max, prior=uniform)` is flat on the box of
-/// the coefficient in its own coordinate instead, which the formula parser
-/// lowers to the box-constrained linear term
-/// `linear(x, min, max, double_penalty=false)`.
+/// A flat prior on that scale is improper, since the likelihood tends to a constant at both ends
+/// (#3923). One that is flat on the interval has another mode there than the posterior's mean
+/// (#3479), so `prior=uniform` becomes `linear(x, min, max, double_penalty=false)` instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BoundedCoefficientPriorSpec {
-    /// The formula default: a Gaussian prior on the latent logit coordinate,
-    /// centred at the null, whose precision REML estimates like any other
-    /// smoothing parameter. The null is `beta = 0` when zero lies strictly
-    /// inside `(min, max)`; otherwise zero is not an admissible value and the
-    /// prior centres at the box midpoint, the latent origin.
+    /// The default: Gaussian on the logit scale, with a precision that REML estimates. Its center
+    /// is `beta = 0` if the interval has zero inside, otherwise the middle of the interval.
     Shrinkage,
-    /// A `Beta(a, b)` prior on the normalized coefficient `z = (beta - min) /
-    /// (max - min)`. A prior flat on the box is not carried here: it is the
-    /// unpenalised boxed `linear()` coefficient (#3479).
+    /// `Beta(a, b)` for `(beta - min) / (max - min)`.
     Beta {
         a: f64,
         b: f64,
@@ -645,28 +608,17 @@ pub struct LinearTermSpec {
     /// plain effect, several for `x:z`. An interaction with a factor is a
     /// [`RandomEffectTermSpec`].
     pub feature_cols: Vec<usize>,
-    /// Zero-centered shrinkage ridge on the effect's function mass with a
-    /// REML-selected `λ`. Formula terms carry it by default so the null is
-    /// recoverable (SPEC rules 12, 14); `linear(x, double_penalty=false)` opts
-    /// out.
+    /// A ridge on the effect with a smoothing parameter of its own, so that REML can find no
+    /// effect. The default in formulas; `linear(x, double_penalty=false)` goes without.
     pub double_penalty: bool,
     pub coefficient_geometry: LinearCoefficientGeometry,
     pub coefficient_min: Option<f64>,
     pub coefficient_max: Option<f64>,
-    /// The term's empirical function mass (`n⁻¹bᵀb` on the TRAINING design
-    /// column), captured once at fit time by
-    /// [`crate::smooth::freeze_term_collection_from_design`] and baked into the
-    /// frozen/saved spec. `None` while a spec is still being resolved during
-    /// fitting (before freezing) or for a `double_penalty=false` term, which
-    /// carries no ridge and never needs a mass.
+    /// The mean square of the design column on the training rows, which scales the ridge. Set when
+    /// the fit is frozen, and `None` before and for a term without a ridge.
     ///
-    /// A rebuild of this term's design column at PREDICT time (a held-out
-    /// grid, a small group/class-anchor set, a single test row, …) must reuse
-    /// this persisted value rather than recomputing it from the evaluation
-    /// rows: a covariate that varies fine across the training set can easily
-    /// be constant across a tiny evaluation subset by chance, and recomputing
-    /// there would misfire the fit-time "identically zero" identifiability
-    /// guard on a perfectly good term (#1561 REF_ERROR/METRIC_OFF triage).
+    /// Predictions must not compute it from their own rows: a covariate can be constant or zero in
+    /// a few of them (#1561).
     pub frozen_function_mass: Option<f64>,
 }
 
@@ -684,12 +636,8 @@ impl LinearTermSpec {
         })
     }
 
-    /// Whether this term owns a one-column penalty block in the realized
-    /// design: the function-mass ridge of a `double_penalty` term, or the
-    /// latent-scale ridge a `bounded()` coefficient carries under the default
-    /// [`BoundedCoefficientPriorSpec::Shrinkage`] prior. The design builder
-    /// emits exactly one block per such term, in term order, ahead of the
-    /// random-effect ridges.
+    /// Whether the term has a penalty, its ridge or that of a `bounded()` coefficient. The design
+    /// has one for each such term, in their order, before those of the random effects.
     pub fn owns_penalty_block(&self) -> bool {
         self.double_penalty
             || matches!(
@@ -727,30 +675,20 @@ pub struct TermCollectionSpec {
     pub linear_terms: Vec<LinearTermSpec>,
     pub random_effect_terms: Vec<RandomEffectTermSpec>,
     pub smooth_terms: Vec<SmoothTermSpec>,
-    /// Which part of the design carries the model's constant level. Saved
-    /// before this field existed means the global intercept.
+    /// Whether the model has an intercept.
     pub level: ModelLevel,
 }
 
-/// Where a model's constant level lives.
+/// Where the constant of a model is.
 ///
-/// The constant is carried at most once, and always in an unpenalized
-/// direction, so a shift of the response shifts the fit and nothing else: it
-/// is the unpenalized all-ones column, and every other term is centred against
-/// it. A formula that removes the intercept (`0 + …`, `… - 1`) still keeps it
-/// when some term spans the constant: a fixed factor block (`+ g`,
-/// `factor(g)`, or the main effect of a factor `by=`), a
-/// pure-indicator interaction over the full level cross (`g:h`), or a
-/// B-spline / tensor smooth whose gauge would keep the constant (the default
-/// sum-to-zero centring, or `identifiability=none`). Such a model has the
-/// column space the formula asked for, with only the constant free; every
-/// other direction keeps its default penalty (a full-level ridge beside the
-/// intercept is the ridge on the level contrasts).
+/// It is there at most once and never penalized, so a shift of the response shifts the fit and
+/// nothing else. It is the column of ones, and all other terms are centered against it. `0 + …` and
+/// `… - 1` keep the column if some term spans the constant: a fixed factor, the main effect of a
+/// factor `by=`, an interaction of factors over all their cells, or a spline that would hold it.
+/// Such a model has the column space its formula asks for, with only the constant free.
 ///
-/// Only when no term spans the constant is it removed (`NoIntercept`): every
-/// effect then passes through the origin, as a parametric no-intercept fit
-/// does. A genuine random effect (`group(g)`) never spans it: its
-/// levels are mean-zero deviations.
+/// If no term spans it the column goes, and every effect passes through the origin. A random effect
+/// `group(g)` never spans it, as its levels are deviations with mean zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ModelLevel {
     #[default]
@@ -759,8 +697,7 @@ pub enum ModelLevel {
 }
 
 impl SmoothBasisSpec {
-    /// A smooth over coordinates needs at least one of them, and a tensor
-    /// product one per margin.
+    /// Refuse a smooth without covariates, and a tensor product without one for every margin.
     pub(crate) fn validate_axes(&self) -> Result<(), BasisError> {
         match self {
             Self::TensorBSpline { feature_cols, spec }
@@ -788,9 +725,8 @@ impl SmoothBasisSpec {
         }
     }
 
-    /// Whether a rebuild of this basis is fully determined: every knot, center,
-    /// scale, level and identifiability chart is a stored value. The error is
-    /// what is missing, phrased to follow the term's name.
+    /// Refuse a basis with a knot, center, scale, level or transform that a rebuild would have to
+    /// find again. The error follows the name of the term.
     fn validate_frozen(&self) -> Result<(), String> {
         let frozen_knots = |spec: &BSplineBasisSpec| {
             matches!(
@@ -939,10 +875,8 @@ impl TermCollectionSpec {
         }
     }
 
-    /// Whether any linear term carries the bounded coefficient geometry (an
-    /// exact interval transform), which routes the fit through the latent
-    /// bounded-coefficient path and disables the closed forms that assume an
-    /// unconstrained coefficient.
+    /// Whether there is a `bounded()` coefficient. Closed forms for free coefficients don't hold
+    /// then.
     pub fn has_bounded_linear_terms(&self) -> bool {
         self.linear_terms.iter().any(|term| {
             matches!(
@@ -952,9 +886,7 @@ impl TermCollectionSpec {
         })
     }
 
-    /// The terms whose coefficients are restricted to less than the whole space:
-    /// a linear term with a box or a [`LinearCoefficientGeometry::Bounded`]
-    /// interval, and a smooth with a shape.
+    /// The names of the linear terms with a bound and of the smooths with a shape.
     fn constrained_terms(&self) -> impl Iterator<Item = &str> {
         let linear = self.linear_terms.iter().filter(|term| {
             term.coefficient_min.is_some()
@@ -975,8 +907,7 @@ impl TermCollectionSpec {
         self.constrained_terms().next().is_some()
     }
 
-    /// Refuses constrained terms in a model whose solver does not read their
-    /// constraints and would fit the coefficients as if they were free.
+    /// Refuse constrained terms in a model whose solver would fit them as if they were free.
     pub fn refuse_constrained_terms<'a>(
         model: &str,
         specs: impl IntoIterator<Item = &'a Self>,
@@ -993,12 +924,8 @@ impl TermCollectionSpec {
         ))
     }
 
-    /// Global penalty-block index (and so smoothing-parameter index) of the
-    /// ridge owned by `random_effect_terms[term_idx]`.
-    ///
-    /// The realized layout is one block per penalty-owning linear term
-    /// ([`LinearTermSpec::owns_penalty_block`]), then one `RandomEffectRidge`
-    /// per random-effect term in term order, then the smooth penalties.
+    /// The number of the penalty of `random_effect_terms[term_idx]` in the model. Those of the
+    /// linear terms come before the random effects, those of the smooths after them.
     pub fn random_effect_penalty_index(&self, term_idx: usize) -> usize {
         self.linear_terms
             .iter()
@@ -1007,23 +934,12 @@ impl TermCollectionSpec {
             + term_idx
     }
 
-    /// Return every feature column that is interpreted as a categorical factor
-    /// anywhere in this frozen term collection, together with its known levels.
+    /// Every column that some term reads as a factor, with its known levels.
     ///
-    /// This is the single structural walk for consumers that must synthesize
-    /// valid rows from a saved spec (summary replay, representative designs,
-    /// and similar tooling).  Factor state is not confined to smooth terms:
-    /// main effects and interactions of factors live in `random_effect_terms`,
-    /// and smooth factors may sit under arbitrarily nested basis wrappers.  A
-    /// caller that scans only one of those carriers can fabricate a value that
-    /// belongs to no frozen level and make an otherwise valid design replay
-    /// fail (gam#2787).
-    ///
-    /// Stored keys are canonicalized with [`gam_data::canonical_level_bits`]
-    /// before unioning, so signed zero and NaN payload aliases name one level,
-    /// exactly as the corresponding design gates do.  Columns without any
-    /// frozen/gated level are omitted; in particular, numeric `by=` columns and
-    /// continuous factor-smooth coordinates are not factors.
+    /// Rows made up for a saved model need a level in each of them. Factors are in random effects,
+    /// in smooths, and in smooths inside of others (#2787). Levels are compared as
+    /// [`gam_data::canonical_level_bits`], so both zeros are one level. A numeric `by=` column is
+    /// none.
     pub fn frozen_factor_levels_by_col(&self) -> BTreeMap<usize, Vec<u64>> {
         let mut levels = BTreeMap::<usize, BTreeSet<u64>>::new();
         let mut record = |col: usize, bits: &[u64]| {
@@ -1054,103 +970,52 @@ impl TermCollectionSpec {
             .collect()
     }
 
-    /// Validate that a term collection spec represents a fully frozen model
-    /// (i.e. all knots/centers are pre-computed, identifiability transforms are
-    /// baked in, and random-effect levels are fixed).
+    /// Refuse a spec with a knot, center, transform or level that a rebuild would have to find
+    /// again, or with an impossible bound.
     pub fn validate_frozen(&self, label: &str) -> Result<(), String> {
-        for linear in &self.linear_terms {
-            if let (Some(min), Some(max)) = (linear.coefficient_min, linear.coefficient_max)
-                && (!min.is_finite() || !max.is_finite() || min >= max)
-            {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} linear term '{}' has invalid coefficient constraint [{min}, {max}]",
-                    linear.name
-                ))
-                .into());
+        let refuse = |kind: &str, name: &str, defect: String| -> Result<(), String> {
+            Err(SmoothError::invalid_config(format!("{label} {kind}term '{name}' {defect}")).into())
+        };
+        for LinearTermSpec {
+            name, coefficient_min, coefficient_max, coefficient_geometry, ..
+        } in &self.linear_terms
+        {
+            let given = [coefficient_min, coefficient_max];
+            let low = coefficient_min.unwrap_or(f64::NEG_INFINITY);
+            let high = coefficient_max.unwrap_or(f64::INFINITY);
+            if given.into_iter().flatten().any(|bound| !bound.is_finite()) || low >= high {
+                refuse("linear ", name, format!("has invalid bounds [{low}, {high}]"))?;
             }
-            if let Some(min) = linear.coefficient_min
-                && !min.is_finite()
-            {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} linear term '{}' has non-finite coefficient minimum {min}",
-                    linear.name
-                ))
-                .into());
-            }
-            if let Some(max) = linear.coefficient_max
-                && !max.is_finite()
-            {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} linear term '{}' has non-finite coefficient maximum {max}",
-                    linear.name
-                ))
-                .into());
-            }
-            if let LinearCoefficientGeometry::Bounded { min, max, prior } =
-                &linear.coefficient_geometry
-            {
+            if let LinearCoefficientGeometry::Bounded { min, max, prior } = coefficient_geometry {
                 if !min.is_finite() || !max.is_finite() || min >= max {
-                    return Err(SmoothError::invalid_config(format!(
-                        "{label} bounded term '{}' has invalid bounds [{min}, {max}]",
-                        linear.name
-                    ))
-                    .into());
+                    refuse("bounded ", name, format!("has invalid bounds [{min}, {max}]"))?;
                 }
-                match prior {
-                    BoundedCoefficientPriorSpec::Shrinkage => {}
-                    BoundedCoefficientPriorSpec::Beta { a, b } => {
-                        if !a.is_finite() || !b.is_finite() || *a < 1.0 || *b < 1.0 {
-                            return Err(SmoothError::invalid_config(format!(
-                                "{label} bounded term '{}' has invalid Beta prior ({a}, {b})",
-                                linear.name
-                            ))
-                            .into());
-                        }
-                    }
+                if let BoundedCoefficientPriorSpec::Beta { a, b } = prior
+                    && [a, b].into_iter().any(|shape| !shape.is_finite() || *shape < 1.0)
+                {
+                    refuse("bounded ", name, format!("has invalid Beta prior ({a}, {b})"))?;
                 }
             }
         }
-        for st in &self.smooth_terms {
-            if let Err(defect) = st.basis.validate_frozen() {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} term '{}' {defect}",
-                    st.name
-                ))
-                .into());
+        for smooth in &self.smooth_terms {
+            if let Err(defect) = smooth.basis.validate_frozen() {
+                refuse("", &smooth.name, defect)?;
             }
         }
-
-        for rt in &self.random_effect_terms {
-            if rt.frozen.is_none() {
-                return Err(SmoothError::invalid_config(format!(
-                    "{label} random-effect term '{}' is not frozen: missing its levels",
-                    rt.name
-                ))
-                .into());
+        for effect in &self.random_effect_terms {
+            if effect.frozen.is_none() {
+                let defect = "is not frozen: missing its levels".to_string();
+                refuse("random-effect ", &effect.name, defect)?;
             }
         }
-
         Ok(())
     }
 
-    /// Re-resolve every stored feature-column index through `remap`, returning a
-    /// spec that addresses a different column layout.
+    /// The same spec for a table with other column positions.
     ///
-    /// A frozen `TermCollectionSpec` stores feature columns as *absolute indices
-    /// into the training table*. To replay it on a fresh dataset whose columns
-    /// sit at different positions — the common case at prediction time, where
-    /// the response column is unknown and may be absent entirely — every index
-    /// must be re-resolved against the new layout. `remap` receives each
-    /// training-table index and returns its position in the runtime table;
-    /// callers typically implement it as "look the name up in the training
-    /// headers, then resolve that name against the prediction dataset".
-    ///
-    /// This is the single authority on *which* fields carry a column index
-    /// across every basis variant (linear, random-effect, the `by=` column of
-    /// `ByVariable`, the continuous and group columns of a `FactorSmooth`, and
-    /// the multi-axis `feature_cols` of every spatial/tensor basis), so a
-    /// predict-time realignment cannot silently miss one and dereference a stale
-    /// training index.
+    /// A spec stores positions in the training table. New data can have another order and no
+    /// response. `remap` gets a position in the training table and returns the one in the new
+    /// table.
     pub fn remap_feature_columns<E, F>(&self, mut remap: F) -> Result<TermCollectionSpec, E>
     where
         F: FnMut(usize) -> Result<usize, E>,
@@ -1173,10 +1038,7 @@ impl TermCollectionSpec {
     }
 }
 
-/// Exhaustive smooth-basis half of
-/// [`TermCollectionSpec::frozen_factor_levels_by_col`].  This stays separate
-/// from the collection walk so wrapper recursion cannot accidentally omit a
-/// nested factor carrier when a new summary/replay consumer is added.
+/// See [`TermCollectionSpec::frozen_factor_levels_by_col`].
 fn collect_smooth_basis_frozen_factor_levels(
     basis: &SmoothBasisSpec,
     record: &mut dyn FnMut(usize, &[u64]),
@@ -1195,9 +1057,7 @@ fn collect_smooth_basis_frozen_factor_levels(
                 record(spec.group_col, frozen);
             }
         }
-        // Leaf geometric bases carry no categorical level vocabulary.  Keep
-        // the match exhaustive so every new basis variant must declare whether
-        // it introduces factor state before this code can compile.
+        // Written out, so that a new basis has to say whether it has a factor.
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::ThinPlate { .. }
         | SmoothBasisSpec::Sphere { .. }
@@ -1209,10 +1069,7 @@ fn collect_smooth_basis_frozen_factor_levels(
     }
 }
 
-/// Walk a `SmoothBasisSpec` tree, re-resolving every column index through
-/// `remap`. Shared by all predict-time column realignment (see
-/// [`TermCollectionSpec::remap_feature_columns`]); kept exhaustive so a newly
-/// added index-bearing variant fails to compile until it is handled here.
+/// See [`TermCollectionSpec::remap_feature_columns`].
 pub(crate) fn remap_smooth_basis_feature_columns<E, F>(
     basis: &mut SmoothBasisSpec,
     remap: &mut F,
@@ -1250,18 +1107,11 @@ where
 #[derive(Debug, Clone)]
 pub enum PenaltyStructureHint {
     Ridge(f64),
-    /// The energy factor `A` of an ACCUMULATED penalty, with `AᵀA = local`.
+    /// The factor `A` with `AᵀA = local`. The rank of the penalty is read from it, because the
+    /// matrix resolves only half the digits ([`crate::basis::ActivePenaltyInfo::energy_factor`]).
     ///
-    /// Unlike the ridge this is not a closed-form root the consumer can use
-    /// instead of decomposing: it is the object the penalty's RANK is a
-    /// property of. A direction whose factor singular value is `σ` appears in
-    /// `S = AᵀA` as `σ²`, so the Gram resolves it only above `√(p·ε)` relative
-    /// where the factor resolves it above `max(m,n)·ε` -- half the digits. A
-    /// rank read off the Gram therefore moves with κ on a Matérn collocation
-    /// penalty and cannot be frozen (gam#3236, gam#2959, gam#1561).
-    ///
-    /// `declared_nullity` is the dimension of the null space the builder declares, zero where
-    /// it declares none.
+    /// `declared_nullity` counts the functions that the builder declares free, zero where it
+    /// declares none.
     EnergyFactor { factor: Array2<f64>, declared_nullity: usize },
 }
 
@@ -1278,39 +1128,16 @@ impl PenaltyStructureHint {
     }
 }
 
-/// A penalty matrix stored at its natural block size together with the
-/// column range it occupies in the global coefficient vector.
-///
-/// Instead of embedding every penalty into a full `p_total × p_total` dense
-/// matrix filled with zeros, we keep the compact local matrix and reconstruct
-/// the global view only when a downstream consumer explicitly requires it.
-#[derive(Clone)]
+/// A penalty of the coefficients in `col_range`.
+#[derive(Clone, Debug)]
 pub struct BlockwisePenalty {
-    /// Column range in the global coefficient vector that this penalty covers.
     pub col_range: Range<usize>,
-    /// The local penalty matrix — dimensions `block_p × block_p` where
-    /// `block_p = col_range.len()`.
     pub local: Array2<f64>,
-    /// Optional structural hint so downstream spectral/logdet code can stay
-    /// block-local or factorized without reverse-engineering the matrix.
+    /// What is known of the matrix, so that nobody has to find it out from the numbers.
     pub structure_hint: Option<PenaltyStructureHint>,
 }
 
-impl std::fmt::Debug for BlockwisePenalty {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BlockwisePenalty")
-            .field("col_range", &self.col_range)
-            .field(
-                "local",
-                &format_args!("{}×{}", self.local.nrows(), self.local.ncols()),
-            )
-            .field("structure_hint", &self.structure_hint)
-            .finish()
-    }
-}
-
 impl BlockwisePenalty {
-    /// Create a new blockwise penalty.
     pub fn new(col_range: Range<usize>, local: Array2<f64>) -> Self {
         assert_eq!(col_range.len(), local.nrows());
         assert_eq!(col_range.len(), local.ncols());
@@ -1338,41 +1165,22 @@ impl BlockwisePenalty {
     }
 
     pub fn ridge(col_range: Range<usize>, scale: f64) -> Self {
-        let block_size = col_range.len();
-        let mut local = Array2::<f64>::zeros((block_size, block_size));
-        for i in 0..block_size {
-            local[[i, i]] = scale;
-        }
+        let local = Array2::from_diag_elem(col_range.len(), scale);
         Self {
-            col_range,
-            local,
             structure_hint: Some(PenaltyStructureHint::Ridge(scale)),
+            ..Self::new(col_range, local)
         }
     }
 
-    /// Expand this blockwise penalty into a full `p_total × p_total` dense
-    /// matrix (mostly zeros). Use sparingly — the whole point of blockwise
-    /// storage is to avoid this allocation.
+    /// The penalty as a matrix for all `p_total` coefficients, mostly zeros.
     pub fn to_global(&self, p_total: usize) -> Array2<f64> {
         let mut g = Array2::<f64>::zeros((p_total, p_total));
-        let r = &self.col_range;
-        assert!(
-            r.end <= p_total && self.local.nrows() == r.len() && self.local.ncols() == r.len(),
-            "BlockwisePenalty::to_global shape invariant violated: \
-             col_range={}..{}, local={}x{}, p_total={}",
-            r.start,
-            r.end,
-            self.local.nrows(),
-            self.local.ncols(),
-            p_total,
-        );
-        g.slice_mut(s![r.start..r.end, r.start..r.end])
-            .assign(&self.local);
+        let columns = self.col_range.clone();
+        g.slice_mut(s![columns.clone(), columns]).assign(&self.local);
         g
     }
 
-    /// Convert into a blockwise [`gam_problem::PenaltyMatrix`] without
-    /// expanding to full dimensions.
+    /// The penalty as the solver takes it.
     pub fn to_penalty_matrix(&self, total_dim: usize) -> gam_problem::PenaltyMatrix {
         let hint = self.structure_hint.as_ref();
         gam_problem::PenaltyMatrix::Blockwise {
@@ -1383,50 +1191,30 @@ impl BlockwisePenalty {
         }
     }
 
-    /// The block size of this penalty.
     #[inline]
     pub fn block_size(&self) -> usize {
         self.col_range.len()
     }
 }
 
-/// Compute `Σ_k λ_k S_k` directly from blockwise penalties, accumulating
-/// into a pre-allocated `p_total × p_total` output without ever materializing
-/// individual global matrices.
+/// The sum `Σ_k λ_k·S_k` for all `p_total` coefficients.
 pub fn weighted_blockwise_penalty_sum(
     penalties: &[BlockwisePenalty],
     lambdas: &[f64],
     p_total: usize,
 ) -> Array2<f64> {
     assert_eq!(penalties.len(), lambdas.len());
-    // Smoothing parameters λ_k must be non-negative and finite. A negative
-    // λ would flip the sign of the corresponding block S_k, turning the
-    // total penalty matrix indefinite and silently corrupting every
-    // downstream Cholesky / PIRLS / REML / pseudo-logdet computation that
-    // assumes S_λ ⪰ 0. Catch this at the boundary rather than after it
-    // has propagated.
+    // A negative λ would make the sum indefinite, which no factorization after this checks.
     for (idx, &lam) in lambdas.iter().enumerate() {
         assert!(
             lam.is_finite() && lam >= 0.0,
-            "weighted_blockwise_penalty_sum: lambdas[{idx}] = {lam} is invalid (must be finite and non-negative; negative smoothing parameters violate S_λ ⪰ 0)",
-        );
-    }
-    // Block column ranges must also fit inside the declared total parameter
-    // dimension; an out-of-bounds slice would otherwise panic from ndarray
-    // with a far less informative message.
-    for (idx, bp) in penalties.iter().enumerate() {
-        let r = &bp.col_range;
-        assert!(
-            r.end <= p_total,
-            "weighted_blockwise_penalty_sum: penalties[{idx}] col_range {:?} exceeds p_total = {p_total}",
-            r,
+            "smoothing parameter {idx} is {lam}, and must be finite and not negative",
         );
     }
     let mut out = Array2::<f64>::zeros((p_total, p_total));
-    for (bp, &lam) in penalties.iter().zip(lambdas.iter()) {
-        let r = &bp.col_range;
-        let mut slice = out.slice_mut(s![r.start..r.end, r.start..r.end]);
-        slice.scaled_add(lam, &bp.local);
+    for (penalty, &lam) in penalties.iter().zip(lambdas) {
+        let columns = penalty.col_range.clone();
+        out.slice_mut(s![columns.clone(), columns]).scaled_add(lam, &penalty.local);
     }
     out
 }
@@ -1453,85 +1241,58 @@ fn compose_affine_offset(
     Ok(base.to_owned() + affine_offset)
 }
 
-/// Which parts of a smooth build the caller consumes.
-///
-/// A fitted model's frozen spec already carries every coefficient chart the
-/// design needs (identifiability transforms, residualization charts), so
-/// evaluating it on new rows needs only the design and its affine offset.
-/// Realizing the penalties there repeats the fit-time penalty normalization, PSD
-/// projection and collection-chart filtering on every prediction call, all of
-/// it discarded.
+/// What a build of the smooths is for. A saved spec has all its transforms, so a prediction needs
+/// no penalties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SmoothPenaltyDemand {
-    /// Build the design and the full penalty set (fitting, rebuilds, summaries).
+    /// The design and the penalties.
     Realize,
-    /// Build the design and affine offset only, of a saved spec. A new smooth chooses its
-    /// place in the collection with its penalties, so one without a saved chart is refused.
+    /// The design and its offset, of a saved spec. A new smooth finds its place among the others
+    /// with its penalties, so one without a saved chart is refused.
     DesignOnly,
 }
 
-/// The row-evaluation half of a [`TermCollectionDesign`]: the design matrix and
-/// fixed affine channel of a frozen spec on new rows, with no penalties. The
-/// predictor is `affine_offset + design * beta`.
+/// A saved model on new rows. The predictor is `affine_offset + design·β`.
 #[derive(Clone, Debug)]
 pub struct TermCollectionPredictionDesign {
     pub design: DesignMatrix,
     pub affine_offset: Array1<f64>,
-    /// The global coefficient column each term owns in `design`.
     pub layout: TermCollectionLayout,
 }
 
-/// Which global coefficient columns each term of a term collection owns: the
-/// layout the design builder realizes,
-/// `[intercept | linear | RE_0 | RE_1 | … | smooth_0 | smooth_1 | …]`.
+/// The columns of each term: the intercept, the linear terms, the random effects, the smooths.
 ///
-/// The intercept block is `0..1` only when the collection keeps a global
-/// intercept (see [`term_collection_has_global_intercept`]); a `0 + …` / `- 1`
-/// formula or an anchored B-spline realizes `0..0`, and every later block
-/// starts one column earlier. This value is the single source of truth for
-/// term -> coefficient provenance: a consumer that needs a term's columns reads
-/// them here rather than re-deriving offsets from the spec (#3522).
+/// Without an intercept its range is empty and all others start one column earlier. Read the
+/// columns of a term here and don't count them from the spec (#3522).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermCollectionLayout {
     pub intercept_range: Range<usize>,
-    /// Each linear term's name and global coefficient range, in spec order.
     pub linear_ranges: Vec<(String, Range<usize>)>,
-    /// Each random-effect term's name and global coefficient range, in spec order.
     pub random_effect_ranges: Vec<(String, Range<usize>)>,
-    /// Each smooth term's name and global coefficient range, in spec order.
     pub smooth_ranges: Vec<(String, Range<usize>)>,
 }
 
 impl TermCollectionLayout {
-    /// Total number of coefficient columns the layout spans.
+    /// The name and the columns of every term, in the order of the columns.
+    fn terms(&self) -> impl Iterator<Item = &(String, Range<usize>)> {
+        self.linear_ranges
+            .iter()
+            .chain(&self.random_effect_ranges)
+            .chain(&self.smooth_ranges)
+    }
+
     pub fn ncols(&self) -> usize {
-        self.linear_ranges
-            .iter()
-            .chain(&self.random_effect_ranges)
-            .chain(&self.smooth_ranges)
-            .map(|(_, range)| range.end)
-            .fold(self.intercept_range.end, usize::max)
+        self.terms().map(|(_, range)| range.end).fold(self.intercept_range.end, usize::max)
     }
 
-    /// The global coefficient range of the linear, random-effect or smooth term
-    /// named `term`.
+    /// The columns of the term `term`.
     pub fn term_range(&self, term: &str) -> Option<Range<usize>> {
-        self.linear_ranges
-            .iter()
-            .chain(&self.random_effect_ranges)
-            .chain(&self.smooth_ranges)
-            .find(|(name, _)| name == term)
-            .map(|(_, range)| range.clone())
+        self.terms().find(|(name, _)| name == term).map(|(_, range)| range.clone())
     }
 
-    /// Every non-intercept term's name, in design order.
+    /// The names of all terms in the order of their columns.
     pub fn term_names(&self) -> Vec<&str> {
-        self.linear_ranges
-            .iter()
-            .chain(&self.random_effect_ranges)
-            .chain(&self.smooth_ranges)
-            .map(|(name, _)| name.as_str())
-            .collect()
+        self.terms().map(|(name, _)| name.as_str()).collect()
     }
 }
 
@@ -1548,38 +1309,21 @@ impl TermCollectionPredictionDesign {
 
 #[derive(Clone, Debug)]
 pub struct TermCollectionDesign {
-    /// The full design matrix.
-    ///
-    /// Prefer a true sparse matrix when every block is sparse-compatible.
-    /// If the collection already contains intrinsically sparse blocks, preserve
-    /// that storage and let PIRLS decide later whether the penalized system is
-    /// sparse-native eligible. Purely dense materialized blocks still fall back
-    /// to the lazy block operator when sparse storage would just re-encode a
-    /// dense matrix.
+    /// Sparse if all blocks are, so that the solver can use it, otherwise an operator over the
+    /// blocks.
     pub design: DesignMatrix,
-    /// Known row-wise affine contribution to the linear predictor.
-    ///
-    /// The realized predictor is `affine_offset + design * beta`. This channel
-    /// is deliberately separate from `design`: folding it into an estimated
-    /// intercept would make inhomogeneous term constraints coefficient-
-    /// dependent and would corrupt all linear-operator/Hessian identities.
+    /// What the predictor has beside `design·β`, from ends fixed at a value other than zero. It is
+    /// apart from the intercept because it doesn't depend on the coefficients.
     pub affine_offset: Array1<f64>,
     pub penalties: Vec<BlockwisePenalty>,
     pub nullspace_dims: Vec<usize>,
     pub penaltyinfo: Vec<PenaltyBlockInfo>,
-    /// Optional global inequality constraints:
-    /// `A * beta >= b`.
+    /// The rows `A·β ≥ b` of all bounds and shapes.
     pub linear_constraints: Option<LinearInequalityConstraints>,
     pub intercept_range: Range<usize>,
     pub linear_ranges: Vec<(String, Range<usize>)>,
-    /// Per-linear-term empirical function mass used for this build's ridge
-    /// penalty (parallel to `spec.linear_terms`; `Some` only for
-    /// `double_penalty=true` terms). This is the TRAINING-time value the
-    /// first (fit-time) build actually computed from `data` — never a value
-    /// recomputed from a prediction/rebuild call's (possibly tiny or
-    /// zero-variance) rows. `freeze_term_collection_from_design` copies this
-    /// into each term's `frozen_function_mass` so a later rebuild reuses it
-    /// instead of recomputing.
+    /// The mean square of each linear term with a ridge, for
+    /// [`LinearTermSpec::frozen_function_mass`].
     pub linear_function_masses: Vec<Option<f64>>,
     pub random_effect_ranges: Vec<(String, Range<usize>)>,
     /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
@@ -1617,10 +1361,7 @@ impl CurveAverage {
 }
 
 impl TermCollectionDesign {
-    /// The global coefficient column each term owns in `design`. The smooth
-    /// block closes the layout, so it starts one smooth-block width before the
-    /// design's last column; each smooth term's local `coeff_range` is placed
-    /// there.
+    /// The columns of each term. The smooths are the last ones.
     pub fn column_layout(&self) -> TermCollectionLayout {
         let smooth_start = self.design.ncols() - self.smooth.total_smooth_cols();
         TermCollectionLayout {
@@ -1642,9 +1383,7 @@ impl TermCollectionDesign {
         }
     }
 
-    /// Add this collection's fixed affine channel to a caller-owned likelihood
-    /// offset, validating the universal row/finite-value contract at the seam
-    /// where the two offset sources become one.
+    /// The offset `base` of the caller plus that of the design.
     pub fn compose_offset(
         &self,
         base: ArrayView1<'_, f64>,
@@ -1653,9 +1392,7 @@ impl TermCollectionDesign {
         compose_affine_offset(self.design.nrows(), &self.affine_offset, base, context)
     }
 
-    /// Evaluate `affine_offset + design * beta` with a checked coefficient
-    /// width. Prediction/reporting code should use this instead of applying the
-    /// linear operator alone whenever it has no separate user offset channel.
+    /// The predictor `affine_offset + design·β`.
     pub fn apply(&self, beta: ArrayView1<'_, f64>) -> Result<Array1<f64>, BasisError> {
         if beta.len() != self.design.ncols() {
             crate::bail_dim_basis!(
@@ -1680,17 +1417,9 @@ impl TermCollectionDesign {
         Ok(self.design.apply(&beta.to_owned()) + &self.affine_offset)
     }
 
-    /// The linear terms whose coefficient carries the REML-selected
-    /// `LinearTermRidge` (`double_penalty=true`), as `(name, block-local range)`
-    /// entries of `linear_ranges`.
-    ///
-    /// Read off the recorded `penaltyinfo` — the block this build actually
-    /// emitted, whose `original_index` is the term's position in
-    /// `linear_ranges` — rather than re-derived from the spec. A ridged slope
-    /// is a variance component with its null on the boundary, so its
-    /// significance is the variance-component score test
-    /// (`inference::smooth_score_test`), never a Wald ratio of the shrunk
-    /// estimate.
+    /// The names and columns of the linear terms with a ridge. Zero lies on the boundary for the
+    /// variance of such a slope, so it is tested as one (`inference::smooth_score_test`) and never
+    /// by the ratio of the shrunk estimate to its error.
     pub fn ridged_linear_ranges(&self) -> Vec<(String, Range<usize>)> {
         self.penaltyinfo
             .iter()
@@ -1705,13 +1434,8 @@ impl TermCollectionDesign {
             .collect()
     }
 
-    /// Number of global penalty blocks that precede the smooth-term penalty
-    /// blocks in the flat smoothing-parameter / EDF-trace layout.
-    ///
-    /// The prefix is not the same as `random_effect_ranges.len()`: unpenalized
-    /// (or empty) random-effect ranges contribute coefficient columns but no
-    /// penalty block. The authoritative layout is the recorded `penaltyinfo`
-    /// sequence assembled alongside `penalties`.
+    /// How many penalties come before those of the smooths. Counted from `penaltyinfo`, since a
+    /// random effect can have columns and no penalty.
     pub fn leading_penalty_blocks_before_smooth(&self) -> usize {
         self.penaltyinfo
             .iter()
@@ -1727,13 +1451,7 @@ impl TermCollectionDesign {
             .count()
     }
 
-    /// Global flat-penalty range owned by one realized smooth term.
-    ///
-    /// This is the only supported translation from a smooth-local penalty
-    /// index to the model-global smoothing-parameter layout. The prefix comes
-    /// from the metadata recorded alongside the matrices that were actually
-    /// emitted; it must not be reconstructed from term specs or coefficient
-    /// ranges, because unpenalized effects have columns but no penalty block.
+    /// The numbers of the penalties of one smooth in the model.
     pub fn smooth_term_penalty_range(
         &self,
         term_idx: usize,
@@ -1745,45 +1463,23 @@ impl TermCollectionDesign {
             return Ok(None);
         }
 
+        let count = |smooths: &[SmoothTerm]| -> usize {
+            smooths.iter().map(|smooth| smooth.active_penalties.len()).sum()
+        };
         let leading = self.leading_penalty_blocks_before_smooth();
-        let smooth_count = self
-            .smooth
-            .terms
-            .iter()
-            .map(|smooth| smooth.active_penalties.len())
-            .sum::<usize>();
-        let expected = leading
-            .checked_add(smooth_count)
-            .ok_or_else(|| "term-collection penalty count overflow".to_string())?;
-        if expected != self.penalties.len() || self.penaltyinfo.len() != self.penalties.len() {
+        let of_smooths = count(&self.smooth.terms);
+        let [penalties, records] = [self.penalties.len(), self.penaltyinfo.len()];
+        if leading + of_smooths != penalties || records != penalties {
             return Err(format!(
-                "term-collection penalty layout is inconsistent: {leading} leading blocks + \
-                 {smooth_count} smooth blocks = {expected}, but there are {} penalties and {} \
-                 metadata records",
-                self.penalties.len(),
-                self.penaltyinfo.len()
+                "a design with {leading} penalties before the smooths and {of_smooths} of the \
+                 smooths has {penalties} matrices and {records} records"
             ));
         }
-
-        let local_offset = self
-            .smooth
-            .terms
-            .iter()
-            .take(term_idx)
-            .map(|smooth| smooth.active_penalties.len())
-            .sum::<usize>();
-        let start = leading
-            .checked_add(local_offset)
-            .ok_or_else(|| "smooth penalty offset overflow".to_string())?;
-        let end = start
-            .checked_add(term.active_penalties.len())
-            .ok_or_else(|| "smooth penalty range overflow".to_string())?;
-        Ok(Some(start..end))
+        let start = leading + count(&self.smooth.terms[..term_idx]);
+        Ok(Some(start..start + term.active_penalties.len()))
     }
 
-    /// Convert blockwise penalties to `PenaltyMatrix::Blockwise` without
-    /// expanding to `p_total × p_total`. This is the preferred path for
-    /// family modules that accept `Vec<PenaltyMatrix>`.
+    /// The penalties as the solver takes them.
     pub fn penalties_as_penalty_matrix(&self) -> Vec<gam_problem::PenaltyMatrix> {
         let p = self.design.ncols();
         self.penalties
@@ -1793,14 +1489,10 @@ impl TermCollectionDesign {
     }
 }
 
-// `FittedTermCollection`, `SpatialLengthScaleOptimizationTiming`, and
-// `FittedTermCollectionWithSpec` were relocated with the GAM fit-orchestration
-// drivers to `gam-models` (`crate::fit_orchestration::drivers`) — they hold a
-// `gam_solve::UnifiedFitResult` and are consumed only by those drivers (#1521).
 
 #[derive(Clone)]
 pub struct SpatialPsiDerivative {
-    // These are derivatives with respect to psi = log(kappa), not log(length_scale).
+    /// Derivatives by `ψ = ln κ`, not by the logarithm of the length scale.
     pub penalty_index: usize,
     pub penalty_indices: Vec<usize>,
     pub global_range: Range<usize>,
@@ -1810,12 +1502,9 @@ pub struct SpatialPsiDerivative {
     pub x_psi_psi_local: Array2<f64>,
     pub s_psi_psi_components_local: Vec<crate::basis::PenaltyPsiDerivative>,
     pub aniso_group_id: Option<usize>,
-    /// Pre-computed cross-derivative design matrices for other axes
-    /// in the same aniso group: Vec of (axis_offset_in_group, matrix).
+    /// The mixed derivatives of the design with other axes of the group, by their place in it.
     pub aniso_cross_designs: Option<Vec<(usize, Array2<f64>)>>,
-    /// On-demand cross-penalty second derivatives ∂²S_m/∂ψ_a∂ψ_b for axes in
-    /// the same anisotropy group. The input is the other axis offset in the
-    /// group, and the output is one local penalty matrix per active penalty.
+    /// The mixed derivatives of the penalties with another axis of the group, one for each penalty.
     pub aniso_cross_penalty_provider: Option<
         std::sync::Arc<
             dyn Fn(usize) -> Result<Vec<crate::basis::PenaltyPsiDerivative>, EstimationError>
@@ -1824,12 +1513,10 @@ pub struct SpatialPsiDerivative {
                 + 'static,
         >,
     >,
-    /// Optional implicit design-derivative operator (shared across all axes
-    /// in the same aniso group). When present, `x_psi_local` and
-    /// `x_psi_psi_local` may be zero-sized, and design-derivative matvecs
-    /// should go through this operator using `implicit_axis` as the axis index.
+    /// The derivatives of the design as an operator for all axes of the group. The two matrices
+    /// above may then be empty.
     pub implicit_operator: Option<std::sync::Arc<crate::basis::ImplicitDesignPsiDerivative>>,
-    /// Which axis in the implicit operator this entry corresponds to.
+    /// The axis of this entry in the operator.
     pub implicit_axis: usize,
 }
 
@@ -2284,14 +1971,11 @@ impl SpatialLogKappaCoords {
     }
 }
 
-/// Centre per-axis log length-scales to zero mean, so an isotropic vector is
-/// EXACTLY all-zero (the sentinel the Matérn/Duchon design builders read).
+/// The logarithms of the scales of the axes less their mean.
 ///
-/// A centred value inside the centering's own roundoff band is that exact
-/// zero: the mean is an `n`-term sum and a division, and each residual one
-/// subtraction, so the band is `γ_{n+2}·max|η|` (Higham Lemma 3.1) — not a
-/// fixed absolute threshold, which would misread a large-magnitude isotropic
-/// vector as anisotropic and a tiny genuine contrast as isotropic (#2469).
+/// The builders take a vector of zeros for the isotropic smooth. A value within the rounding of the
+/// mean, `γ_{n+2}·max|η|`, is therefore zero. A fixed threshold would take small true differences
+/// for rounding, and the rounding of large values for differences (#2469).
 pub fn center_aniso_log_scales(eta: &[f64]) -> Vec<f64> {
     if eta.len() <= 1 {
         return eta.to_vec();
@@ -2369,44 +2053,23 @@ pub fn set_spatial_length_scale(
         crate::bail_invalid_estim!("spatial length-scale term index {term_idx} out of range");
     };
     match &mut term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => {
-            spec.length_scale = length_scale;
-            Ok(())
-        }
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.length_scale.set_resolved(length_scale);
-            Ok(())
-        }
-        // A pure Duchon (`length_scale = None`) is scale-free: writing a κ into
-        // it would silently turn it into the hybrid Duchon–Matérn kernel, a
-        // different model. A hybrid keeps its owner (Auto stays Auto, Fixed
-        // stays Fixed); only Auto terms are ever enrolled for κ search.
+        SmoothBasisSpec::ThinPlate { spec, .. } => spec.length_scale = length_scale,
+        SmoothBasisSpec::Matern { spec, .. } => spec.length_scale.set_resolved(length_scale),
+        // A length scale would make another kernel of one without.
         SmoothBasisSpec::Duchon { spec, .. } => match spec.length_scale.as_mut() {
-            Some(scale) => {
-                scale.set_resolved(length_scale);
-                Ok(())
-            }
-            None => Err(EstimationError::InvalidInput(format!(
+            Some(scale) => scale.set_resolved(length_scale),
+            None => crate::bail_invalid_estim!(
                 "term '{}' is a scale-free (pure) Duchon smooth and has no length scale to set",
                 term.name
-            ))),
+            ),
         },
-        _ => Err(EstimationError::InvalidInput(format!(
-            "term '{}' does not expose a spatial length scale",
-            term.name
-        ))),
+        _ => crate::bail_invalid_estim!("term '{}' has no spatial length scale", term.name),
     }
+    Ok(())
 }
 
 pub fn get_spatial_length_scale(spec: &TermCollectionSpec, term_idx: usize) -> Option<f64> {
-    spec.smooth_terms
-        .get(term_idx)
-        .and_then(|term| match &term.basis {
-            SmoothBasisSpec::ThinPlate { spec, .. } => Some(spec.length_scale),
-            SmoothBasisSpec::Matern { spec, .. } => spec.length_scale.resolved(),
-            SmoothBasisSpec::Duchon { spec, .. } => spec.length_scale.and_then(|s| s.resolved()),
-            _ => None,
-        })
+    spec.smooth_terms.get(term_idx)?.basis.radial()?.length_scale
 }
 
 pub fn spatial_term_supports_hyper_optimization(
@@ -2497,8 +2160,7 @@ pub fn spatial_term_supports_hyper_optimization(
         })
 }
 
-/// The constant-curvature smooth's spec, when `term_idx` is one. Single
-/// accessor for every κ-ψ dispatch below.
+/// The spec of a constant-curvature smooth.
 pub fn constant_curvature_term_spec(
     spec: &TermCollectionSpec,
     term_idx: usize,
@@ -2560,9 +2222,7 @@ pub fn constant_curvature_kappa_bounds(
     (-half, half)
 }
 
-/// Write the optimized κ back into a constant-curvature term spec. Returns
-/// `true` when κ moved. Centers, ℓ, and the constraint transform `z` are
-/// κ-FIXED by the basis κ-contract, so only `kappa` changes.
+/// Set the curvature of a term. Says whether it moved. Nothing else of the spec depends on it.
 pub fn set_constant_curvature_kappa(
     spec: &mut TermCollectionSpec,
     term_idx: usize,
@@ -2580,10 +2240,7 @@ pub fn set_constant_curvature_kappa(
     Ok(moved)
 }
 
-/// Single-term κ write-back: the shared validate+apply core, also used directly
-/// on the cached per-trial build spec in the incremental realizer (whose caller
-/// has already change-checked at the collection level and rebuilds regardless
-/// of the moved flag).
+/// See [`set_constant_curvature_kappa`], for a term outside of a collection.
 pub fn set_single_term_constant_curvature_kappa(
     term: &mut SmoothTermSpec,
     psi: &[f64],
@@ -2629,46 +2286,23 @@ fn spatial_term_incumbent_psi(spec: &TermCollectionSpec, term_idx: usize) -> f64
 }
 
 fn spatial_term_stored_input_scale(term: &SmoothTermSpec) -> Option<crate::IsotropicScale> {
-    match &term.basis {
-        SmoothBasisSpec::ThinPlate { input_scale, .. }
-        | SmoothBasisSpec::Matern { input_scale, .. }
-        | SmoothBasisSpec::Duchon { input_scale, .. } => *input_scale,
-        _ => None,
-    }
+    term.basis.radial()?.input_scale
 }
 
 fn spatial_term_realized_input_scale(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
 ) -> Result<crate::IsotropicScale, BasisError> {
-    let (feature_cols, stored) = match &term.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Matern {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Duchon {
-            feature_cols,
-            input_scale,
-            ..
-        } => (feature_cols, input_scale),
-        _ => {
-            return Err(BasisError::InvalidInput(format!(
-                "term '{}' does not have an isotropic Euclidean input frame",
-                term.name
-            )));
-        }
+    let Some(radial) = term.basis.radial() else {
+        crate::bail_invalid_basis!(
+            "term '{}' does not have an isotropic Euclidean input frame",
+            term.name
+        );
     };
-    if let Some(scale) = stored {
-        return Ok(*scale);
+    match radial.input_scale {
+        Some(scale) => Ok(scale),
+        None => estimate_isotropic_scale(select_columns(data, radial.feature_cols)?.view()),
     }
-    let x = select_columns(data, feature_cols)?;
-    estimate_isotropic_scale(x.view())
 }
 
 /// The kernel ranges a term's point cloud can resolve, as ψ = ln κ bounds
@@ -2871,42 +2505,26 @@ pub fn spatial_term_psi_to_length_scale_and_aniso(psi: &[f64]) -> (Option<f64>, 
     }
 }
 
-/// Get the `aniso_log_scales` from a spatial term, if present.
+/// The logarithm of each axis' own scale, if the smooth has them.
 pub fn get_spatial_aniso_log_scales(
     spec: &TermCollectionSpec,
     term_idx: usize,
 ) -> Option<Vec<f64>> {
-    spec.smooth_terms
-        .get(term_idx)
-        .and_then(|term| match &term.basis {
-            SmoothBasisSpec::Matern { spec, .. } => spec.aniso_log_scales.clone(),
-            SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales.clone(),
-            _ => None,
-        })
+    Some(spec.smooth_terms.get(term_idx)?.basis.radial()?.axis_log_scales?.to_vec())
 }
 
-/// Get the number of feature columns (spatial dimensionality) for a spatial term.
+/// The number of covariates of a [`SmoothBasisSpec::radial`] smooth.
 pub fn get_spatial_feature_dim(spec: &TermCollectionSpec, term_idx: usize) -> Option<usize> {
-    spec.smooth_terms
-        .get(term_idx)
-        .and_then(|term| match &term.basis {
-            SmoothBasisSpec::ThinPlate { feature_cols, .. } => Some(feature_cols.len()),
-            SmoothBasisSpec::Matern { feature_cols, .. } => Some(feature_cols.len()),
-            SmoothBasisSpec::Duchon { feature_cols, .. } => Some(feature_cols.len()),
-            _ => None,
-        })
+    Some(spec.smooth_terms.get(term_idx)?.basis.radial()?.feature_cols.len())
 }
 
-/// Set `aniso_log_scales` on a spatial term's basis spec.
+/// Set the scales of the axes, centered.
 pub fn set_spatial_aniso_log_scales(
     spec: &mut TermCollectionSpec,
     term_idx: usize,
     eta: Vec<f64>,
 ) -> Result<(), EstimationError> {
     let eta = center_aniso_log_scales(&eta);
-    // The metric weights are `exp(2ψ_a)` of the centered contrasts. A non-finite
-    // contrast, or one whose weight is not a positive finite double, has no metric
-    // to build; it is refused here rather than pinned to a box downstream.
     if let Some(bad) = eta.iter().copied().find(|&psi| {
         let weight = (2.0 * psi).exp();
         !(weight.is_finite() && weight > 0.0)
@@ -2922,59 +2540,36 @@ pub fn set_spatial_aniso_log_scales(
         crate::bail_invalid_estim!("spatial aniso_log_scales term index {term_idx} out of range");
     };
     match &mut term.basis {
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.aniso_log_scales = Some(eta);
-            Ok(())
-        }
-        SmoothBasisSpec::Duchon { spec, .. } => {
-            spec.aniso_log_scales = Some(eta);
-            Ok(())
-        }
-        _ => Err(EstimationError::InvalidInput(format!(
+        SmoothBasisSpec::Matern { spec, .. } => spec.aniso_log_scales = Some(eta),
+        SmoothBasisSpec::Duchon { spec, .. } => spec.aniso_log_scales = Some(eta),
+        _ => crate::bail_invalid_estim!(
             "term '{}' does not support aniso_log_scales",
             term.name
-        ))),
+        ),
     }
+    Ok(())
 }
 
-/// Sync knot-cloud-derived anisotropy contrasts from basis metadata back into
-/// the mutable spec so the optimizer starts from the correct eta values.
-///
-/// Call this after building the smooth design but before initializing the
-/// optimizer's psi coordinates. For each spatial term whose metadata contains
-/// computed `aniso_log_scales`, this writes them into the spec.
+/// Take over the scales of the axes that the first build found, for a search to start from.
 pub fn sync_aniso_contrasts_from_metadata(spec: &mut TermCollectionSpec, design: &SmoothDesign) {
     for (term_idx, term) in design.terms.iter().enumerate() {
-        let meta_aniso = match &term.metadata {
-            BasisMetadata::Matern {
-                aniso_log_scales, ..
-            } => aniso_log_scales.clone(),
-            BasisMetadata::Duchon {
-                aniso_log_scales, ..
-            } => aniso_log_scales.clone(),
-            _ => None,
-        };
-        if let Some(eta) = meta_aniso
+        if let BasisMetadata::Matern { aniso_log_scales: Some(eta), .. }
+        | BasisMetadata::Duchon { aniso_log_scales: Some(eta), .. } = &term.metadata
             && eta.len() > 1
+            && let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta.clone())
         {
-            if let Err(err) = set_spatial_aniso_log_scales(spec, term_idx, eta) {
-                log::trace!(
-                    "term {term_idx}: anisotropic log-scale sync skipped, keeping the existing scales: {err}"
-                );
-            }
+            log::trace!("term {term_idx} keeps the scales of its axes: {err}");
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct SpatialLengthScaleOptimizationOptions {
-    /// Enable outer-loop optimization over spatial κ (= 1 / length_scale)
-    /// for supported radial-kernel smooths.
-    /// This applies to ThinPlate, Matérn, and Duchon terms.
+    /// Whether length scales that nobody fixed are searched for.
     pub enabled: bool,
-    /// Maximum number of outer iterations in the exact joint [rho, psi] solve.
+    /// The most outer iterations of the search over smoothing parameters and length scales.
     pub max_outer_iter: usize,
-    /// Relative improvement threshold for terminating the outer solve.
+    /// The relative improvement below which it stops.
     pub rel_tol: f64,
 }
 
@@ -2989,19 +2584,7 @@ impl Default for SpatialLengthScaleOptimizationOptions {
 }
 
 impl SpatialLengthScaleOptimizationOptions {
-    /// Validate the struct's invariants. Callers that construct these options
-    /// from external input (CLI, config, Python API) should call this before
-    /// passing the options into the fitter. Returns `Err` with a descriptive
-    /// message when an invariant is violated; the fitter then panics or
-    /// returns `EstimationError` at its own boundary.
-    ///
-    /// Invariants:
-    ///   * `rel_tol > 0`, finite
-    ///
-    /// These invariants are what the outer optimizer assumes. Without
-    /// validation, invalid options produce silent NaN-propagation inside it.
-    /// There is no length-scale window to validate: the κ search box is
-    /// derived from each term's own point cloud (`spatial_term_psi_bounds`).
+    /// Refuse options the search can't work with.
     pub fn validate(&self) -> Result<(), String> {
         if !self.rel_tol.is_finite() || self.rel_tol <= 0.0 {
             return Err(SmoothError::invalid_config(format!(
@@ -3059,9 +2642,7 @@ pub(crate) fn try_build_sparse_design_from_blocks(
     };
     let mut nnz = 0usize;
     for block in blocks {
-        let block_nnz = if let Some(block_nnz) = sparse_compatible_block_nnz(block) {
-            block_nnz
-        } else {
+        let Some(block_nnz) = sparse_compatible_block_nnz(block) else {
             return Ok(None);
         };
         nnz = nnz.saturating_add(block_nnz);
@@ -3127,12 +2708,8 @@ pub(crate) fn try_build_sparse_design_from_blocks(
     )))
 }
 
-/// The design `[B₀ | B₁ | …]` of a term collection's blocks on `nrows` rows.
-///
-/// A collection with no blocks is the `nrows × 0` design: an intercept-only
-/// formula whose intercept a gauge removed (the binomial log-σ block, #3879)
-/// has no coefficients, and its linear predictor is its offset. The row count
-/// is passed in because no block is left to carry it.
+/// The blocks side by side. Without blocks the design has `nrows` rows and no column, and its
+/// predictor is the offset (#3879).
 pub fn assemble_term_collection_design_matrix(
     nrows: usize,
     blocks: Vec<DesignBlock>,
@@ -3177,16 +2754,6 @@ pub fn select_columns(
     Ok(out)
 }
 
-pub(crate) fn nonfinite_value_label(value: f64) -> &'static str {
-    if value.is_nan() {
-        "NaN"
-    } else if value.is_sign_positive() {
-        "+Inf"
-    } else {
-        "-Inf"
-    }
-}
-
 pub(crate) fn validate_term_feature_column_finite(
     data: ArrayView2<'_, f64>,
     term_kind: &str,
@@ -3199,15 +2766,13 @@ pub(crate) fn validate_term_feature_column_finite(
             "{term_kind} term '{term_name}' feature column {feature_col} out of bounds for {p} columns"
         );
     }
-    for (row, &value) in data.column(feature_col).iter().enumerate() {
-        if !value.is_finite() {
-            crate::bail_invalid_basis!(
-                "{term_kind} term '{term_name}' feature column {feature_col} row {row} contains non-finite value {}",
-                nonfinite_value_label(value)
-            );
-        }
+    match data.column(feature_col).iter().enumerate().find(|(_, value)| !value.is_finite()) {
+        Some((row, value)) => crate::bail_invalid_basis!(
+            "{term_kind} term '{term_name}' feature column {feature_col} row {row} contains \
+             non-finite value {value}"
+        ),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn validate_smooth_terms_finite_inputs(
@@ -3239,1639 +2804,30 @@ pub fn validate_term_collection_finite_inputs(
     validate_smooth_terms_finite_inputs(data, &spec.smooth_terms)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct JointSpatialCenterGroupKey {
-    feature_cols: Vec<usize>,
-    strategy_kind: CenterStrategyKind,
-    strategy_aux: usize,
-    requested_num_centers: usize,
-    input_scale_bits: Option<u64>,
-}
-
-pub fn spatial_term_min_center_count(term: &SmoothTermSpec) -> usize {
-    match &term.basis {
-        // The constant and one function that bends.
-        SmoothBasisSpec::ThinPlate { .. } => 2,
-        SmoothBasisSpec::Duchon {
-            feature_cols, spec, ..
-        } => spec.nullspace_order.polynomials(feature_cols.len()) + 1,
-        SmoothBasisSpec::Matern { .. } => 1,
-        _ => 1,
-    }
-}
-
-pub(crate) fn spatial_term_group_key(term: &SmoothTermSpec) -> Option<JointSpatialCenterGroupKey> {
-    let (feature_cols, strategy, input_scale) = match &term.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            spec,
-            input_scale,
-        } => (feature_cols, &spec.center_strategy, *input_scale),
-        SmoothBasisSpec::Matern {
-            feature_cols,
-            spec,
-            input_scale,
-        } => (feature_cols, &spec.center_strategy, *input_scale),
-        SmoothBasisSpec::Duchon {
-            feature_cols,
-            spec,
-            input_scale,
-        } => (feature_cols, &spec.center_strategy, *input_scale),
-        _ => return None,
-    };
-    let strategy_kind = center_strategy_kind(strategy);
-    let strategy_aux = match strategy {
-        CenterStrategy::Auto(inner) => match inner.as_ref() {
-            CenterStrategy::KMeans { max_iter, .. } => *max_iter,
-            CenterStrategy::UniformGrid { points_per_dim } => *points_per_dim,
-            _ => 0,
-        },
-        CenterStrategy::KMeans { max_iter, .. } => *max_iter,
-        CenterStrategy::UniformGrid { points_per_dim } => *points_per_dim,
-        _ => 0,
-    };
-    Some(JointSpatialCenterGroupKey {
-        feature_cols: feature_cols.clone(),
-        strategy_kind,
-        strategy_aux,
-        requested_num_centers: strategy.planned_num_centers(feature_cols.len()),
-        input_scale_bits: input_scale.map(crate::IsotropicScale::to_bits),
-    })
-}
-
 pub(crate) fn spatial_term_center_strategy(term: &SmoothTermSpec) -> Option<&CenterStrategy> {
-    match &term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => Some(&spec.center_strategy),
-        SmoothBasisSpec::Matern { spec, .. } => Some(&spec.center_strategy),
-        SmoothBasisSpec::Duchon { spec, .. } => Some(&spec.center_strategy),
-        _ => None,
-    }
-}
-
-pub(crate) fn set_spatial_term_centers(
-    term: &mut SmoothTermSpec,
-    centers: Array2<f64>,
-) -> Result<(), BasisError> {
-    match &mut term.basis {
-        SmoothBasisSpec::ThinPlate { spec, .. } => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            Ok(())
-        }
-        SmoothBasisSpec::Matern { spec, .. } => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            Ok(())
-        }
-        SmoothBasisSpec::Duchon { spec, .. } => {
-            spec.center_strategy = CenterStrategy::UserProvided(centers);
-            Ok(())
-        }
-        _ => Err(BasisError::InvalidInput(format!(
-            "term '{}' does not support spatial center planning",
-            term.name
-        ))),
-    }
+    Some(term.basis.radial()?.centers)
 }
 
 pub(crate) fn standardized_spatial_term_data(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
 ) -> Result<Array2<f64>, BasisError> {
-    let (feature_cols, input_scale) = match &term.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Matern {
-            feature_cols,
-            input_scale,
-            ..
-        }
-        | SmoothBasisSpec::Duchon {
-            feature_cols,
-            input_scale,
-            ..
-        } => (feature_cols, *input_scale),
-        _ => {
-            crate::bail_invalid_basis!("term '{}' is not a spatial smooth", term.name);
-        }
+    let Some(radial) = term.basis.radial() else {
+        crate::bail_invalid_basis!("term '{}' is not a spatial smooth", term.name);
     };
-    let mut x = select_columns(data, feature_cols)?;
-    input_scale
+    let mut x = select_columns(data, radial.feature_cols)?;
+    radial
+        .input_scale
         .map_or_else(|| estimate_isotropic_scale(x.view()), Ok)?
         .standardize(&mut x);
     Ok(x)
-}
-
-pub fn plan_joint_spatial_centers_for_term_blocks(
-    data: ArrayView2<'_, f64>,
-    term_blocks: &[Vec<SmoothTermSpec>],
-) -> Result<Vec<Vec<SmoothTermSpec>>, BasisError> {
-    let mut planned_blocks = term_blocks.to_vec();
-    let n = data.nrows();
-    let mut groups: BTreeMap<JointSpatialCenterGroupKey, Vec<(usize, usize)>> = BTreeMap::new();
-
-    for (block_idx, terms) in planned_blocks.iter().enumerate() {
-        for (term_idx, term) in terms.iter().enumerate() {
-            let Some(strategy) = spatial_term_center_strategy(term) else {
-                continue;
-            };
-            if !center_strategy_is_auto(strategy) {
-                continue;
-            }
-            let Some(group_key) = spatial_term_group_key(term) else {
-                continue;
-            };
-            if !matches!(
-                group_key.strategy_kind,
-                CenterStrategyKind::EqualMass
-                    | CenterStrategyKind::EqualMassCovarRepresentative
-                    | CenterStrategyKind::FarthestPoint
-                    | CenterStrategyKind::KMeans
-                    | CenterStrategyKind::UniformGrid
-            ) {
-                continue;
-            }
-            groups
-                .entry(group_key)
-                .or_default()
-                .push((block_idx, term_idx));
-        }
-    }
-
-    for (group_key, members) in groups {
-        if members.len() < 2 {
-            continue;
-        }
-        let min_required = members
-            .iter()
-            .map(|&(block_idx, term_idx)| {
-                spatial_term_min_center_count(&planned_blocks[block_idx][term_idx])
-            })
-            .max()
-            .unwrap_or(1);
-        let joint_centers = group_key
-            .requested_num_centers
-            .max(min_required)
-            .min(n.max(1));
-        let (first_block_idx, first_term_idx) = members[0];
-        let prototype = &planned_blocks[first_block_idx][first_term_idx];
-        let standardized = standardized_spatial_term_data(data, prototype)?;
-        let strategy = spatial_term_center_strategy(prototype).ok_or_else(|| {
-            BasisError::InvalidInput(format!(
-                "term '{}' lost its spatial center strategy during joint planning",
-                prototype.name
-            ))
-        })?;
-        let joint_strategy = center_strategy_with_num_centers(
-            strategy,
-            joint_centers,
-            group_key.feature_cols.len(),
-        )?;
-        let mut shared_centers = select_centers_by_strategy(standardized.view(), &joint_strategy)?;
-        // The centers were selected in the standardized frame. A term with no stored
-        // input scale reads `UserProvided` centers in original units and standardizes
-        // them with the data when it is built (`standardize_euclidean_frame`, #2623), so
-        // writing them in the standardized frame divided them by the scale twice: the
-        // Gaussian location-scale mean and log-σ `s(x, bs='tps')` shared centers at
-        // x/σ̂², and the mean realized 5 of its 12 centers' columns (#2356). A term
-        // with a stored scale is a frozen replay and keeps the standardized frame.
-        if spatial_term_stored_input_scale(prototype).is_none() {
-            let frame_scale = spatial_term_realized_input_scale(data, prototype)?;
-            shared_centers.mapv_inplace(|value| value * frame_scale.get());
-        }
-        log::debug!(
-            "sharing {} spatial centers across {} smooth terms over columns {:?} (requested {} centers)",
-            shared_centers.nrows(),
-            members.len(),
-            group_key.feature_cols,
-            group_key.requested_num_centers,
-        );
-        for (block_idx, term_idx) in members {
-            set_spatial_term_centers(
-                &mut planned_blocks[block_idx][term_idx],
-                shared_centers.clone(),
-            )?;
-        }
-    }
-
-    // Resolve typed Matérn Auto scales and the legacy thin-plate numeric
-    // auto marker to a data-driven initialization here so REML starts in a
-    // regime where it can escape. Matérn retains Auto provenance after this
-    // numeric seed is installed, so it cannot later masquerade as user-fixed.
-    for block in planned_blocks.iter_mut() {
-        for term in block.iter_mut() {
-            auto_init_length_scale_in_place(data, term);
-        }
-    }
-
-    Ok(planned_blocks)
-}
-
-/// Widest per-axis range of the selected feature columns. Returns `None` when
-/// every selected column is constant / non-finite (no usable spatial scale).
-fn feature_columns_max_range(data: ArrayView2<'_, f64>, feature_cols: &[usize]) -> Option<f64> {
-    let mut max_range = 0.0_f64;
-    for &c in feature_cols {
-        if c >= data.ncols() {
-            continue;
-        }
-        let col = data.column(c);
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for &v in col.iter() {
-            if v.is_finite() {
-                if v < lo {
-                    lo = v;
-                }
-                if v > hi {
-                    hi = v;
-                }
-            }
-        }
-        if hi > lo {
-            let r = hi - lo;
-            if r > max_range {
-                max_range = r;
-            }
-        }
-    }
-    if max_range.is_finite() && max_range > 0.0 {
-        Some(max_range)
-    } else {
-        None
-    }
-}
-
-/// Rotation-invariant analogue of [`feature_columns_max_range`], calibrated to
-/// the span of the cloud's longest direction.
-///
-/// For a uniform interval of width `L`, the leading covariance eigenvalue is
-/// `L²/12`, so `sqrt(12·λ_max)` recovers `L`. The same identity holds for the
-/// longest side of an axis-aligned uniform box, while `λ_max` is invariant
-/// under every orthogonal change of coordinates. This preserves the scale of
-/// the former widest-axis seed without making it frame-dependent (gam#2252).
-/// Sorting the complete points lexicographically makes each frame stable under
-/// a pure row permutation (gam#1378).
-fn feature_columns_rotation_invariant_range(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-) -> Option<f64> {
-    let cols: Vec<usize> = feature_cols
-        .iter()
-        .copied()
-        .filter(|&c| c < data.ncols())
-        .collect();
-    if cols.is_empty() {
-        return None;
-    }
-    let mut points: Vec<Vec<f64>> = data
-        .rows()
-        .into_iter()
-        .filter_map(|row| {
-            let point: Vec<f64> = cols.iter().map(|&column| row[column]).collect();
-            point.iter().all(|value| value.is_finite()).then_some(point)
-        })
-        .collect();
-    if points.is_empty() {
-        return None;
-    }
-    points.sort_by(|left, right| {
-        left.iter()
-            .zip(right)
-            .find_map(|(a, b)| {
-                let ordering = a.total_cmp(b);
-                ordering.is_ne().then_some(ordering)
-            })
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let dimensions = cols.len();
-    let count = points.len() as f64;
-    let mut centroid = vec![0.0_f64; dimensions];
-    for point in &points {
-        for (coordinate, value) in centroid.iter_mut().zip(point) {
-            *coordinate += *value;
-        }
-    }
-    for coordinate in &mut centroid {
-        *coordinate /= count;
-    }
-
-    let mut covariance = Array2::<f64>::zeros((dimensions, dimensions));
-    for point in &points {
-        for row in 0..dimensions {
-            let centered_row = point[row] - centroid[row];
-            for column in 0..=row {
-                covariance[[row, column]] += centered_row * (point[column] - centroid[column]);
-            }
-        }
-    }
-    for row in 0..dimensions {
-        for column in 0..=row {
-            let value = covariance[[row, column]] / count;
-            covariance[[row, column]] = value;
-            covariance[[column, row]] = value;
-        }
-    }
-
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let (eigenvalues, _) = covariance
-        .eigh(faer::Side::Lower)
-        .expect("finite covariance must have a symmetric eigendecomposition");
-    let leading_variance = eigenvalues[eigenvalues.len() - 1];
-    let extent = (12.0 * leading_variance).sqrt();
-    if extent.is_finite() && extent > 0.0 {
-        Some(extent)
-    } else {
-        None
-    }
-}
-
-/// Compute a data-driven initial length scale from the per-axis range of the
-/// feature columns. The heuristic `max_range / sqrt(n)` puts the kernel on
-/// the wiggly side of REML's basin so the optimizer can grow it back if the
-/// signal is smooth, but is small enough that high-frequency truths remain
-/// reachable for smoother kernels (ν ≥ 5/2). Clamped to a tiny positive
-/// floor so degenerate constant-input columns can't produce 0.
-pub fn auto_initial_length_scale(data: ArrayView2<'_, f64>, feature_cols: &[usize]) -> f64 {
-    let n = data.nrows();
-    if n == 0 || feature_cols.is_empty() {
-        return 1.0;
-    }
-    let Some(max_range) = feature_columns_max_range(data, feature_cols) else {
-        return 1.0;
-    };
-    let init = max_range / (n as f64).sqrt();
-    init.min(max_range)
-}
-
-/// Density-adaptive auto length scale for a kernel basis with `num_centers`
-/// requested centers (#1731).
-///
-/// The plain [`auto_initial_length_scale`] seed `max_range / sqrt(n)` is the
-/// fill distance of the *n data points*; it is independent of the requested
-/// center count `k`. For a radial kernel at a FIXED length scale, packing more
-/// centers into the same cloud makes neighbouring basis functions overlap and
-/// go numerically collinear, so the realized basis saturates in rank (the
-/// `matern_rank_reduce_centers` cap) and a richer `k` becomes a no-op — or even
-/// shrinks the basis. The kernel stays well-conditioned only while the length
-/// scale tracks the *center* spacing, not the data spacing.
-///
-/// We seed the length scale at the fill distance of `max(n, k)` points,
-/// `max_range / sqrt(max(n, k))`. When `n ≥ k` (the usual case) this is exactly
-/// the existing `max_range / sqrt(n)` seed, so every current result and small-`k`
-/// basis size is preserved bit-for-bit (in every covariate dimension). When
-/// `k > n` (a dense center request on a small cloud, the regime where an
-/// `n`-sized seed sits above the center spacing and over-smooths the centers
-/// into collinearity) the seed shrinks with `k` to the center spacing, keeping
-/// the requested centers numerically independent.
-pub fn auto_initial_length_scale_for_centers(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-    num_centers: usize,
-) -> f64 {
-    let n = data.nrows();
-    if n == 0 || feature_cols.is_empty() {
-        return 1.0;
-    }
-    // #2252: rotation-invariant extent for the Matérn seed so the enrolled κ/range
-    // solve — which is basin-/seed-sensitive (see the matern geometry-stall path)
-    // — starts from a frame-independent point and lands in the SAME basin in every
-    // rotated frame, making the isotropic Matérn fit rotation-invariant. The
-    // per-axis span (`feature_columns_max_range`) is a projection of the cloud and
-    // is rotation-variant; the covariance spectral extent `sqrt(12·λ_max)` is
-    // invariant under any orthogonal map and retains the former span calibration.
-    // Duchon/thin-plate seeds are computed by separate helpers and are unchanged,
-    // so those (seed-robust) bases stay bit-identical — this fix is scoped to the
-    // seed-sensitive Matérn path.
-    let Some(max_range) = feature_columns_rotation_invariant_range(data, feature_cols) else {
-        return 1.0;
-    };
-    // Resolution density: at least the data points, but no coarser than the
-    // center spacing once more centers than data are requested. Using the same
-    // `sqrt` fill-distance law as `auto_initial_length_scale` keeps the seed
-    // bit-identical whenever `n ≥ num_centers` (every dimension), and only
-    // shrinks it — never grows it — when `num_centers > n`.
-    let resolution_points = n.max(num_centers).max(1) as f64;
-    let spacing = max_range / resolution_points.sqrt();
-    spacing.min(max_range)
-}
-
-/// Rotation-invariant center-resolution range for the companion Matérn basin.
-///
-/// A reduced-rank Matérn basis has two distinct geometric resolutions: the
-/// observation fill distance used by the short/rich cold seed, and the coarser
-/// fill distance of its `k` retained centers. The latter is the canonical
-/// response-free representative of the overlapping, long-range basin:
-/// `sqrt(12 * lambda_max(cov(x))) / sqrt(k)`. It uses the same covariance
-/// extent as [`auto_initial_length_scale_for_centers`], so rigid rotations and
-/// row permutations leave it unchanged.
-pub fn matern_low_rank_center_resolution_length_scale(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-    num_centers: usize,
-) -> Option<f64> {
-    if data.nrows() == 0 || feature_cols.is_empty() || num_centers == 0 {
-        return None;
-    }
-    let extent = feature_columns_rotation_invariant_range(data, feature_cols)?;
-    let length_scale = extent / (num_centers as f64).sqrt();
-    // A point cloud with no extent has no spatial scale to derive one from.
-    (extent > 0.0).then(|| length_scale.min(extent))
-}
-
-/// Low-rank radial-basis length-scale seed tied to the requested center spacing.
-///
-/// Thin-plate regression splines with `k << n` represent the surface through a
-/// compact set of centers; seeding the kernel at the observation fill distance
-/// (`max_range / sqrt(n)`) makes the center Gram nearly diagonal and turns the
-/// bending penalty into an ill-scaled ridge on the radial coefficients. REML then
-/// sees a weakly identified smoothing surface and can settle on under-recovered
-/// spatial fits. Seed at the center fill distance instead, so neighbouring
-/// centers interact at O(1) scale before REML tunes the smoothing parameter.
-pub(crate) fn auto_initial_length_scale_for_low_rank_centers(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-    num_centers: usize,
-) -> f64 {
-    if data.nrows() == 0 || feature_cols.is_empty() {
-        return 1.0;
-    }
-    let Some(max_range) = feature_columns_max_range(data, feature_cols) else {
-        return 1.0;
-    };
-    let resolution_points = num_centers.max(1) as f64;
-    let spacing = max_range / resolution_points.sqrt();
-    spacing.min(max_range)
-}
-
-/// Requested center count encoded by a [`CenterStrategy`], if it carries an
-/// explicit count (used to make the Matérn auto length scale density-adaptive).
-fn center_strategy_requested_count(strategy: &CenterStrategy) -> Option<usize> {
-    match strategy {
-        CenterStrategy::Auto(inner) => center_strategy_requested_count(inner),
-        CenterStrategy::DuchonSpectral { knots, .. } => center_strategy_requested_count(knots),
-        CenterStrategy::UserProvided(centers) => Some(centers.nrows()),
-        CenterStrategy::EqualMass { num_centers }
-        | CenterStrategy::EqualMassCovarRepresentative { num_centers }
-        | CenterStrategy::FarthestPoint { num_centers }
-        | CenterStrategy::KMeans { num_centers, .. } => Some(*num_centers),
-        CenterStrategy::UniformGrid { .. } => None,
-    }
-}
-
-/// Walk a term and resolve an omitted Matérn length scale, or a thin-plate
-/// smooth still carrying its numeric auto marker, with
-/// [`auto_initial_length_scale`]. Matérn's typed Auto provenance survives.
-pub(crate) fn auto_init_length_scale_in_place(data: ArrayView2<'_, f64>, term: &mut SmoothTermSpec) {
-    auto_init_length_scale_in_basis(data, &mut term.basis);
-}
-
-/// Resolve the typed Matérn Auto length scale (and thin-plate's numeric auto
-/// marker) with a data-derived value for any reachable kernel — including the
-/// inner kernel of a `by=` wrapper.
-///
-/// `by=` wraps a spatial kernel inside `SmoothBasisSpec::ByVariable`, and the
-/// inner kernel is initialized exactly as a top-level one would be.
-pub(crate) fn auto_init_length_scale_in_basis(data: ArrayView2<'_, f64>, basis: &mut SmoothBasisSpec) {
-    match basis {
-        SmoothBasisSpec::Matern {
-            feature_cols, spec, ..
-        } => {
-            if spec.length_scale.resolved().is_none() {
-                // Density-adaptive seed (#1731): when the requested center count
-                // is known, scale the auto length scale with the *center*
-                // spacing so a richer `k` stays numerically full-rank instead of
-                // saturating against `matern_rank_reduce_centers`. For `n ≥ k`
-                // (the usual case) this is identical to the plain `max_range /
-                // sqrt(n)` seed in 2-D, so small-`k` results are unchanged. The
-                // unconstrained / non-explicit `UniformGrid` strategy falls back
-                // to the plain seed.
-                let resolved = match center_strategy_requested_count(&spec.center_strategy) {
-                    Some(k) => auto_initial_length_scale_for_centers(data, feature_cols, k),
-                    None => auto_initial_length_scale(data, feature_cols),
-                };
-                spec.length_scale.resolve_auto_once(resolved);
-            }
-        }
-        // gam#3020 — a hybrid Duchon–Matérn term written `length_scale=auto`
-        // owns a learned κ with no user value; seed it exactly like the Matérn
-        // Auto scale (the same rotation-invariant, density-adaptive fill
-        // distance), so the κ search starts from a frame-independent point.
-        // A pure Duchon (`None`) is scale-free and a `Fixed` scale is the
-        // user's, so neither is touched.
-        SmoothBasisSpec::Duchon {
-            feature_cols, spec, ..
-        } => {
-            if let Some(scale) = spec.length_scale.as_mut()
-                && scale.resolved().is_none()
-            {
-                let resolved = match center_strategy_requested_count(&spec.center_strategy) {
-                    Some(k) => auto_initial_length_scale_for_centers(data, feature_cols, k),
-                    None => auto_initial_length_scale(data, feature_cols),
-                };
-                scale.resolve_auto_once(resolved);
-            }
-        }
-        SmoothBasisSpec::ThinPlate {
-            feature_cols, spec, ..
-        } => {
-            if spec.length_scale == 0.0 {
-                spec.length_scale = match center_strategy_requested_count(&spec.center_strategy) {
-                    Some(k) => {
-                        auto_initial_length_scale_for_low_rank_centers(data, feature_cols, k)
-                    }
-                    None => auto_initial_length_scale(data, feature_cols),
-                };
-            }
-        }
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            auto_init_length_scale_in_basis(data, inner);
-        }
-        // Enumerated rather than wildcarded so a new basis family has to state
-        // whether it carries an auto-seeded length scale. None of these do:
-        // B-spline marginals (`FactorSmooth`, `TensorBSpline`) and `Pca` are
-        // knot/column constructions with no kernel bandwidth, and the
-        // `Sphere` / `ConstantCurvature` specs carry no typed-Auto
-        // `length_scale` to resolve.
-        SmoothBasisSpec::BSpline1D { .. }
-        | SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Pca { .. }
-        | SmoothBasisSpec::TensorBSpline { .. } => {}
-    }
-}
-
-pub(crate) fn tensor_product_design_from_sparse_marginals(
-    marginal_sparse: &[&SparseColMat<usize, f64>],
-) -> Result<SparseColMat<usize, f64>, BasisError> {
-    if marginal_sparse.is_empty() {
-        crate::bail_invalid_basis!("TensorBSpline requires at least one marginal basis");
-    }
-    let n = marginal_sparse[0].nrows();
-    for (i, m) in marginal_sparse.iter().enumerate().skip(1) {
-        if m.nrows() != n {
-            crate::bail_dim_basis!(
-                "tensor sparse marginal row mismatch at dim {i}: expected {n}, got {}",
-                m.nrows()
-            );
-        }
-    }
-    let dims: Vec<usize> = marginal_sparse.iter().map(|m| m.ncols()).collect();
-    let total_cols = dims.iter().try_fold(1usize, |acc, &q| {
-        acc.checked_mul(q)
-            .ok_or_else(|| BasisError::DimensionMismatch("tensor basis too large".to_string()))
-    })?;
-    let mut strides = vec![1usize; dims.len()];
-    for d in (0..dims.len().saturating_sub(1)).rev() {
-        strides[d] = strides[d + 1]
-            .checked_mul(dims[d + 1])
-            .ok_or_else(|| BasisError::DimensionMismatch("tensor basis too large".to_string()))?;
-    }
-
-    use faer::sparse::SparseRowMat;
-    let csrs: Vec<SparseRowMat<usize, f64>> = marginal_sparse
-        .iter()
-        .enumerate()
-        .map(|(d, m)| {
-            m.as_ref().to_row_major().map_err(|e| {
-                BasisError::SparseCreation(format!(
-                    "tensor sparse marginal {d} CSR conversion failed: {e:?}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let row_ptrs: Vec<&[usize]> = csrs.iter().map(|c| c.symbolic().row_ptr()).collect();
-    let col_idxs: Vec<&[usize]> = csrs.iter().map(|c| c.symbolic().col_idx()).collect();
-    let vals: Vec<&[f64]> = csrs.iter().map(|c| c.val()).collect();
-
-    use rayon::prelude::*;
-    const CHUNK: usize = 1024;
-    let num_chunks = n.div_ceil(CHUNK);
-    let per_chunk: Vec<Vec<Triplet<usize, usize, f64>>> = (0..num_chunks)
-        .into_par_iter()
-        .map(|chunk_idx| {
-            let row_start = chunk_idx * CHUNK;
-            let row_end = (row_start + CHUNK).min(n);
-            let mut chunk_triplets = Vec::<Triplet<usize, usize, f64>>::new();
-            let mut cur_cols = Vec::<usize>::with_capacity(64);
-            let mut cur_vals = Vec::<f64>::with_capacity(64);
-            let mut next_cols = Vec::<usize>::with_capacity(64);
-            let mut next_vals = Vec::<f64>::with_capacity(64);
-            for i in row_start..row_end {
-                cur_cols.clear();
-                cur_vals.clear();
-                cur_cols.push(0);
-                cur_vals.push(1.0);
-                let mut row_is_zero = false;
-                for d in 0..dims.len() {
-                    let row_start_d = row_ptrs[d][i];
-                    let row_end_d = row_ptrs[d][i + 1];
-                    if row_start_d == row_end_d {
-                        row_is_zero = true;
-                        break;
-                    }
-                    let stride = strides[d];
-                    next_cols.clear();
-                    next_vals.clear();
-                    next_cols.reserve(cur_cols.len() * (row_end_d - row_start_d));
-                    next_vals.reserve(cur_vals.len() * (row_end_d - row_start_d));
-                    for (&prev_col, &prev_val) in cur_cols.iter().zip(cur_vals.iter()) {
-                        for ptr in row_start_d..row_end_d {
-                            let cj = col_idxs[d][ptr];
-                            let vj = vals[d][ptr];
-                            next_cols.push(prev_col + cj * stride);
-                            next_vals.push(prev_val * vj);
-                        }
-                    }
-                    std::mem::swap(&mut cur_cols, &mut next_cols);
-                    std::mem::swap(&mut cur_vals, &mut next_vals);
-                }
-                if row_is_zero {
-                    continue;
-                }
-                for (&col, &val) in cur_cols.iter().zip(cur_vals.iter()) {
-                    chunk_triplets.push(Triplet::new(i, col, val));
-                }
-            }
-            chunk_triplets
-        })
-        .collect();
-    let total_nnz: usize = per_chunk.iter().map(Vec::len).sum();
-    let mut triplets = Vec::<Triplet<usize, usize, f64>>::with_capacity(total_nnz);
-    for chunk in per_chunk {
-        triplets.extend(chunk);
-    }
-    SparseColMat::try_new_from_triplets(n, total_cols, &triplets).map_err(|e| {
-        BasisError::SparseCreation(format!(
-            "failed to assemble sparse tensor product design: {e:?}"
-        ))
-    })
-}
-
-/// `S₁ ⊗ S₂ ⊗ …`, the product over the margins of a tensor smooth.
-fn tensor_quadratic(parts: &[&ConstructiveQuadratic]) -> ConstructiveQuadratic {
-    let (first, rest) = parts.split_first().expect("a tensor smooth has margins");
-    rest.iter().fold((*first).clone(), |product, part| product.kronecker(part))
-}
-
-/// One margin's factors in the te and t2 tensor penalties. Every factor is a
-/// functional of the margin's functions, never of its coefficients (SPEC rule 5).
-struct TensorMarginSeparableFactors {
-    /// The margin's normalized roughness penalty `S̃_j`: a block that takes this
-    /// margin from its range integrates the margin's derivative energy.
-    range: ConstructiveQuadratic,
-    /// `‖S_j‖_F`, the scale `S̃_j` was divided by.
-    range_scale: f64,
-    /// Numerical rank of `S̃_j`.
-    penalty_rank: usize,
-    /// The mass of the function's component in `null(S_j)` under the margin's
-    /// function Gram `G_j`, divided by the domain measure `1ᵀ G_j 1`.
-    null: ConstructiveQuadratic,
-    /// The mass of the function's `G_j`-orthogonal complement to the null
-    /// functions, on the same measure, so `null + null_complement = G_j / 1ᵀ G_j 1`.
-    null_complement: ConstructiveQuadratic,
-    /// `1ᵀ G_j 1`.
-    null_scale: f64,
-}
-
-/// Build every margin's [`TensorMarginSeparableFactors`].
-///
-/// With `U₀` spanning `null(S_j)`, the `G_j`-orthogonal projection of a margin
-/// function onto the null functions has coefficients
-/// `U₀ (U₀ᵀ G U₀)⁻¹ U₀ᵀ G β` and mass `βᵀ G U₀ (U₀ᵀ G U₀)⁻¹ U₀ᵀ G β`. A
-/// Euclidean projector `U₀U₀ᵀ` measures that component by its coefficients,
-/// which agrees with the function only where the basis is Gram-orthonormal, and
-/// B-spline and natural-cubic margins are not. Dividing by the domain measure
-/// keeps the margin's length unit out of the other margins' λ, as the te
-/// decomposition does.
-///
-/// The complement's mass `G − G U₀ (U₀ᵀ G U₀)⁻¹ U₀ᵀ G` is built as
-/// `U₁ (U₁ᵀ G⁻¹ U₁)⁻¹ U₁ᵀ`, with `U₁` spanning `range(S_j)`: `V = G⁻¹ U₁` spans
-/// the `G`-orthogonal complement of `span U₀` (`U₀ᵀ G V = U₀ᵀ U₁ = 0`), and the
-/// `G`-projection onto it has mass `G V (Vᵀ G V)⁻¹ Vᵀ G`, which is that product.
-/// Formed from its factor it is positive semidefinite by construction instead
-/// of as a difference of two Grams.
-fn tensor_margin_separable_factors(
-    normalized_marginal_penalties: &[(ConstructiveQuadratic, f64)],
-    marginal_function_grams: &[Array2<f64>],
-) -> Result<Vec<TensorMarginSeparableFactors>, BasisError> {
-    use gam_linalg::faer_ndarray::FaerEigh;
-    normalized_marginal_penalties
-        .iter()
-        .zip(marginal_function_grams)
-        .enumerate()
-        .map(|(dim, ((penalty, penalty_scale), gram))| {
-            let analysis = crate::basis::analyze_penalty_block(penalty)?;
-            if gram.dim() != penalty.dim() {
-                crate::bail_dim_basis!(
-                    "tensor penalty margin {dim}: function Gram is {:?}, penalty is {:?}",
-                    gram.dim(),
-                    penalty.dim()
-                );
-            }
-            let measure = gram.sum();
-            if !(measure.is_finite() && measure > 0.0) {
-                crate::bail_invalid_basis!(
-                    "internal TensorBSpline error at dim {dim}: function Gram measure {measure} is not positive and finite"
-                );
-            }
-            let null_idx: Vec<usize> = analysis
-                .eigenvalues
-                .iter()
-                .enumerate()
-                .filter(|&(_, &ev)| ev <= analysis.rank_tol)
-                .map(|(idx, _)| idx)
-                .collect();
-            let mut null = ConstructiveQuadratic::zero(penalty.nrows());
-            if !null_idx.is_empty() {
-                let null_basis = analysis.eigenvectors.select(Axis(1), &null_idx);
-                let gram_null = gram.dot(&null_basis); // G U₀
-                let null_gram = null_basis.t().dot(&gram_null); // U₀ᵀ G U₀
-                let (null_evals, null_evecs) = null_gram
-                    .eigh(faer::Side::Lower)
-                    .map_err(BasisError::LinalgError)?;
-                // G is positive definite, so U₀ᵀ G U₀ is too; a non-positive mode
-                // means the Gram does not describe this margin's functions.
-                if let Some(&smallest) = null_evals.iter().min_by(|a, b| a.total_cmp(b)) {
-                    if !(smallest > 0.0) {
-                        crate::bail_invalid_basis!(
-                            "tensor penalty margin {dim}: the function Gram is not \
-                             positive on the penalty null space (smallest mode {smallest})"
-                        );
-                    }
-                }
-                // G U₀ (U₀ᵀ G U₀)⁻¹ U₀ᵀ G = (G U₀ W Ν^{-1/2})(G U₀ W Ν^{-1/2})ᵀ.
-                let mut whitened = gram_null.dot(&null_evecs);
-                for (k, &value) in null_evals.iter().enumerate() {
-                    let scale = (value * measure).sqrt().recip();
-                    whitened.column_mut(k).mapv_inplace(|entry| entry * scale);
-                }
-                null = ConstructiveQuadratic::from_energy_factor(
-                    whitened.reversed_axes(),
-                    "mass of a tensor margin's null functions",
-                )?;
-            }
-            let range_idx: Vec<usize> = analysis
-                .eigenvalues
-                .iter()
-                .enumerate()
-                .filter(|&(_, &ev)| ev > analysis.rank_tol)
-                .map(|(idx, _)| idx)
-                .collect();
-            let mut null_complement = ConstructiveQuadratic::zero(penalty.nrows());
-            if !range_idx.is_empty() {
-                let range_basis = analysis.eigenvectors.select(Axis(1), &range_idx); // U₁
-                let (gram_evals, gram_evecs) =
-                    gram.eigh(faer::Side::Lower).map_err(BasisError::LinalgError)?;
-                if let Some(&smallest) = gram_evals.iter().min_by(|a, b| a.total_cmp(b)) {
-                    if !(smallest > 0.0) {
-                        crate::bail_invalid_basis!(
-                            "tensor penalty margin {dim}: the function Gram is not positive \
-                             definite (smallest mode {smallest})"
-                        );
-                    }
-                }
-                // Λ^{-1/2} Qᵀ U₁, whose Gram is U₁ᵀ G⁻¹ U₁.
-                let mut inverse_root_range = gram_evecs.t().dot(&range_basis);
-                for (k, &value) in gram_evals.iter().enumerate() {
-                    let scale = value.sqrt().recip();
-                    inverse_root_range.row_mut(k).mapv_inplace(|entry| entry * scale);
-                }
-                let range_inverse_gram = inverse_root_range.t().dot(&inverse_root_range);
-                let (range_evals, range_evecs) = range_inverse_gram
-                    .eigh(faer::Side::Lower)
-                    .map_err(BasisError::LinalgError)?;
-                if let Some(&smallest) = range_evals.iter().min_by(|a, b| a.total_cmp(b)) {
-                    if !(smallest > 0.0) {
-                        crate::bail_invalid_basis!(
-                            "tensor penalty margin {dim}: U₁ᵀ G⁻¹ U₁ is not positive on the \
-                             penalty range (smallest mode {smallest})"
-                        );
-                    }
-                }
-                // U₁ (U₁ᵀ G⁻¹ U₁)⁻¹ U₁ᵀ = (U₁ W Ν^{-1/2})(U₁ W Ν^{-1/2})ᵀ.
-                let mut factor = range_basis.dot(&range_evecs);
-                for (k, &value) in range_evals.iter().enumerate() {
-                    let scale = (value * measure).sqrt().recip();
-                    factor.column_mut(k).mapv_inplace(|entry| entry * scale);
-                }
-                null_complement = ConstructiveQuadratic::from_energy_factor(
-                    factor.reversed_axes(),
-                    "mass of a tensor margin's other functions",
-                )?;
-            }
-            Ok(TensorMarginSeparableFactors {
-                range: penalty.clone(),
-                range_scale: *penalty_scale,
-                penalty_rank: analysis.rank,
-                null,
-                null_complement,
-                null_scale: measure,
-            })
-        })
-        .collect()
-}
-
-fn numerical_rank(matrix: &Array2<f64>) -> Result<usize, BasisError> {
-    use gam_linalg::faer_ndarray::FaerSvd;
-    if matrix.nrows() == 0 || matrix.ncols() == 0 {
-        return Ok(0);
-    }
-    let (_, singular, _) = matrix.svd(false, false).map_err(BasisError::LinalgError)?;
-    let sigma_max = singular.iter().copied().fold(0.0_f64, f64::max);
-    let tol = gam_linalg::roundoff::factor_singular_band(matrix.nrows(), matrix.ncols(), sigma_max);
-    Ok(singular.iter().filter(|&&sigma| sigma > tol).count())
-}
-
-/// Orthonormal basis of `{γ : Zγ ∈ span(F)}` for an injective chart `Z` and an
-/// orthonormal frame `F`.
-///
-/// `Z = UΣVᵀ` moves the question onto the orthonormal `U`, where the singular
-/// values of `(I − FFᵀ)U` are sines of principal angles between two subspaces.
-/// A direction the chart keeps inside `span(F)` has angle zero up to roundoff,
-/// so a machine-precision rank cutoff decides it however the chart scales its
-/// coordinates. `γ = VΣ⁻¹u` maps each such `u` back to the chart.
-fn chart_preimage_of_span(
-    chart: &Array2<f64>,
-    frame: &Array2<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    use gam_linalg::faer_ndarray::{FaerSvd, rrqr_nullspace_basis};
-    if chart.nrows() != frame.nrows() {
-        crate::bail_dim_basis!(
-            "tensor chart has {} rows but the null frame has {}",
-            chart.nrows(),
-            frame.nrows()
-        );
-    }
-    let width = chart.ncols();
-    if frame.ncols() == 0 || width == 0 {
-        return Ok(Array2::zeros((width, 0)));
-    }
-    let (left, singular, right_t) = chart.svd(true, true).map_err(BasisError::LinalgError)?;
-    let (Some(left), Some(right_t)) = (left, right_t) else {
-        crate::bail_invalid_basis!("tensor chart SVD returned no singular vectors");
-    };
-    if singular.len() < width || singular.iter().take(width).any(|&s| !(s > 0.0)) {
-        crate::bail_invalid_basis!(
-            "tensor identifiability chart is not injective ({} columns)",
-            width
-        );
-    }
-    let left = left.slice(s![.., ..width]).to_owned();
-    let projected = &left - &frame.dot(&frame.t().dot(&left));
-    // `rrqr_nullspace_basis(a)` spans `null(aᵀ)`.
-    let (angle_null, _) =
-        rrqr_nullspace_basis(&projected.t().to_owned()).map_err(BasisError::LinalgError)?;
-    if angle_null.ncols() == 0 {
-        return Ok(Array2::zeros((width, 0)));
-    }
-    let scaled = Array2::from_shape_fn(angle_null.dim(), |(row, col)| {
-        angle_null[[row, col]] / singular[row]
-    });
-    let preimage = right_t.slice(s![..width, ..]).t().dot(&scaled);
-    let (basis, _, _) = preimage.svd(true, false).map_err(BasisError::LinalgError)?;
-    let Some(basis) = basis else {
-        crate::bail_invalid_basis!("tensor chart null SVD returned no singular vectors");
-    };
-    Ok(basis.slice(s![.., ..preimage.ncols()]).to_owned())
-}
-
-/// Functional-ANOVA blocks of a tensor's joint polynomial null space, with one
-/// null-function ridge per block that the coefficient chart retains.
-///
-/// The joint null of `Σ_j S_j ⊗ I` is `⊗_j null(S_j)`. Within each margin's
-/// null, the constant `K_j` and its complement `L_j` under the margin's function
-/// Gram (the non-constant trends) are orthogonal function subspaces, so the
-/// joint null is the direct sum of the blocks `⊗_j (K_j or L_j)`: the grand
-/// constant, one trend block per margin, and every trend interaction. Integrated
-/// squared function values do not mix across these blocks.
-///
-/// A single ridge over the whole joint null gives every block one smoothing
-/// parameter, and REML sizes that parameter by the blocks' average energy, so a
-/// well-supported trend in one margin is shrunk together with absent trends in
-/// the others (#1561: the Poisson `te` fixture kept about a fifth of its x
-/// trend). One parameter per block shrinks the null of `te(x, z)` the way
-/// `s(x) + s(z) + ti(x, z)` shrinks theirs. On every null function the block
-/// ridges sum to that single ridge, so equal parameters reproduce it, and sending
-/// every parameter to infinity still recovers the zero function.
-///
-/// An identifiability chart removes lower-order blocks: the tensor sum-to-zero
-/// removes the constant, and marginal centering (`ti`) removes every block with
-/// a constant factor. Blocks are kept in order of interaction order, highest
-/// first, while their coordinates stay independent on the chart's null space.
-/// That reproduces both cases and needs no record of which chart produced a
-/// frozen transform.
-fn tensor_null_function_block_ridges(
-    normalized_marginal_penalties: &[(ConstructiveQuadratic, f64)],
-    marginal_function_grams: &[Array2<f64>],
-    chart: Option<&Array2<f64>>,
-) -> Result<Vec<ConstructiveQuadratic>, BasisError> {
-    use gam_linalg::faer_ndarray::FaerEigh;
-    let margins = normalized_marginal_penalties.len();
-    if marginal_function_grams.len() != margins {
-        crate::bail_dim_basis!(
-            "tensor null blocks need one function Gram per margin; got {} for {margins} margins",
-            marginal_function_grams.len()
-        );
-    }
-    // Per margin: the constant frame and the trend frame, each orthonormal.
-    let mut margin_frames = Vec::<[Array2<f64>; 2]>::with_capacity(margins);
-    let mut joint_null = Array2::<f64>::eye(1);
-    for ((penalty, _), gram) in normalized_marginal_penalties
-        .iter()
-        .zip(marginal_function_grams)
-    {
-        let analysis = crate::basis::analyze_penalty_block(penalty)?;
-        let null_idx: Vec<usize> = analysis
-            .eigenvalues
-            .iter()
-            .enumerate()
-            .filter(|(_, ev)| **ev <= analysis.rank_tol)
-            .map(|(idx, _)| idx)
-            .collect();
-        let null = analysis.eigenvectors.select(Axis(1), &null_idx);
-        joint_null = kronecker_product(&joint_null, &null);
-        let width = penalty.nrows();
-        let ones = Array1::<f64>::from_elem(width, 1.0);
-        let constant_energy = ones.dot(&penalty.dot(&ones)) / width as f64;
-        if null.ncols() == 0 || constant_energy > analysis.rank_tol {
-            margin_frames.push([Array2::zeros((width, 0)), null]);
-            continue;
-        }
-        let constant_coords = null.t().dot(&ones);
-        let constant_coords = &constant_coords / constant_coords.dot(&constant_coords).sqrt();
-        let null_gram = null.t().dot(&gram.dot(&null));
-        let normal = null_gram.dot(&constant_coords);
-        let normal = &normal / normal.dot(&normal).sqrt();
-        // Orthonormal complement of the Gram-image of the constant inside the
-        // null coordinates: the eigenvectors of `I - n nᵀ` with eigenvalue one.
-        let mut complement = Array2::<f64>::eye(null.ncols());
-        complement -= &(normal
-            .view()
-            .insert_axis(Axis(1))
-            .dot(&normal.view().insert_axis(Axis(0))));
-        let (evals, evecs) = FaerEigh::eigh(&complement, faer::Side::Lower)
-            .map_err(BasisError::LinalgError)?;
-        let mut order: Vec<usize> = (0..evals.len()).collect();
-        order.sort_by(|&a, &b| evals[b].total_cmp(&evals[a]));
-        let trend_coords = evecs.select(Axis(1), &order[..null.ncols() - 1]);
-        margin_frames.push([
-            null.dot(&constant_coords).insert_axis(Axis(1)),
-            null.dot(&trend_coords),
-        ]);
-    }
-    // Both decompositions penalize every tensor direction with a penalized
-    // factor, so the joint null is `⊗_j null(S_j)` by construction, and in the
-    // chart it is the preimage of that span. Reading it off the chart
-    // primary's spectrum instead fails once the chart is not orthonormal: the
-    // collection gauge whitens against the design Gram, which spreads the
-    // primary's eigenvalues until a spectral cutoff counts penalized
-    // directions as null.
-    let chart_null = match chart {
-        Some(z) => chart_preimage_of_span(z, &joint_null)?,
-        None => joint_null,
-    };
-    if chart_null.ncols() == 0 {
-        return Ok(Vec::new());
-    }
-
-    // Blocks `⊗_j frames[j][bit j]`, with their Gram images `⊗_j G_j frames[j][bit j]`.
-    let mut blocks = Vec::<(usize, Array2<f64>, Array2<f64>)>::new();
-    for mask in 0..(1usize << margins) {
-        let mut frame = Array2::<f64>::eye(1);
-        let mut gram_frame = Array2::<f64>::eye(1);
-        for (dim, (frames, gram)) in margin_frames.iter().zip(marginal_function_grams).enumerate() {
-            let factor = &frames[(mask >> dim) & 1];
-            frame = kronecker_product(&frame, factor);
-            gram_frame = kronecker_product(&gram_frame, &gram.dot(factor));
-        }
-        if frame.ncols() > 0 {
-            blocks.push((mask, frame, gram_frame));
-        }
-    }
-    if blocks.is_empty() {
-        crate::bail_invalid_basis!(
-            "tensor chart has a {}-dimensional null space but no margin carries a null block",
-            chart_null.ncols()
-        );
-    }
-    let total_cols: usize = blocks.iter().map(|(_, frame, _)| frame.ncols()).sum();
-    let mut frame_all = Array2::<f64>::zeros((blocks[0].1.nrows(), total_cols));
-    let mut offset = 0;
-    for (_, frame, _) in &blocks {
-        frame_all
-            .slice_mut(s![.., offset..offset + frame.ncols()])
-            .assign(frame);
-        offset += frame.ncols();
-    }
-    // Dual frame: `W F = I`, and `W` vanishes on the penalized range.
-    let frame_gram = frame_all.t().dot(&frame_all);
-    let (gram_evals, gram_evecs) =
-        FaerEigh::eigh(&frame_gram, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-    if gram_evals.iter().any(|&ev| ev <= 0.0 || ev.is_nan()) {
-        crate::bail_invalid_basis!(
-            "tensor null blocks are not linearly independent (smallest frame Gram eigenvalue {:.3e})",
-            gram_evals.iter().copied().fold(f64::INFINITY, f64::min)
-        );
-    }
-    let dual = gram_evecs
-        .dot(&Array2::from_diag(&gram_evals.mapv(f64::recip)))
-        .dot(&gram_evecs.t())
-        .dot(&frame_all.t());
-
-    // Energy factor of each block ridge, `M_b^{1/2} W_b`, in the chart.
-    let mut offset = 0;
-    let mut factors = Vec::<(usize, Array2<f64>)>::with_capacity(blocks.len());
-    for (mask, frame, gram_frame) in &blocks {
-        let width = frame.ncols();
-        let block_dual = dual.slice(s![offset..offset + width, ..]).to_owned();
-        offset += width;
-        let metric = frame.t().dot(gram_frame);
-        let metric = (&metric + &metric.t()) * 0.5;
-        let (metric_evals, metric_evecs) =
-            FaerEigh::eigh(&metric, faer::Side::Lower).map_err(BasisError::LinalgError)?;
-        let root = Array2::from_diag(&metric_evals.mapv(|ev| ev.max(0.0).sqrt()))
-            .dot(&metric_evecs.t());
-        let factor = root.dot(&block_dual);
-        let factor = match chart {
-            Some(z) => fast_ab(&factor, z),
-            None => factor,
-        };
-        factors.push((*mask, factor));
-    }
-
-    let mut by_order: Vec<usize> = (0..factors.len()).collect();
-    by_order.sort_by_key(|&index| {
-        let mask = factors[index].0;
-        (std::cmp::Reverse(mask.count_ones()), mask)
-    });
-    let null_dim = chart_null.ncols();
-    let mut kept = Vec::<usize>::new();
-    let mut coordinates = Array2::<f64>::zeros((0, null_dim));
-    let mut rank = 0;
-    for index in by_order {
-        if rank == null_dim {
-            break;
-        }
-        let block_coordinates = fast_ab(&factors[index].1, &chart_null);
-        let candidate =
-            ndarray::concatenate(Axis(0), &[coordinates.view(), block_coordinates.view()])
-                .map_err(|e| BasisError::InvalidInput(format!("tensor null blocks: {e}")))?;
-        let candidate_rank = numerical_rank(&candidate)?;
-        if candidate_rank == rank + block_coordinates.nrows() {
-            kept.push(index);
-            coordinates = candidate;
-            rank = candidate_rank;
-        }
-    }
-    if rank != null_dim {
-        crate::bail_invalid_basis!(
-            "tensor null blocks span {rank} of the chart's {null_dim} null directions"
-        );
-    }
-    kept.sort_by_key(|&index| factors[index].0);
-    kept.into_iter()
-        .map(|index| {
-            crate::basis::constructive_ridge_from_null_metric_factor(
-                &chart_null,
-                &factors[index].1,
-                "tensor null-function block ridge",
-            )
-        })
-        .collect()
-}
-
-/// Build a tensor B-spline term, assembling its penalties only when
-/// `realize_penalties` is set. The design and metadata never read them, and
-/// the tensor penalties (Kronecker sums, their chart restriction and
-/// renormalization, the null-function ridges, candidate filtering) are the
-/// dominant cost of evaluating a frozen tensor on new rows.
-pub(crate) fn build_tensor_bspline_basis(
-    data: ArrayView2<'_, f64>,
-    feature_cols: &[usize],
-    spec: &TensorBSplineSpec,
-    realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
-    if feature_cols.is_empty() {
-        crate::bail_invalid_basis!("TensorBSpline requires at least one feature column");
-    }
-    if feature_cols.len() != spec.marginalspecs.len() {
-        crate::bail_dim_basis!(
-            "TensorBSpline feature/spec mismatch: feature_cols={}, marginalspecs={}",
-            feature_cols.len(),
-            spec.marginalspecs.len()
-        );
-    }
-    if let Some((margin, _)) = spec
-        .marginalspecs
-        .iter()
-        .enumerate()
-        .find(|(_, marginal)| marginal.boundary_conditions.has_nonzero_anchor())
-    {
-        crate::bail_invalid_basis!(
-            "TensorBSpline margin {margin} has a non-zero endpoint anchor. An inhomogeneous \
-             marginal constraint cannot be represented by the tensor's homogeneous coefficient \
-             chart plus one scalar row offset; use a separate anchored 1-D smooth or an explicit \
-             model offset"
-        );
-    }
-    if !spec.periods.is_empty() && spec.periods.len() != feature_cols.len() {
-        crate::bail_dim_basis!(
-            "TensorBSpline periods length {} does not match feature count {}",
-            spec.periods.len(),
-            feature_cols.len()
-        );
-    }
-    let p = data.ncols();
-    for &c in feature_cols {
-        if c >= p {
-            crate::bail_dim_basis!(
-                "tensor feature column {c} is out of bounds for data with {p} columns"
-            );
-        }
-    }
-
-    let mut marginal_knots = Vec::<Array1<f64>>::with_capacity(feature_cols.len());
-    // Per-margin cr flag (#1074): `true` when the margin is a natural cubic
-    // regression spline, so the tensor freeze rebuilds the cr knotspec.
-    let mut marginal_is_cr_flags = Vec::<bool>::with_capacity(feature_cols.len());
-    let mut marginal_degrees = Vec::<usize>::with_capacity(feature_cols.len());
-    let mut marginalnum_basis = Vec::<usize>::with_capacity(feature_cols.len());
-    let mut normalized_marginal_penalties =
-        Vec::<(ConstructiveQuadratic, f64)>::with_capacity(feature_cols.len());
-    let mut marginal_function_grams = Vec::<Array2<f64>>::with_capacity(feature_cols.len());
-    let mut marginal_designs = Vec::<DesignMatrix>::with_capacity(feature_cols.len());
-    // Per-margin effective period: either user-set via `spec.periods` or
-    // implied by a `PeriodicUniform` marginal knotspec (which the 1D B-spline
-    // builder realizes as a cyclic B-spline basis).
-    // Captured here so freeze→reload round-trips both routes back to a
-    // `PeriodicUniform` marginal knotspec; otherwise a `PeriodicUniform`
-    // margin specified without `spec.periods` would freeze as a plain
-    // `Provided(knots)` open spline and lose its wrap-around at predict time.
-    let mut marginal_effective_periods = Vec::<Option<f64>>::with_capacity(feature_cols.len());
-    // Reuse the robust 1D builder to ensure the same knot validation and
-    // marginal derivative-penalty construction as standalone smooth terms.
-    for (dim, (&col, marginalspec)) in feature_cols
-        .iter()
-        .zip(spec.marginalspecs.iter())
-        .enumerate()
-    {
-        // Tensor basis uses raw marginal knot-product columns. Applying 1D
-        // identifiability constraints here would change marginal penalty sizes
-        // without changing the tensor design construction, causing dimension
-        // mismatch. Keep marginal builders unconstrained at this stage.
-        let mut marginal_unconstrained = marginalspec.clone();
-        marginal_unconstrained.identifiability = BSplineIdentifiability::None;
-        // A declared tensor period realizes this margin as a cyclic B-spline on
-        // `[start, start + period)`, the way the formula builder's `period=`
-        // does, so the fit-time design is the wrap-around basis the freeze
-        // restores at predict time. A margin that is already periodic keeps its
-        // own geometry; a declared period needs a generated range to anchor on.
-        let declared_period = spec.periods.get(dim).and_then(|period| *period);
-        if let Some(period) = declared_period
-            && !matches!(marginalspec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-            && marginal_unconstrained.boundary.period().is_none()
-        {
-            let BSplineKnotSpec::Generate { data_range, .. } = marginalspec.knotspec else {
-                crate::bail_invalid_basis!(
-                    "TensorBSpline margin {dim} declares period {period} but its knot \
-                     specification has no generated range to anchor the period on; use a \
-                     PeriodicUniform marginal knotspec"
-                );
-            };
-            if !(period.is_finite() && period > 0.0) {
-                crate::bail_invalid_basis!(
-                    "TensorBSpline margin {dim} period must be positive and finite, got {period}"
-                );
-            }
-            marginal_unconstrained.boundary = crate::basis::OneDimensionalBoundary::Cyclic {
-                start: data_range.0,
-                end: data_range.0 + period,
-            };
-        }
-        let built = build_bspline_basis_1d(data.column(col), &marginal_unconstrained)?;
-        // A cr (`NaturalCubicRegression`) margin emits `CubicRegression1D`
-        // metadata whose `knots` are the k value-knots; a B-spline margin emits
-        // `BSpline1D` with the clamped knot vector. Capture either so the
-        // tensor freeze can rebuild the exact same marginal knotspec (#1074).
-        let (knots, marginal_is_cr, effective_degree, function_gram, marginal_periodic) = match built
-            .metadata
-        {
-            BasisMetadata::BSpline1D {
-                knots,
-                periodic,
-                degree,
-                ..
-            } => {
-                let effective_degree = degree.unwrap_or(marginal_unconstrained.degree);
-                // Every tensor penalty integrates over this margin's functions,
-                // so its function Gram `∫ b(t) b(t)ᵀ dt` is needed whether or not
-                // the null-function ridges are requested (#1561, SPEC rule 5).
-                let gram = match periodic {
-                    Some((start, period, num_basis)) => {
-                        crate::basis::periodic_bspline_function_gram(
-                            start,
-                            start + period,
-                            effective_degree,
-                            num_basis,
-                        )?
-                    }
-                    None => crate::basis::bspline_function_gram(&knots, effective_degree)?,
-                };
-                (knots, false, effective_degree, gram, periodic)
-            }
-            BasisMetadata::CubicRegression1D { knots, .. } => {
-                let gram = crate::basis::cubic_regression_function_gram(&knots)?;
-                (knots, true, marginalspec.degree, gram, None)
-            }
-            _ => {
-                crate::bail_invalid_basis!(
-                    "internal TensorBSpline error at dim {dim}: expected BSpline1D or CubicRegression1D metadata"
-                );
-            }
-        };
-        let metadata_knots = match (&marginalspec.knotspec, marginal_periodic) {
-            (
-                BSplineKnotSpec::PeriodicUniform {
-                    data_range,
-                    num_basis, ..
-                },
-                _,
-            ) => Array1::linspace(data_range.0, data_range.1, *num_basis),
-            // A margin made periodic by its declared period records the same
-            // periodic control-site geometry, so the freeze rebuilds it as the
-            // `PeriodicUniform` margin it was fitted as.
-            (_, Some((start, period, num_basis))) if declared_period.is_some() => {
-                Array1::linspace(start, start + period, num_basis)
-            }
-            _ => knots,
-        };
-        if function_gram.dim() != (built.design.ncols(), built.design.ncols()) {
-            crate::bail_dim_basis!(
-                "internal TensorBSpline error at dim {dim}: function Gram is {:?}, basis has {} columns",
-                function_gram.dim(),
-                built.design.ncols()
-            );
-        }
-        marginal_function_grams.push(function_gram);
-        marginal_knots.push(metadata_knots);
-        marginal_is_cr_flags.push(marginal_is_cr);
-        marginal_degrees.push(effective_degree);
-        marginalnum_basis.push(built.design.ncols());
-        marginal_designs.push(built.design);
-        // A periodic margin carries the plain derivative roughness `∮(f^{(m)})²`,
-        // not the harmonic roughness the 1-D builder ships for a cyclic smooth.
-        // The harmonic seminorm's null space includes the fundamental harmonic
-        // as a DECLARED structural frame; the Kronecker assembly below measures
-        // each margin's null space from its matrix and carries no frame into its
-        // functional-ANOVA null ridges, so a harmonic margin would leave every
-        // fundamental ⊗ null interaction charged only the spline's alias energy,
-        // with no ridge to shrink it.
-        let roughness = match marginal_periodic {
-            Some((_, period, num_basis)) => ConstructiveQuadratic::from_energy_factor(
-                crate::basis::cyclic_bspline_derivative_penalty_factor(
-                    effective_degree,
-                    num_basis,
-                    period,
-                    marginal_unconstrained.penalty_order,
-                )?,
-                "roughness of a periodic tensor margin",
-            )?,
-            None => built
-                .active_penalties
-                .first()
-                .ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "internal TensorBSpline error at dim {dim}: missing marginal penalty"
-                    ))
-                })?
-                .quadratic("roughness of a tensor margin")?,
-        };
-        // An open margin's penalty presence is checked by the `None` arm above.
-        // A periodic margin reads nothing of the 1-D build's penalties: on three
-        // translates the harmonic roughness it ships is structurally zero and is
-        // dropped, while the derivative roughness assembled here still charges
-        // the fundamental.
-        //
-        // Tensor-product smoothing parameters are one-per-margin, so the penalty of a
-        // margin is normalized in that margin's own coordinates before it is embedded
-        // in the full tensor product. Normalizing only the product would fold
-        // dimension-dependent factors into the margin's λ and would make anisotropic
-        // smoothing depend on the other margins' basis sizes.
-        normalized_marginal_penalties.push(roughness.normalized());
-        // A `PeriodicUniform` marginal knotspec implies the margin is
-        // wrap-around: the 1D builder already realized it as a periodic
-        // basis, so the tensor product inherits that periodicity. Record
-        // the period derived from the knotspec's data range so freeze
-        // restores `PeriodicUniform` on the marginal — otherwise the
-        // round-trip downgrades it to `Provided(knots)` (an open spline)
-        // and predict-time wraps disappear.
-        let implied_period = match marginalspec.knotspec {
-            BSplineKnotSpec::PeriodicUniform { data_range, .. } => {
-                Some(data_range.1 - data_range.0)
-            }
-            _ => spec.periods.get(dim).and_then(|p| *p),
-        };
-        marginal_effective_periods.push(implied_period);
-    }
-
-    let total_cols: usize = marginalnum_basis.iter().product();
-    let sparse_margins: Option<Vec<&SparseColMat<usize, f64>>> = marginal_designs
-        .iter()
-        .map(|margin| margin.as_sparse().map(|sparse| &**sparse))
-        .collect();
-    let raw_design = match sparse_margins {
-        Some(margins) => DesignMatrix::Sparse(gam_linalg::matrix::SparseDesignMatrix::new(
-            tensor_product_design_from_sparse_marginals(&margins)?,
-        )),
-        None => {
-            let margins = marginal_designs
-                .iter()
-                .map(|margin| Arc::new(margin.to_dense()))
-                .collect();
-            let operator = TensorProductDesignOperator::new(margins).map_err(|e| {
-                BasisError::InvalidInput(format!("TensorProductDesignOperator build failed: {e}"))
-            })?;
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Arc::new(operator)))
-        }
-    };
-    let mut candidates = Vec::<PenaltyCandidate>::new();
-    if marginal_function_grams.len() != marginalnum_basis.len() {
-        crate::bail_dim_basis!(
-            "TensorBSpline requires one function Gram per margin; got {} for {} margins",
-            marginal_function_grams.len(),
-            marginalnum_basis.len()
-        );
-    }
-
-    // A design-only build reads no penalty; the chart below is placed from
-    // the marginal designs alone.
-    if realize_penalties {
-        match spec.penalty_decomposition {
-            TensorBSplinePenaltyDecomposition::MarginalKroneckerSum => {
-                // Margin `dim`'s roughness is integrated over the other margins'
-                // functions. For `f = Σ β (B_0 ⊗ … ⊗ B_{d-1})`,
-                // `∫ (∂ᵐ_dim f)² = βᵀ (G_0 ⊗ … ⊗ S_dim ⊗ … ⊗ G_{d-1}) β`, where `G_j`
-                // is margin `j`'s function Gram. `S_dim ⊗ I` would measure the other
-                // margins by their coefficients, and agrees with the integral only
-                // where those bases are Gram-orthonormal (#1561, SPEC rule 5).
-                //
-                // Each other margin's Gram is divided by its own domain measure
-                // `1ᵀ G_j 1 = ∫ (Σ_i b_i)²`, the margin's length for a partition-of-unity
-                // basis, so the other margins enter as an average over their domains.
-                // A raw Gram would carry margin `j`'s length unit into margin `dim`'s λ
-                // (#2315 scale law), and a Frobenius normalizer would carry its basis
-                // size instead. The physical integral's scale moves into
-                // `normalization_scale`.
-                //
-                // That integral is resolved exactly into functional-ANOVA parts
-                // (#3951). With `P_j` the `G_j`-orthogonal projection of margin `j`'s
-                // functions onto `null(S_j)`, the Gram splits as
-                // `G_j / 1ᵀG_j1 = M_j + R_j` (the `null` and `null_complement` factors
-                // of `tensor_margin_separable_factors`). `P_j` acts on `x_j` alone, so it
-                // commutes with `∂_dim`, and Pythagoras in each other margin gives
-                //   `∫ (∂ᵐ_dim f)² = Σ_{A ⊆ others} ∫ (∂ᵐ_dim Π_{j∈A}(I−P_j) Π_{j∉A} P_j f)²`,
-                // one term per subset `A` of the other margins, each the Kronecker
-                // product of `S̃_dim` with `R_j` for `j ∈ A` and `M_j` for `j ∉ A`.
-                // For `d = 2` those are the curvature along `x_0` of the main effect
-                // and null-trend-by-`x_0` part (`S̃_0 ⊗ M_1`) and of the wiggly
-                // interaction (`S̃_0 ⊗ R_1`). A single λ per margin ties the two, so
-                // REML must smooth the main effect as hard as the interaction, and an
-                // additive or near-additive truth pays for interaction flexibility it
-                // does not use. One λ per part lets REML resolve them; tying them
-                // back recovers the one-λ-per-margin te exactly, so the parts nest it.
-                // Every part is positive semidefinite and the parts of a margin sum
-                // to its te block, so the joint null space of the sum is still the
-                // tensor of the marginal polynomial null spaces: the one the tensor
-                // double penalty (built after the identifiability chart) shrinks.
-                // A part whose factor is zero (a margin with no null functions has
-                // `M_j = 0`) is dropped with the other zero candidates.
-                let margins = tensor_margin_separable_factors(
-                    &normalized_marginal_penalties,
-                    &marginal_function_grams,
-                )?;
-                let other_count = margins.len().saturating_sub(1);
-                let n_subsets = 1usize.checked_shl(other_count as u32).ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "te tensor penalty supports at most {} margins, got {}",
-                        usize::BITS,
-                        margins.len()
-                    ))
-                })?;
-                for dim in 0..margins.len() {
-                    for subset in 0..n_subsets {
-                        let mut parts = Vec::with_capacity(margins.len());
-                        let mut range_margins = Vec::<usize>::new();
-                        let mut normalization_scale = margins[dim].range_scale;
-                        for (j, margin) in margins.iter().enumerate() {
-                            parts.push(if j == dim {
-                                &margin.range
-                            } else {
-                                normalization_scale *= margin.null_scale;
-                                // Bit `j` for margins before `dim`, `j - 1` after it.
-                                let bit = if j < dim { j } else { j - 1 };
-                                if (subset >> bit) & 1 == 1 {
-                                    range_margins.push(j);
-                                    &margin.null_complement
-                                } else {
-                                    &margin.null
-                                }
-                            });
-                        }
-                        candidates.push(PenaltyCandidate {
-                            matrix: tensor_quadratic(&parts),
-                            source: PenaltySource::TensorMarginal { dim, range_margins },
-                            normalization_scale,
-                        });
-                    }
-                }
-            }
-            TensorBSplinePenaltyDecomposition::Separable => {
-                // t2: one penalty per functional-ANOVA block. Each margin enters a block
-                // through its roughness `S̃_j` (the block penalizes that margin's
-                // wiggliness) or through the mass of its null-space component (the block
-                // holds that margin to its unpenalized functions). Both are functionals
-                // of the margin's functions, so every block penalizes the function, never
-                // the coefficients (#2901, SPEC rule 5). The block is the Kronecker
-                // product of its factors as they stand, so those factors describe it
-                // exactly, and the physical scale moves into `normalization_scale` as in
-                // the te decomposition above.
-                let margins = tensor_margin_separable_factors(
-                    &normalized_marginal_penalties,
-                    &marginal_function_grams,
-                )?;
-                if let Some(dim) = margins.iter().position(|margin| margin.penalty_rank == 0) {
-                    crate::bail_invalid_basis!(
-                        "t2 separable tensor penalty margin {dim} has rank-zero penalty; \
-                         cannot split penalized and null subspaces"
-                    );
-                }
-                let n_masks = 1usize.checked_shl(margins.len() as u32).ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "t2 separable tensor penalty supports at most {} margins, got {}",
-                        usize::BITS - 1,
-                        margins.len()
-                    ))
-                })?;
-                for mask in 1..n_masks {
-                    let mut parts = Vec::with_capacity(margins.len());
-                    let mut penalized_margins = Vec::<usize>::new();
-                    let mut normalization_scale = 1.0_f64;
-                    for (dim, margin) in margins.iter().enumerate() {
-                        let use_range = ((mask >> dim) & 1) == 1;
-                        parts.push(if use_range {
-                            penalized_margins.push(dim);
-                            normalization_scale *= margin.range_scale;
-                            &margin.range
-                        } else {
-                            normalization_scale *= margin.null_scale;
-                            &margin.null
-                        });
-                    }
-                    candidates.push(PenaltyCandidate {
-                        matrix: tensor_quadratic(&parts),
-                        source: PenaltySource::TensorSeparable { penalized_margins },
-                        normalization_scale,
-                    });
-                }
-            }
-        }
-    }
-
-    let z_opt = match &spec.identifiability {
-        TensorBSplineIdentifiability::None => None,
-        TensorBSplineIdentifiability::SumToZero => {
-            if total_cols < 2 {
-                crate::bail_invalid_basis!(
-                    "TensorBSpline requires at least 2 basis coefficients to enforce sum-to-zero identifiability"
-                );
-            }
-            Some(sum_to_zero_transform(&column_sums(&raw_design))?)
-        }
-        TensorBSplineIdentifiability::MarginalSumToZero => {
-            // `ti(...)`: drop the marginal main effects by centering every
-            // margin independently, then form the tensor product of the
-            // centered margins. Concretely, each margin `j` is reparameterized
-            // by its own sum-to-zero null basis `Z_j` (so the constant — i.e.
-            // the marginal intercept — is removed from that axis), and the
-            // combined reparameterization is the Kronecker product
-            // `Z = Z₀ ⊗ Z₁ ⊗ … ⊗ Z_{d-1}`. Applying `Z` to the full-tensor
-            // design `B = B₀ ⊗ … ⊗ B_{d-1}` yields `B Z = (B₀ Z₀) ⊗ … ⊗
-            // (B_{d-1} Z_{d-1})`, the tensor product of the centered margins,
-            // which by construction contains no pure main effect.
-            if marginal_designs.len() < 2 {
-                crate::bail_invalid_basis!(
-                    "tensor interaction (ti) identifiability requires at least 2 margins"
-                );
-            }
-            let mut z = Array2::<f64>::eye(1);
-            for (dim, marginal) in marginal_designs.iter().enumerate() {
-                if marginal.ncols() < 2 {
-                    crate::bail_invalid_basis!(
-                        "tensor interaction (ti) margin {dim} has fewer than 2 basis functions; \
-                         cannot remove its marginal main effect"
-                    );
-                }
-                z = kronecker_product(&z, &sum_to_zero_transform(&column_sums(marginal))?);
-            }
-            Some(z)
-        }
-        TensorBSplineIdentifiability::FrozenTransform { transform } => {
-            if transform.nrows() != total_cols {
-                crate::bail_dim_basis!(
-                    "frozen tensor identifiability transform mismatch: design has {} columns but transform has {} rows",
-                    total_cols,
-                    transform.nrows()
-                );
-            }
-            Some(transform.clone())
-        }
-    };
-
-    if let Some(z) = z_opt.as_ref() {
-        let gauge = gam_problem::Gauge::from_block_transforms(&[z.clone()]);
-        candidates = candidates
-            .into_iter()
-            .map(|candidate| -> Result<PenaltyCandidate, BasisError> {
-                let restricted = candidate
-                    .matrix
-                    .restricted(&gauge, "tensor identifiability restriction")?;
-                // Re-normalize in the *actual* coefficient chart used by the
-                // fit.  The tensor sum-to-zero transform is not norm-preserving
-                // for each overlapping marginal penalty, so carrying the raw
-                // marginal Frobenius scale into the restricted space changes the
-                // relative amount of smoothing seen by the LAML/REML optimizer.
-                // Keep the physical scale in metadata and give the optimizer
-                // unit-scale constrained penalties for every tensor margin.
-                let (matrix, scale) = restricted.normalized();
-                Ok(PenaltyCandidate {
-                    matrix,
-                    source: candidate.source,
-                    normalization_scale: candidate.normalization_scale * scale,
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-    }
-
-    if realize_penalties && spec.double_penalty {
-        // The null-function ridges are built in the coefficient chart the fit
-        // uses, after identifiability, because the chart decides which null
-        // blocks remain free (see `tensor_null_function_block_ridges`).
-        for ridge in tensor_null_function_block_ridges(
-            &normalized_marginal_penalties,
-            &marginal_function_grams,
-            z_opt.as_ref(),
-        )? {
-            let (matrix, normalization_scale) = ridge.normalized();
-            candidates.push(PenaltyCandidate {
-                matrix,
-                source: PenaltySource::TensorGlobalRidge,
-                normalization_scale,
-            });
-        }
-    }
-
-    let filtered = filter_penalty_candidates(candidates)?;
-    let design = match &z_opt {
-        Some(z) => charted_design(raw_design, z)?,
-        None => raw_design,
-    };
-
-    Ok(BasisBuildResult {
-        design,
-        affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::TensorBSpline {
-            feature_cols: feature_cols.to_vec(),
-            knots: marginal_knots,
-            degrees: marginal_degrees,
-            // Prefer the per-margin effective period derived in the loop —
-            // it captures both the explicit `spec.periods` route and the
-            // implied period from a `PeriodicUniform` marginal knotspec.
-            // Falling back to `spec.periods` when populated keeps any
-            // user-supplied explicit period authoritative even if the
-            // marginal knotspec carried no periodicity hint.
-            periods: marginal_effective_periods,
-            is_cr: marginal_is_cr_flags,
-            identifiability_transform: z_opt,
-        },
-    })
-}
-
-/// `Xᵀ1`.
-fn column_sums(design: &DesignMatrix) -> Array1<f64> {
-    design.transpose_vector_multiply(&Array1::ones(design.nrows()))
 }
 
 #[derive(Clone)]
 pub struct LocalSmoothTermBuild {
     pub dim: usize,
     pub design: DesignMatrix,
-    /// Fixed row-wise term contribution for an affine basis chart.
+    /// See [`BasisBuildResult::affine_offset`].
     pub affine_offset: Option<Array1<f64>>,
     pub active_penalties: Vec<ActivePenalty>,
     pub dropped_penalties: Vec<DroppedPenaltyInfo>,
@@ -4879,16 +2835,8 @@ pub struct LocalSmoothTermBuild {
     pub linear_constraints: Option<LinearInequalityConstraints>,
 }
 
-/// Build the empirical final-function mass penalty from the raw score Gram.
-///
-/// For the realized PCA score design `Z`, the quadratic form is
-///
-/// `beta^T S beta = mean_i((Z beta)_i^2)`.
-///
-/// The REML smoothing coordinate multiplying this penalty learns the shrinkage
-/// strength, so the penalty carries no scale of its own.  In particular, this
-/// is not an identity ridge on whichever coefficient chart happened to encode
-/// the score columns.
+/// The mean square of the function on the data, `βᵀSβ = mean((Zβ)ᵢ²)`, from the Gram matrix `ZᵀZ`
+/// of the design. Redundant components are refused.
 fn pca_function_mass_penalty(
     mut raw_score_gram: Array2<f64>,
     n_rows: usize,
@@ -4896,43 +2844,17 @@ fn pca_function_mass_penalty(
     use gam_linalg::faer_ndarray::FaerEigh;
 
     let k = raw_score_gram.ncols();
-    if raw_score_gram.nrows() != k {
-        crate::bail_dim_basis!(
-            "Pca score Gram must be square, got {}x{}",
-            raw_score_gram.nrows(),
-            k
-        );
-    }
-    if n_rows == 0 {
-        crate::bail_invalid_basis!("Pca basis requires at least one score row");
-    }
-    if k == 0 {
-        crate::bail_invalid_basis!("Pca basis requires at least one score column");
-    }
-    if k > n_rows {
-        crate::bail_invalid_basis!(
-            "Pca score design is rank deficient: {} score columns cannot have full column rank with only {} rows; remove redundant components",
-            k,
-            n_rows
-        );
+    if n_rows == 0 || k == 0 {
+        crate::bail_invalid_basis!("a Pca basis needs rows and components, and has {n_rows} and {k}");
     }
     if raw_score_gram.iter().any(|value| !value.is_finite()) {
         crate::bail_invalid_basis!("Pca score design produced a non-finite function Gram");
     }
 
-    // Rank of the realized score design, read off the Gram's spectrum against
-    // the Gram's own resolution. `G = ZᵀZ` is accumulated over `n_rows` rows,
-    // so its formation error is bounded in spectral norm by
-    // `γ_n·tr G` ([`gam_linalg::roundoff::weighted_gram_assembly_band`]);
-    // the eigensolver adds its own `k·ε·λ_max`. An eigenvalue inside that band
-    // is not resolved from zero: an exactly dependent score column lands there.
-    //
-    // The pivot magnitudes of a column-pivoted QR run on the Gram's eigen square
-    // root cannot make this call. Squaring floors a true zero singular value at
-    // the Gram's rounding, `≈ ε·σ_max²`, and the square root resurrects it as a
-    // pivot of order `√ε·σ_max`, far above that QR's backward-error band `γ_K·‖R̂‖_F`, so a
-    // duplicated component would pass as full rank whenever its computed
-    // eigenvalue rounded positive.
+    // The rank from the eigenvalues, against the rounding of the Gram matrix and of the
+    // eigensolver. The pivots of a QR of its square root can't tell it: a singular value of zero
+    // reads as `ε·σ_max²` in the matrix and as `√ε·σ_max` in the root, so a repeated component
+    // would pass.
     let (eigenvalues, _) = FaerEigh::eigh(&raw_score_gram, faer::Side::Lower)
         .map_err(BasisError::LinalgError)?;
     let eigenvalues = eigenvalues.to_vec();
@@ -4940,8 +2862,7 @@ fn pca_function_mass_penalty(
     let formation_band = gam_linalg::roundoff::weighted_gram_assembly_band(n_rows, 1, trace);
     let rank = gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, formation_band);
     if rank != k {
-        // Name the columns the pivoted order places last: the pivot sequence
-        // depends only on the column geometry, never on a rank cutoff.
+        // The columns that the order of the pivots puts last.
         let pivoted =
             gam_linalg::faer_ndarray::rrqr_from_gram_with_permutation(&raw_score_gram, n_rows)
                 .map_err(BasisError::LinalgError)?;
@@ -4959,9 +2880,8 @@ fn pca_function_mass_penalty(
     Ok(raw_score_gram)
 }
 
-/// The columns of `basis_matrix` applied to the variables, less the means of the training rows
-/// when `centered`. The penalty is the mean square of the function on the data, and is left out
-/// of a build that needs only the design.
+/// The columns times `basis_matrix`, less the means of the training rows when `centered`. The
+/// penalty is the mean square of the function on the data.
 pub fn build_pca_smooth_basis(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
@@ -5013,21 +2933,12 @@ pub fn build_pca_smooth_basis(
     })
 }
 
-/// A factor-level `by=` wrapper owns the model-space centering of its inner
-/// smooth: it gates the raw/structurally-constrained basis to the level rows
-/// and then centers that gated block exactly once against the level indicator
-/// (`build_parametric_constraint_block_for_term` in `design_construction`).
-/// Leaving the inner B-spline's default pooled weighted-sum-to-zero active here
-/// would impose two generically-independent constraints — the pooled column
-/// moment `m = Σ_h m_h` and the per-level moment `m_g` — so a raw `k`-column
-/// basis collapses to `k-2` columns per level instead of `k-1`, deleting one
-/// genuine nonconstant spline direction *before REML runs* (#1427). The group
-/// main effect carries only the constant, so it cannot restore that direction.
+/// Leave the centering of a smooth to what is around it.
 ///
-/// Only the *default model-space* centering is deferred. Explicit structural or
-/// frozen transforms (`RemoveLinearTrend`, `OrthogonalToDesignColumns`,
-/// `FrozenTransform`, `None`) are user/structural choices and are preserved
-/// verbatim.
+/// A smooth of one level is centered on its own rows
+/// (`build_parametric_constraint_block_for_term`). Centered on all rows as well, it would lose one
+/// more function than the constant, and no main effect could give that back (#1427). Only the
+/// default centering goes. What a formula or a saved model asks for stays.
 pub(crate) fn defer_inner_model_centering_to_factor_level_wrapper(basis: &mut SmoothBasisSpec) {
     if let SmoothBasisSpec::BSpline1D { spec, .. } = basis
         && matches!(
@@ -5039,10 +2950,8 @@ pub(crate) fn defer_inner_model_centering_to_factor_level_wrapper(basis: &mut Sm
     }
 }
 
-/// Whether a B-spline smooth (1-D or tensor) carries its default model-space
-/// centring, the gauge that removes the constant so the smooth cannot compete
-/// with a global intercept. Other bases report `false`: they keep their own
-/// gauge and never count as spanning the constant (see [`ModelLevel`]).
+/// Whether a spline or tensor product has the default centering. Other bases never count as
+/// spanning the constant (see [`ModelLevel`]).
 pub(crate) fn bspline_smooth_is_default_centred(basis: &SmoothBasisSpec) -> bool {
     match basis {
         SmoothBasisSpec::BSpline1D { spec, .. } => matches!(
@@ -5056,8 +2965,7 @@ pub(crate) fn bspline_smooth_is_default_centred(basis: &SmoothBasisSpec) -> bool
     }
 }
 
-/// Whether a B-spline smooth (1-D or tensor) keeps the constant in its span
-/// because its gauge is explicitly unconstrained.
+/// Whether a spline or tensor product was asked to keep the constant.
 pub(crate) fn bspline_smooth_spans_constant(basis: &SmoothBasisSpec) -> bool {
     match basis {
         SmoothBasisSpec::BSpline1D { spec, .. } => {
@@ -5070,24 +2978,13 @@ pub(crate) fn bspline_smooth_spans_constant(basis: &SmoothBasisSpec) -> bool {
     }
 }
 
-/// A continuous `by=` smooth is a varying coefficient `f(x)·z`. Its constant
-/// direction is `z` itself, not the intercept, so the model-space sum-to-zero
-/// centring the inner smooth would otherwise apply removes a genuine
-/// direction — the coefficient's average — and forces it into a separate,
-/// unpenalised `z` main effect. Keeping the constant in the penalised block
-/// makes `f` one surface under two REML ridges: the wiggliness ridge decides
-/// how much the coefficient bends with `x`, and the null-space ridge (on its
-/// constant and linear parts) decides whether it exists at all, so a
-/// by-variable that carries nothing collapses to `f ≡ 0`. Only the default
-/// model-space centring is released; explicit structural or frozen choices
-/// are kept, exactly as for the factor-level wrapper.
+/// Keep the constant of a smooth times a numeric `by=` column `z`.
 ///
-/// The rule is about the varying coefficient, not the basis, so it covers
-/// every B-spline inner whose default gauge deletes the constant in the inner
-/// build itself. For `te(...)` that is the full-tensor sum-to-zero `Z`
-/// (`Σ_i f(x_i) = 0`), which would leave `z·c` unrepresentable (#4191). A
-/// `ti(...)` inner keeps its per-margin centring, which is its structure
-/// (no main effects), not an intercept gauge.
+/// It is a coefficient `f(x)` of `z` that varies with `x`. Its constant gives the column `z` and
+/// not the intercept, so centering would remove the average effect. With it, one penalty decides
+/// how much the effect bends and the other whether there is any. That holds for every spline and
+/// for `te()` (#4191). `ti()` keeps the centering of its margins, which says that it has no main
+/// effects.
 pub(crate) fn keep_constant_in_numeric_by_smooth(basis: &mut SmoothBasisSpec) {
     match basis {
         SmoothBasisSpec::TensorBSpline { spec, .. }
@@ -5141,7 +3038,7 @@ pub(crate) fn apply_by_variable_to_local_build(
     Ok(built)
 }
 
-/// The place of each row's level in `levels`, `None` for a level not in it.
+/// The place of each row's level in `levels`.
 fn level_indices(column: ArrayView1<'_, f64>, levels: &[u64]) -> Vec<Option<usize>> {
     let canonical = |bits: u64| gam_data::canonical_level_bits(f64::from_bits(bits));
     let places: BTreeMap<u64, usize> = levels
@@ -5155,12 +3052,8 @@ fn level_indices(column: ArrayView1<'_, f64>, levels: &[u64]) -> Vec<Option<usiz
         .collect()
 }
 
-/// The design of one curve per column of `contrasts`: a row of level `g` is
-/// `contrasts[g, ·] ⊗ base[row, ·]`, and zero for a row without a level.
-///
-/// A row reaches only the curves its level contributes to, so the matrix is
-/// stored sparse up to [`BLOCK_SPARSE_MAX_DENSITY`], the density below which a
-/// term collection assembles a sparse design.
+/// A curve for every column of `contrasts`: a row of level `g` is `contrasts[g, ·] ⊗ base[row, ·]`,
+/// and zero without a level. Sparse up to [`BLOCK_SPARSE_MAX_DENSITY`].
 fn level_contrast_design(
     base: ArrayView2<'_, f64>,
     row_levels: &[Option<usize>],
@@ -5173,7 +3066,7 @@ fn level_contrast_design(
             level_rows[*level].push(row);
         }
     }
-    // The rows each curve is seen at, with their contrast weights.
+    // The rows of each curve, with their weights.
     let curves: Vec<Vec<(usize, f64)>> = contrasts
         .columns()
         .into_iter()
@@ -5234,13 +3127,8 @@ pub(crate) fn sparse_columns(
     )))
 }
 
-/// Function Gram `G = ∫ b bᵀ` and slope energy `D₁ = ∫ b' b'ᵀ` of a factor-smooth
-/// marginal, in the coefficient chart of its design (`b = Tᵀ b_raw` when the
-/// marginal carries an identifiability transform `T`).
-///
-/// Both integrate over the marginal's own modeling interval (one period for a
-/// periodic marginal). The slope energy is returned as a thunk because only a
-/// null space of more than one dimension needs it.
+/// The integrals `∫ b·bᵀ` and `∫ b'·b'ᵀ` of the functions of a curve, over its interval or period.
+/// The second one is only computed when asked for, by a null space of more than one dimension.
 fn factor_smooth_marginal_function_metrics<'a>(
     metadata: &'a BasisMetadata,
     fallback_degree: usize,
@@ -5318,8 +3206,8 @@ fn factor_smooth_marginal_function_metrics<'a>(
     Ok((gram, slope_energy))
 }
 
-/// The penalties `GΦ_gΦ_gᵀG` of the marginal null components (see
-/// [`crate::basis::null_function_mass_components`]).
+/// One penalty for each free function of a curve, see
+/// [`crate::basis::null_function_mass_components`].
 fn factor_smooth_null_component_penalties(
     marginal_penalty: &Array2<f64>,
     metadata: &BasisMetadata,
@@ -5336,33 +3224,24 @@ fn factor_smooth_null_component_penalties(
         .collect()
 }
 
-/// Build a factor smooth: `bs="fs"` or `"sz"`.
+/// A curve for every level of a factor, `bs="fs"` or `"sz"`.
 ///
-/// Every flavour repeats one marginal design `B` in the covariate over the
-/// levels of the factor, through a coding matrix `C` with one row per level.
-/// The curve of level `g` is `B Σ_k C[g,k] β_k`, so row `i` of the design is
-/// `C[gᵢ,·] ⊗ B[i,·]`. A marginal penalty `S` summed over the curves of all
-/// levels is `CᵀC ⊗ S`, and on the curve of level `g` alone it is
-/// `c_g c_gᵀ ⊗ S` with `c_g` the row of `C`.
+/// All curves have the same functions `B`. A coding matrix `C` with a row for every level gives the
+/// curve of level `g` as `B·Σ_k C[g,k]·β_k`, so a row of the design is `C[g,·] ⊗ B[i,·]`. A penalty
+/// `S` of a curve is `CᵀC ⊗ S` summed over all levels, and `c_g·c_gᵀ ⊗ S` for level `g` alone.
 ///
-/// | flavour | `C` | `B` | penalties |
-/// |---|---|---|---|
-/// | `fs` | `I` | spline | curvature and null components, summed |
-/// | `sz` | `[I; −1ᵀ]` | spline | curvature per level, null components summed |
+/// | flavour | `C` | penalties |
+/// |---|---|---|
+/// | `fs` | `I` | curvature and free functions, summed over the levels |
+/// | `sz` | `[I; −1ᵀ]` | curvature of each level, free functions summed |
 ///
-/// `sz` takes the last level as minus the sum of the others, so the curves sum
-/// to zero at every covariate value. Its levels have one curvature λ each
-/// (#1074), as in mgcv: a flat group is then smoothed hard beside a busy one.
+/// In `sz` the last curve is minus the sum of the others. Every level has a smoothing parameter of
+/// its own there, as in mgcv, so that a flat one can lie beside a busy one (#1074).
 ///
-/// The null space of the curvature penalty is penalized under
-/// `double_penalty=` (the default). Without that, no shared variance pools the
-/// level and the trend of the groups (#712, #1605). Each null function (the
-/// constant, the centred line, …) has a λ of its own, since the spread of the
-/// levels and the spread of the slopes are different variances; the split is
-/// made in function space, so it does not depend on the coefficient chart.
-///
-/// The levels are read from the data at the fit and frozen in the metadata. A
-/// prediction leaves out the penalties, which its design does not need.
+/// With `double_penalty` (the default) the free functions of the curvature are penalized too.
+/// Without it nothing would shrink the levels and trends of the groups to each other (#712, #1605).
+/// The constant and the line have a smoothing parameter each, since levels and slopes spread
+/// differently.
 pub(crate) fn build_factor_smooth(
     data: ArrayView2<'_, f64>,
     spec: &FactorSmoothSpec,
@@ -5391,8 +3270,7 @@ pub(crate) fn build_factor_smooth(
         );
     }
 
-    // The null space is penalized over the levels below, so the marginal is
-    // built without a null ridge of its own.
+    // The free functions are penalized below, over the levels.
     let marginal = build_single_local_smooth_term(
         data,
         &SmoothTermSpec {
@@ -5527,9 +3405,7 @@ pub(crate) fn build_factor_smooth(
     })
 }
 
-/// Resolve the grouping levels for a factor smooth: replay the frozen level
-/// list when present (predict path), otherwise discover the sorted unique bit
-/// patterns of the factor column (fit path).
+/// The levels of a factor smooth: those of the saved spec, or the sorted ones of the column.
 pub(crate) fn resolve_factor_smooth_levels(
     data: ArrayView2<'_, f64>,
     group_col: usize,
@@ -5575,9 +3451,7 @@ fn standardized_length(scale: crate::IsotropicScale, length: f64) -> f64 {
     scale.to_standardized_units(crate::OriginalUnits::new(length)).standardized_value()
 }
 
-/// [`build_single_local_smooth_term`] for a caller that states which parts it
-/// consumes. Under [`SmoothPenaltyDemand::DesignOnly`] the term returns no
-/// penalties; a numeric or level `by=` passes the demand to its inner term.
+/// See [`build_single_local_smooth_term`]. A build of the design only has no penalties.
 pub(crate) fn build_single_local_smooth_term_for(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
@@ -5593,17 +3467,9 @@ pub(crate) fn build_single_local_smooth_term_for(
     } = &term.basis
     {
         let mut inner_basis = (**inner).clone();
-        // Factor-level `by=` owns model-space centering (it centers the gated
-        // block against the level indicator downstream). Defer the inner
-        // basis's default pooled centering so the level block is not
-        // double-centered down to `k-2` columns (#1427). Numeric-by smooths are
-        // untouched: they are not row-gated to a level and keep ordinary
-        // intercept centering.
         if matches!(by, ByVariableSpec::Level { .. }) {
             defer_inner_model_centering_to_factor_level_wrapper(&mut inner_basis);
         }
-        // Row gating only rescales the inner design, so the inner term needs
-        // exactly the penalties the caller needs.
         let inner_term = SmoothTermSpec {
             frozen_parametric_residualization: term.frozen_parametric_residualization.clone(),
             name: term.name.clone(),
@@ -5625,9 +3491,6 @@ pub(crate) fn build_single_local_smooth_term_for(
                     data.ncols()
                 );
             }
-            // Endpoint boundary conditions are structural for B-splines: the
-            // basis builder bakes their homogeneous nullspace transform into
-            // the design, penalties, and stored raw-basis transform.
             build_bspline_basis_1d_realizing(data.column(*feature_col), spec, realize_penalties)?
         }
         SmoothBasisSpec::ThinPlate {
@@ -5669,12 +3532,8 @@ pub(crate) fn build_single_local_smooth_term_for(
             build_spherical_spline_basis(x.view(), spec)?
         }
         SmoothBasisSpec::ConstantCurvature { feature_cols, spec } => {
-            // Chart coordinates are consumed verbatim: NO auto-standardization.
-            // Rescaling axes would change the chart gauge `1 + κ‖x‖²` and
-            // silently redefine which curvature κ refers to (the same point
-            // cloud at a different chart scale has a different κ̂); the user's
-            // coordinates ARE the geometry here, exactly as for the sphere
-            // smooth's (lat, lon).
+            // Not standardized: the coordinates are the geometry, and another scale would mean
+            // another curvature.
             let x = select_columns(data, feature_cols)?;
             build_constant_curvature_basis(x.view(), spec)?
         }
@@ -5789,7 +3648,6 @@ pub(crate) fn build_single_local_smooth_term_for(
         }
     };
 
-    // A design-only build of a frozen chart skips the renormalization below.
     if !realize_penalties {
         built.active_penalties.clear();
         built.dropped_penalties.clear();
@@ -5829,6 +3687,4 @@ pub(crate) fn build_single_local_smooth_term_for(
     })
 }
 
-// The unit-test modules of this file live in a sibling part-file. They are inlined here, in this module's own scope, so every `use super::…`
-// inside them resolves exactly as it did before the move.
 include!("term_specs_tests.rs");

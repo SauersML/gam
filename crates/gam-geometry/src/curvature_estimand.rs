@@ -4,7 +4,6 @@
 //! best value. Zero is an interior point of the family from spheres over flat space to hyperbolic
 //! space, so the reference of the test is `χ²` with one degree of freedom.
 
-/// Inverse standard-normal CDF using the shared tail-stable implementation.
 fn inv_std_normal(p: f64) -> f64 {
     if p == 0.0 {
         return f64::NEG_INFINITY;
@@ -15,36 +14,17 @@ fn inv_std_normal(p: f64) -> f64 {
     gam_math::probability::standard_normal_quantile(p).unwrap_or(f64::NAN)
 }
 
-/// χ²₁ survival function `P(χ²₁ > t)` for `t ≥ 0` — the p-value of an
-/// interior-point likelihood-ratio statistic on one degree of freedom.
+/// χ²₁ survival function `P(χ²₁ > t)` for `t ≥ 0`: the p-value of an interior-point
+/// likelihood-ratio statistic on one degree of freedom.
 ///
-/// Evaluated as the identity `P(χ²₁ > t) = P(|Z| > √t) = 2Φ(−√t) = erfc(√(t/2))`
-/// rather than as the `2(1 − Φ(√t))` the definition is usually written in.
-/// Those are the same function on paper and nothing alike in `f64`: `Φ(√t)`
-/// closes on `1`, so the subtraction throws away every digit the answer is made
-/// of. Measured against a 40-digit reference, it passed 1% relative error at
-/// `t = 59.7`, reached 18% at `t = 67`, and returned **exactly zero** for every
-/// `t ≥ 68.764` — the point where the true tail `1.11e−16` falls under
-/// `ulp(1)/2` and `Φ(√t)` rounds to `1.0`. An LR statistic of 100 reported
-/// `p = 0` where the truth is `1.5e−23`. That is not a rounding difference in a
-/// diagnostic; it is a p-value of zero, and `flatness_lr_test` publishes it
-/// through `FlatnessTest::p_value` into the Python `summary()`.
+/// It is `erfc(√(t/2))`, not the equal `2(1 − Φ(√t))`. There `Φ(√t)` closes on 1 and the
+/// subtraction loses the digits of the answer: the relative error is 1% at `t = 59.7`, and from
+/// `t = 68.764` on the result is zero. The `erfc` form keeps full relative precision while the
+/// result is a normal number, `t ≤ 1409`, and is above zero until `t = 1482`.
 ///
-/// The `erfc` form subtracts nothing, so it holds full relative precision for
-/// as long as its own result is representable: `t ≤ 1409` in the normal range,
-/// and non-zero (subnormal, so with digits falling away) out to `t = 1482`.
-/// That is 21x further out in `t` than the subtractive form reached, and the
-/// range it gains is entirely the range where a p-value is worth computing at
-/// all — below `t ≈ 60` the two forms agree to 14 digits.
-///
-/// The argument is routed through `erfcx` so the square is carried exactly:
-/// `erfc(u) = erfcx(u)·exp(−u²)` with `u² = t/2`, and halving is exact in
-/// binary. Handing `√(t/2)` to `erfc` directly instead would re-round the
-/// square, and `erfc` converts a relative perturbation of its argument into
-/// `2u²= t` times as much relative error in its result — `5.5e−14` at
-/// `t = 1000`, against the `~ε` this form holds. It is the same correction
-/// `probability::square_residual` exists for, available here for free because
-/// `t/2` is exact and never has to be recovered.
+/// `erfc(u) = erfcx(u)·exp(−u²)` with `u² = t/2` carries the square exactly, because halving is
+/// exact in binary. `erfc` of a rounded `√(t/2)` would turn the rounding of its argument into `t`
+/// times as much relative error: `5.5e−14` at `t = 1000`.
 pub(crate) fn chi2_1_sf(t: f64) -> f64 {
     if !(t > 0.0) {
         // Also catches NaN, for which no tail probability is defined.
@@ -54,21 +34,20 @@ pub(crate) fn chi2_1_sf(t: f64) -> f64 {
     gam_math::probability::erfcx_nonnegative(half.sqrt()) * (-half).exp()
 }
 
-/// `χ²₁(level)` quantile, evaluated from the small normal tail so a coverage
-/// strictly below one never rounds its normal probability up to one.
+/// `χ²₁(level)` quantile, from the small normal tail, so that a coverage just below one does not
+/// round up to one.
 pub(crate) fn chi2_1_quantile(level: f64) -> f64 {
     let z = inv_std_normal(0.5 * (1.0 - level));
     z * z
 }
 
-/// The geometric verdict implied by the sign of the κ confidence interval — a
-/// topology-free, likelihood-based answer to "what curvature does my latent
-/// space have?". Composes *within* a fixed topology candidate.
+/// What the sign of the κ confidence interval says about the geometry of the latent space, within
+/// a fixed topology candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurvatureVerdict {
-    /// CI lies strictly in `(0, ∞)` — spherical at the chosen level.
+    /// The interval lies in `(0, ∞)`.
     Spherical,
-    /// CI lies strictly in `(−∞, 0)` — hyperbolic at the chosen level.
+    /// The interval lies in `(−∞, 0)`.
     Hyperbolic,
     /// The CI contains `0`: the data do not tell the sign.
     Undetermined,
@@ -85,42 +64,29 @@ impl CurvatureVerdict {
     }
 }
 
-/// Where the point estimate `κ̂` sits relative to the chart-feasible search box
-/// it was optimized in — the provenance the CI's `*_at_bound` flags give for the
-/// interval's endpoints, and which `κ̂` itself did not carry (gam#2687).
+/// Where the estimate `κ̂` sits in the box it was searched in (#2687).
 ///
-/// `κ̂` is the argmin of `V_p` **over the box**. When the box constraint is
-/// active, that argmin is a readout of the box rather than of the data: the
-/// criterion never turned over inside it, and moving the box moves `κ̂` by
-/// exactly as much. #2687 measured that directly — on the coverage fixture
-/// `V_p` is strictly decreasing across the entire admissible interval, so
-/// `κ̂ = 1.391` is the endpoint `0.5/max‖x‖²` to four figures in every
-/// replicate, and widening the box to the resolution-derived end moves it to
-/// 2.78 against a planted 1.5.
+/// `κ̂` is the argmin of `V_p` **over the box**. At an end of the box it says where the box ends,
+/// not what the data hold: the criterion never turned over inside, and moving the box moves `κ̂` as
+/// much. It must not be read as an estimate, and two statistics change meaning with it, neither of
+/// which can tell:
 ///
-/// Consumers must not read a railed `κ̂` as an estimate. Two statistics
-/// downstream of it change meaning when it is railed, and neither can detect it
-/// on its own:
-///
-/// * the **profile CI** thresholds `2[V_p(κ) − V_p(κ̂)]` against `χ²₁`, which is
-///   the Wilks region only when `κ̂` is an interior stationary point;
-/// * the **flatness LR** compares `V_p(0)` against `V_p(κ̂)`, so a railed `κ̂`
-///   understates the statistic (the true alternative optimum, if any, lies
-///   outside the box) — an error in the conservative direction, but an error.
+/// * the **profile CI** compares `2[V_p(κ) − V_p(κ̂)]` with `χ²₁`, which is the Wilks region only
+///   when `κ̂` is an interior stationary point;
+/// * the **flatness LR** compares `V_p(0)` with `V_p(κ̂)`, so a railed `κ̂` understates the
+///   statistic, an error in the conservative direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KappaEstimateSupport {
     /// `κ̂` is an interior stationary point of `V_p`: an estimate.
     Interior,
-    /// `κ̂` IS `kappa_min`. The criterion was still descending toward the
-    /// hyperbolic chart wall when the box stopped the search.
+    /// `κ̂` is `kappa_min`: the criterion still fell toward the hyperbolic chart wall.
     RailedAtLowerBound,
-    /// `κ̂` IS `kappa_max`. The criterion was still descending toward the
-    /// antipodal fold when the box stopped the search.
+    /// `κ̂` is `kappa_max`: the criterion still fell toward the antipodal fold.
     RailedAtUpperBound,
 }
 
 impl KappaEstimateSupport {
-    /// Serialized provenance label, for the report surfaces.
+    /// The name in reports.
     pub fn label(self) -> &'static str {
         match self {
             Self::Interior => "interior",
@@ -130,47 +96,30 @@ impl KappaEstimateSupport {
     }
 }
 
-/// Where the profiled range `ℓ̂` sits relative to the range chart it was solved
-/// in — the range coordinate's analogue of [`KappaEstimateSupport`], and for the
-/// same reason (gam#2747).
+/// Where the profiled range `ℓ̂`, the argmin of `V(κ̂, ·)`, sits in the chart it was solved in
+/// (#2747).
 ///
-/// `ℓ̂` is the argmin of `V(κ̂, ·)` over the chart, and the magnitude alone
-/// cannot say whether the criterion turned over inside it. Unlike the κ box,
-/// though, the range chart's two ends are not the same kind of place, and the
-/// whole of gam#2747 on this coordinate is that conflating them hid a defect:
-/// the bottom is an evaluability wall (below it the Gram's dynamic range exceeds
-/// what a double-precision Cholesky resolves), while the TOP is the model's own
-/// limit — `k → −d_κ`, the geodesic-distance kernel, which is conditionally
-/// positive definite on all three space forms and therefore an ordinary smooth.
-///
-/// So a reader must be able to tell three things apart, not two:
-///
-/// * an interior minimum — `ℓ̂` is an estimate;
-/// * an ARRIVAL at the distance-kernel face — `ℓ̂` is a lower bound with a
-///   meaning, "the kernel is the geodesic distance", and nothing past it is a
-///   different model;
-/// * anything else — pinned by the user, stopped at the evaluability wall, or a
-///   solve whose η-curvature does not identify the reduction.
-///
-/// The middle case is what `20bde053f` reported as "a readout of the box rather
-/// than of the data" and reverted an enrollment over. It is not one, and saying
-/// which of the three happened is how a consumer stops having to guess.
+/// The two ends of the chart are different places. The bottom is an evaluability wall: below it the
+/// Gram's dynamic range exceeds what a double-precision Cholesky resolves. The top is the model's
+/// own limit `k → −d_κ`, the geodesic-distance kernel, which is conditionally positive definite on
+/// all three space forms and therefore an ordinary smooth. There `ℓ̂` is a lower bound with a
+/// meaning, and nothing past it is a different model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeEstimateSupport {
-    /// `V_η = 0` with `V_ηη > 0` strictly inside the chart: an estimate, and the
-    /// only case in which the profile's envelope/Schur reduction applies.
+    /// `V_η = 0` with `V_ηη > 0` strictly inside the chart: an estimate, and the only case in
+    /// which the profile's envelope/Schur reduction applies.
     Interior,
-    /// `ℓ̂` is at the top of the chart, where the kernel has become `−d_κ` to
-    /// within `√ε` in every design entry. An arrival, not a rail.
+    /// `ℓ̂` is at the top of the chart, where the kernel is `−d_κ` to within `√ε` in every design
+    /// entry.
     DistanceKernelLimit,
-    /// Pinned by an explicit `length_scale=`, parked at the evaluability wall,
-    /// or otherwise not certified as an interior minimizer. `η̂` is locally
-    /// constant in κ, so the profile takes the plain κ slice.
+    /// Pinned by an explicit `length_scale=`, at the evaluability wall, or otherwise not certified
+    /// as an interior minimizer. `η̂` is locally constant in κ, so the profile takes the plain κ
+    /// slice.
     LocallyFixed,
 }
 
 impl RangeEstimateSupport {
-    /// Serialized provenance label, for the report surfaces.
+    /// The name in reports.
     pub fn label(self) -> &'static str {
         match self {
             Self::Interior => "interior",
@@ -180,57 +129,44 @@ impl RangeEstimateSupport {
     }
 }
 
-/// Profile-likelihood confidence interval for the fitted curvature `κ̂`.
+/// Profile-likelihood confidence interval for the curvature `κ̂`: the Wilks region
+/// `{κ : 2[V_p(κ) − V_p(κ̂)] ≤ χ²_{1,1−α}}`.
 ///
-/// The set is the Wilks region `{κ : 2[V_p(κ) − V_p(κ̂)] ≤ χ²_{1,1−α}}` where
-/// `V_p` is the caller's profiled criterion (LAML/REML negative log-evidence,
-/// already maximised over ρ and any nuisance ψ at each κ; `κ̂` is its minimiser,
-/// so the profile *drop* `V_p(κ) − V_p(κ̂) ≥ 0` is what the CI walk thresholds at
-/// `½χ²`). Because κ=0 is an
-/// **interior** point of the smooth `S^d ← ℝ^d → H^d` family, no half-χ²
-/// boundary correction is applied.
+/// `V_p` is the caller's negative log-evidence (LAML/REML) with ρ and any nuisance ψ at their best
+/// values at each κ, and `κ̂` its minimizer. κ=0 is an **interior** point of the smooth family
+/// `S^d ← ℝ^d → H^d`, so there is no half-χ² boundary correction.
 #[derive(Clone, Copy, Debug)]
 pub struct KappaProfileCi {
-    /// The profile minimiser κ̂ (caller-supplied; echoed for convenience).
+    /// The minimizer, as the caller gave it.
     pub kappa_hat: f64,
-    /// Lower CI endpoint.
     pub ci_lo: f64,
-    /// Upper CI endpoint.
     pub ci_hi: f64,
-    /// `true` if the lower walk hit the `kappa_min` chart bound before the
-    /// profile drop reached the threshold (CI is left-open at the bound).
+    /// The lower walk hit `kappa_min` before the profile reached the threshold: the interval is
+    /// open there.
     pub lo_at_bound: bool,
-    /// `true` if the upper walk hit the `kappa_max` chart bound before the
-    /// profile drop reached the threshold (CI is right-open at the bound).
+    /// The same at `kappa_max`.
     pub hi_at_bound: bool,
-    /// Whether the POINT ESTIMATE `κ̂` is itself a box endpoint (gam#2687).
-    /// The two flags above answer "is this CI endpoint real?"; this one answers
-    /// the prior question "is `κ̂` an estimate at all?", which nothing was
-    /// answering. See [`KappaEstimateSupport`].
+    /// Whether `κ̂` itself is an end of the box.
     pub kappa_hat_support: KappaEstimateSupport,
-    /// Geometry verdict from the CI sign.
     pub verdict: CurvatureVerdict,
 }
 
-/// Result of the interior-point κ=0 likelihood-ratio test.
+/// Result of [`flatness_lr_test`].
 #[derive(Clone, Copy, Debug)]
 pub struct FlatnessTest {
-    /// LR statistic `2[V_p(0) − V_p(κ̂)] ≥ 0` (`V_p` is a negative log-evidence,
-    /// so the constrained fit κ=0 has the larger `V_p`).
+    /// `2[V_p(0) − V_p(κ̂)] ≥ 0`.
     pub lr_stat: f64,
-    /// p-value against the **interior** χ²₁ reference (no boundary correction).
+    /// Against χ²₁.
     pub p_value: f64,
-    /// The fitted curvature, echoed.
+    /// The minimizer, as the caller gave it.
     pub kappa_hat: f64,
 }
 
-/// Wald starting bracket `κ̂ ± z_{1−α/2} / √(∂²(−V_p)/∂κ²)` from the exact outer
-/// curvature `v_pp = ∂²V_p/∂κ²` at κ̂ (which is `∂²(−V_p_evidence)` in the
-/// negative-log-evidence convention used here, i.e. positive at a minimiser).
+/// Wald half-width `z_{1−α/2} / √v_pp` around `κ̂`, for the curvature `v_pp = ∂²V_p/∂κ²` of the
+/// negative log-evidence there.
 ///
-/// `v_pp` must be `> 0` (a genuine minimiser of `V_p`); the returned half-width
-/// is `z / √v_pp`. Returns `None` when `v_pp` is non-positive (the Wald
-/// approximation is undefined) or the coverage is outside `(0, 1)`.
+/// `None` when `v_pp` is not positive, where there is no Wald approximation, or the coverage is
+/// outside `(0, 1)`.
 pub fn wald_half_width(v_pp: f64, level: f64) -> Option<f64> {
     if !(v_pp.is_finite()) || v_pp <= 0.0 || !(level > 0.0 && level < 1.0) {
         return None;
@@ -239,17 +175,12 @@ pub fn wald_half_width(v_pp: f64, level: f64) -> Option<f64> {
     Some(z / v_pp.sqrt())
 }
 
-/// Interior-point likelihood-ratio test of `κ = 0` (flatness).
+/// Likelihood-ratio test of `κ = 0` (flatness): `2[V_p(0) − V_p(κ̂)] ~ χ²₁` under H₀.
 ///
-/// `lr = 2[V_p(0) − V_p(κ̂)] ~ χ²₁` under H₀: κ=0. Because the constant-curvature
-/// family interpolates `S^d ← ℝ^d → H^d` smoothly, κ=0 is an interior point —
-/// the reference is the full χ²₁, **not** the ½χ²₀ + ½χ²₁ mixture of a
-/// variance-component boundary test. The p-value is `P(χ²₁ > lr)`.
-///
-/// * `v_p` — the profiled criterion (negative log-evidence).
-/// * `kappa_hat` — the unconstrained fitted curvature.
-///
-/// `lr` is clamped at `0` to absorb tiny numerical negativity when κ̂≈0.
+/// κ=0 is an interior point of the family, so the reference is the full χ²₁, **not** the
+/// ½χ²₀ + ½χ²₁ mixture of a variance component at its boundary. `v_p` is the negative log-evidence
+/// and `kappa_hat` its minimizer. The statistic is clamped at 0, below which only rounding takes
+/// it.
 pub fn flatness_lr_test<F>(mut v_p: F, kappa_hat: f64) -> Result<FlatnessTest, String>
 where
     F: FnMut(f64) -> Result<f64, String>,

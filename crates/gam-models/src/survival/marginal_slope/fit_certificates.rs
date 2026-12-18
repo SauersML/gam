@@ -75,7 +75,7 @@ pub(super) fn certify_compression(
             .map_err(FitFailure::invariant)?;
         // The declared atoms are on the score as given, where the fit's slope is `1/s`
         // times its slope in standard units.
-        let slope = probit_scale * slope.exit / problem.latent.fit_units[0].1;
+        let slope = probit_scale * slope.exit / problem.latent.score_maps[0].sd;
         anchors.extend([(q.q0, slope), (q.q1, slope)]);
     }
     anchors.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));

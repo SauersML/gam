@@ -154,7 +154,7 @@ fn a_saved_follow_up_varying_slope_replays_the_design_it_was_fitted_against_2765
     // replayed under any covariate design at all. `from_payload` is infallible
     // (it only classifies the payload); the gate that reads the slope
     // margin is `validate_for_persistence`, via
-    // `validate_survival_marginal_slope_replay_state`, so that is what has to
+    // `validate_survival_marginal_slope_saved_fit`, so that is what has to
     // be exercised here.
     let model = FittedModel::from_payload(payload.clone());
     model

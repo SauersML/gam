@@ -1966,7 +1966,7 @@ fn inner_fit_from_certified_outer(
     theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<UnifiedFitResult, FitFailure> {
-    let mut options = crate::outer_subsample::exact_outer_options(options);
+    let mut options = options.clone();
     options.use_outer_hessian = false;
     fit_custom_family_fixed_log_lambdas_from_mode_selection(
         family, blocks, &options, mode, theta, outer,
@@ -2289,23 +2289,12 @@ fn fit_bernoulli_marginal_slope_terms_under(
         );
         effective_kappa_options.enabled = false;
     }
-    let (z_standardized, z_normalization) = standardize_latent_z_with_policy(
-        &spec.z,
-        &spec.weights,
-        "bernoulli-marginal-slope",
-        &spec.latent_z_policy,
-    )
-    .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-    // The raw score is kept for the training score below, which is computed from
-    // it through the map prediction applies (gam#3016).
-    let z_raw = std::mem::replace(&mut spec.z, z_standardized);
     // gam#3231: the score's standard units, the axis a fit on an uncalibrated
-    // finite law solves in.
-    let standard_units = {
-        let units = weighted_location_scale(&spec.z, &spec.weights, "bernoulli marginal-slope")
+    // finite law solves in. A score without spread, or on fewer than two effective
+    // rows, has none and is refused.
+    let standard_units =
+        weighted_location_scale(&spec.z, &spec.weights, "bernoulli-marginal-slope")
             .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-        (units.mean, units.sd)
-    };
     let sigma_learnable = matches!(
         &spec.frailty,
         FrailtySpec::GaussianShift {
@@ -2414,7 +2403,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
         (None, None) => build_latent_measure_decision(
             &spec.z,
             &spec.weights,
-            &spec.latent_z_policy,
+            spec.latent_measure,
             Some(conditioning_dense.view()),
             local_context.as_ref(),
             EmpiricalLatentMeasureSupport::Available,
@@ -2436,11 +2425,9 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let (latent_measure, fit_units) =
         finite_law_in_standard_units(latent_measure, &latent_z_calibration, standard_units)
             .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    // The fit's score is `(z − m)/s` in the policy's units, so the saved map
-    // composes the policy's normalisation with it.
     let z_normalization = LatentZNormalization {
-        mean: z_normalization.mean + z_normalization.sd * fit_units.0,
-        sd: z_normalization.sd * fit_units.1,
+        mean: fit_units.0,
+        sd: fit_units.1,
     };
 
     let y = Arc::new(spec.y.clone());
@@ -2474,7 +2461,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
             span: LatentConditioningSpan::PrimaryDesign,
         }
         .apply_on_span(
-            &z_raw,
+            &spec.z,
             Some(conditioning_dense.view()),
             "bernoulli marginal-slope training rows",
         )
@@ -3178,9 +3165,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 }
                 other => other,
             };
-            let tolerance_options =
+            let eval_options =
                 joint_hyper_options_for_outer_tolerance(options, exact_spatial_outer_tol);
-            let eval_options = crate::outer_subsample::exact_outer_options(&tolerance_options);
             // At the θ of a value-only evaluation (a line search's accepted
             // step) the driver hands over that evaluation's converged mode.
             // Derivatives are assembled on it: re-solving from the anchor

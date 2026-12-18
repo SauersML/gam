@@ -32,6 +32,7 @@ mod averaged_law;
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
+mod jeffreys_average;
 mod posterior_center;
 mod response_units;
 mod search;
@@ -183,12 +184,16 @@ pub(crate) fn optimize_external_design_with_specs(
     };
 
     let mut cfg = cfg;
+    let refused = |error| {
+        if opts.family.is_binomial() { with_too_few_cases(error, y, w, p) } else { error }
+    };
     let mut restart: Option<Array1<f64>> = None;
     let mut lower_face_probe = None;
     let mut outer = loop {
         let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
-                let (mut outer, probe) = search.over_rho_and_shape(&mut state, shape)?;
+                let (mut outer, probe) =
+                    search.over_rho_and_shape(&mut state, shape).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
                 install_shape(&mut state, &cfg);
@@ -206,7 +211,8 @@ pub(crate) fn optimize_external_design_with_specs(
                 outer
             }
             _ => {
-                let (outer, probe) = search.over_rho(&mut state, restart.as_ref())?;
+                let (outer, probe) =
+                    search.over_rho(&mut state, restart.as_ref()).map_err(refused)?;
                 lower_face_probe = probe.or(lower_face_probe);
                 outer
             }
@@ -236,7 +242,7 @@ pub(crate) fn optimize_external_design_with_specs(
         break outer;
     };
     if !outer.rho.is_empty() && !certified_optimum(&outer) {
-        return Err(EstimationError::RemlDidNotConverge {
+        return Err(refused(EstimationError::RemlDidNotConverge {
             context: "standard REML".to_string(),
             reason: format!(
                 "the outer search ended without a certified optimum (converged={}, \
@@ -249,7 +255,7 @@ pub(crate) fn optimize_external_design_with_specs(
             projected_grad_norm: outer.final_grad_norm.filter(|norm| norm.is_finite()),
             stationarity_standard: gam_problem::StationarityStandard::NoComparison,
             rho_checkpoint: outer.rho.to_vec(),
-        });
+        }));
     }
 
     // The rest reads the criterion and its inner state at the certified point
@@ -409,7 +415,6 @@ pub(crate) fn optimize_external_design_with_specs(
         }
         if nearest.is_none()
             && cfg.likelihood.spec.has_curved_mean()
-            && !cfg.firth_bias_reduction
             && !dispersion.is_zero
         {
             posterior_center = posterior_center::posterior_center(
@@ -513,6 +518,27 @@ pub(crate) fn optimize_external_design_with_specs(
         units.restore(&mut result, eta.view(), rows)?;
     }
     conditioning.backtransform_external_result(result)
+}
+
+/// A yes/no response with fewer cases of its rarer outcome than the model has coefficients leaves
+/// the curve open. A search that is refused there says so first, and names what has an answer.
+fn with_too_few_cases(
+    mut error: EstimationError,
+    y: ArrayView1<'_, f64>,
+    w: ArrayView1<'_, f64>,
+    p: usize,
+) -> EstimationError {
+    let (cases, all) = (y.dot(&w), w.sum());
+    let rarer = cases.min(all - cases);
+    if rarer < p as f64
+        && let EstimationError::RemlDidNotConverge { reason, .. } = &mut error
+    {
+        *reason = format!(
+            "the rarer of the two outcomes has only {rarer} of {all} cases, too few for the {p} \
+             coefficients of this model; use a simpler one, such as a straight line. {reason}"
+        );
+    }
+    error
 }
 
 /// The reported fit: the solve at the certified ρ, with the family's own dispersion
@@ -625,5 +651,33 @@ fn identity_residual_sum_of_squares(
         0.0
     } else {
         sum
+    }
+}
+
+#[cfg(test)]
+mod too_few_cases_tests {
+    use super::{Array1, EstimationError, with_too_few_cases};
+
+    #[test]
+    fn a_refused_search_says_when_the_cases_are_too_few() {
+        let refusal = || EstimationError::RemlDidNotConverge {
+            context: "standard REML".to_string(),
+            reason: "the slope is not zero".to_string(),
+            iterations: 23,
+            final_value: 5.6,
+            projected_grad_norm: Some(4.6),
+            stationarity_standard: gam_problem::StationarityStandard::NoComparison,
+            rho_checkpoint: vec![-16.5],
+        };
+        let said = |cases: usize| {
+            let y = Array1::from_shape_fn(50, |row| f64::from(u8::from(row < cases)));
+            with_too_few_cases(refusal(), y.view(), Array1::ones(50).view(), 10).to_string()
+        };
+        for cases in [1, 49] {
+            let said = said(cases);
+            assert!(said.contains("only 1 of 50 cases, too few for the 10"), "{said}");
+            assert!(said.contains("the slope is not zero"), "{said}");
+        }
+        assert_eq!(said(20), refusal().to_string());
     }
 }

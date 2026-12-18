@@ -1,5 +1,5 @@
 use super::*;
-use gam_math::probability::{normal_cdf, normal_logcdf_derivatives};
+use gam_math::probability::normal_cdf;
 
 // Layer 2 defense (canonical implementation lives beside the σ-link in
 // `crate::sigma_link` so the fit engine and the prediction
@@ -17,60 +17,6 @@ pub(crate) fn probit_survival_value(eta: f64) -> f64 {
         1.0
     } else {
         normal_cdf(-eta)
-    }
-}
-
-#[inline]
-pub(crate) fn probit_log_survival_and_ratio_derivatives(eta: f64) -> (f64, f64, f64, f64, f64) {
-    // log S(eta) = log Phi(-eta). If d_k is the kth derivative of log Phi at
-    // -eta, the hazard ratio and its first three eta derivatives are
-    // d_1, -d_2, d_3, -d_4. The shared stack owns all tail cancellation and
-    // representability policy, including the exact infinite limits.
-    let d = normal_logcdf_derivatives(-eta);
-    (d[0], d[1], -d[2], d[3], -d[4])
-}
-
-#[cfg(test)]
-mod probit_tail_tests {
-    use super::probit_log_survival_and_ratio_derivatives;
-
-    #[test]
-    fn probit_survival_derivatives_have_exact_infinite_limits() {
-        assert_eq!(
-            probit_log_survival_and_ratio_derivatives(f64::NEG_INFINITY),
-            (0.0, 0.0, -0.0, 0.0, -0.0)
-        );
-        assert_eq!(
-            probit_log_survival_and_ratio_derivatives(f64::INFINITY),
-            (f64::NEG_INFINITY, f64::INFINITY, 1.0, 0.0, -0.0)
-        );
-        let nan_derivatives = probit_log_survival_and_ratio_derivatives(f64::NAN);
-        assert!(
-            [
-                nan_derivatives.0,
-                nan_derivatives.1,
-                nan_derivatives.2,
-                nan_derivatives.3,
-                nan_derivatives.4,
-            ]
-            .into_iter()
-            .all(f64::is_nan)
-        );
-    }
-
-    #[test]
-    fn probit_survival_derivatives_preserve_both_extreme_tails() {
-        let (_, ratio, dr, ddr, dddr) = probit_log_survival_and_ratio_derivatives(1.0e100);
-        assert_eq!(ratio, 1.0e100);
-        assert_eq!(dr, 1.0);
-        assert!(ddr > 0.0 && ddr.is_finite());
-        assert_eq!(dddr, -0.0);
-
-        let (_, ratio, dr, ddr, dddr) = probit_log_survival_and_ratio_derivatives(-38.6);
-        assert_eq!(ratio, 0.0);
-        assert!(dr > 0.0 && dr.is_subnormal());
-        assert!(ddr > 0.0 && ddr.is_subnormal());
-        assert!(dddr > 0.0 && dddr.is_subnormal());
     }
 }
 
@@ -110,6 +56,7 @@ pub fn residual_distribution_from_inverse_link(link: &InverseLink) -> Option<Res
 #[cfg(test)]
 mod shared_residual_jet_tests {
     use super::*;
+    use gam_solve::mixture_link::inverse_link_pdffourth_derivative_for_inverse_link;
 
     /// The law and its derivatives under the names the tests use, read from the
     /// inverse-link functions the row kernel calls.

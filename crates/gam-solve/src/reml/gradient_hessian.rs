@@ -401,7 +401,7 @@ impl<'a> RemlState<'a> {
             invariance.resolution(),
         );
         let lambdas = rho.mapv(f64::exp);
-        invariance.theta_directions(&lambdas, k)
+        invariance.directions_at(&lambdas)
     }
 
     // Gamma(a, b) prior on the precision `λ = exp(ρ)`: `p(λ) ∝ λ^(a−1) exp(−bλ)`. REML/LAML targets
@@ -876,7 +876,6 @@ impl<'a> RemlState<'a> {
             scale_log_normalizer_cache: std::sync::Mutex::new(None),
             positive_weight_observation_count_cache: std::sync::OnceLock::new(),
             rho_weight_anchor_cache: std::sync::OnceLock::new(),
-            data_root_cache: Default::default(),
             penalty_unit_spectra: RwLock::new(None),
         })
     }
@@ -960,8 +959,6 @@ impl<'a> RemlState<'a> {
             .flat_glm_first_step_gram
             .write()
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-        // The root-scale operator's data root is keyed to the same design.
-        self.data_root_cache.clear();
         self.cache_manager.clear_eval_and_factor_caches();
         self.cache_manager
             .pirls_cache
@@ -1841,11 +1838,9 @@ impl<'a> RemlState<'a> {
         let mut wz = self.y.to_owned();
         wz -= &self.offset;
         wz *= &weights_owned;
-        let finite_weights =
-            match gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned) {
-                Ok(weights) => weights,
-                Err(_) => return None,
-            };
+        if gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned).is_err() {
+            return None;
+        }
         // The sparse path keeps the product in sparse storage too, and one pass over
         // the rows gives both.
         let products = match self.x.as_sparse() {
@@ -1853,7 +1848,7 @@ impl<'a> RemlState<'a> {
                 let kept = Arc::new(upper.clone());
                 (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
             }),
-            None => gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(&self.x, finite_weights)
+            None => gam_linalg::matrix::LinearOperator::diag_xtw_x(&self.x, &weights_owned)
                 .map(|dense| (dense, None)),
         };
         let (xtwx, xtwx_sparse_orig) = match products {
@@ -1993,6 +1988,7 @@ impl<'a> RemlState<'a> {
             firth_dense_operator,
             expected_curvature,
             penalty_pseudologdet: std::sync::OnceLock::new(),
+            penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
@@ -2112,6 +2108,7 @@ impl<'a> RemlState<'a> {
             // A link with a shape takes the dense builder.
             expected_curvature: None,
             penalty_pseudologdet: std::sync::OnceLock::new(),
+            penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             // Seeded, not left empty: this bundle's sparse system and its
             // `logdet_s_pos` / `det1_values` were already built from THESE

@@ -3,7 +3,11 @@
 //! arming lifecycle around them.
 
 use super::fit_problem::SurvivalFitProblem;
+use super::total_rise::{HeldModes, TotalRise};
 use super::*;
+use crate::custom_family::{
+    average_of_held_modes, fit_custom_family_fixed_log_lambdas_from_owned_mode,
+};
 use crate::exact_mode_branch::{ExactCoefficientModeBranch, OuterWalkSignals};
 use crate::fit_orchestration::FitFailure;
 use std::cell::Cell;
@@ -36,6 +40,13 @@ pub(super) fn seed_uncarried_blocks(hints: &mut ThetaHints, start: [Array1<f64>;
 struct OuterDerivatives {
     gradient: bool,
     hessian: bool,
+}
+
+/// What an evaluation of the search leaves for the fit.
+enum SolvedModes {
+    Best(Box<CustomFamilyJointHyperModeSelection>),
+    /// The modes of an average over the total rise, and its criterion.
+    Averaged(HeldModes, f64),
 }
 
 pub(super) struct SurvivalFitSearch<'a> {
@@ -172,14 +183,6 @@ impl<'a> SurvivalFitSearch<'a> {
         blocks: &[ParameterBlockSpec],
     ) -> Result<OuterDerivatives, FitFailure> {
         let setup = &self.problem.setup;
-        // `gpu=required` for a frame the device row jet does not compute is refused
-        // here, once, instead of at every trial point (gam#3000).
-        if !(family.flex_active() || family.flex_timewiggle_active() || family.per_z_slope_active())
-        {
-            in_slope_frame!(family, P, Frame, {
-                rigid_row_jet_decision::<P, Frame>(family.n).map_err(FitFailure::input)?;
-            });
-        }
         let (gradient, hessian) = custom_family_outer_derivatives(family, blocks, self.options);
         // The armed completion's explicit σ derivative needs the σ-mixed third
         // information derivative, which has no closed form here. Whether the member
@@ -216,21 +219,23 @@ impl<'a> SurvivalFitSearch<'a> {
         self.refusal_evidence.replace(None);
         // `warm_start_from` resumes the outer search `fit_custom_family` owns on the
         // driver's fast path; a saved model's point does not describe the driver's own.
-        if self.options.warm_start.is_some()
-            && !(setup.auxiliary_dim() == 0
-                && (!self.kappa_options.enabled || setup.log_kappa_dim() == 0))
-        {
+        if self.options.warm_start.is_some() && setup.is_searched(self.kappa_options.enabled) {
             return Err(SurvivalMarginalSlopeError::UnsupportedConfiguration {
                 reason: format!(
                     "warm_start_from resumes a fit whose only outer coordinates are smoothing \
-                     parameters; this fit also searches {} length-scale and {} auxiliary coordinates",
+                     parameters and whose coefficients are one mode; this fit searches {} \
+                     length-scale and {} auxiliary coordinates, and it is {} average over the \
+                     total rise of its baseline",
                     setup.log_kappa_dim(),
                     setup.auxiliary_dim(),
+                    if problem.events_of_an_open_rise.is_some() { "an" } else { "no" },
                 ),
             }
             .into());
         }
-        if !self.pilot_is_moot.get() {
+        let walk_signals = OuterWalkSignals::default();
+        // Without a hold the pilot has no mode to find where the total rise is open.
+        if !self.pilot_is_moot.get() && problem.events_of_an_open_rise.is_none() {
             self.run_pilot(armed)?;
         }
         let (seed_blocks, seed_family) = self
@@ -246,6 +251,15 @@ impl<'a> SurvivalFitSearch<'a> {
                 "[survival-marginal-slope] assembled block specs invalid: {reason}"
             ))
         })?;
+        let total_rise = problem
+            .events_of_an_open_rise
+            .map(|events| {
+                let columns = seed_blocks[0].design.ncols() - problem.time_wiggle_ncols;
+                let hints = self.hints.borrow();
+                let start = hints.time_beta.as_ref().map(|beta| beta.slice(s![..columns]).sum());
+                TotalRise::new(events, columns, &seed_blocks[..3], start, walk_signals.clone())
+            })
+            .transpose()?;
         let derivatives = self.outer_derivatives(&seed_family, &seed_blocks)?;
         log::debug!(
             "[survival-marginal-slope/outer] solve start armed={armed} rho_dim={} log_kappa_dim={} aux_dim={} exact gradient={} hessian={}",
@@ -256,7 +270,6 @@ impl<'a> SurvivalFitSearch<'a> {
             derivatives.hessian,
         );
         let outer_policy = seed_family.outer_derivative_policy(&seed_blocks, self.options);
-        let walk_signals = OuterWalkSignals::default();
         let mode_branch = RefCell::new(ExactCoefficientModeBranch::new(walk_signals.clone()));
         let last_layout =
             RefCell::new(None::<(Array1<f64>, crate::custom_family::SharedCustomFamilyHyperLayout)>);
@@ -286,12 +299,26 @@ impl<'a> SurvivalFitSearch<'a> {
                     SpatialFitProvenance::NoOuterOptimization => {
                         inner_fit(&family, &blocks, self.options)?
                     }
-                    SpatialFitProvenance::Certified { outer, mode } => {
+                    SpatialFitProvenance::Certified { outer, mode: SolvedModes::Best(mode) } => {
                         inner_fit_from_certified_outer(
                             &family,
                             &blocks,
                             self.options,
-                            mode,
+                            *mode,
+                            theta,
+                            outer,
+                        )?
+                    }
+                    SpatialFitProvenance::Certified {
+                        outer,
+                        mode: SolvedModes::Averaged(modes, objective),
+                    } => {
+                        let modes = modes.into_iter().map(|(_, held)| held).collect();
+                        fit_custom_family_fixed_log_lambdas_from_owned_mode(
+                            &family,
+                            &blocks,
+                            self.options,
+                            average_of_held_modes(&family, &blocks, modes, objective)?,
                             theta,
                             outer,
                         )?
@@ -334,9 +361,8 @@ impl<'a> SurvivalFitSearch<'a> {
                         layout
                     }
                 };
-                let outer_options = crate::outer_subsample::exact_outer_options(
-                    &joint_hyper_options_for_outer_tolerance(self.options, self.kappa_options.rel_tol),
-                );
+                let outer_options =
+                    joint_hyper_options_for_outer_tolerance(self.options, self.kappa_options.rel_tol);
                 // The refusal travels typed: the outer startup restores the seed from its
                 // certificate and the arming lifecycle reads it (gam#2695, gam#3467).
                 let refuse = |error: gam_problem::CustomFamilyError| {
@@ -347,17 +373,43 @@ impl<'a> SurvivalFitSearch<'a> {
                     self.refusal_evidence.replace(error.jeffreys_arming_evidence());
                     ExactJointRefusal::from(error)
                 };
+                if let Some(total_rise) = total_rise.as_ref() {
+                    let solved = match owned_value_mode {
+                        Some(SolvedModes::Averaged(modes, _)) => modes,
+                        Some(SolvedModes::Best(_)) | None => Vec::new(),
+                    };
+                    let average = total_rise
+                        .evaluate(&family, &blocks, &outer_options, [theta, &rho], &layout, solved, mode)
+                        .map_err(refuse)?;
+                    self.refusal_evidence.replace(None);
+                    let infeasible = matches!(mode, EvalMode::ValueGradientHessian)
+                        && average.hessian.is_none();
+                    log::debug!(
+                        "[survival-marginal-slope/outer-eval] average over {} places objective={:.6e} mode={requested_mode:?} infeasible={infeasible} elapsed={:.3}s",
+                        average.modes.len(),
+                        average.objective,
+                        started.elapsed().as_secs_f64(),
+                    );
+                    return Ok(ExactJointEvaluation {
+                        objective: if infeasible { f64::INFINITY } else { average.objective },
+                        gradient: average.gradient,
+                        hessian: average.hessian,
+                        mode: SolvedModes::Averaged(average.modes, average.objective),
+                    });
+                }
                 let selection = match owned_value_mode {
-                    Some(value_selection) => upgrade_custom_family_joint_hyper_mode_shared(
-                        &family,
-                        &blocks,
-                        &outer_options,
-                        &rho,
-                        layout,
-                        value_selection,
-                        mode,
-                    ),
-                    None => {
+                    Some(SolvedModes::Best(value_selection)) => {
+                        upgrade_custom_family_joint_hyper_mode_shared(
+                            &family,
+                            &blocks,
+                            &outer_options,
+                            &rho,
+                            layout,
+                            *value_selection,
+                            mode,
+                        )
+                    }
+                    Some(SolvedModes::Averaged(..)) | None => {
                         let (_, candidates) =
                             mode_branch.borrow_mut().candidates(mode, theta, &rho);
                         evaluate_custom_family_joint_hyper_best_mode_shared(
@@ -402,7 +454,7 @@ impl<'a> SurvivalFitSearch<'a> {
                     },
                     gradient: selection.result.gradient.clone(),
                     hessian: selection.result.outer_hessian.clone(),
-                    mode: selection,
+                    mode: SolvedModes::Best(Box::new(selection)),
                 })
             },
         )

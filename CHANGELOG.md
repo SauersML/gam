@@ -1,5 +1,26 @@
 ## Unreleased
 
+- **The rows of a survival marginal slope are always computed on the processor.** A graphics card could save at
+  most 2% of such a fit. The matrix products still use one, and `config={"gpu": "required"}` no longer
+  refuses a survival slope that varies along follow-up or has a declared law of the score.
+- **Rust: a custom family has nine methods fewer, and the curvature's derivatives have eight instead of
+  fifteen.** A `CustomFamily` with coupled blocks supplies its joint Hessian or its fit is refused by name:
+  `exact_newton_joint_hessian` no longer defaults to a matrix without the terms between blocks, and the marker
+  `has_explicit_joint_hessian` is gone. The trait also loses the flags `inner_coefficient_hessian_hvp_available`,
+  `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
+  `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
+  the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A
+  workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
+  leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
+  being read as constant.
+- **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read
+  from the diagonal of the influence matrix, where such columns leave only rounding. The summary of
+  `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. They now come from
+  the traces of the penalties, as the total does, and the terms add up to it.
+- **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
+  prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
+  events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
+  posterior, as in every other fit with a curved mean, and the prior counts in it.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
@@ -19,6 +40,9 @@
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
+- **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
+  differ in their last digit became one group, where the same table as CSV had two. `-0.0` and `0.0` are now
+  one level.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
   web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
   In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best
@@ -44,6 +68,10 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **The draws of `sample()` no longer depend on the units of the data.** After sampling, the draws of a model
+  without constraints are widened by the uncertainty of the smoothing. The map that did it changed with
+  the units of the response and of the columns, though the covariance it gave was right. It now belongs
+  to the two covariances alone.
 - **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
   a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link drew from a
   normal distribution cut at the constraint, unless it was Gaussian, where that is exact. All of them

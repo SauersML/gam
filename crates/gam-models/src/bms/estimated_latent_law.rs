@@ -155,8 +155,12 @@ pub(crate) fn conditional_law_evidence(
         a_centered.column_mut(j).mapv_inplace(|v| v - col_mean);
     }
     let centred: Vec<f64> = z.iter().map(|&zi| zi - mean).collect();
-    let mean_p_value =
-        robust_conditional_score_pvalue(a_centered.view(), &centred, weights.view())?;
+    let mean_p_value = robust_conditional_score_pvalue(
+        a_centered.view(),
+        &centred,
+        weights.view(),
+        super::ScoreReference::FreeSigns,
+    )?;
     let mean_stage = fit_conditional_mean_stage(z, weights, a_block)?;
     let residuals = &mean_stage.residuals;
     let residual_var = residuals
@@ -270,7 +274,7 @@ fn residual_moment_score_pvalue(
     contributions -= &mean_influence.dot(&propagation);
     // `w_i·(g_i − ḡ)·ã_ij` takes three roundings, the length-`p` correction
     // `p + 2`, and the subtraction one.
-    robust_score_contributions_pvalue(&contributions, p + 6)
+    robust_score_contributions_pvalue(&contributions, p + 6, super::ScoreReference::LargeSample)
 }
 
 /// Equal-mass compression of `(z, weights)` into an at-most-`grid_size`-node

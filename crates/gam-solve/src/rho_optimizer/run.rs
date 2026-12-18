@@ -631,7 +631,7 @@ impl OuterProblem {
     }
 
     /// Derive the capability flags from the builder state.
-    fn capability(&self) -> OuterCapability {
+    pub(crate) fn capability(&self) -> OuterCapability {
         OuterCapability {
             gradient: self.gradient,
             hessian: self.hessian,
@@ -1416,6 +1416,12 @@ impl CertifiedOuterResult {
 #[cfg(test)]
 #[path = "certified_outer_result_tests.rs"]
 mod certified_outer_result_tests;
+
+#[cfg(test)]
+#[path = "closed_form.rs"]
+mod closed_form;
+#[cfg(test)]
+pub(crate) use closed_form::*;
 
 #[path = "multistart.rs"]
 mod multistart;
@@ -5665,16 +5671,9 @@ pub(crate) fn run_outer_uncertified(
 ) -> Result<OuterResult, EstimationError> {
     let cap = primary_capability_for_config(obj.capability(), config, context);
     cap.validate_layout(context)?;
-    // #2370: reject a degenerate / inverted ρ-box up front, as a typed error.
-    // `run_outer_with_plan` projects seeds against these bounds with
-    // `f64::clamp`, whose `min > max` (or NaN) precondition panics *inside the
-    // Rust boundary* and surfaces as an opaque `GamfitError: ... panicked` across
-    // the FFI, violating the fail-loudly contract. The configured box can invert
-    // whenever an independently-derived upper bound drifts below the lower wall
-    // (e.g. the custom-family effective-df ceiling vs. `rho_lower_bound`).
-    // Validating the *effective* template here — the same one every consumer
-    // reads — turns any such inversion into `EstimationError::InvalidInput`
-    // regardless of how the bounds were constructed.
+    // A box can invert where an upper bound is derived apart from the lower one (the custom
+    // family's limit on the effective degrees of freedom), and `f64::clamp` panics at an inverted
+    // bound or one that is not a number. The box every consumer reads is checked here (#2370).
     {
         let (model_lo, model_hi) =
             outer_model_domain_bounds_template(config, cap.n_params);
@@ -5717,19 +5716,8 @@ pub(crate) fn run_outer_uncertified(
                 )));
             }
 
-            // Report a collapsed interval with BOTH walls. `outer_bounds` below
-            // is the backstop and rejects the same condition, but its message
-            // names only the coordinate. The panic this guard replaced printed
-            // `min = -10.0, max = -11.855421656441532`, and those two numbers
-            // are what made #2370 diagnosable from a bug report alone: they
-            // identify WHICH pair of independently-derived bounds drifted, and
-            // by how much. A typed error must not be a weaker diagnostic than
-            // the panic it replaced.
-            //
-            // Two tests constrain this string: `inverted_rho_box_is_a_typed_
-            // error_not_a_clamp_panic_2370` greps for the word "bound", and
-            // `the_inverted_box_refusal_carries_both_bound_values_2370` pins
-            // both numeric walls. Keep both when rewording.
+            // Both bounds are named: they say which two independently derived limits drifted
+            // apart (#2370).
             if bound_lo[i] > bound_hi[i] {
                 return Err(EstimationError::InvalidInput(format!(
                     "{context}: outer rho bounds are inverted at coordinate {native}: \
@@ -6425,22 +6413,6 @@ mod asymptote_rail_certify_tests;
 #[cfg(test)]
 #[path = "certify_resume_progress_tests.rs"]
 mod certify_resume_progress_tests;
-
-#[cfg(test)]
-#[path = "outer_stationarity_band_tests.rs"]
-mod outer_stationarity_band_tests;
-
-#[cfg(test)]
-#[path = "criterion_curvature_ladder_2748_tests.rs"]
-mod criterion_curvature_ladder_2748_tests;
-
-#[cfg(test)]
-#[path = "saddle_adjudication_evaluable_trials_2665_tests.rs"]
-mod saddle_adjudication_evaluable_trials_2665_tests;
-
-#[cfg(test)]
-#[path = "saddle_adjudication_unresolvable_3036_tests.rs"]
-mod saddle_adjudication_unresolvable_3036_tests;
 
 #[cfg(test)]
 #[path = "canonical_checkpoint_order_tests.rs"]

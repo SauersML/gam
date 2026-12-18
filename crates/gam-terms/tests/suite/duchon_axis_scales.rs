@@ -8,8 +8,7 @@ use gam_terms::basis::{
     BasisMetadata, BasisWorkspace, CenterStrategy, DuchonBasisSpec, DuchonNullspaceOrder,
     DuchonOperatorPenaltySpec, FixedRowSpaceProjector, ImplicitDesignPsiDerivative,
     MaternLengthScale, OneDimensionalBoundary, SpatialIdentifiability, build_duchon_basis,
-    build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspace,
-    build_duchon_basiswithworkspace,
+    build_duchon_basis_log_kappa_aniso_derivatives, build_duchon_basiswithworkspace,
 };
 use ndarray::{Array1, Array2, Axis};
 
@@ -22,7 +21,7 @@ fn spec(center_strategy: CenterStrategy, power: f64, contrast: f64) -> DuchonBas
         nullspace_order: DuchonNullspaceOrder::Linear,
         identifiability: SpatialIdentifiability::default(),
         aniso_log_scales: Some(vec![contrast, -contrast]),
-        operator_penalties: DuchonOperatorPenaltySpec::default(),
+        operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         boundary: OneDimensionalBoundary::Open,
         radial_reparam: None,
     }
@@ -89,7 +88,6 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
             identifiability_transform,
             radial_reparam,
             aniso_log_scales,
-            operator_collocation_points,
             ..
         } = &basis.metadata
         else {
@@ -113,12 +111,11 @@ fn the_derivatives_in_the_scales_are_those_of_the_design_2735() {
         };
         let one = |axis: usize, h: f64| design(if axis == 0 { [h, 0.0] } else { [0.0, h] });
 
-        let operator = build_duchon_basis_log_kappa_aniso_derivativeswith_collocationwithworkspace(
+        let operator = build_duchon_basis_log_kappa_aniso_derivatives(
             data.view(),
             &spec,
             centers.view(),
             identifiability_transform.as_ref(),
-            operator_collocation_points.as_ref().map(|points| points.view()),
             &mut BasisWorkspace::default(),
         );
         let operator = operator.expect("derivatives").implicit_operator.expect("an operator");
@@ -165,7 +162,6 @@ fn a_design_that_is_not_stored_has_orthonormal_radial_columns_1818() {
     let mut spec = spec(CenterStrategy::UserProvided(centers), 0.5, 0.7);
     // A constraint would turn the columns once more.
     spec.identifiability = SpatialIdentifiability::None;
-    spec.operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
     let mut policy = ResourcePolicy::default_library();
     policy.max_single_materialization_bytes = 1;
     let mut workspace = BasisWorkspace::with_policy(policy);
@@ -199,7 +195,6 @@ fn a_kept_basis_gives_the_design_of_the_fit_1718() {
     let mut spec = spec(CenterStrategy::FarthestPoint { num_centers: 40 }, 0.5, 0.0);
     spec.aniso_log_scales = None;
     spec.identifiability = SpatialIdentifiability::None;
-    spec.operator_penalties = DuchonOperatorPenaltySpec::all_disabled();
     let fitted = build_duchon_basis(data.view(), &spec).expect("a basis");
     let BasisMetadata::Duchon { radial_reparam: Some(radial), .. } = &fitted.metadata else {
         panic!("the radial columns are not turned");

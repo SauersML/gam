@@ -135,7 +135,6 @@ fn try_build_spatial_term_log_kappa_derivative(
             let BasisMetadata::Duchon {
                 centers,
                 identifiability_transform,
-                operator_collocation_points,
                 radial_reparam,
                 ..
             } = &smooth_term.metadata
@@ -147,14 +146,11 @@ fn try_build_spatial_term_log_kappa_derivative(
             if spec_local.radial_reparam.is_none() {
                 spec_local.radial_reparam = radial_reparam.clone();
             }
-            gam_terms::basis::build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
+            gam_terms::basis::build_duchon_basis_log_kappa_derivatives(
                 x.view(),
                 &spec_local,
                 centers.view(),
                 identifiability_transform.as_ref(),
-                operator_collocation_points
-                    .as_ref()
-                    .map(|points| points.view()),
                 &mut BasisWorkspace::default(),
             )
             .map_err(EstimationError::from)?

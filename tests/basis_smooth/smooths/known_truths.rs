@@ -213,8 +213,9 @@ fn smooths_of_two_covariates_recover_the_truth() {
     // This default basis does not grow, and its 16 functions are too few for the ridge.
     let case = [("y ~ matern(x, z)", ridge)];
     assert_best_fit(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &case);
-    let cases: [(&str, Truth); 5] = [
+    let cases: [(&str, Truth); 6] = [
         ("y ~ matern(x, z)", slope),
+        ("y ~ matern(x, z, nu=1/2)", slope),
         ("y ~ matern(x, z, nu=3/2)", slope),
         ("y ~ matern(x, z, nu=7/2)", slope),
         ("y ~ tps(x, z)", slope),
@@ -459,7 +460,6 @@ fn matern_options_are_checked_and_have_one_meaning() {
     for (term, reason) in [
         ("matern(x, length_scale=-1)", "positive"),
         ("matern(x, length_scale=0)", "positive"),
-        ("matern(x, z, nu=.50)", "nu=1/2 is not supported for d>=2"),
     ] {
         let result = fit_from_formula(&format!("y ~ {term}"), &data, &config("gaussian"));
         let error = result.err().expect(term);

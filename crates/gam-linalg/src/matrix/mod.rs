@@ -34,7 +34,7 @@ pub use design::DesignMatrix;
 pub use embedded::{EmbeddedColumnBlock, EmbeddedSquareBlock};
 pub use fingerprint::array2_bits_fingerprint;
 pub use kronecker::{
-    RowwiseKroneckerOperator, TensorProductDesignOperator, dense_rowwise_kronecker,
+    RowwiseKroneckerOperator, dense_rowwise_kronecker, tensor_product_design,
     upper_triangle_pair_from_index,
 };
 pub use multi_channel::MultiChannelOperator;

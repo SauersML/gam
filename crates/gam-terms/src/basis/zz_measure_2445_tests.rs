@@ -43,7 +43,7 @@ fn frozen_fixture() -> (Array2<f64>, DuchonBasisSpec) {
         nullspace_order: DuchonNullspaceOrder::Linear,
         identifiability: SpatialIdentifiability::default(),
         aniso_log_scales: None,
-        operator_penalties: DuchonOperatorPenaltySpec::default(),
+        operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         boundary: OneDimensionalBoundary::Open,
     };
     let base = build_duchon_basis(data.view(), &spec).expect("cold base build");

@@ -65,12 +65,13 @@ pub(crate) fn certified_prior_weight(row: usize, eta: f64, weight: f64) -> Resul
 }
 
 fn certified_pairs_sum(rows: &[(f64, f64)]) -> Result<(f64, f64), EstimationError> {
-    let sum = gam_linalg::pairwise_reduce::par_pairwise_map_reduce(
+    let add = |(a, b): (f64, f64), (c, d): (f64, f64)| (a + c, b + d);
+    let sum = gam_linalg::pairwise_reduce::par_deterministic_block_fold(
         rows.len(),
-        |i| rows[i],
-        |(a, b), (c, d)| (a + c, b + d),
-        (0.0, 0.0),
-    );
+        |leaf| rows[leaf].iter().copied().fold((0.0, 0.0), add),
+        add,
+    )
+    .unwrap_or_default();
     if sum.0.is_finite() && sum.1.is_finite() {
         Ok(sum)
     } else {

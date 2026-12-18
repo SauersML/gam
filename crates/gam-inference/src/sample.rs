@@ -29,7 +29,9 @@ use crate::model::{
     FittedModel as SavedModel, PredictModelClass, load_survival_time_basis_config_from_model,
 };
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh, fast_atv};
-use gam_linalg::triangular::back_substitution_lower_transpose_matrix;
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_models::survival::construction::{
     SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
     build_survival_time_basis, build_survival_time_offsets_for_likelihood,
@@ -626,8 +628,7 @@ fn sample_standard(
     let weights = saved_prior_weights(model, data, col_map)?;
     let dense_design_hmc = design
         .design
-        .try_to_dense_governed("saved standard model HMC design")
-        .map_err(|error| error.to_string())?;
+        .try_to_dense_governed("saved standard model HMC design")?;
     let link = model.saved_link_wiggle().map_err(|error| error.to_string())?;
     let knots = link.as_ref().map(|link| Array1::from_vec(link.knots.clone()));
     let degree = link.as_ref().map(|link| link.degree);
@@ -700,17 +701,18 @@ fn sample_standard(
 /// conditional `Vb`. The published corrected `V_c` integrates over `ρ`, to first
 /// order `Vb + J V_ρ Jᵀ` or as an average over each smoothing parameter, which can
 /// sit below `Vb` in directions where the curvature grows with `λ`. Every draw is
-/// mapped through the linear
-/// optimal-transport map between the two Gaussians,
+/// mapped through
 ///
 /// ```text
-///     β ↦ β̄ + T (β − β̄),   T = Vb^{-1/2} (Vb^{1/2} V_c Vb^{1/2})^{1/2} Vb^{-1/2},
+///     β ↦ β̄ + T (β − β̄),   T = (V_c Vb⁻¹)^{1/2} = L (L⁻¹ V_c L⁻ᵀ)^{1/2} L⁻¹,   Vb = L Lᵀ,
 /// ```
 ///
-/// the unique symmetric positive semi-definite `T` with `T Vb T = V_c`, about
-/// the draws' own mean `β̄`. Draws with covariance `Vb` therefore leave with
-/// covariance `V_c` in either direction of change, while the exact conditional
-/// shape (skew, saturation) is carried through the linear map.
+/// about the draws' own mean `β̄`. `T Vb Tᵀ = V_c`, so draws with covariance
+/// `Vb` leave with covariance `V_c` in either direction of change, while the
+/// exact conditional shape (skew, saturation) is carried through the linear map.
+/// In coefficients `A β` the same formula gives `A T A⁻¹`: the draws are the same
+/// in every unit of the response and of the columns, which no symmetric `T`
+/// gives.
 ///
 /// A fit that publishes no corrected covariance (a typed absence recorded at
 /// fit time) keeps its conditional draws and provenance; a fit with no
@@ -739,19 +741,18 @@ fn recolor_to_smoothing_corrected_covariance(
         }
     }
     if !std::ptr::eq(conditional, corrected) {
-        let (conditional_values, conditional_vectors) =
-            symmetric_eigh(conditional, CONTEXT, "conditional")?;
-        if let Some(value) = conditional_values.iter().find(|value| **value <= 0.0) {
-            return Err(format!(
-                "{CONTEXT}: conditional covariance has eigenvalue {value:e}; it is not positive \
-                 definite"
-            ));
-        }
-        let root = symmetric_function(&conditional_values, &conditional_vectors, f64::sqrt);
-        let inverse_root =
-            symmetric_function(&conditional_values, &conditional_vectors, |v| v.sqrt().recip());
+        let factor = conditional
+            .cholesky(Side::Lower)
+            .map_err(|error| {
+                format!(
+                    "{CONTEXT}: the conditional covariance is not positive definite: {error:?}"
+                )
+            })?
+            .lower_triangular();
+        let half = forward_substitution_lower_matrix(&factor, corrected);
+        let whitened = forward_substitution_lower_matrix(&factor, &half.t());
         let (inner_values, inner_vectors) =
-            symmetric_eigh(&root.dot(corrected).dot(&root), CONTEXT, "whitened corrected")?;
+            symmetric_eigh(&whitened, CONTEXT, "whitened corrected")?;
         // `V_c` may be rank-deficient in principle; eigenvalues inside the
         // eigensolver's round-off band `p·ε·μ_max` are that null space, while a
         // negative eigenvalue beyond it means `V_c` is not a covariance.
@@ -764,15 +765,13 @@ fn recolor_to_smoothing_corrected_covariance(
             ));
         }
         let inner_root = symmetric_function(&inner_values, &inner_vectors, |v| v.max(0.0).sqrt());
-        let transport = inverse_root.dot(&inner_root).dot(&inverse_root);
-
         let centre = result
             .samples
             .mean_axis(ndarray::Axis(0))
             .ok_or_else(|| format!("{CONTEXT}: sampler returned no draws"))?;
         let centred = &result.samples - &centre;
-        // `T` is symmetric, so `(T (β − β̄))ᵀ` for every row is `(β − β̄)ᵀ T`.
-        result.set_samples(centred.dot(&transport) + &centre);
+        let white = forward_substitution_lower_matrix(&factor, &centred.t());
+        result.set_samples(factor.dot(&inner_root).dot(&white).t().to_owned() + &centre);
     }
     result.covariance = InferenceCovarianceMode::SmoothingCorrected;
     Ok(())
@@ -1324,6 +1323,34 @@ mod tests {
         // (and so the likelihood's shape) is carried through, not resampled.
         let displacement = &result.samples - &before;
         assert!(displacement.iter().any(|value| value.abs() > 1e-3));
+    }
+
+    /// Coefficients in other units, or mixed with one another, give the same draws.
+    #[test]
+    fn smoothing_correction_follows_a_linear_change_of_the_coefficients() {
+        let conditional = ndarray::array![[0.49, 0.2, -0.1], [0.2, 1.0, 0.3], [-0.1, 0.3, 1.96]];
+        let corrected = ndarray::array![[0.9, 0.1, 0.2], [0.1, 0.8, 0.1], [0.2, 0.1, 2.5]];
+        let change = ndarray::array![[1e6, 0.0, 0.0], [0.5, 2.0, 0.0], [0.0, -3.0, 0.1]];
+        let changed = |covariance: &Array2<f64>| change.dot(covariance).dot(&change.t());
+
+        let mean = Array1::<f64>::zeros(3);
+        let mut draws = draws_with_exact_moments(&mean, &conditional, 50, 11);
+        let samples = draws.samples.dot(&change.t());
+        let mut other = PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional);
+        for (draws, conditional, corrected) in [
+            (&mut draws, &conditional, &corrected),
+            (&mut other, &changed(&conditional), &changed(&corrected)),
+        ] {
+            recolor_to_smoothing_corrected_covariance(draws, Some(conditional), Some(corrected))
+                .expect("two covariances");
+        }
+        let expected = draws.samples.dot(&change.t());
+        for j in 0..3 {
+            let unit = other.posterior_std[j];
+            for (drawn, expected) in other.samples.column(j).iter().zip(expected.column(j)) {
+                approx::assert_abs_diff_eq!(drawn / unit, expected / unit, epsilon = 1e-9);
+            }
+        }
     }
 
     #[test]

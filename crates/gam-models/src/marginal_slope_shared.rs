@@ -1,132 +1,45 @@
 //! Shared kernels and outer-evaluation infrastructure for the
 //! marginal-slope family of GAMs (BMS, survival, latent survival).
 
-use crate::custom_family::{CustomFamilyBlockPsiDerivative, ParameterBlockSpec};
-use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
-use gam_math::nested_dual::JetField;
-use ndarray::{Array1, Array2};
-use std::sync::Arc;
+use crate::custom_family::CustomFamilyBlockPsiDerivative;
+use crate::survival::lognormal_kernel::probit_frailty_scale_components;
+use ndarray::Array1;
 
 pub fn probit_frailty_scale(gaussian_frailty_sd: Option<f64>) -> f64 {
-    let sigma = gaussian_frailty_sd.unwrap_or(0.0);
-    if sigma <= 0.0 {
-        1.0
-    } else {
-        crate::survival::lognormal_kernel::ProbitFrailtyScaleJet::from_log_sigma(sigma.ln()).s
-    }
+    probit_frailty_scale_components(gaussian_frailty_sd.unwrap_or(0.0)).0
 }
 
-/// One auxiliary-parameter channel's objective, full primary gradient, and
-/// symmetric primary Hessian.
-pub(crate) struct DirectionalPrimaryTerms {
-    pub(crate) objective: f64,
-    pub(crate) grad: Array1<f64>,
-    pub(crate) hess: Array2<f64>,
-}
-
-fn order2_primary_terms<const K: usize>(channel: Order2<K>) -> DirectionalPrimaryTerms {
-    let gradient = channel.g();
-    let hessian = channel.h();
-    DirectionalPrimaryTerms {
-        objective: channel.value(),
-        grad: Array1::from_vec(gradient.to_vec()),
-        hess: Array2::from_shape_fn((K, K), |(row, column)| hessian[row][column]),
-    }
-}
-
-/// Differentiate a generic order-two primary program once with respect to one
-/// auxiliary scalar parameter.
+/// The first or the second derivative of a row in the log frailty scale `log σ`.
 ///
-/// The primary variables carry their ordinary value/gradient/Hessian seeds in
-/// the [`OneSeed::base`] channel while `parameter` carries only the auxiliary
-/// derivative in [`OneSeed::eps`]. The resulting epsilon `Order2` therefore is
-/// the auxiliary derivative of the objective, its complete primary gradient,
-/// and its complete primary Hessian. This replaces the old
-/// `1 + K + K(K+1)/2` separate bitmask-jet evaluations with one evaluation of
-/// the same row expression.
-pub(crate) fn first_parameter_order2_terms<const K: usize, Eval>(
-    primaries: [f64; K],
-    parameter: f64,
-    parameter_first: f64,
-    eval: Eval,
-) -> Result<DirectionalPrimaryTerms, String>
-where
-    Eval: FnOnce(&[OneSeed<K>; K], &OneSeed<K>) -> Result<OneSeed<K>, String>,
-{
-    let zero = <Order2<K> as JetScalar<K>>::constant(0.0);
-    let variables = std::array::from_fn(|axis| OneSeed {
-        base: <Order2<K> as JetScalar<K>>::variable(primaries[axis], axis),
-        eps: zero,
-    });
-    let parameter_jet = OneSeed {
-        base: <Order2<K> as JetScalar<K>>::constant(parameter),
-        eps: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-    };
-    eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps))
+/// The frailty enters a marginal-slope row only as `s·g` on its slopes, so in `t = log s` the row is
+/// `ℓ(q, eᵗg)` and `∂_t` is the scaling `E = Σ g·∂_g` over them. A derivative taken `m` times in a
+/// slope carries `e^{mt}` as well: there `∂_t = m + E` and `∂_t² = m² + 2m·E + E²`. On any `f`,
+/// `E²f = g·∇f + gᵀ∇²f·g`.
+pub(crate) struct LogFrailtyDerivative {
+    by_t: f64,
+    by_tt: f64,
 }
 
-/// Differentiate a generic order-two primary program once to second order in
-/// one auxiliary scalar parameter.
-///
-/// Both nilpotent directions represent the same external coordinate. Seeding
-/// `eps_del` with the parameter's own second derivative supplies the complete
-/// chain rule, and the output `eps_del` channel contains the second auxiliary
-/// derivative of `(objective, primary gradient, primary Hessian)`.
-pub(crate) fn second_parameter_order2_terms<const K: usize, Eval>(
-    primaries: [f64; K],
-    parameter: f64,
-    parameter_first: f64,
-    parameter_second: f64,
-    eval: Eval,
-) -> Result<DirectionalPrimaryTerms, String>
-where
-    Eval: FnOnce(&[TwoSeed<K>; K], &TwoSeed<K>) -> Result<TwoSeed<K>, String>,
-{
-    let zero = <Order2<K> as JetScalar<K>>::constant(0.0);
-    let variables = std::array::from_fn(|axis| TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::variable(primaries[axis], axis),
-        eps: zero,
-        del: zero,
-        eps_del: zero,
-    });
-    let parameter_jet = TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::constant(parameter),
-        eps: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-        del: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-        eps_del: <Order2<K> as JetScalar<K>>::constant(parameter_second),
-    };
-    eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps_del))
-}
+impl LogFrailtyDerivative {
+    pub(crate) fn new(gaussian_frailty_sd: Option<f64>, second: bool) -> Result<Self, String> {
+        let sigma = gaussian_frailty_sd
+            .ok_or("a marginal-slope derivative in log sigma needs a Gaussian-shift frailty")?;
+        let (scale, share) = probit_frailty_scale_components(sigma);
+        // `d log s = −α·d log σ`, and `dα = 2α·s²·d log σ`.
+        let bend = -2.0 * share * scale * scale;
+        Ok(if second {
+            Self { by_t: bend, by_tt: share * share }
+        } else {
+            Self { by_t: -share, by_tt: 0.0 }
+        })
+    }
 
-/// Differentiate an order-two primary program once in an auxiliary parameter
-/// and once along a primary-space direction, in one [`TwoSeed`] evaluation.
-/// The mixed `eps_del` `Order2` supplies the directional derivative of the
-/// auxiliary objective/gradient/Hessian without rebuilding the row program for
-/// every unit primary axis.
-pub(crate) fn first_parameter_directional_order2_terms<const K: usize, Eval>(
-    primaries: [f64; K],
-    direction: &[f64; K],
-    parameter: f64,
-    parameter_first: f64,
-    eval: Eval,
-) -> Result<DirectionalPrimaryTerms, String>
-where
-    Eval: FnOnce(&[TwoSeed<K>; K], &TwoSeed<K>) -> Result<TwoSeed<K>, String>,
-{
-    let zero = <Order2<K> as JetScalar<K>>::constant(0.0);
-    let variables = std::array::from_fn(|axis| TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::variable(primaries[axis], axis),
-        eps: zero,
-        del: <Order2<K> as JetScalar<K>>::constant(direction[axis]),
-        eps_del: zero,
-    });
-    let parameter_jet = TwoSeed {
-        base: <Order2<K> as JetScalar<K>>::constant(parameter),
-        eps: <Order2<K> as JetScalar<K>>::constant(parameter_first),
-        del: zero,
-        eps_del: zero,
-    };
-    eval(&variables, &parameter_jet).map(|output| order2_primary_terms(output.eps_del))
+    /// Of a derivative `f` of the row, taken `slopes` times in a slope, from `once = g·∇f` and
+    /// `twice = gᵀ∇²f·g`, which only a second derivative reads.
+    pub(crate) fn of(&self, slopes: usize, f: f64, once: f64, twice: f64) -> f64 {
+        let m = slopes as f64;
+        self.by_t * (m * f + once) + self.by_tt * (m * (m * f + 2.0 * once) + once + twice)
+    }
 }
 
 pub(crate) fn psi_derivative_location(
@@ -141,20 +54,6 @@ pub(crate) fn psi_derivative_location(
         cursor += block.len();
     }
     None
-}
-
-/// Predicate used by every marginal-slope family's persistent-warm-start
-/// fingerprint guard: the caller's parameter blocks must each have row count
-/// matching the family's `n`, and the list must be non-empty.
-#[inline]
-pub(crate) fn parameter_block_specs_match_rows(
-    specs: &[ParameterBlockSpec],
-    expected_n: usize,
-) -> bool {
-    !specs.is_empty()
-        && specs
-            .iter()
-            .all(|spec| spec.design.nrows() == expected_n && spec.offset.len() == expected_n)
 }
 
 /// Shared monotonicity line-search safeguard for linear inequality constraints
@@ -231,280 +130,6 @@ fn apply_feasible_step_boundary_backoff(limit: &gam_problem::ContractFeasibleSte
         return 1.0;
     }
     limit.fraction.clamp(0.0, 1.0)
-}
-
-/// Family-specific ψ-calculus hooks for the shared exact-Newton joint-ψ
-/// workspace.
-///
-/// The two marginal-slope families (Bernoulli marginal-slope and survival
-/// marginal-slope) build an `ExactNewtonJointPsiWorkspace` whose four methods
-/// share a single skeleton: a σ-auxiliary (log-σ frailty) dispatch branch on
-/// top of a family-specific non-σ row pass. The skeleton lives once in
-/// `MarginalSlopeExactNewtonPsiWorkspace`; each family supplies only the
-/// resolved per-call operations here, holding its own block states, specs,
-/// derivative blocks, cache and outer-subsample options internally.
-///
-/// Implementors own all workspace state, so every hook takes only the ψ index /
-/// pair / direction. The two genuine per-family policy differences in the
-/// second-order σ-aux branch are encoded as
-/// [`both_sigma_aux_second_order`](Self::both_sigma_aux_second_order) (which
-/// pure-σ pairs are admissible) and
-/// [`mixed_sigma_aux_second_order`](Self::mixed_sigma_aux_second_order) (how a
-/// mixed σ / non-σ pair is handled) rather than being harmonized away.
-pub trait MarginalSlopePsiFamily: Send + Sync {
-    /// True when ψ index `psi_index` addresses the log-σ frailty auxiliary
-    /// parameter rather than a spatial / spline derivative axis.
-    fn is_sigma_aux(&self, psi_index: usize) -> bool;
-
-    /// First-order joint-ψ terms for the σ-auxiliary parameter.
-    fn sigma_first_order_terms(
-        &self,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String>;
-
-    /// First-order joint-ψ terms for a non-σ derivative axis `psi_index`.
-    fn psi_first_order_terms(
-        &self,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String>;
-
-    /// Batched first-order joint-ψ terms over all derivative axes (used by the
-    /// outer score sweep). Returns `Ok(None)` when the batched fast path is
-    /// unavailable for the current configuration so the caller falls back to
-    /// per-axis evaluation.
-    fn psi_first_order_terms_all(
-        &self,
-    ) -> Result<Option<Vec<gam_problem::ExactNewtonJointPsiTerms>>, String>;
-
-    /// Whether the σ-aux second-order branch should treat `(psi_i, psi_j)` as a
-    /// pure-σ pair (dispatching to [`sigma_second_order_terms`](Self::sigma_second_order_terms)).
-    /// Any σ-touching pair that is not pure-σ routes through
-    /// [`mixed_sigma_aux_second_order`](Self::mixed_sigma_aux_second_order).
-    fn both_sigma_aux_second_order(&self, psi_i: usize, psi_j: usize) -> bool;
-
-    /// Second-order joint-ψ terms for a pure σ / σ pair.
-    fn sigma_second_order_terms(
-        &self,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String>;
-
-    /// Per-family policy for a mixed σ / non-σ second-order pair: one family
-    /// rejects it (no cross auxiliary terms available), the other returns
-    /// `Ok(None)`.
-    fn mixed_sigma_aux_second_order(
-        &self,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String>;
-
-    /// Second-order joint-ψ terms for a non-σ derivative-axis pair.
-    fn psi_second_order_terms(
-        &self,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String>;
-
-    /// Direction-contracted second-order ψ terms over the non-σ derivative
-    /// axes (#740). `alpha_psi` is the full ψ-block weight vector; the
-    /// contraction is against the combined non-σ direction
-    /// `ψ(α) = Σ_j alpha_psi[j] · ψ_j`, streaming the family's rows ONCE so the
-    /// profiled θ-HVP operator applies one combined-direction n-pass per matvec
-    /// instead of `K²` per-pair [`Self::psi_second_order_terms`] passes.
-    ///
-    /// Default `None` keeps the family on the exact per-pair path. The generic
-    /// workspace only calls this when no σ-auxiliary axis carries weight (a σ
-    /// term routes the whole direction back to the per-pair fallback), so an
-    /// override only handles the pure non-σ derivative axes — the same domain
-    /// as [`Self::psi_second_order_terms`].
-    fn psi_second_order_terms_contracted(
-        &self,
-        _: &[f64],
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderContracted>, String> {
-        // Default implementation ignores this parameter.
-        Ok(None)
-    }
-
-    fn hessian_directional_derivatives_all_beta_axes(
-        &self,
-        psi_index: usize,
-        total: usize,
-    ) -> Result<Option<Vec<gam_problem::DriftDerivResult>>, String>;
-
-    /// The family's [`gam_problem::ExactNewtonJointPsiAxisContractions`] over the non-σ
-    /// derivative axes. Default `None` keeps the family on the materializing route. The
-    /// generic workspace calls it only when no axis is σ-auxiliary.
-    fn psi_all_beta_axes_contractions(
-        &self,
-    ) -> Option<&dyn gam_problem::ExactNewtonJointPsiAxisContractions> {
-        None
-    }
-
-    /// Hessian directional derivative for the σ-auxiliary parameter, returned
-    /// as a dense matrix (the generic wraps it into
-    /// [`DriftDerivResult::Dense`](gam_problem::DriftDerivResult::Dense)).
-    fn sigma_hessian_directional_derivative(
-        &self,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String>;
-
-    /// Hessian directional derivative for a non-σ derivative axis, returned as
-    /// a hyper-operator (the generic wraps it into
-    /// [`DriftDerivResult::Operator`](gam_problem::DriftDerivResult::Operator)).
-    fn psi_hessian_directional_derivative(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn gam_problem::HyperOperator>>, String>;
-
-    fn hessian_second_directional_derivative_all_beta_axes(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        Err(format!("marginal-slope exact third information derivatives are unavailable for psi axis {psi_index} and coefficient direction of length {}", d_beta_flat.len()))
-    }
-
-    fn second_order_hessian_directional_derivative_all_beta_axes(
-        &self,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        Err(format!("marginal-slope exact third information derivatives are unavailable for psi pair ({psi_i}, {psi_j})"))
-    }
-}
-
-/// Generic exact-Newton joint-ψ workspace shared by the marginal-slope
-/// families. Owns the σ-auxiliary dispatch skeleton and delegates every
-/// family-specific operation to its [`MarginalSlopePsiFamily`] impl.
-pub(crate) struct MarginalSlopeExactNewtonPsiWorkspace<F: MarginalSlopePsiFamily> {
-    family: F,
-}
-
-impl<F: MarginalSlopePsiFamily> MarginalSlopeExactNewtonPsiWorkspace<F> {
-    pub fn new(family: F) -> Self {
-        Self { family }
-    }
-}
-
-impl<F: MarginalSlopePsiFamily> gam_problem::ExactNewtonJointPsiAxisContractions
-    for MarginalSlopeExactNewtonPsiWorkspace<F>
-{
-    fn hessian_all_beta_axes_contractions(
-        &self,
-        kernels: &dyn Fn() -> Vec<Array2<f64>>,
-        mixed_weights: &[Array2<f64>],
-    ) -> Result<Option<Vec<(Array2<f64>, Array1<f64>)>>, String> {
-        // A σ-auxiliary axis has no directional row kernel in the family's pass.
-        if (0..mixed_weights.len()).any(|psi_index| self.family.is_sigma_aux(psi_index)) {
-            return Ok(None);
-        }
-        self.family
-            .psi_all_beta_axes_contractions()
-            .map_or(Ok(None), |contractor| {
-                contractor.hessian_all_beta_axes_contractions(kernels, mixed_weights)
-            })
-    }
-}
-
-impl<F: MarginalSlopePsiFamily> gam_problem::ExactNewtonJointPsiWorkspace
-    for MarginalSlopeExactNewtonPsiWorkspace<F>
-{
-    fn first_order_terms(
-        &self,
-        psi_index: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
-        if self.family.is_sigma_aux(psi_index) {
-            return self.family.sigma_first_order_terms();
-        }
-        self.family.psi_first_order_terms(psi_index)
-    }
-
-    fn first_order_terms_all(
-        &self,
-    ) -> Result<Option<Vec<gam_problem::ExactNewtonJointPsiTerms>>, String> {
-        self.family.psi_first_order_terms_all()
-    }
-
-    fn second_order_terms(
-        &self,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
-        if self.family.is_sigma_aux(psi_i) || self.family.is_sigma_aux(psi_j) {
-            if self.family.both_sigma_aux_second_order(psi_i, psi_j) {
-                return self.family.sigma_second_order_terms();
-            }
-            return self.family.mixed_sigma_aux_second_order();
-        }
-        self.family.psi_second_order_terms(psi_i, psi_j)
-    }
-
-    fn second_order_terms_contracted(
-        &self,
-        alpha_psi: &[f64],
-    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderContracted>, String> {
-        // The σ-auxiliary axes do not participate in the family's combined
-        // non-σ row stream (their second-order terms come from a separate
-        // σ/σ and mixed-σ path with no directional row kernel). If any
-        // σ-aux axis carries weight in this applied direction, decline the
-        // contracted fast path entirely so the caller keeps the exact
-        // per-pair assembly — the contracted hook is a representation/cost
-        // choice, never an approximation, so falling back is the correct
-        // behaviour rather than dropping the σ contribution.
-        for (j, &weight) in alpha_psi.iter().enumerate() {
-            if weight != 0.0 && self.family.is_sigma_aux(j) {
-                return Ok(None);
-            }
-        }
-        self.family.psi_second_order_terms_contracted(alpha_psi)
-    }
-
-    fn hessian_directional_derivatives_all_beta_axes(
-        &self,
-        psi_index: usize,
-        total: usize,
-    ) -> Result<Option<Vec<gam_problem::DriftDerivResult>>, String> {
-        self.family
-            .hessian_directional_derivatives_all_beta_axes(psi_index, total)
-    }
-
-    fn all_beta_axes_contractions(
-        &self,
-    ) -> Option<&dyn gam_problem::ExactNewtonJointPsiAxisContractions> {
-        self.family
-            .psi_all_beta_axes_contractions()
-            .map(|_| self as &dyn gam_problem::ExactNewtonJointPsiAxisContractions)
-    }
-
-    fn hessian_directional_derivative(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<gam_problem::DriftDerivResult>, String> {
-        if self.family.is_sigma_aux(psi_index) {
-            return self
-                .family
-                .sigma_hessian_directional_derivative(d_beta_flat)
-                .map(|result| result.map(gam_problem::DriftDerivResult::Dense));
-        }
-        self.family
-            .psi_hessian_directional_derivative(psi_index, d_beta_flat)
-            .map(|result| result.map(gam_problem::DriftDerivResult::Operator))
-    }
-
-    fn hessian_second_directional_derivative_all_beta_axes(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family
-            .hessian_second_directional_derivative_all_beta_axes(psi_index, d_beta_flat)
-    }
-
-    fn second_order_hessian_directional_derivative_all_beta_axes(
-        &self,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family
-            .second_order_hessian_directional_derivative_all_beta_axes(psi_i, psi_j)
-    }
 }
 
 /// Process-stable worker-count estimate used for **chunk-boundary sizing only**.

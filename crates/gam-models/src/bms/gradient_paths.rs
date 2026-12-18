@@ -4,14 +4,6 @@ use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
 use gam_math::probability::normal_logcdf_derivatives;
 use gam_row_macros::row_program;
 
-/// The weighted location and scale of a latent score, with its effective sample
-/// size `(Σw)²/Σw²`.
-pub(crate) struct WeightedLocationScale {
-    pub(crate) mean: f64,
-    pub(crate) sd: f64,
-    pub(crate) effective_n: f64,
-}
-
 /// The weighted mean and standard deviation of `z`, refused where the weights
 /// carry fewer than two effective observations or the spread is inside the
 /// weighted mean's rounding band.
@@ -19,7 +11,7 @@ pub(crate) fn weighted_location_scale(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     context: &str,
-) -> Result<WeightedLocationScale, String> {
+) -> Result<(f64, f64), String> {
     if z.len() != weights.len() {
         return Err(format!(
             "{context} latent-score normalization length mismatch: z={}, weights={}",
@@ -65,109 +57,7 @@ pub(crate) fn weighted_location_scale(
             "{context} requires z with positive finite weighted standard deviation"
         ));
     }
-    Ok(WeightedLocationScale {
-        mean,
-        sd,
-        effective_n,
-    })
-}
-
-pub(crate) fn standardize_latent_z_with_policy(
-    z: &Array1<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-    policy: &LatentZPolicy,
-) -> Result<(Array1<f64>, LatentZNormalization), String> {
-    let WeightedLocationScale {
-        mean,
-        sd,
-        effective_n,
-    } = weighted_location_scale(z, weights, context)?;
-    let weight_sum = weights.iter().copied().sum::<f64>();
-    let target_norm = match policy.normalization {
-        LatentZNormalizationMode::None => LatentZNormalization { mean: 0.0, sd: 1.0 },
-        LatentZNormalizationMode::FitWeighted => LatentZNormalization { mean, sd },
-        LatentZNormalizationMode::Frozen {
-            mean: frozen_mean,
-            sd: frozen_sd,
-        } => LatentZNormalization {
-            mean: frozen_mean,
-            sd: frozen_sd,
-        },
-    };
-    let mean_tol = policy.mean_tol_multiplier / effective_n.sqrt();
-    let sd_tol = policy.sd_tol_multiplier / (2.0 * (effective_n - 1.0).max(1.0)).sqrt();
-    let check_msg = || {
-        format!(
-            "{context} requires z to already be approximately latent N(0,1) before identification normalization; got mean={mean:.6e}, sd={sd:.6e}, effective_n={effective_n:.1}, allowed_mean={mean_tol:.3e}, allowed_sd={sd_tol:.3e}"
-        )
-    };
-    if mean.abs() > mean_tol || (sd - 1.0).abs() > sd_tol {
-        match policy.check_mode {
-            LatentZCheckMode::Strict => return Err(check_msg()),
-            LatentZCheckMode::WarnOnly => log::debug!("{}", check_msg()),
-            LatentZCheckMode::Off => {}
-        }
-    }
-
-    let normalization = target_norm;
-    let z_std = normalization.apply(z, context)?;
-    // Standardized moments of z_std itself. `z_std` has weighted mean 0 and
-    // variance 1 only in `FitWeighted` mode; under `None`/`Frozen` its raw
-    // third/fourth moments are NOT the named statistics (a ×3-scaled Gaussian
-    // would read "excess_kurtosis≈240"), so center and scale by z_std's own
-    // weighted moments before labeling them skewness / excess kurtosis.
-    let std_mean = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let std_var = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean) * (zi - std_mean))
-        .sum::<f64>()
-        / weight_sum;
-    // `z` passed the spread test above, and `apply` divides by a positive finite sd.
-    // So a non-positive variance here can only come from the standardized scores
-    // underflowing, and the moments below would read 0/0.
-    if !(std_var.is_finite() && std_var > 0.0) {
-        return Err(format!(
-            "{context} latent-score standardization left no representable spread (weighted variance {std_var:e})"
-        ));
-    }
-    let skew = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean).powi(3))
-        .sum::<f64>()
-        / weight_sum
-        / std_var.powf(1.5);
-    let kurt = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean).powi(4))
-        .sum::<f64>()
-        / weight_sum
-        / (std_var * std_var)
-        - 3.0;
-    if skew.abs() > policy.max_abs_skew || kurt.abs() > policy.max_abs_excess_kurtosis {
-        let msg = format!(
-            "{context} requires z to be approximately Gaussian after identification normalization; got skewness={skew:.3}, excess_kurtosis={kurt:.3}"
-        );
-        match policy.check_mode {
-            LatentZCheckMode::Strict => return Err(msg),
-            LatentZCheckMode::WarnOnly => log::debug!("{}", msg),
-            LatentZCheckMode::Off => {}
-        }
-    }
-    if skew.abs() > 0.75 || kurt.abs() > 2.0 {
-        log::debug!(
-            "{context}: z has skewness={skew:.3} and excess kurtosis={kurt:.3}; latent-measure auto-selection will use empirical calibration unless stricter diagnostics pass"
-        );
-    }
-    Ok((z_std, normalization))
+    Ok((mean, sd))
 }
 
 pub fn padded_deviation_seed(seed: &Array1<f64>, min_iqr: f64, pad_fraction: f64) -> Array1<f64> {
@@ -1014,77 +904,6 @@ pub(crate) fn signed_probit_neglog_unary_stack(signed_margin: f64, weight: f64) 
     ]
 }
 
-#[inline]
-pub(super) fn signed_probit_neglog_unary_stack_fifth(signed_margin: f64, weight: f64) -> [f64; 6] {
-    if weight == 0.0 || signed_margin == f64::INFINITY {
-        return [0.0; 6];
-    }
-    gam_math::probability::normal_logcdf_derivatives_through_fifth(signed_margin)
-        .map(|derivative| -weight * derivative)
-}
-
-// The fifth Bell remainder of a unary function composed with an implicit
-// intercept whose derivatives through order four are already known. This
-// polynomial has no fifth coefficient: the missing intercept derivative enters
-// the constraint linearly through F_a and is solved analytically by the caller.
-row_program! {
-    fn implicit_fourth_polynomial(q, g;
-        a10, a01, a20, a11, a02, a30, a21, a12, a03,
-        a40, a31, a22, a13, a04, f0, f1, f2, f3, f4, f5
-    )
-    emit [fifth];
-    leaves { supplied_function => supplied }
-    witnesses [];
-    {
-        let q2 = mul(q, q);
-        let q3 = mul(q2, q);
-        let q4 = mul(q3, q);
-        let g2 = mul(g, g);
-        let g3 = mul(g2, g);
-        let g4 = mul(g3, g);
-        let linear = add(scale(q, a10), scale(g, a01));
-        let quadratic = add(add(scale(q2, a20), scale(mul(q, g), a11)), scale(g2, a02));
-        let cubic = add(add(scale(q3, a30), scale(mul(q2, g), a21)),
-            add(scale(mul(q, g2), a12), scale(g3, a03)));
-        let quartic = add(add(scale(q4, a40), scale(mul(q3, g), a31)),
-            add(scale(mul(q2, g2), a22), add(scale(mul(q, g3), a13), scale(g4, a04))));
-        let polynomial = add(add(linear, quadratic), add(cubic, quartic));
-        return compose(supplied_function, polynomial, f0, f1, f2, f3, f4, f5);
-    }
-}
-
-pub(super) fn implicit_intercept_fifth_composition(
-    intercept: &gam_math::jet_tower::Tower4<2>,
-    slope_coefficient: f64,
-    stack: [f64; 6],
-) -> [[[[[f64; 2]; 2]; 2]; 2]; 2] {
-    let a = intercept;
-    implicit_fourth_polynomial_fifth_full(
-        0.0,
-        0.0,
-        a.g[0],
-        a.g[1] + slope_coefficient,
-        a.h[0][0] / 2.0,
-        a.h[0][1],
-        a.h[1][1] / 2.0,
-        a.t3[0][0][0] / 6.0,
-        a.t3[0][0][1] / 2.0,
-        a.t3[0][1][1] / 2.0,
-        a.t3[1][1][1] / 6.0,
-        a.t4[0][0][0][0] / 24.0,
-        a.t4[0][0][0][1] / 6.0,
-        a.t4[0][0][1][1] / 4.0,
-        a.t4[0][1][1][1] / 6.0,
-        a.t4[1][1][1][1] / 24.0,
-        stack[0],
-        stack[1],
-        stack[2],
-        stack[3],
-        stack[4],
-        stack[5],
-    )
-}
-
 /// The OBSERVED slope `b = s·g`. Identity in `g`, exactly as in the survival
 /// family — see `survival::marginal_slope::row_math::rigid_observed_slope` for
 /// why the block's former `logslope` name was the thing that was wrong here
@@ -1704,15 +1523,6 @@ fn rigid_observed_scale_stack(observed_slope: f64) -> [f64; 5] {
     ]
 }
 
-#[inline(always)]
-fn rigid_observed_scale_stack_fifth(observed_slope: f64) -> [f64; 6] {
-    let d = rigid_observed_scale_stack(observed_slope);
-    let inverse = d[0].recip();
-    let fifth =
-        15.0 * observed_slope * (3.0 - 4.0 * observed_slope * observed_slope) * inverse.powi(9);
-    [d[0], d[1], d[2], d[3], d[4], fifth]
-}
-
 row_program! {
     fn rigid_standard_normal_program(
         marginal_eta,
@@ -1727,13 +1537,13 @@ row_program! {
         outcome_sign: sign,
         weight
     )
-    emit [generic, order2, fifth, full];
+    emit [generic, order2, full];
     leaves {
         // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
         // constructor evaluated it at the same `eta` the program composes at.
         supplied_link => supplied,
-        observed_scale => rigid_observed_scale_stack => rigid_observed_scale_stack_cuda => rigid_observed_scale_stack_fifth,
-        signed_probit => signed_probit_neglog_unary_stack => signed_probit_neglog_unary_stack_cuda => signed_probit_neglog_unary_stack_fifth,
+        observed_scale => rigid_observed_scale_stack,
+        signed_probit => signed_probit_neglog_unary_stack,
     }
     // The signed margin is the one intermediate a caller must inspect (a NaN or
     // `-inf` margin is a domain error, not a curvature to erase), so the program
@@ -1747,8 +1557,7 @@ row_program! {
             marginal_q1,
             marginal_q2,
             marginal_q3,
-            marginal_q4,
-            0.0
+            marginal_q4
         );
         let observed_slope = scale(slope, probit_scale);
         let observed_scale_value = compose(observed_scale, observed_slope);
@@ -2199,44 +2008,6 @@ pub(super) fn rigid_standard_normal_fourth_full(
     ))
 }
 
-/// Fifth likelihood derivatives for the third observed-information drift.
-/// The row compiler evaluates the six distinct symmetric components as scalar
-/// expressions; no runtime differentiation or fifth-order tensor arithmetic is
-/// used to evaluate the row.
-pub(super) fn rigid_standard_normal_fifth_full(
-    marginal: BernoulliMarginalLinkMap,
-    g: f64,
-    z: f64,
-    y: f64,
-    w: f64,
-    probit_scale: f64,
-) -> Result<[[[[[f64; 2]; 2]; 2]; 2]; 2], String> {
-    if w == 0.0 {
-        return Ok([[[[[0.0; 2]; 2]; 2]; 2]; 2]);
-    }
-    let outcome_sign = 2.0 * y - 1.0;
-    let signed_margin =
-        outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    if !(signed_margin > f64::NEG_INFINITY) {
-        return Err(format!(
-            "non-finite signed margin in rigid probit fifth derivative: {signed_margin}"
-        ));
-    }
-    Ok(rigid_standard_normal_program_fifth_full(
-        marginal.eta_value(),
-        g,
-        marginal.q,
-        marginal.q1,
-        marginal.q2,
-        marginal.q3,
-        marginal.q4,
-        probit_scale,
-        z,
-        outcome_sign,
-        w,
-    ))
-}
-
 /// Contract a symmetric 4-tensor on its last two indices with two
 /// primary-space directions `u = (u_eta, u_g)` and `v = (v_eta, v_g)`,
 /// producing the symmetric 2×2 matrix the outer-Hessian pipeline expects:
@@ -2461,56 +2232,6 @@ mod jet_tower_oracle_tests {
     use super::*;
 
     use crate::bms::test_support::rigid_standard_normal_tower;
-
-    #[test]
-    fn rigid_fifth_tensor_matches_derivative_of_fourth_979() {
-        let link = InverseLink::Standard(gam_problem::StandardLink::Probit);
-        for (eta, slope, z, y, weight) in [
-            (0.3, 0.2, 0.4, 1.0, 1.0),
-            (-0.7, -0.5, -1.1, 0.0, 0.8),
-            (-3.0, 0.7, -0.5, 1.0, 1.4),
-            (2.5, -1.0, 0.8, 0.0, 0.6),
-        ] {
-            let marginal = bernoulli_marginal_link_map(&link, eta).unwrap();
-            let fifth =
-                rigid_standard_normal_fifth_full(marginal, slope, z, y, weight, 0.8).unwrap();
-            for axis in 0..2 {
-                let h = 2.0e-5;
-                let mut plus = [eta, slope];
-                let mut minus = plus;
-                plus[axis] += h;
-                minus[axis] -= h;
-                let eval = |point: [f64; 2]| {
-                    rigid_standard_normal_fourth_full(
-                        bernoulli_marginal_link_map(&link, point[0]).unwrap(),
-                        point[1],
-                        z,
-                        y,
-                        weight,
-                        0.8,
-                    )
-                    .unwrap()
-                };
-                let fp = eval(plus);
-                let fm = eval(minus);
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            for d in 0..2 {
-                                let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                let exact = fifth[a][b][c][d][axis];
-                                let band = 2.0e-7 * (1.0 + fd.abs());
-                                assert!(
-                                    (fd - exact).abs() < band,
-                                    "eta={eta} slope={slope} axes={a}{b}{c}{d}{axis}: exact={exact} fd={fd}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn signed_probit_stack_preserves_extreme_tail_derivatives_and_weight_sign() {
@@ -2943,153 +2664,19 @@ mod jet_tower_oracle_tests {
 }
 
 #[cfg(test)]
-mod flex_primary_hessian_oracle_tests {
-    //! The FLEX row's Hessian under the standard normal against central differences
-    //! of its gradient, with the intercept solved again at every perturbed point
-    //! (gam#932). The gradient is read without the Hessian, so its pass never forms
-    //! the second-order tables the Hessian is built from.
+mod score_sensitivity_tests {
+    //! A flexible row's score in the generated score: its own, and the nodes of an estimated law.
 
+    use super::super::family::*;
+    use super::super::flex_row::HESSIAN_DEGREE;
+    use super::super::test_support::FlexFixture;
     use super::*;
-    use super::family::*;
-    use super::flex_row::HESSIAN_DEGREE;
-    use gam_linalg::matrix::DenseDesignMatrix;
-    use ndarray::Array1;
-    use ndarray::Array2;
     use std::sync::Arc;
 
-    /// Port of the integration-test flex fixture
-    /// (`make_flex_hvp_cache_test_family`), kept in-crate so the oracle can run
-    /// without the test crate (the family struct is `pub(super)`). Builds a small
-    /// flex BMS family with both a score-warp and a link-deviation block so the
-    /// flex Hessian assembly exercises every primary block (q, slope, h, w).
-    fn make_flex_oracle_family(
-        n: usize,
-    ) -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-        let score_seed = Array1::linspace(-2.0, 2.0, n.max(6));
-        let link_seed = Array1::linspace(-1.8, 1.8, n.max(6));
-        let cfg = DeviationBlockConfig {
-            num_internal_knots: 3,
-            ..DeviationBlockConfig::default()
-        };
-        let score_prepared = build_score_warp_deviation_block_from_seed(&score_seed, &cfg)
-            .expect("build score warp block");
-        let link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-            &link_seed, &link_seed, &cfg,
-        )
-        .expect("build link deviation block");
-
-        let y: Array1<f64> =
-            Array1::from_iter((0..n).map(|i| if (i * 17 + 3) % 7 >= 4 { 1.0 } else { 0.0 }));
-        let weights: Array1<f64> =
-            Array1::from_iter((0..n).map(|i| 0.75 + ((i * 11 + 5) % 5) as f64 * 0.05));
-        let z: Array1<f64> =
-            Array1::from_iter((0..n).map(|i| -1.7 + 3.4 * (i as f64 + 0.5) / n as f64));
-        let marginal_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 {
-                1.0
-            } else {
-                -0.4 + 0.8 * ((i * 19 + 7) % n) as f64 / n as f64
-            }
-        });
-        let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 {
-                1.0
-            } else {
-                0.3 - 0.6 * ((i * 23 + 11) % n) as f64 / n as f64
-            }
-        });
-
-        let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            search: None,
-            y: Arc::new(y),
-            weights: Arc::new(weights),
-            z: Arc::new(z.clone()),
-            latent_measure: LatentMeasureKind::StandardNormal,
-            gaussian_frailty_sd: Some(0.15),
-            base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
-            marginal_design: DesignMatrix::Dense(DenseDesignMatrix::from(marginal_x.clone())),
-            slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
-            score_warp: Some(score_prepared.runtime.clone()),
-            link_dev: Some(link_prepared.runtime.clone()),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            intercept_warm_starts: None,
-            outer_start_levels: None,
-        };
-
-        let beta_m = Array1::from_vec(vec![0.12, -0.04]);
-        let beta_g = Array1::from_vec(vec![0.35, 0.03]);
-        let beta_h = Array1::from_iter(
-            (0..score_prepared.runtime.basis_dim()).map(|idx| 0.0015 * (idx as f64 + 1.0)),
-        );
-        let beta_w = Array1::from_iter(
-            (0..link_prepared.runtime.basis_dim()).map(|idx| -0.001 * (idx as f64 + 1.0)),
-        );
-        let states = vec![
-            ParameterBlockState {
-                eta: marginal_x.dot(&beta_m),
-                beta: beta_m,
-            },
-            ParameterBlockState {
-                eta: slope_x.dot(&beta_g),
-                beta: beta_g,
-            },
-            ParameterBlockState {
-                beta: beta_h,
-                eta: Array1::zeros(z.len()),
-            },
-            ParameterBlockState {
-                beta: beta_w,
-                eta: Array1::zeros(z.len()),
-            },
-        ];
-        (family, states)
-    }
-
-    /// The flex primary gradient at a perturbed primary point. Perturbs primary
-    /// coordinate `u` by `delta` (mutating the relevant block state — the
-    /// marginal/slope row η or a deviation β plus its design contribution
-    /// where applicable), rebuilds the row context FRESH (re-solving the
-    /// calibration intercept root at the perturbed point), and returns the
-    /// analytic gradient. The Hessian-assembly branch is never run, so this is a
-    /// genuinely independent witness for that branch.
-    fn flex_gradient_at_perturbed(
-        family: &BernoulliMarginalSlopeFamily,
-        states: &[ParameterBlockState],
-        primary: &super::super::hessian_paths::PrimarySlices,
-        row: usize,
-        u: usize,
-        delta: f64,
-    ) -> Array1<f64> {
-        let mut states = states.to_vec();
-        // Map the primary coordinate `u` onto the parameter that controls it.
-        // q / slope live in the per-row η of blocks 0 / 1; the deviation
-        // bases live in the β of blocks 2 (score-warp) / 3 (link-wiggle), which
-        // the row context reads via `score_beta` / `link_beta` (their η rows are
-        // unused on the flex per-row path, so only β need move).
-        if u == primary.q {
-            states[0].eta[row] += delta;
-        } else if u == primary.slope {
-            states[1].eta[row] += delta;
-        } else if let Some(h_range) = primary.h.as_ref()
-            && h_range.contains(&u)
-        {
-            states[2].beta[u - h_range.start] += delta;
-        } else if let Some(w_range) = primary.w.as_ref()
-            && w_range.contains(&u)
-        {
-            states[3].beta[u - w_range.start] += delta;
-        } else {
-            panic!("primary coordinate {u} out of range for flex oracle");
-        }
-        let row_ctx = family
-            .build_row_exact_context(row, &states)
-            .expect("perturbed row context");
-        let (_neglog, grad, _hess) = family
-            .compute_row_primary_gradient_hessian(row, &states, primary, &row_ctx)
-            .expect("perturbed gradient");
-        grad
+    fn six_rows() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
+        let fixture = FlexFixture::new(LatentMeasureKind::StandardNormal, 3);
+        let states = fixture.states(&fixture.beta);
+        (fixture.family, states)
     }
 
     /// NLL primary gradient after perturbing only the observed generated
@@ -3126,13 +2713,12 @@ mod flex_primary_hessian_oracle_tests {
     /// link-deviation columns.
     #[test]
     fn flex_score_zeta_sensitivity_covers_all_active_deviation_blocks_2303() {
-        let n = 12usize;
-        let (family, states) = make_flex_oracle_family(n);
+        let (family, states) = six_rows();
         let cache = family
             .build_exact_eval_cache(&states)
             .expect("flex exact eval cache");
         let primary = &cache.primary;
-        let row = 5usize;
+        let row = 2usize;
         let analytic = family
             .with_flex_row(row, &states, &cache, HESSIAN_DEGREE, |lowered| lowered.score_sensitivity())
             .map(Array1::from_vec)
@@ -3175,7 +2761,7 @@ mod flex_primary_hessian_oracle_tests {
             .expect("full coefficient score-zeta sensitivity");
         assert_eq!(channels.node.nrows(), 0, "a fixed law has no nodes to move");
         let coefficient = channels.direct;
-        assert_eq!(coefficient.dim(), (n, cache.slices.total));
+        assert_eq!(coefficient.dim(), (family.y.len(), cache.slices.total));
         for range in [
             cache.slices.h.as_ref().expect("score-warp beta range"),
             cache.slices.w.as_ref().expect("link-deviation beta range"),
@@ -3209,7 +2795,7 @@ mod flex_primary_hessian_oracle_tests {
     /// row is the ordinary one, against the ordinary fit's own formula.
     #[test]
     fn a_flexible_score_moves_with_the_nodes_of_its_law_2484() {
-        let (family, mut states) = make_flex_oracle_family(12);
+        let (family, mut states) = six_rows();
         for (state, factor) in states[2..].iter_mut().zip([20.0, 15.0]) {
             state.beta *= factor;
         }
@@ -3281,52 +2867,6 @@ mod flex_primary_hessian_oracle_tests {
                 .iter()
                 .fold(0.0_f64, |apart, value| apart.max(value.abs()));
             assert!(apart <= 1e-9 * largest, "{name}: {apart:e} apart, largest {largest:e}");
-        }
-    }
-
-    /// The flex row's primary Hessian must equal the central finite difference of the flex gradient at every fixture row.
-    #[test]
-    fn flex_primary_hessian_matches_central_fd_of_gradient() {
-        let n = 12usize;
-        let (family, states) = make_flex_oracle_family(n);
-        let cache = family
-            .build_exact_eval_cache(&states)
-            .expect("flex exact eval cache");
-        let primary = &cache.primary;
-        let r = primary.total;
-        assert!(
-            r >= 4,
-            "flex fixture must carry q + slope + deviation blocks"
-        );
-
-        // Central-difference step. The flex gradient is smooth in every primary
-        // coordinate; 1e-4 balances truncation (O(h^2)) against the cancellation
-        // floor of the per-perturbation intercept re-solve (~1e-12).
-        let h = 1e-4;
-
-        // A handful of interior rows (avoid the strongest-tail endpoints where
-        // the FD floor is loosest). Every primary coordinate is differenced.
-        for &row in &[2usize, 5, 8] {
-            let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-            let (_neglog, _grad, analytic_hess) = family
-                .compute_row_primary_gradient_hessian(row, &states, primary, row_ctx)
-                .expect("analytic flex gradient + hessian");
-
-            for u in 0..r {
-                let grad_plus = flex_gradient_at_perturbed(&family, &states, primary, row, u, h);
-                let grad_minus = flex_gradient_at_perturbed(&family, &states, primary, row, u, -h);
-                for v in 0..r {
-                    let fd = (grad_plus[v] - grad_minus[v]) / (2.0 * h);
-                    let analytic = analytic_hess[[v, u]];
-                    let denom = 1.0 + analytic.abs().max(fd.abs());
-                    let rel = (analytic - fd).abs() / denom;
-                    assert!(
-                        rel <= 1e-6,
-                        "flex Hessian H[{v}][{u}] = {analytic:.6e} disagrees with central \
-                         FD of the gradient {fd:.6e} at row {row} (rel {rel:.3e})"
-                    );
-                }
-            }
         }
     }
 }

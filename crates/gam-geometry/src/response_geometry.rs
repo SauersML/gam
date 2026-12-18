@@ -16,33 +16,27 @@ use crate::{
     GeometryError, GeometryResult, GrassmannManifold, SpdManifold, SphereManifold, StiefelManifold,
 };
 
-/// A fittable curved response geometry. Each variant carries the shape the user
-/// requested; the embedding/ambient flat dimension is fixed by that shape and
-/// is the column count of the `values` matrix the caller supplies.
+/// A curved response geometry with its shape, which fixes the column count of the `values`
+/// matrix the caller supplies.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResponseManifold {
-    /// Symmetric positive-definite `n×n` matrices, flattened row-major to `n²`
-    /// ambient coordinates (the layout [`SpdManifold`] uses).
+    /// Symmetric positive-definite `n×n` matrices, flattened row-major to `n²` coordinates.
     Spd { n: usize },
-    /// `k`-dimensional subspaces of `ℝⁿ`, represented by an orthonormal `n×k`
-    /// frame flattened to `n·k` ambient coordinates.
+    /// `k`-dimensional subspaces of `ℝⁿ`, each an orthonormal `n×k` frame flattened to `n·k`
+    /// coordinates.
     Grassmann { k: usize, n: usize },
-    /// Orthonormal `k`-frames in `ℝⁿ`, flattened to `n·k` ambient coordinates.
+    /// Orthonormal `k`-frames in `ℝⁿ`, flattened to `n·k` coordinates.
     Stiefel { k: usize, n: usize },
     /// The Poincaré ball of dimension `d` with curvature `κ < 0`.
     Poincare { dim: usize, curvature: f64 },
-    /// Constant-curvature manifold `M_κ` of dimension `d` with curvature `κ`
-    /// (any finite real value). `κ > 0` → spherical, `κ = 0` → flat (Euclidean
-    /// up to scale), `κ < 0` → hyperbolic (Poincaré ball). Unlike `Poincare`,
-    /// which fixes `κ < 0`, this variant accepts any curvature including zero
-    /// and positive values, and is the target for curvature-as-estimand fits
-    /// where `κ̂` is optimized over all of ℝ (#1104).
+    /// The constant-curvature manifold `M_κ` of dimension `d` for any finite `κ`: spherical for
+    /// `κ > 0`, flat for `κ = 0` (Euclidean up to scale), hyperbolic for `κ < 0`. Fits that
+    /// estimate the curvature optimize `κ̂` over all of ℝ here (#1104).
     ConstantCurvature { dim: usize, kappa: f64 },
 }
 
 impl ResponseManifold {
-    /// Ambient (flattened) coordinate count: the column width of the `values`
-    /// matrix and the `base` vector.
+    /// Column width of the `values` matrix and of the `base` vector.
     pub fn ambient_dim(&self) -> usize {
         match self {
             Self::Spd { n } => n * n,
@@ -51,17 +45,13 @@ impl ResponseManifold {
         }
     }
 
-    /// Radius of a geodesic support ball that certifies a stationary Karcher
-    /// point as the unique global Fréchet mean. `None` denotes a Hadamard
-    /// geometry, where squared distance is globally geodesically convex and no
-    /// finite support-radius gate is needed.
+    /// Radius of a geodesic support ball within which a stationary Karcher point is the unique
+    /// global Fréchet mean. `None` for a Hadamard geometry, where squared distance is geodesically
+    /// convex everywhere.
     ///
-    /// The positive-curvature radii are the conservative strong-convexity bound
-    /// `½ min(inj_lower, π/(2√K_max))`, specialized to each canonical metric:
-    /// `K_max=1` for projective/spherical `k=1`, `K_max=2` for Grassmann,
-    /// `K_max=5/4` for canonical Stiefel, and `K_max=κ` for a spherical
-    /// constant-curvature response. These are geometric invariants, not solver
-    /// tuning knobs.
+    /// The radii are the strong-convexity bound `½ min(inj_lower, π/(2√K_max))` for each canonical
+    /// metric: `K_max = 1` for `k = 1`, `2` for Grassmann, `5/4` for canonical Stiefel, and `κ` for
+    /// a spherical constant-curvature response.
     fn frechet_uniqueness_radius(&self) -> Option<f64> {
         match self {
             Self::Spd { .. } | Self::Poincare { .. } => None,
@@ -87,20 +77,17 @@ impl ResponseManifold {
         })
     }
 
-    /// Per-point logarithm `log_base(value)` in flat ambient coordinates.
+    /// `log_base(value)` in flat ambient coordinates.
     fn log_point(
         &self,
         base: ArrayView1<'_, f64>,
         value: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         match self {
-            // #2351: the constant-curvature response chart identifies its
-            // origin with the base point, so the logarithm evaluates in the
-            // base-centred frame: log_0(value − base). At the origin the
-            // Möbius denominator is identically 1, killing the off-origin
-            // κ>0 antipodal singularity that crashed prediction for
-            // ordinary sphere-patch data. This matches the criterion, which
-            // scores the same centred coordinates.
+            // The chart has its origin at the base point: log_0(value − base). There the Möbius
+            // denominator is 1, so the off-origin antipodal singularity for κ > 0 cannot meet
+            // ordinary sphere-patch data (#2351). The curvature criterion scores the same centred
+            // coordinates.
             Self::ConstantCurvature { dim, kappa } => {
                 let chart = ConstantCurvature::new(*dim, *kappa);
                 let origin = Array1::<f64>::zeros(*dim);
@@ -111,15 +98,14 @@ impl ResponseManifold {
         }
     }
 
-    /// Per-point exponential `exp_base(tangent)` in flat ambient coordinates.
+    /// `exp_base(tangent)` in flat ambient coordinates.
     fn exp_point(
         &self,
         base: ArrayView1<'_, f64>,
         tangent: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
         match self {
-            // #2351: exact inverse of the centred logarithm above —
-            // exp_0(tangent) + base. Round-trips exactly with log_point.
+            // The inverse of the centred logarithm: exp_0(tangent) + base (#2351).
             Self::ConstantCurvature { dim, kappa } => {
                 let chart = ConstantCurvature::new(*dim, *kappa);
                 let origin = Array1::<f64>::zeros(*dim);
@@ -130,8 +116,7 @@ impl ResponseManifold {
         }
     }
 
-    /// Squared metric norm `‖v‖²_base` of a tangent at `base`. Used by the
-    /// Karcher iteration's stationarity test.
+    /// Squared metric norm `‖v‖²_base` of a tangent at `base`.
     fn sq_metric_norm(
         &self,
         base: ArrayView1<'_, f64>,
@@ -214,8 +199,7 @@ impl ResponseManifold {
         Ok(band)
     }
 
-    /// The base-point quantities that scale the rounding of every logarithm
-    /// taken at `base`, read once per Karcher evaluation.
+    /// The base-point quantities that scale the rounding of every logarithm taken at `base`.
     fn karcher_base(&self, base: ArrayView1<'_, f64>) -> GeometryResult<KarcherBase> {
         match self {
             Self::Spd { n } => {
@@ -266,10 +250,9 @@ impl ResponseManifold {
         }
     }
 
-    /// First-order rounding band, in the metric norm at `base`, of one computed
-    /// logarithm `log = log_base(value)` whose metric norm is `distance`: how far
-    /// the tangent the log map returns can sit from the exact logarithm. Each arm
-    /// follows the arithmetic of that manifold's logarithm; `γ_k` is
+    /// First-order rounding band, in the metric norm at `base`, of a computed logarithm
+    /// `log = log_base(value)` of metric norm `distance`: how far it can sit from the exact one.
+    /// Each arm follows the arithmetic of its manifold's logarithm; `γ_k` is
     /// [`accumulation_growth`](gam_linalg::roundoff::accumulation_growth).
     fn log_rounding_band(
         &self,
@@ -400,17 +383,16 @@ impl ResponseManifold {
     }
 }
 
-/// Base-point quantities scaling the rounding of the logarithms taken there:
-/// the frame's orthonormality defect (Grassmann/Stiefel) and the factor by
-/// which the metric can magnify ambient rounding relative to a tangent
-/// (`κ(P)` for SPD, `√2` for the canonical Stiefel metric, `1` otherwise).
+/// What scales the rounding of the logarithms taken at a base point: the frame's
+/// orthonormality defect (Grassmann, Stiefel), and the factor by which the metric can magnify
+/// ambient rounding relative to a tangent (`κ(P)` for SPD, `√2` for canonical Stiefel, else 1).
 struct KarcherBase {
     defect: f64,
     distortion: f64,
 }
 
-/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ)` at one point, its metric norm, and
-/// the rounding band of that norm.
+/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ)` at one point, its metric norm and the rounding
+/// band of that norm.
 struct KarcherState {
     xi: Array1<f64>,
     residual: f64,
@@ -679,11 +661,11 @@ impl fmt::Display for ResponseGeometry {
 
 /// A basis of the tangent space at a base point, orthonormal in the metric there.
 ///
-/// A tangent is written in the columns of the response, and there are more of those than the
-/// space has dimensions: one more on a sphere or a simplex, `n(n − 1)/2` more for symmetric
-/// matrices. Noise that is alike in every direction lives in the space itself, so a model of
-/// it works on the coordinates in this basis. Their squared length is the squared geodesic
-/// distance from the base point.
+/// A tangent is written in the columns of the response, which are more than the space has
+/// dimensions: one more on a sphere or a simplex, `n(n − 1)/2` more for symmetric matrices.
+/// Noise that is alike in every direction lives in the space itself, so its model works on the
+/// coordinates in this basis. Their squared length is the squared geodesic distance from the
+/// base point.
 #[derive(Debug, Clone)]
 pub struct TangentFrame {
     /// `columns × dimension`.
@@ -713,12 +695,11 @@ impl TangentFrame {
     }
 }
 
-/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ) = −½ grad V` at `p` over the
-/// positive-mass rows of `values`, its metric norm, and the rounding band of
-/// that norm: each logarithm's own band, plus the weighted sum's at most `m`
-/// roundings per coordinate magnified by the metric's distortion (the weights
-/// sum to one). The norm's own rounding is relative to the residual, so it is
-/// second order at the certificate `‖ξ‖_p ≤ band`.
+/// The Karcher direction `ξ = Σ wᵢ log_p(xᵢ) = −½ grad V` at `p` over the positive-mass rows of
+/// `values`, its metric norm, and the band of that norm: each logarithm's own band, plus at most
+/// `m` roundings per coordinate of the weighted sum, magnified by the metric's distortion (the
+/// weights sum to one). The norm's own rounding is relative to the residual, so it is second
+/// order at the certificate `‖ξ‖_p ≤ band`.
 fn karcher_state(
     manifold: ResponseManifold,
     values: ArrayView2<'_, f64>,
@@ -749,41 +730,33 @@ fn karcher_state(
     })
 }
 
-/// The context every typed Fréchet-mean refusal carries.
+/// The context of every Fréchet-mean refusal.
 const FRECHET_MEAN_CONTEXT: &str = "response geometry Fréchet mean";
 
-/// Intrinsic (Karcher) Fréchet mean of manifold-valued responses, the default
-/// base point when the user supplies none. `values` is `(n_rows, ambient)`.
+/// Intrinsic (Karcher) Fréchet mean of manifold-valued responses, the default base point.
+/// `values` is `(n_rows, ambient)`.
 ///
-/// This is the SPD safeguarded Karcher iteration generalised over an arbitrary
-/// [`ResponseManifold`]: a Riemannian gradient descent on the weighted
-/// dispersion `V(P) = Σ_i w_i ‖log_P(X_i)‖²_P` along `ξ = Σ_i w_i log_P(X_i)`
-/// (`= −½ grad V`), with Karcher steps `exp_P(t·ξ)` backtracked from the unit
-/// step. It runs in two phases, and each ends on its own progress rather than
-/// on a budget:
+/// Riemannian gradient descent on the weighted dispersion `V(P) = Σ_i w_i ‖log_P(X_i)‖²_P`
+/// along `ξ = Σ_i w_i log_P(X_i)` (`= −½ grad V`), with steps `exp_P(t·ξ)` backtracked from the
+/// unit step. It has two phases, and each ends on its own progress, not on a budget:
 ///
-/// 1. While `V` resolves progress, a step must lower `V` by more than the
-///    rounding bands of the two dispersions it compares and pass the Armijo
-///    test relaxed by them. The computed `V ≥ 0` strictly falls per step, so
-///    the phase is finite.
-/// 2. Once no backtracked step resolves a decrease of `V`, the residual
-///    `‖ξ‖_P` carries the progress: a step is accepted when it strictly lowers
-///    the residual, and a strictly decreasing sequence of doubles is finite.
+/// 1. While `V` resolves progress, a step must pass [`phase_one_accepts`]. The computed `V ≥ 0`
+///    strictly falls per step, so the phase is finite.
+/// 2. Once no backtracked step resolves a decrease of `V`, a step is accepted when it strictly
+///    lowers the residual `‖ξ‖_P`; a strictly decreasing sequence of non-negative doubles is
+///    finite.
 ///
-/// The only success exit is the stationarity certificate `‖ξ‖_P ≤ β(P)`, where
-/// `β` is the rounding band of `ξ`'s own evaluation ([`karcher_state`]): a
-/// residual inside it is not resolved from zero. A phase-2 search that finds no
-/// step lowering a residual above the band is a stall, and is refused as a typed
-/// [`GeometryError::NonConvergence`] carrying the band as its tolerance. No
-/// approximate point is ever returned.
+/// The only success is the certificate `‖ξ‖_P ≤ β(P)`, where `β` is the rounding band of `ξ`'s
+/// own evaluation ([`karcher_state`]): such a residual is not resolved from zero. A phase-2
+/// search that finds no lower residual above the band is refused as
+/// [`GeometryError::NonConvergence`] with the band as its tolerance. No approximate point is
+/// returned.
 ///
-/// Positively curved geometries additionally require the weighted support to
-/// lie inside their analytic strong-convexity radius, certifying the stationary
-/// point as the unique global Fréchet mean. The seed is a positive-mass sample,
-/// so a support that spreads from it by twice that radius can never pass the
-/// certificate (triangle inequality), and is refused before the descent runs.
-/// Diffuse data return a typed error and require an explicit base instead of
-/// selecting a multistart basin.
+/// On a positively curved geometry the weighted support must also lie inside the
+/// strong-convexity radius, which makes the stationary point the unique global mean. The seed is
+/// a positive-mass sample, so a support that spreads from it by twice that radius can never pass
+/// (triangle inequality) and is refused before the descent. Diffuse data thus need an explicit
+/// base; no multistart basin is selected for them.
 pub(crate) fn response_frechet_mean(
     manifold: ResponseManifold,
     values: ArrayView2<'_, f64>,
@@ -822,11 +795,9 @@ pub(crate) fn response_frechet_mean(
         Ok(radius)
     };
 
-    // Choose one row-order-invariant positive-mass seed: highest weight, then
-    // lexicographically smallest coordinates. On a Hadamard manifold any seed
-    // reaches the unique global mean. On a positively curved manifold the
-    // support-ball certificate below, rather than an arbitrary number of
-    // restarts, proves that the stationary point is the unique global mean.
+    // The seed does not depend on the row order: highest weight, then lexicographically
+    // smallest coordinates. One is enough: on a Hadamard manifold any seed reaches the unique
+    // mean, and elsewhere the support-ball certificate below proves uniqueness.
     let mut seed_index: Option<usize> = None;
     for index in 0..m {
         if w[index] == 0.0 {
@@ -861,9 +832,8 @@ pub(crate) fn response_frechet_mean(
 
     let uniqueness_radius = manifold.frechet_uniqueness_radius();
     if let Some(uniqueness_radius) = uniqueness_radius {
-        // A certified mean lies within the uniqueness radius of every
-        // positive-mass sample, the seed included, so every sample lies within
-        // twice that radius of the seed.
+        // A certified mean lies within the uniqueness radius of every positive-mass sample, the
+        // seed included, so every sample lies within twice that radius of the seed.
         let seed_spread = support_radius(start.view())?;
         if seed_spread >= 2.0 * uniqueness_radius {
             return Err(GeometryError::FrechetMeanSupportNotLocalized {
@@ -934,37 +904,22 @@ fn karcher_dispersion(
     Ok(Dispersion { value, band })
 }
 
-/// Whether phase 1 of [`karcher_descent`] accepts the trial dispersion `trial` at
-/// step `t` from `current`, along a Karcher direction of squared norm `pred`
-/// (#3243).
+/// Whether phase 1 of [`karcher_descent`] accepts the dispersion `trial` at step `t` from
+/// `current`, along a Karcher direction of squared norm `pred` (#3243).
 ///
-/// The trial must be resolvably below the current value, `V̂ − V̂' > B + B'`, and
-/// pass the Armijo test `V̂' ≤ V̂ − 2c₁·t·pred`, the decrease `−c₁·t·gᵀd` for
-/// `g = −2ξ`, relaxed by the same `B + B'`: the error two evaluations can carry
-/// (Berahas, Byrd & Nocedal 2019). A step whose only shortfall is rounding is
-/// never refused for it.
+/// The trial must be resolvably below the current value, `V̂ − V̂' > B + B'` with the rounding
+/// bands `B` of the two, and pass the Armijo test `V̂' ≤ V̂ − 2c₁·t·pred`, the decrease
+/// `−c₁·t·gᵀd` for `g = −2ξ`, relaxed by the same `B + B'`, the error two evaluations can carry
+/// (Berahas, Byrd & Nocedal 2019). A step whose only shortfall is rounding is never refused.
 fn phase_one_accepts(current: &Dispersion, trial: &Dispersion, t: f64, pred: f64) -> bool {
     let bands = current.band + trial.band;
     current.value - trial.value > bands
         && trial.value <= current.value - 2.0 * constants::ARMIJO_C1 * t * pred + bands
 }
 
-/// The two-phase Karcher descent of [`response_frechet_mean`] from `start`,
-/// certified by the band `stationarity` reports with each residual. Returns the
-/// certified point with its state, or the typed stall.
-///
-/// Phase 1 judges each trial against the rounding bands `B` of the two
-/// dispersions it compares ([`karcher_dispersion`], #3243). A trial is progress
-/// only when its value is resolvably below the current one, `V̂ − V̂' > B + B'`,
-/// and it must pass the Armijo test relaxed by the same `B + B'`, the error two
-/// evaluations can carry (Berahas, Byrd & Nocedal 2019): a step whose only
-/// shortfall is rounding is never refused for it.
-///
-/// It stops without a budget. Each accepted phase-1 step strictly lowers the
-/// computed `V ≥ 0`, a double, so phase 1 is finite. Each accepted phase-2 step strictly lowers the
-/// computed residual, a non-negative double, and only finitely many doubles lie
-/// below the residual phase 2 starts from. Each backtracking search tries a
-/// bounded number of step lengths.
+/// The two-phase descent of [`response_frechet_mean`] from `start`, certified by the band
+/// `stationarity` reports with each residual. Returns the certified point with its state, or
+/// the stall. Each backtracking search tries a bounded number of step lengths.
 fn karcher_descent(
     manifold: ResponseManifold,
     values: ArrayView2<'_, f64>,
@@ -978,15 +933,13 @@ fn karcher_descent(
     let mut current = dispersion(p.view())?;
     let mut iterations = 0usize;
 
-    // Phase 1: Armijo-backtracked unit Karcher steps exp_p(t·ξ) that lower V by
-    // a resolved amount. A step that leaves the manifold's domain (e.g. a
-    // Poincaré overshoot past the ball boundary) or lands where the dispersion
-    // is undefined is an INVALID trial (`Ok(None)`): shrink and retry without
-    // consulting the acceptance test.
+    // Phase 1: Karcher steps that lower V by a resolved amount. A step that leaves the
+    // manifold's domain (a Poincaré overshoot past the ball's boundary) or lands where the
+    // dispersion is undefined is an invalid trial (`Ok(None)`): shrink without asking the
+    // acceptance test.
     while !(state.residual <= state.band) {
         let pred = state.residual * state.residual;
-        // `trial` hands the band of the dispersion it just evaluated to `accept`,
-        // which judges that same trial next.
+        // Hands the band of the dispersion a trial evaluated to `accept`, which judges it next.
         let trial_band = Cell::new(f64::NAN);
         let accepted = match backtracking_line_search::<_, Infallible>(
             BacktrackConfig::default(),
@@ -1020,8 +973,8 @@ fn karcher_descent(
         iterations += 1;
     }
 
-    // Phase 2: the same steps, accepted when they strictly lower the residual.
-    // A trial that rounds back onto `p` cannot, so it is contracted unevaluated.
+    // Phase 2: accepted when the residual strictly falls. A trial that rounds back onto `p`
+    // cannot lower it, so it is contracted unevaluated.
     while !(state.residual <= state.band) {
         let residual = state.residual;
         let accepted = match backtracking_line_search::<_, Infallible>(

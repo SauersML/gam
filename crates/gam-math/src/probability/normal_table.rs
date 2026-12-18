@@ -1,25 +1,25 @@
-//! The table route for the standard normal's `Φ`, `φ` and scaled tail `Q(t) = e^{t²/2}·Φ(−t)` (#2946, #2928).
+//! The table route for the standard normal's `Φ`, `φ` and scaled tail `Q(t) = e^{t²/2}·Φ(−t)`
+//! (#2946, #2928).
 //!
-//! It reads one exponential for both `Φ` and `φ`, calls no `erfc`, and uses no fused multiply-add in its polynomials:
-//! generic x86-64 builds lower `mul_add` to a library call.
-//! - **φ** is [`normal_pdf`](super::normal_pdf)'s own computation, shared through its parts, so it is bitwise
-//!   `normal_pdf(x)`.
-//! - **Central, `|x| < 0.75`:** `Φ(x) = ½ + x·P(x²)`, with `P` of degree 10 and its constant term split high and low.
-//! - **Otherwise, `t = |x|`:** `Φ(−t) = E·Q(t)·(1 − ½·res)`, where `E = exp(−½·fl(t²))` is `φ`'s exponential and
-//!   `res = t² − fl(t²)` is its exact square residual. Then `Φ(t) = 1 − Φ(−t)`.
-//! - **`Q` on `[0, 8)`:** 16 pieces of width `½` about their midpoints `c`. Each is `c₀ʰⁱ + (c₀ˡᵒ + v·E(v))` with
-//!   `v = t − c`, degree 14, and `E` by Estrin's scheme.
-//! - **`Q` on `[8, ∞)`:** `Q = r·K(r²)`, `r = 1/t`, with `K` of degree 12 in `s = r²` on `[0, 1/64]`.
-//! - **`N = 1 − t·R` for the Mills owner:** its own 16 pieces at degree 14 and, past 8, `N = s·K_N(s)` with `K_N` of
-//!   degree 13, so the owner never forms the cancelling `1 − t·R`. The owner `normal_left_tail_ratios` reads `R = Q·√(2π)`
-//!   and `N` from here, with bounds from the proven constants.
+//! It reads one exponential for both `Φ` and `φ`, calls no `erfc`, and uses no fused
+//! multiply-add in its polynomials: generic x86-64 builds lower `mul_add` to a library call.
+//! - **φ** is [`normal_pdf`](super::normal_pdf)'s own computation, shared through its parts.
+//! - **Central, `|x| < 0.75`:** `Φ(x) = ½ + x·P(x²)`, with `P` of degree 10 and its constant
+//!   term split high and low.
+//! - **Otherwise, `t = |x|`:** `Φ(−t) = E·Q(t)·(1 − ½·res)`, where `E = exp(−½·fl(t²))` is
+//!   `φ`'s exponential and `res = t² − fl(t²)` its exact square residual. Then
+//!   `Φ(t) = 1 − Φ(−t)`.
+//! - **`Q` on `[0, 8)`:** 16 pieces of width `½` about their midpoints `c`. Each is
+//!   `c₀ʰⁱ + (c₀ˡᵒ + v·E(v))` with `v = t − c`, degree 14, and `E` by Estrin's scheme.
+//! - **`Q` on `[8, ∞)`:** `Q = r·K(r²)`, `r = 1/t`, with `K` of degree 12 in `s = r²` on
+//!   `[0, 1/64]`.
 //!
-//! The coefficients are 48-node Chebyshev interpolants at 50 digits (`phi_fit.py 0.75 16 14 12 10 0.5`),
-//! rounded to `f64`. `N`'s come from the same generator fitting `1 − t·M(t)`. This module's tests PROVE the published
-//! constants [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and [`NORMAL_CDF_RELATIVE_ERROR`] from IEEE-754 semantics and the
-//! cited `libm::exp` contract. They do not rely on a grid of measurements. Each piece's approximation error is bounded
-//! by a certified Taylor model of `Q` minus the stored polynomial, over a covering of the piece. The evaluation's rounding is propagated a priori through the same
-//! operation tree.
+//! The coefficients are 48-node Chebyshev interpolants at 50 digits, rounded to `f64`. This
+//! module's tests PROVE the published constant [`NORMAL_CDF_RELATIVE_ERROR`], and the bound on
+//! `Q` it rests on, from IEEE-754 semantics and the cited `libm::exp` contract, not from a grid
+//! of measurements. Each piece's approximation error is bounded by a certified Taylor model of
+//! the function minus the stored polynomial, over a covering of the piece. The evaluation's
+//! rounding is propagated a priori through the same operation tree.
 
 use super::{normal_density_parts, finish_normal_density, square_residual};
 
@@ -50,7 +50,6 @@ const CENTRAL_LOW: f64 = -2.492343151805567e-17;
 /// Pieces of `Q` on `[0, 8)`.
 const PIECE_COUNT: usize = 16;
 
-/// Width of each piece.
 const PIECE_WIDTH: f64 = 0.5;
 
 /// `1/PIECE_WIDTH`: `floor(t·PIECE_SCALE)` indexes the piece.
@@ -225,199 +224,24 @@ const PIECE_LOWS: [f64; PIECE_COUNT] = [
     -1.1978666387357065e-18,
 ];
 
-/// `c₀ʰⁱ` of each piece of `N(t) = 1 − t·R(t)`.
-const RATIO_PIECE_CONSTANTS: [f64; PIECE_COUNT] = [
-    0.7405438560365682,
-    0.43557161570244396,
-    0.27696206744046115,
-    0.1874628759309762,
-    0.1334163457035221,
-    0.09888463460098185,
-    0.075758023067398,
-    0.05964583208513115,
-    0.048039972721227564,
-    0.039439625992990404,
-    0.03290969413315648,
-    0.027846635155759063,
-    0.023848656037650524,
-    0.020640871298366226,
-    0.01803061504846504,
-    0.015879909487863556,
-];
-
-/// `c₁, …, c₁₄` of each piece of `N`, in `v = t − c`.
-const RATIO_PIECE_SLOPES: [[f64; PIECE_DEGREE]; PIECE_COUNT] = [
-    [
-        -0.8526886118445848, 0.6339577795559952, -0.3735144909592913, 0.18797460416704173, -0.08397989253172607,
-        0.0340957586447089, -0.012778943069949074, 0.0044714806849555895, -0.0014731608479843724,
-        0.00046000242503473125, -0.0001368455421591401, 3.8962582985689804e-05, -1.0824578250470156e-05,
-        2.8515511268338284e-06,
-    ],
-    [
-        -0.4258924672865751, 0.2758619404699783, -0.14398074852579273, 0.06495758980807313, -0.02625154866027486,
-        0.0097100743791005, -0.003334892995130857, 0.0010745072631902855, -0.0003273194646617329,
-        9.484077778911836e-05, -2.6263179416830465e-05, 6.97966331310171e-06, -1.8109983183051239e-06,
-        4.4742565775444494e-07,
-    ],
-    [
-        -0.23222776174705465, 0.131819716348552, -0.06118899906163061, 0.02481834324275774, -0.009092663954724425,
-        0.0030693636579876642, -0.0009673433387689989, 0.0002873331256615188, -8.10105572834271e-05,
-        2.1799590677833037e-05, -5.623441954905428e-06, 1.3958675517491631e-06, -3.3853646188469985e-07,
-        7.848051764869553e-08,
-    ],
-    [
-        -0.1362468951602338, 0.06824684266577165, -0.028312789358416763, 0.010362102210949874,
-        -0.0034514615657728715, 0.0010657441521736348, -0.0003088075561654882, 8.469751163993713e-05,
-        -2.2131987310755052e-05, 5.537738332735322e-06, -1.332123961669695e-06, 3.091354521475096e-07,
-        -7.015274132739039e-08, 1.527137825834088e-08,
-    ],
-    [
-        -0.08496151296550991, 0.03783464361732345, -0.014104773769762362, 0.004677612626949821,
-        -0.0014212677603134003, 0.00040254711527260424, -0.00010748781583999962, 2.727578253833789e-05,
-        -6.617032028696838e-06, 1.541810621462462e-06, -3.463185353719581e-07, 7.522397992953457e-08,
-        -1.5993029367602074e-08, 3.2723249560941693e-09,
-    ],
-    [
-        -0.055745569537851966, 0.022234476486435402, -0.007491181323026864, 0.002261305002564164,
-        -0.0006290775793464763, 0.00016393377664573758, -4.044370810972971e-05, 9.516586284307223e-06,
-        -2.1476178555130606e-06, 4.6680364269749886e-07, -9.80577140777726e-08, 1.9963740985241516e-08,
-        -3.982095237869605e-09, 7.666946694597927e-10,
-    ],
-    [
-        -0.03816857177944944, 0.013734093925792652, -0.004205684136782681, 0.0011609129474616222,
-        -0.0002968276183456279, 7.140096288845303e-05, -1.63208226679918e-05, 3.5698033460095873e-06,
-        -7.510072170071832e-07, 1.5256749051621764e-07, -3.002320412585076e-08, 5.738129758772154e-09,
-        -1.0754980820952524e-09, 1.9510238172093123e-10,
-    ],
-    [
-        -0.027089241124723214, 0.008853504976275125, -0.002477739342017701, 0.0006282876922834468,
-        -0.00014821906629184332, 3.302062202429018e-05, -7.013558773482807e-06, 1.429626042515088e-06,
-        -2.8101733837370246e-07, 5.346584166917453e-08, -9.874545389507751e-09, 1.7746367168083348e-09,
-        -3.1306553792294123e-10, 5.358426621733091e-11,
-    ],
-    [
-        -0.019820710588611658, 0.0059209627204277904, -0.0015223247736997933, 0.00035618416808656626,
-        -7.782465055136788e-05, 1.611103947676187e-05, -3.1890725523650573e-06, 6.073822746139914e-07,
-        -1.1181466421077397e-07, 1.9965688748401478e-08, -3.4673953943814258e-09, 5.869974224923751e-10,
-        -9.763247007506325e-11, 1.579024796347142e-11,
-    ],
-    [
-        -0.014885013166350247, 0.004087719722908567, -0.0009702836885698921, 0.00021036136079277538,
-        -4.2727629389336695e-05, 8.24623222533047e-06, -1.5256139833952318e-06, 2.721998723901053e-07,
-        -4.704070494412691e-08, 7.900095935830965e-09, -1.292649067626903e-09, 2.0650768168499997e-10,
-        -3.24405858698754e-11, 4.965282866700602e-12,
-    ],
-    [
-        -0.011431783108898681, 0.0029012634722974436, -0.000638680477928814, 0.00012881969681757946,
-        -2.440943782374517e-05, 4.405681267738958e-06, -7.639786864803164e-07, 1.2802202524025946e-07,
-        -2.0817821334039054e-08, 3.2953134451642845e-09, -5.090137140106523e-10, 7.68773411153579e-11,
-        -1.1426493923720664e-11, 1.6577180413578226e-12,
-    ],
-    [
-        -0.008951998262079456, 0.002109640152280627, -0.0004325221725018595, 8.146276112211939e-05,
-        -1.44483678350276e-05, 2.4461997158557933e-06, -3.986829678114104e-07, 6.29037191487213e-08,
-        -9.646883825504584e-09, 1.4423439898774575e-09, -2.1073410408028995e-10, 3.014432153474611e-11,
-        -4.246653597494099e-12, 5.848887516805135e-13,
-    ],
-    [
-        -0.007130114798660148, 0.0015670472918375604, -0.0003003755413351566, 5.301231394300466e-05,
-        -8.828492905033325e-06, 1.4061160125245637e-06, -2.159547587031108e-07, 3.2159060837406513e-08,
-        -4.6616637301254275e-09, 6.596891737135828e-10, -9.134236458040986e-11, 1.239718457222084e-11,
-        -1.6582316784736154e-12, 2.1716206704132242e-13,
-    ],
-    [
-        -0.005764360025158898, 0.0011861562134549456, -0.0002133285323058215, 3.5393506218908065e-05,
-        -5.550899680929493e-06, 8.339391027359388e-07, -1.2099438346879162e-07, 1.7045146481628325e-08,
-        -2.340438083256084e-09, 3.1410946746310854e-10, -4.129458905185399e-11, 5.3270396246589856e-12,
-        -6.77683760137331e-13, 8.45187164154769e-14,
-    ],
-    [
-        -0.004722093995391896, 0.0009130243151694181, -0.00015457156936985405, 2.418046890694558e-05,
-        -3.5812124273924257e-06, 5.087954316232701e-07, -6.99020408602428e-08, 9.336337130755915e-09,
-        -1.2168168675315651e-09, 1.5517856703411363e-10, -1.9404815509964722e-11, 2.3833344664998414e-12,
-        -2.8884394518882096e-13, 3.435875068901884e-14,
-    ],
-    [
-        -0.003913938954494406, 0.0007133960391977319, -0.00011402970931972901, 1.6866117925602318e-05,
-        -2.364944545248664e-06, 3.1850354750760684e-07, -4.1528496610359394e-08, 5.269775695465885e-09,
-        -6.531996735737891e-10, 7.930088737657639e-11, -9.448851840041122e-12, 1.1067604011445319e-12,
-        -1.2798648057742356e-13, 1.4542219623299583e-14,
-    ],
-];
-
-/// `c₀ˡᵒ` of each piece of `N`.
-const RATIO_PIECE_LOWS: [f64; PIECE_COUNT] = [
-    4.81551362903206e-17,
-    1.9801381131246917e-18,
-    8.20174279894205e-18,
-    -1.5881983541265193e-18,
-    3.3760832139636134e-18,
-    4.4037949943690605e-18,
-    -2.848998229225763e-18,
-    2.1555959487936727e-18,
-    6.258570530803551e-19,
-    -2.8477357119177276e-18,
-    -3.202400488811176e-18,
-    8.2069754484569645e-19,
-    -1.4562393400950021e-18,
-    1.1506412831887225e-18,
-    7.900464083718822e-20,
-    -7.676306021364285e-19,
-];
-
-/// Degree of the tail `K_N(s) = t²·N(t)` in `s = 1/t²`.
-const RATIO_TAIL_DEGREE: usize = 13;
-
-/// `K_N(s) = t²·N(t) ≈ Σ_k RATIO_TAIL[k]·s^k` on `s ∈ [0, 1/64]`; `K_N(0) = 1`.
-const RATIO_TAIL: [f64; RATIO_TAIL_DEGREE + 1] = [
-    1.0,
-    -2.9999999999999964,
-    14.999999999984041,
-    -104.99999997334433,
-    944.9999766792711,
-    -10394.987716488944,
-    135130.7793826614,
-    -2026030.9334499883,
-    34293872.1230369,
-    -634861199.2409745,
-    12012340174.417112,
-    -204771054991.08054,
-    2585671197637.3213,
-    -16966527494740.004,
-];
-
-/// The low word of `RATIO_TAIL[0]`.
-const RATIO_TAIL_LOW: f64 = -1.4836642522860837e-19;
-
-/// A bound on the relative error of [`normal_scaled_tail`] at every `t ≥ 0`, relative to the COMPUTED value:
-/// `|Q̂ − Q(t)| ≤ NORMAL_SCALED_TAIL_RELATIVE_ERROR·Q̂`. It is derived, not measured.
-/// `scaled_tail_constant_covers_its_proof_and_is_within_twice_of_it` recomputes the proof: each piece's certified
-/// approximation error plus its a priori evaluation rounding, and the same for the reciprocal tail. It asserts that this
-/// constant covers the worst and is within twice of it.
-pub const NORMAL_SCALED_TAIL_RELATIVE_ERROR: f64 = 4.0e-16;
-
-/// A bound on the relative error of [`positive_part_ratio`] at every `t ≥ 0` where its value is a normal double,
-/// relative to the COMPUTED value. It is derived the way [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] is, in
-/// `positive_part_ratio_constant_covers_its_proof_and_is_within_twice_of_it`. The reciprocal tail's `s = fl(r²)` enters
-/// `N = s·K_N` undamped, so it adds about `3u` that `Q`'s `r·K` does not.
-pub(super) const POSITIVE_PART_RATIO_RELATIVE_ERROR: f64 = 8.0e-16;
-
-/// A bound on the relative error of [`normal_cdf_and_pdf`]'s `Φ`, relative to the COMPUTED value, wherever that value is
-/// a normal double: `|Φ̂ − Φ(x)| ≤ NORMAL_CDF_RELATIVE_ERROR·Φ̂ + NORMAL_CDF_UNDERFLOW_FLOOR`.
+/// A bound on the relative error of [`normal_cdf_and_pdf`]'s `Φ`, relative to the COMPUTED
+/// value, wherever that value is a normal double:
+/// `|Φ̂ − Φ(x)| ≤ NORMAL_CDF_RELATIVE_ERROR·Φ̂ + NORMAL_CDF_UNDERFLOW_FLOOR`.
 ///
-/// Derived in `normal_cdf_constant_covers_its_proof_and_is_within_twice_of_it`. The terms are the central polynomial's
-/// proof, [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`]'s proof, and the cited `libm::exp` contract behind `φ`'s exponential
-/// (libm 0.2.16 `src/math/exp.rs:58-60`, pinned by `libm_version_matches_the_cited_error_analysis`). The rest is the
-/// rounding of the product, the square-residual correction and the complement.
+/// Derived in `normal_cdf_constant_covers_its_proof_and_is_within_twice_of_it`. The terms are
+/// the central polynomial's proof, `Q`'s proof, the `libm::exp` contract cited at
+/// [`normal_pdf_bounded`](super::normal_pdf_bounded), and the rounding of the product, the
+/// square-residual correction and the complement.
 pub const NORMAL_CDF_RELATIVE_ERROR: f64 = 9.0e-16;
 
-/// The absolute floor under [`NORMAL_CDF_RELATIVE_ERROR`]: where `Φ(−t)` lands among the subnormals or underflows
-/// (`t ≳ 37.5`), each rounded step errs by up to `η/2` beyond its relative band, `η = 2⁻¹⁰⁷⁴`. The exponential, the
-/// product, the correction and the complement give four such steps.
+/// The absolute floor under [`NORMAL_CDF_RELATIVE_ERROR`]: where `Φ(−t)` lands among the
+/// subnormals or underflows (`t ≳ 37.5`), each rounded step errs by up to `η/2` beyond its
+/// relative band, `η = 2⁻¹⁰⁷⁴`. The exponential, the product, the correction and the complement
+/// give four such steps.
 pub const NORMAL_CDF_UNDERFLOW_FLOOR: f64 = 4.0 * f64::from_bits(1);
 
-/// Estrin's scheme for `Σ_k coefficients[k]·argument^k`: pairs `a + b·p` level by level, with `p` squared between
-/// levels. Plain products and sums, so the tests' a priori rounding bound walks the same tree.
+/// Estrin's scheme for `Σ_k coefficients[k]·argument^k`: pairs `a + b·p` level by level, with
+/// `p` squared between levels. The tests' a priori rounding bound walks the same tree.
 #[inline(always)]
 fn estrin<const N: usize>(coefficients: &[f64; N], argument: f64) -> f64 {
     let mut terms = *coefficients;
@@ -440,9 +264,10 @@ fn estrin<const N: usize>(coefficients: &[f64; N], argument: f64) -> f64 {
     terms[0]
 }
 
-/// `Q(t)` for `t ≥ 0` (or `+∞`, giving 0; NaN propagates) from the table.
+/// `Q(t) = e^{t²/2}·Φ(−t) = R(t)/√(2π)` for `t ≥ 0`, with `R` Mills' ratio, from the table. `+∞`
+/// gives 0, and NaN propagates.
 #[inline]
-pub(super) fn scaled_tail(t: f64) -> f64 {
+fn scaled_tail(t: f64) -> f64 {
     if t < TABLE_REACH {
         let index = (t * PIECE_SCALE) as usize;
         let offset = t - (index as f64 + 0.5) * PIECE_WIDTH;
@@ -462,46 +287,12 @@ pub(super) fn scaled_tail(t: f64) -> f64 {
     }
 }
 
-/// `N(t) = E[(E − t)₊]/φ(t) = 1 − t·R(t)` for `t ≥ 0` (or `+∞`, giving 0; NaN propagates) from its own table, so the
-/// cancellation of `1 − t·R` is never formed. The pieces mirror `Q`'s. Past `t = 8`, `N = s·K_N(s)` with `s = r²`,
-/// `r = 1/t`, and `K_N` of degree 13 in `s` with `K_N(0) = 1`.
-#[inline]
-pub(super) fn positive_part_ratio(t: f64) -> f64 {
-    if t < TABLE_REACH {
-        let index = (t * PIECE_SCALE) as usize;
-        let offset = t - (index as f64 + 0.5) * PIECE_WIDTH;
-        RATIO_PIECE_CONSTANTS[index]
-            + (RATIO_PIECE_LOWS[index] + offset * estrin(&RATIO_PIECE_SLOPES[index], offset))
-    } else if t.is_finite() {
-        let reciprocal = 1.0 / t;
-        let square = reciprocal * reciprocal;
-        let mut sum = RATIO_TAIL[RATIO_TAIL_DEGREE];
-        for &coefficient in RATIO_TAIL[1..RATIO_TAIL_DEGREE].iter().rev() {
-            sum = sum * square + coefficient;
-        }
-        square * (RATIO_TAIL[0] + (square * sum + RATIO_TAIL_LOW))
-    } else if t.is_nan() {
-        t
-    } else {
-        0.0
-    }
-}
-
-/// The scaled normal tail `Q(t) = e^{t²/2}·Φ(−t) = R(t)/√(2π)` for `t ≥ 0`, where `R` is Mills' ratio. It is 0 at
-/// `+∞`, NaN in gives NaN out, and a negative argument (outside the table's domain) gives NaN.
-///
-/// No libm call. Its relative error is at most [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] of the computed value,
-/// proven in this module's tests.
-#[inline]
-pub fn normal_scaled_tail(t: f64) -> f64 {
-    if t >= 0.0 { scaled_tail(t) } else { f64::NAN }
-}
-
 /// `(Φ(x), φ(x))` for the standard normal, from one exponential.
 ///
-/// `φ` is bitwise [`normal_pdf`](super::normal_pdf)`(x)`, and symmetric in `±x`. `Φ` is within
-/// [`NORMAL_CDF_RELATIVE_ERROR`] of its computed value, plus [`NORMAL_CDF_UNDERFLOW_FLOOR`], and `φ` within
-/// [`normal_pdf_bounded`](super::normal_pdf_bounded)'s bound. `±∞` give `(0, 0)` and `(1, 0)`, and NaN propagates.
+/// `φ` is bitwise [`normal_pdf`](super::normal_pdf)`(x)`, within
+/// [`normal_pdf_bounded`](super::normal_pdf_bounded)'s bound. `Φ` is within
+/// [`NORMAL_CDF_RELATIVE_ERROR`] of its computed value, plus [`NORMAL_CDF_UNDERFLOW_FLOOR`].
+/// `±∞` give `(0, 0)` and `(1, 0)`, and NaN propagates.
 #[inline]
 pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     let parts = normal_density_parts(x);
@@ -518,7 +309,7 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     }
     let lower = parts.exponential * scaled_tail(magnitude);
     if parts.head == 0.0 || parts.head.is_nan() {
-        // φ underflowed, x is ±∞, or x is NaN: the correction has nothing to correct, and ±∞ would feed it ∞ − ∞.
+        // φ underflowed, or x is ±∞ or NaN: nothing to correct, and ±∞ would feed ∞ − ∞.
         return (if x < 0.0 { lower } else { 1.0 - lower }, density);
     }
     let residual = square_residual(x, parts.rounded_square);
@@ -711,13 +502,20 @@ mod tests {
     use super::test_support::BoundedDoubleDouble;
     use super::*;
     use crate::double_double::DoubleDouble;
-    use crate::probability::{normal_left_tail_ratios, normal_pdf, normal_pdf_bounded};
+    use crate::probability::{normal_pdf, normal_pdf_bounded};
     use crate::roundoff::{UNIT_ROUNDOFF, inflated};
 
     type Word = BoundedDoubleDouble;
 
     /// The smallest positive subnormal.
     const ETA: f64 = f64::from_bits(1);
+
+    /// A bound on the relative error of [`scaled_tail`] at every `t ≥ 0`, relative to the COMPUTED value:
+    /// `|Q̂ − Q(t)| ≤ SCALED_TAIL_RELATIVE_ERROR·Q̂`. It is derived:
+    /// `scaled_tail_constant_covers_its_proof_and_is_within_twice_of_it` recomputes each piece's certified approximation
+    /// error plus its a priori evaluation rounding, and the same for the reciprocal tail, and asserts that this constant
+    /// covers the worst and is within twice of it.
+    const SCALED_TAIL_RELATIVE_ERROR: f64 = 4.0e-16;
 
     /// Taylor order of the certified models. Past it, the remainders are below `1e-30` of `Q` on every piece.
     const MODEL_ORDER: usize = 30;
@@ -736,58 +534,6 @@ mod tests {
 
     /// Terms of the asymptotic series kept: its first omitted term at `t = 64` is below `1e-35` of either kernel.
     const ASYMPTOTIC_TERMS: usize = 15;
-
-    /// Which table a proof reads: `Q = R/√(2π)`, or `N = 1 − t·R`.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Target {
-        ScaledTail,
-        PositivePartRatio,
-    }
-
-    impl Target {
-        fn constants(self) -> &'static [f64; PIECE_COUNT] {
-            match self {
-                Target::ScaledTail => &PIECE_CONSTANTS,
-                Target::PositivePartRatio => &RATIO_PIECE_CONSTANTS,
-            }
-        }
-
-        fn slopes(self) -> &'static [[f64; PIECE_DEGREE]; PIECE_COUNT] {
-            match self {
-                Target::ScaledTail => &PIECE_SLOPES,
-                Target::PositivePartRatio => &RATIO_PIECE_SLOPES,
-            }
-        }
-
-        fn lows(self) -> &'static [f64; PIECE_COUNT] {
-            match self {
-                Target::ScaledTail => &PIECE_LOWS,
-                Target::PositivePartRatio => &RATIO_PIECE_LOWS,
-            }
-        }
-
-        fn tail(self) -> &'static [f64] {
-            match self {
-                Target::ScaledTail => &TAIL,
-                Target::PositivePartRatio => &RATIO_TAIL,
-            }
-        }
-
-        fn tail_low(self) -> f64 {
-            match self {
-                Target::ScaledTail => TAIL_LOW,
-                Target::PositivePartRatio => RATIO_TAIL_LOW,
-            }
-        }
-
-        /// The stored reciprocal form is `F(t) = Σ_j κ_j·t^{−(2j + power)}`: `Q = r·K(r²)`, `N = r²·K_N(r²)`.
-        fn power(self) -> usize {
-            match self {
-                Target::ScaledTail => 1,
-                Target::PositivePartRatio => 2,
-            }
-        }
-    }
 
     fn exact(value: f64) -> Word {
         Word::exact(value)
@@ -972,68 +718,6 @@ mod tests {
         origin.min(geometric)
     }
 
-    /// `b_k = N^{(k)}(c)/k! = (−1)ᵏ M_{k+1}(c)/k!`, `k ≤ order`: `N = M_1` and `M_k′ = −M_{k+1}`.
-    fn positive_part_ratio_taylor(center: f64, order: usize) -> Vec<Word> {
-        let moments = moments(center, order + 1);
-        let mut factorial = exact(1.0);
-        (0..=order)
-            .map(|degree| {
-                if degree > 0 {
-                    factorial = factorial.mul_f64(degree as f64);
-                }
-                let coefficient = quotient(moments[degree + 1], factorial);
-                if degree % 2 == 1 { coefficient.negated() } else { coefficient }
-            })
-            .collect()
-    }
-
-    /// A bound on `Σ_{k>order} |b_k|·h^k` for `N` about `c ≥ 0`, the smaller of two majorants:
-    /// - `M_{k+1}(c) ≤ M_{k+1}(0)` and Wendel's inequality, so past `k = order + 1` the terms fall by at least
-    ///   `h·√(order + 3)/(order + 2)`;
-    /// - `M_{k+1}(c) ≤ (k + 1)!/c^{k+2}`, so `|b_k|·h^k ≤ (k + 1)ρᵏ/c` with `ρ = h/c`, and
-    ///   `Σ_{k≥n} (k + 1)ρᵏ ≤ (n + 1)ρⁿ/(1 − ρ)²`.
-    fn positive_part_ratio_taylor_remainder(center: f64, order: usize, reach: f64) -> f64 {
-        const HALF_PI_ROOT_UPPER: f64 = 1.253_314_137_315_501;
-        let next = order + 1;
-        let index = next + 1;
-        // M_index(0) = (index − 1)!!·(√(π/2) if index is even, else 1).
-        let mut moment = if index % 2 == 0 { HALF_PI_ROOT_UPPER } else { 1.0 };
-        let mut factor = index as f64 - 1.0;
-        while factor > 0.0 {
-            moment *= factor;
-            factor -= 2.0;
-        }
-        let mut term = moment;
-        for degree in 1..=next {
-            term = term * reach / degree as f64;
-        }
-        let decay = reach * ((next + 2) as f64).sqrt() / (next + 1) as f64;
-        let origin = inflated(term / (1.0 - decay), 3 * next + 4);
-        if center <= reach {
-            return origin;
-        }
-        let ratio = reach / center;
-        let geometric = inflated(
-            (next + 1) as f64 * ratio.powi(next as i32) / (center * (1.0 - ratio) * (1.0 - ratio)),
-            next + 8,
-        );
-        origin.min(geometric)
-    }
-
-    fn taylor(target: Target, center: f64, order: usize) -> Vec<Word> {
-        match target {
-            Target::ScaledTail => scaled_tail_taylor(center, order),
-            Target::PositivePartRatio => positive_part_ratio_taylor(center, order),
-        }
-    }
-
-    fn taylor_remainder(target: Target, center: f64, order: usize, reach: f64) -> f64 {
-        match target {
-            Target::ScaledTail => scaled_tail_taylor_remainder(center, order, reach),
-            Target::PositivePartRatio => positive_part_ratio_taylor_remainder(center, order, reach),
-        }
-    }
-
     /// `sup_{v ∈ [lower, upper]} |Σ_k coefficients[k]·vᵏ|`, rigorously. Each of `cells` equal cells contributes the
     /// polynomial's bounded double-double value at its midpoint, plus its half-width times a bound on `|p′|` over the
     /// interval. `lower`, `upper` and `cells` are dyadic, so every midpoint is exact.
@@ -1149,7 +833,6 @@ mod tests {
     /// - **Minimum.** `Q` decreases (`Q′ = tQ − 1/√(2π) < 0`, since `t·R(t) < 1`), so its minimum on the piece is at
     ///   `c + h`, bounded below from the model.
     fn piece_proof(
-        target: Target,
         index: usize,
         constant: f64,
         slopes: &[f64; PIECE_DEGREE],
@@ -1158,8 +841,8 @@ mod tests {
         let u = UNIT_ROUNDOFF;
         let center = (index as f64 + 0.5) * PIECE_WIDTH;
         let reach = 0.5 * PIECE_WIDTH;
-        let taylor = taylor(target, center, MODEL_ORDER);
-        let remainder = taylor_remainder(target, center, MODEL_ORDER, reach);
+        let taylor = scaled_tail_taylor(center, MODEL_ORDER);
+        let remainder = scaled_tail_taylor_remainder(center, MODEL_ORDER, reach);
         let mut difference: Vec<Word> = taylor.iter().map(|coefficient| coefficient.negated()).collect();
         difference[0] = difference[0].add(exact(constant)).add(exact(low));
         for (degree, &slope) in slopes.iter().enumerate() {
@@ -1199,32 +882,29 @@ mod tests {
     ///   - `r = fl(1/t)` and `s = fl(r²)` put `s` within `3u` of `1/t²`, which `K`'s slope carries.
     ///   - The Horner sum comes from [`horner_rounding`], then the product with `s`, the sums with `TAIL_LOW` and
     ///     `TAIL[0]`, and the product with `r`, which also carries `r`'s own `u`.
-    fn tail_proof(target: Target) -> f64 {
+    fn tail_proof() -> f64 {
         let u = UNIT_ROUNDOFF;
         let scale = inverse_root_two_pi();
-        let stored_tail = target.tail();
-        let degree_of_tail = stored_tail.len() - 1;
-        let power = target.power();
-        let mut kappa: Vec<Word> = stored_tail.iter().map(|&coefficient| exact(coefficient)).collect();
-        kappa[0] = kappa[0].add(exact(target.tail_low()));
+        let mut kappa: Vec<Word> = TAIL.iter().map(|&coefficient| exact(coefficient)).collect();
+        kappa[0] = kappa[0].add(exact(TAIL_LOW));
         let mut worst = 0.0_f64;
         for interval in 0..TAIL_INTERVALS {
             let center = TABLE_REACH + interval as f64 + 0.5;
             let reach = 0.5;
-            let model = taylor(target, center, MODEL_ORDER);
-            let model_remainder = taylor_remainder(target, center, MODEL_ORDER, reach);
+            let model = scaled_tail_taylor(center, MODEL_ORDER);
+            let model_remainder = scaled_tail_taylor_remainder(center, MODEL_ORDER, reach);
             let inverse = quotient(exact(1.0), exact(center));
             // inverse_powers[m] = c^{−m}.
-            let highest = 2 * degree_of_tail + power + MODEL_ORDER;
+            let highest = 2 * TAIL_DEGREE + 1 + MODEL_ORDER;
             let mut inverse_powers = vec![exact(1.0)];
             for exponent in 1..=highest {
                 let next = inverse_powers[exponent - 1].mul(inverse);
                 inverse_powers.push(next);
             }
-            // (c + v)^{−m} = c^{−m} Σ_k C(m + k − 1, k)(−v/c)ᵏ with m = 2j + power.
+            // (c + v)^{−m} = c^{−m} Σ_k C(m + k − 1, k)(−v/c)ᵏ with m = 2j + 1.
             let mut stored = vec![exact(0.0); MODEL_ORDER + 1];
             for (index, &coefficient) in kappa.iter().enumerate() {
-                let exponent = 2 * index + power;
+                let exponent = 2 * index + 1;
                 let mut binomial = exact(1.0);
                 for (degree, slot) in stored.iter_mut().enumerate() {
                     if degree > 0 {
@@ -1236,16 +916,16 @@ mod tests {
             }
             let ratio = reach / center;
             let order = MODEL_ORDER as f64;
-            let largest_exponent = (2 * degree_of_tail + power) as f64;
+            let largest_exponent = (2 * TAIL_DEGREE + 1) as f64;
             let decay = (largest_exponent + order + 1.0) / (order + 2.0) * ratio;
             let mut stored_remainder = 0.0;
-            for (index, &coefficient) in stored_tail.iter().enumerate() {
-                let exponent = 2 * index + power;
+            for (index, &coefficient) in TAIL.iter().enumerate() {
+                let exponent = 2 * index + 1;
                 let mut binomial = 1.0_f64;
                 for degree in 1..=MODEL_ORDER + 1 {
                     binomial = binomial * (exponent + degree - 1) as f64 / degree as f64;
                 }
-                stored_remainder += (coefficient.abs() + target.tail_low().abs())
+                stored_remainder += (coefficient.abs() + TAIL_LOW.abs())
                     * binomial
                     * ratio.powi(MODEL_ORDER as i32 + 1)
                     / center.powi(exponent as i32);
@@ -1262,82 +942,50 @@ mod tests {
             let minimum = below(at_end) - model_remainder;
             worst = worst.max(inflated(approximation, 2) / minimum);
         }
-        // [64, ∞) in s = 1/t²: the enveloping asymptotic series of the kernel, K = t·Q or K_N = t²·N.
-        // - K(s) = Σ_m (−1)ᵐ(2m − 1)!!·sᵐ/√(2π), with K ≥ 1/((1 + s)√(2π)) from Mills' R(t) > t/(t² + 1).
-        // - K_N(s) = Σ_n (−1)ⁿ(2n + 1)!!·sⁿ, with K_N ≥ 1/(1 + 3s) from the continued fraction's third convergent
-        //   R(t) < (t² + 2)/(t³ + 3t).
-        // Either remainder is at most its first omitted term.
+        // [64, ∞) in s = 1/t²: the enveloping asymptotic series K(s) = Σ_m (−1)ᵐ(2m − 1)!!·sᵐ/√(2π).
         let top = 1.0 / (ASYMPTOTIC_REACH * ASYMPTOTIC_REACH);
         let mut series = Vec::with_capacity(ASYMPTOTIC_TERMS);
         let mut double_factorial = exact(1.0);
         for term in 0..ASYMPTOTIC_TERMS {
-            let factor = match target {
-                Target::ScaledTail => 2 * term as i64 - 1,
-                Target::PositivePartRatio => 2 * term as i64 + 1,
-            };
-            if factor > 1 {
-                double_factorial = double_factorial.mul_f64(factor as f64);
+            if term > 1 {
+                double_factorial = double_factorial.mul_f64((2 * term - 1) as f64);
             }
-            let coefficient = match target {
-                Target::ScaledTail => double_factorial.mul(scale),
-                Target::PositivePartRatio => double_factorial,
-            };
+            let coefficient = double_factorial.mul(scale);
             series.push(if term % 2 == 1 { coefficient.negated() } else { coefficient });
         }
-        let next_factor = match target {
-            Target::ScaledTail => 2 * ASYMPTOTIC_TERMS - 1,
-            Target::PositivePartRatio => 2 * ASYMPTOTIC_TERMS + 1,
-        };
-        let omitted_coefficient = match target {
-            Target::ScaledTail => double_factorial.mul_f64(next_factor as f64).mul(scale),
-            Target::PositivePartRatio => double_factorial.mul_f64(next_factor as f64),
-        };
+        let omitted_coefficient = double_factorial.mul_f64((2 * ASYMPTOTIC_TERMS - 1) as f64).mul(scale);
         let mut difference: Vec<Word> = series.iter().map(|coefficient| coefficient.negated()).collect();
         for (index, &coefficient) in kappa.iter().enumerate() {
             difference[index] = difference[index].add(coefficient);
         }
         let first_omitted =
             inflated(above(omitted_coefficient) * top.powi(ASYMPTOTIC_TERMS as i32), ASYMPTOTIC_TERMS + 2);
-        let kernel_floor = |s: f64| match target {
-            Target::ScaledTail => below(scale) / (1.0 + s),
-            Target::PositivePartRatio => 1.0 / inflated(1.0 + 3.0 * s, 1),
-        };
+        let kernel_floor = |s: f64| below(scale) / (1.0 + s);
         let asymptotic = inflated(polynomial_sup(&difference, 0.0, top, TAIL_CELLS) + first_omitted, 1);
         worst = worst.max(inflated(asymptotic / kernel_floor(top), 2));
         // Rounding, over all of s ∈ [0, 1/64]. r = fl(1/t) and s = fl(r²) put s within 3u of 1/t², which the kernel's
-        // slope carries. Q = r·K then adds r's u and the product's; N = s·K_N adds s's own 3u and the product's.
+        // slope carries. Q = r·K then adds r's u and the product's.
         let square_top = inflated(1.0 / (TABLE_REACH * TABLE_REACH), 3);
-        let (sum_magnitude, sum_error) = horner_rounding(&stored_tail[1..], square_top);
+        let (sum_magnitude, sum_error) = horner_rounding(&TAIL[1..], square_top);
         let product = square_top * (sum_magnitude + sum_error);
         let product_error = square_top * sum_error + u * product;
-        let inner = target.tail_low().abs() + product;
+        let inner = TAIL_LOW.abs() + product;
         let inner_error = product_error + u * (inner + product_error);
-        let total = stored_tail[0].abs() + inner + inner_error;
-        let argument_error = slope_bound(&stored_tail[1..], square_top) * 3.01 * u * square_top;
+        let total = TAIL[0].abs() + inner + inner_error;
+        let argument_error = slope_bound(&TAIL[1..], square_top) * 3.01 * u * square_top;
         let kernel_relative = (inner_error + u * total + argument_error) / kernel_floor(square_top);
-        let outer = match target {
-            Target::ScaledTail => 2.01 * u,
-            Target::PositivePartRatio => 4.02 * u,
-        };
-        let rounding = inflated(kernel_relative + outer, 8);
+        let rounding = inflated(kernel_relative + 2.01 * u, 8);
         inflated(worst + rounding + worst * rounding, 2)
     }
 
-    /// The proven relative error of `target`'s table over the pieces `from..PIECE_COUNT` and the reciprocal tail.
-    fn table_proof(target: Target, from: usize) -> f64 {
+    /// The proven relative error of the table over the pieces `from..PIECE_COUNT` and the reciprocal tail.
+    fn table_proof(from: usize) -> f64 {
         let pieces = (from..PIECE_COUNT)
             .map(|index| {
-                piece_proof(
-                    target,
-                    index,
-                    target.constants()[index],
-                    &target.slopes()[index],
-                    target.lows()[index],
-                )
-                .relative()
+                piece_proof(index, PIECE_CONSTANTS[index], &PIECE_SLOPES[index], PIECE_LOWS[index]).relative()
             })
             .fold(0.0, f64::max);
-        pieces.max(tail_proof(target))
+        pieces.max(tail_proof())
     }
 
     /// Bounds on `Φ(−0.75) = φ(0.75)·R(0.75)`: `φ` from `normal_pdf_bounded`, `R = M_0(0.75)` from the certified moments
@@ -1429,27 +1077,17 @@ mod tests {
 
     #[test]
     fn scaled_tail_constant_covers_its_proof_and_is_within_twice_of_it() {
-        let proven = relative_to_computed(table_proof(Target::ScaledTail, 0));
+        let proven = relative_to_computed(table_proof(0));
         assert!(
-            proven <= NORMAL_SCALED_TAIL_RELATIVE_ERROR && NORMAL_SCALED_TAIL_RELATIVE_ERROR <= 2.0 * proven,
-            "the proof gives {proven:e} ({:.3}u); the published constant is {NORMAL_SCALED_TAIL_RELATIVE_ERROR:e}",
-            proven / UNIT_ROUNDOFF
-        );
-    }
-
-    #[test]
-    fn positive_part_ratio_constant_covers_its_proof_and_is_within_twice_of_it() {
-        let proven = relative_to_computed(table_proof(Target::PositivePartRatio, 0));
-        assert!(
-            proven <= POSITIVE_PART_RATIO_RELATIVE_ERROR && POSITIVE_PART_RATIO_RELATIVE_ERROR <= 2.0 * proven,
-            "the proof gives {proven:e} ({:.3}u); the published constant is {POSITIVE_PART_RATIO_RELATIVE_ERROR:e}",
+            proven <= SCALED_TAIL_RELATIVE_ERROR && SCALED_TAIL_RELATIVE_ERROR <= 2.0 * proven,
+            "the proof gives {proven:e} ({:.3}u); the published constant is {SCALED_TAIL_RELATIVE_ERROR:e}",
             proven / UNIT_ROUNDOFF
         );
     }
 
     #[test]
     fn normal_cdf_constant_covers_its_proof_and_is_within_twice_of_it() {
-        let scaled_tail = table_proof(Target::ScaledTail, 1);
+        let scaled_tail = table_proof(1);
         let proven = relative_to_computed(normal_cdf_proof(scaled_tail));
         assert!(
             proven <= NORMAL_CDF_RELATIVE_ERROR && NORMAL_CDF_RELATIVE_ERROR <= 2.0 * proven,
@@ -1466,38 +1104,33 @@ mod tests {
         let (cdf, density) = normal_cdf_and_pdf(f64::NAN);
         assert!(cdf.is_nan() && density.is_nan());
         assert_eq!(normal_cdf_and_pdf(0.0).0, 0.5);
-        assert_eq!(normal_scaled_tail(f64::INFINITY), 0.0);
-        assert!(normal_scaled_tail(f64::NAN).is_nan() && normal_scaled_tail(-1.0).is_nan());
+        assert_eq!(scaled_tail(f64::INFINITY), 0.0);
+        assert!(scaled_tail(f64::NAN).is_nan());
     }
 
     #[test]
-    fn tables_agree_with_the_certified_moments() {
-        // The oracle is the proof's own certified moments, R = M_0 and N = M_1: the positive series below t = 4 and the
-        // enclosed continued fraction beyond, independent of the tables. Every table value must lie within its
-        // published constant of that enclosure, on 7,601 points of t ∈ [0, 38]; Φ is checked on both signs of x.
+    fn the_table_agrees_with_the_certified_moments() {
+        // The oracle is the proof's own certified moment R = M_0: the positive series below t = 4 and the enclosed
+        // continued fraction beyond, independent of the table. Every table value must lie within its constant of that
+        // enclosure, on 7,601 points of t ∈ [0, 38]; Φ is checked on both signs of x.
         let scale = inverse_root_two_pi();
         for step in 0..=7_600_u32 {
             let magnitude = 38.0 * f64::from(step) / 7_600.0;
-            let certified = moments(magnitude, 1);
-            let tail_reference = certified[0].mul(scale);
-            let ratio_reference = certified[1];
-            for (value, reference, constant) in [
-                (scaled_tail(magnitude), tail_reference, NORMAL_SCALED_TAIL_RELATIVE_ERROR),
-                (positive_part_ratio(magnitude), ratio_reference, POSITIVE_PART_RATIO_RELATIVE_ERROR),
-            ] {
-                let error = ((reference.value.high - value) + reference.value.low).abs();
-                assert!(
-                    error <= constant * value + reference.rounding,
-                    "table at t = {magnitude}: {value} against the certified {} ± {:e}",
-                    reference.value.high,
-                    reference.rounding
-                );
-            }
+            let certified = moments(magnitude, 1)[0];
+            let reference = certified.mul(scale);
+            let value = scaled_tail(magnitude);
+            let error = ((reference.value.high - value) + reference.value.low).abs();
+            assert!(
+                error <= SCALED_TAIL_RELATIVE_ERROR * value + reference.rounding,
+                "table at t = {magnitude}: {value} against the certified {} ± {:e}",
+                reference.value.high,
+                reference.rounding
+            );
             let (density, density_rounding) = normal_pdf_bounded(magnitude);
-            let lower = density * certified[0].value.high;
+            let lower = density * certified.value.high;
             let lower_rounding = inflated(
-                density_rounding * above(certified[0])
-                    + density * (certified[0].value.low.abs() + certified[0].rounding)
+                density_rounding * above(certified)
+                    + density * (certified.value.low.abs() + certified.rounding)
                     + UNIT_ROUNDOFF * lower,
                 4,
             ) + ETA;
@@ -1510,29 +1143,6 @@ mod tests {
                 assert!(
                     error <= NORMAL_CDF_RELATIVE_ERROR * cdf + NORMAL_CDF_UNDERFLOW_FLOOR + reference_rounding,
                     "Φ({x}) = {cdf} against the certified {reference} ± {reference_rounding:e}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn normal_left_tail_ratios_read_the_tables_within_their_constants() {
-        // The owner's entry reads Q and N from the tables. Its bounds must cover the certified moments, and stay within
-        // a few rounding units of the values, so the owner certifies what the tables prove.
-        for step in 0..=4_000_u32 {
-            let magnitude = 40.0 * f64::from(step) / 4_000.0;
-            let ratios = normal_left_tail_ratios(-magnitude, 0.0).expect("the left tail");
-            let certified = moments(magnitude, 1);
-            for (name, value, rounding, reference) in [
-                ("R", ratios.cdf_over_density, ratios.cdf_over_density_rounding, certified[0]),
-                ("N", ratios.positive_part_over_density, ratios.positive_part_over_density_rounding, certified[1]),
-            ] {
-                let error = ((reference.value.high - value) + reference.value.low).abs();
-                assert!(
-                    error <= rounding + reference.rounding && rounding <= 16.0 * UNIT_ROUNDOFF * value + 2.0 * ETA,
-                    "{name}(t = {magnitude}) = {value} ± {rounding:e} against the certified {} ± {:e}",
-                    reference.value.high,
-                    reference.rounding
                 );
             }
         }

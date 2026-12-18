@@ -1268,29 +1268,13 @@ impl From<gam_terms::inference::formula_dsl::FormulaDslError> for WorkflowError 
     }
 }
 
-/// Typed lift from term-builder errors. `TermBuilderError::ColumnNotFound`
-/// preserves the structured fields (name, role, available, similar,
-/// tsv_hint) through to the FFI boundary so `gam-pyffi` can raise a
-/// `gamfit.errors.ColumnNotFoundError` with attributes set from the payload —
-/// not from re-parsed prose. Every other variant is kept whole, so its
+/// An error about a column or a cell is lifted as the data error it is, so Python can raise
+/// `gamfit.errors.ColumnNotFoundError` with its fields. Every other is kept whole, so its
 /// [`ErrorCategory`] survives to the front ends.
 impl From<gam_terms::term_builder::TermBuilderError> for WorkflowError {
     fn from(err: gam_terms::term_builder::TermBuilderError) -> Self {
-        use gam_terms::term_builder::TermBuilderError;
         match err {
-            TermBuilderError::ColumnNotFound {
-                name,
-                role,
-                available,
-                similar,
-                tsv_hint,
-            } => Self::ColumnNotFound {
-                name,
-                role,
-                available,
-                similar,
-                tsv_hint,
-            },
+            gam_terms::term_builder::TermBuilderError::Data(source) => source.into(),
             source => Self::TermBuilder { source },
         }
     }

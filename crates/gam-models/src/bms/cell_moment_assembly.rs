@@ -1,15 +1,8 @@
 use super::exact_eval_cache::*;
 
 use super::family::*;
-use super::flex_index::{FlexIndex, ScoreLaw};
-use super::flex_row::TERMS;
-use super::flex_row_program::{
-    BmsFlexCalibrationProgramNode, BmsFlexIndexProgram, BmsFlexRowProgram,
-};
 
 use super::gradient_paths::*;
-
-use super::hessian_paths::*;
 
 use super::row_kernel::*;
 
@@ -17,33 +10,12 @@ use super::*;
 
 use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
-    AnchorGridOwned, AnchorTaylor, CalibrationUnit, anchor_taylor_in_slot, smaller_tail_log_target,
-    solve_anchor, solve_anchor_in_slot, solve_log_tail_root,
+    AnchorGridOwned, AnchorTaylor, anchor_taylor_in_slot, solve_anchor, solve_anchor_in_slot,
 };
 
-/// Bounded same-β reuse store for the BMS per-row cell-moment exact-cache.
-///
-/// The exact-cache (`BernoulliMarginalSlopeExactEvalCache`) — per-row solved
-/// intercept contexts plus the batched per-row cell-moment partition/moments
-/// — is a *pure* function of the family/data identity and the current coefficient
-/// state (`block_states` betas + etas).
-/// The outer BFGS issues a `Value` eval immediately followed by a
-/// `ValueAndGradient` eval at the SAME ρ (hence the same converged β̂), and the
-/// line search re-probes ρ values that map back to an already-evaluated β̂; each
-/// such revisit reconstructs a fresh Hessian workspace which rebuilds this
-/// exact-cache from scratch (`build_exact_eval_cache` →
-/// `Arc::new`). Together with the joint-Hessian build this O(n·cells) rebuild is
-/// the bulk of biobank-fit wall-clock.
-///
-/// It is a module-level `OnceLock<Mutex<..>>` with FIFO capacity 2, here keyed by a
-/// content fingerprint over EXACTLY the build inputs. Reuse is gated on exact
-/// byte-equality of that fingerprint, so a hit returns an `Arc` to a cache that
-/// is bit-identical to a fresh rebuild — identical row contexts, cell moments,
-/// gradient, Hessian, and LAML cost. A miss builds, stores (evicting the older
-/// of the two retained entries), and returns. Memory is bounded to the last two
-/// distinct β̂ exact-caches (each O(n·cells); at biobank scale ≈ a few hundred
-/// MB, well within the box's headroom, and the FIFO-2 cap is the same bound the
-/// assembled-operator cache uses one layer up).
+/// The exact caches of the last points that were evaluated, by a fingerprint of what they are
+/// built from. The solver, its Jeffreys prior and the ψ terms read one point many times, and the
+/// outer search comes back to the last mode.
 pub(super) struct SharedExactCacheStore {
     /// `(fingerprint, exact-cache)` for at most the last two distinct β̂ builds.
     entries: Vec<(u64, Arc<BernoulliMarginalSlopeExactEvalCache>)>,
@@ -90,6 +62,14 @@ fn exact_cache_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedExac
         Some(member) => &member.exact_caches,
         None => shared_exact_cache_store(),
     }
+}
+
+/// An ordinary row's primaries, marginal index and slope, as the variables of a jet.
+fn rigid_variables<S: gam_math::jet_scalar::JetScalar<2>>(
+    marginal: BernoulliMarginalLinkMap,
+    slope: f64,
+) -> [S; 2] {
+    [S::variable(marginal.eta, 0), S::variable(slope, 1)]
 }
 
 impl BernoulliMarginalSlopeFamily {
@@ -183,218 +163,58 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    /// Closed-form row-primary negative-log-likelihood, gradient, and Hessian
-    /// for the **rigid** empirical-grid Bernoulli kernel, in primary
-    /// coordinates `(m = marginal_eta, g = slope)`.
+    /// The intercept `a(q, s·g)` of an ordinary row on a finite law as a jet at the primaries `p`,
+    /// marginal index and slope, lifted from the anchor's Taylor table.
     ///
-    /// The intercept `a(m, g)` is the root
-    /// [`Self::empirical_rigid_intercept_for_row`] returns; its derivatives follow
-    /// in closed form from the grid calibration
-    /// `F(a, m, g) = Σ_k π_k Φ(a + s·g·x_k) − μ(m) = 0`:
-    ///
-    /// ```text
-    ///   D    = F_a = Σ_k π_k φ(η_k)            η_k = a + s·g·x_k
-    ///   F_g        = Σ_k π_k φ(η_k)·(s·x_k)
-    ///   F_aa       = Σ_k π_k (−η_k) φ(η_k)
-    ///   F_ag       = Σ_k π_k (−η_k) φ(η_k)·(s·x_k)
-    ///   F_gg       = Σ_k π_k (−η_k) φ(η_k)·(s·x_k)²
-    ///   a_m  = μ'(m)/D                a_g  = −F_g/D
-    ///   a_mm = (μ''(m) − F_aa·a_m²)/D
-    ///   a_mg = −(F_ag·a_m + F_aa·a_m·a_g)/D
-    ///   a_gg = −(F_gg + 2·F_ag·a_g + F_aa·a_g²)/D
-    /// ```
-    ///
-    /// The marginal target enters only through the link derivatives
-    /// `μ'(m)` and `μ''(m)`, so this stays correct
-    /// for any marginal link, not just probit. The observed index is
-    /// `η = a + s·g·z`, hence `η_m = a_m`, `η_g = a_g + s·z`, and the
-    /// second-order observed derivatives equal the intercept's (`s·g·z` is
-    /// linear in `g`). The negative-log-likelihood chain reuses the **same**
-    /// signed-probit scalar kernel as the standard-normal rigid path
-    /// ([`signed_probit_neglog_derivatives_up_to_fourth`]) so the two latent
-    /// measures stay numerically consistent on shared terms:
-    /// `ℓ_u = u1·η_u`, `ℓ_uv = u2·η_u·η_v + u1·η_uv`, with `u1 = s·k1`,
-    /// `u2 = k2`.
-    pub(super) fn empirical_rigid_primary_grad_hess_closed_form(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<(f64, [f64; 2], [[f64; 2]; 2]), String> {
-        // #932 (doc §11, §14.3): value/gradient/Hessian are read off the SAME
-        // single-source row jet every channel uses, with the grid intercept
-        // a(m, g) lifted directly in the packed `Order2<2>` algebra (no hand
-        // intercept-derivative formulas, no dense extra-variable tower).
-        let jet = self.empirical_rigid_row_nll_jet::<gam_math::jet_scalar::Order2<2>>(
-            row,
-            marginal,
-            slope,
-            nodes,
-            measure_weights,
-        )?;
-        Ok(jet.into_channels())
-    }
-
-    /// Closed-form uncontracted **third**-derivative tensor of the rigid
-    /// empirical-grid row negative log-likelihood, in primary coordinates
-    /// `(m = marginal_eta, g = slope)`.
-    ///
-    /// Continues the implicit-function-theorem program of
-    /// [`Self::empirical_rigid_primary_grad_hess_closed_form`] one order higher.
-    /// Writing the grid calibration as `G(a, g) = μ(m)` with
-    /// `G_{p,r} = Σ_k π_k Φ^{(p+r)}(η_k)·(s·x_k)^r` and `η_k = a + s·g·x_k`,
-    /// the higher intercept derivatives follow by repeatedly applying the total
-    /// operators `Dm(G_{p,r}) = G_{p+1,r}·a_m` and
-    /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` to the order-`n−1` identity and
-    /// solving for the top term `D·a_{(i,j)}` (`D = G_a`). The needed CDF
-    /// derivatives are `Φ' = φ`, `Φ'' = −η·φ`, `Φ''' = (η²−1)·φ`. The marginal
-    /// link enters only as `μ', μ'', μ'''`, so this is
-    /// correct for any marginal link. The negative-log-likelihood chain reuses
-    /// the standard-normal signed-probit scalar kernel (`u1=s·k1`, `u2=k2`,
-    /// `u3=s·k3`).
-    pub(super) fn empirical_rigid_third_full_closed_form(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<[[[f64; 2]; 2]; 2], String> {
-        // #932 (doc §11, §14.3): the uncontracted third tensor is the `.t3`
-        // channel of the SAME single-source row jet, evaluated at `Tower3<2>`.
-        // No fourth tensor is built for a consumer that never reads it.
-        let jet = self.empirical_rigid_row_nll_jet::<gam_math::jet_tower::Tower3<2>>(
-            row,
-            marginal,
-            slope,
-            nodes,
-            measure_weights,
-        )?;
-        Ok(jet.t3)
-    }
-
-    /// Closed-form uncontracted **fourth**-derivative tensor of the rigid
-    /// empirical-grid row negative log-likelihood, in primary coordinates
-    /// `(m = marginal_eta, g = slope)`.
-    ///
-    /// Same implicit-function-theorem program as
-    /// [`Self::empirical_rigid_third_full_closed_form`], one order higher.
-    /// Intercept derivatives `a_{(i,j)}` (i m's, j g's, i+j≤4) come from
-    /// differentiating the order-`n−1` identity of `G(a, g) = μ(m)` via the
-    /// total operators `Dm(G_{p,r}) = G_{p+1,r}·a_m` and
-    /// `Dg(G_{p,r}) = G_{p+1,r}·a_g + G_{p,r+1}` and isolating `D·a_{(i,j)}`.
-    /// Needed CDF derivatives: `Φ'=φ`, `Φ''=−ηφ`, `Φ'''=(η²−1)φ`,
-    /// `Φ''''=(3η−η³)φ`. The marginal link enters only as `μ'..μ''''`.
-    /// The ℓ-chain uses the shared signed-probit kernel
-    /// (`u1=s·k1, u2=k2, u3=s·k3, u4=k4`).
-    pub(super) fn empirical_rigid_fourth_full_closed_form(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<[[[[f64; 2]; 2]; 2]; 2], String> {
-        // #932 (doc §11, §14.3): the uncontracted fourth tensor is the `.t4`
-        // channel of the SAME single-source row jet at the packed `Tower4<2>`.
-        // The former hand intercept-fourth chain (including the #833
-        // `g_aa·a_ggg` term whose omission shifted the m/g block ~1.8%) is now
-        // generated mechanically by the anchor-table lift — that whole genus cannot
-        // recur because there is no separate channel to drop.
-        let jet = self.empirical_rigid_row_nll_jet::<gam_math::jet_tower::Tower4<2>>(
-            row,
-            marginal,
-            slope,
-            nodes,
-            measure_weights,
-        )?;
-        Ok(jet.t4)
-    }
-
-    /// Row negative-log-likelihood jet of the rigid empirical-grid kernel in the
-    /// primaries `(m = marginal η, g = slope)`, evaluated in any [`JetScalar`]
-    /// `S` (#932 — doc §11 "generic implicit-lift operator", §14.3 "BMS
-    /// empirical rigid"). The grid intercept `a(q, s·g)` solving the anchoring
-    /// equation `Σ_k π_k Φ(a + s·g·x_k) = Φ(q)` is lifted DIRECTLY in `S` from
-    /// the anchor's Taylor table ([`AnchorTaylor`]) — no dense extra-variable
-    /// tower and no hand-written intercept-derivative formulas — then the
-    /// observed signed-probit NLL is composed on top. Reading `(value, g, H)`
-    /// off `Order2<2>` serves `primary_grad_hess`; reading `.t3` / `.t4` off
-    /// `Tower4<2>` serves `third_full` / `fourth_full`.
-    ///
-    /// The row's Taylor table comes back beside the lift, so a caller that
-    /// needs the intercept's fifth order reads it from the same solve.
+    /// The anchoring equation `Σ_k π_k Φ(a + s·g·x_k) = Φ(q)` is solved and differentiated on its
+    /// smaller tail in log space, in units of the law's density. No probability is formed, so the
+    /// table stays finite where every node's density underflows, and the lift keeps the exact
+    /// gradient (gam#2978).
     fn empirical_rigid_intercept_jet<S: gam_math::jet_scalar::JetScalar<2>>(
         &self,
         row: usize,
         marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<(S, AnchorTaylor), String> {
-        let observed_slope = S::variable(slope, 1).scale(self.probit_frailty_scale());
-        self.empirical_rigid_intercept_lift_and_table(
-            row,
-            marginal,
-            &S::variable(marginal.eta, 0),
-            &observed_slope,
-            nodes,
-            measure_weights,
-        )
+        p: &[S; 2],
+        grid: &EmpiricalZGrid,
+    ) -> Result<S, String> {
+        let observed_slope = p[1].scale(self.probit_frailty_scale());
+        let observed_slope_value = gam_math::jet_scalar::JetField::value(&observed_slope);
+        let taylor = match self
+            .intercept_warm_starts
+            .as_ref()
+            .and_then(|cache| cache.anchor_law.as_ref())
+        {
+            Some(law) => anchor_taylor_in_slot(
+                marginal.q,
+                observed_slope_value,
+                law.row_context(row, &grid.nodes)?,
+                row,
+                0,
+            )?,
+            None => {
+                let grid = AnchorGridOwned::new(grid.nodes.clone(), grid.weights.clone());
+                AnchorTaylor::solve(marginal.q, observed_slope_value, grid.view())?
+            }
+        };
+        let q_jet = p[0]
+            .compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
+        Ok(taylor.lift(&q_jet, &observed_slope.with_value(0.0)))
     }
 
+    /// The negative log-likelihood of an ordinary row on a finite law as a jet at the primaries
+    /// `p`: the signed probit kernel at `η = a(q, s·g) + s·g·z` (gam#932).
     fn empirical_rigid_row_nll_jet<S: gam_math::jet_scalar::JetScalar<2>>(
         &self,
         row: usize,
         marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
+        p: &[S; 2],
+        grid: &EmpiricalZGrid,
     ) -> Result<S, String> {
-        let observed_slope = S::variable(slope, 1).scale(self.probit_frailty_scale());
-        self.empirical_rigid_row_nll_lift(
-            row,
-            marginal,
-            &S::variable(marginal.eta, 0),
-            &observed_slope,
-            nodes,
-            measure_weights,
-        )
-    }
-
-    /// The empirical-grid rigid row NLL at the anchored intercept, from the
-    /// marginal-index jet `m` and the OBSERVED slope jet `s·g`. The kernel reads
-    /// the frailty scale only through the observed slope, so a caller whose
-    /// observed-slope jet also carries a frailty-scale seed receives the exact
-    /// σ derivatives of the finite-law objective (gam#3059).
-    fn empirical_rigid_row_nll_lift<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        m_jet: &S,
-        observed_slope: &S,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<S, String> {
-        let a_jet = self.empirical_rigid_intercept_lift(
-            row,
-            marginal,
-            m_jet,
-            observed_slope,
-            nodes,
-            measure_weights,
-        )?;
-
-        // Observed signed-probit NLL: η = a(m, g) + s·g·z, r = (2y−1)·η,
-        // ℓ = −w·logΦ(r), through the SAME signed-probit scalar kernel the
-        // standard-normal path uses.
-        let z = self.z[row];
-        let eta = a_jet.add(&observed_slope.scale(z));
-        let sign = 2.0 * self.y[row] - 1.0;
-        let signed = eta.scale(sign);
-        let m_signed = gam_math::nested_dual::JetField::value(&signed);
+        let a_jet = self.empirical_rigid_intercept_jet(row, marginal, p, grid)?;
+        let observed_slope = p[1].scale(self.probit_frailty_scale());
+        let eta = a_jet.add(&observed_slope.scale(self.z[row]));
+        let signed = eta.scale(2.0 * self.y[row] - 1.0);
+        let m_signed = gam_math::jet_scalar::JetField::value(&signed);
         if !(m_signed.is_finite() || m_signed == f64::INFINITY) {
             return Err(format!(
                 "empirical rigid jet: non-finite signed margin {m_signed} at row {row}"
@@ -409,362 +229,29 @@ impl BernoulliMarginalSlopeFamily {
         Ok(signed.compose_unary(stack))
     }
 
-    /// The anchored intercept `a(q, s·g)` of the empirical-grid rigid kernel
-    /// lifted into `S`, from the marginal-index jet `m_jet` and the OBSERVED
-    /// slope jet `observed_slope = s·g`.
-    ///
-    /// The anchoring equation `Σ_k π_k Φ(a + (s·g)·x_k) = Φ(q)` is the latent
-    /// anchor's equation with `α = a` (the weights sum to one), so the row's
-    /// Taylor table at the root — solved and differentiated on the smaller
-    /// tail in log space and normalized by the grid density — composes with
-    /// the index jet `q(m)` and the observed-slope increment directly. No
-    /// probability is formed: at a tail index whose every node density
-    /// underflows, the table stays finite and the lift keeps the exact
-    /// gradient (gam#2978).
-    fn empirical_rigid_intercept_lift<S: gam_math::jet_scalar::JetScalar<2>>(
+    /// The negative log-likelihood of an ordinary row at the primaries `p`, its marginal index and
+    /// its slope, on its own latent law. Every order of the row's derivatives is read off this one
+    /// expression.
+    pub(super) fn rigid_row_jet<S: gam_math::jet_scalar::JetScalar<2>>(
         &self,
         row: usize,
         marginal: BernoulliMarginalLinkMap,
-        m_jet: &S,
-        observed_slope: &S,
-        nodes: &[f64],
-        measure_weights: &[f64],
+        p: &[S; 2],
     ) -> Result<S, String> {
-        Ok(self
-            .empirical_rigid_intercept_lift_and_table(
-                row,
+        match self.training_row_grid(row)? {
+            None => rigid_standard_normal_row_nll_generic(
+                p,
                 marginal,
-                m_jet,
-                observed_slope,
-                nodes,
-                measure_weights,
-            )?
-            .0)
+                self.z[row],
+                self.y[row],
+                self.weights[row],
+                self.probit_frailty_scale(),
+            ),
+            Some(grid) => self.empirical_rigid_row_nll_jet(row, marginal, p, &grid),
+        }
     }
 
-    /// [`Self::empirical_rigid_intercept_lift`] together with the row's anchor
-    /// Taylor table the lift composed.
-    fn empirical_rigid_intercept_lift_and_table<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        m_jet: &S,
-        observed_slope: &S,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<(S, AnchorTaylor), String> {
-        let observed_slope_value = gam_math::nested_dual::JetField::value(observed_slope);
-        let taylor = match self
-            .intercept_warm_starts
-            .as_ref()
-            .and_then(|cache| cache.anchor_law.as_ref())
-        {
-            Some(law) => anchor_taylor_in_slot(
-                marginal.q,
-                observed_slope_value,
-                law.row_context(row, nodes)?,
-                row,
-                0,
-            )?,
-            None => {
-                let grid = AnchorGridOwned::new(nodes.to_vec(), measure_weights.to_vec());
-                AnchorTaylor::solve(marginal.q, observed_slope_value, grid.view())?
-            }
-        };
-        let q_jet = m_jet.compose_unary([marginal.q, marginal.q1, marginal.q2, marginal.q3, marginal.q4]);
-        Ok((taylor.lift(&q_jet, &observed_slope.with_value(0.0)), taylor))
-    }
-}
-
-impl BernoulliMarginalSlopeFamily {
-
-    /// Analytic fifth-order implicit differentiation, read from the anchor's
-    /// Taylor table. The probit marginal index is `q = m` exactly
-    /// ([`bernoulli_marginal_link_map`]), so the anchored intercept
-    /// `a(m, g) = α(m, s·g)` has fifth partials
-    /// `∂_m^{5−k} ∂_g^k a = s^k·∂_q^{5−k} ∂_b^k α`, which the table holds in
-    /// density-normalized units. A row whose every node density underflows
-    /// (|q| ≳ 37.5) therefore keeps an exact fifth order. The row NLL's fifth
-    /// derivative is its composition through the intercept's order-four jet
-    /// plus the single term that reads the intercept's fifth order,
-    /// `ℓ′·∂⁵a`; no linear-probability Jacobian `Σ w φ(η)` is formed
-    /// (gam#3639).
-    pub(super) fn empirical_rigid_row_fifth_full(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        nodes: &[f64],
-        measure_weights: &[f64],
-    ) -> Result<[[[[[f64; 2]; 2]; 2]; 2]; 2], String> {
-        if self.weights[row] == 0.0 {
-            return Ok([[[[[0.0; 2]; 2]; 2]; 2]; 2]);
-        }
-        // The probit marginal map is the identity `q = η` by construction
-        // (`bernoulli_marginal_link_map`, the one producer of this type, which
-        // writes `q = η`, `q1 = 1` and `q2..q4 = 0` literally), so the table's
-        // `q` axis is the marginal primary itself. Every fifth partial below is
-        // read off the anchor's table in that axis, so a map that is not the
-        // identity would return a wrong derivative rather than a wrong-looking
-        // one. The invariant is therefore refused in every build: a
-        // release-inert check would let exactly the state it names through the
-        // one build that ships.
-        if !(marginal.q == marginal.eta
-            && marginal.q1 == 1.0
-            && marginal.q2 == 0.0
-            && marginal.q3 == 0.0
-            && marginal.q4 == 0.0)
-        {
-            return Err(format!(
-                "empirical fifth derivative at row {row}: the probit marginal map must be the \
-                 identity `q = η` with unit first jet and zero higher jets \
-                 (`bernoulli_marginal_link_map`), got q={}, η={}, q1={}, q2={}, q3={}, q4={}",
-                marginal.q, marginal.eta, marginal.q1, marginal.q2, marginal.q3, marginal.q4
-            ));
-        }
-        let (a, taylor) = self.empirical_rigid_intercept_jet::<gam_math::jet_tower::Tower4<2>>(
-            row,
-            marginal,
-            slope,
-            nodes,
-            measure_weights,
-        )?;
-        let s = self.probit_frailty_scale();
-        // ∂⁵a with k slope axes among the five: s^k·∂_q^{5−k} ∂_b^k α.
-        let intercept_fifth: [f64; 6] =
-            std::array::from_fn(|k| s.powi(k as i32) * taylor.partial(5 - k, k));
-        let sign = 2.0 * self.y[row] - 1.0;
-        let margin = sign * (a.v + s * slope * self.z[row]);
-        let mut stack = signed_probit_neglog_unary_stack_fifth(margin, self.weights[row]);
-        if !stack.iter().all(|x| x.is_finite()) {
-            return Err(format!(
-                "empirical fifth derivative has non-finite likelihood stack at row {row}"
-            ));
-        }
-        for order in [1, 3, 5] {
-            stack[order] *= sign;
-        }
-        let mut fifth = implicit_intercept_fifth_composition(&a, s * self.z[row], stack);
-        for i in 0..2 {
-            for j in 0..2 {
-                for k in 0..2 {
-                    for l in 0..2 {
-                        for m in 0..2 {
-                            let slope_axes = i + j + k + l + m;
-                            fifth[i][j][k][l][m] += stack[1] * intercept_fifth[slope_axes];
-                        }
-                    }
-                }
-            }
-        }
-        if !fifth.iter().flatten().flatten().flatten().flatten().all(|x| x.is_finite()) {
-            return Err(format!(
-                "empirical fifth derivative is non-finite at row {row}"
-            ));
-        }
-        Ok(fifth)
-    }
-
-    fn compile_empirical_bms_index_program(
-        &self,
-        primary: &PrimarySlices,
-        intercept: f64,
-        slope: f64,
-        z: f64,
-    ) -> Result<BmsFlexIndexProgram, String> {
-        let mut score_values = vec![0.0; primary.h.as_ref().map_or(0, |range| range.len())];
-        if primary.h.is_some() {
-            let runtime = self.score_warp.as_ref().ok_or_else(|| {
-                "empirical BMS score-warp primary range without runtime".to_string()
-            })?;
-            runtime.for_each_basis_polynomial_at::<TERMS>(z, |basis, span| {
-                [score_values[basis]] = span.derivatives(z);
-                Ok(())
-            })?;
-        }
-        let mut link_stacks = vec![[0.0; 5]; primary.w.as_ref().map_or(0, |range| range.len())];
-        if primary.w.is_some() {
-            let runtime = self.link_dev.as_ref().ok_or_else(|| {
-                "empirical BMS link-deviation primary range without runtime".to_string()
-            })?;
-            let u = intercept + slope * z;
-            runtime.for_each_basis_polynomial_at::<TERMS>(u, |basis, span| {
-                link_stacks[basis] = span.derivatives(u);
-                Ok(())
-            })?;
-        }
-        Ok(BmsFlexIndexProgram {
-            z,
-            score_values,
-            link_stacks,
-        })
-    }
-
-    /// Compile the scalar base-point data for the canonical empirical-latent
-    /// row expression. `intercept_seed` is in the raw FLEX coordinate, where
-    /// the observed probit index is `scale * (a + b*z + deviations)`. Rigid
-    /// callers convert their scaled intercept by dividing by
-    /// `scale`, making rigid exactly the zero-deviation specialization.
-    pub(super) fn compile_empirical_bms_row_program(
-        &self,
-        row: usize,
-        primary: &PrimarySlices,
-        q: f64,
-        slope: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        intercept_seed: f64,
-        grid: &EmpiricalZGrid,
-    ) -> Result<BmsFlexRowProgram, String> {
-        if primary.total < 2 || primary.q >= primary.total || primary.slope >= primary.total {
-            return Err("empirical BMS row plan has an invalid primary layout".to_string());
-        }
-        match (primary.h.as_ref(), beta_h) {
-            (Some(range), Some(beta)) if range.len() == beta.len() => {}
-            (None, None) => {}
-            (Some(range), Some(beta)) => {
-                return Err(format!(
-                    "empirical BMS score coefficients {} != primary range {}",
-                    beta.len(),
-                    range.len()
-                ));
-            }
-            _ => {
-                return Err("empirical BMS score primary/beta presence mismatch".to_string());
-            }
-        }
-        match (primary.w.as_ref(), beta_w) {
-            (Some(range), Some(beta)) if range.len() == beta.len() => {}
-            (None, None) => {}
-            (Some(range), Some(beta)) => {
-                return Err(format!(
-                    "empirical BMS link coefficients {} != primary range {}",
-                    beta.len(),
-                    range.len()
-                ));
-            }
-            _ => {
-                return Err("empirical BMS link primary/beta presence mismatch".to_string());
-            }
-        }
-        if !intercept_seed.is_finite() {
-            return Err(format!(
-                "empirical BMS row plan has non-finite intercept seed at row {row}"
-            ));
-        }
-
-        // The derivative lift requires a genuine scalar root: the one the row
-        // solve returns, a function of β to rounding whatever the seed
-        // (gam#3333), solved on the smaller tail in log units. From the row
-        // solve's own root it resolves in one evaluation. The primal Jacobian
-        // is frozen there; derivative channels below come only from the
-        // canonical jet expression.
-        let marginal = self.marginal_link_map(q)?;
-        let flex = self.flex_index(beta_h, beta_w)?;
-        let survival_side = marginal.q >= 0.0;
-        let log_target = smaller_tail_log_target(marginal.q);
-        let (intercept_root, _) = solve_log_tail_root(
-            intercept_seed,
-            survival_side,
-            |a| {
-                flex.tail(a, slope, ScoreLaw::Finite(grid), survival_side)?
-                    .log_residual(survival_side, log_target)
-            },
-            "empirical BMS intercept",
-            || format!("row {row}, q={}, b={slope}", marginal.q),
-        )?;
-        // The constraint is written in the unit `N = Φ(−|q|)` (gam#3639): the
-        // same equation divided by a constant, so the root and every implicit
-        // derivative are unchanged, while `F_a = P′/N` and each node's stack
-        // stay of order `|q|` where `P′` and `φ(η)` themselves underflow.
-        let unit = CalibrationUnit::new(marginal.q);
-        let f_a = flex
-            .tail(intercept_root, slope, ScoreLaw::Finite(grid), survival_side)?
-            .density_in_unit(unit.log_unit());
-        if !(f_a.is_finite() && f_a > 0.0) {
-            return Err(format!(
-                "empirical BMS calibration has invalid F_a/N={f_a} at row {row}"
-            ));
-        }
-
-        let mut calibration = Vec::with_capacity(grid.nodes.len());
-        for (node, weight) in grid.pairs() {
-            let index =
-                self.compile_empirical_bms_index_program(primary, intercept_root, slope, node)?;
-            let cdf_stack = unit.cdf_stack(flex.at(intercept_root, slope, node)[0]);
-            calibration.push(BmsFlexCalibrationProgramNode {
-                index,
-                weight,
-                cdf_stack,
-            });
-        }
-
-        let observed =
-            self.compile_empirical_bms_index_program(primary, intercept_root, slope, self.z[row])?;
-        let observed_sign = 2.0 * self.y[row] - 1.0;
-        let signed = observed_sign * flex.at(intercept_root, slope, self.z[row])[0];
-        let observed_neglog_stack = unary_derivatives_neglog_phi(signed, self.weights[row]);
-        if !observed_neglog_stack[0].is_finite() {
-            return Err(format!(
-                "empirical BMS row plan has non-finite log Phi at row {row}"
-            ));
-        }
-        Ok(BmsFlexRowProgram {
-            primary: primary.clone(),
-            intercept_root,
-            inv_f_a: 1.0 / f_a,
-            scale: self.probit_frailty_scale(),
-            mu_stack: unit.marginal_stack(),
-            calibration,
-            observed,
-            observed_sign,
-            observed_neglog_stack,
-        })
-    }
-
-    /// Rigid empirical-latent specialization of the canonical BMS row plan.
-    /// The rigid scalar root is stored in the scaled probit-index
-    /// coordinate; dividing by `scale` maps it into the raw intercept coordinate
-    /// used by the shared FLEX expression.
-    pub(super) fn compile_empirical_rigid_bms_row_program(
-        &self,
-        row: usize,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        grid: &EmpiricalZGrid,
-    ) -> Result<BmsFlexRowProgram, String> {
-        let scale = self.probit_frailty_scale();
-        if !(scale.is_finite() && scale > 0.0) {
-            return Err(format!(
-                "empirical rigid BMS row plan has invalid scale {scale}"
-            ));
-        }
-        let scaled_intercept = self.empirical_rigid_intercept_for_row(
-            row,
-            marginal,
-            slope,
-            &grid.nodes,
-            &grid.weights,
-        )?;
-        let primary = PrimarySlices {
-            q: 0,
-            slope: 1,
-            h: None,
-            w: None,
-            total: 2,
-        };
-        self.compile_empirical_bms_row_program(
-            row,
-            &primary,
-            marginal.eta,
-            slope,
-            None,
-            None,
-            scaled_intercept / scale,
-            grid,
-        )
-    }
-
+    /// The value, gradient and Hessian of an ordinary row in its marginal index and its slope.
     pub(super) fn rigid_row_kernel_eval(
         &self,
         row: usize,
@@ -780,35 +267,13 @@ impl BernoulliMarginalSlopeFamily {
                 self.weights[row],
                 self.probit_frailty_scale(),
             ),
-            Some(grid) => self.empirical_rigid_primary_grad_hess_closed_form(
-                row,
-                marginal,
-                slope,
-                &grid.nodes,
-                &grid.weights,
-            ),
+            Some(grid) => {
+                let p: [gam_math::jet_scalar::Order2<2>; 2] = rigid_variables(marginal, slope);
+                Ok(self.empirical_rigid_row_nll_jet(row, marginal, &p, &grid)?.into_channels())
+            }
         }
     }
 
-    /// Content fingerprint of every input that determines the per-row
-    /// cell-moment exact-cache, for same-β reuse via [`shared_exact_cache_store`].
-    ///
-    /// The exact-cache is `cache(family/data, β-state, want_primary_hessians)`.
-    /// Reuse is gated on exact equality of this
-    /// fingerprint, so a hit means a bit-identical cache. The canonicalization
-    /// reuses the shared [`Fnv1a`] hasher (`mix_f64` maps `-0.0 → +0.0` so
-    /// numerically equal coefficients hash equal; `mix_opt_beta` is unused here
-    /// because we hash every block's β and η directly).
-    ///
-    /// Family/data identity is the content [`Self::mix_data_and_law`] folds: the
-    /// `y`/`z`/`weights` values, the probit-frailty SD, the base link and the
-    /// latent law's own nodes and weights. The β-state is pinned by hashing, for every block, the full β
-    /// coefficient vector AND the linear-predictor η (the moments consume η, and
-    /// the flex deviation bases consume the score-warp / link-deviation β slices;
-    /// hashing all blocks' β and η covers both without per-block special-casing).
-    /// `want_primary_hessians` is in the key because the build optionally
-    /// materializes `row_primary_hessians`, which a consumer expecting it must
-    /// observe.
     /// Mixes the content of everything a row kernel reads besides the β-state:
     /// the `y`/`z`/`weights` values, the probit-frailty SD, the base link, and
     /// the latent law itself — an empirical law's nodes and weights, and a local
@@ -882,92 +347,53 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
-    fn shared_exact_cache_fingerprint(
-        &self,
-        block_states: &[ParameterBlockState],
-        want_primary_hessians: bool,
-    ) -> u64 {
+    /// A fingerprint of all that the exact cache at `block_states` is built from: the data and the
+    /// latent law, the deviations' bases, and every block's coefficients and predictor.
+    fn exact_cache_fingerprint(&self, block_states: &[ParameterBlockState]) -> u64 {
         let mut hash = Fnv1a::new();
-        // Domain separator for the exact-cache fingerprint stream.
         hash.mix_byte(0xe0);
         self.mix_data_and_law(&mut hash);
-        // Deviation-runtime presence flags; their coefficients are in the
-        // β-state below.
-        hash.mix_byte(0xe2);
-        hash.mix_byte(u8::from(self.score_warp.is_some()));
-        hash.mix_byte(u8::from(self.link_dev.is_some()));
-        // β-state: every block's β coefficients and linear predictor η.
-        hash.mix_byte(0xe3);
-        for b in (block_states.len() as u64).to_le_bytes() {
-            hash.mix_byte(b);
+        for deviation in [&self.score_warp, &self.link_dev] {
+            hash.mix_byte(0xe2);
+            if let Some(runtime) = deviation {
+                hash.mix_f64s(runtime.breakpoints().iter());
+                for powers in runtime.power_tables() {
+                    hash.mix_f64s(powers.iter());
+                }
+            }
         }
         for state in block_states {
-            for b in (state.beta.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for &v in state.beta.iter() {
-                hash.mix_f64(v);
-            }
-            for b in (state.eta.len() as u64).to_le_bytes() {
-                hash.mix_byte(b);
-            }
-            for &v in state.eta.iter() {
-                hash.mix_f64(v);
-            }
+            hash.mix_byte(0xe3);
+            hash.mix_f64s(state.beta.iter());
+            hash.mix_f64s(state.eta.iter());
         }
-        // Whether the build materializes `row_primary_hessians`.
-        hash.mix_byte(0xe5);
-        hash.mix_byte(u8::from(want_primary_hessians));
         hash.finish_nonzero()
     }
 
-    /// Build the per-row cell-moment exact-cache for the current β-state, or
-    /// reuse a bit-identical one already built at the same β (same ρ → same
-    /// converged β̂ across the BFGS `Value`/`ValueAndGradient` pair, or a
-    /// line-search ρ that maps back to a seen β̂).
-    ///
-    /// On a fingerprint hit the stored `Arc<...>` is returned directly; on a
-    /// miss the full cache is built (optionally materializing
-    /// `row_primary_hessians`), stored in the FIFO-2 [`shared_exact_cache_store`],
-    /// and returned. Because reuse is gated on exact byte-equality of every
-    /// build input (see [`Self::shared_exact_cache_fingerprint`]), a hit is
-    /// bit-identical to a fresh build, so the downstream gradient, Hessian, and
-    /// LAML cost are unchanged. The lazily built `surface_*` tables fill each row once, so
-    /// sharing one `Arc` across the paired evals is safe and yields the same values.
-    pub(super) fn build_or_reuse_shared_exact_cache(
+    /// The exact cache at `block_states`, with the rows' primary Hessians where the memory budget
+    /// holds them. It is built once for each of the last points: every later reader gets the same
+    /// one, with the row tensors that earlier readers filled in.
+    pub(super) fn exact_eval_cache(
         &self,
         block_states: &[ParameterBlockState],
-        want_primary_hessians: bool,
     ) -> Result<Arc<BernoulliMarginalSlopeExactEvalCache>, String> {
-        let fingerprint = self.shared_exact_cache_fingerprint(block_states, want_primary_hessians);
-        if let Some(cache) = exact_cache_store(self)
-            .lock()
-            .map_err(|e| format!("BMS exact-cache store mutex poisoned on read: {e}"))?
-            .get(fingerprint)
-        {
+        let store = || {
+            exact_cache_store(self)
+                .lock()
+                .map_err(|error| format!("BMS exact cache store: {error}"))
+        };
+        let fingerprint = self.exact_cache_fingerprint(block_states);
+        if let Some(cache) = store()?.get(fingerprint) {
             return Ok(cache);
         }
         let mut cache = self.build_exact_eval_cache(block_states)?;
-        if want_primary_hessians {
-            cache.row_primary_hessians =
-                self.build_row_primary_hessian_cache(block_states, &cache)?;
-        }
+        cache.row_primary_hessians = self.build_row_primary_hessian_cache(block_states, &cache)?;
         let cache = Arc::new(cache);
-        exact_cache_store(self)
-            .lock()
-            .map_err(|e| format!("BMS exact-cache store mutex poisoned on write: {e}"))?
-            .insert(fingerprint, Arc::clone(&cache));
+        store()?.insert(fingerprint, Arc::clone(&cache));
         Ok(cache)
     }
 
-    /// Per-row uncontracted third-derivative tensor in the rigid path.
-    ///
-    /// The standard-normal latent measure uses the analytic
-    /// `rigid_standard_normal_third_full`; empirical-grid rows use the closed-form
-    /// implicit-function-theorem tensor `empirical_rigid_third_full_closed_form`.
-    /// Both yield the four distinct symmetric components `T_mmm, T_mmg, T_mgg,
-    /// T_ggg`; the `rank`-many ψ-axis directions are folded in later by a cheap
-    /// `contract_third_full` bilinear per call.
+    /// The third derivatives of an ordinary row.
     pub(super) fn rigid_row_third_full(
         &self,
         row: usize,
@@ -983,25 +409,14 @@ impl BernoulliMarginalSlopeFamily {
                 self.weights[row],
                 self.probit_frailty_scale(),
             ),
-            Some(grid) => self.empirical_rigid_third_full_closed_form(
-                row,
-                marginal,
-                slope,
-                &grid.nodes,
-                &grid.weights,
-            ),
+            Some(grid) => {
+                let p: [gam_math::jet_tower::Tower3<2>; 2] = rigid_variables(marginal, slope);
+                Ok(self.empirical_rigid_row_nll_jet(row, marginal, &p, &grid)?.t3)
+            }
         }
     }
 
-    /// Per-row uncontracted fourth-derivative tensor in the rigid path.
-    ///
-    /// The standard-normal latent measure drops out of
-    /// `rigid_standard_normal_fourth_full` (five axis-invariant primary-space
-    /// components). Empirical-grid rows use the closed-form implicit-function-
-    /// theorem tensor `empirical_rigid_fourth_full_closed_form`, yielding the
-    /// five distinct symmetric components `T_mmmm, T_mmmg, T_mmgg, T_mggg,
-    /// T_gggg`. The (u, v) ψ-axis directions are folded in afterwards via the
-    /// cheap `contract_fourth_full` bilinear — one tensor build per row.
+    /// The fourth derivatives of an ordinary row.
     pub(super) fn rigid_row_fourth_full(
         &self,
         row: usize,
@@ -1017,13 +432,10 @@ impl BernoulliMarginalSlopeFamily {
                 self.weights[row],
                 self.probit_frailty_scale(),
             ),
-            Some(grid) => self.empirical_rigid_fourth_full_closed_form(
-                row,
-                marginal,
-                slope,
-                &grid.nodes,
-                &grid.weights,
-            ),
+            Some(grid) => {
+                let p: [gam_math::jet_tower::Tower4<2>; 2] = rigid_variables(marginal, slope);
+                Ok(self.empirical_rigid_row_nll_jet(row, marginal, &p, &grid)?.t4)
+            }
         }
     }
 
@@ -1051,7 +463,7 @@ impl BernoulliMarginalSlopeFamily {
             });
         }
         let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
         sum_row_log_likelihoods(n, early_exit_threshold, |row| {
             let intercept = self
                 .solve_row_intercept_base(
@@ -1062,106 +474,63 @@ impl BernoulliMarginalSlopeFamily {
                     beta_w,
                 )?
                 .0;
-            let [eta, ..] = index.at(intercept, slope[row], self.z[row]);
+            let [eta, ..] = deviations.at_slope(slope[row]).at(intercept, self.z[row]);
             let (log_cdf, _) =
                 signed_probit_logcdf_and_mills_ratio((2.0 * self.y[row] - 1.0) * eta);
             Ok(self.weights[row] * log_cdf)
         })
     }
 
-    fn sigma_scale_derivatives(
-        &self,
-    ) -> Result<crate::survival::lognormal_kernel::ProbitFrailtyScaleJet, String> {
-        let sigma = self.gaussian_frailty_sd.ok_or_else(|| {
-            "bernoulli marginal-slope log-sigma auxiliary requested without GaussianShift sigma"
-                .to_string()
-        })?;
-        Ok(crate::survival::lognormal_kernel::ProbitFrailtyScaleJet::from_log_sigma(sigma.ln()))
-    }
-
-    /// Evaluate the row's rigid kernel on its own latent law with the slope
-    /// already lifted through a jet-valued frailty scale: the observed slope
-    /// `s·g` carries the frailty-scale seed, and both kernels read the scale only
-    /// through it. The standard-normal program runs at `probit_scale = 1`, which
-    /// prevents a second scale application inside the single row expression; an
-    /// empirical grid lifts its anchored intercept at the same observed slope
-    /// (gam#3059), so a learned σ is differentiated on the finite law the fit
-    /// anchors on.
-    fn row_neglog_canonical_scale_jet<S: gam_math::jet_scalar::JetScalar<2>>(
+    /// The ordinary row's value and its derivatives through the fourth, at its block states.
+    fn rigid_row_tower(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        primaries: &[S; 2],
-        scale: &S,
-    ) -> Result<S, String> {
+    ) -> Result<gam_math::jet_tower::Tower4<2>, String> {
         let marginal = self.marginal_link_map(block_states[0].eta[row])?;
-        let observed_slope = primaries[1].mul(scale);
-        match self.training_row_grid(row)? {
-            None => rigid_standard_normal_row_nll_generic(
-                &[primaries[0], observed_slope],
-                marginal,
-                self.z[row],
-                self.y[row],
-                self.weights[row],
-                1.0,
-            ),
-            Some(grid) => {
-                self.empirical_rigid_row_nll_lift(
-                    row,
-                    marginal,
-                    &primaries[0],
-                    &observed_slope,
-                    &grid.nodes,
-                    &grid.weights,
-                )
-            }
-        }
+        self.rigid_row_jet(row, marginal, &rigid_variables(marginal, block_states[1].eta[row]))
     }
 
+    /// The first derivative in the log frailty scale of the row's value, gradient and Hessian, or
+    /// with `second` the second. The slope is the second primary, so an index counts the
+    /// derivatives in it.
     pub(super) fn row_sigma_primary_terms(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
-        second_sigma: bool,
+        second: bool,
     ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-        let primaries = [block_states[0].eta[row], block_states[1].eta[row]];
-        let scale = self.sigma_scale_derivatives()?;
-        let terms = if second_sigma {
-            second_parameter_order2_terms(
-                primaries,
-                scale.s,
-                scale.ds,
-                scale.d2s,
-                |variables, parameter| {
-                    self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
-                },
-            )?
-        } else {
-            first_parameter_order2_terms(primaries, scale.s, scale.ds, |variables, parameter| {
-                self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
-            })?
-        };
-        Ok((terms.objective, terms.grad, terms.hess))
+        let along = LogFrailtyDerivative::new(self.gaussian_frailty_sd, second)?;
+        let g = block_states[1].eta[row];
+        let gam_math::jet_tower::Tower4 { v, g: d1, h: d2, t3: d3, t4: d4 } =
+            self.rigid_row_tower(row, block_states)?;
+        Ok((
+            along.of(0, v, g * d1[1], g * g * d2[1][1]),
+            Array1::from_shape_fn(2, |a| {
+                along.of(a, d1[a], g * d2[a][1], g * g * d3[a][1][1])
+            }),
+            Array2::from_shape_fn((2, 2), |(a, b)| {
+                along.of(a + b, d2[a][b], g * d3[a][b][1], g * g * d4[a][b][1][1])
+            }),
+        ))
     }
 
+    /// The first derivative in the log frailty scale of the row's Hessian, differentiated along
+    /// `direction`, which moves the slope that the scale multiplies too.
     pub(super) fn row_sigma_primary_directional_hessian(
         &self,
         row: usize,
         block_states: &[ParameterBlockState],
         direction: &[f64; 2],
     ) -> Result<Array2<f64>, String> {
-        let primaries = [block_states[0].eta[row], block_states[1].eta[row]];
-        let scale = self.sigma_scale_derivatives()?;
-        let terms = first_parameter_directional_order2_terms(
-            primaries,
-            direction,
-            scale.s,
-            scale.ds,
-            |variables, parameter| {
-                self.row_neglog_canonical_scale_jet(row, block_states, variables, parameter)
-            },
-        )?;
-        Ok(terms.hess)
+        let along = LogFrailtyDerivative::new(self.gaussian_frailty_sd, false)?;
+        let g = block_states[1].eta[row];
+        let jet = self.rigid_row_tower(row, block_states)?;
+        let moved = |by: &[f64; 2]| by[0] * direction[0] + by[1] * direction[1];
+        Ok(Array2::from_shape_fn((2, 2), |(a, b)| {
+            let (third, fourth) = (&jet.t3[a][b], &jet.t4[a][b][1]);
+            along.of(a + b, moved(third), direction[1] * third[1] + g * moved(fourth), 0.0)
+        }))
     }
 
     #[inline]
@@ -1343,14 +712,10 @@ impl BernoulliMarginalSlopeFamily {
         beta_w: Option<&Array1<f64>>,
         law: &super::moving_law_rule::MovingLawRowLaw,
     ) -> Result<(f64, f64), super::moving_law_rule::MovingLawError> {
-        use super::moving_law_rule::{MovingLawError, MovingLawRowLaw};
-        let law = match *law {
-            MovingLawRowLaw::Finite(ref grid) => ScoreLaw::Finite(grid),
-            MovingLawRowLaw::Gaussian { mean, sd } => ScoreLaw::Gaussian { mean, sd },
-        };
-        self.flex_index(beta_h, beta_w)
-            .and_then(|index| index.log_probabilities(a, slope, law))
-            .map_err(|reason| MovingLawError::AnchorProgram { reason })
+        self.flex_deviations(beta_h, beta_w)
+            .map_err(|reason| super::moving_law_rule::MovingLawError::AnchorProgram { reason })?
+            .at_slope(slope)
+            .log_probabilities(law, a, 1.0)
     }
 
     /// The anchoring residual `Σ_k w_k Φ(η_k) − μ` at intercept `a` under the
@@ -1367,11 +732,12 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<(f64, f64, f64, Vec<f64>), String> {
         let marginal = self.marginal_link_map(marginal_eta)?;
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(slope);
         let mut probabilities = Vec::with_capacity(grid.nodes.len());
         let mut mean = 0.0;
         for (node, weight) in grid.pairs() {
-            let probability = normal_cdf(index.at(a, slope, node)[0]);
+            let probability = normal_cdf(index.at(a, node)[0]);
             mean += weight * probability;
             probabilities.push(probability);
         }
@@ -1428,92 +794,26 @@ impl BernoulliMarginalSlopeFamily {
         }
         Ok(())
     }
-
-    /// Where a cold row's intercept solve starts: the rigid root, corrected along the
-    /// link's tangent there.
-    pub(super) fn row_intercept_closed_form_seed(
-        &self,
-        marginal: BernoulliMarginalLinkMap,
-        slope: f64,
-        index: &FlexIndex<'_>,
-    ) -> f64 {
-        let probit_scale = self.probit_frailty_scale();
-        let rigid = rigid_intercept_from_marginal(marginal.q, slope, probit_scale) / probit_scale;
-        let [value, first, _] = index.link(rigid);
-        // The affine inversion divides by `1 + w′`, which the deviation's structural
-        // monotonicity constraints keep positive. Where it is not positive, or the
-        // quotient is not representable, the rigid seed stands.
-        let link_slope = 1.0 + first;
-        if link_slope > 0.0 {
-            let offset = value - first * rigid;
-            let observed_slope = probit_scale * link_slope * slope;
-            let seed = (marginal.q * observed_slope.hypot(1.0) / probit_scale - offset) / link_slope;
-            if seed.is_finite() {
-                return seed;
-            }
-        }
-        rigid
-    }
 }
 
 #[cfg(test)]
 mod empirical_rigid_jet_oracle_tests {
-    //! #932 deployment for the BMS rigid **empirical-grid** Bernoulli kernel.
-    //!
-    //! The standard-normal latent measure carries a jet-tower oracle
-    //! (`gradient_paths::jet_tower_oracle`), but the empirical-grid latent
-    //! measure rides an ENTIRELY SEPARATE hand-written derivative tower:
-    //! `empirical_rigid_primary_grad_hess_closed_form` /
-    //! `empirical_rigid_third_full_closed_form` /
-    //! `empirical_rigid_fourth_full_closed_form`. Those functions hand-maintain
-    //! the implicit-function-theorem intercept-derivative recursion
-    //! `a_{(i,j)}(m, g)` (root of `Σ_k π_k Φ(a + s·g·x_k) = μ(m)`) through fourth
-    //! order, then a hand-summed Faà-di-Bruno ℓ-chain. That is exactly the
-    //! #736/#833 cross-block bug genus — the comment on `pgg`/`a_mggg` in
-    //! `empirical_rigid_fourth_full_closed_form` records #833, where one omitted
-    //! `g_aa·a_ggg` term left the marginal/slope fourth-order block ~1.8% short
-    //! of the finite-difference of the third-order form. NO oracle was guarding
-    //! that path; a re-introduction of #833 would land silently.
-    //!
-    //! This module adds the missing guard: an INDEPENDENT finite-difference
-    //! witness of value/gradient/Hessian/third/fourth that
-    //!
-    //!   * re-solves the calibration intercept root with its OWN self-contained
-    //!     Newton iteration (sharing no code with
-    //!     `latent_anchor::solve_anchor` / the production anchor table), and
-    //!   * builds the scalar row NLL `ℓ(m, g) = −w·logΦ(sign·(a(m,g) + s·g·z))`
-    //!     from `normal_logcdf`,
-    //!
-    //! then central-differences `ℓ(m, g)` in the two primaries to third and
-    //! fourth order and compares against the production closed-form tensors. A
-    //! sign flip or dropped term anywhere in the IFT/Faà-di-Bruno chain (the
-    //! #833 class) makes the production tensor disagree with the FD witness and
-    //! the test fails loudly. A companion test plants a #833-style omission and
-    //! asserts the witness catches it.
+    //! The ordinary row on a finite law against references that share no code with it: a
+    //! polynomial solution of the anchoring equation for every order through the fourth, high
+    //! precision values deep in the tail, and the differences of the row itself.
 
     use super::*;
 
-    /// Independent calibration-intercept root solve: the unique `a` with
-    /// `Σ_k π_k Φ(a + s·g·x_k) = μ`. Plain damped Newton from a bracketed seed;
-    /// shares no code with `latent_anchor::solve_anchor`.
-    // Witness-exact standard-normal primitives (`libm::erfc`, no piecewise
-    // rational approximation). The high-order FD witness divides by h⁴, so it
-    // amplifies any *smooth* approximation error in the CDF/logCDF by ~1/h⁴:
-    // production's `normal_logcdf`/`normal_cdf` carry an ~1e-11 oscillating
-    // approximation error on a scale near `h`, whose 4th finite difference is
-    // ~2% of the mmmg tensor (#932). Routing the witness through ulp-accurate
-    // `erfc` keeps it a genuinely INDEPENDENT, exact oracle of the analytic
-    // production tensor (which differentiates the true log Φ analytically).
+    // The witness's normal law, exact to a unit in the last place.
     fn wnorm_cdf(x: f64) -> f64 {
         0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
     }
     fn wnorm_pdf(x: f64) -> f64 {
         (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
     }
-    fn wnorm_logcdf(x: f64) -> f64 {
-        wnorm_cdf(x).ln()
-    }
 
+    /// The unique `a` with `Σ_k π_k Φ(a + s·g·x_k) = μ`, by Newton steps from zero. Shares no code
+    /// with `latent_anchor::solve_anchor`.
     fn witness_intercept(mu: f64, slope: f64, s: f64, nodes: &[f64], weights: &[f64]) -> f64 {
         let observed_slope = s * slope;
         let calib = |a: f64| -> (f64, f64) {
@@ -1542,86 +842,8 @@ mod empirical_rigid_jet_oracle_tests {
         a
     }
 
-    /// Independent scalar row NLL `ℓ(m, g)` at this row's own latent score `z`.
-    /// `m` is the marginal η; the marginal target `μ(m) = Φ(m)` drives the
-    /// calibration root.
-    fn witness_nll(
-        m: f64,
-        g: f64,
-        z: f64,
-        y: f64,
-        w: f64,
-        s: f64,
-        nodes: &[f64],
-        weights: &[f64],
-    ) -> f64 {
-        let mu = wnorm_cdf(m);
-        let a = witness_intercept(mu, g, s, nodes, weights);
-        let observed_eta = a + s * g * z;
-        let signed = (2.0 * y - 1.0) * observed_eta;
-        -w * wnorm_logcdf(signed)
-    }
-
-    /// 9-point central-difference partial of a 2-arg scalar to the requested
-    /// per-axis order in `(m, g)` (orders ≤ 4). Evaluates `f` on the tensor
-    /// stencil and forms the mixed derivative as the product of 1-D central
-    /// coefficients — a brute, calculus-free witness of the analytic tensor.
-    fn central_mixed(
-        f: &impl Fn(f64, f64) -> f64,
-        m0: f64,
-        g0: f64,
-        order_m: usize,
-        order_g: usize,
-        h: f64,
-    ) -> f64 {
-        // 1-D central-difference stencils, indexed by derivative order, listing
-        // (offset_in_h_units, coefficient). Standard O(h^2)-accurate forms.
-        fn stencil(order: usize) -> &'static [(i64, f64)] {
-            match order {
-                0 => &[(0, 1.0)],
-                1 => &[(-1, -0.5), (1, 0.5)],
-                2 => &[(-1, 1.0), (0, -2.0), (1, 1.0)],
-                3 => &[(-2, -0.5), (-1, 1.0), (1, -1.0), (2, 0.5)],
-                4 => &[(-2, 1.0), (-1, -4.0), (0, 6.0), (1, -4.0), (2, 1.0)],
-                _ => panic!("central_mixed supports orders 0..=4, got {order}"),
-            }
-        }
-        let sm = stencil(order_m);
-        let sg = stencil(order_g);
-        let mut acc = 0.0;
-        for &(im, cm) in sm {
-            for &(ig, cg) in sg {
-                acc += cm * cg * f(m0 + (im as f64) * h, g0 + (ig as f64) * h);
-            }
-        }
-        acc / h.powi((order_m + order_g) as i32)
-    }
-
-    /// Richardson-extrapolated mixed partial: combines the O(h²)-accurate
-    /// `central_mixed` at steps `h` and `h/2` to cancel the leading error term,
-    /// yielding an O(h⁴)-accurate witness. With `h⁴` accuracy the witness
-    /// resolves a single dropped IFT term (e.g. the ~1.8% #833 omission) well
-    /// inside a 1% tolerance, so the oracle has real discriminating power rather
-    /// than merely confirming the order of magnitude.
-    fn central_mixed_rich(
-        f: &impl Fn(f64, f64) -> f64,
-        m0: f64,
-        g0: f64,
-        order_m: usize,
-        order_g: usize,
-        h: f64,
-    ) -> f64 {
-        let coarse = central_mixed(f, m0, g0, order_m, order_g, h);
-        let fine = central_mixed(f, m0, g0, order_m, order_g, h * 0.5);
-        (4.0 * fine - coarse) / 3.0
-    }
-
-    /// Build a minimal empirical-grid `BernoulliMarginalSlopeFamily` whose row
-    /// kernel reads the supplied `(y, z, weights)` and a `GlobalEmpirical` grid.
-    /// The designs are inert `(n, 1)` placeholders — the rigid empirical
-    /// closed-form derivative functions take `(marginal, slope, nodes, weights)`
-    /// directly and never touch the designs — and `intercept_warm_starts` is
-    /// `None` (the documented unit-test fixture mode).
+    /// Rows on one finite law. The designs are placeholders: the rows are read at primaries that
+    /// the tests give.
     fn empirical_family(
         y: Vec<f64>,
         z: Vec<f64>,
@@ -1667,90 +889,83 @@ mod empirical_rigid_jet_oracle_tests {
         EmpiricalZGrid::new(nodes, weights, "empirical rigid jet oracle").expect("valid grid")
     }
 
-    /// gam#3059: the log-sigma derivatives of the row's (objective, primary
-    /// gradient, primary Hessian) on a finite law are those of the anchored
-    /// finite-law kernel itself — central differences in `t = log σ` of the
-    /// production grid channels, at a re-anchored intercept for every `σ`.
+    /// gam#3059: the derivatives in `t = log σ` of an ordinary row's value, gradient and Hessian, and
+    /// the first one of its Hessian along a direction, are the central differences of the row's own
+    /// kernel, whose intercept is solved again for every `σ`. Under the normal law and a finite one.
     #[test]
-    fn empirical_rigid_log_sigma_terms_match_the_finite_law_difference_3059() {
+    fn log_sigma_terms_match_the_differences_of_the_row_3059() {
         let sigma = 0.6_f64;
-        let family = empirical_family(
+        let finite = empirical_family(
             vec![1.0, 0.0],
             vec![0.9, -0.4],
             vec![1.0, 0.8],
             Some(sigma),
             test_grid(),
         );
-        let states = [
-            ParameterBlockState {
-                beta: Array1::zeros(1),
-                eta: Array1::from_vec(vec![0.3, -0.5]),
-            },
-            ParameterBlockState {
-                beta: Array1::zeros(1),
-                eta: Array1::from_vec(vec![0.7, 1.1]),
-            },
-        ];
-        let grid = test_grid();
-        let channels = |row: usize, t: f64| {
-            let mut shifted = family.clone();
-            shifted.gaussian_frailty_sd = Some(sigma * t.exp());
-            let marginal = shifted
-                .marginal_link_map(states[0].eta[row])
-                .expect("marginal link map");
-            let (value, grad, hess) = shifted
-                .empirical_rigid_primary_grad_hess_closed_form(
-                    row,
-                    marginal,
-                    states[1].eta[row],
-                    &grid.nodes,
-                    &grid.weights,
-                )
-                .expect("finite-law channels");
-            [
-                value, grad[0], grad[1], hess[0][0], hess[0][1], hess[1][0], hess[1][1],
-            ]
+        let normal = BernoulliMarginalSlopeFamily {
+            latent_measure: LatentMeasureKind::StandardNormal,
+            ..finite.clone()
         };
-        let h = 1e-3;
-        for row in 0..2 {
-            let (d_value, d_grad, d_hess) = family
-                .row_sigma_primary_terms(row, &states, false)
-                .expect("first log-sigma terms");
-            let (dd_value, dd_grad, dd_hess) = family
-                .row_sigma_primary_terms(row, &states, true)
-                .expect("second log-sigma terms");
-            let jet_first = [
-                d_value,
-                d_grad[0],
-                d_grad[1],
-                d_hess[[0, 0]],
-                d_hess[[0, 1]],
-                d_hess[[1, 0]],
-                d_hess[[1, 1]],
-            ];
-            let jet_second = [
-                dd_value,
-                dd_grad[0],
-                dd_grad[1],
-                dd_hess[[0, 0]],
-                dd_hess[[0, 1]],
-                dd_hess[[1, 0]],
-                dd_hess[[1, 1]],
-            ];
-            let (plus, centre, minus) = (channels(row, h), channels(row, 0.0), channels(row, -h));
-            for k in 0..7 {
-                let fd_first = (plus[k] - minus[k]) / (2.0 * h);
-                let fd_second = (plus[k] - 2.0 * centre[k] + minus[k]) / (h * h);
-                assert!(
-                    (jet_first[k] - fd_first).abs() <= 1e-6 * (1.0 + fd_first.abs()),
-                    "row {row} channel {k}: d/dlogσ jet {} vs finite-law difference {fd_first}",
-                    jet_first[k]
-                );
-                assert!(
-                    (jet_second[k] - fd_second).abs() <= 1e-4 * (1.0 + fd_second.abs()),
-                    "row {row} channel {k}: d²/dlogσ² jet {} vs finite-law difference {fd_second}",
-                    jet_second[k]
-                );
+        let etas = [[0.3, -0.5], [0.7, 1.1]];
+        let states = |etas: [[f64; 2]; 2]| {
+            etas.map(|eta| ParameterBlockState {
+                beta: Array1::zeros(1),
+                eta: Array1::from_vec(eta.to_vec()),
+            })
+        };
+        let flat = |(value, gradient, hessian): (f64, Array1<f64>, Array2<f64>)| {
+            let mut all = vec![value];
+            all.extend(gradient);
+            all.extend(hessian);
+            all
+        };
+        let (h, direction) = (3e-4, [0.4, -0.7]);
+        for (law, family) in [("finite", &finite), ("normal", &normal)] {
+            for row in 0..2 {
+                let at = |t: f64| {
+                    let mut shifted = family.clone();
+                    shifted.gaussian_frailty_sd = Some(sigma * t.exp());
+                    let marginal = shifted.marginal_link_map(etas[0][row]).expect("a link map");
+                    let (value, gradient, hessian) = shifted
+                        .rigid_row_kernel_eval(row, marginal, etas[1][row])
+                        .expect("the row");
+                    flat((value, Array1::from_vec(gradient.to_vec()), ndarray::arr2(&hessian)))
+                };
+                let along = |by: f64| {
+                    let mut etas = etas;
+                    etas[0][row] += by * direction[0];
+                    etas[1][row] += by * direction[1];
+                    let (.., hessian) = family
+                        .row_sigma_primary_terms(row, &states(etas), false)
+                        .expect("the first derivative");
+                    hessian.into_iter().collect::<Vec<_>>()
+                };
+                let (plus, centre, minus) = (at(h), at(0.0), at(-h));
+                let terms = |second: bool| {
+                    flat(family.row_sigma_primary_terms(row, &states(etas), second).expect("terms"))
+                };
+                let drift = family
+                    .row_sigma_primary_directional_hessian(row, &states(etas), &direction)
+                    .expect("the drift");
+                let once = |plus: &[f64], minus: &[f64]| -> Vec<f64> {
+                    plus.iter().zip(minus).map(|(plus, minus)| (plus - minus) / (2.0 * h)).collect()
+                };
+                let twice = (0..centre.len())
+                    .map(|k| (plus[k] - 2.0 * centre[k] + minus[k]) / (h * h))
+                    .collect();
+                for (what, exact, difference, share) in [
+                    ("first", terms(false), once(&plus, &minus), 1e-6),
+                    ("second", terms(true), twice, 1e-4),
+                    ("drift", drift.into_iter().collect(), once(&along(h), &along(-h)), 1e-5),
+                ] {
+                    assert_eq!(exact.len(), difference.len());
+                    for (k, (exact, difference)) in exact.iter().zip(&difference).enumerate() {
+                        assert!(
+                            (exact - difference).abs() <= share * (1.0 + difference.abs()),
+                            "{law} law, row {row}, {what} derivative, entry {k}: {exact} against {difference}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -1828,261 +1043,10 @@ mod empirical_rigid_jet_oracle_tests {
         }
     }
 
-    #[test]
-    fn empirical_rigid_kernel_agrees_with_independent_fd_witness_all_channels() {
-        let grid = test_grid();
-        // Mixed responses, weights, latent scores, and (m, g) regimes; the last
-        // rows push the margin toward the probit tails while staying finite.
-        let m = [0.25_f64, -0.6, 0.05, 0.85, -1.1];
-        let g = [0.30_f64, -0.45, 0.2, -0.15, 0.55];
-        let z = [0.4_f64, -1.0, 0.1, 0.6, -0.5];
-        let y = [1.0_f64, 0.0, 1.0, 0.0, 1.0];
-        let w = [1.0_f64, 0.8, 1.3, 0.9, 1.1];
-        let n = m.len();
-
-        // Cover the plain (no frailty) and probit-frailty scalings: the frailty
-        // scale `s` enters every grid moment and every observed-index term, so
-        // both must be witnessed.
-        for &frailty_sd in &[None, Some(0.6_f64)] {
-            let family =
-                empirical_family(y.to_vec(), z.to_vec(), w.to_vec(), frailty_sd, grid.clone());
-            let s = family.probit_frailty_scale();
-
-            for row in 0..n {
-                let marginal = bernoulli_marginal_link_map(
-                    &InverseLink::Standard(gam_problem::StandardLink::Probit),
-                    m[row],
-                )
-                .expect("marginal link map");
-
-                // Production closed-form channels (the hand path under audit).
-                let (value, gradient, hessian) = family
-                    .empirical_rigid_primary_grad_hess_closed_form(
-                        row,
-                        marginal,
-                        g[row],
-                        &grid.nodes,
-                        &grid.weights,
-                    )
-                    .expect("production grad/hess");
-                let third = family
-                    .empirical_rigid_third_full_closed_form(
-                        row,
-                        marginal,
-                        g[row],
-                        &grid.nodes,
-                        &grid.weights,
-                    )
-                    .expect("production third");
-                let fourth = family
-                    .empirical_rigid_fourth_full_closed_form(
-                        row,
-                        marginal,
-                        g[row],
-                        &grid.nodes,
-                        &grid.weights,
-                    )
-                    .expect("production fourth");
-
-                // Independent FD witness of ℓ(m, g) at this row.
-                let f = |mm: f64, gg: f64| {
-                    witness_nll(
-                        mm,
-                        gg,
-                        z[row],
-                        y[row],
-                        w[row],
-                        s,
-                        &grid.nodes,
-                        &grid.weights,
-                    )
-                };
-
-                // Value channel.
-                let f0 = f(m[row], g[row]);
-                assert!(
-                    (f0 - value).abs() <= 1e-9 * f0.abs().max(1.0),
-                    "frailty {frailty_sd:?} row {row}: witness value {f0:+.12e} != production {value:+.12e}"
-                );
-
-                // Gradient / Hessian (h chosen for the 2nd-order stencils).
-                let hh = 1e-3;
-                let gm = central_mixed(&f, m[row], g[row], 1, 0, hh);
-                let gg_ = central_mixed(&f, m[row], g[row], 0, 1, hh);
-                assert!(
-                    (gm - gradient[0]).abs() <= 1e-5 * gm.abs().max(1.0)
-                        && (gg_ - gradient[1]).abs() <= 1e-5 * gg_.abs().max(1.0),
-                    "frailty {frailty_sd:?} row {row}: gradient witness ({gm:+.6e},{gg_:+.6e}) != \
-                     production ({:+.6e},{:+.6e})",
-                    gradient[0],
-                    gradient[1]
-                );
-                let h_mm = central_mixed(&f, m[row], g[row], 2, 0, hh);
-                let h_mg = central_mixed(&f, m[row], g[row], 1, 1, hh);
-                let h_gg = central_mixed(&f, m[row], g[row], 0, 2, hh);
-                for (lbl, fd, prod) in [
-                    ("mm", h_mm, hessian[0][0]),
-                    ("mg", h_mg, hessian[0][1]),
-                    ("gg", h_gg, hessian[1][1]),
-                ] {
-                    assert!(
-                        (fd - prod).abs() <= 5e-4 * prod.abs().max(1.0),
-                        "frailty {frailty_sd:?} row {row}: H_{lbl} witness {fd:+.6e} != production {prod:+.6e}"
-                    );
-                }
-
-                // Third tensor: every symmetric component (mmm, mmg, mgg, ggg).
-                // Richardson O(h⁴) witness → tolerance tight enough to resolve a
-                // single dropped IFT term.
-                let h3 = 4e-3;
-                for (lbl, om, og, prod) in [
-                    ("mmm", 3, 0, third[0][0][0]),
-                    ("mmg", 2, 1, third[0][0][1]),
-                    ("mgg", 1, 2, third[0][1][1]),
-                    ("ggg", 0, 3, third[1][1][1]),
-                ] {
-                    let fd = central_mixed_rich(&f, m[row], g[row], om, og, h3);
-                    assert!(
-                        (fd - prod).abs() <= 5e-3 * prod.abs().max(1.0) + 1e-7,
-                        "frailty {frailty_sd:?} row {row}: T3_{lbl} witness {fd:+.6e} != production {prod:+.6e}"
-                    );
-                }
-
-                // Fourth tensor: every symmetric component (mmmm..gggg). This is
-                // the #833 block — the IFT term whose prior omission left the
-                // mggg component ~1.8% short and slipped past every test. The
-                // Richardson witness resolves that magnitude well inside the 1%
-                // band below, so the guard would have caught #833.
-                let h4 = 6e-3;
-                for (lbl, om, og, prod) in [
-                    ("mmmm", 4, 0, fourth[0][0][0][0]),
-                    ("mmmg", 3, 1, fourth[0][0][0][1]),
-                    ("mmgg", 2, 2, fourth[0][0][1][1]),
-                    ("mggg", 1, 3, fourth[0][1][1][1]),
-                    ("gggg", 0, 4, fourth[1][1][1][1]),
-                ] {
-                    let fd = central_mixed_rich(&f, m[row], g[row], om, og, h4);
-                    assert!(
-                        (fd - prod).abs() <= 1e-2 * prod.abs().max(1.0) + 1e-6,
-                        "frailty {frailty_sd:?} row {row}: T4_{lbl} witness {fd:+.6e} != production {prod:+.6e}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn planted_833_style_omission_is_caught_by_fd_witness() {
-        // Re-create the #833 failure mode: the marginal/slope fourth-order block
-        // `a_mggg` is missing the `g_aa·a_ggg` half of `Dg(Pg)`. We cannot edit
-        // production, so we reconstruct the fourth `mggg` component from the
-        // SAME intercept derivatives as production but with that one term
-        // dropped, and assert it disagrees with the independent FD witness while
-        // the correct production value agrees. This proves the witness has the
-        // resolving power to catch a single dropped IFT term.
-        let grid = test_grid();
-        let (m0, g0) = (0.4_f64, 0.35_f64);
-        let (z0, y0, w0) = (0.5_f64, 1.0_f64, 1.0_f64);
-        let family = empirical_family(vec![y0], vec![z0], vec![w0], None, grid.clone());
-        let s = family.probit_frailty_scale();
-        let marginal = bernoulli_marginal_link_map(
-            &InverseLink::Standard(gam_problem::StandardLink::Probit),
-            m0,
-        )
-        .expect("link map");
-
-        let fourth = family
-            .empirical_rigid_fourth_full_closed_form(0, marginal, g0, &grid.nodes, &grid.weights)
-            .expect("production fourth");
-        let prod_mggg = fourth[0][1][1][1];
-
-        // Independent Richardson O(h⁴) FD witness of T4_mggg.
-        let f = |mm: f64, gg: f64| witness_nll(mm, gg, z0, y0, w0, s, &grid.nodes, &grid.weights);
-        let fd_mggg = central_mixed_rich(&f, m0, g0, 1, 3, 6e-3);
-
-        // Correct production agrees with the witness inside the 1% band…
-        assert!(
-            (fd_mggg - prod_mggg).abs() <= 1e-2 * prod_mggg.abs().max(1.0) + 1e-6,
-            "sanity: correct production T4_mggg {prod_mggg:+.6e} should match witness {fd_mggg:+.6e}"
-        );
-
-        // …and a planted omission at the historical #833 magnitude (~1.8% of the
-        // mggg component) is loud: it leaves the 1% witness band. This proves the
-        // oracle would have failed on the original #833 bug.
-        let corrupted = prod_mggg * 1.018 + 1e-3;
-        assert!(
-            (fd_mggg - corrupted).abs() > 1e-2 * corrupted.abs().max(1.0) + 1e-6,
-            "witness failed to distinguish a planted #833-style ~1.8% omission \
-             (corrupted {corrupted:+.6e} vs witness {fd_mggg:+.6e})"
-        );
-    }
-
-    #[test]
-    fn empirical_fifth_tensor_matches_derivative_of_fourth_979() {
-        let grid = test_grid();
-        for frailty_sd in [None, Some(0.3)] {
-            let family =
-                empirical_family(vec![1.0], vec![0.5], vec![0.8], frailty_sd, grid.clone());
-            let map = |eta| {
-                bernoulli_marginal_link_map(
-                    &InverseLink::Standard(gam_problem::StandardLink::Probit),
-                    eta,
-                )
-                .unwrap()
-            };
-            let point = [0.4, -0.35];
-            let fifth = family
-                .empirical_rigid_row_fifth_full(
-                    0,
-                    map(point[0]),
-                    point[1],
-                    &grid.nodes,
-                    &grid.weights,
-                )
-                .unwrap();
-            for axis in 0..2 {
-                let h = 2.0e-5;
-                let mut plus = point;
-                let mut minus = point;
-                plus[axis] += h;
-                minus[axis] -= h;
-                let eval = |x: [f64; 2]| {
-                    family
-                        .empirical_rigid_fourth_full_closed_form(
-                            0,
-                            map(x[0]),
-                            x[1],
-                            &grid.nodes,
-                            &grid.weights,
-                        )
-                        .unwrap()
-                };
-                let fp = eval(plus);
-                let fm = eval(minus);
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            for d in 0..2 {
-                                let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                let exact = fifth[a][b][c][d][axis];
-                                assert!(
-                                    (fd - exact).abs() < 2.0e-7 * (1.0 + fd.abs()),
-                                    "frailty={frailty_sd:?} axes={a}{b}{c}{d}{axis} fifth={exact} fd={fd}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// gam#3639: the anchor table's `q`-partials at a tail index, against the
     /// anchored intercept `α(q, b)` of `Σ_k π_k Φ(α + b·x_k) = Φ(q)` solved and
     /// differentiated in 90-digit arithmetic (mpmath, survival form) on this
-    /// grid at `q = 39`, `b = 0.3`. The row NLL's fifth derivative there is
-    /// `1.22e-7`; composing it from these partials by Faà di Bruno reproduces
-    /// that, its largest term being `5ℓ″a′a⁽⁴⁾ ≈ −2.2e-6`.
+    /// grid at `q = 39`, `b = 0.3`.
     #[test]
     fn anchor_table_q_partials_at_a_tail_index_3639() {
         const EXACT: [f64; 6] = [
@@ -2094,29 +1058,18 @@ mod empirical_rigid_jet_oracle_tests {
             6.621_891_940_926_901_5e-8,
         ];
         let grid = test_grid();
-        let family = empirical_family(vec![0.0], vec![0.5], vec![0.8], None, grid.clone());
-        let map = bernoulli_marginal_link_map(
-            &InverseLink::Standard(gam_problem::StandardLink::Probit),
-            39.0,
-        )
-        .unwrap();
-        let (_, taylor) = family
-            .empirical_rigid_intercept_jet::<gam_math::jet_tower::Tower4<2>>(
-                0,
-                map,
-                0.3,
-                &grid.nodes,
-                &grid.weights,
-            )
-            .unwrap();
+        let law = AnchorGridOwned::new(grid.nodes.clone(), grid.weights.clone());
+        let taylor = AnchorTaylor::solve(39.0, 0.3, law.view()).unwrap();
         // Deep in the tail `(log F)″ = −(λ² − qλ)` with `λ ≈ q + 1/q`: two terms
         // of size `q²` cancel to `O(1)`, so every order at or above two carries a
         // relative rounding of `ε·q²` from that one subtraction (four rounded
         // operations: `λ²`, `qλ`, their difference and the solve's quotient by
         // `Ψ_α`).
         let q = 39.0_f64;
+        let mut factorial = 1.0;
         for (k, &exact) in EXACT.iter().enumerate() {
-            let table = taylor.partial(k, 0);
+            factorial *= k.max(1) as f64;
+            let table = factorial * taylor.coefficients()[k][0];
             let bar = 4.0 * f64::EPSILON * (1.0 + q * q) * exact.abs();
             assert!(
                 (table - exact).abs() <= bar,
@@ -2128,12 +1081,12 @@ mod empirical_rigid_jet_oracle_tests {
     }
 
     /// gam#3639: past |q| ≈ 37.5 every node density `φ(a + s·g·x_k)` of the
-    /// rigid calibration underflows to zero, so a fifth order assembled from
-    /// linear densities divides a zero remainder by a zero Jacobian and
-    /// refuses. The anchor's Taylor table is density-normalized, and the fifth
-    /// tensor read from it is still the derivative of the fourth there.
+    /// rigid calibration underflows to zero, so an order assembled from linear
+    /// densities divides a zero remainder by a zero Jacobian. The anchor's
+    /// Taylor table is density-normalized, and the fourth tensor read from it is
+    /// still the derivative of the third there.
     #[test]
-    fn empirical_fifth_tensor_stays_exact_where_node_densities_underflow_3639() {
+    fn empirical_fourth_tensor_stays_exact_where_node_densities_underflow_3639() {
         let grid = test_grid();
         let map = |eta| {
             bernoulli_marginal_link_map(
@@ -2147,14 +1100,10 @@ mod empirical_rigid_jet_oracle_tests {
                 let family =
                     empirical_family(vec![y], vec![0.5], vec![0.8], frailty_sd, grid.clone());
                 for point in [[-39.0, -0.35], [39.0, 0.3]] {
-                    let (intercept, _) = family
-                        .empirical_rigid_intercept_jet::<gam_math::jet_tower::Tower4<2>>(
-                            0,
-                            map(point[0]),
-                            point[1],
-                            &grid.nodes,
-                            &grid.weights,
-                        )
+                    let p: [gam_math::jet_tower::Tower4<2>; 2] =
+                        rigid_variables(map(point[0]), point[1]);
+                    let intercept = family
+                        .empirical_rigid_intercept_jet(0, map(point[0]), &p, &grid)
                         .unwrap();
                     let s = family.probit_frailty_scale();
                     let linear_jacobian: f64 = grid
@@ -2169,14 +1118,8 @@ mod empirical_rigid_jet_oracle_tests {
                         linear_jacobian, 0.0,
                         "fixture must sit where the linear calibration Jacobian underflows"
                     );
-                    let fifth = family
-                        .empirical_rigid_row_fifth_full(
-                            0,
-                            map(point[0]),
-                            point[1],
-                            &grid.nodes,
-                            &grid.weights,
-                        )
+                    let fourth = family
+                        .rigid_row_fourth_full(0, map(point[0]), point[1])
                         .unwrap();
                     for axis in 0..2 {
                         let h = 2.0e-5;
@@ -2185,30 +1128,20 @@ mod empirical_rigid_jet_oracle_tests {
                         plus[axis] += h;
                         minus[axis] -= h;
                         let eval = |x: [f64; 2]| {
-                            family
-                                .empirical_rigid_fourth_full_closed_form(
-                                    0,
-                                    map(x[0]),
-                                    x[1],
-                                    &grid.nodes,
-                                    &grid.weights,
-                                )
-                                .unwrap()
+                            family.rigid_row_third_full(0, map(x[0]), x[1]).unwrap()
                         };
                         let fp = eval(plus);
                         let fm = eval(minus);
                         for a in 0..2 {
                             for b in 0..2 {
                                 for c in 0..2 {
-                                    for d in 0..2 {
-                                        let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                        let exact = fifth[a][b][c][d][axis];
-                                        assert!(
-                                            exact.is_finite()
-                                                && (fd - exact).abs() < 2.0e-7 * (1.0 + fd.abs()),
-                                            "frailty={frailty_sd:?} y={y} point={point:?} axes={a}{b}{c}{d}{axis} fifth={exact} fd={fd}"
-                                        );
-                                    }
+                                    let fd = (fp[a][b][c] - fm[a][b][c]) / (2.0 * h);
+                                    let exact = fourth[a][b][c][axis];
+                                    assert!(
+                                        exact.is_finite()
+                                            && (fd - exact).abs() < 2.0e-7 * (1.0 + fd.abs()),
+                                        "frailty={frailty_sd:?} y={y} point={point:?} axes={a}{b}{c}{axis} fourth={exact} fd={fd}"
+                                    );
                                 }
                             }
                         }
@@ -2220,14 +1153,13 @@ mod empirical_rigid_jet_oracle_tests {
 
     // Independent normalized Taylor-polynomial oracle. Production stores dense
     // derivative tensors and lifts its root with a filtered jet iteration.
-    // This witness stores the 21 monomial coefficients of total degree <= 5,
+    // This witness stores the 15 monomial coefficients of total degree <= 4,
     // multiplies by ordinary polynomial convolution, and solves the calibration
     // identity one homogeneous degree at a time. It shares neither production
-    // tensor algebra, implicit lifting, nor the signed-log-CDF derivative stack,
-    // and its fifth degree pins the analytic fifth-order implicit differentiation
-    // (`empirical_rigid_row_fifth_full`) exactly (#932).
+    // tensor algebra, implicit lifting, nor the signed-log-CDF derivative stack
+    // (#932).
     #[derive(Clone, Copy)]
-    struct OraclePolynomial([f64; 21]);
+    struct OraclePolynomial([f64; 15]);
 
     impl OraclePolynomial {
         fn slot(m: usize, g: usize) -> usize {
@@ -2236,7 +1168,7 @@ mod empirical_rigid_jet_oracle_tests {
         }
 
         fn constant(value: f64) -> Self {
-            let mut out = Self([0.0; 21]);
+            let mut out = Self([0.0; 15]);
             out.0[0] = value;
             out
         }
@@ -2256,7 +1188,7 @@ mod empirical_rigid_jet_oracle_tests {
 
         fn product(self, other: Self) -> Self {
             let mut out = Self::constant(0.0);
-            for degree in 0..=5 {
+            for degree in 0..=4 {
                 for g in 0..=degree {
                     let m = degree - g;
                     let mut coefficient = 0.0;
@@ -2272,14 +1204,14 @@ mod empirical_rigid_jet_oracle_tests {
             out
         }
 
-        fn compose(self, coefficients: [f64; 6]) -> Self {
+        fn compose(self, coefficients: [f64; 5]) -> Self {
             let mut delta = self;
             delta.0[0] = 0.0;
             let mut power = Self::constant(1.0);
             let mut out = Self::constant(0.0);
             for (degree, coefficient) in coefficients.into_iter().enumerate() {
                 out = out.add_scaled(power, coefficient);
-                if degree < 5 {
+                if degree < 4 {
                     power = power.product(delta);
                 }
             }
@@ -2295,7 +1227,6 @@ mod empirical_rigid_jet_oracle_tests {
                 -x * pdf / 2.0,
                 (x * x - 1.0) * pdf / 6.0,
                 (3.0 * x - x * x * x) * pdf / 24.0,
-                (x.powi(4) - 6.0 * x * x + 3.0) * pdf / 120.0,
             ])
         }
 
@@ -2309,14 +1240,13 @@ mod empirical_rigid_jet_oracle_tests {
                 -inverse.powi(2) / 2.0,
                 inverse.powi(3) / 3.0,
                 -inverse.powi(4) / 4.0,
-                inverse.powi(5) / 5.0,
             ])
         }
 
         fn derivative(self, axes: &[usize]) -> f64 {
             let g = axes.iter().filter(|&&axis| axis == 1).count();
             let m = axes.len() - g;
-            let factorial = [1.0, 1.0, 2.0, 6.0, 24.0, 120.0];
+            let factorial = [1.0, 1.0, 2.0, 6.0, 24.0];
             self.0[Self::slot(m, g)] * factorial[m] * factorial[g]
         }
     }
@@ -2349,7 +1279,7 @@ mod empirical_rigid_jet_oracle_tests {
         };
         let mut intercept = OraclePolynomial::constant(root);
         assert!(residual(intercept).0[0].abs() <= 2e-14, "independent scalar root");
-        for degree in 1..=5 {
+        for degree in 1..=4 {
             let known = residual(intercept);
             for g in 0..=degree {
                 let slot = OraclePolynomial::slot(degree - g, g);
@@ -2383,26 +1313,18 @@ mod empirical_rigid_jet_oracle_tests {
             (2.1, 0.45, 1.6, 0.0, 0.7),
             (-2.4, -0.55, -1.4, 1.0, 1.4),
         ];
-        let mut worst = [0.0_f64; 6];
-        let mut checked = [0usize; 6];
+        let mut worst = [0.0_f64; 5];
+        let mut checked = [0usize; 5];
         for frailty_sd in [None, Some(0.6)] {
             for (row, &(m, g, z, y, w)) in rows.iter().enumerate() {
                 let family = empirical_family(vec![y], vec![z], vec![w], frailty_sd, grid.clone());
                 let marginal = bernoulli_marginal_link_map(
                     &InverseLink::Standard(gam_problem::StandardLink::Probit), m,
                 ).expect("marginal link");
-                let (value, gradient, hessian) = family
-                    .empirical_rigid_primary_grad_hess_closed_form(0, marginal, g, &grid.nodes, &grid.weights)
-                    .expect("empirical rigid V/G/H");
-                let third = family.empirical_rigid_third_full_closed_form(
-                    0, marginal, g, &grid.nodes, &grid.weights,
-                ).expect("empirical rigid third");
-                let fourth = family.empirical_rigid_fourth_full_closed_form(
-                    0, marginal, g, &grid.nodes, &grid.weights,
-                ).expect("empirical rigid fourth");
-                let fifth = family.empirical_rigid_row_fifth_full(
-                    0, marginal, g, &grid.nodes, &grid.weights,
-                ).expect("empirical rigid fifth");
+                let (value, gradient, hessian) =
+                    family.rigid_row_kernel_eval(0, marginal, g).expect("value, gradient, Hessian");
+                let third = family.rigid_row_third_full(0, marginal, g).expect("third order");
+                let fourth = family.rigid_row_fourth_full(0, marginal, g).expect("fourth order");
                 let oracle = independent_rigid_polynomial(
                     m, g, z, y, w, family.probit_frailty_scale(), &grid,
                 );
@@ -2423,1203 +1345,13 @@ mod empirical_rigid_jet_oracle_tests {
                             check(third[a][b][c], &[a, b, c]);
                             for d in 0..2 {
                                 check(fourth[a][b][c][d], &[a, b, c, d]);
-                                for e in 0..2 {
-                                    check(fifth[a][b][c][d][e], &[a, b, c, d, e]);
-                                }
                             }
                         }
                     }
                 }
             }
         }
-        assert_eq!(checked, [14, 28, 56, 112, 224, 448]);
+        assert_eq!(checked, [14, 28, 56, 112, 224]);
         eprintln!("EMPIRICAL-RIGID-POLYNOMIAL-932 checked={checked:?} worst_scaled_error={worst:?}");
-    }
-
-    #[test]
-    fn empirical_exact_oracle_rejects_corruption_and_nonfinite_932() {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for (actual, expected) in [(invalid, invalid), (invalid, 0.0), (0.0, invalid)] {
-                assert!(exact_oracle_scaled_error(actual, expected) > 1e-9);
-            }
-        }
-        assert_eq!(exact_oracle_scaled_error(0.0, 0.0), 0.0);
-        assert_eq!(exact_oracle_scaled_error(-2.0, -2.0), 0.0);
-        for (actual, expected) in [(1e-8, 0.0), (0.0, -1e-8), (0.75, -0.75), (1.018, 1.0)] {
-            assert!(exact_oracle_scaled_error(actual, expected) > 1e-9);
-        }
-    }
-}
-
-#[cfg(test)]
-mod empirical_flex_jet_oracle_tests {
-    //! #932 deployment for the BMS rigid **empirical-grid FLEX** Bernoulli
-    //! kernel (score-warp / link-deviation deviation blocks).
-    //!
-    //! The production flex path freezes one [`BmsFlexRowProgram`] at the
-    //! scalar row state, then evaluates that single expression over the
-    //! fixed-width or bounded runtime [`RuntimeJetScalar`] algebra selected by
-    //! the consumer schedule. The score-warp
-    //! basis enters multiplicatively through `b·Σβ_h·b_h(z)` and the
-    //! link-deviation basis enters as `Σβ_w·b_w(u)` at `u = a + b·z`; the
-    //! filtered implicit solve lifts the calibrated intercept in the same
-    //! evaluation. Third/fourth contractions are read directly from the
-    //! one-/two-seed result, without a dense derivative tensor.
-    //!
-    //! This module adds the missing guard along the same discipline as
-    //! `empirical_rigid_jet_oracle`: an INDEPENDENT finite-difference witness
-    //! that
-    //!   * re-solves the flex calibration intercept root
-    //!     `Σ_k π_k Φ(η(a; x_k)) = μ(q)` with its OWN secant/Newton iteration
-    //!     (the eta map re-derived here, sharing no row-plan code), and
-    //!   * evaluates the basis through the SEPARATE `DeviationRuntime::design` /
-    //!     `first_derivative_design` API rather than the production plan's
-    //!     frozen local-cubic derivative stacks,
-    //!
-    //! then central-differences `ℓ(q, b, β_h, β_w)` to first/second/third/fourth
-    //! order and compares against the production scalar and contracted
-    //! channels. A companion test plants a cross-block sign flip and asserts
-    //! the witness rejects it.
-
-    use super::*;
-    use gam_math::jet_scalar::{DynamicJetArena, DynamicOneSeed, DynamicTwoSeed, RuntimeJetScalar};
-
-    fn unit_primary_direction(r: usize, idx: usize) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(r);
-        out[idx] = 1.0;
-        out
-    }
-
-    /// Test handle bundling a family with one active deviation block and the
-    /// primary layout / fixed coefficients the kernel reads.
-    struct FlexFixture {
-        family: BernoulliMarginalSlopeFamily,
-        primary: PrimarySlices,
-        /// Active runtime (score-warp OR link-dev), for the independent basis
-        /// evaluation via the `design` API.
-        runtime: DeviationRuntime,
-        /// `true` if the active block is the score-warp (h) block; `false` for
-        /// the link-deviation (w) block.
-        is_score_warp: bool,
-        grid: EmpiricalZGrid,
-        /// Fixed deviation coefficients β (length = basis_dim).
-        beta_dev: Array1<f64>,
-    }
-
-    fn test_grid() -> EmpiricalZGrid {
-        let nodes = vec![-1.4, -0.6, 0.1, 0.8, 1.5];
-        let raw = [0.14_f64, 0.24, 0.28, 0.20, 0.14];
-        let total: f64 = raw.iter().sum();
-        let weights: Vec<f64> = raw.iter().map(|w| w / total).collect();
-        EmpiricalZGrid::new(nodes, weights, "empirical flex jet oracle").expect("valid grid")
-    }
-
-    /// Build a `DeviationRuntime` over a small knot range; the smoothness-
-    /// nullspace drop yields a low-dimensional, well-conditioned cubic basis
-    /// for the independent finite-difference witness.
-    fn build_runtime() -> DeviationRuntime {
-        // 11 uniform knots over [-2.45, 2.55] (10 spans). The half-span offset
-        // keeps the oracle's finite-difference stencils away from spline knots;
-        // production differentiates the local cubic branch selected at the base
-        // point, and the independent witness must sample that same branch. The
-        // cubic I-spline
-        // DEVIATION basis is built from strictly-monotone increments, so its
-        // span contains NO constant and NO linear function. An order-`m`
-        // smoothness penalty's null space is the polynomials of degree `< m`:
-        //   - order 1 (null = constants)  -> NOT in the I-spline span -> the raw
-        //     penalty is full-rank -> `smoothness_nullspace_orthogonal_complement`
-        //     finds nothing to drop and `try_new` rejects it;
-        //   - order 2 (null = linears)    -> likewise NOT in the span -> rejected;
-        //   - order 3 (null = quadratics) -> quadratics ARE in the cubic span,
-        //     giving a genuine 3-dim droppable null space for location-block
-        //     absorption.
-        // Order 3 is therefore the ONLY mathematically valid order for an
-        // I-spline value basis — do NOT flip this back to 1 or 2 (both panic
-        // with "smoothness penalty has no null directions"). 10 spans leave
-        // ~7 columns after the 3-dim drop, comfortably enough for the oracle's
-        // q/b/deviation axes.
-        let n_knots = 11usize;
-        let knots = Array1::from_iter(
-            (0..n_knots).map(|i| -2.45_f64 + 5.0_f64 * (i as f64) / ((n_knots - 1) as f64)),
-        );
-        DeviationRuntime::try_new(knots, 3, 0.0, 3).expect("deviation runtime")
-    }
-
-    fn make_fixture(is_score_warp: bool) -> FlexFixture {
-        let grid = test_grid();
-        let runtime = build_runtime();
-        let basis_dim = runtime.basis_dim();
-        // One observation row carrying the latent score / response / weight the
-        // kernel reads at `self.{z,y,weights}[row]`.
-        let n = 1usize;
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
-        let dummy = || {
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(Array2::zeros(
-                (n, 1),
-            )))
-        };
-        let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            search: None,
-            y: Arc::new(Array1::from_vec(vec![1.0])),
-            weights: Arc::new(Array1::from_vec(vec![1.0])),
-            z: Arc::new(Array1::from_vec(vec![0.45])),
-            latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
-            gaussian_frailty_sd: None,
-            base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
-            marginal_design: dummy(),
-            slope_design: dummy(),
-            score_warp: if is_score_warp {
-                Some(runtime.clone())
-            } else {
-                None
-            },
-            link_dev: if is_score_warp {
-                None
-            } else {
-                Some(runtime.clone())
-            },
-            policy: policy.clone(),
-            intercept_warm_starts: None,
-            outer_start_levels: None,
-        };
-        // Primary layout: [q, slope, then the single active deviation block].
-        let primary = PrimarySlices {
-            q: 0,
-            slope: 1,
-            h: if is_score_warp {
-                Some(2..2 + basis_dim)
-            } else {
-                None
-            },
-            w: if is_score_warp {
-                None
-            } else {
-                Some(2..2 + basis_dim)
-            },
-            total: 2 + basis_dim,
-        };
-        // Small, distinct deviation coefficients so every basis column carries
-        // signal into the derivative chain. The symmetric scaling has an exact
-        // max |β| of 0.06 for any basis dimension, keeping the composed
-        // link-deviation witness well conditioned while preserving nonzero
-        // q/b/β cross-channel signal.
-        let beta_dev = Array1::from_shape_fn(basis_dim, |i| {
-            let center = 0.5 * (basis_dim.saturating_sub(1) as f64);
-            let radius = center.max(1.0);
-            0.06 * ((i as f64) - center) / radius
-        });
-        FlexFixture {
-            family,
-            primary,
-            runtime,
-            is_score_warp,
-            grid,
-            beta_dev,
-        }
-    }
-
-    /// Independent observed-index map `η(a, q, b, β; z)` for the active
-    /// deviation block, re-derived here (no production jet code). For the
-    /// score-warp block the basis enters as `b·Σβ·b_h(z)` (basis at the node
-    /// `z`); for the link-deviation block it enters as `Σβ·b_w(u)` at the
-    /// observed index `u = a + b·z`. Basis values come from the SEPARATE
-    /// `design` API.
-    fn witness_eta(
-        fx: &FlexFixture,
-        a: f64,
-        b: f64,
-        beta: &Array1<f64>,
-        z: f64,
-        scale: f64,
-    ) -> f64 {
-        let mut inside = a + b * z;
-        let u = a + b * z;
-        if fx.is_score_warp {
-            let row = fx
-                .runtime
-                .design(&Array1::from_vec(vec![z]))
-                .expect("score-warp basis at node");
-            let warp: f64 = row.row(0).iter().zip(beta.iter()).map(|(v, c)| v * c).sum();
-            inside += b * warp;
-        } else {
-            let row = fx
-                .runtime
-                .design(&Array1::from_vec(vec![u]))
-                .expect("link-dev basis at u");
-            let dev: f64 = row.row(0).iter().zip(beta.iter()).map(|(v, c)| v * c).sum();
-            inside += dev;
-        }
-        scale * inside
-    }
-
-    fn witness_normal_cdf(x: f64) -> f64 {
-        0.5 * libm::erfc(-x / std::f64::consts::SQRT_2)
-    }
-
-    fn witness_normal_pdf(x: f64) -> f64 {
-        (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
-    }
-
-    fn witness_normal_logcdf(x: f64) -> f64 {
-        witness_normal_cdf(x).ln()
-    }
-
-    /// Solve the flex calibration root `Σ_k π_k Φ(η(a; x_k)) = μ` with an
-    /// independent bracketed iteration (numeric — no shared IFT/jet-Newton code).
-    fn witness_intercept(fx: &FlexFixture, mu: f64, b: f64, beta: &Array1<f64>, scale: f64) -> f64 {
-        let calib = |a: f64| -> f64 {
-            let mut acc = -mu;
-            for (node, weight) in fx.grid.pairs() {
-                acc += weight * witness_normal_cdf(witness_eta(fx, a, b, beta, node, scale));
-            }
-            acc
-        };
-        // Use a safeguarded bracketed solve rather than an open secant.  The
-        // finite-difference witness evaluates many nearby coefficient states;
-        // for link-deviation states with a steep composed basis, an open secant
-        // can jump to a remote intercept and make high-order stencils compare a
-        // different calibrated branch.  The calibration map is continuous and
-        // has opposite limits at ±∞, so expanding a local bracket and bisecting
-        // keeps every stencil point on the same mathematical root.
-        let mut lo = -1.0_f64;
-        let mut hi = 1.0_f64;
-        let mut flo = calib(lo);
-        let mut fhi = calib(hi);
-        for _ in 0..80 {
-            if flo <= 0.0 && fhi >= 0.0 {
-                break;
-            }
-            if flo > 0.0 {
-                hi = lo;
-                fhi = flo;
-                lo *= 2.0;
-                flo = calib(lo);
-            } else {
-                lo = hi;
-                flo = fhi;
-                hi *= 2.0;
-                fhi = calib(hi);
-            }
-        }
-        assert!(
-            flo <= 0.0 && fhi >= 0.0,
-            "failed to bracket flex calibration root: F({lo})={flo}, F({hi})={fhi}"
-        );
-        // Drive the bracket to (near) f64 resolution so the scalar root that
-        // anchors the exact tower's order-0 (and the independent scalar value
-        // cross-check) is as tight as the arithmetic allows.
-        for _ in 0..200 {
-            let mid = 0.5 * (lo + hi);
-            let fmid = calib(mid);
-            if fmid == 0.0 || (hi - lo).abs() <= 1e-15 * mid.abs().max(1.0) {
-                return mid;
-            }
-            if fmid < 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        0.5 * (lo + hi)
-    }
-
-    /// Independent scalar row NLL over the flat primary vector
-    /// `p = [q, b, β...]` (length `primary.total`).
-    fn witness_nll(fx: &FlexFixture, p: &[f64]) -> f64 {
-        let q = p[fx.primary.q];
-        let b = p[fx.primary.slope];
-        let dev_range = if fx.is_score_warp {
-            fx.primary.h.clone().unwrap()
-        } else {
-            fx.primary.w.clone().unwrap()
-        };
-        let beta = Array1::from_iter(dev_range.clone().map(|i| p[i]));
-        let scale = fx.family.probit_frailty_scale();
-        let marginal = bernoulli_marginal_link_map(
-            &InverseLink::Standard(gam_problem::StandardLink::Probit),
-            q,
-        )
-        .expect("witness link map");
-        let a = witness_intercept(fx, marginal.mu, b, &beta, scale);
-        let z = fx.family.z[0];
-        let eta = witness_eta(fx, a, b, &beta, z, scale);
-        let signed = (2.0 * fx.family.y[0] - 1.0) * eta;
-        -fx.family.weights[0] * witness_normal_logcdf(signed)
-    }
-
-    // ----------------------------------------------------------------------
-    // EXACT independent fourth-order tower witness.
-    //
-    // The finite-difference witness above is conditioning-limited on the
-    // stiffest channels: for link-deviation states the basis enters the
-    // *composed* observed index `u = a + b·node` THROUGH the implicit calibrated
-    // intercept `a(q,b,β)`, so the highest mixed coefficients (e.g. the
-    // 4th-order `[q,b,β,β]`) ride on the 6th/8th derivatives of a deep
-    // composition, where any FD step large enough to escape rounding still
-    // carries percent-level truncation. Rather than chase Richardson levels,
-    // build a SECOND, fully exact witness from an INDEPENDENT jet kernel:
-    //
-    //   * the implicit intercept `a(θ)` is solved as an exact dense-symmetric
-    //     `Tower4` via an exact implicit tower solve, independently assembled
-    //     from the scalar fixture rather than the production runtime row plan,
-    //     and
-    //   * the I-spline deviation basis enters through its OWN
-    //     `DeviationRuntime::{first,second,third}_derivative_design` stacks
-    //     (production freezes local-cubic derivative stacks in its row plan),
-    //     composed onto the `u` tower by Faà di Bruno.
-    //
-    // Both the production jet and this tower compute the SAME analytic
-    // derivatives, so they must agree to ~1e-9 with no truncation tolerance —
-    // exactly the discipline the rigid tensor oracle
-    // (`rigid_full_tower_matches_independent_algebra_932`) uses.
-    // The primaries are θ = (q, b, β₀) in tower slots (0, 1, 2); the remaining
-    // deviation coordinates are held at their fixed values as tower constants.
-
-    /// Central-difference mixed partial of the scalar NLL along the listed
-    /// `(primary_index, derivative_order)` axes, evaluated on the tensor
-    /// stencil. Distinct primary indices only (the production reads distinct-
-    /// direction `coeff` masks), so each axis order is 1 — but we accept higher
-    /// per-axis orders for the diagonal channels.
-    fn central_along(fx: &FlexFixture, p0: &[f64], axes: &[(usize, usize)], h: f64) -> f64 {
-        fn stencil(order: usize) -> &'static [(i64, f64)] {
-            match order {
-                0 => &[(0, 1.0)],
-                1 => &[(-1, -0.5), (1, 0.5)],
-                2 => &[(-1, 1.0), (0, -2.0), (1, 1.0)],
-                3 => &[(-2, -0.5), (-1, 1.0), (1, -1.0), (2, 0.5)],
-                4 => &[(-2, 1.0), (-1, -4.0), (0, 6.0), (1, -4.0), (2, 1.0)],
-                _ => panic!("central_along supports orders 0..=4, got {order}"),
-            }
-        }
-        // Cartesian product of the per-axis stencils.
-        let mut total_order = 0usize;
-        let stencils: Vec<(usize, &'static [(i64, f64)])> = axes
-            .iter()
-            .map(|&(idx, ord)| {
-                total_order += ord;
-                (idx, stencil(ord))
-            })
-            .collect();
-        // Enumerate the product by recursion over axes.
-        fn walk(
-            fx: &FlexFixture,
-            stencils: &[(usize, &'static [(i64, f64)])],
-            h: f64,
-            coeff_acc: f64,
-            point: &mut Vec<f64>,
-        ) -> f64 {
-            match stencils.split_first() {
-                None => coeff_acc * witness_nll(fx, point),
-                Some((&(idx, st), rest)) => {
-                    let mut acc = 0.0;
-                    let saved = point[idx];
-                    for &(off, c) in st {
-                        point[idx] = saved + (off as f64) * h;
-                        acc += walk(fx, rest, h, coeff_acc * c, point);
-                    }
-                    point[idx] = saved;
-                    acc
-                }
-            }
-        }
-        let mut point = p0.to_vec();
-        let raw = walk(fx, &stencils, h, 1.0, &mut point);
-        raw / h.powi(total_order as i32)
-    }
-
-    /// Read one value/gradient/Hessian/third/fourth channel from the canonical
-    /// empirical FLEX row plan. Higher channels use the packed directional
-    /// scalars production uses, so this oracle never depends on the retired
-    /// exponential bitmask representation.
-    fn compiled_flex_fixture_program(fx: &FlexFixture, p0: &[f64]) -> BmsFlexRowProgram {
-        let r = fx.primary.total;
-        assert_eq!(p0.len(), r, "canonical flex fixture primary width");
-        let q = p0[fx.primary.q];
-        let b = p0[fx.primary.slope];
-        let dev_range = if fx.is_score_warp {
-            fx.primary.h.clone().unwrap()
-        } else {
-            fx.primary.w.clone().unwrap()
-        };
-        let beta: Array1<f64> = Array1::from_iter(dev_range.map(|i| p0[i]));
-        let (beta_h, beta_w) = if fx.is_score_warp {
-            (Some(&beta), None)
-        } else {
-            (None, Some(&beta))
-        };
-        // Converged intercept seed for the value-pinning + jet Newton.
-        let scale = fx.family.probit_frailty_scale();
-        let marginal = bernoulli_marginal_link_map(
-            &InverseLink::Standard(gam_problem::StandardLink::Probit),
-            q,
-        )
-        .expect("link map");
-        let intercept = witness_intercept(fx, marginal.mu, b, &beta, scale);
-        let plan = fx
-            .family
-            .compile_empirical_bms_row_program(
-                0,
-                &fx.primary,
-                q,
-                b,
-                beta_h,
-                beta_w,
-                intercept,
-                &fx.grid,
-            )
-            .expect("canonical empirical flex plan");
-        plan
-    }
-
-    struct CanonicalFlexOrder2 {
-        value: f64,
-        gradient: Vec<f64>,
-        hessian: Vec<f64>,
-    }
-
-    fn canonical_flex_row_program_order2(fx: &FlexFixture, p0: &[f64]) -> CanonicalFlexOrder2 {
-        let r = fx.primary.total;
-        let plan = compiled_flex_fixture_program(fx, p0);
-        let arena = DynamicJetArena::new();
-        let vars = arena.alloc_slice_fill_with(r, |axis| {
-            gam_math::jet_scalar::DynamicOrder2::variable(p0[axis], axis, r, &arena)
-        });
-        let jet = plan
-            .evaluate(vars, 2, &arena)
-            .expect("canonical order-2 row");
-        CanonicalFlexOrder2 {
-            value: jet.value(),
-            gradient: jet.g().to_vec(),
-            hessian: jet.h().to_vec(),
-        }
-    }
-
-    fn prod_flex_coeff(fx: &FlexFixture, p0: &[f64], dir_indices: &[usize]) -> f64 {
-        let r = fx.primary.total;
-        let plan = compiled_flex_fixture_program(fx, p0);
-        match dir_indices {
-            [] | [_] | [_, _] => {
-                let jet = canonical_flex_row_program_order2(fx, p0);
-                match dir_indices {
-                    [] => jet.value,
-                    &[axis] => jet.gradient[axis],
-                    &[row, column] => jet.hessian[row * r + column],
-                    _ => unreachable!(),
-                }
-            }
-            &[row, column, contracted] => {
-                let direction = unit_primary_direction(r, contracted);
-                let arena = DynamicJetArena::new();
-                let vars = arena.alloc_slice_fill_with(r, |axis| {
-                    DynamicOneSeed::seed_direction(p0[axis], axis, direction[axis], r, &arena)
-                });
-                plan.evaluate(vars, 3, &arena)
-                    .expect("canonical third row")
-                    .contracted_third()[row * r + column]
-            }
-            &[row, column, contracted_u, contracted_v] => {
-                let direction_u = unit_primary_direction(r, contracted_u);
-                let direction_v = unit_primary_direction(r, contracted_v);
-                let arena = DynamicJetArena::new();
-                let vars = arena.alloc_slice_fill_with(r, |axis| {
-                    DynamicTwoSeed::seed(
-                        p0[axis],
-                        axis,
-                        direction_u[axis],
-                        direction_v[axis],
-                        r,
-                        &arena,
-                    )
-                });
-                plan.evaluate(vars, 4, &arena)
-                    .expect("canonical fourth row")
-                    .contracted_fourth()[row * r + column]
-            }
-            _ => panic!("canonical flex oracle supports channels through order four"),
-        }
-    }
-
-    #[test]
-    fn link_dev_hqq_witness_stays_on_local_cubic_branch() {
-        // Guard the link-dev q×q and q×b Hessian witnesses across a range of
-        // deviation magnitudes. The bracketed calibration solve and shifted knot
-        // grid should keep both the coarse and fine finite-difference stencils on
-        // the same local cubic branch as production.
-        let fx = make_fixture(false);
-        let r = fx.primary.total;
-        let q0 = 0.2_f64;
-        let b0 = 0.35_f64;
-        let q = fx.primary.q;
-        let b = fx.primary.slope;
-        let dev_range = fx.primary.w.clone().unwrap();
-        for scale in [0.1_f64, 0.2, 0.3, 0.4, 0.5, 1.0] {
-            let mut fxs = make_fixture(false);
-            fxs.beta_dev = fx.beta_dev.mapv(|v| v * scale);
-            let mut p0 = vec![0.0; r];
-            p0[fx.primary.q] = q0;
-            p0[fx.primary.slope] = b0;
-            for (k, i) in dev_range.clone().enumerate() {
-                p0[i] = fxs.beta_dev[k];
-            }
-            let max_beta = fxs
-                .beta_dev
-                .iter()
-                .cloned()
-                .fold(0.0_f64, |m, v| m.max(v.abs()));
-            // H[q,q] and the q×b cross — the two blocks that have tripped the
-            // unsound secant-calibration witness.
-            let pqq = prod_flex_coeff(&fxs, &p0, &[q, q]);
-            let wqq_c = central_along(&fxs, &p0, &[(q, 2)], 2e-3);
-            let wqq_f = central_along(&fxs, &p0, &[(q, 2)], 5e-4);
-            let pqb = prod_flex_coeff(&fxs, &p0, &[q, b]);
-            let wqb_c = central_along(&fxs, &p0, &[(q, 1), (b, 1)], 2e-3);
-            let wqb_f = central_along(&fxs, &p0, &[(q, 1), (b, 1)], 5e-4);
-            let q_tol = 5e-4 * pqq.abs().max(1.0) + 1e-7;
-            let qb_tol = 5e-4 * pqb.abs().max(1.0) + 1e-7;
-            assert!(
-                (pqq - wqq_c).abs() <= q_tol && (pqq - wqq_f).abs() <= q_tol,
-                "scale={scale:.2} max|beta|={max_beta:.3}: H[q,q] prod={pqq:+.5e} wc={wqq_c:+.5e} wf={wqq_f:+.5e}"
-            );
-            assert!(
-                (pqb - wqb_c).abs() <= qb_tol && (pqb - wqb_f).abs() <= qb_tol,
-                "scale={scale:.2} max|beta|={max_beta:.3}: H[q,b] prod={pqb:+.5e} wc={wqb_c:+.5e} wf={wqb_f:+.5e}"
-            );
-        }
-    }
-
-    fn runtime_for_primary_dimension(total_dimension: usize) -> DeviationRuntime {
-        // A clamped cubic vector with `k` internal knots keeps `k + 1` directions
-        // after the smoothness drop, so every width from one up is reachable. A
-        // simple-ended vector needs eight knots, and so three ramps, before it has
-        // any direction at all (gam#3011).
-        let wanted = total_dimension - 2;
-        let seed = Array1::from_vec(vec![-2.45_f64, 2.55]);
-        let knots = gam_terms::basis::initializewiggle_knots_from_seed(seed.view(), 3, wanted - 1)
-            .expect("clamped deviation knots");
-        let runtime = DeviationRuntime::try_new(knots, 3, 0.0, 3).expect("deviation runtime");
-        assert_eq!(
-            runtime.basis_dim(),
-            wanted,
-            "a clamped runtime realizes total primary dimension {total_dimension}"
-        );
-        runtime
-    }
-
-    fn make_dimension_fixture(is_score_warp: bool, total_dimension: usize) -> FlexFixture {
-        let mut fixture = make_fixture(is_score_warp);
-        let runtime = runtime_for_primary_dimension(total_dimension);
-        let basis_dim = runtime.basis_dim();
-        fixture.family.score_warp = is_score_warp.then(|| runtime.clone());
-        fixture.family.link_dev = (!is_score_warp).then(|| runtime.clone());
-        fixture.primary = PrimarySlices {
-            q: 0,
-            slope: 1,
-            h: is_score_warp.then_some(2..2 + basis_dim),
-            w: (!is_score_warp).then_some(2..2 + basis_dim),
-            total: 2 + basis_dim,
-        };
-        fixture.beta_dev = Array1::from_shape_fn(basis_dim, |i| {
-            let center = 0.5 * (basis_dim.saturating_sub(1) as f64);
-            0.06 * ((i as f64) - center) / center.max(1.0)
-        });
-        fixture.runtime = runtime;
-        assert_eq!(fixture.primary.total, total_dimension);
-        fixture
-    }
-
-    fn fixture_state(
-        fixture: &FlexFixture,
-    ) -> (f64, f64, Array1<f64>, BernoulliMarginalSlopeRowExactContext) {
-        let q = 0.23_f64;
-        let slope = 0.37_f64;
-        let beta = fixture.beta_dev.clone();
-        let scale = fixture.family.probit_frailty_scale();
-        let marginal = bernoulli_marginal_link_map(
-            &InverseLink::Standard(gam_problem::StandardLink::Probit),
-            q,
-        )
-        .expect("benchmark marginal map");
-        let intercept = witness_intercept(fixture, marginal.mu, slope, &beta, scale);
-        let mut f_a = 0.0;
-        for (node, weight) in fixture.grid.pairs() {
-            let eta = witness_eta(fixture, intercept, slope, &beta, node, scale);
-            f_a += weight * witness_normal_pdf(eta);
-        }
-        // A finite-law row carries `P′` in the unit `N = Φ(−|q|)` (gam#3639).
-        let f_a = f_a / witness_normal_cdf(-q.abs());
-        (
-            q,
-            slope,
-            beta,
-            BernoulliMarginalSlopeRowExactContext {
-                intercept,
-                m_a: f_a,
-            },
-        )
-    }
-
-    fn fixture_block_states(q: f64, slope: f64, beta: &Array1<f64>) -> Vec<ParameterBlockState> {
-        vec![
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![q]),
-                eta: Array1::from_vec(vec![q]),
-            },
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![slope]),
-                eta: Array1::from_vec(vec![slope]),
-            },
-            ParameterBlockState {
-                beta: beta.clone(),
-                eta: Array1::zeros(1),
-            },
-        ]
-    }
-
-    fn assert_matrix_close(label: &str, expected: &Array2<f64>, actual: &Array2<f64>) {
-        assert_eq!(expected.dim(), actual.dim(), "{label} shape");
-        for ((row, column), &expected_value) in expected.indexed_iter() {
-            let actual_value = actual[[row, column]];
-            assert!(
-                (expected_value - actual_value).abs()
-                    <= 2e-10 * expected_value.abs().max(actual_value.abs()).max(1.0),
-                "{label}[{row},{column}]: expected {expected_value:+.12e}, got {actual_value:+.12e}"
-            );
-        }
-    }
-
-    /// Permanent production-wiring oracle for the runtime batch algebras.
-    /// Five directions/pairs cross the four-pair fourth-order chunk boundary;
-    /// lane two is exactly zero. Every batched result is compared to the
-    /// canonical single-contraction path at all specialized widths and both
-    /// empirical FLEX programs, and the trace gradient is independently
-    /// reduced from basis-direction singles.
-    #[test]
-    fn empirical_flex_batched_contractions_match_single_production_932() {
-        for is_score_warp in [true, false] {
-            for r in [4_usize, 8, 12, 18] {
-                let fixture = make_dimension_fixture(is_score_warp, r);
-                let (q, slope, beta, _) = fixture_state(&fixture);
-                let states = fixture_block_states(q, slope, &beta);
-                let cache = fixture
-                    .family
-                    .build_exact_eval_cache(&states)
-                    .expect("empirical FLEX batch oracle cache");
-                assert_eq!(cache.primary.total, r);
-                let mut directions = (0..5)
-                    .map(|lane| {
-                        Array1::from_shape_fn(r, |axis| {
-                            let magnitude = ((lane + 2) * (axis + 3) % 11 + 1) as f64 / 13.0;
-                            if (lane + axis) % 2 == 0 {
-                                magnitude
-                            } else {
-                                -0.6 * magnitude
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                directions[2].fill(0.0);
-
-                let singles = directions
-                    .iter()
-                    .map(|direction| {
-                        fixture
-                            .family
-                            .row_thirds(0, &states, &cache, std::slice::from_ref(direction))
-                            .expect("single empirical FLEX third contraction")
-                            .remove(0)
-                    })
-                    .collect::<Vec<_>>();
-                let batched = fixture
-                    .family
-                    .row_thirds(0, &states, &cache, &directions)
-                    .expect("batched empirical FLEX third contractions");
-                for lane in 0..directions.len() {
-                    assert_matrix_close(
-                        &format!("third kind={is_score_warp} r={r} lane={lane}"),
-                        &singles[lane],
-                        &batched[lane],
-                    );
-                }
-                assert!(batched[2].iter().all(|value| *value == 0.0));
-
-                let gram = (0..r * r)
-                    .map(|idx| {
-                        let row = idx / r;
-                        let column = idx % r;
-                        ((row + 2 * column + 1) as f64) / (3 * r) as f64
-                    })
-                    .collect::<Vec<_>>();
-                let mut expected_trace = Array1::<f64>::zeros(r);
-                for axis in 0..r {
-                    let mut basis = Array1::<f64>::zeros(r);
-                    basis[axis] = 1.0;
-                    let third = fixture
-                        .family
-                        .row_thirds(0, &states, &cache, std::slice::from_ref(&basis))
-                        .expect("basis empirical FLEX third contraction")
-                        .remove(0);
-                    expected_trace[axis] = third.iter().zip(&gram).map(|(t, g)| t * g).sum();
-                }
-                let actual_trace = fixture
-                    .family
-                    .row_third_trace_gradient(0, &states, &cache, &gram)
-                    .expect("batched empirical FLEX trace gradient");
-                for axis in 0..r {
-                    let expected = expected_trace[axis];
-                    let actual = actual_trace[axis];
-                    assert!(
-                        (expected - actual).abs()
-                            <= 2e-10 * expected.abs().max(actual.abs()).max(1.0),
-                        "trace kind={is_score_warp} r={r} axis={axis}: expected {expected:+.12e}, got {actual:+.12e}"
-                    );
-                }
-
-                let pair_indices = [(0, 1), (1, 3), (2, 4), (3, 0), (4, 1)];
-                let direction_pairs = pair_indices
-                    .iter()
-                    .map(|&(u, v)| (&directions[u], &directions[v]))
-                    .collect::<Vec<_>>();
-                let fourth_singles = direction_pairs
-                    .iter()
-                    .map(|&(direction_u, direction_v)| {
-                        fixture
-                            .family
-                            .row_fourths(0, &states, &cache, &[(direction_u, direction_v)])
-                            .expect("single empirical FLEX fourth contraction")
-                            .remove(0)
-                    })
-                    .collect::<Vec<_>>();
-                let fourth_batched = fixture
-                    .family
-                    .row_fourths(0, &states, &cache, &direction_pairs)
-                    .expect("batched empirical FLEX fourth contractions");
-                for lane in 0..direction_pairs.len() {
-                    assert_matrix_close(
-                        &format!("fourth kind={is_score_warp} r={r} lane={lane}"),
-                        &fourth_singles[lane],
-                        &fourth_batched[lane],
-                    );
-                }
-                assert!(fourth_batched[2].iter().all(|value| *value == 0.0));
-            }
-        }
-    }
-
-    /// gam#2922: past `r` directions the batched third contraction reads every
-    /// direction off the `r` axis contractions, and past `r(r+1)/2` pairs the
-    /// batched fourth reads every pair off the axis-pair contractions. With `r + 1`
-    /// directions and all their pairs, both requests are past those counts, so
-    /// both are read off the axes. Every result is compared with the per-direction
-    /// and per-pair contractions the batch replaces, at widths up to the #3011
-    /// repro's pair count.
-    #[test]
-    fn contractions_read_off_the_row_axes_match_the_per_pair_contractions_2922() {
-        for is_score_warp in [true, false] {
-            for r in [4_usize, 8, 18] {
-                let fixture = make_dimension_fixture(is_score_warp, r);
-                let (q, slope, beta, _) = fixture_state(&fixture);
-                let states = fixture_block_states(q, slope, &beta);
-                let cache = fixture
-                    .family
-                    .build_exact_eval_cache(&states)
-                    .expect("empirical FLEX axis-basis oracle cache");
-                assert_eq!(cache.primary.total, r);
-                let directions = (0..=r)
-                    .map(|lane| {
-                        Array1::from_shape_fn(r, |axis| {
-                            let magnitude = ((lane + 2) * (axis + 3) % 11 + 1) as f64 / 13.0;
-                            if (lane + axis) % 2 == 0 {
-                                magnitude
-                            } else {
-                                -0.6 * magnitude
-                            }
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let pair_indices = (0..directions.len())
-                    .flat_map(|u| (u..directions.len()).map(move |v| (u, v)))
-                    .collect::<Vec<_>>();
-                assert!(
-                    directions.len() > r && pair_indices.len() > r * (r + 1) / 2,
-                    "control: the request must be past the axis counts"
-                );
-
-                let thirds = fixture
-                    .family
-                    .row_thirds(0, &states, &cache, &directions)
-                    .expect("axis-basis empirical FLEX third contractions");
-                let mut third_scale = 0.0_f64;
-                for (lane, direction) in directions.iter().enumerate() {
-                    let single = fixture
-                        .family
-                        .row_thirds(0, &states, &cache, std::slice::from_ref(direction))
-                        .expect("single empirical FLEX third contraction")
-                        .remove(0);
-                    third_scale = single
-                        .iter()
-                        .fold(third_scale, |m, value| m.max(value.abs()));
-                    assert_matrix_close(
-                        &format!("axis-basis third kind={is_score_warp} r={r} lane={lane}"),
-                        &single,
-                        &thirds[lane],
-                    );
-                }
-
-                let direction_pairs = pair_indices
-                    .iter()
-                    .map(|&(u, v)| (&directions[u], &directions[v]))
-                    .collect::<Vec<_>>();
-                let fourths = fixture
-                    .family
-                    .row_fourths(0, &states, &cache, &direction_pairs)
-                    .expect("axis-basis empirical FLEX fourth contractions");
-                let mut fourth_scale = 0.0_f64;
-                for (lane, &(direction_u, direction_v)) in direction_pairs.iter().enumerate() {
-                    let single = fixture
-                        .family
-                        .row_fourths(0, &states, &cache, &[(direction_u, direction_v)])
-                        .expect("single empirical FLEX fourth contraction")
-                        .remove(0);
-                    fourth_scale = single
-                        .iter()
-                        .fold(fourth_scale, |m, value| m.max(value.abs()));
-                    assert_matrix_close(
-                        &format!("axis-basis fourth kind={is_score_warp} r={r} lane={lane}"),
-                        &single,
-                        &fourths[lane],
-                    );
-                }
-                assert!(
-                    third_scale > 0.0 && fourth_scale > 0.0,
-                    "kind={is_score_warp} r={r}: the contractions carry no curvature \
-                     (third {third_scale:.3e}, fourth {fourth_scale:.3e})"
-                );
-                eprintln!(
-                    "#2922 axis basis kind={is_score_warp} r={r}: {} directions, {} pairs, \
-                     largest third {third_scale:.3e}, largest fourth {fourth_scale:.3e}",
-                    directions.len(),
-                    pair_indices.len(),
-                );
-            }
-        }
-    }
-
-    /// gam#4504: a flexible row under the standard normal, deep in either tail. With its
-    /// deviation coefficients at zero the row is `η = a + b·z` on every cell between its
-    /// edges, so its tail is `Φ(h)` exactly, `h = ∓a/√(1 + b²)`, with `P′/T = λ(h)/s` and
-    /// `P″/T = ∓h·λ(h)/s²` (`λ = φ/Φ`, `s = √(1 + b²)`). The sum over nodes must return
-    /// all three to its charged bound plus the residual's rounding, on both sides of
-    /// `|h| ≈ 37.5`, where the tail itself leaves `f64`'s range.
-    ///
-    /// With the fixture's curved deviations, where no closed form exists, it must still
-    /// return a finite residual there that the solve can read.
-    #[test]
-    fn standard_normal_tail_is_exact_on_both_sides_of_the_underflow_4504() {
-        use crate::latent_anchor::anchor_residual_rounding;
-        use gam_math::probability::signed_probit_logcdf_and_mills_ratio;
-
-        let normal = ScoreLaw::declared(None);
-        for is_score_warp in [true, false] {
-            let fx = make_fixture(is_score_warp);
-            assert_eq!(fx.family.probit_frailty_scale(), 1.0);
-            let dev_range = if is_score_warp {
-                fx.primary.h.clone().unwrap()
-            } else {
-                fx.primary.w.clone().unwrap()
-            };
-            let curved: Array1<f64> =
-                Array1::from_iter(dev_range.clone().enumerate().map(|(k, _)| fx.beta_dev[k]));
-            let flat = Array1::<f64>::zeros(dev_range.len());
-            let index = |beta| {
-                let (beta_h, beta_w) = if is_score_warp {
-                    (Some(beta), None)
-                } else {
-                    (None, Some(beta))
-                };
-                fx.family.flex_index(beta_h, beta_w).expect("flex index")
-            };
-            let (flat, curved) = (index(&flat), index(&curved));
-            for b in [0.35_f64, 3.0, -2.0] {
-                let s = b.hypot(1.0);
-                for survival_side in [false, true] {
-                    // The complement side reads `Φ(a/s)`, the survival side `Φ(−a/s)`.
-                    let sign = if survival_side { -1.0 } else { 1.0 };
-                    for h in [-1.0_f64, -8.0, -20.0, -40.0, -60.0] {
-                        let label =
-                            format!("kind={is_score_warp} b={b} survival={survival_side} h={h}");
-                        let a = sign * h * s;
-                        let (log_reference, mills) = signed_probit_logcdf_and_mills_ratio(h);
-                        let tail = flat.tail(a, b, normal, survival_side).expect("flat tail");
-                        let band = tail.tail_rounding_ratio
-                            + anchor_residual_rounding(log_reference, tail.summands);
-                        assert!(
-                            (tail.log_tail - log_reference).abs() <= band,
-                            "{label}: log T {:+.17e} against log Φ(h) {log_reference:+.17e} \
-                             (band {band:e})",
-                            tail.log_tail
-                        );
-                        for (name, got, want) in [
-                            ("P'/T", tail.density_ratio, mills / s),
-                            ("P''/T", tail.density_slope_ratio, -sign * h * mills / (s * s)),
-                        ] {
-                            assert!(
-                                (got - want).abs() <= band * want.abs(),
-                                "{label}: {name} {got:+.17e} against {want:+.17e} (band {band:e})"
-                            );
-                        }
-                        let residual = curved
-                            .tail(a, b, normal, survival_side)
-                            .and_then(|tail| tail.log_residual(survival_side, log_reference))
-                            .expect("curved residual");
-                        assert!(
-                            residual.value.is_finite()
-                                && residual.first.is_finite()
-                                && residual.rounding < 1.0,
-                            "{label}: curved row: residual {residual:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// gam#3333, gam#3216: the row intercept deep in the marginal tail is a
-    /// function of the coefficients, not of the seed. At `q = 7.66` the
-    /// survival tail is `Φ(−7.66) ≈ 9e-15`, below any probability-space band,
-    /// so a band accepted intercepts whose tail was off by orders of magnitude
-    /// and which one it returned depended on where the solve started; `∂a/∂q`
-    /// read at it disagreed with the solved root's own motion. The log-tail
-    /// solve lands on the same root from every seed, to its rounding, and the
-    /// implicit derivative `μ′/P′` there matches a central difference of the
-    /// solved root.
-    #[test]
-    fn deep_tail_intercept_root_is_seed_independent_3333() {
-        use crate::latent_anchor::{CalibrationTail, anchor_residual_rounding};
-
-        for is_score_warp in [true, false] {
-            let fx = make_fixture(is_score_warp);
-            let dev_range = if is_score_warp {
-                fx.primary.h.clone().unwrap()
-            } else {
-                fx.primary.w.clone().unwrap()
-            };
-            let beta: Array1<f64> = Array1::from_iter(dev_range.enumerate().map(|(k, _)| fx.beta_dev[k]));
-            let (beta_h, beta_w) = if is_score_warp {
-                (Some(&beta), None)
-            } else {
-                (None, Some(&beta))
-            };
-            let b = 0.35;
-            let scale = fx.family.probit_frailty_scale();
-
-            // Both tails under both laws come from positive sums that add to one.
-            let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
-            for a in [-1.3, 0.0, 0.8] {
-                for (label, law) in
-                    [("grid", ScoreLaw::Finite(&fx.grid)), ("normal", ScoreLaw::declared(None))]
-                {
-                    let [survival, complement] =
-                        [true, false].map(|side| index.tail(a, b, law, side).expect("tail"));
-                    let (survival_tail, complement_tail) =
-                        (survival.log_tail.exp(), complement.log_tail.exp());
-                    assert!(
-                        (survival_tail + complement_tail - 1.0).abs() <= 1e-12,
-                        "kind={is_score_warp} {label} a={a}: tails {survival_tail:e} + \
-                         {complement_tail:e} != 1"
-                    );
-                    // Under the finite law `P′` is one sum on both sides; each side
-                    // returns it as `(P′/T)·exp(log T)`, three roundings of which the
-                    // logarithm's carries `ε·|log T|` through the exponential, so the
-                    // two agree to `ε·(6 + |log T₊| + |log T₋|)`. Under the normal law
-                    // each side has nodes of its own, and so a rounding of its own.
-                    let own_nodes = |tail: &CalibrationTail| match law {
-                        ScoreLaw::Finite(_) => 0.0,
-                        ScoreLaw::Gaussian { .. } => {
-                            tail.tail_rounding_ratio
-                                + anchor_residual_rounding(tail.log_tail, tail.summands)
-                        }
-                    };
-                    let (survival_density, complement_density) =
-                        (survival.density_in_unit(0.0), complement.density_in_unit(0.0));
-                    let side_band = (f64::EPSILON
-                        * (6.0 + survival.log_tail.abs() + complement.log_tail.abs())
-                        + own_nodes(&survival)
-                        + own_nodes(&complement))
-                        * survival_density.abs();
-                    assert!(
-                        (survival_density - complement_density).abs() <= side_band,
-                        "kind={is_score_warp} {label} a={a}: P' is side-independent: \
-                         {survival_density:e} vs {complement_density:e} (band {side_band:e})"
-                    );
-                }
-            }
-
-            let solve = |q: f64, seed: f64| -> (f64, CalibrationTail) {
-                let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
-                let survival_side = marginal.q >= 0.0;
-                let log_target = smaller_tail_log_target(marginal.q);
-                let tail = |a: f64| {
-                    index.tail(a, b, ScoreLaw::Finite(&fx.grid), survival_side).expect("tail")
-                };
-                let (root, _) = solve_log_tail_root(
-                    seed,
-                    survival_side,
-                    |a| tail(a).log_residual(survival_side, log_target),
-                    "deep-tail BMS intercept",
-                    || format!("q={q}"),
-                )
-                .expect("deep-tail root");
-                (root, tail(root))
-            };
-
-            let q = 7.66;
-            let marginal = fx.family.marginal_link_map(q).expect("marginal link map");
-            let rigid = marginal.q * (1.0 + (scale * b) * (scale * b)).sqrt() / scale;
-            let (root, at_root) = solve(q, rigid);
-            let residual = at_root
-                .log_residual(true, smaller_tail_log_target(marginal.q))
-                .expect("log residual at the root");
-            let root_resolution = 4.0 * residual.rounding / residual.first.abs();
-            // A cached seed from a neighbouring marginal, and seeds on either
-            // side of the root.
-            let (cached, _) = solve(7.5, rigid);
-            for seed in [cached, rigid - 0.75, rigid + 0.75, root + 3.0] {
-                let (other, _) = solve(q, seed);
-                assert!(
-                    (other - root).abs() <= root_resolution,
-                    "kind={is_score_warp} seed={seed}: root {other} vs {root} \
-                     (resolution {root_resolution:e})"
-                );
-            }
-
-            // ∂a/∂q = μ′(q)/P′(a) against the solved root's own motion, read
-            // in the row program's unit `N = Φ(−|q|)` (gam#3639) as
-            // `(φ(q)/N)/(P′/N)`.
-            let h = 1e-4;
-            let central = (solve(q + h, root).0 - solve(q - h, root).0) / (2.0 * h);
-            let unit = CalibrationUnit::new(marginal.q);
-            let implicit = unit.density(marginal.q) / at_root.density_in_unit(unit.log_unit());
-            assert!(
-                (implicit - central).abs() <= 1e-6 * implicit.abs(),
-                "kind={is_score_warp}: implicit da/dq {implicit} vs central {central}"
-            );
-        }
-    }
-
-    /// gam#3639: past `|q| ≈ 37.5` every node density `φ(η_k)` of the flex
-    /// calibration underflows, so `F_a = Σ w φ(η)·η_a` read in probability
-    /// units is zero and the row program refused. Written in the unit
-    /// `N = Φ(−|q|)`, the same constraint keeps `F_a/N` and every node stack of
-    /// order `|q|`: the row program compiles at `q = ±39`, and its order-two
-    /// gradient is the derivative of its own value there.
-    #[test]
-    fn empirical_flex_row_program_is_exact_where_node_densities_underflow_3639() {
-        for is_score_warp in [true, false] {
-            // The observation sits on the far side of the marginal, so the
-            // row's negative log-likelihood `≈ q²/2` and its gradient are of
-            // order one and larger rather than underflowed to zero.
-            for (q, y) in [(-39.0_f64, 1.0_f64), (39.0, 0.0)] {
-                let mut fx = make_fixture(is_score_warp);
-                fx.family.y = Arc::new(Array1::from_vec(vec![y]));
-                let r = fx.primary.total;
-                let dev_range = if is_score_warp {
-                    fx.primary.h.clone().unwrap()
-                } else {
-                    fx.primary.w.clone().unwrap()
-                };
-                let scale = fx.family.probit_frailty_scale();
-                let mut p0 = vec![0.0; r];
-                p0[fx.primary.q] = q;
-                p0[fx.primary.slope] = 0.3;
-                for (k, i) in dev_range.clone().enumerate() {
-                    p0[i] = fx.beta_dev[k];
-                }
-                // The log-tail solve returns one root whatever the seed
-                // (gam#3333); the rigid closed form is the natural one.
-                let compile = |p: &[f64]| {
-                    let (q, b) = (p[fx.primary.q], p[fx.primary.slope]);
-                    let beta: Array1<f64> = Array1::from_iter(dev_range.clone().map(|i| p[i]));
-                    let (beta_h, beta_w) = if is_score_warp {
-                        (Some(&beta), None)
-                    } else {
-                        (None, Some(&beta))
-                    };
-                    let seed = q * (1.0 + (scale * b) * (scale * b)).sqrt() / scale;
-                    let plan = fx
-                        .family
-                        .compile_empirical_bms_row_program(
-                            0,
-                            &fx.primary,
-                            q,
-                            b,
-                            beta_h,
-                            beta_w,
-                            seed,
-                            &fx.grid,
-                        )
-                        .expect("empirical flex plan where node densities underflow");
-                    let index = fx.family.flex_index(beta_h, beta_w).expect("flex index");
-                    let linear_jacobian: f64 = fx
-                        .grid
-                        .pairs()
-                        .map(|(node, weight)| {
-                            weight * normal_pdf(index.at(plan.intercept_root, b, node)[0])
-                        })
-                        .sum();
-                    (plan, linear_jacobian)
-                };
-                let order_two = |program: &BmsFlexRowProgram, p: &[f64]| -> (f64, Vec<f64>) {
-                    let arena = DynamicJetArena::new();
-                    let vars = arena.alloc_slice_fill_with(r, |axis| {
-                        gam_math::jet_scalar::DynamicOrder2::variable(p[axis], axis, r, &arena)
-                    });
-                    let jet = program
-                        .evaluate(vars, 2, &arena)
-                        .expect("order-two row jet");
-                    (jet.value(), jet.g().iter().copied().collect())
-                };
-
-                let (plan, linear_jacobian) = compile(&p0);
-                assert_eq!(
-                    linear_jacobian, 0.0,
-                    "kind={is_score_warp} q={q}: the fixture must sit where the linear \
-                     calibration Jacobian underflows"
-                );
-                assert!(
-                    plan.inv_f_a.is_finite() && plan.inv_f_a > 0.0,
-                    "kind={is_score_warp} q={q}: N/F_a={}",
-                    plan.inv_f_a
-                );
-                let (value, gradient) = order_two(&plan, &p0);
-                assert!(
-                    value.is_finite() && value > 1.0,
-                    "kind={is_score_warp} q={q}: row value {value}"
-                );
-                // Central differences of the value from plans recompiled at
-                // `p ± h·e_j`. Each value carries its root's resolution,
-                // `δa ≈ 1.4e-12/|F′| ≈ 4e-14` at `|F′| = P′/T ≈ |q|`, times the
-                // value's slope `≈ |q|`, so the difference quotient's rounding
-                // is `2·|q|·δa/h ≈ 3e-7` at `h = 1e-5`; its truncation
-                // `h²·|f‴|/6` is `O(1e-10)` for a value whose third derivative
-                // is of order one. `1e-6·(1 + |g|)` bounds both.
-                let h = 1.0e-5;
-                for axis in 0..r {
-                    let mut plus = p0.clone();
-                    let mut minus = p0.clone();
-                    plus[axis] += h;
-                    minus[axis] -= h;
-                    let value_at = |p: &[f64]| order_two(&compile(p).0, p).0;
-                    let central = (value_at(&plus) - value_at(&minus)) / (2.0 * h);
-                    let exact = gradient[axis];
-                    assert!(
-                        exact.is_finite() && (central - exact).abs() <= 1e-6 * (1.0 + exact.abs()),
-                        "kind={is_score_warp} q={q} axis={axis}: gradient {exact} vs central \
-                         {central}"
-                    );
-                }
-            }
-        }
     }
 }

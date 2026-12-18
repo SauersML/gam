@@ -11,10 +11,8 @@ use super::reml_outer_engine::{
     ConeNormalizerTerm, ContractedPsiSecondOrderFn, DispersionHandling,
     EvalMode, FixedDriftDerivFn, FreeCurvature, GaussianDerivatives, HessianDerivativeProvider,
     HessianFactorization, HyperCoord, HyperCoordPairFn, HyperCoordPairResult, InnerSolution,
-    PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, PseudoLogdetMode, RemlLamlError,
-    RemlLamlResult, SharedFixedDriftDerivFn, factor_joint_hessian, factor_penalized_curvature,
-    memoized_pair_fn,
-    reml_laml_evaluate,
+    PenaltyCoordinate, PenaltyLogdetDerivs, PenaltySubspaceTrace, RemlLamlError, RemlLamlResult,
+    SharedFixedDriftDerivFn, memoized_pair_fn, reml_laml_evaluate,
 };
 use crate::model_types::ProjectedKktResidual;
 use gam_linalg::faer_ndarray::fast_xt_diag_x;
@@ -67,7 +65,7 @@ pub struct InnerAssembly<'dp> {
     pub free_curvature: Option<Arc<FreeCurvature>>,
 
     // === Optional decorations (sensible defaults when None/zero) ===
-    pub deriv_provider: Option<Box<dyn HessianDerivativeProvider + 'dp>>,
+    pub deriv_provider: Option<Arc<dyn HessianDerivativeProvider + 'dp>>,
     /// What a Jeffreys-penalized fit adds to the criterion. The coupled joint
     /// path installs `ExactJeffreysTerm::value_only`, so the cost subtracts the
     /// same gated `Φ(β̂)` its inner Newton optimized (gam#979).
@@ -224,31 +222,21 @@ impl<'dp> InnerAssembly<'dp> {
         } else {
             precision_op.mapv(|value| value / scale)
         };
-        let (term, mut lambda) = ConeNormalizerTerm::price(&input, &self.beta, &precision)
+        let term = ConeNormalizerTerm::price(&input, &self.beta, &precision)
             .map_err(RemlLamlError::ConeNormalizer)?;
-        if scale != 1.0 {
-            lambda.mapv_inplace(|value| value * scale);
-        }
         // `Λ` is positive definite at a strict cone minimum, which `ConeLaplace` has just
-        // certified, so one LLT serves its log-determinant, traces and solves, with no rank floor
-        // and no regularization. The LLT's error does not move with the units of a coefficient. An
+        // certified, so one factor serves its log-determinant, traces and solves, with no rank floor
+        // and no regularization. The factor's error does not move with the units of a coefficient. An
         // eigensolver's `p·ε·‖Λ‖₂·Σ1/σᵢ` does: where the smoothing strengths run apart it passed
         // the criterion's statistical resolution, and the search stopped short of the optimum
-        // (gam#4567). Where `M` came as its parts, `Λ` stays in parts too, and the rounding of a
-        // strong penalty stays out of it (gam#3209).
-        let mode = PseudoLogdetMode::PositiveDefinite;
-        let installed = match self.hessian_op.penalized_parts() {
-            Some(parts) => {
-                factor_penalized_curvature(parts.with_added(scale, &term.added_precision()), mode)
-            }
-            None => factor_joint_hessian(&lambda, mode),
-        }
-        .map_err(|error| {
-            RemlLamlError::Failed(format!(
-                "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
-                 definite operator: {error} (gam#2765)"
-            ))
-        })?;
+        // (gam#4567).
+        let installed =
+            self.hessian_op.with_added(scale, &term.added_rows()).map_err(|error| {
+                RemlLamlError::Failed(format!(
+                    "the constrained Laplace term's precision Λ = M + AᵀT̃A is not a positive \
+                     definite operator: {error} (gam#2765)"
+                ))
+            })?;
         let displaced = std::mem::replace(&mut self.hessian_op, installed);
         if self.mode_response_op.is_none() {
             self.mode_response_op = Some(displaced);
@@ -318,7 +306,7 @@ impl<'dp> InnerAssembly<'dp> {
             hessian_logdet_correction: self.hessian_logdet_correction,
             penalty_subspace_trace: self.penalty_subspace_trace,
             free_curvature: self.free_curvature,
-            deriv_provider: self.deriv_provider.unwrap_or_else(|| Box::new(GaussianDerivatives)),
+            deriv_provider: self.deriv_provider.unwrap_or_else(|| Arc::new(GaussianDerivatives)),
             firth: self.firth,
             nullspace_dim: self.nullspace_dim.unwrap_or(plain.nullspace_dim),
             kkt_residual: self.kkt_residual,

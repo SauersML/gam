@@ -1,4506 +1,1523 @@
-//! P-IRLS regression and root-cause tests.
+//! The inner solve: rows, deviances and curvatures against closed forms and high-precision
+//! references, fits against the conditions a minimum meets, and what a solve may certify.
 
-// ── Test-only Tweedie density oracles ──────────────────────────────────────
-// Consumed by `tweedie_exact_series_tests` below. They live here (inside the
-// `pirls::tests` module) because the scanner forbids `#[cfg(test)]` on bare
-// src items and cross-module consumption rules out a private test_support
-// submodule in `deviance.rs`.
-use super::{LN_2PI, tweedie_exact_series_loglik_from_eta};
-use gam_problem::is_valid_tweedie_power;
+use super::reweight::{active_face_newton_direction, unconstrained_newton_direction};
+use super::*;
+use faer::sparse::Triplet;
+use gam_math::probability::standard_normal_quantile;
+use gam_math::special::trigamma;
+use gam_problem::{
+    LikelihoodScaleMetadata, LinkComponent, LogSmoothingParamsView, MixtureLinkSpec,
+    PRIMAL_FEASIBILITY_TOL, SasLinkState,
+};
+use gam_terms::construction::CanonicalPenalty;
+use ndarray::array;
 
-#[inline]
-fn tweedie_unit_deviance(yi: f64, mui_c: f64, p: f64) -> f64 {
-    if !is_valid_tweedie_power(p) {
-        f64::NAN
-    } else if !valid_tweedie_response(yi) {
-        f64::NAN
-    } else if yi == 0.0 {
-        mui_c.powf(2.0 - p) / (2.0 - p)
-    } else {
-        yi.powf(2.0 - p) / ((1.0 - p) * (2.0 - p)) - yi * mui_c.powf(1.0 - p) / (1.0 - p)
-            + mui_c.powf(2.0 - p) / (2.0 - p)
-    }
+fn standard(link: StandardLink) -> InverseLink {
+    InverseLink::Standard(link)
 }
 
-/// Tweedie **saddlepoint** log-density (prior weight `w` ⇒ `φᵢ = φ/w`). Exact at
-/// `y = 0` for `1 < p < 2` (compound-Poisson point mass `exp(−wμ^{2−p}/((2−p)φ)`);
-/// the standard `(2πφᵢ V(y))^{-½} exp(−wd/φ)` approximation for `y > 0`, where
-/// `V(y) = y^p` and `d` is the unit deviance. The exponent matches the REML
-/// kernel's `−w·d/φ` term exactly; this only restores the `−½ln(2πφᵢ y^p)`
-/// prefactor. Homogeneous so `elpd(c·y) − elpd(y) = −n ln c` still holds.
-#[inline]
-fn tweedie_saddlepoint_loglik_approximation(yi: f64, mui: f64, w: f64, p: f64, phi: f64) -> f64 {
-    if w <= 0.0 {
-        // Zero prior weight excludes the observation (the y>0 prefactor's
-        // −ln wᵢ would otherwise diverge).
-        return 0.0;
-    }
-    let exponent = -w * tweedie_unit_deviance(yi, mui, p) / phi;
-    if yi <= 0.0 {
-        // Exact point mass at zero (no Jacobian prefactor for a mass atom).
-        exponent
-    } else {
-        // φᵢ = φ/w  ⇒  −½ ln(2π (φ/w) y^p).
-        exponent - 0.5 * (LN_2PI + phi.ln() - w.ln() + p * yi.ln())
-    }
+fn canonical(response: ResponseFamily, link: &InverseLink) -> GlmLikelihoodSpec {
+    GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, link.clone()))
 }
 
-/// Exact Tweedie (compound Poisson–gamma, `1 < p < 2`) log-density at one
-/// observation, evaluated by the Jørgensen / Dunn–Smyth infinite-series
-/// representation of the exponential-dispersion normalizer.
-///
-/// Unlike [`tweedie_saddlepoint_loglik_approximation`] — which is asymptotically exact only in
-/// the many-jumps (large-λ) limit and biases the maximum-likelihood variance
-/// power **low** at small/moderate λ (#2105) — this is the exact normalized
-/// density. It is what a profile likelihood of `p` must optimize (mgcv's
-/// `ldTweedie` uses the same series for exactly this reason); the saddlepoint's
-/// missing `O(1/λ)` normalizer correction, integrated across the sample, is what
-/// dragged `p̂` down (e.g. `p̂ ≈ 1.33` on `p = 1.5` data) and thereby inflated the
-/// reported Pearson dispersion `φ̂ = Σw(y−μ)²/μ^p / Σw` by `~13%`.
-///
-/// Density (prior weight `w` scales the dispersion, `φᵢ = φ/w`):
-/// ```text
-/// f(0)   = exp(−λ),                               λ = μ^{2−p} / (φᵢ (2−p))
-/// f(y>0) = Σ_{k≥1} Pois(k; λ) · Gamma(y; kα, γ),  α = (2−p)/(p−1),
-///                                                 γ = φᵢ (p−1) μ^{p−1}.
-/// ```
-/// Test adapter for the production eta-space exact-series oracle.
-#[inline]
-fn tweedie_series_loglik(yi: f64, mui: f64, w: f64, p: f64, phi: f64) -> f64 {
-    if w == 0.0 {
-        return 0.0;
-    }
-    tweedie_exact_series_loglik_from_eta(0, yi, mui.ln(), w, p, phi.ln())
-        .expect("exact Tweedie test fixture")
+fn scaled(
+    response: ResponseFamily,
+    link: StandardLink,
+    scale: LikelihoodScaleMetadata,
+) -> GlmLikelihoodSpec {
+    GlmLikelihoodSpec { spec: LikelihoodSpec::new(response, standard(link)), scale }
 }
 
-/// Exact Tweedie log-density. This never switches to a saddlepoint: callers
-/// selecting an exact likelihood always receive the compound-Poisson–gamma
-/// series named by the API.
-#[inline]
-fn tweedie_exact_loglik(yi: f64, mui: f64, w: f64, p: f64, phi: f64) -> f64 {
-    tweedie_series_loglik(yi, mui, w, p, phi)
+fn negative_binomial(theta: f64) -> ResponseFamily {
+    ResponseFamily::NegativeBinomial { theta, theta_fixed: true }
 }
-// The nested test modules below address the rest of the solver through
-// `super::`, which resolves to this module; the re-imports here forward the
-// sibling concern modules and the shared item surface so those paths keep
-// pointing at the same definitions they did when this file was inlined.
 
-pub(crate) use super::*;
+#[track_caller]
+fn assert_close(got: f64, want: f64, relative: f64, what: impl std::fmt::Display) {
+    assert!(
+        (got - want).abs() <= relative * got.abs().max(want.abs()),
+        "{what}: {got:.17e} against {want:.17e}"
+    );
+}
 
-#[cfg(test)]
-mod tests {
-    use super::start_coefficients;
-    use super::{
-        DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig,
-        PirlsLinearSolvePath, PirlsProblem, WorkingDerivativeBuffersMut, WorkingRowRule,
-        LogLinkRule, bernoulli_row_from_jet, beta_logit_observed_information,
-        calculate_deviance_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics,
-        compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale,
-        deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho,
-        should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints,
-        solve_newton_directionwith_lower_bounds, stable_finite_signed_sum,
+// ── Rows ─────────────────────────────────────────────────────────────────────
+
+fn working_row(
+    likelihood: &GlmLikelihoodSpec,
+    y: f64,
+    eta: f64,
+    weight: f64,
+) -> Result<WorkingRow, EstimationError> {
+    let rule = WorkingRowRule::new(likelihood, &likelihood.spec.link)?;
+    rule.rows(array![y].view(), &array![eta], array![weight].view()).map(|rows| rows[0])
+}
+
+/// `W = w μ′²/(φ V(μ))` and `z = η + (y − μ)/μ′`, and every derivative a row carries is the slope
+/// of the value before it.
+#[test]
+fn a_row_follows_from_its_variance_and_its_link() {
+    use StandardLink::{
+        CLogLog, Cauchit, Identity, Inverse, InverseSquared, Log, LogLog, Logit, Probit, Sqrt,
     };
-    use crate::estimate::EstimationError;
-    use crate::mixture_link::state_fromspec;
-    use approx::assert_relative_eq;
-    use faer::sparse::{SparseColMat, Triplet};
-    use gam_linalg::matrix::DesignMatrix;
-    use gam_math::probability::standard_normal_quantile;
-    use gam_problem::{
-        GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
-        LinkFunction, LogSmoothingParamsView, MixtureLinkSpec, ResponseFamily, StandardLink,
+    let phi = 2.5;
+    let dispersion = LikelihoodScaleMetadata::FixedDispersion { phi };
+    let shape = LikelihoodScaleMetadata::FixedGammaShape { shape: 1.0 / phi };
+    type Case = (
+        ResponseFamily,
+        StandardLink,
+        Option<LikelihoodScaleMetadata>,
+        fn(f64) -> f64,
+        f64,
+        f64,
+    );
+    let bernoulli: fn(f64) -> f64 = |mu| mu * (1.0 - mu);
+    let cases: [Case; 14] = [
+        (ResponseFamily::Gaussian, Identity, Some(dispersion), |_| 1.0, -0.4, 0.7),
+        (ResponseFamily::Gaussian, Log, Some(dispersion), |_| 1.0, 3.0, 0.7),
+        (ResponseFamily::Poisson, Log, None, |mu| mu, 4.0, 0.8),
+        (ResponseFamily::Poisson, Sqrt, None, |mu| mu, 4.0, 1.7),
+        (ResponseFamily::Gamma, Log, Some(shape), |mu| mu * mu, 1.7, -0.2),
+        (ResponseFamily::Gamma, Inverse, Some(shape), |mu| mu * mu, 1.7, 0.6),
+        (
+            ResponseFamily::InverseGaussian,
+            InverseSquared,
+            Some(dispersion),
+            |mu| mu * mu * mu,
+            0.9,
+            0.8,
+        ),
+        (
+            ResponseFamily::Tweedie { p: 1.45 },
+            Log,
+            Some(dispersion),
+            |mu: f64| mu.powf(1.45),
+            2.2,
+            0.3,
+        ),
+        (negative_binomial(1.8), Log, None, |mu| mu + mu * mu / 1.8, 4.0, 0.6),
+        (ResponseFamily::Binomial, Logit, None, bernoulli, 0.3, -0.8),
+        (ResponseFamily::Binomial, Probit, None, bernoulli, 0.3, 0.4),
+        (ResponseFamily::Binomial, CLogLog, None, bernoulli, 0.3, -0.5),
+        (ResponseFamily::Binomial, LogLog, None, bernoulli, 0.3, 0.5),
+        (ResponseFamily::Binomial, Cauchit, None, bernoulli, 0.3, 0.9),
+    ];
+    let weight = 1.3;
+    for (response, link, scale, variance, y, eta) in cases {
+        let label = format!("{response:?} {link:?}");
+        let mut likelihood = canonical(response, &standard(link));
+        let phi = if scale.is_some() { phi } else { 1.0 };
+        if let Some(scale) = scale {
+            likelihood.scale = scale;
+        }
+        let at = |eta: f64| {
+            working_row(&likelihood, y, eta, weight)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+        };
+        let slope = |of: fn(&WorkingRow) -> f64| {
+            let h = 1e-4;
+            (of(&at(eta + h)) - of(&at(eta - h))) / (2.0 * h)
+        };
+        let row = at(eta);
+        let near = |got: f64, want: f64, size: f64, what: &str| {
+            assert!((got - want).abs() <= 1e-6 * size, "{label}: {what} is {got:e}, not {want:e}");
+        };
+        let [d1, d2, d3] = row.link;
+        let link_size = d1.abs() + d2.abs() + d3.abs();
+        near(d1, slope(|row| row.mu), link_size, "dμ/dη");
+        near(d2, slope(|row| row.link[0]), link_size, "d²μ/dη²");
+        near(d3, slope(|row| row.link[1]), link_size, "d³μ/dη³");
+        near(row.weight, weight * d1 * d1 / (phi * variance(row.mu)), row.weight, "W");
+        near(row.z, eta + (y - row.mu) / d1, 1.0, "z");
+        let weight_size = row.weight + row.c.abs() + row.d.abs();
+        near(row.c, slope(|row| row.weight), weight_size, "dW/dη");
+        near(row.d, slope(|row| row.c), weight_size, "d²W/dη²");
+    }
+}
+
+/// No floor and no projection: the mean is `exp(η)` to the last bit at both ends of the log link's
+/// domain, a tiny prior weight is the weight of its row, and a row of weight zero says nothing.
+#[test]
+fn log_link_rows_are_exact_at_the_ends_of_their_domain() {
+    let poisson = canonical(ResponseFamily::Poisson, &standard(StandardLink::Log));
+    for (y, eta, weight) in
+        [(1.0, -700.0_f64, 1.0), (1.0, 0.0, 1e-300), (1.0, 700.0, 1.0), (0.0, -2.0, 0.0)]
+    {
+        let row = working_row(&poisson, y, eta, weight).expect("a row of the log link");
+        assert_eq!(row.mu, eta.exp());
+        assert_eq!(row.link, [row.mu; 3]);
+        assert_eq!([row.weight, row.c, row.d], [weight * row.mu; 3]);
+        assert!(row.z.is_finite() && (weight > 0.0 || row.z == eta), "z = {}", row.z);
+    }
+}
+
+/// A row whose geometry is no double is refused, never clipped. The refusal names the first such
+/// row, and the working vectors keep what they held.
+#[test]
+fn rows_that_leave_the_doubles_are_refused_as_a_whole() {
+    let refused = |rule: LogLinkRule, eta: f64, weight: f64| {
+        matches!(
+            rule.row(0, eta, 1.0, weight),
+            Err(EstimationError::PirlsRowGeometryUnrepresentable { row: 0, .. })
+        )
     };
+    assert!(refused(LogLinkRule::Poisson, 700.0, 1e10));
+    assert!(refused(LogLinkRule::Gamma { shape: 1e308 }, 0.0, 2.0));
+    assert!(refused(LogLinkRule::Tweedie { p: 1.000_001, phi: 1e308 }, -700.0, 1.0));
+    assert!(refused(LogLinkRule::NegativeBinomial { theta: 3.0 }, 700.0, 1e308));
 
-    // Test-only zero-log-measure-scale wrapper over the production single-row
-    // deviance/score oracle. Lives in this test module (its only consumer) rather
-    // than as a `#[cfg(test)]`-gated production fn, so the non-test lib build
-    // carries no unreferenced item.
-    fn deviance_eta_row(
-        row: usize,
-        y: f64,
-        eta: f64,
-        likelihood: &GlmLikelihoodSpec,
-        inverse_link: &InverseLink,
-        prior_weight: f64,
-    ) -> Result<DevianceEtaRow, EstimationError> {
-        deviance_eta_row_with_log_measure_scale(
-            row,
-            y,
-            eta,
-            likelihood,
-            inverse_link,
-            prior_weight,
-            0.0,
-        )
-    }
+    let ones = Array1::<f64>::ones(3);
+    let held = [17.0, 19.0, 23.0].map(|value| Array1::from_elem(3, value));
+    let mut vectors = held.clone();
+    let [mu, weights, z] = &mut vectors;
+    let refusal = WorkingRowRule::LogLink(LogLinkRule::Poisson)
+        .fill(ones.view(), &array![0.0, 701.0, -701.0], ones.view(), mu, weights, z, None)
+        .expect_err("two rows lie outside the link's domain");
+    assert!(
+        matches!(refusal, EstimationError::InverseLinkDomainViolation { eta: 701.0, .. }),
+        "{refusal:?}"
+    );
+    assert_eq!(vectors, held);
+}
 
-    use ndarray::{Array1, Array2, ArrayView1, ArrayView2, array};
-
-    /// Calculate scale parameter correctly for different link functions.
-    ///
-    /// Contract:
-    /// - Gaussian (Identity): residual standard deviation sigma
-    /// - Binomial links: fixed at 1.0 as in mgcv
-    pub(crate) fn calculate_scale(
-        beta: &Array1<f64>,
-        x: ArrayView2<f64>,
-        y: ArrayView1<f64>,
-        weights: ArrayView1<f64>,
-        offset: ArrayView1<f64>,
-        edf: f64,
-        link_function: LinkFunction,
-    ) -> f64 {
-        match link_function {
-            LinkFunction::Logit
-            | LinkFunction::Probit
-            | LinkFunction::CLogLog
-            | LinkFunction::LogLog
-            | LinkFunction::Cauchit
-            | LinkFunction::Sas
-            | LinkFunction::BetaLogistic
-            | LinkFunction::Log => 1.0,
-            LinkFunction::Inverse | LinkFunction::InverseSquared | LinkFunction::Sqrt => {
-                panic!("calculate_scale has no residual scale for the reciprocal and sqrt links")
+/// Where `μ` has rounded to its boundary a Bernoulli row still carries its score
+/// `W(z − η) = (y − μ) μ′/(μ(1 − μ))`. Once the mean's slope has left the doubles too, a response
+/// on that boundary makes a row of weight zero (#3195), and any other is refused.
+#[test]
+fn a_saturated_bernoulli_row_keeps_its_score_or_is_refused() {
+    use StandardLink::{CLogLog, Logit, Probit};
+    let tail = |eta: f64| (-eta).exp() / (1.0 + (-eta).exp());
+    let normal = |x: f64| (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    for (link, eta, y, score) in [
+        (Logit, -700.0, 1.0, Some(1.0)),
+        (Logit, -40.0, 1.0, Some(1.0)),
+        (Logit, 40.0, 0.0, Some(-1.0)),
+        (Logit, 700.0, 0.0, Some(-1.0)),
+        (Logit, 50.0, 1.0, Some(tail(50.0))),
+        (Logit, 700.0, 1.0, Some(tail(700.0))),
+        (CLogLog, 5.0, 1.0, Some((5.0 - 5.0_f64.exp()).exp())),
+        (Probit, 10.0, 1.0, Some(normal(10.0))),
+        (Logit, -745.5, 0.0, Some(0.0)),
+        (Logit, 900.0, 1.0, Some(0.0)),
+        (CLogLog, 30.0, 1.0, Some(0.0)),
+        (Probit, 40.0, 1.0, Some(0.0)),
+        (Logit, -746.0, 1.0, None),
+        (Logit, 746.0, 0.0, None),
+        (CLogLog, 30.0, 0.0, None),
+        (Probit, 40.0, 0.0, None),
+    ] {
+        let likelihood = canonical(ResponseFamily::Binomial, &standard(link));
+        let label = format!("{link:?} at eta={eta}, y={y}");
+        match (working_row(&likelihood, y, eta, 1.0), score) {
+            (Ok(row), Some(0.0)) => {
+                assert_eq!((row.weight, row.z, row.mu), (0.0, eta, y), "{label}");
             }
-            LinkFunction::Identity => {
-                let mut fitted = x.dot(beta);
-                fitted += &offset;
-                let residuals = &y - &fitted;
-                let weighted_rss: f64 = weights
-                    .iter()
-                    .zip(residuals.iter())
-                    .map(|(&w, &r)| w * r * r)
-                    .sum();
-                let effective_n = y.len() as f64;
-                (weighted_rss / (effective_n - edf).max(1.0)).sqrt()
+            (Ok(row), Some(score)) => {
+                assert!(row.weight > 0.0, "{label}: weight {}", row.weight);
+                assert_close(row.weight * (row.z - eta), score, 1e-10, label);
             }
+            (Err(EstimationError::PirlsRowGeometryUnrepresentable { .. }), None) => {}
+            (row, _) => panic!("{label}: {row:?}"),
         }
     }
+}
 
-    #[test]
-    fn log_link_edges_are_exact_and_tiny_weights_are_not_floored() {
-        let eta = array![-700.0, 0.0, 700.0, -2.0];
-        let y = array![1.0, 1.0, 1.0, 0.0];
-        let prior = array![1.0, 1e-300, 1.0, 0.0];
-        let n = eta.len();
-        let mut mu = Array1::zeros(n);
-        let mut weights = Array1::zeros(n);
-        let mut z = Array1::zeros(n);
-        let mut c = Array1::zeros(n);
-        let mut d = Array1::zeros(n);
-        let mut d1 = Array1::zeros(n);
-        let mut d2 = Array1::zeros(n);
-        let mut d3 = Array1::zeros(n);
-        WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
-            y.view(),
-            &eta,
-            prior.view(),
-            &mut mu,
-            &mut weights,
-            &mut z,
-            Some(WorkingDerivativeBuffersMut {
-                c: &mut c,
-                d: &mut d,
-                dmu_deta: &mut d1,
-                d2mu_deta2: &mut d2,
-                d3mu_deta3: &mut d3,
-            }),
-        )
-        .expect("closed log-link domain must be represented exactly");
-        for i in 0..n {
-            assert_eq!(mu[i].to_bits(), eta[i].exp().to_bits());
-            assert_eq!(d1[i].to_bits(), mu[i].to_bits());
-            assert_eq!(d2[i].to_bits(), mu[i].to_bits());
-            assert_eq!(d3[i].to_bits(), mu[i].to_bits());
-            assert!(z[i].is_finite());
-        }
-        assert_eq!(weights[1].to_bits(), 1e-300_f64.to_bits());
-        assert_eq!(c[1].to_bits(), weights[1].to_bits());
-        assert_eq!(d[1].to_bits(), weights[1].to_bits());
-        assert_eq!(weights[3], 0.0);
-        assert_eq!(z[3].to_bits(), eta[3].to_bits());
+/// Where `μ′²` underflows before its quotient by the variance does, the weight's own derivatives
+/// stay its slopes.
+#[test]
+fn the_fisher_weight_keeps_its_slopes_through_saturation() {
+    for (link, eta, h) in [
+        (StandardLink::Logit, 40.0, 1e-4),
+        (StandardLink::CLogLog, 5.0, 3e-5),
+        (StandardLink::CLogLog, 6.3, 3e-5),
+        (StandardLink::Probit, 12.0, 1e-4),
+        (StandardLink::Probit, 25.0, 1e-4),
+    ] {
+        let likelihood = canonical(ResponseFamily::Binomial, &standard(link));
+        let at = |eta: f64| working_row(&likelihood, 1.0, eta, 1.0).expect("a representable row");
+        let (below, row, above) = (at(eta - h), at(eta), at(eta + h));
+        assert!(row.weight > 0.0 && row.c != 0.0 && row.d != 0.0, "{link:?} at {eta}: {row:?}");
+        let label = format!("{link:?} at eta={eta}");
+        assert_close(row.c, (above.weight - below.weight) / (2.0 * h), 5e-3, &label);
+        assert_close(row.d, (above.c - below.c) / (2.0 * h), 5e-3, &label);
     }
+}
 
-    #[test]
-    fn every_log_link_family_uses_the_same_exact_row_and_derivative_surface() {
-        let eta = array![-2.0, 0.0, 2.0];
-        let y = array![1.0, 2.0, 4.0];
-        let prior = array![0.5, 1e-300, 0.0];
-        let n = eta.len();
-
-        let check = |family: &str,
-                     with_mu: &Array1<f64>,
-                     with_w: &Array1<f64>,
-                     with_z: &Array1<f64>,
-                     without_mu: &Array1<f64>,
-                     without_w: &Array1<f64>,
-                     without_z: &Array1<f64>| {
-            assert_eq!(with_mu, without_mu, "{family} mu seam");
-            assert_eq!(with_w, without_w, "{family} weight seam");
-            assert_eq!(with_z, without_z, "{family} working-response seam");
-        };
-
-        // Gamma: W = prior * shape and both eta derivatives vanish.
+/// `W`, `z`, `dW/dη` and `d²W/dη²` of a Beta row at `φ = 4`, `y = 1/3`, against its closed form in
+/// 60-digit arithmetic. The unshifted polygammas cancel in the tails: they missed by `7e-4` at
+/// `η = 15` and by a factor `1e10` at `η = 30` (#4527). Past `η ≈ 36.7` the mean rounds to one, and
+/// only the exact complement of the logit still makes the row the mirror image of `(−η, 1 − y)`.
+#[test]
+fn beta_logit_rows_match_references_in_both_tails() {
+    let phi = 4.0;
+    for (eta, [weight, z, c, d]) in [
+        (
+            -30.0,
+            [0.99999999999981285, -28.99999999999948, -1.871524593762105e-13, -1.8715245937561751e-13],
+        ),
+        (
+            -15.0,
+            [0.99999938819852749, -13.999998298961095, -6.1179830402406552e-7, -6.1179196706819654e-7],
+        ),
+        (
+            -8.0,
+            [0.99933287479558206, -6.9981415182408401, -6.6333553141763312e-4, -6.5577689451943296e-4],
+        ),
+        (
+            0.3,
+            [1.2765364075355014, -0.52855793718461334, -0.087181825644534897, -0.26828185644214066],
+        ),
+        (
+            8.0,
+            [0.99933287479558206, 6.996281324888551, 6.6333553141763312e-4, -6.5577689451943296e-4],
+        ),
+        (
+            15.0,
+            [0.99999938819852749, 13.999996602678447, 6.1179830402406552e-7, -6.1179196706819654e-7],
+        ),
+        (
+            30.0,
+            [0.99999999999981285, 28.999999999998961, 1.871524593762105e-13, -1.8715245937561751e-13],
+        ),
+    ] {
+        let row = exact_beta_logit_row(0, eta, 1.0 / 3.0, 1.0, phi).expect("a Beta row");
+        for (what, got, want) in
+            [("W", row.weight, weight), ("z", row.z, z), ("c", row.c, c), ("d", row.d, d)]
         {
-            let shape = 2.5;
-            let mut mu = Array1::zeros(n);
-            let mut w = Array1::zeros(n);
-            let mut z = Array1::zeros(n);
-            let mut c = Array1::zeros(n);
-            let mut d = Array1::zeros(n);
-            let mut d1 = Array1::zeros(n);
-            let mut d2 = Array1::zeros(n);
-            let mut d3 = Array1::zeros(n);
-            WorkingRowRule::LogLink(LogLinkRule::Gamma { shape }).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu,
-                &mut w,
-                &mut z,
-                Some(WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut d1,
-                    d2mu_deta2: &mut d2,
-                    d3mu_deta3: &mut d3,
-                }),
-            )
-            .unwrap();
-            let mut mu_plain = Array1::zeros(n);
-            let mut w_plain = Array1::zeros(n);
-            let mut z_plain = Array1::zeros(n);
-            WorkingRowRule::LogLink(LogLinkRule::Gamma { shape }).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu_plain,
-                &mut w_plain,
-                &mut z_plain,
-                None,
-            )
-            .unwrap();
-            check("Gamma", &mu, &w, &z, &mu_plain, &w_plain, &z_plain);
-            for i in 0..n {
-                assert_eq!(w[i].to_bits(), (prior[i] * shape).to_bits());
-                assert_eq!(c[i], 0.0);
-                assert_eq!(d[i], 0.0);
-                assert_eq!(d1[i].to_bits(), mu[i].to_bits());
-            }
+            assert_close(got, want, 1e-12, format!("{what} at eta={eta}"));
         }
-
-        // Tweedie: W = prior * mu^(2-p)/phi and c,d are exact derivatives.
-        {
-            let (p, phi) = (1.5, 2.0);
-            let mut mu = Array1::zeros(n);
-            let mut w = Array1::zeros(n);
-            let mut z = Array1::zeros(n);
-            let mut c = Array1::zeros(n);
-            let mut d = Array1::zeros(n);
-            let mut d1 = Array1::zeros(n);
-            let mut d2 = Array1::zeros(n);
-            let mut d3 = Array1::zeros(n);
-            WorkingRowRule::LogLink(LogLinkRule::Tweedie { p, phi }).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu,
-                &mut w,
-                &mut z,
-                Some(WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut d1,
-                    d2mu_deta2: &mut d2,
-                    d3mu_deta3: &mut d3,
-                }),
-            )
-            .unwrap();
-            let mut mu_plain = Array1::zeros(n);
-            let mut w_plain = Array1::zeros(n);
-            let mut z_plain = Array1::zeros(n);
-            WorkingRowRule::LogLink(LogLinkRule::Tweedie { p, phi }).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu_plain,
-                &mut w_plain,
-                &mut z_plain,
-                None,
-            )
-            .unwrap();
-            check("Tweedie", &mu, &w, &z, &mu_plain, &w_plain, &z_plain);
-            for i in 0..n {
-                assert_eq!(c[i].to_bits(), (0.5 * w[i]).to_bits());
-                assert_eq!(d[i].to_bits(), (0.25 * w[i]).to_bits());
-            }
+    }
+    let far = 2.0_f64.powi(-40);
+    for eta in [20.0, 40.0, 60.0] {
+        let upper = exact_beta_logit_row(0, eta, 1.0 - far, 1.0, phi).expect("the upper tail");
+        let lower = exact_beta_logit_row(0, -eta, far, 1.0, phi).expect("the lower tail");
+        for (what, got, want) in [
+            ("W", upper.weight, lower.weight),
+            ("z", upper.z, -lower.z),
+            ("c", upper.c, -lower.c),
+            ("d", upper.d, lower.d),
+        ] {
+            assert_close(got, want, 1e-13, format!("{what} at eta=±{eta}"));
         }
+    }
+    let row = exact_beta_logit_row(0, 40.0, 1.0 - far, 1.0, phi).expect("a rounded mean");
+    assert_close(row.c, 8.4967085105831768e-18, 1e-12, "c at eta=40");
+    assert_close(row.d, -8.4967085105831755e-18, 1e-12, "d at eta=40");
+}
 
-        // NB2: express curvature through r = theta/(theta+mu), never a squared
-        // overflowing denominator.
-        {
-            let theta = 3.0;
-            let mut mu = Array1::zeros(n);
-            let mut w = Array1::zeros(n);
-            let mut z = Array1::zeros(n);
-            let mut c = Array1::zeros(n);
-            let mut d = Array1::zeros(n);
-            let mut d1 = Array1::zeros(n);
-            let mut d2 = Array1::zeros(n);
-            let mut d3 = Array1::zeros(n);
-            WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta }).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu,
-                &mut w,
-                &mut z,
-                Some(WorkingDerivativeBuffersMut {
-                    c: &mut c,
-                    d: &mut d,
-                    dmu_deta: &mut d1,
-                    d2mu_deta2: &mut d2,
-                    d3mu_deta3: &mut d3,
-                }),
-            )
-            .unwrap();
-            let mut mu_plain = Array1::zeros(n);
-            let mut w_plain = Array1::zeros(n);
-            let mut z_plain = Array1::zeros(n);
-            WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta }).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu_plain,
-                &mut w_plain,
-                &mut z_plain,
-                None,
-            )
-            .unwrap();
-            check("NB2", &mu, &w, &z, &mu_plain, &w_plain, &z_plain);
-            for i in 0..n {
-                let r = theta / (theta + mu[i]);
-                assert_relative_eq!(c[i], w[i] * r, max_relative = 1e-15);
-                assert_relative_eq!(d[i], w[i] * r * (2.0 * r - 1.0), max_relative = 1e-15);
+/// The Beta precision reads the same exact pair `(μ, 1 − μ)`. From the rounded mean it refused
+/// every row past `η ≈ 36.7`. The reference is the moment estimator in 60-digit arithmetic.
+#[test]
+fn the_beta_precision_accepts_rows_past_the_rounded_mean() {
+    let weights = Array1::ones(4);
+    let eta = array![-2.0, 0.5, 38.0, 45.0];
+    let y = array![0.25, 0.625, 1.0 - 2f64.powi(-53), 1.0 - 2f64.powi(-50)];
+    for (y, eta) in [(y.clone(), eta.clone()), (y.mapv(|v: f64| 1.0 - v), eta.mapv(|v: f64| -v))] {
+        let phi = estimate_beta_phi_from_eta(y.view(), &eta, weights.view()).expect("a precision");
+        assert_close(phi, 23.544459333498157, 1e-13, format!("phi at {eta}"));
+    }
+}
+
+// ── Deviance ─────────────────────────────────────────────────────────────────
+
+fn deviance_row(
+    likelihood: &GlmLikelihoodSpec,
+    y: f64,
+    eta: f64,
+    weight: f64,
+) -> Result<DevianceEtaRow, EstimationError> {
+    let link = &likelihood.spec.link;
+    deviance_eta_row_with_log_measure_scale(0, y, eta, likelihood, link, weight, 0.0)
+}
+
+/// Every family's score is the slope of its half-deviance, also at the Tweedie powers next to the
+/// Poisson and the Gamma and a hundred units from the response.
+#[test]
+fn the_score_of_a_row_is_the_slope_of_its_half_deviance() {
+    let next_to_poisson = f64::from_bits(1.0_f64.to_bits() + 1);
+    let next_to_gamma = f64::from_bits(2.0_f64.to_bits() - 1);
+    for (response, link, y, eta) in [
+        (ResponseFamily::Gaussian, StandardLink::Identity, -0.4, 0.7),
+        (ResponseFamily::Poisson, StandardLink::Log, 3.0, 0.4),
+        (ResponseFamily::Gamma, StandardLink::Log, 1.7, -0.2),
+        (ResponseFamily::Tweedie { p: 1.45 }, StandardLink::Log, 2.2, 0.3),
+        (ResponseFamily::Tweedie { p: next_to_poisson }, StandardLink::Log, 1.0, -100.0),
+        (ResponseFamily::Tweedie { p: next_to_poisson }, StandardLink::Log, 1.0, 100.0),
+        (ResponseFamily::Tweedie { p: next_to_gamma }, StandardLink::Log, 1.0, -100.0),
+        (ResponseFamily::Tweedie { p: next_to_gamma }, StandardLink::Log, 1.0, 100.0),
+        (negative_binomial(1.8), StandardLink::Log, 4.0, 0.6),
+        (ResponseFamily::Binomial, StandardLink::Logit, 0.3, -0.8),
+        (ResponseFamily::Beta { phi: 3.5 }, StandardLink::Logit, 0.35, -0.3),
+    ] {
+        let label = format!("{response:?} at eta={eta}");
+        let likelihood = canonical(response, &standard(link));
+        let at = |eta: f64| deviance_row(&likelihood, y, eta, 1.3).expect("an ordinary row");
+        let h = 1e-5;
+        let slope = (at(eta + h).half_deviance - at(eta - h).half_deviance) / (2.0 * h);
+        let score = at(eta).eta_score;
+        assert!(
+            (score - slope).abs() <= 2e-7 + 2e-6 * score.abs(),
+            "{label}: score {score:e}, slope {slope:e}"
+        );
+    }
+}
+
+/// A half-deviance and a score are formed without the quotients and squares that leave the doubles
+/// on the way to a finite result. `None` asks only for a finite value.
+#[test]
+fn extreme_rows_have_a_finite_half_deviance_and_score() {
+    use StandardLink::{Identity, Log, Logit};
+    let max = f64::MAX;
+    for (response, link, y, eta, weight, half_deviance, score) in [
+        (ResponseFamily::Poisson, Log, 1.0, -1e308, 1.0, Some(1e308), Some(-1.0)),
+        (ResponseFamily::Poisson, Log, 1e10, -700.0, 1.0, None, None),
+        (ResponseFamily::Poisson, Log, 0.0, -1000.0, 1.0, Some(0.0), None),
+        (ResponseFamily::Poisson, Log, f64::NAN, f64::INFINITY, 0.0, Some(0.0), Some(0.0)),
+        (negative_binomial(1.0), Log, 2.0, -1e308, 0.5, Some(1e308), Some(-1.0)),
+        (negative_binomial(3.0), Log, 2.0, 1e308, 0.25, None, Some(0.75)),
+        (ResponseFamily::Binomial, Logit, 0.5, -1e308, 1.0, Some(5e307), Some(-0.5)),
+        (ResponseFamily::Gaussian, Identity, 1e200, 0.0, 1e-300, Some(5e99), Some(-1e-100)),
+        (ResponseFamily::Gaussian, Identity, max, -max, 1e-320, None, None),
+        (ResponseFamily::Gamma, Log, max, -700.0, 1e-320, None, None),
+        (ResponseFamily::Tweedie { p: 1.5 }, Log, max, -700.0, 1e-300, None, None),
+    ] {
+        let label = format!("{response:?} at y={y:e}, eta={eta:e}");
+        let likelihood = canonical(response, &standard(link));
+        let row = deviance_row(&likelihood, y, eta, weight)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        for (got, want) in [(row.half_deviance, half_deviance), (row.eta_score, score)] {
+            assert!(got.is_finite(), "{label}: {row:?}");
+            if let Some(want) = want {
+                assert_close(got, want, 3e-14, &label);
             }
         }
     }
+    // A dispersion is folded in before the row leaves the logarithm: `e^{−1000}` over `5e-324`.
+    let poisson = canonical(ResponseFamily::Poisson, &standard(StandardLink::Log));
+    let log_scale = -f64::from_bits(1).ln();
+    let row = deviance_eta_row_with_log_measure_scale(
+        0, 0.0, -1000.0, &poisson, &poisson.spec.link, 1.0, log_scale,
+    )
+    .expect("a scaled row");
+    for value in [row.half_deviance, row.eta_score] {
+        assert!(value.is_finite() && value > 0.0, "{row:?}");
+    }
+}
 
-    #[test]
-    fn every_log_link_rule_refuses_unrepresentable_row_products_atomically() {
-        fn sentinels() -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-            (
-                Array1::from_elem(1, 11.0),
-                Array1::from_elem(1, 13.0),
-                Array1::from_elem(1, 17.0),
+/// At `μ = y` the entropy less the cross-entropy rounds to about `−5e-17`, and a row at its own
+/// optimum was refused. A success at `μ = 1` is weightless, although the complement that its
+/// deviance does not read has underflowed.
+#[test]
+fn a_row_at_its_own_mean_has_no_deviance() {
+    let cauchit = (std::f64::consts::PI * 0.3).tan();
+    for (link, y, eta) in [
+        (StandardLink::Probit, 0.3_f64, standard_normal_quantile(0.3).unwrap()),
+        (StandardLink::CLogLog, 0.3, (-(-0.3_f64).ln_1p()).ln()),
+        (StandardLink::LogLog, 0.3, -(-0.3_f64.ln()).ln()),
+        (StandardLink::Cauchit, 0.8, cauchit),
+    ] {
+        let likelihood = canonical(ResponseFamily::Binomial, &standard(link));
+        for step in [0.0, 1e-12, -1e-12, 1e-9, -1e-9] {
+            let row = deviance_row(&likelihood, y, eta + step, 1.0).expect("a row near its mean");
+            assert!((0.0..=1e-16).contains(&row.half_deviance), "{link:?}, step {step}: {row:?}");
+        }
+    }
+    let likelihood = canonical(ResponseFamily::Binomial, &even_mixture());
+    let row = deviance_row(&likelihood, 1.0, 39.0, 1.0).expect("a certain success");
+    assert_eq!((row.half_deviance, row.eta_score), (0.0, 0.0));
+    assert!(deviance_row(&likelihood, 0.0, 39.0, 1.0).is_err());
+}
+
+/// Half probit, half complementary log-log.
+fn even_mixture() -> InverseLink {
+    let spec = MixtureLinkSpec {
+        components: vec![LinkComponent::Probit, LinkComponent::CLogLog],
+        initial_rho: array![0.0],
+    };
+    InverseLink::Mixture(crate::mixture_link::state_fromspec(&spec).expect("a mixture of links"))
+}
+
+/// The deviance never carries the dispersion: `2Σ w d(y, μ)`, as every other program reports it
+/// (#2126).
+#[test]
+fn the_deviance_does_not_carry_the_dispersion() {
+    let (y, mu) = (array![2.0_f64, 5.0, 1.5], array![1.0_f64, 4.0, 2.0]);
+    let weights = array![1.5, 0.75, 1.0];
+    let ratio = &y / &mu;
+    let gap = &y - &mu;
+    let gaussian = LikelihoodScaleMetadata::FixedDispersion { phi: 4.0 };
+    let gamma = LikelihoodScaleMetadata::FixedGammaShape { shape: 4.0 };
+    for (response, link, scale, eta, unit) in [
+        (ResponseFamily::Gaussian, StandardLink::Identity, gaussian, mu.clone(), &gap * &gap),
+        (
+            ResponseFamily::Gamma,
+            StandardLink::Log,
+            gamma,
+            mu.mapv(f64::ln),
+            (&ratio - 1.0 - ratio.mapv(f64::ln)) * 2.0,
+        ),
+    ] {
+        let likelihood = scaled(response, link, scale);
+        let link = &likelihood.spec.link;
+        let deviance =
+            calculate_deviance_from_eta(y.view(), &eta, &likelihood, link, weights.view())
+                .expect("a deviance");
+        assert_close(deviance, weights.dot(&unit), 1e-12, format!("{link:?}"));
+    }
+}
+
+/// A sum whose partial sums overflow is still the sum.
+#[test]
+fn a_signed_sum_does_not_overflow_on_the_way() {
+    let sum = stable_finite_signed_sum(&[f64::MAX, f64::MAX, -f64::MAX], "a sum").expect("finite");
+    assert_eq!(sum, f64::MAX);
+}
+
+/// The null deviance is the least deviance a constant reaches. For the Beta family that constant is
+/// not the mean response. Zero counts alone have a null deviance of zero, on the boundary.
+#[test]
+fn the_null_deviance_is_the_least_of_all_constants() {
+    let poisson = canonical(ResponseFamily::Poisson, &standard(StandardLink::Log));
+    let zeros = array![0.0, 0.0, f64::NAN];
+    let null =
+        |weights: Array1<f64>| calculate_null_deviance(zeros.view(), &poisson, weights.view());
+    assert_eq!(null(array![1.0, 2.0, 0.0]).expect("a boundary null deviance"), 0.0);
+    assert!(null(array![1.0, -1.0, 0.0]).is_err());
+
+    let beta = canonical(ResponseFamily::Beta { phi: 7.0 }, &standard(StandardLink::Logit));
+    let (y, weights) = (array![0.01_f64, 0.2, 0.85], array![1.0_f64, 3.0, 0.5]);
+    let least = calculate_null_deviance(y.view(), &beta, weights.view()).expect("a null deviance");
+    let at = |eta: f64| {
+        let eta = Array1::from_elem(3, eta);
+        calculate_deviance_from_eta(y.view(), &eta, &beta, &beta.spec.link, weights.view())
+            .expect("a deviance of a constant")
+    };
+    let mean = y.dot(&weights) / weights.sum();
+    assert!(least < at((mean / (1.0 - mean)).ln()));
+    let around = (-40..=40).map(|step| at(0.1 * f64::from(step))).fold(f64::INFINITY, f64::min);
+    assert!(least <= around && around <= 1.01 * least, "{least} against {around}");
+}
+
+/// The Beta half-deviance is formed from differences of the shapes. It agrees with the difference
+/// of two log-likelihoods where that is exact. At `φ = 1e6` each of those is about `6e5`, and only
+/// the shape form still has the curvature of the row.
+#[test]
+fn the_beta_deviance_keeps_its_curvature_at_a_large_precision() {
+    let logit = |p: f64| (p / (1.0 - p)).ln();
+    let saturated =
+        |y: f64, phi: f64| beta_eta_for_logit_target(logit(y), phi).expect("an optimum");
+    let half = |y: f64, eta: f64, at: f64, phi: f64| {
+        beta_half_unit_deviance_from_shape_differences(y, eta, at, phi).expect("large shapes")
+    };
+    for (y, phi, offset) in [(0.2_f64, 40.0_f64, 0.3_f64), (0.5, 120.0, -0.2), (0.9, 400.0, 0.05)] {
+        let top = saturated(y, phi);
+        let value =
+            |eta: f64| beta_fitted_loglikelihood_unit_from_eta(y, eta, phi).expect("a likelihood");
+        let direct = value(top) - value(top + offset);
+        let got = half(y, top + offset, top, phi);
+        assert!((got - direct).abs() <= 1e-11 * direct.max(1e-3), "{got:e} against {direct:e}");
+    }
+    let (y, phi) = (0.3_f64, 1e6_f64);
+    let top = saturated(y, phi);
+    let eta = top + 2e-3;
+    assert_eq!(half(y, top, top, phi), 0.0);
+    let mirrored = half(1.0 - y, -eta, saturated(1.0 - y, phi), phi);
+    assert_close(half(y, eta, top, phi), mirrored, 1e-11, "the mirror image");
+
+    // `d²/dη² = s(1 − 2μ)[ψ(a) − ψ(b) − logit y] + s²[ψ′(a) + ψ′(b)]` with `s = φμ(1 − μ)`.
+    let mu = 1.0 / (1.0 + (-eta).exp());
+    let (a, b, s) = (mu * phi, (1.0 - mu) * phi, phi * mu * (1.0 - mu));
+    let curvature = s * (1.0 - 2.0 * mu) * (digamma(a) - digamma(b) - logit(y))
+        + s * s * (trigamma(a) + trigamma(b));
+    let h = 1e-6;
+    let [below, here, above] = [eta - h, eta, eta + h].map(|eta| half(y, eta, top, phi));
+    assert_close((above - 2.0 * here + below) / (h * h), curvature, 1e-6, "the curvature");
+}
+
+// ── Observed information ─────────────────────────────────────────────────────
+
+/// The negative binomial's observed weight keeps its digits towards the Poisson limit, where
+/// `1 − θ/(θ + μ)` has none, and the Gamma's where its variance `μ²` overflows. The derivatives are
+/// those of `W = −∂²ℓ/∂η²` as the log-likelihood gives it.
+#[test]
+fn an_observed_weight_keeps_its_digits_where_its_parts_have_none() {
+    use num_dual::{Dual3_64, DualNum, third_derivative};
+    let weight = 1.3_f64;
+    let check = |label: String, got: [f64; 4], (w, c, d, e): (f64, f64, f64, f64)| {
+        for (order, (got, want)) in got.into_iter().zip([w, c, d, e]).enumerate() {
+            assert!(got != 0.0, "{label}, order {order}");
+            assert_close(got, want, 1e-12, format!("{label}, order {order}"));
+        }
+    };
+    for (theta, y, eta) in [
+        (1e7_f64, 0.0_f64, -27.6_f64),
+        (1e7, 17.0, 2.0),
+        (1e12, 3.0, -27.6),
+        (1e12, 0.0, 0.0),
+        (1e12, 17.0, 2.0),
+    ] {
+        // ℓ = yη − (y + θ) log(e^η + θ)
+        let written = |x: Dual3_64| {
+            let mu = x.exp();
+            (mu * theta) / ((mu + theta) * (mu + theta)) * (weight * (y + theta))
+        };
+        check(
+            format!("negative binomial, theta={theta:e}, y={y}, eta={eta}"),
+            LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, weight),
+            third_derivative(written, eta),
+        );
+    }
+    // ℓ = −ν(y e^{−η} + η)
+    let (y, eta, shape) = (1.25_f64, 400.0_f64, 2.5_f64);
+    check(
+        "Gamma".to_string(),
+        LogLinkRule::Gamma { shape }.observed_information(y, eta, weight),
+        third_derivative(|x: Dual3_64| (-x).exp() * (weight * shape * y), eta),
+    );
+}
+
+/// Far in either tail the observed Beta weight vanishes like `μ(1 − μ)`, while the two terms whose
+/// difference it is stay of order one. The unshifted form keeps three digits at `|η| = 30`. The
+/// references are `−∂ᵏℓ/∂ηᵏ` for `k = 2, 3, 4` in 60-digit arithmetic.
+#[test]
+fn the_observed_beta_weight_keeps_its_order_in_the_tails() {
+    for (eta, reference) in [
+        (-30.0, [-7.4441703904022336e-13, -7.4441703903938675e-13, -7.4441703903771354e-13]),
+        (30.0, [-4.4088187034463916e-13, 4.4088187034391617e-13, -4.4088187034247019e-13]),
+    ] {
+        let got = beta_logit_observed_information(0.6, eta, 4.0);
+        for (order, want) in reference.into_iter().enumerate() {
+            assert_close(got[order], want, 1e-12, format!("order {order} at eta={eta}"));
+        }
+    }
+}
+
+/// Every family that isn't canonical is priced with its observed information, and that is the slope
+/// of its score wherever the row has one. The nodes of the block correction reach `|η|` near 1700,
+/// where `μ` and `1 − μ` have long left the doubles. A large residual turns the curvature of a
+/// mixture of links negative, which is an ordinary row (#1598).
+#[test]
+fn a_row_has_the_curvature_of_its_score() {
+    let log = standard(StandardLink::Log);
+    let logit = standard(StandardLink::Logit);
+    let state = |epsilon: f64, log_delta: f64| SasLinkState {
+        epsilon,
+        log_delta,
+        delta: log_delta.exp(),
+    };
+    let beta_logistic = InverseLink::BetaLogistic(state(0.35, 0.6));
+    let sas = InverseLink::Sas(state(-0.3, 0.25));
+    let mixture = InverseLink::Mixture(
+        crate::mixture_link::state_fromspec(&MixtureLinkSpec {
+            components: vec![LinkComponent::Logit, LinkComponent::Probit],
+            initial_rho: array![0.0],
+        })
+        .expect("a mixture of links"),
+    );
+    let weight = 1.3;
+    for (response, link, y, eta) in [
+        (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -870.0),
+        (ResponseFamily::Tweedie { p: 1.2 }, &log, 3.0, -986.5),
+        (ResponseFamily::Tweedie { p: 1.5 }, &log, 0.0, -1361.5),
+        (negative_binomial(2.5), &log, 4.0, 1700.0),
+        (negative_binomial(2.5), &log, 4.0, -735.0),
+        (ResponseFamily::Gamma, &log, 2.0, 720.0),
+        (ResponseFamily::InverseGaussian, &log, 2.0, 340.0),
+        (ResponseFamily::Beta { phi: 4.0 }, &logit, 0.6, 0.3),
+        (ResponseFamily::Binomial, &beta_logistic, 1.0, 300.0),
+        (ResponseFamily::Binomial, &beta_logistic, 0.0, 764.0),
+        (ResponseFamily::Binomial, &beta_logistic, 0.25, -900.0),
+        (ResponseFamily::Binomial, &sas, 1.0, 8.0),
+        (ResponseFamily::Binomial, &sas, 0.0, 60.0),
+        (ResponseFamily::Binomial, &sas, 0.25, -60.0),
+        (ResponseFamily::Binomial, &mixture, 1.0, -2.0),
+        (ResponseFamily::Binomial, &mixture, 0.0, 2.0),
+    ] {
+        let label = format!("{response:?} {link:?} y={y} eta={eta}");
+        let likelihood = canonical(response, link);
+        assert!(supports_observed_hessian_curvature_for_likelihood(&likelihood, link), "{label}");
+        let (curvature, _, _) = compute_observed_hessian_curvature_arrays(
+            &likelihood,
+            link,
+            &array![eta],
+            array![y].view(),
+            array![weight].view(),
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let score = |at: f64| {
+            deviance_row(&likelihood, y, at, weight)
+                .unwrap_or_else(|error| panic!("{label}: {error}"))
+                .eta_score
+        };
+        // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
+        // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
+        let h = 0.001;
+        let slope = (8.0 * (score(eta + h) - score(eta - h))
+            - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
+            / (12.0 * h);
+        let size = curvature[0].abs() + score(eta).abs();
+        assert!(size > 0.0, "{label}: the row is flat to the last bit");
+        assert!(
+            (curvature[0] - slope).abs() <= 1e-7 * size,
+            "{label}: curvature {:e}, slope of the score {slope:e}",
+            curvature[0]
+        );
+        if matches!(link, InverseLink::Mixture(_)) && eta.abs() == 2.0 {
+            assert!(curvature[0] < 0.0, "{label}: curvature {:e}", curvature[0]);
+        }
+    }
+}
+
+// ── Reported log-likelihood ──────────────────────────────────────────────────
+
+/// The reported log-likelihood is each family's log-density with every constant, so that families
+/// and scales compare: the counts' `ln y!` (#1581), the negative binomial's own mass (#1582), the
+/// Gaussian's variance (#1583), and `ln C(w, wy)`, which vanishes for a 0/1 response at any weight.
+/// Prior weights are precisions, and a row of weight zero adds nothing.
+#[test]
+fn the_reported_log_likelihood_is_the_log_density() {
+    use StandardLink::{Identity, Log, Logit};
+    let (theta, phi, shape) = (1.8_f64, 0.4_f64, 2.5_f64);
+    let variance = LikelihoodScaleMetadata::FixedDispersion { phi };
+    let gamma_shape = LikelihoodScaleMetadata::FixedGammaShape { shape };
+    let poisson = |y: f64, mu: f64, w: f64| w * (y * mu.ln() - mu - ln_gamma(y + 1.0));
+    let binomial = |y: f64, mu: f64, w: f64| {
+        ln_gamma(w + 1.0) - ln_gamma(w * y + 1.0) - ln_gamma(w * (1.0 - y) + 1.0)
+            + w * (y * mu.ln() + (1.0 - y) * (1.0 - mu).ln())
+    };
+    let negbin = |y: f64, mu: f64, w: f64| {
+        w * (ln_gamma(y + theta) - ln_gamma(theta) - ln_gamma(y + 1.0)
+            + theta * (theta / (theta + mu)).ln()
+            + y * (mu / (theta + mu)).ln())
+    };
+    let gaussian = |y: f64, mu: f64, w: f64| {
+        -0.5 * ((2.0 * std::f64::consts::PI * phi / w).ln() + w * (y - mu).powi(2) / phi)
+    };
+    let gamma = |y: f64, mu: f64, w: f64| {
+        let a = w * shape;
+        a * (a / mu).ln() + (a - 1.0) * y.ln() - a * y / mu - ln_gamma(a)
+    };
+    let cases: [(GlmLikelihoodSpec, &dyn Fn(f64, f64, f64) -> f64, [[f64; 3]; 5]); 5] = [
+        (
+            canonical(ResponseFamily::Poisson, &standard(Log)),
+            &poisson,
+            [[0.0, 0.5, 1.0], [1.0, 1.2, 1.0], [2.0, 2.5, 0.5], [7.0, 6.0, 1.0], [3.0, 2.0, 0.0]],
+        ),
+        (
+            canonical(ResponseFamily::Binomial, &standard(Logit)),
+            &binomial,
+            [
+                [0.0, 0.3, 0.5],
+                [1.0, 0.8, 2.25],
+                [0.25, 0.3, 4.0],
+                [0.4, 0.35, 2.5],
+                [0.5, 0.4, 0.0],
+            ],
+        ),
+        (
+            canonical(negative_binomial(theta), &standard(Log)),
+            &negbin,
+            [[0.0, 0.8, 1.0], [1.0, 1.5, 1.0], [3.0, 3.1, 2.0], [9.0, 8.0, 1.0], [2.0, 2.2, 0.0]],
+        ),
+        (
+            scaled(ResponseFamily::Gaussian, Identity, variance),
+            &gaussian,
+            [[1.0, 1.3, 2.0], [2.0, 1.7, 0.5], [3.0, 3.2, 1.0], [0.5, 0.7, 1.0], [5.5, 5.0, 0.0]],
+        ),
+        (
+            scaled(ResponseFamily::Gamma, Log, gamma_shape),
+            &gamma,
+            [[1.8, 2.0, 1.0], [0.7, 1.0, 2.0], [3.2, 2.5, 0.5], [0.1, 0.3, 1.0], [2.0, 1.5, 0.0]],
+        ),
+    ];
+    for (likelihood, density, rows) in cases {
+        let column = |k: usize| Array1::from_iter(rows.iter().map(|row| row[k]));
+        let (y, mu, weights) = (column(0), column(1), column(2));
+        let eta = match likelihood.spec.link {
+            InverseLink::Standard(Identity) => mu.clone(),
+            InverseLink::Standard(Log) => mu.mapv(f64::ln),
+            _ => mu.mapv(|mu| (mu / (1.0 - mu)).ln()),
+        };
+        let label = format!("{:?}", likelihood.spec.response);
+        let reported =
+            evaluate_full_log_likelihood_from_eta(y.view(), eta.view(), &likelihood, weights.view())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        for (row, &got) in reported.pointwise().iter().enumerate() {
+            let [y, mu, w] = rows[row];
+            let want = if w == 0.0 { 0.0 } else { density(y, mu, w) };
+            assert!((got - want).abs() < 1e-10, "{label}, row {row}: {got} against {want}");
+        }
+        assert_close(reported.total(), reported.pointwise().sum(), 1e-12, &label);
+        // The criterion's kernel leaves out what depends on the response alone.
+        if matches!(likelihood.spec.response, ResponseFamily::Poisson) {
+            let kernel = calculate_loglikelihood_omitting_constants_from_eta(
+                y.view(), &eta, &likelihood, &likelihood.spec.link, weights.view(),
             )
-        }
-        fn assert_atomic(mu: &Array1<f64>, w: &Array1<f64>, z: &Array1<f64>) {
-            assert_eq!(mu[0], 11.0);
-            assert_eq!(w[0], 13.0);
-            assert_eq!(z[0], 17.0);
-        }
-        let eta = array![700.0];
-        let y = array![1.0];
-
-        let (mut mu, mut w, mut z) = sentinels();
-        let err = WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
-            y.view(),
-            &eta,
-            array![1e10].view(),
-            &mut mu,
-            &mut w,
-            &mut z,
-            None,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            EstimationError::PirlsRowGeometryUnrepresentable { row: 0, .. }
-        ));
-        assert_atomic(&mu, &w, &z);
-
-        let (mut mu, mut w, mut z) = sentinels();
-        WorkingRowRule::LogLink(LogLinkRule::Gamma { shape: 1e308 }).fill(
-            y.view(),
-            &array![0.0],
-            array![2.0].view(),
-            &mut mu,
-            &mut w,
-            &mut z,
-            None,
-        )
-        .unwrap_err();
-        assert_atomic(&mu, &w, &z);
-
-        let (mut mu, mut w, mut z) = sentinels();
-        WorkingRowRule::LogLink(LogLinkRule::Tweedie { p: 1.000_001, phi: 1e308 }).fill(
-            y.view(),
-            &array![-700.0],
-            array![1.0].view(),
-            &mut mu,
-            &mut w,
-            &mut z,
-            None,
-        )
-        .unwrap_err();
-        assert_atomic(&mu, &w, &z);
-
-        let (mut mu, mut w, mut z) = sentinels();
-        WorkingRowRule::LogLink(LogLinkRule::NegativeBinomial { theta: 3.0 }).fill(
-            y.view(),
-            &eta,
-            array![1e308].view(),
-            &mut mu,
-            &mut w,
-            &mut z,
-            None,
-        )
-        .unwrap_err();
-        assert_atomic(&mu, &w, &z);
-    }
-
-    #[test]
-    fn log_link_refusal_is_atomic_and_reports_the_smallest_bad_row() {
-        let eta = array![0.0, 701.0, -701.0];
-        let y = array![1.0, 1.0, 1.0];
-        let prior = Array1::ones(3);
-        let mut mu = Array1::from_elem(3, 17.0);
-        let mut weights = Array1::from_elem(3, 19.0);
-        let mut z = Array1::from_elem(3, 23.0);
-        let err = WorkingRowRule::LogLink(LogLinkRule::Poisson).fill(
-            y.view(),
-            &eta,
-            prior.view(),
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )
-        .expect_err("out-of-domain eta must be refused");
-        assert!(matches!(
-            err,
-            EstimationError::InverseLinkDomainViolation { eta: 701.0, .. }
-        ));
-        assert_eq!(mu, Array1::from_elem(3, 17.0));
-        assert_eq!(weights, Array1::from_elem(3, 19.0));
-        assert_eq!(z, Array1::from_elem(3, 23.0));
-    }
-
-    #[test]
-    fn canonical_logit_tail_geometry_remains_exact_at_rounded_mean_endpoints() {
-        let eta = array![-700.0, -40.0, 40.0, 700.0];
-        let y = array![1.0, 1.0, 0.0, 0.0];
-        let prior = Array1::ones(4);
-        let mut mu = Array1::zeros(4);
-        let mut weights = Array1::zeros(4);
-        let mut z = Array1::zeros(4);
-        WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
-            y.view(),
-            &eta,
-            prior.view(),
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )
-        .expect("represented canonical-logit tails must not be projected");
-        assert_eq!(mu[2], 1.0);
-        assert_eq!(mu[3], 1.0);
-        for i in 0..4 {
-            let jet = crate::mixture_link::logit_inverse_link_jet5(eta[i]);
-            assert_eq!(weights[i].to_bits(), jet.d1.to_bits());
-            assert!(weights[i] > 0.0 && z[i].is_finite());
+            .expect("a Poisson kernel");
+            let constants = weights.dot(&y.mapv(|y| ln_gamma(y + 1.0)));
+            assert!((kernel - reported.total() - constants).abs() < 1e-10);
         }
     }
+}
 
-    #[test]
-    fn canonical_logit_saturated_consistent_rows_take_the_zero_weight_limit() {
-        // Past |eta| ~ 745.13 the logit mean derivative rounds to zero. A row whose
-        // response sits on the saturated boundary (adult income, gam#3195: row with
-        // eta = -745.17, y = 0) has a residual that rounds to zero with it, so its
-        // working geometry is the prior-weight-zero limit, not a refusal.
-        let eta = array![-745.5, -746.0, 745.5, 900.0];
-        let y = array![0.0, 0.0, 1.0, 1.0];
-        let prior = Array1::ones(4);
-        let mut mu = Array1::zeros(4);
-        let mut weights = Array1::zeros(4);
-        let mut z = Array1::zeros(4);
-        WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
-            y.view(),
-            &eta,
-            prior.view(),
-            &mut mu,
-            &mut weights,
-            &mut z,
+/// A Gaussian whose variance has not been set has no density, not one of variance one.
+#[test]
+fn a_gaussian_without_a_variance_has_no_log_likelihood() {
+    let (y, eta, weights) = (array![1.0, 2.0, 3.0], array![1.1, 2.1, 2.9], Array1::ones(3));
+    let gaussian = canonical(ResponseFamily::Gaussian, &standard(StandardLink::Identity));
+    let (link, y, weights) = (&gaussian.spec.link, y.view(), weights.view());
+    let mut score = array![7.0, 8.0, 9.0];
+    let refusals = [
+        evaluate_full_log_likelihood_from_eta(y, eta.view(), &gaussian, weights)
+            .map(|reported| reported.total()),
+        calculate_loglikelihood_omitting_constants_from_eta(y, &eta, &gaussian, link, weights),
+        eta_log_likelihood_value_and_score_into(y, &eta, &gaussian, link, weights, &mut score),
+    ];
+    for refusal in refusals {
+        let message = refusal.expect_err("no variance").to_string();
+        assert!(message.contains("explicit positive dispersion"), "{message}");
+    }
+    assert_eq!(score, array![7.0, 8.0, 9.0]);
+}
+
+/// The Tweedie density is the compound Poisson-gamma series itself (#2105): a saddlepoint in its
+/// place pulled the estimated power from 1.5 to about 1.33. It agrees with a plain sum over far
+/// more terms than it takes, it integrates to one, and its mean is `μ`.
+#[test]
+fn the_tweedie_density_is_the_whole_series_2105() {
+    let exact = |y: f64, mu: f64, w: f64, p: f64, phi: f64| {
+        tweedie_exact_series_loglik_from_eta(0, y, mu.ln(), w, p, phi.ln()).expect("a density")
+    };
+    for (mu, w, phi, p) in [
+        (2.0_f64, 1.0_f64, 0.6_f64, 1.5_f64),
+        (0.5, 1.0, 0.6, 1.5),
+        (50.0, 1.0, 0.3, 1.5),
+        (2.0, 1.0, 2.0, 1.7),
+        (1.0, 1.0, 0.1, 1.3),
+        (200.0, 1.0, 0.5, 1.6),
+        (2.0, 0.5, 0.6, 1.5),
+    ] {
+        let rate = mu.powf(2.0 - p) * w / (phi * (2.0 - p));
+        let (shape, scale) = ((2.0 - p) / (p - 1.0), phi / w * (p - 1.0) * mu.powf(p - 1.0));
+        for y in [0.0_f64, 0.3, 2.0, 8.0, mu] {
+            let terms = (1..(4.0 * rate) as usize + 1000).map(|k| {
+                let k = k as f64;
+                k * rate.ln() - rate - ln_gamma(k + 1.0) + (k * shape - 1.0) * y.ln() - y / scale
+                    - k * shape * scale.ln()
+                    - ln_gamma(k * shape)
+            });
+            let want = if y == 0.0 { -rate } else { terms.map(f64::exp).sum::<f64>().ln() };
+            let got = exact(y, mu, w, p, phi);
+            let label = format!("mu={mu} phi={phi} p={p} y={y}");
+            assert!((got - want).abs() < 1e-9, "{label}: {got} against {want}");
+        }
+    }
+    let (mu, phi, p, h) = (2.0, 0.6, 1.5, 0.01);
+    let (mut mass, mut mean) = (exact(0.0, mu, 1.0, p, phi).exp(), 0.0);
+    for cell in 0..6000 {
+        let y = h * (f64::from(cell) + 0.5);
+        let share = h * exact(y, mu, 1.0, p, phi).exp();
+        mass += share;
+        mean += share * y;
+    }
+    assert!((mass - 1.0).abs() < 1e-4 && (mean - mu).abs() < 1e-4, "mass {mass}, mean {mean}");
+}
+
+// ── Steps under constraints ──────────────────────────────────────────────────
+
+/// A constrained Newton step ends on the row in its way, releases the one a warm start named, and
+/// descends where the Hessian is indefinite.
+#[test]
+fn a_constrained_step_ends_on_the_rows_in_its_way() {
+    let cases = [
+        (
+            array![[1.0]],
+            array![-1.0],
+            (array![[1.0], [-1.0]], array![0.0, -0.1]),
+            Some(vec![0]),
+            array![0.1],
+        ),
+        (
+            array![[2.0, 0.0], [0.0, -1.0]],
+            array![1.0, 1.0],
+            (array![[0.0, 1.0]], array![-3.0]),
             None,
-        )
-        .expect("consistent saturated canonical-logit rows are representable");
-        for i in 0..4 {
-            assert_eq!(crate::mixture_link::logit_inverse_link_jet5(eta[i]).d1, 0.0);
-            assert_eq!(weights[i], 0.0);
-            assert_eq!(z[i], eta[i]);
-            assert_eq!(mu[i], y[i]);
-        }
-
-        // The same saturation with the response on the far boundary keeps a
-        // unit-order score and no representable weight: still refused.
-        for (eta_value, y_value) in [(-746.0, 1.0), (746.0, 0.0)] {
-            let mut mu = Array1::zeros(1);
-            let mut weights = Array1::zeros(1);
-            let mut z = Array1::zeros(1);
-            let refused = WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
-                array![y_value].view(),
-                &array![eta_value],
-                array![1.0].view(),
-                &mut mu,
-                &mut weights,
-                &mut z,
-                None,
-            );
-            assert!(refused.is_err(), "eta={eta_value}, y={y_value} must be refused");
-        }
-    }
-
-    #[test]
-    fn canonical_logit_weight_derivative_matches_finite_difference_at_tail() {
-        let eta0 = 40.0;
-        let h = 1e-4;
-        let eval_weight = |eta_value: f64| {
-            let eta = array![eta_value];
-            let y = array![0.0];
-            let prior = array![1.0];
-            let mut mu = Array1::zeros(1);
-            let mut weight = Array1::zeros(1);
-            let mut z = Array1::zeros(1);
-            WorkingRowRule::Bernoulli(&InverseLink::Standard(StandardLink::Logit)).fill(
-                y.view(),
-                &eta,
-                prior.view(),
-                &mut mu,
-                &mut weight,
-                &mut z,
-                None,
-            )
-            .unwrap();
-            weight[0]
-        };
-        let fd = (eval_weight(eta0 + h) - eval_weight(eta0 - h)) / (2.0 * h);
-        let analytic = crate::mixture_link::logit_inverse_link_jet5(eta0).d2;
-        assert_relative_eq!(fd, analytic, max_relative = 2e-8, epsilon = 1e-30);
-    }
-
-    #[test]
-    pub(crate) fn gaussian_scale_uses_offset_in_residuals() {
-        // Perfect fit only if offset is included: y = offset + Xβ.
-        // If offset were dropped, weighted RSS would be non-zero.
-        let x = array![[1.0], [2.0], [3.0]];
-        let beta = array![2.0];
-        let offset = array![10.0, 20.0, 30.0];
-        let y = array![12.0, 24.0, 36.0]; // offset + x * beta
-        let w = Array1::ones(3);
-
-        let scale = calculate_scale(
-            &beta,
-            x.view(),
-            y.view(),
-            w.view(),
-            offset.view(),
-            0.0,
-            LinkFunction::Identity,
-        );
-
-        assert!(
-            scale.abs() < 1e-12,
-            "scale must be ~0 for exact fit with offset; got {}",
-            scale
-        );
-    }
-
-    #[test]
-    pub(crate) fn gaussian_scale_matchesweighted_sdwith_offset() {
-        let x = array![[1.0], [2.0], [4.0]];
-        let beta = array![1.5];
-        let offset = array![0.5, -1.0, 2.0];
-        let y = array![2.2, 2.0, 7.5];
-        let w = array![1.0, 2.0, 0.5];
-        let edf = 1.25;
-
-        let scale = calculate_scale(
-            &beta,
-            x.view(),
-            y.view(),
-            w.view(),
-            offset.view(),
-            edf,
-            LinkFunction::Identity,
-        );
-
-        let mut fitted = x.dot(&beta);
-        fitted += &offset;
-        let rss: f64 = w
-            .iter()
-            .zip(y.iter().zip(fitted.iter()))
-            .map(|(&wi, (&yi, &fi))| wi * (yi - fi).powi(2))
-            .sum();
-        let expected = (rss / ((y.len() as f64 - edf).max(1.0))).sqrt();
-
-        assert!(
-            (scale - expected).abs() < 1e-12,
-            "scale mismatch: got {}, expected {}",
-            scale,
-            expected
-        );
-    }
-
-    #[test]
-    pub(crate) fn kkt_diagnosticszero_for_strictly_feasible_stationary_point() {
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0, 0.0], [0.0, 1.0]],
-            b: array![0.0, 0.0],
-        };
-        let beta = array![1.0, 2.0];
-        let grad = array![0.0, 0.0];
-        let diag = compute_constraint_kkt_diagnostics(&beta, &grad, grad.dot(&grad).sqrt(), &constraints);
-        assert!(diag.primal_feasibility <= 1e-12);
-        assert!(diag.dual_feasibility <= 1e-12);
-        assert!(diag.complementarity <= 1e-12);
-        assert!(diag.stationarity <= 1e-12);
-    }
-
-    #[test]
-    pub(crate) fn kkt_diagnostics_capture_active_lower_bound_solution() {
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0, 0.0], [0.0, 1.0]],
-            b: array![0.0, 0.0],
-        };
-        let beta = array![0.0, 1.5];
-        let grad = array![2.0, 0.0];
-        let diag = compute_constraint_kkt_diagnostics(&beta, &grad, grad.dot(&grad).sqrt(), &constraints);
-        assert_eq!(diag.n_constraints, 2);
-        assert_eq!(diag.n_active, 1);
-        assert!(diag.primal_feasibility <= 1e-12);
-        assert!(diag.dual_feasibility <= 1e-12);
-        assert!(diag.complementarity <= 1e-12);
-        assert!(diag.stationarity <= 1e-10);
-    }
-
-    /// The FULLY-ACTIVE face with a RANK-DEFICIENT active set — the case where a
-    /// KKT diagnostic is most likely to be wrong, and the one the other two
-    /// `compute_constraint_kkt_diagnostics` tests above cannot reach.
-    ///
-    /// Those two both use the orthogonal `[[1,0],[0,1]]` and exercise
-    /// `n_active ∈ {0, 1}`: a strictly interior point with zero gradient, and a
-    /// single active lower bound. Neither has a redundant row, and neither has an
-    /// empty tangent space.
-    ///
-    /// Here rows 0 and 1 are PARALLEL (`[1,0]` and `[2,0]`), every row is active at
-    /// `beta = 0` because every `b_i = 0`, and the gradient is placed in the
-    /// INTERIOR of the active cone as `Aᵀ·lambda` with all three multipliers
-    /// strictly positive. Three things follow that nothing else here pins:
-    ///
-    /// * `n_active == n_constraints == 3` — the tangent space is empty, so there is
-    ///   no direction left to move and every residual must vanish exactly.
-    /// * The active set is rank deficient (`rank(A) = 2 < 3`), so the multipliers
-    ///   are NOT unique: `[1, 0.5, 2]` and `[2, 0, 2]` reproduce this identical
-    ///   gradient. Anything that recovers multipliers by solving a normal-equation
-    ///   system meets a singular `AᵀA` on this fixture. Non-uniqueness must not
-    ///   become non-zero residuals — the diagnostic's job is to certify the FACE,
-    ///   not to pick a canonical `lambda`.
-    /// * Every multiplier is strictly positive, so a sign convention that flipped
-    ///   `lambda` would surface as `dual_feasibility`, not hide in a zero.
-    ///
-    /// This coverage previously lived in a test that called a
-    /// multiplier-consuming entry point; that entry point was retired with the
-    /// row-pivot CTN solver and the orphaned test was removed, which fixed the
-    /// build and dropped the degenerate case with it. Restored here against the
-    /// surviving API rather than left as a gap.
-    #[test]
-    pub(crate) fn kkt_diagnostics_vanish_on_a_rank_deficient_fully_active_face() {
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0, 0.0], [2.0, 0.0], [0.0, 1.0]],
-            b: array![0.0, 0.0, 0.0],
-        };
-        let beta = array![0.0, 0.0];
-        let lambda_true = array![1.0, 0.5, 2.0];
-        let grad = constraints.a.t().dot(&lambda_true);
-
-        let diag = compute_constraint_kkt_diagnostics(&beta, &grad, grad.dot(&grad).sqrt(), &constraints);
-
-        assert_eq!(diag.n_constraints, 3);
-        assert_eq!(
-            diag.n_active, 3,
-            "every row has b_i = 0 and beta = 0, so the whole face is active; got {}",
-            diag.n_active
-        );
-        assert!(
-            diag.primal_feasibility <= 1e-12,
-            "beta = 0 meets every row with exactly zero slack; got {}",
-            diag.primal_feasibility
-        );
-        assert!(
-            diag.dual_feasibility <= 1e-12,
-            "the gradient is A^T * lambda with lambda strictly positive, so no \
-             recovered multiplier may be negative; got {}",
-            diag.dual_feasibility
-        );
-        assert!(
-            diag.complementarity <= 1e-12,
-            "every active row has zero slack, so lambda_i * slack_i vanishes \
-             regardless of which multiplier vector is recovered; got {}",
-            diag.complementarity
-        );
-        assert!(
-            diag.stationarity <= 1e-10,
-            "the gradient lies in the cone spanned by the active normals, so \
-             ||grad - A^T lambda||_inf must vanish even though rank(A) = 2 < 3 \
-             leaves lambda non-unique; got {}",
-            diag.stationarity
-        );
-    }
-
-    #[test]
-    pub(crate) fn linear_constraint_active_set_releases_positive_kkt_systemmultiplier() {
-        // min_d g^T d + 0.5 d^T H d, subject to A(beta + d) >= b
-        // with beta fixed at the lower bound x >= 0 and an upper bound x <= 0.1.
-        // The first active-set KKT solve at x=0 yields d=0 and lambda_sys=+1
-        // for the lower-bound row, which must be released (lambda_true = -lambda_sys).
-        let hessian = array![[1.0]];
-        let gradient = array![-1.0];
-        let beta = array![0.0];
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0], [-1.0]],
-            b: array![0.0, -0.1],
-        };
-        let mut direction = Array1::zeros(1);
-
+            array![-0.5, -3.0],
+        ),
+    ];
+    for (hessian, gradient, (a, b), mut warm, want) in cases {
+        let constraints = LinearInequalityConstraints::new(a, b).expect("finite rows");
+        let mut step = Array1::zeros(want.len());
         solve_newton_directionwith_linear_constraints(
             &hessian,
             &gradient,
-            &beta,
+            &Array1::zeros(want.len()),
             &constraints,
-            &mut direction,
-            None,
+            &mut step,
+            warm.as_mut(),
         )
-        .expect("constrained Newton direction should solve");
-
-        assert!(
-            (direction[0] - 0.1).abs() <= 1e-10,
-            "expected step to upper bound (0.1), got {}",
-            direction[0]
-        );
-    }
-
-    #[test]
-    pub(crate) fn logit_start_uses_log_odds_prevalence() {
-        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 5.0, 0.0],
-            [1.0, 6.0, 1.0],
-            [1.0, 7.0, 0.0],
-            [1.0, 8.0, 1.0]
-        ]));
-        let y = array![0.0, 1.0, 1.0, 1.0];
-        let w = Array1::ones(4);
-        let beta =
-            start_coefficients(&design, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Logit), y.view(), w.view());
-        let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
-        let expected = (prevalence / (1.0 - prevalence)).ln();
-        assert!((beta[0] - expected).abs() < 1e-12);
-        assert_eq!(beta[1], 0.0);
-        assert_eq!(beta[2], 0.0);
-    }
-
-    #[test]
-    pub(crate) fn probit_start_uses_standard_normal_quantile() {
-        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-            [1.0, 5.0, 0.0],
-            [1.0, 6.0, 1.0],
-            [1.0, 7.0, 0.0],
-            [1.0, 8.0, 1.0]
-        ]));
-        let y = array![0.0, 1.0, 1.0, 1.0];
-        let w = Array1::ones(4);
-        let beta =
-            start_coefficients(&design, &ResponseFamily::Binomial, &InverseLink::Standard(StandardLink::Probit), y.view(), w.view());
-        let prevalence: f64 = (3.0 + 0.5) / (4.0 + 1.0);
-        let log_odds = (prevalence / (1.0 - prevalence)).ln();
-        let expected =
-            standard_normal_quantile(prevalence).expect("prevalence lies inside (0, 1)");
-        assert!((expected - log_odds).abs() > 1e-3);
-        assert!((beta[0] - expected).abs() < 1e-12);
-        assert_eq!(beta[1], 0.0);
-        assert_eq!(beta[2], 0.0);
-    }
-
-    /// `y ~ 0 + year`: column zero is a covariate near 2020, and the log of the mean count as its
-    /// coefficient would start every row at a predictor in the thousands.
-    #[test]
-    pub(crate) fn a_start_without_an_intercept_is_the_constant_mean_on_every_row() {
-        let years = array![[2019.0, 1.0], [2020.0, 0.0], [2021.0, 0.0], [2022.0, 1.0]];
-        let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(years.clone()));
-        let y = array![3.0, 5.0, 4.0, 8.0];
-        let w = array![1.0, 2.0, 0.5, 4.0];
-        let beta =
-            start_coefficients(&design, &ResponseFamily::Poisson, &InverseLink::Standard(StandardLink::Log), y.view(), w.view());
-        let log_mean = (y.dot(&w) / w.sum()).ln();
-        for start in years.dot(&beta) {
-            assert!((start / log_mean - 1.0).abs() < 1e-3, "start {start}, log mean {log_mean}");
-        }
-        assert_eq!(beta[1], 0.0);
-    }
-
-    /// Stiff two-penalty binomial fixture shared by the PSD-root regression
-    /// tests: a one-hot design with three rows per coefficient and penalty
-    /// energies whose ratio exceeds the square-root-solve stiffness threshold.
-    /// Returns the sparse design, the canonical penalties and the smoothing
-    /// parameters.
-    fn stiff_one_hot_binomial_fixture() -> (
-        SparseColMat<usize, f64>,
-        Vec<gam_terms::construction::CanonicalPenalty>,
-        Array1<f64>,
-    ) {
-        use gam_terms::construction::CanonicalPenalty;
-
-        let p = 64usize;
-        let n = 3 * p;
-        let triplets: Vec<_> = (0..n).map(|row| Triplet::new(row, row / 3, 1.0)).collect();
-        let x = SparseColMat::try_new_from_triplets(n, p, &triplets)
-            .expect("one-hot sparse design should build");
-
-        let mut low_energy_root = Array2::<f64>::zeros((1, p));
-        low_energy_root[[0, 0]] = 1.0;
-        let mut high_energy_root = Array2::<f64>::zeros((p - 1, p));
-        for coefficient in 1..p {
-            high_energy_root[[coefficient - 1, coefficient]] = 1.0;
-        }
-        let canonical: Vec<_> = [low_energy_root, high_energy_root]
-            .into_iter()
-            .map(|root| {
-                let rank = root.nrows();
-                CanonicalPenalty {
-                    local: root.t().dot(&root).into_shared(),
-                    root: root.into_shared(),
-                    col_range: 0..p,
-                    total_dim: p,
-                    nullity: p - rank,
-                    positive_eigenvalues: vec![1.0; rank],
-                }
-            })
-            .collect();
-
-        let rho = array![-12.0, 12.0];
-        let lambdas = rho.mapv(f64::exp);
-        assert!(
-            lambdas[1] / lambdas[0] > f64::EPSILON.sqrt().recip(),
-            "fixture must exceed the PSD-root stiffness threshold"
-        );
-        (x, canonical, rho)
-    }
-
-    fn fit_stiff_one_hot_binomial<X: Into<DesignMatrix> + Clone>(
-        x: X,
-        canonical: &[gam_terms::construction::CanonicalPenalty],
-        rho: &Array1<f64>,
-    ) -> Result<super::PirlsResult, EstimationError> {
-        let y = Array1::from_shape_fn(3 * canonical[0].total_dim, |row| {
-            if row % 3 == 2 { 1.0 } else { 0.0 }
-        });
-        fit_at_rho(x, &y, ResponseFamily::Binomial, StandardLink::Logit, canonical, rho)
-    }
-
-    fn fit_at_rho<X: Into<DesignMatrix> + Clone>(
-        x: X,
-        y: &Array1<f64>,
-        family: ResponseFamily,
-        link: StandardLink,
-        canonical: &[gam_terms::construction::CanonicalPenalty],
-        rho: &Array1<f64>,
-    ) -> Result<super::PirlsResult, EstimationError> {
-        let n = y.len();
-        let p = canonical[0].total_dim;
-        let weights = Array1::ones(n);
-        let offset = Array1::zeros(n);
-        let config = PirlsConfig {
-            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                family,
-                InverseLink::Standard(link),
-            )),
-            link_kind: InverseLink::Standard(link),
-            max_iterations: 100,
-            convergence_tolerance: 1e-8,
-            firth_bias_reduction: false,
-        };
-
-        fit_model_for_fixed_rho(
-            LogSmoothingParamsView::new(rho.view())
-                .expect("test rho lies in the smoothing-strength domain"),
-            PirlsProblem {
-                x,
-                offset: offset.view(),
-                y: y.view(),
-                priorweights: weights.view(),
-                gaussian_fixed_cache: None,
-                glm_first_step_gram: None,
-            },
-            PenaltyConfig {
-                canonical_penalties: canonical,
-                reparam_invariant: None,
-                p,
-                coefficient_lower_bounds: None,
-                linear_constraints_original: None,
-            },
-            &config,
-            None,
-        )
-        .map(|(fit, _)| fit)
-    }
-
-    /// Observed weights `μ(2μ − y)` of a log-link Gaussian fit are negative where the
-    /// start lies far below the response, so the first factorization fails. A sparse
-    /// solve then raises its damping, like a dense one, and reaches the same fit.
-    #[test]
-    fn an_indefinite_start_raises_the_damping_of_a_sparse_solve() {
-        let (groups, rows_per_group) = (40usize, 5usize);
-        let (n, p) = (groups * rows_per_group, groups + 1);
-        let triplets: Vec<_> = (0..n)
-            .flat_map(|row| [(row, 0), (row, 1 + row / rows_per_group)])
-            .map(|(row, column)| Triplet::new(row, column, 1.0))
-            .collect();
-        let x = SparseColMat::try_new_from_triplets(n, p, &triplets).expect("sparse design");
-        let y = Array1::from_shape_fn(n, |row| {
-            let mean = if row / rows_per_group == groups - 1 { 10.0 } else { 1.0 };
-            mean * (1.0 + 0.1 * ((row % rows_per_group % 3) as f64 - 1.0))
-        });
-        let root = Array2::from_shape_fn((groups, p), |(i, j)| if j == i + 1 { 1.0 } else { 0.0 });
-        let ridge = [gam_terms::construction::CanonicalPenalty {
-            local: root.t().dot(&root).into_shared(),
-            root: root.into_shared(),
-            col_range: 0..p,
-            total_dim: p,
-            nullity: 1,
-            positive_eigenvalues: vec![1.0; groups],
-        }];
-        let fit = |x: DesignMatrix| {
-            fit_at_rho(x, &y, ResponseFamily::Gaussian, StandardLink::Log, &ridge, &array![0.0])
-        };
-        let dense_x = DesignMatrix::from(DesignMatrix::from(x.clone()).to_dense());
-        let sparse = fit(DesignMatrix::from(x)).expect("sparse fit");
-        let dense = fit(dense_x).expect("dense fit");
-        assert!(sparse.penalized_hessian_transformed.as_sparse().is_some(), "not a sparse solve");
-        assert_eq!(sparse.status, dense.status);
-        for (sparse, dense) in sparse.finalmu.iter().zip(&dense.finalmu) {
-            assert!((sparse - dense).abs() <= 1e-6 * dense.abs(), "{sparse} against {dense}");
-        }
-    }
-
-    /// Regression for #2401: the cancellation-safe PSD-root solve introduced
-    /// for stiff P-IRLS systems must accept the sparse-native coordinate frame.
-    /// Before the fix, the routing oracle correctly chose `SparseNative`, the
-    /// disparate penalty energies correctly chose the augmented root solve, and
-    /// the dense root writer then aborted solely because those two valid
-    /// choices had no shared implementation.
-    #[test]
-    pub(crate) fn sparse_native_stiff_penalty_uses_psd_root_2401() {
-        let (x, canonical, rho) = stiff_one_hot_binomial_fixture();
-        let x_design = DesignMatrix::from(x.clone());
-        let lambdas = rho.mapv(f64::exp);
-        let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let decision = should_use_sparse_native_pirls(
-            &x_design,
-            || weighted_penalty,
-            None,
-            None,
-        );
-        assert_eq!(
-            decision.path,
-            PirlsLinearSolvePath::SparseNative,
-            "fixture must exercise the sparse-native coordinate frame; reason={}",
-            decision.reason
-        );
-
-        let fit = fit_stiff_one_hot_binomial(x, &canonical, &rho)
-            .expect("stiff sparse-native binomial P-IRLS fit must use the PSD root");
-
-        assert!(
-            fit.beta_transformed.iter().all(|value| value.is_finite()),
-            "sparse-native PSD-root fit must return finite coefficients"
-        );
-    }
-
-    /// The same stiff system through a dense design streams its augmented
-    /// root through the blocked QR in design-row chunks instead of assembling
-    /// an `(n + rank + p) × p` dense root. The dense coordinate frame must
-    /// reach the same P-IRLS termination state as the sparse-native frame on
-    /// this identical penalized problem.
-    #[test]
-    pub(crate) fn dense_stiff_penalty_streams_psd_root_through_blocked_qr() {
-        let (x, canonical, rho) = stiff_one_hot_binomial_fixture();
-        let x_dense = DesignMatrix::from(x.clone()).to_dense();
-        let lambdas = rho.mapv(f64::exp);
-        let weighted_penalty = &canonical[0].local * lambdas[0] + &canonical[1].local * lambdas[1];
-        let decision = should_use_sparse_native_pirls(
-            &DesignMatrix::from(x_dense.clone()),
-            || weighted_penalty,
-            None,
-            None,
-        );
-        assert_eq!(
-            decision.path,
-            PirlsLinearSolvePath::DenseTransformed,
-            "fixture must exercise the dense coordinate frame; reason={}",
-            decision.reason
-        );
-
-        let sparse_fit = fit_stiff_one_hot_binomial(x, &canonical, &rho)
-            .expect("stiff sparse-native binomial P-IRLS fit");
-        let dense_fit = fit_stiff_one_hot_binomial(x_dense, &canonical, &rho)
-            .expect("stiff dense binomial P-IRLS fit must stream the PSD root");
-
-        assert!(
-            dense_fit.beta_transformed.iter().all(|value| value.is_finite()),
-            "dense PSD-root fit must return finite coefficients"
-        );
-        assert_eq!(
-            dense_fit.status, sparse_fit.status,
-            "dense and sparse square-root fits must terminate in the same P-IRLS state"
-        );
-    }
-
-    #[test]
-    pub(crate) fn pure_logit_working_state_preserves_tail_fisher_mass() {
-        let y = array![1.0];
-        let eta = array![50.0];
-        let priorweights = array![1.0];
-        let inverse_link = InverseLink::Standard(StandardLink::Logit);
-        let mut mu = Array1::zeros(1);
-        let mut weights = Array1::zeros(1);
-        let mut z = Array1::zeros(1);
-
-        WorkingRowRule::Bernoulli(&inverse_link).fill(
-            y.view(),
-            &eta,
-            priorweights.view(),
-            &mut mu,
-            &mut weights,
-            &mut z,
-            None,
-        )
-        .expect("pure logit working state");
-
-        let jet = crate::mixture_link::logit_inverse_link_jet5(eta[0]);
-        assert!(jet.d1 > 0.0);
-        assert!(
-            (weights[0] - jet.d1).abs() < 1e-30,
-            "pure logit PIRLS weight should equal the stable tail formula at eta={}; got {} vs {}",
-            eta[0],
-            weights[0],
-            jet.d1
-        );
-        assert!(
-            (mu[0] - jet.mu).abs() < 1e-30,
-            "pure logit PIRLS mu mismatch at eta={}; got {} vs {}",
-            eta[0],
-            mu[0],
-            jet.mu
-        );
-        // `mu` rounds to EXACTLY 1.0 here: 1 - e^-50 is not representable
-        // distinctly from 1 (e^-50 = 1.93e-22, machine epsilon = 2.2e-16). So
-        // reconstructing the residual as `y - jet.mu` CANCELS to zero and would
-        // claim z == eta — i.e. that this observation carries no information,
-        // which is precisely the tail-mass loss this test exists to catch.
-        //
-        // Production avoids that by rebuilding `y - mu` from the tail complement
-        // (`canonical_logit_working_response`: "mu may round to exactly zero or
-        // one while exp(-|eta|) and the score remain representable"), so the
-        // reference here must be built the same way:
-        //     tail = e^{-|eta|},  1 - mu = tail/(1+tail),  d1 = tail/(1+tail)^2
-        // hence for y = 1,  (y - mu)/d1 = 1 + tail  (= 51 at eta = 50).
-        let tail = (-eta[0].abs()).exp();
-        let one_minus_mu = tail / (1.0 + tail);
-        let expected_z = eta[0] + one_minus_mu / jet.d1;
-        assert!(
-            (expected_z - (eta[0] + 1.0 + tail)).abs() <= 1e-12,
-            "stable working-response reference disagrees with its closed form: {} vs {}",
-            expected_z,
-            eta[0] + 1.0 + tail
-        );
-        assert!(
-            (z[0] - expected_z).abs() < 1e-12,
-            "pure logit PIRLS z should preserve the exact working response at eta={}; got {} vs {}",
-            eta[0],
-            z[0],
-            expected_z
-        );
-        // Same cancellation trap as above, and here it defeated the assertion's
-        // own purpose: `y[0] - jet.mu` evaluates to 0 at this eta, so the check
-        // "the score carrier preserves y-mu" was satisfied by any implementation
-        // that ALSO lost the tail mass to zero — the exact regression the test is
-        // named for. The true residual is the stable complement, so compare
-        // against that:  w·(z-eta) = d1·(1+tail) = tail/(1+tail) = 1-mu.
-        assert!(
-            (weights[0] * (z[0] - eta[0]) - one_minus_mu).abs() < 1e-30,
-            "pure logit PIRLS score carrier should preserve y-mu at eta={}; got {} vs {}",
-            eta[0],
-            weights[0] * (z[0] - eta[0]),
-            one_minus_mu
-        );
-        assert!(
-            one_minus_mu > 0.0,
-            "the tail residual must not be the cancelled zero this test guards against"
-        );
-    }
-
-    /// Below full saturation the noncanonical links carry the exact tail
-    /// complement `1 - mu` (option 3): `mu` has already rounded to `1.0`, but the
-    /// weight `d1^2/(mu(1-mu))` and the working score stay representable, so the
-    /// row proceeds instead of being refused. (cloglog `eta = 5`, probit
-    /// `eta = 10` are both past the point `mu` rounds to `1.0`.)
-    #[test]
-    pub(crate) fn noncanonical_binomial_carries_tail_complement_below_saturation() {
-        for (link, eta_val) in [(StandardLink::CLogLog, 5.0), (StandardLink::Probit, 10.0)] {
-            let y = array![1.0];
-            let eta = array![eta_val];
-            let priorweights = array![1.0];
-            let inverse_link = InverseLink::Standard(link);
-            let mut mu = Array1::zeros(1);
-            let mut weights = Array1::zeros(1);
-            let mut z = Array1::zeros(1);
-
-            WorkingRowRule::Bernoulli(&inverse_link).fill(
-                y.view(),
-                &eta,
-                priorweights.view(),
-                &mut mu,
-                &mut weights,
-                &mut z,
-                None,
-            )
-            .expect("tail-complement row must be representable");
-
-            assert_eq!(
-                mu[0], 1.0,
-                "{link:?} at eta={eta_val} is past where mu rounds to 1.0"
-            );
-            assert!(
-                weights[0].is_finite() && weights[0] > 0.0,
-                "{link:?} working weight must stay positive finite via the carried complement; got {}",
-                weights[0]
-            );
-            assert!(
-                z[0].is_finite(),
-                "{link:?} working response must remain finite; got {}",
-                z[0]
-            );
-            // The working score X^T W (z - eta) is the whole point of carrying the
-            // complement: it stays representable and positive rather than
-            // collapsing to zero (or the row being refused outright).
-            let score = weights[0] * (z[0] - eta[0]);
-            assert!(
-                score.is_finite() && score > 0.0,
-                "{link:?} working score must stay positive finite; got {score}"
-            );
-        }
-    }
-
-    /// A fully saturated row (`mu == 1.0`, complement underflowed) that is
-    /// *consistent* with its response (`y == 1`) is the analytic `eta -> inf`
-    /// limit of the weight formula: a zero-weight row, exactly what the
-    /// `priorweight == 0` branch returns.
-    #[test]
-    pub(crate) fn saturated_consistent_binomial_row_is_zero_weight() {
-        for (link, eta_val) in [(StandardLink::CLogLog, 30.0), (StandardLink::Probit, 40.0)] {
-            let y = array![1.0];
-            let eta = array![eta_val];
-            let priorweights = array![1.0];
-            let inverse_link = InverseLink::Standard(link);
-            let mut mu = Array1::zeros(1);
-            let mut weights = Array1::zeros(1);
-            let mut z = Array1::zeros(1);
-
-            WorkingRowRule::Bernoulli(&inverse_link).fill(
-                y.view(),
-                &eta,
-                priorweights.view(),
-                &mut mu,
-                &mut weights,
-                &mut z,
-                None,
-            )
-            .expect("consistent saturated row must be representable");
-
-            assert_eq!(mu[0], 1.0, "{link:?} saturated mu");
-            assert_eq!(
-                weights[0], 0.0,
-                "{link:?} consistent saturated row must be zero-weight; got {}",
-                weights[0]
-            );
-            assert_eq!(
-                z[0], eta[0],
-                "{link:?} zero-weight working response is eta; got {}",
-                z[0]
-            );
-        }
-    }
-
-    /// A fully saturated row that is *inconsistent* with its response (`y == 0`
-    /// while `mu == 1.0`) has `-inf` log-likelihood and must stay a typed
-    /// refusal — never silently zero-weighted.
-    #[test]
-    pub(crate) fn saturated_inconsistent_binomial_row_is_refused() {
-        for (link, eta_val) in [(StandardLink::CLogLog, 30.0), (StandardLink::Probit, 40.0)] {
-            let y = array![0.0];
-            let eta = array![eta_val];
-            let priorweights = array![1.0];
-            let inverse_link = InverseLink::Standard(link);
-            let mut mu = Array1::zeros(1);
-            let mut weights = Array1::zeros(1);
-            let mut z = Array1::zeros(1);
-
-            let result = WorkingRowRule::Bernoulli(&inverse_link).fill(
-                y.view(),
-                &eta,
-                priorweights.view(),
-                &mut mu,
-                &mut weights,
-                &mut z,
-                None,
-            );
-
-            assert!(
-                matches!(
-                    result,
-                    Err(EstimationError::PirlsRowGeometryUnrepresentable { .. })
-                ),
-                "{link:?} inconsistent saturated row must be a typed refusal; got {result:?}"
-            );
-        }
-    }
-
-    /// The stable Fisher-weight curvature `c = dW/deta`, `d = d2W/deta2` matches
-    /// central finite differences of the weight through the saturating band where
-    /// the naive `d1^2/v` form divides by an underflowed variance (cloglog
-    /// `eta` 5.9-6.61, probit ~24-27). Each probe rebuilds the inverse-link jet
-    /// and the stable complement from scratch — the working cache is never frozen
-    /// across the difference stencil. The pair-then-multiply factoring keeps `c`
-    /// and `d` finite and nonzero where the naive quotient would be `0/0`.
-    #[test]
-    pub(crate) fn noncanonical_binomial_curvature_matches_central_fd_through_saturation() {
-        let weight_c_d = |link: StandardLink, eta: f64| -> (f64, f64, f64) {
-            let inverse_link = InverseLink::Standard(link);
-            let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&inverse_link, eta)
-                .expect("inverse-link jet must evaluate");
-            let omm = crate::mixture_link::inverse_link_complement_for_inverse_link(
-                &inverse_link,
-                eta,
-                jet.mu,
-            );
-            let geometry = bernoulli_row_from_jet(0, eta, 1.0, 1.0, jet, omm)
-                .expect("saturating-band row must be representable");
-            (geometry.weight, geometry.c, geometry.d)
-        };
-        // (link, eta, fd step): a regime-1 point then the regime-2 band where the
-        // naive `d1^2/(mu(1-mu))` and its `v^2`/`v^3` curvature denominators
-        // underflow. Steps are sized to the local scale of the super-exponential
-        // weight so central differences stay well inside float precision.
-        for (link, eta, h) in [
-            (StandardLink::CLogLog, 5.0, 3e-5),
-            (StandardLink::CLogLog, 6.0, 3e-5),
-            (StandardLink::CLogLog, 6.3, 3e-5),
-            (StandardLink::Probit, 12.0, 1e-4),
-            (StandardLink::Probit, 25.0, 1e-4),
-        ] {
-            let (w0, c, d) = weight_c_d(link, eta);
-            assert!(
-                w0 > 0.0 && c.is_finite() && d.is_finite() && c != 0.0 && d != 0.0,
-                "{link:?} eta={eta}: weight/curvature must be representable and nonzero; \
-                 W={w0} c={c} d={d}"
-            );
-            let (wp, _, _) = weight_c_d(link, eta + h);
-            let (wm, _, _) = weight_c_d(link, eta - h);
-            let c_fd = (wp - wm) / (2.0 * h);
-            let d_fd = (wp - 2.0 * w0 + wm) / (h * h);
-            let rel_c = (c - c_fd).abs() / c.abs();
-            let rel_d = (d - d_fd).abs() / d.abs();
-            assert!(
-                rel_c <= 5e-3,
-                "{link:?} eta={eta}: dW/deta vs central FD rel err {rel_c:.2e} \
-                 (analytic {c:.3e}, fd {c_fd:.3e})"
-            );
-            assert!(
-                rel_d <= 5e-3,
-                "{link:?} eta={eta}: d2W/deta2 vs central FD rel err {rel_d:.2e} \
-                 (analytic {d:.3e}, fd {d_fd:.3e})"
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn gamma_log_deviance_uses_gamma_formula() {
-        let y = array![2.0, 5.0];
-        let mu = array![1.0, 4.0];
-        let w = array![1.5, 0.75];
-        let eta = mu.mapv(f64::ln);
-        let inverse_link = InverseLink::Standard(StandardLink::Log);
-        let dev = calculate_deviance_from_eta(
-            y.view(),
-            &eta,
-            &GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                inverse_link.clone(),
-            )),
-            &inverse_link,
-            w.view(),
-        )
-        .expect("Gamma eta deviance must be representable");
-        let expected = 2.0
-            * (1.5 * (2.0_f64 / 1.0 - 1.0 - (2.0_f64 / 1.0).ln())
-                + 0.75 * (5.0_f64 / 4.0 - 1.0 - (5.0_f64 / 4.0).ln()));
-        assert_relative_eq!(dev, expected, epsilon = 1e-12, max_relative = 1e-12);
-    }
-
-    fn binomial_with(link: &InverseLink) -> GlmLikelihoodSpec {
-        GlmLikelihoodSpec::canonical(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
-    }
-
-    /// At `μ = y` the entropy less the cross-entropy rounds to about `−5e-17`,
-    /// and a row at its own optimum was refused.
-    #[test]
-    fn a_proportion_at_its_own_mean_is_a_row_of_zero_deviance() {
-        let cauchit = (std::f64::consts::PI * 0.3).tan();
-        for (link, y, eta) in [
-            (StandardLink::Probit, 0.3_f64, standard_normal_quantile(0.3).unwrap()),
-            (StandardLink::CLogLog, 0.3, (-(-0.3_f64).ln_1p()).ln()),
-            (StandardLink::LogLog, 0.3, -(-0.3_f64.ln()).ln()),
-            (StandardLink::Cauchit, 0.8, cauchit),
-        ] {
-            let link = InverseLink::Standard(link);
-            for step in [0.0, 1e-12, -1e-12, 1e-9, -1e-9] {
-                let row = deviance_eta_row(0, y, eta + step, &binomial_with(&link), &link, 1.0)
-                    .expect("a proportion near its own mean is an ordinary row");
-                assert!(
-                    (0.0..=1e-16).contains(&row.half_deviance),
-                    "{link:?} at y={y}, step={step}: half-deviance {}",
-                    row.half_deviance
-                );
-            }
-        }
-    }
-
-    /// The working row calls a success at `μ = 1` weightless; its deviance is
-    /// zero, although the complement it does not read has underflowed.
-    #[test]
-    fn a_saturated_mixture_success_has_zero_deviance() {
-        let link = InverseLink::Mixture(
-            state_fromspec(&MixtureLinkSpec {
-                components: vec![LinkComponent::Probit, LinkComponent::CLogLog],
-                initial_rho: array![0.0],
-            })
-            .unwrap(),
-        );
-        let likelihood = binomial_with(&link);
-        let row = deviance_eta_row(0, 1.0, 39.0, &likelihood, &link, 1.0).unwrap();
-        assert_eq!((row.half_deviance, row.eta_score), (0.0, 0.0));
-        assert!(deviance_eta_row(0, 0.0, 39.0, &likelihood, &link, 1.0).is_err());
-    }
-
-    #[test]
-    fn null_deviance_preserves_boundaries_dormancy_and_beta_mle_geometry() {
-        let poisson = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Poisson,
-            InverseLink::Standard(StandardLink::Log),
-        ));
-        let zeros = array![0.0, 0.0, f64::NAN];
-        let dormant = array![1.0, 2.0, 0.0];
-        assert_eq!(
-            calculate_null_deviance(zeros.view(), &poisson, dormant.view()).unwrap(),
-            0.0,
-            "an all-zero positive-weight Poisson sample has a genuine boundary null deviance"
-        );
-        let negative = array![1.0, -1.0, 0.0];
-        assert!(calculate_null_deviance(zeros.view(), &poisson, negative.view()).is_err());
-
-        let phi = 7.0;
-        let beta = GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(
-                ResponseFamily::Beta { phi },
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            scale: gam_problem::LikelihoodScaleMetadata::EstimatedBetaPhi { phi },
-        };
-        let y = array![0.01, 0.2, 0.85];
-        let w = array![1.0, 3.0, 0.5];
-        let exact_null = calculate_null_deviance(y.view(), &beta, w.view()).unwrap();
-        let arithmetic_mean = y
-            .iter()
-            .zip(w.iter())
-            .map(|(&response, &weight)| response * weight)
-            .sum::<f64>()
-            / w.sum();
-        let arithmetic_eta = array![
-            arithmetic_mean.ln() - (-arithmetic_mean).ln_1p(),
-            arithmetic_mean.ln() - (-arithmetic_mean).ln_1p(),
-            arithmetic_mean.ln() - (-arithmetic_mean).ln_1p(),
-        ];
-        let arithmetic_deviance = calculate_deviance_from_eta(
-            y.view(),
-            &arithmetic_eta,
-            &beta,
-            &InverseLink::Standard(StandardLink::Logit),
-            w.view(),
-        )
-        .unwrap();
-        assert!(
-            exact_null < arithmetic_deviance,
-            "the fixed-precision Beta intercept MLE is not generally the weighted arithmetic mean"
-        );
-    }
-
-    #[test]
-    fn deviance_eta_row_value_and_score_are_one_surface_for_every_glm_family() {
-        let cases = [
-            (ResponseFamily::Gaussian, StandardLink::Identity, -0.4, 0.7),
-            (ResponseFamily::Poisson, StandardLink::Log, 3.0, 0.4),
-            (ResponseFamily::Gamma, StandardLink::Log, 1.7, -0.2),
-            (
-                ResponseFamily::Tweedie { p: 1.45 },
-                StandardLink::Log,
-                2.2,
-                0.3,
-            ),
-            (
-                ResponseFamily::NegativeBinomial {
-                    theta: 1.8,
-                    theta_fixed: true,
-                },
-                StandardLink::Log,
-                4.0,
-                0.6,
-            ),
-            (ResponseFamily::Binomial, StandardLink::Logit, 0.3, -0.8),
-            (
-                ResponseFamily::Beta { phi: 3.5 },
-                StandardLink::Logit,
-                0.35,
-                -0.3,
-            ),
-        ];
-        let prior_weight = 1.3;
-        let h = 2.0e-6;
-        for (family, link, y, eta) in cases {
-            let inverse_link = InverseLink::Standard(link);
-            let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                family.clone(),
-                inverse_link.clone(),
-            ));
-            let row = deviance_eta_row(0, y, eta, &likelihood, &inverse_link, prior_weight)
-                .expect("central deviance row");
-            let plus = deviance_eta_row(0, y, eta + h, &likelihood, &inverse_link, prior_weight)
-                .expect("plus row")
-                .half_deviance;
-            let minus = deviance_eta_row(0, y, eta - h, &likelihood, &inverse_link, prior_weight)
-                .expect("minus row")
-                .half_deviance;
-            let finite_difference = (plus - minus) / (2.0 * h);
-            assert_relative_eq!(
-                row.eta_score,
-                finite_difference,
-                epsilon = 2.0e-7,
-                max_relative = 2.0e-6
-            );
-        }
-    }
-
-    #[test]
-    fn deviance_eta_row_preserves_extreme_balanced_value_and_score_channels() {
-        let canonical = |family, link| {
-            let inverse_link = InverseLink::Standard(link);
-            (
-                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(family, inverse_link.clone())),
-                inverse_link,
-            )
-        };
-
-        let (poisson, log) = canonical(ResponseFamily::Poisson, StandardLink::Log);
-        let far_left = deviance_eta_row(0, 1.0, -1.0e308, &poisson, &log, 1.0)
-            .expect("finite far-left Poisson row");
-        assert_relative_eq!(far_left.half_deviance, 1.0e308, max_relative = 2.0e-15);
-        assert_eq!(far_left.eta_score, -1.0);
-        let ratio_overflow = deviance_eta_row(0, 1.0e10, -700.0, &poisson, &log, 1.0)
-            .expect("Poisson deviance must not form y/mu");
-        assert!(ratio_overflow.half_deviance.is_finite());
-
-        let (negative_binomial, log) = canonical(
-            ResponseFamily::NegativeBinomial {
-                theta: 1.0,
-                theta_fixed: true,
-            },
-            StandardLink::Log,
-        );
-        let nb = deviance_eta_row(0, 2.0, -1.0e308, &negative_binomial, &log, 0.5)
-            .expect("finite far-left NB row");
-        assert_relative_eq!(nb.half_deviance, 1.0e308, max_relative = 2.0e-15);
-        assert_eq!(nb.eta_score, -1.0);
-        let (nb_positive_tail, log) = canonical(
-            ResponseFamily::NegativeBinomial {
-                theta: 3.0,
-                theta_fixed: true,
-            },
-            StandardLink::Log,
-        );
-        let nb_positive = deviance_eta_row(0, 2.0, 1.0e308, &nb_positive_tail, &log, 0.25)
-            .expect("finite far-right NB score/value");
-        assert_relative_eq!(nb_positive.eta_score, 0.75, max_relative = 2.0e-15);
-        assert!(nb_positive.half_deviance.is_finite());
-
-        let (binomial, logit) = canonical(ResponseFamily::Binomial, StandardLink::Logit);
-        let binomial_tail = deviance_eta_row(0, 0.5, -1.0e308, &binomial, &logit, 1.0)
-            .expect("finite logit natural-coordinate tail");
-        assert_relative_eq!(binomial_tail.half_deviance, 5.0e307, max_relative = 2.0e-15);
-        assert_eq!(binomial_tail.eta_score, -0.5);
-
-        let (gaussian, identity) = canonical(ResponseFamily::Gaussian, StandardLink::Identity);
-        let gaussian_balanced = deviance_eta_row(0, 1.0e200, 0.0, &gaussian, &identity, 1.0e-300)
-            .expect("weighted Gaussian square remains finite");
-        assert_relative_eq!(
-            gaussian_balanced.half_deviance,
-            5.0e99,
-            max_relative = 3.0e-14
-        );
-        assert_relative_eq!(
-            gaussian_balanced.eta_score,
-            -1.0e-100,
-            max_relative = 3.0e-14
-        );
-        let gaussian_overflowing_residual =
-            deviance_eta_row(0, f64::MAX, -f64::MAX, &gaussian, &identity, 1.0e-320)
-                .expect("weighted Gaussian opposite-sign residual remains finite");
-        assert!(gaussian_overflowing_residual.half_deviance.is_finite());
-        assert!(gaussian_overflowing_residual.eta_score.is_finite());
-
-        let (gamma, log) = canonical(ResponseFamily::Gamma, StandardLink::Log);
-        let gamma_balanced = deviance_eta_row(0, f64::MAX, -700.0, &gamma, &log, 1.0e-320)
-            .expect("weighted Gamma ratio remains finite");
-        assert!(gamma_balanced.half_deviance.is_finite());
-        assert!(gamma_balanced.eta_score.is_finite());
-
-        let (tweedie, log) = canonical(ResponseFamily::Tweedie { p: 1.5 }, StandardLink::Log);
-        let tweedie_balanced = deviance_eta_row(0, f64::MAX, -700.0, &tweedie, &log, 1.0e-300)
-            .expect("weighted Tweedie power product remains finite");
-        assert!(tweedie_balanced.half_deviance.is_finite());
-        assert!(tweedie_balanced.eta_score.is_finite());
-
-        for p in [
-            f64::from_bits(1.0_f64.to_bits() + 1),
-            f64::from_bits(2.0_f64.to_bits() - 1),
-        ] {
-            let (boundary, log) = canonical(ResponseFamily::Tweedie { p }, StandardLink::Log);
-            for eta in [-100.0, 100.0] {
-                let row = deviance_eta_row(0, 1.0, eta, &boundary, &log, 1.0)
-                    .expect("Tweedie boundary-power row");
-                let h = 1.0e-5;
-                let plus = deviance_eta_row(0, 1.0, eta + h, &boundary, &log, 1.0)
-                    .expect("boundary plus")
-                    .half_deviance;
-                let minus = deviance_eta_row(0, 1.0, eta - h, &boundary, &log, 1.0)
-                    .expect("boundary minus")
-                    .half_deviance;
-                assert_relative_eq!(
-                    row.eta_score,
-                    (plus - minus) / (2.0 * h),
-                    max_relative = 2.0e-6
-                );
-            }
-        }
-
-        let ignored = deviance_eta_row(
-            0,
-            f64::NAN,
-            f64::INFINITY,
-            &poisson,
-            &InverseLink::Standard(StandardLink::Log),
-            0.0,
-        )
-        .expect("zero-weight row has exactly zero statistical measure");
-        assert_eq!(ignored.half_deviance, 0.0);
-        assert_eq!(ignored.eta_score, 0.0);
-
-        let eta = array![-1000.0];
-        let y = array![0.0];
-        let weights = array![1.0];
-        assert_eq!(
-            deviance_eta_row(0, 0.0, eta[0], &poisson, &log, 1.0)
-                .expect("raw underflowed Poisson row")
-                .half_deviance,
-            0.0
-        );
-        let phi = f64::from_bits(1);
-        let scaled = deviance_eta_rows_with_log_measure_scale(
-            y.view(),
-            &eta,
-            &poisson,
-            &log,
-            weights.view(),
-            -phi.ln(),
-        )
-        .expect("scale is folded in before materializing the row");
-        assert!(scaled[0].half_deviance.is_finite() && scaled[0].half_deviance > 0.0);
-        assert!(scaled[0].eta_score.is_finite() && scaled[0].eta_score > 0.0);
-    }
-
-    #[test]
-    fn signed_deviance_reduction_avoids_partial_sum_overflow() {
-        let values = [f64::MAX, f64::MAX, -f64::MAX];
-        assert_eq!(
-            stable_finite_signed_sum(&values, "signed deviance witness")
-                .expect("representable final sum"),
-            f64::MAX
-        );
-    }
-
-    /// Regression for issue #2126: `calculate_deviance` for a Gamma family must
-    /// report the conventional **unscaled** deviance `D = 2·Σ wᵢ·d(yᵢ, μᵢ)` —
-    /// exactly like Poisson/Binomial/NB/Beta and R/mgcv/statsmodels — and must
-    /// NOT multiply the unit deviance by the fitted shape (≈ 1/φ̂), which would
-    /// report the scaled deviance `D/φ̂` instead. The bug only manifests when the
-    /// shape differs from 1, so this pins a likelihood with an explicit
-    /// `FixedGammaShape { shape = 4.0 }`: the reported deviance must equal the
-    /// shape-free value and must be strictly different from `shape · D`.
-    #[test]
-    pub(crate) fn gamma_deviance_is_unscaled_ignoring_shape() {
-        let y = array![2.0, 5.0, 1.5];
-        let mu = array![1.0, 4.0, 2.0];
-        let w = array![1.5, 0.75, 1.0];
-        let shape = 4.0_f64;
-        let likelihood = GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(StandardLink::Log),
-            ),
-            scale: gam_problem::LikelihoodScaleMetadata::FixedGammaShape { shape },
-        };
-        // Sanity: the likelihood really does carry a non-unit shape, so the old
-        // scaled-deviance code path (× shape) would have been exercised.
-        assert_eq!(likelihood.gamma_shape(), Some(shape));
-
-        let eta = mu.mapv(f64::ln);
-        let inverse_link = InverseLink::Standard(StandardLink::Log);
-        let dev = calculate_deviance_from_eta(y.view(), &eta, &likelihood, &inverse_link, w.view())
-            .expect("Gamma eta deviance must be representable");
-
-        let sum_unit: f64 = w
-            .iter()
-            .zip(y.iter())
-            .zip(mu.iter())
-            .map(|((&wi, &yi), &mui)| {
-                let ratio = yi / mui;
-                wi * (ratio - 1.0 - ratio.ln())
-            })
-            .sum();
-        let unscaled = 2.0 * sum_unit;
-
-        // The reported deviance is the unscaled 2·Σ w·d(y, μ) ...
-        assert_relative_eq!(dev, unscaled, epsilon = 1e-12, max_relative = 1e-9);
-        // ... and is NOT the shape-scaled deviance (this is the #2126 assertion:
-        // the old code returned `shape * unscaled`, which for shape = 4 differs).
-        assert!(
-            (dev - shape * unscaled).abs() > 1e-6,
-            "Gamma deviance must be unscaled, not scaled by shape={shape}: \
-             dev={dev}, unscaled={unscaled}, scaled={}",
-            shape * unscaled
-        );
-    }
-
-    #[test]
-    pub(crate) fn gamma_log_observed_curvature_matches_shape_one_closed_form() {
-        let eta = array![0.2, -0.4];
-        let mu = eta.mapv(f64::exp);
-        let y = array![1.8, 0.7];
-        let w = array![2.0, 0.5];
-
-        let (w_obs, c_obs, d_obs) = compute_observed_hessian_curvature_arrays(
-            &GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(StandardLink::Log),
-            )),
-            &InverseLink::Standard(StandardLink::Log),
-            &eta,
-            y.view(),
-            w.view(),
-        )
-        .expect("gamma-log observed curvature should evaluate");
-
-        for i in 0..eta.len() {
-            let expected_w = w[i] * y[i] / mu[i];
-            assert_relative_eq!(w_obs[i], expected_w, epsilon = 1e-12, max_relative = 1e-12);
-            assert_relative_eq!(c_obs[i], -expected_w, epsilon = 1e-12, max_relative = 1e-12);
-            assert_relative_eq!(d_obs[i], expected_w, epsilon = 1e-12, max_relative = 1e-12);
-        }
-    }
-
-    /// `[W, W′, W″, W‴]` of a closed-form observed weight against the Dual3
-    /// derivatives of the observed information written from the log-likelihood,
-    /// `W(η) = −∂²ℓ/∂η²`: two separate derivations of one tower (#932).
-    fn assert_observed_tower_matches_dual3(
-        label: &str,
-        closed: [f64; 4],
-        weight_of_eta: impl Fn(num_dual::Dual3_64) -> num_dual::Dual3_64,
-        eta: f64,
-    ) {
-        let (w, c, d, e) = num_dual::third_derivative(|x| weight_of_eta(x), eta);
-        for (order, (closed, reference)) in closed.into_iter().zip([w, c, d, e]).enumerate() {
-            let scale = closed.abs().max(reference.abs());
-            assert!(
-                closed.is_finite() && (closed - reference).abs() <= 1.0e-12 * scale,
-                "{label} W derivative {order} at eta={eta}: closed form {closed:+.17e} vs Dual3 {reference:+.17e}"
-            );
-            assert!(closed != 0.0, "{label} W derivative {order} at eta={eta} must be live");
-        }
-    }
-
-    #[test]
-    fn beta_logit_observed_curvature_keeps_its_tail_order() {
-        // Far in either logit tail the Fisher weight φ²q²(ψ₁(a) + ψ₁(b)) tends to
-        // ω, while the observed weight vanishes like ω·μ(1−μ): its two O(ω)
-        // terms cancel exactly. References: −∂ᵏℓ/∂ηᵏ (k = 2, 3, 4) of the Beta
-        // log-likelihood at y = 0.6, φ = 4, ω = 1, evaluated with 60-digit
-        // arithmetic. The recurrence-shifted form keeps them to rounding, where
-        // the unshifted difference keeps only about three digits at |η| = 30.
-        let (y, precision) = (0.6_f64, 4.0_f64);
-        for (eta, reference) in [
-            (
-                -30.0_f64,
-                [
-                    -7.4441703904022336e-13,
-                    -7.4441703903938675e-13,
-                    -7.4441703903771354e-13,
-                ],
-            ),
-            (
-                30.0,
-                [
-                    -4.4088187034463916e-13,
-                    4.4088187034391617e-13,
-                    -4.4088187034247019e-13,
-                ],
-            ),
-        ] {
-            let [w, c, d, _] = beta_logit_observed_information(y, eta, precision);
-            for (channel, got, want) in [
-                ("W", w, reference[0]),
-                ("dW/deta", c, reference[1]),
-                ("d2W/deta2", d, reference[2]),
-            ] {
-                assert!(
-                    (got - want).abs() <= 1.0e-12 * want.abs(),
-                    "Beta logit {channel} at eta={eta}: {got:+.17e} vs 60-digit reference {want:+.17e}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn beta_logit_prices_the_laplace_with_observed_information() {
-        let likelihood = GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(
-                ResponseFamily::Beta { phi: 4.0 },
-                InverseLink::Standard(StandardLink::Logit),
-            ),
-            scale: LikelihoodScaleMetadata::EstimatedBetaPhi { phi: 4.0 },
-        };
-        assert!(super::supports_observed_hessian_curvature_for_likelihood(
-            &likelihood,
-            &InverseLink::Standard(StandardLink::Logit),
-        ));
-        let eta = array![-30.0, -2.0, 0.3, 1.7, 30.0];
-        let y = array![0.6, 0.1, 0.6, 0.1, 0.6];
-        let prior = array![1.0, 1.3, 1.3, 1.3, 1.0];
-        let (w, c, d) = compute_observed_hessian_curvature_arrays(
-            &likelihood,
-            &InverseLink::Standard(StandardLink::Logit),
-            &eta,
-            y.view(),
-            prior.view())
-        .expect("Beta-logit observed curvature");
-        for i in 0..eta.len() {
-            let [w_row, c_row, d_row, _] =
-                beta_logit_observed_information(y[i], eta[i], 4.0).map(|w| prior[i] * w);
-            assert_eq!((w[i], c[i], d[i]), (w_row, c_row, d_row), "row {i}");
-        }
-    }
-
-    /// A row far from the mode has a curvature wherever it has a value and a score, and the
-    /// curvature is the derivative of that score. The nodes of the block correction reach
-    /// `|η|` near 1700, where `μ` and `1 − μ` have long left the range of a double.
-    #[test]
-    fn a_row_far_from_the_mode_has_the_curvature_of_its_score() {
-        use gam_problem::SasLinkState;
-        let log = InverseLink::Standard(StandardLink::Log);
-        let state = |epsilon: f64, log_delta: f64| SasLinkState {
-            epsilon,
-            log_delta,
-            delta: log_delta.exp(),
-        };
-        let beta_logistic = InverseLink::BetaLogistic(state(0.35, 0.6));
-        let sas = InverseLink::Sas(state(-0.3, 0.25));
-        let negative_binomial = ResponseFamily::NegativeBinomial {
-            theta: 2.5,
-            theta_fixed: true,
-        };
-        let cases = [
-            (ResponseFamily::Tweedie { p: 1.2 }, &log, 0.0, -870.0),
-            (ResponseFamily::Tweedie { p: 1.2 }, &log, 3.0, -986.5),
-            (ResponseFamily::Tweedie { p: 1.5 }, &log, 0.0, -1361.5),
-            (ResponseFamily::Tweedie { p: 1.5 }, &log, 3.0, 1.5),
-            (negative_binomial.clone(), &log, 4.0, 1700.0),
-            (negative_binomial.clone(), &log, 4.0, -735.0),
-            (negative_binomial, &log, 4.0, 0.8),
-            (ResponseFamily::Gamma, &log, 2.0, 720.0),
-            (ResponseFamily::Gamma, &log, 2.0, -0.4),
-            (ResponseFamily::InverseGaussian, &log, 2.0, 340.0),
-            (ResponseFamily::InverseGaussian, &log, 2.0, 0.6),
-            (ResponseFamily::Binomial, &beta_logistic, 1.0, 300.0),
-            (ResponseFamily::Binomial, &beta_logistic, 0.0, 764.0),
-            (ResponseFamily::Binomial, &beta_logistic, 0.25, -900.0),
-            (ResponseFamily::Binomial, &beta_logistic, 1.0, -3.0),
-            (ResponseFamily::Binomial, &sas, 1.0, 8.0),
-            (ResponseFamily::Binomial, &sas, 0.0, 60.0),
-            (ResponseFamily::Binomial, &sas, 0.25, -60.0),
-            (ResponseFamily::Binomial, &sas, 1.0, -1.5),
-        ];
-        let prior_weight = 1.3;
-        for (response, link, y, eta) in cases {
-            let label = format!("{response:?} y={y} eta={eta}");
-            let likelihood =
-                GlmLikelihoodSpec::canonical(LikelihoodSpec::new(response, link.clone()));
-            let (w, _, _) = compute_observed_hessian_curvature_arrays(
-                &likelihood,
-                link,
-                &array![eta],
-                array![y].view(),
-                array![prior_weight].view(),
-            )
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
-            let score = |at: f64| {
-                deviance_eta_row(0, y, at, &likelihood, link, prior_weight)
-                    .unwrap_or_else(|error| panic!("{label}: {error}"))
-                    .eta_score
-            };
-            // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
-            // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
-            let h = 0.001;
-            let slope = (8.0 * (score(eta + h) - score(eta - h))
-                - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
-                / (12.0 * h);
-            let scale = w[0].abs() + score(eta).abs();
-            assert!(scale > 0.0, "{label}: the row is flat to the last bit");
-            assert!(
-                (w[0] - slope).abs() <= 1.0e-7 * scale,
-                "{label}: curvature {:e}, slope of the score {slope:e}",
-                w[0]
-            );
-        }
-    }
-
-    /// Tweedie with the log link is non-canonical for 1<p<2, so it must be
-    /// served observed information. On a zero row the observed weight is
-    /// `(2−p)` times the Fisher weight `ω μ^{2−p}/φ`.
-    #[test]
-    fn tweedie_log_is_served_observed_curvature() {
-        let p = 1.5_f64;
-        let link = InverseLink::Standard(StandardLink::Log);
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Tweedie { p },
-            link.clone(),
-        ));
-        assert!(super::supports_observed_hessian_curvature_for_likelihood(
-            &likelihood,
-            &link
-        ));
-        let phi = super::fixed_glm_dispersion(&likelihood).expect("Tweedie dispersion");
-        let eta = array![0.4, -0.3, 1.1];
-        let mu = eta.mapv(f64::exp);
-        let y = array![0.0, 2.5, 0.2];
-        let prior = array![1.0, 0.8, 1.6];
-        let fisher = Array1::from_iter(
-            (0..eta.len()).map(|i| prior[i] * mu[i].powf(2.0 - p) / phi),
-        );
-        let (w_obs, _, _) = compute_observed_hessian_curvature_arrays(
-            &likelihood,
-            &link,
-            &eta,
-            y.view(),
-            prior.view())
-        .expect("Tweedie-log observed curvature should evaluate");
-        for i in 0..eta.len() {
-            let expected = fisher[i] * ((p - 1.0) * y[i] / mu[i] + (2.0 - p));
-            assert_relative_eq!(w_obs[i], expected, epsilon = 0.0, max_relative = 1e-13);
-            assert!(
-                (w_obs[i] - fisher[i]).abs() > 1e-3 * fisher[i],
-                "row {i}: y != mu, so observed and Fisher weights must differ"
-            );
-        }
-        assert_relative_eq!(w_obs[0], (2.0 - p) * fisher[0], epsilon = 0.0, max_relative = 1e-13);
-    }
-
-    /// In the Poisson limit `mu << theta` the NB2 observed weight is
-    /// `≈ prior·mu·(y+theta)/theta`. Forming `s = 1 − r` there loses
-    /// `log10(theta/mu)` digits and returns exactly zero once `mu/theta < eps/2`.
-    #[test]
-    fn negative_binomial_log_observed_curvature_keeps_poisson_limit_precision() {
-        use num_dual::DualNum;
-        let prior_weight = 0.9;
-        for theta in [1.0e7_f64, 1.0e12] {
-            for y in [0.0_f64, 2.0] {
-                for eta in [-27.6_f64, -5.0, 0.0] {
-                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, prior_weight);
-                    assert!(closed[0] > 0.0, "theta={theta} eta={eta}: W collapsed to {closed:?}");
-                    assert_observed_tower_matches_dual3(
-                        &format!("NB2 log Poisson limit theta={theta} y={y}"),
-                        closed,
-                        |x| {
-                            let mu = x.exp();
-                            (mu * theta) / ((mu + theta) * (mu + theta)) * (prior_weight * (y + theta))
-                        },
-                        eta,
-                    );
-                }
-            }
-        }
-    }
-
-    /// At `η = 400` the variance `μ²` overflows, while the observed weight
-    /// `ω y/(φ μ)` and its derivatives stay ordinary numbers.
-    #[test]
-    fn gamma_log_observed_curvature_avoids_the_overflow_of_its_variance() {
-        let (y, eta, phi, prior_weight) = (1.25, 400.0_f64, 0.5, 1.75);
-        let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, eta, prior_weight);
-        let weight = prior_weight * y / (phi * eta.exp());
-        for (got, want) in closed.into_iter().zip([weight, -weight, weight, -weight]) {
-            assert_relative_eq!(got, want, epsilon = 0.0, max_relative = 1e-12);
-        }
-    }
-
-    #[test]
-    pub(crate) fn binomial_mixture_observed_curvature_tolerates_indefinite_rows() {
-        // Regression for issue #1598.
-        //
-        // For a binomial *blended/mixture* link the observed information
-        //   W_obs = W_Fisher − (y − μ)·B
-        // legitimately goes non-positive on individual rows when a large
-        // residual flips the sign of the residual-dependent correction `B`
-        // (the link is non-canonical, so B ≠ 0). The observed-curvature array
-        // build must NOT hard-bail on such a finite-but-indefinite row: signed
-        // row curvature is assembled exactly and any required PD stabilization
-        // is an explicit ridge on the assembled matrix. Before the fix the build
-        // aborted with "observed Hessian curvature is not
-        // positive finite at row N", which propagated up as
-        // "no candidate seeds passed outer startup validation
-        // (mixture/SAS flexible link)" and made the whole joint solve fail.
-        //
-        // Construct a real blend (mixing weight ~0.5 on probit) and place
-        // observations at extreme η where μ saturates while the *opposite*
-        // label is observed, forcing a large residual and an indefinite W_obs.
-        let mix_spec = MixtureLinkSpec {
-            components: vec![LinkComponent::Logit, LinkComponent::Probit],
-            // rho such that the softmax weights are well away from a pure
-            // component, so B carries a genuine non-canonical contribution.
-            initial_rho: Array1::from_vec(vec![0.0]),
-        };
-        let mix_state = state_fromspec(&mix_spec).expect("mixture state");
-        let link = InverseLink::Mixture(mix_state);
-        // The likelihood spec's link must match the mixture inverse link so the
-        // `supports_observed_hessian_curvature_for_likelihood` gate (keyed on
-        // `spec.link`) recognizes the binomial-mixture observed-curvature path.
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            link.clone(),
-        ));
-
-        // Extreme η with mismatched labels: y=1 at η≈−6 (μ≈0) and y=0 at
-        // η≈+6 (μ≈1) → huge residuals → indefinite observed weight on those
-        // rows. Interior rows keep the build exercising the positive branch too.
-        let eta = array![-6.0, 6.0, -0.3, 0.4, -2.0, 2.0];
-        let y = array![1.0, 0.0, 0.0, 1.0, 1.0, 0.0];
-        let w = Array1::<f64>::ones(eta.len());
-
-        // Post-fix contract: the build SUCCEEDS (no bail) and returns finite
-        // arrays even though some rows carry a non-positive observed weight.
-        let (w_obs, c_obs, d_obs) =
-            compute_observed_hessian_curvature_arrays(&likelihood, &link, &eta, y.view(), w.view())
-                .expect(
-                    "binomial mixture observed curvature must tolerate finite indefinite \
-                     rows instead of bailing (#1598)",
-                );
-
-        assert!(
-            w_obs.iter().all(|w| w.is_finite()),
-            "all observed weights must be finite: {w_obs:?}"
-        );
-        assert!(
-            c_obs.iter().all(|c| c.is_finite()) && d_obs.iter().all(|d| d.is_finite()),
-            "all observed curvature derivatives must be finite"
-        );
-        // The test is only meaningful if it actually exercises the formerly-
-        // bailing branch: at least one row must be non-positive (indefinite).
-        assert!(
-            w_obs.iter().any(|&w| w <= 0.0),
-            "fixture must produce at least one indefinite observed-weight row to \
-             guard the no-bail contract; got {w_obs:?}"
-        );
-    }
-
-    #[test]
-    pub(crate) fn binomial_latent_cloglog_takes_the_observed_curvature_path_3802() {
-        // The latent-cloglog mean `μ(η) = E[1 − exp(−Z e^η)]` (lognormal `Z`) is
-        // not the canonical Bernoulli link, so `W_obs = W_F − (y−μ)·B` with
-        // `B ≠ 0` and the Laplace approximation needs the observed information.
-        // The gate used to omit this link, so these fits silently built the
-        // LAML from Fisher curvature.
-        let state = gam_problem::types::LatentCLogLogState::new(0.4)
-            .expect("valid latent cloglog state");
-        let link = InverseLink::LatentCLogLog(state);
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            link.clone(),
-        ));
-        assert!(super::supports_observed_hessian_curvature_for_likelihood(
-            &likelihood,
-            &link
-        ));
-
-        let eta = array![-2.0, -0.7, 0.0, 0.6, 1.4, -1.1];
-        let y = array![1.0, 0.0, 1.0, 0.0, 1.0, 1.0];
-        let prior = Array1::<f64>::ones(eta.len());
-        let mut fisher = Array1::<f64>::zeros(eta.len());
-        for i in 0..eta.len() {
-            let jet = crate::mixture_link::inverse_link_jet_for_inverse_link(&link, eta[i])
-                .expect("latent cloglog jet");
-            let one_minus_mu = crate::mixture_link::inverse_link_complement_for_inverse_link(
-                &link, eta[i], jet.mu,
-            );
-            fisher[i] = jet.d1 * jet.d1 / (jet.mu * one_minus_mu);
-        }
-
-        let (w_obs, c_obs, d_obs) =
-            compute_observed_hessian_curvature_arrays(&likelihood, &link, &eta, y.view(), prior.view())
-                .expect("latent cloglog observed curvature");
-        for i in 0..eta.len() {
-            // Two algebraic arrangements of the same five jet values: the
-            // log-probability jet and the ratio tower agree to rounding.
-            let [w_ref, c_ref, d_ref, _] =
-                super::bernoulli_log_jet_3317_tests::bernoulli_ratio_tower(&link, eta[i], y[i], 1.0);
-            assert_relative_eq!(w_obs[i], w_ref, max_relative = 1e-9, epsilon = 1e-12);
-            assert_relative_eq!(c_obs[i], c_ref, max_relative = 1e-9, epsilon = 1e-12);
-            assert_relative_eq!(d_obs[i], d_ref, max_relative = 1e-9, epsilon = 1e-12);
-            // Non-canonical: the residual term moves the weight off Fisher.
-            assert!(
-                (w_obs[i] - fisher[i]).abs() > 1e-6 * fisher[i].abs(),
-                "row {i}: observed {} equals Fisher {} on a non-canonical link",
-                w_obs[i],
-                fisher[i]
-            );
-        }
-    }
-
-    #[test]
-    fn latent_cloglog_observed_hessian_matches_log_likelihood_finite_difference() {
-        let link = InverseLink::LatentCLogLog(
-            gam_problem::types::LatentCLogLogState::new(0.4).unwrap(),
-        );
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Binomial,
-            link.clone(),
-        ));
-        assert!(super::supports_observed_hessian_curvature_for_likelihood(
-            &likelihood,
-            &link,
-        ));
-        // Differentiate only log probabilities, independently of every
-        // derivative field and observed-weight recurrence under test.
-        for eta in [-4.0, -2.0, -0.7, 0.0, 0.6, 1.4] {
-            for y in [0.0, 1.0] {
-                for prior in [0.25, 2.0] {
-                    let nll = |value| {
-                        let mu = crate::mixture_link::inverse_link_jet_for_inverse_link(
-                            &link, value,
-                        ).unwrap().mu;
-                        let probability = if y == 1.0 {
-                            mu
-                        } else {
-                            crate::mixture_link::inverse_link_complement_for_inverse_link(
-                                &link, value, mu,
-                            )
-                        };
-                        -prior * probability.ln()
-                    };
-                    let (weights, _, _) = compute_observed_hessian_curvature_arrays(
-                        &likelihood, &link, &array![eta], array![y].view(), array![prior].view()).unwrap();
-                    for h in [0.002_f64, 0.001] {
-                        let reference = (-nll(eta + 2.0 * h) + 16.0 * nll(eta + h)
-                            - 30.0 * nll(eta) + 16.0 * nll(eta - h)
-                            - nll(eta - 2.0 * h)) / (12.0 * h * h);
-                        let tolerance = 1e-8 + 1e-6 * reference.abs();
-                        assert!((weights[0] - reference).abs() < tolerance,
-                            "eta={eta}, y={y}, prior={prior}, h={h}: observed={}, likelihood FD={reference}", weights[0]);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Intercept-only Gamma PIRLS fit under `link`: returns the fitted shape,
-    /// the shape re-profiled at the converged η, and the fitted mean.
-    fn intercept_only_gamma_fit(link: StandardLink, y: &Array1<f64>) -> (f64, f64, f64) {
-        let x = Array2::<f64>::ones((y.len(), 1));
-        let w = Array1::ones(y.len());
-        let offset = Array1::zeros(y.len());
-        let rho = array![0.0];
-        let rs = [array![[0.0]]];
-        let canonical: Vec<gam_terms::construction::CanonicalPenalty> = rs
-            .iter()
-            .map(|r| {
-                let local = r.t().dot(r);
-                gam_terms::construction::CanonicalPenalty {
-                    root: r.clone().into_shared(),
-                    col_range: 0..r.ncols(),
-                    total_dim: r.ncols(),
-                    nullity: 0,
-                    local: local.into_shared(),
-                    positive_eigenvalues: Vec::new(),
-                }
-            })
-            .collect();
-        let config = PirlsConfig {
-            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(link),
-            )),
-            link_kind: InverseLink::Standard(link),
-            max_iterations: 100,
-            convergence_tolerance: 1e-8,
-            firth_bias_reduction: false,
-        };
-
-        let (result, _) = fit_model_for_fixed_rho(
-            LogSmoothingParamsView::new(rho.view())
-                .expect("test rho lies in exact strength domain"),
-            PirlsProblem {
-                x: x.view(),
-                offset: offset.view(),
-                y: y.view(),
-                priorweights: w.view(),
-                gaussian_fixed_cache: None,
-                glm_first_step_gram: None,
-            },
-            PenaltyConfig {
-                canonical_penalties: &canonical,
-                reparam_invariant: None,
-                p: 1,
-                coefficient_lower_bounds: None,
-                linear_constraints_original: None,
-            },
-            &config,
-            None,
-        )
-        .expect("gamma PIRLS fit");
-
-        let fitted_shape = result
-            .likelihood
-            .gamma_shape()
-            .expect("gamma fit should expose fitted shape");
-        // `fit_model_for_fixed_rho` does not run the reported-fit refresh, so
-        // its shape is the plug-in (edf-free) estimate.
-        let profiled_shape = super::estimate_gamma_shape_from_eta(
-            &result.likelihood.spec.link,
-            y.view(),
-            &result.final_eta.to_owned(),
-            w.view(),
-            0.0,
-        )
-        .expect("converged Gamma shape must be representable");
-        let eta = result.final_eta[0];
-        let mean = match link {
-            StandardLink::Log => eta.exp(),
-            StandardLink::Inverse => eta.recip(),
-            other => panic!("not a Gamma link: {other:?}"),
-        };
-        (fitted_shape, profiled_shape, mean)
-    }
-
-    #[test]
-    pub(crate) fn gamma_log_fit_profiles_shape_instead_of_fixing_one() {
-        let y = array![0.8, 1.1, 1.7, 2.0, 2.6, 3.1];
-        let (fitted_shape, profiled_shape, _) = intercept_only_gamma_fit(StandardLink::Log, &y);
-        assert!(fitted_shape > 1.0, "shape should not stay fixed at one");
-        assert_relative_eq!(
-            fitted_shape,
-            profiled_shape,
-            epsilon = 1e-10,
-            max_relative = 1e-10
-        );
-    }
-
-    /// The shape MLE reads μ through the fit's own link. An intercept-only fit
-    /// has μ̂ = ȳ under every link, so the inverse-link shape must equal the
-    /// log-link one; reading μ = exp(η) at the inverse-link η = 1/ȳ instead
-    /// profiled the shape against the wrong mean (the fuzzer's gamma(inverse)
-    /// cells reported φ ≈ 1.5 on data drawn at φ = 1/3).
-    #[test]
-    pub(crate) fn gamma_inverse_fit_profiles_shape_on_its_own_link() {
-        let y = array![0.8, 1.1, 1.7, 2.0, 2.6, 3.1];
-        let ybar = y.mean().expect("nonempty response");
-        let (log_shape, _, log_mean) = intercept_only_gamma_fit(StandardLink::Log, &y);
-        let (inv_shape, inv_profiled, inv_mean) =
-            intercept_only_gamma_fit(StandardLink::Inverse, &y);
-        assert_relative_eq!(log_mean, ybar, max_relative = 1e-8);
-        assert_relative_eq!(inv_mean, ybar, max_relative = 1e-8);
-        assert_relative_eq!(inv_shape, inv_profiled, epsilon = 1e-10, max_relative = 1e-10);
-        assert_relative_eq!(inv_shape, log_shape, max_relative = 1e-6);
-    }
-
-    /// Identity-Poisson with a group whose counts are all zero: the likelihood
-    /// increases without bound as that group's mean falls to zero, so the
-    /// maximum sits on the boundary `eta = 0` of the identity link's
-    /// feasibility set. Fisher curvature `1/mu` diverges there, so the Newton
-    /// decrement collapses while the gradient does not; P-IRLS must return the
-    /// typed boundary error instead of certifying the edge as converged.
-    #[test]
-    fn identity_poisson_boundary_optimum_is_a_typed_error() {
-        let n = 40;
-        let mut x = Array2::<f64>::zeros((n, 2));
-        let mut y = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            x[[i, 0]] = 1.0;
-            if i >= n / 2 {
-                x[[i, 1]] = 1.0;
-                y[i] = [3.0, 5.0, 6.0, 4.0, 7.0][i % 5];
-            }
-        }
-        let w = Array1::ones(n);
-        let offset = Array1::zeros(n);
-        let rho = array![0.0];
-        let root = array![[0.0, 0.0]];
-        let canonical = vec![gam_terms::construction::CanonicalPenalty {
-            local: root.t().dot(&root).into_shared(),
-            root: root.into_shared(),
-            col_range: 0..2,
-            total_dim: 2,
-            nullity: 2,
-            positive_eigenvalues: Vec::new(),
-        }];
-        let link = InverseLink::Standard(StandardLink::Identity);
-        let config = PirlsConfig {
-            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Poisson,
-                link.clone(),
-            )),
-            link_kind: link,
-            max_iterations: 200,
-            convergence_tolerance: 1e-8,
-            firth_bias_reduction: false,
-        };
-
-        let err = fit_model_for_fixed_rho(
-            LogSmoothingParamsView::new(rho.view())
-                .expect("test rho lies in exact strength domain"),
-            PirlsProblem {
-                x: x.view(),
-                offset: offset.view(),
-                y: y.view(),
-                priorweights: w.view(),
-                gaussian_fixed_cache: None,
-                glm_first_step_gram: None,
-            },
-            PenaltyConfig {
-                canonical_penalties: &canonical,
-                reparam_invariant: None,
-                p: 2,
-                coefficient_lower_bounds: None,
-                linear_constraints_original: None,
-            },
-            &config,
-            None,
-        )
-        .map(|_| ())
-        .expect_err("a boundary optimum has no interior fit to report");
-        assert!(
-            matches!(
-                err,
-                EstimationError::LinkFeasibilityBoundaryOptimum {
-                    link: "identity",
-                    ..
-                }
-            ),
-            "expected the typed boundary error, got {err:?}"
-        );
-        assert!(err.is_trial_point_infeasible());
-    }
-
-    /// The cold-start working weight is the Fisher weight at the weighted mean:
-    /// for the inverse-Gaussian inverse-squared link `W = w·ȳ³/(4φ)` on every
-    /// row, whatever the other design columns hold. Rescaling `y → c·y` with the
-    /// dispersion `φ → φ/c` scales it by `c⁴`, exactly as the fitted working
-    /// weight does, which is the unit covariance the analytic `initial.sp` seed
-    /// and the ρ-domain Gram rely on. The weight needs no solve, so it exists at
-    /// responses where the inner solve at the seed point refuses (the fuzzer's
-    /// inverse-Gaussian n = 50 cells lost their seed to such a refusal).
-    #[test]
-    pub(crate) fn start_working_weights_follow_response_units() {
-        let t = array![-1.0, -0.4, 0.1, 0.5, 0.9, 1.3];
-        let mut x = Array2::<f64>::ones((t.len(), 2));
-        x.column_mut(1).assign(&t);
-        let design = DesignMatrix::from(x);
-        let y = array![0.6, 1.4, 0.9, 2.2, 1.1, 3.0];
-        let w = array![1.0, 2.0, 0.5, 1.5, 1.0, 3.0];
-        let offset = Array1::zeros(y.len());
-        let config_at = |phi: f64| {
-            let link = InverseLink::Standard(StandardLink::InverseSquared);
-            PirlsConfig {
-                likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                    ResponseFamily::InverseGaussian,
-                    link.clone(),
-                ))
-                .with_dispersion_phi_frozen_for_search(phi),
-                link_kind: link,
-                max_iterations: 100,
-                convergence_tolerance: 1e-8,
-                firth_bias_reduction: false,
-            }
-        };
-        let phi = 0.7;
-        let weights = super::start_working_weights(
-            &design,
-            y.view(),
-            w.view(),
-            offset.view(),
-            &config_at(phi),
-        )
-        .expect("start weights at a positive response");
-        let ybar = y.dot(&w) / w.sum();
-        for (&wi, &wt) in w.iter().zip(weights.iter()) {
-            assert_relative_eq!(wt, wi * ybar.powi(3) / (4.0 * phi), max_relative = 1e-12);
-        }
-
-        let c = 3.0;
-        let scaled = super::start_working_weights(
-            &design,
-            (&y * c).view(),
-            w.view(),
-            offset.view(),
-            &config_at(phi / c),
-        )
-        .expect("start weights at a rescaled response");
-        for (&wt, &ws) in weights.iter().zip(scaled.iter()) {
-            assert_relative_eq!(ws, c.powi(4) * wt, max_relative = 1e-12);
-        }
-    }
-
-    /// gam#979: the free solve and active-bound multiplier must come from one
-    /// quadratic model. Here the bare gradient on coordinate 1 is positive, but
-    /// coupling to the free coordinate makes the full multiplier negative, so the
-    /// bound must be released. Dropping `H d` keeps it active; using a different
-    /// Hessian can release/re-add it forever. The exact convex-model KKT solve has
-    /// the unconstrained minimizer `d=(-7,4)`, which is feasible and stationary.
-    #[test]
-    pub(crate) fn lower_bound_release_uses_the_step_models_full_multiplier_979() {
-        let hessian = array![[2.0, 3.0], [3.0, 5.0]];
-        let gradient = array![2.0, 1.0];
-        let beta = array![0.0, 0.0];
-        let lower_bounds = array![f64::NEG_INFINITY, 0.0];
-        let mut direction = Array1::zeros(2);
-        let mut active = vec![1];
-        solve_newton_directionwith_lower_bounds(
-            &hessian,
-            &gradient,
-            &beta,
-            &lower_bounds,
-            &mut direction,
-            Some(&mut active),
-        )
-        .expect("consistent convex-model QP should succeed");
-        assert!(active.is_empty());
-        assert_relative_eq!(direction[0], -7.0, epsilon = 1e-12);
-        assert_relative_eq!(direction[1], 4.0, epsilon = 1e-12);
-        let stationarity = &gradient + &hessian.dot(&direction);
-        assert!(stationarity.iter().all(|value| value.abs() < 1e-12));
+        .expect("a constrained step");
+        assert!((&step - &want).iter().all(|gap| gap.abs() < 1e-7), "{step} against {want}");
+        assert!(warm.is_none_or(|rows| rows == [1]), "the row the step ends on");
     }
 }
 
-#[cfg(test)]
-mod root_cause_tests {
-    use super::reweight::exact_newton_decrement_sq;
-    use super::*;
-    use approx::assert_relative_eq;
-    use gam_problem::LogSmoothingParamsView;
-    use ndarray::{Array1, Array2, array};
+/// A bound binds where the whole multiplier `g + Hd` of the step's own model is positive. The bare
+/// gradient holds the first bound here, and the other coordinate's step releases it (#979). A
+/// coefficient that rounding left above its bound is moved onto it.
+#[test]
+fn a_bounded_step_reads_the_whole_multiplier_979() {
+    for (hessian, gradient, beta, bounds, warm, want, active) in [
+        (
+            array![[2.0, 3.0], [3.0, 5.0]],
+            array![2.0, 1.0],
+            array![0.0, 0.0],
+            array![f64::NEG_INFINITY, 0.0],
+            vec![1],
+            array![-7.0, 4.0],
+            vec![],
+        ),
+        (
+            array![[2.0, 0.0], [0.0, 2.0]],
+            array![1.0, 0.0],
+            array![1e-6, 5.0],
+            array![0.0, f64::NEG_INFINITY],
+            vec![],
+            array![-1e-6, 0.0],
+            vec![0],
+        ),
+    ] {
+        let mut step = Array1::zeros(2);
+        let mut rows: Vec<usize> = warm;
+        solve_newton_directionwith_lower_bounds(
+            &hessian, &gradient, &beta, &bounds, &mut step, Some(&mut rows),
+        )
+        .expect("a bounded step");
+        assert!((&step - &want).iter().all(|gap| gap.abs() < 1e-12), "{step} against {want}");
+        assert_eq!(rows, active);
+    }
+}
 
-    pub(crate) fn capture_pirls_penalized_deviance<F, R>(run: F) -> (R, Vec<f64>)
-    where
-        F: FnOnce() -> R,
-    {
-        super::reweight::test_support::PIRLS_PENALIZED_DEVIANCE_TRACE.with(|trace| {
-            *trace.borrow_mut() = Some(Vec::new());
-        });
-        let result = run();
-        let captured = super::reweight::test_support::PIRLS_PENALIZED_DEVIANCE_TRACE
-            .with(|trace| trace.borrow_mut().take().unwrap());
-        (result, captured)
+/// A positive gradient at a bound is a multiplier and no slope, and "at a bound" has one meaning,
+/// the active set's (#3180). A coordinate `5e-7` above its bound is interior, and what is left of
+/// its gradient is what the solve still owes.
+#[test]
+fn a_gradient_counts_unless_its_bound_holds_it_3180() {
+    for (slack, held) in [
+        (0.0, true),
+        (0.5 * PRIMAL_FEASIBILITY_TOL, true),
+        (-0.5 * PRIMAL_FEASIBILITY_TOL, true),
+        (1.5 * PRIMAL_FEASIBILITY_TOL, false),
+        (5e-7, false),
+        (0.3, false),
+    ] {
+        let bounds = array![0.0, f64::NEG_INFINITY];
+        let at = array![slack, 2.0];
+        let norm = |gradient: Array1<f64>| projected_gradient_norm(&gradient, &at, Some(&bounds));
+        let want = if held { 1e-4 } else { (0.25_f64 + 1e-8).sqrt() };
+        assert_close(norm(array![0.5, 1e-4]), want, 1e-15, format!("slack {slack:e}"));
+        assert_eq!(norm(array![-0.5, 0.0]), 0.5, "a step into the interior, slack {slack:e}");
+        let rows = LinearInequalityConstraints { a: array![[1.0, 0.0]], b: array![0.0] };
+        let face = crate::active_set::active_face(&at, &rows).expect("one row of width two");
+        assert_eq!(face.active_idx.contains(&0), held, "slack {slack:e}");
+    }
+}
+
+/// The Newton direction of a face keeps to it and leaves no slope along it. Of the rows a point
+/// touches only those with a positive multiplier make the face.
+#[test]
+fn a_direction_on_the_active_face_leaves_no_slope_along_it() {
+    let curvature = array![[2.0_f64, 0.3, 0.0], [0.3, 3.0, 0.1], [0.0, 0.1, 4.0]];
+    let gradient = array![0.7_f64, -1.1, 0.4];
+    let row = Array2::from_elem((1, 3), 3.0_f64.sqrt().recip());
+    let step = active_face_newton_direction(&curvature, &gradient, &row).expect("a face of two");
+    assert!(row.row(0).dot(&step).abs() <= 1e-12, "{step} leaves the face");
+    let left = &gradient + &curvature.dot(&step);
+    for along in [array![1.0_f64, -1.0, 0.0], array![1.0, 1.0, -2.0]] {
+        assert!(along.dot(&left).abs() <= 1e-12, "slope {left} along {along}");
+    }
+    let free = unconstrained_newton_direction(&curvature, &gradient).expect("a positive curvature");
+    assert!(row.row(0).dot(&free).abs() > 1e-3);
+    // Three independent rows leave no direction; rows of another width are no face of this point.
+    let point = active_face_newton_direction(&curvature, &gradient, &Array2::eye(3));
+    assert_eq!(point.expect("a point"), Array1::<f64>::zeros(3));
+    assert!(active_face_newton_direction(&curvature, &gradient, &array![[1.0, 0.0]]).is_none());
+
+    let rows = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let bounds = LinearInequalityConstraints::new(rows, array![0.0, 0.0]).expect("two bounds");
+    let binding = |at: Array1<f64>| {
+        active_set::binding_constraint_rows(&at, &array![1.0, -1.0, 0.0], &bounds)
+    };
+    assert_eq!(binding(array![0.0, 0.0, 0.3]), Some(array![[1.0, 0.0, 0.0]]));
+    assert!(binding(array![0.0, 0.0]).is_none());
+}
+
+// ── Starts and fits ──────────────────────────────────────────────────────────
+
+/// A cold start has the constant mean of the response, and no other coefficient. Without an
+/// intercept (`y ~ 0 + year`) column zero is a covariate near 2020: its coefficient comes closest
+/// to that constant, instead of starting every row at a predictor in the thousands.
+#[test]
+fn a_cold_start_is_the_constant_mean() {
+    let x = array![[1.0_f64, 5.0, 0.0], [1.0, 6.0, 1.0], [1.0, 7.0, 0.0], [1.0, 8.0, 1.0]];
+    let x = DesignMatrix::from(x);
+    let (y, ones) = (array![0.0, 1.0, 1.0, 1.0], Array1::ones(4));
+    let prevalence: f64 = 3.5 / 5.0;
+    for (link, want) in [
+        (StandardLink::Logit, (prevalence / (1.0 - prevalence)).ln()),
+        (StandardLink::Probit, standard_normal_quantile(prevalence).expect("a probability")),
+    ] {
+        let response = ResponseFamily::Binomial;
+        let beta = start_coefficients(&x, &response, &standard(link), y.view(), ones.view());
+        assert_close(beta[0], want, 1e-12, format!("{link:?}"));
+        assert_eq!((beta[1], beta[2]), (0.0, 0.0));
     }
 
-    pub(crate) fn scalar_working_state(
-        beta: &Coefficients,
-        curvature: HessianCurvatureKind,
-        gradient: f64,
-        deviance: f64,
-    ) -> WorkingState {
+    let years = array![[2019.0_f64, 1.0], [2020.0, 0.0], [2021.0, 0.0], [2022.0, 1.0]];
+    let (y, w) = (array![3.0_f64, 5.0, 4.0, 8.0], array![1.0_f64, 2.0, 0.5, 4.0]);
+    let design = DesignMatrix::from(years.clone());
+    let log = standard(StandardLink::Log);
+    let beta = start_coefficients(&design, &ResponseFamily::Poisson, &log, y.view(), w.view());
+    let log_mean = (y.dot(&w) / w.sum()).ln();
+    for eta in years.dot(&beta) {
+        assert!((eta / log_mean - 1.0).abs() < 1e-3, "start {eta}, log mean {log_mean}");
+    }
+    assert_eq!(beta[1], 0.0);
+
+    // The working weight there needs no solve and follows the response's units: `w ȳ³/(4φ)` for the
+    // inverse Gaussian, whatever the other columns hold.
+    let (y, phi) = (array![0.6_f64, 1.4, 0.9, 2.2], 0.7);
+    let config = config(
+        canonical(ResponseFamily::InverseGaussian, &standard(StandardLink::InverseSquared))
+            .with_dispersion_phi_frozen_for_search(phi),
+        100,
+    );
+    let offset = Array1::zeros(4);
+    let weights = start_working_weights(&x, y.view(), w.view(), offset.view(), &config)
+        .expect("weights at a positive mean");
+    let mean = y.dot(&w) / w.sum();
+    for (&got, &w) in weights.iter().zip(&w) {
+        assert_close(got, w * mean.powi(3) / (4.0 * phi), 1e-12, "a starting weight");
+    }
+}
+
+fn config(likelihood: GlmLikelihoodSpec, max_iterations: usize) -> PirlsConfig {
+    PirlsConfig {
+        link_kind: likelihood.spec.link.clone(),
+        likelihood,
+        max_iterations,
+        convergence_tolerance: 1e-8,
+        firth_bias_reduction: false,
+    }
+}
+
+/// The penalty `‖root β‖²` of a root whose rows are orthonormal or zero.
+fn penalty(root: Array2<f64>) -> CanonicalPenalty {
+    let p = root.ncols();
+    let rank = root.rows().into_iter().filter(|row| row.iter().any(|&value| value != 0.0)).count();
+    CanonicalPenalty {
+        local: root.t().dot(&root).into_shared(),
+        root: root.into_shared(),
+        col_range: 0..p,
+        total_dim: p,
+        nullity: p - rank,
+        positive_eigenvalues: vec![1.0; rank],
+    }
+}
+
+/// The root that penalizes the coefficients `columns` of `p`, each by itself.
+fn ridge(p: usize, columns: std::ops::Range<usize>) -> CanonicalPenalty {
+    let first = columns.start;
+    penalty(Array2::from_shape_fn((columns.len(), p), |(row, column)| {
+        f64::from(u8::from(column == first + row))
+    }))
+}
+
+fn fit(
+    x: &DesignMatrix,
+    y: &Array1<f64>,
+    config: &PirlsConfig,
+    penalties: &[CanonicalPenalty],
+    rho: &Array1<f64>,
+    start: Option<(&Coefficients, &Array2<f64>)>,
+) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+    let (ones, zeros) = (Array1::ones(y.len()), Array1::zeros(y.len()));
+    fit_model_for_fixed_rho(
+        LogSmoothingParamsView::new(rho.view()).expect("finite log strengths"),
+        PirlsProblem {
+            x: x.clone(),
+            offset: zeros.view(),
+            y: y.view(),
+            priorweights: ones.view(),
+            gaussian_fixed_cache: None,
+            glm_first_step_gram: start.map(|(_, gram)| gram),
+        },
+        PenaltyConfig {
+            canonical_penalties: penalties,
+            reparam_invariant: None,
+            p: x.ncols(),
+            coefficient_lower_bounds: None,
+            linear_constraints_original: None,
+        },
+        config,
+        start.map(|(beta, _)| beta),
+    )
+}
+
+/// A fit in sparse storage ends where `Xᵀ[(μ − y)μ′/V] + Sβ` vanishes, and hands on the Hessian
+/// `XᵀWX + S` of that point. In the first problem the observed weights `μ(2μ − y)` are negative at
+/// the start, so the first factorization fails and the damping has to rise. In the second two
+/// penalties lie `e^24` apart, for which the solve goes through a root that once had no sparse form
+/// (#2401).
+#[test]
+fn a_sparse_fit_ends_at_a_stationary_point() {
+    let one_per_group = |groups: usize, size: usize, intercept: bool| {
+        let shift = usize::from(intercept);
+        let entries: Vec<_> = (0..groups * size)
+            .flat_map(|row| {
+                let constant = intercept.then(|| Triplet::new(row, 0, 1.0));
+                constant.into_iter().chain([Triplet::new(row, shift + row / size, 1.0)])
+            })
+            .collect();
+        SparseColMat::<usize, f64>::try_new_from_triplets(groups * size, groups + shift, &entries)
+            .expect("a design of indicators")
+    };
+    let stepped = Array1::from_shape_fn(200, |row| {
+        let mean = if row / 5 == 39 { 10.0 } else { 1.0 };
+        mean * (1.0 + 0.1 * ((row % 5 % 3) as f64 - 1.0))
+    });
+    let one_in_three = Array1::from_shape_fn(192, |row| f64::from(u8::from(row % 3 == 2)));
+    type Row = fn(f64, f64) -> (f64, f64);
+    let log_gaussian: Row = |y, mu| ((mu - y) * mu, mu * (2.0 * mu - y));
+    let logistic: Row = |y, mu| (mu - y, mu * (1.0 - mu));
+    for (likelihood, x, y, penalties, rho, row) in [
+        (
+            canonical(ResponseFamily::Gaussian, &standard(StandardLink::Log)),
+            one_per_group(40, 5, true),
+            stepped,
+            vec![ridge(41, 1..41)],
+            array![0.0],
+            log_gaussian,
+        ),
+        (
+            canonical(ResponseFamily::Binomial, &standard(StandardLink::Logit)),
+            one_per_group(64, 3, false),
+            one_in_three,
+            vec![ridge(64, 0..1), ridge(64, 1..64)],
+            array![-12.0, 12.0],
+            logistic,
+        ),
+    ] {
+        let label = format!("{:?}", likelihood.spec.response);
+        let x = DesignMatrix::from(x);
+        let (result, _) = fit(&x, &y, &config(likelihood, 100), &penalties, &rho, None)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(result.status, PirlsStatus::Converged, "{label}");
+        assert_eq!(result.coordinate_frame, PirlsCoordinateFrame::Original, "{label}");
+        let hessian = &result.penalized_hessian_transformed;
+        assert!(hessian.as_sparse().is_some(), "{label}: a dense solve");
+
+        let x = x.to_dense();
+        let mut s = Array2::<f64>::zeros((x.ncols(), x.ncols()));
+        for (penalty, log_strength) in penalties.iter().zip(&rho) {
+            s.scaled_add(log_strength.exp(), &penalty.local);
+        }
+        let beta = result.beta_transformed.as_ref();
+        let slopes = Array1::from_shape_fn(y.len(), |i| row(y[i], result.finalmu[i]).0);
+        let weights = Array1::from_shape_fn(y.len(), |i| row(y[i], result.finalmu[i]).1);
+        let pull = s.dot(beta);
+        let gradient = x.t().dot(&slopes) + &pull;
+        let size = x.t().dot(&slopes.mapv(f64::abs));
+        let (left, size) = (gradient.dot(&gradient).sqrt(), size.dot(&size).sqrt());
+        assert!(left <= 1e-6 * size, "{label}: a gradient of {left:e} on terms of {size:e}");
+
+        let probe = Array1::from_shape_fn(x.ncols(), |j| (1.0 + j as f64).sin());
+        let want = x.t().dot(&(&weights * &x.dot(&probe))) + s.dot(&probe);
+        let got = hessian.dot(&probe);
+        let gap = (&got - &want).iter().fold(0.0_f64, |gap, value| gap.max(value.abs()));
+        let size = want.iter().fold(0.0_f64, |size, value| size.max(value.abs()));
+        assert!(gap <= 1e-6 * size, "{label}: the Hessian is off by {gap:e} of {size:e}");
+    }
+}
+
+/// An intercept alone has the mean response under every link, so the Gamma shape is the root of
+/// `ln ν − ψ(ν) = ln ȳ − mean(ln y)` under every link. Reading `μ = e^η` at the inverse link's `η`
+/// reported a dispersion of 1.5 on data drawn at 1/3.
+#[test]
+fn a_gamma_fit_estimates_its_shape_on_its_own_link() {
+    let y = array![0.8_f64, 1.1, 1.7, 2.0, 2.6, 3.1];
+    let x = DesignMatrix::from(Array2::<f64>::ones((6, 1)));
+    let mean = y.sum() / 6.0;
+    let statistic = mean.ln() - y.mapv(f64::ln).sum() / 6.0;
+    for link in [StandardLink::Log, StandardLink::Inverse] {
+        let config = config(canonical(ResponseFamily::Gamma, &standard(link)), 100);
+        let none = [penalty(array![[0.0]])];
+        let (result, _) = fit(&x, &y, &config, &none, &array![0.0], None).expect("an intercept");
+        assert_close(result.finalmu[0], mean, 1e-8, format!("the mean under {link:?}"));
+        let shape = result.likelihood.gamma_shape().expect("a fitted shape");
+        let got = shape.ln() - digamma(shape);
+        assert_close(got, statistic, 1e-8, format!("the shape {shape} under {link:?}"));
+    }
+}
+
+/// A group of zero counts under the identity link: its mean falls towards zero, the edge of the
+/// link's domain, where `1/μ` lets the Newton decrement collapse while the gradient does not. That
+/// is an error with a name and not a converged fit.
+#[test]
+fn a_maximum_on_the_edge_of_the_link_is_an_error() {
+    let n = 40;
+    let second = |row: usize| row >= n / 2;
+    let x = Array2::from_shape_fn((n, 2), |(row, column)| {
+        f64::from(u8::from(column == 0 || second(row)))
+    });
+    let y = Array1::from_shape_fn(n, |row| {
+        if second(row) { [3.0, 5.0, 6.0, 4.0, 7.0][row % 5] } else { 0.0 }
+    });
+    let config = config(canonical(ResponseFamily::Poisson, &standard(StandardLink::Identity)), 200);
+    let none = [penalty(array![[0.0, 0.0]])];
+    let error = fit(&DesignMatrix::from(x), &y, &config, &none, &array![0.0], None)
+        .map(|(result, _)| result.status)
+        .expect_err("no interior maximum");
+    assert!(
+        matches!(error, EstimationError::LinkFeasibilityBoundaryOptimum { link: "identity", .. }),
+        "{error:?}"
+    );
+    assert!(error.is_trial_point_infeasible());
+}
+
+/// The Gram handed over for the first step may be `H − S`, which a stiff `S` leaves with no digits.
+/// The solve must not read it then: a wrong one changes the path of an ordinary problem and no bit
+/// of a stiff one.
+#[test]
+fn a_stiff_penalty_does_not_read_the_first_step_gram() {
+    let n = 40;
+    let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
+        0 => 1.0,
+        _ => (0.7 * (i * j) as f64 + j as f64).sin(),
+    });
+    let x = DesignMatrix::from(x);
+    let y = Array1::from_shape_fn(n, |i| f64::from(u8::from((i * 31 + 7) % 17 < 8)));
+    let logit = standard(StandardLink::Logit);
+    let config = config(canonical(ResponseFamily::Binomial, &logit), 100);
+    // The Gram belongs to a given start, and only a solve that begins there reads it.
+    let ones = Array1::ones(n);
+    let start = start_coefficients(&x, &ResponseFamily::Binomial, &logit, y.view(), ones.view());
+    let start = Coefficients::new(start);
+    let penalties = [ridge(3, 1..2), ridge(3, 2..3)];
+    let end = |log_strength: f64, gram: f64| {
+        let (rho, gram) = (array![0.0, log_strength], Array2::<f64>::eye(3) * gram);
+        let (result, summary) =
+            fit(&x, &y, &config, &penalties, &rho, Some((&start, &gram))).expect("a logistic fit");
+        (summary.last_deviance_change, result.beta_transformed.as_ref().clone())
+    };
+    assert_ne!(end(0.0, 20.0), end(0.0, 50.0));
+    assert_eq!(end(25.0, 20.0), end(25.0, 50.0));
+}
+
+// ── What a solve certifies ───────────────────────────────────────────────────
+
+/// An objective at a point: its value and the size of the terms it is summed from, its slope and
+/// curvature, and the size of the terms whose difference the slope is.
+struct Point {
+    value: f64,
+    magnitude: f64,
+    slope: Array1<f64>,
+    curvature: Array2<f64>,
+    scale: f64,
+}
+
+impl Point {
+    fn state(self, curvature: HessianCurvatureKind, rise: f64) -> WorkingState {
         WorkingState {
-            eta: LinearPredictor::new(array![beta.as_ref()[0]]),
-            gradient: array![gradient],
-            hessian: gam_linalg::matrix::SymmetricMatrix::Dense(array![[1.0]]),
-            log_likelihood: 0.0,
-            deviance,
-            deviance_magnitude: deviance.abs(),
+            eta: LinearPredictor::new(Array1::zeros(1)),
+            gradient: self.slope,
+            hessian: gam_linalg::matrix::SymmetricMatrix::Dense(self.curvature),
+            log_likelihood: -self.value,
+            deviance: 2.0 * self.value + rise,
+            deviance_magnitude: 2.0 * self.magnitude,
             penalty_term: 0.0,
             firth: FirthDiagnostics::Inactive,
             hessian_curvature: curvature,
-            gradient_natural_scale: 0.0,
+            gradient_natural_scale: self.scale,
+        }
+    }
+}
+
+/// `value` with the slope `slope` and the curvature one everywhere: near no minimum, unless the
+/// slope is too small for a step to show.
+fn incline(value: f64, slope: f64) -> Point {
+    Point {
+        value,
+        magnitude: value.abs(),
+        slope: array![slope],
+        curvature: array![[1.0]],
+        scale: 0.0,
+    }
+}
+
+/// A working model that is nothing but an objective.
+struct Objective<F> {
+    at: F,
+    kind: HessianCurvatureKind,
+    /// What the deviance of a trial point is raised by.
+    rise: f64,
+    /// The squared Newton decrement of a model that knows it better than from its Hessian.
+    decrement_sq: Option<f64>,
+    decrements_asked: usize,
+    kinds_asked: Vec<HessianCurvatureKind>,
+}
+
+impl<F: Fn(&Array1<f64>) -> Point> Objective<F> {
+    fn new(at: F) -> Self {
+        Self {
+            at,
+            kind: HessianCurvatureKind::Fisher,
+            rise: 0.0,
+            decrement_sq: None,
+            decrements_asked: 0,
+            kinds_asked: Vec::new(),
         }
     }
 
-    #[test]
-    pub(crate) fn exact_decrement_certifies_stiff_numerical_plateau_2316() {
-        let beta = Coefficients::new(array![0.0]);
-        let mut state =
-            scalar_working_state(&beta, HessianCurvatureKind::Fisher, 1.448_052e-3, 428.0);
-        state.hessian = gam_linalg::matrix::SymmetricMatrix::Dense(array![[1.0e8]]);
-
-        let decrement_sq = exact_newton_decrement_sq(&state, None)
-            .expect("a finite positive-definite Hessian has an exact decrement");
-        let threshold = 1.0e-6_f64.powi(2) * (1.0 + state.penalized_objective().abs());
-
-        assert!(decrement_sq <= threshold);
-        assert_relative_eq!(
-            decrement_sq,
-            1.448_052e-3_f64.powi(2) / 1.0e8,
-            epsilon = 1.0e-28
-        );
-        // The old damped resolvent bound used ridge_used.max(1e-12) as a
-        // lower eigenvalue bound. At the observed λ≈1e5 it inflated this
-        // decisive decrement by 1e17 and therefore could never certify.
-        let obsolete_bound = decrement_sq * (1.0 + 1.0e5 / 1.0e-12);
-        assert!(obsolete_bound > threshold);
-    }
-
-    /// On the saddle `½(β₁² − β₂²)` the slope at `(1, 1)` is one along each axis, and `gᵀH⁻¹g`
-    /// is zero. That is no decrement: there is no minimum to be near, and no Newton step to one.
-    #[test]
-    pub(crate) fn a_slope_on_a_saddle_is_not_certified_as_a_minimum() {
-        use super::reweight::{active_face_newton_direction, unconstrained_newton_direction};
-        let beta = Coefficients::new(array![1.0, 1.0]);
-        let saddle = array![[1.0, 0.0], [0.0, -1.0]];
-        let mut state = scalar_working_state(&beta, HessianCurvatureKind::Observed, 1.0, 1.0);
-        state.gradient = array![1.0, 1.0];
-        state.hessian = gam_linalg::matrix::SymmetricMatrix::Dense(saddle.clone());
-
-        let evidence = exact_newton_decrement_evidence(&state, beta.as_ref(), None, None, 1.0);
-        assert!(evidence.decrement_sq.is_none() && !evidence.certifies(), "{evidence:?}");
-        assert!(unconstrained_newton_direction(&saddle, &state.gradient).is_none());
-        // Held at its second coordinate, the same objective has a minimum along the first.
-        let along = active_face_newton_direction(&saddle, &state.gradient, &array![[0.0, 1.0]])
-            .expect("the first coordinate has positive curvature");
-        assert!((along[0] + 1.0).abs() < 1e-14 && along[1].abs() < 1e-14, "{along}");
-    }
-
-    /// #2705: the exact-decrement half of the inner certificate is published as
-    /// `exact_newton_decrement_evidence`, so a consumer that re-checks
-    /// stationarity (the survival LAML gate) accepts exactly the modes P-IRLS
-    /// minted. Three states pin it. A stiff mode whose gradient misses strict
-    /// KKT but whose decrement is inside the objective's rounding band
-    /// certifies. The same gradient on unit curvature does not. And a
-    /// coordinate held at its lower bound by a large multiplier certifies on its
-    /// binding face, where the unconstrained decrement is dominated by that
-    /// multiplier and refuses.
-    #[test]
-    pub(crate) fn exact_newton_decrement_evidence_certifies_what_the_gradient_band_refuses_2705() {
-        let gradient = 5.0e-5_f64;
-        let stiffness = 1.6e8_f64;
-        let beta = Coefficients::new(array![0.0]);
-        let mut stiff = scalar_working_state(&beta, HessianCurvatureKind::Observed, gradient, 428.0);
-        stiff.hessian = gam_linalg::matrix::SymmetricMatrix::Dense(array![[stiffness]]);
-        assert!(
-            !stiff.certifies_kkt(gradient, 1.0e-8),
-            "the stiff fixture must sit outside strict KKT, or it pins nothing"
-        );
-        let certified = exact_newton_decrement_evidence(&stiff, beta.as_ref(), None, None, 1.0);
-        let stiff_decrement_sq = certified
-            .decrement_sq
-            .expect("a positive-definite Hessian has an exact decrement");
-        assert_relative_eq!(
-            stiff_decrement_sq,
-            gradient.powi(2) / stiffness,
-            max_relative = 1.0e-12
-        );
-        assert!(
-            certified.certifies(),
-            "stiff decrement {stiff_decrement_sq:.3e} must certify against threshold {:.3e}",
-            certified.threshold
-        );
-
-        let unit = scalar_working_state(&beta, HessianCurvatureKind::Observed, gradient, 428.0);
-        let refused = exact_newton_decrement_evidence(&unit, beta.as_ref(), None, None, 1.0);
-        assert!(
-            !refused.certifies(),
-            "unit-curvature decrement {:?} must not certify against threshold {:.3e}",
-            refused.decrement_sq,
-            refused.threshold
-        );
-
-        let multiplier = 10.0_f64;
-        let face_beta = array![0.0, 1.0];
-        let face_state = WorkingState {
-            eta: LinearPredictor::new(array![0.0]),
-            gradient: array![multiplier, gradient],
-            hessian: gam_linalg::matrix::SymmetricMatrix::Dense(array![[1.0, 0.0], [0.0, stiffness]]),
-            log_likelihood: 0.0,
-            deviance: 428.0,
-            deviance_magnitude: 428.0,
-            penalty_term: 0.0,
-            firth: FirthDiagnostics::Inactive,
-            hessian_curvature: HessianCurvatureKind::Observed,
-            gradient_natural_scale: 0.0,
-        };
-        let lower_bounds = gam_problem::LinearInequalityConstraints::from_per_coordinate_lower_bounds(
-            &array![0.0, f64::NEG_INFINITY],
-        )
-        .expect("one finite lower bound induces one constraint row");
-        let unconstrained = exact_newton_decrement_evidence(&face_state, &face_beta, None, None, 1.0);
-        assert!(
-            !unconstrained.certifies(),
-            "the multiplier dominates the unconstrained decrement {:?}",
-            unconstrained.decrement_sq
-        );
-        let on_face =
-            exact_newton_decrement_evidence(&face_state, &face_beta, Some(&lower_bounds), None, 1.0);
-        let face_decrement_sq = on_face
-            .decrement_sq
-            .expect("the reduced curvature on the binding face factorizes");
-        assert_relative_eq!(
-            face_decrement_sq,
-            gradient.powi(2) / stiffness,
-            max_relative = 1.0e-12
-        );
-        assert!(
-            on_face.certifies(),
-            "face decrement {face_decrement_sq:.3e} must certify against threshold {:.3e}",
-            on_face.threshold
-        );
-    }
-
-    #[derive(Default)]
-    pub(crate) struct ActiveConstraintKktModel;
-
-    impl WorkingModel for ActiveConstraintKktModel {
-        fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-            self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-        }
-
-        fn update_with_curvature(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(scalar_working_state(beta, curvature, 1.0, 0.0))
-        }
-
-        fn update_candidate(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(scalar_working_state(beta, curvature, 1.0, 0.0))
-        }
-    }
-
-    pub(crate) struct PlateauStatusModel {
-        pub(crate) gradient: f64,
-        pub(crate) current_deviance: f64,
-        pub(crate) candidate_deviance: f64,
-    }
-
-    impl PlateauStatusModel {
-        pub(crate) fn state(
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-            gradient: f64,
-            deviance: f64,
-        ) -> WorkingState {
-            scalar_working_state(beta, curvature, gradient, deviance)
-        }
-    }
-
-    impl WorkingModel for PlateauStatusModel {
-        fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-            self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-        }
-
-        fn update_with_curvature(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(Self::state(
-                beta,
-                curvature,
-                self.gradient,
-                self.current_deviance,
-            ))
-        }
-
-        fn update_candidate(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(Self::state(
-                beta,
-                curvature,
-                self.gradient,
-                self.candidate_deviance,
-            ))
-        }
-    }
-
-    pub(crate) struct ExactDecrementAtIterationCapModel {
-        pub(crate) exact_calls: usize,
-        pub(crate) gradient: f64,
-        pub(crate) candidate_deviance: f64,
-    }
-
-    impl WorkingModel for ExactDecrementAtIterationCapModel {
-        fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-            self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-        }
-
-        fn update_with_curvature(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(scalar_working_state(beta, curvature, self.gradient, 1.0))
-        }
-
-        fn update_candidate(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(scalar_working_state(
-                beta,
-                curvature,
-                self.gradient,
-                self.candidate_deviance,
-            ))
-        }
-
-        fn exact_unconstrained_decrement_sq(
-            &mut self,
-            beta: &Coefficients,
-            state: &WorkingState,
-        ) -> Result<Option<f64>, EstimationError> {
-            assert_eq!(beta.as_ref().len(), state.gradient.len());
-            self.exact_calls += 1;
-            Ok(Some(0.0))
-        }
-    }
-
-    pub(crate) struct LinearObjectivePlateauModel {
-        pub(crate) gradient: f64,
-    }
-
-    impl LinearObjectivePlateauModel {
-        pub(crate) fn state(
-            &self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> WorkingState {
-            let deviance = 1.0 + self.gradient * beta[0];
-            scalar_working_state(beta, curvature, self.gradient, deviance)
-        }
-    }
-
-    impl WorkingModel for LinearObjectivePlateauModel {
-        fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-            self.update_with_curvature(beta, HessianCurvatureKind::Fisher)
-        }
-
-        fn update_with_curvature(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(self.state(beta, curvature))
-        }
-
-        fn update_candidate(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            Ok(self.state(beta, curvature))
-        }
-    }
-
-    /// A coordinate is at its lower bound exactly when the bound's unit row is
-    /// active by the inequality system's one activity rule, at the solver's
-    /// published feasibility resolution (#3180). Then a positive gradient is a
-    /// KKT multiplier and drops out. A coordinate 1e-6 above its bound is 100
-    /// times outside that resolution: it is interior, a step of 1e-6 toward the
-    /// bound still lowers the objective by about `0.5 · 1e-6`, and its gradient
-    /// is a stationarity defect. The band this used to pass under
-    /// (`1e-6·max(|β|, |lb|, 1) + 1e-10`) called that point stationary.
-    #[test]
-    pub(crate) fn projected_gradient_excludes_near_bound_kkt_forces() {
-        let gradient = array![0.5, 1e-4];
-        let lower_bounds = array![0.0, f64::NEG_INFINITY];
-        for at_bound in [0.0, 0.5 * gam_problem::PRIMAL_FEASIBILITY_TOL] {
-            let beta = array![at_bound, 2.0];
-            let norm = projected_gradient_norm(&gradient, &beta, Some(&lower_bounds));
-            assert_eq!(
-                norm, 1e-4,
-                "the multiplier of a bound at slack {at_bound:e} must drop out"
-            );
-        }
-        let beta = array![1e-6, 2.0];
-        let norm = projected_gradient_norm(&gradient, &beta, Some(&lower_bounds));
-        assert_eq!(
-            norm,
-            (0.5_f64 * 0.5 + 1e-4 * 1e-4).sqrt(),
-            "an interior coordinate's gradient is a stationarity defect"
-        );
-    }
-
-    /// The issue's repro (#3180): `f(β) = ½(β − c)²`, `lb = 0`, `c = −3e-7`, at
-    /// `β = 5e-7`. The constrained minimizer is `β* = 0`, so this point is not
-    /// stationary, and `g = β − c = 8e-7` is the defect the norm must report.
-    #[test]
-    pub(crate) fn projected_gradient_reports_an_interior_point_short_of_its_bound_3180() {
-        let c = -3e-7;
-        let beta = array![5e-7];
-        let gradient = array![beta[0] - c];
-        let norm = projected_gradient_norm(&gradient, &beta, Some(&array![0.0]));
-        assert_eq!(norm, gradient[0]);
-        assert!(norm > 0.0);
-    }
-
-    /// One activity rule (#3180): on every instance, the bounds the P-IRLS box
-    /// path treats as binding are exactly the rows `active_face` marks active on
-    /// the same bounds written as unit rows, among those the gradient presses
-    /// into. Slacks straddle the feasibility resolution from both sides.
-    #[test]
-    pub(crate) fn box_bounds_bind_exactly_where_the_active_face_is_active_3180() {
-        let tol = gam_problem::PRIMAL_FEASIBILITY_TOL;
-        let slacks = [
-            0.0,
-            0.25 * tol,
-            tol,
-            1.5 * tol,
-            1e-7,
-            5e-7,
-            1e-6,
-            0.3,
-            -0.5 * tol,
-        ];
-        let bounds = [0.0, -2.0, 1.0, 1e3];
-        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for _instance in 0..64 {
-            let p = 7;
-            let mut beta = Array1::<f64>::zeros(p);
-            let mut lower_bounds = Array1::<f64>::zeros(p);
-            let mut gradient = Array1::<f64>::zeros(p);
-            for i in 0..p {
-                let lb = bounds[(next() % bounds.len() as u64) as usize];
-                lower_bounds[i] = lb;
-                beta[i] = lb + slacks[(next() % slacks.len() as u64) as usize];
-                gradient[i] = ((next() % 2001) as f64 - 1000.0) / 250.0;
-            }
-            let constraints = LinearInequalityConstraints {
-                a: Array2::<f64>::eye(p),
-                b: lower_bounds.clone(),
-            };
-            let face = crate::active_set::active_face(&beta, &constraints)
-                .expect("unit rows match the coefficient width");
-            let expected = (0..p)
-                .filter(|&i| !(face.active_idx.contains(&i) && gradient[i] > 0.0))
-                .map(|i| gradient[i] * gradient[i])
-                .sum::<f64>()
-                .sqrt();
-            let norm = projected_gradient_norm(&gradient, &beta, Some(&lower_bounds));
-            assert_eq!(
-                norm, expected,
-                "beta={beta:?} lb={lower_bounds:?} g={gradient:?}"
-            );
-        }
-    }
-
-    /// Hypothesis 2: with loosened active_tol, the solver identifies near-bound
-    /// coefficients as active and moves them TO the bound (direction = lb - beta),
-    /// rather than computing a full unconstrained Newton step and clipping.
-    #[test]
-    pub(crate) fn bound_solver_treats_near_bound_positive_grad_as_active() {
-        let hessian = array![[2.0, 0.0], [0.0, 2.0]];
-        let gradient = array![1.0, 0.0];
-        let beta = array![1e-6, 5.0];
-        let lower_bounds = array![0.0, f64::NEG_INFINITY];
-        let mut direction = Array1::zeros(2);
-        let mut active_hint = vec![];
-
-        solve_newton_directionwith_lower_bounds(
-            &hessian,
-            &gradient,
-            &beta,
-            &lower_bounds,
-            &mut direction,
-            Some(&mut active_hint),
-        )
-        .expect("solve should succeed");
-
-        // With the fix, beta[0] is identified as active. The direction
-        // moves it exactly to the bound: d[0] = lb - beta = -1e-6.
-        // Without the fix (active_tol=1e-12), the unconstrained Newton step
-        // d[0] = -g/H = -0.5 is computed, then clipped — same result here
-        // but the active set hint is wrong, causing downstream issues.
-        assert!(
-            active_hint.contains(&0),
-            "near-bound coeff with positive gradient should be in active set, got {:?}",
-            active_hint
-        );
-        // Direction should move to bound, not be the unconstrained step
-        assert!(
-            (direction[0] - (-1e-6)).abs() < 1e-14,
-            "direction should snap to bound (lb - beta = -1e-6), got {:.6e}",
-            direction[0]
-        );
-    }
-
-    #[test]
-    pub(crate) fn pirls_converges_at_active_linear_constraint_kkt_point() {
-        let mut model = ActiveConstraintKktModel;
+    fn solve(
+        &mut self,
+        start: Array1<f64>,
+        max_iterations: usize,
+        max_step_halving: usize,
+        bound: Option<f64>,
+    ) -> WorkingModelPirlsResult {
         let options = WorkingModelPirlsOptions {
-            max_iterations: 3,
-            convergence_tolerance: 1e-8,
-            max_step_halving: 3,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: None,
-            linear_constraints: Some(LinearInequalityConstraints {
-                a: array![[1.0]],
-                b: array![0.0],
-            }),
-        };
-
-        let summary =
-            runworking_model_pirls(&mut model, Coefficients::new(array![0.0]), &options, None)
-                .expect("active-constraint KKT point should be accepted as converged");
-
-        assert_eq!(summary.status, PirlsStatus::Converged);
-        assert!(
-            summary.lastgradient_norm <= 1e-12,
-            "KKT-aware stationarity norm should vanish at the constrained optimum, got {:.6e}",
-            summary.lastgradient_norm
-        );
-        let kkt = summary
-            .constraint_kkt
-            .expect("linear constraint run should report KKT diagnostics");
-        assert!(kkt.primal_feasibility <= 1e-12);
-        assert!(kkt.dual_feasibility <= 1e-12);
-        assert!(kkt.complementarity <= 1e-12);
-        assert!(kkt.stationarity <= 1e-12);
-    }
-
-    fn certificate_state(n: usize, p: usize, natural_scale: f64) -> WorkingState {
-        WorkingState {
-            eta: LinearPredictor::new(Array1::zeros(n)),
-            gradient: Array1::zeros(p),
-            hessian: gam_linalg::matrix::SymmetricMatrix::Dense(Array2::zeros((p, p))),
-            log_likelihood: 0.0,
-            deviance: 1.0,
-            deviance_magnitude: 1.0,
-            penalty_term: 0.0,
-            firth: FirthDiagnostics::Inactive,
-            hessian_curvature: HessianCurvatureKind::Fisher,
-            gradient_natural_scale: natural_scale,
-        }
-    }
-
-    /// The large-scale case: `n=320000`, `p=20`, projected stationarity
-    /// residual `‖g‖ = 1.465e-5` on a natural scale of `1e3`. An absolute
-    /// test `‖g‖ < 1e-6` rejects it, though its dimensionless residual is
-    /// `1.5e-8`; the certificate accepts it.
-    #[test]
-    pub(crate) fn certifies_kkt_accepts_large_scale_pathological_case() {
-        let g_norm = 1.465e-5;
-        let tol = 1e-6;
-        let state = certificate_state(320_000, 20, 1.0e3);
-        assert!(state.certifies_kkt(g_norm, tol));
-        assert!(
-            !(g_norm < tol),
-            "this test must witness the failure of the old absolute test; \
-             otherwise it does not prove the fix"
-        );
-    }
-
-    /// The certificate is exactly invariant under a uniform rescaling of the
-    /// gradient (`F → c·F`, or `β → β/c`), which scales `‖g‖`, `‖score‖` and
-    /// `‖S·β‖` together, at EVERY natural scale — not only once the natural
-    /// scale dominates an additive floor.
-    #[test]
-    pub(crate) fn certifies_kkt_is_scale_invariant() {
-        let tol = 1e-8;
-        for natural_scale in [1.0e-5, 1.0, 5.0e6] {
-            for residual in [1.0e-10, 1.0e-6] {
-                let g_norm = residual * natural_scale;
-                let verdict = certificate_state(1000, 10, natural_scale).certifies_kkt(g_norm, tol);
-                assert_eq!(verdict, residual < tol);
-                for c in [1.0e-6, 1.0e6] {
-                    assert_eq!(
-                        certificate_state(1000, 10, natural_scale * c).certifies_kkt(g_norm * c, tol),
-                        verdict,
-                        "KKT classification must be invariant under g → c·g (scale {natural_scale:e}, c {c:e})"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The canonical inverse-Gaussian inner solve at a small-unit response:
-    /// P-IRLS stopped at `‖g‖ = 4.72e-12` on a natural scale of order `1e-5`,
-    /// two steps into a solve whose mode (the same data at ten times the
-    /// units) sits nine steps away. The dimension bound `τ·√n·√p` and the
-    /// additive `1 +` floor both read that residual in the gradient's own
-    /// units and certified it; its dimensionless residual `4.7e-7` is far
-    /// above `τ` and must not certify.
-    #[test]
-    pub(crate) fn certifies_kkt_refuses_small_unit_residual_far_from_mode() {
-        let tol = 1e-10;
-        let state = certificate_state(500, 23, 1.0e-5);
-        assert!(!state.certifies_kkt(4.72e-12, tol));
-        assert!(!state.near_stationary_kkt(4.72e-12, tol));
-        assert!(state.certifies_kkt(4.72e-12 * 1.0e-4, tol));
-    }
-
-    /// An exactly zero residual is stationary on any natural scale, zero
-    /// included; a nonzero residual on a zero natural scale is not resolved by
-    /// the ratio and is left to the exact Newton decrement.
-    #[test]
-    pub(crate) fn certifies_kkt_on_zero_natural_scale() {
-        let tol = 1e-6;
-        let state = certificate_state(100, 5, 0.0);
-        assert!(state.certifies_kkt(0.0, tol));
-        assert!(state.near_stationary_kkt(0.0, tol));
-        assert!(!state.certifies_kkt(2.0e-6, tol));
-        assert!(!state.near_stationary_kkt(2.0e-6, tol));
-    }
-
-    /// #3962 regression model: a scalar non-canonical objective whose observed
-    /// curvature is indefinite on an interval of early iterates.
-    ///
-    /// `F(β) = β⁴/4 − β²/2 − β + 3`, so `g = β³ − β − 1` and `H = 3β² − 1`.
-    /// `H < 0` on `|β| < 1/√3`, and `g = 0` has exactly one real root (the
-    /// cubic's discriminant is `−23 < 0`): the plastic number
-    /// `ρ = 1.324 717 957 244 746…`, where `H(ρ) = 3ρ² − 1 ≈ 4.265 > 0`. The
-    /// deviance is `2F` (PIRLS minimises `½·deviance`); the `+3` keeps it
-    /// positive (`min F ≈ 1.57`). Every call records the curvature it was asked
-    /// for, so the test can prove Fisher is never requested.
-    #[derive(Default)]
-    pub(crate) struct IndefiniteEarlyObservedQuartic {
-        pub(crate) requested: Vec<HessianCurvatureKind>,
-    }
-
-    impl IndefiniteEarlyObservedQuartic {
-        pub(crate) const PLASTIC_NUMBER: f64 = 1.324_717_957_244_746;
-
-        pub(crate) fn state(beta: &Coefficients, curvature: HessianCurvatureKind) -> WorkingState {
-            let b = beta.as_ref()[0];
-            let objective = 0.25 * b.powi(4) - 0.5 * b * b - b + 3.0;
-            let objective_magnitude = 0.25 * b.powi(4) + 0.5 * b * b + b.abs() + 3.0;
-            WorkingState {
-                eta: LinearPredictor::new(array![b]),
-                gradient: array![b.powi(3) - b - 1.0],
-                hessian: gam_linalg::matrix::SymmetricMatrix::Dense(array![[3.0 * b * b - 1.0]]),
-                log_likelihood: -objective,
-                deviance: 2.0 * objective,
-                deviance_magnitude: 2.0 * objective_magnitude,
-                penalty_term: 0.0,
-                firth: FirthDiagnostics::Inactive,
-                hessian_curvature: curvature,
-                // The operands whose cancellation forms g: |β³| + |β| + 1.
-                gradient_natural_scale: b.abs().powi(3) + b.abs() + 1.0,
-            }
-        }
-    }
-
-    impl WorkingModel for IndefiniteEarlyObservedQuartic {
-        fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
-            self.update_with_curvature(beta, HessianCurvatureKind::Observed)
-        }
-
-        fn update_with_curvature(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            self.requested.push(curvature);
-            Ok(Self::state(beta, curvature))
-        }
-
-        fn update_candidate(
-            &mut self,
-            beta: &Coefficients,
-            curvature: HessianCurvatureKind,
-        ) -> Result<WorkingState, EstimationError> {
-            self.requested.push(curvature);
-            Ok(Self::state(beta, curvature))
-        }
-
-        fn supports_observed_information_curvature(&self) -> bool {
-            true
-        }
-    }
-
-    /// #3962: an indefinite observed Hessian at the early iterates is answered
-    /// by the Gill–Murray descent curvature and the LM damping, never by
-    /// swapping the Newton system for Fisher. Three starts — two where
-    /// `H(β₀) < 0` and one convex — all converge to the unique stationary point
-    /// `ρ`, request Observed at every model evaluation, and export the exact
-    /// observed curvature at the mode.
-    #[test]
-    pub(crate) fn indefinite_early_observed_hessian_converges_without_fisher_3962() {
-        let options = WorkingModelPirlsOptions {
-            max_iterations: 100,
+            max_iterations,
             convergence_tolerance: 1e-10,
-            max_step_halving: 60,
+            max_step_halving,
             firth_bias_reduction: false,
             coefficient_lower_bounds: None,
-            linear_constraints: None,
+            linear_constraints: bound
+                .map(|bound| LinearInequalityConstraints { a: array![[1.0]], b: array![bound] }),
         };
-        for start in [0.0_f64, -0.5, 3.0] {
-            let initial_curvature = 3.0 * start * start - 1.0;
-            let mut model = IndefiniteEarlyObservedQuartic::default();
-            let summary = runworking_model_pirls(
-                &mut model,
-                Coefficients::new(array![start]),
-                &options,
-                None,
-            )
-            .unwrap_or_else(|err| {
-                panic!("start β₀={start} (H(β₀)={initial_curvature}) must converge: {err:?}")
-            });
-            assert!(
-                matches!(summary.status, PirlsStatus::Converged),
-                "start β₀={start}: status {:?}",
-                summary.status
-            );
-            assert_relative_eq!(
-                summary.beta.as_ref()[0],
-                IndefiniteEarlyObservedQuartic::PLASTIC_NUMBER,
-                max_relative = 1e-9
-            );
-            assert!(!model.requested.is_empty());
-            assert!(
-                model
-                    .requested
-                    .iter()
-                    .all(|kind| *kind == HessianCurvatureKind::Observed),
-                "start β₀={start}: Fisher was requested {} of {} times; the Newton system \
-                 must stay the model's observed curvature at every iteration",
-                model
-                    .requested
-                    .iter()
-                    .filter(|kind| **kind == HessianCurvatureKind::Fisher)
-                    .count(),
-                model.requested.len()
-            );
-            assert_eq!(summary.state.hessian_curvature, HessianCurvatureKind::Observed);
-            assert!(
-                matches!(
-                    summary.exported_laplace_curvature,
-                    ExportedLaplaceCurvature::ObservedExact
-                ),
-                "start β₀={start}: H(ρ) ≈ 4.265 > 0 must export ObservedExact, got {:?}",
-                summary.exported_laplace_curvature
-            );
-        }
-    }
-
-    #[test]
-    pub(crate) fn plateaued_accepted_step_does_not_report_converged_with_large_projected_gradient()
-    {
-        let mut model = PlateauStatusModel {
-            gradient: 5e-5,
-            current_deviance: 1.0,
-            candidate_deviance: 1.0 - 1.25e-9,
-        };
-        let options = WorkingModelPirlsOptions {
-            max_iterations: 1,
-            convergence_tolerance: 1e-6,
-            max_step_halving: 4,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: None,
-            linear_constraints: None,
-        };
-
-        let result =
-            runworking_model_pirls(&mut model, Coefficients::new(array![0.0]), &options, None)
-                .expect("plateaued accepted step should still return a final state");
-
-        // The plateau case ACCEPTS the candidate step (it's a noise-scale
-        // improvement of 1.25e-9 in deviance), so the LM block does not
-        // exhaust. The outer iteration counter (max_iterations=1) runs out
-        // first, so the default-initialized MaxIterationsReached stands.
-        // Distinct from the rejection test below, which exhausts LM retries
-        // before iter completes. What both tests guard against is the
-        // gradient 5e-5 (above the 1e-5 near-stationary band) being silently
-        // promoted to Converged or StalledAtValidMinimum.
-        assert_eq!(
-            result.status,
-            PirlsStatus::MaxIterationsReached,
-            "projected gradient 5e-5 is well above the near-stationary band and must not be promoted to Converged/Stalled — the candidate step is accepted but the outer iteration counter must run out as MaxIterationsReached, not be silently re-classified"
-        );
-    }
-
-    #[test]
-    pub(crate) fn iteration_cap_runs_one_final_exact_decrement_certificate_2316() {
-        let mut model = ExactDecrementAtIterationCapModel {
-            exact_calls: 0,
-            gradient: 5.0e-5,
-            candidate_deviance: 1.0 - 1.25e-9,
-        };
-        let options = WorkingModelPirlsOptions {
-            max_iterations: 1,
-            convergence_tolerance: 1e-6,
-            max_step_halving: 4,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: None,
-            linear_constraints: None,
-        };
-
-        let result =
-            runworking_model_pirls(&mut model, Coefficients::new(array![0.0]), &options, None)
-                .expect("the exact final-state decrement certifies iteration exhaustion");
-
-        assert_eq!(model.exact_calls, 1);
-        assert_eq!(result.status, PirlsStatus::Converged);
-    }
-
-    #[test]
-    pub(crate) fn soft_stall_gets_one_final_exact_decrement_certificate_2316() {
-        let mut model = ExactDecrementAtIterationCapModel {
-            exact_calls: 0,
-            // Outside strict KKT (1e-6) but inside the 10× soft band.
-            gradient: 5.0e-6,
-            // Force LM rejection so the loop exits through soft acceptance
-            // before the accepted-state exact-decrement check.
-            candidate_deviance: 2.0,
-        };
-        let options = WorkingModelPirlsOptions {
-            max_iterations: 1,
-            convergence_tolerance: 1e-6,
-            max_step_halving: 1,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: None,
-            linear_constraints: None,
-        };
-
-        let result =
-            runworking_model_pirls(&mut model, Coefficients::new(array![0.0]), &options, None)
-                .expect("the exact final-state decrement certifies a soft LM stall");
-
-        assert_eq!(model.exact_calls, 1);
-        assert_eq!(result.status, PirlsStatus::Converged);
-    }
-
-    /// A linear objective has no minimum, so no plateau on it is a valid stall
-    /// (#2902). `deviance = 1 − 5e-5·β` falls without bound as β grows, and the
-    /// one constraint, `β ≥ −100`, sits on the far side. Every damped Newton step
-    /// buys a sub-tolerance decrease. The deleted long-plateau arm accepted
-    /// twenty such steps as `StalledAtValidMinimum`. The loop must instead report
-    /// that it reached no minimum.
-    #[test]
-    pub(crate) fn linear_objective_plateau_is_not_a_valid_stall_2902() {
-        let mut model = LinearObjectivePlateauModel { gradient: -5e-5 };
-        let options = WorkingModelPirlsOptions {
-            max_iterations: 25,
-            convergence_tolerance: 1e-6,
-            max_step_halving: 4,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: None,
-            linear_constraints: Some(LinearInequalityConstraints {
-                a: array![[1.0]],
-                b: array![-100.0],
-            }),
-        };
-
-        let result =
-            runworking_model_pirls(&mut model, Coefficients::new(array![0.0]), &options, None)
-                .expect("a plateau on an unbounded ray still returns its final state");
-
-        assert!(
-            !matches!(
-                result.status,
-                PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum
-            ),
-            "a linear objective has no minimum to converge or stall at, got {:?} after {} \
-             iterations",
-            result.status,
-            result.iterations,
-        );
-    }
-
-    #[test]
-    pub(crate) fn rejected_noise_scale_step_can_finish_via_exact_decrement_certificate_2316() {
-        let mut model = PlateauStatusModel {
-            gradient: 1e-5,
-            current_deviance: 1.0e6,
-            candidate_deviance: 1.0e6 + 1.0,
-        };
-        let options = WorkingModelPirlsOptions {
-            max_iterations: 1,
-            convergence_tolerance: 1e-6,
-            max_step_halving: 1,
-            firth_bias_reduction: false,
-            coefficient_lower_bounds: None,
-            linear_constraints: None,
-        };
-
-        let result =
-            runworking_model_pirls(&mut model, Coefficients::new(array![0.0]), &options, None)
-                .expect("noise-scale rejected step should still preserve the current state");
-
-        // The candidate is objectively worse, so the LM trial is rejected.
-        // That says nothing about the unchanged current iterate's stationarity:
-        // #2316 deliberately pays for one exact final Newton-decrement
-        // certificate after any finite bounded exit. Here H=1 and g=1e-5, so
-        // g'H^-1g=1e-10, inside twice the objective's rounding band
-        // (2·γ_{n+p²}·|½·D| ≈ 2.2e-10 at D=1e6 with one row and one
-        // coefficient): no step can be shown to improve the objective on this
-        // arithmetic, so the final iterate is independently certified and
-        // promoted to Converged. The old June test predated #2316 and
-        // incorrectly made a trial-step verdict override the later
-        // final-state certificate.
-        assert!(model.candidate_deviance > model.current_deviance);
-        let exact_decrement_sq = model.gradient * model.gradient;
-        let final_penalized_objective = 0.5 * model.current_deviance;
-        let exact_decrement_bound =
-            2.0 * super::convergence::objective_rounding_band(1, 1, final_penalized_objective);
-        assert!(
-            exact_decrement_sq <= exact_decrement_bound,
-            "fixture must carry the decisive #2316 exact-decrement certificate"
-        );
-        assert_eq!(
-            result.status,
-            PirlsStatus::Converged,
-            "the rejected trial must not suppress an independent exact certificate for the unchanged final iterate"
-        );
-    }
-
-    /// The Gram handed over for the first step may be `H − S_λ`, which a stiff `S_λ` leaves with
-    /// no digits. The solve must not read it then: any Gram gives the same path, bit for bit.
-    #[test]
-    fn a_stiff_penalty_does_not_read_the_first_step_gram() {
-        let n = 40;
-        let x = Array2::from_shape_fn((n, 3), |(i, j)| match j {
-            0 => 1.0,
-            _ => (0.7 * (i * j) as f64 + j as f64).sin(),
-        });
-        let y = Array1::from_shape_fn(n, |i| f64::from(u8::from((i * 31 + 7) % 17 < 8)));
-        let (w, offset) = (Array1::ones(n), Array1::zeros(n));
-        let canonical: Vec<_> = [1, 2]
-            .into_iter()
-            .map(|column| {
-                let mut root = Array2::<f64>::zeros((1, 3));
-                root[[0, column]] = 1.0;
-                gam_terms::construction::CanonicalPenalty {
-                    local: root.t().dot(&root).into_shared(),
-                    root: root.into_shared(),
-                    col_range: 0..3,
-                    total_dim: 3,
-                    nullity: 2,
-                    positive_eigenvalues: Vec::new(),
-                }
-            })
-            .collect();
-        let link = InverseLink::Standard(StandardLink::Logit);
-        let config = PirlsConfig {
-            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                link.clone(),
-            )),
-            link_kind: link,
-            max_iterations: 100,
-            convergence_tolerance: 1e-8,
-            firth_bias_reduction: false,
-        };
-        // The Gram belongs to a given start, and only a solve that begins there reads it.
-        let start = Coefficients::new(start_coefficients(
-            &DesignMatrix::from(x.clone()),
-            &config.likelihood.spec.response,
-            &config.link_kind,
-            y.view(),
-            w.view(),
-        ));
-        let path = |log_stiffness: f64, first_gram: Option<&Array2<f64>>| {
-            let rho = array![0.0, log_stiffness];
-            let (result, trace) = capture_pirls_penalized_deviance(|| {
-                fit_model_for_fixed_rho(
-                    LogSmoothingParamsView::new(rho.view())
-                        .expect("test rho lies in exact strength domain"),
-                    PirlsProblem {
-                        x: x.view(),
-                        offset: offset.view(),
-                        y: y.view(),
-                        priorweights: w.view(),
-                        gaussian_fixed_cache: None,
-                        glm_first_step_gram: first_gram,
-                    },
-                    PenaltyConfig {
-                        canonical_penalties: &canonical,
-                        reparam_invariant: None,
-                        p: 3,
-                        coefficient_lower_bounds: None,
-                        linear_constraints_original: None,
-                    },
-                    &config,
-                    Some(&start),
-                )
-            });
-            result.expect("logistic fit");
-            assert!(!trace.is_empty());
-            trace
-        };
-        let wrong = Array2::<f64>::eye(3) * 50.0;
-        // An ordinary penalty does read it, so the wrong Gram changes the path.
-        assert_ne!(path(0.0, None), path(0.0, Some(&wrong)));
-        assert_eq!(path(25.0, None), path(25.0, Some(&wrong)));
-    }
-
-    pub(crate) fn capture_pirls_lm_attempts<F, R>(run: F) -> (R, usize)
-    where
-        F: FnOnce() -> R,
-    {
-        super::reweight::test_support::PIRLS_LM_ATTEMPT_COUNT.with(|count| count.set(Some(0)));
-        let result = run();
-        let attempts = super::reweight::test_support::PIRLS_LM_ATTEMPT_COUNT
-            .with(|count| count.take())
-            .unwrap();
-        (result, attempts)
-    }
-
-    /// Rare-event logistic cold start (pyGAM audit F18). A ~3%-prevalence
-    /// response whose log-odds rise steeply with a skewed covariate (the
-    /// credit-default shape: logit p = −10.65 + 0.0055·balance) makes the
-    /// undamped Newton step from the prevalence-intercept seed overshoot by
-    /// orders of magnitude: it drives η to ≈ +11 on the high-balance rows.
-    /// The Levenberg–Marquardt damping must climb from `u ≈ 1e-16` to O(1)
-    /// before a trial is accepted. The geometric reject schedule alone
-    /// (×2, ×4, ×8, …) needs ~11 trials to cross those 16 decades, each
-    /// re-solving a step the tiny damping leaves unchanged. Moré's
-    /// interpolated rejection update takes the damping to the radius the
-    /// rejected trial indicates in one or two trials. This pins the cost in
-    /// LM attempts (damped solves plus trial evaluations), not wall clock.
-    #[test]
-    pub(crate) fn rare_event_logistic_cold_start_reaches_damping_in_few_trials() {
-        let n = 4000;
-        let n_basis = 10;
-        let mut rng_state: u64 = 0x5EED_F18_0000_0001;
-        let mut uniform = || {
-            rng_state = rng_state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (((rng_state >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
-        };
-        let mut balance = Vec::with_capacity(n);
-        let mut y = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            // Box–Muller N(835, 480), truncated at zero like a card balance.
-            let (u1, u2) = (uniform(), uniform());
-            let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-            let b = (835.0 + 480.0 * z).max(0.0);
-            let p = 1.0 / (1.0 + (10.65 - 0.0055 * b).exp());
-            y[i] = if uniform() < p { 1.0 } else { 0.0 };
-            balance.push(b);
-        }
-        let positives: f64 = y.sum();
-        assert!(
-            positives > 0.01 * n as f64 && positives < 0.08 * n as f64,
-            "fixture must be rare-event, got {positives} positives of {n}"
-        );
-        // Intercept plus a hat-function (linear B-spline) basis on the
-        // covariate range, with a second-difference penalty on the hats.
-        let (lo, hi) = balance
-            .iter()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &b| {
-                (lo.min(b), hi.max(b))
-            });
-        let h = (hi - lo) / (n_basis - 1) as f64;
-        let p = n_basis + 1;
-        let mut x = Array2::<f64>::zeros((n, p));
-        for (i, &b) in balance.iter().enumerate() {
-            x[[i, 0]] = 1.0;
-            for k in 0..n_basis {
-                let knot = lo + k as f64 * h;
-                x[[i, k + 1]] = (1.0 - ((b - knot) / h).abs()).max(0.0);
-            }
-        }
-        let mut root = Array2::<f64>::zeros((n_basis - 2, p));
-        for r in 0..n_basis - 2 {
-            root[[r, r + 1]] = 1.0;
-            root[[r, r + 2]] = -2.0;
-            root[[r, r + 3]] = 1.0;
-        }
-        let canonical = vec![gam_terms::construction::CanonicalPenalty {
-            local: root.t().dot(&root).into_shared(),
-            root: root.into_shared(),
-            col_range: 0..p,
-            total_dim: p,
-            nullity: 0,
-            positive_eigenvalues: Vec::new(),
-        }];
-        let config = PirlsConfig {
-            likelihood: GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit),
-            )),
-            link_kind: InverseLink::Standard(StandardLink::Logit),
-            max_iterations: 100,
-            convergence_tolerance: 1e-8,
-            firth_bias_reduction: false,
-        };
-        let w = Array1::ones(n);
-        let offset = Array1::zeros(n);
-        let rho = array![0.0];
-        let (result, attempts) = capture_pirls_lm_attempts(|| {
-            fit_model_for_fixed_rho(
-                LogSmoothingParamsView::new(rho.view())
-                    .expect("test rho lies in exact strength domain"),
-                PirlsProblem {
-                    x: x.view(),
-                    offset: offset.view(),
-                    y: y.view(),
-                    priorweights: w.view(),
-                    gaussian_fixed_cache: None,
-                    glm_first_step_gram: None,
-                },
-                PenaltyConfig {
-                    canonical_penalties: &canonical,
-                    reparam_invariant: None,
-                    p,
-                    coefficient_lower_bounds: None,
-                    linear_constraints_original: None,
-                },
-                &config,
-                None,
-            )
-        });
-        let (_, working) = result.expect("rare-event logistic P-IRLS fit should succeed");
-        assert_eq!(working.status, PirlsStatus::Converged);
-        // Every attempt beyond one per iteration is a rejected trial. The
-        // geometric schedule alone spent 10 rejections (21 attempts over 11
-        // iterations) climbing from `u` to the accepted damping; the
-        // interpolated update needs 2.
-        let rejected = attempts.saturating_sub(working.iterations);
-        assert!(
-            rejected <= 3,
-            "rare-event cold start spent {rejected} rejected LM trials \
-             ({attempts} attempts over {} iterations)",
-            working.iterations
-        );
-    }
-
-    // ─── Issue 4: ExportedLaplaceCurvature labelling regressions ─────────────
-    //
-    // The inner LM step search iterates on observed curvature, which may be
-    // indefinite away from the mode (#3962). The exported Laplace curvature on
-    // `WorkingModelPirlsResult` (and downstream `PirlsResult`) is re-evaluated
-    // at the accepted β̂ in a post-convergence finalization step and must
-    // reflect the *actual* Hessian status — never label an uncertified
-    // Hessian exact, and never silently substitute Fisher when the Observed
-    // Hessian is indefinite.
-}
-
-/// Regression tests for the fully-normalized, scale-aware **reporting**
-/// eta-space log-likelihood evaluation
-/// that back the user-facing AIC and PSIS-LOO elpd. These are distinct from the
-/// REML building-block `*_omitting_constants` kernels, which deliberately drop
-/// family/saturated normalizers. Root causes: #1581 (Poisson `−ln Γ(y+1)`),
-/// #1582 (Poisson↔NB cross-family comparability), #1583 (Gaussian scale + 2π).
-#[cfg(test)]
-mod reporting_loglikelihood_tests {
-    use super::super::{
-        calculate_loglikelihood_omitting_constants_from_eta,
-        eta_log_likelihood_value_and_score_into, evaluate_full_log_likelihood_from_eta,
-    };
-    use gam_problem::{
-        GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, ResponseFamily,
-        StandardLink,
-    };
-    use ndarray::{Array1, array};
-    use statrs::function::gamma::ln_gamma;
-
-    fn canonical(family: ResponseFamily, link: StandardLink) -> GlmLikelihoodSpec {
-        GlmLikelihoodSpec::canonical(LikelihoodSpec::new(family, InverseLink::Standard(link)))
-    }
-
-    fn eta_fixture(mu: &Array1<f64>, link: StandardLink) -> Array1<f64> {
-        match link {
-            StandardLink::Identity => mu.clone(),
-            StandardLink::Log => mu.mapv(f64::ln),
-            StandardLink::Logit => mu.mapv(|value| value.ln() - (-value).ln_1p()),
-            other => panic!("reporting test fixture does not implement {other:?}"),
-        }
-    }
-
-    fn full_at_fixture(
-        y: &Array1<f64>,
-        mu: &Array1<f64>,
-        likelihood: &GlmLikelihoodSpec,
-        weights: &Array1<f64>,
-        link: StandardLink,
-    ) -> super::super::FullLogLikelihoodEvaluation {
-        let eta = eta_fixture(mu, link);
-        evaluate_full_log_likelihood_from_eta(y.view(), eta.view(), likelihood, weights.view())
-            .expect("full eta likelihood fixture")
-    }
-
-    // ---- #1581: Poisson reporting log-likelihood is a true (negative) log-mass.
-    #[test]
-    fn poisson_full_loglik_is_log_mass_and_carries_count_normalizer() {
-        let y = array![0.0, 1.0, 2.0, 3.0, 7.0];
-        let mu = array![0.5, 1.2, 2.5, 2.0, 6.0];
-        let w = Array1::<f64>::ones(y.len());
-        let glm = canonical(ResponseFamily::Poisson, StandardLink::Log);
-
-        let evaluation = full_at_fixture(&y, &mu, &glm, &w, StandardLink::Log);
-        let pw = evaluation.pointwise();
-        // Every Poisson pointwise value is a log probability mass ≤ 0.
-        for (i, &v) in pw.iter().enumerate() {
-            assert!(v <= 0.0, "row {i}: Poisson log-mass must be ≤ 0, got {v}");
-        }
-        // Matches the analytic count log-likelihood y·ln μ − μ − ln Γ(y+1).
-        let analytic: f64 = y
-            .iter()
-            .zip(mu.iter())
-            .map(|(&yi, &mui)| {
-                let log_term = if yi > 0.0 { yi * mui.ln() } else { 0.0 };
-                log_term - mui - ln_gamma(yi + 1.0)
-            })
-            .sum();
-        let total = evaluation.total();
-        assert!((total - analytic).abs() < 1e-10, "{total} vs {analytic}");
-        assert!(
-            total < 0.0,
-            "summed Poisson elpd must be negative, got {total}"
-        );
-
-        // The reporting kernel differs from the REML building block by EXACTLY
-        // the dropped −Σ ln Γ(y+1) count normalizer — the #1581 root cause.
-        let eta = mu.mapv(f64::ln);
-        let omitting = calculate_loglikelihood_omitting_constants_from_eta(
-            y.view(),
-            &eta,
-            &glm,
-            &InverseLink::Standard(StandardLink::Log),
-            w.view(),
-        )
-        .expect("exact eta log-likelihood");
-        let dropped: f64 = y.iter().map(|&yi| ln_gamma(yi + 1.0)).sum();
-        assert!(
-            (omitting - total - dropped).abs() < 1e-10,
-            "omitting − full must equal Σ ln Γ(y+1) = {dropped}; got {}",
-            omitting - total
-        );
-    }
-
-    // A fractional binomial prior weight (a scikit-learn `sample_weight` on 0/1
-    // labels) is a weighted Bernoulli log-mass, w·[y ln μ + (1−y) ln(1−μ)]:
-    // the continuous `ln C(w, wy)` normalizer vanishes for a 0/1 response, and
-    // for a proportion it is the lnΓ continuation of the integer coefficient.
-    #[test]
-    fn binomial_full_loglik_accepts_fractional_prior_weights() {
-        let y = array![0.0, 1.0, 1.0, 0.0, 0.4];
-        let mu = array![0.3, 0.8, 0.55, 0.1, 0.35];
-        let w = array![0.5, 2.25, 1.0, 3.7, 2.5];
-        let glm = canonical(ResponseFamily::Binomial, StandardLink::Logit);
-
-        let evaluation = full_at_fixture(&y, &mu, &glm, &w, StandardLink::Logit);
-        let pw = evaluation.pointwise();
-        for row in 0..y.len() {
-            let (yi, mui, wi) = (y[row], mu[row], w[row]);
-            let log_coefficient = ln_gamma(wi + 1.0)
-                - ln_gamma(wi * yi + 1.0)
-                - ln_gamma(wi * (1.0 - yi) + 1.0);
-            let expected =
-                log_coefficient + wi * (yi * mui.ln() + (1.0 - yi) * (1.0 - mui).ln());
-            assert!(
-                (pw[row] - expected).abs() < 1e-10,
-                "row {row} (w={wi}, y={yi}): {} vs {expected}",
-                pw[row]
-            );
-        }
-        let bernoulli_rows = [0, 1, 2, 3];
-        for row in bernoulli_rows {
-            let (yi, mui, wi) = (y[row], mu[row], w[row]);
-            let weighted_log_mass = wi * (yi * mui.ln() + (1.0 - yi) * (1.0 - mui).ln());
-            assert!(
-                (pw[row] - weighted_log_mass).abs() < 1e-12,
-                "row {row}: a 0/1 response carries no normalizer at w={wi}"
-            );
-        }
-    }
-
-    // ---- #1582: Poisson and NB(θ→∞) report the SAME log-likelihood on the same
-    // count data (NB → Poisson as Var = μ + μ²/θ → μ), so AIC/elpd are
-    // comparable across the two families.
-    #[test]
-    fn poisson_and_large_theta_negbin_full_loglik_agree() {
-        let y = array![0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 9.0];
-        let mu = array![0.8, 1.5, 2.2, 3.1, 3.8, 5.5, 8.0];
-        let w = Array1::<f64>::ones(y.len());
-
-        let poisson = canonical(ResponseFamily::Poisson, StandardLink::Log);
-        let theta = 1.0e5;
-        let negbin = canonical(
-            ResponseFamily::NegativeBinomial {
-                theta,
-                theta_fixed: true,
-            },
-            StandardLink::Log,
-        );
-
-        let ll_pois = full_at_fixture(&y, &mu, &poisson, &w, StandardLink::Log).total();
-        let ll_nb = full_at_fixture(&y, &mu, &negbin, &w, StandardLink::Log).total();
-
-        // Both are proper negative log-masses.
-        assert!(ll_pois < 0.0 && ll_nb < 0.0, "{ll_pois}, {ll_nb}");
-        // They agree to well under one nat — the residual is O(n·μ²/θ).
-        assert!(
-            (ll_pois - ll_nb).abs() < 1.0e-2,
-            "Poisson vs NB(θ=1e5) must agree: {ll_pois} vs {ll_nb} (Δ={})",
-            ll_pois - ll_nb
-        );
-    }
-
-    // ---- #1583: Gaussian reporting log-likelihood is a true predictive density
-    // — it uses the estimated variance and obeys the change-of-variables law
-    // elpd(c·y) − elpd(y) = −n·ln c, not the c²-scaling of −½·RSS.
-    #[test]
-    fn gaussian_full_loglik_obeys_change_of_variables() {
-        let y = array![1.0, 2.0, 3.0, 4.0, 5.5, 0.5];
-        let mu = array![1.1, 1.9, 3.2, 3.8, 5.0, 0.7];
-        let w = Array1::<f64>::ones(y.len());
-        let n = y.len() as f64;
-        let sigma2 = 0.25_f64;
-
-        let glm = |s2: f64| GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            scale: LikelihoodScaleMetadata::FixedDispersion { phi: s2 },
-        };
-
-        let ll = full_at_fixture(&y, &mu, &glm(sigma2), &w, StandardLink::Identity).total();
-        // Analytic profiled-Gaussian value −½ Σ[ln(2πσ²) + resid²/σ²].
-        let analytic: f64 = y
-            .iter()
-            .zip(mu.iter())
-            .map(|(&yi, &mui)| {
-                let r = yi - mui;
-                -0.5 * ((2.0 * std::f64::consts::PI * sigma2).ln() + r * r / sigma2)
-            })
-            .sum();
-        assert!((ll - analytic).abs() < 1e-10, "{ll} vs {analytic}");
-
-        // Scale equivariance: y→c·y, μ→c·μ, σ̂²→c²·σ̂² ⇒ elpd shifts by −n·ln c.
-        for &c in &[0.5_f64, 2.0, 10.0] {
-            let yc = y.mapv(|v| c * v);
-            let muc = mu.mapv(|v| c * v);
-            let llc = full_at_fixture(&yc, &muc, &glm(c * c * sigma2), &w, StandardLink::Identity)
-                .total();
-            let shift = llc - ll;
-            assert!(
-                (shift - (-n * c.ln())).abs() < 1e-9,
-                "c={c}: change-of-variables shift must be −n·ln c = {}, got {shift}",
-                -n * c.ln()
-            );
-        }
-    }
-
-    // A profiled Gaussian whose scale was never concretized is rejected, not
-    // silently interpreted as a unit-variance density.
-    #[test]
-    fn gaussian_full_loglik_requires_concrete_scale() {
-        let y = array![1.0, 2.0, 3.0];
-        let mu = array![1.1, 2.1, 2.9];
-        let w = Array1::<f64>::ones(y.len());
-        let glm = canonical(ResponseFamily::Gaussian, StandardLink::Identity);
-        // canonical Gaussian ⇒ ProfiledGaussian ⇒ fixed_phi() == None.
-        let eta = eta_fixture(&mu, StandardLink::Identity);
-        let error = evaluate_full_log_likelihood_from_eta(y.view(), eta.view(), &glm, w.view())
-            .expect_err("unresolved profiled Gaussian scale must fail");
-        assert!(error.to_string().contains("explicit positive dispersion"));
-
-        let error = calculate_loglikelihood_omitting_constants_from_eta(
-            y.view(),
-            &eta,
-            &glm,
-            &glm.spec.link,
-            w.view(),
-        )
-        .expect_err("strict eta likelihood must not invent a profiled Gaussian dispersion");
-        assert!(error.to_string().contains("explicit positive dispersion"));
-
-        let original_score = array![7.0, 8.0, 9.0];
-        let mut score = original_score.clone();
-        let error = eta_log_likelihood_value_and_score_into(
-            y.view(),
-            &eta,
-            &glm,
-            &glm.spec.link,
-            w.view(),
-            &mut score,
-        )
-        .expect_err("HMC eta likelihood must not invent a profiled Gaussian dispersion");
-        assert!(error.to_string().contains("explicit positive dispersion"));
-        assert_eq!(
-            score, original_score,
-            "strict eta likelihood failure must leave the caller's score untouched"
-        );
-    }
-
-    // Gaussian prior weights act as inverse-variance scaling (Var = φ/wᵢ): the
-    // normalizer picks up the +½ ln wᵢ Jacobian, the residual term picks up wᵢ.
-    #[test]
-    fn gaussian_full_loglik_prior_weight_jacobian() {
-        let y = array![1.0, 2.0];
-        let mu = array![1.3, 1.7];
-        let w = array![2.0, 0.5];
-        let sigma2 = 0.4_f64;
-        let glm = GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            scale: LikelihoodScaleMetadata::FixedDispersion { phi: sigma2 },
-        };
-        let evaluation = full_at_fixture(&y, &mu, &glm, &w, StandardLink::Identity);
-        let pw = evaluation.pointwise();
-        for i in 0..2 {
-            let r = y[i] - mu[i];
-            let expect = -0.5
-                * ((2.0 * std::f64::consts::PI * sigma2).ln() - w[i].ln() + w[i] * r * r / sigma2);
-            assert!(
-                (pw[i] - expect).abs() < 1e-12,
-                "row {i}: {} vs {expect}",
-                pw[i]
-            );
-        }
-    }
-
-    // Binomial reporting log-likelihood is a true log-mass ≤ 0 and carries the
-    // ln C(nᵢ, nᵢyᵢ) coefficient (zero for Bernoulli, positive for counts).
-    #[test]
-    fn binomial_full_loglik_carries_coefficient() {
-        // Grouped binomial: prior weights are the trial counts nᵢ.
-        let y = array![0.0, 0.25, 0.5, 1.0];
-        let mu = array![0.1, 0.3, 0.55, 0.9];
-        let w = array![3.0, 4.0, 6.0, 2.0];
-        let glm = canonical(ResponseFamily::Binomial, StandardLink::Logit);
-        let evaluation = full_at_fixture(&y, &mu, &glm, &w, StandardLink::Logit);
-        let pw = evaluation.pointwise();
-        for (i, &v) in pw.iter().enumerate() {
-            assert!(
-                v <= 1e-12,
-                "row {i}: binomial log-mass must be ≤ 0, got {v}"
-            );
-            let n = w[i];
-            let k = n * y[i];
-            let coef = ln_gamma(n + 1.0) - ln_gamma(k + 1.0) - ln_gamma(n - k + 1.0);
-            let expect = coef + n * (y[i] * mu[i].ln() + (1.0 - y[i]) * (1.0 - mu[i]).ln());
-            assert!((v - expect).abs() < 1e-10, "row {i}: {v} vs {expect}");
-        }
-
-        // Bernoulli (nᵢ = 1, yᵢ ∈ {0,1}): coefficient vanishes, so the full and
-        // omitting kernels coincide.
-        let yb = array![0.0, 1.0, 1.0, 0.0];
-        let mub = array![0.2, 0.8, 0.6, 0.4];
-        let wb = Array1::<f64>::ones(4);
-        let full = full_at_fixture(&yb, &mub, &glm, &wb, StandardLink::Logit);
-        let eta = eta_fixture(&mub, StandardLink::Logit);
-        let omit = calculate_loglikelihood_omitting_constants_from_eta(
-            yb.view(),
-            &eta,
-            &glm,
-            &glm.spec.link,
-            wb.view(),
-        )
-        .expect("Bernoulli omitted likelihood");
-        for i in 0..4 {
-            let analytic = yb[i] * mub[i].ln() + (1.0 - yb[i]) * (1.0 - mub[i]).ln();
-            assert!(
-                (full.pointwise()[i] - analytic).abs() < 1e-12,
-                "row {i}: {} vs {analytic}",
-                full.pointwise()[i],
-            );
-        }
-        assert!((full.total() - omit).abs() < 1e-12);
-    }
-
-    // Gamma reporting log-likelihood equals the analytic Gamma density (shape
-    // ν = 1/φ, mean μ), evaluated on the eta surface.
-    #[test]
-    fn gamma_full_loglik_matches_density() {
-        let y = array![1.8, 0.7, 3.2];
-        let mu = array![2.0, 1.0, 2.5];
-        let w = array![1.0, 2.0, 0.5];
-        // canonical Gamma ⇒ shape 1 ⇒ ν = 1.
-        let glm = canonical(ResponseFamily::Gamma, StandardLink::Log);
-        let nu = 1.0_f64;
-        let evaluation = full_at_fixture(&y, &mu, &glm, &w, StandardLink::Log);
-        let pw = evaluation.pointwise();
-        for i in 0..3 {
-            let a = w[i] * nu;
-            let expect =
-                a * (a / mu[i]).ln() + (a - 1.0) * y[i].ln() - a * y[i] / mu[i] - ln_gamma(a);
-            assert!(
-                (pw[i] - expect).abs() < 1e-10,
-                "row {i}: {} vs {expect}",
-                pw[i]
-            );
-        }
-        let total = evaluation.total();
-        assert!((total - pw.sum()).abs() < 1e-12);
-    }
-
-    // Zero prior weight excludes an observation: every family contributes
-    // exactly 0 (no −∞ from the Gamma shape→0 or Tweedie −ln w prefactor).
-    #[test]
-    fn zero_prior_weight_contributes_zero_every_family() {
-        let y = array![2.0, 3.0];
-        let mu = array![1.5, 2.5];
-        let w = array![0.0, 0.0];
-        for glm in [
-            canonical(ResponseFamily::Poisson, StandardLink::Log),
-            canonical(ResponseFamily::Gamma, StandardLink::Log),
-            canonical(ResponseFamily::Binomial, StandardLink::Logit),
-            GlmLikelihoodSpec {
-                spec: LikelihoodSpec::new(
-                    ResponseFamily::Gaussian,
-                    InverseLink::Standard(StandardLink::Identity),
-                ),
-                scale: LikelihoodScaleMetadata::FixedDispersion { phi: 0.3 },
-            },
-            GlmLikelihoodSpec {
-                spec: LikelihoodSpec::new(
-                    ResponseFamily::Tweedie { p: 1.5 },
-                    InverseLink::Standard(StandardLink::Log),
-                ),
-                scale: LikelihoodScaleMetadata::FixedDispersion { phi: 1.0 },
-            },
-        ] {
-            let yb = array![0.5, 0.6];
-            let (yy, mm) = if matches!(glm.spec.response, ResponseFamily::Binomial) {
-                (yb.clone(), array![0.4, 0.55])
-            } else {
-                (y.clone(), mu.clone())
-            };
-            let link = match &glm.spec.response {
-                ResponseFamily::Gaussian => StandardLink::Identity,
-                ResponseFamily::Binomial => StandardLink::Logit,
-                _ => StandardLink::Log,
-            };
-            let evaluation = full_at_fixture(&yy, &mm, &glm, &w, link);
-            let pw = evaluation.pointwise();
-            for &v in pw.iter() {
-                assert_eq!(
-                    v, 0.0,
-                    "{:?}: zero-weight row must be 0, got {v}",
-                    glm.spec.response
-                );
-            }
-        }
+        let start = Coefficients::new(start);
+        runworking_model_pirls(self, start, &options, None).expect("a last state")
     }
 }
 
-/// #2105: the exact compound-Poisson–gamma Tweedie density used for variance-
-/// power estimation. Reporting and the `p`-profile both use the exact series
-/// (`tweedie_series_loglik` /
-/// `tweedie_exact_loglik_total_from_eta`): the saddlepoint's missing `O(1/λ)` normalizer
-/// biases the profile maximizer of `p` low, which inflates the reported Pearson
-/// dispersion `φ̂` and every SE / interval derived from it.
-#[cfg(test)]
-mod tweedie_exact_series_tests {
-    use super::{
-        tweedie_exact_loglik, tweedie_saddlepoint_loglik_approximation, tweedie_series_loglik,
-    };
-    use ndarray::Array1;
-    use rand::RngExt;
-    use rand::SeedableRng;
-    use rand::rngs::StdRng;
-    use statrs::function::gamma::ln_gamma;
-
-    /// Standard normal via Box–Muller (only `rand`'s uniform is available here).
-    fn normal_draw(rng: &mut StdRng) -> f64 {
-        let u1: f64 = rng.random::<f64>().max(1e-300);
-        let u2: f64 = rng.random::<f64>();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
+    fn update(&mut self, beta: &Coefficients) -> Result<WorkingState, EstimationError> {
+        self.update_with_curvature(beta, self.kind)
     }
 
-    /// Brute-force reference: sum a very wide, fixed window of the mixture terms
-    /// with an explicit log-sum-exp. Independent of the adaptive climb/tail logic
-    /// in `tweedie_series_loglik`, so agreement certifies that logic.
-    fn series_bruteforce(yi: f64, mui: f64, w: f64, p: f64, phi: f64) -> f64 {
-        let phi_i = phi / w;
-        let lambda = mui.powf(2.0 - p) / (phi_i * (2.0 - p));
-        if yi <= 0.0 {
-            return -lambda;
-        }
-        let alpha = (2.0 - p) / (p - 1.0);
-        let scale = phi_i * (p - 1.0) * mui.powf(p - 1.0);
-        let k_hi = (lambda * 4.0) as usize + 20_000;
-        let terms: Vec<f64> = (1..=k_hi)
-            .map(|k| {
-                let kf = k as f64;
-                -lambda + kf * lambda.ln() - ln_gamma(kf + 1.0) + (kf * alpha - 1.0) * yi.ln()
-                    - yi / scale
-                    - kf * alpha * scale.ln()
-                    - ln_gamma(kf * alpha)
-            })
-            .collect();
-        let m = terms.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        m + terms.iter().map(|t| (t - m).exp()).sum::<f64>().ln()
+    fn update_with_curvature(
+        &mut self,
+        beta: &Coefficients,
+        curvature: HessianCurvatureKind,
+    ) -> Result<WorkingState, EstimationError> {
+        self.kinds_asked.push(curvature);
+        Ok((self.at)(beta.as_ref()).state(curvature, 0.0))
     }
 
-    /// The exact Tweedie log-likelihood summed over rows: the objective a
-    /// variance-power profile maximizes. The rows below are valid responses
-    /// with unit prior weight, so the per-row exact series is summed directly.
-    fn tweedie_exact_loglik_total_from_eta(
-        y: ndarray::ArrayView1<f64>,
-        eta: ndarray::ArrayView1<f64>,
-        priorweights: ndarray::ArrayView1<f64>,
-        p: f64,
-        phi: f64,
-    ) -> Result<f64, crate::estimate::EstimationError> {
-        let mut total = 0.0;
-        for row in 0..y.len() {
-            total += super::super::tweedie_exact_series_loglik_from_eta(
-                row,
-                y[row],
-                eta[row],
-                priorweights[row],
-                p,
-                phi.ln(),
-            )?;
-        }
-        Ok(total)
+    fn update_candidate(
+        &mut self,
+        beta: &Coefficients,
+        curvature: HessianCurvatureKind,
+    ) -> Result<WorkingState, EstimationError> {
+        self.kinds_asked.push(curvature);
+        Ok((self.at)(beta.as_ref()).state(curvature, self.rise))
     }
 
-    #[test]
-    fn series_matches_brute_force_across_regimes() {
-        // (mu, phi, p) spanning small/large mean, small/large dispersion, and
-        // the whole open power interval.
-        let cases = [
-            (2.0, 0.6, 1.5),
-            (0.5, 0.6, 1.5),
-            (4.0, 0.6, 1.5),
-            (50.0, 0.3, 1.5),
-            (2.0, 2.0, 1.7),
-            (1.0, 0.1, 1.3),
-            (200.0, 0.5, 1.6),
-        ];
-        for (mu, phi, p) in cases {
-            for &y in &[0.0, 0.3, 2.0, 8.0, mu] {
-                let got = tweedie_series_loglik(y, mu, 1.0, p, phi);
-                let want = series_bruteforce(y, mu, 1.0, p, phi);
-                assert!(
-                    (got - want).abs() < 1e-9,
-                    "series != brute force at mu={mu} phi={phi} p={p} y={y}: {got} vs {want}"
-                );
-            }
-        }
+    fn supports_observed_information_curvature(&self) -> bool {
+        self.kind == HessianCurvatureKind::Observed
     }
 
-    #[test]
-    fn series_density_normalizes_to_one() {
-        // P(Y=0) + ∫₀^∞ f(y) dy ≈ 1 (trapezoid on a fine grid to a far tail).
-        // Restricted to gamma-shape α = (2−p)/(p−1) ≥ 1 (i.e. p ≤ 1.5) so the
-        // density is finite at y→0⁺ and the uniform-grid trapezoid is accurate;
-        // the p>1.5 / α<1 spike at the origin is an integrable singularity that a
-        // uniform trapezoid cannot resolve (its density VALUES are certified
-        // exact by `series_matches_brute_force_across_regimes`).
-        for (mu, phi, p) in [
-            (2.0_f64, 0.6_f64, 1.5_f64),
-            (1.0, 0.1, 1.3),
-            (3.0, 0.4, 1.4),
-        ] {
-            let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-            let mass0 = (-lambda).exp();
-            let hi = mu * 30.0;
-            let steps = 300_000usize;
-            let h = hi / steps as f64;
-            let mut integral = 0.0;
-            for k in 0..=steps {
-                let y = (k as f64) * h + 1e-9;
-                let f = tweedie_series_loglik(y, mu, 1.0, p, phi).exp();
-                let wgt = if k == 0 || k == steps { 0.5 } else { 1.0 };
-                integral += wgt * f;
-            }
-            integral *= h;
-            let total = mass0 + integral;
-            assert!(
-                (total - 1.0).abs() < 5e-3,
-                "Tweedie series density must integrate to 1 (mu={mu} phi={phi} p={p}): \
-                 P(0)={mass0} + ∫={integral} = {total}"
-            );
-        }
-    }
-
-    #[test]
-    fn exact_loglik_never_switches_to_saddlepoint() {
-        let (mu, phi, p) = (1.0e8_f64, 0.5_f64, 1.5_f64);
-        let y = mu;
-        let exact = tweedie_exact_loglik(y, mu, 1.0, p, phi);
-        let series_at_large_index = tweedie_series_loglik(y, mu, 1.0, p, phi);
-        let saddle = tweedie_saddlepoint_loglik_approximation(y, mu, 1.0, p, phi);
-        assert_eq!(exact, series_at_large_index);
-        assert!(
-            (exact - saddle).abs() < 1e-3,
-            "the separately named approximation should converge toward the exact series: \
-             {exact} vs {saddle}"
-        );
-        let (mu2, phi2) = (5.0e3_f64, 1.0_f64); // index ≈ 283, below threshold
-        let series = tweedie_series_loglik(mu2, mu2, 1.0, p, phi2);
-        let saddle2 = tweedie_saddlepoint_loglik_approximation(mu2, mu2, 1.0, p, phi2);
-        assert!(
-            (series - saddle2).abs() < 1e-2,
-            "series and saddlepoint must agree closely near the crossover: {series} vs {saddle2}"
-        );
-    }
-
-    /// Compound-Poisson–gamma (Jørgensen) Tweedie sample generator.
-    fn tweedie_sample(mu: f64, p: f64, phi: f64, rng: &mut StdRng) -> f64 {
-        let lambda = mu.powf(2.0 - p) / (phi * (2.0 - p));
-        let shape = (2.0 - p) / (p - 1.0);
-        let scale = phi * (p - 1.0) * mu.powf(p - 1.0);
-        // Knuth Poisson.
-        let l = (-lambda).exp();
-        let mut k = 0u32;
-        let mut prod = 1.0_f64;
-        loop {
-            prod *= rng.random::<f64>();
-            if prod <= l {
-                break;
-            }
-            k += 1;
-            if k > 100_000 {
-                break;
-            }
-        }
-        // Sum of `k` Gamma(shape, scale) draws via Marsaglia–Tsang.
-        let mut y = 0.0;
-        for _ in 0..k {
-            y += gamma_draw(shape, scale, rng);
-        }
-        y
-    }
-
-    fn gamma_draw(shape: f64, scale: f64, rng: &mut StdRng) -> f64 {
-        if shape < 1.0 {
-            let u: f64 = rng.random::<f64>().max(1e-300);
-            return gamma_draw(shape + 1.0, scale, rng) * u.powf(1.0 / shape);
-        }
-        let d = shape - 1.0 / 3.0;
-        let c = 1.0 / (9.0 * d).sqrt();
-        loop {
-            let z: f64 = normal_draw(rng);
-            let v = (1.0 + c * z).powi(3);
-            if v <= 0.0 {
-                continue;
-            }
-            let u: f64 = rng.random::<f64>().max(1e-300);
-            if u.ln() < 0.5 * z * z + d - d * v + d * v.ln() {
-                return d * v * scale;
-            }
-        }
-    }
-
-    fn pearson_phi(y: &Array1<f64>, mu: &Array1<f64>, p: f64) -> f64 {
-        let mut num = 0.0;
-        for (&yi, &mui) in y.iter().zip(mu.iter()) {
-            num += (yi - mui).powi(2) / mui.powf(p);
-        }
-        num / y.len() as f64
-    }
-
-    fn golden_max_p<F: Fn(f64) -> f64>(f: F) -> f64 {
-        let (mut a, mut b) = (1.001_f64, 1.999_f64);
-        let gr = (5.0_f64.sqrt() - 1.0) / 2.0;
-        let (mut c, mut d) = (b - gr * (b - a), a + gr * (b - a));
-        let (mut fc, mut fd) = (f(c), f(d));
-        while b - a > 1e-3 {
-            if fc >= fd {
-                b = d;
-                d = c;
-                fd = fc;
-                c = b - gr * (b - a);
-                fc = f(c);
-            } else {
-                a = c;
-                c = d;
-                fc = fd;
-                d = a + gr * (b - a);
-                fd = f(d);
-            }
-        }
-        0.5 * (a + b)
-    }
-
-    #[test]
-    fn exact_profile_recovers_power_where_saddlepoint_is_biased_low() {
-        // Synthetic Tweedie data at the TRUE mean (isolates the density
-        // approximation from the mean fit). The exact-series profile recovers
-        // p_true; the saddlepoint profile is biased conspicuously low — the
-        // #2105 root cause at the density level.
-        let mut rng = StdRng::seed_from_u64(2_105_015);
-        let n = 6000usize;
-        let (p_true, phi_true) = (1.5_f64, 0.6_f64);
-        let mut mu = Array1::<f64>::zeros(n);
-        let mut y = Array1::<f64>::zeros(n);
-        for i in 0..n {
-            let x: f64 = -1.5 + 3.0 * rng.random::<f64>();
-            let m = (0.7 + 0.5 * x).exp();
-            mu[i] = m;
-            y[i] = tweedie_sample(m, p_true, phi_true, &mut rng);
-        }
-        let w = Array1::<f64>::ones(n);
-
-        let exact_obj = |p: f64| {
-            let phi = pearson_phi(&y, &mu, p);
-            let eta = mu.mapv(f64::ln);
-            tweedie_exact_loglik_total_from_eta(y.view(), eta.view(), w.view(), p, phi)
-                .expect("exact Tweedie profile row")
-        };
-        let saddle_obj = |p: f64| {
-            let phi = pearson_phi(&y, &mu, p);
-            (0..n)
-                .map(|i| tweedie_saddlepoint_loglik_approximation(y[i], mu[i], w[i], p, phi))
-                .sum::<f64>()
-        };
-
-        let p_exact = golden_max_p(exact_obj);
-        let p_saddle = golden_max_p(saddle_obj);
-        eprintln!("#2105 density profile: p_exact={p_exact:.4} p_saddle={p_saddle:.4}");
-
-        // Exact profile lands near the truth ...
-        assert!(
-            (p_exact - p_true).abs() < 0.06,
-            "exact-series profile must recover p_true={p_true}: got {p_exact}"
-        );
-        // ... while the saddlepoint is biased low by a wide margin (this is the
-        // bug — assert the pre-fix estimator would have failed a tight bound).
-        assert!(
-            p_saddle < p_exact - 0.1,
-            "saddlepoint profile should be biased low relative to exact: \
-             p_saddle={p_saddle}, p_exact={p_exact}"
-        );
-
-        // The dispersion at the recovered power is unbiased under the exact
-        // profile and INFLATED under the saddlepoint's low power.
-        let phi_exact = pearson_phi(&y, &mu, p_exact);
-        let phi_saddle = pearson_phi(&y, &mu, p_saddle);
-        assert!(
-            (phi_exact - phi_true).abs() < 0.05,
-            "φ̂ at the exact power must recover φ_true={phi_true}: got {phi_exact}"
-        );
-        assert!(
-            phi_saddle > phi_exact * 1.05,
-            "the saddlepoint's low power must inflate φ̂: {phi_saddle} vs {phi_exact}"
-        );
+    fn exact_unconstrained_decrement_sq(
+        &mut self,
+        beta: &Coefficients,
+        state: &WorkingState,
+    ) -> Result<Option<f64>, EstimationError> {
+        assert_eq!(beta.as_ref().len(), state.gradient.len());
+        self.decrements_asked += 1;
+        Ok(self.decrement_sq)
     }
 }
 
+/// The gradient test has no units: it reads `‖g‖` against the size of the terms `g` is the
+/// difference of, at any scale. An absolute test refused the first row at 320,000 observations. A
+/// bound of `τ√(np)` passed the third, nine steps short of its mode in small units.
 #[test]
-fn active_face_newton_direction_stays_on_the_face_and_zeroes_the_reduced_gradient() {
-    use super::reweight::{active_face_newton_direction, unconstrained_newton_direction};
-    use ndarray::array;
-    // Strictly convex quadratic ½βᵀHβ + gᵀβ with one active row a = (1, 1, 1)/√3.
-    let curvature = array![[2.0, 0.3, 0.0], [0.3, 3.0, 0.1], [0.0, 0.1, 4.0]];
-    let gradient = array![0.7, -1.1, 0.4];
-    let s3 = 3.0_f64.sqrt();
-    let a_active = array![[1.0 / s3, 1.0 / s3, 1.0 / s3]];
-
-    let d = active_face_newton_direction(&curvature, &gradient, &a_active)
-        .expect("a PD curvature on a one-row face has a reduced Newton step");
-    // Stays on the face.
-    let along_normal = a_active.row(0).dot(&d).abs();
-    assert!(along_normal <= 1e-12, "step leaves the face: aᵀd = {along_normal:.3e}");
-    // Zeroes the gradient of the quadratic model in every face direction.
-    let residual = &gradient + &curvature.dot(&d);
-    for tangent in [array![1.0, -1.0, 0.0], array![1.0, 1.0, -2.0]] {
-        let component = tangent.dot(&residual).abs() / tangent.dot(&tangent).sqrt();
-        assert!(
-            component <= 1e-12,
-            "reduced gradient not zeroed along {tangent:?}: {component:.3e}"
-        );
+fn the_gradient_test_has_no_units() {
+    let verdict = |norm: f64, scale: f64, tolerance: f64| {
+        let state = Point { scale, ..incline(1.0, 0.0) }.state(HessianCurvatureKind::Fisher, 0.0);
+        (state.certifies_kkt(norm, tolerance), state.near_stationary_kkt(norm, tolerance))
+    };
+    for (norm, scale, tolerance, want) in [
+        (1.465e-5, 1e3, 1e-6, (true, true)),
+        (5e-8, 1.0, 1e-8, (false, true)),
+        (4.72e-12, 1e-5, 1e-10, (false, false)),
+        (4.72e-16, 1e-5, 1e-10, (true, true)),
+    ] {
+        for unit in [1e-6, 1.0, 1e6] {
+            let got = verdict(unit * norm, unit * scale, tolerance);
+            assert_eq!(got, want, "{norm:e} on {scale:e}");
+        }
     }
-    // Differs from the unconstrained step, which would leave the face.
-    let free = unconstrained_newton_direction(&curvature, &gradient).expect("PD curvature");
-    assert!(a_active.row(0).dot(&free).abs() > 1e-3);
-
-    // A fully determined face (three independent rows in 3-D) has no free
-    // direction: the step is exactly zero, never a fabricated one.
-    let full = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let pinned = active_face_newton_direction(&curvature, &gradient, &full).expect("widths agree");
-    assert!(pinned.iter().all(|v| *v == 0.0));
-
-    // Width mismatch is a refusal, not a guess.
-    assert!(active_face_newton_direction(&curvature, &gradient, &array![[1.0, 0.0]]).is_none());
+    assert_eq!(verdict(0.0, 0.0, 1e-6), (true, true));
+    assert_eq!(verdict(2e-6, 0.0, 1e-6), (false, false));
 }
 
-/// Away from the mode a Hessian may be indefinite, under constraints as well. The step then
-/// descends on the raised curvature and ends on the row in its way.
+/// A mode is also certified where the Newton decrement `gᵀH⁻¹g` is below what the objective's
+/// rounding can show, however large the gradient (#2316). The survival criterion reads the same
+/// verdict as the solve that gave it (#2705): on the bounds that bind, where the decrement of the
+/// whole space is all multiplier. A saddle has no decrement, although `gᵀH⁻¹g` is zero on it.
 #[test]
-fn a_constrained_step_descends_on_an_indefinite_hessian() {
-    use ndarray::array;
-    let hessian = array![[2.0, 0.0], [0.0, -1.0]];
-    let gradient = array![1.0, 1.0];
-    let beta = array![0.0, 0.0];
-    let floor = gam_problem::LinearInequalityConstraints::new(array![[0.0, 1.0]], array![-3.0])
-        .expect("one finite row");
-    let mut step = Array1::zeros(2);
-    solve_newton_directionwith_linear_constraints(
-        &hessian, &gradient, &beta, &floor, &mut step, None,
-    )
-    .expect("an indefinite Hessian has a constrained descent step");
-    assert!((step[0] + 0.5).abs() < 1e-9 && (step[1] + 3.0).abs() < 1e-7, "{step}");
-}
-
-#[test]
-fn binding_constraint_rows_drop_a_primal_active_row_with_a_zero_multiplier() {
-    use crate::active_set::binding_constraint_rows;
-    use gam_problem::LinearInequalityConstraints;
-    use ndarray::array;
-    // Two bound rows β₁ ≥ 0 and β₂ ≥ 0, both primal-active at the origin.
-    let constraints = LinearInequalityConstraints::new(
-        array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
-        array![0.0, 0.0],
-    )
-    .expect("well-formed constraint system");
-    let beta = array![0.0, 0.0, 0.3];
-    // The objective gradient points OUT of the feasible set along row 1 (a
-    // positive multiplier holds it) and INTO it along row 2 (the minimum wants
-    // to leave that boundary: multiplier zero).
-    let gradient = array![1.0, -1.0, 0.0];
-    let binding = binding_constraint_rows(&beta, &gradient, &constraints).expect("width agrees");
-    assert_eq!(binding.nrows(), 1, "only the row with a positive multiplier binds");
-    assert!((binding[[0, 0]] - 1.0).abs() < 1e-15 && binding[[0, 1]].abs() < 1e-15);
-    // Width mismatch is a refusal.
-    assert!(binding_constraint_rows(&array![0.0, 0.0], &gradient, &constraints).is_none());
-}
-
-/// The Beta half-unit deviance formed from shape differences agrees with the
-/// two-log-likelihood difference where that difference is exact, and stays
-/// smooth where it is not: at φ = 1e6 each log-likelihood is O(6e5), so their
-/// difference resolves only to ~1e-10, while the second η-difference of the
-/// unit deviance over h = 1e-6 is ≈ h²·φμ(1−μ) ≈ 2.5e-7 — the direct form is
-/// noise at that scale, the difference form reproduces the analytic curvature.
-#[test]
-fn beta_half_unit_deviance_from_shape_differences_is_exact_and_resolved() {
-    use super::deviance::{
-        beta_eta_for_logit_target, beta_fitted_loglikelihood_unit_from_eta,
-        beta_half_unit_deviance_from_shape_differences,
-    };
-    let logit = |p: f64| (p / (1.0 - p)).ln();
-    // Moderate φ: both forms are accurate; they must agree.
-    for &(y, phi, eta_offset) in &[(0.2_f64, 40.0_f64, 0.3_f64), (0.5, 120.0, -0.2), (0.9, 400.0, 0.05)] {
-        let eta_s = beta_eta_for_logit_target(logit(y), phi).expect("saturated eta");
-        let eta = eta_s + eta_offset;
-        let direct = beta_fitted_loglikelihood_unit_from_eta(y, eta_s, phi).expect("sat")
-            - beta_fitted_loglikelihood_unit_from_eta(y, eta, phi).expect("fit");
-        let stable = beta_half_unit_deviance_from_shape_differences(y, eta, eta_s, phi)
-            .expect("Stirling regime");
-        assert!(
-            (stable - direct).abs() <= 1e-11 * direct.abs().max(1e-3),
-            "y={y} phi={phi}: stable={stable:.15e} direct={direct:.15e}"
-        );
-        assert!(stable > 0.0);
+fn a_decrement_below_the_rounding_of_the_objective_certifies_a_mode() {
+    let stiff = 1.6e8;
+    let bound = LinearInequalityConstraints { a: array![[1.0, 0.0]], b: array![0.0] };
+    for (slope, curvature, bounded, decrement_sq, certified) in [
+        (array![1.448_052e-3], array![[1e8]], false, Some(2.096_854_6e-14), true),
+        (array![5e-5], array![[stiff]], false, Some(1.5625e-17), true),
+        (array![5e-5], array![[1.0]], false, Some(2.5e-9), false),
+        (array![10.0, 5e-5], array![[1.0, 0.0], [0.0, stiff]], false, Some(100.0), false),
+        (array![10.0, 5e-5], array![[1.0, 0.0], [0.0, stiff]], true, Some(1.5625e-17), true),
+        (array![1.0, 1.0], array![[1.0, 0.0], [0.0, -1.0]], false, None, false),
+    ] {
+        let label = format!("slope {slope}, curvature {curvature}, bounded {bounded}");
+        let at = Array1::from_shape_fn(slope.len(), |j| j as f64);
+        let state = Point { slope, curvature, ..incline(214.0, 0.0) }
+            .state(HessianCurvatureKind::Observed, 0.0);
+        let evidence =
+            exact_newton_decrement_evidence(&state, &at, bounded.then_some(&bound), None, 1.0);
+        assert_eq!(evidence.certifies(), certified, "{label}: {evidence:?}");
+        match (evidence.decrement_sq, decrement_sq) {
+            (Some(got), Some(want)) => assert_close(got, want, 1e-6, label),
+            (got, want) => assert_eq!(got, want, "{label}"),
+        }
     }
-    // Exact zero at the saturated point, exact y ↔ 1−y symmetry.
-    let phi = 1.0e6;
-    let y = 0.3;
-    let eta_s = beta_eta_for_logit_target(logit(y), phi).expect("saturated eta");
-    let eta_s_flip = beta_eta_for_logit_target(logit(1.0 - y), phi).expect("saturated eta");
-    let eta = eta_s + 2.0e-3;
-    let stable = beta_half_unit_deviance_from_shape_differences(y, eta, eta_s, phi).expect("regime");
-    let flipped = beta_half_unit_deviance_from_shape_differences(1.0 - y, -eta, eta_s_flip, phi)
-        .expect("regime");
-    // The saturated η of `1−y` comes from the root finder, not from negating
-    // η_s(y); its ulp-level asymmetry moves δ by φμ(1−μ)·ε ≈ 2e-11 and the
-    // half-deviance by ≈1e-13 relative, so the bar is set above the root
-    // finder's own noise, two orders below the direct form's 4e-11.
-    assert!((stable - flipped).abs() <= 1e-11 * stable, "symmetry: {stable:.15e} vs {flipped:.15e}");
-    assert_eq!(
-        beta_half_unit_deviance_from_shape_differences(y, eta_s, eta_s, phi).expect("regime"),
-        0.0
-    );
-    // Resolution at φ = 1e6: the second difference over h reproduces the
-    // analytic curvature φ·μ(1−μ)·[ψ'(a)+ψ'(b)]·(μ(1−μ)φ) ≈ φμ(1−μ) to 1e-6,
-    // while the direct difference of log-likelihoods is dominated by its own
-    // cancellation noise there.
-    let h = 1.0e-6;
-    let curvature_of = |f: &dyn Fn(f64) -> f64| (f(eta + h) - 2.0 * f(eta) + f(eta - h)) / (h * h);
-    let stable_fn = |e: f64| beta_half_unit_deviance_from_shape_differences(y, e, eta_s, phi).expect("regime");
-    let direct_fn = |e: f64| {
-        beta_fitted_loglikelihood_unit_from_eta(y, eta_s, phi).expect("sat")
-            - beta_fitted_loglikelihood_unit_from_eta(y, e, phi).expect("fit")
-    };
-    let (mu, one_minus_mu) = {
-        let m = 1.0 / (1.0 + (-eta).exp());
-        (m, 1.0 - m)
-    };
-    // d²(½d)/dη² = c(1−2μ)·[ψ(a) − ψ(b) − logit y] + c²·[ψ'(a) + ψ'(b)], c = φμ(1−μ):
-    // the same two terms the near-saturation branch of the deviance carries.
-    let c = phi * mu * one_minus_mu;
-    let bracket = gam_math::special::digamma(mu * phi) - gam_math::special::digamma(one_minus_mu * phi)
-        - logit(y);
-    let analytic = c * (1.0 - 2.0 * mu) * bracket
-        + c * c
-            * (gam_math::special::trigamma(mu * phi)
-                + gam_math::special::trigamma(one_minus_mu * phi));
-    let stable_curv = curvature_of(&stable_fn);
-    let direct_curv = curvature_of(&direct_fn);
+    let saddle = array![[1.0, 0.0], [0.0, -1.0]];
+    assert!(unconstrained_newton_direction(&saddle, &array![1.0, 1.0]).is_none());
+    let held = active_face_newton_direction(&saddle, &array![1.0, 1.0], &array![[0.0, 1.0]])
+        .expect("held at its second coordinate, the saddle is a valley");
+    assert!((held[0] + 1.0).abs() < 1e-14 && held[1].abs() < 1e-14, "{held}");
+}
+
+/// However the loop ends, its last state is judged once by the exact decrement (#2316): at the cap
+/// of iterations, after a rejected trial, and with the model's own decrement where it has one.
+/// Nothing else makes a slope a minimum: twenty steps down a straight line that each gain less than
+/// the tolerance used to pass as a stall at one (#2902).
+#[test]
+fn a_solve_that_runs_out_is_judged_by_its_last_state() {
+    for rise in [-1.25e-9, 1.0] {
+        let mut model = Objective::new(|_| incline(0.5, 5e-5));
+        (model.rise, model.decrement_sq) = (rise, Some(0.0));
+        assert_eq!(model.solve(array![0.0], 1, 1, None).status, PirlsStatus::Converged);
+        assert_eq!(model.decrements_asked, 1);
+    }
+    // `g² = 1e-10` is inside twice the rounding band of an objective of `5e5`.
+    let mut model = Objective::new(|_| incline(5e5, 1e-5));
+    model.rise = 1.0;
+    assert_eq!(model.solve(array![0.0], 1, 1, None).status, PirlsStatus::Converged);
+
+    let slope = -5e-5;
+    let mut line = Objective::new(|beta: &Array1<f64>| Point {
+        scale: 1.0,
+        ..incline(0.5 + slope * beta[0], slope)
+    });
+    let end = line.solve(array![0.0], 25, 4, Some(-100.0));
     assert!(
-        ((stable_curv - analytic) / analytic).abs() <= 1e-6,
-        "difference form: second difference {stable_curv:.9e} vs analytic {analytic:.9e}"
-    );
-    assert!(
-        ((direct_curv - analytic) / analytic).abs() > 1e-5,
-        "positive control: the direct form should be noise-dominated at this φ, got {direct_curv:.9e} vs {analytic:.9e}"
+        !matches!(end.status, PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum),
+        "a line has no minimum, got {:?} after {} steps",
+        end.status,
+        end.iterations
     );
 }
 
-/// Beta-logit Fisher working rows in both logit tails (#4527).
-#[cfg(test)]
-mod beta_logit_fisher_row_tail_tests {
-    use super::super::exact_beta_logit_row;
+/// At a bound that holds the point the slope is a multiplier, and the solve is done.
+#[test]
+fn a_solve_converges_where_a_constraint_holds_it() {
+    let mut model = Objective::new(|beta: &Array1<f64>| incline(beta[0], 1.0));
+    let end = model.solve(array![0.0], 3, 3, Some(0.0));
+    assert_eq!(end.status, PirlsStatus::Converged);
+    assert!(end.lastgradient_norm <= 1e-12, "{}", end.lastgradient_norm);
+    let kkt = end.constraint_kkt.expect("a constrained solve reports its conditions");
+    let defect = kkt.primal_feasibility.max(kkt.dual_feasibility);
+    let defect = defect.max(kkt.complementarity).max(kkt.stationarity);
+    assert!(defect <= 1e-12, "{kkt:?}");
+}
 
-    fn relative_error(value: f64, reference: f64) -> f64 {
-        ((value - reference) / reference).abs()
-    }
-
-    /// Fisher `W`, `z`, `c = dW/dη` and `d = d²W/dη²` of one row
-    /// (`ω = 1`, `φ = 4`, `y = 1/3` as an f64). The references are the
-    /// closed forms evaluated in 60-digit arithmetic and rounded to 17
-    /// significant digits.
-    ///
-    /// The shifted-polygamma forms are well conditioned at every point here.
-    /// Their float64 evaluation stays within 1.6e-15 of the reference, so
-    /// 1e-12 leaves room for the polygamma implementation's own error and
-    /// still refuses main's unshifted forms. Those forms cancel O(1) poles:
-    /// they miss by 9.5e-10 at η = 8, by 7.3e-4 at η = 15 and by a factor
-    /// 1e10 at η = 30, where the rounded `1 − μ` compounds the cancellation.
-    #[test]
-    fn beta_logit_fisher_curvature_matches_reference_in_both_tails() {
-        let phi = 4.0;
-        let y = 1.0 / 3.0;
-        // (η, W, z, c, d)
-        let references = [
-            (-30.0, 9.9999999999981285e-1, -28.99999999999948, -1.871524593762105e-13, -1.8715245937561751e-13),
-            (-15.0, 9.9999938819852749e-1, -13.999998298961095, -6.1179830402406552e-7, -6.1179196706819654e-7),
-            (-8.0, 9.9933287479558206e-1, -6.9981415182408401, -6.6333553141763312e-4, -6.5577689451943296e-4),
-            (0.3, 1.2765364075355014, -0.52855793718461334, -0.087181825644534897, -0.26828185644214066),
-            (8.0, 9.9933287479558206e-1, 6.996281324888551, 6.6333553141763312e-4, -6.5577689451943296e-4),
-            (15.0, 9.9999938819852749e-1, 13.999996602678447, 6.1179830402406552e-7, -6.1179196706819654e-7),
-            (30.0, 9.9999999999981285e-1, 28.999999999998961, 1.871524593762105e-13, -1.8715245937561751e-13),
-        ];
-        for (eta, weight, z, c, d) in references {
-            let row = exact_beta_logit_row(0, eta, y, 1.0, phi)
-                .unwrap_or_else(|error| panic!("beta-logit row at eta={eta} refused: {error:?}"));
-            for (label, value, reference) in
-                [("W", row.weight, weight), ("z", row.z, z), ("c", row.c, c), ("d", row.d, d)]
-            {
-                let error = relative_error(value, reference);
-                assert!(
-                    error <= 1e-12,
-                    "eta={eta}: {label} = {value:e} vs reference {reference:e} (relative error {error:e})"
-                );
-            }
+/// The Newton system is the model's own curvature at every iterate, also where that is indefinite
+/// (#3962), and the curvature handed on is exact at the minimum. A saddle where symmetry leaves no
+/// slope is left along its negative curvature (#3318).
+#[test]
+fn every_start_reaches_a_minimum_on_the_models_own_curvature() {
+    // `β⁴/4 − β²/2 − β + 3`: concave on `|β| < 1/√3`. Its one stationary point is the plastic
+    // number.
+    let quartic = |beta: &Array1<f64>| {
+        let b = beta[0];
+        Point {
+            value: b.powi(4) / 4.0 - b * b / 2.0 - b + 3.0,
+            magnitude: b.powi(4) / 4.0 + b * b / 2.0 + b.abs() + 3.0,
+            slope: array![b.powi(3) - b - 1.0],
+            curvature: array![[3.0 * b * b - 1.0]],
+            scale: b.abs().powi(3) + b.abs() + 1.0,
         }
-    }
-
-    /// The Beta model is symmetric under `y ↔ 1 − y`, `η ↔ −η`: `W` and `d` are
-    /// even and `z` and `c` are odd. The responses are dyadic, so `1 − y` is exact.
-    /// Past η ≈ 36.7 the rounded mean is exactly 1.0, so the upper row can
-    /// only exist by forming its second shape from the exact logit complement.
-    /// The mirrored rows run the same float operations except the order of the
-    /// jet's `q″` polynomial, so they agree to a few ulps. 1e-13 is a bound on
-    /// that, not a tolerance on an approximation.
-    #[test]
-    fn beta_logit_fisher_row_is_mirror_symmetric_past_the_rounded_mean() {
-        let phi = 4.0;
-        let tail_response = 2.0_f64.powi(-40);
-        for eta in [20.0, 30.0, 40.0, 60.0] {
-            let upper = exact_beta_logit_row(0, eta, 1.0 - tail_response, 1.0, phi)
-                .unwrap_or_else(|error| panic!("upper-tail row at eta={eta} refused: {error:?}"));
-            let lower = exact_beta_logit_row(0, -eta, tail_response, 1.0, phi)
-                .unwrap_or_else(|error| panic!("lower-tail row at eta={} refused: {error:?}", -eta));
-            for (label, up, mirrored) in [
-                ("W", upper.weight, lower.weight),
-                ("z", upper.z, -lower.z),
-                ("c", upper.c, -lower.c),
-                ("d", upper.d, lower.d),
-            ] {
-                let error = relative_error(up, mirrored);
-                assert!(
-                    error <= 1e-13,
-                    "eta=±{eta}: {label} upper {up:e} vs mirrored lower {mirrored:e} (relative error {error:e})"
-                );
-            }
+    };
+    // `1 + a²/2 − b²/2 + b⁴/4`: a saddle at the origin and minima at `b = ±1`. No Newton step
+    // leaves the line `b = 0`.
+    let saddle = |beta: &Array1<f64>| {
+        let (a, b) = (beta[0], beta[1]);
+        let value = 1.0 + 0.5 * a * a - 0.5 * b * b + 0.25 * b.powi(4);
+        Point {
+            value,
+            magnitude: value,
+            slope: array![a, b.powi(3) - b],
+            curvature: array![[1.0, 0.0], [0.0, 3.0 * b * b - 1.0]],
+            scale: 1.0,
         }
-        // At η = 40 the 60-digit reference is W = 1 − 8.5e-18, z = 39 + 4.4e-16,
-        // c = 8.4967085105831768e-18 and d = −8.4967085105831755e-18.
-        let upper = exact_beta_logit_row(0, 40.0, 1.0 - tail_response, 1.0, phi)
-            .expect("upper-tail row at eta=40");
-        assert!(relative_error(upper.c, 8.4967085105831768e-18) <= 1e-12, "c = {:e}", upper.c);
-        assert!(relative_error(upper.d, -8.4967085105831755e-18) <= 1e-12, "d = {:e}", upper.d);
+    };
+    let plastic = 1.324_717_957_244_746;
+    let cases: [(&dyn Fn(&Array1<f64>) -> Point, Array1<f64>, Array1<f64>); 5] = [
+        (&quartic, array![0.0], array![plastic]),
+        (&quartic, array![-0.5], array![plastic]),
+        (&quartic, array![3.0], array![plastic]),
+        (&saddle, array![1.0, 0.0], array![0.0, 1.0]),
+        (&saddle, array![0.5, -1.5], array![0.0, -1.0]),
+    ];
+    for (objective, start, minimum) in cases {
+        let mut model = Objective::new(objective);
+        model.kind = HessianCurvatureKind::Observed;
+        let end = model.solve(start.clone(), 200, 60, None);
+        let label = format!("from {start}");
+        assert_eq!(end.status, PirlsStatus::Converged, "{label}");
+        let at = end.beta.as_ref();
+        let gap = at - &minimum;
+        assert!(gap.iter().all(|gap| gap.abs() < 1e-7), "{label}: {at} is no minimum");
+        assert!(
+            model.kinds_asked.iter().all(|kind| *kind == HessianCurvatureKind::Observed),
+            "{label}: {:?}",
+            model.kinds_asked
+        );
+        assert!(
+            matches!(end.exported_laplace_curvature, ExportedLaplaceCurvature::ObservedExact),
+            "{label}: {:?}",
+            end.exported_laplace_curvature
+        );
     }
+}
 
-    /// The Beta precision refresh reads the same exact logit pair as the row.
-    /// Main formed the moment statistic from the rounded mean and refused
-    /// every row past η ≈ 36.7, where `μ` rounds to 1 although `1 − μ` is a
-    /// normal number. The mirrored sample (η → −η, y → 1 − y) must give the
-    /// same precision. The reference is the moment estimator in 60-digit
-    /// arithmetic on these f64 inputs.
-    #[test]
-    fn beta_precision_moment_estimate_accepts_rows_past_the_rounded_mean() {
-        use super::super::estimate_beta_phi_from_eta;
-        use ndarray::array;
-        let weights = array![1.0, 1.0, 1.0, 1.0];
-        let eta = array![-2.0, 0.5, 38.0, 45.0];
-        let y = array![0.25, 0.625, 1.0 - 2f64.powi(-53), 1.0 - 2f64.powi(-50)];
-        let mirrored_eta = eta.mapv(|e: f64| -e);
-        let mirrored_y = y.mapv(|v: f64| 1.0 - v);
-        let phi = estimate_beta_phi_from_eta(y.view(), &eta, weights.view())
-            .expect("the upper-tail sample has a finite moment precision");
-        let mirrored = estimate_beta_phi_from_eta(mirrored_y.view(), &mirrored_eta, weights.view())
-            .expect("the lower-tail sample has a finite moment precision");
-        let reference = 23.544459333498157;
-        assert!(relative_error(phi, reference) <= 1e-13, "phi = {phi:e}");
-        assert!(relative_error(mirrored, reference) <= 1e-13, "mirrored phi = {mirrored:e}");
-    }
+/// One logistic row eight units below its mean curves so little that the Newton step overshoots by
+/// `1500`. A rejected trial shows how far to go, and the damping jumps there: four trials, where
+/// doubling the factor alone takes twelve.
+#[test]
+fn a_rejected_step_shows_the_damping_it_needs() {
+    let mut model = Objective::new(|beta: &Array1<f64>| {
+        let b = beta[0];
+        let mean = 1.0 / (1.0 + (-b).exp());
+        let value = (-b.abs()).exp().ln_1p() + b.max(0.0) - 0.5 * b;
+        Point {
+            value,
+            magnitude: value.abs(),
+            slope: array![mean - 0.5],
+            curvature: array![[mean * (1.0 - mean)]],
+            scale: 1.0,
+        }
+    });
+    let end = model.solve(array![-8.0], 1, 30, None);
+    assert!((2..=5).contains(&end.last_step_halving), "{} trials", end.last_step_halving);
 }

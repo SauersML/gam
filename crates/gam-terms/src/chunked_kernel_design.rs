@@ -297,10 +297,6 @@ impl<K: SpatialKernelEvaluator> DenseDesignOperator for ChunkedKernelDesignOpera
         self.write_rows(rows, out);
         Ok(())
     }
-
-    fn to_dense(&self) -> Array2<f64> {
-        self.row_chunk_combined(0..self.nrows())
-    }
 }
 
 #[cfg(test)]

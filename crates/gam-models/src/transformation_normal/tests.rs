@@ -1323,15 +1323,6 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
         &present(workspace.second_directional_derivative(&u, &v)),
         hessian_uv,
     );
-    let present = |result: Result<Option<Array1<f64>>, String>| {
-        result.expect("workspace vector").expect("workspace vector present")
-    };
-    assert_vector("H v", &present(workspace.hessian_matvec(&v)), &hessian.dot(&v));
-    assert_vector(
-        "diag H",
-        &present(workspace.hessian_diagonal()),
-        &hessian.diag().to_owned(),
-    );
 
     // The outer engine's projected traces, `tr(Fᵀ M F)`.
     let columns = |vectors: &[&Array1<f64>]| {
@@ -1342,12 +1333,15 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
     let trace = |matrix: &Array2<f64>| (&factor * &matrix.dot(&factor)).sum();
     assert_vector(
         "tr F'(dH[u] + d2H[u,v]) F",
-        &present(workspace.projected_second_correction_traces(
-            &factor,
-            &columns(&[&u]),
-            &columns(&[&u, &v]),
-            &[(0, 1)],
-        )),
+        &workspace
+            .projected_second_correction_traces(
+                &factor,
+                &columns(&[&u]),
+                &columns(&[&u, &v]),
+                &[(0, 1)],
+            )
+            .expect("workspace traces")
+            .expect("workspace traces present"),
         &array![trace(hessian_u) + trace(hessian_uv)],
     );
 

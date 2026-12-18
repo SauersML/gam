@@ -38,7 +38,7 @@ pub use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use gam_problem::saved_model::{
     SavedModelError, read_saved_model_bytes, saved_model_text, write_saved_model,
 };
@@ -131,15 +131,7 @@ pub struct SavedResidualCascade {
     pub state: gam_solve::residual_cascade::ResidualCascadeState,
 }
 
-/// Typed error surface for `src/inference/model.rs` saved-model code.
-///
-/// Every variant carries a free-form `reason: String` payload; `Display`
-/// emits exactly that payload, so converting a `FittedModelError` into
-/// `String` (via the `From` impl below) is byte-equivalent to the pre-
-/// refactor `Err(format!(...))` / `Err("...".to_string())` strings that
-/// the same call sites produced. This lets external callers keep using
-/// `?` against `Result<_, String>` without source changes — the typed
-/// enum is purely an in-module discipline gain.
+/// Why a saved model is refused. `Display` gives the `reason` alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FittedModelError {
     /// Saved payload structure / shape / version disagrees with what the
@@ -173,6 +165,22 @@ gam_linalg::impl_reason_error_boilerplate! {
 }
 
 impl FittedModelError {
+    fn mismatch(reason: impl Into<String>) -> Self {
+        Self::SchemaMismatch { reason: reason.into() }
+    }
+
+    fn corrupt(reason: impl Into<String>) -> Self {
+        Self::PayloadCorrupt { reason: reason.into() }
+    }
+
+    fn missing(reason: impl Into<String>) -> Self {
+        Self::MissingField { reason: reason.into() }
+    }
+
+    fn incompatible(reason: impl Into<String>) -> Self {
+        Self::IncompatibleConfig { reason: reason.into() }
+    }
+
     /// Who has to act on a saved model this binary refuses: the one category
     /// every front end classifies it by. Each variant refuses the saved
     /// payload's own contents (its schema, bytes, fields, options or values),
@@ -1063,69 +1071,49 @@ fn is_dispersion_location_scale_response(response: &ResponseFamily) -> bool {
     )
 }
 
+/// Refuses a saved covariance that is not over the `expected` coefficients of its fit.
+fn require_covariance_over(
+    fit: &UnifiedFitResult,
+    expected: usize,
+    model: &str,
+) -> Result<(), FittedModelError> {
+    for (kind, covariance) in [
+        ("conditional", fit.beta_covariance()),
+        ("corrected", fit.beta_covariance_corrected()),
+    ] {
+        if let Some(covariance) = covariance
+            && covariance.dim() != (expected, expected)
+        {
+            return Err(FittedModelError::mismatch(format!(
+                "{model} saved {kind} covariance shape mismatch: got {}x{}, expected \
+                 {expected}x{expected}",
+                covariance.nrows(),
+                covariance.ncols(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_location_scale_saved_fit(
     fit: &UnifiedFitResult,
     model_class: PredictModelClass,
     link_wiggle: Option<&SavedLinkWiggleRuntime>,
 ) -> Result<(), FittedModelError> {
+    let missing = |block: &str| {
+        FittedModelError::missing(format!("{model_class:?} saved fit is missing its {block} block"))
+    };
+    // The binomial threshold-scale model predicts from the threshold block, the Gaussian and the
+    // dispersion (#913) models predict the mean from the location block.
     let primary = match model_class {
-        // Gaussian and dispersion (#913) location-scale both predict the mean
-        // through the Location block; the binomial threshold-scale class reads
-        // the Threshold block instead.
-        PredictModelClass::GaussianLocationScale | PredictModelClass::DispersionLocationScale => {
-            gaussian_location_scale_mean_beta(fit)
+        PredictModelClass::BinomialLocationScale => {
+            binomial_location_scale_threshold_beta(fit).ok_or_else(|| missing("threshold"))
         }
-        PredictModelClass::BinomialLocationScale => binomial_location_scale_threshold_beta(fit),
-        _ => None,
-    }
-    .ok_or_else(|| FittedModelError::MissingField {
-        reason: match model_class {
-            PredictModelClass::GaussianLocationScale => {
-                "gaussian-location-scale saved fit is missing mean/location block".to_string()
-            }
-            PredictModelClass::DispersionLocationScale => {
-                "dispersion-location-scale saved fit is missing mean/location block".to_string()
-            }
-            PredictModelClass::BinomialLocationScale => {
-                "binomial-location-scale saved fit is missing threshold/location block".to_string()
-            }
-            _ => "location-scale saved fit is missing primary block".to_string(),
-        },
-    })?;
-
-    let scale = location_scale_noise_beta(fit).ok_or_else(|| FittedModelError::MissingField {
-        reason: "location-scale saved fit is missing scale block".to_string(),
-    })?;
-    let expected =
-        primary.len() + scale.len() + link_wiggle.map_or(0, |runtime| runtime.beta.len());
-
-    if let Some(cov) = fit.beta_covariance()
-        && (cov.nrows() != expected || cov.ncols() != expected)
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale saved conditional covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
-    }
-    if let Some(cov) = fit.beta_covariance_corrected()
-        && (cov.nrows() != expected || cov.ncols() != expected)
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale saved corrected covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
-    }
-    Ok(())
+        _ => gaussian_location_scale_mean_beta(fit).ok_or_else(|| missing("location")),
+    }?;
+    let scale = location_scale_noise_beta(fit).ok_or_else(|| missing("scale"))?;
+    let wiggle = link_wiggle.map_or(0, |runtime| runtime.beta.len());
+    require_covariance_over(fit, primary.len() + scale.len() + wiggle, "location-scale")
 }
 
 /// The saved σ floor of a Gaussian location-scale model, in standardized response
@@ -1173,49 +1161,43 @@ pub fn gaussian_location_scale_saved_response_scale(
     }
 }
 
-fn survival_saved_block_width(
-    fit: &UnifiedFitResult,
-    role: BlockRole,
+/// Refuses a follow-up margin that is no B-spline basis, or a block of `coefficients` that is no
+/// whole number of its functions: the block's design is `X ⊗ᵣ B(log t)`, so no covariate design
+/// could replay it, and a predictor would reshape the coefficients to a wrong one (#2765, #2767).
+fn validate_time_margin(
+    basis: &SurvivalCovariateTimeBasis,
+    coefficients: usize,
     label: &str,
-) -> Result<usize, FittedModelError> {
-    fit.block_by_role(role)
-        .map(|block| block.beta.len())
-        .ok_or_else(|| FittedModelError::MissingField {
-            reason: format!("location-scale survival saved fit is missing {label} block"),
-        })
+) -> Result<(), FittedModelError> {
+    let (knots, degree) = (&basis.knots, basis.degree);
+    if knots.len() < degree.saturating_add(2) {
+        return Err(FittedModelError::mismatch(format!(
+            "saved {label} time margin has {} knots, too few for degree {degree}",
+            knots.len()
+        )));
+    }
+    if knots.iter().any(|value| !value.is_finite())
+        || knots.windows(2).any(|pair| pair[1] < pair[0])
+        || knots.first() == knots.last()
+    {
+        return Err(FittedModelError::mismatch(format!(
+            "saved {label} time-margin knots must be finite, nondecreasing, and span a nonzero \
+             interval"
+        )));
+    }
+    let width = knots.len() - degree - 1;
+    if coefficients % width != 0 {
+        return Err(FittedModelError::mismatch(format!(
+            "saved {label} width {coefficients} is not divisible by its saved time-margin width \
+             {width}"
+        )));
+    }
+    Ok(())
 }
 
-fn validate_survival_covariate_time_basis(
-    basis: &SurvivalCovariateTimeBasis,
-    label: &str,
-) -> Result<usize, FittedModelError> {
-    let minimum_knots =
-        basis
-            .degree
-            .checked_add(2)
-            .ok_or_else(|| FittedModelError::SchemaMismatch {
-                reason: format!("saved {label} degree overflows"),
-            })?;
-    if basis.knots.len() < minimum_knots {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "saved {label} knot vector has length {}, but degree {} requires at least {minimum_knots}",
-                basis.knots.len(),
-                basis.degree
-            ),
-        });
-    }
-    if basis.knots.iter().any(|value| !value.is_finite())
-        || basis.knots.windows(2).any(|pair| pair[1] < pair[0])
-        || basis.knots.first() == basis.knots.last()
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "saved {label} knots must be finite, nondecreasing, and span a nonzero interval"
-            ),
-        });
-    }
-    Ok(basis.knots.len() - basis.degree - 1)
+/// Whether `block` ends in the coefficients `tail`.
+fn ends_in(block: &Array1<f64>, tail: &[f64]) -> bool {
+    block.len() >= tail.len() && block.iter().skip(block.len() - tail.len()).eq(tail)
 }
 
 fn validate_survival_location_scale_saved_fit(
@@ -1235,29 +1217,22 @@ fn validate_survival_location_scale_saved_fit(
             reason: "location-scale survival model is missing canonical fit_result payload"
                 .to_string(),
         })?;
-    let p_time = survival_saved_block_width(fit, BlockRole::Time, "time")?;
-    let p_threshold = survival_saved_block_width(fit, BlockRole::Threshold, "threshold")?;
-    let p_log_sigma = survival_saved_block_width(fit, BlockRole::Scale, "log-sigma")?;
-    if let Some(basis) = structure.threshold_time_basis.as_ref() {
-        let width =
-            validate_survival_covariate_time_basis(basis, "location-scale survival threshold time basis")?;
-        if p_threshold % width != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "location-scale survival threshold width {p_threshold} is not divisible by its saved time-basis width {width}"
-                ),
-            });
-        }
-    }
-    if let Some(basis) = structure.log_sigma_time_basis.as_ref() {
-        let width =
-            validate_survival_covariate_time_basis(basis, "location-scale survival log-sigma time basis")?;
-        if p_log_sigma % width != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "location-scale survival log-sigma width {p_log_sigma} is not divisible by its saved time-basis width {width}"
-                ),
-            });
+    let block = |role: BlockRole, name: &str| {
+        fit.block_by_role(role).map(|block| &block.beta).ok_or_else(|| {
+            FittedModelError::missing(format!(
+                "location-scale survival saved fit is missing {name} block"
+            ))
+        })
+    };
+    let time = block(BlockRole::Time, "time")?;
+    let threshold = block(BlockRole::Threshold, "threshold")?;
+    let log_sigma = block(BlockRole::Scale, "log-sigma")?;
+    for (basis, block, label) in [
+        (&structure.threshold_time_basis, threshold, "location-scale survival threshold"),
+        (&structure.log_sigma_time_basis, log_sigma, "location-scale survival log-sigma"),
+    ] {
+        if let Some(basis) = basis {
+            validate_time_margin(basis, block.len(), label)?;
         }
     }
     let p_wiggle = match link_wiggle {
@@ -1275,8 +1250,6 @@ fn validate_survival_location_scale_saved_fit(
             0
         }
     };
-    let expected = p_time + p_threshold + p_log_sigma + p_wiggle;
-
     match structure.time_parameterization {
         SurvivalLocationScaleTimeParameterization::MonotoneWarp => {}
         SurvivalLocationScaleTimeParameterization::ReducedParametricAft => {
@@ -1289,320 +1262,164 @@ fn validate_survival_location_scale_saved_fit(
                         .to_string(),
                 });
             }
-            let time = fit
-                .block_by_role(BlockRole::Time)
-                .expect("time block was validated above");
-            if time.beta.iter().any(|value| *value != 0.0) {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "reduced parametric-AFT location-scale survival time block must be the exact zero affine lift"
-                        .to_string(),
-                });
+            if time.iter().any(|value| *value != 0.0) {
+                return Err(FittedModelError::mismatch(
+                    "reduced parametric-AFT location-scale survival time block must be the exact \
+                     zero affine lift",
+                ));
             }
         }
     }
-    if let Some(timewiggle_beta) = payload.beta_baseline_timewiggle.as_ref() {
-        let time = fit
-            .block_by_role(BlockRole::Time)
-            .expect("time block was validated above");
-        if timewiggle_beta.len() > time.beta.len()
-            || time
-                .beta
-                .slice(ndarray::s![time.beta.len() - timewiggle_beta.len()..])
-                .to_vec()
-                != *timewiggle_beta
-        {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "location-scale survival baseline-timewiggle coefficients must equal the protected tail of the time block"
-                    .to_string(),
-            });
-        }
-    }
-
-    if let Some(cov) = fit.beta_covariance()
-        && (cov.nrows() != expected || cov.ncols() != expected)
+    if let Some(timewiggle) = payload.beta_baseline_timewiggle.as_ref()
+        && !ends_in(time, timewiggle)
     {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale survival saved conditional covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
+        return Err(FittedModelError::mismatch(
+            "location-scale survival baseline-timewiggle coefficients must equal the protected \
+             tail of the time block",
+        ));
     }
-    if let Some(cov) = fit.beta_covariance_corrected()
-        && (cov.nrows() != expected || cov.ncols() != expected)
-    {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "location-scale survival saved corrected covariance shape mismatch: got {}x{}, expected {}x{}",
-                cov.nrows(),
-                cov.ncols(),
-                expected,
-                expected
-            ),
-        });
-    }
-    Ok(())
+    let expected = time.len() + threshold.len() + log_sigma.len() + p_wiggle;
+    require_covariance_over(fit, expected, "location-scale survival")
 }
 
-fn validate_marginal_slope_saved_fit(
+/// Refuses a marginal-slope fit whose blocks are not those of `base` and then one for its residual
+/// repair (#2924) and for each deviation runtime, with the coefficients their saved geometry names.
+fn validate_marginal_slope_blocks(
     fit: &UnifiedFitResult,
+    family: &str,
+    base: &[&str],
     residual_repair: Option<&crate::bms::ResidualRepairGeometry>,
     score_warp: Option<&DeviationRuntime>,
     link_deviation: Option<&DeviationRuntime>,
-    fit_label: &str,
 ) -> Result<(), FittedModelError> {
-    validate_marginal_slope_saved_fit_impl(
-        fit,
-        residual_repair.map(crate::bms::ResidualRepairGeometry::width),
-        score_warp,
-        link_deviation,
-        fit_label,
-        "bernoulli",
-        2,
-        "marginal, slope",
-    )
-}
-
-fn validate_survival_marginal_slope_saved_fit(
-    payload: &FittedModelPayload,
-    fit: &UnifiedFitResult,
-    fit_label: &str,
-) -> Result<(), FittedModelError> {
-    validate_marginal_slope_saved_fit_impl(
-        fit,
-        None,
-        payload.score_warp_runtime.as_ref(),
-        payload.link_deviation_runtime.as_ref(),
-        fit_label,
-        "survival",
-        3,
-        "time, marginal, slope",
-    )
-    .and_then(|()| validate_survival_marginal_slope_replay_state(payload, fit, fit_label))
-}
-
-/// Shared block-count + coefficient-dimension validation for the bernoulli
-/// and survival marginal-slope saved-fit gates. The only family-specific
-/// inputs are the family kind string ("bernoulli" / "survival"), the base
-/// block count (2 for bernoulli, 3 for survival — the survival path has an
-/// extra time block), and the base-block role list rendered in the error
-/// message ("marginal, slope" / "time, marginal, slope"). The score-warp
-/// / link-deviation tail follows the same shape in both families.
-fn validate_marginal_slope_saved_fit_impl(
-    fit: &UnifiedFitResult,
-    residual_width: Option<usize>,
-    score_warp: Option<&DeviationRuntime>,
-    link_deviation: Option<&DeviationRuntime>,
-    fit_label: &str,
-    family_kind: &str,
-    base_block_count: usize,
-    base_block_role_list: &str,
-) -> Result<(), FittedModelError> {
-    let expected_blocks = base_block_count
-        + usize::from(residual_width.is_some())
-        + usize::from(score_warp.is_some())
-        + usize::from(link_deviation.is_some());
-    if fit.blocks.len() != expected_blocks {
-        let residual_suffix = if residual_width.is_some() {
-            ", residual-repair"
-        } else {
-            ""
-        };
-        let score_warp_suffix = if score_warp.is_some() {
-            ", score-warp"
-        } else {
-            ""
-        };
-        let link_deviation_suffix = if link_deviation.is_some() {
-            ", link-deviation"
-        } else {
-            ""
-        };
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "{family_kind} marginal-slope saved {fit_label} requires {expected_blocks} blocks [{base_block_role_list}{residual_suffix}{score_warp_suffix}{link_deviation_suffix}], got {}",
-                fit.blocks.len(),
-            ),
-        });
+    let extra: Vec<(&str, usize)> = [
+        ("residual-repair", residual_repair.map(crate::bms::ResidualRepairGeometry::width)),
+        ("score-warp", score_warp.map(DeviationRuntime::basis_dim)),
+        ("link-deviation", link_deviation.map(DeviationRuntime::basis_dim)),
+    ]
+    .into_iter()
+    .filter_map(|(name, width)| Some((name, width?)))
+    .collect();
+    if fit.blocks.len() != base.len() + extra.len() {
+        let names: Vec<&str> =
+            base.iter().copied().chain(extra.iter().map(|(name, _)| *name)).collect();
+        return Err(FittedModelError::mismatch(format!(
+            "{family} marginal-slope saved fit requires the {} blocks [{}], got {}",
+            names.len(),
+            names.join(", "),
+            fit.blocks.len(),
+        )));
     }
-    // The residual repair block (gam#2924) sits directly after the base
-    // blocks; the flex tail follows it.
-    if let Some(width) = residual_width {
-        let beta = &fit.blocks[base_block_count].beta;
-        if width == 0 || beta.len() != width {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} residual repair block has {} coefficients but the saved geometry names {width} columns",
-                    beta.len(),
-                ),
-            });
-        }
-    }
-    let base_block_count = base_block_count + usize::from(residual_width.is_some());
-    if let Some(runtime) = score_warp {
-        let beta = &fit.blocks[base_block_count].beta;
-        if beta.len() != runtime.basis_dim() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} score-warp coefficient mismatch: beta has {} entries but runtime expects {}",
-                    beta.len(),
-                    runtime.basis_dim()
-                ),
-            });
-        }
-    }
-    if let Some(runtime) = link_deviation {
-        let idx = base_block_count + usize::from(score_warp.is_some());
-        let beta = &fit.blocks[idx].beta;
-        if beta.len() != runtime.basis_dim() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "{family_kind} marginal-slope saved {fit_label} link-deviation coefficient mismatch: beta has {} entries but runtime expects {}",
-                    beta.len(),
-                    runtime.basis_dim()
-                ),
-            });
+    for ((name, width), block) in extra.iter().zip(&fit.blocks[base.len()..]) {
+        if *width == 0 || block.beta.len() != *width {
+            return Err(FittedModelError::mismatch(format!(
+                "{family} marginal-slope saved {name} coefficient mismatch: beta has {} entries \
+                 but the saved geometry names {width}",
+                block.beta.len(),
+            )));
         }
     }
     Ok(())
 }
 
-fn validate_survival_marginal_slope_replay_state(
+/// The blocks of a survival marginal-slope fit, and the state its rows are replayed from.
+fn validate_survival_marginal_slope_saved_fit(
     payload: &FittedModelPayload,
     fit: &UnifiedFitResult,
-    fit_label: &str,
 ) -> Result<(), FittedModelError> {
+    validate_marginal_slope_blocks(
+        fit,
+        "survival",
+        &["time", "marginal", "slope"],
+        None,
+        payload.score_warp_runtime.as_ref(),
+        payload.link_deviation_runtime.as_ref(),
+    )?;
+    let missing = |what: &str| {
+        FittedModelError::missing(format!("survival marginal-slope saved fit is missing its {what}"))
+    };
+    let mismatch = |what: String| {
+        Err(FittedModelError::mismatch(format!("survival marginal-slope saved fit {what}")))
+    };
     let score_covariance = payload
         .survival_marginal_slope_score_covariance
         .as_ref()
-        .ok_or_else(|| FittedModelError::MissingField {
-            reason: format!(
-                "survival marginal-slope saved {fit_label} is missing its exact latent-score covariance"
-            ),
-        })?;
+        .ok_or_else(|| missing("exact latent-score covariance"))?;
     if let Some(law) = payload.survival_marginal_slope_joint_latent_law.as_ref() {
         // gam#2929: a K ≥ 2 per-score model anchored on the joint law of its
         // score vector names K score columns, K slope surfaces and a K×K pooled
         // covariance, and its law must be admissible on its own terms.
-        law.validate(&format!("survival marginal-slope saved {fit_label} joint latent law"))
-            .map_err(|reason| FittedModelError::SchemaMismatch { reason })?;
+        law.validate("survival marginal-slope saved fit joint latent law")
+            .map_err(FittedModelError::mismatch)?;
         let k = law.score_dim;
-        let names = payload.z_columns.len();
-        let surfaces = payload.resolved_slopespecs.len();
+        let (names, surfaces) = (payload.z_columns.len(), payload.resolved_slopespecs.len());
         if names != k || surfaces != k {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} joint latent law is K={k} but the \
-                     model names {names} score columns and {surfaces} slope surfaces"
-                ),
-            });
+            return mismatch(format!(
+                "joint latent law is K={k} but the model names {names} score columns and \
+                 {surfaces} slope surfaces"
+            ));
         }
         if score_covariance.len() != k
             || score_covariance
                 .iter()
                 .any(|row| row.len() != k || row.iter().any(|value| !value.is_finite()))
         {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} latent-score covariance must be a finite {k}x{k} matrix for its K={k} joint latent law"
-                ),
-            });
+            return mismatch(format!(
+                "latent-score covariance must be a finite {k}x{k} matrix for its K={k} joint \
+                 latent law"
+            ));
         }
         // gam#4331: the law holds each score's unit map; the scalar map the
         // single-score readers see is score 0's, so the two must be one map.
-        let first = payload.latent_z_normalization.as_ref().ok_or_else(|| {
-            FittedModelError::MissingField {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} is missing its latent-z normalization"
-                ),
-            }
-        })?;
+        let first = payload
+            .latent_z_normalization
+            .as_ref()
+            .ok_or_else(|| missing("latent-z normalization"))?;
         if first.mean != law.score_location[0] || first.sd != law.score_scale[0] {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} latent-z normalization \
-                     (mean {}, sd {}) is not its joint latent law's score-0 unit map \
-                     (location {}, scale {})",
-                    first.mean, first.sd, law.score_location[0], law.score_scale[0]
-                ),
-            });
+            return mismatch(format!(
+                "latent-z normalization (mean {}, sd {}) is not its joint latent law's score-0 \
+                 unit map (location {}, scale {})",
+                first.mean, first.sd, law.score_location[0], law.score_scale[0]
+            ));
         }
     } else if score_covariance.len() != 1
         || score_covariance[0].len() != 1
         || !score_covariance[0][0].is_finite()
         || score_covariance[0][0] < 0.0
     {
-        return Err(FittedModelError::SchemaMismatch {
-            reason: format!(
-                "survival marginal-slope saved {fit_label} scalar latent-score covariance must be a finite non-negative 1x1 matrix"
-            ),
-        });
+        return mismatch(
+            "scalar latent-score covariance must be a finite non-negative 1x1 matrix".to_string(),
+        );
     }
-    // gam#2765 / gam#2767: with a follow-up margin the slope block's design
-    // is `X_cov ⊗ᵣ B(log t)`, so its coefficient count is `p_cov · p_time` and
-    // must be divisible by the saved margin's width. A model whose block width
-    // is not a multiple of its own margin cannot be replayed under ANY covariate
-    // design, so this is a corrupt-payload check, not a compatibility one — and
-    // catching it here is what stops the predictor from silently reshaping a
-    // coefficient vector against the wrong factorization.
     if let Some(basis) = payload.slope_time_basis.as_ref() {
-        let width = validate_survival_covariate_time_basis(
-            basis,
-            &format!("survival marginal-slope {fit_label} slope time basis"),
-        )?;
-        let p_slope = fit.blocks[2].beta.len();
-        if width == 0 || p_slope % width != 0 {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} slope width {p_slope} is not divisible by its saved time-margin width {width}"
-                ),
-            });
-        }
+        validate_time_margin(basis, fit.blocks[2].beta.len(), "survival marginal-slope slope")?;
     }
-    let timewiggle_metadata = (
+    match (
         payload.baseline_timewiggle_knots.as_ref(),
         payload.baseline_timewiggle_degree,
         payload.beta_baseline_timewiggle.as_ref(),
-    );
-    match timewiggle_metadata {
-        (None, None, None) => {}
+    ) {
+        (None, None, None) => Ok(()),
         (Some(knots), Some(degree), Some(beta)) => {
             if beta.is_empty()
                 || knots.len() < degree.saturating_add(2)
                 || knots.iter().chain(beta).any(|value| !value.is_finite())
             {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "survival marginal-slope saved {fit_label} has invalid exact baseline-timewiggle authority"
-                    ),
-                });
+                return mismatch("has an invalid baseline-timewiggle".to_string());
             }
-            let time_beta = &fit.blocks[0].beta;
-            if time_beta.len() < beta.len()
-                || time_beta
-                    .slice(ndarray::s![time_beta.len() - beta.len()..])
-                    .to_vec()
-                    != *beta
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "survival marginal-slope saved {fit_label} baseline-timewiggle beta does not equal the protected tail of the fitted time block"
-                    ),
-                });
+            if !ends_in(&fit.blocks[0].beta, beta) {
+                return mismatch(
+                    "baseline-timewiggle beta does not equal the protected tail of the fitted \
+                     time block"
+                        .to_string(),
+                );
             }
+            Ok(())
         }
-        _ => {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: format!(
-                    "survival marginal-slope saved {fit_label} baseline-timewiggle knots, degree, and beta must be present together"
-                ),
-            });
-        }
+        _ => mismatch(
+            "baseline-timewiggle knots, degree, and beta must be present together".to_string(),
+        ),
     }
-    Ok(())
 }
 
 impl SavedLinkWiggleRuntime {
@@ -1871,326 +1688,132 @@ fn collect_per_level_curve_group_cols(
     }
 }
 
-/// Recursively collect the feature columns of a smooth basis whose out-of-hull
-/// evaluation is bounded, so they can be exempted from the predict-time axis
-/// clip (see [`FittedModel::training_smooth_extrapolation_axes`]). Wrapper bases
-/// (`by=`, factor-smooth, sum-to-zero) delegate to their inner smooth; `Sphere`
-/// and `Pca` are intentionally not collected.
-fn collect_smooth_extrapolation_axes(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashSet<usize>,
-) {
-    use gam_terms::smooth::SmoothBasisSpec;
-    let push = |col: usize, out: &mut std::collections::HashSet<usize>| {
-        if col < n_training_headers {
-            out.insert(col);
-        }
-    };
-    match basis {
-        // 1D B-spline: first-order linear extension off the boundary slope.
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => push(*feature_col, out),
-        // Tensor B-spline: each margin linear-extends independently. Periodic
-        // margins are additionally (and harmlessly) exempted via the periodic set.
-        SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
-            for &c in feature_cols {
-                push(c, out);
-            }
-        }
-        // Radial bases with a bounded out-of-hull contract: Duchon / thin-plate
-        // are linear outside the data span (natural-spline boundary conditions),
-        // Matérn reverts to its mean as the kernel decays.
-        SmoothBasisSpec::ThinPlate { feature_cols, .. }
-        | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::Duchon { feature_cols, .. } => {
-            for &c in feature_cols {
-                push(c, out);
-            }
-        }
-        // Factor-smooth: the continuous marginal axes are B-splines that
-        // linear-extend; the group column is categorical and is left to the
-        // random-effect / level-lookup machinery.
-        SmoothBasisSpec::FactorSmooth { spec } => push(spec.feature_col, out),
-        // Wrappers delegate to the inner smooth they modulate / replicate.
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            collect_smooth_extrapolation_axes(inner, n_training_headers, out)
-        }
-        // Sphere: latitude is clipped to manifold bounds, longitude is periodic —
-        // both handled elsewhere with non-plateau semantics. Pca: no extrapolation
-        // contract, stays clipped. ConstantCurvature: chart coordinates must stay
-        // inside the κ-stereographic chart (open ball for κ < 0), so clipping new
-        // data to the training range is the safe out-of-hull behavior.
-        SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Pca { .. } => {}
+/// The time columns and the event column of a `Surv(...)` response, `None` for any other response.
+fn survival_response_columns(response: &str) -> Result<Option<(Vec<String>, String)>, String> {
+    if let Some((entry, exit, event)) = parse_surv_response(response).map_err(|e| e.to_string())? {
+        return Ok(Some((entry.into_iter().chain([exit]).collect(), event)));
     }
+    let interval = parse_surv_interval_response(response).map_err(|e| e.to_string())?;
+    Ok(interval.map(|(left, right, event)| (vec![left, right], event)))
 }
 
-/// Collect training-column indices that feed a *numeric* `by=` multiplier of a
-/// varying-coefficient smooth (`s(x, by=z)`).
-///
-/// A numeric by-variable enters the model as a linear multiplier of the centred
-/// smooth basis, so the prediction is exactly affine in `z` for any fixed `x`:
-/// `pred(x, z) = intercept + z·f(x)`. The by-multiplier is therefore an
-/// *unbounded linear* extrapolant — exactly like a parametric `linear` axis
-/// (already exempt from the clip via `training_linear_axes`), not a
-/// bounded-basis axis. Clamping it to the training range `[min(z), max(z)]`
-/// before the design is built would make the varying-coefficient effect plateau
-/// outside the sampled range (slope 0 above the max) and silently replace the
-/// natural `z == 0` baseline with the `z == min` prediction — the prediction is
-/// no longer affine in `z`. Exempt it from the predict-time axis clip.
-///
-/// Factor `by=` columns are categorical group labels handled by the
-/// level-lookup / random-effect machinery and are deliberately *not* exempted
-/// here. Returned indices reference `self.training_headers`, matching the
-/// iteration in `axis_clip_to_training_ranges`.
-fn collect_by_variable_numeric_axes(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashSet<usize>,
-) {
-    use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
-    match basis {
-        SmoothBasisSpec::ByVariable { inner, by_col, by } => {
-            if matches!(by, ByVariableSpec::Numeric) && *by_col < n_training_headers {
-                out.insert(*by_col);
-            }
-            collect_by_variable_numeric_axes(inner, n_training_headers, out);
-        }
-        // Leaf bases: they carry no wrapped inner spec and no `by=` column, so
-        // there is neither an axis to exempt nor a recursion to continue.
-        // Enumerated rather than wildcarded so a new wrapper variant breaks
-        // this match instead of silently losing its `by=` axis.
-        SmoothBasisSpec::BSpline1D { .. }
-        | SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::Sphere { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. }
-        | SmoothBasisSpec::TensorBSpline { .. } => {}
-    }
+/// How a model reads its columns outside their training range.
+#[derive(Default)]
+struct Extrapolation {
+    /// Columns that are read as they are: the model itself says what happens beyond the data.
+    free: HashSet<usize>,
+    /// The latitudes of spheres, with the bounds of the sphere.
+    latitudes: HashMap<usize, (f64, f64)>,
 }
 
-/// Recursively collect the periodic feature columns of a smooth basis — sphere
-/// longitude, a periodic 1D B-spline axis, periodic tensor-B-spline margins —
-/// so they can be exempted from the predict-time axis clip (see
-/// [`FittedModel::training_periodic_axes`]). Wrapper bases (`by=`,
-/// sum-to-zero) delegate to the inner smooth they modulate / replicate: the
-/// wrapper changes how the inner design is gated or scaled, never the
-/// coordinate the inner basis is evaluated at, so a periodic axis stays
-/// periodic when wrapped. Returned indices reference the training headers.
-fn collect_periodic_axes(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashSet<usize>,
-) {
-    use gam_terms::basis::BSplineKnotSpec;
-    use gam_terms::smooth::SmoothBasisSpec;
-    match basis {
-        // Sphere terms: longitude (second feature col) is always periodic and
-        // exempt from clipping. Latitude is not periodic but is a
-        // closed-manifold coordinate, so it is clipped to the manifold's
-        // intrinsic bounds rather than the sampled range — see
-        // `collect_sphere_latitude_bounds`.
-        SmoothBasisSpec::Sphere { feature_cols, .. } => {
-            if let Some(&lon_col) = feature_cols.get(1)
-                && lon_col < n_training_headers
-            {
-                out.insert(lon_col);
+impl Extrapolation {
+    /// The columns of every surface that `specs` model.
+    fn of(specs: &[&TermCollectionSpec]) -> Self {
+        let mut out = Self::default();
+        for spec in specs {
+            // A linear effect is linear everywhere. A group is a label even where its column holds
+            // numbers: clamping would turn an unseen group into a seen one.
+            out.free.extend(spec.linear_terms.iter().flat_map(|term| &term.feature_cols));
+            for term in &spec.random_effect_terms {
+                out.free.extend(term.numeric_cols.iter().chain(&term.factor_cols));
+            }
+            for term in &spec.smooth_terms {
+                out.add_smooth(&term.basis);
             }
         }
-        // 1D periodic B-spline: the single feature column is periodic.
-        SmoothBasisSpec::BSpline1D { feature_col, spec } => {
-            if matches!(spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-                && *feature_col < n_training_headers
-            {
-                out.insert(*feature_col);
+        out
+    }
+
+    /// Every basis is named, so that a new one has to say here how it extrapolates.
+    fn add_smooth(&mut self, basis: &gam_terms::smooth::SmoothBasisSpec) {
+        use gam_terms::smooth::{ByVariableSpec, SmoothBasisSpec};
+        match basis {
+            // A B-spline goes on along its boundary slope, or around its period.
+            SmoothBasisSpec::BSpline1D { feature_col, .. } => {
+                self.free.insert(*feature_col);
             }
-        }
-        // Tensor B-spline: each axis whose marginal knotspec is
-        // PeriodicUniform is periodic; mark those columns.
-        SmoothBasisSpec::TensorBSpline { feature_cols, spec } => {
-            for (i, marginal) in spec.marginalspecs.iter().enumerate() {
-                if matches!(marginal.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
-                    && let Some(&col) = feature_cols.get(i)
-                    && col < n_training_headers
-                {
-                    out.insert(col);
+            SmoothBasisSpec::FactorSmooth { spec } => {
+                self.free.insert(spec.feature_col);
+            }
+            // So does each margin of a tensor product. Duchon and thin-plate splines are linear
+            // outside their data, and a Matérn field returns to its mean.
+            SmoothBasisSpec::TensorBSpline { feature_cols, .. }
+            | SmoothBasisSpec::ThinPlate { feature_cols, .. }
+            | SmoothBasisSpec::Matern { feature_cols, .. }
+            | SmoothBasisSpec::Duchon { feature_cols, .. } => self.free.extend(feature_cols),
+            // Longitude is periodic. Latitude ends at the poles, which no sample reaches: clamped
+            // to the sampled range, a prediction at the pole would be that of a latitude beside
+            // it, which still varies with longitude.
+            SmoothBasisSpec::Sphere { feature_cols, spec } => {
+                if let [latitude, longitude] = feature_cols[..] {
+                    let pole = if spec.radians { std::f64::consts::FRAC_PI_2 } else { 90.0 };
+                    self.latitudes.insert(latitude, (-pole, pole));
+                    self.free.insert(longitude);
                 }
             }
-        }
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            collect_periodic_axes(inner, n_training_headers, out)
-        }
-        // Leaf bases with no wrap-around coordinate. Enumerated rather than
-        // wildcarded so a newly added periodic basis breaks this match instead
-        // of silently having its axis clipped.
-        SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => {}
-    }
-}
-
-/// Recursively collect the manifold-intrinsic clip bounds of every sphere
-/// latitude column in a smooth basis (see
-/// [`FittedModel::training_sphere_latitude_bounds`]), descending through
-/// `by=` / sum-to-zero wrappers exactly as [`collect_periodic_axes`] does.
-fn collect_sphere_latitude_bounds(
-    basis: &gam_terms::smooth::SmoothBasisSpec,
-    n_training_headers: usize,
-    out: &mut std::collections::HashMap<usize, (f64, f64)>,
-) {
-    use gam_terms::smooth::SmoothBasisSpec;
-    match basis {
-        SmoothBasisSpec::Sphere { feature_cols, spec } => {
-            if let Some(&lat_col) = feature_cols.first()
-                && lat_col < n_training_headers
-            {
-                let bound = if spec.radians {
-                    std::f64::consts::FRAC_PI_2
-                } else {
-                    90.0
-                };
-                out.insert(lat_col, (-bound, bound));
+            // The prediction is affine in a numeric multiplier. The levels of a factor are labels,
+            // which the level lookup reads.
+            SmoothBasisSpec::ByVariable { inner, by_col, by } => {
+                if matches!(by, ByVariableSpec::Numeric) {
+                    self.free.insert(*by_col);
+                }
+                self.add_smooth(inner);
             }
+            // The coordinates of a constant-curvature space must stay inside its chart, and
+            // principal components have no law outside their data.
+            SmoothBasisSpec::ConstantCurvature { .. } | SmoothBasisSpec::Pca { .. } => {}
         }
-        SmoothBasisSpec::ByVariable { inner, .. } => {
-            collect_sphere_latitude_bounds(inner, n_training_headers, out)
-        }
-        SmoothBasisSpec::BSpline1D { .. }
-        | SmoothBasisSpec::TensorBSpline { .. }
-        | SmoothBasisSpec::FactorSmooth { .. }
-        | SmoothBasisSpec::ThinPlate { .. }
-        | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::Duchon { .. }
-        | SmoothBasisSpec::Pca { .. } => {}
     }
 }
 
 impl FittedModel {
-    /// Axis-clip each continuous new-data column to the (min, max) range
-    /// observed in training. Categorical and binary columns are left
-    /// untouched so unseen levels surface rather than being silently remapped
-    /// onto seen ones. Returns `Some(clipped_copy)` only if at least one
-    /// value was actually clipped; otherwise `None` so callers can avoid
-    /// owning a redundant copy. Pre-2026-04-29 model JSONs that lack the
-    /// `training_feature_ranges` field deserialize to `None` and pass through
-    /// unchanged.
+    /// `data` with its continuous columns clamped to their training ranges, `None` if that changes
+    /// no value.
+    ///
+    /// A clamped column gives a plateau at its boundary value, with the standard error of the
+    /// boundary. This is meant for a basis without a law outside its data only: the columns of
+    /// every other term are read as they are (`Extrapolation`), so that a prediction here is the
+    /// one of the term's own design. Categorical and binary columns stay as they are too, so that
+    /// an unseen level is seen as one.
     pub fn axis_clip_to_training_ranges(
         &self,
         data: ndarray::ArrayView2<'_, f64>,
-        col_map: &std::collections::HashMap<String, usize>,
-    ) -> Option<ndarray::Array2<f64>> {
+        col_map: &HashMap<String, usize>,
+    ) -> Option<Array2<f64>> {
         let training_headers = self.training_headers.as_ref()?;
         let ranges = self.training_feature_ranges.as_ref()?;
         if training_headers.len() != ranges.len() {
             return None;
         }
-        let mut kind_by_header: std::collections::HashMap<&str, ColumnKindTag> =
-            std::collections::HashMap::new();
-        if let Some(schema) = self.data_schema.as_ref() {
-            for col in &schema.columns {
-                kind_by_header.insert(col.name.as_str(), col.kind);
-            }
-        }
-        // Periodic axes (sphere longitude, periodic-B-spline 1D, periodic
-        // tensor margins) must never be clipped to the training range:
-        // clamping a value just past the seam to the training extreme breaks
-        // the cyclic invariant f(x₀) = f(x₀ + period) at predict time and
-        // shows up as a visible seam in surface plots.
-        let periodic_axes = self.training_periodic_axes(training_headers);
-        // Parametric/linear-term axes must never be clipped either: a linear
-        // term's contract is η = β0 + β1·x, i.e. genuine linear extrapolation.
-        // Clamping its input to the training extreme turns predict into a
-        // piecewise-constant plateau outside the training hull and freezes the
-        // prediction SE at the boundary (the clamped x feeds xᵀ Var(β) x), so
-        // credible intervals stop widening with distance from the data. This
-        // mirrors how periodic axes are exempted just above.
-        let linear_axes = self.training_linear_axes(training_headers.len());
-        // Random-effect grouping axes are categorical even when their source
-        // column is numeric. Clipping them would remap an unseen group label to
-        // a boundary training level instead of letting the random-effect block
-        // encode it as the prior-mean zero effect.
-        let random_effect_axes = self.training_random_effect_axes(training_headers.len());
-        // Non-parametric smooth axes whose basis extrapolates boundedly on its
-        // own (B-spline linear extension, Duchon/thin-plate natural-spline linear
-        // tail, Matérn kernel decay). Clamping their input to the training extreme
-        // hands the basis an already-clamped coordinate, so its extrapolation
-        // never fires and predict freezes at a boundary plateau — diverging from
-        // the raw design path, which does not clip. Exempt them so both paths go
-        // through the single basis-layer extrapolation. See the method doc.
-        let smooth_extrapolation_axes =
-            self.training_smooth_extrapolation_axes(training_headers.len());
-        // Numeric `by=` multipliers of a varying-coefficient smooth `s(x, by=z)`
-        // are linear multipliers of the centred basis (prediction affine in z),
-        // so — like parametric linear axes — clipping them to the training range
-        // turns the varying-coefficient effect into a boundary plateau and
-        // destroys the z==0 baseline. Exempt them from the clip.
-        let by_variable_axes = self.training_by_variable_numeric_axes(training_headers.len());
-        // Sphere latitude is a closed-manifold coordinate: its clip bounds are
-        // the manifold's intrinsic domain ([-π/2, π/2] or [-90, 90]), not the
-        // sampled range, so a pole prediction reaches the true pole instead of
-        // being clamped to a near-pole latitude (see the method doc).
-        let sphere_lat_bounds = self.training_sphere_latitude_bounds(training_headers);
-        let mut clipped = data.to_owned();
-        let mut any_clipped = false;
-        for (col_in_training, (header, &(lo, hi))) in
-            training_headers.iter().zip(ranges.iter()).enumerate()
-        {
-            let (lo, hi) = sphere_lat_bounds
-                .get(&col_in_training)
-                .copied()
-                .unwrap_or((lo, hi));
-            if !(lo.is_finite() && hi.is_finite()) || hi <= lo {
+        let kinds: HashMap<&str, ColumnKindTag> = self
+            .data_schema
+            .iter()
+            .flat_map(|schema| &schema.columns)
+            .map(|column| (column.name.as_str(), column.kind))
+            .collect();
+        let extrapolation = Extrapolation::of(&self.saved_term_specs());
+        let mut clipped: Option<Array2<f64>> = None;
+        for (index, (header, range)) in training_headers.iter().zip(ranges).enumerate() {
+            let (lo, hi) = *extrapolation.latitudes.get(&index).unwrap_or(range);
+            if !(lo.is_finite() && hi.is_finite())
+                || hi <= lo
+                || !matches!(kinds.get(header.as_str()), Some(ColumnKindTag::Continuous))
+                || extrapolation.free.contains(&index)
+            {
                 continue;
             }
-            if !matches!(
-                kind_by_header.get(header.as_str()).copied(),
-                Some(ColumnKindTag::Continuous)
-            ) {
-                continue;
-            }
-            if periodic_axes.contains(&col_in_training) {
-                continue;
-            }
-            if linear_axes.contains(&col_in_training) {
-                continue;
-            }
-            if random_effect_axes.contains(&col_in_training) {
-                continue;
-            }
-            if smooth_extrapolation_axes.contains(&col_in_training) {
-                continue;
-            }
-            if by_variable_axes.contains(&col_in_training) {
-                continue;
-            }
-            let Some(&col_idx) = col_map.get(header) else {
+            let Some(&column) = col_map.get(header).filter(|&&column| column < data.ncols()) else {
                 continue;
             };
-            if col_idx >= clipped.ncols() {
-                continue;
-            }
-            let mut col = clipped.column_mut(col_idx);
-            for v in col.iter_mut() {
-                if v.is_finite() {
-                    if *v < lo {
-                        *v = lo;
-                        any_clipped = true;
-                    } else if *v > hi {
-                        *v = hi;
-                        any_clipped = true;
-                    }
-                }
+            let outside = |value: f64| value.is_finite() && (value < lo || value > hi);
+            if data.column(column).iter().any(|&value| outside(value)) {
+                clipped
+                    .get_or_insert_with(|| data.to_owned())
+                    .column_mut(column)
+                    .mapv_inplace(|value| if outside(value) { value.clamp(lo, hi) } else { value });
             }
         }
-        if any_clipped { Some(clipped) } else { None }
+        clipped
     }
 
     fn saved_term_specs(&self) -> Vec<&TermCollectionSpec> {
@@ -2199,165 +1822,6 @@ impl FittedModel {
             .chain(&self.resolved_termspec_noise)
             .chain(&self.resolved_slopespecs)
             .collect()
-    }
-
-    /// Collect the set of training-column indices that are periodic axes —
-    /// i.e. features for which a periodic basis (sphere longitude, periodic
-    /// B-spline 1D, periodic tensor margin) must be allowed to take any
-    /// real value at predict time and not be clamped to the training range —
-    /// on *any* modelled surface (mean, noise/scale, slope), including a
-    /// periodic basis nested inside a `by=` / sum-to-zero wrapper (see
-    /// [`collect_periodic_axes`]). Returned indices reference
-    /// `self.training_headers` (training-time layout), matching the iteration
-    /// in `axis_clip_to_training_ranges`.
-    fn training_periodic_axes(
-        &self,
-        training_headers: &[String],
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_periodic_axes(&term.basis, training_headers.len(), &mut out);
-            }
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed a parametric/linear
-    /// term — on *any* modelled surface (mean, noise/scale, slope). A
-    /// linear term realises the design column `∏ feature_cols` and contributes
-    /// `β·(that product)` to the linear predictor, so its inputs must be allowed
-    /// to take any real value at predict time: clamping them to the training
-    /// range would replace genuine linear extrapolation with a boundary plateau
-    /// (and freeze the prediction SE at the hull edge). Returned indices
-    /// reference `self.training_headers` (training-time layout), matching the
-    /// iteration in `axis_clip_to_training_ranges`. Wilkinson-Rogers `:`
-    /// interactions contribute every column in their `feature_cols` product.
-    fn training_linear_axes(&self, n_training_headers: usize) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            let slopes = spec.random_effect_terms.iter().flat_map(|term| &term.numeric_cols);
-            let linear = spec.linear_terms.iter().flat_map(|term| &term.feature_cols);
-            out.extend(linear.chain(slopes).filter(|&&col| col < n_training_headers));
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed random-effect
-    /// grouping terms. These columns are categorical model axes regardless of
-    /// the ingest schema's scalar storage type, so prediction must leave them
-    /// untouched and let the frozen random-effect levels decide whether a row is
-    /// a seen level or the zero-effect unseen-level fallback.
-    fn training_random_effect_axes(
-        &self,
-        n_training_headers: usize,
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            let factors = spec.random_effect_terms.iter().flat_map(|term| &term.factor_cols);
-            out.extend(factors.filter(|&&col| col < n_training_headers));
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed a non-parametric
-    /// smooth whose basis performs its own *bounded* extrapolation outside the
-    /// training hull — on any modelled surface (mean, noise/scale, slope).
-    ///
-    /// These columns must be exempt from the predict-time axis clip for the same
-    /// reason periodic/linear/random-effect axes are: the clip clamps a new value
-    /// to the training extreme *before* the design is built, so the basis is
-    /// handed an already-clamped coordinate and its extrapolation machinery never
-    /// fires. The result is a piecewise-constant plateau frozen at the boundary
-    /// fitted value (with a prediction SE frozen at the hull edge), and — worse —
-    /// a model that yields *different* predictions through the `FittedModel`
-    /// predict pipeline than through the raw `build_term_collection_design` path,
-    /// which does not clip. Exempting these axes routes both entry points through
-    /// the single basis-layer extrapolation, restoring internal consistency.
-    ///
-    /// Only bases with a *bounded* out-of-hull contract are listed, so removing
-    /// the clip cannot reintroduce the wild basis blow-up the clip guards against:
-    ///   - B-spline 1D / tensor margins: first-order linear extension off the
-    ///     boundary slope (`BsplineRows`) — grows
-    ///     at most linearly.
-    ///   - Duchon / thin-plate: the natural-spline boundary conditions make the
-    ///     fit linear outside the data span — also at most linear growth.
-    ///   - Matérn: the kernel decays with distance, so the fit reverts smoothly to
-    ///     its (low-order polynomial / constant) mean far from the data — bounded.
-    /// `sphere()` axes are deliberately *not* listed: latitude is a closed-manifold
-    /// coordinate clipped to its intrinsic bounds (`training_sphere_latitude_bounds`)
-    /// and longitude is periodic (`training_periodic_axes`); both already have the
-    /// correct, non-plateau handling. `Pca` projections have no extrapolation
-    /// contract and stay clipped.
-    ///
-    /// Returned indices reference `self.training_headers` (training-time layout),
-    /// matching the iteration in `axis_clip_to_training_ranges`.
-    fn training_smooth_extrapolation_axes(
-        &self,
-        n_training_headers: usize,
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_smooth_extrapolation_axes(&term.basis, n_training_headers, &mut out);
-            }
-        }
-        out
-    }
-
-    /// Collect the set of training-column indices that feed a *numeric* `by=`
-    /// multiplier of a varying-coefficient smooth. These columns are linear
-    /// multipliers (`pred = intercept + z·f(x)`), so they must be exempt from
-    /// the predict-time axis clip for the same reason parametric linear axes
-    /// are — see `collect_by_variable_numeric_axes` for the full rationale.
-    fn training_by_variable_numeric_axes(
-        &self,
-        n_training_headers: usize,
-    ) -> std::collections::HashSet<usize> {
-        let mut out: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_by_variable_numeric_axes(&term.basis, n_training_headers, &mut out);
-            }
-        }
-        out
-    }
-
-    /// Manifold-intrinsic clip bounds for sphere *latitude* columns.
-    ///
-    /// A `sphere(lat, lon)` smooth charts the closed manifold S²: the poles
-    /// (lat = ±π/2, or ±90°) are interior limit points of that manifold, not
-    /// endpoints of an unbounded axis to extrapolate along. A finite training
-    /// sample never reaches the pole exactly, so clamping a pole prediction to
-    /// the *observed* latitude extreme lands at a near-pole latitude where the
-    /// Wahba SOS kernel's `cos(lat)·cos(lat_c)·cos(Δlon)` term has not yet
-    /// damped — and the predictor then sweeps a spurious `cos(lon)` profile at
-    /// what is physically a single point, reintroducing the pole artefact the
-    /// SOS basis exists to remove.
-    ///
-    /// The correct clip bound for this coordinate is therefore the manifold's
-    /// intrinsic domain — `[-π/2, π/2]` radians or `[-90, 90]` degrees — not
-    /// the sampled range. Clamping to those bounds keeps the pole reachable
-    /// (single-valued in longitude) while still mapping any out-of-domain
-    /// latitude onto the manifold boundary. Longitude needs no entry here: it
-    /// is periodic and already exempted from clipping entirely
-    /// (`training_periodic_axes`). Like the periodic set, this covers a sphere
-    /// on *any* modelled surface (mean, noise/scale, slope) and a sphere nested
-    /// inside a `by=` / sum-to-zero wrapper (see [`collect_sphere_latitude_bounds`]).
-    /// Returned indices reference `self.training_headers`, matching the
-    /// iteration in `axis_clip_to_training_ranges`.
-    fn training_sphere_latitude_bounds(
-        &self,
-        training_headers: &[String],
-    ) -> std::collections::HashMap<usize, (f64, f64)> {
-        let mut out: std::collections::HashMap<usize, (f64, f64)> =
-            std::collections::HashMap::new();
-        for spec in self.saved_term_specs() {
-            for term in &spec.smooth_terms {
-                collect_sphere_latitude_bounds(&term.basis, training_headers.len(), &mut out);
-            }
-        }
-        out
     }
 
     pub fn from_payload(payload: FittedModelPayload) -> Self {
@@ -2514,51 +1978,21 @@ impl FittedModel {
         }
     }
 
-    /// Columns this model consumes from a prediction frame — its *input
-    /// contract*.
+    /// The columns that a prediction reads: those of every formula, a survival response's times,
+    /// and the offsets and scores.
     ///
-    /// Every variable named by the main formula (features, interaction margins,
-    /// random-effect groups, and a smooth's `by=` column), the survival
-    /// entry/exit columns or the transformation-normal response, the auxiliary
-    /// noise / slope formula columns, and the offset / noise-offset /
-    /// latent-`z` columns. The event-indicator and the plain response of a
-    /// standard model are deliberately excluded: they are not needed to *form*
-    /// a prediction (the conformal-calibration fold layers the response back on
-    /// separately).
-    ///
-    /// This is the single authority shared by the CLI and PyFFI predict paths.
-    /// A prediction frame column that is *not* in this set is irrelevant to the
-    /// model and must be ignored rather than strict-encoded against the
-    /// training schema — otherwise an unrelated ID/label column with a held-out
-    /// categorical level aborts predict (#840).
-    pub fn prediction_required_columns(
-        &self,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
+    /// The response itself, the event of a survival response and the weights are not among them,
+    /// because no prediction needs them. Every way to predict loads this set and ignores the other
+    /// columns of a table: an unrelated label with a level that training never saw must not stop
+    /// a prediction (#840).
+    pub fn prediction_required_columns(&self) -> Result<BTreeSet<String>, String> {
         let payload = self.payload();
         let parsed = parse_formula(payload.formula.as_str()).map_err(|e| e.to_string())?;
-        let mut required = std::collections::BTreeSet::<String>::new();
+        let mut required = BTreeSet::new();
         parsed_term_column_names(&parsed.terms, &mut required);
-
-        if let Some((entry, exit, _event)) =
-            parse_surv_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            if let Some(entry) = entry {
-                required.insert(entry);
-            }
-            required.insert(exit);
-        } else if let Some((left, right, _event)) =
-            parse_surv_interval_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            required.insert(left);
-            required.insert(right);
+        if let Some((times, _)) = survival_response_columns(&parsed.response)? {
+            required.extend(times);
         }
-        // A transformation-normal (CTM) prediction returns the response-scale
-        // conditional mean E[Y|x], a function of the covariates alone (issue
-        // #1612). The earlier implementation precomputed the PIT h(y|x) of the
-        // supplied response, which made the outcome column mandatory at predict
-        // time; the response is no longer required, so a covariate-only frame
-        // must predict without it.
-
         if let Some(offset) = payload.offset_column.as_ref() {
             required.insert(offset.clone());
         }
@@ -2607,105 +2041,46 @@ impl FittedModel {
         Ok(required)
     }
 
-    /// Columns [`Self::latent_conditional_residual`] reads: the prediction
-    /// columns less a survival response's time columns, since ζ is a function
-    /// of the score and the conditioning covariates alone (gam#3016). A time
-    /// column the formula also names as a covariate stays. The CLI and PyFFI
-    /// residual commands project their frames onto this one set.
-    pub fn latent_conditional_residual_columns(
-        &self,
-    ) -> Result<std::collections::BTreeSet<String>, String> {
+    /// The columns that [`Self::latent_conditional_residual`] reads: those of a prediction without
+    /// the times of a survival response, unless the formula names one as a covariate too. The
+    /// residual is a function of the score and the covariates alone (gam#3016).
+    pub fn latent_conditional_residual_columns(&self) -> Result<BTreeSet<String>, String> {
         let mut required = self.prediction_required_columns()?;
         let parsed = parse_formula(self.payload().formula.as_str()).map_err(|e| e.to_string())?;
-        let mut covariates = std::collections::BTreeSet::<String>::new();
+        let mut covariates = BTreeSet::new();
         parsed_term_column_names(&parsed.terms, &mut covariates);
-        let mut time_columns = Vec::new();
-        if let Some((entry, exit, _event)) =
-            parse_surv_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            time_columns.extend(entry);
-            time_columns.push(exit);
-        } else if let Some((left, right, _event)) =
-            parse_surv_interval_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            time_columns.extend([left, right]);
-        }
-        for column in time_columns {
-            if !covariates.contains(&column) {
-                required.remove(&column);
+        if let Some((times, _)) = survival_response_columns(&parsed.response)? {
+            for column in times {
+                if !covariates.contains(&column) {
+                    required.remove(&column);
+                }
             }
         }
         Ok(required)
     }
 
-    /// Columns a *post-fit diagnostic* command (diagnose / sample / report)
-    /// needs **beyond** [`Self::prediction_required_columns`].
+    /// The columns that a statement about the observed data (diagnose, sample, report) reads beyond
+    /// [`Self::prediction_required_columns`]: the weights, and the event or the plain response,
+    /// each of which a prediction does without.
     ///
-    /// Prediction deliberately drops a standard GAM's bare response so a
-    /// prediction frame may omit it (#840 / #864). Diagnostics are statements
-    /// *about* that observed response — residuals, R², posterior likelihoods,
-    /// leave-one-out — so the response must be present. This returns the bare
-    /// response column when the prediction projection would otherwise drop it,
-    /// and nothing when the response is already prediction-required (survival
-    /// `Surv(...)` time/event columns, the transformation-normal response) or
-    /// is not a plain data column.
-    ///
-    /// Centralising the intent here is what makes it *structurally impossible*
-    /// for a diagnostic command to silently drop the response: callers use
-    /// `load_dataset…_for_diagnostics`, which always folds these in, instead of
-    /// each remembering to thread an `extra_required` response by hand.
+    /// The loaders for diagnostics add them for every such command, so that none can forget one.
     pub fn diagnostic_extra_columns(&self) -> Result<Vec<String>, String> {
         let payload = self.payload();
         let parsed = parse_formula(payload.formula.as_str()).map_err(|e| e.to_string())?;
-        // Prior (case) weights never enter the linear predictor, so
-        // `prediction_required_columns` deliberately omits the weight column and
-        // a prediction frame may drop it. Diagnostics are weight-aware, though:
-        // `diagnose` reconstructs the ALO working weights `w_i = prior_i ·
-        // Fisher_i` (and the refit fallback re-weights the same way), so the
-        // weight column must be loaded. Fold it in here — the single seam that
-        // makes it structurally impossible for a diagnostic command to silently
-        // drop a needed column — regardless of the response-shape early-outs
-        // below, since it is orthogonal to the response.
-        let mut extras: Vec<String> = Vec::new();
-        if let Some(weight_column) = payload.weight_column.as_ref() {
-            extras.push(weight_column.clone());
-        }
-        // Survival responses are `Surv(...)` expressions, not bare columns; the
-        // underlying entry/exit columns are already prediction-required.
-        // The EVENT indicator is deliberately excluded from
-        // `prediction_required_columns` -- forming a prediction never reads
-        // whether the event occurred -- but every survival DIAGNOSTIC replays
-        // the likelihood row by row and needs it. Saved survival ALO resolves
-        // its observed channel with role "survival event" and aborts with
-        // `survival event column '<name>' not found in data` when the
-        // projection drops it. This early return skipped the column on the very
-        // seam whose doc says dropping one is structurally impossible; fold it
-        // in for BOTH Surv arities, preferring the persisted fitted authority
-        // the resolver actually looks up.
-        if let Some((_entry, _exit, event)) =
-            parse_surv_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
+        let mut extras: Vec<String> = payload.weight_column.iter().cloned().collect();
+        if let Some((_, event)) = survival_response_columns(&parsed.response)? {
+            // The replay of the likelihood looks the event up under its saved name.
             extras.push(payload.survival_event.clone().unwrap_or(event));
             return Ok(extras);
         }
-        if let Some((_left, _right, event)) =
-            parse_surv_interval_response(parsed.response.as_str()).map_err(|e| e.to_string())?
-        {
-            extras.push(payload.survival_event.clone().unwrap_or(event));
-            return Ok(extras);
-        }
+        // An expression is no column that could be loaded.
         let response = parsed.response.trim();
-        // A response that is empty, or a function-call expression rather than a
-        // plain data column, has no bare column to re-add.
-        if response.is_empty() || response.contains('(') {
-            return Ok(extras);
+        if !response.is_empty()
+            && !response.contains('(')
+            && !self.prediction_required_columns()?.contains(response)
+        {
+            extras.push(response.to_string());
         }
-        // Already prediction-required (e.g. transformation-normal re-adds it):
-        // nothing extra to fold in.
-        if self.prediction_required_columns()?.contains(response) {
-            return Ok(extras);
-        }
-        extras.push(response.to_string());
         Ok(extras)
     }
 
@@ -2713,7 +2088,7 @@ impl FittedModel {
     /// which may be supplied as a full `lhs ~ rhs` formula or as a bare RHS.
     fn add_auxiliary_formula_columns(
         &self,
-        required: &mut std::collections::BTreeSet<String>,
+        required: &mut BTreeSet<String>,
         formula_or_rhs: &str,
         response: &str,
     ) -> Result<(), String> {
@@ -2896,147 +2271,102 @@ impl FittedModel {
                 .clone(),
             residual_repair: self.payload().residual_repair.clone(),
         };
-        if matches!(
-            runtime.model_class,
+        let fit = || {
+            self.fit_result
+                .as_ref()
+                .ok_or_else(|| FittedModelError::missing("model is missing its fit_result payload; refit"))
+        };
+        match runtime.model_class {
             PredictModelClass::GaussianLocationScale
-                | PredictModelClass::BinomialLocationScale
-                | PredictModelClass::DispersionLocationScale
-        ) {
-            let fit = self.payload().fit_result.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "location-scale model is missing canonical fit_result payload"
-                        .to_string(),
+            | PredictModelClass::BinomialLocationScale
+            | PredictModelClass::DispersionLocationScale => {
+                validate_location_scale_saved_fit(
+                    fit()?,
+                    runtime.model_class,
+                    runtime.link_wiggle.as_ref(),
+                )?;
+                if matches!(runtime.model_class, PredictModelClass::GaussianLocationScale) {
+                    gaussian_location_scale_saved_sigma_floor(self.payload())?;
+                    gaussian_location_scale_saved_response_scale(self.payload())?;
                 }
-            })?;
-            validate_location_scale_saved_fit(
-                fit,
-                runtime.model_class,
-                runtime.link_wiggle.as_ref(),
-            )?;
-            if matches!(runtime.model_class, PredictModelClass::GaussianLocationScale) {
-                gaussian_location_scale_saved_sigma_floor(self.payload())?;
-                gaussian_location_scale_saved_response_scale(self.payload())?;
             }
-        } else if matches!(runtime.model_class, PredictModelClass::Survival)
-            && self
-                .payload()
-                .survival_likelihood()
-                .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"))
-        {
-            validate_survival_location_scale_saved_fit(
-                self.payload(),
-                runtime.link_wiggle.as_ref(),
-            )?;
-        } else if matches!(
-            runtime.model_class,
-            PredictModelClass::BernoulliMarginalSlope
-        ) {
-            let fit =
-                self.payload()
-                    .fit_result
-                    .as_ref()
-                    .ok_or_else(|| FittedModelError::MissingField {
-                        reason: "marginal-slope model is missing its fit_result payload; refit"
-                            .to_string(),
-                    })?;
-            validate_marginal_slope_saved_fit(
-                fit,
+            PredictModelClass::BernoulliMarginalSlope => validate_marginal_slope_blocks(
+                fit()?,
+                "bernoulli",
+                &["marginal", "slope"],
                 runtime.residual_repair.as_ref(),
                 runtime.score_warp.as_ref(),
                 runtime.link_deviation.as_ref(),
-                "fit_result",
-            )?;
-        } else if matches!(runtime.model_class, PredictModelClass::Survival)
-            && self
-                .payload()
-                .survival_likelihood()
-                .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
-        {
-            let fit = self.payload().fit_result.as_ref().ok_or_else(|| {
-                FittedModelError::MissingField {
-                    reason: "survival marginal-slope model is missing canonical fit_result payload"
-                        .to_string(),
-                }
-            })?;
-            validate_survival_marginal_slope_saved_fit(self.payload(), fit, "fit_result")?;
+            )?,
+            PredictModelClass::Survival if self.has_survival_likelihood("location-scale") => {
+                validate_survival_location_scale_saved_fit(
+                    self.payload(),
+                    runtime.link_wiggle.as_ref(),
+                )?
+            }
+            PredictModelClass::Survival if self.has_survival_likelihood("marginal-slope") => {
+                validate_survival_marginal_slope_saved_fit(self.payload(), fit()?)?
+            }
+            _ => {}
         }
         Ok(runtime)
     }
 
+    fn has_survival_likelihood(&self, name: &str) -> bool {
+        self.survival_likelihood().is_some_and(|value| value.eq_ignore_ascii_case(name))
+    }
+
     pub fn saved_sas_state(&self) -> Result<Option<SasLinkState>, FittedModelError> {
-        let payload = self.payload();
-        let raw = match &payload.family_state {
-            FittedFamily::Standard {
-                likelihood,
-                sas_state,
-                ..
-            } if likelihood.is_binomial_sas() => {
-                (*sas_state).ok_or_else(|| FittedModelError::MissingField {
-                    reason: "binomial-sas model is missing state in family_state.sas_state"
-                        .to_string(),
-                })?
-            }
-            FittedFamily::LocationScale {
-                likelihood,
-                base_link,
-            } if likelihood.is_binomial_sas() => match base_link {
-                Some(InverseLink::Sas(state)) => *state,
-                _ => {
-                    return Err(FittedModelError::MissingField {
-                        reason: "binomial-sas location-scale model is missing SAS base_link state"
-                            .to_string(),
-                    });
-                }
+        self.saved_two_parameter_state(
+            "binomial-sas",
+            LikelihoodSpec::is_binomial_sas,
+            |link| match link {
+                InverseLink::Sas(state) => Some(*state),
+                _ => None,
             },
-            _ => return Ok(None),
-        };
-        state_from_sasspec(SasLinkSpec {
-            initial_epsilon: raw.epsilon,
-            initial_log_delta: raw.log_delta,
-        })
-        .map(Some)
-        .map_err(|e| FittedModelError::PayloadCorrupt {
-            reason: format!("invalid saved SAS link state: {e}"),
-        })
+            state_from_sasspec,
+        )
     }
 
     pub(crate) fn saved_beta_logistic_state(&self) -> Result<Option<SasLinkState>, FittedModelError> {
-        let payload = self.payload();
-        let raw = match &payload.family_state {
-            FittedFamily::Standard {
-                likelihood,
-                sas_state,
-                ..
-            } if likelihood.is_binomial_beta_logistic() => {
-                (*sas_state).ok_or_else(|| FittedModelError::MissingField {
-                    reason:
-                        "binomial-beta-logistic model is missing state in family_state.sas_state"
-                            .to_string(),
-                })?
-            }
-            FittedFamily::LocationScale {
-                likelihood,
-                base_link,
-            } if likelihood.is_binomial_beta_logistic() => match base_link {
-                Some(InverseLink::BetaLogistic(state)) => *state,
-                _ => {
-                    return Err(FittedModelError::MissingField {
-                        reason:
-                            "binomial-beta-logistic location-scale model is missing beta-logistic base_link state"
-                                .to_string(),
-                    });
-                }
+        self.saved_two_parameter_state(
+            "binomial-beta-logistic",
+            LikelihoodSpec::is_binomial_beta_logistic,
+            |link| match link {
+                InverseLink::BetaLogistic(state) => Some(*state),
+                _ => None,
             },
+            state_from_beta_logisticspec,
+        )
+    }
+
+    /// The link state of a model whose likelihood `is_family` accepts, made again by
+    /// `state_from_spec` from its two saved parameters; `None` for any other model.
+    fn saved_two_parameter_state<E: std::fmt::Display>(
+        &self,
+        family: &str,
+        is_family: fn(&LikelihoodSpec) -> bool,
+        state_of_link: fn(&InverseLink) -> Option<SasLinkState>,
+        state_from_spec: fn(SasLinkSpec) -> Result<SasLinkState, E>,
+    ) -> Result<Option<SasLinkState>, FittedModelError> {
+        let saved = match &self.family_state {
+            FittedFamily::Standard { likelihood, sas_state, .. } if is_family(likelihood) => {
+                *sas_state
+            }
+            FittedFamily::LocationScale { likelihood, base_link } if is_family(likelihood) => {
+                base_link.as_ref().and_then(state_of_link)
+            }
             _ => return Ok(None),
         };
-        state_from_beta_logisticspec(SasLinkSpec {
-            initial_epsilon: raw.epsilon,
-            initial_log_delta: raw.log_delta,
+        let saved = saved.ok_or_else(|| {
+            FittedModelError::missing(format!("{family} model is missing its link state; refit"))
+        })?;
+        state_from_spec(SasLinkSpec {
+            initial_epsilon: saved.epsilon,
+            initial_log_delta: saved.log_delta,
         })
         .map(Some)
-        .map_err(|e| FittedModelError::PayloadCorrupt {
-            reason: format!("invalid saved Beta-Logistic link state: {e}"),
-        })
+        .map_err(|e| FittedModelError::corrupt(format!("invalid saved {family} link state: {e}")))
     }
 
     pub(crate) fn saved_mixture_state(&self) -> Result<Option<MixtureLinkState>, FittedModelError> {
@@ -3088,8 +2418,9 @@ impl FittedModel {
         }
     }
 
-    pub fn resolved_inverse_link(&self) -> Result<Option<InverseLink>, FittedModelError> {
-        let stateful = if let Some(state) = self.saved_mixture_state()? {
+    /// The saved link of a likelihood whose link has a state of its own.
+    fn saved_stateful_link(&self) -> Result<Option<InverseLink>, FittedModelError> {
+        Ok(if let Some(state) = self.saved_mixture_state()? {
             Some(InverseLink::Mixture(state))
         } else if let Some(state) = self.saved_latent_cloglog_state()? {
             Some(InverseLink::LatentCLogLog(state))
@@ -3097,17 +2428,22 @@ impl FittedModel {
             Some(InverseLink::BetaLogistic(state))
         } else {
             self.saved_sas_state()?.map(InverseLink::Sas)
-        };
+        })
+    }
+
+    pub fn resolved_inverse_link(&self) -> Result<Option<InverseLink>, FittedModelError> {
+        let stateful = self.saved_stateful_link()?;
         match &self.payload().family_state {
             FittedFamily::LocationScale { base_link, .. } => Ok(base_link.clone().or(stateful)),
             FittedFamily::Standard { link, .. } => {
                 Ok(stateful.or_else(|| link.map(InverseLink::Standard)))
             }
             FittedFamily::MarginalSlope { base_link, .. } => Ok(Some(base_link.clone())),
-            FittedFamily::Survival { .. }
-            | FittedFamily::LatentSurvival { .. }
-            | FittedFamily::LatentBinary { .. } => Ok(None),
-            FittedFamily::TransformationNormal { .. } => Ok(None),
+            // Its family state has no field for a link. A likelihood on the hazard has none.
+            FittedFamily::Survival { .. } => Ok(self.payload().link.clone()),
+            FittedFamily::LatentSurvival { .. }
+            | FittedFamily::LatentBinary { .. }
+            | FittedFamily::TransformationNormal { .. } => Ok(None),
         }
     }
 
@@ -3260,430 +2596,279 @@ impl FittedModel {
         )
     }
 
+    /// Refuses a model that could be written, or was read, but could not predict.
     pub fn validate_for_persistence(&self) -> Result<(), FittedModelError> {
-        if self.score_transform.is_none() && self.score_crossfit_folds.is_some() {
-            return Err(FittedModelError::SchemaMismatch { reason: "CTN folds require a saved score transform".into() });
-        }
-        if let Some(payload) = self.score_transform.as_ref() {
-            if !matches!(self.predict_model_class(), PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival)
-                || self.z_columns != ["__gamfit_ctn_score"] {
-                return Err(FittedModelError::SchemaMismatch { reason: "saved CTN requires its marginal-slope outcome score input".into() });
+        let require = |present: bool, field: &str| {
+            if present {
+                return Ok(());
             }
-            let transform = FittedModel::from_payload((**payload).clone());
-            if transform.score_transform.is_some()
-                || transform.predict_model_class() != PredictModelClass::TransformationNormal {
-                return Err(FittedModelError::SchemaMismatch { reason: "score_transform must be a standalone CTN".into() });
-            }
-            transform.validate_for_persistence()?;
-        }
-        let (expectile_family_tag, joint_expectile_family_tag) = {
-            let family = self.family.trim().to_ascii_lowercase();
-            (
-                family == "expectile" || family.starts_with("expectile("),
-                family == JOINT_EXPECTILE_FAMILY_TAG,
-            )
+            Err(FittedModelError::missing(format!("model is missing {field}; refit")))
         };
-        match &self.estimator {
-            FittedEstimator::Likelihood if expectile_family_tag || joint_expectile_family_tag => {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason:
-                        "saved family is tagged expectile but estimator metadata says likelihood"
-                            .to_string(),
-                });
-            }
-            FittedEstimator::Likelihood => {}
-            FittedEstimator::Expectile { tau } => {
-                let tau = *tau;
-                if !tau.is_finite() || tau <= 0.0 || tau >= 1.0 {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved expectile estimator requires finite tau strictly in (0, 1), got {tau}"
-                        ),
-                    });
-                }
-                let gaussian_identity_standard = matches!(self.family_state, FittedFamily::Standard { .. })
-                    && matches!(
-                        &self.family_state,
-                        FittedFamily::Standard { likelihood, .. }
-                            if likelihood == &LikelihoodSpec::gaussian_identity()
-                    );
-                if !gaussian_identity_standard || !expectile_family_tag {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved expectile estimator requires an expectile-tagged standard \
-                             Gaussian-identity fit; got a {:?} model, family={:?}, likelihood={:?}",
-                            self.predict_model_class(),
-                            self.family,
-                            self.family_state.likelihood(),
-                        ),
-                    });
-                }
-            }
-            FittedEstimator::ExpectileLocationScale {
-                levels,
-                standardized_expectiles,
-            } => {
-                let gaussian_identity_location_scale = matches!(self.family_state, FittedFamily::LocationScale { .. })
-                    && matches!(
-                        &self.family_state,
-                        FittedFamily::LocationScale { likelihood, .. }
-                            if likelihood == &LikelihoodSpec::gaussian_identity()
-                    );
-                if !gaussian_identity_location_scale || !joint_expectile_family_tag {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile estimator requires a \
-                             `{JOINT_EXPECTILE_FAMILY_TAG}`-tagged Gaussian location-scale fit; \
-                             got a {:?} model, family={:?}, likelihood={:?}",
-                            self.predict_model_class(),
-                            self.family,
-                            self.family_state.likelihood(),
-                        ),
-                    });
-                }
-                if levels.len() < 2 || levels.len() != standardized_expectiles.len() {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile estimator needs at least two levels, each with \
-                             one standardized expectile; got {} levels and {} expectiles",
-                            levels.len(),
-                            standardized_expectiles.len()
-                        ),
-                    });
-                }
-                if levels.iter().any(|tau| !tau.is_finite() || *tau <= 0.0 || *tau >= 1.0)
-                    || levels.windows(2).any(|pair| !(pair[0] < pair[1]))
-                {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile levels must be strictly increasing and \
-                             strictly inside (0, 1), got {levels:?}"
-                        ),
-                    });
-                }
-                if standardized_expectiles.iter().any(|c| !c.is_finite())
-                    || standardized_expectiles
-                        .windows(2)
-                        .any(|pair| !(pair[0] < pair[1]))
-                {
-                    return Err(FittedModelError::SchemaMismatch {
-                        reason: format!(
-                            "saved joint expectile standardized expectiles must be finite and \
-                             strictly increasing (the non-crossing guarantee), got \
-                             {standardized_expectiles:?}"
-                        ),
-                    });
-                }
-            }
+        self.validate_score_transform()?;
+        self.validate_estimator()?;
+        require(!self.training_table_kind.trim().is_empty(), "training_table_kind")?;
+        match self.residual_cascade.as_ref() {
+            Some(cascade) => self.validate_residual_cascade(cascade)?,
+            None => require(self.fit_result.is_some(), "its canonical fit_result payload")?,
         }
-        if self.training_table_kind.trim().is_empty() {
-            return Err(FittedModelError::MissingField {
-                reason: "saved model training_table_kind must be non-empty".to_string(),
-            });
-        }
-        if let Some(cascade) = self.residual_cascade.as_ref() {
-            // Residual-cascade representation (#1032): a multilevel
-            // Wendland-frame model for a scattered d ∈ {2,3} Gaussian smooth.
-            // Exclusive with the dense representation.
-            if self.fit_result.is_some() {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "residual-cascade model must not also carry a dense fit_result \
-                             payload; the representations are mutually exclusive"
-                        .to_string(),
-                });
-            }
-            if !matches!(self.family_state, FittedFamily::Standard { .. })
-                || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
-            {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: format!(
-                        "residual-cascade representation requires a standard Gaussian-identity \
-                         model; got a {:?} model, likelihood={:?}",
-                        self.predict_model_class(),
-                        self.family_state.likelihood()
-                    ),
-                });
-            }
-            if cascade.feature_columns.is_empty()
-                || !(2..=3).contains(&cascade.feature_columns.len())
-            {
-                return Err(FittedModelError::MissingField {
-                    reason: format!(
-                        "residual-cascade model needs 2 or 3 feature columns; got {}; refit",
-                        cascade.feature_columns.len()
-                    ),
-                });
-            }
-            gam_solve::residual_cascade::ResidualCascadeFit::from_state(&cascade.state)
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-            if self.data_schema.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "residual-cascade model is missing data_schema; refit".to_string(),
-                });
-            }
-            if self.training_headers.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "residual-cascade model is missing training_headers; refit".to_string(),
-                });
-            }
+        require(self.data_schema.is_some(), "data_schema")?;
+        require(self.training_headers.is_some(), "training_headers")?;
+        if self.residual_cascade.is_some() {
             return Ok(());
-        } else if self.fit_result.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model is missing canonical fit_result payload; refit".to_string(),
-            });
         }
-        if self.data_schema.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model is missing data_schema; refit".to_string(),
-            });
-        }
-        if self.training_headers.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model is missing training_headers; refit to guarantee stable feature mapping at prediction time"
-                    .to_string(),
-            });
-        }
-        let spec = self.resolved_termspec.as_ref().ok_or_else(|| {
-            FittedModelError::MissingField {
-                reason: "model is missing resolved_termspec; refit to guarantee train/predict design consistency"
-                    .to_string(),
-            }
-        })?;
-        validate_frozen_term_collectionspec(spec, "resolved_termspec")?;
 
-        if self.formula_noise.is_some() && self.resolved_termspec_noise.is_none() {
-            return Err(FittedModelError::MissingField {
-                reason: "model defines formula_noise but is missing resolved_termspec_noise; refit"
-                    .to_string(),
-            });
-        }
-        if let Some(spec_noise) = self.resolved_termspec_noise.as_ref() {
-            validate_frozen_term_collectionspec(spec_noise, "resolved_termspec_noise")?;
-        }
-        if matches!(self.family_state, FittedFamily::TransformationNormal { .. }) {
-            self.transformation_chart
-                .as_ref()
-                .ok_or_else(|| FittedModelError::MissingField {
-                    reason: "transformation-normal model is missing transformation_chart; refit"
-                        .to_string(),
-                })?
-                .validate()
-                .map_err(|reason| FittedModelError::PayloadCorrupt { reason })?;
-        }
-        if let FittedFamily::MarginalSlope { frailty, .. } = &self.family_state {
-            self.validate_marginal_slope_state("marginal-slope model", frailty)?;
-            if self.marginal_baseline.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "marginal-slope model is missing marginal_baseline; refit".to_string(),
-                });
+        require(self.resolved_termspec.is_some(), "resolved_termspec")?;
+        require(
+            self.formula_noise.is_none() || self.resolved_termspec_noise.is_some(),
+            "resolved_termspec_noise for its formula_noise",
+        )?;
+        for (spec, label) in [
+            (&self.resolved_termspec, "resolved_termspec"),
+            (&self.resolved_termspec_noise, "resolved_termspec_noise"),
+        ] {
+            if let Some(spec) = spec {
+                validate_frozen_term_collectionspec(spec, label)?;
             }
         }
 
-        if let FittedFamily::Survival {
-            survival_likelihood,
-            frailty,
-            ..
-        } = &self.family_state
-        {
-            if matches!(
-                survival_likelihood.as_deref(),
-                Some("latent") | Some("latent-binary")
-            ) {
-                return Err(FittedModelError::SchemaMismatch {
-                    reason: "latent hazard-window models must persist explicit family_state metadata, not generic survival metadata"
-                        .to_string(),
-                });
-            }
-            if survival_likelihood.as_deref() == Some("marginal-slope") {
-                self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
-            } else if !matches!(frailty, FrailtySpec::None) {
-                return Err(FittedModelError::IncompatibleConfig {
-                    reason:
-                        "non-marginal survival models do not currently persist a frailty modifier"
-                            .to_string(),
-                });
-            }
-            // Non-latent survival predict reconstructs the baseline-time
-            // basis via `load_survival_time_basis_config_from_model` and
-            // anchors that basis at `survival_time_anchor`; both are
-            // required for the saved model to be loadable. The CLI's
-            // marginal-slope+time-wiggle save path previously dropped one or
-            // the other on partial-write, producing models that loaded but
-            // would panic at the first predict. Enforce both before persisting.
-            if self.survival_time_basis.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "survival model is missing survival_time_basis; refit to persist the baseline-time basis configuration".to_string(),
-                });
-            }
-            if self.survival_time_anchor.is_none() {
-                return Err(FittedModelError::MissingField {
-                    reason: "survival model is missing survival_time_anchor; refit to persist the baseline-time anchor".to_string(),
-                });
-            }
-        }
-        if let FittedFamily::LatentSurvival { frailty } = &self.family_state {
-            match frailty {
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Fixed { .. },
-                    ..
-                } => {}
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Learned { .. },
-                    ..
-                } => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent survival model requires a fixed HazardMultiplier sigma in family_state.frailty"
-                            .to_string(),
-                    });
+        match &self.family_state {
+            FittedFamily::Standard { .. } => {}
+            FittedFamily::LocationScale { likelihood, .. } => {
+                if likelihood.is_latent_cloglog() {
+                    return Err(FittedModelError::incompatible(
+                        "latent-cloglog-binomial is not supported for location-scale saved models",
+                    ));
                 }
-                FrailtySpec::GaussianShift { .. } | FrailtySpec::None => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent survival model requires a fixed HazardMultiplier frailty specification"
-                            .to_string(),
-                    });
+            }
+            FittedFamily::TransformationNormal { .. } => {
+                require(self.transformation_chart.is_some(), "transformation_chart")?;
+                if let Some(chart) = self.transformation_chart.as_ref() {
+                    chart.validate().map_err(FittedModelError::corrupt)?;
+                }
+            }
+            FittedFamily::MarginalSlope { frailty, .. } => {
+                self.validate_marginal_slope_state("marginal-slope model", frailty)?;
+                require(self.marginal_baseline.is_some(), "marginal_baseline")?;
+            }
+            FittedFamily::Survival { survival_likelihood, frailty, .. } => {
+                match survival_likelihood.as_deref() {
+                    Some("latent" | "latent-binary") => {
+                        return Err(FittedModelError::mismatch(
+                            "latent hazard-window models must persist explicit family_state \
+                             metadata, not generic survival metadata",
+                        ));
+                    }
+                    Some("marginal-slope") => {
+                        self.validate_marginal_slope_state("survival marginal-slope model", frailty)?;
+                    }
+                    _ if !matches!(frailty, FrailtySpec::None) => {
+                        return Err(FittedModelError::incompatible(
+                            "non-marginal survival models do not currently persist a frailty \
+                             modifier",
+                        ));
+                    }
+                    _ => {}
+                }
+                // Prediction builds the baseline-time basis from the first and anchors it at the
+                // second.
+                require(self.survival_time_basis.is_some(), "survival_time_basis")?;
+                require(self.survival_time_anchor.is_some(), "survival_time_anchor")?;
+                require(survival_likelihood.is_some(), "survival_likelihood")?;
+            }
+            FittedFamily::LatentSurvival { frailty } | FittedFamily::LatentBinary { frailty } => {
+                if !matches!(
+                    frailty,
+                    FrailtySpec::HazardMultiplier { scale: FrailtyScale::Fixed { .. }, .. }
+                ) {
+                    return Err(FittedModelError::incompatible(format!(
+                        "a latent survival or latent binary model requires a HazardMultiplier \
+                         frailty with a fixed sigma, got {frailty:?}"
+                    )));
                 }
             }
         }
-        if let FittedFamily::LatentBinary { frailty } = &self.family_state {
-            match frailty {
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Fixed { .. },
-                    ..
-                } => {}
-                FrailtySpec::HazardMultiplier {
-                    scale: FrailtyScale::Learned { .. },
-                    ..
-                } => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent binary model requires a fixed HazardMultiplier sigma in family_state.frailty"
-                            .to_string(),
-                    });
-                }
-                FrailtySpec::GaussianShift { .. } | FrailtySpec::None => {
-                    return Err(FittedModelError::IncompatibleConfig {
-                        reason: "latent binary model requires a fixed HazardMultiplier frailty specification"
-                            .to_string(),
-                    });
-                }
-            }
-        }
+        self.saved_stateful_link()?;
 
-        let family_likelihood = match &self.family_state {
-            FittedFamily::Standard { likelihood, .. }
-            | FittedFamily::LocationScale { likelihood, .. }
-            | FittedFamily::MarginalSlope { likelihood, .. }
-            | FittedFamily::Survival { likelihood, .. }
-            | FittedFamily::TransformationNormal { likelihood, .. } => Some(likelihood),
-            FittedFamily::LatentSurvival { .. } | FittedFamily::LatentBinary { .. } => None,
-        };
-        let is_standard_or_location_scale = matches!(
-            self.family_state,
-            FittedFamily::Standard { .. } | FittedFamily::LocationScale { .. }
-        );
-        if is_standard_or_location_scale
-            && family_likelihood.is_some_and(LikelihoodSpec::is_binomial_sas)
+        let survival_location_scale = self.has_survival_likelihood("location-scale");
+        let survival_marginal_slope = self.has_survival_likelihood("marginal-slope");
+        if !survival_location_scale && self.survival_location_scale_structure.is_some() {
+            return Err(FittedModelError::mismatch(
+                "non-location-scale model carries location-scale replay structure",
+            ));
+        }
+        let fit = self.fit_result.as_ref().expect("checked above");
+        let link_wiggle = self.saved_link_wiggle()?;
+        if link_wiggle.is_none()
+            && (self.linkwiggle_knots.is_some()
+                || self.linkwiggle_degree.is_some()
+                || self.linkwiggle_penalty_metadata.is_some()
+                || fit.block_by_role(BlockRole::LinkWiggle).is_some())
         {
-            self.saved_sas_state()?;
+            return Err(FittedModelError::mismatch(
+                "saved model has incomplete link-wiggle state; expected metadata and coefficients",
+            ));
         }
-        if is_standard_or_location_scale
-            && family_likelihood.is_some_and(LikelihoodSpec::is_binomial_beta_logistic)
+        require(
+            !matches!(self.family_state, FittedFamily::Standard { .. })
+                || link_wiggle.is_none()
+                || self.linkwiggle_penalty_metadata.is_some(),
+            "canonical penalty metadata for its link wiggle",
+        )?;
+        if self.saved_baseline_time_wiggle()?.is_some()
+            && !(survival_location_scale || survival_marginal_slope)
         {
-            self.saved_beta_logistic_state()?;
+            return Err(FittedModelError::incompatible(
+                "saved model carries a timewiggle(...), which only the marginal-slope and \
+                 location-scale survival fits define; refit without it",
+            ));
         }
-        if is_standard_or_location_scale
-            && family_likelihood.is_some_and(LikelihoodSpec::is_binomial_mixture)
-        {
-            self.saved_mixture_state()?;
-        }
-        if matches!(self.family_state, FittedFamily::Standard { .. })
-            && family_likelihood.is_some_and(LikelihoodSpec::is_latent_cloglog)
-        {
-            self.saved_latent_cloglog_state()?;
-        }
-        if matches!(self.family_state, FittedFamily::LocationScale { .. })
-            && family_likelihood.is_some_and(LikelihoodSpec::is_latent_cloglog)
-        {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: "latent-cloglog-binomial is not supported for location-scale saved models"
-                    .to_string(),
-            });
-        }
-        if matches!(self.family_state, FittedFamily::Survival { .. })
-            && self.survival_likelihood().is_none()
-        {
-            return Err(FittedModelError::MissingField {
-                reason: "saved survival model is missing survival_likelihood metadata; refit"
-                    .to_string(),
-            });
-        }
-        let is_survival_location_scale = matches!(self.family_state, FittedFamily::Survival { .. })
-            && self
-                .survival_likelihood()
-                .is_some_and(|value| value.eq_ignore_ascii_case("location-scale"));
-        if !is_survival_location_scale && self.survival_location_scale_structure.is_some() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "non-location-scale model carries location-scale replay structure"
-                    .to_string(),
-            });
-        }
-        let has_any_saved_link_wiggle = self.linkwiggle_knots.is_some()
-            || self.linkwiggle_degree.is_some()
-            || self.linkwiggle_penalty_metadata.is_some()
-            || self
-                .fit_result
-                .as_ref()
-                .and_then(|fit| fit.block_by_role(BlockRole::LinkWiggle))
-                .is_some();
-        let saved_link_wiggle = self.saved_link_wiggle()?;
-        if has_any_saved_link_wiggle && saved_link_wiggle.is_none() {
-            return Err(FittedModelError::SchemaMismatch {
-                reason: "saved model has incomplete link-wiggle state; expected metadata and coefficients"
-                    .to_string(),
-            });
-        }
-        if matches!(self.family_state, FittedFamily::Standard { .. })
-            && saved_link_wiggle.is_some()
-            && self.linkwiggle_penalty_metadata.is_none()
-        {
-            return Err(FittedModelError::MissingField {
-                reason: "standard link-wiggle model is missing canonical penalty metadata; refit"
-                    .to_string(),
-            });
-        }
-        let defines_time_wiggle = is_survival_location_scale
-            || self.survival_likelihood() == Some("marginal-slope");
-        if self.saved_baseline_time_wiggle()?.is_some() && !defines_time_wiggle {
-            return Err(FittedModelError::IncompatibleConfig {
-                reason: "saved model carries a timewiggle(...), which only the marginal-slope and \
-                         location-scale survival fits define; refit without it"
-                    .to_string(),
-            });
-        }
-        if is_survival_location_scale {
-            validate_survival_location_scale_saved_fit(self.payload(), saved_link_wiggle.as_ref())?;
+        if survival_location_scale {
+            validate_survival_location_scale_saved_fit(self.payload(), link_wiggle.as_ref())?;
         }
         self.validate_required_posterior_mean_state()?;
-
         if matches!(self.family_state, FittedFamily::MarginalSlope { .. }) {
-            validate_marginal_slope_saved_fit(
-                self.fit_result.as_ref().expect("checked above"),
+            validate_marginal_slope_blocks(
+                fit,
+                "bernoulli",
+                &["marginal", "slope"],
                 self.residual_repair.as_ref(),
                 self.score_warp_runtime.as_ref(),
                 self.link_deviation_runtime.as_ref(),
-                "fit_result",
             )?;
         }
-        if self
-            .survival_likelihood()
-            .is_some_and(|value| value.eq_ignore_ascii_case("marginal-slope"))
-        {
-            validate_survival_marginal_slope_saved_fit(
-                self,
-                self.fit_result.as_ref().expect("checked above"),
-                "fit_result",
-            )?;
+        if survival_marginal_slope {
+            validate_survival_marginal_slope_saved_fit(self, fit)?;
         }
+        Ok(())
+    }
 
+    /// A saved score transform is a conditional transformation model of its own, and feeds the one
+    /// score of a marginal-slope outcome.
+    fn validate_score_transform(&self) -> Result<(), FittedModelError> {
+        let Some(payload) = self.score_transform.as_ref() else {
+            if self.score_crossfit_folds.is_some() {
+                return Err(FittedModelError::mismatch("CTN folds require a saved score transform"));
+            }
+            return Ok(());
+        };
+        if !matches!(
+            self.predict_model_class(),
+            PredictModelClass::BernoulliMarginalSlope | PredictModelClass::Survival
+        ) || self.z_columns != ["__gamfit_ctn_score"]
+        {
+            return Err(FittedModelError::mismatch(
+                "saved CTN requires its marginal-slope outcome score input",
+            ));
+        }
+        let transform = FittedModel::from_payload((**payload).clone());
+        if transform.score_transform.is_some()
+            || transform.predict_model_class() != PredictModelClass::TransformationNormal
+        {
+            return Err(FittedModelError::mismatch("score_transform must be a standalone CTN"));
+        }
+        transform.validate_for_persistence()
+    }
+
+    /// The estimator, the family's tag and the fitted likelihood name the same estimand.
+    fn validate_estimator(&self) -> Result<(), FittedModelError> {
+        let tag = self.family.trim().to_ascii_lowercase();
+        let expectile_tag = tag == "expectile" || tag.starts_with("expectile(");
+        let joint_expectile_tag = tag == JOINT_EXPECTILE_FAMILY_TAG;
+        let gaussian = self.family_state.likelihood() == LikelihoodSpec::gaussian_identity();
+        let wrong_fit = |wanted: &str| {
+            Err(FittedModelError::mismatch(format!(
+                "saved expectile estimator requires {wanted}; got a {:?} model, family={:?}, \
+                 likelihood={:?}",
+                self.predict_model_class(),
+                self.family,
+                self.family_state.likelihood(),
+            )))
+        };
+        let is_level = |tau: &f64| tau.is_finite() && *tau > 0.0 && *tau < 1.0;
+        let increasing = |values: &[f64]| values.windows(2).all(|pair| pair[0] < pair[1]);
+        match &self.estimator {
+            FittedEstimator::Likelihood => {
+                if expectile_tag || joint_expectile_tag {
+                    return Err(FittedModelError::mismatch(
+                        "saved family is tagged expectile but estimator metadata says likelihood",
+                    ));
+                }
+            }
+            FittedEstimator::Expectile { tau } => {
+                if !is_level(tau) {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved expectile estimator requires finite tau strictly in (0, 1), got {tau}"
+                    )));
+                }
+                let standard = matches!(self.family_state, FittedFamily::Standard { .. });
+                if !(standard && gaussian && expectile_tag) {
+                    return wrong_fit("an expectile-tagged standard Gaussian-identity fit");
+                }
+            }
+            FittedEstimator::ExpectileLocationScale { levels, standardized_expectiles } => {
+                let location_scale = matches!(self.family_state, FittedFamily::LocationScale { .. });
+                if !(location_scale && gaussian && joint_expectile_tag) {
+                    return wrong_fit(&format!(
+                        "a `{JOINT_EXPECTILE_FAMILY_TAG}`-tagged Gaussian location-scale fit"
+                    ));
+                }
+                if levels.len() < 2 || levels.len() != standardized_expectiles.len() {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved joint expectile estimator needs at least two levels, each with one \
+                         standardized expectile; got {} levels and {} expectiles",
+                        levels.len(),
+                        standardized_expectiles.len()
+                    )));
+                }
+                if !levels.iter().all(is_level) || !increasing(levels) {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved joint expectile levels must be strictly increasing and strictly \
+                         inside (0, 1), got {levels:?}"
+                    )));
+                }
+                if !standardized_expectiles.iter().all(|c| c.is_finite())
+                    || !increasing(standardized_expectiles)
+                {
+                    return Err(FittedModelError::mismatch(format!(
+                        "saved joint expectile standardized expectiles must be finite and strictly \
+                         increasing (the non-crossing guarantee), got {standardized_expectiles:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A residual cascade (#1032), a multilevel Wendland-frame model of one scattered Gaussian
+    /// smooth, stands in place of the dense fit.
+    fn validate_residual_cascade(
+        &self,
+        cascade: &SavedResidualCascade,
+    ) -> Result<(), FittedModelError> {
+        if self.fit_result.is_some() {
+            return Err(FittedModelError::mismatch(
+                "residual-cascade model must not also carry a dense fit_result payload; the \
+                 representations are mutually exclusive",
+            ));
+        }
+        if !matches!(self.family_state, FittedFamily::Standard { .. })
+            || self.family_state.likelihood() != LikelihoodSpec::gaussian_identity()
+        {
+            return Err(FittedModelError::mismatch(format!(
+                "residual-cascade representation requires a standard Gaussian-identity model; got \
+                 a {:?} model, likelihood={:?}",
+                self.predict_model_class(),
+                self.family_state.likelihood()
+            )));
+        }
+        if !(2..=3).contains(&cascade.feature_columns.len()) {
+            return Err(FittedModelError::missing(format!(
+                "residual-cascade model needs 2 or 3 feature columns; got {}; refit",
+                cascade.feature_columns.len()
+            )));
+        }
+        gam_solve::residual_cascade::ResidualCascadeFit::from_state(&cascade.state)
+            .map_err(FittedModelError::corrupt)?;
         Ok(())
     }
 

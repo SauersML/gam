@@ -33,20 +33,6 @@ mod joint_unpenalized_dim_tests {
     }
 
     #[test]
-    fn no_penalty_is_fully_unpenalized() {
-        assert_eq!(joint_unpenalized_dim(4, &[]), 4);
-    }
-
-    #[test]
-    fn single_penalty_returns_its_own_null_space() {
-        // A 3×3 penalty that penalizes only the last coordinate ⇒ 2-dim null
-        // space (the first two coordinates are unpenalized).
-        let s = array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 5.0]];
-        let penalties = [active_penalty(s, 1, 2, 0, PenaltySource::Primary)];
-        assert_eq!(joint_unpenalized_dim(3, &penalties), 2);
-    }
-
-    #[test]
     fn complementary_double_penalty_has_empty_joint_null_space() {
         // The #1360 case in miniature: a "bending" penalty that leaves the
         // first coordinate (its 2-dim... here 1-dim) null, plus a

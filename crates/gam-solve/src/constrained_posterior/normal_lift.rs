@@ -45,6 +45,7 @@
 //! `c`. Such a `c` exists exactly when `M` is positive definite on the face.
 
 use super::cone_laplace::ConeLaplaceRefusal;
+use crate::estimate::reml::reml_outer_engine::SignedRows;
 use faer::Side;
 use gam_linalg::dense::trace_product;
 use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
@@ -412,9 +413,12 @@ pub(super) struct ConvergedSites<'a> {
 }
 
 impl LiftedPosterior {
-    /// What the lift adds to the precision.
-    pub(super) fn added_precision(&self) -> Array2<f64> {
-        self.lift.added_precision()
+    /// The rows of what the lift adds to the precision, `Bᵀh(X)B`: one for each eigenvector of `G`
+    /// whose curvature it lifts.
+    pub(super) fn added_rows(&self) -> SignedRows {
+        let NormalLift { basis, excess, weighted, .. } = &self.lift;
+        let heights = excess.iter().map(|&w| lift(w)).collect();
+        SignedRows::of(&heights, &basis.t().dot(weighted))
     }
 
     /// What the derivatives read, with the error the lift leaves in `L`.

@@ -148,7 +148,7 @@ fn check_fit(law: Law) {
         frailty: crate::survival::lognormal_kernel::FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,

@@ -60,9 +60,8 @@ use super::conditional_score_covariance::ConditionalScoreCovariance;
 use super::family::*;
 use super::gradient_paths::*;
 use super::*;
-use gam_math::jet_scalar::{JetScalar, SymmetricQuadraticCoefficients};
+use gam_math::jet_scalar::{JetField, JetScalar, SymmetricQuadraticCoefficients};
 use gam_math::jet_tower::Tower4;
-use gam_math::nested_dual::JetField;
 use crate::latent_anchor::{
     AnchorDensity, AnchorGridOwned, AnchorRoot, AnchorTaylor, solve_anchor_root,
 };
@@ -363,7 +362,8 @@ impl ResidualBlockRuntime {
             let u: Vec<f64> = spec.features.column(col).to_vec();
             // A test with no usable direction has not tested the column, so it
             // refuses rather than passing the column as centred.
-            let p_value = robust_conditional_score_pvalue(basis.view(), &u, weights)
+            let reference = super::ScoreReference::FreeSigns;
+            let p_value = robust_conditional_score_pvalue(basis.view(), &u, weights, reference)
                 .map_err(|reason| ResidualRepairRefusal::CentringTestUnavailable {
                     column: name.clone(),
                     reason,

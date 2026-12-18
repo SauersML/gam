@@ -11,6 +11,7 @@
 use gam::ResourcePolicy;
 use gam::families::bms::{
     BernoulliMarginalSlopeFitResult, BernoulliMarginalSlopeTermSpec, DeviationBlockConfig,
+    LatentMeasureSpec,
 };
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::survival::lognormal_kernel::FrailtySpec;
@@ -92,7 +93,7 @@ fn pc16_duchon_smooth(name: &str) -> SmoothTermSpec {
                 nullspace_order: DuchonNullspaceOrder::Linear,
                 identifiability: Default::default(),
                 aniso_log_scales: Some(vec![0.0; LARGE_SCALE_SHAPE_PC_DIM]),
-                operator_penalties: DuchonOperatorPenaltySpec::default(),
+                operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
 
                 periodic: None,
                 boundary: gam::basis::OneDimensionalBoundary::Open,
@@ -159,7 +160,7 @@ pub fn build_large_scale_shape_problem(n: usize) -> LargeScaleShapeProblem {
         spec: BernoulliMarginalSlopeTermSpec {
             y,
             weights: Array1::ones(n),
-            z,
+            z: gam_test_support::synthetic::standardized(&z),
             base_link: InverseLink::Standard(StandardLink::Probit),
             marginalspec,
             slopespec,
@@ -168,7 +169,7 @@ pub fn build_large_scale_shape_problem(n: usize) -> LargeScaleShapeProblem {
             frailty: FrailtySpec::None,
             score_warp: Some(dev_cfg.clone()),
             link_dev: Some(dev_cfg),
-            latent_z_policy: gam_test_support::synthetic::exploratory_fit_weighted_latent_z_policy(),
+            latent_measure: LatentMeasureSpec::default(),
             residual: None,
             outer_start_levels: None,
             declared_latent_law: None,

@@ -1,7 +1,7 @@
 //! Every design is held to one law: its products are those of the matrix it stands for.
 
-use super::gram::weighted_crossprod_dense;
-use super::materialize::panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy as may_be_dense;
+use crate::faer_ndarray::fast_xt_diag_y;
+use super::materialize::allow_dense;
 use super::operator::{certified_quadratic_form_diag, sequential_matmul_into};
 use super::*;
 use faer::sparse::{SparseColMat, SymbolicSparseColMat, Triplet};
@@ -101,7 +101,7 @@ fn cases() -> Vec<Case> {
         conditioned.column_mut(j).mapv_inplace(|value| (value - mean) / scale);
     }
     let marginals = |parts: &[&Array2<f64>]| {
-        TensorProductDesignOperator::new(parts.iter().map(|&part| Arc::new(part.clone())).collect())
+        tensor_product_design(parts.iter().map(|&part| DesignMatrix::from(part)).collect())
             .expect("marginals")
     };
     let by_time = |covariates: DesignMatrix| {
@@ -223,6 +223,51 @@ fn the_products_of_a_design_are_those_of_its_matrix() {
 }
 
 /// #4113: rounding below zero is zero, and `f64::max` would have made zero of `NaN` and `−∞` too.
+/// A stored row, a stored list of its nonzeros and a computed row, and every pair of them.
+#[test]
+fn one_row_adds_what_the_row_of_its_matrix_adds() {
+    let (n, p, row, alpha) = (30, 5, 17, -1.75);
+    let full = matrix(n, p, 1.0);
+    let holes = |step: usize| {
+        Array2::from_shape_fn((n, p), |(i, j)| if (i + step * j) % 3 == 0 { 0.0 } else { noise(i, j, 4.0) })
+    };
+    let (some, others, turn) = (holes(1), holes(2), matrix(p, p, 5.0));
+    let computed = ReparamOperator::new(DesignMatrix::Dense(dense(&full)), Arc::new(turn.clone()));
+    let designs = [
+        (DesignMatrix::Dense(dense(&full)), full.clone()),
+        (DesignMatrix::Sparse(sparse(&some)), some),
+        (DesignMatrix::Sparse(sparse(&others)), others),
+        (DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(computed))), full.dot(&turn)),
+    ];
+    let near = |got: Array2<f64>, want: Array2<f64>| {
+        assert_eq!(got.dim(), want.dim());
+        let furthest = (got - want).iter().fold(0.0_f64, |most, gap| most.max(gap.abs()));
+        assert!(furthest <= 32.0 * f64::EPSILON, "off by {furthest:e}");
+    };
+    let start = matrix(p, p, 6.0);
+    for (left, x) in &designs {
+        let x = x.row(row);
+        let first = start.row(0).to_owned();
+        near(array![[left.dot_row(row, &first)]], array![[x.dot(&first)]]);
+        let mut sum = first.clone();
+        left.axpy_row_into(row, alpha, &mut sum.view_mut()).expect("a row of five");
+        near(column(sum), column(&first + &(&x * alpha)));
+        let mut square = start.clone();
+        left.syr_row_into_view(row, alpha, square.view_mut()).expect("five by five");
+        let outer = |y: ndarray::ArrayView1<'_, f64>| {
+            Array2::from_shape_fn((p, p), |(i, j)| start[[i, j]] + alpha * x[i] * y[j])
+        };
+        near(square, outer(x));
+        for (right, y) in &designs {
+            let y = y.row(row);
+            let mut product = start.clone();
+            left.row_outer_into_view(row, right, alpha, product.view_mut()).expect("five by five");
+            near(product, outer(y));
+        }
+        assert!(left.syr_row_into_view(row, alpha, Array2::zeros((p, p + 1)).view_mut()).is_err());
+    }
+}
+
 #[test]
 fn a_variance_is_finite_and_not_negative() {
     let kept = certified_quadratic_form_diag("Test", array![1.5, -1e-18, 0.0, 7.25]).expect("finite");
@@ -260,7 +305,7 @@ fn sums_over_rows_do_not_depend_on_the_number_of_threads() {
     let products: [(&str, Product<'_>, Array2<f64>); 6] = [
         (
             "dense AᵀWB",
-            Box::new(|| weighted_crossprod_dense(&left, &few, &right).expect("product")),
+            Box::new(|| fast_xt_diag_y(&left, &few, &right)),
             left.t().dot(&weighted(&right, &few)),
         ),
         (
@@ -298,6 +343,27 @@ fn sums_over_rows_do_not_depend_on_the_number_of_threads() {
             assert!(words(&alone) == words(&on(threads, product)), "{name} on {threads} threads");
         }
     }
+}
+
+/// A sparse design and one that is computed row by row, over more rows than one chunk holds.
+#[test]
+fn two_designs_are_crossed_a_chunk_of_rows_at_a_time() {
+    let n = 200_000;
+    let (a, b, turn) = (matrix(n, 5, 1.0), matrix(n, 4, 2.0), matrix(4, 3, 3.0));
+    let weights = Array1::from_shape_fn(n, |i| noise(i, 0, 4.0));
+    let left = DesignMatrix::Sparse(sparse(&a));
+    let computed = ReparamOperator::new(DesignMatrix::Dense(dense(&b)), Arc::new(turn.clone()));
+    let right = DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(computed)));
+    let crossed = left.weighted_cross(&weights, &right).expect("cross product");
+    let mirrored = right.weighted_cross(&weights, &left).expect("cross product");
+    let want = a.t().dot(&(b.dot(&turn) * &weights.view().insert_axis(Axis(1))));
+    assert_eq!(crossed.dim(), want.dim());
+    for (at, &want) in want.indexed_iter() {
+        assert!((crossed[at] - want).abs() <= 1e-9 * (1.0 + want.abs()), "{at:?}");
+        assert!((mirrored[(at.1, at.0)] - want).abs() <= 1e-9 * (1.0 + want.abs()), "{at:?} mirrored");
+    }
+    let shorter = left.weighted_cross(&weights, &DesignMatrix::from(turn));
+    assert!(shorter.unwrap_err().contains("200000 rows on the left and 4 on the right"));
 }
 
 /// A timestamp-like column, whose mean is about a million times its spread, has
@@ -372,7 +438,7 @@ impl LinearOperator for Counting {
     }
 
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        weighted_crossprod_dense(&self.values, weights, &self.values)
+        Ok(fast_xt_diag_y(&self.values, weights, &self.values))
     }
 }
 
@@ -458,24 +524,25 @@ fn a_design_is_written_out_within_its_policy() {
     let block = DesignBlock::Dense(DenseDesignMatrix::from(Arc::new(transformed)));
     let nested = DenseDesignMatrix::from(Arc::new(BlockDesignOperator::new(vec![block]).expect("block")));
     let refused = nested.try_to_dense_arc("test").expect_err("a streamed design");
-    assert!(refused.contains("construction policy requires streamed storage"), "{refused}");
+    assert!(refused.contains("requires that it is streamed"), "{refused}");
     assert_eq!(part.asked(), [0, 0, 0]);
-    let refused = may_be_dense("Some::design", 200_000, 50, &streamed).unwrap_err();
-    assert!(refused.contains("Some::design") && refused.contains("AnalyticOperatorRequired"));
+    let small = DenseDesignMatrix::from(matrix(300, 12, 1.0));
+    let refused = allow_dense(&small, &streamed, "Some::design").unwrap_err();
+    assert!(refused.contains("Some::design") && refused.contains("streamed"), "{refused}");
 
-    // #2684: 28 800 bytes print as 0.00 GiB, so a refusal states both numbers exactly.
+    // #2684: a refusal states both numbers exactly.
     let limit = |bytes: usize| ResourcePolicy {
         max_single_materialization_bytes: bytes,
         ..ResourcePolicy::default_library()
     };
-    may_be_dense("Some::design", 300, 12, &limit(28_800)).expect("exactly the limit");
-    let refused = may_be_dense("Some::design", 300, 12, &limit(28_799)).unwrap_err();
-    assert!(refused.contains("28800") && refused.contains("cap"), "{refused}");
+    allow_dense(&small, &limit(28_800), "test").expect("exactly the limit");
+    let refused = allow_dense(&small, &limit(28_799), "test").unwrap_err();
+    assert!(refused.contains("28800") && refused.contains("28799"), "{refused}");
 
     // 2^49 bytes: over the memory of any machine, and refused before they are allocated.
     let empty = SparseColMat::try_new_from_triplets(1usize << 44, 4, &[]).expect("no entries");
     let refused = SparseDesignMatrix::new(empty).try_to_dense_arc("test").unwrap_err();
-    assert!(refused.contains("refusing to densify sparse design"), "{refused}");
+    assert!(refused.contains("refusing to densify"), "{refused}");
 }
 
 /// A caller past the canonical constructors can store an entry in parts.

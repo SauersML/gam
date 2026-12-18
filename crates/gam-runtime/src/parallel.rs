@@ -2,84 +2,62 @@
 //!
 //! # Why gam owns its pool
 //!
-//! Rayon's global pool is built once per address space and can never be
-//! rebuilt. A `fork()`ed child inherits the registry but none of its threads,
-//! so the child's first parallel operation queues work for workers that do not
-//! exist and waits forever. That is every fork-based caller of an imported
-//! `gamfit` (a `multiprocessing` fork pool, joblib's fork backend, a bare
-//! `os.fork()`) once the parent has fitted anything.
+//! Rayon's global pool is built once per address space and can never be rebuilt. A `fork()`ed
+//! child inherits the registry but none of its threads, so its first parallel operation queues
+//! work for workers that do not exist and waits forever. That meets every fork-based caller of
+//! an imported `gamfit` (`multiprocessing`, joblib's fork backend, `os.fork()`) once the parent
+//! has fitted anything.
 //!
-//! gam therefore never touches the global pool. [`install`] runs a computation
-//! on a pool that belongs to the current *process*: it is built on first use
-//! and keyed by the process id, so a forked child sees a pool built by another
-//! process and builds its own. The parent's pool object is leaked in the child,
-//! never dropped: its threads do not exist there, and its teardown would wait
-//! on synchronisation state whose owners stopped existing at the fork.
+//! gam therefore never touches the global pool. [`install`] runs a computation on a pool keyed
+//! by the process id and built on first use, so a forked child builds its own. The parent's pool
+//! object is leaked in the child: dropping it would wait on threads that do not exist there.
 //!
-//! Every parallel entry point — the Python FFI boundary, the CLI, the Rust fit
-//! entry points — runs its computation through [`install`], so every
-//! `par_iter`, `rayon::join`, faer `Par::rayon` product and ndarray parallel
-//! zip inside it lands on this pool.
+//! Every entry point (Python FFI, CLI, Rust fits) goes through [`install`], so every `par_iter`,
+//! `rayon::join`, faer `Par::rayon` product and ndarray parallel zip lands on this pool.
 //!
 //! # Top level
 //!
-//! Many kernels fan out only when they are not already running inside a
-//! parallel region, so a row reduction nested in a per-block `par_iter` stays
-//! serial instead of oversubscribing the pool. That used to be asked as
-//! `rayon::current_thread_index().is_none()`: the calling thread was never a
-//! pool worker. Under [`install`] the whole computation runs on a pool worker,
-//! so that question no longer separates the two cases. [`at_top_level`] asks
-//! the question that was always meant: the current thread is running
-//! computation that no enclosing parallel operation has handed out.
+//! Many kernels fan out only when no parallel region encloses them, so that a row reduction
+//! nested in a per-block `par_iter` stays serial instead of oversubscribing the pool.
+//! `rayon::current_thread_index().is_none()` cannot decide that, because [`install`] runs the
+//! whole computation on a pool worker. It marks that worker as a root, [`fan_out`] clears the
+//! mark for the length of a parallel operation, and [`at_top_level`] reads it.
 //!
-//! [`install`] marks the worker it runs on as a root. A kernel that fans out
-//! wraps its parallel operation in [`fan_out`], which clears the mark for the
-//! operation's duration: the pieces the root worker runs inline and the work
-//! it steals while it waits are nested work.
-//!
-//! A thread that is not a pool worker at all is at top level, as before, and a
-//! worker of some other rayon pool is nested, as before.
+//! A thread outside every pool is at top level; a worker of another rayon pool is nested.
 //!
 //! # Threads outside rayon
 //!
-//! ndarray's dense products run through `matrixmultiply`, which keeps a
-//! thread tree of its own; [`confine_matrixmultiply_to_the_pool`] keeps that
-//! tree empty, so no gam computation starts a thread outside the pool.
+//! `matrixmultiply`, which runs ndarray's dense products, has a thread tree of its own;
+//! [`confine_matrixmultiply_to_the_pool`] keeps it empty.
 
 use std::any::Any;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-/// Stack reserved for each worker of the process pool.
+/// Stack of each worker of the process pool.
 ///
-/// Every worker can run a whole fit, not only the deep kernels a fit fans
-/// out: [`install`] runs the computation itself on a worker. The fit drivers
-/// keep large fixed-size structures on the call stack — the survival
-/// location-scale row kernel contracts a `Tower4<9>` jet program (9⁴
-/// fourth-order entries, ≈59 KiB per scalar held by value, several towers live
-/// at once), and the SAE outer-ρ per-row jet loop holds multi-megabyte
-/// `Tower4<16>` frames. gam#2967 bounds those frames at their cause: every
-/// split-level primitive calls its caller's closure only through an
-/// `#[inline(never)]` leaf owner, so each large row program is live at most
-/// once per stack. The worker
-/// therefore carries the 64 MiB stack rayon's global-pool workers had, not a
-/// wider one that would hide the next deep frame instead of exposing it: a
-/// path that overflows here is a frame defect under gam#2967's rule.
+/// [`install`] runs whole fits on a worker, and the fit drivers keep large fixed-size structures
+/// on the call stack: several `Tower4<9>` jets at once (9⁴ fourth-order entries, about 59 KiB
+/// each) in the survival location-scale row kernel, and `Tower4<16>` frames of several megabytes
+/// in the SAE outer-ρ loop. #2967 bounds those frames at their cause: every split-level
+/// primitive calls its caller's closure only through an `#[inline(never)]` leaf owner, so each
+/// large row program is live at most once per stack. A path that overflows 64 MiB is a frame
+/// defect under that rule, and a wider stack would hide it.
 pub const WORKER_STACK_SIZE: usize = 64 << 20;
 
-/// The pool, together with the process that built it.
+/// The pool and the process that built it.
 struct ProcessPool {
     pid: u32,
     pool: rayon::ThreadPool,
 }
 
-/// The current process's pool. A lock-free cell: a lock held by a parent
-/// thread at the moment of a `fork()` would stay held forever in the child.
+/// The current process's pool. Lock-free: a lock that a parent thread held at the moment of a
+/// `fork()` would stay held forever in the child.
 static POOL: AtomicPtr<ProcessPool> = AtomicPtr::new(std::ptr::null_mut());
 
 thread_local! {
-    /// Whether this thread is running a root computation that no enclosing
-    /// parallel operation handed out.
+    /// Whether this thread runs a root computation, one that no enclosing parallel operation
+    /// handed out.
     static ROOT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -97,49 +75,37 @@ fn build_pool() -> rayon::ThreadPool {
         .unwrap_or_else(|err| panic!("gam: cannot start the worker pool: {err}"))
 }
 
-/// Whether this process has told `matrixmultiply` to keep every product on
-/// its calling thread. A plain flag rather than a `Once`: a `Once` caught
+/// Whether this process has confined `matrixmultiply`. A plain flag, because a `Once` caught
 /// mid-call by a `fork()` would block the child forever.
 static MATRIXMULTIPLY_CONFINED: AtomicBool = AtomicBool::new(false);
 
 /// Keep every `matrixmultiply` product on the thread that issues it.
 ///
-/// ndarray's dense products (`.dot`, `general_mat_mul`) run through
-/// `matrixmultiply`. Any crate in the dependency graph can turn on its
-/// `threading` feature for all of them, and the workspace's own test builds have
-/// it on. With that feature the first product large enough to split
-/// starts a private tree of up to three threads, sized from the physical core
-/// count or `MATMUL_NUM_THREADS`, outside the process pool. Those threads are
-/// the hazard the pool exists to remove: a forked child inherits the tree but
-/// not its threads, and its first split product hands half its work to a
-/// thread that does not exist and waits for it forever. They also oversubscribe
-/// the pool, because a product issued from a worker adds threads of its own.
+/// Any crate in the dependency graph can turn on `matrixmultiply`'s `threading` feature for all
+/// of them, and the workspace's test builds have it on. The first product large enough to split
+/// then starts a private tree of up to three threads, sized from the physical cores or
+/// `MATMUL_NUM_THREADS`. A forked child inherits the tree without its threads, and its first
+/// split product waits forever for one of them. The threads also oversubscribe the pool, since a
+/// product issued from a worker adds its own.
 ///
-/// The tree is sized once, from `MATMUL_NUM_THREADS`, when the process runs
-/// its first product. Setting the variable to 1 before then builds a tree with
-/// no threads: each product runs whole on its calling thread — a pool worker
-/// under [`install`] — and all of gam's parallelism is the pool's. The number
-/// of threads is still chosen by the pool alone. `matrixmultiply` splits a
-/// product only over blocks of its output, never over the summed dimension, so
-/// the products' results are the same bits either way.
+/// The tree is sized once, at the process's first product. With the variable at 1 before then it
+/// has no threads. The results are the same bits either way: `matrixmultiply` splits a product
+/// only over blocks of its output, never over the summed dimension.
 ///
-/// `gam::init_parallelism` calls this at every entry point's start (the Python
-/// module init, the CLI's `main`), and the first build of the process pool
-/// calls it for Rust callers that never ran `init_parallelism`.
+/// `gam::init_parallelism` calls this at the start of every entry point, and the first build of
+/// the pool calls it for Rust callers that never ran `init_parallelism`.
 pub fn confine_matrixmultiply_to_the_pool() {
     if MATRIXMULTIPLY_CONFINED.swap(true, Ordering::AcqRel) {
         return;
     }
-    // SAFETY: `set_var` is unsound only while another thread reads or writes
-    // the environment through libc at the same moment; Rust's own environment
-    // access is serialised by std's lock. This one-time write runs before gam
-    // has started any thread: from `init_parallelism` at the start of the
-    // Python module init and the CLI, or just before the process pool's
-    // workers are first spawned.
+    // SAFETY: `set_var` is unsound only while another thread reads or writes the environment
+    // through libc; Rust's own access is serialised by std's lock. This one write runs before gam
+    // has started any thread: from `init_parallelism` at the start of the Python module and the
+    // CLI, or just before the pool's workers are spawned.
     unsafe { std::env::set_var("MATMUL_NUM_THREADS", "1") };
 }
 
-/// The pool that belongs to the current process, built on first use.
+/// The current process's pool, built on first use.
 pub fn pool() -> &'static rayon::ThreadPool {
     let pid = std::process::id();
     loop {
@@ -157,32 +123,26 @@ pub fn pool() -> &'static rayon::ThreadPool {
             pool: build_pool(),
         }));
         match POOL.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
-            // A pool built by the parent of a forked process stays where it is:
-            // leaked, because its threads are gone and dropping it would wait
-            // on state they owned.
+            // A pool built before a `fork()` stays leaked: its threads are gone, and dropping
+            // it would wait on state they owned.
             Ok(_) => {
                 // SAFETY: `fresh` was just published and is never freed.
                 return unsafe { &(*fresh).pool };
             }
             Err(_) => {
-                // Another thread of this process published first. Ours has never
-                // been shared, so it is torn down normally; the loop returns the
-                // published one.
-                // SAFETY: `fresh` came from `Box::into_raw` above and was not
-                // published.
+                // Another thread of this process published first.
+                // SAFETY: `fresh` came from `Box::into_raw` above and was never shared.
                 drop(unsafe { Box::from_raw(fresh) });
             }
         }
     }
 }
 
-/// The number of workers in the process pool.
 pub fn num_threads() -> usize {
     pool().current_num_threads()
 }
 
-/// Restores a thread's root mark when the scope that set it ends, including by
-/// unwinding.
+/// Restores a thread's root mark at the end of the scope that set it, also on unwinding.
 struct RootMark {
     previous: bool,
 }
@@ -201,49 +161,35 @@ impl Drop for RootMark {
     }
 }
 
-/// Moves a carried thread-local's content in and out of the current thread's
-/// slot: stores the argument and returns what the slot held.
+/// Stores the argument in the current thread's slot of a carried thread-local and returns what
+/// the slot held.
 pub type CarriedLocalSwap = fn(Option<Box<dyn Any + Send>>) -> Option<Box<dyn Any + Send>>;
 
-/// One thread-local that follows a computation across [`install`]'s hop.
+/// A thread-local that follows a computation across [`install`]'s hop.
 struct CarriedLocal {
     swap: CarriedLocalSwap,
     next: AtomicPtr<CarriedLocal>,
 }
 
-/// Every carried thread-local, as an append-only list. Lock-free for the same
-/// reason [`POOL`] is: a lock a parent thread held at a `fork()` stays held in
-/// the child. Entries are leaked, never freed.
+/// Every carried thread-local, as an append-only list; lock-free for the reason [`POOL`] is.
+/// Entries are never freed.
 static CARRIED_LOCALS: AtomicPtr<CarriedLocal> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Make one thread-local follow every computation [`install`] moves onto the
-/// pool.
+/// Make one thread-local follow every computation [`install`] moves onto the pool.
 ///
 /// # Why
 ///
-/// A thread-local a caller sets on its own thread is invisible to the worker
-/// [`install`] runs the computation on. The outer-evidence channels are
-/// exactly that: a test arms a probe on its own thread, calls a fit entry
-/// point, and reads what the fit published. Since the entry points began
-/// hopping onto the pool, a probe armed that way was never lent and an
-/// audit was never written, and nothing reported it (gam#4566). A registered
-/// channel is taken from the caller before the hop, swapped into the worker
-/// for the computation's duration, and handed back afterwards. What the
-/// computation left in it is returned to the caller, and the worker keeps
-/// what it held.
+/// What a caller sets on its own thread is invisible to the worker that runs the computation: a
+/// probe armed before a fit would never be lent, and an audit never written, in silence (#4566).
+/// A registered channel is taken from the caller before the hop, swapped into the worker, and
+/// handed back with what the computation left in it. The worker's own content is restored rather
+/// than cleared, because a worker that waits inside one root computation can steal another's,
+/// and the two nest on its stack.
 ///
-/// The worker's previous content is restored rather than cleared because a
-/// worker waiting inside one root computation can steal another's, so the two
-/// nest on its stack.
+/// It is a registration hook because the channels belong to crates above this one, in
+/// `gam_solve::estimate::outer_eval_capture`.
 ///
-/// This is a registration hook rather than a fixed list only because the
-/// channels belong to crates above this one; the registry holds exactly what
-/// they register. Today that is two channels, both in
-/// `gam_solve::estimate::outer_eval_capture`: the outer-seed observer and the
-/// ρ-block audit.
-///
-/// Register each channel once per process. `swap` must store its argument in
-/// the channel and return what the channel held.
+/// Register each channel once per process.
 pub fn carry_across_install(swap: CarriedLocalSwap) {
     let entry = Box::into_raw(Box::new(CarriedLocal {
         swap,
@@ -278,7 +224,7 @@ fn carried_locals() -> impl Iterator<Item = &'static CarriedLocal> {
 /// A carried channel's content, paired with its channel.
 type CarriedContent = Vec<(&'static CarriedLocal, Option<Box<dyn Any + Send>>)>;
 
-/// Swap each channel's content into this thread and return what it held.
+/// Swap each channel's content into this thread and return what the thread held.
 fn swap_carried(content: CarriedContent) -> CarriedContent {
     content
         .into_iter()
@@ -301,23 +247,18 @@ impl Drop for WorkerCarried {
 
 /// Run `op` on the process pool, as a root computation.
 ///
-/// From a thread outside every rayon pool, `op` runs on a worker of the
-/// process pool and the caller blocks until it returns (a panic in `op` is
-/// resumed on the caller). From a thread that is already a rayon worker, `op`
-/// runs inline: the computation is already on a pool, and its parallel
-/// operations stay there.
+/// From a thread outside every rayon pool, `op` runs on a worker and the caller blocks until it
+/// returns; a panic in `op` resumes on the caller. From a rayon worker, `op` runs inline.
 ///
-/// # Invariant: a registered thread-local reads the same on either side of the hop
+/// # Invariant
 ///
 /// For every channel registered with [`carry_across_install`]:
-/// - `op` sees exactly what the caller's thread held when `install` was called;
-/// - the caller sees exactly what `op` left when `install` returns;
-/// - the worker holds afterwards exactly what it held before, including when
-///   `op` unwinds, so nothing one computation armed can reach the next
-///   computation that worker runs.
+/// - `op` sees what the caller's thread held when `install` was called;
+/// - the caller sees what `op` left when `install` returns;
+/// - the worker holds afterwards what it held before, also when `op` unwinds, so nothing one
+///   computation armed reaches the next.
 ///
-/// Every other thread-local is the worker's own, as for any rayon job. The
-/// inline path needs nothing: caller and computation share a thread.
+/// Every other thread-local is the worker's own, as for any rayon job.
 pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     if rayon::current_thread_index().is_some() {
         return op();
@@ -345,33 +286,26 @@ pub fn install<R: Send>(op: impl FnOnce() -> R + Send) -> R {
     out
 }
 
-/// Whether the current thread runs computation that no enclosing parallel
-/// operation handed out, so a kernel here may fan out over the pool.
-///
-/// A thread outside every rayon pool is at top level. A pool worker is at top
-/// level while it runs a root computation ([`install`]) outside
-/// every [`fan_out`] scope.
+/// Whether no enclosing parallel operation handed out the current thread's computation, so that
+/// a kernel here may fan out: a thread outside every rayon pool, or a pool worker in a root
+/// computation ([`install`]) outside every [`fan_out`].
 #[inline]
 pub fn at_top_level() -> bool {
     rayon::current_thread_index().is_none() || ROOT.get()
 }
 
-/// Run `op`, a parallel operation issued from top level, with the current
-/// thread marked as nested for its duration: the pieces of `op` this thread
-/// runs inline, and the work it steals while it waits, are nested work.
+/// Run `op`, a parallel operation issued from top level, with the current thread marked as
+/// nested: the pieces of `op` it runs inline, and the work it steals while it waits, are nested.
 #[inline]
 pub fn fan_out<R>(op: impl FnOnce() -> R) -> R {
     with_top_level(false, op)
 }
 
-/// Run `op` on the current pool worker standing where its spawner stood:
-/// a root when `top_level` (the spawner's [`at_top_level`], read before it
-/// fanned out), nested otherwise.
+/// Run `op` on the current worker as a root when `top_level` (the spawner's [`at_top_level`],
+/// read before it fanned out), nested otherwise.
 ///
-/// For peer computations a caller hands to the pool, each of which should
-/// parallelise exactly as the caller itself would have: a multistart issued
-/// from a root runs every seed as a root, one issued from nested work runs
-/// every seed nested.
+/// For peer computations that should each parallelise as their caller would have: the seeds of a
+/// multistart issued from a root run as roots, those of one issued from nested work run nested.
 #[inline]
 pub fn with_top_level<R>(top_level: bool, op: impl FnOnce() -> R) -> R {
     let mark = RootMark::set(top_level);
