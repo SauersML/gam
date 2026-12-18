@@ -1,3 +1,4 @@
+use gam_math::logit_beta::LogitBeta;
 use ndarray::{Array1, ArrayView1};
 use serde::{Deserialize, Serialize};
 
@@ -283,22 +284,88 @@ pub struct MixtureLinkState {
 
 /// The two shape parameters of the beta-logistic link, the distribution function of the logit of a
 /// Beta(a, b) variable, standardized. The default is the logit link, where a search starts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+///
+/// With `a = e^{log_delta − epsilon}` and `b = e^{log_delta + epsilon}`, `μ(η) = P(Z ≤ E Z + s·η)` for
+/// the law of `Z = ln(U/(1 − U))`, `U ~ Beta(a, b)`, and `s` its standard deviation over that of the
+/// logit's. The link then keeps the logit's location and scale whatever the shapes, and at
+/// `a = b = 1` it is the logit.
+///
+/// Without that, the shapes and the coefficients both carry the scale of `η`. A flatter link lets
+/// the coefficients grow while the observed information collapses, and `½ log|H|` lowers the
+/// criterion along that shared direction although the fit worsens (#2902).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "BetaLogisticShape", into = "BetaLogisticShape")]
 pub struct BetaLogisticState {
-    /// The skew, `ln(b/a)/2`.
-    pub epsilon: f64,
-    /// The weight of the tails, `ln(ab)/2`.
-    pub log_delta: f64,
+    epsilon: f64,
+    log_delta: f64,
+    law: LogitBeta,
+}
+
+/// What is saved of a [`BetaLogisticState`].
+#[derive(Serialize, Deserialize)]
+struct BetaLogisticShape {
+    epsilon: f64,
+    log_delta: f64,
+}
+
+impl From<BetaLogisticShape> for BetaLogisticState {
+    fn from(shape: BetaLogisticShape) -> Self {
+        Self::at(shape.epsilon, shape.log_delta)
+    }
+}
+
+impl From<BetaLogisticState> for BetaLogisticShape {
+    fn from(state: BetaLogisticState) -> Self {
+        Self { epsilon: state.epsilon, log_delta: state.log_delta }
+    }
+}
+
+impl PartialEq for BetaLogisticState {
+    fn eq(&self, other: &Self) -> bool {
+        self.epsilon == other.epsilon && self.log_delta == other.log_delta
+    }
+}
+
+impl Default for BetaLogisticState {
+    fn default() -> Self {
+        Self::at(0.0, 0.0)
+    }
 }
 
 impl BetaLogisticState {
+    #[must_use]
+    pub fn at(epsilon: f64, log_delta: f64) -> Self {
+        let law = LogitBeta::new((log_delta - epsilon).exp(), (log_delta + epsilon).exp());
+        Self { epsilon, log_delta, law }
+    }
+
+    /// The skew, `ln(b/a)/2`.
+    #[inline]
+    #[must_use]
+    pub const fn epsilon(&self) -> f64 {
+        self.epsilon
+    }
+
+    /// The weight of the tails, `ln(ab)/2`.
+    #[inline]
+    #[must_use]
+    pub const fn log_delta(&self) -> f64 {
+        self.log_delta
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn law(&self) -> &LogitBeta {
+        &self.law
+    }
+
     pub fn new(epsilon: f64, log_delta: f64) -> Result<Self, String> {
         if !(epsilon.is_finite() && log_delta.is_finite()) {
             return Err(format!(
                 "the parameters of a beta-logistic link must be finite, got ({epsilon}, {log_delta})"
             ));
         }
-        Ok(Self { epsilon, log_delta })
+        Ok(Self::at(epsilon, log_delta))
     }
 }
 
@@ -1253,26 +1320,6 @@ impl GenericEdmCell {
             Self::BinomialLog => "Binomial Log",
         }
     }
-
-    #[inline]
-    pub const fn link(self) -> StandardLink {
-        match self {
-            Self::GaussianLog => StandardLink::Log,
-            Self::GaussianSqrt => StandardLink::Sqrt,
-            Self::GaussianInverseSquared => StandardLink::InverseSquared,
-            Self::PoissonIdentity => StandardLink::Identity,
-            Self::PoissonSqrt => StandardLink::Sqrt,
-            Self::PoissonInverse => StandardLink::Inverse,
-            Self::PoissonInverseSquared => StandardLink::InverseSquared,
-            Self::GammaIdentity => StandardLink::Identity,
-            Self::GammaSqrt => StandardLink::Sqrt,
-            Self::GammaInverseSquared => StandardLink::InverseSquared,
-            Self::InverseGaussianIdentity => StandardLink::Identity,
-            Self::InverseGaussianSqrt => StandardLink::Sqrt,
-            Self::InverseGaussianInverse => StandardLink::Inverse,
-            Self::BinomialLog => StandardLink::Log,
-        }
-    }
 }
 
 /// The legal cells of [`LikelihoodSpec`], one variant each, for naming, predicates and dispatch.
@@ -1378,11 +1425,6 @@ impl FamilySpecKind {
     #[inline]
     pub(crate) const fn is_gaussian_identity(&self) -> bool {
         matches!(self, Self::GaussianIdentity)
-    }
-
-    #[inline]
-    pub(crate) const fn is_royston_parmar(&self) -> bool {
-        matches!(self, Self::RoystonParmar)
     }
 
     #[inline]
@@ -1718,11 +1760,6 @@ impl LikelihoodSpec {
     #[inline]
     pub fn is_gaussian_identity(&self) -> bool {
         self.kind().is_gaussian_identity()
-    }
-
-    #[inline]
-    pub fn is_royston_parmar(&self) -> bool {
-        self.kind().is_royston_parmar()
     }
 
     #[inline]

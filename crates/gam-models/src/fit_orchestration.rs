@@ -143,25 +143,10 @@ mod warm_start_from;
 #[cfg(test)]
 mod data_bearing_knot_refinement_3993_tests;
 #[cfg(test)]
-mod gaussian_high_edf_observation_interval_tests;
+mod gaussian_smooth_tests;
 
 #[cfg(test)]
-mod binomial_separation_convergence_1762_tests;
-
-#[cfg(test)]
-mod perfect_binomial_separation_2273_tests;
-
-#[cfg(test)]
-mod binomial_separation_jeffreys_tests;
-
-#[cfg(test)]
-mod gaussian_reml_stall_edf_collapse_1788_tests;
-
-#[cfg(test)]
-mod gaussian_reml_lower_face_basin_1561_tests;
-
-#[cfg(test)]
-mod gaussian_reml_near_linear_offset_plateau_2299_tests;
+mod binomial_separation_tests;
 
 #[cfg(test)]
 mod curv_fixed_kappa_2152_tests;

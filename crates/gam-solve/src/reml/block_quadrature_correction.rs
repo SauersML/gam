@@ -6,7 +6,7 @@ use super::block_axes::BlockAxes;
 use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
 use super::*;
 use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
-use gam_problem::laplace_sampler_contract::{
+use crate::estimate::reml::block_quadrature_contract::{
     LaplaceMarginalCorrector, select_block_quadrature_orders,
 };
 use ndarray::ShapeBuilder;
@@ -235,7 +235,7 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
+        use crate::estimate::reml::block_quadrature_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
         let zero = || CriterionCorrection {
@@ -560,7 +560,7 @@ impl<'a> RemlState<'a> {
         // The orders resolve what the certificate's value resolves (#3004).
         //
         // The Gauss–Hermite order of an axis is selected once, at admission: the smallest whose
-        // paired difference with the next lower rule resolves `min(|Δ|, target)`. It is latched
+        // paired difference with the next lower rules resolves the target. It is latched
         // beside the block dimension, so every ρ integrates over the same nodes, and value,
         // gradient and moments share one measure (#2748). A latched evaluation integrates the fine
         // rule alone and carries the admission's paired errors as its certificate. A one-axis piece
@@ -646,7 +646,7 @@ impl<'a> RemlState<'a> {
             let piece_target = &block_axis_target(&target, k);
             // Name a refused search's axis and orders in the block's frame.
             let order_search_refused =
-                |mut refusal: gam_problem::laplace_sampler_contract::BlockQuadratureOrderRefusal| {
+                |mut refusal: gam_problem::block_quadrature_refusal::BlockQuadratureOrderRefusal| {
                     refusal.axis += k;
                     let mut block_orders = axis_orders.clone();
                     block_orders.extend_from_slice(&refusal.axis_orders);
@@ -747,15 +747,7 @@ impl<'a> RemlState<'a> {
                 });
             };
             let channels = block_target_channel_moments(piece_target, &moments, c_weights, 1.0)?;
-            pieces.push(BlockPieceQuadrature {
-                resolution_target: match composite_nodes {
-                    Some(_) => resolution_band,
-                    None => quadrature.value.abs().min(resolution_band),
-                },
-                quadrature,
-                channels,
-                composite_nodes,
-            });
+            pieces.push(BlockPieceQuadrature { quadrature, channels, composite_nodes });
         }
 
         let x = x_dense.as_ref();
@@ -793,39 +785,24 @@ impl<'a> RemlState<'a> {
             f64::INFINITY
         };
 
-        // Splice `Δ_b` only when every axis's paired rules agree finely enough to resolve its piece
-        // of the correction and the next-order remainder the correction leaves behind. The order
-        // selection above only returns orders that pass this.
-        //
-        // It decides the admission and nothing else (#2748). A latched evaluation carries the
-        // admission's errors and never drops `Δ_b`: a quadrature error that varies with ρ moves the
-        // criterion continuously, which the outer loop can handle, but a term that comes and goes
-        // is no function of ρ.
+        // The admission's rules all resolve the target: their selection returns no others. A
+        // latched rule can measure more, and never drops `Δ_b` for it (#2748): a quadrature error
+        // that varies with ρ moves the criterion continuously, which the outer loop can handle,
+        // but a term that comes and goes is no function of ρ.
         let unresolved = pieces.iter().find(|piece| {
             !piece
                 .quadrature
                 .axis_quadrature_errors
                 .iter()
-                .all(|&error| error == 0.0 || error < piece.resolution_target)
+                .all(|&error| error == 0.0 || error < resolution_band)
         });
         if let Some(piece) = unresolved {
-            if latched_block_dim.is_none() {
-                return Err(EstimationError::BlockQuadratureCorrectionRefused {
-                    stage: BlockQuadratureCorrectionStage::UnresolvedAtAdmission {
-                        quadrature_error: piece.quadrature.quadrature_error,
-                        resolution_target: piece.resolution_target,
-                        axis_orders: axis_orders.clone(),
-                        node_count,
-                    },
-                });
-            }
             log::debug!(
                 "[#784] block-local correction spliced UNRESOLVED (admission already latched, \
                  #2748): the latched rule's measured error {:.4e} does not resolve \
-                 min(|Δ|, band_f)={:.4e} (|Δ_b|={abs_value:.4e}, m={m}, \
+                 band_f={resolution_band:.4e} (|Δ_b|={abs_value:.4e}, m={m}, \
                  max|γ|={:.3}, τ={:.3}, axis orders={:?}, nodes={node_count}, 1/n_eff={:.3e})",
                 piece.quadrature.quadrature_error,
-                piece.resolution_target,
                 verdict.max_abs_skewness,
                 verdict.threshold,
                 axis_orders,
@@ -1130,15 +1107,11 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// One integrated piece of the block marginal: the whole block under a tensor
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
-    quadrature: gam_problem::laplace_sampler_contract::BlockQuadratureMarginal,
-    /// The error the piece's rule must resolve: `min(|Δ_piece|, band_f)`, its own value
-    /// or the certificate's value resolution, whichever is smaller (#3004). The composite
-    /// rule has held its error to its value as far as rounding goes, so `band_f` is left.
-    resolution_target: f64,
+    quadrature: crate::estimate::reml::block_quadrature_contract::BlockQuadratureMarginal,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
     /// `None` for a Gauss–Hermite piece, whose rule is its order.
-    composite_nodes: Option<Vec<gam_problem::laplace_sampler_contract::CompositeNode>>,
+    composite_nodes: Option<Vec<crate::estimate::reml::block_quadrature_contract::CompositeNode>>,
 }
 
 /// The cost-side gradient-channel moments of one block target, over that
@@ -1155,7 +1128,7 @@ struct BlockTargetChannels {
 /// a constant of the nodes, reads it.
 fn block_target_channel_moments(
     target: &Gam784BlockTarget<'_>,
-    moments: &gam_problem::laplace_sampler_contract::BlockQuadratureMoments,
+    moments: &crate::estimate::reml::block_quadrature_contract::BlockQuadratureMoments,
     c_weights: &Array1<f64>,
     mass: f64,
 ) -> Result<BlockTargetChannels, EstimationError> {
@@ -1747,7 +1720,7 @@ fn mixed_axis_term(
         });
         Ok(())
     })?;
-    let moments = gam_problem::laplace_sampler_contract::BlockQuadratureMoments {
+    let moments = crate::estimate::reml::block_quadrature_contract::BlockQuadratureMoments {
         e_t,
         e_tt,
         e_neg_score,

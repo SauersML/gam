@@ -83,15 +83,34 @@ def test_a_saved_model_predicts(
     assert along < -0.3 if survival else along > 0.5, along
 
 
-def test_a_latent_survival_model_is_fitted(gam_program: str, cohort: Path, tmp_path: Path) -> None:
-    model = tmp_path / "model.gam"
+@pytest.mark.parametrize("likelihood", ["latent", "latent-binary"])
+def test_a_survival_model_with_frailty_predicts_and_draws(
+    gam_program: str, cohort: Path, tmp_path: Path, likelihood: str
+) -> None:
+    """Both give the probability of a failure between ``entry`` and ``exit``, with a band inside
+    [0, 1], and new lives fail as often as the plug-in probability says."""
+    model, out, draws = (tmp_path / name for name in ("model.gam", "out.csv", "draws.csv"))
     gam(
         gam_program, "fit", cohort, "Surv(entry, exit, event) ~ z + bmi",
-        "--survival-likelihood", "latent", "--frailty-kind", "hazard-multiplier",
+        "--survival-likelihood", likelihood, "--frailty-kind", "hazard-multiplier",
         "--frailty-sd", "0.5", "--hazard-loading", "full", "--baseline-target", "gompertz",
         "--out", model,
     )
-    assert model.stat().st_size > 0
+    band = ["--uncertainty", "--covariance-mode", "conditional"]
+    gam(gam_program, "predict", model, cohort, *band, "--out", out)
+    point = "survival_prob" if likelihood == "latent" else "mean"
+    names = (point, f"{point}_plugin", "mean_lower", "mean_upper")
+    mean, plugin, lower, upper = (read(out, name) for name in names)
+    assert np.all((0.0 <= lower) & (lower < mean) & (mean < upper) & (upper <= 1.0))
+    if likelihood == "latent":
+        np.testing.assert_allclose(read(out, "failure_prob"), 1.0 - mean, rtol=0, atol=1e-12)
+        plugin = 1.0 - plugin
+
+    gam(gam_program, "generate", model, cohort, "--n-draws", 2000, "--seed", 7, "--out", draws)
+    lives = read(draws, "value").reshape(2000, 300)
+    assert set(np.unique(lives)) == {0.0, 1.0}
+    error = np.sqrt(plugin * (1.0 - plugin) / 2000.0)
+    assert np.all(np.abs(lives.mean(axis=0) - plugin) <= 5.0 * error + 1e-3)
 
 
 def test_a_transformation_score_enters_a_marginal_slope_model(

@@ -1,2 +1,0 @@
-mod ctn_transform_tails_2600;
-mod transformation_normal_scores;

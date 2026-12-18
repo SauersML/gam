@@ -194,6 +194,53 @@ def test_a_response_that_the_family_cannot_have_is_a_data_error_of_its_residuals
     assert model.residuals(rows, type="response")[1] < -1.0
 
 
+def test_sampling_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    rows = {"x": x, "y": np.arange(60.0) % 5, "w": np.ones(60)}
+    model = gamfit.fit(rows, "y ~ x", family="poisson", weights="w")
+    with pytest.raises(gamfit.errors.DataError, match="column 'w' holds the prior weights"):
+        model.sample(rows | {"w": -np.ones(60)})
+    with pytest.raises(gamfit.errors.FormulaError, match="n_samples"):
+        model.sample(rows, samples=1)
+    draws = model.sample(rows, samples=200)
+    with pytest.raises(gamfit.errors.FormulaError, match="level"):
+        draws.interval(1.5)
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'w'"):
+        model.sample_replicates({"x": x}, 2)
+
+
+def test_a_prediction_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    model = gamfit.fit({"x": x, "y": np.arange(60.0) % 5}, "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="missing required column 'x'"):
+        model.predict({"z": x})
+    with pytest.raises(gamfit.errors.DataError, match="column 'x'") as caught:
+        model.predict({"x": [0.5, np.nan]})
+    assert caught.value.category == "input"
+    with pytest.raises(gamfit.errors.FormulaError, match="time_grid applies to survival models"):
+        model.predict({"x": x}, time_grid=[1.0])
+
+
+def test_a_question_about_a_term_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    rows = {"x": x, "y": np.arange(60.0) % 5}
+    model = gamfit.fit(rows, "y ~ s(x)")
+    with pytest.raises(gamfit.errors.DataError, match="supply rows on which the predictor varies"):
+        model.variance_share({"x": [0.5, 0.5]})
+    with pytest.raises(gamfit.errors.FormulaError, match=r"s\(z\).* is not a term of this model"):
+        model.partial_dependence("s(z)")
+    with pytest.raises(gamfit.errors.FormulaError, match="confidence level"):
+        model.partial_dependence("s(x)", level=1.0)
+    with pytest.raises(gamfit.errors.FormulaError, match="unknown target"):
+        model.debiased_functional(rows, target="median")
+
+
+def test_a_row_that_is_no_composition_is_a_data_error():
+    rows = {"x": [0.0, 0.5, 1.0], "a": [0.5, 0.0, 0.4], "b": [0.5, 1.0, 0.6]}
+    with pytest.raises(gamfit.errors.DataError):
+        gamfit.fit(rows, "a ~ x", response_geometry="simplex", response_columns=["a", "b"])
+
+
 def test_an_unfitted_estimator_raises_not_fitted_error():
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:

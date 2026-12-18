@@ -599,7 +599,7 @@ fn a_row_has_the_curvature_of_its_score() {
     let log = standard(StandardLink::Log);
     let logit = standard(StandardLink::Logit);
     let beta_logistic =
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.35, log_delta: 0.6 });
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.35, 0.6));
     let mixture = InverseLink::Mixture(
         crate::mixture_link::state_fromspec(&MixtureLinkSpec {
             components: vec![LinkComponent::Logit, LinkComponent::Probit],

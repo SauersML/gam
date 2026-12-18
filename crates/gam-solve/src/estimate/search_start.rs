@@ -3,7 +3,7 @@
 
 use super::rho_domain::PenaltyRangeGrams;
 use super::*;
-use gam_problem::OrderedRhoBounds;
+use crate::seeding::OrderedRhoBounds;
 
 impl RemlState<'_> {
     /// The row weights `W` of the data curvature `XᵀWX` that the λ search's

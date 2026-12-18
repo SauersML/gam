@@ -11,7 +11,6 @@
 //! cannot bias the timing comparison. For an A/B run, save the old revision as
 //! a Criterion baseline and compare the new revision against that same name.
 
-#[path = "../../tests/test_support/misc/margslope_flex_equivalence.rs"]
 mod margslope_flex_equivalence;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};

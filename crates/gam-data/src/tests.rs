@@ -252,6 +252,25 @@ fn missing_cells_do_not_decide_whether_a_numeric_column_is_binary() {
 }
 
 #[test]
+fn a_table_of_numbers_is_the_table_its_text_makes() {
+    let headers = ["x", "code", "gap"];
+    let numbers = [[0.1, 0.0, 1.0], [-2.5e-300, 1.0, f64::NAN], [1.0 / 3.0, 1.0, 0.0]];
+    let table = EncodedDataset::from_rows(headers, numbers);
+    let text = encode_recordswith_inferred_schema(
+        headers.map(String::from).to_vec(),
+        numbers
+            .iter()
+            .map(|row| row.map(|cell| if cell.is_nan() { "NA".to_string() } else { cell.to_string() }))
+            .map(|row| StringRecord::from(row.to_vec()))
+            .collect(),
+    )
+    .expect("a table of numbers");
+    assert_eq!(table.headers, text.headers);
+    assert_eq!(table.column_kinds, text.column_kinds);
+    assert_eq!(table.values.mapv(f64::to_bits), text.values.mapv(f64::to_bits));
+}
+
+#[test]
 fn an_untyped_column_is_categorical_iff_it_holds_text() {
     let label = |row: usize| Ok(["1", "", "2.5", ""][row].to_string());
     let (schema, values) = encode_untyped_column(
@@ -618,6 +637,24 @@ fn complete_delimited_schema_encodes_projected_rows_directly() {
             ColumnKindTag::Binary,
         ]
     );
+}
+
+/// New rows have to bring the columns of the fitted schema; a column that only an option names is a
+/// mistake of the call.
+#[test]
+fn a_missing_column_is_the_fault_of_the_rows_when_the_model_was_fitted_on_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("lacking.csv");
+    std::fs::write(&path, "z\n0.5\n").expect("write csv");
+    let schema = DataSchema { columns: vec![column("x", ColumnKindTag::Continuous, &[])] };
+    for (name, category) in [("x", ErrorCategory::Data), ("offset", ErrorCategory::Formula)] {
+        let read = [name.to_string()];
+        let error =
+            load_datasetwith_schema_projected(&path, &schema, UnseenCategoryPolicy::Error, &read)
+                .expect_err("the file has only z");
+        assert_eq!(error.error_category(), category, "{error}");
+        assert!(error.to_string().contains(&format!("column '{name}' not found")), "{error}");
+    }
 }
 
 /// The refusal names the row and the column, and a column the model does not read may hold

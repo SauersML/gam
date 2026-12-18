@@ -4,7 +4,7 @@
 
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::DesignMatrix;
-use gam_linalg_test_support::coefficient_difference_penalty;
+use gam_test_support::coefficient_difference_penalty;
 use gam_problem::LikelihoodSpec;
 use gam_solve::estimate::{
     ExternalOptimOptions, FitOptions, evaluate_externalcost,

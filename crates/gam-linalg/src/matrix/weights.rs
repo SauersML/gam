@@ -1,15 +1,11 @@
 //! Typed weight views.
 //!
-//! Sign character of a working-weight vector is a *static* property of the
-//! caller's math (Fisher-scoring vs observed-Hessian, PSD-Gram vs asymmetric
-//! `X_iᵀ W X_j`, IRLS-diagonal vs derivative-correction). Encoding it in the
-//! type system pushes the runtime sign-scan back to the call site where the
-//! vector was constructed — one scan, at the boundary — instead of asserting
-//! inside every kernel that consumes the weights.
+//! Working weights may be negative (those of an observed Hessian, or of the
+//! derivative of a weight), and these types say so. Whether they are finite is
+//! found by one scan where the vector is handed over, instead of inside every
+//! kernel that consumes it.
 //!
 //! Conventions:
-//! * `PsdWeightsView<'_>` holds weights its constructor found finite and `≥ 0`,
-//!   for callers whose result must be positive semidefinite.
 //! * `FiniteSignedWeightsView<'_>` is the universal weighted-operator view:
 //!   negative entries are retained, while one deterministic scan rejects the
 //!   first nonfinite row before a Gram/Hessian kernel can mutate output.
@@ -113,60 +109,6 @@ impl<'a> SignedWeightsView<'a> {
     }
 }
 
-#[derive(Copy, Clone)]
-#[repr(transparent)]
-pub struct PsdWeightsView<'a>(ArrayView1<'a, f64>);
-
-impl<'a> PsdWeightsView<'a> {
-    /// Refuses the first non-finite or negative weight.
-    #[inline]
-    pub fn try_new(view: ArrayView1<'a, f64>) -> Result<Self, String> {
-        for (row, &weight) in view.iter().enumerate() {
-            if !weight.is_finite() {
-                return Err(format!(
-                    "PsdWeightsView::try_new: non-finite weight at row {row}: {weight:?}"
-                ));
-            }
-            if weight < 0.0 {
-                return Err(format!(
-                    "PsdWeightsView::try_new: negative weight at row {row}: {weight:?}; use SignedWeightsView for observed-Hessian assembly"
-                ));
-            }
-        }
-        Ok(Self(view))
-    }
-
-    /// As `try_new`, taking an owned `&Array1<f64>`.
-    #[inline]
-    pub fn try_from_array(array: &'a Array1<f64>) -> Result<Self, String> {
-        Self::try_new(array.view())
-    }
-
-    /// Underlying `ArrayView1<'_, f64>` for kernel bodies.
-    #[inline]
-    pub fn view(&self) -> ArrayView1<'a, f64> {
-        self.0
-    }
-
-    /// Length of the weight vector.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// True iff the underlying view is empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Contiguous slice if the underlying view is in standard layout.
-    #[inline]
-    pub fn as_slice(&self) -> Option<&[f64]> {
-        self.0.as_slice()
-    }
-}
-
 /// Owned, shareable counterpart to [`SignedWeightsView`].
 ///
 /// The operators of the outer derivatives keep the observed-Hessian weights
@@ -225,43 +167,6 @@ mod tests {
         let w = SignedWeightsView::from_slice(&s);
         assert_eq!(w.len(), 0);
         assert!(w.is_empty());
-    }
-
-    // ── PsdWeightsView ────────────────────────────────────────────────────────
-
-    #[test]
-    fn psd_try_new_ok_for_all_nonneg() {
-        let a = array![0.0_f64, 1.0, 2.0];
-        assert!(PsdWeightsView::try_new(a.view()).is_ok());
-    }
-
-    #[test]
-    fn psd_try_new_ok_for_all_zeros() {
-        let a = array![0.0_f64, 0.0];
-        assert!(PsdWeightsView::try_new(a.view()).is_ok());
-    }
-
-    #[test]
-    fn psd_try_new_err_for_negative_entry() {
-        let a = array![1.0_f64, -1e-10, 2.0];
-        assert!(PsdWeightsView::try_new(a.view()).is_err());
-    }
-
-    #[test]
-    fn psd_try_new_rejects_positive_infinity() {
-        let a = array![1.0_f64, f64::INFINITY];
-        let err = PsdWeightsView::try_new(a.view())
-            .err()
-            .expect("infinite PSD weight must be rejected");
-        assert!(err.contains("row 1"), "unexpected diagnostic: {err}");
-    }
-
-    #[test]
-    fn psd_try_from_array_round_trips() {
-        let a = array![3.0_f64, 4.0];
-        let psd = PsdWeightsView::try_from_array(&a).unwrap();
-        assert_eq!(psd.len(), 2);
-        assert_eq!(psd.view()[0], 3.0);
     }
 
     // ── SignedWeightsArc ──────────────────────────────────────────────────────

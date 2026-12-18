@@ -88,7 +88,7 @@ const LOWER: [Reference; 2] = [
 const REFERENCE_RELATIVE: f64 = 1.0e-12;
 
 fn beta_logistic(epsilon: f64, log_delta: f64) -> InverseLink {
-    InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta })
+    InverseLink::BetaLogistic(BetaLogisticState::at(epsilon, log_delta))
 }
 
 fn row(inverse_link: &InverseLink, y: f64, eta: f64) -> Result<DevianceEtaRow, EstimationError> {
@@ -145,11 +145,8 @@ fn the_mean_route_collapses_at_the_reference_points_2902() {
 
 #[test]
 fn log_probabilities_match_mpmath_in_both_saturating_tails_2902() {
-    let certified = crate::mixture_link::beta_logistic_latent_log_probabilities(
-        CERTIFIED.eta,
-        CERTIFIED_A,
-        CERTIFIED_B,
-    );
+    let certified = gam_math::logit_beta::LogitBeta::new(CERTIFIED_A, CERTIFIED_B)
+        .log_probabilities(CERTIFIED.eta);
     assert_reference("certified #2685 shapes", certified, &CERTIFIED);
     assert_relative_eq!(
         certified.1.exp(),
@@ -157,15 +154,16 @@ fn log_probabilities_match_mpmath_in_both_saturating_tails_2902() {
         max_relative = REFERENCE_RELATIVE
     );
     for reference in &UPPER {
-        let got =
-            crate::mixture_link::beta_logistic_binomial_log_probabilities(reference.eta, 0.6, 0.55);
+        let got = crate::mixture_link::beta_logistic_binomial_log_probabilities(
+            reference.eta,
+            &BetaLogisticState::at(0.55, 0.6),
+        );
         assert_reference("upper tail (0.55, 0.6)", got, reference);
     }
     for reference in &LOWER {
         let got = crate::mixture_link::beta_logistic_binomial_log_probabilities(
             reference.eta,
-            0.6,
-            -0.55,
+            &BetaLogisticState::at(-0.55, 0.6),
         );
         assert_reference("lower tail (-0.55, 0.6)", got, reference);
     }

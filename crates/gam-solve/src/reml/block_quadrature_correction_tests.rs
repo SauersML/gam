@@ -5,9 +5,10 @@ use super::*;
 use crate::estimate::evaluation::with_external_reml_state;
 use crate::estimate::ExternalOptimOptions;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::laplace_sampler_contract::{
-    AxisBreakpoint, BlockQuadratureMarginal, BlockQuadratureMoments, BlockQuadratureOrderRefusal,
-    BlockQuadratureOrderStep, BlockQuadratureRefusal, CompositeAxisMarginal, CompositeNode,
+use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
+use crate::estimate::reml::block_quadrature_contract::{
+    AxisBreakpoint, BlockQuadratureMarginal, BlockQuadratureMoments, BlockQuadratureOrderStep,
+    CompositeAxisMarginal, CompositeNode,
 };
 use gam_terms::smooth::BlockwisePenalty;
 use std::sync::Mutex;
@@ -81,7 +82,7 @@ where
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
         (self.seen)(target, None);
         no_correction(target, &[1])
@@ -98,7 +99,7 @@ where
                 axis: 0,
                 axis_orders: vec![1],
                 paired_error: f64::INFINITY,
-                resolution_target: next_order_remainder,
+                resolution_target,
                 cause,
             })
     }
@@ -280,7 +281,7 @@ fn the_remainder_has_no_quadratic_term_at_the_mode_784() {
     let y = Array1::from_shape_fn(n, |i| {
         (1.4 * (PI * first(i)).sin() + 0.6 * (PI * second(i)).cos()).exp() * gamma_draw(i)
     });
-    let roughness = || gam_linalg_test_support::coefficient_difference_penalty(k, 2);
+    let roughness = || gam_test_support::coefficient_difference_penalty(k, 2);
     let penalties = vec![
         BlockwisePenalty::new(1..1 + k, roughness()),
         BlockwisePenalty::new(1 + k..1 + 2 * k, roughness()),

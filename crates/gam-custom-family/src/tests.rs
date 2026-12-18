@@ -1766,9 +1766,7 @@ impl JeffreysThirdInformationDerivative for MovingCompletionFamily {
         assert_direction_finite(v, "moving completion third drift");
         Ok(Some(vec![Array2::zeros((2, 2)); 2]))
     }
-}
 
-impl JeffreysCompletionOuterDerivatives for MovingCompletionFamily {
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
@@ -1780,7 +1778,9 @@ impl JeffreysCompletionOuterDerivatives for MovingCompletionFamily {
         assert_direction_finite(u, "moving completion directional trace");
         Ok(Some(Array2::zeros(weight.dim())))
     }
+}
 
+impl JeffreysCompletionOuterDerivatives for MovingCompletionFamily {
     fn contracted_trace_hessian_second_directional(
         &self,
         block_states: &[ParameterBlockState],

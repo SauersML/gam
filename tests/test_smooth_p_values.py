@@ -1,7 +1,7 @@
 """The p-value of a smooth in ``summary()``: its level, its power, and when there is none.
 
 Smooths of one covariate under each family, groups and linear terms are in
-``tests/inference/misc/term_p_values.rs``.
+``tests/inference/term_p_values.rs``.
 """
 
 import zlib
