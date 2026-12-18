@@ -87,17 +87,18 @@ def only_gam(response: str, truth: str, covariates: int, formula: str, rows: int
 COMPONENTS = "duchon(x2, x3, x4, x5, x6, x7, centers={})"
 BY_SCORE = {"family": "bernoulli-marginal-slope", "z_column": "x1", "config": {"latent_measure": "global-empirical"}}
 SURFACE = "s(x5, x6, bs=duchon, centers=4)"
-# Fits that open issues call slow, as an ordinary user types them and as large as in the issue.
+# Fits that open issues call slow, as an ordinary user types them. They have the rows of the issue, except #4580,
+# which has 16,000 there.
 SLOW = {
     "curves of 50 groups (4655)": only_gam("gaussian", "group curves", 2, "y ~ s(x1) + fs(x1, g)", 50_000),
     "cycle, line and sphere (4649)": only_gam(
         "gaussian", "cycle, line and sphere", 4, "y ~ cyclic(x1, period=24) + s(x2) + sphere(x3, x4)", 2_000
     ),
-    "sphere (4649)": only_gam("gaussian", "cycle, line and sphere", 4, "y ~ sphere(x3, x4)", 2_000),
+    "only a sphere (4649)": only_gam("gaussian", "cycle, line and sphere", 4, "y ~ sphere(x3, x4)", 2_000),
     "probit, 3 smooths (4595)": only_gam(
         "binomial", "waiting times", 5, "y ~ s(x1) + s(x2) + s(x3) + x4 + x5 + link(type=probit)", 200_000
     ),
-    "3-D duchon": only_gam("gaussian", "solid", 3, "y ~ duchon(x1, x2, x3)", 5_000),
+    "default 3-D duchon": only_gam("gaussian", "solid", 3, "y ~ duchon(x1, x2, x3)", 5_000),
     "3-D surface": only_gam("gaussian", "solid", 3, "y ~ s(x1, x2, x3)", 50_000),
     "transformation, 5-D duchon (4567)": only_gam(
         "gaussian", "skewed response", 5,
