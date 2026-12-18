@@ -17,8 +17,7 @@ use crate::fit_orchestration::drivers::{
 use crate::inference::predict_io::FittedLatentScoreMap;
 use crate::marginal_slope_shared::{
     build_denested_partition_cells as shared_denested_partition_cells,
-    eval_coeff4_at, first_parameter_directional_order2_terms, first_parameter_order2_terms,
-    observed_denested_cell_partials as shared_observed_denested_cell_partials,
+    first_parameter_directional_order2_terms, first_parameter_order2_terms,
     parameter_block_specs_match_rows, probit_frailty_scale,
     psi_derivative_location, scale_coeff4, second_parameter_order2_terms,
 };

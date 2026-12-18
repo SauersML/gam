@@ -8,7 +8,6 @@
 //! the standard-normal gates climb the same ladder to orders three and four.
 
 use super::family::*;
-use super::flex_row::{CellMomentSource, HESSIAN_DEGREE};
 use super::hessian_paths::*;
 use super::*;
 use crate::probability::normal_cdf;
@@ -264,7 +263,6 @@ fn production_value(fx: &VFixture, p: &[f64]) -> f64 {
             beta_h,
             beta_w,
             &row_ctx,
-            CellMomentSource::default(),
             false,
             &mut scratch,
         )
@@ -300,7 +298,6 @@ fn production_grad_hess(fx: &VFixture, p: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
             beta_h,
             beta_w,
             &row_ctx,
-            CellMomentSource::default(),
             true,
             &mut scratch,
         )
@@ -816,14 +813,9 @@ fn standard_normal_flex_channels(
     let primary = &cache.primary;
     assert_eq!(direction.len(), primary.total);
     let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(cache, row);
-    let moments = cache.cell_moments(row, HESSIAN_DEGREE);
-    assert!(
-        moments.cells.is_some(),
-        "real StandardNormal FLEX row must materialize degree-9 production moments"
-    );
     let mut scratch = BernoulliMarginalSlopeFlexRowScratch::new(primary.total);
     let value = family
-        .lower_flex_row(row, states, row_ctx, moments, true, &mut scratch)
+        .lower_flex_row(row, states, row_ctx, true, &mut scratch)
         .expect("canonical StandardNormal V/G/H lowering");
     let third = family
         .row_thirds(row, states, cache, std::slice::from_ref(direction))

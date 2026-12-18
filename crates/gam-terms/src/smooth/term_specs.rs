@@ -180,16 +180,6 @@ pub enum SmoothBasisSpec {
         spec: MaternBasisSpec,
         input_scale: Option<crate::IsotropicScale>,
     },
-    /// Measure-jet spline smooth: multiscale local-jet-residual energy of the
-    /// empirical measure (centers as μ-quadrature, masses as μ-weights — no
-    /// graph, mesh, or neighbor set inside the statistical object). The
-    /// feature columns are ambient coordinates of data concentrated near an
-    /// unknown low-dimensional, possibly stratified set.
-    MeasureJet {
-        feature_cols: Vec<usize>,
-        spec: MeasureJetBasisSpec,
-        input_scale: Option<crate::IsotropicScale>,
-    },
     Duchon {
         feature_cols: Vec<usize>,
         spec: DuchonBasisSpec,
@@ -224,7 +214,6 @@ impl SmoothBasisSpec {
             Self::Sphere { .. } => "sphere",
             Self::ConstantCurvature { .. } => "constant_curvature",
             Self::Matern { .. } => "matern",
-            Self::MeasureJet { .. } => "measurejet",
             Self::Duchon { .. } => "duchon",
             Self::Pca { .. } => "pca",
             Self::TensorBSpline { .. } => "tensor_bspline",
@@ -300,7 +289,6 @@ impl SmoothBasisSpec {
             | Self::Sphere { feature_cols, .. }
             | Self::ConstantCurvature { feature_cols, .. }
             | Self::Matern { feature_cols, .. }
-            | Self::MeasureJet { feature_cols, .. }
             | Self::Duchon { feature_cols, .. }
             | Self::Pca { feature_cols, .. }
             | Self::TensorBSpline { feature_cols, .. } => feature_cols.clone(),
@@ -786,7 +774,6 @@ impl SmoothBasisSpec {
             }
             Self::ThinPlate { feature_cols, .. }
             | Self::Matern { feature_cols, .. }
-            | Self::MeasureJet { feature_cols, .. }
             | Self::Duchon { feature_cols, .. }
             | Self::Sphere { feature_cols, .. }
             | Self::ConstantCurvature { feature_cols, .. }
@@ -927,89 +914,8 @@ impl SmoothBasisSpec {
                 !centered || center_mean.is_some(),
                 "centered Pca missing center_mean",
             )]),
-            Self::MeasureJet {
-                spec, input_scale, ..
-            } => {
-                require(&[
-                    (input_scale.is_some(), "MeasureJet input_scale is missing"),
-                    (
-                        positive(spec.length_scale),
-                        "MeasureJet length_scale must be the realized positive value",
-                    ),
-                ])?;
-                validate_frozen_measure_jet(spec).map_err(|what| format!("is not frozen: {what}"))
-            }
         }
     }
-}
-
-/// The saved quadrature of a measure-jet smooth: masses on the centers, the
-/// ascending scale band and the penalty scales, one per level when the levels
-/// have separate penalties and a single fused one otherwise.
-fn validate_frozen_measure_jet(spec: &MeasureJetBasisSpec) -> Result<(), String> {
-    let CenterStrategy::UserProvided(centers) = &spec.center_strategy else {
-        return Err("MeasureJet centers must be UserProvided".to_string());
-    };
-    let Some(frozen) = &spec.frozen_quadrature else {
-        return Err("MeasureJet frozen_quadrature payload is missing".to_string());
-    };
-    let positive = |value: &f64| value.is_finite() && *value > 0.0;
-    let total_mass = frozen.masses.sum();
-    if centers.nrows() == 0
-        || frozen.masses.len() != centers.nrows()
-        || !frozen.masses.iter().all(|mass| mass.is_finite() && *mass >= 0.0)
-        || !positive(&total_mass)
-    {
-        return Err(format!(
-            "MeasureJet needs one nonnegative mass per center and a positive total, got {} \
-             masses with total {total_mass} for {} centers",
-            frozen.masses.len(),
-            centers.nrows()
-        ));
-    }
-    if frozen.eps_band.is_empty()
-        || !frozen.eps_band.iter().all(positive)
-        || frozen.eps_band.windows(2).any(|pair| pair[1] <= pair[0])
-    {
-        return Err(format!(
-            "MeasureJet eps_band must be nonempty, positive and strictly ascending, got {:?}",
-            frozen.eps_band
-        ));
-    }
-    let levels = frozen.eps_band.len();
-    // The builder chooses between the two layouts by the same predicate (#1116).
-    let per_level = if crate::basis::measure_jet_multiscale_mode(spec) {
-        levels
-    } else {
-        0
-    };
-    for (field, values, expected) in [
-        ("support_means", &frozen.support_means, levels),
-        (
-            "penalty_normalization_scales",
-            &frozen.penalty_normalization_scales,
-            per_level,
-        ),
-        (
-            "raw_penalty_normalization_scales",
-            &frozen.raw_penalty_normalization_scales,
-            per_level,
-        ),
-    ] {
-        if values.len() != expected || !values.iter().all(positive) {
-            return Err(format!(
-                "MeasureJet {field} must hold {expected} positive values, got {values:?}"
-            ));
-        }
-    }
-    let fused = frozen.fused_penalty_normalization_scale;
-    if fused.is_some() != (per_level == 0) || !fused.iter().all(positive) {
-        return Err(format!(
-            "MeasureJet needs a positive fused penalty scale exactly when its levels share one \
-             penalty, got {fused:?}"
-        ));
-    }
-    Ok(())
 }
 
 impl TermCollectionSpec {
@@ -1297,7 +1203,6 @@ fn collect_smooth_basis_frozen_factor_levels(
         | SmoothBasisSpec::Sphere { .. }
         | SmoothBasisSpec::ConstantCurvature { .. }
         | SmoothBasisSpec::Matern { .. }
-        | SmoothBasisSpec::MeasureJet { .. }
         | SmoothBasisSpec::Duchon { .. }
         | SmoothBasisSpec::Pca { .. }
         | SmoothBasisSpec::TensorBSpline { .. } => {}
@@ -1331,7 +1236,6 @@ where
         | SmoothBasisSpec::Sphere { feature_cols, .. }
         | SmoothBasisSpec::ConstantCurvature { feature_cols, .. }
         | SmoothBasisSpec::Matern { feature_cols, .. }
-        | SmoothBasisSpec::MeasureJet { feature_cols, .. }
         | SmoothBasisSpec::Duchon { feature_cols, .. }
         | SmoothBasisSpec::Pca { feature_cols, .. }
         | SmoothBasisSpec::TensorBSpline { feature_cols, .. } => {
@@ -2003,12 +1907,6 @@ impl SpatialLogKappaCoords {
         let mut vals = Vec::new();
         let mut dims = Vec::new();
         for &term_idx in term_indices {
-            if let Some(mj) = measure_jet_term_spec(spec, term_idx) {
-                let seed = measure_jet_psi_seed(mj);
-                dims.push(seed.len());
-                vals.extend(seed);
-                continue;
-            }
             // Constant-curvature: one signed κ slot seeded from the spec's κ
             // (clamped feasible). The −ln(length_scale) convention below is
             // log-κ semantics and must not touch the raw-κ coordinate. Bounds
@@ -2136,19 +2034,6 @@ impl SpatialLogKappaCoords {
         let mut cursor = 0;
         for (slot, &term_idx) in term_indices.iter().enumerate() {
             let d = dims_per_term[slot];
-            // A measure-jet term has windows of its own (#2750).
-            if measure_jet_term_spec(spec, term_idx).is_some() {
-                let windows = measure_jet_psi_windows(data, &spec.smooth_terms[term_idx].basis)?;
-                let mut slots = values.slice_mut(s![cursor..cursor + d]);
-                for (value, (lower, upper)) in slots.iter_mut().zip(windows) {
-                    *value = match end {
-                        AnisoBoundEnd::Lower => lower,
-                        AnisoBoundEnd::Upper => upper,
-                    };
-                }
-                cursor += d;
-                continue;
-            }
             // Constant-curvature: the single signed-κ box from the data chart
             // window (symmetric about κ = 0), never a κ = log-scale window.
             if constant_curvature_term_spec(spec, term_idx).is_some() {
@@ -2211,12 +2096,6 @@ impl SpatialLogKappaCoords {
         let mut cursor = 0;
         for (slot, &term_idx) in term_indices.iter().enumerate() {
             let d = self.dims_per_term[slot];
-            // Measure-jet dials are seeded from the realized spec and must
-            // not be recentered into a κ data window.
-            if measure_jet_term_spec(spec, term_idx).is_some() {
-                cursor += d;
-                continue;
-            }
             // Constant-curvature κ is seeded from the spec (the user's curvature
             // hint, default κ = 0); `clamp_to_bounds` projects it feasible. It
             // is not a log-scale, so the log-κ recenter below never applies.
@@ -2384,12 +2263,6 @@ impl SpatialLogKappaCoords {
         for (slot, &term_idx) in term_indices.iter().enumerate() {
             let psi = self.term_slice(slot);
             let d = self.dims_per_term[slot];
-            // Measure-jet: write the dial coordinates straight back; the
-            // κ-translation below would misread them as log-scales.
-            if measure_jet_term_spec(&updated, term_idx).is_some() {
-                set_measure_jet_psi_dials(&mut updated, term_idx, psi)?;
-                continue;
-            }
             // Constant-curvature: write the optimized signed κ straight back;
             // the −exp(ψ) length-scale translation below is log-κ semantics and
             // would misread the raw curvature.
@@ -2441,9 +2314,6 @@ pub fn center_aniso_log_scales(eta: &[f64]) -> Vec<f64> {
 /// Whether a spatial term contributes per-axis ψ entries to the outer joint
 /// hyperparameter vector.
 pub fn spatial_term_uses_per_axis_psi(resolvedspec: &TermCollectionSpec, term_idx: usize) -> bool {
-    if let Some(mj) = measure_jet_term_spec(resolvedspec, term_idx) {
-        return measure_jet_psi_dim(mj) > 0;
-    }
     let Some(d) = get_spatial_feature_dim(resolvedspec, term_idx) else {
         return false;
     };
@@ -2599,10 +2469,6 @@ pub fn spatial_term_supports_hyper_optimization(
         return !matern.length_scale.is_fixed();
     }
 
-    if let Some(mj) = measure_jet_term_spec(spec, term_idx) {
-        return measure_jet_psi_dim(mj) > 0;
-    }
-
     // Constant-curvature smooths always enroll (#944 stage 3): κ̂ is the headline
     // estimand, so unlike a fixed-ℓ kernel the geometry is fitted by default and
     // not gated on a user-supplied scale. The term carries TWO outer
@@ -2632,7 +2498,7 @@ pub fn spatial_term_supports_hyper_optimization(
 }
 
 /// The constant-curvature smooth's spec, when `term_idx` is one. Single
-/// accessor for every κ-ψ dispatch below, mirroring `measure_jet_term_spec`.
+/// accessor for every κ-ψ dispatch below.
 pub fn constant_curvature_term_spec(
     spec: &TermCollectionSpec,
     term_idx: usize,
@@ -2717,7 +2583,7 @@ pub fn set_constant_curvature_kappa(
 /// Single-term κ write-back: the shared validate+apply core, also used directly
 /// on the cached per-trial build spec in the incremental realizer (whose caller
 /// has already change-checked at the collection level and rebuilds regardless
-/// of the moved flag). Mirrors [`set_single_term_measure_jet_psi_dials`].
+/// of the moved flag).
 pub fn set_single_term_constant_curvature_kappa(
     term: &mut SmoothTermSpec,
     psi: &[f64],
@@ -3928,13 +3794,12 @@ pub(crate) fn auto_init_length_scale_in_basis(data: ArrayView2<'_, f64>, basis: 
         // whether it carries an auto-seeded length scale. None of these do:
         // B-spline marginals (`FactorSmooth`, `TensorBSpline`) and `Pca` are
         // knot/column constructions with no kernel bandwidth, and the
-        // `Sphere` / `ConstantCurvature` / `MeasureJet` specs carry no
-        // typed-Auto `length_scale` to resolve.
+        // `Sphere` / `ConstantCurvature` specs carry no typed-Auto
+        // `length_scale` to resolve.
         SmoothBasisSpec::BSpline1D { .. }
         | SmoothBasisSpec::FactorSmooth { .. }
         | SmoothBasisSpec::Sphere { .. }
         | SmoothBasisSpec::ConstantCurvature { .. }
-        | SmoothBasisSpec::MeasureJet { .. }
         | SmoothBasisSpec::Pca { .. }
         | SmoothBasisSpec::TensorBSpline { .. } => {}
     }
@@ -5813,29 +5678,6 @@ pub(crate) fn build_single_local_smooth_term_for(
             // smooth's (lat, lon).
             let x = select_columns(data, feature_cols)?;
             build_constant_curvature_basis(x.view(), spec)?
-        }
-        SmoothBasisSpec::MeasureJet {
-            feature_cols,
-            spec,
-            input_scale,
-        } => {
-            let mut spec_local = spec.clone();
-            let (x, scale) = standardize_euclidean_frame(
-                select_columns(data, feature_cols)?,
-                *input_scale,
-                &mut spec_local.center_strategy,
-            )?;
-            // Unlike the other radial smooths, a frozen measure jet stores its
-            // range in the standardized frame, so only a fresh one is converted.
-            // A non-positive range asks for the automatic one and has no units.
-            if input_scale.is_none() && spec.length_scale > 0.0 {
-                spec_local.length_scale = standardized_length(scale, spec.length_scale);
-            }
-            let mut result = build_measure_jet_basis(x.view(), &spec_local)?;
-            if let BasisMetadata::MeasureJet { input_scale, .. } = &mut result.metadata {
-                *input_scale = scale;
-            }
-            result
         }
         SmoothBasisSpec::Matern {
             feature_cols,

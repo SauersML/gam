@@ -27,7 +27,4 @@ pub struct WorkingModelPirlsOptions {
     /// Optional linear inequality constraints in current coefficient coordinates:
     ///   A * beta >= b.
     pub linear_constraints: Option<LinearInequalityConstraints>,
-    /// The damping a previous solve ended on. `None` tries the undamped Newton
-    /// step first.
-    pub initial_lm_lambda: Option<f64>,
 }

@@ -45,7 +45,6 @@ pub struct ReportInput {
     pub edf_blocks: Vec<EdfBlockRow>,
     pub continuous_order: Vec<ContinuousOrderRow>,
     pub anisotropic_scales: Vec<AnisotropicScalesRow>,
-    pub measure_jet_spectra: Vec<MeasureJetSpectrumRow>,
     pub diagnostics: Option<DiagnosticsInput>,
     pub smooth_plots: Vec<SmoothPlotData>,
     pub alo: Option<AloData>,
@@ -205,24 +204,6 @@ pub struct AnisotropicScalesRow {
     pub global_length_scale: Option<f64>,
     /// Per-axis: (axis_index, eta, per_axis_length_scale, per_axis_kappa)
     pub axes: Vec<(usize, f64, Option<f64>, Option<f64>)>,
-}
-
-/// Measure-jet scale spectrum row: the realized multiscale band of one
-/// measure-jet term, plus — in per-scale-candidate mode — the fitted
-/// physical λ̂_ℓ per scale and the implied continuous order
-/// ŝ = −½ · (least-squares slope of ln λ̂_ℓ on ln ε_ℓ). `per_scale` empty
-/// means the term carries a single fused jet-energy penalty, so only the
-/// band and the spec's order are shown.
-pub struct MeasureJetSpectrumRow {
-    pub term_name: String,
-    pub eps_min: f64,
-    pub eps_max: f64,
-    pub n_scales: usize,
-    pub length_scale: f64,
-    pub spec_order_s: f64,
-    /// Per-scale (ε_ℓ, physical λ̂_ℓ) pairs, ascending in ε; empty = fused.
-    pub per_scale: Vec<(f64, f64)>,
-    pub implied_order: Option<f64>,
 }
 
 pub struct DiagnosticsInput {
@@ -723,59 +704,6 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
         )
     };
 
-    // Measure-jet scale spectrum: one compact line per term (only if present).
-    // Two realized shapes, matching the single-scale/multiscale opt-in (#1116): a
-    // single fused penalty (single-scale mode, the default at any center count
-    // unless `multiscale=true` — see `measure_jet_multiscale_mode`) carries an
-    // empty `per_scale`, so we print just the band and the spec order and skip the
-    // slope readout; the per-scale spectrum (multiscale mode) prints the fitted
-    // lambda_l and the implied order.
-    let measure_jet_section = if input.measure_jet_spectra.is_empty() {
-        String::new()
-    } else {
-        let lines = input
-            .measure_jet_spectra
-            .iter()
-            .map(|r| {
-                let band = format!(
-                    "band {}..{} ({} scales, \u{2113}={})",
-                    format_significant(r.eps_min),
-                    format_significant(r.eps_max),
-                    r.n_scales,
-                    format_significant(r.length_scale),
-                );
-                let tail = if r.per_scale.is_empty() {
-                    format!("fused penalty, spec order s={:.2}", r.spec_order_s)
-                } else {
-                    let lams = r
-                        .per_scale
-                        .iter()
-                        .map(|&(_, lam)| format!("{lam:.3e}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let implied = r
-                        .implied_order
-                        .map(|s| format!("implied order s\u{0302}\u{2248}{s:.2}"))
-                        .unwrap_or_else(|| "implied order \u{2014}".to_string());
-                    format!(
-                        "&lambda;<sub>\u{2113}</sub> = [{lams}], {implied} (spec s={:.2})",
-                        r.spec_order_s
-                    )
-                };
-                format!(
-                    "<p class=\"mono\">{}: measure-jet {band}, {tail}</p>",
-                    esc(&r.term_name)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "<section class=\"card\" id=\"sec-mjet-spectrum\">\n\
-             <h2>Measure-Jet Scale Spectrum</h2>\n\
-             {lines}\n</section>"
-        )
-    };
-
     // Diagnostics plots grid: residual plots only exist when a residual
     // definition with a standard-normal null is available for the family.
     let diagnostics_section = if let Some(diag) = &input.diagnostics {
@@ -964,9 +892,6 @@ pub fn render_html(input: &ReportInput) -> Result<String, String> {
     if !input.anisotropic_scales.is_empty() {
         nav_items.push(("sec-aniso-scales", "Anisotropy"));
     }
-    if !input.measure_jet_spectra.is_empty() {
-        nav_items.push(("sec-mjet-spectrum", "Measure-Jet"));
-    }
     if !input.basis_checks.is_empty() {
         nav_items.push(("sec-basis-adequacy", "Basis Adequacy"));
     }
@@ -1138,7 +1063,6 @@ details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
 
 {continuous_section}
 {aniso_section}
-{measure_jet_section}
 {basis_check_section}
 {diagnostics_section}
 {smooth_section}
@@ -1161,7 +1085,6 @@ details[open] .toggle::before {{ content:'\25BC\FE0E  '; }}
         edf_section = edf_section,
         continuous_section = continuous_section,
         aniso_section = aniso_section,
-        measure_jet_section = measure_jet_section,
         basis_check_section = basis_check_section,
         diagnostics_section = diagnostics_section,
         smooth_section = smooth_section,
@@ -1482,7 +1405,6 @@ mod tests {
             }],
             continuous_order: vec![],
             anisotropic_scales: vec![],
-            measure_jet_spectra: vec![],
             diagnostics: None,
             smooth_plots: vec![],
             alo: None,

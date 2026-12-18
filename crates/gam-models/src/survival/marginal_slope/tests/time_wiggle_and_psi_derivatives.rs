@@ -460,7 +460,6 @@ fn timewiggle_follow_up_slope_family() -> SurvivalMarginalSlopeFamily {
 /// the all-axes sweeps and the blockwise working sets are the same derivatives.
 #[test]
 fn every_frame_beta_calculus_matches_finite_differences_2893() {
-    let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let family = frame.family();
         let row_kernel_frame = matches!(frame, CompositionFrame::RigidWithoutWiggle);
@@ -518,10 +517,10 @@ fn every_frame_beta_calculus_matches_finite_differences_2893() {
 
         let composition = family.row_composition(&states).expect("row composition");
         let sweeps = [
-            ("D_beta H", composition.sweep(&[], &options), &first),
+            ("D_beta H", composition.sweep(&[]), &first),
             (
                 "D2_beta H[u]",
-                composition.sweep(&[JointAxis::Coefficients(&u)], &options),
+                composition.sweep(&[JointAxis::Coefficients(&u)]),
                 &second,
             ),
         ];
@@ -595,7 +594,7 @@ fn timewiggle_joint_third_information_matches_differenced_second_directional_289
         assert_all_match_ridders_2893(&format!("{frame:?} D3H[u, v, e_a]"), &axes, &|t| {
             family
                 .row_composition(&composition_states(&family, &(&beta + &(&u * t))))
-                .and_then(|composition| composition.sweep(&[JointAxis::Coefficients(&v)], &BlockwiseFitOptions::default()))
+                .and_then(|composition| composition.sweep(&[JointAxis::Coefficients(&v)]))
                 .expect("displaced D2_beta H[v, e_a] sweep")
                 .expect("a sweep over the coefficient axes")
         });
@@ -607,7 +606,6 @@ fn timewiggle_joint_third_information_matches_differenced_second_directional_289
 /// pairs than one pass carries.
 #[test]
 fn second_correction_traces_match_the_formed_matrices() {
-    let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let family = frame.family();
         let beta = composition_beta(&family);
@@ -620,17 +618,17 @@ fn second_correction_traces_match_the_formed_matrices() {
         let pairs: Vec<(usize, usize)> = (0..4).flat_map(|b| (0..=b).map(move |a| (a, b))).collect();
         let modes = Array2::from_shape_fn((p, pairs.len()), |(i, j)| 0.3 * wave(1.9, i, j));
         let traces = composition
-            .second_correction_traces(&factor, &modes, &directions, &pairs, &options)
+            .second_correction_traces(&factor, &modes, &directions, &pairs)
             .expect("second correction traces");
         for (i, &(a, b)) in pairs.iter().enumerate() {
             let [mode, x, y] =
                 [modes.column(i), directions.column(a), directions.column(b)].map(|v| v.to_owned());
             let first = composition
-                .axis_terms(JointAxis::Coefficients(&mode), &options)
+                .axis_terms(JointAxis::Coefficients(&mode))
                 .expect("D_beta H")
                 .expect("a coefficient axis moves the rows");
             let second = composition
-                .pair_terms([&x, &y].map(JointAxis::Coefficients), &options)
+                .pair_terms([&x, &y].map(JointAxis::Coefficients))
                 .expect("D2_beta H")
                 .expect("a pair of coefficient axes moves the rows");
             let formed = [&first.2, &second.2].map(|h| factor.t().dot(h).dot(&factor).diag().sum());
@@ -838,7 +836,6 @@ fn timewiggle_baseline_family_at(
 /// warp's own response to the moved offsets is part of every graded object.
 #[test]
 fn timewiggle_baseline_psi_terms_match_finite_difference_3061() {
-    let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let base = timewiggle_baseline_family_at(frame, 0, 0.0);
         let beta = composition_beta(&base);
@@ -869,7 +866,7 @@ fn timewiggle_baseline_psi_terms_match_finite_difference_3061() {
                 (-evaluation.log_likelihood, -evaluation.gradient, hessian)
             };
             let terms = base
-                .psi_workspace_at(&states, &[], &options)
+                .psi_workspace_at(&states, &[])
                 .first_order_terms(axis)
                 .expect("baseline θ terms")
                 .expect("a nonlinear baseline chart publishes θ terms");
@@ -887,7 +884,7 @@ fn timewiggle_baseline_psi_terms_match_finite_difference_3061() {
                 joint_at(t).2
             });
             let swept = base
-                .psi_workspace_at(&states, &[], &options)
+                .psi_workspace_at(&states, &[])
                 .hessian_drifts(axis)
                 .expect("baseline Hessian sweep")
                 .expect("a composed frame publishes the baseline Hessian sweep");
@@ -917,7 +914,6 @@ fn timewiggle_baseline_psi_terms_match_finite_difference_3061() {
 /// `{D_β_a ∂_θ H}` sweep along every coordinate of a Gompertz–Makeham chart.
 #[test]
 fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
-    let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let base = timewiggle_baseline_family_at(frame, 0, 0.0);
         let beta = composition_beta(&base);
@@ -930,7 +926,7 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
             .len();
         for axis in 0..theta_len {
             let by_beta = base
-                .psi_workspace_at(&states, &[], &options)
+                .psi_workspace_at(&states, &[])
                 .hessian_second_directional_derivative_all_beta_axes(axis, &v)
                 .expect("baseline-by-coefficient third information derivative")
                 .expect("a chart axis publishes its third information derivative");
@@ -939,13 +935,13 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
                 let family = timewiggle_baseline_family_at(frame, axis, t);
                 family
                     .row_composition(&composition_states(&family, &beta))
-                    .and_then(|composition| composition.sweep(&[JointAxis::Coefficients(&v)], &BlockwiseFitOptions::default()))
+                    .and_then(|composition| composition.sweep(&[JointAxis::Coefficients(&v)]))
                     .expect("displaced D²_β H[v, e_a] sweep")
                     .expect("a sweep over the coefficient axes")
             });
             for other_axis in 0..theta_len {
                 let pair = base
-                    .psi_workspace_at(&states, &[], &options)
+                    .psi_workspace_at(&states, &[])
                     .second_order_hessian_directional_derivative_all_beta_axes(axis, other_axis)
                     .expect("baseline-pair third information derivative")
                     .expect("a chart pair publishes its third information derivative");
@@ -956,7 +952,7 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
                     &|t| {
                         let family = timewiggle_baseline_family_at(frame, other_axis, t);
                         family
-                            .psi_workspace_at(&composition_states(&family, &beta), &[], &options)
+                            .psi_workspace_at(&composition_states(&family, &beta), &[])
                             .hessian_drifts(axis)
                             .expect("displaced baseline Hessian sweep")
                             .expect("a composed frame publishes the baseline Hessian sweep")
@@ -976,7 +972,6 @@ fn timewiggle_baseline_psi_third_information_matches_finite_difference_3061() {
 /// These are the pairs `psi_curvature_served` declares (gam#2765, gam#3201).
 #[test]
 fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
-    let options = BlockwiseFitOptions::default();
     let blocks = timewiggle_design_psi_blocks();
     for frame in CompositionFrame::ALL {
         let base = timewiggle_baseline_family_at(frame, 0, 0.0);
@@ -996,7 +991,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
         for axis in 0..theta_len {
             let label = format!("{frame:?} θ {axis}");
             let drift = base
-                .psi_workspace_at(&states, &[], &options)
+                .psi_workspace_at(&states, &[])
                 .hessian_drift(axis, &v)
                 .expect("baseline Hessian drift")
                 .expect("a baseline axis publishes its Hessian drift");
@@ -1013,7 +1008,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
             for other_axis in 0..theta_len {
                 let pair_label = format!("{frame:?} θ pair ({axis},{other_axis})");
                 let pair = base
-                    .psi_workspace_at(&states, &[], &options)
+                    .psi_workspace_at(&states, &[])
                     .second_order_terms(axis, other_axis)
                     .expect("baseline pair terms")
                     .expect("a baseline pair publishes its terms");
@@ -1022,7 +1017,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
                 let first_at = |t: f64| {
                     let family = timewiggle_baseline_family_at(frame, other_axis, t);
                     family
-                        .psi_workspace_at(&composition_states(&family, &beta), &[], &options)
+                        .psi_workspace_at(&composition_states(&family, &beta), &[])
                         .first_order_terms(axis)
                         .expect("displaced baseline θ terms")
                         .expect("a nonlinear baseline chart publishes θ terms")
@@ -1045,7 +1040,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
             for psi in frame.psi_axes() {
                 let mixed_label = format!("{frame:?} θ {axis} × ψ {psi}");
                 let mixed = base
-                    .psi_workspace_at(&states, &blocks, &options)
+                    .psi_workspace_at(&states, &blocks)
                     .second_order_terms(blocks.iter().map(Vec::len).sum::<usize>() + axis, psi)
                     .expect("baseline-by-design pair terms")
                     .expect("a baseline-by-design pair publishes its terms");
@@ -1054,7 +1049,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
                 let design_at = |t: f64| {
                     let family = timewiggle_baseline_family_at(frame, axis, t);
                     family
-                        .psi_workspace_at(&composition_states(&family, &beta), &blocks, &BlockwiseFitOptions::default())
+                        .psi_workspace_at(&composition_states(&family, &beta), &blocks)
                         .first_order_terms(psi)
                         .expect("displaced design ψ terms")
                         .expect("a design ψ publishes its terms")
@@ -1074,7 +1069,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
                     first.hessian_psi
                 });
                 let mixed_third = base
-                    .psi_workspace_at(&states, &blocks, &options)
+                    .psi_workspace_at(&states, &blocks)
                     .second_order_hessian_directional_derivative_all_beta_axes(
                         blocks.iter().map(Vec::len).sum::<usize>() + axis,
                         psi,
@@ -1084,7 +1079,7 @@ fn timewiggle_baseline_psi_drift_and_pair_terms_match_finite_difference_3304() {
                 assert_all_match_ridders_2893(&format!("{mixed_label} third"), &mixed_third, &|t| {
                     let family = timewiggle_baseline_family_at(frame, axis, t);
                     family
-                        .psi_workspace_at(&composition_states(&family, &beta), &blocks, &options)
+                        .psi_workspace_at(&composition_states(&family, &beta), &blocks)
                         .hessian_drifts(psi)
                         .expect("displaced design ψ Hessian sweep")
                         .expect("a composed frame publishes the ψ Hessian sweep")
@@ -1105,10 +1100,9 @@ fn timewiggle_design_psi_hessian_sweep_matches_design_difference_2893() {
         let beta = composition_beta(&family);
         let states = composition_states(&family, &beta);
         let blocks = timewiggle_design_psi_blocks();
-        let options = BlockwiseFitOptions::default();
         for psi in frame.psi_axes() {
             let swept = family
-                .psi_workspace_at(&states, &blocks, &options)
+                .psi_workspace_at(&states, &blocks)
                 .hessian_drifts(psi)
                 .expect("design ψ Hessian sweep")
                 .expect("a composed frame publishes the ψ Hessian sweep");
@@ -1119,7 +1113,7 @@ fn timewiggle_design_psi_hessian_sweep_matches_design_difference_2893() {
                 let (moved, moved_states) = timewiggle_design_psi_displaced(frame, moved_t, &beta);
                 moved
                     .row_composition(&moved_states)
-                    .and_then(|composition| composition.sweep(&[], &options))
+                    .and_then(|composition| composition.sweep(&[]))
                     .expect("displaced D_β H[e_a]")
                     .expect("a sweep over the coefficient axes")
             });
@@ -1137,11 +1131,10 @@ fn timewiggle_design_psi_by_beta_third_matches_design_difference_2893() {
         let beta = composition_beta(&family);
         let states = composition_states(&family, &beta);
         let blocks = timewiggle_design_psi_blocks();
-        let options = BlockwiseFitOptions::default();
         let v = Array1::from_shape_fn(beta.len(), |i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5);
         for psi in frame.psi_axes() {
             let analytic = family
-                .psi_workspace_at(&states, &blocks, &options)
+                .psi_workspace_at(&states, &blocks)
                 .hessian_second_directional_derivative_all_beta_axes(psi, &v)
                 .expect("design-by-coefficient third information derivative")
                 .expect("a design ψ axis publishes its third information derivative");
@@ -1152,7 +1145,7 @@ fn timewiggle_design_psi_by_beta_third_matches_design_difference_2893() {
                 let (moved, moved_states) = timewiggle_design_psi_displaced(frame, moved_t, &beta);
                 moved
                     .row_composition(&moved_states)
-                    .and_then(|composition| composition.sweep(&[JointAxis::Coefficients(&v)], &BlockwiseFitOptions::default()))
+                    .and_then(|composition| composition.sweep(&[JointAxis::Coefficients(&v)]))
                     .expect("displaced D²_β H[v, e_a] sweep")
                     .expect("a sweep over the coefficient axes")
             });
@@ -1171,10 +1164,9 @@ fn timewiggle_design_psi_pair_third_matches_design_difference_2893() {
         let beta = composition_beta(&family);
         let states = composition_states(&family, &beta);
         let blocks = timewiggle_design_psi_blocks();
-        let options = BlockwiseFitOptions::default();
         for &(psi_i, psi_j) in frame.psi_pairs() {
             let analytic = family
-                .psi_workspace_at(&states, &blocks, &options)
+                .psi_workspace_at(&states, &blocks)
                 .second_order_hessian_directional_derivative_all_beta_axes(psi_i, psi_j)
                 .expect("design-pair third information derivative")
                 .expect("a design pair publishes its third information derivative");
@@ -1187,7 +1179,7 @@ fn timewiggle_design_psi_pair_third_matches_design_difference_2893() {
                     moved_t[psi_j] = t;
                     let (moved, moved_states) = timewiggle_design_psi_displaced(frame, moved_t, &beta);
                     moved
-                        .psi_workspace_at(&moved_states, &timewiggle_design_psi_blocks_at(moved_t), &options)
+                        .psi_workspace_at(&moved_states, &timewiggle_design_psi_blocks_at(moved_t))
                         .hessian_drifts(psi_i)
                         .expect("displaced design ψ Hessian sweep")
                         .expect("a composed frame publishes the ψ Hessian sweep")
@@ -1205,7 +1197,6 @@ fn timewiggle_design_psi_pair_third_matches_design_difference_2893() {
 #[test]
 fn timewiggle_design_psi_terms_and_drift_match_design_difference_2893() {
     let blocks = timewiggle_design_psi_blocks();
-    let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let base = frame.family();
         let beta = composition_beta(&base);
@@ -1236,7 +1227,7 @@ fn timewiggle_design_psi_terms_and_drift_match_design_difference_2893() {
                 (-evaluation.log_likelihood, -evaluation.gradient, hessian)
             };
             let terms = base
-                .psi_workspace_at(&states, &blocks, &BlockwiseFitOptions::default())
+                .psi_workspace_at(&states, &blocks)
                 .first_order_terms(psi)
                 .expect("design ψ terms")
                 .expect("a design ψ publishes its terms");
@@ -1255,7 +1246,7 @@ fn timewiggle_design_psi_terms_and_drift_match_design_difference_2893() {
                 joint_at(t).2
             });
             let drift = base
-                .psi_workspace_at(&states, &blocks, &options)
+                .psi_workspace_at(&states, &blocks)
                 .hessian_drift(psi, &v)
                 .expect("design ψ Hessian drift")
                 .expect("a design ψ publishes its Hessian drift");
@@ -1278,7 +1269,6 @@ fn timewiggle_design_psi_terms_and_drift_match_design_difference_2893() {
 #[test]
 fn timewiggle_design_psi_pair_terms_match_design_difference_2893() {
     let blocks = timewiggle_design_psi_blocks();
-    let options = BlockwiseFitOptions::default();
     for frame in CompositionFrame::ALL {
         let base = frame.family();
         let beta = composition_beta(&base);
@@ -1286,7 +1276,7 @@ fn timewiggle_design_psi_pair_terms_match_design_difference_2893() {
         for &(psi_i, psi_j) in frame.psi_pairs() {
             let label = format!("{frame:?} ψ pair ({psi_i},{psi_j})");
             let terms = base
-                .psi_workspace_at(&states, &blocks, &options)
+                .psi_workspace_at(&states, &blocks)
                 .second_order_terms(psi_i, psi_j)
                 .expect("design pair terms")
                 .expect("a design pair publishes its terms");
@@ -1296,7 +1286,7 @@ fn timewiggle_design_psi_pair_terms_match_design_difference_2893() {
                 motion[psi_j] = t;
                 let (family, displaced) = timewiggle_design_psi_displaced(frame, motion, &beta);
                 let first = family
-                    .psi_workspace_at(&displaced, &timewiggle_design_psi_blocks_at(motion), &BlockwiseFitOptions::default())
+                    .psi_workspace_at(&displaced, &timewiggle_design_psi_blocks_at(motion))
                     .first_order_terms(psi_i)
                     .expect("displaced design ψ terms")
                     .expect("a design ψ publishes its terms");

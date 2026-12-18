@@ -157,47 +157,12 @@ pub(crate) fn fit_transformation_normal(
     // callback derivative kernel consumed by the unified REML/LAML evaluator.
     // Keep analytic curvature enabled here: the evaluator routes CTN Hessians
     // through the matrix-free operator path instead of dense pairwise assembly.
-    let mut covariate_spec = covariate_spec.clone();
-    // #2750/#2754/#2761: resolve every AUTO measure-jet representer range
-    // against the response before the bootstrap design below reads the spec.
-    //
-    // `length_scale == 0.0` is an UNRESOLVED request with two resolvers — the
-    // pure-geometry median-nearest-node rule inside the basis builder, and the
-    // response screen — and which one a model gets must not depend on which
-    // family entry point it took. `fit_standard_model` screens; this family has
-    // its own entry and did not, so the identical declaration on identical rows
-    // realized a different span here than in a standard fit. `ℓ` decides WHICH
-    // span the representers occupy and `λ` cannot move a span, so that is a
-    // different model, not a different tuning (the BMS half of the same hole is
-    // fixed in `fit_bernoulli_marginal_slope_terms`).
-    //
-    // CTN's covariate surface enters the linear predictor of the transformed
-    // response, so `response` is its own screening target — the same
-    // response-scale Gaussian-REML ranking every non-Gaussian standard fit
-    // already uses, and strictly more informed than a heuristic that never
-    // looks at `y` at all. Idempotent (fires only on the `0.0` sentinel), so a
-    // cross-fit fold entering with an already-resolved spec is untouched, and
-    // never an error: every refusal path leaves the term where it was.
-    let seeded = crate::fit_orchestration::drivers::seed_measure_jet_auto_ranges(
-        covariate_data,
-        response.view(),
-        weights.view(),
-        &mut covariate_spec,
-    );
-    if seeded > 0 {
-        log::debug!(
-            "[#2750] screened the representer range of {seeded} auto measure-jet term(s) against \
-             the response before the transformation-normal design build"
-        );
-    }
-    let covariate_spec = covariate_spec;
-
     // 1. Build a bootstrap covariate design first so the response basis can
     // adapt to the tensor width instead of always using the global default.
-    let boot_design = build_term_collection_design(covariate_data, &covariate_spec)
+    let boot_design = build_term_collection_design(covariate_data, covariate_spec)
         .map_err(|e| FitFailure::from(e).context("failed to build bootstrap covariate design"))?;
     let boot_spec =
-        freeze_term_collection_from_design(&covariate_spec, &boot_design).map_err(|e| {
+        freeze_term_collection_from_design(covariate_spec, &boot_design).map_err(|e| {
             FitFailure::from(e).context("failed to freeze bootstrap covariate spatial basis centers")
         })?;
     let mut effective_config = config.clone();
@@ -235,7 +200,7 @@ pub(crate) fn fit_transformation_normal(
     };
 
     // 3. Check whether spatial κ optimization is needed.
-    let spatial_terms = spatial_length_scale_term_indices(&covariate_spec);
+    let spatial_terms = spatial_length_scale_term_indices(covariate_spec);
 
     if spatial_terms.is_empty() || !kappa_options.enabled {
         // ------------------------------------------------------------------
@@ -277,20 +242,20 @@ pub(crate) fn fit_transformation_normal(
     // YES κ: use the N-block spatial length-scale optimizer (1 block).
     // ------------------------------------------------------------------
 
-    let kappa0 = SpatialLogKappaCoords::from_length_scales_aniso(&covariate_spec, &spatial_terms)
-        .reseed_from_data(covariate_data, &covariate_spec, &spatial_terms)
+    let kappa0 = SpatialLogKappaCoords::from_length_scales_aniso(covariate_spec, &spatial_terms)
+        .reseed_from_data(covariate_data, covariate_spec, &spatial_terms)
         .map_err(FitFailure::from)?;
     let kappa_dims = kappa0.dims_per_term().to_vec();
     let kappa_lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(
         covariate_data,
-        &covariate_spec,
+        covariate_spec,
         &spatial_terms,
         &kappa_dims,
     )
     .map_err(FitFailure::from)?;
     let kappa_upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(
         covariate_data,
-        &covariate_spec,
+        covariate_spec,
         &spatial_terms,
         &kappa_dims,
     )

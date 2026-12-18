@@ -98,7 +98,6 @@ fn firth_inner_solve(link: StandardLink) -> PirlsResult {
         max_iterations: 100,
         convergence_tolerance: FIRTH_INNER_TOLERANCE,
         firth_bias_reduction: true,
-        initial_lm_lambda: None,
     };
     let problem = PirlsProblem {
         x: x.clone(),

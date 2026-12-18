@@ -49,7 +49,6 @@ impl Problem {
             max_iterations: 500,
             convergence_tolerance: 1e-10,
             firth_bias_reduction: false,
-            initial_lm_lambda: None,
         };
         let ridge = Array1::from_shape_fn(x.ncols(), |j| f64::from(j >= free));
         Self { offset: Array1::zeros(y.len()), x, y, ridge, config }
@@ -176,7 +175,7 @@ fn a_start_does_not_change_the_fit() {
     let x = Array2::from_shape_fn((400, 12), draw);
     let eta = x.dot(&Array1::from_shape_fn(12, |j| if j == 0 { -0.2 } else { 0.4 / j as f64 }));
     let y = eta.mapv(|eta| f64::from(rng.unit() < logistic(eta)));
-    let mut problem = Problem::new(LOGISTIC, x, y, 1);
+    let problem = Problem::new(LOGISTIC, x, y, 1);
     let assert_same = |case: &str, moved: &PirlsResult, cold: &PirlsResult| {
         let (moved, cold) = (coefficients(moved), coefficients(cold));
         let drift = norm(&(&moved - &cold)) / norm(&cold).max(1.0);
@@ -191,22 +190,9 @@ fn a_start_does_not_change_the_fit() {
         assert_same(&format!("rho {from} to {to}"), &warm, &cold);
     }
 
-    // With the damping that the previous fit ended at.
-    let before = problem.converged(Some(1.0), None);
-    let damping = before.final_lm_lambda;
-    assert!(damping > 0.0 && damping < 1e12, "the damping ended at {damping:.1e}");
-    let gain = before.final_accept_rho.expect("a gain ratio for the last accepted step");
+    let gain = problem.converged(Some(1.0), None).final_accept_rho;
+    let gain = gain.expect("a gain ratio for the last accepted step");
     assert!(gain.is_finite() && gain > 0.0, "the last accepted step has gain ratio {gain}");
-    let cold = problem.converged(Some(1.0_f64.exp()), None);
-    problem.config.initial_lm_lambda = Some(damping);
-    let hinted = problem.converged(Some(1.0_f64.exp()), None);
-    assert_same("damping", &hinted, &cold);
-    assert!(
-        hinted.iteration <= cold.iteration,
-        "the damping cost iterations: {} against {}",
-        hinted.iteration,
-        cold.iteration
-    );
 }
 
 /// With separated classes the likelihood has no maximum. As the ridge goes away the

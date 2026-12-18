@@ -1,6 +1,5 @@
-//! Location-scale (sigma) joint-psi evaluation: the options-aware
-//! log-likelihood pass, the sigma scale-jet directional NLL, and the
-//! first-/second-order sigma joint-psi terms and their directional Hessian.
+//! Location-scale (sigma) joint-psi evaluation: the log-likelihood pass,
+//! the sigma scale-jet directional NLL, and the first-/second-order sigma joint-psi terms and their directional Hessian.
 
 use super::*;
 
@@ -202,25 +201,16 @@ fn compiled_sigma_primary_terms(
 
 impl SurvivalMarginalSlopeFamily {
     /// The log-likelihood at the given coefficients.
-    /// `options.outer_score_subsample` restricts the row sums to the sampled
-    /// rows, each with its Horvitz–Thompson weight.
-    pub(crate) fn log_likelihood_only_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        options: &BlockwiseFitOptions,
-    ) -> Result<f64, String> {
+    pub(crate) fn log_likelihood(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
         let flex_active = self.effective_flex_active(block_states)?;
-        let row_iter = outer_weighted_rows(options, self.n).to_vec();
         if flex_active {
             self.validate_exact_monotonicity(block_states)?;
             let total = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-                row_iter.len(),
+                self.n,
                 |range| -> Result<f64, String> {
                     let mut ll = 0.0;
-                    for idx in range {
-                        let weighted = row_iter[idx];
-                        ll -= weighted.weight
-                            * self.flex_row_value(weighted.index, block_states)?;
+                    for row in range {
+                        ll -= self.flex_row_value(row, block_states)?;
                     }
                     Ok(ll)
                 },
@@ -235,7 +225,7 @@ impl SurvivalMarginalSlopeFamily {
         let probit_scale = self.probit_frailty_scale();
         let score_dim = self.score_dim();
         gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
-            row_iter.len(),
+            self.n,
             |range| -> Result<f64, String> {
                 let mut ll = 0.0;
                 let mut slope_workspace = self.slope_row_workspace()?;
@@ -244,22 +234,19 @@ impl SurvivalMarginalSlopeFamily {
                 } else {
                     None
                 };
-                for idx in range {
-                    let weighted = row_iter[idx];
-                    let i = weighted.index;
+                for i in range {
                     if score_dim > 1 && !self.slope_is_follow_up_varying() {
                         let q_geom = self.row_dynamic_q_values(i, block_states)?;
-                        ll -= weighted.weight
-                            * self.row_neglog_rigid_vector_value(
-                                i,
-                                q_geom,
-                                block_states,
-                                probit_scale,
-                                &mut slope_workspace,
-                                value_workspace.as_ref().expect(
-                                    "vector value workspace is constructed for multi-score rows",
-                                ),
-                            )?;
+                        ll -= self.row_neglog_rigid_vector_value(
+                            i,
+                            q_geom,
+                            block_states,
+                            probit_scale,
+                            &mut slope_workspace,
+                            value_workspace.as_ref().expect(
+                                "vector value workspace is constructed for multi-score rows",
+                            ),
+                        )?;
                         continue;
                     }
                     // The value the trust region scores a trial on must be the
@@ -286,7 +273,7 @@ impl SurvivalMarginalSlopeFamily {
                             rigid_row_kernel_primaries::<P, Frame>(self, block_states, i)?;
                         rigid_row_value::<P, Frame>(&primaries, &inputs)?
                     });
-                    ll -= weighted.weight * nll;
+                    ll -= nll;
                 }
                 Ok(ll)
             },
@@ -426,11 +413,10 @@ impl SurvivalMarginalSlopeFamily {
         &self,
         block_states: &[ParameterBlockState],
         second: bool,
-        options: &BlockwiseFitOptions,
     ) -> Result<JointTerms, String> {
         self.refuse_flex_sigma_derivatives()?;
         self.row_composition(block_states)?
-            .sum_primary_terms(options, |row, _| {
+            .sum_primary_terms(|row, _| {
                 let terms = self.row_sigma_primary_terms(row, block_states, second)?;
                 Ok((terms.objective, terms.grad, terms.hess))
             })
@@ -442,12 +428,11 @@ impl SurvivalMarginalSlopeFamily {
         &self,
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
-        options: &BlockwiseFitOptions,
     ) -> Result<Array2<f64>, String> {
         self.refuse_flex_sigma_derivatives()?;
         let scale = self.sigma_scale_derivatives()?;
         self.row_composition(block_states)?
-            .sum_primary_drift(d_beta_flat, options, |row, motion| {
+            .sum_primary_drift(d_beta_flat, |row, motion| {
                 let terms = self.row_sigma_primary_terms(row, block_states, false)?;
                 let along = in_slope_frame!(self, P, Frame, {
                     first_parameter_directional_order2_terms(

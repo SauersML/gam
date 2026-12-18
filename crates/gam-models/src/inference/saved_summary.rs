@@ -13,7 +13,7 @@ use crate::inference::model::{
 use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
     AnisotropicScalesRow, AsymptoteRailRow, BasisCheckRow, CoefficientRow, CriterionCertificateRow,
-    CriterionStationarityRow, EdfBlockRow, MeasureJetSpectrumRow, ReportInput,
+    CriterionStationarityRow, EdfBlockRow, ReportInput,
 };
 use gam_solve::estimate::{
     EstimationError, PValueUnavailable, UnifiedFitResult,
@@ -1611,7 +1611,6 @@ pub fn saved_model_report_input(
         edf_blocks,
         continuous_order: Vec::new(),
         anisotropic_scales: termspec.map(anisotropic_scales_rows).unwrap_or_default(),
-        measure_jet_spectra: measure_jet_spectrum_rows_from_spec(termspec),
         diagnostics: None,
         smooth_plots: Vec::new(),
         alo: None,
@@ -1691,7 +1690,6 @@ fn residual_cascade_report_input(
         edf_blocks: Vec::new(),
         continuous_order: Vec::new(),
         anisotropic_scales: Vec::new(),
-        measure_jet_spectra: Vec::new(),
         diagnostics: None,
         smooth_plots: Vec::new(),
         alo: None,
@@ -1728,42 +1726,6 @@ pub fn anisotropic_scales_rows(spec: &TermCollectionSpec) -> Vec<AnisotropicScal
             term_name: term.name.clone(),
             global_length_scale: ls,
             axes,
-        });
-    }
-    rows
-}
-
-/// Measure-jet spectrum report rows from a saved (frozen) spec alone: the
-/// realized band and the spec's order, with no per-scale λ̂. Those need the
-/// rebuilt design's penalty layout, which only a report given data has.
-fn measure_jet_spectrum_rows_from_spec(
-    spec: Option<&TermCollectionSpec>,
-) -> Vec<MeasureJetSpectrumRow> {
-    use gam_terms::smooth::SmoothBasisSpec;
-    let Some(spec) = spec else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for term in &spec.smooth_terms {
-        let SmoothBasisSpec::MeasureJet { spec: mj, .. } = &term.basis else {
-            continue;
-        };
-        let Some(frozen) = mj.frozen_quadrature.as_ref() else {
-            continue;
-        };
-        let (Some(&eps_min), Some(&eps_max)) = (frozen.eps_band.first(), frozen.eps_band.last())
-        else {
-            continue;
-        };
-        rows.push(MeasureJetSpectrumRow {
-            term_name: term.name.clone(),
-            eps_min,
-            eps_max,
-            n_scales: frozen.eps_band.len(),
-            length_scale: mj.length_scale,
-            spec_order_s: mj.order_s,
-            per_scale: Vec::new(),
-            implied_order: None,
         });
     }
     rows

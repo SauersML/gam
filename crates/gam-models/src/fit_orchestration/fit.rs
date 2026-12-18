@@ -68,7 +68,6 @@ fn survival_pirls_options(
         firth_bias_reduction: false,
         coefficient_lower_bounds: lower_bounds.cloned(),
         linear_constraints: None,
-        initial_lm_lambda: None,
     }
 }
 
@@ -520,30 +519,9 @@ fn prior_uncertainty(
 /// `realized_design` is the design an earlier stage already realized from this
 /// request, when one did (the exact Gaussian boundary certificate does).
 pub(crate) fn fit_standard_model(
-    mut request: StandardFitRequest<'_>,
+    request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardFitResult, FitFailure> {
-    // #2750: resolve every AUTO measure-jet representer range against the
-    // response, once, before anything reads the spec.
-    //
-    // λ cannot move the span a range chooses, so every branch of the dispatch must
-    // start from the same one. A term the screen declines keeps the geometry rule.
-    let seeded = crate::fit_orchestration::drivers::seed_measure_jet_auto_ranges(
-        request.data.view(),
-        request.y.view(),
-        request.weights.view(),
-        &mut request.spec,
-    );
-    if seeded > 0 {
-        log::debug!(
-            "[#2750] screened the representer range of {seeded} auto measure-jet term(s) against \
-             the response before the standard-fit dispatch"
-        );
-    }
-    // A screened range is a different spec from the one the handed design was
-    // realized from.
-    let realized_design = realized_design.filter(|_| seeded == 0);
-
     // #1762/#2273/#3129: a separated binomial design has no finite maximum
     // likelihood. The solver decides that from the realized design before its
     // first solve and, on a Firth-capable family, fits under the Jeffreys prior

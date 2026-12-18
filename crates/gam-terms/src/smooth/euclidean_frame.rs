@@ -1,6 +1,6 @@
 //! The coordinate frame of the Euclidean radial smooths.
 //!
-//! Thin-plate, Matérn, Duchon and measure-jet smooths are built on coordinates
+//! Thin-plate, Matérn and Duchon smooths are built on coordinates
 //! divided by one positive scale taken from the data, so a fit does not depend
 //! on the units of the covariates. The centers move with the coordinates; a
 //! kernel range is a length and is converted by the caller.
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     use crate::basis::{
         BSplineBoundaryConditions, BasisWorkspace, DuchonNullspaceOrder,
-        DuchonOperatorPenaltySpec, MaternIdentifiability, MaternNu, MeasureJetIdentifiability,
+        DuchonOperatorPenaltySpec, MaternIdentifiability, MaternNu,
         OneDimensionalBoundary,
     };
     use ndarray::{Array1, Array2, array};
@@ -159,7 +159,7 @@ mod tests {
         }
     }
 
-    fn radial_smooths(scale: f64) -> [(&'static str, SmoothBasisSpec); 5] {
+    fn radial_smooths(scale: f64) -> [(&'static str, SmoothBasisSpec); 4] {
         [
             (
                 "thin plate",
@@ -177,25 +177,6 @@ mod tests {
                 },
             ),
             ("matern", matern(scale)),
-            (
-                "measure jet",
-                SmoothBasisSpec::MeasureJet {
-                    feature_cols: vec![0, 1],
-                    spec: MeasureJetBasisSpec {
-                        center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-                        order_s: 1.5,
-                        alpha: 1.0,
-                        num_scales: 3,
-                        length_scale: 0.55 * scale,
-                        double_penalty: false,
-                        learn_length_scale: false,
-                        multiscale: false,
-                        identifiability: MeasureJetIdentifiability::CenterSumToZero,
-                        frozen_quadrature: None,
-                    },
-                    input_scale: None,
-                },
-            ),
             ("pure duchon", duchon(None)),
             ("hybrid duchon", duchon(Some(0.55 * scale))),
         ]

@@ -34,7 +34,6 @@ pub enum SmoothDescriptor {
     TensorBSpline(TensorBSpline),
     Duchon(Duchon),
     Matern(Matern),
-    MeasureJet(MeasureJet),
     Pca(Pca),
     Sphere(Sphere),
 }
@@ -74,17 +73,6 @@ pub struct Matern {
     pub centers: Option<Centers>,
     pub nu: Option<f64>,
     pub length_scale: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MeasureJet {
-    pub centers: Option<Centers>,
-    pub s: Option<f64>,
-    pub alpha: Option<f64>,
-    pub scales: Option<usize>,
-    pub length_scale: Option<f64>,
-    pub learn_length_scale: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -263,7 +251,6 @@ impl SmoothDescriptor {
             Self::TensorBSpline(_) => "TensorBSpline",
             Self::Duchon(_) => "Duchon",
             Self::Matern(_) => "Matern",
-            Self::MeasureJet(_) => "MeasureJet",
             Self::Pca(_) => "Pca",
             Self::Sphere(_) => "Sphere",
         }
@@ -340,16 +327,6 @@ impl SmoothDescriptor {
                     .set("nu", matern.nu)
                     .set("length_scale", matern.length_scale);
                 (Some("matern"), options)
-            }
-            Self::MeasureJet(jet) => {
-                let options = options
-                    .set("centers", jet.centers.as_ref())
-                    .set("s", jet.s)
-                    .set("alpha", jet.alpha)
-                    .set("scales", jet.scales)
-                    .set("length_scale", jet.length_scale)
-                    .set("learn_length_scale", jet.learn_length_scale);
-                (Some("mjs"), options)
             }
             Self::Pca(pca) => {
                 let options = options
@@ -429,7 +406,7 @@ impl SmoothDescriptor {
                     adaptive_degree: false,
                 })
             }
-            Self::MeasureJet(_) | Self::Pca(_) => crate::bail_invalid_basis!(
+            Self::Pca(_) => crate::bail_invalid_basis!(
                 "a {} basis depends on the data, so it exists only in a fit",
                 self.name()
             ),
@@ -613,11 +590,6 @@ mod tests {
                 "s(x, z, bs=matern, centers=[[0, 1], [2, 3]], nu=1.5, length_scale=0.25)",
             ),
             (
-                "mjs(x, z)",
-                json!({"MeasureJet": {"s": 1.25, "alpha": 0, "learn_length_scale": false}}),
-                "mjs(x, z, s=1.25, alpha=0, learn_length_scale=false)",
-            ),
-            (
                 "pca(x, z)",
                 json!({"Pca": {"basis": [[1], [-1]], "centered": false}}),
                 "pca(x, z, basis=[[1], [-1]], centered=false)",
@@ -711,7 +683,6 @@ mod tests {
             ("s(x, z)", "Duchon", json!({})),
             ("duchon(x, z, order=0)", "Duchon", json!({})),
             ("s(x, z)", "Matern", json!({"nu": 2.5})),
-            ("mjs(x, z)", "MeasureJet", json!({})),
             ("sphere(x, z)", "Sphere", json!({"penalty_order": 3})),
         ];
         for (term, name, mut settings) in cases {
@@ -720,7 +691,6 @@ mod tests {
             let strategy = match &basis {
                 SmoothBasisSpec::Duchon { spec, .. } => &spec.center_strategy,
                 SmoothBasisSpec::Matern { spec, .. } => &spec.center_strategy,
-                SmoothBasisSpec::MeasureJet { spec, .. } => &spec.center_strategy,
                 SmoothBasisSpec::Sphere { spec, .. } => &spec.center_strategy,
                 other => panic!("{name} became {other:?}"),
             };
@@ -757,7 +727,7 @@ mod tests {
             (json!({"Duchon": {"centers": 5}}), "one row per center"),
             (json!({"Matern": {"centers": [0.0, 1.0]}}), "length_scale"),
             (json!({"Sphere": {}}), "one row per center"),
-            (json!({"MeasureJet": {"centers": [[0.0, 1.0]]}}), "only in a fit"),
+            (json!({"Pca": {"basis": [[1.0]]}}), "only in a fit"),
         ];
         for (settings, reason) in refused {
             let error = fixed(settings).err().expect(reason).to_string();

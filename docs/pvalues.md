@@ -31,7 +31,7 @@ for row in model.summary().basis_checks:
   clearly about their curves is taken out completely, and what the term shares with it
   counts for neither. In an `s(x)`, thin-plate or `te` smooth with many functions for the
   number of rows, the roughest bends keep the strength that the fit gave them, so a large `k`
-  costs the test little power. Other smooths, such as `sz`, `matern`, `mjs` and `sphere`, and
+  costs the test little power. Other smooths, such as `sz`, `matern` and `sphere`, and
   those with a `shape=`, are taken out whole: beside a large one, a real effect needs more
   rows.
 - **Beside `fs(x, site)`, write `s(x)` too** when the sites may share a curve. `fs` takes its
