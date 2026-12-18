@@ -4,7 +4,7 @@
 
 use super::*;
 use gam_math::special::{
-    bd0, bernoulli_kl_from_logits, expm1_minus_x, ln_gamma_binet_remainder,
+    HALF_LN_TWO_PI, bd0, bernoulli_kl_from_logits, expm1_minus_x, ln_gamma_binet_remainder,
     log_abs_one_minus_exp, log_exprel, log1p_minus_x, logaddexp, softplus, stirling_gap,
     xlogy,
 };
@@ -45,8 +45,6 @@ fn mean_binomial_geometry(
     };
     Ok((log_mu, log_complement, score))
 }
-
-const HALF_LOG_2PI: f64 = 0.918_938_533_204_672_7;
 
 /// Stable Bernoulli log-probabilities and negative-log-likelihood score for
 /// the standard probit link. A side whose response coefficient is zero is not
@@ -2012,7 +2010,7 @@ fn binomial_log_coefficient_from_proportion(w: f64, y: f64) -> f64 {
         return log_gamma_large_ratio(large + 1.0, small) - ln_gamma(small + 1.0);
     }
     let leading = -xlogy(k, y) - xlogy(other, 1.0 - y);
-    let logarithmic = 0.5 * (w.ln() - k.ln() - other.ln()) - HALF_LOG_2PI;
+    let logarithmic = 0.5 * (w.ln() - k.ln() - other.ln()) - HALF_LN_TWO_PI;
     leading + logarithmic + ln_gamma_binet_remainder(w)
         - ln_gamma_binet_remainder(k)
         - ln_gamma_binet_remainder(other)
@@ -2031,7 +2029,7 @@ fn negative_binomial_saturated_log_likelihood(y: f64, theta: f64) -> f64 {
     let log_total = logaddexp(log_y, log_theta);
     if y >= 8.0 && theta >= 8.0 {
         let total = y + theta;
-        return 0.5 * (log_theta - log_total - log_y) - HALF_LOG_2PI
+        return 0.5 * (log_theta - log_total - log_y) - HALF_LN_TWO_PI
             + ln_gamma_binet_remainder(total)
             - ln_gamma_binet_remainder(theta)
             - ln_gamma_binet_remainder(y);

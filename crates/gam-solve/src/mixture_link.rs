@@ -309,7 +309,7 @@ fn probit_density_product(x: f64, density: f64, polynomial: f64) -> f64 {
         return 0.0;
     }
     polynomial.signum()
-        * (polynomial.abs().ln() - 0.5 * x * x - 0.918_938_533_204_672_7).exp()
+        * (polynomial.abs().ln() - 0.5 * x * x - gam_math::special::HALF_LN_TWO_PI).exp()
 }
 
 /// `A_k` in the logistic CDF's `F⁽ᵏ⁾(η) = z·A_k(z)/(1 + z)ᵏ⁺¹`, `z = e^η`, `η ≤ 0`.

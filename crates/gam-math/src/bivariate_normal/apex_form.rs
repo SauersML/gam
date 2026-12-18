@@ -59,7 +59,7 @@ use super::{BoundedProbability, Correlation, density};
 use crate::double_double::SMALLEST_SUBNORMAL;
 use crate::probability::{
     NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, NORMAL_SCALED_TAIL_RELATIVE_ERROR, normal_cdf_and_pdf,
-    normal_pdf_bounded, normal_scaled_tail,
+    SQRT_2_OVER_PI, normal_pdf_bounded, normal_scaled_tail,
 };
 use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth as growth, inflated};
 use crate::special::{CertifiedGaussLegendreRule, gauss_legendre_certified};
@@ -74,9 +74,6 @@ const LOG_RADIUS: f64 = 1.543_404_638_418_208_5;
 
 /// `√(2π)`, the double nearest.
 const SQRT_2PI: f64 = 2.506_628_274_631_000_2;
-
-/// `√(2/π) = μ(0)`, the mean excess at zero, the double nearest.
-const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
 
 /// The certified rules computed so far, indexed by order.
 static CERTIFIED_RULES: RwLock<Vec<Option<Arc<CertifiedGaussLegendreRule>>>> = RwLock::new(Vec::new());

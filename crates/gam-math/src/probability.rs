@@ -1,5 +1,6 @@
 use crate::double_double::SMALLEST_SUBNORMAL;
-use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
+use crate::roundoff::{CompensatedSum, UNIT_ROUNDOFF, accumulation_growth, inflated};
+use crate::special::{HALF_LN_TWO_PI, log1p_minus_x};
 use libm::erfc;
 
 mod normal_table;
@@ -14,7 +15,8 @@ pub use weighted_chi_square::{
 };
 
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
-const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
+/// `√(2/π)`, the double nearest.
+pub(crate) const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
 
 /// Quantile of a Beta(`a`, `b`) distribution: the `x in [0, 1]` with `I_x(a, b) = p`,
 /// where `I` is the regularized incomplete beta and `a, b > 0`.
@@ -918,40 +920,15 @@ fn temme_table() -> &'static TemmeTable {
     })
 }
 
-/// `ln(1 + μ) − μ` for `μ > −1`, without cancellation near `μ = 0`. With `t = μ / (2 + μ)`,
-/// `ln(1 + μ) = 2 artanh t = 2 Σ_{n odd} tⁿ/n` and `μ = 2t / (1 − t) = 2 Σ_{n≥1} tⁿ`, so
-/// `ln(1 + μ) − μ = −Σ_{n≥2} c_n tⁿ` with `c_n = 2` for even `n` and `2 − 2/n` for odd `n`.
-/// Since `0 < c_n ≤ 2`, the tail after `tⁿ` is at most `2|t|^{n+1}/(1 − |t|)` for either sign of
-/// `t`: the sum stops on that bound. For `|t| > ½` (`μ` outside `(−⅔, 2)`)
-/// the direct form subtracts unequal magnitudes and is used.
-fn ln_1p_minus(mu: f64) -> f64 {
-    let t = mu / (2.0 + mu);
-    if t.abs() > 0.5 {
-        return mu.ln_1p() - mu;
-    }
-    let mut power = t;
-    let mut sum = 0.0;
-    let mut n = 1_u32;
-    loop {
-        n += 1;
-        power *= t;
-        let c = if n % 2 == 0 { 2.0 } else { 2.0 - 2.0 / f64::from(n) };
-        sum += c * power;
-        if 2.0 * (power * t).abs() <= f64::EPSILON * sum.abs() * (1.0 - t.abs()) {
-            return -sum;
-        }
-    }
-}
-
 /// `a·h ≥ 0`, `h = λ − 1 − ln λ` at `λ = x / a`: the exponent of the gamma prefactor. Near
 /// `λ = 1` it is `−a·(ln(1 + μ) − μ)` from `μ = (x − a)/a` (an exact subtraction there by
-/// Sterbenz) through [`ln_1p_minus`]. Away from it, `(x − a) − a·ln λ`, whose logarithm keeps
+/// Sterbenz) through [`log1p_minus_x`]. Away from it, `(x − a) − a·ln λ`, whose logarithm keeps
 /// its relative accuracy however small `λ` is. Where `λ` itself leaves the floating range (a
 /// subnormal `a`), `ln λ = ln x − ln a`.
 fn gamma_exponent(a: f64, x: f64) -> f64 {
     let lambda = x / a;
     if (1.0 / 3.0..=3.0).contains(&lambda) {
-        -a * ln_1p_minus((x - a) / a)
+        -a * log1p_minus_x((x - a) / a)
     } else {
         let ln_lambda = if lambda.is_normal() {
             lambda.ln()
@@ -1424,11 +1401,10 @@ fn signed_log_sum_exp_by(log_mags: &[f64], sign: impl Fn(usize) -> f64) -> (f64,
         return (f64::NEG_INFINITY, 0.0);
     }
 
-    // `head` plus `tail` is a twofold sum: TwoSum recovers every addition's exact residual,
-    // so cancellation keeps the low part of either same-sign subtotal.
+    // The sum carries every addition's exact rounding error, so cancellation keeps the low part of
+    // either same-sign subtotal.
     let common_max = pos_max.max(neg_max);
-    let mut signed_head = 0.0_f64;
-    let mut signed_tail = 0.0_f64;
+    let mut signed_sum = CompensatedSum::default();
     let mut absolute_scaled_sum = 0.0_f64;
     let mut finite_term_count = 0usize;
     for (idx, &lm) in log_mags.iter().enumerate() {
@@ -1441,15 +1417,11 @@ fn signed_log_sum_exp_by(log_mags: &[f64], sign: impl Fn(usize) -> f64) -> (f64,
         } else {
             -magnitude
         };
-        let combined = signed_head + term;
-        let shifted = combined - signed_head;
-        let residual = (signed_head - (combined - shifted)) + (term - shifted);
-        signed_head = combined;
-        signed_tail += residual;
+        signed_sum.add(term);
         absolute_scaled_sum += magnitude;
         finite_term_count += 1;
     }
-    let signed_scaled_sum = signed_head + signed_tail;
+    let signed_scaled_sum = signed_sum.value();
 
     // Each scaled exponential and each accumulated residual contributes at most one
     // rounding. This Wilkinson-style bound, from the operation count, decides whether the
@@ -1463,31 +1435,21 @@ fn signed_log_sum_exp_by(log_mags: &[f64], sign: impl Fn(usize) -> f64) -> (f64,
     }
 
     // Exponentiation cannot resolve the signed residual: reduce the positive and the
-    // negative group separately, each twofold-compensated, and difference their logarithms.
-    let mut pos_sum = 0.0_f64;
-    let mut pos_tail = 0.0_f64;
-    let mut neg_sum = 0.0_f64;
-    let mut neg_tail = 0.0_f64;
+    // negative group separately and difference their logarithms.
+    let mut pos_sum = CompensatedSum::default();
+    let mut neg_sum = CompensatedSum::default();
     for (idx, &lm) in log_mags.iter().enumerate() {
         if !lm.is_finite() {
             continue;
         }
         if sign(idx) > 0.0 {
-            let term = (lm - pos_max).exp();
-            let combined = pos_sum + term;
-            let shifted = combined - pos_sum;
-            pos_tail += (pos_sum - (combined - shifted)) + (term - shifted);
-            pos_sum = combined;
+            pos_sum.add((lm - pos_max).exp());
         } else if sign(idx) < 0.0 {
-            let term = (lm - neg_max).exp();
-            let combined = neg_sum + term;
-            let shifted = combined - neg_sum;
-            neg_tail += (neg_sum - (combined - shifted)) + (term - shifted);
-            neg_sum = combined;
+            neg_sum.add((lm - neg_max).exp());
         }
     }
-    pos_sum += pos_tail;
-    neg_sum += neg_tail;
+    let pos_sum = pos_sum.value();
+    let neg_sum = neg_sum.value();
 
     let log_pos = if pos_sum > 0.0 {
         pos_max + pos_sum.ln()
@@ -1805,10 +1767,9 @@ pub fn normal_left_tail_ratios(x: f64, x_rounding: f64) -> Result<NormalLeftTail
 #[inline]
 fn normal_logcdf_derivatives_right_tail(x: f64) -> [f64; 5] {
     assert!(x.is_finite() && x >= 8.0);
-    const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
     let log_cdf = normal_logcdf(x);
     let u = x / std::f64::consts::SQRT_2;
-    let log_lambda = -u * u - LOG_SQRT_2PI - log_cdf;
+    let log_lambda = -u * u - HALF_LN_TWO_PI - log_cdf;
     let log_x = x.ln();
     let inv_x2 = x.recip() * x.recip();
 

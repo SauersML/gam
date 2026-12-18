@@ -7,7 +7,7 @@
 //! function says so.
 
 use crate::roundoff::UNIT_ROUNDOFF;
-use crate::special::atanh_excess;
+use crate::special::{HALF_LN_TWO_PI, atanh_excess};
 
 /// Derivative orders the kernels carry: `ψ` through `ψ₄`.
 const STACK_ORDERS: usize = 5;
@@ -127,9 +127,6 @@ const BINET_TAIL: [f64; BERNOULLI_EVEN.len()] = {
     }
     coefficients
 };
-
-/// `½ ln 2π`, the constant of Stirling's formula.
-const HALF_LN_TWO_PI: f64 = 0.918_938_533_204_672_8;
 
 const fn polygamma_sign(order: usize) -> f64 {
     if order % 2 == 1 { 1.0 } else { -1.0 }
@@ -396,7 +393,7 @@ pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64
         inverse * tail,
         -recurrence,
     ];
-    let mut sum = crate::sparse_grid::CompensatedSum::default();
+    let mut sum = crate::roundoff::CompensatedSum::default();
     for term in terms {
         sum.add(term);
     }
