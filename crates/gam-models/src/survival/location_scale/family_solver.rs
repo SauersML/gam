@@ -710,22 +710,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
             .map(ConstraintSet::Dense))
     }
 
-    fn max_feasible_step_size(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        delta: &Array1<f64>,
-    ) -> Result<Option<f64>, String> {
-        if block_idx == Self::BLOCK_TIME {
-            return self.max_feasible_time_step(&block_states[Self::BLOCK_TIME].beta, delta);
-        }
-        if block_idx == Self::BLOCK_LINK_WIGGLE {
-            return self
-                .max_feasible_link_wiggle_step(&block_states[Self::BLOCK_LINK_WIGGLE].beta, delta);
-        }
-        Ok(None)
-    }
-
     fn post_update_block_beta(
         &self,
         block_states: &[ParameterBlockState],
