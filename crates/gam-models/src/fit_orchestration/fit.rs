@@ -425,6 +425,7 @@ fn geometry_rows(
     design: &TermCollectionDesign,
     offset: ArrayView1<'_, f64>,
 ) -> Option<crate::gamlss::WorkingRows> {
+    use gam_linalg::matrix::LinearOperator;
     let geometry = fit.geometry.as_ref().filter(|_| fit.artifacts.pirls.is_none())?;
     let working = geometry.working.as_ref()?;
     let eta = design.design.apply(&fit.beta) + &design.affine_offset + &offset;
