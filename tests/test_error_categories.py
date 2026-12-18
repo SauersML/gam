@@ -204,6 +204,18 @@ def test_sampling_says_whether_the_rows_or_the_call_is_wrong():
         model.sample(rows, samples=1)
 
 
+def test_a_prediction_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    model = gamfit.fit({"x": x, "y": np.arange(60.0) % 5}, "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="missing required column 'x'"):
+        model.predict({"z": x})
+    with pytest.raises(gamfit.errors.DataError, match="column 'x'") as caught:
+        model.predict({"x": [0.5, np.nan]})
+    assert caught.value.category == "input"
+    with pytest.raises(gamfit.errors.FormulaError, match="time_grid applies to survival models"):
+        model.predict({"x": x}, time_grid=[1.0])
+
+
 def test_an_unfitted_estimator_raises_not_fitted_error():
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:

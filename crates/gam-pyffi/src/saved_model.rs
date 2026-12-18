@@ -3,7 +3,8 @@
 use crate::convert::{detach_to_py, json_to_py};
 use crate::errors::{
     DataError, category_error, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
-    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, saved_model_error_to_pyerr,
+    py_value_error, saved_document_error_to_pyerr, saved_model_error_to_pyerr,
+    workflow_error_to_pyerr,
 };
 use crate::event_history_ffi::PyEventHistoryPredictor;
 use crate::multinomial::PyMultinomialModel;
@@ -180,7 +181,7 @@ impl PyFittedModel {
     /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
         gam_inference::predict::model_frame::model_positional_headers(&self.model, width)
-            .map_err(frame_error_to_pyerr)
+            .map_err(workflow_error_to_pyerr)
     }
 
     /// What the fit changed in the request, such as a basis reduced to the support of the data.

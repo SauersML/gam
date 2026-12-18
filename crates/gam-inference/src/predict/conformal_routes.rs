@@ -268,7 +268,8 @@ pub fn full_conformal_prediction(
             offset_column: options.offset_column,
             ..PredictOptions::default()
         },
-    )?;
+    )
+    .map_err(String::from)?;
     // A randomized set may be empty: no candidate conforms, so its envelope is undefined.
     let of_sets = |value: &dyn Fn(&RowSet) -> f64| sets.iter().map(value).collect::<Vec<f64>>();
     for (name, values) in [

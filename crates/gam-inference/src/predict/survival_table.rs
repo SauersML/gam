@@ -5,6 +5,7 @@ use crate::predict::InferenceCovarianceMode;
 use crate::predict::covariance::point_covariance_note;
 use crate::predict::table::{PredictOptions, Prediction};
 use gam_data::EncodedDataset;
+use gam_models::fit_orchestration::WorkflowError;
 use gam_models::inference::model::FittedModel;
 use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
@@ -33,7 +34,7 @@ pub fn predict_survival_surfaces(
     table: &EncodedDataset,
     options: &PredictOptions<'_>,
     times: &[f64],
-) -> Result<SurvivalSurfaces, String> {
+) -> Result<SurvivalSurfaces, WorkflowError> {
     let col_map = table.column_map();
     SurvivalPass::new(model, table, &col_map, options)?
         .surfaces(0..table.values.nrows(), Some(times))
@@ -157,12 +158,9 @@ impl<'a> SurvivalPass<'a> {
         table: &'a EncodedDataset,
         col_map: &'a HashMap<String, usize>,
         options: &PredictOptions<'_>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WorkflowError> {
         if options.observation_interval {
-            return Err(
-                "a survival prediction is a probability and has no response band beside it"
-                    .to_string(),
-            );
+            return Err("a survival prediction is a probability and has no response band beside it".into());
         }
         let (offset, noise_offset) = options.offsets(model, table, col_map)?;
         let published = saved_fit_result(model)?.published_covariance_mode();
@@ -181,8 +179,8 @@ impl<'a> SurvivalPass<'a> {
         &self,
         rows: Range<usize>,
         time_grid: Option<&[f64]>,
-        predict: impl FnOnce(SurvivalPredictRequest<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
+        predict: impl FnOnce(SurvivalPredictRequest<'_>) -> Result<T, WorkflowError>,
+    ) -> Result<T, WorkflowError> {
         let of_rows = |values: &Array1<f64>| values.slice(s![rows.clone()]).to_owned();
         predict(SurvivalPredictRequest {
             model: self.model,
@@ -201,7 +199,7 @@ impl<'a> SurvivalPass<'a> {
         &self,
         rows: Range<usize>,
         time_grid: Option<&[f64]>,
-    ) -> Result<SurvivalSurfaces, String> {
+    ) -> Result<SurvivalSurfaces, WorkflowError> {
         let several = self.model.survival_cause_count.is_some_and(|causes| causes > 1);
         let mode = self.covariance_mode;
         self.with_request(rows, time_grid, |request| {
@@ -221,7 +219,7 @@ impl<'a> SurvivalPass<'a> {
     }
 
     /// The prediction of `rows` at their own exit times.
-    pub(crate) fn predict(&self, rows: Range<usize>) -> Result<Prediction, String> {
+    pub(crate) fn predict(&self, rows: Range<usize>) -> Result<Prediction, WorkflowError> {
         let likelihood = require_saved_survival_likelihood_mode(self.model)?;
         let (columns, uncertainty_covariance) = match likelihood {
             SurvivalLikelihoodMode::Latent | SurvivalLikelihoodMode::LatentBinary => (
@@ -252,7 +250,7 @@ impl<'a> SurvivalPass<'a> {
         &self,
         rows: Range<usize>,
         likelihood: SurvivalLikelihoodMode,
-    ) -> Result<Vec<(String, Vec<f64>)>, String> {
+    ) -> Result<Vec<(String, Vec<f64>)>, WorkflowError> {
         let window = self.with_request(rows, None, |request| {
             Ok(predict_latent_window_posterior(request, self.covariance_mode, self.level)?)
         })?;

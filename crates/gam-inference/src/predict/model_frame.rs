@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use gam_data::{CellProblem, DataError, EncodedDataset, UnseenCategoryPolicy};
-use gam_models::fit_orchestration::resolve_offset_column;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError, resolve_offset_column};
 use gam_models::inference::ctn::observed_scores;
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_terms::inference::formula_dsl::formula_response_column;
@@ -18,35 +18,14 @@ use ndarray::{Array1, Axis};
 use crate::predict::input::build_predict_input_for_model;
 use crate::predict::{AffineDesign, affine_design_unavailable_reason};
 
-/// Why a frame cannot be projected onto a model's input contract.
-#[derive(Debug)]
-pub enum ModelFrameError {
-    /// The frame lacks a column the model needs, or a column's kind disagrees with
-    /// the saved schema.
-    SchemaMismatch(String),
-    /// A cell cannot be predicted from: a non-finite covariate, a missing categorical
-    /// label, or an unseen fixed-factor level.
-    Input(DataError),
-    Other(String),
-}
-
-impl std::fmt::Display for ModelFrameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SchemaMismatch(message) | Self::Other(message) => f.write_str(message),
-            Self::Input(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-fn needed_columns(model: &FittedModel) -> Result<BTreeSet<String>, ModelFrameError> {
-    model.prediction_required_columns().map_err(ModelFrameError::Other)
+fn needed_columns(model: &FittedModel) -> Result<BTreeSet<String>, WorkflowError> {
+    Ok(model.prediction_required_columns().map_err(FitFailure::input)?)
 }
 
 /// The columns that a prediction reads: those it needs, and the prior weight, which the spread of
 /// a new response depends on. The response is not among them, so it may be unknown, and any other
 /// column (a row ID, a label) may hold what the training data never had (#840).
-fn read_columns(model: &FittedModel) -> Result<BTreeSet<String>, ModelFrameError> {
+fn read_columns(model: &FittedModel) -> Result<BTreeSet<String>, WorkflowError> {
     let mut columns = needed_columns(model)?;
     columns.extend(model.weight_column.clone());
     Ok(columns)
@@ -61,7 +40,7 @@ fn read_columns(model: &FittedModel) -> Result<BTreeSet<String>, ModelFrameError
 pub fn project_to_model_schema(
     model: &FittedModel,
     source: &EncodedDataset,
-) -> Result<EncodedDataset, ModelFrameError> {
+) -> Result<EncodedDataset, WorkflowError> {
     project_columns(model, source, &needed_columns(model)?, &read_columns(model)?)
 }
 
@@ -70,9 +49,9 @@ pub fn project_to_model_schema(
 pub fn project_observed_to_model_schema(
     model: &FittedModel,
     source: &EncodedDataset,
-) -> Result<EncodedDataset, ModelFrameError> {
+) -> Result<EncodedDataset, WorkflowError> {
     let mut columns = needed_columns(model)?;
-    columns.extend(model.diagnostic_extra_columns().map_err(ModelFrameError::Other)?);
+    columns.extend(model.diagnostic_extra_columns().map_err(FitFailure::input)?);
     project_columns_to_model_schema(model, source, &columns)
 }
 
@@ -80,7 +59,7 @@ pub fn project_observed_to_model_schema(
 pub fn project_labelled_to_model_schema(
     model: &FittedModel,
     source: &EncodedDataset,
-) -> Result<EncodedDataset, ModelFrameError> {
+) -> Result<EncodedDataset, WorkflowError> {
     let mut columns = needed_columns(model)?;
     columns.extend(formula_response_column(&model.formula));
     project_columns_to_model_schema(model, source, &columns)
@@ -98,7 +77,7 @@ pub struct FrameIssue {
 pub fn frame_issues(
     model: &FittedModel,
     source: &EncodedDataset,
-) -> Result<Vec<FrameIssue>, ModelFrameError> {
+) -> Result<Vec<FrameIssue>, WorkflowError> {
     let needed = needed_columns(model)?;
     let mut issues = Vec::new();
     for column in read_columns(model)? {
@@ -111,14 +90,14 @@ pub fn frame_issues(
             continue;
         };
         let kind = match &error {
-            ModelFrameError::Input(DataError::InvalidCell { problem, .. }) => match problem {
+            WorkflowError::Data(DataError::InvalidCell { problem, .. }) => match problem {
                 CellProblem::NonFinite => "non_finite",
                 CellProblem::MissingLevel => "missing_level",
                 CellProblem::UnseenLevel { .. } => "unseen_level",
             },
-            ModelFrameError::SchemaMismatch(_) if missing => "missing_column",
-            ModelFrameError::SchemaMismatch(_) | ModelFrameError::Input(_) => "schema_mismatch",
-            ModelFrameError::Other(_) => return Err(error),
+            WorkflowError::SchemaMismatch { .. } if missing => "missing_column",
+            WorkflowError::SchemaMismatch { .. } => "schema_mismatch",
+            _ => return Err(error),
         };
         issues.push(FrameIssue {
             kind,
@@ -138,7 +117,7 @@ pub fn positional_headers(
     training_headers: &[String],
     required: &BTreeSet<String>,
     width: usize,
-) -> Result<Vec<String>, ModelFrameError> {
+) -> Result<Vec<String>, WorkflowError> {
     if matches!(training_table_kind, "numpy" | "rows") {
         return Ok((0..width).map(|index| format!("x{index}")).collect());
     }
@@ -147,19 +126,20 @@ pub fn positional_headers(
     if predictors.len() == width {
         return Ok(predictors);
     }
-    Err(ModelFrameError::SchemaMismatch(format!(
+    let reason = format!(
         "a table without column names binds to the model's {} predictor column(s) {predictors:?} \
          in training-table order, but it has {width} column(s); pass a table with named columns \
          or one of matching width",
         predictors.len(),
-    )))
+    );
+    Err(WorkflowError::SchemaMismatch { reason })
 }
 
 /// [`positional_headers`] of a model with one response.
 pub fn model_positional_headers(
     model: &FittedModel,
     width: usize,
-) -> Result<Vec<String>, ModelFrameError> {
+) -> Result<Vec<String>, WorkflowError> {
     let headers = model.training_headers.as_deref().unwrap_or_default();
     positional_headers(&model.training_table_kind, headers, &needed_columns(model)?, width)
 }
@@ -169,7 +149,7 @@ pub fn model_positional_headers(
 pub fn transformation_scores(
     model: &FittedModel,
     source: &EncodedDataset,
-) -> Result<Array1<f64>, ModelFrameError> {
+) -> Result<Array1<f64>, WorkflowError> {
     let attached = model
         .score_transform
         .as_ref()
@@ -177,13 +157,15 @@ pub fn transformation_scores(
     let model = attached.as_ref().unwrap_or(model);
     let class = model.predict_model_class();
     if class != PredictModelClass::TransformationNormal {
-        return Err(ModelFrameError::Other(format!(
+        return Err(format!(
             "a transformation score needs a transformation-normal model, and this one is {}",
             class.name()
-        )));
+        )
+        .into());
     }
     let table = project_labelled_to_model_schema(model, source)?;
-    observed_scores(model, table.values.view(), &table.column_map()).map_err(ModelFrameError::Other)
+    let scores = observed_scores(model, table.values.view(), &table.column_map());
+    Ok(scores.map_err(FitFailure::input)?)
 }
 
 /// As [`project_to_model_schema`], for a command that reads exactly `columns`
@@ -192,7 +174,7 @@ pub fn project_columns_to_model_schema(
     model: &FittedModel,
     source: &EncodedDataset,
     columns: &BTreeSet<String>,
-) -> Result<EncodedDataset, ModelFrameError> {
+) -> Result<EncodedDataset, WorkflowError> {
     project_columns(model, source, columns, columns)
 }
 
@@ -201,14 +183,14 @@ fn project_columns(
     source: &EncodedDataset,
     required: &BTreeSet<String>,
     consumable: &BTreeSet<String>,
-) -> Result<EncodedDataset, ModelFrameError> {
+) -> Result<EncodedDataset, WorkflowError> {
     let present = source.headers.iter().cloned().collect::<BTreeSet<_>>();
     let missing = required
         .difference(&present)
         .map(|name| format!("missing required column '{name}'"))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
-        return Err(ModelFrameError::SchemaMismatch(missing.join(" ")));
+        return Err(WorkflowError::SchemaMismatch { reason: missing.join(" ") });
     }
     let keep = source
         .headers
@@ -223,22 +205,14 @@ fn project_columns(
     );
     let policy =
         UnseenCategoryPolicy::encode_unknown_for_columns(model.random_effect_group_columns());
-    let schema = model
-        .require_data_schema()
-        .map_err(|error| ModelFrameError::Other(error.to_string()))?;
-    let dataset = gam_data::project_encoded_to_schema(selected, schema, &policy).map_err(
-        |error| match error {
-            DataError::InvalidCell { .. } => ModelFrameError::Input(error),
-            DataError::SchemaMismatch { reason } => ModelFrameError::SchemaMismatch(reason),
-            other => ModelFrameError::Other(other.to_string()),
-        },
-    )?;
+    let schema = model.require_data_schema()?;
+    let dataset = gam_data::project_encoded_to_schema(selected, schema, &policy)?;
     if let Some(unseen) = model
         .unseen_numeric_factor_levels(&dataset.headers, dataset.values.view())
         .into_iter()
         .next()
     {
-        return Err(ModelFrameError::Input(unseen));
+        return Err(unseen.into());
     }
     Ok(dataset)
 }
@@ -320,7 +294,7 @@ mod tests {
         assert!(frame_issues(&model, &table).expect("a check").is_empty());
         assert!(matches!(
             project_observed_to_model_schema(&model, &table),
-            Err(ModelFrameError::Input(DataError::InvalidCell { column, .. })) if column == "y"
+            Err(WorkflowError::Data(DataError::InvalidCell { column, .. })) if column == "y"
         ));
 
         let without = EncodedDataset::new(vec![numeric("w")], array![[f64::INFINITY]]);
