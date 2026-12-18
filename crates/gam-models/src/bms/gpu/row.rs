@@ -523,9 +523,6 @@ extern "C" __global__ void bms_flex_row_kernel(
         const double *m = cell_moments + (size_t)c * 10;
 
         // T_n = κ · Σ_e C_e · m_{e+n}, n = 0..6.
-        // CPU parity: equivalent to the `eta_rs ⊗ moments` contraction in
-        //             `cell_second_derivative_from_moments` after folding the
-        //             cubic predictor.
         double T[7];
         #pragma unroll
         for (int n = 0; n < 7; ++n) {
@@ -547,8 +544,6 @@ extern "C" __global__ void bms_flex_row_kernel(
         #define D_OF(R) (INV_TWO_PI * ((R)[0]*m[0] + (R)[1]*m[1] + (R)[2]*m[2] + (R)[3]*m[3]))
 
         // Q(R, S) = Σ_{p,q} R_p · S_q · T_{p+q}.
-        // CPU parity: the `eta_rs` folded dot in
-        // `cell_second_derivative_from_moments`.
         #define Q_OF(R, S)                                                                 \
             (((R)[0]*(S)[0])*T[0] + ((R)[0]*(S)[1] + (R)[1]*(S)[0])*T[1]                   \
              + ((R)[0]*(S)[2] + (R)[1]*(S)[1] + (R)[2]*(S)[0])*T[2]                        \

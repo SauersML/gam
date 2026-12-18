@@ -139,11 +139,6 @@ path = "bench/cargo_benches/non_affine_cell_hv_shape.rs"
 harness = false
 
 [[bench]]
-name = "cell_moment_lru_large_scale_shape"
-path = "bench/cargo_benches/cell_moment_lru_large_scale_shape.rs"
-harness = false
-
-[[bench]]
 name = "joint_line_search_speculative"
 path = "bench/cargo_benches/joint_line_search_speculative.rs"
 harness = false
