@@ -25,6 +25,7 @@ use super::*;
 use crate::survival::WorkingModelSurvival;
 use gam_solve::constrained_posterior::ConeLaplace;
 use gam_solve::estimate::EstimationError;
+use gam_solve::estimate::reml::reml_outer_engine::penalty_matrix_root;
 use gam_solve::line_average::{
     HOLD_OVER_DATA, Line, LineAverage, LineError, LinePoint, average_over_line,
 };
