@@ -1658,9 +1658,8 @@ fn issue_1191_shape_constrained_monotone_fits_through_shared_driver() {
 /// coordinate is reported and not graded.
 #[test]
 fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differences_2894() {
-    use gam_solve::estimate::outer_eval_capture::{
-        OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-    };
+    use gam_solve::estimate::outer_eval_capture::{OuterSeedProbe, observe_next_outer_seed};
+    use gam_solve::rho_optimizer::OuterEvalOrder;
     use std::sync::{Arc, Mutex};
 
     let n = 72usize;
@@ -1770,7 +1769,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
                         [("seed", layout.seed.clone()), ("optimum", clamp(optimum.clone()))]
                     {
                         let at = probe
-                            .evaluate(&theta, OuterSeedOrder::ValueAndGradient)
+                            .evaluate(&theta, OuterEvalOrder::ValueAndGradient)
                             .map_err(|error| format!("{point}: {error}"))?;
                         let gradient = at
                             .gradient
@@ -1800,7 +1799,7 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
                                     let mut displaced = theta.clone();
                                     displaced[j] += sign * step;
                                     let evaluation = probe
-                                        .evaluate(&displaced, OuterSeedOrder::Value)
+                                        .evaluate(&displaced, OuterEvalOrder::Value)
                                         .map_err(|error| format!("{point}: {error}"))?;
                                     let (displaced_beta, _) = evaluation
                                         .selected_mode
@@ -1871,9 +1870,8 @@ fn gaussian_location_scale_wiggle_face_criterion_gradient_matches_central_differ
 /// reported, not graded.
 #[test]
 fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
-    use gam_solve::estimate::outer_eval_capture::{
-        OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-    };
+    use gam_solve::estimate::outer_eval_capture::{OuterSeedProbe, observe_next_outer_seed};
+    use gam_solve::rho_optimizer::OuterEvalOrder;
     use std::sync::{Arc, Mutex};
 
     let n = 72usize;
@@ -1945,7 +1943,7 @@ fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
                         (0..wiggle_width).filter(|&k| beta[start + k].abs() <= bound).collect()
                     };
                     let at = probe
-                        .evaluate(&theta, OuterSeedOrder::ValueGradientHessian)
+                        .evaluate(&theta, OuterEvalOrder::ValueGradientHessian)
                         .map_err(|error| format!("declined point: {error}"))?;
                     let hessian = at.hessian.ok_or("no analytic outer Hessian")?;
                     let (beta, _) = at.selected_mode.ok_or("no selected mode")?;
@@ -1967,7 +1965,7 @@ fn gaussian_location_scale_wiggle_face_hessian_matches_its_gradient_3228() {
                                 let mut displaced = theta.clone();
                                 displaced[column] += sign * step;
                                 let evaluation = probe
-                                    .evaluate(&displaced, OuterSeedOrder::ValueAndGradient)
+                                    .evaluate(&displaced, OuterEvalOrder::ValueAndGradient)
                                     .map_err(|error| format!("column {column}: {error}"))?;
                                 let (displaced_beta, _) =
                                     evaluation.selected_mode.ok_or("no displaced mode")?;

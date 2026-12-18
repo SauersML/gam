@@ -1,4 +1,3 @@
-use self::inner_strategy::GeometryBackendKind;
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
@@ -39,14 +38,10 @@ pub(crate) use sparse_exact_penalty::sparse_penalty_block_count_from_canonical;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemlGeometry {
     DenseSpectral,
     SparseExactSpd,
-}
-
-trait PenalizedGeometry {
-    fn backend_kind(&self) -> GeometryBackendKind;
 }
 
 #[derive(Clone)]
@@ -965,15 +960,6 @@ impl EvalShared {
                     .get()
                     .expect("OnceLock set raced, so it is initialized"),
             )),
-        }
-    }
-}
-
-impl PenalizedGeometry for EvalShared {
-    fn backend_kind(&self) -> GeometryBackendKind {
-        match self.geometry.geometry {
-            RemlGeometry::DenseSpectral => GeometryBackendKind::DenseSpectral,
-            RemlGeometry::SparseExactSpd => GeometryBackendKind::SparseExactSpd,
         }
     }
 }

@@ -11,9 +11,8 @@
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-use gam_solve::estimate::outer_eval_capture::{
-    OuterSeedOrder, OuterSeedProbe, observe_next_outer_seed,
-};
+use gam_solve::estimate::outer_eval_capture::{OuterSeedProbe, observe_next_outer_seed};
+use gam_solve::rho_optimizer::OuterEvalOrder;
 use gam_solve::model_types::{CurvatureAdmissibility, CurvatureEvidence};
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use ndarray::Array1;
@@ -297,7 +296,7 @@ fn value_central_difference(
         let mut displaced = theta.clone();
         displaced[j] += offset;
         probe
-            .evaluate(&displaced, OuterSeedOrder::Value)
+            .evaluate(&displaced, OuterEvalOrder::Value)
             .map(|evaluation| evaluation.cost)
             .map_err(|error| format!("theta[{j}] displaced by {offset:e}: {error}"))
     };
@@ -367,7 +366,7 @@ fn gradient_central_difference(
         let mut displaced = theta.clone();
         displaced[j] += offset;
         probe
-            .evaluate(&displaced, OuterSeedOrder::ValueAndGradient)
+            .evaluate(&displaced, OuterEvalOrder::ValueAndGradient)
             .map_err(|error| format!("theta[{j}] displaced by {offset:e}: {error}"))?
             .gradient
             .ok_or_else(|| format!("theta[{j}] displaced by {offset:e}: no gradient published"))
@@ -415,7 +414,7 @@ fn grade_point(
     rows: usize,
 ) -> Result<(Vec<CoordinateGrade>, Vec<HessianColumnGrade>), String> {
     let evaluation = probe
-        .evaluate(theta, OuterSeedOrder::ValueAndGradient)
+        .evaluate(theta, OuterEvalOrder::ValueAndGradient)
         .map_err(|error| format!("{point}: gradient evaluation: {error}"))?;
     let coefficients = evaluation
         .selected_mode
@@ -429,7 +428,7 @@ fn grade_point(
         .gradient
         .ok_or_else(|| format!("{point}: the gradient evaluation published no gradient"))?;
     let curvature = probe
-        .evaluate(theta, OuterSeedOrder::ValueGradientHessian)
+        .evaluate(theta, OuterEvalOrder::ValueGradientHessian)
         .map_err(|error| format!("{point}: curvature evaluation: {error}"))?;
     let hessian = curvature
         .hessian

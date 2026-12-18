@@ -128,10 +128,10 @@ impl<'a> RemlState<'a> {
             "[REML] eval#{} pirls done | elapsed {:.1}ms | backend {:?} | {}",
             cost_call_idx,
             pirls_ms,
-            bundle.backend_kind(),
+            bundle.geometry.geometry,
             bundle.geometry.basis()
         );
-        if bundle.backend_kind() != GeometryBackendKind::SparseExactSpd {
+        if bundle.geometry.geometry != RemlGeometry::SparseExactSpd {
             // Validation and diagnostics (before delegating to unified evaluator).
             let pirls_result = bundle.pirls_result.as_ref();
 
@@ -818,7 +818,7 @@ impl<'a> RemlState<'a> {
         bundle: &EvalShared,
     ) -> Result<Option<Arc<super::CriterionRankDecision>>, EstimationError> {
         let pirls_result = bundle.pirls_result.as_ref();
-        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd
+        if bundle.geometry.geometry == RemlGeometry::SparseExactSpd
             || self.prices_constrained_laplace(pirls_result)
         {
             return Ok(None);
@@ -845,7 +845,7 @@ impl<'a> RemlState<'a> {
         mode: super::reml_outer_engine::EvalMode,
         populate_inner_kkt: bool,
     ) -> Result<super::assembly::InnerAssembly<'static>, EstimationError> {
-        if bundle.backend_kind() == GeometryBackendKind::SparseExactSpd {
+        if bundle.geometry.geometry == RemlGeometry::SparseExactSpd {
             self.build_sparse_assembly(rho, bundle, mode, populate_inner_kkt)
         } else {
             self.build_dense_assembly(rho, bundle, mode, populate_inner_kkt)
@@ -1100,7 +1100,7 @@ impl<'a> RemlState<'a> {
         log::trace!(
             "[REML] grad-only pirls done | elapsed {:.1}ms | backend {:?} | {}",
             pirls_ms,
-            bundle.backend_kind(),
+            bundle.geometry.geometry,
             bundle.geometry.basis()
         );
         let t_assemble = std::time::Instant::now();
@@ -1218,7 +1218,7 @@ impl<'a> RemlState<'a> {
         log::trace!(
             "[REML] outer-eval pirls done | elapsed {:.1}ms | backend {:?} | mode {:?} | {}",
             pirls_ms,
-            bundle.backend_kind(),
+            bundle.geometry.geometry,
             eval_mode,
             bundle.geometry.basis()
         );
