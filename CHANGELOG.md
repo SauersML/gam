@@ -200,11 +200,6 @@
   latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
   its uncertainty was refused. Such rows are now computed like all others.
 
-- **Yes/no, count and other non-normal models with many groups or curves need fewer passes over the
-  rows.** Where the likelihood is skewed along several directions, the criterion is corrected for
-  every pair and every triple of them, with eight passes over all rows for each triple. With 50
-  directions that made 162,000 passes for one value. Pairs and triples that together change the
-  criterion by less than it resolves are now left out, and what they add up to counts as its error.
 - **The p-value of a slope or smooth no longer loses its power beside a smooth with many knots.** The
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
