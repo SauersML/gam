@@ -30,9 +30,8 @@ use rayon::prelude::*;
 ///   unrelated improper-prior normalizers. The penalties of a curve or a tensor are integrals
 ///   of the curve or surface, whatever its knots, so its two sizes have priors of one kind
 ///   without being nested: they only have to cover the same ranges with the same penalties and
-///   null space ([`gam_terms::smooth::realized_basis_nests`]). So a curve on the fullest
-///   intervals can change to fewer even knots, and one with a given number of knots at the
-///   quantiles to as many even ones;
+///   null space ([`gam_terms::smooth::realized_basis_nests`]). So a curve with a
+///   given number of knots at the quantiles can change to as many even ones;
 /// * the candidate's ceiling lies below the incumbent's floor
 ///   ([`CriterionBounds`]), both at the scale that the rows show
 ///   ([`certified_gain`]); a difference inside their errors is not evidence

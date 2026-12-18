@@ -41,8 +41,8 @@ pub enum AdaptiveResolution {
     /// shared marginal of a factor smooth. Of a B-spline with a given number of knots that nobody
     /// placed, that number.
     InternalKnots(usize),
-    /// Internal-knot count of an open formula-default B-spline with even knots, which a formula
-    /// asked for or which the rows prefer ([`super::needed_internal_knots`]).
+    /// Internal-knot count of an open B-spline with even knots, which a formula asked for or the
+    /// rows chose for a given number ([`super::needed_internal_knots`]).
     EvenKnots(usize),
     /// Basis dimension of a formula-default cyclic smooth.
     PeriodicBasis(usize),
@@ -691,7 +691,7 @@ pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
 /// ([`adaptive_resolution_support`]): every knot interval split once, every
 /// center cell given one new center, the harmonic span paired with one new
 /// direction per existing one. An open B-spline's split lands where its
-/// interval's data can resolve it ([`crate::basis::BSplineKnotPlacement::Fullest`]).
+/// interval's data can resolve it ([`crate::basis::BSplineKnotPlacement::Refined`]).
 ///
 /// A level that would leave the support is not taken, since a level clamped to
 /// it would not be nested in the chain: a scalar resolution then stays at
@@ -912,6 +912,9 @@ pub fn apply_adaptive_resolution(
                     *num_internal_knots = *k;
                     if matches!(resolution, AdaptiveResolution::EvenKnots(_)) {
                         *placement = BSplineKnotPlacement::Uniform;
+                    } else if let BSplineKnotPlacement::Refined { root } = placement {
+                        // The first size written is the one the fit starts with.
+                        *root = root.or(Some(*k));
                     }
                 }
                 other => return Err(unsupported(&format!("B-spline {other:?}"))),

@@ -261,13 +261,9 @@
   not. The slope then had no p-value, and those of the other terms were computed as if `x` were not in
   the model. The coefficients, curves and intervals were right.
 
-- **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
-  the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
-  larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
-  data get almost the same knots as before. A curve that bends in the thin tail as well would need very
-  many of them, so a smooth that grows takes even knots where fewer of those do as well.
-  `knot_placement=uniform` now keeps even knots at every size.
-- **So do those of `s(x, k=25)`.** A size you give had even knots, and on a skewed variable most of them
+- **`s(x, knot_placement=uniform)` keeps even knots at every size.** When such a smooth grew, it added knots
+  only where there are rows, as `s(x)` does.
+- **The knots of `s(x, k=25)` go where the rows are.** A size you give had even knots, and on a skewed variable most of them
   lay in its thin tail. They now start at quantiles, and the fit changes to as many even knots where the
   data show that those are better, as for waves of one length that reach into the tail. The number is
   always the one you gave. `knot_placement=uniform` or `quantile` settles it beforehand.
