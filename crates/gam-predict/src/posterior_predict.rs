@@ -499,8 +499,8 @@ mod tests {
     #[test]
     fn a_draw_outside_the_fitted_cone_or_gauge_is_refused() {
         let geometry = FitGeometry {
-            coefficient_gauge: Gauge::from_block_transform_with_shift(
-                array![[1.0, 0.0], [0.0, 2.0], [1.0, -1.0]],
+            coefficient_gauge: Gauge::from_block_transforms_with_shift(
+                &[array![[1.0, 0.0], [0.0, 2.0], [1.0, -1.0]]],
                 array![0.5, -1.0, 3.0],
             ),
             penalized_hessian: Array2::<f64>::eye(2).into(),
