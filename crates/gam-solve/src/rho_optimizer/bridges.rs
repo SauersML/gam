@@ -235,9 +235,8 @@ pub(crate) fn sample_resolution(
 /// One sample the cost-stall guard judges (#3018).
 ///
 /// `resolution` bounds the evaluation error of `value`, `|V̂ − V| ≤ resolution`
-/// ([`sample_resolution`]). `grad_norm` is the bound-projected gradient norm.
-/// `trusted` is always set: an evaluation whose inner solve did not converge is an
-/// error and never a sample (#1426, #3536).
+/// ([`sample_resolution`]). `grad_norm` is the bound-projected gradient norm. An evaluation
+/// whose inner solve did not converge is an error and never a sample (#1426, #3536).
 /// `curvature_psd` is its reduced-Hessian verdict, `Some(false)` for a certified
 /// strict saddle.
 pub(crate) use opt::StallSample;
@@ -544,7 +543,6 @@ impl CostStallGuard {
             value,
             resolution,
             grad_norm,
-            trusted: true,
             curvature_psd: hessian_psd,
         });
         self.mirror();
@@ -1229,7 +1227,6 @@ impl OuterFirstOrderBridge<'_> {
                     value: sample.cost,
                     resolution: sample.resolution,
                     grad_norm: sample.projected_grad_norm,
-                    trusted: true,
                     curvature_psd: None,
                 },
                 predicted_decrease,
@@ -1518,7 +1515,6 @@ impl OuterSecondOrderBridge<'_> {
             value: cost,
             resolution: *resolution,
             grad_norm,
-            trusted: true,
             curvature_psd: hessian_psd,
         };
         let verdict = guard.observe(sample, predicted_decrease);

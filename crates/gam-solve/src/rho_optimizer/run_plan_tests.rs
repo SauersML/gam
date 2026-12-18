@@ -812,7 +812,6 @@ impl Stall {
             value,
             resolution: 1.0e-6 * (1.0 + value.abs()),
             grad_norm: residual,
-            trusted: true,
             curvature_psd: convex,
         };
         self.guard.observe(sample, NO_MODEL_DECREASE)
