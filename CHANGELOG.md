@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **A weight of 3 gives the same fit as three rows in more models.** With three or more classes the probabilities
+  could differ by up to 7.6e-5 on a table with 15 rows, because the search for the smoothing started at another
+  place and stopped at a resolution counted in rows. It starts now where a penalty weighs as much as the data, and
+  counts weights. The resolution counts them too in models with `noise_formula=`, marginal slopes, location-scale
+  and latent survival models and non-Gaussian models with `bounded()` ([#4639](https://github.com/SauersML/gam/issues/4639)).
+- **The search for a length scale prices the model it hands over.** In `y ~ matern(x) + matern(x, z)`, or with any
+  smooth beside a wider one that contains its variables, the wider one leaves out what the first can do. The
+  search kept the columns to leave out from its start, while the fit that followed left out those at the length
+  scale found. So the reported criterion belonged to a slightly different design, by up to 0.13, and the length
+  scale was not quite the best one. Now the wider smooth follows at every step, and the slopes of the search
+  count its motion.
 - **The criterion no longer steps beside a very strong smoothing penalty.** In a model with several predictors, one
   strongly smoothed term could hide a coefficient that the data determine only weakly. The criterion then left
   that coefficient out at one strength and counted it at the next. In a yes/no marginal slope on 600 rows it
@@ -30,12 +41,11 @@
   For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
   depending on the unit; it is 0.048. Fits with shape
   constraints use the same calculation.
-- **Event histories with a latent factor are right just after an event.** When events of one person follow each
-  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
-  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
-  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
-  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
-  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
+- **Event histories with a latent factor are far more exact for people with many events.** The density of the
+  factor was held on points chosen by a person's history so far. Later events could move the person to the edge
+  of these points or past it. The points now follow the whole history. For a person with twelve events the
+  log-likelihood was off by 0.05; it is now off by 0.000004 at the same number of points. For two events in a
+  row its curvature was wrong by a factor of twenty, and small cohorts could be refused as not converging.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
@@ -251,13 +261,9 @@
   not. The slope then had no p-value, and those of the other terms were computed as if `x` were not in
   the model. The coefficients, curves and intervals were right.
 
-- **The knots of `s(x)` without a size go where the rows are.** The first ones were spread evenly over
-  the range, so a skewed variable had nearly all of them in its thin tail, and the fit had to try many
-  larger sizes. Now each knot splits the interval that holds the most different values. Evenly spread
-  data get almost the same knots as before. A curve that bends in the thin tail as well would need very
-  many of them, so a smooth that grows takes even knots where fewer of those do as well.
-  `knot_placement=uniform` now keeps even knots at every size.
-- **So do those of `s(x, k=25)`.** A size you give had even knots, and on a skewed variable most of them
+- **`s(x, knot_placement=uniform)` keeps even knots at every size.** When such a smooth grew, it added knots
+  only where there are rows, as `s(x)` does.
+- **The knots of `s(x, k=25)` go where the rows are.** A size you give had even knots, and on a skewed variable most of them
   lay in its thin tail. They now start at quantiles, and the fit changes to as many even knots where the
   data show that those are better, as for waves of one length that reach into the tail. The number is
   always the one you gave. `knot_placement=uniform` or `quantile` settles it beforehand.

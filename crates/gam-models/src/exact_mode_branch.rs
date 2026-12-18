@@ -1,4 +1,8 @@
-use crate::custom_family::{CustomFamilyWarmStart, EvalMode};
+use crate::custom_family::{
+    CustomFamily, CustomFamilyError, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart,
+    EvalMode, JointPoint,
+};
+use crate::fit_orchestration::drivers::ExactJointEvaluation;
 use ndarray::Array1;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -81,14 +85,12 @@ impl OuterWalkSignals {
 /// diverged onto the singular Jeffreys face). The modes are keyed by the bits of the
 /// full `θ`, so a ψ move is a different iterate even where `ρ` did not move.
 ///
-/// A driver that publishes through
-/// `evaluate_custom_family_joint_hyper_best_mode_shared` has this start completed
-/// with the fit's fixed start, and the certified mode with the lowest penalized
-/// objective is published. The anchor alone names the basin: a walk that follows a
-/// mode into its saddle-node fold prices `½log σ → −∞` at a `θ` that no longer moves,
-/// with no lower mode to hand over to, and does not terminate (gam#3173, gam#3209,
-/// gam#3005). The two location-scale drivers take this one start and call
-/// `evaluate_custom_family_joint_hyper_owned`, which solves it alone.
+/// [`Self::evaluate`] completes this start with the fit's fixed start, and publishes the certified
+/// mode with the lowest penalized objective. The anchor alone names the basin: a walk that follows a
+/// mode into its saddle-node fold prices `½log σ → −∞` at a `θ` that no longer moves, with no lower
+/// mode to hand over to, and does not terminate (gam#3173, gam#3209, gam#3005). The two
+/// location-scale drivers take the start and call `evaluate_custom_family_joint_hyper_owned`, which
+/// solves it alone.
 pub(crate) struct ExactCoefficientModeBranch {
     /// The incumbent mode every evaluation is solved from, beside the fit's
     /// fixed start.
@@ -175,53 +177,62 @@ impl ExactCoefficientModeBranch {
         self.anchored_at_iterate = true;
     }
 
-    /// The incumbent's start for one evaluation at `theta`: the certified mode
-    /// of the accepted iterate at `theta` when there is one, otherwise the
-    /// anchor, when it is dimensionally compatible with `rho`; otherwise a cold
-    /// solve. It is the start the WALK chooses; the best-mode evaluator solves
-    /// the fit's fixed start beside it (gam#3173).
+    /// The criterion at `theta`, whose objective is that of `point`, with the derivatives of
+    /// `eval_mode`.
     ///
-    /// The returned flag is true exactly at the first derivative-bearing
-    /// evaluation, the moment the anchor becomes iterate-owned.
-    pub(crate) fn candidates(
+    /// At the `θ` of a value-only evaluation the driver hands that evaluation over as `priced`, and
+    /// the derivatives are taken at its mode. Solving again from the anchor repeated the identical
+    /// coefficient solve inside every evaluation with a gradient (#979).
+    pub(crate) fn evaluate<F: CustomFamily + Clone + Send + Sync + 'static>(
         &mut self,
+        point: &JointPoint<'_, F>,
+        theta: &Array1<f64>,
         eval_mode: EvalMode,
+        priced: Option<CustomFamilyJointHyperModeSelection>,
+    ) -> Result<ExactJointEvaluation<CustomFamilyJointHyperModeSelection>, CustomFamilyError> {
+        let selection = match priced {
+            Some(priced) => point.with_derivatives(priced, eval_mode)?,
+            None => point.lowest_mode(&[self.start(theta, point.rho())], eval_mode)?,
+        };
+        self.record(eval_mode, theta, selection.result.warm_start.clone());
+        Ok(ExactJointEvaluation {
+            objective: selection.result.objective,
+            gradient: selection.result.gradient.clone(),
+            hessian: selection.result.outer_hessian.clone(),
+            mode: selection,
+        })
+    }
+
+    /// The incumbent's start for an evaluation at `theta`: the certified mode of the accepted
+    /// iterate at `theta` when there is one, otherwise the anchor. `None`, a cold solve, where
+    /// neither has the dimensions of `rho`.
+    pub(crate) fn start(
+        &mut self,
         theta: &Array1<f64>,
         rho: &Array1<f64>,
-    ) -> (bool, Vec<Option<CustomFamilyWarmStart>>) {
+    ) -> Option<CustomFamilyWarmStart> {
         self.adopt_walk_events();
-        let first_iterate_evaluation =
-            !self.anchored_at_iterate && !matches!(eval_mode, EvalMode::ValueOnly);
         let key = theta_bits(theta);
-        let warm = self
-            .iterate_modes
+        self.iterate_modes
             .iter()
             .find(|(bits, _)| *bits == key)
             .map(|(_, warm)| warm)
             .or(self.anchor.as_ref())
             .filter(|warm| warm.compatible_with_rho(rho))
             .cloned()
-            .map(|warm| if self.walk_has_stepped { warm } else { warm.without_agreement() });
-        (first_iterate_evaluation, vec![warm])
+            .map(|warm| if self.walk_has_stepped { warm } else { warm.without_agreement() })
     }
 
-    /// Record the mode an evaluation at `theta` converged to. A
-    /// derivative-bearing evaluation that starts a walk anchors at once; any
-    /// later one is held pending until the optimizer accepts its step, and the
-    /// next trial replaces it if it never is. A value-only probe writes only while
-    /// no iterate has been accepted yet. A mode that did not converge is never
-    /// recorded — the evaluation it came from is refused by the caller, and a
-    /// refused trial must leave no trace.
-    pub(crate) fn record_value(
+    /// Record the certified mode of an evaluation at `theta`. A derivative-bearing evaluation that
+    /// starts a walk anchors at once; any later one is held pending until the optimizer accepts its
+    /// step, and the next trial replaces it if it never is. A value-only probe writes only while no
+    /// iterate has been accepted yet.
+    pub(crate) fn record(
         &mut self,
         eval_mode: EvalMode,
         theta: &Array1<f64>,
         warm_start: CustomFamilyWarmStart,
-        converged: bool,
     ) {
-        if !converged {
-            return;
-        }
         self.adopt_walk_events();
         self.signals
             .mode_was_followed
@@ -237,5 +248,104 @@ impl ExactCoefficientModeBranch {
         } else if !self.anchored_at_iterate {
             self.anchor = Some(warm_start);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndarray::array;
+
+    const VALUE: EvalMode = EvalMode::ValueOnly;
+    const GRADIENT: EvalMode = EvalMode::ValueAndGradient;
+
+    /// A branch over one coefficient, with the optimizer's part played by hand.
+    struct Walk {
+        branch: ExactCoefficientModeBranch,
+        signals: OuterWalkSignals,
+    }
+
+    impl Walk {
+        fn new() -> Self {
+            let signals = OuterWalkSignals::default();
+            Self { branch: ExactCoefficientModeBranch::new(signals.clone()), signals }
+        }
+
+        /// The coefficient an evaluation at `theta` starts from.
+        fn start(&mut self, theta: f64) -> Option<f64> {
+            let start = self.branch.start(&array![theta], &Array1::zeros(0))?;
+            Some(start.block_beta_view(0).expect("one coefficient")[0])
+        }
+
+        fn record(&mut self, eval_mode: EvalMode, theta: f64, beta: f64) {
+            let mode = CustomFamilyWarmStart::from_cached_beta(&[1], &array![beta]);
+            self.branch.record(eval_mode, &array![theta], mode.expect("one coefficient"));
+        }
+
+        fn accept_step(&self) {
+            self.signals.accepted_steps.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn reset(&self) {
+            self.signals.walk_resets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn the_branch_anchors_on_the_accepted_iterate_2765() {
+        let mut walk = Walk::new();
+        assert_eq!(walk.start(0.5), None, "no mode exists yet");
+        // Before any iterate is accepted, value-only seed probes carry their mode forward.
+        walk.record(VALUE, 0.5, 1.0);
+        assert_eq!(walk.start(0.5), Some(1.0));
+        walk.record(VALUE, 0.5, 2.0);
+        assert_eq!(walk.start(0.5), Some(2.0));
+        // The first evaluation with derivatives is the walk's starting iterate. A line search's
+        // probes start from it and cannot replace it, so the value at a trial θ does not depend on
+        // the order of the probes.
+        walk.record(GRADIENT, 0.5, 3.0);
+        walk.record(VALUE, 0.5, 4.0);
+        assert_eq!(walk.start(0.5), Some(3.0));
+        walk.record(GRADIENT, 0.5, 8.0);
+        walk.accept_step();
+        assert_eq!(walk.start(0.5), Some(8.0));
+        // An accepted iterate keeps its own mode at its own θ. A multi-start's terminal
+        // certification evaluates the winner again, whichever walk moved the anchor since.
+        walk.record(GRADIENT, -1.5, 10.0);
+        walk.accept_step();
+        assert_eq!(walk.start(0.5), Some(8.0));
+        assert_eq!(walk.start(2.0), Some(10.0), "a θ no iterate owns starts from the anchor");
+    }
+
+    /// #2973: the Strong-Wolfe line search evaluates the gradient at every trial that clears Armijo
+    /// (#2613), so an evaluation with derivatives is not an accepted iterate. A trial that moved the
+    /// anchor would choose the basin of every later probe.
+    #[test]
+    fn a_trial_the_optimizer_did_not_accept_leaves_the_anchor_2973() {
+        let mut walk = Walk::new();
+        walk.record(GRADIENT, 0.0, 1.0);
+        assert_eq!(walk.start(0.1), Some(1.0));
+        walk.record(GRADIENT, 0.2, -1.0);
+        assert_eq!(walk.start(0.3), Some(1.0));
+        walk.record(GRADIENT, 0.4, -2.0);
+        assert_eq!(walk.start(0.5), Some(1.0));
+        // The accepted step promotes the latest trial, which is the accepted iterate's own.
+        walk.accept_step();
+        assert_eq!(walk.start(0.7), Some(-2.0));
+        assert_eq!(walk.start(0.4), Some(-2.0));
+        // A walk that ends on an accepted step keeps that iterate's mode across the reset before
+        // the terminal certification, which solves the winning θ from it.
+        walk.record(GRADIENT, 0.8, 5.0);
+        walk.accept_step();
+        walk.reset();
+        assert_eq!(walk.start(0.8), Some(5.0));
+        walk.record(GRADIENT, 0.8, 5.0);
+        // A reset drops a trial its walk never accepted, and the next walk's starting iterate
+        // anchors at once.
+        walk.record(GRADIENT, 0.85, 6.0);
+        walk.reset();
+        assert_eq!(walk.start(0.9), Some(5.0));
+        walk.record(GRADIENT, 3.0, 7.0);
+        assert_eq!(walk.start(3.1), Some(7.0));
     }
 }

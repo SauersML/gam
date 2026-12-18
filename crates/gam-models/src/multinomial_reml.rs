@@ -32,6 +32,7 @@ use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::{HyperOperator, PseudoLogdetMode};
 use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan;
 use gam_solve::pirls::dense_block_xtwx;
+use gam_solve::seeding::commensurate_curvature_rho;
 use ndarray::{Array1, Array2, Array3, ArrayView2};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -392,11 +393,9 @@ pub struct MultinomialFamily {
     /// for EVERY ρ — only a proper prior on that quotient-null subspace can
     /// bound it, never a smoothing parameter.
     joint_jeffreys_term_strength: f64,
-    /// Where the search for every smoothing parameter starts, as `log λ`.
-    initial_log_lambda: f64,
-    /// Optional PER-SPEC warm-start seeds for the joint smoothing penalties,
-    /// overriding the shared `initial_log_lambda` (one entry per joint spec, in
-    /// the builders' term-major spec order). This is how a caller follows the
+    /// Where the search for each smoothing parameter starts, as `log λ`: one
+    /// entry per joint spec, in the builders' term-major spec order, or all at
+    /// zero. This is how a caller follows the
     /// outer refusal's "resume by seeding the outer search at rho_checkpoint"
     /// hint for a joint-penalty family — the checkpoint is a PER-SPEC ρ vector
     /// a single shared seed cannot express — and how fixed-ρ diagnostics pin
@@ -482,14 +481,30 @@ impl MultinomialFamily {
         self
     }
 
-    /// Start the search for every smoothing parameter at `log_lambda`.
-    pub fn with_initial_log_lambda(mut self, log_lambda: f64) -> Self {
-        self.initial_log_lambda = log_lambda;
-        self
+    /// Start the search for every smoothing parameter at `multiple` of the strength at which its
+    /// penalty weighs as much as the rows do.
+    ///
+    /// Where all classes are equally likely, the information of the rows is
+    /// `K⁻¹Σ_c γ_cᵀXᵀdiag(w)Xγ_c`, the form that the penalties `Σ_c λ_{t,c}γ_cᵀS_tγ_c` have
+    /// ([`Self::class_penalty_specs`]). So that strength is `tr(Xᵀdiag(w)X)/(K·tr S_t)` over the
+    /// columns that `S_t` reaches. The unit of a penalty does not move the start, nor does a weight
+    /// in place of repeated rows (gam#4639).
+    pub(crate) fn starting_in_balance(self, multiple: f64) -> Self {
+        let squares = self.design.mapv(|x| x * x).t().dot(&self.weights);
+        let classes = if self.total_classes == 2 { 1 } else { self.total_classes };
+        let mut starts = Vec::with_capacity(self.penalties.len() * classes);
+        for penalty in self.penalties.iter() {
+            let diagonal = penalty.to_dense().into_diag();
+            let reached = (0..diagonal.len()).filter(|&column| diagonal[column] > 0.0);
+            let trace = self.total_classes as f64 * diagonal.sum();
+            // A penalty that reaches no data has no balance, and any start serves it.
+            let balance = commensurate_curvature_rho(squares.view(), reached, trace).unwrap_or(0.0);
+            starts.extend(std::iter::repeat_n(balance + multiple.ln(), classes));
+        }
+        self.with_joint_initial_log_lambdas(starts)
     }
 
-    /// Seed each smoothing parameter on its own, in the order of [`Self::class_penalty_specs`], in
-    /// place of the shared [`Self::with_initial_log_lambda`].
+    /// Seed each smoothing parameter on its own, in the order of [`Self::class_penalty_specs`].
     pub(crate) fn with_joint_initial_log_lambdas(mut self, seeds: Vec<f64>) -> Self {
         self.joint_initial_log_lambdas = Some(seeds);
         self
@@ -596,7 +611,7 @@ impl MultinomialFamily {
                 specs.push(gam_problem::JointPenaltySpec {
                     label: Some(format!("multinomial_term_{t}{class}")),
                     matrix: kronecker_product(contrast, &s_t),
-                    initial_log_lambda: seeds.map_or(self.initial_log_lambda, |s| s[own]),
+                    initial_log_lambda: seeds.map_or(0.0, |s| s[own]),
                     nullspace_dim: self.beta_flat_dim() - rank,
                     // The penalties of one term are one term seen through its contrasts. What is to
                     // be reference-invariant per term is summed over this group (#2579).
@@ -1080,7 +1095,6 @@ impl MultinomialFamily {
             penalties,
             likelihood,
             joint_jeffreys_term_strength: 1.0,
-            initial_log_lambda: 0.0,
             joint_initial_log_lambdas: None,
             joint_jeffreys_span: None,
         })
@@ -1214,6 +1228,10 @@ impl JeffreysRotatedFirstDerivative for MultinomialFamily {
 }
 
 impl CustomFamily for MultinomialFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     fn joint_jeffreys_term_required(&self) -> bool {
         self.joint_jeffreys_term_strength > 0.0
     }

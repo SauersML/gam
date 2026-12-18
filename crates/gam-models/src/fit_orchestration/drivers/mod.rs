@@ -2,8 +2,7 @@
 // they share the imports below and name each other's items without a path.
 use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
-    BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
-    CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
+    BasisError, BasisMetadata, BasisPsiDerivativeBundle, CenterStrategy, MaternIdentifiability,
     build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
 };
@@ -31,7 +30,9 @@ use gam_linalg::faer_ndarray::{fast_atb, fast_atv};
 
 use gam_linalg::matrix::{DesignBlock, DesignMatrix, SymmetricMatrix};
 
-use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
+use gam_problem::{
+    InverseLink, LikelihoodSpec, PsiDerivative, PsiDerivativeMatrices, ResponseFamily, StandardLink,
+};
 
 use gam_terms::smooth::*;
 

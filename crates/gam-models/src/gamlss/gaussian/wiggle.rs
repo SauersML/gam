@@ -183,6 +183,10 @@ impl GaussianLocationScaleWiggleFamily {
 }
 
 impl CustomFamily for GaussianLocationScaleWiggleFamily {
+    fn observation_count(&self, _: &[ParameterBlockSpec]) -> f64 {
+        self.weights.sum()
+    }
+
     // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
     // not, but it is armed only when the unarmed fit proves it is needed (#979).
     fn joint_jeffreys_term_required(&self) -> bool {

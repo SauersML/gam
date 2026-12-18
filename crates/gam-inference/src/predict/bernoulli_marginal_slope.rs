@@ -170,6 +170,11 @@ impl Predictor for BernoulliMarginalSlopePredictor {
         Ok((mean, Some(derivative)))
     }
 
+    /// The mean over `(q, b)` has the joint covariance of the two instead.
+    fn mean_reads_standard_error(&self) -> bool {
+        !anchored(self)
+    }
+
     fn posterior_moments(
         &self,
         posterior: &EtaPosterior<'_>,
@@ -213,6 +218,7 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
+            prepared_law: Default::default(),
             residual_repair: None,
             beta_residual: None,
             latent_z_conditional_calibration: None,

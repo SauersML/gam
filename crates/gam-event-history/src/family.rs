@@ -747,7 +747,7 @@ impl EventHistoryFamily {
                 let mut fourth_cumulants = Vec::with_capacity(n * marks);
                 let mut pairs = Vec::new();
                 let mut node = 0;
-                forward_filter(&inputs, None, &all_marks, !log_noise.is_empty(), &mut |filtered| {
+                forward_filter(&inputs, &all_marks, !log_noise.is_empty(), &mut |filtered| {
                     let intensities = expected_intensities(
                         &filtered.grid,
                         &filtered.log_predicted,

@@ -263,16 +263,12 @@ impl Setting {
             .iter()
             .map(|start| start.map(|beta| CustomFamilyWarmStart { inner: start_at(beta) }))
             .collect();
-        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &self.family,
-            &self.specs,
-            &self.options,
-            &array![rho],
-            Arc::new(test_design_hyper_layout(vec![Vec::new()])),
-            &starts,
-            EvalMode::ValueOnly,
-        )
-        .expect("a mode");
+        let layout = Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+        let rho = array![rho];
+        let selection =
+            JointPoint::new(&self.family, &self.specs, &self.options, &rho, layout)
+                .and_then(|point| point.lowest_mode(&starts, EvalMode::ValueOnly))
+                .expect("a mode");
         let warm_start = &selection.result.warm_start;
         JointEvaluation {
             solves: selection.rejected_candidates.len(),
@@ -337,7 +333,7 @@ fn follow_script(
     max_refinements: usize,
 ) -> (Result<ContinuationSeed, AnchoredContinuationRefusal>, Vec<usize>) {
     // The criterion is resolved to `1/(2n) = 1e-6`.
-    let observations = 500_000;
+    let observations = 500_000.0;
     let mut sweeps = Vec::new();
     let seed = settle_on_one_mode(observations, max_refinements, |steps| {
         sweeps.push(steps);

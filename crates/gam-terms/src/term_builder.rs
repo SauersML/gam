@@ -1720,7 +1720,7 @@ fn resolve_nonperiodic_bspline_knotspec(
     };
     match (declared, left) {
         (_, LeftToRows::NumberAndPlaces) if domain.is_none() => {
-            automatic(declared.unwrap_or(BSplineKnotPlacement::Fullest), true)
+            automatic(declared.unwrap_or(BSplineKnotPlacement::Refined { root: None }), true)
         }
         (Some(BSplineKnotPlacement::Quantile), _) => {
             quantile_bspline_knotspec(names, data, n_knots, degree, domain, notes)
