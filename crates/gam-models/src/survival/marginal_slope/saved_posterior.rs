@@ -184,8 +184,7 @@ mod tests {
 
         let ExactNewtonJointGradientEvaluation { gradient, .. } =
             posterior.family.joint_gradient(&posterior.at_fit).expect("a likelihood");
-        let by_row = row_program(posterior.family.clone(), posterior.at_fit.clone())
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let by_row = row_program(posterior.family.clone(), posterior.at_fit.clone());
         let mut summed = Array1::<f64>::zeros(gradient.len());
         for row in 0..data.values.nrows() {
             summed -= &(by_row.row)(row).expect("a row").nll_score;
