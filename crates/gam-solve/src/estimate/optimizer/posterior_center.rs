@@ -1013,7 +1013,8 @@ mod tests {
                 looks.set(looks.get() + 1);
                 let at = mode + shift[0];
                 let [mean, slope] = averaged(at);
-                Ok([row(-rows * mean - precision * (at - prior_mean)), row(rows * slope + precision)])
+                let pull = -rows * mean - precision * (at - prior_mean);
+                Ok((row(pull), row(rows * slope + precision)))
             },
             |weights, way| weights * way,
             |gradient| Ok(gradient * variance),
@@ -1053,7 +1054,7 @@ mod tests {
                     let at = mode + shift[0];
                     let [average, turned] = averages(&law, &row(at), &mean);
                     let pull = events - rows * average[0] - precision * (at - prior_mean);
-                    Ok([row(pull), row(rows * turned[0] + precision)])
+                    Ok((row(pull), row(rows * turned[0] + precision)))
                 },
                 |weights, way| weights * way,
                 |gradient| Ok(gradient * variance),
