@@ -666,7 +666,6 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
     let IsoKappaCriterion { cache, evaluator, .. } = fixture.criterion();
     let mut context = SpatialJointContext {
         data: fixture.data.view(),
-        rho_dim: fixture.rho_dim,
         kind: SpatialHyperKind::Isotropic,
         cache,
         evaluator,
