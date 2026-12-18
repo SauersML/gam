@@ -208,7 +208,10 @@ pub(crate) fn assemble_fit_at_mode<F: CustomFamily + Clone + Send + Sync + 'stat
         likelihood,
         curvature_beside_penalties,
     } = compute_joint_posterior(family, specs, &inner, options)
-    .map_err(|error| refused("terminal posterior", error.to_string()))?;
+    .map_err(|error| match error {
+        error @ CustomFamilyError::ImproperPosterior { .. } => error,
+        error => refused("terminal posterior", error.to_string()),
+    })?;
     // A family's own curvature may have a term with the sign of the residuals, which can take away
     // from what the penalties give. A penalty then spends more than its rank, also where no bound
     // is active. The curvature that the criterion reads instead has no such term (gam#2748), and
@@ -745,26 +748,6 @@ pub fn blockwise_fit_from_parts(
         context: "blockwise_fit_from_parts",
         reason: error.to_string(),
     })
-}
-
-pub(crate) fn checked_penalizedobjective(
-    log_likelihood: f64,
-    penalty_value: f64,
-    reml_term: f64,
-    context: &str,
-) -> Result<f64, CustomFamilyError> {
-    let objective = -log_likelihood + penalty_value + reml_term;
-    if objective.is_finite() {
-        Ok(objective)
-    } else {
-        Err(CustomFamilyError::NumericalFailure {
-            reason: format!(
-                "{context}: non-finite penalized objective \
-             (log_likelihood={log_likelihood}, penalty_value={penalty_value}, \
-             reml_term={reml_term}, objective={objective})"
-            ),
-        })
-    }
 }
 
 #[cfg(test)]

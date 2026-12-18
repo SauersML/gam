@@ -156,7 +156,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let joint_specs = pulled_back_joint_penalty_specs(family, &canonical, reduced_total)?;
 
     let mut label_layout =
-        penalty_label_layout_with_joint(specs, penalty_counts.clone(), joint_specs)?;
+        penalty_label_layout_with_joint(specs, penalty_counts, joint_specs)?;
     let parameters = family.outer_parameters().map(|parameters| parameters.domain());
     if let Some(parameters) = &parameters {
         label_layout.append_family_parameters(&parameters.start);
@@ -172,14 +172,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             objective: penalized_objective,
             inner,
             ..
-        } = criterion_at_given_strengths(
-            family,
-            specs,
-            options,
-            &penalty_counts,
-            &physical_rho0,
-        )
-        .map_err(in_raw_frame)?;
+        } = criterion_at_given_strengths(family, specs, options, &physical_rho0)
+            .map_err(in_raw_frame)?;
         return assemble_fit_at_mode(
             family,
             inner,
@@ -223,15 +217,15 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     rho_anchor
         .slice_mut(s![label_layout.strengths()..])
         .assign(&label_layout.parameters_of(&rho0));
-    let (starting_mode, coefficient_mode_selection) = starting_coefficient_mode(
-        family,
+    let criterion = OuterCriterion {
         specs,
         options,
-        &label_layout,
-        &rho_prior,
-        &rho_anchor,
-        &rho0,
-    );
+        layout: &label_layout,
+        rho_prior: &rho_prior,
+        hessian_declared,
+    };
+    let (starting_mode, coefficient_mode_selection) =
+        starting_coefficient_mode(family, &criterion, &rho_anchor, &rho0);
     // The search also solves a mode from each of these and publishes the certified one with the
     // lowest penalized objective (gam#3173).
     let fixed_starts = if inner_objective_may_have_several_modes(family) {
@@ -266,13 +260,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         problem = problem.with_warm_start(warm_start);
     }
 
-    let criterion = OuterCriterion {
-        specs,
-        options,
-        layout: &label_layout,
-        rho_prior: &rho_prior,
-        hessian_declared,
-    };
     // One complete search from `problem`'s seeds with its own state. The search advances
     // `accepted_steps`, so that only an accepted step's mode seeds the next one (#2668).
     let run_search = |family: &F,
@@ -496,27 +483,11 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
     family: &F,
     specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
-    penalty_counts: &[usize],
     log_lambdas: &Array1<f64>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let tightened = criterion_inner_solve_options(options, 0);
-    let inner = inner_blockwise_fit(
-        family,
-        specs,
-        &split_log_lambdas(log_lambdas, penalty_counts)?,
-        tightened.as_ref().unwrap_or(options),
-        None,
-    )?;
-    evaluate_custom_family_hyper_from_coefficient_mode(
-        family,
-        specs,
-        options,
-        penalty_counts,
-        log_lambdas,
-        Array1::zeros(0),
-        inner,
-        EvalMode::ValueOnly,
-    )
+    let layout = CustomFamilyHyperLayout::of_the_family(specs.len(), Array1::zeros(0))?;
+    JointPoint::new(family, specs, options, log_lambdas, Arc::new(layout))?
+        .evaluated_from(None, EvalMode::ValueOnly)
 }
 
 /// A refusal names its descending ray in the coordinates of the caller's blocks (#979).
@@ -542,7 +513,6 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
     let raw_specs = &*wire_output_channels(family, raw_specs)?;
     let canonical = canonicalize_at_pilot(family, raw_specs)?;
     let specs: &[ParameterBlockSpec] = &canonical.reduced_specs;
-    let penalty_counts = validate_blockspecs(specs)?;
     let rho = flatten_log_lambdas(specs);
     // A joint penalty's given strength is its `initial_log_lambda`.
     let reduced_total: usize = specs.iter().map(|s| s.design.ncols()).sum();
@@ -561,7 +531,7 @@ pub fn fit_custom_family_fixed_log_lambdas<F: CustomFamily + Clone + Send + Sync
         objective: penalized_objective,
         inner,
         ..
-    } = criterion_at_given_strengths(family, specs, options, &penalty_counts, &rho)
+    } = criterion_at_given_strengths(family, specs, options, &rho)
         .map_err(|refusal| refusal_in_raw_frame(&canonical, refusal))?;
     assemble_fit_at_mode(
         family,

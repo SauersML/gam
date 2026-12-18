@@ -2,7 +2,7 @@
 // they share the imports below and name each other's items without a path.
 use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
-    BasisError, BasisMetadata, BasisPsiDerivatives, CenterStrategy, MaternIdentifiability,
+    BasisError, BasisPsiDerivatives, CenterStrategy, MaternIdentifiability,
     MixedPenaltyDerivatives, PenaltyPsiDerivative,
     build_constant_curvature_basis_kappa_derivatives, build_duchon_basis_log_kappa_derivatives,
     build_matern_basis_log_kappa_derivatives,

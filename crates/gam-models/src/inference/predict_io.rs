@@ -1,8 +1,6 @@
 use crate::bms::{
-    BernoulliMarginalSlopePosterior, BernoulliMarginalSlopeSavedAloReplay,
-    BernoulliMarginalSlopeSavedRows, DeviationRuntime, EmpiricalZGrid, LatentMeasureKind,
-    LatentZConditionalCalibration,
-    bernoulli_marginal_link_map, replay_saved_bernoulli_marginal_slope_alo,
+    DeviationRuntime, EmpiricalZGrid, LatentMeasureKind, LatentZConditionalCalibration,
+    bernoulli_marginal_link_map,
 };
 use crate::inference::model::{FittedModel, PredictModelClass, SavedLatentZNormalization};
 use crate::latent_anchor::{
@@ -340,14 +338,6 @@ pub struct BernoulliMarginalSlopePredictor {
     pub beta_residual: Option<Array1<f64>>,
 }
 
-/// Saved marginal-slope affine row coordinates after replaying every fitted
-/// latent-score transformation.
-struct BernoulliMarginalSlopeSavedAloAffineState {
-    marginal_eta: Array1<f64>,
-    slope: Array1<f64>,
-    latent_z: Array1<f64>,
-}
-
 /// What a flexible index reads of its rows, whatever the primaries and the blocks' coefficients
 /// ([`BernoulliMarginalSlopePredictor::flexible_rows`]).
 pub(crate) struct FlexibleRows {
@@ -431,181 +421,32 @@ impl BernoulliMarginalSlopePredictor {
         marginal_slope_probit_frailty_scale(self.gaussian_frailty_sd)
     }
 
-    /// Reconstruct the affine row coordinates consumed by the fitted
-    /// likelihood, including the exact saved latent-score calibration.
-    fn saved_alo_affine_state(
-        &self,
-        input: &PredictInput,
-    ) -> Result<BernoulliMarginalSlopeSavedAloAffineState, EstimationError> {
-        let latent_z_raw = input.auxiliary_scalar.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(format!(
-                "a saved marginal-slope model requires auxiliary z column '{}'",
-                self.z_column
-            ))
-        })?;
-        let secondary_design = input.design_noise.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "a saved marginal-slope model requires the fitted slope design".to_string(),
-            )
-        })?;
-        let n = input.design.nrows();
-        if latent_z_raw.len() != n
-            || secondary_design.nrows() != n
-            || input.offset.len() != n
-            || input
-                .offset_noise
-                .as_ref()
-                .is_some_and(|offset| offset.len() != n)
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "saved marginal-slope row mismatch: primary={n}, slope={}, z={}, primary_offset={}, slope_offset={}",
-                secondary_design.nrows(),
-                latent_z_raw.len(),
-                input.offset.len(),
-                input.offset_noise.as_ref().map_or(n, Array1::len),
-            )));
-        }
-        if input.design.ncols() != self.beta_marginal.len()
-            || secondary_design.ncols() != self.beta_slope.len()
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "saved marginal-slope coefficient mismatch: marginal design/beta={}/{}, slope design/beta={}/{}",
-                input.design.ncols(),
-                self.beta_marginal.len(),
-                secondary_design.ncols(),
-                self.beta_slope.len(),
-            )));
-        }
-
-        let latent_z = self.latent_score_map().apply(
-            latent_z_raw,
-            self.conditioning_span(input)?,
-            "saved marginal-slope",
-        )?;
-        let marginal_eta = input
-            .design
-            .dot(&self.beta_marginal)
-            .mapv(|value| value + self.baseline_marginal)
-            + &input.offset;
-        let slope_offset = input
-            .offset_noise
-            .as_ref()
-            .map_or_else(|| Array1::zeros(n), Clone::clone);
-        let slope = secondary_design
-            .dot(&self.beta_slope)
-            .mapv(|value| value + self.baseline_slope)
-            + &slope_offset;
-        Ok(BernoulliMarginalSlopeSavedAloAffineState {
-            marginal_eta,
-            slope,
-            latent_z,
-        })
-    }
-
-    fn saved_alo_latent_measure(
-        &self,
-        input: &PredictInput,
-        n_rows: usize,
-    ) -> Result<LatentMeasureKind, EstimationError> {
-        match &self.latent_measure {
-            LatentMeasureKind::StandardNormal => Ok(LatentMeasureKind::StandardNormal),
-            LatentMeasureKind::GlobalEmpirical { grid } => {
-                Ok(LatentMeasureKind::GlobalEmpirical { grid: grid.clone() })
-            }
-            LatentMeasureKind::LocalEmpirical { centers, .. } => {
-                let conditioning = self.local_conditioning_view(input).ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "a saved marginal-slope model with a local empirical latent measure requires the persisted conditioning matrix"
-                            .to_string(),
-                    )
-                })?;
-                let expected_dimension = centers.first().map_or(0, Vec::len);
-                if conditioning.dim() != (n_rows, expected_dimension) {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "saved marginal-slope local empirical conditioning is {}x{}; expected {n_rows}x{expected_dimension}",
-                        conditioning.nrows(),
-                        conditioning.ncols(),
-                    )));
-                }
-                // One rule rebuilds a saved local law's training mixtures
-                // (gam#2929): this route and the survival marginal-slope ALO
-                // replay call it, so neither can compose a row's weights
-                // differently from the fit that minted them.
-                self.latent_measure
-                    .with_rebuilt_training_mixtures(conditioning)
-                    .map_err(EstimationError::InvalidInput)
+    /// How many rows the input has, the same in each of its parts.
+    fn rows(input: &PredictInput) -> Result<usize, EstimationError> {
+        let rows = input.design.nrows();
+        let parts = [
+            ("offset", Some(input.offset.len())),
+            ("slope design", input.design_noise.as_ref().map(|design| design.nrows())),
+            ("slope offset", input.offset_noise.as_ref().map(|offset| offset.len())),
+            ("score", input.auxiliary_scalar.as_ref().map(|score| score.len())),
+            ("auxiliary columns", input.auxiliary_matrix.as_ref().map(|matrix| matrix.nrows())),
+        ];
+        for (part, found) in parts {
+            if let Some(found) = found.filter(|found| *found != rows) {
+                return Err(EstimationError::InvalidInput(format!(
+                    "a marginal-slope model on {rows} rows got {found} rows of the {part}"
+                )));
             }
         }
+        Ok(rows)
     }
 
-    /// Replay the exact fitted row likelihood and observed Hessian for saved-H
-    /// ALO.  This is the sole BMS saved-row authority for rigid, flexible,
-    /// standard-normal, global-empirical, and local-empirical fits.
-    pub fn saved_alo_replay(
-        &self,
-        input: &PredictInput,
-        response: &Array1<f64>,
-        prior_weights: &Array1<f64>,
-    ) -> Result<BernoulliMarginalSlopeSavedAloReplay, EstimationError> {
-        let replay = replay_saved_bernoulli_marginal_slope_alo;
-        self.on_saved_rows(input, response, prior_weights, replay)
-    }
-
-    /// The posterior of `fit`, which this predictor was made of, on the rows it was fitted to.
-    pub fn saved_posterior(
-        &self,
-        fit: &UnifiedFitResult,
-        input: &PredictInput,
-        response: &Array1<f64>,
-        prior_weights: &Array1<f64>,
-    ) -> Result<BernoulliMarginalSlopePosterior, EstimationError> {
-        self.on_saved_rows(input, response, prior_weights, |rows| {
-            BernoulliMarginalSlopePosterior::of_saved(fit, rows)
-        })
-    }
-
-    /// What `read` makes of the fitted likelihood on these rows.
-    fn on_saved_rows<T>(
-        &self,
-        input: &PredictInput,
-        response: &Array1<f64>,
-        prior_weights: &Array1<f64>,
-        read: impl FnOnce(BernoulliMarginalSlopeSavedRows<'_>) -> Result<T, String>,
-    ) -> Result<T, EstimationError> {
-        let affine = self.saved_alo_affine_state(input)?;
-        let slope_design = input.design_noise.as_ref().ok_or_else(|| {
+    pub(crate) fn slope_design(input: &PredictInput) -> Result<&DesignMatrix, EstimationError> {
+        input.design_noise.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(
-                "a saved marginal-slope model requires the persisted slope design".to_string(),
+                "a marginal-slope model requires the design of its slope".to_string(),
             )
-        })?;
-        let latent_measure = self.saved_alo_latent_measure(input, response.len())?;
-        let residual_features = match self.residual_repair.as_ref() {
-            Some(geometry) => Some(self.residual_feature_view(input, geometry)?.to_owned()),
-            None => None,
-        };
-        read(BernoulliMarginalSlopeSavedRows {
-            base_link: &self.base_link,
-            marginal_design: &input.design,
-            slope_design,
-            marginal_beta: &self.beta_marginal,
-            slope_beta: &self.beta_slope,
-            score_warp_beta: self.beta_score_warp.as_ref(),
-            link_deviation_beta: self.beta_link_dev.as_ref(),
-            marginal_eta: &affine.marginal_eta,
-            slope: &affine.slope,
-            latent_z: &affine.latent_z,
-            response,
-            prior_weights,
-            latent_measure,
-            gaussian_frailty_sd: self.gaussian_frailty_sd,
-            score_warp_runtime: self.score_warp_runtime.as_ref(),
-            link_deviation_runtime: self.link_deviation_runtime.as_ref(),
-            residual_geometry: self.residual_repair.as_ref(),
-            residual_beta: self.beta_residual.as_ref(),
-            residual_features: residual_features.as_ref(),
-            conditioning: self.conditioning_span(input)?,
         })
-        .map_err(EstimationError::InvalidInput)
     }
 
     /// This predictor's fitted latent-score maps, borrowed.
@@ -632,26 +473,7 @@ impl BernoulliMarginalSlopePredictor {
                 floor,
                 ..
             } => {
-                let conditioning = self.local_conditioning_view(input).ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "bernoulli marginal-slope local empirical prediction requires auxiliary conditioning matrix"
-                            .to_string(),
-                    )
-                })?;
-                if row >= conditioning.nrows() {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "local empirical latent prediction row {row} is out of bounds for {} conditioning rows",
-                        conditioning.nrows()
-                    )));
-                }
-                let expected_dim = centers.first().map_or(0, Vec::len);
-                if conditioning.ncols() != expected_dim {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "local empirical latent prediction conditioning dimension mismatch: got {}, expected {expected_dim}",
-                        conditioning.ncols()
-                    )));
-                }
-                let point = conditioning.row(row).to_vec();
+                let point = self.local_conditioning(input, centers)?.row(row).to_vec();
                 // The fit mixes and combines every training row's grids with the
                 // same two functions (gam#2926), so a row's fitted law and its
                 // predicted law are one object.
@@ -685,7 +507,7 @@ impl BernoulliMarginalSlopePredictor {
 
     /// The conditioning span `a` of a prediction input: the leading block of `auxiliary_matrix`
     /// ([`marginal_slope_auxiliary`]).
-    fn conditioning_span<'a>(
+    pub(crate) fn conditioning_span<'a>(
         &self,
         input: &'a PredictInput,
     ) -> Result<Option<ArrayView2<'a, f64>>, EstimationError> {
@@ -704,7 +526,7 @@ impl BernoulliMarginalSlopePredictor {
 
     /// The residual repair features of a prediction input: the trailing block of
     /// `auxiliary_matrix`.
-    fn residual_feature_view<'a>(
+    pub(crate) fn residual_feature_view<'a>(
         &self,
         input: &'a PredictInput,
         geometry: &crate::bms::ResidualRepairGeometry,
@@ -726,20 +548,26 @@ impl BernoulliMarginalSlopePredictor {
         Ok(matrix.slice(ndarray::s![.., matrix.ncols() - width..]))
     }
 
-    /// The covariates a local latent law mixes over: the columns of `auxiliary_matrix` between the
-    /// conditioning span and the residual repair features.
-    fn local_conditioning_view<'a>(
+    /// The covariates a local latent law with these centres mixes over: the columns of
+    /// `auxiliary_matrix` between the conditioning span and the residual repair features.
+    pub(crate) fn local_conditioning<'a>(
         &self,
         input: &'a PredictInput,
-    ) -> Option<ndarray::ArrayView2<'a, f64>> {
-        let matrix = input.auxiliary_matrix.as_ref()?;
+        centers: &[Vec<f64>],
+    ) -> Result<ArrayView2<'a, f64>, EstimationError> {
+        let width = centers.first().map_or(0, Vec::len);
         let span = self.conditioning_width().unwrap_or(0);
-        let residual = self
-            .residual_repair
-            .as_ref()
-            .map_or(0, crate::bms::ResidualRepairGeometry::width);
-        let local = matrix.ncols().checked_sub(span + residual)?;
-        Some(matrix.slice(s![.., span..span + local]))
+        let residual = self.residual_repair.as_ref().map_or(0, |geometry| geometry.width());
+        let columns = input.auxiliary_matrix.as_ref();
+        let columns = columns.filter(|matrix| matrix.ncols() == span + width + residual);
+        let columns = columns.ok_or_else(|| {
+            EstimationError::InvalidInput(format!(
+                "a marginal-slope model on a local latent law requires the {width} columns the \
+                 law mixes over, after {span} of its conditioning span and before {residual} \
+                 residual features"
+            ))
+        })?;
+        Ok(columns.slice(s![.., span..span + width]))
     }
 
     /// The residual block's slice of a flat coefficient vector: after the
@@ -784,15 +612,7 @@ impl BernoulliMarginalSlopePredictor {
         slope_eta: &Array1<f64>,
     ) -> Result<(Array1<f64>, Option<Array2<f64>>), EstimationError> {
         let n = z.len();
-        let width = geometry.width();
         let features = self.residual_feature_view(input, geometry)?;
-        if features.nrows() != n || features.ncols() != width {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope residual features are {}x{} but the prediction has {n} rows and the saved block {width} columns",
-                features.nrows(),
-                features.ncols()
-            )));
-        }
         let beta_residual = self.residual_theta_slice(theta)?;
         let beta_residual = beta_residual.to_vec();
         let field = geometry
@@ -1131,13 +951,9 @@ impl BernoulliMarginalSlopePredictor {
         need_gradient: bool,
     ) -> Result<(Array1<f64>, Option<Array2<f64>>), EstimationError> {
         let z = self.prediction_latent_z(input)?;
-        let design_slope = input.design_noise.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "bernoulli marginal-slope prediction requires slope design".to_string(),
-            )
-        })?;
-        let (beta_marginal, beta_slope, beta_score_warp, beta_link_dev) =
-            self.split_theta(theta)?;
+        let (marginal_eta, slope_eta) = self.anchored_primaries(input, theta)?;
+        let design_slope = Self::slope_design(input)?;
+        let (_, _, beta_score_warp, beta_link_dev) = self.split_theta(theta)?;
         if self.score_warp_runtime.is_some() != beta_score_warp.is_some() {
             return Err(EstimationError::InvalidInput(
                 "bernoulli marginal-slope saved score-warp runtime/coefficients are inconsistent"
@@ -1151,31 +967,6 @@ impl BernoulliMarginalSlopePredictor {
             ));
         }
         let n = z.len();
-        if input.offset.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction primary offset length mismatch: rows={n}, offset={}",
-                input.offset.len()
-            )));
-        }
-        let slope_offset = input
-            .offset_noise
-            .as_ref()
-            .map_or_else(|| Array1::zeros(n), Clone::clone);
-        if slope_offset.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction slope offset length mismatch: rows={n}, offset_noise={}",
-                slope_offset.len()
-            )));
-        }
-        let marginal_eta = input
-            .design
-            .dot(&beta_marginal.to_owned())
-            .mapv(|v| v + self.baseline_marginal)
-            + &input.offset;
-        let slope_eta = design_slope
-            .dot(&beta_slope.to_owned())
-            .mapv(|v| v + self.baseline_slope)
-            + &slope_offset;
         if let Some(geometry) = self.residual_repair.as_ref() {
             return self.residual_eta_and_gradient(
                 input,
@@ -1352,7 +1143,11 @@ impl BernoulliMarginalSlopePredictor {
     /// The latent score every kernel evaluation consumes: the saved
     /// normalisation, then the conditional calibration, exactly as the fit
     /// applied them.
-    fn prediction_latent_z(&self, input: &PredictInput) -> Result<Array1<f64>, EstimationError> {
+    pub(crate) fn prediction_latent_z(
+        &self,
+        input: &PredictInput,
+    ) -> Result<Array1<f64>, EstimationError> {
+        Self::rows(input)?;
         let z_raw = input.auxiliary_scalar.as_ref().ok_or_else(|| {
             EstimationError::InvalidInput(format!(
                 "bernoulli marginal-slope prediction requires auxiliary z column '{}'",
@@ -1376,29 +1171,23 @@ impl BernoulliMarginalSlopePredictor {
         input: &PredictInput,
         theta: &Array1<f64>,
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
+        let rows = Self::rows(input)?;
         let (beta_marginal, beta_slope, _, _) = self.split_theta(theta)?;
-        let design_slope = input.design_noise.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "bernoulli marginal-slope prediction requires slope design".to_string(),
-            )
-        })?;
-        let n = input.design.nrows();
-        if input.offset.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction primary offset length mismatch: rows={n}, offset={}",
-                input.offset.len()
-            )));
+        let design_slope = Self::slope_design(input)?;
+        for (block, design, beta) in
+            [("marginal", &input.design, &beta_marginal), ("slope", design_slope, &beta_slope)]
+        {
+            if design.ncols() != beta.len() {
+                return Err(EstimationError::InvalidInput(format!(
+                    "the {block} design of a marginal-slope model has {} columns, its block {} \
+                     coefficients",
+                    design.ncols(),
+                    beta.len()
+                )));
+            }
         }
-        let slope_offset = input
-            .offset_noise
-            .as_ref()
-            .map_or_else(|| Array1::zeros(n), Clone::clone);
-        if slope_offset.len() != n {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction slope offset length mismatch: rows={n}, offset_noise={}",
-                slope_offset.len()
-            )));
-        }
+        let slope_offset =
+            input.offset_noise.as_ref().map_or_else(|| Array1::zeros(rows), Clone::clone);
         let marginal_eta = input
             .design
             .dot(&beta_marginal.to_owned())

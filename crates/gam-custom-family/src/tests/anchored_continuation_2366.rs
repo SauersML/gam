@@ -448,14 +448,13 @@ fn a_sweep_that_loses_the_mode_is_refined_2366() {
 fn the_continuation_takes_the_deep_well_from_every_start_2366() {
     let rho = -6.0;
     let continued = [2.0, -2.0, 0.0].map(|start| {
-        let Setting { family, specs, options, layout } = &Setting::double_well(start);
+        let setting = &Setting::double_well(start);
+        let Setting { family, specs, options, layout } = setting;
         let (_, anchor) = resolvability_rho_domain(specs, layout, 1, options.rho_lower_bound)
             .expect("the domain of one ridge");
-        let flat = &RhoPrior::Flat;
-        let seed = anchored_continuation_seed(
-            family, specs, options, layout, flat, &anchor, &array![rho],
-        )
-        .expect("the path reaches the target");
+        let seed =
+            anchored_continuation_seed(family, &setting.criterion(), &anchor, &array![rho])
+                .expect("the path reaches the target");
         assert!(seed.endpoint_discrepancy <= options.inner_tol, "{}", seed.endpoint_discrepancy);
         seed.warm_start.block_beta[0][0]
     });
@@ -506,13 +505,11 @@ fn a_fit_records_which_rule_selected_its_mode_2661() {
 fn a_homotopy_solves_its_start_once_2661() {
     let members = Arc::new(Mutex::new(Vec::new()));
     let family = Wells { members: Some(Arc::clone(&members)), ..Wells::of(&[double_well]) };
-    let Setting { family, specs, options, layout } = &Setting::new(family, &[2.0]);
+    let setting = Setting::new(family, &[2.0]);
     let rho = array![-2.0];
-    let seed = coefficient_objective_homotopy_seed(
-        family, specs, options, layout, &RhoPrior::Flat, &rho,
-    )
-    .expect("the path settles")
-    .expect("the family has a homotopy");
+    let seed = coefficient_objective_homotopy_seed(&setting.family, &setting.criterion(), &rho)
+        .expect("the path settles")
+        .expect("the family has a homotopy");
     assert_eq!(well_of(rho[0], seed.warm_start.block_beta[0][0]), DEEP);
     let members = members.lock().expect("the list of members");
     assert_eq!(members.iter().filter(|&&progress| progress == 0.0).count(), 1, "{members:?}");
@@ -1082,8 +1079,8 @@ fn exact_criterion(potential: Potential, rho: f64) -> f64 {
 }
 
 /// The average along the line through two solutions is the whole integral, below the fold that ends
-/// one of them and beyond it. The line is the one found at ρ = 0.5. Its derivatives are those of
-/// its value.
+/// one of them and beyond it, and where the penalty bends more than the hold does. The line is the
+/// one found at ρ = 0.5. Its derivatives are those of its value.
 #[test]
 fn the_average_over_two_wells_is_the_integral() {
     let setting = observed_a_thousand_times(double_well, 2.0);
@@ -1105,7 +1102,7 @@ fn the_average_over_two_wells_is_the_integral() {
             .expect("an average")
             .evaluation()
     };
-    for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0] {
+    for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0, 8.0] {
         let found = along(rho);
         let exact = exact_criterion(double_well, rho);
         assert!((found.objective - exact).abs() < 1e-3, "{} at {rho}: {exact}", found.objective);

@@ -26,7 +26,7 @@ fn frozen_aniso_fixture() -> DuchonBasisSpec {
         data[[i, 1]] = 0.6 * (5.0 * u + 0.4).cos();
         data[[i, 2]] = 1.4 * u - 0.7 + 0.15 * (11.0 * u).sin();
     }
-    let mut spec = DuchonBasisSpec {
+    let spec = DuchonBasisSpec {
         radial_reparam: None,
         periodic: None,
         center_strategy: CenterStrategy::FarthestPoint { num_centers: 9 },
@@ -40,35 +40,11 @@ fn frozen_aniso_fixture() -> DuchonBasisSpec {
         operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         boundary: OneDimensionalBoundary::Open,
     };
-    let base = build_duchon_basis(data.view(), &spec).expect("cold base build");
-    if let BasisMetadata::Duchon {
-        centers,
-        identifiability_transform,
-        radial_reparam,
-        aniso_log_scales,
-        ..
-    } = &base.metadata
-    {
-        spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        spec.radial_reparam = radial_reparam.clone();
-        spec.aniso_log_scales = aniso_log_scales.clone();
-        spec.identifiability = match identifiability_transform {
-            Some(t) => SpatialIdentifiability::FrozenTransform {
-                transform: t.clone(),
-            },
-            None => SpatialIdentifiability::None,
-        };
-    } else {
-        panic!("expected Duchon metadata");
-    }
-    spec
+    build_duchon_basis(data.view(), &spec).expect("cold base build").spec
 }
 
 fn fixture_centers(spec: &DuchonBasisSpec) -> Array2<f64> {
-    match &spec.center_strategy {
-        CenterStrategy::UserProvided(c) => c.clone(),
-        _ => unreachable!("fixture freezes the centers"),
-    }
+    spec.center_strategy.centers().expect("a built smooth has its centers").clone()
 }
 
 /// Move the RAW per-axis coordinate `ψ_a` by `h` and re-encode the spec.
@@ -107,10 +83,7 @@ fn frozen_chart(centers: ArrayView2<'_, f64>, spec: &DuchonBasisSpec) -> Array2<
 }
 
 fn frozen_transform(spec: &DuchonBasisSpec) -> Option<Array2<f64>> {
-    match &spec.identifiability {
-        SpatialIdentifiability::FrozenTransform { transform } => Some(transform.clone()),
-        _ => None,
-    }
+    spec.identifiability.chart().cloned()
 }
 
 fn relative_gap(analytic: &Array2<f64>, reference: &Array2<f64>) -> f64 {

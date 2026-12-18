@@ -1,355 +1,159 @@
+//! The family of a saved Bernoulli marginal-slope fit on the rows it was fitted to, and those rows
+//! for leave-one-out.
+
 use std::sync::Arc;
 
 use super::family::BernoulliMarginalSlopeFamily;
 use super::hessian_paths::{block_slices, primary_slices};
-use super::{DeviationRuntime, LatentMeasureKind};
-use gam_linalg::matrix::DesignMatrix;
+use super::residual_repair::ResidualBlockRuntime;
+use super::residual_repair_kernel::{ResidualDriveKernel, residual_row_geometry};
+use super::LatentMeasureKind;
+use crate::inference::predict_io::{BernoulliMarginalSlopePredictor, PredictInput};
+use gam_problem::{EstimationError, ParameterBlockState};
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
-use gam_problem::InverseLink;
-use gam_problem::ParameterBlockState;
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2};
 
-/// Replay of the fitted Bernoulli marginal-slope likelihood.
-pub struct BernoulliMarginalSlopeSavedAloReplay {
-    /// A row's likelihood in the full local primary frame `[marginal eta, slope, residual
-    /// coefficients..., score-warp coefficients..., link-deviation coefficients...]`.
-    pub row: AloRowProgram,
-    /// Width of the residual repair block (gam#2924); its coordinates follow
-    /// the slope coordinate and precede the flex coordinates.
-    pub residual_dimension: usize,
-    pub score_warp_dimension: usize,
-    pub link_deviation_dimension: usize,
-}
-
-pub(crate) struct BernoulliMarginalSlopeSavedRows<'a> {
-    pub base_link: &'a InverseLink,
-    pub marginal_design: &'a DesignMatrix,
-    pub slope_design: &'a DesignMatrix,
-    pub marginal_beta: &'a Array1<f64>,
-    pub slope_beta: &'a Array1<f64>,
-    pub score_warp_beta: Option<&'a Array1<f64>>,
-    pub link_deviation_beta: Option<&'a Array1<f64>>,
-    pub marginal_eta: &'a Array1<f64>,
-    pub slope: &'a Array1<f64>,
-    pub latent_z: &'a Array1<f64>,
-    pub response: &'a Array1<f64>,
-    pub prior_weights: &'a Array1<f64>,
-    pub latent_measure: LatentMeasureKind,
-    pub gaussian_frailty_sd: Option<f64>,
-    pub score_warp_runtime: Option<&'a DeviationRuntime>,
-    pub link_deviation_runtime: Option<&'a DeviationRuntime>,
-    /// The residual repair block (gam#2924): saved geometry, fitted
-    /// coefficients, and the rows' residual features. All three present or
-    /// all three absent.
-    pub residual_geometry: Option<&'a super::residual_repair::ResidualRepairGeometry>,
-    pub residual_beta: Option<&'a Array1<f64>>,
-    pub residual_features: Option<&'a Array2<f64>>,
-    /// The rows of the span the covariance of the residual repair block is conditioned on, if it
-    /// is.
-    pub conditioning: Option<ArrayView2<'a, f64>>,
-}
-
-fn validate_optional_flex_block(
-    runtime: Option<&DeviationRuntime>,
-    beta: Option<&Array1<f64>>,
-    label: &str,
-) -> Result<(), String> {
-    match (runtime, beta) {
-        (None, None) => Ok(()),
-        (Some(runtime), Some(beta)) if runtime.basis_dim() == beta.len() => Ok(()),
-        (Some(runtime), Some(beta)) => Err(format!(
-            "saved {label} runtime has basis dimension {}; beta has {} entries",
-            runtime.basis_dim(),
-            beta.len(),
-        )),
-        (Some(_), None) => Err(format!(
-            "saved {label} runtime has no fitted coefficient block"
-        )),
-        (None, Some(_)) => Err(format!("saved {label} coefficients have no exact runtime")),
-    }
-}
-
-/// The family of a saved fit on saved rows, and its blocks at the fitted coefficients.
-///
-/// Its rows have the likelihood of the fit. A Jeffreys prior belongs to the fit as a whole and is
-/// not armed here.
-pub(super) fn saved_family_at_fit(
-    input: BernoulliMarginalSlopeSavedRows<'_>,
-) -> Result<(BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>), String> {
-    let n = input.response.len();
-    if n == 0
-        || input.prior_weights.len() != n
-        || input.marginal_design.nrows() != n
-        || input.slope_design.nrows() != n
-        || input.marginal_eta.len() != n
-        || input.slope.len() != n
-        || input.latent_z.len() != n
-    {
-        return Err(format!(
-            "saved marginal-slope row mismatch: response={n}, weights={}, marginal_design={}, slope_design={}, marginal_eta={}, slope={}, z={}",
-            input.prior_weights.len(),
-            input.marginal_design.nrows(),
-            input.slope_design.nrows(),
-            input.marginal_eta.len(),
-            input.slope.len(),
-            input.latent_z.len(),
-        ));
-    }
-    if input.marginal_design.ncols() != input.marginal_beta.len()
-        || input.slope_design.ncols() != input.slope_beta.len()
-    {
-        return Err(format!(
-            "saved marginal-slope affine frame mismatch: marginal design/beta={}/{}, slope design/beta={}/{}",
-            input.marginal_design.ncols(),
-            input.marginal_beta.len(),
-            input.slope_design.ncols(),
-            input.slope_beta.len(),
-        ));
-    }
-    if let Some((row, weight)) = input
-        .prior_weights
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(_, weight)| !weight.is_finite() || *weight < 0.0)
-    {
-        return Err(format!(
-            "saved marginal-slope prior weight[{row}] must be finite and non-negative, got {weight}"
-        ));
-    }
-    if let Some((row, response)) = input
-        .response
-        .iter()
-        .copied()
-        .enumerate()
-        .find(|(_, response)| *response != 0.0 && *response != 1.0)
-    {
-        return Err(format!(
-            "saved marginal-slope response[{row}] must be exactly 0 or 1, got {response}"
-        ));
-    }
-    for (label, values) in [
-        ("marginal eta", input.marginal_eta),
-        ("slope", input.slope),
-        ("latent z", input.latent_z),
-        ("marginal beta", input.marginal_beta),
-        ("slope beta", input.slope_beta),
-    ] {
-        if let Some((row, value)) = values
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(format!(
-                "saved marginal-slope {label}[{row}] must be finite, got {value}"
-            ));
+impl BernoulliMarginalSlopePredictor {
+    /// The fitted family on the rows of the fit, and its blocks at the fitted coefficients.
+    ///
+    /// Its rows have the likelihood of the fit. A Jeffreys prior belongs to the fit as a whole and
+    /// is not armed here.
+    pub(super) fn family_at_fit(
+        &self,
+        input: &PredictInput,
+        response: &Array1<f64>,
+        prior_weights: &Array1<f64>,
+    ) -> Result<(BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>), EstimationError> {
+        let z = self.prediction_latent_z(input)?;
+        let (marginal_eta, slope) = self.anchored_primaries(input, &self.theta())?;
+        let n = z.len();
+        if n == 0 || response.len() != n || prior_weights.len() != n {
+            return Err(EstimationError::InvalidInput(format!(
+                "a saved marginal-slope model on {n} rows got {} responses and {} prior weights",
+                response.len(),
+                prior_weights.len(),
+            )));
         }
-    }
-    for (label, beta) in [
-        ("score-warp", input.score_warp_beta),
-        ("link-deviation", input.link_deviation_beta),
-    ] {
-        if let Some((coordinate, value)) = beta.and_then(|beta| {
-            beta.iter()
-                .copied()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite())
-        }) {
-            return Err(format!(
-                "saved marginal-slope {label} beta[{coordinate}] must be finite, got {value}"
-            ));
-        }
-    }
-    input
-        .latent_measure
-        .validate("saved marginal-slope latent measure")?;
-    validate_optional_flex_block(
-        input.score_warp_runtime,
-        input.score_warp_beta,
-        "score-warp",
-    )?;
-    validate_optional_flex_block(
-        input.link_deviation_runtime,
-        input.link_deviation_beta,
-        "link-deviation",
-    )?;
-    let score_warp = input.score_warp_runtime.cloned();
-    let link_dev = input.link_deviation_runtime.cloned();
-
-    let residual = match (
-        input.residual_geometry,
-        input.residual_beta,
-        input.residual_features,
-    ) {
-        (None, None, None) => None,
-        (Some(geometry), Some(beta), Some(features)) => {
-            if score_warp.is_some() || link_dev.is_some() {
-                return Err(
-                    super::residual_repair::ResidualRepairRefusal::FlexBlocksUnsupported
-                        .to_string(),
-                );
-            }
-            if features.nrows() != n {
-                return Err(format!(
-                    "saved marginal-slope residual features have {} rows; the response has {n}",
-                    features.nrows()
-                ));
-            }
-            if beta.len() != geometry.width() {
-                return Err(format!(
-                    "saved marginal-slope residual beta has {} coefficients; the geometry names {}",
-                    beta.len(),
-                    geometry.width()
-                ));
-            }
-            if let Some((coordinate, value)) = beta
-                .iter()
-                .copied()
-                .enumerate()
-                .find(|(_, value)| !value.is_finite())
+        for row in 0..n {
+            let (y, weight) = (response[row], prior_weights[row]);
+            let primaries = [marginal_eta[row], slope[row], z[row]];
+            if (y != 0.0 && y != 1.0)
+                || !(weight.is_finite() && weight >= 0.0)
+                || primaries.iter().any(|value| !value.is_finite())
             {
+                return Err(EstimationError::InvalidInput(format!(
+                    "row {row} of a saved marginal-slope model needs a response of 0 or 1, a \
+                     finite prior weight that is not negative, and a finite marginal index, slope \
+                     and score; it has {y}, {weight} and {primaries:?}"
+                )));
+            }
+        }
+        let residual = match self.residual_repair.as_ref() {
+            None => None,
+            Some(geometry) => {
+                let features = self.residual_feature_view(input, geometry)?.to_owned();
+                let span = self.conditioning_span(input)?;
+                ResidualBlockRuntime::from_geometry(geometry.clone(), features, span)
+                    .map(|runtime| Some(Arc::new(runtime)))
+                    .map_err(EstimationError::InvalidInput)?
+            }
+        };
+        let latent_measure = match &self.latent_measure {
+            // The rule that rebuilds a survival model's local law too (gam#2929), so neither can
+            // weigh a row's grids otherwise than the fit did.
+            LatentMeasureKind::LocalEmpirical { centers, .. } => self
+                .latent_measure
+                .with_rebuilt_training_mixtures(self.local_conditioning(input, centers)?)
+                .map_err(EstimationError::InvalidInput)?,
+            shared => shared.clone(),
+        };
+        let family = BernoulliMarginalSlopeFamily {
+            jeffreys_armed: false,
+            residual,
+            search: None,
+            y: Arc::new(response.clone()),
+            weights: Arc::new(prior_weights.clone()),
+            z: Arc::new(z),
+            latent_measure,
+            gaussian_frailty_sd: self.gaussian_frailty_sd,
+            base_link: self.base_link.clone(),
+            marginal_design: input.design.clone(),
+            slope_design: Self::slope_design(input)?.clone(),
+            score_warp: self.score_warp_runtime.clone(),
+            link_dev: self.link_deviation_runtime.clone(),
+            intercept_warm_starts: None,
+            outer_start_levels: None,
+        };
+        let mut blocks = vec![
+            ParameterBlockState { beta: self.beta_marginal.clone(), eta: marginal_eta },
+            ParameterBlockState { beta: self.beta_slope.clone(), eta: slope },
+        ];
+        // A row reads the coefficients of the other blocks themselves; their eta is only a shape.
+        let others = [&self.beta_residual, &self.beta_score_warp, &self.beta_link_dev];
+        blocks.extend(others.into_iter().flatten().map(|beta| ParameterBlockState {
+            beta: beta.clone(),
+            eta: Array1::zeros(n),
+        }));
+        family
+            .validate_exact_block_state_shapes(&blocks)
+            .map_err(EstimationError::InvalidInput)?;
+        Ok((family, blocks))
+    }
+
+    /// Each row's likelihood in its own coordinates `[marginal index, slope, coefficients of the
+    /// residual repair block (gam#2924), of the score warp, of the link deviation]`, by the row
+    /// program the fit was optimized with.
+    pub fn saved_alo_replay(
+        &self,
+        input: &PredictInput,
+        response: &Array1<f64>,
+        prior_weights: &Array1<f64>,
+    ) -> Result<AloRowProgram, EstimationError> {
+        let (family, block_states) = self.family_at_fit(input, response, prior_weights)?;
+        let primary = primary_slices(&block_slices(&family));
+        let coefficients: Vec<f64> =
+            block_states[2..].iter().flat_map(|state| state.beta.iter().copied()).collect();
+        let (marginal_eta, slope) = (block_states[0].eta.clone(), block_states[1].eta.clone());
+        type RowDerivatives = (f64, Array1<f64>, Array2<f64>);
+        let geometry = move |row: usize, derivatives: RowDerivatives| {
+            let (nll, nll_score, observed_hessian) = derivatives;
+            if !nll.is_finite() {
                 return Err(format!(
-                    "saved marginal-slope residual beta[{coordinate}] must be finite, got {value}"
+                    "saved marginal-slope row {row} has negative log-likelihood {nll}"
                 ));
             }
-            Some(Arc::new(
-                super::residual_repair::ResidualBlockRuntime::from_geometry(
-                    geometry.clone(),
-                    features.clone(),
-                    input.conditioning,
-                )?,
-            ))
-        }
-        _ => {
-            return Err(
-                "saved marginal-slope residual repair block requires its geometry, coefficients and \
-                 features together"
-                    .to_string(),
-            );
-        }
-    };
-    let residual_dimension = residual.as_ref().map_or(0, |runtime| runtime.width());
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: false,
-        residual,
-        search: None,
-        y: Arc::new(input.response.clone()),
-        weights: Arc::new(input.prior_weights.clone()),
-        z: Arc::new(input.latent_z.clone()),
-        latent_measure: input.latent_measure,
-        gaussian_frailty_sd: input.gaussian_frailty_sd,
-        base_link: input.base_link.clone(),
-        marginal_design: input.marginal_design.clone(),
-        slope_design: input.slope_design.clone(),
-        score_warp,
-        link_dev,
-        intercept_warm_starts: None,
-        outer_start_levels: None,
-    };
-    let mut block_states = vec![
-        ParameterBlockState {
-            beta: input.marginal_beta.clone(),
-            eta: input.marginal_eta.clone(),
-        },
-        ParameterBlockState {
-            beta: input.slope_beta.clone(),
-            eta: input.slope.clone(),
-        },
-    ];
-    if let Some(beta) = input.residual_beta.filter(|_| residual_dimension > 0) {
-        block_states.push(ParameterBlockState {
-            beta: beta.clone(),
-            // Like the flex blocks, the residual row program reads the
-            // coefficient vector directly; the block eta is shape-only.
-            eta: Array1::zeros(n),
-        });
+            let indices = [marginal_eta[row], slope[row]];
+            Ok(AloRowGeometry {
+                nll_score,
+                observed_hessian,
+                coordinate_values: indices.iter().chain(&coefficients).copied().collect(),
+            })
+        };
+        let row: AloRowProgram = if family.residual.is_some() {
+            // gam#2924: pulled back from the five-primary residual kernel with the curvature of its
+            // quadratic primary.
+            let kernel = ResidualDriveKernel::new(family, block_states)
+                .map_err(EstimationError::InvalidInput)?;
+            Box::new(move |row| geometry(row, residual_row_geometry(&kernel, row)?))
+        } else {
+            Box::new(move |row| {
+                let context = family.build_row_exact_context(row, &block_states)?;
+                let derivatives = family
+                    .compute_row_primary_gradient_hessian(row, &block_states, &primary, &context)?;
+                geometry(row, derivatives)
+            })
+        };
+        Ok(row)
     }
-    if let Some(beta) = input.score_warp_beta {
-        block_states.push(ParameterBlockState {
-            beta: beta.clone(),
-            // The exact row program consumes the fitted flex coefficient
-            // vector directly.  Its framework-level block eta is shape-only
-            // state and never enters the likelihood geometry.
-            eta: Array1::zeros(n),
-        });
-    }
-    if let Some(beta) = input.link_deviation_beta {
-        block_states.push(ParameterBlockState {
-            beta: beta.clone(),
-            eta: Array1::zeros(n),
-        });
-    }
-    family.validate_exact_block_state_shapes(&block_states)?;
-    Ok((family, block_states))
-}
-
-/// Replay the exact fit-time BMS row program from frozen saved state.
-///
-/// No basis compilation, fitting, numerical differentiation, or alternate
-/// likelihood is permitted here.  The saved cubic tables are rehydrated in
-/// their fitted coefficient frame and passed to the same observed-Hessian
-/// row authority used by the optimizer.
-pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
-    input: BernoulliMarginalSlopeSavedRows<'_>,
-) -> Result<BernoulliMarginalSlopeSavedAloReplay, String> {
-    let (family, block_states) = saved_family_at_fit(input)?;
-    let residual_dimension = family.residual.as_ref().map_or(0, |runtime| runtime.width());
-    let deviation = |runtime: &Option<DeviationRuntime>| {
-        runtime.as_ref().map_or(0, DeviationRuntime::basis_dim)
-    };
-    let score_warp_dimension = deviation(&family.score_warp);
-    let link_deviation_dimension = deviation(&family.link_dev);
-    let slices = block_slices(&family);
-    let primary = primary_slices(&slices);
-
-    // Every coefficient past the slope is its own coordinate.
-    let coefficients: Vec<f64> =
-        block_states[2..].iter().flat_map(|state| state.beta.iter().copied()).collect();
-    let (marginal_eta, slope) = (block_states[0].eta.clone(), block_states[1].eta.clone());
-    type RowDerivatives = (f64, Array1<f64>, Array2<f64>);
-    let geometry = move |row: usize, derivatives: RowDerivatives| {
-        let (nll, nll_score, observed_hessian) = derivatives;
-        if !nll.is_finite() {
-            return Err(format!("saved marginal-slope row {row} has negative log-likelihood {nll}"));
-        }
-        let indices = [marginal_eta[row], slope[row]];
-        Ok(AloRowGeometry {
-            nll_score,
-            observed_hessian,
-            coordinate_values: indices.iter().chain(&coefficients).copied().collect(),
-        })
-    };
-    let row: AloRowProgram = if residual_dimension > 0 {
-        // gam#2924: pulled back from the five-primary residual kernel with the curvature of its
-        // quadratic primary.
-        let kernel =
-            super::residual_repair_kernel::ResidualDriveKernel::new(family, block_states)?;
-        Box::new(move |row| {
-            geometry(row, super::residual_repair_kernel::residual_row_geometry(&kernel, row)?)
-        })
-    } else {
-        Box::new(move |row| {
-            let context = family.build_row_exact_context(row, &block_states)?;
-            let derivatives = family
-                .compute_row_primary_gradient_hessian(row, &block_states, &primary, &context)?;
-            geometry(row, derivatives)
-        })
-    };
-    Ok(BernoulliMarginalSlopeSavedAloReplay {
-        row,
-        residual_dimension,
-        score_warp_dimension,
-        link_deviation_dimension,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg::matrix::DenseDesignMatrix;
+    use crate::bms::{DeviationRuntime, EmpiricalZGrid};
+    use crate::test_support::rigid_predictor;
     use gam_math::probability::normal_cdf;
-    use gam_problem::StandardLink;
+    use ndarray::array;
 
     fn assert_close(label: &str, actual: f64, expected: f64, tolerance: f64) {
         assert!(
@@ -401,50 +205,25 @@ mod tests {
             [-2.0, 1.0, 0.0, 0.0].map(|entry| Array2::from_elem((1, 1), entry)).to_vec(),
         )
         .expect("the identity as a deviation");
-        let marginal_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((1, 1))));
-        let slope_design = DesignMatrix::Dense(DenseDesignMatrix::from(Array2::ones((1, 1))));
-        let marginal_beta = Array1::from_vec(vec![marginal_eta]);
-        let slope_beta = Array1::from_vec(vec![slope]);
-        let score_warp_beta = Array1::from_vec(vec![score_beta]);
-        let marginal_rows = Array1::from_vec(vec![marginal_eta]);
-        let slope_rows = Array1::from_vec(vec![slope]);
-        let latent_z = Array1::from_vec(vec![0.25]);
-        let response = Array1::from_vec(vec![1.0]);
-        let prior_weights = Array1::from_vec(vec![1.3]);
-        let replay =
-            replay_saved_bernoulli_marginal_slope_alo(BernoulliMarginalSlopeSavedRows {
-                base_link: &InverseLink::Standard(StandardLink::Probit),
-                marginal_design: &marginal_design,
-                slope_design: &slope_design,
-                marginal_beta: &marginal_beta,
-                slope_beta: &slope_beta,
-                score_warp_beta: Some(&score_warp_beta),
-                link_deviation_beta: None,
-                marginal_eta: &marginal_rows,
-                slope: &slope_rows,
-                latent_z: &latent_z,
-                response: &response,
-                prior_weights: &prior_weights,
-                latent_measure: LatentMeasureKind::GlobalEmpirical {
-                    grid: super::super::EmpiricalZGrid::new(
-                        vec![-0.8, 0.9],
-                        vec![0.35, 0.65],
-                        "saved ALO empirical-flex oracle",
-                    )
-                    .expect("valid empirical grid"),
-                },
-                gaussian_frailty_sd: None,
-                score_warp_runtime: Some(&score_runtime),
-                link_deviation_runtime: None,
-                residual_geometry: None,
-                residual_beta: None,
-                residual_features: None,
-                conditioning: None,
-            })
+        let law = EmpiricalZGrid::new(vec![-0.8, 0.9], vec![0.35, 0.65], "two atoms");
+        let predictor = BernoulliMarginalSlopePredictor {
+            beta_score_warp: Some(array![score_beta]),
+            latent_measure: LatentMeasureKind::GlobalEmpirical { grid: law.expect("a law") },
+            score_warp_runtime: Some(score_runtime),
+            ..rigid_predictor(marginal_eta, slope)
+        };
+        let input = PredictInput {
+            design: array![[1.0]].into(),
+            offset: array![0.0],
+            design_noise: Some(array![[1.0]].into()),
+            offset_noise: None,
+            auxiliary_scalar: Some(array![0.25]),
+            auxiliary_matrix: None,
+        };
+        let replay = predictor
+            .saved_alo_replay(&input, &array![1.0], &array![1.3])
             .expect("saved empirical-flex row must replay");
-        assert_eq!(replay.score_warp_dimension, 1);
-        assert_eq!(replay.link_deviation_dimension, 0);
-        let row = (replay.row)(0).expect("row 0");
+        let row = replay(0).expect("row 0");
         assert_eq!(
             row.coordinate_values.to_vec(),
             vec![marginal_eta, slope, score_beta]

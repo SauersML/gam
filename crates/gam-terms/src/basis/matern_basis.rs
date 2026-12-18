@@ -5,7 +5,7 @@ use super::*;
 pub fn build_matern_basis(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<MaternBasisSpec>, BasisError> {
     build_matern_basis_seeded(data, spec, AnisoSeedMode::AutoSeedFromGeometry, true)
 }
 
@@ -34,7 +34,7 @@ fn matern_row_kernel(
 /// ψ-derivatives take it from here, so their columns agree.
 struct MaternGeometry {
     length_scale: f64,
-    /// The surviving centers without their periodic copies, as the metadata keeps them.
+    /// The surviving centers without their periodic copies, as the built spec keeps them.
     base_centers: Array2<f64>,
     centers: Array2<f64>,
     aniso: Option<Vec<f64>>,
@@ -93,14 +93,14 @@ fn matern_geometry(
     })
 }
 
-/// The penalties cost O(d²k³) and never touch the design or the metadata: a caller that reads
-/// only those passes `realize_penalties = false` and gets empty penalty lists.
+/// The penalties cost O(d²k³) and never touch the design or the spec: a caller that reads only
+/// those passes `realize_penalties = false` and gets empty penalty lists.
 pub(crate) fn build_matern_basis_seeded(
     data: ArrayView2<'_, f64>,
     spec: &MaternBasisSpec,
     aniso_seed_mode: AnisoSeedMode,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<MaternBasisSpec>, BasisError> {
     let MaternGeometry {
         length_scale,
         base_centers,
@@ -172,24 +172,17 @@ pub(crate) fn build_matern_basis_seeded(
     } else {
         FilteredPenalties { active: Vec::new(), dropped: Vec::new() }
     };
-    let metadata = BasisMetadata::Matern {
-        centers: base_centers,
-        // `input_scale: ONE` below; see the Duchon builder in
-        // `duchon_thinplate.rs` for why that makes this original units.
-        length_scale: crate::OriginalUnits::new(length_scale),
-        periodic: spec.periodic.clone(),
-        nu: spec.nu,
-        include_intercept: spec.include_intercept,
-        identifiability_transform,
-        input_scale: crate::IsotropicScale::ONE,
-        aniso_log_scales: aniso,
-    };
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
         active_penalties: penalties.active,
         dropped_penalties: penalties.dropped,
-        metadata,
+        spec: MaternBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(base_centers),
+            identifiability: identifiability_transform.into(),
+            aniso_log_scales: aniso,
+            ..spec.clone()
+        },
     })
 }
 

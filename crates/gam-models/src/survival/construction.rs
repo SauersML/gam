@@ -29,7 +29,7 @@ use gam_problem::{InverseLink, StandardLink};
 use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-    BasisMetadata, BasisOptions, CurveFunctions, Dense, KnotSource,
+    BasisOptions, Dense, KnotSource,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
     generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
     ispline_value_and_first_derivative, quantile_knot_support,
@@ -3254,12 +3254,8 @@ fn time_margin_template(
         },
     )
     .map_err(|e| format!("failed to build {block_name} time-margin B-spline basis: {e}"))?;
-    let BasisMetadata::Curve { functions: CurveFunctions::Open { knots, .. }, .. } =
-        margin.metadata
-    else {
-        return Err(format!(
-            "{block_name} time-margin basis returned unexpected metadata type"
-        ));
+    let BSplineKnotSpec::Provided(knots) = margin.spec.knotspec else {
+        return Err(format!("the time margin of {block_name} needs an open B-spline"));
     };
     let time_design_exit = margin.design.to_dense();
     let mut time_penalties: Vec<_> = margin

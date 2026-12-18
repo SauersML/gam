@@ -281,7 +281,7 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
 ) -> Result<Vec<PenaltyDerivatives>, BasisError> {
     let (duchon, blended) = DuchonKernel::in_search(centers, spec)?;
     let exponent = blended.scaling_exponent();
-    let (count, dim) = centers.dim();
+    let count = centers.nrows();
     // The kernel columns of the design are rotated, so those of the penalty are too (#1355).
     let z = duchon_frozen_radial_chart(
         duchon_side_conditions(centers, spec.nullspace_order)?,
@@ -299,9 +299,9 @@ pub(crate) fn build_duchon_native_penalty_psi_derivatives_in_directions(
             kernel[[i, j]] = jets.phi;
             kernel[[j, i]] = jets.phi;
             for (&direction, [first, second]) in directions.iter().zip(&mut kernel_derivatives) {
-                let (slope, bend) = duchon_direction_derivatives(
-                    direction, jets.phi, jets.phi_r, jets.phi_rr, exponent, r, dim, &shares,
-                );
+                let radial = [jets.phi, jets.phi_r, jets.phi_rr];
+                let (slope, bend) =
+                    duchon_direction_derivatives(direction, radial, exponent, r, &shares);
                 first[[i, j]] = slope;
                 first[[j, i]] = slope;
                 second[[i, j]] = bend;

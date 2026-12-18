@@ -460,24 +460,32 @@ fn through_the_fourth<F: LatentRowFamily>(
 }
 
 #[test]
-fn a_row_far_from_its_mass_has_finite_derivatives_932_2565() {
-    for (case, point) in [
-        ("little mass", array![-14.0, -10.0, 0.31, 0.0, -5.0, 0.08_f64.ln()]),
-        ("much mass", array![2.0, 6.0, 1.7, 0.0, 3.5, 0.45_f64.ln()]),
-        ("a wide frailty", array![-3.0, 1.5, 0.62, 0.0, -1.8, 4.0_f64.ln()]),
+fn a_row_far_from_its_mass_has_the_derivatives_of_its_likelihood_932_2565() {
+    let beside = own_primaries(1);
+    // Beside a hazard without the frailty, one of `e^-15` tells nothing about its spread.
+    let alone = LatentSurvivalFamily {
+        hazard_loading: HazardLoading::Full,
+        unloaded_mass_entry: array![0.0],
+        unloaded_mass_exit: array![0.0],
+        unloaded_mass_right: array![0.0],
+        unloaded_hazard_exit: array![0.0],
+        ..beside.clone()
+    };
+    for (case, learned, point) in [
+        ("little mass", &alone, array![-14.0, -10.0, 0.31, 0.0, -5.0, 0.08_f64.ln()]),
+        ("much mass", &beside, array![2.0, 6.0, 1.7, 0.0, 3.5, 0.45_f64.ln()]),
+        ("a wide frailty", &beside, array![-3.0, 1.5, 0.62, 0.0, -1.8, 4.0_f64.ln()]),
     ] {
-        let learned = own_primaries(1);
-        let given =
-            LatentSurvivalFamily { latent_sd_fixed: Some(point[5].exp()), ..learned.clone() };
-        for (family, length) in [(learned, 6), (given, 5)] {
-            let states = states_at(&family, &point.slice(s![..length]).to_owned());
-            let [u, v] = directions(length);
-            let found = through_the_fourth(&family, &states, [&u, &v]).expect(case);
-            assert!(found.iter().all(|entry| entry.is_finite()), "{case}: {found}");
-        }
+        check(&format!("{case}, spread learned"), learned, &point);
+        let latent_sd_fixed = Some(point[5].exp());
+        let given = LatentSurvivalFamily { latent_sd_fixed, ..learned.clone() };
+        check(&format!("{case}, spread given"), &given, &point.slice(s![..5]).to_owned());
     }
+}
 
-    // The difference of two survivals that are both nearly one or nearly nothing.
+/// The difference of two survivals that are both nearly one or nearly nothing.
+#[test]
+fn an_interval_far_from_its_mass_has_finite_derivatives_2565() {
     let family = own_primaries(LATENT_SURVIVAL_EVENT_INTERVAL);
     let interval = |log_mass: f64, location: f64, log_sigma: f64| {
         let point = array![log_mass, log_mass + 0.8, 0.73, log_mass + 1.6, location, log_sigma];

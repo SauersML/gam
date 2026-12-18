@@ -81,7 +81,7 @@ pub fn select_centers_by_strategy(
 pub fn build_bspline_basis_1d(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<BSplineBasisSpec>, BasisError> {
     build_bspline_basis_1d_realizing(data, spec, true)
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
     realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<BSplineBasisSpec>, BasisError> {
     let functions = CurveFunctions::place(data, spec)?;
     let degree = functions.degree();
     let (knots, natural) = functions.splines()?;
@@ -141,10 +141,12 @@ pub(crate) fn build_bspline_basis_1d_realizing(
         affine_offset,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Curve {
-            functions,
-            identifiability_transform: transform,
-            anchor_offset_coeffs,
+        // The chart has the end conditions in it, and a build with a chart does not apply them
+        // again. They stay in the spec, where an anchored end decides about the intercept (#1265).
+        spec: BSplineBasisSpec {
+            knotspec: functions.knotspec(),
+            identifiability: transform.into(),
+            ..spec.clone()
         },
     })
 }

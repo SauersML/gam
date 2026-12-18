@@ -161,10 +161,12 @@ fn build_planned_term_collection(
         if spec.basis.is_random_curve() {
             let range = col_cursor + term.coeff_range.start..col_cursor + term.coeff_range.end;
             exchangeable_ranges.push(range.clone());
-            if let BasisMetadata::FactorSmooth { group_col, group_levels, .. } = &term.metadata {
+            if let SmoothBasisSpec::FactorSmooth { spec: curve } = term.basis.without_by()
+                && let Some(levels) = &curve.group_frozen_levels
+            {
                 let mut covariates = smooth_term_feature_cols(spec);
-                covariates.retain(|column| column != group_col);
-                curves.push((range, group_levels.len(), covariates));
+                covariates.retain(|column| *column != curve.group_col);
+                curves.push((range, levels.len(), covariates));
             }
         }
     }
@@ -534,9 +536,9 @@ impl TermCollectionDerivativeDesign {
 /// and `d = ∂affine_offset/∂x_c` on the same rows. The derivative of the fitted function is
 /// `d + D·β` (#1120, #2297).
 ///
-/// A smooth has the design `B(x)·M` with the chart `M` in its metadata, and so the derivative
-/// `B'(x)·M`. The intercept, random effects and terms without `x_c` have 0, and a product of
-/// variables follows the product rule.
+/// A smooth has the design `B(x)·M` with the chart `M` of [`SmoothTerm::placed_chart`], and so the
+/// derivative `B'(x)·M`. The intercept, random effects and terms without `x_c` have 0, and a
+/// product of variables follows the product rule.
 ///
 /// Smooths of `x_c` have to be [`SmoothBasisSpec::BSpline1D`] and not periodic. Any other basis of
 /// `x_c` is an error, never an approximation.
@@ -553,7 +555,7 @@ pub fn build_term_collection_derivative_design(
     }
 
     // The value design fixes the exact column layout and carries every term's
-    // realized identifiability transform in its metadata. Reusing it guarantees
+    // realized identifiability transform. Reusing it guarantees
     // the derivative design aligns column-for-column with the fitted β.
     let value = build_term_collection_design(data, spec)?;
     let n = data.nrows();
@@ -663,8 +665,9 @@ fn column_product_derivative(
 }
 
 /// The derivative by `deriv_col` of one smooth's columns: `B'(x)·M − C'(x)·R`, with the chart `M`
-/// in its metadata. `X·T − C·R` is what a smooth has that gives up columns `C` of other terms
-/// (#2747). `R` is from the training rows, `C` is made on these rows and moves with `x`.
+/// of [`SmoothTerm::placed_chart`]. `X·T − C·R` is what a smooth has that gives up columns `C` of
+/// other terms (#2747). `R` is from the training rows, `C` is made on these rows and moves with
+/// `x`.
 ///
 /// `linear_terms`, `smooth_specs` and `smooth_values` are those of the whole collection, so that
 /// the smooths in `C` can be differentiated here too.
@@ -677,8 +680,8 @@ fn smooth_term_first_derivative_block(
     smooth_specs: &[SmoothTermSpec],
     smooth_values: &[SmoothTerm],
 ) -> Result<(Array2<f64>, Option<Array1<f64>>), BasisError> {
-    let feature_col = match &termspec.basis {
-        SmoothBasisSpec::BSpline1D { feature_col, .. } => *feature_col,
+    let (feature_col, curve) = match &term_value.basis {
+        SmoothBasisSpec::BSpline1D { feature_col, spec } => (*feature_col, spec),
         other => {
             return Err(BasisError::InvalidInput(format!(
                 "analytic average-derivative design only supports non-periodic 1-D B-spline \
@@ -699,32 +702,17 @@ fn smooth_term_first_derivative_block(
         )));
     }
 
-    let (knots, degree, transform, anchor_offset_coeffs) = match &term_value.metadata {
-        BasisMetadata::Curve {
-            functions: CurveFunctions::Open { knots, degree },
-            identifiability_transform,
-            anchor_offset_coeffs,
-        } => (
-            knots,
-            *degree,
-            identifiability_transform.as_ref(),
-            anchor_offset_coeffs.as_ref(),
-        ),
-        BasisMetadata::Curve { functions: CurveFunctions::Periodic { .. }, .. } => {
-            return Err(BasisError::InvalidInput(format!(
-                "analytic average-derivative design does not support periodic/cyclic B-spline \
-                 term '{}'",
-                termspec.name
-            )));
-        }
-        other => {
-            return Err(BasisError::InvalidInput(format!(
-                "analytic average-derivative design expected B-spline metadata for term '{}', \
-                 found {other:?}",
-                termspec.name
-            )));
-        }
+    let BSplineKnotSpec::Provided(knots) = &curve.knotspec else {
+        return Err(BasisError::InvalidInput(format!(
+            "analytic average-derivative design needs open B-splines, and term '{}' is periodic or \
+             a natural cubic spline",
+            termspec.name
+        )));
     };
+    let degree = curve.degree;
+    let transform = term_value.placed_chart();
+    let anchor_offset_coeffs =
+        crate::basis::bspline_anchor_offset_coeffs(knots, degree, curve.boundary_conditions)?;
 
     // Raw B-spline basis FIRST DERIVATIVE on the frozen knot geometry.
     let (deriv_basis_arc, _) = crate::basis::create_basis::<crate::basis::Dense>(
@@ -735,7 +723,7 @@ fn smooth_term_first_derivative_block(
     )?;
     let deriv_basis = deriv_basis_arc.as_ref();
 
-    let affine_derivative = match anchor_offset_coeffs {
+    let affine_derivative = match &anchor_offset_coeffs {
         Some(beta_p) => {
             if deriv_basis.ncols() != beta_p.len() {
                 return Err(BasisError::DimensionMismatch(format!(
@@ -753,7 +741,7 @@ fn smooth_term_first_derivative_block(
     // Push the basis derivative through the SAME frozen linear chart the value
     // design used. The fixed affine channel remains separate and is returned
     // above, so neither channel is mistaken for a fitted coefficient.
-    let block = match transform {
+    let block = match &transform {
         Some(z) => {
             if deriv_basis.ncols() != z.nrows() {
                 return Err(BasisError::DimensionMismatch(format!(
@@ -899,7 +887,7 @@ fn new_collection_frame(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
     owners: Vec<(usize, &DesignMatrix)>,
-    local: &BasisBuildResult,
+    local: &BasisBuildResult<SmoothBasisSpec>,
 ) -> Result<Option<(Array2<f64>, ParametricResidualizationChart)>, BasisError> {
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
     // Relative cross product above which two blocks share columns.
@@ -1121,13 +1109,13 @@ fn along_penalty_axes(
 }
 
 /// A smooth's own build in the place its collection has for it: the block `X·T − C·R`, and its
-/// metadata, penalties and shape rows in the same coefficients.
+/// penalties and shape rows in the same coefficients.
 ///
 /// The fit, its replay on new rows and every step of a search over the term's own basis
 /// parameters come here, so they build one model.
 fn place_in_collection(
     termspec: &SmoothTermSpec,
-    mut local: BasisBuildResult,
+    local: BasisBuildResult<SmoothBasisSpec>,
     shape_rows: Option<LinearInequalityConstraints>,
     frame: Option<(Array2<f64>, ParametricResidualizationChart)>,
     demand: SmoothPenaltyDemand,
@@ -1160,21 +1148,19 @@ fn place_in_collection(
                 constraint_block,
                 chart,
                 own_columns,
-                // The basis's own, before `T` is composed onto it below.
-                local_identifiability_transform: chart_slot(&mut local.metadata)
-                    .and_then(|chart| chart.clone()),
             })
         }
     };
     let transform = collection_gauge.as_ref().map(|gauge| &gauge.chart.coefficient_transform);
-    let metadata = with_identifiability_transform(local.metadata, transform)?;
+    if transform.is_some() {
+        refuse_chart_without_place(&local.spec)?;
+    }
     let (active_penalties, dropped_penalties) = match demand {
         SmoothPenaltyDemand::Realize => penalties_in_collection_chart(
-            termspec,
+            &local.spec,
             local.active_penalties,
             local.dropped_penalties,
             transform,
-            &metadata,
         )?,
         SmoothPenaltyDemand::DesignOnly => (Vec::new(), Vec::new()),
     };
@@ -1190,7 +1176,7 @@ fn place_in_collection(
         shape: termspec.shape.clone(),
         active_penalties,
         dropped_penalties,
-        metadata,
+        basis: local.spec,
         linear_constraints_local,
         collection_gauge,
     };
@@ -1203,7 +1189,7 @@ fn place_in_collection(
 /// `T` stay.
 pub fn place_smooth_term(
     termspec: &SmoothTermSpec,
-    local: BasisBuildResult,
+    local: BasisBuildResult<SmoothBasisSpec>,
     gauge: Option<&SmoothCollectionGauge>,
 ) -> Result<(DesignMatrix, SmoothTerm), BasisError> {
     let frame = gauge.map(|gauge| {
@@ -1273,7 +1259,7 @@ fn place_smooth_terms(
     data: ArrayView2<'_, f64>,
     linear_terms: &[LinearTermSpec],
     termspecs: &[SmoothTermSpec],
-    locals: Vec<BasisBuildResult>,
+    locals: Vec<BasisBuildResult<SmoothBasisSpec>>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
     let SmoothStructureAnalysis { ownership_order, term_owners } =
@@ -1335,55 +1321,34 @@ fn place_smooth_terms(
     Ok((smooth, affine_offset))
 }
 
-/// The B-spline spec of a 1-D B-spline term, bare or under a `by=` wrapper,
-/// which `penalties_in_collection_chart` charges the null ridge from.
-fn bspline_null_ridge_request(
-    termspec: &SmoothTermSpec,
-) -> Option<&crate::basis::BSplineBasisSpec> {
-    let basis = match &termspec.basis {
-        SmoothBasisSpec::ByVariable { inner, .. } => inner.as_ref(),
-        basis => basis,
-    };
-    match basis {
-        SmoothBasisSpec::BSpline1D { spec, .. } => Some(spec),
-        _ => None,
-    }
-}
-
 /// A smooth term's penalty set in its collection's coefficient chart: the active
 /// blocks, and the dropped ones following `local_dropped`.
 ///
 /// A block's factor goes through the chart, not its matrix. Where the chart is far from orthogonal,
 /// what rounding took from a matrix came back as an error of 0.56 (#2895).
 fn penalties_in_collection_chart(
-    termspec: &SmoothTermSpec,
+    basis: &SmoothBasisSpec,
     active_penalties: Vec<ActivePenalty>,
     local_dropped: Vec<DroppedPenaltyInfo>,
     transform: Option<&Array2<f64>>,
-    placed_metadata: &BasisMetadata,
 ) -> Result<(Vec<ActivePenalty>, Vec<DroppedPenaltyInfo>), BasisError> {
     let Some(transform) = transform else {
         return Ok((active_penalties, local_dropped));
     };
     let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
     let mut candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
-    if termspec.basis.is_sum_to_zero_factor_smooth() {
+    if basis.is_sum_to_zero_factor_smooth() {
         crate::basis::project_null_ridges(&mut candidates)?;
     } else {
         crate::basis::rebuild_null_ridges(&mut candidates)?;
     }
     // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
     // and the frozen replay builds it there; so does the fit.
-    let candidates = match bspline_null_ridge_request(termspec) {
-        Some(spec) => {
-            crate::basis::with_placed_curve_ridge(
-                candidates,
-                spec,
-                placed_metadata,
-            )?
-        }
-        None => candidates,
-    };
+    if let SmoothBasisSpec::BSpline1D { spec, .. } = basis.without_by()
+        && let Some(chart) = placed_chart(basis, Some(transform))
+    {
+        candidates = crate::basis::with_placed_curve_ridge(candidates, spec, &chart)?;
+    }
     let candidates = candidates
         .into_iter()
         .map(|candidate| PenaltyCandidate { matrix: candidate.matrix.on_axes(), ..candidate })
@@ -1862,68 +1827,6 @@ fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
     }
 }
 
-/// `metadata` with `transform` after the chart that it has. A kind without a chart stays as it is:
-/// that of a factor smooth describes the curve of one level. The placed term keeps `T` for every
-/// kind, and a replay reads it there.
-fn with_identifiability_transform(
-    mut metadata: BasisMetadata,
-    transform: Option<&Array2<f64>>,
-) -> Result<BasisMetadata, BasisError> {
-    let Some(transform) = transform else {
-        return Ok(metadata);
-    };
-    refuse_chart_without_place(&metadata)?;
-    if let Some(slot) = chart_slot(&mut metadata) {
-        let composed = match slot.as_ref() {
-            Some(chart) if chart.ncols() != transform.nrows() => {
-                gam_problem::bail_dim_basis!(
-                    "identifiability transform mismatch: the chart is {}x{}, the transform {}x{}",
-                    chart.nrows(),
-                    chart.ncols(),
-                    transform.nrows(),
-                    transform.ncols(),
-                )
-            }
-            Some(chart) => chart.dot(transform),
-            None => transform.clone(),
-        };
-        *slot = Some(composed);
-    }
-    Ok(metadata)
-}
-
-/// `metadata` with `transform` in place of its chart.
-///
-/// The freeze of a placed term saves the term's own chart and not the composition in the
-/// metadata, because a replay applies the two one after another, as the fit does (#3001).
-pub(crate) fn with_replaced_identifiability_transform(
-    metadata: &BasisMetadata,
-    transform: Option<&Array2<f64>>,
-) -> Result<BasisMetadata, BasisError> {
-    if transform.is_some() {
-        refuse_chart_without_place(metadata)?;
-    }
-    let mut metadata = metadata.clone();
-    if let Some(slot) = chart_slot(&mut metadata) {
-        *slot = transform.cloned();
-    }
-    Ok(metadata)
-}
-
-/// Where a basis keeps its chart. A kind without one is listed, so a new kind has to answer.
-pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Array2<f64>>> {
-    match metadata {
-        BasisMetadata::Curve { identifiability_transform: chart, .. }
-        | BasisMetadata::ThinPlate { identifiability_transform: chart, .. }
-        | BasisMetadata::Matern { identifiability_transform: chart, .. }
-        | BasisMetadata::Duchon { identifiability_transform: chart, .. }
-        | BasisMetadata::TensorBSpline { identifiability_transform: chart, .. }
-        | BasisMetadata::Sphere { constraint_transform: chart, .. }
-        | BasisMetadata::ConstantCurvature { constraint_transform: chart, .. } => Some(chart),
-        BasisMetadata::FactorSmooth { .. } | BasisMetadata::Pca { .. } => None,
-    }
-}
-
 /// Refuses a chart on the columns of a Matérn smooth with a constant of its own.
 ///
 /// Its chart `Z` acts on the kernel columns `K` alone, and the constant follows it: `[K·Z | 1]`.
@@ -1931,8 +1834,10 @@ pub(super) fn chart_slot(metadata: &mut BasisMetadata) -> Option<&mut Option<Arr
 /// composition fails on its shape, or fits the shape of `Z` by accident and is taken for it,
 /// with a penalty one column wider than the design (#3632). A term with `identifiability=none`
 /// shares nothing with other terms and gets no chart.
-fn refuse_chart_without_place(metadata: &BasisMetadata) -> Result<(), BasisError> {
-    if let BasisMetadata::Matern { include_intercept: true, .. } = metadata {
+fn refuse_chart_without_place(basis: &SmoothBasisSpec) -> Result<(), BasisError> {
+    if let SmoothBasisSpec::Matern { spec, .. } = basis.without_by()
+        && spec.include_intercept
+    {
         crate::bail_invalid_basis!(
             "matern include_intercept=true appends a constant column after the kernel \
              chart, but this term collection transforms the term's realized columns to \

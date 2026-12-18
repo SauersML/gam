@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
+use crate::survival::marginal_slope::test_support::varied_family;
 use crate::test_support::skewed_grid;
 use ndarray::array;
 
@@ -62,48 +63,10 @@ fn warp_runtime() -> DeviationRuntime {
 /// Gaussian law: deterministic rows, one-column marginal and slope designs, and no
 /// time design, so the offsets carry the baseline.
 fn gaussian_flex_family() -> SurvivalMarginalSlopeFamily {
-    let n = N;
-    let unit = |i: usize, a: usize, b: usize| ((i * a + b) % n) as f64 + 0.5;
-    let event = Array1::from_iter((0..n).map(|i| if (i * 31 + 7) % 5 >= 3 { 1.0 } else { 0.0 }));
-    let weights = Array1::from_iter((0..n).map(|i| 0.5 + ((i * 13 + 4) % 5) as f64 * 0.1));
-    let z = Array1::from_iter((0..n).map(|i| -1.0 + 2.0 * unit(i, 17, 5) / n as f64));
-    let offset_entry = Array1::from_iter((0..n).map(|i| -0.4 + 0.7 * unit(i, 11, 3) / n as f64));
-    let offset_exit = Array1::from_iter((0..n).map(|i| 0.1 + 0.6 * unit(i, 19, 7) / n as f64));
-    let derivative_offset_exit =
-        Array1::from_iter((0..n).map(|i| 0.5 + 0.05 * ((i * 23 + 1) % 3) as f64));
-    let marginal_design =
-        Array2::from_shape_fn((n, 1), |(i, _)| 0.3 + 0.4 * ((i * 29 + 11) % n) as f64 / n as f64);
-    let slope_design =
-        Array2::from_shape_fn((n, 1), |(i, _)| 0.2 + 0.5 * ((i * 37 + 9) % n) as f64 / n as f64);
     SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
-        latent_law: None,
-        n,
-        event: Arc::new(event),
-        weights: Arc::new(weights),
-        z: Arc::new(z.insert_axis(Axis(1))),
-        score_covariance: MarginalSlopeCovariance::diagonal(array![1.0])
-            .expect("unit score covariance")
-            .into(),
-        gaussian_frailty_sd: None,
-        family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
-        derivative_guard: 1e-6,
-        design_entry: DesignMatrix::from(Array2::zeros((n, 0))),
-        design_exit: DesignMatrix::from(Array2::zeros((n, 0))),
-        design_derivative_exit: DesignMatrix::from(Array2::zeros((n, 0))),
-        offset_entry: Arc::new(offset_entry),
-        offset_exit: Arc::new(offset_exit),
-        derivative_offset_exit: Arc::new(derivative_offset_exit),
-        entry_at_origin: Arc::new(Array1::from_elem(n, false)),
-        marginal_design: DesignMatrix::from(marginal_design),
-        slope_layout: DesignMatrix::from(slope_design).into(),
         score_warp: Some(warp_runtime()),
         link_dev: Some(link_runtime()),
-        time_linear_constraints: None,
-        time_wiggle_knots: None,
-        time_wiggle_degree: None,
-        time_wiggle_ncols: 0,
-        intercept_warm_starts: None,
+        ..varied_family(N)
     }
 }
 

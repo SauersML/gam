@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Smooths that end as straight lines are found in fewer steps.** Where the data want a smoothing parameter to
+  be infinite, the search went out by a factor of e per step, up to eight steps in a row, each a fit of the
+  model. Once nothing else is left to gain it now goes to the end in one step. A
+  yes/no model with three smooths and 50,000 rows takes 7 such fits instead of 15, with the same result.
+- **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
+  `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
+  specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted
+  coefficients.
 - **A marginal slope that learns its frailty can be saved and predicts.** With `frailty_kind="gaussian-shift"` and
   no `frailty_sd=`, where the data can tell the two apart, the fit found the standard deviation and then ended
   with "requires a fixed GaussianShift sigma". The model now keeps the one that the fit found.
@@ -88,12 +96,15 @@
   once per fit, so the criterion no longer steps where two of them swap places. On 300 rows with events at
   both ends it had stepped by 0.58, and the fit was reported as converged on a slope. Smoothing and
   `reml_score` of such fits can change (#2748). It holds for yes/no answers with a logit, probit, cloglog or
-  loglog link, and for counts, negative binomial, Gamma and Tweedie with a log link.
+  loglog link; for counts, negative binomial, Gamma and Tweedie with a log link; for Gamma with an inverse
+  link; and for inverse Gaussian with `1/mu^2`. In the last two the integral ends where a mean would leave its
+  range.
 - **Some models no longer correct the smoothing for a skewed posterior.** The new integrals need a likelihood
   with one peak along every line. These models had the old correction and now use the usual normal
-  approximation: Gamma with an inverse link; inverse Gaussian; yes/no answers with a cauchit, log or identity
-  link; counts with a square-root or identity link; a normal response with a log or inverse link; Student
-  noise with a fixed shape; and every fit with linear constraints on its coefficients.
+  approximation: inverse Gaussian with a link other than `1/mu^2`; Gamma with an identity link; yes/no answers
+  with a cauchit, log or identity link; counts with a square-root or identity link; a normal response with a
+  log or inverse link; Student noise with a fixed shape; and every fit with linear constraints on its
+  coefficients.
 - **A bent link no longer refines its starting point at great cost.** The first fit under `linkwiggle()`, and
   the one before a search over length scales, only say where the next search starts. They still corrected their
   criterion for the shape of the posterior, and the result was thrown away. For a yes/no answer with 3,000

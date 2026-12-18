@@ -1642,8 +1642,9 @@ fn survival_unified_fit_result(
         Some(geometry) => geometry.covariance(&ambient_conditional)?,
         None => ambient_conditional,
     };
+    let widths: Vec<_> = solved.iter().map(|one| one.beta.len()).collect();
     let geometry = gam_solve::estimate::FitGeometry {
-        coefficient_gauge: gam_problem::gauge::Gauge::identity(&[beta.len()]),
+        coefficient_gauge: gam_problem::gauge::Gauge::identity(&widths),
         penalized_hessian: gam_problem::dispersion_cov::UnscaledPrecision::wrap(penalized_hessian),
         constrained_posterior,
         working: None,

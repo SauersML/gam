@@ -113,7 +113,7 @@ impl SummaryBlockOffset {
             let penalties = &term.active_penalties;
             let strengths = term_lambdas(fit, penalty, penalties.len());
             penalty += penalties.len();
-            let projected = starting_bends(&term.metadata, rows)?;
+            let projected = starting_bends(&term.basis, rows)?;
             let columns = first + term.coeff_range.start..first + term.coeff_range.end;
             if !term.shape.is_none()
                 || columns.len() <= projected

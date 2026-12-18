@@ -1,6 +1,6 @@
 use crate::basis::{
     AnisoSeedMode, BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
-    BasisMetadata, CenterStrategy, ConstantCurvatureBasisSpec,
+    CenterStrategy, ConstantCurvatureBasisSpec,
     ConstructiveQuadratic, CurveFunctions, DuchonBasisSpec, ActivePenalty, ActivePenaltyInfo, DroppedPenaltyInfo,
     MaternBasisSpec, MaternLengthScale, PenaltyCandidate, PenaltySource,
     SpatialIdentifiability,

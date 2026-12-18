@@ -34,7 +34,7 @@ fn frozen_fixture() -> (Array2<f64>, DuchonBasisSpec) {
     for i in 0..n {
         data[[i, 0]] = i as f64 / (n as f64 - 1.0);
     }
-    let mut spec = DuchonBasisSpec {
+    let spec = DuchonBasisSpec {
         radial_reparam: None,
         periodic: None,
         center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
@@ -46,25 +46,7 @@ fn frozen_fixture() -> (Array2<f64>, DuchonBasisSpec) {
         operator_penalties: DuchonOperatorPenaltySpec::all_disabled(),
         boundary: OneDimensionalBoundary::Open,
     };
-    let base = build_duchon_basis(data.view(), &spec).expect("cold base build");
-    if let BasisMetadata::Duchon {
-        centers,
-        identifiability_transform,
-        radial_reparam,
-        ..
-    } = &base.metadata
-    {
-        spec.center_strategy = CenterStrategy::UserProvided(centers.clone());
-        spec.radial_reparam = radial_reparam.clone();
-        spec.identifiability = match identifiability_transform {
-            Some(t) => SpatialIdentifiability::FrozenTransform {
-                transform: t.clone(),
-            },
-            None => SpatialIdentifiability::None,
-        };
-    } else {
-        panic!("expected Duchon metadata");
-    }
+    let spec = build_duchon_basis(data.view(), &spec).expect("cold base build").spec;
     (data, spec)
 }
 
@@ -83,10 +65,7 @@ fn frozen_chart_transforms(
     }
     let kernel_cols = z.ncols();
     let poly_cols = polynomial_block_from_order(centers, order).ncols();
-    let transform = match &spec.identifiability {
-        SpatialIdentifiability::FrozenTransform { transform } => Some(transform.clone()),
-        _ => None,
-    };
+    let transform = spec.identifiability.chart().cloned();
     (z, transform, kernel_cols, poly_cols)
 }
 

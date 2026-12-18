@@ -47,21 +47,10 @@ pub(crate) fn outerobjectivegradienthessian_internal<
     warm_start: Option<&ConstrainedWarmStart>,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let hyper_layout = CustomFamilyHyperLayout::new(
-        vec![Vec::<CustomFamilyBlockPsiDerivative>::new(); specs.len()],
-        Vec::new(),
-        Array1::zeros(0),
-    )?;
-    evaluate_custom_family_hyper_internal(
-        family,
-        specs,
-        options,
-        penalty_counts,
-        rho,
-        &hyper_layout,
-        warm_start,
-        eval_mode,
-    )
+    let layout = CustomFamilyHyperLayout::of_the_family(specs.len(), Array1::zeros(0))?;
+    assert_eq!(penalty_counts, validate_blockspecs(specs)?);
+    JointPoint::new(family, specs, options, rho, Arc::new(layout))?
+        .evaluated_from(warm_start, eval_mode)
 }
 
 /// [`outerobjectivegradienthessian_internal`] at a labeled `rho`: the joint penalty bundle built
@@ -78,19 +67,9 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
     rho_prior: &gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let physical_rho = expand_labeled_log_lambdas(rho, layout)?;
-    let labeled_options = labeled_options_for_rho(options, specs, layout, rho)?;
-    let options = labeled_options.as_ref();
-    let base = outerobjectivegradienthessian_internal(
-        family,
-        specs,
-        options,
-        &layout.penalty_counts,
-        &physical_rho,
-        warm_start,
-        eval_mode,
-    )?;
-    pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)
+    OuterCriterion { specs, options, layout, rho_prior, hessian_declared: true }
+        .at(family, rho)?
+        .evaluated_from(warm_start, eval_mode)
 }
 
 /// The outer coordinates of `specs` without joint penalties.
@@ -127,7 +106,6 @@ pub(crate) fn certified_mode(
 ) -> BlockwiseInnerResult {
     let penalty_value = penalties.value(&block_states).value;
     BlockwiseInnerResult {
-        solved_inner_tol: 1e-6,
         block_states,
         gradient,
         curvature: Some(CertifiedCurvature { likelihood, jeffreys: None }),

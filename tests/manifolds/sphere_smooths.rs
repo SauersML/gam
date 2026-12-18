@@ -359,7 +359,7 @@ fn a_latitude_beyond_the_poles_is_refused() {
     };
     for lat in [95.0, -100.0, 90.0 + 1e-12] {
         let error = refusal("y ~ sphere(lat, lon, k=10)", &data(lat));
-        assert!(error.contains("latitude must be in [-90, 90]"), "{lat}: {error}");
+        assert!(error.contains("latitudes are from -90 to 90 degrees"), "{lat}: {error}");
     }
     for size in ["k=10", "max_degree=4"] {
         let formula = format!("y ~ sphere(lat, lon, {size})");
@@ -382,8 +382,8 @@ fn unknown_sphere_options_are_refused() {
     let y: Vec<f64> = rows.iter().map(|row| TILT(row)).collect();
     let data = dataset(&[("lat", &column(&rows, 0)), ("lon", &column(&rows, 1)), ("y", &y)]);
     for (options, reasons) in [
-        ("k=10, penalty_order=0", ["penalty_order", "got 0"]),
-        ("k=10, penalty_order=5", ["penalty_order", "got 5"]),
+        ("k=10, penalty_order=0", ["penalty_order", "not 0"]),
+        ("k=10, penalty_order=5", ["penalty_order", "not 5"]),
         ("method=harmonic, max_degree=33", ["max_degree from 1 to 32", "1088 functions"]),
         ("k=10, method=harmonic, max_degree=3", ["max_degree= or k=", "not both"]),
         // A sphere has no end.

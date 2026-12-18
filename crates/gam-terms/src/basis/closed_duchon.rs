@@ -349,7 +349,7 @@ pub(crate) fn build_closed_duchon_basis(
     spec: &DuchonBasisSpec,
     centers: Array2<f64>,
     periods: &[Option<f64>],
-) -> Result<BasisBuildResult, BasisError> {
+) -> Result<BasisBuildResult<DuchonBasisSpec>, BasisError> {
     let dim = data.ncols();
     check_periods(periods, dim)?;
     let length_scale = spec.hybrid_length_scale()?;
@@ -454,19 +454,14 @@ pub(crate) fn build_closed_duchon_basis(
         affine_offset: None,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Duchon {
-            centers,
-            // With `input_scale: ONE` this is in the units of the data, as in the open builder.
-            length_scale: length_scale.map(crate::OriginalUnits::new),
+        spec: DuchonBasisSpec {
+            center_strategy: CenterStrategy::UserProvided(centers),
             periodic: Some(periods.to_vec()),
-            power: spec.power,
-            // A saved model takes the order of its kernel from here.
             nullspace_order,
-            identifiability_transform,
-            input_scale: crate::IsotropicScale::ONE,
+            identifiability: identifiability_transform.into(),
             aniso_log_scales: None,
             radial_reparam: None,
-            spectral_basis: None,
+            ..spec.clone()
         },
     })
 }

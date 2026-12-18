@@ -60,26 +60,19 @@ fn kernel_motion(
             let x = kernel_units(data, feature_cols, *input_scale, Some(&mut spec.length_scale))?;
             // The spec's transform is that of the smooth alone (gam#2760, #3001), so that a build
             // of the design can put it into the collection. The fitted coefficients live in the
-            // composition of both, which the metadata has. Where both are equally wide, nothing
-            // else notices the difference: a slope of −2.9e4 where +0.225 was right, and a line
-            // search that walked uphill for 50 attempts (#1379).
-            if let BasisMetadata::Matern { identifiability_transform: Some(transform), .. } =
-                &smooth.metadata
-            {
-                spec.identifiability =
-                    MaternIdentifiability::FrozenTransform { transform: transform.clone() };
+            // composition of both. Where both are equally wide, nothing else notices the
+            // difference: a slope of −2.9e4 where +0.225 was right, and a line search that walked
+            // uphill for 50 attempts (#1379).
+            if let Some(transform) = smooth.placed_chart() {
+                spec.identifiability = MaternIdentifiability::FrozenTransform { transform };
             }
             build_matern_basis_log_kappa_derivatives(x.view(), &spec, per_axis)?
         }
         SmoothBasisSpec::Duchon { feature_cols, spec, input_scale } => {
-            let BasisMetadata::Duchon {
-                centers,
-                identifiability_transform,
-                radial_reparam,
-                aniso_log_scales,
-                ..
-            } = &smooth.metadata
-            else {
+            let SmoothBasisSpec::Duchon { spec: built, .. } = &smooth.basis else {
+                return Ok(None);
+            };
+            let Some(centers) = built.center_strategy.centers() else {
                 return Ok(None);
             };
             let mut spec = spec.clone();
@@ -87,16 +80,16 @@ fn kernel_motion(
             // The radial basis is rotated as in the design (#1355), and the contrasts of the axes
             // are the centered ones it was built with.
             if spec.radial_reparam.is_none() {
-                spec.radial_reparam = radial_reparam.clone();
+                spec.radial_reparam.clone_from(&built.radial_reparam);
             }
-            if per_axis && let Some(contrasts) = aniso_log_scales {
-                spec.aniso_log_scales = Some(contrasts.clone());
+            if per_axis && built.aniso_log_scales.is_some() {
+                spec.aniso_log_scales.clone_from(&built.aniso_log_scales);
             }
             build_duchon_basis_log_kappa_derivatives(
                 x.view(),
                 &spec,
                 centers.view(),
-                identifiability_transform.as_ref(),
+                smooth.placed_chart().as_ref(),
                 per_axis,
             )?
         }

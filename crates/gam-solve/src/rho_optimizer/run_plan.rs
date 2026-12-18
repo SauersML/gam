@@ -692,6 +692,10 @@ pub(crate) fn run_outer_with_plan(
                     .with_bounds(bounds)
                     .with_gradient_tolerance(grad_tol)
                     .with_max_iterations(max_iter)
+                    .with_log_strengths(
+                        (0..seed.len()).map(|k| layout.coordinate_is_log_smoothing(k)).collect(),
+                        criterion_resolution,
+                    )
                     .with_initial_sample(seed.clone(), initial_sample);
                 // A walk that ends on its budget has to be able to say whether it
                 // crawled or thrashed (#2735).

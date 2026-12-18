@@ -12,12 +12,12 @@
 
 use crate::bms::gradient_paths::empirical_intercept;
 use crate::bms::{EmpiricalZGrid, LatentMeasureKind};
-use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{
     BernoulliMarginalSlopePredictor, PredictInput, marginal_slope_auxiliary,
 };
 use crate::latent_anchor::{AnchorGridOwned, anchor_first_derivatives, solve_anchor};
 use crate::probability::normal_cdf;
+use crate::test_support::rigid_predictor;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::InverseLink;
 use ndarray::{Array1, Array2, Axis, array};
@@ -25,23 +25,10 @@ use ndarray::{Array1, Array2, Axis, array};
 #[test]
 fn bernoulli_marginal_slope_rigid_gaussian_frailty_uses_scaled_closed_form() {
     let predictor = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![0.7],
-        beta_slope: array![-0.4],
-        beta_score_warp: None,
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
-        latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.1,
         baseline_slope: -0.2,
-        score_warp_runtime: None,
-        link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
-        prepared_law: Default::default(),
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+        ..rigid_predictor(0.7, -0.4)
     };
     let theta = predictor.theta();
     let input = PredictInput {
@@ -92,13 +79,6 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
         },
     ];
     let predictor = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![0.2],
-        beta_slope: array![0.9],
-        beta_score_warp: None,
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
         latent_measure: LatentMeasureKind::LocalEmpirical {
             feature_cols: vec![0],
             input_scales: vec![1.0],
@@ -109,15 +89,7 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
             floor: 0.25,
             train_row_mixtures: std::sync::Arc::new(Vec::new()),
         },
-        baseline_marginal: 0.0,
-        baseline_slope: 0.0,
-        score_warp_runtime: None,
-        link_deviation_runtime: None,
-        gaussian_frailty_sd: None,
-        prepared_law: Default::default(),
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+        ..rigid_predictor(0.2, 0.9)
     };
     let input = PredictInput {
         design: DesignMatrix::from(array![[1.0], [1.0]]),
@@ -153,23 +125,11 @@ fn bernoulli_marginal_slope_predictor_uses_local_empirical_latent_law() {
 #[test]
 fn bernoulli_marginal_slope_predictor_rejects_nonprobit_base_link_scale() {
     let predictor = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![0.7],
-        beta_slope: array![-0.4],
-        beta_score_warp: None,
-        beta_link_dev: None,
         base_link: InverseLink::Standard(gam_problem::types::StandardLink::Logit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
-        latent_measure: LatentMeasureKind::StandardNormal,
         baseline_marginal: 0.1,
         baseline_slope: -0.2,
-        score_warp_runtime: None,
-        link_deviation_runtime: None,
         gaussian_frailty_sd: Some(0.8),
-        prepared_law: Default::default(),
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+        ..rigid_predictor(0.7, -0.4)
     };
     let theta = predictor.theta();
     let input = PredictInput {
@@ -198,22 +158,6 @@ fn the_score_is_calibrated_on_the_span_the_fit_conditioned_it_on() {
     let z = array![0.75, 0.25, 1.25];
     let surface = x.mapv(|x: f64| (3.0 * x).cos());
     let predictor = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![q],
-        beta_slope: array![b],
-        beta_score_warp: None,
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
-        latent_measure: LatentMeasureKind::StandardNormal,
-        baseline_marginal: 0.0,
-        baseline_slope: 0.0,
-        score_warp_runtime: None,
-        link_deviation_runtime: None,
-        gaussian_frailty_sd: None,
-        prepared_law: Default::default(),
-        residual_repair: None,
-        beta_residual: None,
         // m(C) = 0.25 + 0.5·x and v(C) = 0.64.
         latent_z_conditional_calibration: Some(crate::bms::LatentZConditionalCalibration {
             mean_coeffs: vec![0.25, 0.5],
@@ -224,6 +168,7 @@ fn the_score_is_calibrated_on_the_span_the_fit_conditioned_it_on() {
             post_sd: 1.0,
             theta1_cov: Array2::zeros((3, 3)),
         }),
+        ..rigid_predictor(q, b)
     };
     let input = |span: Option<Array2<f64>>| PredictInput {
         design: DesignMatrix::from(surface.clone().insert_axis(Axis(1))),
@@ -281,23 +226,8 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
     let slopes: Vec<f64> = (0..27).map(|i| 0.5 + 0.1 * i as f64).collect();
     let z = 0.5;
     let predictor = BernoulliMarginalSlopePredictor {
-        beta_marginal: array![1.0],
-        beta_slope: array![1.0],
-        beta_score_warp: None,
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
         latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
-        baseline_marginal: 0.0,
-        baseline_slope: 0.0,
-        score_warp_runtime: None,
-        link_deviation_runtime: None,
-        gaussian_frailty_sd: None,
-        prepared_law: Default::default(),
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+        ..rigid_predictor(1.0, 1.0)
     };
     let theta = predictor.theta();
     let scale = predictor.probit_frailty_scale();
@@ -400,23 +330,8 @@ fn a_shared_law_answers_with_the_solved_root_whatever_the_other_rows() {
     };
     let law = AnchorGridOwned::from_grid(&grid);
     let predictor = || BernoulliMarginalSlopePredictor {
-        beta_marginal: array![1.0],
-        beta_slope: array![1.0],
-        beta_score_warp: None,
-        beta_link_dev: None,
-        base_link: InverseLink::Standard(gam_problem::types::StandardLink::Probit),
-        z_column: "z".to_string(),
-        latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
         latent_measure: LatentMeasureKind::GlobalEmpirical { grid: grid.clone() },
-        baseline_marginal: 0.0,
-        baseline_slope: 0.0,
-        score_warp_runtime: None,
-        link_deviation_runtime: None,
-        gaussian_frailty_sd: None,
-        prepared_law: Default::default(),
-        residual_repair: None,
-        beta_residual: None,
-        latent_z_conditional_calibration: None,
+        ..rigid_predictor(1.0, 1.0)
     };
     // At a score of zero the index is the anchor.
     let input = |points: &[(f64, f64)]| PredictInput {

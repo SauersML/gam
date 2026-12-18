@@ -24,11 +24,10 @@ fn equal_means(groups: &[Vec<f64>]) -> f64 {
     1.0 - law.cdf((between / above) / (within / below))
 }
 
-/// Five populations differ in two covariates that move a score. A transformation of the score
-/// to a normal one, given the covariates, leaves neither their means nor their variances
-/// different, with one length scale and with one for each covariate.
-#[test]
-fn aniso_demo_population_z_scores_are_equalized_for_iso_and_aniso() {
+/// Five populations differ in two covariates that move a score. `gam fit` with `options` transforms
+/// the score to a normal one, given the covariates, and then neither the means nor the variances of
+/// the populations differ. Returns the saved model.
+fn equalized(options: &[&str]) -> String {
     let mut rng = StdRng::seed_from_u64(7);
     let mut x = vec![Vec::new(); 5];
     for i in 0..1500 {
@@ -46,41 +45,50 @@ fn aniso_demo_population_z_scores_are_equalized_for_iso_and_aniso() {
     order.sort_by(|&i, &j| (x[0][i] + x[2][i]).total_cmp(&(x[0][j] + x[2][j])));
 
     let folder = tempfile::tempdir().expect("a folder");
-    let path = |name: &str| folder.path().join(name);
-    let names = ["x1", "x2", "x3", "x4", "x5"];
+    let [data, model, out] =
+        ["data.csv", "model.json", "out.csv"].map(|name| folder.path().join(name));
     let mut columns: Vec<(&str, &[f64])> = vec![("score", &score)];
+    let names = ["x1", "x2", "x3", "x4", "x5"];
     columns.extend(names.iter().zip(&x).map(|(name, values)| (*name, &values[..])));
-    write_csv(&path("data.csv"), &columns);
-    // With a fixed range there is nothing to scale, and both fits are the same model.
+    write_csv(&data, &columns);
     let smooth = "duchon(x1, x2, x3, x4, x5, centers=12, order=0, power=8, length_scale=auto)";
-    let options = ["--family", "transformation-normal", "--scale-dimensions"];
-    let [one, five] = [&options[..2], &options[..]].map(|options| {
-        let (data, model, out) = (path("data.csv"), path("model.json"), path("out.csv"));
-        cli_fit(&data, &format!("score ~ {smooth}"), options, &model);
-        // `gam predict` gives the mean of the response; the normal value of a row is its score.
-        let mut command = Command::new(gam::gam_binary!());
-        command.arg("transformation-score").arg(&model).arg(&data).arg("--out").arg(&out);
-        run_or_panic(command, "gam transformation-score");
-        let z = read_column(&out, "score");
-        let variance = squares(&z, mean(&z)) / 300.0;
-        assert!(mean(&z).abs() <= 0.15, "{options:?}: the mean is {}", mean(&z));
-        assert!((0.5..=2.0).contains(&variance), "{options:?}: the variance is {variance}");
-        let groups: Vec<Vec<f64>> =
-            order.chunks(60).map(|rows| rows.iter().map(|&i| z[i]).collect()).collect();
-        // Equal distances from the median mean equal variances (Brown and Forsythe).
-        let distances: Vec<Vec<f64>> = groups
-            .iter()
-            .map(|group| {
-                let mut sorted = group.clone();
-                sorted.sort_by(f64::total_cmp);
-                let median = 0.5 * (sorted[29] + sorted[30]);
-                group.iter().map(|v| (v - median).abs()).collect()
-            })
-            .collect();
-        let [means, variances] = [&groups, &distances].map(|groups| equal_means(groups));
-        assert!(means >= 0.05, "{options:?}: the means differ, p = {means}");
-        assert!(variances >= 0.05, "{options:?}: the variances differ, p = {variances}");
-        z
-    });
-    assert_ne!(one, five);
+    let options = [&["--family", "transformation-normal"][..], options].concat();
+    cli_fit(&data, &format!("score ~ {smooth}"), &options, &model);
+    // `gam predict` gives the mean of the response; the normal value of a row is its score.
+    let mut command = Command::new(gam::gam_binary!());
+    command.arg("transformation-score").arg(&model).arg(&data).arg("--out").arg(&out);
+    run_or_panic(command, "gam transformation-score");
+
+    let z = read_column(&out, "score");
+    let variance = squares(&z, mean(&z)) / 300.0;
+    assert!(mean(&z).abs() <= 0.15, "the mean is {}", mean(&z));
+    assert!((0.5..=2.0).contains(&variance), "the variance is {variance}");
+    let groups: Vec<Vec<f64>> =
+        order.chunks(60).map(|rows| rows.iter().map(|&i| z[i]).collect()).collect();
+    // Equal distances from the median mean equal variances (Brown and Forsythe).
+    let distances: Vec<Vec<f64>> = groups
+        .iter()
+        .map(|group| {
+            let mut sorted = group.clone();
+            sorted.sort_by(f64::total_cmp);
+            let median = 0.5 * (sorted[29] + sorted[30]);
+            group.iter().map(|v| (v - median).abs()).collect()
+        })
+        .collect();
+    let [means, variances] = [&groups, &distances].map(|groups| equal_means(groups));
+    assert!(means >= 0.05, "the means differ, p = {means}");
+    assert!(variances >= 0.05, "the variances differ, p = {variances}");
+    std::fs::read_to_string(&model).expect("a saved model")
+}
+
+#[test]
+fn a_transformed_score_has_one_law_in_every_population() {
+    equalized(&[]);
+}
+
+/// With a length scale for each covariate.
+#[test]
+fn a_transformed_score_has_one_law_in_every_population_with_scaled_axes_4567() {
+    let model = equalized(&["--scale-dimensions"]);
+    assert!(model.contains("\"aniso_log_scales\":["), "the axes have no scales of their own");
 }
