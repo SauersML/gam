@@ -157,11 +157,19 @@ pub(crate) struct PsiMotion {
     pub(crate) curvature: Array2<f64>,
 }
 
-/// The information's explicit motion along the ψ axes.
+/// Where the information's explicit motion along the ψ axes comes from.
+enum InformationMotion {
+    /// The likelihood's, whose Hessian is the information. `None` where no ψ moves it.
+    Likelihood(Option<Arc<dyn ExactNewtonJointPsiWorkspace>>),
+    /// The family's own (gam#2922).
+    Own(Arc<dyn JeffreysInformationMotion>),
+}
+
+/// The information's explicit motion along `axes` ψ axes.
 struct PsiInformation {
-    layout: SharedCustomFamilyHyperLayout,
-    workspace: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
-    /// The axes whose moved trace Hessian the workspace contracts in one pass.
+    axes: usize,
+    motion: InformationMotion,
+    /// The axes whose moved trace Hessian the likelihood's workspace contracts in one pass.
     traced: Vec<usize>,
 }
 
@@ -220,19 +228,6 @@ pub(crate) fn jeffreys_first_rotated_rows<F: CustomFamily + Sync>(
     };
     let axes = axes.ok_or_else(|| missing("first information derivatives"))?;
     Ok(jeffreys_rotated_axis_rows(&axes, basis)?)
-}
-
-/// The motion a family publishes for an information that is not the observed Hessian (gam#2922).
-/// The observed Hessian's motion would differentiate another matrix than the value prices.
-fn published<T>(motion: JeffreysInformationMotion<T>, psi: usize) -> Result<T, CustomFamilyError> {
-    motion
-        .published()
-        .map_err(|reason| CustomFamilyError::UnsupportedConfiguration {
-            reason: format!(
-                "hyper axis {psi}: the Jeffreys information is not the observed joint Hessian and \
-                 moves with this hyperparameter, but {reason}"
-            ),
-        })
 }
 
 impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
@@ -331,101 +326,50 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             }
             Direction::Psi(psi) => psi,
         };
-        let motion = self.psi()?;
-        let axes = if !self.observed() {
-            published(
-                self.family.joint_jeffreys_information_psi_directional_second_all_axes(
-                    &self.states,
-                    &self.specs,
-                    &motion.layout,
-                    psi,
-                    v,
-                )?,
-                psi,
-            )?
-        } else {
-            let workspace = motion.workspace.as_ref().ok_or_else(absent)?;
-            workspace
-                .hessian_second_directional_derivative_all_beta_axes(psi, v)?
-                .ok_or_else(absent)?
-        };
+        let axes = self.information_axes(&[psi], Some(v))?;
         Ok(self.base.rotate_axes(&axes)?)
     }
 
-    /// `∂_{ψ_i}∂_{ψ_j} I`.
-    pub(crate) fn psi_psi_information(
+    /// `∂_{ψ_i}∂_{ψ_j} I` of an information that is not the observed Hessian.
+    pub(crate) fn own_information_pair(
         &self,
         i: usize,
         j: usize,
-    ) -> Result<Array2<f64>, CustomFamilyError> {
-        let motion = self.psi()?;
-        if !self.observed() {
-            return published(
-                self.family.joint_jeffreys_information_psi_second_derivative(
-                    &self.states,
-                    &self.specs,
-                    &motion.layout,
-                    i,
-                    j,
-                )?,
-                i,
-            );
+    ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
+        match &self.psi()?.motion {
+            InformationMotion::Own(motion) => Ok(Some(motion.information(&[i, j])?)),
+            InformationMotion::Likelihood(_) => Ok(None),
         }
-        let terms = second_order_terms(&motion.layout, motion.workspace.as_ref(), i, j)?;
-        Ok(terms.map_or_else(
-            || Array2::zeros((self.total, self.total)),
-            |terms| dense_hessian(&terms.hessian_psi_psi, terms.hessian_psi_psi_operator.as_ref()),
-        ))
     }
 
-    /// `{∂_{ψ_i}∂_{ψ_j} D I[e_a]}`.
-    fn psi_psi_axes(&self, i: usize, j: usize) -> Result<Vec<Array2<f64>>, CustomFamilyError> {
-        let motion = self.psi()?;
-        if !self.observed() {
-            return published(
-                self.family.joint_jeffreys_information_psi_second_derivative_all_axes(
-                    &self.states,
-                    &self.specs,
-                    &motion.layout,
-                    i,
-                    j,
-                )?,
-                i,
-            );
-        }
-        let absent = || missing("third information derivatives");
-        let workspace = motion.workspace.as_ref().ok_or_else(absent)?;
-        workspace
-            .second_order_hessian_directional_derivative_all_beta_axes(i, j)?
-            .ok_or_else(absent)
-    }
-
-    /// `{∂_ψ D I[e_a]}`.
-    fn psi_axes(
+    /// `{∂_{ψ…} D I[e_a]}` over the coefficient axes, or `{∂_{ψ…} D² I[v, e_a]}` with `v = along`.
+    fn information_axes(
         &self,
-        motion: &PsiInformation,
-        psi: usize,
+        psis: &[usize],
+        along: Option<&Array1<f64>>,
     ) -> Result<Vec<Array2<f64>>, CustomFamilyError> {
         let total = self.total;
-        let axes = if !self.observed() {
-            published(
-                self.family.joint_jeffreys_information_psi_derivative_all_axes(
-                    &self.states,
-                    &self.specs,
-                    &motion.layout,
-                    psi,
-                )?,
-                psi,
-            )?
-        } else {
-            let absent = || missing("mixed psi-coefficient information derivatives");
-            let workspace = motion.workspace.as_ref().ok_or_else(absent)?;
-            let axes = workspace.hessian_directional_derivatives_all_beta_axes(psi, total)?;
-            axes.ok_or_else(absent)?.iter().map(dense_drift).collect()
+        let axes = match &self.psi()?.motion {
+            InformationMotion::Own(motion) => Some(motion.information_axes(psis, along)?),
+            InformationMotion::Likelihood(None) => None,
+            InformationMotion::Likelihood(Some(workspace)) => match (psis, along) {
+                (&[psi], None) => workspace
+                    .hessian_directional_derivatives_all_beta_axes(psi, total)?
+                    .map(|axes| axes.into_iter().map(DriftDerivResult::into_dense).collect()),
+                (&[psi], Some(v)) => {
+                    workspace.hessian_second_directional_derivative_all_beta_axes(psi, v)?
+                }
+                (&[i, j], None) => {
+                    workspace.second_order_hessian_directional_derivative_all_beta_axes(i, j)?
+                }
+                _ => None,
+            },
         };
+        let axes =
+            axes.ok_or_else(|| missing("mixed psi-coefficient derivatives of the information"))?;
         if axes.len() != total || axes.iter().any(|axis| axis.dim() != (total, total)) {
             return Err(CustomFamilyError::trial_point(format!(
-                "hyper axis {psi}: the information's {} coefficient-axis derivatives do not have \
+                "hyper axes {psis:?}: the information's {} coefficient-axis derivatives do not have \
                  the shape of {total} coefficients",
                 axes.len()
             )));
@@ -509,42 +453,29 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         second_order: bool,
     ) -> Result<Vec<PsiMotion>, CustomFamilyError> {
         let base = &self.base;
-        let (workspace, first) = if self.observed() {
+        let (motion, traced, first) = if self.observed() {
             let first = likelihood
                 .iter()
                 .map(|terms| dense_hessian(&terms.hessian_psi, terms.hessian_psi_operator.as_ref()))
                 .collect::<Vec<_>>();
-            (likelihood_workspace.cloned(), first)
+            let traced = match likelihood_workspace {
+                Some(workspace) => workspace.contracted_trace_hessian_psi_axes()?,
+                None => Vec::new(),
+            };
+            (InformationMotion::Likelihood(likelihood_workspace.cloned()), traced, first)
         } else {
+            let own = self.family.jeffreys_information_motion(&self.states, &self.specs, layout)?;
             let first = (0..layout.len())
-                .map(|psi| {
-                    published(
-                        self.family.joint_jeffreys_information_psi_derivative(
-                            &self.states,
-                            &self.specs,
-                            layout,
-                            psi,
-                        )?,
-                        psi,
-                    )
-                })
+                .map(|psi| own.information(&[psi]))
                 .collect::<Result<Vec<_>, _>>()?;
-            (None, first)
+            (InformationMotion::Own(own), Vec::new(), first)
         };
-        let traced = match workspace.as_ref() {
-            Some(workspace) => workspace.contracted_trace_hessian_psi_axes()?,
-            None => Vec::new(),
-        };
-        let motion = self.psi.get_or_init(|| PsiInformation {
-            layout: Arc::clone(layout),
-            workspace,
-            traced,
-        });
+        self.psi.get_or_init(|| PsiInformation { axes: layout.len(), motion, traced });
         let mut motions = Vec::with_capacity(layout.len());
         let mut kept = Vec::new();
         for (psi, information) in first.iter().enumerate() {
             let information = base.rotate(information)?;
-            let axes = self.psi_axes(motion, psi)?;
+            let axes = self.information_axes(&[psi], None)?;
             let rotated = base.rotate_axes(&axes)?;
             let score = base.explicit_score(&information, &rotated)?;
             let mut curvature = base.curvature_drift(&information, &rotated)?;
@@ -614,7 +545,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         let mixed = self.base.rotate(mixed)?;
         let mut third = vec![Array2::zeros((self.total, self.total)); self.total];
         for (j, &weight) in along.alpha.iter().enumerate().filter(|(_, weight)| **weight != 0.0) {
-            for (sum, axis) in third.iter_mut().zip(self.psi_psi_axes(i, j)?) {
+            for (sum, axis) in third.iter_mut().zip(self.information_axes(&[i, j], None)?) {
                 sum.scaled_add(weight, &axis);
             }
         }
@@ -745,10 +676,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     }
 
     fn psi_workspace(&self) -> Result<&Arc<dyn ExactNewtonJointPsiWorkspace>, String> {
-        self.psi
-            .get()
-            .and_then(|motion| motion.workspace.as_ref())
-            .ok_or_else(|| missing("psi-moved contracted trace Hessian").to_string())
+        match self.psi.get().map(|psi| &psi.motion) {
+            Some(InformationMotion::Likelihood(Some(workspace))) => Ok(workspace),
+            _ => Err(missing("psi-moved contracted trace Hessian").to_string()),
+        }
     }
 
     /// `D C[d]` before the strength.
@@ -793,9 +724,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
 
     /// Whether the completion's `∂²/∂ψ∂ψ` and `∂_ψ D_β` exist for every ψ axis.
     pub(crate) fn completion_psi_curvature_is_served(&self) -> bool {
-        self.psi.get().is_some_and(|motion| {
-            (0..motion.layout.len()).all(|psi| motion.traced.contains(&psi))
-        })
+        self.psi.get().is_some_and(|along| (0..along.axes).all(|psi| along.traced.contains(&psi)))
     }
 }
 

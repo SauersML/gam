@@ -204,7 +204,9 @@ pub(super) struct LatentChartMotion<F> {
     pub(super) axes: Vec<(Arc<SurvivalBaselineOffsetGeometry>, usize)>,
 }
 
-impl<F: LatentRowFamily> gam_problem::ExactNewtonJointPsiWorkspace for LatentChartMotion<F> {
+impl<F: LatentRowFamily + Send> gam_problem::ExactNewtonJointPsiWorkspace
+    for LatentChartMotion<F>
+{
     fn first_order_terms(
         &self,
         psi: usize,
