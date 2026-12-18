@@ -236,14 +236,29 @@ pub struct LikelihoodQuadratic {
 /// multinomial separation certificate. The information on them counts observations, so the unit of
 /// a covariate decides nothing. The numerical rank of the penalized Hessian does not serve: its
 /// zero scales with the largest penalized eigenvalue.
+///
+/// `binding` are the rows of the constraints that hold the mode. Across them the multipliers bound
+/// the posterior, so only the directions they leave free are asked. A constraint the mode does not
+/// touch bounds nothing: the likelihood ray leads away from it.
 fn improper_penalty_null_posterior<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
     precision: &Array2<f64>,
+    binding: Option<&Array2<f64>>,
 ) -> Result<Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>, CustomFamilyError> {
-    let Some(unreached) = build_joint_jeffreys_subspace(family, specs)? else {
+    let Some(mut unreached) = build_joint_jeffreys_subspace(family, specs)? else {
         return Ok(None);
     };
+    if let Some(rows) = binding.filter(|rows| rows.nrows() > 0) {
+        unreached = gam_solve::active_set::free_part_of_span(rows, &unreached).ok_or_else(|| {
+            CustomFamilyError::trial_point(
+                "the unpenalized directions that the binding constraints leave free could not be computed",
+            )
+        })?;
+        if unreached.ncols() == 0 {
+            return Ok(None);
+        }
+    }
     let plan = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::diagnose(
         precision.view(),
         unreached.view(),
@@ -359,14 +374,28 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         criterion_gram,
     };
 
-    let constraints = joint_constraint_set(family, states, specs)?;
+    let constraints = joint_constraint_set(family, states, specs)?
+        .map(|constraints| constraints.to_dense())
+        .transpose()?;
     let mut improper_posterior = None;
+    if !family.joint_jeffreys_term_required() {
+        let binding = constraints
+            .as_ref()
+            .map(|constraints| {
+                gam_solve::active_set::binding_constraint_rows(&mode, &inner.gradient, constraints)
+                    .ok_or_else(|| {
+                        CustomFamilyError::trial_point(
+                            "the binding constraints of the fitted mode could not be computed",
+                        )
+                    })
+            })
+            .transpose()?;
+        improper_posterior =
+            improper_penalty_null_posterior(family, specs, &precision, binding.as_ref())?;
+    }
     let mut curvature_beside_penalties = certified.jeffreys.clone();
     let (covariance, constrained_posterior, reported_beta) = match constraints {
         None => {
-            if !family.joint_jeffreys_term_required() {
-                improper_posterior = improper_penalty_null_posterior(family, specs, &precision)?;
-            }
             let covariance = options
                 .compute_covariance
                 .then(|| {
@@ -385,7 +414,6 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             (covariance, None, None)
         }
         Some(constraints) => {
-            let constraints = constraints.to_dense()?;
             // A constrained mode is only bound to have positive curvature on the face of its binding
             // rows: across them the multipliers hold it. There a negative curvature is left out,
             // which leaves the law of the multipliers, and the posterior is cut off at the
@@ -1198,11 +1226,12 @@ mod required_covariance_tests {
 
     /// #3164: an unpenalized direction the likelihood carries no information along is an improper
     /// posterior, recorded as arming evidence. The same direction with information, in whatever
-    /// unit, and one that the penalty reaches are not.
+    /// unit, and one that the penalty reaches are not. A binding constraint closes the direction it
+    /// holds and no other.
     #[test]
     fn improper_penalty_null_posterior_reads_information_on_the_penalty_null_space_3164() {
         // One row for each coefficient, the last in a unit of its own.
-        let evidence = |ridge: f64, information: f64, unit: f64| {
+        let evidence_at = |ridge: f64, information: f64, unit: f64, held: Option<usize>| {
             let design = Array2::from_diag(&array![1.0, 1.0, unit]);
             let penalty = Array2::from_diag(&array![1.0, 2.0, ridge]);
             let mut precision = array![[4.0, 0.2, 0.0], [0.2, 9.0, 0.0], [0.0, 0.0, 0.0]];
@@ -1214,9 +1243,18 @@ mod required_covariance_tests {
                 initial_log_lambdas: array![0.0],
                 ..spec_from_dense("block", design)
             };
-            improper_penalty_null_posterior(&LowerBounded(0), &[spec], &precision)
-                .expect("diagnosis")
+            let binding = held.map(|held| {
+                Array2::from_shape_fn((1, 3), |(_, column)| f64::from(u8::from(column == held)))
+            });
+            improper_penalty_null_posterior(
+                &LowerBounded(0),
+                &[spec],
+                &precision,
+                binding.as_ref(),
+            )
+            .expect("diagnosis")
         };
+        let evidence = |ridge, information, unit| evidence_at(ridge, information, unit, None);
         match evidence(0.0, 0.0, 1.0) {
             Some(gam_problem::jeffreys_arming::JeffreysArmingEvidence::ImproperPenaltyNullPosterior {
                 unreached_dim,
@@ -1234,6 +1272,10 @@ mod required_covariance_tests {
         }
         let closed = evidence(1.0, 0.0, 1.0);
         assert!(closed.is_none(), "the penalty closes a direction it reaches; got {closed:?}");
+        let held = evidence_at(0.0, 0.0, 1.0, Some(2));
+        assert!(held.is_none(), "a binding constraint closes its direction; got {held:?}");
+        let beside = evidence_at(0.0, 0.0, 1.0, Some(0));
+        assert!(beside.is_some(), "a constraint elsewhere leaves the direction open");
     }
 
     /// The rounding of a large likelihood curvature does not pass for information along a direction
