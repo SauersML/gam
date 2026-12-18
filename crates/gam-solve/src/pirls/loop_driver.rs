@@ -56,9 +56,7 @@ use std::sync::Arc;
 /// the converged η.
 ///
 /// The refresh asks what the inner solve asked when it accepted β̂, so it uses the same residual
-/// ([`WorkingState::relative_gradient_norm`]) and the same tolerance (`final_kkt_tolerance`),
-/// widened to `10·tol` exactly where the solve was accepted under that band
-/// ([`WorkingState::near_stationary_kkt`]).
+/// ([`WorkingState::relative_gradient_norm`]) and the same tolerance (`final_kkt_tolerance`).
 ///
 /// The band is never below the residual β̂ already carries: the refreshed gradient differs from it
 /// by the scale's term only. `resolution` is added to that floor, the rounding `γ_n` of the re-read
@@ -72,18 +70,13 @@ fn converged_eta_refresh_band(
     let tolerance = summary
         .final_kkt_tolerance
         .unwrap_or(options.convergence_tolerance);
-    let accepted = if matches!(summary.status, PirlsStatus::StalledAtValidMinimum) {
-        tolerance * 10.0
-    } else {
-        tolerance
-    };
     let carried = summary
         .state
         .relative_gradient_norm(summary.lastgradient_norm);
     if carried.is_finite() {
-        accepted.max(carried + resolution)
+        tolerance.max(carried + resolution)
     } else {
-        accepted
+        tolerance
     }
 }
 
@@ -309,10 +302,7 @@ fn settle_scale(
             refused(next, format!("the mean solve there ended with '{ended}'"))
         };
         *summary = solved.map_err(|error| unsolved(&error.to_string()))?;
-        if !matches!(
-            summary.status,
-            PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum
-        ) {
+        if !summary.status.is_converged() {
             return Err(unsolved(summary.status.label()));
         }
         held = next;
@@ -918,11 +908,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         )?,
         None => calculate_edf(&penalized_hessian_transformed, &penalty_active)?,
     };
-
-    // An exhausted iteration budget stays an exhausted budget: the loop's own
-    // soft acceptance (`pirls_soft_acceptance`) has already decided whether this
-    // state is a near-stationary plateau, and nothing here relabels its status
-    // (SPEC rule 21, #2902).
 
     // Store a lazy ReparamOperator instead of materializing X·Qs.
     // Consumers that truly need dense access can call .to_dense() on demand.
