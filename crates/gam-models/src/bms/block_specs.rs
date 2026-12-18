@@ -2938,7 +2938,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 Vec<Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>>,
                 String,
             > {
-                let marginal_psi_derivs = if marginal_has_spatial {
+                let marginal_psi_derivs = if !marginal_terms.is_empty() {
                     build_block_spatial_psi_derivatives(data_view, &specs[0], &designs[0])?
                         .ok_or_else(|| {
                             "bernoulli marginal-slope: marginal block has spatial terms \
@@ -2948,7 +2948,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 } else {
                     Vec::new()
                 };
-                let slope_psi_derivs = if slope_has_spatial {
+                let slope_psi_derivs = if !slope_terms.is_empty() {
                     let built = if let Some(reparam) = slope_reduced_reparam.as_ref() {
                         let transform =
                             CoefficientSpatialPsiBlockTransform::new(&reparam.transform)?;
