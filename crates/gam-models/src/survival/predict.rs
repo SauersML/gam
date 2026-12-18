@@ -54,6 +54,7 @@ pub use fitted_rows::{
     EntryExitBlock, FittedSurvivalBlocks, FittedSurvivalRows, IntervalRightEnds, LatentWindowRows,
     LocationScaleRows, LogHazardRows, MarginalSlopeRows, fitted_survival_rows,
 };
+pub(crate) use fitted_rows::ScoreRows;
 pub use latent_window::{
     LatentWindowBand, LatentWindowPosterior, LatentWindowSurvivalResult,
     predict_latent_window_posterior, predict_latent_window_survival,

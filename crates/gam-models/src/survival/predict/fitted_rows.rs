@@ -8,6 +8,7 @@ use ndarray::ArrayView1;
 use super::latent_window::LatentWindows;
 use super::*;
 use crate::survival::base::ENTRY_AT_ORIGIN_THRESHOLD;
+use crate::survival::marginal_slope::JointLatentLawRuntime;
 
 /// An affine block at each row's entry and exit, and its time derivative at the exit.
 pub struct EntryExitBlock {
@@ -79,16 +80,23 @@ pub struct LocationScaleRows {
 
 pub struct MarginalSlopeRows {
     /// The coefficients of a time wiggle have zero columns: the row program evaluates it.
-    pub time: EntryExitBlock,
-    pub marginal: DesignMatrix,
-    pub marginal_offset: Array1<f64>,
-    pub slope: DesignMatrix,
+    pub(crate) time: EntryExitBlock,
+    pub(crate) marginal: DesignMatrix,
+    pub(crate) marginal_offset: Array1<f64>,
+    /// The design and the offset of each score's slope.
+    pub(crate) slopes: Vec<(DesignMatrix, Array1<f64>)>,
     /// The slope's entry and exit-rate designs, where it varies along follow-up (gam#2765).
-    pub slope_follow_up: Option<(DesignMatrix, DesignMatrix)>,
-    pub slope_offset: Array1<f64>,
-    pub score: Array1<f64>,
-    /// The covariates a local latent law mixes over (gam#2929).
-    pub local_law_conditioning: Option<Array2<f64>>,
+    pub(crate) slope_follow_up: Option<(DesignMatrix, DesignMatrix)>,
+    pub(crate) scores: ScoreRows,
+}
+
+/// What a marginal-slope likelihood reads of the scores.
+pub(crate) enum ScoreRows {
+    /// One score as the table has it, and the covariates a local latent law mixes over.
+    One { score: Array1<f64>, local_law_conditioning: Option<Array2<f64>> },
+    /// Several scores on the axes of the fit, one column each, and their joint law at these rows
+    /// (gam#2929).
+    Joint { scores: Array2<f64>, law: Box<JointLatentLawRuntime> },
 }
 
 pub struct LatentWindowRows {

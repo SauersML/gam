@@ -203,8 +203,7 @@ fn saved_event_codes(
 ///   the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
-///   event type. So do a location-scale, a latent and a marginal-slope fit on their own. A
-///   marginal slope with several scores draws the Laplace posterior.
+///   event type. So do a location-scale, a latent and a marginal-slope fit on their own.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
 /// * Transformation-normal models run it on theirs, inside the cone where the transformation
@@ -602,11 +601,8 @@ fn sample_latent_survival(
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
 
-/// Draws of a marginal-slope survival model from its own likelihood.
-///
-/// Two kinds of fit stay with the approximation. One armed its Jeffreys prior, a term the density
-/// does not have. The other is anchored on the joint law of several scores, and its rows are not
-/// rebuilt from a saved model (#2929).
+/// Draws of a marginal-slope survival model from its own likelihood. A fit that armed its Jeffreys
+/// prior stays with the approximation, since the density has no such term.
 fn sample_survival_marginal_slope(
     model: &SavedModel,
     data: ArrayView2<'_, f64>,
@@ -616,9 +612,7 @@ fn sample_survival_marginal_slope(
 ) -> Result<PosteriorSamples, String> {
     const CONTEXT: &str = "survival marginal-slope posterior";
     let fit = fit_result_from_saved_model_for_prediction(model)?;
-    if fit.artifacts.jeffreys_arming_evidence.is_some()
-        || model.survival_marginal_slope_joint_latent_law.is_some()
-    {
+    if fit.artifacts.jeffreys_arming_evidence.is_some() {
         return sample_approximation(model, cfg, CONTEXT);
     }
     saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;

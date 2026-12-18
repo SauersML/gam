@@ -332,12 +332,14 @@ impl MarginalSlopeModel {
         entry: &Array1<f64>,
         exit: &Array1<f64>,
     ) -> Result<MarginalSlopeRows, SurvivalPredictError> {
-        let Anchor::OneScore(one) = &self.anchor else {
-            return Err(SurvivalPredictError::UnsupportedConfiguration {
-                reason: "the likelihood rows of a marginal-slope model anchored on the joint \
-                         latent law of several scores are not rebuilt from a saved model (gam#2929)"
-                    .to_string(),
-            });
+        let scores = match &self.anchor {
+            Anchor::OneScore(one) => ScoreRows::One {
+                score: one.score.clone(),
+                local_law_conditioning: one.conditioning.clone(),
+            },
+            Anchor::Joint { scores, law, .. } => {
+                ScoreRows::Joint { scores: scores.clone(), law: law.clone() }
+            }
         };
         let mut time = self.transform.window(entry, exit)?;
         if let Some(wiggle) = &self.time_wiggle {
@@ -345,23 +347,23 @@ impl MarginalSlopeModel {
                 DesignMatrix::from(Array2::<f64>::zeros((exit.len(), wiggle.block.len())));
             time.append(zeros.clone(), zeros.clone(), zeros)?;
         }
-        let slope = &self.slopes[0];
-        let (slope_design, slope_follow_up) = match &slope.margin {
-            None => (slope.design.clone(), None),
+        let mut slopes: Vec<_> =
+            self.slopes.iter().map(|slope| (slope.design.clone(), slope.offset.clone())).collect();
+        let slope_follow_up = match &self.slopes[0].margin {
+            None => None,
             Some(margin) => {
-                let replay = replay_slope_follow_up_designs(entry, exit, margin, &slope.design)?;
-                (replay.exit, Some((replay.entry, replay.derivative_exit)))
+                let replay = replay_slope_follow_up_designs(entry, exit, margin, &slopes[0].0)?;
+                slopes[0].0 = replay.exit;
+                Some((replay.entry, replay.derivative_exit))
             }
         };
         Ok(MarginalSlopeRows {
             time,
             marginal: self.marginal.design.clone(),
             marginal_offset: self.marginal.offset.clone(),
-            slope: slope_design,
+            slopes,
             slope_follow_up,
-            slope_offset: slope.offset.clone(),
-            score: one.score.clone(),
-            local_law_conditioning: one.conditioning.clone(),
+            scores,
         })
     }
 
