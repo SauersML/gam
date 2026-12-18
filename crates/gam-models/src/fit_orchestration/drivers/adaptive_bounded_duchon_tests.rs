@@ -1038,34 +1038,30 @@ mod adaptive_bounded_duchon_tests {
         // The shrinkage prior is carried as a REML-weighted latent penalty
         // block, so it adds nothing to the per-coefficient prior terms.
         let theta = 0.7;
-        let shrinkage = bounded_prior_terms(theta, &BoundedCoefficientPriorSpec::Shrinkage)
+        let shrinkage = bounded_log_prior(theta, &BoundedCoefficientPriorSpec::Shrinkage)
             .expect("shrinkage prior geometry");
-        assert_eq!(shrinkage, (0.0, 0.0, 0.0, 0.0, 0.0));
+        assert_eq!(shrinkage, [0.0; 6]);
 
-        let beta11 =
-            bounded_prior_terms(theta, &BoundedCoefficientPriorSpec::Beta { a: 1.0, b: 1.0 })
+        let [value, slope, curvature, ..] =
+            bounded_log_prior(theta, &BoundedCoefficientPriorSpec::Beta { a: 1.0, b: 1.0 })
                 .expect("Beta(1,1) prior geometry");
-        assert!(beta11.0.is_finite());
-        assert!(beta11.0 < 0.0);
-        assert!(beta11.1.abs() > 1e-6);
-        assert!(beta11.2 > 0.0);
-        assert!(beta11.3.is_finite());
+        assert!(value < 0.0 && slope.abs() > 1e-6 && curvature < 0.0);
     }
 
     #[test]
     fn bounded_prior_tail_value_and_derivatives_share_the_logit_surface() {
         let theta = 40.0;
-        let terms =
-            bounded_prior_terms(theta, &BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 3.0 })
+        let [value, _, curvature, third, ..] =
+            bounded_log_prior(theta, &BoundedCoefficientPriorSpec::Beta { a: 2.0, b: 3.0 })
                 .expect("tail prior geometry");
         let jet = logit_inverse_link_jet5(theta);
         let expected_value = -2.0 * gam_math::special::softplus(-theta)
             - 3.0 * gam_math::special::softplus(theta);
-        assert_eq!(terms.0, expected_value);
-        assert_eq!(terms.2, 5.0 * jet.d1);
-        assert_eq!(terms.3, 5.0 * jet.d2);
-        assert!(terms.2 > 0.0, "the representable tail curvature was lost");
-        assert!(terms.3 < 0.0, "right-tail curvature must be decreasing");
+        assert_eq!(value, expected_value);
+        assert_eq!(curvature, -5.0 * jet.d1);
+        assert_eq!(third, -5.0 * jet.d2);
+        assert!(curvature < 0.0, "the representable tail curvature was lost");
+        assert!(third > 0.0, "right-tail curvature must be decreasing");
     }
 
     /// A bounded slope beside a smooth, with the response and the slope's bounds in two units. The
@@ -1574,9 +1570,7 @@ mod adaptive_bounded_duchon_tests {
                 family.jeffreys_third_information_derivative().is_some(),
                 "case {case}: a closed-form W''' must declare the third information derivative"
             );
-            let axes = family
-                .joint_hessian_third_directional_all_axes(&beta, &u, &v)
-                .expect("analytic third derivative");
+            let axes = family.point(&beta).expect("the rows").hessian_along_axes(&u, &v);
             assert_eq!(axes.len(), beta.len(), "case {case}: one matrix per axis");
             let second_at = |axis: usize, t: f64| {
                 let mut moved = beta.clone();
@@ -1676,7 +1670,7 @@ mod adaptive_bounded_duchon_tests {
         // Reconstruct the latent geometry the sampler used so we can check the
         // moments on the scale where the draw is exactly Gaussian.
         let theta_mode0 = bounded_user_to_latent(beta_user[0], min, max);
-        let (_, _, j0) = bounded_latent_to_user(theta_mode0, min, max);
+        let [_, j0, ..] = bounded_map(theta_mode0, min, max);
         let h_latent = array![
             [user_hessian[[0, 0]] * j0 * j0, user_hessian[[0, 1]] * j0],
             [user_hessian[[1, 0]] * j0, user_hessian[[1, 1]]]
@@ -1757,7 +1751,7 @@ mod adaptive_bounded_duchon_tests {
 
         // Reconstruct the unscaled latent covariance the sampler builds internally.
         let theta_mode0 = bounded_user_to_latent(beta_user[0], min, max);
-        let (_, _, j0) = bounded_latent_to_user(theta_mode0, min, max);
+        let [_, j0, ..] = bounded_map(theta_mode0, min, max);
         let h_latent = array![
             [user_hessian[[0, 0]] * j0 * j0, user_hessian[[0, 1]] * j0],
             [user_hessian[[1, 0]] * j0, user_hessian[[1, 1]]]
