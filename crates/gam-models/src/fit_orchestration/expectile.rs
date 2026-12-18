@@ -772,7 +772,7 @@ pub(super) fn fit_expectile_location_scale(
     let y = request.spec.y.clone();
     let prior_weights = request.spec.weights.clone();
     let mean_offset = request.spec.mean_offset.clone();
-    let log_sigma_offset = request.spec.log_sigma_offset.clone();
+    let log_sigma_offset = request.spec.noise_offset.clone();
     let location_scale = fit_gaussian_location_scale_model(request)
         .map_err(|failure| WorkflowError::from(failure.ending_the_fit()))?;
 

@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::custom_family::PenaltyMatrix;
 use crate::test_support::design_derivative;
 use gam_solve::estimate::reml::jeffreys_subspace::{JeffreysHphiDriftBase, JointJeffreysPlan};
 use gam_terms::basis::initializewiggle_knots_from_seed;
@@ -45,19 +46,13 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
     let built_wide = family_on(&full_log_sigma_dense);
     let built_on_specs = family_on(&reduced_log_sigma_dense);
     let spec = |name: &str, x: &Array2<f64>, output: usize| {
-        build_location_scale_block(
-            name,
-            dense(x),
-            Array1::zeros(n),
-            Vec::new(),
-            Vec::new(),
-            Array1::zeros(0),
-            None,
-            output,
-            LOCATION_SCALE_N_OUTPUTS,
-            "#3015 contract pin",
-        )
-        .expect("block spec")
+        let block = ParameterBlockSpec {
+            name: name.to_string(),
+            design: dense(x),
+            offset: Array1::zeros(n),
+            ..ParameterBlockSpec::defaults()
+        };
+        driving_output(block, output).expect("block spec")
     };
     let specs = vec![
         spec("threshold", &threshold_dense, 0),
@@ -1354,6 +1349,16 @@ pub(crate) fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
     gate.finish();
 }
 
+/// A link wiggle of degree 2 with curvature penalty on clamped knots over `seed`.
+fn clamped_wiggle(seed: ArrayView1<'_, f64>) -> SelectedWiggleBasis {
+    let (block, knots) =
+        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(seed, 2, 4, 2, false)
+            .expect("wiggle block");
+    let penalties = crate::wiggle::canonical_wiggle_function_penalties(&knots, 2, &[2], false)
+        .expect("wiggle penalties");
+    SelectedWiggleBasis { knots, degree: 2, block, penalty_metadata: penalties.metadata }
+}
+
 #[test]
 pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_finitely() {
     let n = 30usize;
@@ -1366,24 +1371,19 @@ pub(crate) fn binomial_location_scalewiggle_termswith_matern_spatial_blocks_fit_
     let y = Array1::from_iter((0..n).map(|i| if i % 4 == 0 || i % 9 == 0 { 1.0 } else { 0.0 }));
     let weights = Array1::from_elem(n, 1.0);
     let q_seed = Array1::linspace(-1.5, 1.5, n);
-    let (wiggle_block, knots) =
-        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(q_seed.view(), 2, 4, 2, false)
-            .expect("wiggle block");
-    let spec = BinomialLocationScaleWiggleTermSpec {
+    let spec = LocationScaleTermSpec {
         y,
         weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.45),
-        log_sigmaspec: single_linear_term_collection("t", 0),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
-        wiggle_knots: knots,
-        wiggle_degree: 2,
-        wiggle_block,
+        meanspec: simple_matern_term_collection(&[0, 1], 0.45),
+        noisespec: single_linear_term_collection("t", 0),
+        mean_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
     };
-    let fit = fit_binomial_location_scalewiggle_terms(
+    let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
         data.view(),
         spec,
+        InverseLink::Standard(StandardLink::Probit),
+        clamped_wiggle(q_seed.view()),
         &spatial_fit_smoke_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
     )
@@ -1424,33 +1424,23 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
     let q_seed = Array1::linspace(-1.5, 1.5, n);
 
     let fit_at = |inner_max_cycles: usize| -> f64 {
-        let (wiggle_block, knots) = BinomialLocationScaleWiggleFamily::buildwiggle_block_input(
-            q_seed.view(),
-            2,
-            4,
-            2,
-            false,
-        )
-        .expect("wiggle block");
-        let spec = BinomialLocationScaleWiggleTermSpec {
+        let spec = LocationScaleTermSpec {
             y: y.clone(),
             weights: weights.clone(),
-            link_kind: InverseLink::Standard(StandardLink::Probit),
-            thresholdspec: simple_matern_term_collection(&[0, 1], 0.45),
-            log_sigmaspec: single_linear_term_collection("t", 0),
-            threshold_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
-            wiggle_knots: knots,
-            wiggle_degree: 2,
-            wiggle_block,
+            meanspec: simple_matern_term_collection(&[0, 1], 0.45),
+            noisespec: single_linear_term_collection("t", 0),
+            mean_offset: Array1::zeros(n),
+            noise_offset: Array1::zeros(n),
         };
         let options = BlockwiseFitOptions {
             inner_max_cycles,
             ..spatial_fit_smoke_options()
         };
-        let fit = fit_binomial_location_scalewiggle_terms(
+        let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
             data.view(),
             spec,
+            InverseLink::Standard(StandardLink::Probit),
+            clamped_wiggle(q_seed.view()),
             &options,
             &SpatialLengthScaleOptimizationOptions::default(),
         )

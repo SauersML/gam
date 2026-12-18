@@ -15,7 +15,7 @@ use crate::gamlss::{
 };
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
-    SavedResidualCascade, SavedSurvivalLocationScaleStructure,
+    SavedLinkWiggleRuntime, SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
     SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalLikelihoodMode,
@@ -641,7 +641,7 @@ fn location_scale_payload(
     likelihood: LikelihoodSpec,
     base_link: Option<InverseLink>,
     result: BlockwiseTermFitResult,
-    wiggle: (Option<Array1<f64>>, Option<usize>),
+    wiggle: Option<SavedLinkWiggleRuntime>,
 ) -> Result<FittedModelPayload, String> {
     result
         .fit
@@ -657,9 +657,10 @@ fn location_scale_payload(
     payload.formula_noise = Some(noise_formula);
     payload.resolved_termspec = Some(mean);
     payload.resolved_termspec_noise = Some(noise);
-    if let (Some(knots), Some(degree)) = wiggle {
-        payload.linkwiggle_knots = Some(knots.to_vec());
-        payload.linkwiggle_degree = Some(degree);
+    // Its coefficients are the fit's third block.
+    if let Some(wiggle) = wiggle {
+        payload.linkwiggle_knots = Some(wiggle.knots);
+        payload.linkwiggle_degree = Some(wiggle.degree);
     }
     Ok(payload)
 }
@@ -682,7 +683,7 @@ pub fn payload_for_gaussian_location_scale(
         LikelihoodSpec::gaussian_identity(),
         None,
         result.fit,
-        (result.wiggle_knots, result.wiggle_degree),
+        result.wiggle,
     )?;
     payload.gaussian_response_scale = Some(result.response_scale);
     payload.gaussian_sigma_floor = Some(result.sigma_floor);
@@ -729,7 +730,7 @@ pub(crate) fn payload_for_binomial_location_scale(
         likelihood,
         Some(link),
         result.fit,
-        (result.wiggle_knots, result.wiggle_degree),
+        result.wiggle,
     )
 }
 
@@ -750,7 +751,7 @@ pub(crate) fn payload_for_dispersion_location_scale(
         kind.likelihood_spec(),
         Some(kind.base_link()),
         result.fit,
-        (None, None),
+        None,
     )
 }
 

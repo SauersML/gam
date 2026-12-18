@@ -76,7 +76,7 @@ impl RequestFacts {
                 });
             }
             FitRequest::BinomialLocationScale(request) => {
-                facts.link = Some(request.spec.link_kind.clone());
+                facts.link = Some(request.link_kind.clone());
             }
             FitRequest::BernoulliMarginalSlope(request) => {
                 facts.link = Some(request.spec.base_link.clone());
