@@ -101,8 +101,7 @@ impl SurvivalMarginalSlopeFamily {
         if self.per_z_slope_active() {
             return self.offset_channel_geometry_per_z(block_states);
         }
-        let flex_active = self.effective_flex_active(block_states)?;
-        let primary = flex_active.then(|| flex_primary_slices(self));
+        let flex = self.flex_rows_at(block_states)?;
         let rows = (0..self.n)
             .into_par_iter()
             .map(
@@ -111,9 +110,9 @@ impl SurvivalMarginalSlopeFamily {
                         return Ok((row, 0.0, 0.0, 0.0, [[0.0; 3]; 3]));
                     }
                     let q_geom = self.row_dynamic_q_values(row, block_states)?;
-                    let (gradient, hessian) = if let Some(primary) = primary.as_ref() {
+                    let (gradient, hessian) = if let Some(flex) = &flex {
                         let q = [q_geom.q0, q_geom.q1, q_geom.qd1];
-                        let row = self.flex_row(row, block_states, primary, q)?;
+                        let row = flex.at(row, q, block_states[2].eta[row])?;
                         (row.gradient(), row.hessian())
                     } else {
                         let (_, gradient, hessian) =
