@@ -410,7 +410,7 @@ impl ConformalGlmFamily {
     /// [s_lo, s_hi]` that also holds in floating point: the computed ends are
     /// widened by a rounding bound on `exp`, the products and the sums, so a
     /// count sitting exactly on an end (the count `0` at the score of `0`)
-    /// is never rounded out of it.
+    /// is never rounded out of it. No response is negative.
     fn response_enclosure(self, eta_lo: f64, eta_hi: f64, s_lo: f64, s_hi: f64) -> (f64, f64) {
         let pad = |eta: f64, s: f64| {
             let mu = eta.exp();
@@ -422,7 +422,7 @@ impl ConformalGlmFamily {
             16.0 * f64::EPSILON * scale * (1.0 + eta.abs())
         };
         (
-            self.response_of_score(eta_lo, s_lo) - pad(eta_lo, s_lo),
+            (self.response_of_score(eta_lo, s_lo) - pad(eta_lo, s_lo)).max(0.0),
             self.response_of_score(eta_hi, s_hi) + pad(eta_hi, s_hi),
         )
     }
@@ -566,7 +566,9 @@ fn merged_runs(mut runs: Vec<ConformalInterval>) -> Vec<ConformalInterval> {
     let mut merged = Vec::<ConformalInterval>::new();
     for run in runs {
         match merged.last_mut() {
-            Some(last) if run.lo <= last.hi + 1.0 => last.hi = last.hi.max(run.hi),
+            Some(last) if run.lo <= last.hi + 1.0 => {
+                *last = ConformalInterval::closed(last.lo, last.hi.max(run.hi));
+            }
             _ => merged.push(run),
         }
     }
@@ -1886,7 +1888,9 @@ impl GlmFullConformalSubstrate {
             };
             let e = node.error + 2.0 * half * node.lever_star;
             if !node.certifies(e) {
-                if splittable {
+                // Narrower pieces shrink only the width term; a solve whose
+                // own error does not certify gains nothing from a split.
+                if splittable && node.certifies(node.error) {
                     stack.push((m, b, node.beta.clone()));
                     stack.push((a, m, node.beta));
                 } else {
@@ -1918,8 +1922,10 @@ impl GlmFullConformalSubstrate {
                     true
                 }
             };
-            let z_lo = (node.eta_star - node.lever_star * e).exp() * (1.0 + a);
-            let z_hi = (node.eta_star + node.lever_star * e).exp() * (1.0 + b);
+            let slack = node.lever_star * e;
+            let (z_lo, z_hi) =
+                self.family
+                    .response_enclosure(node.eta_star - slack, node.eta_star + slack, a, b);
             leaves.push(Leaf {
                 included,
                 s_lo: a,
@@ -1971,10 +1977,10 @@ impl GlmFullConformalSubstrate {
                 return None;
             }
             let slack = node.lever_star * node.error;
-            Some((
-                (node.eta_star - slack).exp() * (1.0 + s),
-                (node.eta_star + slack).exp() * (1.0 + s),
-            ))
+            Some(
+                self.family
+                    .response_enclosure(node.eta_star - slack, node.eta_star + slack, s, s),
+            )
         };
         let mut pieces = Vec::<ConformalInterval>::new();
         for run in runs {
@@ -1989,13 +1995,15 @@ impl GlmFullConformalSubstrate {
                     piece.hi = piece.hi.min(hi);
                 }
             }
-            pieces.push(piece);
+            pieces.push(ConformalInterval::closed(piece.lo, piece.hi));
         }
         pieces.sort_by(|p, q| p.lo.total_cmp(&q.lo));
         let mut merged = Vec::<ConformalInterval>::new();
         for piece in pieces {
             match merged.last_mut() {
-                Some(last) if piece.lo <= last.hi => last.hi = last.hi.max(piece.hi),
+                Some(last) if piece.lo <= last.hi => {
+                    *last = ConformalInterval::closed(last.lo, last.hi.max(piece.hi));
+                }
                 _ => merged.push(piece),
             }
         }
