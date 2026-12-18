@@ -14,7 +14,7 @@ use ndarray::{Array1, Array2, Axis};
 /// What the Jeffreys information of `family` forms along every coefficient in one walk over its
 /// rows, against its derivatives along one direction at a time.
 pub(crate) fn assert_jeffreys_walks(
-    family: &(impl CustomFamily + Sync),
+    family: &(impl CustomFamily + Clone + Send + Sync + 'static),
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     u: &Array1<f64>,

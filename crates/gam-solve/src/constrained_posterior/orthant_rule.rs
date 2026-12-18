@@ -36,7 +36,7 @@ use gam_math::probability::{
 use gam_math::special::HALF_LN_TWO_PI;
 use gam_problem::LinearInequalityConstraints;
 use ndarray::linalg::general_mat_mul;
-use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, Axis, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut2, Axis, Zip, s};
 use rayon::prelude::*;
 
 /// Nodes per block: the unit the dense passes run over. A pass over a replicate
@@ -189,6 +189,100 @@ pub(super) fn truncated_moments(
     Ok((certified.mean, certified.covariance))
 }
 
+/// Walls that may hold the moments of a face, and the constraint rows they are made of: the slopes
+/// `walls.a` are `rows·lift`.
+pub(super) struct CandidateWalls<'a> {
+    pub(super) walls: LinearInequalityConstraints,
+    pub(super) rows: Array2<f64>,
+    pub(super) lift: &'a Array2<f64>,
+}
+
+/// Candidate walls at unit spread, put together by what they read.
+///
+/// A wall reads every coordinate of the face. The row it is made of may read few coefficients, 13
+/// of 156 in a transformation-normal monotonicity system, and then a node is lifted to the
+/// coefficients once and each wall is asked there.
+struct StandardizedWalls<'a> {
+    candidates: &'a CandidateWalls<'a>,
+    /// Takes a node to what the groups read, where that is not the node itself.
+    lift: Option<&'a Array2<f64>>,
+    groups: Vec<WallGroup>,
+}
+
+/// Walls that read the same entries.
+struct WallGroup {
+    /// The places among the candidates.
+    places: Vec<usize>,
+    support: Vec<usize>,
+    reads: Array2<f64>,
+    heights: Vec<f64>,
+}
+
+impl<'a> StandardizedWalls<'a> {
+    fn new(candidates: &'a CandidateWalls<'a>, covariance: &Array2<f64>) -> Self {
+        let slopes = &candidates.walls.a;
+        let deviations = (&slopes.dot(covariance) * slopes).sum_axis(Axis(1)).mapv(f64::sqrt);
+        // The multiplications that one node costs on either way.
+        let read = |matrix: &Array2<f64>| matrix.iter().filter(|&&value| value != 0.0).count();
+        let (matrix, lift) = if read(&candidates.rows) + candidates.lift.len() < read(slopes) {
+            (&candidates.rows, Some(candidates.lift))
+        } else {
+            (slopes, None)
+        };
+        let mut alike = std::collections::BTreeMap::<Vec<usize>, Vec<usize>>::new();
+        for (place, row) in matrix.rows().into_iter().enumerate() {
+            let support = (0..row.len()).filter(|&entry| row[entry] != 0.0).collect();
+            alike.entry(support).or_default().push(place);
+        }
+        let groups = alike
+            .into_iter()
+            .map(|(support, places)| {
+                let mut reads = matrix.select(Axis(0), &places).select(Axis(1), &support);
+                for (mut row, &place) in reads.rows_mut().into_iter().zip(&places) {
+                    row /= deviations[place];
+                }
+                let heights =
+                    places.iter().map(|&at| candidates.walls.b[at] / deviations[at]).collect();
+                WallGroup { places, support, reads, heights }
+            })
+            .collect();
+        Self { candidates, lift, groups }
+    }
+
+    /// How far each node, a column of `point`, lies outside the wall it is furthest outside of,
+    /// and that wall's place. The distance is zero for a node inside all of them.
+    fn furthest(&self, point: ArrayView2<'_, f64>) -> (Array1<f64>, Vec<usize>) {
+        let lifted = self.lift.map(|lift| lift.dot(&point));
+        let read = lifted.as_ref().map_or(point, |lifted| lifted.view());
+        let mut furthest = Array1::<f64>::zeros(point.ncols());
+        let mut places = vec![0; point.ncols()];
+        for group in &self.groups {
+            let own = read.select(Axis(0), &group.support);
+            for first in (0..group.places.len()).step_by(BLOCK_NODES) {
+                let part = first..(first + BLOCK_NODES).min(group.places.len());
+                let values = group.reads.slice(s![part.clone(), ..]).dot(&own);
+                for (at, values) in part.zip(values.rows()) {
+                    let height = group.heights[at];
+                    // Nearly every wall has no node further outside, which needs no branch per node.
+                    let any = Zip::from(values)
+                        .and(&furthest)
+                        .fold(false, |any, &value, &most| any | (height - value > most));
+                    if !any {
+                        continue;
+                    }
+                    for (node, &value) in values.iter().enumerate() {
+                        if height - value > furthest[node] {
+                            furthest[node] = height - value;
+                            places[node] = group.places[at];
+                        }
+                    }
+                }
+            }
+        }
+        (furthest, places)
+    }
+}
+
 /// The walls among `candidates` that hold the moments of `N(mean, covariance)` on `u ≥ 0`: beside
 /// them, leaving out what lies outside the others moves none by more than
 /// [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
@@ -198,24 +292,20 @@ pub(super) fn truncated_moments(
 /// furthest outside of, and is made again; on one replicate while much is missing, then on all.
 pub(super) fn holding_walls(
     mean: &Array1<f64>,
-    candidates: LinearInequalityConstraints,
+    candidates: CandidateWalls<'_>,
     covariance: &Array2<f64>,
 ) -> Result<LinearInequalityConstraints, String> {
     // As many walls as coordinates cost about what the coordinates do.
-    if candidates.b.len() <= mean.len() {
-        return Ok(candidates);
+    if candidates.walls.b.len() <= mean.len() {
+        return Ok(candidates.walls);
     }
-    let deviations = (&candidates.a.dot(covariance) * &candidates.a).sum_axis(Axis(1)).mapv(f64::sqrt);
-    let standardized = LinearInequalityConstraints {
-        b: &candidates.b / &deviations,
-        a: &candidates.a / &deviations.insert_axis(Axis(1)),
-    };
+    let standardized = StandardizedWalls::new(&candidates, covariance);
     let mut taken: Vec<usize> = Vec::new();
     let mut replicates = 1;
     loop {
         let walls = LinearInequalityConstraints {
-            a: candidates.a.select(Axis(0), &taken),
-            b: candidates.b.select(Axis(0), &taken),
+            a: candidates.walls.a.select(Axis(0), &taken),
+            b: candidates.walls.b.select(Axis(0), &taken),
         };
         let rule = OrthantRule::new(mean, &walls, covariance)?;
         let mut missing = rule.missing_walls(&standardized, covariance, replicates)?;
@@ -1252,7 +1342,7 @@ impl OrthantRule {
     /// more than [`ORTHANT_MOMENT_RELATIVE_TOLERANCE`].
     fn missing_walls(
         &self,
-        walls: &LinearInequalityConstraints,
+        walls: &StandardizedWalls<'_>,
         covariance: &Array2<f64>,
         replicates: usize,
     ) -> Result<Vec<usize>, String> {
@@ -1264,18 +1354,8 @@ impl OrthantRule {
                 let mut outside: Vec<(f64, usize, Array1<f64>)> = Vec::new();
                 self.for_each_block(replicate, 0, ORTHANT_MOMENT_INITIAL_POINTS, |mut block| {
                     all.fold(&block);
-                    let mut furthest = vec![(0.0_f64, 0_usize); block.log_weight.len()];
-                    for first in (0..walls.b.len()).step_by(BLOCK_NODES) {
-                        let part = first..(first + BLOCK_NODES).min(walls.b.len());
-                        let value = walls.a.slice(s![part, ..]).dot(&block.point);
-                        for ((row, node), value) in value.indexed_iter() {
-                            let beyond = walls.b[first + row] - value;
-                            if beyond > furthest[node].0 {
-                                furthest[node] = (beyond, first + row);
-                            }
-                        }
-                    }
-                    for (node, &(beyond, row)) in furthest.iter().enumerate() {
+                    let (furthest, places) = walls.furthest(block.point.view());
+                    for (node, (&beyond, &row)) in furthest.iter().zip(&places).enumerate() {
                         let log_weight = block.log_weight[node];
                         if beyond > 0.0 && log_weight > f64::NEG_INFINITY {
                             outside.push((log_weight, row, block.point.column(node).to_owned()));
@@ -1307,11 +1387,15 @@ impl OrthantRule {
             }
         }
         outside.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let asked = &walls.candidates.walls;
         let mut missing = Vec::new();
         while !outside.is_empty() {
             let (_, row, _) = outside.remove(0);
-            missing.push(row);
-            outside.retain(|(_, _, point)| walls.a.row(row).dot(point) >= walls.b[row]);
+            // A node on a wall may be outside by one product and inside by the other.
+            if !missing.contains(&row) {
+                missing.push(row);
+            }
+            outside.retain(|(_, _, point)| asked.a.row(row).dot(point) >= asked.b[row]);
         }
         Ok(missing)
     }

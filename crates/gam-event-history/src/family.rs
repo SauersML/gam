@@ -23,7 +23,7 @@ use super::scalar::{Jet, OneSeed, Rows, TANGENT_WIDTH, TwoSeed, add_real, recip}
 use gam_custom_family::fit_custom_family;
 use gam_problem::custom_family::{
     BlockwiseFitOptions, CustomFamily, ExactNewtonJointGradientEvaluation, FamilyEvaluation,
-    JeffreysCompletionOuterDerivatives, JeffreysThirdInformationDerivative,
+    Information,
 };
 use gam_problem::{BlockWorkingSet, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
@@ -1129,48 +1129,20 @@ impl CustomFamily for EventHistoryFamily {
         false
     }
 
-    fn joint_jeffreys_information_with_specs(
+    fn joint_jeffreys_information(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs.len(), None, &[]).map(Some)
+    ) -> Arc<dyn Information> {
+        Arc::new(jeffreys::MarkInformation {
+            family: self.clone(),
+            states: block_states.to_vec(),
+            blocks: specs.len(),
+        })
     }
 
-    fn joint_jeffreys_information_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs.len(), None, &[d_beta_flat]).map(Some)
-    }
-
-    fn joint_jeffreys_information_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs.len(), None, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
-    }
-
-    fn joint_jeffreys_information_contracted_trace_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        weight: &Array2<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.mark_information(block_states, specs.len(), Some(weight), &[]).map(Some)
-    }
-
-    fn jeffreys_third_information_derivative(&self) -> Option<&dyn JeffreysThirdInformationDerivative> {
-        Some(self)
-    }
-
-    fn jeffreys_completion_outer_derivatives(&self) -> Option<&dyn JeffreysCompletionOuterDerivatives> {
-        Some(self)
+    fn jeffreys_information_order(&self) -> usize {
+        4
     }
 }
 
