@@ -808,6 +808,35 @@ fn a_missing_categorical_parquet_cell_takes_the_unseen_code_or_is_refused() {
     assert_eq!(loaded.values.column(1).to_vec(), vec![0.5, 1.5, 2.5]);
 }
 
+/// A model fitted on typed whole numbers reads a CSV file that spells them `1.0`, and the other way
+/// round. As a new group it would be refused, or silently given the population's mean.
+#[test]
+fn a_whole_number_names_its_level_in_either_spelling() {
+    let fitted = |levels: &[&str]| DataSchema {
+        columns: vec![column("g", ColumnKindTag::Categorical, levels)],
+    };
+    let policy = UnseenCategoryPolicy::encode_unknown_for_columns(HashSet::from(["g".to_string()]));
+    let text = |levels: &[&str], cells: &[&str]| {
+        let cells: Vec<_> = cells.iter().map(|cell| StringRecord::from(vec![*cell])).collect();
+        encode_recordswith_schema(vec!["g".to_string()], cells, &fitted(levels), policy.clone())
+            .expect("a new level has a code")
+            .values
+            .column(0)
+            .to_vec()
+    };
+    assert_eq!(text(&["-1", "2", "10"], &["2.0", "-1.0", "10", "3.0"]), [1.0, 0.0, 2.0, 3.0]);
+    assert_eq!(text(&["1.0", "2.0"], &["2", "1.0", "1"]), [1.0, 0.0, 0.0]);
+    // Both spellings are levels, and the others are text of their own.
+    assert_eq!(text(&["1", "1.0"], &["1", "1.0"]), [0.0, 1.0]);
+    assert_eq!(text(&["1", "a"], &["01", "1.00", "a.0", ".0"]), [2.0; 4]);
+
+    let typed = table(vec![column("g", ColumnKindTag::Categorical, &["1", "2"])], &[1.0, 0.0]);
+    let projected =
+        project_encoded_to_schema(typed, &fitted(&["1.0", "2.0"]), &UnseenCategoryPolicy::Error)
+            .expect("the levels of the fit");
+    assert_eq!(projected.values.column(0).to_vec(), [1.0, 0.0]);
+}
+
 #[test]
 fn projection_re_codes_labels_and_refuses_what_the_schema_cannot_hold() {
     let flag = || column("b", ColumnKindTag::Binary, &[]);
