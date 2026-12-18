@@ -1522,12 +1522,14 @@ pub fn build_duchon_basis_log_kappa_derivativeswith_collocationwithworkspace(
         workspace,
     )?;
     let (native_sources, native_first, native_second) =
-        build_duchon_native_penalty_psi_derivatives(
+        build_duchon_native_penalty_psi_derivatives_in_directions(
             centers,
             spec,
             identifiability_transform,
             workspace,
-        )?;
+            &[DuchonPsiDirection::Global],
+        )?
+        .remove(0);
     let (operator_sources, operator_first, operator_second) = if duchon_operator_penalties_requested(
         &spec.operator_penalties,
     ) {
