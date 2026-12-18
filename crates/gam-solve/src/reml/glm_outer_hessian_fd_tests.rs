@@ -44,7 +44,7 @@ fn two_smooths(
             _ => mean * (0.5 * noise - 0.125).exp(),
         }
     });
-    let bend = gam_linalg_test_support::coefficient_difference_penalty(BUMPS, 2);
+    let bend = gam_test_support::coefficient_difference_penalty(BUMPS, 2);
     let penalties = [1..1 + BUMPS, 1 + BUMPS..1 + 2 * BUMPS]
         .map(|columns| (BlockwisePenalty::new(columns, bend.clone()), 2));
     CriterionFixture::new(x, y, Vec::from(penalties), LikelihoodSpec::new(response, link))

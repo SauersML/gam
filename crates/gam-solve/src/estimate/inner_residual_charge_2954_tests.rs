@@ -30,7 +30,7 @@ fn sine(response: ResponseFamily) -> CriterionFixture {
         ResponseFamily::Binomial => StandardLink::Logit,
         _ => StandardLink::Identity,
     };
-    let bend = gam_linalg_test_support::coefficient_difference_penalty(HATS, 2);
+    let bend = gam_test_support::coefficient_difference_penalty(HATS, 2);
     let likelihood = LikelihoodSpec::new(response, InverseLink::Standard(link));
     let mut fit =
         CriterionFixture::new(x, y, vec![(BlockwisePenalty::new(0..HATS, bend), 2)], likelihood);

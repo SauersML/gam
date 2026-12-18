@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Very wide fits no longer compute with wrong matrix products.** On Intel and AMD processors with several
+  threads, a product of two matrices could have wrong entries in a few columns, without a message, when its
+  result was wider than a limit set by the third-level cache: from about 4,700 columns with 32 MB, 1,200 with
+  8 MB. The fault was in the matrix library, whose authors have withdrawn that version. gam now uses the
+  repaired one.
 - **The errors of a yes/no marginal slope belong to the length scale it ended on.** When the score depends on the
   covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
   for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
@@ -44,6 +49,8 @@
   splines, survival predictions and several likelihoods, so the last digits of many fits can change.
 - **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
   were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **Rust: `EuclideanManifold`, `CircleManifold` and `TorusManifold` are one type, `FlatManifold`.** Write
+  `FlatManifold::euclidean(dim)` and `FlatManifold::torus(dim)`; the circle is `FlatManifold::torus(1)`.
 - **Rust: the crate `gam-predict` is now the module `gam_inference::predict`.** Its paths through `gam` stay
   the same.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read

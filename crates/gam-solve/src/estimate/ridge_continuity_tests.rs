@@ -24,7 +24,7 @@ fn the_penalized_hessian_carries_no_ridge_2519() {
         let x = Array2::from_shape_fn((n, 1 + powers), |(row, column)| {
             at(row).powi(column.saturating_sub(1) as i32)
         });
-        let bend = gam_linalg_test_support::coefficient_difference_penalty(powers, 2);
+        let bend = gam_test_support::coefficient_difference_penalty(powers, 2);
         let bend = BlockwisePenalty::new(1..1 + powers, bend);
         for (response, link, y) in [
             (ResponseFamily::Gaussian, StandardLink::Identity, &wave),

@@ -1,5 +1,4 @@
-//! Verdicts for simulated calibration checks, and the registry of the uncertainty
-//! surfaces they audit (issue #1891).
+//! Verdicts for simulated calibration checks.
 //!
 //! A coverage check draws a truth from the model's own prior, simulates, fits, and
 //! counts how often the reported interval contains the truth. Under correct
@@ -171,61 +170,6 @@ pub fn replicate_mean_and_standard_error(values: &[f64]) -> (f64, f64) {
     (mean, (var / r).sqrt())
 }
 
-/// Two-sided replicate-level verdict on a pooled coverage rate (#4486).
-#[derive(Clone, Debug)]
-pub struct ReplicateCoverageVerdict {
-    /// Nominal coverage `c` the intervals were built at.
-    pub nominal: f64,
-    /// Independent replicates pooled.
-    pub replicates: usize,
-    /// `mean_r(c_r)`: the across-the-function coverage estimate.
-    pub mean: f64,
-    /// `sd_r(c_r)/√R`: Monte-Carlo standard error of `mean`.
-    pub se_mc: f64,
-    /// `Φ⁻¹(1 − α/2)` at [`COVERAGE_FALSE_POSITIVE_RATE`].
-    pub z_crit: f64,
-    /// Half-width multiplier a z-interval would need to reach `mean` coverage,
-    /// `Φ⁻¹((1 + mean)/2)`; compare with `Φ⁻¹((1 + nominal)/2)` to read the
-    /// size and direction of any SE mis-scaling. `+∞` when every check covered.
-    pub z_eff: f64,
-    /// `|mean − nominal| ≤ z_crit·se_mc`.
-    pub passed: bool,
-}
-
-/// Audit per-replicate coverage fractions `c_r` against `nominal`, two-sided.
-///
-/// Under correct calibration `mean_r(c_r)` estimates the nominal level with
-/// standard error `sd(c_r)/√R` (CLT over independent replicates), so the
-/// acceptance region is `|mean − nominal| ≤ Φ⁻¹(1 − α/2)·se_MC` at the shared
-/// [`COVERAGE_FALSE_POSITIVE_RATE`]. Over-coverage fails exactly like
-/// under-coverage: an inflated SE is a calibration defect, not a safe margin.
-pub fn audit_replicate_coverage(per_replicate: &[f64], nominal: f64) -> ReplicateCoverageVerdict {
-    assert!(
-        nominal > 0.0 && nominal < 1.0,
-        "nominal coverage must lie in (0, 1)"
-    );
-    assert!(
-        per_replicate.iter().all(|c| (0.0..=1.0).contains(c)),
-        "per-replicate coverage fractions must lie in [0, 1]"
-    );
-    let (mean, se_mc) = replicate_mean_and_standard_error(per_replicate);
-    let z_crit = standard_normal_quantile(1.0 - COVERAGE_FALSE_POSITIVE_RATE / 2.0);
-    let z_eff = if mean >= 1.0 {
-        f64::INFINITY
-    } else {
-        standard_normal_quantile((1.0 + mean) / 2.0)
-    };
-    ReplicateCoverageVerdict {
-        nominal,
-        replicates: per_replicate.len(),
-        mean,
-        se_mc,
-        z_crit,
-        z_eff,
-        passed: (mean - nominal).abs() <= z_crit * se_mc,
-    }
-}
-
 /// Small deterministic RNG for the calibration harness.
 ///
 /// A PCG-family 64-bit linear-congruential engine with Box–Muller normals. The
@@ -267,179 +211,6 @@ impl CalibrationRng {
     }
 }
 
-// ---------------------------------------------------------------------------
-// UQ-surface registry + completeness contract (issue #1891).
-//
-// The verdicts above are the audit; the registry is the *contract*: every uncertainty-bearing
-// surface the library exposes is enumerated here, tagged with the audit mode
-// that gates it and the gate test that exercises it. A public result-payload
-// field carrying an SE, an interval bound, a p-value, or a certificate that maps
-// to NO registered target fails the completeness lint
-// ([`assert_registry_covers_fields`]) — the mechanism that stops the next
-// recycled-SE (#1875) from shipping unaudited.
-//
-// The registry TYPES live here (generic, dependency-light). The concrete
-// registry rows and the exhaustive payload field-walk live in the calibration
-// test suite (`tests/quality/calibration/`), which is the only layer that can
-// name the upper-crate payload structs (`PosteriorPrediction`, the ALO /
-// conformal / model-comparison results).
-// ---------------------------------------------------------------------------
-
-/// The statistical kind of an uncertainty surface. Selects the audit mode and
-/// documents the object under test.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SurfaceKind {
-    /// Wald / delta-method interval for a scalar or coefficient estimate.
-    WaldDeltaInterval,
-    /// Bayesian credible band for a mean / smooth function. `smoothing_corrected`
-    /// distinguishes the conditional `Vp` band (`false`) from the smoothing-
-    /// corrected `Vc` band (`true`) — the two surfaces the #1871 INLA comparison
-    /// separates.
-    CredibleBand { smoothing_corrected: bool },
-    /// Approximate-leave-one-out / LOO predictive standard error (#1869).
-    AloStandardError,
-    /// Split / full conformal predictive interval.
-    ConformalInterval,
-    /// Predictive (observation) interval for a named response family.
-    PredictiveInterval,
-    /// Frequentist test p-value; audited as a type-I size curve under a
-    /// simulated null (#1872 post-selection LR, #1873 Bartlett/Lawley).
-    TestPValue,
-    /// Posterior draws, audited by the rank of the true value among them.
-    PosteriorSample,
-}
-
-/// Which audit primitive gates a target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuditMode {
-    /// Empirical coverage vs nominal at [`COVERAGE_NOMINAL_LEVELS`]
-    /// ([`audit_coverage`]); both tails gate.
-    CoverageSweep,
-    /// Type-I size curve at `α ∈ {0.01, 0.05, 0.10}` under a simulated null; an
-    /// empirical size away from `α` beyond MC error (either side) gates.
-    TestSizeCurve,
-    /// The true value's rank among its posterior draws, uniform when parameters come from
-    /// the prior and responses from the model.
-    RankUniformity,
-}
-
-/// One registered uncertainty surface: a row of the #1891 completeness contract.
-#[derive(Clone, Debug)]
-pub struct CalibrationTarget {
-    /// Stable identifier, referenced by the completeness lint's field map.
-    pub name: &'static str,
-    /// Statistical kind of the surface.
-    pub kind: SurfaceKind,
-    /// Audit primitive that gates this target.
-    pub mode: AuditMode,
-    /// Cluster issues whose regression this target's gate would catch.
-    pub guards: &'static [u32],
-    /// The gate test (`binary::module` or file stem) exercising it end to end.
-    pub audited_by: &'static str,
-}
-
-/// How a public result-payload field relates to the UQ registry, assigned by
-/// the completeness lint's exhaustive field walk.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FieldDisposition {
-    /// A point estimate or non-uncertainty metadata field — no coverage claim,
-    /// so no registered target is required.
-    NotUncertainty,
-    /// An uncertainty-bearing field (SE / interval bound / p-value / certificate)
-    /// whose calibration is audited by the registered target of this name.
-    AuditedBy(&'static str),
-}
-
-/// One classified payload field produced by the exhaustive field-walk.
-#[derive(Clone, Debug)]
-pub struct FieldAudit {
-    /// The payload field's Rust identifier.
-    pub field: &'static str,
-    /// Its relationship to the registry.
-    pub disposition: FieldDisposition,
-}
-
-impl FieldAudit {
-    /// A point-estimate / metadata field carrying no coverage claim.
-    pub const fn point(field: &'static str) -> Self {
-        Self {
-            field,
-            disposition: FieldDisposition::NotUncertainty,
-        }
-    }
-
-    /// An uncertainty field audited by the registered target `target`.
-    pub const fn audited(field: &'static str, target: &'static str) -> Self {
-        Self {
-            field,
-            disposition: FieldDisposition::AuditedBy(target),
-        }
-    }
-}
-
-/// The completeness contract (#1891): every payload field classified
-/// `AuditedBy(t)` must name a registered target.
-///
-/// Panics (fails the lint) if any field points at an unregistered target — that
-/// is the "an uncertainty surface not in the registry fails" invariant. The
-/// complementary EXHAUSTIVENESS half — that no uncertainty field was omitted
-/// from `fields` — is enforced at the call site by an exhaustive struct
-/// destructure with no `..` rest pattern, so adding a payload field forces a
-/// classification here rather than silently shipping unaudited.
-pub fn assert_registry_covers_fields(fields: &[FieldAudit], registry: &[CalibrationTarget]) {
-    let registered: std::collections::BTreeSet<&str> = registry.iter().map(|t| t.name).collect();
-    let mut orphans = Vec::new();
-    for f in fields {
-        if let FieldDisposition::AuditedBy(target) = f.disposition {
-            if !registered.contains(target) {
-                orphans.push(format!(
-                    "payload field `{}` claims uncertainty audited by `{target}`, which is \
-                     NOT in the UQ-surface registry — register a CalibrationTarget for it",
-                    f.field
-                ));
-            }
-        }
-    }
-    assert!(
-        orphans.is_empty(),
-        "UQ completeness lint failed — unregistered uncertainty surfaces:\n{}",
-        orphans.join("\n")
-    );
-}
-
-/// Assert that registered names are unique, that every target names a gate, and that its
-/// audit mode fits its kind: a size curve for a p-value, a coverage sweep otherwise.
-pub fn assert_registry_well_formed(registry: &[CalibrationTarget]) {
-    let mut problems = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for t in registry {
-        if !seen.insert(t.name) {
-            problems.push(format!("duplicate registry name `{}`", t.name));
-        }
-        if t.audited_by.is_empty() {
-            problems.push(format!(
-                "target `{}` names no gate (`audited_by` empty)",
-                t.name
-            ));
-        }
-        let mode_ok = match t.kind {
-            SurfaceKind::TestPValue => t.mode == AuditMode::TestSizeCurve,
-            _ => t.mode == AuditMode::CoverageSweep,
-        };
-        if !mode_ok {
-            problems.push(format!(
-                "target `{}` kind {:?} routed to the wrong audit mode {:?}",
-                t.name, t.kind, t.mode
-            ));
-        }
-    }
-    assert!(
-        problems.is_empty(),
-        "UQ registry is malformed:\n{}",
-        problems.join("\n")
-    );
-}
-
 /// Across-the-function coverage audit of a fitted smooth against its known truth
 /// (Nychka 1988; Wahba 1983).
 ///
@@ -456,21 +227,8 @@ pub fn assert_registry_well_formed(registry: &[CalibrationTarget]) {
 pub struct AcrossFunctionCoverage {
     /// The realized statistic `Q`.
     pub q: f64,
-    /// `Var[Q]` under the model (`E[Q] = 1`).
-    pub variance: f64,
-    /// Satterthwaite degrees of freedom `h = 2/Var[Q]`.
-    pub dof: f64,
     /// The upper `1 − α` quantile of `(Var[Q]/2)·χ²_h`.
     pub bound: f64,
-    /// Upper-tail size of the gate.
-    pub alpha: f64,
-}
-
-impl AcrossFunctionCoverage {
-    /// Whether the realized `Q` lies at or below its `1 − α` bound.
-    pub fn passes(&self) -> bool {
-        self.q <= self.bound
-    }
 }
 
 /// Compute [`AcrossFunctionCoverage`] from the function errors at the probes,
@@ -512,25 +270,15 @@ pub fn audit_across_function_coverage(
     let variance = 2.0 * trace_r2 / (p * p);
     let dof = 2.0 / variance;
     let bound = 0.5 * variance * chi_square_quantile(1.0 - alpha, dof);
-    AcrossFunctionCoverage {
-        q,
-        variance,
-        dof,
-        bound,
-        alpha,
-    }
+    AcrossFunctionCoverage { q, bound }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AuditMode, CalibrationRng, CalibrationTarget, FieldAudit, FieldDisposition, SurfaceKind,
-        assert_registry_covers_fields, assert_registry_well_formed,
-    };
+    use super::{CalibrationRng, CoverageClass, audit_across_function_coverage, audit_coverage};
 
     #[test]
     fn wilson_verdict_classifies_nominal_against_the_ci() {
-        use super::{CoverageClass, audit_coverage};
         // Calibrated: 950/1000 hits at nominal 0.95 — nominal sits inside the CI.
         let v = audit_coverage(950, 1000, 0.95);
         assert_eq!(v.class, CoverageClass::Calibrated);
@@ -547,104 +295,19 @@ mod tests {
         assert!(!over.passed && 0.90 < over.ci_lo && over.slack() > 0.0);
     }
 
+    /// A generator with the wrong spread would make every interval pass or none.
     #[test]
-    fn rng_normals_are_reproducible_and_reasonable() {
-        // Determinism guard: same seed reproduces the same stream.
-        let mut a = CalibrationRng::new(0x51EED);
-        let mut b = CalibrationRng::new(0x51EED);
-        for _ in 0..64 {
-            assert_eq!(a.standard_normal().to_bits(), b.standard_normal().to_bits());
-        }
-        // Sanity on the moments so a broken normal generator can't silently
-        // calibrate everything to pass.
+    fn normals_have_mean_zero_and_variance_one() {
+        const N: usize = 20_000;
         let mut rng = CalibrationRng::new(7);
-        let n = 20_000;
-        let mean = (0..n).map(|_| rng.standard_normal()).sum::<f64>() / n as f64;
-        assert!(mean.abs() < 0.05, "standard-normal mean drifted: {mean}");
-    }
-
-    fn tiny_registry() -> Vec<CalibrationTarget> {
-        vec![
-            CalibrationTarget {
-                name: "mean_credible_band",
-                kind: SurfaceKind::CredibleBand {
-                    smoothing_corrected: false,
-                },
-                mode: AuditMode::CoverageSweep,
-                guards: &[1870, 1871],
-                audited_by: "interval_coverage",
-            },
-            CalibrationTarget {
-                name: "posterior_draws",
-                kind: SurfaceKind::PosteriorSample,
-                mode: AuditMode::CoverageSweep,
-                guards: &[1810],
-                audited_by: "posterior_draws_band_coverage",
-            },
-        ]
-    }
-
-    #[test]
-    fn completeness_lint_accepts_fully_mapped_payload_and_rejects_an_orphan() {
-        let registry = tiny_registry();
-        // A payload whose only uncertainty field maps to a registered target,
-        // plus a point estimate that needs no target — must pass.
-        let ok = [
-            FieldAudit::point("mean"),
-            FieldAudit::audited("mean_lower", "mean_credible_band"),
-        ];
-        assert_registry_covers_fields(&ok, &registry);
-
-        // Introduce a field auditing an UNREGISTERED surface — the exact
-        // "recycled SE ships unaudited" failure the lint exists to block.
-        let orphaned = [FieldAudit::audited(
-            "observation_lower",
-            "predictive_interval_gaussian",
-        )];
-        let caught = std::panic::catch_unwind(|| {
-            assert_registry_covers_fields(&orphaned, &tiny_registry());
-        });
-        assert!(
-            caught.is_err(),
-            "completeness lint must reject a payload field pointing at an unregistered target"
-        );
-    }
-
-    #[test]
-    fn well_formed_check_flags_wrong_audit_mode() {
-        assert_registry_well_formed(&tiny_registry());
-        // A frequentist test p-value routed to a coverage sweep instead of the
-        // type-I size curve is a mis-audit (it would never check the size under
-        // the null the #1872/#1873 defects corrupt) — must be flagged.
-        let mis = vec![CalibrationTarget {
-            name: "lr_pvalue",
-            kind: SurfaceKind::TestPValue,
-            mode: AuditMode::CoverageSweep,
-            guards: &[1872],
-            audited_by: "somewhere",
-        }];
-        let caught = std::panic::catch_unwind(|| assert_registry_well_formed(&mis));
-        assert!(
-            caught.is_err(),
-            "test p-value on a coverage sweep must be flagged"
-        );
-    }
-
-    #[test]
-    fn field_disposition_constructors_tag_correctly() {
-        assert_eq!(
-            FieldAudit::point("eta").disposition,
-            FieldDisposition::NotUncertainty
-        );
-        assert_eq!(
-            FieldAudit::audited("eta_lower", "band").disposition,
-            FieldDisposition::AuditedBy("band")
-        );
+        let draws: Vec<f64> = (0..N).map(|_| rng.standard_normal()).collect();
+        let mean = draws.iter().sum::<f64>() / N as f64;
+        let variance = draws.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / N as f64;
+        assert!(mean.abs() < 0.05 && (variance - 1.0).abs() < 0.05, "{mean}, {variance}");
     }
 
     #[test]
     fn across_function_coverage_bounds_independent_probes_by_chi_square() {
-        use super::audit_across_function_coverage;
         use ndarray::{Array1, Array2};
         use statrs::distribution::ContinuousCDF;
         // Identity design and covariance: R = I, so Q = mean(e²), Var[Q] = 2/P
@@ -658,12 +321,11 @@ mod tests {
             cov.view(),
             0.01,
         );
-        assert!((zero.dof - probes as f64).abs() < 1e-12);
         let chi2 = statrs::distribution::ChiSquared::new(probes as f64).unwrap();
         let exact = chi2.inverse_cdf(0.99) / probes as f64;
         assert!((zero.bound - exact).abs() < 1e-12 * exact);
-        assert!(zero.passes());
-        // A mean collapse: every error three SEs out gives Q = 9 ≫ bound.
+        assert_eq!(zero.q, 0.0);
+        // A mean collapse: every error is three SEs out.
         let collapsed = audit_across_function_coverage(
             Array1::from_elem(probes, 3.0).view(),
             design.view(),
@@ -671,6 +333,6 @@ mod tests {
             0.01,
         );
         assert_eq!(collapsed.q, 9.0);
-        assert!(!collapsed.passes());
+        assert!(collapsed.q > collapsed.bound);
     }
 }

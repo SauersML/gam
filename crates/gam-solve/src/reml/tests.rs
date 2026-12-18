@@ -274,7 +274,7 @@ fn firth_moving_design_derivatives_match_central_differences() {
 /// the observed one, and both follow the design.
 #[test]
 fn learned_link_moving_design_derivatives_match_central_differences() {
-    let shape = BetaLogisticState { epsilon: 0.4, log_delta: -0.3 };
+    let shape = BetaLogisticState::at(0.4, -0.3);
     let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
         ResponseFamily::Binomial,
         InverseLink::BetaLogistic(shape),

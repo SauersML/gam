@@ -1143,18 +1143,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-linalg-test-support"
-version = "0.3.157"
-dependencies = [
- "approx",
- "faer",
- "gam-linalg",
- "gam-runtime",
- "gam-workspace-hack",
- "ndarray",
-]
-
-[[package]]
 name = "gam-math"
 version = "0.3.157"
 dependencies = [
@@ -1176,7 +1164,6 @@ dependencies = [
  "gam-gpu",
  "gam-inference",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-row-macros",
@@ -1207,6 +1194,7 @@ version = "0.3.157"
 dependencies = [
  "faer",
  "gam-linalg",
+ "gam-math",
  "gam-runtime",
  "gam-workspace-hack",
  "ndarray",
@@ -1272,11 +1260,11 @@ dependencies = [
  "faer",
  "gam-gpu",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-runtime",
  "gam-terms",
+ "gam-test-support",
  "gam-workspace-hack",
  "log",
  "ndarray",
@@ -1321,8 +1309,8 @@ name = "gam-test-support"
 version = "0.3.157"
 dependencies = [
  "csv",
+ "faer",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-runtime",
@@ -2343,9 +2331,9 @@ dependencies = [
 
 [[package]]
 name = "private-gemm-x86"
-version = "0.1.20"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0af8c3e5087969c323f667ccb4b789fa0954f5aa650550e38e81cf9108be21b5"
+checksum = "bba0a7831d1297712e7e7b33759b0c837941e79196dd05df506d5f36f7f78619"
 dependencies = [
  "crossbeam",
  "defer",

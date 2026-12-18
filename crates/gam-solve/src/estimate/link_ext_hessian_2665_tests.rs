@@ -6,7 +6,7 @@ use gam_problem::EvalMode;
 use ndarray::array;
 
 fn coins_under(shape: &[f64]) -> LikelihoodSpec {
-    let state = BetaLogisticState { epsilon: shape[0], log_delta: shape[1] };
+    let state = BetaLogisticState::at(shape[0], shape[1]);
     LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(state))
 }
 

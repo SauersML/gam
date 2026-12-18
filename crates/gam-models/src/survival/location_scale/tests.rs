@@ -93,7 +93,7 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
         deriv: array![[0.15, -0.05], [0.25, 0.1], [-0.1, 0.2]],
     });
     let beta_logistic =
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.15, log_delta: -0.25 });
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.15, -0.25));
     let gaussian = survival_exact_newton_test_family().inverse_link;
     for link in [gaussian, beta_logistic] {
         let mut family = survival_exact_newton_test_family();
@@ -185,7 +185,7 @@ fn survival_location_scale_outer_link_shape_gradient_matches_finite_difference_2
     let (epsilon0, log_delta0) = (0.15, -0.25);
     let family_at = |epsilon: f64, log_delta: f64| {
         survival_exact_newton_test_familywith_inverse_link(InverseLink::BetaLogistic(
-            BetaLogisticState { epsilon, log_delta },
+            BetaLogisticState::at(epsilon, log_delta),
         ))
     };
     let layout_at = |epsilon: f64, log_delta: f64| {
@@ -811,7 +811,7 @@ fn survival_non_probit_test_links() -> Vec<(&'static str, InverseLink)> {
         ),
         (
             "beta-logistic",
-            InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.05, log_delta: 0.1 }),
+            InverseLink::BetaLogistic(BetaLogisticState::at(0.05, 0.1)),
         ),
     ]
 }

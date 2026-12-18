@@ -73,8 +73,8 @@ fn a_constant_offset_of_the_slope_changes_nothing_370() {
 }
 
 /// A constant is among the curves of a radial basis, which was refused as a copy of the
-/// intercept (#531). With a Duchon basis the search for the smoothing parameters did not end
-/// (#979).
+/// intercept (#531). With a Duchon basis, and with a Matérn basis whose range is searched, the
+/// search did not end (#979).
 #[test]
 fn radial_surfaces_of_the_risk_and_the_slope_are_recovered() {
     let mut rng = TestRng::new(979);
@@ -97,13 +97,14 @@ fn radial_surfaces_of_the_risk_and_the_slope_are_recovered() {
         "matern(a, b, c, nu=1.5, centers=10, length_scale=1)",
         "duchon(a, b, c, centers=10, power=0)",
         "duchon(a, b, centers=10)",
+        "matern(a, b, centers=20)",
     ] {
         let fit = fit(&format!("y ~ w + {surface}"), &data, &settings(surface));
         let blocks = &fit.fit.blocks;
         let risk = fit.marginal_design.design.dot(&blocks[0].beta) + fit.baseline_marginal;
         let slope = fit.slope_design.design.dot(&blocks[1].beta) + fit.baseline_slope;
-        // The standard error of a surface of ten curves is about 0.1. The surfaces themselves
-        // vary by 0.75 and 0.46.
+        // The standard error of a surface of ten curves is about 0.1, of twenty at most 0.15. The
+        // surfaces themselves vary by 0.75 and 0.46.
         let errors = [rmse(&risk.to_vec(), &truth[0]), rmse(&slope.to_vec(), &truth[1])];
         assert!(errors.iter().all(|error| *error < 0.25), "{surface}: {errors:?}");
     }

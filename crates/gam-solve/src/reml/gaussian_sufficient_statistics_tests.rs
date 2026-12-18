@@ -28,7 +28,7 @@ fn two_smooths() -> CriterionFixture {
         let wiggle = [0.07, -0.03, -0.05, 0.04, 0.01][row % 5];
         (std::f64::consts::TAU * first).sin() + 0.5 * second * second + offset[row] + wiggle
     });
-    let bend = gam_linalg_test_support::coefficient_difference_penalty(BUMPS, 2);
+    let bend = gam_test_support::coefficient_difference_penalty(BUMPS, 2);
     let penalties = [1..1 + BUMPS, 1 + BUMPS..1 + 2 * BUMPS]
         .map(|columns| (BlockwisePenalty::new(columns, bend.clone()), 2));
     let link = InverseLink::Standard(StandardLink::Identity);

@@ -11,12 +11,11 @@ mod iso_kappa_reml_gradient_fd_tests {
         DuchonBasisSpec, DuchonNullspaceOrder, DuchonOperatorPenaltySpec, MaternBasisSpec, MaternNu,
         OneDimensionalBoundary, SpatialIdentifiability,
     };
-    use gam_linalg_test_support::numeric_derivative::{
+    use gam_test_support::numeric_derivative::{
         FdDerivative, FdVerdict, RiddersConfig, StencilErrorPowers, ridders_derivative, ridders_from_stencil,
     };
     use gam_problem::PsiDerivative;
     use gam_solve::rho_optimizer::OuterEvalOrder;
-    use gam_test_support::FdDerivativeJudgement;
     use ndarray::{Array1, Array2};
 
 /// gam#2735 — the PER-AXIS ψ gate, and the reason it lives beside the
@@ -886,7 +885,7 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
             .collect();
         (x, penalties)
     };
-    // One Ridders ladder (`gam_linalg_test_support::numeric_derivative`, the
+    // One Ridders ladder (`gam_test_support::numeric_derivative`, the
     // default 12 rungs from h = 1e-2 at ratio 2): each rung realizes the design
     // and every penalty once at ψ ± h, and each entry is Neville-extrapolated
     // along that ladder together with an estimate of its own error. Two fixed

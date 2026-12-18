@@ -398,7 +398,7 @@ fn the_wiggle_rows_are_derivatives_of_the_log_likelihood_932() {
 #[test]
 fn link_shape_terms_are_the_partials_of_the_likelihood_in_the_shape_2904() {
     let beta_logistic = |theta: &[f64]| {
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon: theta[0], log_delta: theta[1] })
+        InverseLink::BetaLogistic(BetaLogisticState::at(theta[0], theta[1]))
     };
     let mixture = |theta: &[f64]| {
         let spec = MixtureLinkSpec {

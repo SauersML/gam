@@ -11,6 +11,9 @@ use gam::smooth::{SmoothBasisSpec, build_term_collection_design};
 use gam::test_support::reference::rmse;
 use gam::test_support::rng::TestRng;
 use gam::{ErrorCategory, fit_from_formula};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand_distr::{Distribution, Normal};
 use std::f64::consts::{PI, TAU};
 
 /// `n` random rows in the unit cube of `d` dimensions.
@@ -128,6 +131,23 @@ fn smooths_of_one_covariate_recover_the_truth() {
     assert_recovery(&["x"], &cube(300, 1), &probes(), 0.05, &cases);
 }
 
+/// Fifteen rows for each wave. The search for the range once ended short of its optimum.
+#[test]
+fn thirty_rows_are_enough_for_two_waves() {
+    let mut rng = StdRng::seed_from_u64(127);
+    let noise = Normal::new(0.0, 0.05).expect("a law");
+    let [x, at] = [30, 400].map(|n| grid(n).iter().map(|u| 0.02 + 0.96 * u).collect::<Vec<f64>>());
+    let wave = |x: &f64| (2.0 * TAU * x).sin();
+    let y: Vec<f64> = x.iter().map(|x| wave(x) + noise.sample(&mut rng)).collect();
+    let truth: Vec<f64> = at.iter().map(wave).collect();
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    for term in ["matern", "duchon", "s"] {
+        let fit = fit_standard(&format!("y ~ {term}(x)"), &data, &config("gaussian"));
+        let error = rmse(&eta_at(&fit, 2, &[(0, &at)]), &truth);
+        assert!(error < 0.05, "{term}: an error of {error}, more than that of a row");
+    }
+}
+
 /// A search for the range of a Matérn kernel that starts at 1 once gave a flat fit to the
 /// eight waves. The first size of the default basis is too small for all of these.
 #[test]
@@ -154,8 +174,8 @@ fn matern_smooths_with_an_extreme_range_do_what_their_basis_can() {
 }
 
 /// On most draws like these a redundant penalty got an infinite weight (#1379), or the search
-/// for the range ended where the kernel is flat (#1357). On one draw in five the Duchon spline
-/// was the mean (#1355).
+/// for the range ended where the kernel is flat (#1357) or with an error (#1270). On one draw in
+/// five the Duchon spline was the mean (#1355).
 #[test]
 fn radial_smooths_recover_the_truth_on_every_draw() {
     let wave: Truth = |x| (TAU * x[0]).sin();
@@ -197,7 +217,7 @@ fn smooths_of_two_covariates_recover_the_truth() {
         let [a, b] = [TAU * x[0], TAU * x[1]];
         a.sin() + b.cos() + a.sin() * b.sin()
     };
-    let cases: [(&str, Truth); 10] = [
+    let cases: [(&str, Truth); 11] = [
         ("y ~ te(x, z, k=6)", sum),
         ("y ~ te(x, z, k=10)", sum),
         ("y ~ te(x, z, k=14)", sum),
@@ -207,6 +227,7 @@ fn smooths_of_two_covariates_recover_the_truth() {
         ("y ~ tps(x, z)", sharp),
         ("y ~ s(x, z, bs=\"tps\", k=30)", dome),
         ("y ~ duchon(x, z, power=0.5, centers=60)", dome),
+        ("y ~ duchon(x, z, power=0, centers=49)", dome),
         ("y ~ s(x) + s(z) + ti(x, z)", parts),
     ];
     assert_recovery(&["x", "z"], &cube(500, 2), &lattice(12), 0.1, &cases);
@@ -377,7 +398,10 @@ fn a_duchon_spline_is_cubic_in_every_dimension() {
     for d in [1, 2, 3, 8] {
         assert_eq!(spec(d, ""), (DuchonNullspaceOrder::Linear, (d as f64 - 1.0) / 2.0), "{d}");
     }
-    assert_eq!(spec(2, ", power=0.25"), (DuchonNullspaceOrder::Linear, 0.25));
+    for power in [0.0, 0.25] {
+        let asked = spec(2, &format!(", power={power}"));
+        assert_eq!(asked, (DuchonNullspaceOrder::Linear, power));
+    }
 }
 
 /// With this power the kernel is r² ln r in three dimensions. The null space takes up r², so the
@@ -430,18 +454,26 @@ fn a_duchon_power_that_is_too_small_is_refused_as_it_was_asked_for() {
 }
 
 /// A kernel wider than the distance between centers once lost the columns of dense centers:
-/// 54 were left of 75, and fewer of 150 (#1731).
+/// 54 were left of 75, and fewer of 150 (#1731). The kernel of a Duchon spline in 16 dimensions is
+/// about 1e-16, which was taken for rounding.
 #[test]
-fn a_matern_smooth_has_as_many_columns_as_asked_for() {
+fn a_radial_smooth_has_as_many_columns_as_asked_for() {
+    let columns = |formula: &str, data: &EncodedDataset| {
+        let spec = term_spec(formula, data).expect("a smooth");
+        let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
+        design.smooth.term_designs[0].ncols()
+    };
     let rows = cube(500, 2);
     let [x, z] = [0, 1].map(|j| rows.iter().map(|row| 5.0 * row[j]).collect::<Vec<f64>>());
     let data = dataset(&[("x", &x), ("z", &z), ("y", &x)]);
     for k in [20, 50, 75, 100, 150] {
-        let spec = term_spec(&format!("y ~ matern(x, z, k={k})"), &data).expect("a smooth");
-        let design = build_term_collection_design(data.values.view(), &spec).expect("a design");
-        let columns = design.smooth.term_designs[0].ncols();
+        let columns = columns(&format!("y ~ matern(x, z, k={k})"), &data);
         assert!(columns + 1 >= k && columns <= k, "k={k} gives {columns} columns");
     }
+    let (data, names) = numbered(500, 16);
+    let options = "centers=24, order=0, power=9, length_scale=1";
+    // The constant is the intercept's.
+    assert_eq!(columns(&format!("y ~ duchon({names}, {options})"), &data), 23);
 }
 
 #[test]

@@ -762,7 +762,7 @@ pub(crate) fn ctn_response_penalty_matches_direct_function_roughness_quadrature(
     // The scale-free difference operator does NOT reproduce the function-space
     // roughness — this is exactly why the difference operator was wrong.
     let difference =
-        gam_linalg_test_support::coefficient_difference_penalty(p_shape, order);
+        gam_test_support::coefficient_difference_penalty(p_shape, order);
     let difference_form = beta_shape.dot(&difference.dot(&beta_shape));
     let diff_rel = (difference_form - integral).abs() / integral.abs();
     assert!(

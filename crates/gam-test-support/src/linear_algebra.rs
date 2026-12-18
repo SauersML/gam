@@ -1,31 +1,4 @@
-//! Numerical test fixtures shared across the workspace.
-//!
-//! Only tests use anything here, so none of it belongs in a production build.
-//! This crate sits directly over `gam-linalg` and is pulled in as a
-//! dev-dependency (or through `gam-test-support`), which keeps these helpers
-//! out of every production artifact while a crate cross-checking a derivative
-//! still avoids dragging the whole model layer into its test build.
-//!
-//! `gam-linalg`'s own unit tests cannot use this crate: a crate's unit tests
-//! compile the crate itself separately, and a fixture built against the normal
-//! `gam-linalg` returns types that are not the unit-test build's.
-//!
-//! [`fd_checker`] carries the central-difference derivative checks: `ndarray`
-//! in, `ndarray` out, no model-layer type.
-//!
-//! [`numeric_derivative`] is the scalar self-certifying oracle `fd_checker`
-//! builds on. It lived in the production tree while the outer optimizer ran a
-//! finite-difference audit of its own criterion; production now differences
-//! nothing (SPEC rule 2, #2901), so its only callers are tests.
-//!
-//! [`no_densify_design`] wraps a dense array in an operator that panics if any
-//! consumer densifies it, turning a lazy-path regression into a test failure.
-//!
-//! [`dense_to_upper_csc`] builds the upper-triangle CSC storage the
-//! `sparse_exact` SPD routines read, for tests that feed them a dense matrix.
-
-pub mod fd_checker;
-pub mod numeric_derivative;
+//! Designs, penalties and sparse matrices with a known property.
 
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DenseDesignMatrix, DenseDesignOperator, DesignMatrix, LinearOperator};

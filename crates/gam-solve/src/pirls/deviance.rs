@@ -82,11 +82,10 @@ fn probit_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
 fn beta_logistic_binomial_geometry(
     y: f64,
     eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
+    state: &gam_problem::BetaLogisticState,
 ) -> (f64, f64, f64) {
     let (log_mu, log_one_minus_mu, log_d1) =
-        crate::mixture_link::beta_logistic_binomial_log_probabilities(eta, log_shape_center, epsilon);
+        crate::mixture_link::beta_logistic_binomial_log_probabilities(eta, state);
     let dlog_mu = (log_d1 - log_mu).exp();
     let dlog_survival = (log_d1 - log_one_minus_mu).exp();
     let negative_score = if y == 1.0 {
@@ -1028,7 +1027,7 @@ pub fn deviance_eta_row_on_measure(
                             cauchit_binomial_geometry(y, eta)
                         }
                         InverseLink::BetaLogistic(state) => {
-                            beta_logistic_binomial_geometry(y, eta, state.log_delta, state.epsilon)
+                            beta_logistic_binomial_geometry(y, eta, state)
                         }
                         _ => mean_binomial_geometry(row, y, eta, inverse_link)?,
                     };

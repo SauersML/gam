@@ -102,7 +102,7 @@ fn the_shape_of_a_survival_link_is_fitted_2904() {
     let Some(InverseLink::BetaLogistic(shape)) = &model.link else {
         panic!("the model has another link: {:?}", model.link);
     };
-    let (epsilon, log_delta) = (shape.epsilon, shape.log_delta);
+    let (epsilon, log_delta) = (shape.epsilon(), shape.log_delta());
     assert!(epsilon.is_finite() && log_delta.is_finite(), "{epsilon} and {log_delta}");
     assert!((epsilon, log_delta) != (0.0, 0.0), "the shape did not move");
 }

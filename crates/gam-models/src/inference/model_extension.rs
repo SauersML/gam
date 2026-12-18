@@ -1,5 +1,6 @@
 //! Extending a fitted model with new levels of a random effect, without a refit.
 
+use crate::fit_orchestration::{FitFailure, WorkflowError};
 use crate::inference::model::{
     ColumnKindTag, FittedModel, FittedModelPayload, PredictModelClass, SavedDeploymentExtension,
     SchemaColumn,
@@ -54,15 +55,15 @@ impl FittedModel {
     /// caller may persist or predict with it directly. On failure the model is
     /// left partially mutated and must be discarded — callers that need the
     /// original should clone before calling.
-    pub fn extend_with_group(&mut self, request: ExtendGroupRequest) -> Result<(), String> {
+    pub fn extend_with_group(&mut self, request: ExtendGroupRequest) -> Result<(), WorkflowError> {
         if !matches!(self.predict_model_class(), PredictModelClass::Standard) {
             return Err(format!(
                 "extend_with_group currently supports standard GAM models only; got '{}'",
                 prediction_model_class_label(self)
-            ));
+            ).into());
         }
         if self.has_link_wiggle() {
-            return Err("extend_with_group does not support link-wiggle models".to_string());
+            return Err("extend_with_group does not support link-wiggle models".into());
         }
         let ExtendGroupRequest {
             kind,
@@ -81,21 +82,21 @@ impl FittedModel {
         if kind != "random-effect-level" {
             return Err(format!(
                 "extend_with_group supports kind='random-effect-level'; got '{kind}'"
-            ));
+            ).into());
         }
         let mut levels = levels.unwrap_or_default();
         if let Some(level) = level {
             levels.push(level);
         }
         if levels.is_empty() {
-            return Err("extend_with_group requires level or levels".to_string());
+            return Err("extend_with_group requires level or levels".into());
         }
         let term = match term.or(column) {
             Some(term) => term,
             None => {
                 let payload = self.payload();
                 let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
-                    "extend_with_group requires saved resolved_termspec; refit".to_string()
+                    FitFailure::input("extend_with_group requires saved resolved_termspec; refit")
                 })?;
                 let mut groups =
                     spec.random_effect_terms.iter().filter(|term| term.main_effect_of().is_some());
@@ -104,7 +105,7 @@ impl FittedModel {
                     _ => {
                         return Err(
                             "extend_with_group requires term when the model has zero or multiple group terms"
-                                .to_string(),
+                                .into(),
                         );
                     }
                 }
@@ -203,11 +204,11 @@ fn extend_model_with_random_effect_level(
     level: serde_json::Value,
     metadata: Option<serde_json::Value>,
     prior: Option<serde_json::Value>,
-) -> Result<(), String> {
+) -> Result<(), WorkflowError> {
     let payload: &mut FittedModelPayload = &mut *model;
     let (term_idx, feature_col, penalty_index) = {
         let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
-            "extend_with_group requires saved resolved_termspec; refit".to_string()
+            FitFailure::input("extend_with_group requires saved resolved_termspec; refit")
         })?;
         let term_idx = spec
             .random_effect_terms
@@ -225,7 +226,7 @@ fn extend_model_with_random_effect_level(
     let coefficient_index = payload
         .fit_result
         .as_ref()
-        .ok_or_else(|| "extend_with_group requires saved fit_result; refit".to_string())?
+        .ok_or_else(|| FitFailure::input("extend_with_group requires saved fit_result; refit"))?
         .beta
         .len();
     let (coefficient_mean, supplied_variance) = extension_prior_parameters(prior.as_ref())?;
@@ -235,7 +236,9 @@ fn extend_model_with_random_effect_level(
             payload
                 .fit_result
                 .as_ref()
-                .ok_or_else(|| "extend_with_group requires saved fit_result; refit".to_string())?,
+                .ok_or_else(|| {
+                    FitFailure::input("extend_with_group requires saved fit_result; refit")
+                })?,
             penalty_index,
             term_name,
         )?,
@@ -246,30 +249,30 @@ fn extend_model_with_random_effect_level(
     let schema = payload
         .data_schema
         .as_mut()
-        .ok_or_else(|| "extend_with_group requires saved data_schema; refit".to_string())?;
+        .ok_or_else(|| FitFailure::input("extend_with_group requires saved data_schema; refit"))?;
     let schema_col = schema.columns.get_mut(feature_col).ok_or_else(|| {
-        format!(
+        FitFailure::input(format!(
             "extend_with_group term '{term_name}' feature column {feature_col} out of saved schema bounds"
-        )
+        ))
     })?;
     let (level_bits, encoded_value) = level_bits_for_extension(schema_col, &level)?;
     {
         let spec = payload.resolved_termspec.as_ref().ok_or_else(|| {
-            "extend_with_group requires saved resolved_termspec; refit".to_string()
+            FitFailure::input("extend_with_group requires saved resolved_termspec; refit")
         })?;
         let frozen = spec.random_effect_terms[term_idx]
             .frozen
             .as_ref()
             .ok_or_else(|| {
-                format!(
+                FitFailure::input(format!(
                     "extend_with_group term '{term_name}' is not frozen; refit with persisted metadata"
-                )
+                ))
             })?;
         if frozen.levels(0).contains(&level_bits) {
             return Err(format!(
                 "extend_with_group level {} already exists for random-effect term '{term_name}'",
                 compact_json(&level)
-            ));
+            ).into());
         }
     }
     if payload.deployment_extensions.iter().any(|extension| {
@@ -280,7 +283,7 @@ fn extend_model_with_random_effect_level(
         return Err(format!(
             "extend_with_group level {} is already deployed for random-effect term '{term_name}'",
             compact_json(&level)
-        ));
+        ).into());
     }
     extend_training_feature_range(
         payload.training_feature_ranges.as_mut(),

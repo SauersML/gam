@@ -3588,7 +3588,7 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg_test_support::coefficient_difference_penalty;
+    use gam_test_support::coefficient_difference_penalty;
     use ndarray::array;
     use std::f64::consts::{PI, TAU};
 

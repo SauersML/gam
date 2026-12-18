@@ -4,7 +4,7 @@
 //! unclassified (or, on the survival location-scale route, every failure as an
 //! invalid configuration), so Python raised the wrong exception class. Each
 //! refusal must now reach the caller typed, with its message unchanged.
-//! `survival_transformation_failure_category_2937` covers a failed search.
+//! A failed search is among the small survival fits.
 
 use crate::common::{config, dataset};
 use gam::data::EncodedDataset;

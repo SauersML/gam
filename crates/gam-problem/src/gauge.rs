@@ -353,6 +353,11 @@ impl Gauge {
     }
 
     /// The design in reduced coordinates, `X_reduced = X_raw · T`.
+    ///
+    /// The factor `A` of a penalty `AᵀA` goes the same way. Prefer that to
+    /// [`Self::restrict_penalty`] when a factor is at hand: `(AT)ᵀ(AT)` is positive semidefinite
+    /// with null space `null(AT)` by construction, while the two products of `Tᵀ S_raw T` can leave
+    /// a signed rounding residue in an exact null direction (#2318).
     pub fn restrict_design<S: Data<Elem = f64>>(
         &self,
         raw_design: &ArrayBase<S, Ix2>,
@@ -493,30 +498,6 @@ impl Gauge {
             }
         }
         Ok(raw)
-    }
-
-    /// The factor of a penalty in reduced coordinates: `A_reduced = A_raw · T`, where
-    /// `S_raw = A_rawᵀ A_raw`.
-    ///
-    /// Prefer this to [`Self::restrict_penalty`] when a factor is at hand.
-    /// `S_reduced = A_reducedᵀ A_reduced` is then positive semidefinite with null space
-    /// `null(A_raw T)` by construction, while the two products of `Tᵀ S_raw T` can leave a signed
-    /// rounding residue in an exact null direction (#2318).
-    pub fn restrict_quadratic_factor<S: Data<Elem = f64>>(
-        &self,
-        raw_factor: &ArrayBase<S, Ix2>,
-    ) -> Array2<f64> {
-        let raw_total = self.raw_total();
-        assert_eq!(
-            raw_factor.ncols(),
-            raw_total,
-            "Gauge::restrict_quadratic_factor: factor has {} columns, expected {raw_total}",
-            raw_factor.ncols(),
-        );
-        if self.t_full_is_identity() {
-            return raw_factor.to_owned();
-        }
-        fast_ab(raw_factor, &self.t_full)
     }
 
     /// Add one free coefficient at the end of an existing block, in both coordinate systems, and

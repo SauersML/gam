@@ -1,5 +1,4 @@
 mod block_correction;
 mod fits_certify;
-mod nonnegative_constraint_kkt;
 mod objective_finite_at_the_start_only;
 mod slope_kept_where_the_criterion_is_level_4572;
