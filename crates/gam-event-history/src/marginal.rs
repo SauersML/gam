@@ -1,7 +1,7 @@
-//! Marginal likelihood of one subject's event history over its latent chain,
-//! with its gradient and Hessian in the coefficient space the subject sees:
-//! the per-mark coefficients `β_d` (through the design rows of its nodes),
-//! the loadings `a`, and the coefficients of the fitted rates.
+//! Marginal likelihood of one subject's event history over its latent chain, with its
+//! node scores and its Hessian in the coefficients the subject sees: the per-mark
+//! coefficients `β_d` (through the design rows of its nodes), the loadings `a`, the
+//! coefficients of the fitted rates and the log noise scales.
 //!
 //! The log-intensity of mark `d` at a node is
 //!
@@ -11,20 +11,19 @@
 //!
 //! The atoms are stationary and standard at every time, so
 //! `E_z exp(Σ_k a_{dk} z_k) = exp(½ Σ_k a_{dk}²)` and the shift cancels it:
-//! `exp(η⁰_d)` is the population-average intensity whatever the loadings,
-//! and the latent term is the individual deviation from it. Without the
-//! shift, raising the heterogeneity would raise the population rate unless
-//! the baseline moved to compensate.
+//! `exp(η⁰_d)` is the population-average intensity whatever the loadings, and the latent
+//! term is the individual deviation from it. Without the shift, more heterogeneity would
+//! raise the population rate unless the baseline moved to compensate.
 //!
 //! A measured mark is a reading of the state instead of a rate: its value at a node
 //! is `y = η⁰_d + a_d · z + σ_d ε` with standard normal `ε`, whose mean over the
 //! atoms is `η⁰_d` without a shift. Its node term is Gaussian in the state, and the
 //! grids and kernels integrate it exactly ([`super::chain::Readings`]).
 //!
-//! The chain is marginalised by forward filtering on the adaptive product
-//! Gauss-Hermite grid of [`super::chain`]; derivatives come from the two
-//! identities that hold for any latent-variable model whose complete-data
-//! log-likelihood `L_c` is a sum of node terms and gap terms:
+//! The chain is marginalised by forward filtering on the adaptive product Gauss-Hermite
+//! grid of [`super::chain`]. Derivatives come from two identities that hold for any
+//! latent-variable model whose complete-data log-likelihood `L_c` is a sum of node terms
+//! and gap terms:
 //!
 //! ```text
 //! ∂ℓ/∂θ     = E[∂L_c/∂θ | y]                                   (Fisher)
@@ -32,28 +31,22 @@
 //! ```
 //!
 //! The covariance is of the complete-data score `g = Σ_n v_n(z_n) + Σ_g
-//! t_g(z_g, z_{g+1})`, a sum of node and gap functions. Its second moment is
-//! accumulated in one forward sweep: by the Markov property, the past of the
-//! chain given `z_m` is independent of the data after `m`, so the running
-//! conditional expectation `C_m(z) = E[Σ_{n≤m} v_n + Σ_{g<m} t_g | z_m = z,
-//! y_{≤m}]` is enough to form `E[(Σ_{n<m} v_n) v_mᵀ | y]` as an expectation
-//! under the smoothed marginal at `m`, and it propagates forward through
-//! the same transition kernel the filter uses:
-//! `C_{m+1}(z') = E[C_m(z) + t_m(z, z') | z_{m+1} = z', y_{≤m}]`, an
-//! expectation under the kernel's normalised inner weights
-//! ([`ForwardKernel`]). Nothing of size `S × S` is ever stored
-//! per gap and no pair table over nodes is formed: the cost is linear in the
-//! node count and in the coefficient count, and the Hessian is assembled in
-//! coefficient space directly.
+//! t_g(z_g, z_{g+1})`. Its second moment is accumulated in one forward sweep. Given `z_m`,
+//! the past of the chain is independent of the data after `m`, so the running conditional
+//! expectation `C_m(z) = E[Σ_{n<m} v_n + Σ_{g<m} t_g | z_m = z, y_{≤m}]` is enough to form
+//! `E[(Σ_{n<m} v_n) v_mᵀ | y]` as an expectation under the smoothed marginal at `m`. It
+//! moves forward through the transition kernel of the filter, under the kernel's
+//! normalised inner weights ([`ForwardKernel`]):
+//! `C_{m+1}(z') = E[C_m(z) + v_m(z) + t_m(z, z') | z_{m+1} = z', y_{≤m}]`.
+//! Nothing of size `S × S` is stored per gap and no pair table over nodes is formed: the
+//! work on the grids is linear in the node count and in the coefficient count, and the
+//! Hessian is assembled in coefficient space.
 //!
-//! Every function this pass carries is bounded: a score, a smoothed
-//! conditional expectation, or a polynomial moment of the transition. Only
-//! the smoother residual `log β` is interpolated, on cubic splines, and only
-//! its expectations under the smoothed marginal enter. The Hessian is
-//! therefore Louis' identity evaluated by the same quadrature as the value:
-//! it agrees with the second derivative of the computed value to the
-//! quadrature error the fit's certificate bounds, while the gradient the
-//! inner Newton uses is the exact derivative of the computed value (see
+//! Every function the sweep carries is bounded: a score, a smoothed conditional
+//! expectation, or a polynomial moment of the transition. The Hessian is Louis' identity
+//! evaluated by the same quadrature as the value, so it agrees with the second derivative
+//! of the computed value to the quadrature error the fit's certificate bounds. The
+//! gradient the inner Newton uses is the exact derivative of the computed value (see
 //! [`super::family`]).
 
 use super::chain::{
@@ -76,20 +69,18 @@ pub(crate) struct SubjectInputs<'a, S> {
     pub eta0: &'a [S],
     /// Loadings, index `d * atoms + k`.
     pub loadings: &'a [S],
-    /// The dimensionless rate `ν = rate · time_scale` per atom. This is the
-    /// coefficient the fit carries: near zero the likelihood is smooth in it
-    /// with finite curvature, where its logarithm would be flat, so a static
-    /// frailty is a wall the coefficient can sit on rather than a plateau it
-    /// runs along.
+    /// The dimensionless rate `ν = rate · time_scale` per atom, the coefficient the fit
+    /// carries. Near zero the likelihood is smooth in it with finite curvature, where its
+    /// logarithm would be flat: a static frailty is a wall the coefficient can sit on, not
+    /// a plateau it runs along.
     pub rates: &'a [S],
     pub time_scale: f64,
     pub gh: &'a GaussHermite,
     /// Elapsed time between a supplied filtered state and the first node;
     /// zero unless [`forward_filter`] continues from an earlier state.
     pub continuation_gap: f64,
-    /// The risk-set normaliser `log M_d(t)` at every node, index
-    /// `n * marks + d`. `None` centres on the stationary prior instead, the
-    /// constant `½|a_d|²` (see `super::preserve`).
+    /// The risk-set normaliser `log M_d(t)` at every node, index `n * marks + d`; `None`
+    /// centres on the stationary prior ([`centred_baseline`]).
     pub log_normaliser: Option<&'a [S]>,
     /// Every measured mark, in mark order, with the log `ln σ_d` of its noise scale.
     pub log_noise: &'a [(usize, S)],
@@ -198,9 +189,8 @@ pub(crate) struct Coefficients<'a, S> {
     pub normaliser_slopes: Option<&'a [S]>,
 }
 
-/// Marginal log-likelihood and what [`Evaluation::Derivatives`] adds to it, empty
-/// when not requested. The gradient is not among it: a fit takes the exact derivative
-/// of the computed value, from an evaluation in jets.
+/// Marginal log-likelihood and what [`Evaluation::Derivatives`] adds to it, empty when not
+/// requested. The gradient is not among it: a fit takes it from an evaluation in jets.
 pub(crate) struct SubjectOutput<S> {
     pub loglik: S,
     /// Row-major `P × P` log-likelihood Hessian in [`Coefficients`]. Under a reference
@@ -216,12 +206,10 @@ pub(crate) struct SubjectOutput<S> {
 pub(crate) enum Evaluation<'a, S> {
     /// The marginal log-likelihood alone.
     Value,
-    /// The log-likelihood with its node scores and Louis Hessian. Both
-    /// read the backward smoother, whose every marginal is certified against
-    /// `tolerance`, the relative accuracy the fit's quadrature is certified
-    /// to (`super::family::EventHistorySpec::quadrature_tolerance`): the
-    /// derivative pass inherits the forward pass's certificate instead of
-    /// silently dropping mass ([`smoothed_marginal`]).
+    /// The log-likelihood with its node scores and Louis Hessian. Both read the backward
+    /// smoother, whose every marginal is certified against `tolerance`
+    /// ([`smoothed_marginal`]), the relative accuracy the fit's quadrature is certified to
+    /// (`super::family::EventHistorySpec::quadrature_tolerance`).
     Derivatives { tolerance: f64, coefficients: Coefficients<'a, S> },
 }
 
@@ -266,11 +254,10 @@ pub(crate) fn marginal_shift<S: JetField>(loadings_d: &[S], like: &S) -> S {
     })
 }
 
-/// The centred baseline of mark `d`: `η⁰ − log M_d`, with `log M_d` the
-/// normaliser that makes `exp(η⁰)` the intensity averaged over the declared
-/// population. Without one the population is the stationary prior and the
-/// normaliser is the constant `½|a_d|²`; with one it is the risk set's, and
-/// it is a function of time (see `super::preserve`).
+/// The centred baseline of mark `d`: `η⁰ − log M_d`, with `log M_d` the normaliser that
+/// makes `exp(η⁰)` the intensity averaged over the declared population. Without one the
+/// population is the stationary prior and `log M_d = ½|a_d|²`; with one it is the risk
+/// set and `log M_d` a function of time (see `super::preserve`).
 pub(crate) fn centred_baseline<S: JetField>(
     eta0: &S,
     loadings_d: &[S],
@@ -298,10 +285,9 @@ pub(crate) fn log_intensity<S: JetField>(
 
 /// The transitions of every atom across a gap of `gap` time units.
 ///
-/// A rate whose `κ = ν · gap / T` is not positive would make the innovation
-/// variance zero and the transition a singular Gaussian; the fit keeps `ν`
-/// inside the band its breakpoints resolve, so reaching it is a numerical failure
-/// to report, not a limit to take.
+/// A `κ = ν · gap / T` that is not positive would make the innovation variance zero and
+/// the transition a singular Gaussian. The fit keeps `ν` inside the band its breakpoints
+/// resolve, so this is a numerical failure to report, not a limit to take.
 pub(crate) fn transitions_across<S: JetField>(
     rates: &[S],
     gap: f64,
@@ -323,15 +309,14 @@ pub(crate) fn transitions_across<S: JetField>(
         .collect()
 }
 
-/// A bivariate polynomial in the start and end coordinates of one atom
-/// across one gap, degree at most four in each variable.
+/// A polynomial in the start state `z` and the standardised innovation `u` of one atom
+/// across one gap, of degree at most four in each.
 #[derive(Clone)]
 struct GapPolynomial<S> {
     /// `c[a * 5 + b]` multiplies `z^a u^b`.
     c: Vec<S>,
-    /// Structural support: which coefficients were ever set. A coefficient
-    /// whose value happens to be zero may still carry derivative channels,
-    /// so sparsity is tracked by construction, never read off the value.
+    /// Which coefficients were ever set. A coefficient whose value is zero may still
+    /// carry derivative channels, so sparsity is never read off the value.
     present: Vec<bool>,
 }
 
@@ -408,14 +393,13 @@ impl<S: JetField> GapPolynomial<S> {
 /// coefficient `θ` of its rate, and `∂t/∂θ`, as polynomials in the start state
 /// `z` and the standardised innovation `u = (z' − φz)/√(1 − φ²)`. `gap` is the
 /// elapsed time in units of the time scale, so `φ = e^{−ν gap}`, and `chart`
-/// holds `ν'(θ)` and `ν''(θ)`.
+/// holds `ν'(θ)` and `ν''(θ)`. Where the state does not move across the gap both are zero.
 ///
-/// In these coordinates every coefficient stays bounded as the gap shrinks
-/// (`φ → 1`, `q → 0`): each is a product of a `1/q` power with the matching
-/// power of `dφ/dθ = −gap ν' φ ∝ q`, and products lose no precision. The
-/// monomial expansion in `(z, z')` carries coefficients of order `1/q²` that
-/// cancel to `O(1)` and destroy the quadrature moments in floating point. Where
-/// the state does not move across the gap both are zero.
+/// In these coordinates every coefficient stays bounded as the gap shrinks (`φ → 1`,
+/// `q → 0`): each is a product of a `1/q` power with the matching power of
+/// `dφ/dθ = −gap ν' φ ∝ q`, and products lose no precision. The monomials in `(z, z')`
+/// have coefficients of order `1/q²` that cancel to `O(1)` and destroy the quadrature
+/// moments in floating point.
 fn gap_score_polynomials<S: JetField>(
     transition: &AtomTransition<S>,
     gap: f64,
@@ -447,9 +431,9 @@ fn gap_score_polynomials<S: JetField>(
     (dl.scaled(&dphi), d2l.scaled(&square(&dphi)).add(&dl.scaled(&d2phi)))
 }
 
-/// Pairwise (tree) sum of `terms`: rounding error grows like `log₂ n`
-/// rather than `n`, which keeps a log-likelihood summed over thousands of
-/// node terms resolvable at the level a Newton acceptance test needs.
+/// Pairwise (tree) sum of `terms`: its rounding error grows like `log₂ n`, not `n`, which
+/// keeps a log-likelihood of thousands of node terms resolvable at the level a Newton
+/// acceptance test needs.
 pub(crate) fn pairwise_sum<S: JetField>(terms: &[S], zero: &S) -> S {
     match terms.len() {
         0 => zero.clone(),
@@ -468,12 +452,10 @@ pub(crate) struct NodeLikelihood<S> {
     /// `d * size + i`: `∂/∂η_d` of the mark's contribution, which for a
     /// counting mark is `y − w e^{η}` and for a measured one `(y − η)/σ²`.
     pub score: Vec<S>,
-    /// Its curvature in `η_d`, `−∂²/∂η_d²`, at every grid point: `w e^{η}`
-    /// for a counting mark, `1/σ²` for a reading. Zero exactly where the mark
-    /// contributes nothing at this node.
+    /// Its curvature in `η_d`, `−∂²/∂η_d²`, at every grid point: `w e^{η}` for a counting
+    /// mark, `1/σ²` for a reading, zero where the mark contributes nothing at this node.
     pub curvature: Vec<S>,
-    /// Whether each mark's curvature is anything but zero at this node, so
-    /// the accumulation can skip the marks that carry no term.
+    /// Whether each mark carries any curvature at this node; the others are skipped.
     pub informative: Vec<bool>,
     /// `Σ_d` of the mark contributions at every grid point.
     pub ell: Vec<S>,
@@ -537,11 +519,9 @@ pub(crate) fn node_likelihood<S: JetField>(
 ) -> NodeLikelihood<S> {
     let size = grid.size();
     let zero = eta0[0].constant_like(0.0);
-    // The score and curvature are read only by the accumulation that forms
-    // the gradient and Hessian. A grid placement pass, or a filter run for a
-    // forecast, needs the node's value alone — and these two vectors are
-    // `marks × size` of the caller's scalar, which for a seeded dual is the
-    // largest thing the node touches.
+    // The score and curvature are `marks × size` of the caller's scalar, for a seeded
+    // dual the largest thing the node touches. A grid placement or a forecast's filter
+    // needs the node's value alone and does not form them.
     let width = if derivatives { marks * size } else { 0 };
     let mut score = vec![zero.clone(); width];
     let mut curvature = vec![zero.clone(); width];
@@ -557,9 +537,8 @@ pub(crate) fn node_likelihood<S: JetField>(
             0.0
         };
         let y = counts[d];
-        // A mark with no exposure at this node has no compensator and so no
-        // curvature: its intensity is never formed, which is the work the risk
-        // sets save.
+        // A mark with no exposure at this node has no compensator and so no curvature,
+        // and its intensity is not formed.
         informative.push(exposure != 0.0);
         if y == 0.0 && exposure == 0.0 {
             continue;
@@ -606,10 +585,9 @@ pub(crate) fn node_likelihood<S: JetField>(
 /// Posterior mean of every atom and row-major covariance of the atoms under
 /// `alpha` on `grid`.
 ///
-/// Every filtered density is the exponential of its log and every grid
-/// weight is positive, so the exact variance of the quadrature law is
-/// positive; a non-positive or non-finite one is a numerical failure,
-/// reported as such rather than floored into a plausible small number.
+/// The densities and the grid weights are positive, so the exact variance of the
+/// quadrature law is positive. A non-positive or non-finite one is reported as a numerical
+/// failure, not floored into a plausible small number.
 fn posterior_moments<S: JetField>(
     grid: &Grid<S>,
     alpha: &[S],
@@ -648,11 +626,10 @@ pub(crate) struct Conditioned<S> {
     pub log_normaliser: S,
 }
 
-/// Multiply a predicted density on `grid`, given by its logarithm, by the node
-/// factor `exp(ell − shift)` and normalise, all in the log domain:
-/// `ln c = lse_i(ln p̂_i + ell_i − shift + ln w_i)` and
-/// `ln α_i = ln p̂_i + ell_i − shift − ln c`. Nothing is formed that can
-/// underflow to a zero or a subnormal before it is normalised.
+/// Multiply a predicted density on `grid`, given by its logarithm, by the node factor
+/// `exp(ell − shift)` and normalise: `ln c = lse_i(ln p̂_i + ell_i − shift + ln w_i)` and
+/// `ln α_i = ln p̂_i + ell_i − shift − ln c`. In the log domain nothing underflows before
+/// it is normalised.
 pub(crate) fn condition<S: JetField>(
     grid: &Grid<S>,
     log_predicted: &[S],
@@ -672,9 +649,8 @@ pub(crate) fn condition<S: JetField>(
         .collect();
     let log_normaliser = log_sum_exp(&terms);
     if !log_normaliser.value().is_finite() {
-        // Every term is `ln p̂_i + ell_i − shift + ln w_i`, so the refusal names
-        // which of the three carried no mass: how many of each are not finite, and
-        // the largest finite value each reached.
+        // The refusal names which of the terms `ln p̂_i`, `ell_i − shift` and `ln w_i`
+        // carried no mass: how many of each are not finite, and the largest finite value.
         let census = |values: &mut dyn Iterator<Item = f64>| {
             let (mut non_finite, mut largest) = (0usize, f64::NEG_INFINITY);
             for value in values {
@@ -765,7 +741,7 @@ impl FilteredNode<f64> {
 }
 
 impl<S: JetField> FilteredNode<S> {
-    /// The log predictive probability of the node's counts given the history
+    /// The log predictive density of the node's counts and readings given the history
     /// before it.
     pub fn log_evidence(&self) -> S {
         add_real(&self.log_normaliser, self.likelihood.shift)
@@ -805,32 +781,7 @@ fn with_readings<S: JetField>(smooth: Vec<S>, likelihood: &NodeLikelihood<S>) ->
     }
 }
 
-/// Where a node's grid goes: at the posterior mean, with the predictive
-/// spread.
-///
-/// The grid's Gauss-Hermite rule integrates the filtered density against the
-/// grid's Gaussian envelope, exactly when their ratio is a polynomial of
-/// degree below twice the order. The Poisson node factor is not: after an
-/// event the log ratio is the log-intensity `a z` minus its exposure-weighted
-/// exponential, and on a grid placed at the *predicted* moments the posterior
-/// mass sits off the envelope's centre. Re-centring the grid on the posterior
-/// mean absorbs the tilt into the envelope (a tilted Gaussian is a shifted
-/// Gaussian) and leaves a ratio that is flat where the mass is. The forward
-/// kernel out of the node interpolates only the smooth part of the density
-/// and evaluates the node factor exactly ([`SplitDensity`]).
-///
-/// The spread stays the predictive one. The Poisson node factor is
-/// log-concave with at most linear growth in `z`, so the posterior is
-/// dominated by a shifted Gaussian of the predictive variance: against that
-/// envelope the ratio is a bounded, mild tilt, and the quadrature is benign
-/// at any order. Scaling the envelope down to the posterior variance would
-/// leave the integrand's Gaussian tails outside it and break the quadrature
-/// instead (a survival forecast above one is the symptom). The variance still
-/// narrows across nodes, through the predictive recursion. A node whose
-/// likelihood factor is much sharper than the predictive spread (a large
-/// integrated intensity at one node) makes the ratio a narrow bump that the
-/// rule resolves only at high order; the mesh refinement of the fit is what
-/// keeps every node mildly informative.
+/// The first node: the stationary law conditioned on the node's own term.
 fn filter_start<S: JetField>(
     gh: &GaussHermite,
     like: &S,
@@ -844,12 +795,30 @@ fn filter_start<S: JetField>(
     filtered_node(grid, Vec::new(), log_predicted, node_terms, derivatives, label)
 }
 
-/// The grid a node conditions on: at the posterior mean its factor gives the
-/// Gaussian envelope of the `predictive` grid, with that grid's spread. Readings of
-/// the state come first: they narrow the envelope itself, exactly. The
-/// envelope has the predicted density's own mean and covariance, and any centre
-/// near the posterior mean serves: the density is evaluated on this grid through
-/// the forward kernel, not through the envelope.
+/// The grid a node conditions on: at the posterior mean, with the spread of the
+/// `predictive` grid. The mean is the one the node's factor gives the Gaussian envelope of
+/// `predictive`, which has the predicted density's own mean and covariance. Any centre near
+/// the posterior mean serves, because the density is evaluated on this grid through the
+/// forward kernel, not through the envelope. Readings of the state come first: they narrow
+/// the envelope itself, exactly.
+///
+/// The Gauss-Hermite rule integrates the filtered density against the grid's envelope,
+/// exactly when their ratio is a polynomial of degree below twice the order. The Poisson
+/// node factor is not: after an event the log ratio is the log-intensity `a z` minus its
+/// exposure-weighted exponential, and on a grid at the *predicted* mean the posterior mass
+/// sits off the envelope's centre. A tilted Gaussian is a shifted Gaussian, so moving the
+/// grid to the posterior mean absorbs the tilt and leaves a ratio that is flat where the
+/// mass is.
+///
+/// The spread stays the predictive one. The Poisson node factor is log-concave with at most
+/// linear growth in `z`, so a shifted Gaussian of the predictive variance dominates the
+/// posterior, and the ratio to it is a bounded, mild tilt that any order integrates. An
+/// envelope of the posterior variance would leave the integrand's Gaussian tails outside it
+/// and break the quadrature (a survival forecast above one is the symptom). The variance
+/// still narrows across nodes, through the predictive recursion. A node factor much sharper
+/// than the predictive spread (a large integrated intensity at one node) makes the ratio a
+/// narrow bump that only a high order resolves; the mesh refinement of the fit keeps every
+/// node mildly informative.
 fn placed_grid<S: JetField>(
     gh: &GaussHermite,
     predictive: &Grid<S>,
@@ -862,8 +831,8 @@ fn placed_grid<S: JetField>(
     };
     let given = predictive.given(gh, readings);
     let mut node = node_terms(&given, false);
-    // The envelope of `given` holds the readings already. They leave the node, not the
-    // envelope, whose mass of one `condition` relies on.
+    // The envelope of `given` holds the readings already, so they leave the node.
+    // `condition` relies on an envelope of mass one.
     if let Some((_, values)) = node.read.take() {
         for (ell, value) in node.ell.iter_mut().zip(&values) {
             *ell = ell.sub(value);
@@ -946,9 +915,8 @@ pub(crate) fn predict<S: Jet>(
     Ok((grid, log_predicted))
 }
 
-/// Predict the filtered node `from` across one gap and condition on the next, on a
-/// grid placed at the posterior mean with the predictive spread (see
-/// [`filter_start`]).
+/// Predict the filtered node `from` across one gap and condition on the next, on the grid
+/// of [`placed_grid`].
 fn filter_step<S: Jet>(
     gh: &GaussHermite,
     from: &FilteredNode<S>,
@@ -1031,8 +999,8 @@ pub(crate) fn filter_nodes<S: Jet>(
     Ok(nodes)
 }
 
-/// The log predictive probability of all of a chain's counts and its last filtered
-/// node, for a caller that reads no node between.
+/// The log predictive density of all of a chain's counts and readings, and its last
+/// filtered node, for a caller that reads no node between.
 pub(crate) fn filter_to_end<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     initial: Option<&FilteredNode<S>>,
@@ -1057,8 +1025,8 @@ fn total_evidence<S: JetField>(evidence: &[S]) -> Result<S, EventHistoryError> {
     }
 }
 
-/// Evaluate one subject's marginal log-likelihood and, when requested, its
-/// Fisher gradient and Louis Hessian in coefficient space.
+/// One subject's marginal log-likelihood and, when requested, its node scores and Louis
+/// Hessian in coefficient space.
 pub(crate) fn subject_marginal<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     evaluation: Evaluation<'_, S>,
@@ -1078,7 +1046,6 @@ pub(crate) fn subject_marginal<S: Jet>(
         ));
     }
     let zero = inputs.eta0[0].constant_like(0.0);
-    // ---- forward filter ------------------------------------------------
     let compensated = vec![true; marks];
     let Evaluation::Derivatives { tolerance, coefficients } = evaluation else {
         let (loglik, _) = filter_to_end(inputs, None, &compensated)?;
@@ -1100,7 +1067,6 @@ pub(crate) fn subject_marginal<S: Jet>(
     let evidence: Vec<S> = filtered.iter().map(|node| node.log_evidence()).collect();
     let loglik = total_evidence(&evidence)?;
 
-    // ---- backward pass: smoother residual and innovation moments ----------
     // Static atoms put every node on the one whole-history grid of
     // `static_state::filter`, with no gap between nodes to score.
     let is_static = crate::static_state::is_static(inputs.rates);
@@ -1114,7 +1080,6 @@ pub(crate) fn subject_marginal<S: Jet>(
     let rated_atoms: Vec<usize> = rated.iter().map(|(k, _, _)| *k).collect();
     let smoothed_chain = backward_smoother(inputs, &filtered, &compensated, &rated_atoms, tolerance)?;
 
-    // ---- the complete-data score of a node -------------------------------
     // The complete-data node term is `y η − w e^η` with
     // `η = η⁰ − log M_d + a_d · z`, so with `s = y − w e^η` and `c = w e^η`
     //   ∂L/∂θ_q = s ∂η/∂θ_q,
@@ -1122,15 +1087,14 @@ pub(crate) fn subject_marginal<S: Jet>(
     // Every slope of `η` is `x_{q,c} ψ_c(z)` over the basis `ψ_0 = 1` and
     // `ψ_{k+1} = ζ_{dk}`, the derivative of `η` in the loading `a_{dk}`.
     //
-    // Which centring is in force decides the slopes and the second derivative.
-    // Under the stationary prior's `log M_d = ½|a_d|²`, `ζ_{dk} = z_k − a_{dk}`
-    // and `∂²η/∂a_{dk}∂a_{dj} = −δ_{kj}`. Under a reference population's
-    // normaliser (`super::preserve`), `log M_d` is a function of every
-    // coefficient that does not read the state: `ζ_{dk} = z_k`, every slope
-    // takes `−∂log M_d/∂θ_q` in the constant function, and the term
-    // `−s ∂²log M_d` needs only the posterior mean of `s`, which is returned
-    // in `scores` for the caller to contract with the reference law's own
-    // second derivatives.
+    // The centring decides the slopes and the second derivative. Under the stationary
+    // prior's `log M_d = ½|a_d|²`, `ζ_{dk} = z_k − a_{dk}` and
+    // `∂²η/∂a_{dk}∂a_{dj} = −δ_{kj}`. Under a reference population's normaliser
+    // (`super::preserve`), `log M_d` is a function of every coefficient that does not
+    // read the state: `ζ_{dk} = z_k`, every slope takes `−∂log M_d/∂θ_q` in the constant
+    // function, and the term `−s ∂²log M_d` needs only the posterior mean of `s`, which
+    // `scores` returns for the caller to contract with the reference law's second
+    // derivatives.
     //
     // A reading's term is `−½e² − τ` with `e = (y − η)/σ` and `τ = ln σ`. Its `η` has
     // no centring under either, so `ζ_{dk} = z_k`, and `τ` is one more argument of the
@@ -1195,17 +1159,10 @@ pub(crate) fn subject_marginal<S: Jet>(
         a.iter().zip(b).fold(zero.clone(), |sum, (x, y)| sum.add(&x.mul(y)))
     };
 
-    // ---- forward sweep: Fisher mean and Louis second moment ---------------
-    // `carried[q * size + i]` is `C_m(z_i)[q]`, the conditional expectation
-    // given `z_m = z_i` and the data up to `m` of the complete-data score
-    // accumulated over the nodes and gaps before `m`, on node `m`'s filtered
-    // grid; `carried_smoothed` is the same function on the node's smoothed
-    // grid, where it has one (see [`backward_smoother`]). Every expectation
-    // of node `m` is a sum over the smoothed grid, so it contracts against
-    // `carried_smoothed`; `carried` is what moves to the next node, because
-    // `C_{m+1} = F[α_m C_m] / p̂_{m+1}` needs its operand beside `α_m`, and
-    // the forward operator then evaluates it on both of node `m+1`'s grids.
-    // Neither is ever interpolated without the filtered envelope.
+    // The forward sweep. `carried[q * size + i]` is `C_m(z_i)[q]` of the module docs on
+    // node `m`'s filtered grid, and `carried_smoothed` the same function on the node's
+    // smoothed grid, where it has one (see [`backward_smoother`]) and the expectations
+    // of node `m` are summed.
     //
     // `mean` is `E[g | y]`. `hessian` collects `E[∂²L_c + g gᵀ | y]` up to its
     // antisymmetric part: with `v` the score of node `m`, the products
@@ -1214,9 +1171,8 @@ pub(crate) fn subject_marginal<S: Jet>(
     let mut mean = vec![zero.clone(); total];
     let mut hessian = vec![zero.clone(); total * total];
     let mut scores = Vec::with_capacity(n_nodes * marks);
-    // Without atoms there is no latent state to be uncertain about: the
-    // complete-data likelihood *is* the observed one and its score has no
-    // posterior spread, so only the expected curvature and the mean are formed.
+    // Without atoms the complete-data likelihood is the observed one and its score has
+    // no posterior spread, so only the expected curvature and the mean are formed.
     let latent_variance = atoms > 0;
     let nothing_on = |size: usize| vec![zero.clone(); if latent_variance { total * size } else { 0 }];
     let mut carried: Vec<S> = nothing_on(filtered[0].grid.size());
@@ -1228,8 +1184,7 @@ pub(crate) fn subject_marginal<S: Jet>(
         // `W(i) = w_i s(i)`: the smoothed probability of grid point `i`.
         let w: Vec<S> =
             grid.weights.iter().zip(&smoothed_chain.marginals[m]).map(|(w, density)| w.mul(density)).collect();
-        // The node's scores and curvatures, formed once with the node factor
-        // itself, on the smoothed grid.
+        // The node's scores and curvatures on the smoothed grid.
         let own_likelihood =
             smoothed_chain.grids[m].as_ref().map(|grid| inputs.node_likelihood(grid, m, &compensated, true));
         let node = own_likelihood.as_ref().unwrap_or(&filtered[m].likelihood);
@@ -1294,7 +1249,7 @@ pub(crate) fn subject_marginal<S: Jet>(
         if !latent_variance {
             continue;
         }
-        // The node's functions join the carried vectors.
+        // `C_m` becomes `C_m + v_m`.
         match carried_smoothed.as_mut() {
             Some(on_smoothed) => {
                 on_smoothed.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own));
@@ -1303,22 +1258,20 @@ pub(crate) fn subject_marginal<S: Jet>(
             }
             None => carried.iter_mut().zip(&own).for_each(|(to, own)| *to = to.add(own)),
         }
-        // The gap carries the latent moments across it and scores the fitted
-        // rates. Static atoms do not move: on the one whole-history grid
-        // `z_{m+1} = z_m`, so `E[C_m(z_m) | z_{m+1} = z]` is `C_m(z)` itself.
+        // The gap moves the carried functions and scores the fitted rates. Static atoms do
+        // not move: on the one whole-history grid `z_{m+1} = z_m`, so
+        // `E[C_m(z_m) | z_{m+1} = z]` is `C_m(z)` itself.
         if m + 1 == n_nodes || is_static {
             continue;
         }
-        // ---- gap m: (m, m+1) ------------------------------------------------
         let next = &filtered[m + 1];
         let transitions = &next.transitions;
         let moments = &smoothed_chain.innovation_moments[m];
         let gap = nodes.gaps[m] / inputs.time_scale;
         let polys: Vec<(GapPolynomial<S>, GapPolynomial<S>)> =
             rated.iter().map(|(k, _, chart)| gap_score_polynomials(&transitions[*k], gap, chart)).collect();
-        // Powers `z_k^a`, `a ≤ 4`, of the start coordinate of each atom with a
-        // fitted rate on node m's smoothed grid, where the gap's expectations
-        // are taken.
+        // Powers `z_k^a`, `a ≤ 4`, of the start state of each atom with a fitted rate, on
+        // node m's smoothed grid, where the gap's expectations are taken.
         let powers: Vec<Vec<Vec<S>>> = rated_atoms
             .iter()
             .map(|&k| {
@@ -1378,40 +1331,31 @@ pub(crate) fn subject_marginal<S: Jet>(
                 hessian[slot * total + slot2] = hessian[slot * total + slot2].add(&value.scale(2.0));
             }
         }
-        // ---- propagate the carried vector to node m+1's grids ------------------
-        // C_{m+1}(z') = E[C_m(z) | z', y_{≤m}], plus the gap score's own
-        // expectation E[t_g | z', y_{≤m}] in its rate's slot, both under the
-        // forward kernel's normalised inner weights at every target point: the
-        // carried functions through their Lagrange interpolant on the SOURCE
-        // grid, the gap polynomial exactly at the inner points. Every weight is
-        // positive and sums to one, so each propagated value is a bounded
-        // average of bounded functions wherever the predicted density is.
+        // Carry the functions to node m+1's grids: C_{m+1}(z') =
+        // E[C_m(z) + v_m(z) | z', y_{≤m}], plus the gap score's expectation
+        // E[t_g | z', y_{≤m}] in its rate's slot, both under the forward kernel's
+        // normalised inner weights at every target point. The carried functions go
+        // through their Lagrange interpolant on the source grid, the gap polynomial is
+        // exact at the inner points. The weights are positive and sum to one, so each
+        // value is a bounded average of bounded functions wherever the predicted
+        // density is.
         //
-        // The carrier is read on node m's smoothed grid where it has one. The
-        // conditional `p(z_m | z_{m+1}, y_{≤m}) ∝ α_m(z)·f(z'|z)` is the same on
-        // either grid, but on a slow atom's early nodes the filtered grid is as
-        // wide as the prior, and the truncation of `C_m(z) ≈ e^{a z}` there,
-        // `(a·hull)^G / G!`, stops the Hessian from converging in `G`. The mass
-        // for a `z'` in node m+1's smoothed region sits on the smoothed grid.
+        // The carrier is read on node m's smoothed grid where it has one. The conditional
+        // `p(z_m | z_{m+1}, y_{≤m}) ∝ α_m(z)·f(z'|z)` is the same on either grid, but on a
+        // slow atom's early nodes the filtered grid is as wide as the prior, and the
+        // truncation of `C_m(z) ≈ e^{a z}` there, `(a·hull)^G / G!`, stops the Hessian from
+        // converging in `G`. The mass for a `z'` in node m+1's smoothed region sits on the
+        // smoothed grid. The kernel is built from the filtered density either way, read at
+        // the source grid's points (`Smoothed::predicted`).
         //
-        // The density the kernel is built from is the filtered one either way:
-        // `ln α_m = ln p̂_m + f_m`, with the smooth half read at the source
-        // grid's points (`Smoothed::predicted`) and `f_m` the explicit node
-        // factor, which is a function and not grid values, so it travels
-        // unchanged. Nothing about the conditional changes — only where it is
-        // sampled.
+        // `carried` still moves on the filtered chain: the last node has no smoothed grid
+        // of its own, and its expectations contract against that carrier.
         //
-        // `carried` still moves on the filtered chain: the last node has no
-        // smoothed grid of its own, and its expectations contract against that
-        // carrier.
-        //
-        // A gap of zero length leaves the state where it is: `z' = z`, the
-        // carried functions pass through unchanged, and the gap's score is
-        // identically zero (its `κ` does not depend on the rate). The filtered
-        // grid does not move across it, so `carried` stays as it is; node
-        // m+1's smoothed grid is a grid of its own, and the kernel, whose
-        // inner rule collapses onto `z = z'/φ` at `q = 0`, carries the
-        // functions to it.
+        // Across a gap of zero length `z' = z`: the carried functions pass through
+        // unchanged and the gap's score is identically zero (its `κ` does not depend on the
+        // rate). The filtered grid does not move, so `carried` stays as it is. Node m+1's
+        // smoothed grid is a grid of its own, and the kernel, whose inner rule collapses
+        // onto `z = z'/φ` at `q = 0`, carries the functions to it.
         let propagate = |from: &Grid<S>, density: &SplitDensity<S>, values: &[S], target: &Grid<S>| -> Vec<S> {
             let kernel = ForwardKernel::new(inputs.gh, from, density, target, transitions);
             let mut propagated = nothing_on(target.size());
@@ -1455,7 +1399,6 @@ pub(crate) fn subject_marginal<S: Jet>(
         }
     }
 
-    // ---- assemble ----------------------------------------------------------
     for q in 0..total {
         for r in q..total {
             let mut value = hessian[q * total + r].add(&hessian[r * total + q]).scale(0.5);
@@ -1469,23 +1412,18 @@ pub(crate) fn subject_marginal<S: Jet>(
     Ok(SubjectOutput { loglik, hessian, scores })
 }
 
-/// What the backward pass yields: the grid every node's smoothed marginal
-/// lives on, that marginal (normalised to a probability), and the smoothed
-/// innovation moments every gap's rate scores need, on the grid of the gap's
-/// start node.
+/// What the backward pass yields: every node's smoothed marginal, normalised to a
+/// probability, with its grid, and the smoothed innovation moments every gap's rate scores
+/// need, on the grid of the gap's start node.
 struct Smoothed<S> {
-    /// A node's own smoothed grid, or `None` where the smoothed marginal
-    /// lives on the node's filtered grid: the last node, whose smoothed
-    /// marginal is its filtered one, and every node of a static chain.
+    /// A node's own smoothed grid, or `None` where the smoothed marginal lives on the
+    /// filtered grid: at the last node and at every node of a static chain.
     grids: Vec<Option<Grid<S>>>,
-    /// `ln p̂_n` and the node's readings on the node's own smoothed grid: the SMOOTH
-    /// half of the filtered log density `ln α_n = ln p̂_n + f_n`, and the only half that is
-    /// bound to a grid. `f_n` is a [`LogFactor`], the explicit node function the
-    /// kernel evaluates wherever it needs it, so the filtered density on the
-    /// smoothed grid is `SplitDensity { smooth: predicted[n], factor:
-    /// filtered[n].density.factor }` — the same density the filtered grid
-    /// carries, read at the smoothed grid's points. `None` exactly where
-    /// `grids[n]` is.
+    /// `ln p̂_n` and the node's readings on the node's own smoothed grid: the smooth half of
+    /// the filtered log density `ln α_n = ln p̂_n + f_n`, and the only half bound to a
+    /// grid. `f_n` is a [`LogFactor`], which the kernel evaluates wherever it needs it, so
+    /// `SplitDensity { smooth: predicted[n], factor: filtered[n].density.factor }` is the
+    /// filtered density at the smoothed grid's points. `None` exactly where `grids[n]` is.
     predicted: Vec<Option<Vec<S>>>,
     marginals: Vec<Vec<S>>,
     innovation_moments: Vec<HashMap<Vec<u8>, Vec<S>>>,
@@ -1501,19 +1439,15 @@ impl<S> Smoothed<S> {
 /// A density `exp(log raw + log β)` on `grid`, normalised to a probability,
 /// with the mass its unresolved points carry certified against `tolerance`.
 ///
-/// `β` alone overflows on a wide hull (it is a future-likelihood ratio,
-/// astronomically large where `raw` is astronomically small), so the product
-/// is never formed as a value. Each point's mass `ln w_i + ln raw_i + ln β_i`
-/// is summed by [`log_sum_exp`] and every point is divided by that total in
-/// the log, which bounds each normalised value by `1/w_i` before anything is
-/// exponentiated.
+/// `β` is a future-likelihood ratio, astronomically large where `raw` is astronomically
+/// small, and overflows on a wide hull. So each point's mass `ln w_i + ln raw_i + ln β_i`
+/// is summed by [`log_sum_exp`] and divided by the total in the log, which bounds each
+/// normalised value by `1/w_i` before anything is exponentiated.
 ///
-/// What the log domain cannot repair is a point whose `raw` is the noise the
-/// `operators` interpolating kernels left in the density: `β` there is finite
-/// and the product is a number, but the number stands on nothing. The mass on
-/// points under [`resolved_share`] of the peak is measured, and a share of the
-/// marginal's mass above `tolerance` is refused: a smoothed marginal most of
-/// whose mass is roundoff is a typed failure, not a renormalised answer.
+/// What the log domain cannot repair is a point whose `raw` is only the noise the
+/// `operators` interpolating kernels left in the density: the product there is a number
+/// that stands on nothing. If the points under [`resolved_share`] of the peak hold more
+/// than `tolerance` of the marginal's mass, the marginal is refused, not renormalised.
 fn smoothed_marginal<S: JetField>(
     grid: &Grid<S>,
     log_raw: &[S],
@@ -1548,8 +1482,8 @@ fn smoothed_marginal<S: JetField>(
     }
     let share = resolved_share(gh, grid.dimension(), operators, tolerance);
     let resolved_above = log_peak + share.ln();
-    // Every share is at most one, since `log_total` dominates each term, so
-    // the sum needs no shift and cannot overflow.
+    // `log_total` dominates each term, so every share is at most one and the sum
+    // cannot overflow.
     let mut unresolved_points = 0usize;
     let mut unresolved_share = 0.0_f64;
     for (mass, density) in log_mass.iter().zip(log_raw.iter()) {
@@ -1575,34 +1509,30 @@ fn smoothed_marginal<S: JetField>(
 
 /// The backward pass over a filtered chain.
 ///
-/// The future likelihood `lik_{n+1} β_{n+1}` is an exponential in the state
-/// after an event, so it is never interpolated as a value: its logarithm
-/// is interpolated (relative accuracy), and what is carried backward is
-/// `log β_n = log E[lik_{n+1} β_{n+1} / c_{n+1} | z_n]`, a bounded smooth
-/// function, plus the smoothed innovation moments
-/// `E[Π_k u_k^{e_k} | z_n, data]` of every gap over the atoms `rated`, whose
-/// gap scores the caller forms.
-/// Kernel rows are streamed and reduced to those moments; no `S × S`
-/// allocation is formed.
+/// The future likelihood `lik_{n+1} β_{n+1}` is an exponential in the state after an event,
+/// so it is never interpolated as a value: `lik_{n+1}` is an explicit formula, evaluated
+/// exactly at every inner point, and of `β_{n+1}` the logarithm is interpolated. Carried
+/// backward are
+/// `log β_n = log E[lik_{n+1} β_{n+1} / c_{n+1} | z_n]`, a bounded smooth function, and the
+/// smoothed innovation moments `E[Π_k u_k^{e_k} | z_n, data]` of every gap over the atoms
+/// `rated`, whose gap scores the caller forms. Kernel rows are streamed and reduced to those
+/// moments; no `S × S` allocation is formed.
 ///
-/// Each node's smoothed marginal gets a grid of its own. The filtered grid
-/// is placed where the data up to the node put the state; the smoothed
-/// marginal is where the whole history puts it, and for a slow atom the two
-/// part: the filtered density at an early node is as wide as the prior, the
-/// smoothed one is as narrow as every later event makes it, and a
-/// degree-`G−1` interpolant on the filtered grid resolves that narrow bump
-/// only at high order. So the node's smoothed grid is placed one-shot at the
-/// Rauch-Tung-Striebel moments — the node's filtered moments `m_f, V_f`
-/// combined with the next node's smoothed moments `m', V'` through the law
-/// `z | z' ~ N(m_f + J (z' − Φ m_f), C)` of the node's state given the next
+/// Each node's smoothed marginal gets a grid of its own. The filtered grid is placed where
+/// the data up to the node put the state, the smoothed marginal is where the whole history
+/// puts it, and for a slow atom the two part: at an early node the filtered density is as
+/// wide as the prior and the smoothed one as narrow as every later event makes it. A
+/// degree-`G−1` interpolant on the filtered grid resolves that bump only at high order. So
+/// the smoothed grid is placed at the Rauch-Tung-Striebel moments: the node's filtered
+/// moments `m_f, V_f` combined with the next node's smoothed moments `m', V'` through the
+/// law `z | z' ~ N(m_f + J (z' − Φ m_f), C)` of the node's state given the next
 /// ([`SourceGivenTarget`]):
 ///   `m_s = m_f + J (m' − Φ m_f)`,  `V_s = C + J V' Jᵀ`,
-/// exact for a Gaussian chain and a close envelope otherwise. The density
-/// `p̂_n lik_n β_n` is then evaluated on it: `p̂_n` through the forward
-/// operator from the previous node's filtered grid (the prior at the first
-/// node), `lik_n` exactly, and `β_n` by the inner Gauss-Hermite rule over
-/// the innovation, with `log β_{n+1}` interpolated on the next node's
-/// smoothed grid. The last node's smoothed marginal is its filtered one.
+/// exact for a Gaussian chain and a close envelope otherwise. On it `p̂_n` comes through the
+/// forward operator from the previous node's filtered grid (the prior at the first node),
+/// `lik_n` is exact, and `β_n` comes by the inner Gauss-Hermite rule over the innovation from
+/// `log β_{n+1}` on the next node's smoothed grid. The last node's smoothed marginal is its
+/// filtered one.
 fn backward_smoother<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     filtered: &[Arc<FilteredNode<S>>],
@@ -1621,12 +1551,10 @@ fn backward_smoother<S: Jet>(
     let like = &inputs.eta0[0];
     let zero = like.constant_like(0.0);
     let n_gaps = n_nodes.saturating_sub(1);
-    // How many interpolating forward kernels each node's FILTERED density
-    // came through, so the smoother can say what noise it carries
-    // ([`resolved_share`]). The first node's density is the
-    // standard prior evaluated on its own grid, which interpolates nothing,
-    // and a gap whose atoms all have zero innovation is one [`filter_step`]
-    // carries the previous density across unchanged.
+    // How many interpolating forward kernels each node's filtered density came through,
+    // which sets the noise it carries ([`resolved_share`]). The first node's density is
+    // the prior evaluated on its own grid, and across a gap whose atoms all have zero
+    // innovation [`filter_step`] carries the density unchanged: neither interpolates.
     let mut filter_operators = Vec::with_capacity(n_nodes);
     let mut through = 0usize;
     for node in filtered {
@@ -1660,8 +1588,7 @@ fn backward_smoother<S: Jet>(
     let mut marginals: Vec<Vec<S>> = vec![Vec::new(); n_nodes];
     let mut log_beta: Vec<Vec<S>> = vec![Vec::new(); n_nodes];
     log_beta[n_nodes - 1] = vec![zero.clone(); last.grid.size()];
-    // The last node's smoothed marginal is its filtered one, so it carries
-    // the filter's own kernels and no further one.
+    // The last node's marginal carries the filter's own kernels and no further one.
     marginals[n_nodes - 1] = smoothed_marginal(&last.grid, &last.log_alpha, &log_beta[n_nodes - 1],
         gh, filter_operators[n_nodes - 1], tolerance, &format!("node {}", n_nodes - 1))?;
     let mut innovation_moments: Vec<HashMap<Vec<u8>, Vec<S>>> = vec![HashMap::new(); n_gaps];
@@ -1669,7 +1596,6 @@ fn backward_smoother<S: Jet>(
         let label = format!("node {n}");
         let transitions = &filtered[n + 1].transitions;
         let next = grids[n + 1].as_ref().unwrap_or(&filtered[n + 1].grid);
-        // ---- the node's smoothed grid, at the Rauch-Tung-Striebel moments --
         let (filtered_means, filtered_covariance) =
             posterior_moments(&filtered[n].grid, &filtered[n].alpha, &label)?;
         let (next_means, next_covariance) = posterior_moments(next, &marginals[n + 1], &label)?;
@@ -1687,10 +1613,9 @@ fn backward_smoother<S: Jet>(
             product(&rest, &transposed(&rest, atoms), atoms).iter().zip(&carried).map(|(c, j)| c.add(j)).collect();
         let grid = filtered[n].grid.at(gh, centre, &covariance);
         let size = grid.size();
-        // ---- `p̂_n lik_n` on it -------------------------------------------
-        // One more interpolating kernel than the previous node's filtered
-        // density came through, except at node 0, where the prior is
-        // evaluated on the smoothed grid exactly.
+        // `p̂_n lik_n` on the smoothed grid: one more interpolating kernel than the
+        // previous node's filtered density came through, except at node 0, where the
+        // prior is evaluated exactly.
         let (log_predicted, operators) = if n == 0 {
             (log_standard_prior(&grid, like), 0)
         } else {
@@ -1708,13 +1633,8 @@ fn backward_smoother<S: Jet>(
             .zip(likelihood.ell.iter())
             .map(|(p, e)| p.add(&add_real(e, -likelihood.shift)))
             .collect();
-        // `log_predicted` is kept whole below: it is the smooth half of this
-        // node's filtered density, and the Louis carried vector is propagated
-        // from this grid rather than the filtered one (#3013 slice 2).
-        // ---- `log β_n` on it ----------------------------------------------
-        // The node's log-likelihood is an explicit formula, so it is
-        // evaluated exactly at every inner point; only the smoother residual
-        // `log β_{n+1}` is interpolated.
+        // `log_predicted` is kept for `predicted`: the Louis carried vector is propagated
+        // from this grid, not from the filtered one (#3013).
         let arriving = &filtered[n + 1].likelihood;
         let kernel = BackwardKernel::new(gh, next, transitions, arriving.read.as_ref().map(|(readings, _)| readings));
         let factor =
@@ -1769,14 +1689,12 @@ fn backward_smoother<S: Jet>(
     })
 }
 
-/// The posterior mean and covariance of the latent state at every node of a
-/// subject given its whole history: the moments of the smoothed marginal on
-/// each node's smoothed grid. Per node, the mean over the atoms and the row-major
-/// `atoms × atoms` covariance.
+/// The posterior mean and covariance of the latent state at every node of a subject given
+/// its whole history. Per node, the mean over the atoms and the row-major `atoms × atoms`
+/// covariance, both of the smoothed marginal on the node's smoothed grid.
 ///
-/// `tolerance` is the relative accuracy the fit's quadrature is certified to;
-/// a node whose smoothed marginal rests on more than that share of
-/// unresolved mass is refused rather than reported ([`smoothed_marginal`]).
+/// `tolerance` is the relative accuracy the fit's quadrature is certified to; a marginal
+/// that rests on more unresolved mass than that is refused ([`smoothed_marginal`]).
 pub(crate) fn latent_state_moments(
     inputs: &SubjectInputs<'_, f64>,
     tolerance: f64,
@@ -1846,12 +1764,11 @@ pub(crate) struct Spell {
 /// the open tail when exposure follows the last event. A reading moves the state a
 /// spell conditions on from there, and its own density enters no survival.
 ///
-/// Every value conditions on the history before the spell's end alone, so
-/// appending later nodes cannot change it. A dynamic factor's filter places
-/// every node's grid from the history before it, so its running normalisers
-/// and predicted densities are these quantities. A static factor's
-/// [`forward_filter`] resolves only the whole history, so its spells are
-/// ratios of prefix integrals (`super::static_state::spells`).
+/// Every value conditions on the history before the spell's end alone, so appending later
+/// nodes cannot change it. A dynamic factor's filter places every node's grid from the
+/// history before it, so its running normalisers and predicted densities are these
+/// quantities. A static factor's [`forward_filter`] resolves only the whole history, so
+/// its spells are ratios of prefix integrals (`super::static_state::spells`).
 pub(crate) fn spells(
     inputs: &SubjectInputs<'_, f64>,
     compensated: &[bool],
@@ -1929,8 +1846,8 @@ pub(crate) fn spells(
     Ok(spells)
 }
 
-/// `E[λ_d(z)]` for every mark under a density on a grid, given by its
-/// logarithm: the expected intensity of each mark at a node.
+/// The expected intensity `E[λ_d(z)]` of every mark under a density on a grid, given by
+/// its logarithm.
 pub(crate) fn expected_intensities<S: JetField>(
     grid: &Grid<S>,
     log_density: &[S],
