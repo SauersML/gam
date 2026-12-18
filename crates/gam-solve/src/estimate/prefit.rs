@@ -25,6 +25,43 @@ struct PrefitLinearSeparationDiagnostic {
     column_indices: Vec<usize>,
 }
 
+/// The rows of a design, a block of them at a time in one buffer.
+struct DesignRows<'a> {
+    x: &'a DesignMatrix,
+    check: &'static str,
+    buffer: Array2<f64>,
+    next: usize,
+}
+
+impl<'a> DesignRows<'a> {
+    fn new(x: &'a DesignMatrix, check: &'static str) -> Self {
+        let rows = gam_runtime::resource::byte_balanced_row_chunk(x.ncols(), x.nrows());
+        Self { x, check, buffer: Array2::zeros((rows, x.ncols())), next: 0 }
+    }
+
+    /// The next block and the index of its first row. After the last one `None`, and then the
+    /// first again.
+    fn next_block(
+        &mut self,
+    ) -> Result<Option<(usize, ndarray::ArrayView2<'_, f64>)>, EstimationError> {
+        let start = self.next;
+        let end = (start + self.buffer.nrows()).min(self.x.nrows());
+        if start == end {
+            self.next = 0;
+            return Ok(None);
+        }
+        self.next = end;
+        let rows = end - start;
+        self.x.row_chunk_into(start..end, self.buffer.slice_mut(s![..rows, ..])).map_err(|err| {
+            EstimationError::LayoutError(format!(
+                "pre-fit {} failed to stream design rows: {err}",
+                self.check
+            ))
+        })?;
+        Ok(Some((start, self.buffer.slice(s![..rows, ..]))))
+    }
+}
+
 fn prefit_binary_response_classes(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -115,19 +152,9 @@ pub(crate) fn reject_rank_deficient_columns(
     }
 
     let mut gram = Array2::<f64>::zeros((q, q));
-    let p = x.ncols();
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit rank check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
+    let mut rows = DesignRows::new(x, "rank check");
+    while let Some((start, chunk)) = rows.next_block()? {
+        for local_row in 0..chunk.nrows() {
             let weight = w[start + local_row];
             if !weight.is_finite() {
                 return Ok(());
@@ -288,36 +315,6 @@ pub(crate) fn reject_prefit_unpenalized_rank_deficiency(
     reject_rank_deficient_gram(w, &gram, columns)
 }
 
-fn separator_from_column_extrema(
-    unpenalized_columns: &[bool],
-    min_pos: &[f64],
-    max_pos: &[f64],
-    min_neg: &[f64],
-    max_neg: &[f64],
-) -> Option<PrefitSeparationDiagnostic> {
-    for col in 0..unpenalized_columns.len() {
-        if !unpenalized_columns[col] {
-            continue;
-        }
-        if min_pos[col] > max_neg[col] {
-            return Some(PrefitSeparationDiagnostic {
-                column_index: col,
-                threshold: 0.5 * (min_pos[col] + max_neg[col]),
-                positive_above_threshold: true,
-            });
-        }
-        if min_neg[col] > max_pos[col] {
-            return Some(PrefitSeparationDiagnostic {
-                column_index: col,
-                threshold: 0.5 * (min_neg[col] + max_pos[col]),
-                positive_above_threshold: false,
-            });
-        }
-    }
-
-    None
-}
-
 pub(crate) fn detect_prefit_binomial_single_column_separation_in_design(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -330,56 +327,12 @@ pub(crate) fn detect_prefit_binomial_single_column_separation_in_design(
     let Some(class) = prefit_binary_response_classes(y, w) else {
         return Ok(None);
     };
-    let p = x.ncols();
-    if p == 0 {
+    let columns = unpenalized_column_indices(unpenalized_columns);
+    if columns.is_empty() {
         return Ok(None);
     }
-
-    let mut min_pos = vec![f64::INFINITY; p];
-    let mut max_pos = vec![f64::NEG_INFINITY; p];
-    let mut min_neg = vec![f64::INFINITY; p];
-    let mut max_neg = vec![f64::NEG_INFINITY; p];
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial separation check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
-            let Some(is_positive) = class[start + local_row] else {
-                continue;
-            };
-            for col in 0..p {
-                if !unpenalized_columns[col] {
-                    continue;
-                }
-                let value = chunk[[local_row, col]];
-                if !value.is_finite() {
-                    return Ok(None);
-                }
-                if is_positive {
-                    min_pos[col] = min_pos[col].min(value);
-                    max_pos[col] = max_pos[col].max(value);
-                } else {
-                    min_neg[col] = min_neg[col].min(value);
-                    max_neg[col] = max_neg[col].max(value);
-                }
-            }
-        }
-    }
-
-    Ok(separator_from_column_extrema(
-        unpenalized_columns,
-        &min_pos,
-        &max_pos,
-        &min_neg,
-        &max_neg,
-    ))
+    let statistics = prefit_column_statistics(&class, x, &columns)?;
+    Ok(statistics.and_then(|statistics| statistics.separator(&columns)))
 }
 
 fn certify_prefit_binomial_linear_separator(
@@ -400,20 +353,10 @@ fn certify_prefit_binomial_linear_separator(
         return Ok(None);
     }
 
-    let p = x.ncols();
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
+    let mut rows = DesignRows::new(x, "binomial linear-separation certification");
     let mut min_signed_margin = f64::INFINITY;
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial linear-separation certification failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
+    while let Some((start, chunk)) = rows.next_block()? {
+        for local_row in 0..chunk.nrows() {
             let Some(is_positive) = class[start + local_row] else {
                 continue;
             };
@@ -471,23 +414,13 @@ fn detect_prefit_binomial_linear_combination_separation_in_design(
         return Ok(None);
     }
 
-    let p = x.ncols();
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
+    let mut rows = DesignRows::new(x, "binomial linear-separation check");
     let mut direction = vec![0.0_f64; q];
     let max_passes = (8 * q.max(1)).clamp(16, 128);
     for _ in 0..max_passes {
         let mut mistakes = 0usize;
-        for start in (0..x.nrows()).step_by(chunk_rows) {
-            let end = (start + chunk_rows).min(x.nrows());
-            let rows = end - start;
-            x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-                .map_err(|err| {
-                    EstimationError::LayoutError(format!(
-                        "pre-fit binomial linear-separation check failed to stream design rows: {err}"
-                    ))
-                })?;
-            for local_row in 0..rows {
+        while let Some((start, chunk)) = rows.next_block()? {
+            for local_row in 0..chunk.nrows() {
                 let Some(is_positive) = class[start + local_row] else {
                     continue;
                 };
@@ -547,6 +480,24 @@ struct PrefitColumnStatistics {
 }
 
 impl PrefitColumnStatistics {
+    /// The first of `columns` whose values in the two classes do not overlap.
+    fn separator(&self, columns: &[usize]) -> Option<PrefitSeparationDiagnostic> {
+        columns.iter().enumerate().find_map(|(k, &column_index)| {
+            let (low, high, positive_above_threshold) = if self.min_pos[k] > self.max_neg[k] {
+                (self.max_neg[k], self.min_pos[k], true)
+            } else if self.min_neg[k] > self.max_pos[k] {
+                (self.max_pos[k], self.min_neg[k], false)
+            } else {
+                return None;
+            };
+            Some(PrefitSeparationDiagnostic {
+                column_index,
+                threshold: 0.5 * (high + low),
+                positive_above_threshold,
+            })
+        })
+    }
+
     /// The column's value when it takes one value on every classed row.
     fn constant_value(&self, k: usize) -> Option<f64> {
         let value = self.min_pos[k];
@@ -565,25 +516,15 @@ fn prefit_column_statistics(
     columns: &[usize],
 ) -> Result<Option<PrefitColumnStatistics>, EstimationError> {
     let q = columns.len();
-    let p = x.ncols();
     let mut statistics = PrefitColumnStatistics {
         min_pos: vec![f64::INFINITY; q],
         max_pos: vec![f64::NEG_INFINITY; q],
         min_neg: vec![f64::INFINITY; q],
         max_neg: vec![f64::NEG_INFINITY; q],
     };
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial quasi-separation check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
+    let mut rows = DesignRows::new(x, "binomial quasi-separation check");
+    while let Some((start, chunk)) = rows.next_block()? {
+        for local_row in 0..chunk.nrows() {
             let Some(is_positive) = class[start + local_row] else {
                 continue;
             };
@@ -610,7 +551,6 @@ fn prefit_binomial_separation_supported_link(link: &InverseLink) -> bool {
         link,
         InverseLink::Standard(StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog)
             | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
             | InverseLink::BetaLogistic(_)
             | InverseLink::Mixture(_)
     )
@@ -628,7 +568,7 @@ fn prefit_binomial_separation_supported_link(link: &InverseLink) -> bool {
 /// never of whether a flat-prior solve happened to certify.
 ///
 /// The certificate stays a refusal only where the prior cannot be armed: an
-/// optimized SAS or mixture link appends link-parameter outer coordinates
+/// optimized beta-logistic or mixture link appends link-parameter outer coordinates
 /// that the Firth outer derivative does not define (#2654).
 pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     cfg: &mut RemlConfig,
@@ -644,7 +584,7 @@ pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     let Some(evidence) = refusal.separation_arming_evidence() else {
         return Err(refusal);
     };
-    if !opts.family.supports_firth() || opts.fit.optimize_sas || opts.fit.optimize_mixture {
+    if !opts.family.supports_firth() || opts.fit.optimize_beta_logistic || opts.fit.optimize_mixture {
         return Err(refusal);
     }
     cfg.firth_bias_reduction = true;
@@ -974,21 +914,11 @@ fn project_onto_penalty_free_directions(
 ) -> Result<(DesignMatrix, Vec<f64>), EstimationError> {
     let width =
         direct_columns.len() + frames.iter().map(|frame| frame.frame.ncols()).sum::<usize>();
-    let p = x.ncols();
     let mut projected = Array2::<f64>::zeros((x.nrows(), width));
     let mut rounding = vec![0.0_f64; width];
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial separation check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
+    let mut rows = DesignRows::new(x, "binomial separation check");
+    while let Some((start, chunk)) = rows.next_block()? {
+        for local_row in 0..chunk.nrows() {
             let row = chunk.row(local_row);
             let mut target = projected.row_mut(start + local_row);
             for (column, &global) in direct_columns.iter().enumerate() {

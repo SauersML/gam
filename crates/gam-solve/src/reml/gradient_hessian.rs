@@ -188,13 +188,9 @@ impl<'a> RemlState<'a> {
             if correction_grad.len() == grad.len() {
                 **grad += correction_grad;
             } else {
-                // The unified evaluator returns one gradient entry per
-                // (ρ, ext_coord) coordinate; theta-only correction atoms must
-                // emit exactly the same coordinate layout. An arity mismatch
-                // means the correction and evaluator were assembled against
-                // different coordinate sets, which would yield a structurally
-                // inconsistent total gradient and is therefore rejected
-                // outright instead of silently zero-padding or truncating.
+                // One entry per (ρ, ext_coord) coordinate, as the evaluator returns them. Another
+                // count means that the two were assembled over different coordinates, and is
+                // refused rather than padded or cut.
                 crate::bail_invalid_estim!(
                     "{name} gradient has {1} entries for the evaluator's {0} coordinates",
                     grad.len(),
@@ -207,25 +203,17 @@ impl<'a> RemlState<'a> {
 
     /// The inverse link at the current link state.
     pub(crate) fn runtime_inverse_link(&self) -> InverseLink {
-        let link_function = self.config.link_function();
         if let Some(state) = self.runtime_mixture_link_state.clone() {
             InverseLink::Mixture(state)
-        } else if let Some(state) = self.runtime_sas_link_state {
-            if matches!(link_function, LinkFunction::BetaLogistic) {
-                InverseLink::BetaLogistic(state)
-            } else {
-                InverseLink::Sas(state)
-            }
+        } else if let Some(state) = self.runtime_beta_logistic_state {
+            InverseLink::BetaLogistic(state)
         } else {
             self.config.link_kind.clone()
         }
     }
 
     pub(super) fn should_compute_hot_diagnostics(&self, eval_idx: u64) -> bool {
-        // Keep expensive diagnostics out of the hot path unless they can
-        // be surfaced. This has zero effect on optimization math.
-        // Emit on the first eval and then once every this-many evals so a long
-        // outer optimization leaves a periodic trace without flooding the log.
+        // Logged at the first evaluation and then once in this many.
         const HOT_DIAGNOSTIC_EVAL_INTERVAL: u64 = 200;
         log::log_enabled!(log::Level::Debug)
             && (eval_idx == 1 || eval_idx.is_multiple_of(HOT_DIAGNOSTIC_EVAL_INTERVAL))
@@ -238,10 +226,8 @@ impl<'a> RemlState<'a> {
             .write()
             .expect("PIRLS result cache lock poisoned")
             .clear();
-        // Under a link change the previous link's working-weight
-        // curvature differs from the new link's, so the previous
-        // solve's β, damping and iteration count are all calibrated to the
-        // wrong geometry. Wipe in lockstep.
+        // Another link has other working weights: β, damping and iteration count of the last solve
+        // no longer fit.
         self.clear_warm_start_mode();
         self.clear_warm_start_adaptive_signals();
     }
@@ -283,15 +269,15 @@ impl<'a> RemlState<'a> {
     pub(crate) fn set_link_states(
         &mut self,
         mixture_link_state: Option<gam_problem::MixtureLinkState>,
-        sas_link_state: Option<SasLinkState>,
+        beta_logistic_state: Option<BetaLogisticState>,
     ) {
         let changed = self.runtime_mixture_link_state != mixture_link_state
-            || self.runtime_sas_link_state != sas_link_state;
+            || self.runtime_beta_logistic_state != beta_logistic_state;
         if !changed {
             return;
         }
         self.runtime_mixture_link_state = mixture_link_state;
-        self.runtime_sas_link_state = sas_link_state;
+        self.runtime_beta_logistic_state = beta_logistic_state;
         self.invalidate_link_dependent_state();
     }
 
@@ -308,7 +294,7 @@ impl<'a> RemlState<'a> {
                 theta,
                 theta_fixed: false,
             } => self
-                .frozen_negbin_theta
+                .frozen_scale
                 .store(theta.to_bits(), Ordering::Relaxed),
             _ => return,
         }
@@ -340,17 +326,12 @@ impl<'a> RemlState<'a> {
         )
     }
 
-    /// The directions of `rho` along which this criterion is EXACTLY constant
-    /// by construction of its penalty map, at `rho` (#2676).
+    /// The directions of `rho` along which the penalty map leaves this criterion exactly constant
+    /// (#2676), as orthonormal columns; `None` for every ordinary model.
     ///
-    /// Orthonormal columns, `k x d`, or `None` when the penalty map carries no
-    /// redundancy — which is every ordinary model, and which leaves the outer
-    /// certificate on its pre-#2676 path bit for bit.
-    ///
-    /// The invariance itself is a property of the `S_i` alone and is cached;
-    /// only the lift `t = diag(lambda)^{-1} w` depends on where the optimizer
-    /// currently is. See [`crate::penalty_invariance`] for why the certificate
-    /// must not judge these directions.
+    /// The invariance `w` belongs to the `S_i` alone, and only the lift `t = diag(λ)⁻¹w` depends on
+    /// the point. Why the certificate must not judge these directions:
+    /// [`crate::penalty_invariance`].
     pub(crate) fn criterion_invariant_directions(
         &self,
         rho: &Array1<f64>,
@@ -369,13 +350,9 @@ impl<'a> RemlState<'a> {
             }
             return None;
         }
-        // Deliberately NOT cached on the state. On a spatial route the penalty
-        // map is rebuilt at every psi (`reset_surface`), and the invariance is a
-        // property of the CURRENT `S_i`: the redundancy's coefficient
-        // (`S_2 = c(psi) S_0`) moves with psi, so a once-per-fit cache would
-        // deflate a direction the criterion is no longer flat along. The Gram is
-        // `O(k^2 * block^2)` and this hook runs only at certification, a handful
-        // of times per outer run.
+        // Not stored: a moving length scale rebuilds the penalties, and the redundancy
+        // `S₂ = c(ψ)·S₀` moves with it. It costs `O(k²·block²)` and is asked for at certificates
+        // only.
         let invariance =
             match crate::penalty_invariance::PenaltyMapInvariance::from_canonical_penalties(
                 self.canonical_penalties.as_slice(),
@@ -401,7 +378,7 @@ impl<'a> RemlState<'a> {
             invariance.resolution(),
         );
         let lambdas = rho.mapv(f64::exp);
-        invariance.theta_directions(&lambdas, k)
+        invariance.directions_at(&lambdas)
     }
 
     // Gamma(a, b) prior on the precision `λ = exp(ρ)`: `p(λ) ∝ λ^(a−1) exp(−bλ)`. REML/LAML targets
@@ -423,12 +400,9 @@ impl<'a> RemlState<'a> {
         &self,
         rho: &Array1<f64>,
     ) -> crate::rho_prior_eval::RhoPriorEval {
-        // Evaluate the prior at the weight-anchored coordinate `ρ̃ = ρ − log g(w)`
-        // (see [`rho_weight_anchor`](Self::rho_weight_anchor)) so the selected λ̂
-        // is exactly invariant to a global weight rescale `w → c·w` (issue #877).
-        // The anchor is a ρ-independent constant, so d/dρ̃ = d/dρ: the returned
-        // gradient and Hessian are already correct w.r.t. ρ. For unweighted fits
-        // the anchor is 0 and `rho_eff` aliases `rho` (byte-identical behaviour).
+        // At `ρ̃ = ρ − log g(w)`, so that a rescaling of all weights does not move λ̂ (#877,
+        // [`rho_weight_anchor`](Self::rho_weight_anchor)). The anchor does not depend on ρ, so the
+        // derivatives are those in ρ. It is 0 without weights.
         let anchor = self.rho_weight_anchor();
         let rho_anchored = (anchor != 0.0).then(|| rho.mapv(|r| r - anchor));
         let rho_eff: &Array1<f64> = rho_anchored.as_ref().unwrap_or(rho);
@@ -449,11 +423,7 @@ impl<'a> RemlState<'a> {
     /// It does not depend on ρ. The argmin is kept invariant by
     /// [`rho_weight_anchor`](Self::rho_weight_anchor) (#877).
     pub(crate) fn gaussian_weight_log_sum_half(&self) -> f64 {
-        // #1033: `½·Σ log wᵢ` is a pure function of the fit-invariant `weights`
-        // view (never reassigned by `reset_surface`), so memoize the O(n)
-        // reduction once per fit. Every subsequent in-window κ-trial eval reads
-        // the cached scalar instead of re-scanning n rows — the per-trial eval
-        // then touches only k-dim objects.
+        // Once for each fit, since the weights never change (#1033).
         *self
             .gaussian_weight_log_sum_half_cache
             .get_or_init(|| self.gaussian_weight_log_sum_half_uncached())
@@ -488,12 +458,7 @@ impl<'a> RemlState<'a> {
         Ok(value)
     }
 
-    /// Number of observations that participate in the likelihood after
-    /// zero-weight rows are dropped.
-    ///
-    /// This is a fit-invariant sufficient statistic of `weights`. Carry it
-    /// across outer evaluations instead of re-deriving it from all rows while
-    /// assembling every trial objective.
+    /// The rows with a positive weight, counted once for the fit.
     pub(crate) fn positive_weight_observation_count(&self) -> usize {
         *self
             .positive_weight_observation_count_cache
@@ -613,11 +578,8 @@ impl<'a> RemlState<'a> {
     /// and the same optimum but different means of `log w`, so an anchor would put the prior at
     /// different points and pull their λ̂ apart (#893). Anchor `0` treats them alike.
     pub(crate) fn rho_weight_anchor(&self) -> f64 {
-        // Fixed-dispersion families: no profiled scale to absorb the weight
-        // magnitude, so there is no `log c` optimum drift to compensate and a
-        // nonzero anchor would break the `w=c ⇔ c-fold replication` equivalence
-        // in λ-selection (issue #893). Only Gaussian-identity is profiled here
-        // (see the `ProfiledGaussian` vs `Fixed` split in `build_*_context`).
+        // No profiled scale takes up the size of the weights here, and an anchor would tell a
+        // weight of `c` from `c` copies of a row (#893).
         if !reml_is_gaussian_identity(&self.config.likelihood) {
             return 0.0;
         }
@@ -637,97 +599,24 @@ impl<'a> RemlState<'a> {
         })
     }
 
-    /// Pin every λ-search-frozen likelihood nuisance (NB θ, Tweedie φ, Gamma
-    /// shape, Beta precision, GLM dispersion) that the outer loop has already
-    /// captured into `likelihood`, so each inner solve of the λ search, and
-    /// every quantity read off the search's likelihood, sees the same
-    /// stationary criterion `F(ρ) = REML(ρ, ψ_frozen)`.
-    pub(crate) fn apply_lambda_search_freezes(
+    /// Put the scale the search holds, if it has one yet, into `likelihood`, so that each inner
+    /// solve of the λ search, and every quantity read off its likelihood, sees the one criterion
+    /// `F(ρ) = REML(ρ, scale)`. See `GlmLikelihoodSpec::with_scale_held`.
+    pub(crate) fn hold_search_scale(
         &self,
         likelihood: &mut GlmLikelihoodSpec,
     ) -> Result<(), EstimationError> {
-        let resolved_likelihood_scale = likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // The criterion is a function of (ρ, θ), so an inner solve holds θ where the
-        // search put it (#1082).
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_negbin_theta.load(Ordering::Relaxed),
-            "frozen negative-binomial theta",
-            |likelihood, value| likelihood.with_negbin_theta_frozen_for_search(value),
-        )?;
-        // Tweedie φ (#1477). Its LAML `−ℓ(β̂)` omits the normalizer that depends on φ, so with φ
-        // measured again at each ρ the criterion would reward a larger dispersion and send a
-        // null-space λ to its bound. The final reported fit measures φ again.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::Tweedie {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_tweedie_phi.load(Ordering::Relaxed),
-            "frozen Tweedie dispersion",
-            |likelihood, value| likelihood.with_tweedie_phi_frozen_for_search(value),
-        )?;
-        // Gamma shape `k` (#1074). It scales the curvature `H = k·XᵀX + λS` and the data fit
-        // `−ℓ = k·½D` (the saturated normalizer is dropped, #359). Taken from each trial's
-        // warm-start η it would jump with ρ, and the gradient holds it fixed. The final reported
-        // fit measures `k` again.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::Gamma {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_gamma_shape.load(Ordering::Relaxed),
-            "frozen Gamma shape",
-            |likelihood, value| likelihood.with_gamma_shape_frozen_for_search(value),
-        )?;
-        // Beta precision φ (#2369). It doesn't factor out of the mean score
-        // `∂ℓ/∂β = φ·Σ xᵢ(y*ᵢ − μ*ᵢ)`, so a φ that follows η moves β̂(ρ), the data fit and the
-        // determinant, while the gradient holds it fixed. The final reported fit measures φ again.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_beta_phi.load(Ordering::Relaxed),
-            "frozen Beta precision",
-            |likelihood, value| likelihood.with_beta_phi_frozen_for_search(value),
-        )?;
-        // Gaussian (non-identity link) / inverse Gaussian dispersion φ: the
-        // same λ-search freeze as the Tweedie φ.
-        apply_frozen_search_scale(
-            likelihood,
-            matches!(
-                resolved_likelihood_scale,
-                gam_problem::ResolvedLikelihoodScale::Dispersion {
-                    estimated: true,
-                    ..
-                }
-            ),
-            self.frozen_dispersion_phi.load(Ordering::Relaxed),
-            "frozen dispersion",
-            |likelihood, value| likelihood.with_dispersion_phi_frozen_for_search(value),
-        )?;
+        let invalid = |error: gam_problem::InvalidLikelihoodScale| {
+            EstimationError::InvalidInput(error.to_string())
+        };
+        let estimated = likelihood.estimated_scale().map_err(invalid)?.is_some();
+        let bits = self.frozen_scale.load(Ordering::Relaxed);
+        if !estimated || bits == 0 {
+            return Ok(());
+        }
+        // Checked again with its new value, which must be finite and positive.
+        *likelihood = likelihood.clone().with_scale_held(f64::from_bits(bits));
+        likelihood.resolved_scale().map_err(invalid)?;
         Ok(())
     }
 
@@ -830,7 +719,7 @@ impl<'a> RemlState<'a> {
             sparse_penalty_block_count_from_canonical(canonical_penalties.as_ref(), p)?;
 
         let runtime_mixture_link_state = config.link_kind.mixture_state().cloned();
-        let runtime_sas_link_state = config.link_kind.sas_state().copied();
+        let runtime_beta_logistic_state = config.link_kind.beta_logistic_state().copied();
         let pirls_cache_budget = pirls_cache_byte_budget(&x);
 
         Ok(Self {
@@ -844,7 +733,7 @@ impl<'a> RemlState<'a> {
             p,
             config,
             runtime_mixture_link_state,
-            runtime_sas_link_state,
+            runtime_beta_logistic_state,
             nullspace_dims,
             coefficient_lower_bounds,
             linear_constraints,
@@ -863,11 +752,7 @@ impl<'a> RemlState<'a> {
             warm_start_enabled: AtomicBool::new(true),
             last_inner_iters: Arc::new(AtomicUsize::new(0)),
             last_inner_converged: Arc::new(AtomicBool::new(false)),
-            frozen_negbin_theta: Arc::new(AtomicU64::new(0)),
-            frozen_tweedie_phi: Arc::new(AtomicU64::new(0)),
-            frozen_gamma_shape: Arc::new(AtomicU64::new(0)),
-            frozen_beta_phi: Arc::new(AtomicU64::new(0)),
-            frozen_dispersion_phi: Arc::new(AtomicU64::new(0)),
+            frozen_scale: Arc::new(AtomicU64::new(0)),
             gaussian_fixed_cache: RwLock::new(None),
             gaussian_cost_only_frozen_rows: RwLock::new(None),
             flat_glm_first_step_gram: RwLock::new(None),
@@ -876,7 +761,6 @@ impl<'a> RemlState<'a> {
             scale_log_normalizer_cache: std::sync::Mutex::new(None),
             positive_weight_observation_count_cache: std::sync::OnceLock::new(),
             rho_weight_anchor_cache: std::sync::OnceLock::new(),
-            data_root_cache: Default::default(),
             penalty_unit_spectra: RwLock::new(None),
         })
     }
@@ -960,31 +844,20 @@ impl<'a> RemlState<'a> {
             .flat_glm_first_step_gram
             .write()
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-        // The root-scale operator's data root is keyed to the same design.
-        self.data_root_cache.clear();
         self.cache_manager.clear_eval_and_factor_caches();
         self.cache_manager
             .pirls_cache
             .write()
             .expect("PIRLS result cache lock poisoned")
             .clear();
-        // The new surface has a different design / penalty system /
-        // working-weight curvature, so every warm-start signal calibrated
-        // to the previous surface is now stale. Wipe in lockstep — see
-        // the helpers' doc-comments for the per-slot staleness arguments.
+        // On another surface every start of the last one is stale.
         self.clear_warm_start_mode();
         self.clear_warm_start_adaptive_signals();
-        // The frozen nuisances (NB θ #1082, Tweedie φ #1477, Gamma shape #1074,
-        // Beta φ #2369) survive the reset. Each defines the criterion for the
-        // whole search, design-moving coordinates included, and the joint
-        // evaluator anchors it once on its construction surface
-        // (`ExternalJointHyperEvaluator::anchor_fit_nuisance`). Re-freezing on
-        // every new surface made `V(ρ, ψ)` read `ν(ψ)` while the analytic
-        // ψ-gradient holds `ν` fixed, the #1074 `k(ρ)` defect one coordinate
-        // over. On #2817's gamma-log `matern(x, z)` fit the ρ = 0 anchor
-        // alternated between shapes 4.4642 and 4.2889 on adjacent κ trials at
-        // ψ ≈ −0.5953, and the κ search spent 1133 evaluations with 23 failed
-        // line searches.
+        // The frozen nuisances stay: they define the criterion for the whole search, a moving
+        // design included (`ExternalJointHyperEvaluator::anchor_fit_nuisance`, #1074, #1082, #1477,
+        // #2369). Frozen again on each surface, the value would read `ν(ψ)` while the ψ-gradient
+        // holds `ν` fixed. In one gamma fit the shape then alternated between 4.46 and 4.29, and 23
+        // line searches failed (#2817).
         Ok(())
     }
 
@@ -1009,12 +882,8 @@ impl<'a> RemlState<'a> {
         key: Option<Vec<u64>>,
         rows: BundleRows,
     ) -> Result<EvalShared, EstimationError> {
-        // #1575 observability: count every genuine (cache-missing) full-n inner
-        // P-IRLS solve. Callers funnel cache hits through `obtain_eval_bundle*`,
-        // which only reaches here on a miss, so this counts exactly the
-        // expensive solves the #1575 slowdown is measured in. Relaxed ordering
-        // is sufficient — this is a monotone diagnostic counter, never read on
-        // the math path.
+        // Counts the inner solves that were really run; a hit in a cache does not get here (#1575).
+        // For diagnosis only.
         self.arena
             .inner_pirls_solve_count
             .fetch_add(1, Ordering::Relaxed);
@@ -1041,11 +910,9 @@ impl<'a> RemlState<'a> {
                 )? {
                     Some(bundle) => Ok(bundle),
                     None => {
-                        // P-IRLS returned its mode outside the sparse frame, so the sparse system
-                        // has no coordinates to be assembled in. This is the only way the sparse
-                        // builder declines; its errors propagate instead of leading to a second
-                        // solve on another surface (#3636). The bundle's label carries the geometry
-                        // it was built with and the reason the sparse one was not taken (#2465).
+                        // The mode has no sparse coordinates to assemble in. This is the only way
+                        // the sparse builder declines; its errors are errors (#3636). The bundle
+                        // records why (#2465).
                         let rerouted = SparseRemlDecision {
                             geometry: RemlGeometry::DenseSpectral,
                             reason: "pirls_frame_not_sparse_native",
@@ -1114,10 +981,8 @@ impl<'a> RemlState<'a> {
         self.eval_bundle(rho, self.rhokey_sanitized(rho), rows)
     }
 
-    /// Fixes audit answer C for design-moving ext-coords: when the realized
-    /// design has been rebuilt from a full outer vector `(rho, psi/z)`, the
-    /// PIRLS bundle cache key must include those ext-coords rather than rho
-    /// alone.
+    /// The key of a bundle whose design was built from the whole outer vector `(ρ, ψ)`: it includes
+    /// the ψ.
     pub(crate) fn obtain_eval_bundle_for_outer_theta(
         &self,
         rho: &Array1<f64>,
@@ -1407,13 +1272,9 @@ impl<'a> RemlState<'a> {
             kept.iter().map(|&j| h_evals[j].ln()).sum()
         };
 
-        // Spectral form of H_pen⁺: U_H (p × r) and diag(1/σ). In this basis
-        // `h_proj_inverse = (U_Hᵀ H U_H)⁻¹ = diag(1/σ)` EXACTLY, so the two
-        // historical readings of the kernel ("projected inverse" vs "range
-        // block of the full pseudo-inverse") coincide and every
-        // `PenaltySubspaceTrace` consumer — drift traces, the IFT
-        // `bilinear_pseudo_inverse` cost correction, KKT-residual reduction,
-        // projected leverages — operates on the one true `H_pen⁺`.
+        // `H_pen⁺` by its spectrum. In this basis `(U_Hᵀ H U_H)⁻¹ = diag(1/σ)` exactly, so the
+        // projected inverse and the block of the pseudo-inverse are one, and every consumer works
+        // on that.
         let r = kept.len();
         let mut u_s = Array2::<f64>::zeros((p, r));
         let mut h_proj_inverse = Array2::<f64>::zeros((r, r));
@@ -1516,11 +1377,8 @@ impl<'a> RemlState<'a> {
             && gram_original.ncols() == self.p
             && gram_original.iter().all(|value| value.is_finite())
         {
-            // The cache entry can outlive the current outer trial, so its
-            // dense bytes must be charged on the joint ledger for exactly the
-            // entry's lifetime. A refusal under joint memory pressure skips
-            // caching — the warm-started trial then restreams the Gram, which
-            // is the memory-safe fallback this cache only accelerates.
+            // The entry outlives the trial, so its bytes are charged for as long as it lives. If
+            // they are refused, nothing is stored and the next trial forms the product again.
             let governor = gam_runtime::resource::MemoryGovernor::global();
             *self
                 .flat_glm_first_step_gram
@@ -1554,21 +1412,14 @@ impl<'a> RemlState<'a> {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
         }
-        // An external caller's β replaces the stored mode. The ρ it was solved at
-        // and the damping and iteration feedback of the old solve go with it.
-        //
-        // Wipe everything EXCEPT `warm_start_beta` only when an external
-        // caller actually supplies a replacement β. Passing `None` means the
-        // caller has no new seed; preserve the current warm-start state.
+        // A caller's β replaces the stored mode, and all that belonged to the old solve goes with
+        // it. `None` means no new start, and the present one stays.
         if let Some(beta) = beta_original {
             self.clear_warm_start_mode();
             self.clear_warm_start_adaptive_signals();
             if beta.len() == self.p {
                 if !beta.iter().all(|v: &f64| v.is_finite()) {
-                    // Caller supplied a β with NaN / Inf entries — would
-                    // poison the next PIRLS solve immediately. Refuse
-                    // (slot remains cleared) and log so the source of
-                    // the bad seed is debuggable.
+                    // Not finite: refused and named, before it reaches the next solve.
                     log::debug!(
                         "[warm-start] external β setter rejected non-finite seed (len={}); slot left empty",
                         beta.len(),
@@ -1580,10 +1431,7 @@ impl<'a> RemlState<'a> {
                     .expect("warm-start beta lock poisoned")
                     .replace(Coefficients::new(beta.to_owned()));
             } else {
-                // Length mismatch — common bug when a caller forgets to
-                // re-derive β under a basis transformation. Surface it
-                // rather than silently dropping; the slot is already
-                // cleared.
+                // Of another basis: refused and named.
                 log::debug!(
                     "[warm-start] external β setter rejected length mismatch: got {}, expected {}",
                     beta.len(),
@@ -1606,7 +1454,6 @@ impl<'a> RemlState<'a> {
     /// The inner problem an evaluation at ρ solves and prices, besides ρ itself
     /// (#4595); see [`InnerProblemIdentity`].
     pub(crate) fn inner_problem_identity(&self) -> InnerProblemIdentity {
-        let bits = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
         // Each lock is taken and released on its own, never two at once.
         let decision = *self
             .block_correction_decision
@@ -1623,15 +1470,9 @@ impl<'a> RemlState<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .map(f64::to_bits);
         InnerProblemIdentity {
-            frozen_scales: [
-                bits(&self.frozen_negbin_theta),
-                bits(&self.frozen_tweedie_phi),
-                bits(&self.frozen_gamma_shape),
-                bits(&self.frozen_beta_phi),
-                bits(&self.frozen_dispersion_phi),
-            ],
+            frozen_scale: self.frozen_scale.load(Ordering::Relaxed),
             mixture_link: self.runtime_mixture_link_state.clone(),
-            sas_link: self.runtime_sas_link_state,
+            beta_logistic: self.runtime_beta_logistic_state,
             student_t: match self.config.likelihood.student_t_parameters() {
                 Some(Ok((sigma, nu))) => Some((sigma.to_bits(), nu.to_bits())),
                 _ => None,
@@ -1648,23 +1489,14 @@ impl<'a> RemlState<'a> {
     }
 
     pub(crate) fn reset_outer_seed_state(&self) {
-        // When the inner mode is seed-independent, every inner solve, and every
-        // outer evaluation built on one, is a function of its key alone, so what
-        // the state already holds is what a cold restart would rebuild, bit for
-        // bit: the bundle, the PIRLS LRU, the outer-eval LRU and the warm start
-        // that publishes each evaluation's `inner_beta_hint` all survive.
+        // Without an inner iteration every solve is a function of its key, and what is stored is
+        // what a cold restart would compute again.
         if !self.inner_mode_is_seed_independent() {
-            // Drop what depends on the previous trajectory: a warm-started β
-            // came from it, so reusing one on a restart would bit-replay the
-            // prior attempt instead of solving from the new seed. A cold solve
-            // of the current problem did not, and is exactly what the restart
-            // would compute again at its key, so it stays (#4595).
+            // What came from the last search's way goes, or a restart would only replay it. A cold
+            // solve depends on its key alone and stays (#4595).
             self.cache_manager
                 .retain_seed_independent(&self.inner_problem_identity());
-            // The outer is restarting from a fresh seed — the previous
-            // trajectory's warm-start signals are calibrated to a different
-            // ρ-path and would mislead the predictors. Wipe them so the first
-            // solve at the new seed starts fully cold.
+            // The first solve of the new search starts cold.
             self.clear_warm_start_mode();
         }
         // The previous trajectory's adaptive signals would mislead the adaptive
@@ -1749,20 +1581,10 @@ impl<'a> RemlState<'a> {
         &self.x
     }
 
-    /// Return a Gaussian-Identity `XᵀWX` / `XᵀW(y−offset)` cache when the
-    /// outer-loop preconditions for the Identity short-circuit hold, building
-    /// it lazily on the first call.  Returns `None` otherwise — callers must
-    /// then route through the non-cached path.
-    ///
-    /// Preconditions: family `GaussianIdentity` + standard `Identity` link
-    /// + no Firth bias reduction + no coefficient lower bounds + no linear
-    /// inequality constraints.  These exactly match the gate in
-    /// `solve_penalized_least_squares_implicit` so the cache is only ever
-    /// consulted where it is mathematically equivalent to streaming the
-    /// dense `XᵀWX` from scratch.
-    /// True iff this state satisfies the static Gaussian-identity
-    /// sufficient-statistic eligibility (the gate `gaussian_fixed_cache_if_eligible`
-    /// applies before building or returning a cache).
+    /// Whether this is a Gaussian fit with the identity link and without Jeffreys' term, bounds or
+    /// inequalities: the condition under which its products `XᵀWX` and `XᵀW(y − offset)` say
+    /// everything the criterion needs (`gaussian_fixed_cache_if_eligible`,
+    /// `solve_penalized_least_squares_implicit`).
     pub(crate) fn gaussian_fixed_cache_eligible(&self) -> bool {
         let spec = reml_spec(&self.config.likelihood);
         let family_ok = matches!(spec.response, ResponseFamily::Gaussian);
@@ -1841,11 +1663,9 @@ impl<'a> RemlState<'a> {
         let mut wz = self.y.to_owned();
         wz -= &self.offset;
         wz *= &weights_owned;
-        let finite_weights =
-            match gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned) {
-                Ok(weights) => weights,
-                Err(_) => return None,
-            };
+        if gam_linalg::matrix::FiniteSignedWeightsView::try_from_array(&weights_owned).is_err() {
+            return None;
+        }
         // The sparse path keeps the product in sparse storage too, and one pass over
         // the rows gives both.
         let products = match self.x.as_sparse() {
@@ -1853,7 +1673,7 @@ impl<'a> RemlState<'a> {
                 let kept = Arc::new(upper.clone());
                 (gam_linalg::matrix::SymmetricMatrix::Sparse(upper).to_dense(), Some(kept))
             }),
-            None => gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(&self.x, finite_weights)
+            None => gam_linalg::matrix::LinearOperator::diag_xtw_x(&self.x, &weights_owned)
                 .map(|dense| (dense, None)),
         };
         let (xtwx, xtwx_sparse_orig) = match products {
@@ -1877,17 +1697,9 @@ impl<'a> RemlState<'a> {
         Some(cache)
     }
 
-    /// Return the shared fixed-design Gaussian row placeholders used only by
-    /// pure-ρ outer criterion evaluations (value, gradient and Hessian).
-    ///
-    /// The exact coefficient solve, score, deviance, Hessian, and REML value
-    /// and its ρ-derivatives still come from `GaussianFixedCache` sufficient
-    /// statistics. The row carrier exists solely because `PirlsResult` also
-    /// transports observation-scale diagnostics that the criterion never
-    /// reads. Building these invariant arrays once keeps distinct rho trials in
-    /// coefficient space; bundles built on them are marked
-    /// `BundleRows::SufficientStatistics`, so row consumers and the final fit
-    /// still receive fitted rows (#2435).
+    /// Placeholders for the row arrays of a Gaussian result that was solved from its products. The
+    /// criterion never reads them; a bundle built on them says so
+    /// (`BundleRows::SufficientStatistics`), and whoever reads rows gets fitted ones (#2435).
     fn gaussian_cost_only_frozen_rows_if_eligible(
         &self,
     ) -> Result<Option<Arc<crate::pirls::GaussianFrozenRows>>, EstimationError> {
@@ -1993,17 +1805,15 @@ impl<'a> RemlState<'a> {
             firth_dense_operator,
             expected_curvature,
             penalty_pseudologdet: std::sync::OnceLock::new(),
+            penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
         })
     }
 
-    /// The sparse exact-SPD bundle at `rho`, or `None` when the inner solve was
-    /// not a sparse one. P-IRLS routes its own linear solve, so such a mode has
-    /// no sparse exact system to assemble.
-    /// Every other failure is an error of this evaluation and is returned as one
-    /// (#3636).
+    /// The sparse bundle at `rho`, or `None` where the inner solve was not a sparse one. Every
+    /// other failure is an error (#3636).
     pub(super) fn prepare_sparse_eval_bundlewithkey(
         &self,
         rho: &Array1<f64>,
@@ -2030,12 +1840,8 @@ impl<'a> RemlState<'a> {
 
         let lambdas =
             Array1::from_vec(gam_problem::checked_exp_log_strengths(rho.iter().copied())?);
-        // The sparse-native inner solve takes its penalty from
-        // `sparse_native_reparam.s_transformed` -- the split-projected `S~` in
-        // identity coordinates -- so the outer system it is graded against, and
-        // the `log|S|_+` that normalizes it, have to be built from the same
-        // components (#2454). `Pi` is lambda-invariant, so this is computed once
-        // here and seeded into the bundle's cache below rather than rebuilt.
+        // From the split-projected penalty that the inner solve used, or `log|S|₊` would belong to
+        // another one (#2454). The split does not depend on λ, so it is computed here once.
         let applied_penalties = super::applied_canonical_penalties_for(
             &pirls_result.reparam_result,
             &self.canonical_penalties,
@@ -2091,11 +1897,8 @@ impl<'a> RemlState<'a> {
             sparse_exact: Some(Arc::new({
                 let logdet_h = sparse_system.factor.logdet();
                 let factor = Arc::new(sparse_system.factor);
-                // Takahashi selected inverse on the filled pattern of the factor
-                // already computed for log|H| (#3634): H^{-1} entries there make
-                // trace computations O(nnz) instead of O(p) column solves, and
-                // refactoring the same H to get them would double the dominant
-                // per-evaluation cost.
+                // The inverse's entries on the pattern of the factor (Takahashi): traces then cost
+                // `O(nnz)` instead of a solve for each column (#3634).
                 let takahashi = Some(Arc::new(factor.selected_inverse()?));
                 SparseExactEvalData {
                     factor,
@@ -2112,17 +1915,11 @@ impl<'a> RemlState<'a> {
             // A link with a shape takes the dense builder.
             expected_curvature: None,
             penalty_pseudologdet: std::sync::OnceLock::new(),
+            penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
-            // Seeded, not left empty: this bundle's sparse system and its
-            // `logdet_s_pos` / `det1_values` were already built from THESE
-            // components, and a later consumer re-deriving them would be free
-            // to land on a different set (#2454).
+            // From the same penalty as the rest of this bundle (#2454).
             applied_canonical_penalties: {
                 let cell = std::sync::OnceLock::new();
-                // A freshly constructed cell cannot already be occupied, so
-                // seeding it is infallible. `get_or_init` says that directly
-                // instead of producing a `Result` that has to be discarded
-                // (`let _ =` is banned — the scanner aborted the root build).
                 cell.get_or_init(|| applied_penalties);
                 cell
             },
@@ -2168,10 +1965,8 @@ impl<'a> RemlState<'a> {
                 cache.get(key).map(|cached| (cached, replays_cold_solve))
             }
         {
-            // Do not overwrite the current warm start from cache hits.
-            // Line search / multi-eval outer loops revisit older rho keys and
-            // replacing a recent nearby beta with an older cached mode can
-            // materially slow subsequent PIRLS convergence.
+            // A hit does not replace the start: a line search returns to older points, and their
+            // modes are farther away.
             let cached = if cached.cache_compacted {
                 let mut pirls_config = self.config.as_pirls_config();
                 pirls_config.link_kind = self.runtime_inverse_link();
@@ -2191,12 +1986,8 @@ impl<'a> RemlState<'a> {
             return Ok((cached, BundleRows::Observed));
         }
 
-        // Run P-IRLS with original matrices to perform fresh reparameterization
-        // The returned result will include the transformation matrix qs.
-        //
-        // The seed is the last converged mode. A first-order step from it towards
-        // the new ρ saves part of one Newton iteration, but it moves the working
-        // weights, so the first X'WX could no longer be the stored one.
+        // From the last converged mode. A first-order step toward the new ρ would save part of an
+        // iteration, but it moves the working weights, and the stored `XᵀWX` could not be used.
         let cost_only_gaussian_rows = if rows == BundleRows::SufficientStatistics {
             self.gaussian_cost_only_frozen_rows_if_eligible()?
         } else {
@@ -2222,20 +2013,14 @@ impl<'a> RemlState<'a> {
                 None
             };
             let mut pirls_config = self.config.as_pirls_config();
-            // Every inner solve — value or gradient, mid-search or terminal —
-            // resolves the mode at the accuracy the outer derivative budget
-            // permits, under the full configured iteration budget (#3536). The
-            // outer gradient is the envelope derivative at the inner mode; an
-            // inner mode resolved looser than the outer tolerance puts an
-            // O(‖r‖) error into that gradient, and a value and a gradient taken
-            // at different inner fidelities at one rho describe two different
-            // functions (#2309, #2668). The derivative-budget floor honours a
-            // tighter caller tolerance.
+            // Every solve is as exact as the outer derivatives need, with the whole budget (#3536).
+            // A looser mode puts an error of the order of its residual into the gradient, and a
+            // value and a gradient of different accuracy describe two functions (#2309, #2668).
             pirls_config.convergence_tolerance = pirls_config
                 .convergence_tolerance
                 .min(self.config.reml_convergence_tolerance / INNER_KKT_REML_DIVISOR);
             pirls_config.link_kind = self.runtime_inverse_link();
-            self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
+            self.hold_search_scale(&mut pirls_config.likelihood)?;
             // Gaussian + Identity outer REML reuses a precomputed XᵀWX and
             // XᵀW(y − offset) across every inner solve; for other families /
             // links this returns None and the inner solver falls back to the
@@ -2314,235 +2099,52 @@ impl<'a> RemlState<'a> {
 
         if let Err(e) = &pirls_result {
             log::debug!("[GAM COST]   -> P-IRLS INNER LOOP FAILED. Error: {e:?}");
-            // Keep the previous successful warm start even when a trial point
-            // fails. Outer line search commonly probes unstable candidates and
-            // then returns to nearby feasible rho values where the prior warm
-            // beta remains the best initializer.
+            // A failed trial leaves the start as it is: a line search returns to points near it.
         }
 
         let (pirls_result, _) = pirls_result?; // Propagate error if it occurred
         let pirls_result = Arc::new(pirls_result);
-        let resolved_likelihood_scale = pirls_result
+        // The search holds the scale of its first converged solve. In an ordinary fit that solve is
+        // the anchor at ρ = 0, before any warm start
+        // (`freeze_lambda_search_nuisance_at_canonical_anchor`), so the scale depends on data and
+        // model alone (#2363).
+        let estimated = pirls_result
             .likelihood
-            .resolved_scale()
-            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-        // A search over ρ alone takes θ from its first converged solve (#1082).
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::NegativeBinomial {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_negbin_theta.load(Ordering::Relaxed) == 0
+            .estimated_scale()
+            .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
+            .is_some();
+        if estimated
+            && self.frozen_scale.load(Ordering::Relaxed) == 0
             && matches!(
                 pirls_result.status,
                 pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
             )
         {
-            // #2363 (the #2361 class, negative-binomial instance): estimate θ
-            // at this solve's CONVERGED η. The resolved scale was profiled from
-            // the seed η before P-IRLS, so copying it here made the supposedly
-            // fixed outer surface depend on whether the seed came from a cold
-            // start or a donated one. This is one O(n) profile at an η
-            // the accepted solve already produced, performed once per search;
-            // θ remains frozen across every subsequent ρ evaluation.
-            let theta = pirls::estimate_negbin_theta_from_eta(
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-            )?;
-            if !(theta.is_finite() && theta > 0.0) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "converged-η negative-binomial freeze produced an invalid θ: {theta:?}"
-                )));
-            }
-            self.frozen_negbin_theta
-                .store(theta.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] negative-binomial λ-search θ frozen at {theta:.6e} (#1082/#2363, \
-                 measured at the converged η); outer REML criterion now stationary in ρ"
-            );
-        }
-        // Capture the data-driven Tweedie φ from the first converged
-        // λ-search solve and freeze it for the rest of the search (#1477),
-        // exactly as for the NB θ above.
-        //
-        // In the standard fit that first solve is the canonical anchor
-        // `freeze_lambda_search_nuisance_at_canonical_anchor` (estimate/optimizer.rs)
-        // runs at ρ = 0 before any warm start is attached, so the value captured
-        // here is a function of (data, model spec) and not of whichever seed the
-        // caller donated (#2363). This branch remains the general
-        // capture path for any caller that reaches the λ-search without it.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Tweedie {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_tweedie_phi.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            // #2363 (the #2361 class, Tweedie instance): estimate φ at this
-            // solve's CONVERGED η, not at whatever value the inner solve
-            // happened to leave on the resolved scale. The resolved value was
-            // measured at the warm-start seed η, so it is warm-cache
-            // path-dependent: a cold machine freezes the φ of a half-converged
-            // mean (measured on the #2363 fixture: cold froze φ≈2.26 vs the
-            // converged-η value) and the entire outer criterion inherits the
-            // mis-specified dispersion. One O(n) Pearson evaluation at an η
-            // the solve already produced — still captured once and held fixed
-            // for every subsequent ρ, exactly as #1477 requires.
-            let p = match reml_spec(&self.config.likelihood).response {
-                ResponseFamily::Tweedie { p } => p,
-                other => {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "tweedie λ-search freeze reached with non-Tweedie response {other:?}"
-                    )));
-                }
-            };
-            // The frozen λ-search scale is the plug-in (edf-free) estimate:
-            // charging the edf of the first solve's λ would tie the frozen
-            // scale to one trial ρ. The reported fit re-estimates it on the
-            // residual degrees of freedom n₊ − edf at the converged λ (#4075).
-            let phi = pirls::estimate_tweedie_phi_from_eta(
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-                p,
-                0.0,
-            )?;
-            self.frozen_tweedie_phi
-                .store(phi.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] tweedie λ-search φ frozen at {phi:.6e} (#1477/#2363, \
-                 measured at the converged η); outer LAML criterion now stationary in ρ"
-            );
-        }
-        // Capture the data-driven Gamma shape `k = 1/φ` from the first converged
-        // λ-search solve and freeze it for the rest of the search
-        // (#1074), exactly as for the NB θ and Tweedie φ above. The first solve
-        // estimated `k` from the seed η via the converged-η Gamma-shape MLE (this
-        // branch only runs when no frozen value exists yet), so the captured
-        // value is the seed-fit `k` the estimated path would have used — we
-        // simply stop letting it drift with each warm-start η (which makes both
-        // the curvature `H = k·XᵀX + λS` and the data-fit `k·½D` jump with ρ and
-        // rails λ to the over-smoothed corner) on subsequent outer evaluations.
-        // Which solve is "first" is itself pinned by the canonical anchor at
-        // ρ = 0 (#2363, see the Tweedie block above).
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Gamma {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_gamma_shape.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            // Take the shape at this solve's converged η, not the value left on `likelihood`. The
-            // λ-search runs with `refine_dispersion_at_converged_eta = false`, because a shape
-            // profiled at each trial λ would reward over-smoothing. On a cold start the value left
-            // there was measured at the half-converged warm-start η, whose leftover spread biases
-            // it low by more than a factor of 2 (#2361).
-            //
-            // This is one O(n) evaluation, captured once and held for every later ρ, so
-            // `F(ρ) = REML(ρ, ν_frozen)` stays one function of ρ (#1074). It takes no effective
-            // degrees of freedom into account, as for the Tweedie φ above.
-            let shape = pirls::estimate_gamma_shape_from_eta(
-                &pirls_result.likelihood.spec.link,
+            // At the converged predictor. The value left on `likelihood` is from the start's,
+            // before the mean is fitted: the residuals still hold the spread of `y`, and a Gamma
+            // shape came out too small by more than a factor of 2 (#2361). No degrees of freedom are
+            // charged: those of the first solve's λ would tie the scale to one trial ρ. The
+            // reported fit estimates it again on `n₊ − edf` at the converged λ (#4075).
+            let scale = pirls::estimate_scale_from_eta(
+                &pirls_result.likelihood,
                 self.y,
                 &pirls_result.final_eta.to_owned(),
                 self.weights,
                 0.0,
             )?;
-            self.frozen_gamma_shape
-                .store(shape.to_bits(), Ordering::Relaxed);
+            self.frozen_scale.store(scale.to_bits(), Ordering::Relaxed);
             log::debug!(
-                "[OUTER] gamma λ-search shape frozen at {shape:.6e} (#1074/#2361, \
-                 measured at the converged η); outer REML criterion now stationary in ρ"
-            );
-        }
-        // Capture the Beta precision φ once and hold it for the rest of the search (#2369), at this
-        // solve's converged η for the same reason as the Gamma shape above: at a half-converged η
-        // the residuals hold the marginal spread of y, not the conditional one, and φ comes out far
-        // too small.
-        //
-        // Which solve is the first is fixed by the canonical anchor at ρ = 0 (#2363, see the
-        // Tweedie block above); leaving it to the cache moved the reported Beta criterion.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::BetaPrecision {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_beta_phi.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            let phi = pirls::estimate_beta_phi_from_eta(
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-            )?;
-            if !(phi.is_finite() && phi > 0.0) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "converged-η Beta precision freeze produced an invalid φ: {phi:?}"
-                )));
-            }
-            self.frozen_beta_phi.store(phi.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] beta λ-search precision frozen at {phi:.6e} (#2369, \
-                 measured at the converged η); outer REML criterion now stationary in ρ"
-            );
-        }
-        // Capture the Gaussian (non-identity link) / inverse Gaussian dispersion
-        // MLE at the first converged solve's η and hold it for the rest of the
-        // search, exactly as the Tweedie φ above.
-        if matches!(
-            resolved_likelihood_scale,
-            gam_problem::ResolvedLikelihoodScale::Dispersion {
-                estimated: true,
-                ..
-            }
-        ) && self.frozen_dispersion_phi.load(Ordering::Relaxed) == 0
-            && matches!(
-                pirls_result.status,
-                pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
-            )
-        {
-            let spec = reml_spec(&self.config.likelihood);
-            // Plug-in (edf-free) frozen value, as for the Tweedie φ above.
-            let phi = pirls::estimate_dispersion_phi_from_eta(
-                &spec.response,
-                &spec.link,
-                self.y,
-                &pirls_result.final_eta.to_owned(),
-                self.weights,
-                0.0,
-            )?;
-            self.frozen_dispersion_phi
-                .store(phi.to_bits(), Ordering::Relaxed);
-            log::debug!(
-                "[OUTER] dispersion λ-search φ frozen at {phi:.6e} (measured at the \
-                 converged η); outer REML criterion now stationary in ρ"
+                "[OUTER] the {} scale is held at {scale:.6e}, measured at the converged η, for the \
+                 whole λ search",
+                pirls_result.likelihood.spec.response.name(),
             );
         }
         // Check the status returned by the P-IRLS routine.
         match pirls_result.status {
             pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum => {
-                // Audit a claimed minimum before caching or evaluating it.
-                // An unfinished solve belongs to the non-convergence arm
-                // below: that arm records cap feedback and refuses this
-                // trial. Checking its KKT residual first instead turns
-                // ordinary trial non-convergence into a fatal constraint
-                // error and prevents the outer search from recovering.
+                // Only a claimed minimum is checked. An unfinished solve belongs to the branch
+                // below, which refuses the trial; checked first, it would be a fatal error of the
+                // constraints, and the search could not recover.
                 self.enforce_constraint_kkt(pirls_result.as_ref())?;
                 self.updatewarm_start_from(pirls_result.as_ref());
                 self.record_warm_start_rho(rho);
@@ -2610,28 +2212,18 @@ mod stateless_pirls_tests {
     use super::*;
 
     impl<'a> RemlState<'a> {
-        /// Stateless inner P-IRLS fit at `rho`, for tests that need the
-        /// converged mode at a fixed ρ without touching any cross-call state.
-        ///
-        /// This is [`execute_pirls_if_needed`] with every form of cross-call state
-        /// removed: no PIRLS-cache lookup or insert, no warm-start I/O, no
-        /// adaptive LM-lambda hint, no outer-cap reads and no feedback writes.
-        /// The KKT certificate is still enforced on the converged mode. The
-        /// math is that of `execute_pirls_if_needed`.
+        /// The inner solve at `rho` for tests: that of [`execute_pirls_if_needed`], with the same
+        /// check of its mode, but without caches, warm starts or feedback.
         pub(crate) fn execute_pirls_stateless_for_test(
             &self,
             rho: &Array1<f64>,
         ) -> Result<Arc<PirlsResult>, EstimationError> {
             let mut pirls_config = self.config.as_pirls_config();
             pirls_config.link_kind = self.runtime_inverse_link();
-            self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
+            self.hold_search_scale(&mut pirls_config.likelihood)?;
 
-            // Gaussian + Identity outer REML reuses a precomputed XᵀWX and
-            // XᵀW(y − offset) across every inner solve; for other families /
-            // links this returns None and the inner solver falls back to the
-            // streaming GEMM. Reading this cache is non-mutating (the cache
-            // belongs to the surface, not to a particular outer iteration), so
-            // it is safe to reuse here for parity with `execute_pirls_if_needed`.
+            // The products belong to the surface and not to the search, so reading them here
+            // changes nothing.
             let cache_handle = self.gaussian_fixed_cache_if_eligible();
             let problem = pirls::PirlsProblem {
                 x: &self.x,
@@ -2711,36 +2303,9 @@ mod stateless_pirls_tests {
     }
 }
 
-/// Pin an estimated likelihood-scale nuisance parameter to the value frozen for
-/// the lambda search, then re-resolve the scale so an invalid freeze fails here
-/// rather than inside PIRLS.
-///
-/// The negative-binomial theta, Tweedie phi, Gamma shape and Beta precision
-/// freezes are one procedure over four fields, and both PIRLS entry points run
-/// it. Seven copies of the body is what let them drift; this is the single one.
-fn apply_frozen_search_scale(
-    likelihood: &mut GlmLikelihoodSpec,
-    estimated: bool,
-    frozen_bits: u64,
-    label: &str,
-    freeze: impl FnOnce(GlmLikelihoodSpec, f64) -> GlmLikelihoodSpec,
-) -> Result<(), EstimationError> {
-    if !estimated || frozen_bits == 0 {
-        return Ok(());
-    }
-    let value = f64::from_bits(frozen_bits);
-    if !(value.is_finite() && value > 0.0) {
-        return Err(EstimationError::InvalidInput(format!(
-            "{label} is invalid: {value:?}"
-        )));
-    }
-    *likelihood = freeze(likelihood.clone(), value);
-    likelihood
-        .resolved_scale()
-        .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
-    Ok(())
-}
-
+/// Set an estimated nuisance (θ, φ, shape, precision) to the value frozen for the search, and
+/// resolve the scale again, so that an invalid one fails here. Both entrances of the inner solve
+/// use this.
 #[cfg(test)]
 mod tests_single_fidelity_inner_solve_3536 {
     use super::super::super::RemlConfig;
@@ -2750,11 +2315,8 @@ mod tests_single_fidelity_inner_solve_3536 {
     use ndarray::{Array1, array};
     use std::sync::atomic::Ordering;
 
-    /// #3536: a value probe and a gradient request at one rho are answered by
-    /// ONE inner mode, solved once, at the outer-derivative tolerance
-    /// `min(pirls_tol, reml_tol / INNER_KKT_REML_DIVISOR)`. There is no
-    /// outer-driven iteration cap or looser mid-search tolerance that could
-    /// make the gradient describe a different inner mode than the value.
+    /// The tolerance of every inner solve, `min(pirls_tol, reml_tol / INNER_KKT_REML_DIVISOR)`: a
+    /// value and a gradient at one point come from one mode (#3536).
     #[test]
     fn value_and_gradient_share_one_inner_mode_at_the_outer_derivative_tolerance() {
         let y = array![0.0, 1.0, 1.0, 0.0, 0.0, 1.0];

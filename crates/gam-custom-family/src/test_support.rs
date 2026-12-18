@@ -129,7 +129,6 @@ pub(crate) fn certified_mode(
     BlockwiseInnerResult {
         solved_inner_tol: 1e-6,
         block_states,
-        working: None,
         gradient,
         curvature: Some(CertifiedCurvature { likelihood, jeffreys: None }),
         jeffreys: None,
@@ -144,6 +143,7 @@ pub(crate) fn certified_mode(
         joint_workspace: None,
         kkt_residual: None,
         active_constraints: None,
+        is_average: false,
         cone_normalizer: None,
     }
 }

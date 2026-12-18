@@ -64,10 +64,7 @@ pub struct SurvivalMarginalSlopeTermSpec {
     pub slope_template: SurvivalCovariateTermBlockTemplate,
     pub score_warp: Option<DeviationBlockConfig>,
     pub link_dev: Option<DeviationBlockConfig>,
-    /// Policy for the latent score `z`: the normalisation applied first (the
-    /// default `Frozen { mean: 0, sd: 1 }` is an identity that only checks and
-    /// warns), the standard-normal adequacy thresholds, and — through its
-    /// `latent_measure` — whether the AUTOMATIC latent-measure gate runs.
+    /// The law of the latent score the row index is anchored on.
     ///
     /// This family runs the SAME latent-law gate the Bernoulli marginal-slope
     /// runs (gam#2768, gam#2926). Under the default `LatentMeasureSpec::Auto`
@@ -86,13 +83,13 @@ pub struct SurvivalMarginalSlopeTermSpec {
     /// `SurvivalMarginalSlopeFitResult::latent_z_calibrations`, persisted
     /// through `persisted_latent_z_calibrations`, and replayed at predict
     /// against the marginal block of the q-design.
-    pub latent_z_policy: LatentZPolicy,
+    pub latent_measure: LatentMeasureSpec,
     /// A DECLARED finite law of the latent score (gam#2923): nodes and weights
     /// the row index is anchored on as given, in place of anything the
     /// automatic gate would decide. The score is taken as supplied — no
     /// pre-transform is fitted to it, because the law is the caller's
     /// statement about that very score — and the fit persists the law as its
-    /// latent measure. `None` leaves the measure to `latent_z_policy`.
+    /// latent measure. `None` leaves the measure to `latent_measure`.
     pub declared_latent_law: Option<crate::bms::EmpiricalZGrid>,
 }
 
@@ -104,7 +101,7 @@ pub(crate) fn survival_derivative_guard_violated(qd1: f64, derivative_guard: f64
         return true;
     }
     // NEG_INFINITY is the "no lower bound" sentinel used by callers that want to
-    // skip the guard entirely (e.g. GPU rowjet tests that don't compute a bound).
+    // skip the guard entirely.
     // Production paths assert derivative_guard is finite and positive before
     // calling this function, so this branch only fires in the unbounded case.
     if derivative_guard == f64::NEG_INFINITY {
@@ -156,7 +153,7 @@ pub struct SurvivalMarginalSlopeFitResult {
     /// the anchoring equation — so it is the quantity a calibration check of
     /// the marginal index reads.
     pub fitted_exit_index: Array1<f64>,
-    pub z_normalization: LatentZNormalization,
+    pub z_normalization: SavedLatentZNormalization,
     /// The automatic latent-measure gate's decision, one entry per latent-score
     /// column in column order (gam#2768). `LatentMeasureCalibration::None` means
     /// the gate did not fire on that column and z reached the kernel unchanged.

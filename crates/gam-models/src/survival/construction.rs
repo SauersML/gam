@@ -24,15 +24,15 @@ use crate::wiggle::{monotone_wiggle_basis_with_derivative_order, split_wiggle_pe
 use gam_linalg::matrix::{
     DenseDesignMatrix, DesignMatrix, SparseDesignMatrix, symmetrize_in_place,
 };
-use gam_problem::types::{LinkComponent, LinkFunction, MixtureLinkSpec, SasLinkSpec};
+use gam_problem::types::{BetaLogisticState, LinkComponent, LinkFunction, MixtureLinkSpec};
 use gam_problem::{InverseLink, StandardLink};
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-    BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
+    BasisMetadata, BasisOptions, Dense, KnotSource, OneDimensionalBoundary,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
     generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
-    ispline_value, ispline_value_and_first_derivative, quantile_knot_support,
+    ispline_value_and_first_derivative, quantile_knot_support,
 };
 use gam_terms::inference::formula_dsl::{LinkWiggleFormulaSpec, parse_link_choice};
 use ndarray::{Array1, Array2, Array3, array, s};
@@ -404,7 +404,6 @@ pub fn parse_survival_distribution(raw: &str) -> Result<ResidualDistribution, St
 pub struct SurvivalInverseLinkInput<'a> {
     pub link: Option<&'a str>,
     pub mixture_rho: Option<&'a str>,
-    pub sas_init: Option<&'a str>,
     pub beta_logistic_init: Option<&'a str>,
     pub survival_distribution: &'a str,
 }
@@ -433,7 +432,7 @@ pub fn effective_link_to_standard(
 ) -> Result<StandardLink, String> {
     StandardLink::try_from(link).map_err(|_| {
         format!(
-            "{context}: state-bearing link `{}` must be routed through `InverseLink::Sas` / `InverseLink::BetaLogistic`, not `Standard(_)`",
+            "{context}: state-bearing link `{}` must be routed through `InverseLink::BetaLogistic`, not `Standard(_)`",
             link.name()
         )
     })
@@ -445,7 +444,6 @@ pub fn parse_survival_inverse_link(
     let SurvivalInverseLinkInput {
         link,
         mixture_rho,
-        sas_init,
         beta_logistic_init,
         survival_distribution,
     } = input;
@@ -455,7 +453,6 @@ pub fn parse_survival_inverse_link(
         None => Ok(()),
     };
     let refuse_mixture = || refuse("--mixture-rho", mixture_rho, "blended(...)/mixture(...)");
-    let refuse_sas = || refuse("--sas-init", sas_init, "sas");
     let refuse_beta_logistic =
         || refuse("--beta-logistic-init", beta_logistic_init, "beta-logistic");
     let mixture = |components: Vec<LinkComponent>, initial_rho: Array1<f64>, name: &str| {
@@ -476,7 +473,6 @@ pub fn parse_survival_inverse_link(
         _ => None,
     };
     if let (Some(component), Some(name)) = (single, &name) {
-        refuse_sas()?;
         refuse_beta_logistic()?;
         refuse_mixture()?;
         return mixture(vec![component], Array1::zeros(0), name);
@@ -496,13 +492,11 @@ pub fn parse_survival_inverse_link(
     })?;
     let Some(choice) = choice else {
         refuse_mixture()?;
-        refuse_sas()?;
         refuse_beta_logistic()?;
         return parse_survival_distribution(survival_distribution)
             .map(residual_distribution_inverse_link);
     };
     if let Some(components) = choice.mixture_components {
-        refuse_sas()?;
         refuse_beta_logistic()?;
         let expected = components.len().saturating_sub(1);
         let initial_rho = match mixture_rho {
@@ -520,47 +514,27 @@ pub fn parse_survival_inverse_link(
     }
     refuse_mixture()?;
 
-    let initial_pair = |option: &str, raw: Option<&str>, names: &str| {
-        let Some(raw) = raw else {
-            return Ok((0.0, 0.0));
-        };
-        match parse_comma_f64(raw, option)?[..] {
-            [first, second] => Ok((first, second)),
-            ref values => Err(format!(
-                "{option} expects two values: {names} (got {})",
-                values.len()
-            )),
-        }
-    };
     match choice.link {
-        LinkFunction::Sas => {
-            refuse_beta_logistic()?;
-            let (initial_epsilon, initial_log_delta) =
-                initial_pair("--sas-init", sas_init, "epsilon,log_delta")?;
-            state_from_sasspec(SasLinkSpec {
-                initial_epsilon,
-                initial_log_delta,
-            })
-            .map(InverseLink::Sas)
-            .map_err(|e| format!("invalid survival SAS link state: {e}"))
-        }
         LinkFunction::BetaLogistic => {
-            refuse_sas()?;
-            let (initial_epsilon, initial_log_delta) =
-                initial_pair("--beta-logistic-init", beta_logistic_init, "epsilon,delta")?;
-            state_from_beta_logisticspec(SasLinkSpec {
-                initial_epsilon,
-                initial_log_delta,
-            })
-            .map(InverseLink::BetaLogistic)
-            .map_err(|e| format!("invalid survival Beta-Logistic link state: {e}"))
+            let (epsilon, log_delta) = match beta_logistic_init {
+                None => (0.0, 0.0),
+                Some(raw) => match parse_comma_f64(raw, "--beta-logistic-init")?[..] {
+                    [epsilon, log_delta] => (epsilon, log_delta),
+                    ref values => {
+                        return Err(format!(
+                            "--beta-logistic-init expects two values: epsilon,log_delta (got {})",
+                            values.len()
+                        ));
+                    }
+                },
+            };
+            BetaLogisticState::new(epsilon, log_delta).map(InverseLink::BetaLogistic)
         }
         LinkFunction::Log => Err(format!(
             "unsupported survival --link 'log'; {}",
             survival_link_usage()
         )),
         other => {
-            refuse_sas()?;
             refuse_beta_logistic()?;
             effective_link_to_standard(other, "survival inverse link").map(InverseLink::Standard)
         }
@@ -568,7 +542,7 @@ pub fn parse_survival_inverse_link(
 }
 
 fn survival_link_usage() -> &'static str {
-    "use identity|logit|probit|cloglog|loglog|cauchit|sas|beta-logistic|blended(...)/mixture(...) or flexible(...)"
+    "use identity|logit|probit|cloglog|loglog|cauchit|beta-logistic|blended(...)/mixture(...) or flexible(...)"
 }
 
 pub(crate) const fn survival_baseline_targetname(target: SurvivalBaselineTarget) -> &'static str {
@@ -1390,9 +1364,8 @@ pub fn build_survival_time_basis(
             // would say that the hazard is zero after the last exit, and that `Λ(t)` stays positive
             // as `t → 0`. Value and derivative come from one evaluator, so that `h = dΛ/dt` holds
             // out there too (#2705).
-            let tails = ISplineBoundary::LinearTails;
             let (x_exit_full, log_time_derivative) =
-                ispline_value_and_first_derivative(log_exit.view(), knots.view(), degree, tails)
+                ispline_value_and_first_derivative(log_exit.view(), knots.view(), degree)
                     .map_err(|e| {
                         format!("failed to build ispline exit basis and derivative: {e}")
                     })?;
@@ -1423,7 +1396,7 @@ pub fn build_survival_time_basis(
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
                         (lo.min(x), hi.max(x))
                     });
-                let varies = ispline_columns_varying_on(knots.view(), degree, lo, hi, tails)
+                let varies = ispline_columns_varying_on(knots.view(), degree, lo, hi)
                     .map_err(|e| format!("failed to resolve varying ispline time columns: {e}"))?;
                 (0..p_full).filter(|&column| varies[column]).collect()
             } else {
@@ -1443,11 +1416,11 @@ pub fn build_survival_time_basis(
 
             let x_exit_time = dense(x_exit_full.select(ndarray::Axis(1), &keep_cols));
             drop(x_exit_full);
-            let x_entry_time = dense(
-                ispline_value(log_entry_for_basis.view(), knots.view(), degree, tails)
-                    .map_err(|e| format!("failed to build ispline entry basis: {e}"))?
-                    .select(ndarray::Axis(1), &keep_cols),
-            );
+            let (x_entry_full, _) =
+                ispline_value_and_first_derivative(log_entry_for_basis.view(), knots.view(), degree)
+                    .map_err(|e| format!("failed to build ispline entry basis: {e}"))?;
+            let x_entry_time = dense(x_entry_full.select(ndarray::Axis(1), &keep_cols));
+            drop(x_entry_full);
             let x_derivative_time =
                 ispline_time_derivative_design(age_exit, &log_time_derivative, &keep_cols)?;
             let penalties = ispline_time_penalties(&log_exit, &knots, bspline_degree, &keep_cols)?;
@@ -2772,7 +2745,6 @@ pub fn location_scale_uses_probit_survival_baseline(inverse_link: Option<&Invers
         Some(
             InverseLink::Standard(StandardLink::Probit)
                 | InverseLink::LatentCLogLog(_)
-                | InverseLink::Sas(_)
                 | InverseLink::BetaLogistic(_)
                 | InverseLink::Mixture(_)
         )

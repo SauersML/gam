@@ -57,8 +57,8 @@ impl TensorKroneckerPsiOperator {
     pub(crate) fn downcast(
         operator: &Arc<dyn CustomFamilyPsiDerivativeOperator>,
     ) -> Result<&Self, String> {
+        let operator: &dyn std::any::Any = &**operator;
         operator
-            .as_any()
             .downcast_ref::<Self>()
             .ok_or_else(|| "CTN psi derivative is not a tensor operator".to_string())
     }
@@ -70,10 +70,6 @@ impl TensorKroneckerPsiOperator {
                 self.covariate_derivs.len()
             ))
         })
-    }
-
-    fn is_covariate_shaped(&self, rows: &Array2<f64>) -> bool {
-        rows.dim() == (self.response_rows.nrows(), self.p_cov)
     }
 
     fn first_axes_fit_budget(&self) -> bool {
@@ -95,19 +91,15 @@ impl TensorKroneckerPsiOperator {
             return Ok(Arc::clone(rows));
         }
         let keep = self.first_axes_fit_budget();
-        let rows = if self.is_covariate_shaped(&deriv.x_psi) {
-            deriv.x_psi.clone()
+        let operator = deriv.implicit_operator.as_ref().ok_or_else(|| {
+            BasisError::InvalidInput(format!("missing covariate psi operator for axis {axis}"))
+        })?;
+        let first = PsiDerivative::First(deriv.implicit_axis);
+        let rows = Arc::new(if keep {
+            operator.matrix(first)?
         } else {
-            let operator = deriv.implicit_operator.as_ref().ok_or_else(|| {
-                BasisError::InvalidInput(format!("missing covariate psi operator for axis {axis}"))
-            })?;
-            match operator.as_materializable() {
-                Some(dense) if keep => dense.materialize_first(deriv.implicit_axis)?,
-                _ => operator
-                    .row_chunk_first(deriv.implicit_axis, 0..self.response_rows.nrows())?,
-            }
-        };
-        let rows = Arc::new(rows);
+            operator.row_chunk(first, 0..self.response_rows.nrows())?
+        });
         Ok(if keep {
             Arc::clone(self.first[axis].get_or_compute(|| rows))
         } else {
@@ -126,47 +118,31 @@ impl TensorKroneckerPsiOperator {
         if let Some(operator) = deriv_d.implicit_operator.as_ref()
             && same_implicit_operator(deriv_d, deriv_e, axis_d, axis_e)
         {
-            let (d, e) = (deriv_d.implicit_axis, deriv_e.implicit_axis);
-            let rows = 0..self.response_rows.nrows();
-            return if d == e {
-                operator.row_chunk_second_diag(d, rows)
-            } else {
-                operator.row_chunk_second_cross(d, e, rows)
-            }
-            .map(Some);
+            let second = PsiDerivative::Second(deriv_d.implicit_axis, deriv_e.implicit_axis);
+            return operator.row_chunk(second, 0..self.response_rows.nrows()).map(Some);
         }
-        Ok(deriv_d
-            .x_psi_psi
-            .as_ref()
-            .and_then(|partners| partners.get(axis_e))
-            .filter(|rows| self.is_covariate_shaped(rows))
-            .cloned())
+        Ok(None)
     }
 
-    fn second_or_zero(&self, axis_d: usize, axis_e: usize) -> Result<Arc<Array2<f64>>, BasisError> {
-        let rows = self.covariate_second(axis_d, axis_e)?;
-        Ok(Arc::new(rows.unwrap_or_else(|| {
-            Array2::zeros((self.response_rows.nrows(), self.p_cov))
-        })))
+    /// A derivative of the covariate factor at every row.
+    fn covariate(&self, derivative: PsiDerivative) -> Result<Arc<Array2<f64>>, BasisError> {
+        match derivative {
+            PsiDerivative::First(axis) => self.covariate_first(axis),
+            PsiDerivative::Second(axis_d, axis_e) => {
+                let rows = self.covariate_second(axis_d, axis_e)?;
+                Ok(Arc::new(rows.unwrap_or_else(|| {
+                    Array2::zeros((self.response_rows.nrows(), self.p_cov))
+                })))
+            }
+        }
     }
 
     fn lift(&self, covariate: &Arc<Array2<f64>>) -> Result<RowwiseKroneckerOperator, BasisError> {
         tensor_design(&self.response_rows, covariate).map_err(BasisError::InvalidInput)
     }
-
-    fn lift_rows(&self, covariate: &Array2<f64>, rows: Range<usize>) -> Array2<f64> {
-        dense_rowwise_kronecker(
-            self.response_rows.slice(s![rows.clone(), ..]),
-            covariate.slice(s![rows, ..]),
-        )
-    }
 }
 
 impl CustomFamilyPsiDerivativeOperator for TensorKroneckerPsiOperator {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn n_data(&self) -> usize {
         self.response_rows.nrows()
     }
@@ -175,85 +151,32 @@ impl CustomFamilyPsiDerivativeOperator for TensorKroneckerPsiOperator {
         self.response_rows.ncols() * self.p_cov
     }
 
-    fn transpose_mul(
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        let lifted = self.lift(&self.covariate_first(axis)?)?;
-        Ok(lifted.apply_transpose(&v.to_owned()))
-    }
-
-    fn forward_mul(&self, axis: usize, u: &ArrayView1<'_, f64>) -> Result<Array1<f64>, BasisError> {
-        let lifted = self.lift(&self.covariate_first(axis)?)?;
-        Ok(lifted.apply(&u.to_owned()))
-    }
-
-    fn transpose_mul_second_diag(
-        &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        self.transpose_mul_second_cross(axis, axis, v)
-    }
-
-    fn transpose_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        let lifted = self.lift(&self.second_or_zero(axis_d, axis_e)?)?;
-        Ok(lifted.apply_transpose(&v.to_owned()))
-    }
-
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         u: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError> {
-        self.forward_mul_second_cross(axis, axis, u)
+        Ok(self.lift(&self.covariate(derivative)?)?.apply(&u.to_owned()))
     }
 
-    fn forward_mul_second_cross(
+    fn transpose(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
+        derivative: PsiDerivative,
+        v: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError> {
-        let lifted = self.lift(&self.second_or_zero(axis_d, axis_e)?)?;
-        Ok(lifted.apply(&u.to_owned()))
+        Ok(self.lift(&self.covariate(derivative)?)?.apply_transpose(&v.to_owned()))
     }
 
-    fn row_chunk_first(&self, axis: usize, rows: Range<usize>) -> Result<Array2<f64>, BasisError> {
-        Ok(self.lift_rows(self.covariate_first(axis)?.as_ref(), rows))
-    }
-
-    fn row_chunk_second_diag(
+    fn row_chunk(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         rows: Range<usize>,
     ) -> Result<Array2<f64>, BasisError> {
-        self.row_chunk_second_cross(axis, axis, rows)
-    }
-
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, BasisError> {
-        Ok(self.lift_rows(self.second_or_zero(axis_d, axis_e)?.as_ref(), rows))
-    }
-
-    fn as_materializable(&self) -> Option<&dyn MaterializablePsiDerivativeOperator> {
-        Some(self)
-    }
-}
-
-impl MaterializablePsiDerivativeOperator for TensorKroneckerPsiOperator {
-    fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, BasisError> {
-        self.row_chunk_first(axis, 0..self.n_data())
+        let covariate = self.covariate(derivative)?;
+        Ok(dense_rowwise_kronecker(
+            self.response_rows.slice(s![rows.clone(), ..]),
+            covariate.slice(s![rows, ..]),
+        ))
     }
 }
 
@@ -280,24 +203,30 @@ pub fn build_tensor_psi_derivatives(
         "response",
     )?;
     let operator = Arc::new(TensorKroneckerPsiOperator::new(family, covariate_psi_derivs));
-    let on_covariate = |index: usize, rate: Array2<f64>| {
-        let left = g_resp.clone();
-        (index, PenaltyMatrix::KroneckerFactored { left, right: rate })
+    let g_resp = Arc::new(g_resp);
+    let on_covariate = |rates: &Vec<(usize, PenaltyRate)>| {
+        rates
+            .iter()
+            .map(|(index, rate)| {
+                let (left, right) = (Arc::clone(&g_resp), Arc::new(rate.whole().matrix));
+                (*index, PenaltyRate::Kronecker { left, right })
+            })
+            .collect::<Vec<_>>()
     };
     let response_penalties = family
         .tensor_penalty_layout
         .response_indices()
         .map(|index| match &family.tensor_penalties[index] {
-            PenaltyMatrix::KroneckerFactored { left, .. } => Ok((index, left)),
+            PenaltyMatrix::KroneckerFactored { left, .. } => Ok((index, Arc::new(left.clone()))),
             _ => Err(format!("CTN tensor penalty {index} is not Kronecker-factored")),
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let on_response = |rate: &Array2<f64>| {
+    let on_response = |rate: Arc<Array2<f64>>| {
         response_penalties
             .iter()
-            .map(|&(index, left)| {
-                let (left, right) = (left.clone(), rate.clone());
-                (index, PenaltyMatrix::KroneckerFactored { left, right })
+            .map(|(index, left)| {
+                let (left, right) = (Arc::clone(left), Arc::clone(&rate));
+                (*index, PenaltyRate::Kronecker { left, right })
             })
             .collect::<Vec<_>>()
     };
@@ -310,64 +239,17 @@ pub fn build_tensor_psi_derivatives(
         .iter()
         .enumerate()
         .map(|(axis, source)| {
-            let mut deriv = CustomFamilyBlockPsiDerivative::new(
-                None,
-                Array2::zeros((0, 0)),
-                Array2::zeros((0, 0)),
-                None,
-                None,
-                None,
-                None,
-            );
-            deriv.s_psi_penalty_components =
-                match (&source.s_psi_penalty_components, &source.s_psi_components) {
-                    (Some(rates), _) => Some(
-                        rates
-                            .iter()
-                            .map(|(index, rate)| on_covariate(*index, rate.to_dense()))
-                            .collect::<Vec<_>>(),
-                    ),
-                    (None, Some(rates)) => Some(
-                        rates
-                            .iter()
-                            .map(|(index, rate)| on_covariate(*index, rate.matrix.clone()))
-                            .collect(),
-                    ),
-                    (None, None) => None,
-                };
-            deriv.s_psi_psi_penalty_components = match (
-                &source.s_psi_psi_penalty_components,
-                &source.s_psi_psi_components,
-            ) {
-                (Some(partners), _) => Some(
-                    partners
-                        .iter()
-                        .map(|rates| {
-                            rates
-                                .iter()
-                                .map(|(index, rate)| on_covariate(*index, rate.to_dense()))
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-                (None, Some(partners)) => Some(
-                    partners
-                        .iter()
-                        .map(|rates| {
-                            rates
-                                .iter()
-                                .map(|(index, rate)| on_covariate(*index, rate.matrix.clone()))
-                                .collect()
-                        })
-                        .collect(),
-                ),
-                (None, None) => None,
-            };
             let shared: Arc<dyn CustomFamilyPsiDerivativeOperator> = operator.clone();
-            deriv.implicit_operator = Some(shared);
-            deriv.implicit_axis = axis;
-            deriv.implicit_group_id = Some(0);
-            deriv
+            let mut penalties_second: Vec<_> =
+                source.penalties_second.iter().map(on_covariate).collect();
+            penalties_second.resize_with(n_axes, Vec::new);
+            CustomFamilyBlockPsiDerivative {
+                penalties: on_covariate(&source.penalties),
+                penalties_second,
+                implicit_operator: Some(shared),
+                implicit_axis: axis,
+                implicit_group_id: Some(0),
+            }
         })
         .collect::<Vec<_>>();
     if response_penalties.is_empty() {
@@ -377,25 +259,17 @@ pub fn build_tensor_psi_derivatives(
     let base = family.covariate_rows.as_ref();
     for a in 0..n_axes {
         let moved_a = operator.covariate_first(a).map_err(|e| e.to_string())?;
-        derivs[a]
-            .s_psi_penalty_components
-            .get_or_insert_with(Vec::new)
-            .extend(on_response(&gram_rate(&moved_a, base)));
+        derivs[a].penalties.extend(on_response(Arc::new(gram_rate(&moved_a, base))));
         for j in a..n_axes {
             let moved_j = operator.covariate_first(j).map_err(|e| e.to_string())?;
             let mut rate = gram_rate(&moved_a, &moved_j);
             if let Some(mixed) = operator.covariate_second(a, j).map_err(|e| e.to_string())? {
                 rate += &gram_rate(&mixed, base);
             }
+            let rate = Arc::new(rate);
             let partners = if a == j { vec![(a, a)] } else { vec![(a, j), (j, a)] };
             for (row, partner) in partners {
-                let rates = derivs[row]
-                    .s_psi_psi_penalty_components
-                    .get_or_insert_with(Vec::new);
-                if rates.len() < n_axes {
-                    rates.resize_with(n_axes, Vec::new);
-                }
-                rates[partner].extend(on_response(&rate));
+                derivs[row].penalties_second[partner].extend(on_response(Arc::clone(&rate)));
             }
         }
     }
@@ -415,25 +289,18 @@ mod same_implicit_operator_gate_tests {
     use super::*;
 
     fn deriv(group: Option<usize>, implicit_axis: usize) -> CustomFamilyBlockPsiDerivative {
-        let mut d = CustomFamilyBlockPsiDerivative::new(
-            None,
-            Array2::<f64>::zeros((0, 0)),
-            Array2::<f64>::zeros((0, 0)),
-            None,
-            None,
-            None,
-            None,
-        );
-        d.implicit_group_id = group;
-        d.implicit_axis = implicit_axis;
-        d
+        CustomFamilyBlockPsiDerivative {
+            implicit_group_id: group,
+            implicit_axis,
+            ..CustomFamilyBlockPsiDerivative::default()
+        }
     }
 
     #[test]
     fn isotropic_diagonal_is_the_same_operator() {
         // Group None + same global covariate-deriv index ⇒ the isotropic ψψ
         // self-second-derivative, which is genuinely nonzero and must route
-        // through the operator (not fall through to the absent dense fallback).
+        // through the operator.
         let iso = deriv(None, 0);
         assert!(
             same_implicit_operator(&iso, &iso, 0, 0),

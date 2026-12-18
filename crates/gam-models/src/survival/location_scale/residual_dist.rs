@@ -39,8 +39,8 @@ pub fn residual_distribution_inverse_link(distribution: ResidualDistribution) ->
 
 /// Maps an `InverseLink` to its `ResidualDistribution` counterpart when the
 /// link is one of the three standard survival residual-distribution links
-/// (Probit/Logit/CLogLog). Returns `None` for stateful / mixture links (Sas,
-/// BetaLogistic, Mixture, LatentCLogLog) and for non-residual-distribution
+/// (Probit/Logit/CLogLog). Returns `None` for stateful / mixture links
+/// (BetaLogistic, Mixture, LatentCLogLog) and for non-residual-distribution
 /// standard links — those carry their full state via `payload.link` and have
 /// no `ResidualDistribution` representation.
 #[inline]

@@ -132,11 +132,6 @@ pub struct GaussianLocationScaleWiggleFamily {
     pub sigma_floor: f64,
     pub wiggle_knots: Array1<f64>,
     pub wiggle_degree: usize,
-    /// Resource policy threaded into PsiDesignMap construction (and any other
-    /// per-call materialization decision) made during exact-Newton joint psi
-    /// derivative evaluation. Defaults to `ResourcePolicy::default_library()`
-    /// when the family is built without an explicit policy.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
@@ -152,6 +147,8 @@ impl MonotoneWiggleFamily for GaussianLocationScaleWiggleFamily {
         self.wiggle_degree
     }
 }
+
+jeffreys_information_forms!(GaussianLocationScaleWiggleFamily);
 
 impl crate::custom_family::JeffreysArming for GaussianLocationScaleWiggleFamily {
     fn with_jeffreys_armed(
@@ -396,16 +393,14 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         Ok(ll)
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     // The joint gradient comes off the rows of the Hessian. The working sets of
     // `evaluate` carry Gauss–Seidel responses, `z_mu = response − etaw` and
     // `z_wiggle = response − eta_mu`: each absorbs the other block of the same
     // linear predictor as an offset, so they are right for a blockwise solve and
     // do not add up to the gradient of the joint likelihood (#2621).
     joint_hessian_hooks!(stored: mu_design, log_sigma_design);
+
+    jeffreys_information_hooks!();
 
     design_motion_hooks!();
 

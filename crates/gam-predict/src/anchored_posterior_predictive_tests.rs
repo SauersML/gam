@@ -511,9 +511,11 @@ fn the_posterior_mean_pass_reports_its_own_score_derivative() {
             );
             let probit_p = gam_math::probability::standard_normal_quantile(published.mean[row])
                 .expect("an interior probability has a probit");
-            assert_eq!(
-                derivative.probit[row].to_bits(),
-                (derivative.mean[row] / gam_math::probability::normal_pdf(probit_p)).to_bits(),
+            // The rounding of `p̄` moves its probit by `ε/φ` and `ln φ` by `|Φ⁻¹(p̄)|` times that.
+            let density = gam_math::probability::normal_pdf(probit_p);
+            let rounding = 64.0 * f64::EPSILON * (1.0 + probit_p.powi(2) + probit_p.abs() / density);
+            assert!(
+                (derivative.probit[row] * density / derivative.mean[row] - 1.0).abs() <= rounding,
                 "[{label}] the probit-scale derivative is the chain rule on the published mean at row {row}"
             );
         }

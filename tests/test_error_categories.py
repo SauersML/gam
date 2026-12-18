@@ -112,6 +112,14 @@ def test_non_finite_data_is_a_data_error():
         gamfit.fit(frame, "y ~ s(x)")
 
 
+@pytest.mark.parametrize("term", ["s(x)", "cyclic(x)", "matern(x)", "s(x, bs=cr)"])
+def test_a_smooth_of_a_constant_column_is_a_data_error(term):
+    frame = _categorical_frame().assign(x=2.5)
+    with pytest.raises(gamfit.errors.DataError, match="'x' is constant") as caught:
+        gamfit.fit(frame, f"y ~ {term}")
+    assert f"in term {term}" in str(caught.value)
+
+
 def test_a_likelihood_maximum_on_the_link_feasibility_boundary_is_a_data_error():
     # An all-zero group puts the identity-Poisson maximum on eta = 0.
     group = np.repeat([0.0, 1.0], 200)

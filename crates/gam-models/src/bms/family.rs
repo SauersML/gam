@@ -1,5 +1,6 @@
 use super::*;
 
+use super::flex_index::CalibrationLaw;
 use crate::fnv1a::Fnv1a;
 use crate::latent_anchor::{
     AnchorGrid, AnchorGridOwned, AnchorRootCache, AnchorRowContext, AnchorSolveCounts,
@@ -25,12 +26,6 @@ pub(super) struct BernoulliMarginalSlopeFamily {
     pub(super) slope_design: DesignMatrix,
     pub(super) score_warp: Option<DeviationRuntime>,
     pub(super) link_dev: Option<DeviationRuntime>,
-    /// Resource policy controlling materialization decisions for psi design
-    /// resolution and other size-sensitive helpers invoked during exact-Newton
-    /// joint psi calculus. Threaded from the fit entry point so large-scale
-    /// runs pick up the caller's analytic-operator preference instead of an
-    /// inline default.
-    pub(super) policy: gam_runtime::resource::ResourcePolicy,
     /// Per-row warm-start cache for the scalar intercept root-finder
     /// (`solve_row_intercept_base`). The intercept `a` is solved per row at
     /// every inner PIRLS iteration; without a warm start, each call burns
@@ -297,6 +292,26 @@ impl BernoulliMarginalSlopeFamily {
         }
         self.latent_measure.empirical_grid_for_training_row(row)
     }
+
+    /// Reads row `row`'s law of the score with the logarithms of its weights: the ones the fit's
+    /// anchor law holds where that is this very law.
+    pub(super) fn with_row_law<T>(
+        &self,
+        row: usize,
+        read: impl FnOnce(CalibrationLaw<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Some(grid) = self.training_row_grid(row)? else {
+            return read(CalibrationLaw::declared(None));
+        };
+        let held = self.intercept_warm_starts.as_ref().and_then(|cache| cache.anchor_law.as_ref());
+        if let Some(law) = held {
+            let law = law.row_grid(row)?;
+            if law.nodes == grid.nodes.as_slice() && law.weights == grid.weights.as_slice() {
+                return read(CalibrationLaw::Finite(law));
+            }
+        }
+        read(CalibrationLaw::Finite(AnchorGridOwned::from_grid(&grid).view()))
+    }
 }
 
 impl BernoulliAnchorLaw {
@@ -358,19 +373,7 @@ impl BernoulliAnchorLaw {
         row: usize,
         nodes: &[f64],
     ) -> Result<AnchorRowContext<'_>, String> {
-        let grid = match self.grids.as_ref() {
-            BernoulliAnchorGrids::Global(grid) => grid.view(),
-            BernoulliAnchorGrids::PerRow(rows) => {
-                let law = rows.get(row).ok_or_else(|| {
-                    format!("bernoulli marginal-slope anchor law has no grid for row {row}")
-                })?;
-                AnchorGrid {
-                    nodes: &law.grid.nodes,
-                    weights: &law.grid.weights,
-                    log_weights: &law.log_weights,
-                }
-            }
-        };
+        let grid = self.row_grid(row)?;
         let bits = |values: &[f64]| {
             (
                 values.len(),
@@ -390,6 +393,23 @@ impl BernoulliAnchorLaw {
             grid,
             roots: Some(&self.roots),
         })
+    }
+
+    /// Row `row`'s law.
+    fn row_grid(&self, row: usize) -> Result<AnchorGrid<'_>, String> {
+        match self.grids.as_ref() {
+            BernoulliAnchorGrids::Global(grid) => Ok(grid.view()),
+            BernoulliAnchorGrids::PerRow(rows) => {
+                let law = rows.get(row).ok_or_else(|| {
+                    format!("bernoulli marginal-slope anchor law has no grid for row {row}")
+                })?;
+                Ok(AnchorGrid {
+                    nodes: &law.grid.nodes,
+                    weights: &law.grid.weights,
+                    log_weights: &law.log_weights,
+                })
+            }
+        }
     }
 
     /// Row `row`'s combined local grid, when this law combined it from exactly

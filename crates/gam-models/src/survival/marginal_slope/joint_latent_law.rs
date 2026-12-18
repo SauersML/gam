@@ -772,7 +772,7 @@ pub(crate) fn build_joint_latent_law(
     covariance: &MarginalSlopeCovariance,
     model: Option<&ConditionalScoreCovariance>,
     conditioning: Option<ArrayView2<'_, f64>>,
-    score_units: &[LatentZNormalization],
+    score_units: &[SavedLatentZNormalization],
     score_calibrations: &[crate::bms::LatentMeasureCalibration],
     node_count: usize,
 ) -> Result<SurvivalJointLatentLaw, String> {
@@ -1826,6 +1826,7 @@ pub(crate) struct PerScoreHessianDerivativeWorkspace<S> {
     variance_direction: Box<[S]>,
     jacobian: Box<[S]>,
     derivative_cells: Box<[S]>,
+    /// The gradient's derivative, then the Hessian's.
     derivative: Box<[f64]>,
 }
 
@@ -1847,22 +1848,28 @@ impl<S: AnchorScalar> PerScoreHessianDerivativeWorkspace<S> {
             variance_direction: vec![zero; score_dim].into_boxed_slice(),
             jacobian: vec![zero; JOINT_ACTIVE_FEATURES.len() * dimension].into_boxed_slice(),
             derivative_cells: vec![zero; dimension + dimension * dimension].into_boxed_slice(),
-            derivative: vec![0.0; dimension * dimension].into_boxed_slice(),
+            derivative: vec![0.0; dimension + dimension * dimension].into_boxed_slice(),
         }
     }
 
+    /// The derivative of the last row's gradient along all its directions.
+    fn gradient(&self) -> ArrayView1<'_, f64> {
+        ArrayView1::from(&self.derivative[..3 + self.score_dim])
+    }
+
     /// The derivative of the last row's Hessian along all its directions, `(3 + K) × (3 + K)`.
-    pub(crate) fn derivative(&self) -> ArrayView2<'_, f64> {
+    fn hessian(&self) -> ArrayView2<'_, f64> {
         let dimension = 3 + self.score_dim;
-        ArrayView2::from_shape((dimension, dimension), &self.derivative)
+        ArrayView2::from_shape((dimension, dimension), &self.derivative[dimension..])
             .expect("per-score Hessian derivative buffer shape is invariant")
     }
 }
 
 /// `D_p H[δ]` or `D²_p H[δ, ε]` of one per-score row: the derivative of the row NLL's Hessian
 /// over the primaries `(q₀, q₁, q̇₁, g₁ … g_K)` along the one or two directions that
-/// `primaries` carry, written to [`PerScoreHessianDerivativeWorkspace::derivative`]. These are
-/// the contracted third `Σ_c ℓ_abc δ_c` and fourth `Σ_cd ℓ_abcd δ_c ε_d`.
+/// `primaries` carry, left in [`PerScoreHessianDerivativeWorkspace::hessian`]. These are
+/// the contracted third `Σ_c ℓ_abc δ_c` and fourth `Σ_cd ℓ_abcd δ_c ε_d`; the gradient's
+/// derivative, one order lower, is left beside them.
 ///
 /// Every quantity the order-two pullback reads is formed in `S`: the features and the anchor's
 /// implicit derivatives carry their own derivatives along the directions, and the feature
@@ -2110,7 +2117,7 @@ pub(crate) fn per_score_row_hessian_derivative_into<const D: usize, S: Direction
             &mut derivative_cells[..],
         ),
     }
-    for (slot, cell) in derivative.iter_mut().zip(derivative_cells[dimension..].iter()) {
+    for (slot, cell) in derivative.iter_mut().zip(derivative_cells.iter()) {
         *slot = cell.mixed();
     }
     Ok(())
@@ -2195,6 +2202,128 @@ fn closed_form_vector_pullback<S: AnchorScalar>(
     }
 }
 
+/// One lane over the rows of a per-score frame: a row's primaries with their Jacobian in the
+/// coefficients, the law it integrates against, and the derivatives of its program.
+struct PerScoreLane<'f, S> {
+    family: &'f SurvivalMarginalSlopeFamily,
+    block_states: &'f [ParameterBlockState],
+    slices: BlockSlices,
+    slopes: SlopeRowWorkspace,
+    row: usize,
+    values: Vec<f64>,
+    jacobian: Array2<f64>,
+    covariance: Array2<f64>,
+    nodes: Vec<f64>,
+    drive: Vec<f64>,
+    standardized: Vec<f64>,
+    /// The entry and the exit anchor of a joint law.
+    anchors: [f64; 2],
+    primaries: Vec<S>,
+    derivative: PerScoreHessianDerivativeWorkspace<S>,
+}
+
+impl<'f, S: AnchorScalar> PerScoreLane<'f, S> {
+    fn new(
+        family: &'f SurvivalMarginalSlopeFamily,
+        block_states: &'f [ParameterBlockState],
+    ) -> Result<Self, String> {
+        let slices = block_slices(family, block_states);
+        let k = family.score_dim();
+        let node_count = family.joint_latent_law().map_or(0, JointLatentLawRuntime::node_count);
+        Ok(Self {
+            family,
+            block_states,
+            slopes: family.slope_row_workspace()?,
+            row: 0,
+            values: Vec::with_capacity(3 + k),
+            jacobian: Array2::zeros((3 + k, slices.total)),
+            slices,
+            covariance: family.score_covariance.at_row(0).to_dense(),
+            nodes: vec![0.0; node_count * k],
+            drive: vec![0.0; node_count],
+            standardized: vec![0.0; node_count],
+            anchors: [0.0; 2],
+            primaries: vec![S::real(0.0); 3 + k],
+            derivative: PerScoreHessianDerivativeWorkspace::new(k, node_count),
+        })
+    }
+
+    /// Move to `row`: its primaries, their Jacobian and its law.
+    fn load(&mut self, row: usize) -> Result<(), String> {
+        let family = self.family;
+        self.row = row;
+        let location = family.per_score_row_into(
+            row,
+            self.block_states,
+            &self.slices,
+            &mut self.slopes,
+            &mut self.jacobian,
+        )?;
+        let slopes = self.slopes.values();
+        self.values.clear();
+        self.values.extend_from_slice(&location);
+        self.values.extend_from_slice(slopes);
+        if let Some(law) = family.joint_latent_law() {
+            law.row_nodes_into(row, &mut self.nodes)?;
+            let probit_scale = family.probit_frailty_scale();
+            for (drive, node) in self.drive.iter_mut().zip(self.nodes.chunks_exact(slopes.len())) {
+                let value: f64 = slopes.iter().zip(node).map(|(slope, node)| slope * node).sum();
+                *drive = probit_scale * value;
+            }
+            for (anchor, q) in self.anchors.iter_mut().zip(location) {
+                *anchor = joint_anchor_root(
+                    q,
+                    &self.drive,
+                    &law.weights,
+                    &law.log_weights,
+                    &mut self.standardized,
+                )?;
+            }
+        } else if family.score_covariance.is_conditional() {
+            self.covariance = family.score_covariance.at_row(row).to_dense();
+        }
+        Ok(())
+    }
+
+    /// Form the derivative of the row's program along `directions` of its primaries.
+    fn derive<const D: usize>(
+        &mut self,
+        directions: [ArrayView1<'_, f64>; D],
+    ) -> Result<(), String>
+    where
+        S: DirectionalScalar<D>,
+    {
+        let (family, row) = (self.family, self.row);
+        for (axis, primary) in self.primaries.iter_mut().enumerate() {
+            *primary = S::primary(self.values[axis], directions.map(|direction| direction[axis]));
+        }
+        let law = match family.joint_latent_law() {
+            Some(law) => PerScoreRowLaw::Anchored {
+                nodes: &self.nodes,
+                log_weights: &law.log_weights,
+                alpha_entry: self.anchors[0],
+                alpha_exit: self.anchors[1],
+            },
+            None => PerScoreRowLaw::ClosedForm {
+                covariance: self.covariance.view(),
+            },
+        };
+        let z = family.z.row(row);
+        per_score_row_hessian_derivative_into(
+            row,
+            &self.primaries,
+            z.as_slice().ok_or("per-score dH score row must be contiguous")?,
+            family.weights[row],
+            family.entry_weight(row),
+            family.event[row],
+            family.derivative_guard,
+            family.probit_frailty_scale(),
+            law,
+            &mut self.derivative,
+        )
+    }
+}
+
 impl SurvivalMarginalSlopeFamily {
     /// `D_β H[u]` in [`Rate`], `D²_β H[u, v]` in `Rate<Rate>`, of the per-score joint
     /// Hessian: `Σ_i J_iᵀ T_i J_i`, with `T_i` the contracted third `Σ_c ℓ_abc (J_i u)_c`
@@ -2208,8 +2337,7 @@ impl SurvivalMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         directions: [&Array1<f64>; D],
     ) -> Result<Array2<f64>, String> {
-        let slices = block_slices(self, block_states);
-        let total = slices.total;
+        let total = block_slices(self, block_states).total;
         for direction in directions {
             if direction.len() != total {
                 return Err(format!(
@@ -2219,162 +2347,74 @@ impl SurvivalMarginalSlopeFamily {
                 ));
             }
         }
-        let k = self.score_dim();
-        let dim = 3 + k;
-        let beta_time = &block_states[0].beta;
-        let probit_scale = self.probit_frailty_scale();
-        let law = self.joint_latent_law();
-        let pooled_covariance = (law.is_none() && !self.score_covariance.is_conditional())
-            .then(|| self.score_covariance.at_row(0).to_dense());
-        let accumulated = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
+        let sum = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
             self.n,
             |range| -> Result<Array2<f64>, String> {
-                let mut acc = Array2::<f64>::zeros((total, total));
-                let mut slope_workspace = self.slope_row_workspace()?;
-                let node_count = law.map_or(0, JointLatentLawRuntime::node_count);
-                let mut workspace = PerScoreHessianDerivativeWorkspace::<S>::new(k, node_count);
-                let mut j = Array2::<f64>::zeros((dim, total));
-                let mut contracted = Array2::<f64>::zeros((dim, total));
-                let mut primaries = vec![S::real(0.0); dim];
-                let mut nodes = vec![0.0; node_count * k];
-                let mut drive = vec![0.0; node_count];
-                let mut standardized = vec![0.0; node_count];
+                let mut sum = Array2::<f64>::zeros((total, total));
+                let mut lane = PerScoreLane::<S>::new(self, block_states)?;
                 for row in range {
-                    let q0 = self.design_entry.dot_row(row, beta_time)
-                        + self.offset_entry[row]
-                        + block_states[1].eta[row];
-                    let q1 = self.design_exit.dot_row(row, beta_time)
-                        + self.offset_exit[row]
-                        + block_states[1].eta[row];
-                    let qd1 = self.design_derivative_exit.dot_row(row, beta_time)
-                        + self.derivative_offset_exit[row];
-                    self.fill_slope_values_for_row(row, block_states, &mut slope_workspace)?;
-                    self.design_entry
-                        .row_chunk_into(row..row + 1, j.slice_mut(s![0..1, slices.time.clone()]))
-                        .map_err(|e| format!("per-score dH entry row: {e}"))?;
-                    self.design_exit
-                        .row_chunk_into(row..row + 1, j.slice_mut(s![1..2, slices.time.clone()]))
-                        .map_err(|e| format!("per-score dH exit row: {e}"))?;
-                    self.design_derivative_exit
-                        .row_chunk_into(row..row + 1, j.slice_mut(s![2..3, slices.time.clone()]))
-                        .map_err(|e| format!("per-score dH derivative row: {e}"))?;
-                    self.marginal_design
-                        .row_chunk_into(
-                            row..row + 1,
-                            j.slice_mut(s![0..1, slices.marginal.clone()]),
-                        )
-                        .map_err(|e| format!("per-score dH marginal row: {e}"))?;
-                    for col in slices.marginal.clone() {
-                        j[[1, col]] = j[[0, col]];
+                    lane.load(row)?;
+                    let along = directions.map(|direction| lane.jacobian.dot(direction));
+                    lane.derive(along.each_ref().map(|along| along.view()))?;
+                    let jacobian = &lane.jacobian;
+                    sum += &jacobian.t().dot(&lane.derivative.hessian().dot(jacobian));
+                }
+                Ok(sum)
+            },
+            |left, right| Ok(left + right),
+        )?;
+        Ok(sum.unwrap_or_else(|| Array2::<f64>::zeros((total, total))))
+    }
+
+    /// `tr(Fᵀ (D_β H[u_i] + D²_β H[d_a, d_b]) F)` for `F = factor`, `u_i` the `i`-th column of
+    /// `modes`, `d` the columns of `directions` and `(a, b) = pairs[i]`.
+    ///
+    /// With `S = (JF)(JF)ᵀ` a row adds `t·J u_i + (J d_a)ᵀ T (J d_b)`, where `t` and `T` are the
+    /// second derivatives `Σ_ab S_ab ∂_a ∂_b` of its gradient and of its Hessian: the sum of
+    /// those along `(e_a, S e_a)` over the primaries. So a row is evaluated `3 + K` times,
+    /// however many pairs there are.
+    pub(crate) fn per_score_second_correction_traces(
+        &self,
+        block_states: &[ParameterBlockState],
+        factor: &Array2<f64>,
+        modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Array1<f64>, String> {
+        let axes = Array2::<f64>::eye(3 + self.score_dim());
+        let sums = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
+            self.n,
+            axes.nrows(),
+            |range| -> Result<(Array1<f64>, Array1<f64>), String> {
+                let mut bilinear = Array1::<f64>::zeros(pairs.len());
+                let mut linear = Array1::<f64>::zeros(factor.nrows());
+                let mut lane = PerScoreLane::<Rate<Rate>>::new(self, block_states)?;
+                for row in range {
+                    lane.load(row)?;
+                    let spread = lane.jacobian.dot(factor);
+                    let spread = spread.dot(&spread.t());
+                    let mut third = Array1::<f64>::zeros(axes.nrows());
+                    let mut fourth = Array2::<f64>::zeros(axes.dim());
+                    for (axis, spread) in axes.rows().into_iter().zip(spread.rows()) {
+                        lane.derive([axis, spread])?;
+                        third += &lane.derivative.gradient();
+                        fourth += &lane.derivative.hessian();
                     }
-                    let channel_rows = slope_workspace.channel_rows();
-                    for coord in 0..k {
-                        j.slice_mut(s![3 + coord, slices.slope.clone()])
-                            .assign(&channel_rows.row(coord));
-                    }
-                    let slopes = slope_workspace.values();
-                    for axis in 0..dim {
-                        let value = match axis {
-                            0 => q0,
-                            1 => q1,
-                            2 => qd1,
-                            score => slopes[score - 3],
-                        };
-                        let along = directions.map(|direction| j.row(axis).dot(direction));
-                        primaries[axis] = S::primary(value, along);
-                    }
-                    let z_row = self.z.row(row);
-                    let z = z_row
-                        .as_slice()
-                        .ok_or_else(|| "per-score dH score row must be contiguous".to_string())?;
-                    let row_covariance: Array2<f64>;
-                    let row_law = match law {
-                        Some(law) => {
-                            law.row_nodes_into(row, &mut nodes)?;
-                            for m in 0..node_count {
-                                let mut value = 0.0;
-                                for i in 0..k {
-                                    value += slopes[i] * nodes[m * k + i];
-                                }
-                                drive[m] = probit_scale * value;
-                            }
-                            let alpha_entry = joint_anchor_root(
-                                q0,
-                                &drive,
-                                &law.weights,
-                                &law.log_weights,
-                                &mut standardized,
-                            )?;
-                            let alpha_exit = joint_anchor_root(
-                                q1,
-                                &drive,
-                                &law.weights,
-                                &law.log_weights,
-                                &mut standardized,
-                            )?;
-                            PerScoreRowLaw::Anchored {
-                                nodes: &nodes,
-                                log_weights: &law.log_weights,
-                                alpha_entry,
-                                alpha_exit,
-                            }
-                        }
-                        None => PerScoreRowLaw::ClosedForm {
-                            covariance: match pooled_covariance.as_ref() {
-                                Some(covariance) => covariance.view(),
-                                None => {
-                                    row_covariance = self.score_covariance.at_row(row).to_dense();
-                                    row_covariance.view()
-                                }
-                            },
-                        },
-                    };
-                    per_score_row_hessian_derivative_into(
-                        row,
-                        &primaries,
-                        z,
-                        self.weights[row],
-                        self.entry_weight(row),
-                        self.event[row],
-                        self.derivative_guard,
-                        probit_scale,
-                        row_law,
-                        &mut workspace,
-                    )?;
-                    let derivative = workspace.derivative();
-                    // JᵀTJ through one contracted row per primary: O(P²·p + P·p²).
-                    contracted.fill(0.0);
-                    for a in 0..dim {
-                        for b in 0..dim {
-                            let coefficient = derivative[[a, b]];
-                            if coefficient == 0.0 {
-                                continue;
-                            }
-                            for col in 0..total {
-                                contracted[[a, col]] += coefficient * j[[b, col]];
-                            }
-                        }
-                    }
-                    for a in 0..dim {
-                        for ca in 0..total {
-                            let left = j[[a, ca]];
-                            if left == 0.0 {
-                                continue;
-                            }
-                            for cb in 0..total {
-                                acc[[ca, cb]] += left * contracted[[a, cb]];
-                            }
-                        }
+                    linear += &third.dot(&lane.jacobian);
+                    let along = lane.jacobian.dot(directions);
+                    let bent = fourth.dot(&along);
+                    for (sum, &(a, b)) in bilinear.iter_mut().zip(pairs) {
+                        *sum += along.column(a).dot(&bent.column(b));
                     }
                 }
-                Ok(acc)
+                Ok((bilinear, linear))
             },
-            |mut left, right| -> Result<Array2<f64>, String> {
-                left += &right;
-                Ok(left)
-            },
+            |left, right| Ok((left.0 + right.0, left.1 + right.1)),
         )?;
-        Ok(accumulated.unwrap_or_else(|| Array2::<f64>::zeros((total, total))))
+        Ok(match sums {
+            Some((bilinear, linear)) => bilinear + linear.dot(modes),
+            None => Array1::zeros(pairs.len()),
+        })
     }
 }
 
@@ -2802,7 +2842,7 @@ mod joint_latent_law_tests {
             &pooled,
             Some(&model),
             Some(design.view()),
-            &[LatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
+            &[SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
             &vec![crate::bms::LatentMeasureCalibration::None; 2],
             DEFAULT_JOINT_LATENT_NODES,
         )
@@ -2912,7 +2952,7 @@ mod joint_latent_law_tests {
         let pooled =
             marginal_slope_covariance_from_scores(z.view(), &weights).expect("pooled covariance");
         let latent_law = anchored.then(|| {
-            let identity = vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k];
+            let identity = vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; k];
             let runtime = build_joint_latent_law(
                 z.view(),
                 weights.view(),
@@ -2996,16 +3036,15 @@ mod joint_latent_law_tests {
 
     #[test]
     fn a_per_score_family_declares_its_outer_hessian() {
-        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_derivatives};
+        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_hessian_absence};
         let (mut family, ..) = per_score_family(2, 40, false);
-        let specs = [gam_problem::test_support::spec_from_dense("rows", Array2::ones((40, 1)))];
-        let declared = |family: &SurvivalMarginalSlopeFamily| {
-            custom_family_outer_derivatives(family, &specs, &BlockwiseFitOptions::default()).1
+        let absence = |family: &SurvivalMarginalSlopeFamily| {
+            custom_family_outer_hessian_absence(family, &BlockwiseFitOptions::default())
         };
-        assert_eq!(declared(&family), gam_problem::Derivative::Analytic);
+        assert_eq!(absence(&family), None);
         // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
         family.jeffreys_armed = true;
-        assert_eq!(declared(&family), gam_problem::Derivative::Unavailable);
+        assert!(absence(&family).is_some());
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the
@@ -3092,6 +3131,51 @@ mod joint_latent_law_tests {
             close("dH", &first(&per_score_states(&marginal, &beta)), &along(&u, &hessian), 1e-5);
             close("d2H", &exact, &along(&v, &first), 1e-5);
             close("d2H swapped", &exact, &second([&v, &u]), 1e-10);
+        }
+    }
+
+    /// The outer Hessian's second-order traces, all pairs off one contraction per row, are those
+    /// of the matrices formed for one pair at a time.
+    #[test]
+    fn per_score_second_correction_traces_match_the_formed_matrices() {
+        use crate::custom_family::CustomFamily;
+        for (k, anchored) in [(2, false), (2, true), (5, true)] {
+            let (family, beta, marginal) = per_score_family(k, 30, anchored);
+            let states = per_score_states(&marginal, &beta);
+            let columns = |count: usize, step: usize| {
+                Array2::from_shape_fn((beta.len(), count), |(r, c)| {
+                    0.08 * ((r * step + 3 * c + 1) % 7) as f64 - 0.2
+                })
+            };
+            let pairs = [(0, 0), (0, 1), (1, 1)];
+            let factor = columns(beta.len(), 3);
+            let (modes, directions) = (columns(pairs.len(), 2), columns(2, 5));
+            let spec = gam_problem::test_support::spec_from_dense("rows", Array2::ones((30, 1)));
+            let workspace = family
+                .exact_newton_joint_hessian_workspace(&states, &[spec.clone(), spec.clone(), spec])
+                .expect("per-score workspace")
+                .expect("a per-score frame has a workspace");
+            let traces = workspace
+                .projected_second_correction_traces(&factor, &modes, &directions, &pairs)
+                .expect("per-score traces")
+                .expect("a per-score workspace has the traces");
+            for (i, &(a, b)) in pairs.iter().enumerate() {
+                let [mode, first, second] =
+                    [modes.column(i), directions.column(a), directions.column(b)]
+                        .map(|column| column.to_owned());
+                let drift = workspace.directional_derivative(&mode).expect("dH").expect("dH")
+                    + workspace
+                        .second_directional_derivative(&first, &second)
+                        .expect("d2H")
+                        .expect("d2H");
+                let formed = factor.t().dot(&drift.dot(&factor)).diag().sum();
+                assert!(formed.abs() > 1e-6, "fixture invariant: trace {i} is all but zero");
+                assert!(
+                    (traces[i] - formed).abs() <= 1e-10 * (1.0 + formed.abs()),
+                    "K={k} anchored={anchored} trace {i}: {} against {formed}",
+                    traces[i]
+                );
+            }
         }
     }
 

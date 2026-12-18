@@ -4,7 +4,7 @@
 
 use super::*;
 
-use gam_math::jet_scalar::{JetScalar, RuntimeJetScalar, RuntimeValue};
+use gam_math::jet_scalar::{JetScalar, Order2};
 use gam_row_macros::row_program;
 
 // ── Closed-form row kernel ─────────────────────────────────────────────
@@ -17,7 +17,7 @@ use gam_row_macros::row_program;
 // c = √(1 + (s_f g)²), s_f = 1/√(1+σ²).
 //
 // The K=1 value/gradient/Hessian is lowered symbolically from the same
-// `row_program!` SSA graph as `rigid_row_nll` and CUDA. It remains stack-only
+// `row_program!` SSA graph as `rigid_row_nll`. It remains stack-only
 // without constructing a forward jet or duplicating the mathematical program.
 
 /// The OBSERVED slope `b = s_f·g`: the coefficient the latent score enters the
@@ -462,16 +462,14 @@ pub fn survival_marginal_slope_vector_neglog(
     }
     let linear = probit_scale * linear_dot;
     let variance = validated_vector_variance(workspace.quadratic_value(row, slopes), probit_scale)?;
-    let features = static_slope_feature_frame(q0, q1, qd1, linear, variance, 0.0)
-        .map(|value| RuntimeValue::constant(value, RIGID_FEATURE_DIMENSION, &()));
-    Ok(rigid_feature_runtime_nll::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry, _>(
-        &features, &inputs, RIGID_FEATURE_DIMENSION, &(),
-    )?.value())
+    let features = static_slope_feature_frame(q0, q1, qd1, linear, variance, 0.0);
+    rigid_feature_value::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(&features, &inputs)
 }
 
 #[cfg(test)]
 mod vector_hand_oracle_tests {
     use super::*;
+    use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
     /// Derivatives of neglog(x) = -log(x): [-1/x, 1/x², -2/x³, 6/x⁴].
     #[inline]
@@ -853,10 +851,9 @@ pub(crate) fn static_slope_feature_frame<T: Clone>(
 // consumer is emitted from this parsed SSA in the nine semantic features
 // `(q0, q1, qd1, L0, L1, dL1, V0, V1, dV1)`: generic jets carry any
 // compile-time derivative width, runtime jets carry the vector oracle's
-// dynamic width, direct order two feeds the universal feature pullback, the
-// sliced witness surface owns admission, and CUDA feeds the mechanical
-// device pullback. No family likelihood expression exists outside this
-// declaration.
+// dynamic width, direct order two feeds the universal feature pullback, and
+// the sliced witness surface owns admission. No family likelihood expression
+// exists outside this declaration.
 //
 // # Why the slope index carries three time channels (gam#2765, gam#2767)
 //
@@ -891,13 +888,13 @@ row_program! {
         q0, q1, qd1, linear0, linear1, dlinear1, variance0, variance1, dvariance1;
         wi, wi_entry, di, probit_scale, follow_up_varying
     )
-    emit [generic, runtime, order2, third, fourth, witnesses, cuda];
+    emit [generic, order2, third, fourth, witnesses];
     leaves {
-        sqrt => unary_derivatives_sqrt => d_sqrt,
-        inverse_sqrt => unary_derivatives_inverse_sqrt => d_inverse_sqrt,
-        neglog_phi => unary_derivatives_neglog_phi => neglog_phi_stack,
-        log_normal_pdf => unary_derivatives_log_normal_pdf => d_lognormpdf,
-        log => unary_derivatives_log => d_log,
+        sqrt => unary_derivatives_sqrt,
+        inverse_sqrt => unary_derivatives_inverse_sqrt,
+        neglog_phi => unary_derivatives_neglog_phi,
+        log_normal_pdf => unary_derivatives_log_normal_pdf,
+        log => unary_derivatives_log,
     }
     witnesses [neg_eta0, neg_eta1, adjusted_derivative];
     {
@@ -1093,7 +1090,7 @@ pub(crate) fn rigid_feature_frame_fourth_contracted(
 /// The three scalar witnesses of the sole rigid row program: the two signed
 /// probit margins and `η′₁`, the follow-up derivative of the exit index.
 ///
-/// Not gated on the GPU host any more (gam#2765): the follow-up-varying frame's
+/// The follow-up-varying frame's (gam#2765)
 /// likelihood domain is `η′₁ > 0`, and the joint fraction-to-boundary rule that
 /// keeps every trial coefficient inside it needs the SAME witness the row
 /// program admits on — reading it from anywhere else would be a second copy of
@@ -1148,43 +1145,30 @@ fn validated_vector_variance(raw_variance: f64, probit_scale: f64) -> Result<f64
     Ok(raw_variance)
 }
 
+/// The row's negative log-likelihood at its features: the program in a jet over no primary, which
+/// carries the value alone.
 #[inline(always)]
-fn rigid_feature_runtime_nll<'arena, const P: usize, G: SlopeRowGeometry<P>, S>(
-    features: &[S; RIGID_FEATURE_DIMENSION],
+fn rigid_feature_value<const P: usize, G: SlopeRowGeometry<P>>(
+    features: &[f64; RIGID_FEATURE_DIMENSION],
     inputs: &RigidRowInputs,
-    dimension: usize,
-    workspace: &'arena S::Workspace,
-) -> Result<S, String>
-where
-    S: RuntimeJetScalar<'arena>,
-{
+) -> Result<f64, String> {
     validate_vector_probit_scale(inputs)?;
-    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) = rigid_feature_program_runtime(
-        &features[0],
-        &features[1],
-        &features[2],
-        &features[3],
-        &features[4],
-        &features[5],
-        &features[6],
-        &features[7],
-        &features[8],
+    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) = rigid_feature_frame_program::<0, Order2<0>>(
+        &features.map(Order2::<0>::constant),
         inputs.wi,
         inputs.wi_entry,
         inputs.di,
         inputs.probit_scale,
         follow_up_varying_flag::<P, G>(),
-        dimension,
-        workspace,
     );
     validate_rigid_row_admission::<P, G>(
-        features[FEATURE_QD1].value(),
+        features[FEATURE_QD1],
         inputs,
         neg_eta0,
         neg_eta1,
         adjusted_derivative,
     )?;
-    Ok(nll)
+    Ok(nll.v)
 }
 
 /// Evaluate the canonical row expression without constructing the feature
@@ -1196,11 +1180,7 @@ pub(crate) fn rigid_row_value<const P: usize, G: SlopeRowGeometry<P>>(
     primaries: &[f64; P],
     inputs: &RigidRowInputs,
 ) -> Result<f64, String> {
-    let features = G::feature_frame(primaries, inputs)
-        .map(|value| RuntimeValue::constant(value, RIGID_FEATURE_DIMENSION, &()));
-    Ok(rigid_feature_runtime_nll::<P, G, _>(
-        &features, inputs, RIGID_FEATURE_DIMENSION, &(),
-    )?.value())
+    rigid_feature_value::<P, G>(&G::feature_frame(primaries, inputs), inputs)
 }
 
 #[inline]
@@ -1812,34 +1792,6 @@ pub(crate) fn row_primary_closed_form_vector_into(
     Ok(value)
 }
 
-/// Standardise every latent-score column under `policy` and return the map
-/// applied to each column, in column order. A vector score carries one unit
-/// map per coordinate (gam#4331): dropping the maps of columns `1..` would
-/// leave their standardised axes unrecoverable at save and predict time.
-pub(crate) fn standardize_latent_z_matrix_with_policy(
-    z: &Array2<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-    policy: &LatentZPolicy,
-) -> Result<(Array2<f64>, Vec<LatentZNormalization>), String> {
-    if z.ncols() == 0 {
-        return Err(SurvivalMarginalSlopeError::InvalidInput {
-            reason: format!("{context} requires at least one z column"),
-        }
-        .into());
-    }
-    let mut out = Array2::<f64>::zeros(z.raw_dim());
-    let mut normalizations = Vec::with_capacity(z.ncols());
-    for col in 0..z.ncols() {
-        let input = z.column(col).to_owned();
-        let (standardized, normalization) =
-            standardize_latent_z_with_policy(&input, weights, context, policy)?;
-        normalizations.push(normalization);
-        out.column_mut(col).assign(&standardized);
-    }
-    Ok((out, normalizations))
-}
-
 /// Derivatives of c(g) = √(1 + (s_f g)^2) up to 4th order in the raw slope g.
 #[inline]
 pub(crate) fn c_derivatives(g: f64, probit_scale: f64) -> (f64, f64, f64, f64, f64) {
@@ -1901,6 +1853,7 @@ pub(crate) fn row_primary_closed_form(
 #[cfg(test)]
 mod test_support {
     use super::*;
+    use crate::probability::signed_probit_logcdf_and_mills_ratio;
 
     /// Historical hand-expanded K=1 V/G/H schedule, retained only as an
     /// independent strongest-hand test and performance witness for the generated
@@ -2234,6 +2187,9 @@ mod tests {
     /// #932 release sweep for the feature pullback against every canonical
     /// correctness oracle. Production and strongest-hand both reuse derivative
     /// output and covariance scratch so timing includes row arithmetic only.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C: 1.4 to 1.5 times as fast as by hand with one
+    /// score, 2.0 to 3.0 times with eight, and no width loses.
     #[test]
     fn release_measure_packed_widths_k1_to_k14_vs_strongest_hand_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -2386,6 +2342,9 @@ mod tests {
     /// The packed-widths gate above times the VECTOR workspace path only, so
     /// this is the dedicated scalar cell: one per event branch, release
     /// profile only (`SpeedGate::open` documents why).
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, µs per 64 rows, shipped / by hand:
+    /// censored 3.8 / 6.5, event 2.7 / 5.1.
     #[test]
     fn release_measure_rigid_scalar_order2_vs_strongest_hand_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};

@@ -3,7 +3,7 @@
 //! evaluation of them. A family supplies its rows; [`joint_hessian_hooks`] writes
 //! the rest of the exact-Newton interface.
 
-use super::channel_rows::Channels;
+use super::channel_rows::{Channels, RowLoss};
 use super::*;
 use gam_problem::HyperOperator;
 use std::sync::OnceLock;
@@ -15,7 +15,7 @@ pub(crate) struct LikelihoodRows<R> {
     pub(crate) basis: Vec<Arc<Array2<f64>>>,
 }
 
-impl<R: Sync> LikelihoodRows<R> {
+impl<R: Send + Sync> LikelihoodRows<R> {
     /// The channels of these rows: each of `blocks` reads its own coefficients,
     /// the wiggle's bases read the block after them.
     pub(crate) fn channels(&self, blocks: &[SharedDesign]) -> Result<Channels, String> {
@@ -48,55 +48,115 @@ impl<R: Sync> LikelihoodRows<R> {
         Channels::reading(predictors.chain(wiggle))
     }
 
-    /// The gradient of the loss.
-    pub(crate) fn gradient<const K: usize>(
-        &self,
+    /// The loss of these rows in the coefficients that they read through `blocks`.
+    pub(crate) fn derivatives<const K: usize>(
+        self,
         blocks: &[SharedDesign],
-    ) -> Result<Array1<f64>, String>
+    ) -> Result<Box<dyn PointDerivatives>, String>
     where
-        R: ChannelRow<K>,
+        R: ChannelRow<K> + 'static,
     {
-        self.channels(blocks)?.gradient::<K, R>(&self.rows)
-    }
-
-    /// The Hessian of the loss.
-    pub(crate) fn hessian<const K: usize>(
-        &self,
-        blocks: &[SharedDesign],
-    ) -> Result<Array2<f64>, String>
-    where
-        R: ChannelRow<K>,
-    {
-        Ok(self.channels(blocks)?.hessian::<K, R>(&self.rows)?.to_dense())
-    }
-
-    /// The derivative of the Hessian along `u`.
-    pub(crate) fn hessian_along<const K: usize>(
-        &self,
-        blocks: &[SharedDesign],
-        u: &Array1<f64>,
-    ) -> Result<Array2<f64>, String>
-    where
-        R: ChannelRow<K>,
-    {
-        let along = std::slice::from_ref(u);
         let channels = self.channels(blocks)?;
-        Ok(channels.hessians_along::<K, R>(along, &self.rows)?.remove(0).to_dense())
+        Ok(Box::new(PointRows::<K, R> { channels, rows: self.rows }))
+    }
+}
+
+/// A loss at one set of block states, in the coefficients: its gradient `s`, its Hessian `H` and
+/// the derivatives of `H` that the outer search and the Jeffreys term read. The rows of an
+/// expected information have no loss, and report the gradient zero.
+pub(crate) trait PointDerivatives: Send + Sync {
+    /// `s`.
+    fn gradient(&self) -> Result<Array1<f64>, String>;
+
+    /// `H`.
+    fn hessian(&self) -> Result<Array2<f64>, String>;
+
+    /// `D_u H`.
+    fn hessian_along(&self, u: &Array1<f64>) -> Result<Array2<f64>, String>;
+
+    /// `D_v D_u H`.
+    fn hessian_along_both(&self, u: &Array1<f64>, v: &Array1<f64>)
+    -> Result<Array2<f64>, String>;
+
+    /// The second derivative of `tr(W H)` for a fixed `W`.
+    fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String>;
+
+    /// `vec(Uᵀ D_a M U)`, one row for each coefficient `a`, with `M` the derivative of `H` along
+    /// the directions of `fixed`.
+    fn along_each_within(
+        &self,
+        fixed: &[&Array1<f64>],
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String>;
+
+    /// `D_a M` for every coefficient `a`, with that `M`.
+    fn along_each(&self, fixed: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String>;
+
+    /// `⟨D_a D_u H, W_b⟩` for every coefficient `a` and each `W_b` of `weights`, one matrix for
+    /// every `u` of `directions`.
+    fn along_each_against(
+        &self,
+        directions: &[Array1<f64>],
+        weights: &[Array2<f64>],
+    ) -> Result<Vec<Array2<f64>>, String>;
+}
+
+/// The rows of a loss and the channels that they read the coefficients through.
+pub(crate) struct PointRows<const K: usize, R: RowLoss<K>> {
+    pub(crate) channels: Channels,
+    pub(crate) rows: Vec<R>,
+}
+
+impl<const K: usize, R: RowLoss<K> + Send + Sync> PointDerivatives for PointRows<K, R> {
+    fn gradient(&self) -> Result<Array1<f64>, String> {
+        self.channels.gradient::<K, R>(&self.rows)
     }
 
-    /// The second derivative of the Hessian along `u` and `v`.
-    pub(crate) fn hessian_along_both<const K: usize>(
+    fn hessian(&self) -> Result<Array2<f64>, String> {
+        Ok(self.channels.hessian::<K, R>(&self.rows)?.to_dense())
+    }
+
+    fn hessian_along(&self, u: &Array1<f64>) -> Result<Array2<f64>, String> {
+        let along = std::slice::from_ref(u);
+        Ok(self.channels.hessians_along::<K, R>(along, &self.rows)?.remove(0).to_dense())
+    }
+
+    fn hessian_along_both(
         &self,
-        blocks: &[SharedDesign],
         u: &Array1<f64>,
         v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String>
-    where
-        R: ChannelRow<K>,
-    {
+    ) -> Result<Array2<f64>, String> {
         let along = [(u.clone(), v.clone())];
-        let channels = self.channels(blocks)?;
-        Ok(channels.hessians_along_both::<K, R>(&along, &self.rows)?.remove(0).to_dense())
+        Ok(self.channels.hessians_along_both::<K, R>(&along, &self.rows)?.remove(0).to_dense())
+    }
+
+    fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String> {
+        Ok(self.channels.trace_curvature::<K, R>(weight, &self.rows)?.to_dense())
+    }
+
+    fn along_each_within(
+        &self,
+        fixed: &[&Array1<f64>],
+        basis: ArrayView2<'_, f64>,
+    ) -> Result<Array2<f64>, String> {
+        self.channels.along_each_within::<K, R>(fixed, basis, &self.rows)
+    }
+
+    fn along_each(&self, fixed: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String> {
+        let p = self.channels.coefficient_count();
+        let axes = self.along_each_within(fixed, Array2::eye(p).view())?;
+        let axis = |row: ArrayView1<'_, f64>| {
+            row.to_owned().into_shape_with_order((p, p)).expect("p² entries to a row")
+        };
+        Ok(axes.outer_iter().map(axis).collect())
+    }
+
+    fn along_each_against(
+        &self,
+        directions: &[Array1<f64>],
+        weights: &[Array2<f64>],
+    ) -> Result<Vec<Array2<f64>>, String> {
+        self.channels.along_each_against::<K, R>(directions, weights, &self.rows)
     }
 }
 
@@ -135,13 +195,12 @@ pub(crate) trait ChannelRowFamily<const K: usize>:
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        policy: &gam_runtime::resource::ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
         assert_eq!(block_states.len(), specs.len(), "one state per block");
         let predictors = specs[..Self::PREDICTORS].iter().enumerate();
         predictors
             .map(|(block, spec)| {
-                let design = spec.design.try_to_dense_arc_with_policy(&spec.name, policy)?;
+                let design = spec.design.try_to_dense_arc(&spec.name)?;
                 Ok(ChannelDesign {
                     design: SharedDesign::new(design),
                     block,
@@ -160,6 +219,18 @@ pub(crate) trait ChannelRowFamily<const K: usize>:
         block_states: &[ParameterBlockState],
         directions: usize,
     ) -> Result<LikelihoodRows<Self::Row>, String>;
+
+    /// The information of the family's Jeffreys term, for derivatives along up to `directions`
+    /// coefficient directions: the observed Hessian, where a family has no other.
+    fn jeffreys_information(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        directions: usize,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        let designs = predictor_designs::<K, Self>(self, specs)?;
+        self.likelihood_rows(block_states, directions)?.derivatives(&designs)
+    }
 }
 
 /// The designs of the predictor blocks as the solve has them. The solve sizes its
@@ -191,7 +262,7 @@ pub(crate) fn joint_gradient<const K: usize, F: ChannelRowFamily<K>>(
     specs: &[ParameterBlockSpec],
 ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
     let designs = predictor_designs(family, specs)?;
-    let loss_gradient = family.likelihood_rows(block_states, 0)?.gradient(&designs)?;
+    let loss_gradient = family.likelihood_rows(block_states, 0)?.derivatives(&designs)?.gradient()?;
     Ok(Some(ExactNewtonJointGradientEvaluation {
         log_likelihood: family.log_likelihood_only(block_states)?,
         gradient: -loss_gradient,
@@ -279,7 +350,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         let (channels, rows) = &self.value;
         Ok(Some(gam_linalg::roundoff::GradientAccumulation {
             accumulation_depth: rows.len(),
-            absolute_sums: channels.score_term_sums::<K, F::Row>(rows),
+            absolute_sums: channels.score_term_sums::<K, F::Row>(rows)?,
         }))
     }
 
@@ -378,7 +449,7 @@ macro_rules! joint_hessian_hooks {
             specs: &[ParameterBlockSpec],
         ) -> Result<Option<Array2<f64>>, String> {
             let designs = likelihood_rows::predictor_designs(self, specs)?;
-            self.likelihood_rows(block_states, 0)?.hessian(&designs).map(Some)
+            self.likelihood_rows(block_states, 0)?.derivatives(&designs)?.hessian().map(Some)
         }
 
         fn exact_newton_joint_hessian_directional_derivative_with_specs(
@@ -388,7 +459,7 @@ macro_rules! joint_hessian_hooks {
             u: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
             let designs = likelihood_rows::predictor_designs(self, specs)?;
-            self.likelihood_rows(block_states, 1)?.hessian_along(&designs, u).map(Some)
+            self.likelihood_rows(block_states, 1)?.derivatives(&designs)?.hessian_along(u).map(Some)
         }
 
         fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
@@ -399,7 +470,8 @@ macro_rules! joint_hessian_hooks {
             v: &Array1<f64>,
         ) -> Result<Option<Array2<f64>>, String> {
             let designs = likelihood_rows::predictor_designs(self, specs)?;
-            self.likelihood_rows(block_states, 2)?.hessian_along_both(&designs, u, v).map(Some)
+            let loss = self.likelihood_rows(block_states, 2)?.derivatives(&designs)?;
+            loss.hessian_along_both(u, v).map(Some)
         }
 
         fn exact_newton_joint_hessian_workspace(
@@ -421,7 +493,7 @@ macro_rules! joint_hessian_hooks {
                 return Ok(None);
             };
             let designs = [SharedDesign::new(location), SharedDesign::new(log_scale)];
-            self.likelihood_rows(block_states, 0)?.hessian(&designs).map(Some)
+            self.likelihood_rows(block_states, 0)?.derivatives(&designs)?.hessian().map(Some)
         }
 
         fn exact_newton_joint_hessian_directional_derivative(
@@ -433,7 +505,7 @@ macro_rules! joint_hessian_hooks {
                 return Ok(None);
             };
             let designs = [SharedDesign::new(location), SharedDesign::new(log_scale)];
-            self.likelihood_rows(block_states, 1)?.hessian_along(&designs, u).map(Some)
+            self.likelihood_rows(block_states, 1)?.derivatives(&designs)?.hessian_along(u).map(Some)
         }
 
         fn exact_newton_joint_hessiansecond_directional_derivative(
@@ -446,8 +518,132 @@ macro_rules! joint_hessian_hooks {
                 return Ok(None);
             };
             let designs = [SharedDesign::new(location), SharedDesign::new(log_scale)];
-            self.likelihood_rows(block_states, 2)?.hessian_along_both(&designs, u, v).map(Some)
+            let loss = self.likelihood_rows(block_states, 2)?.derivatives(&designs)?;
+            loss.hessian_along_both(u, v).map(Some)
         }
     };
 }
 pub(crate) use joint_hessian_hooks;
+
+/// The hooks of a family's `jeffreys_information`: the matrix, its derivatives along one and
+/// two directions, and those along every coefficient, each from one walk over the rows.
+/// [`jeffreys_information_forms`] implements the traits that two of them hand out.
+macro_rules! jeffreys_information_hooks {
+    () => {
+        fn joint_jeffreys_information_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+        ) -> Result<Option<Array2<f64>>, String> {
+            self.jeffreys_information(block_states, specs, 0)?.hessian().map(Some)
+        }
+
+        fn joint_jeffreys_information_directional_derivative_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            u: &Array1<f64>,
+        ) -> Result<Option<Array2<f64>>, String> {
+            self.jeffreys_information(block_states, specs, 1)?.hessian_along(u).map(Some)
+        }
+
+        fn joint_jeffreys_information_second_directional_derivative_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            u: &Array1<f64>,
+            v: &Array1<f64>,
+        ) -> Result<Option<Array2<f64>>, String> {
+            self.jeffreys_information(block_states, specs, 2)?.hessian_along_both(u, v).map(Some)
+        }
+
+        fn joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
+            &self,
+            block_states: &[ParameterBlockState],
+            specs: &[ParameterBlockSpec],
+            directions: &[Array1<f64>],
+            basis: ndarray::ArrayView2<'_, f64>,
+            consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
+        ) -> Result<bool, String> {
+            let information = self.jeffreys_information(block_states, specs, 2)?;
+            for (index, u) in directions.iter().enumerate() {
+                consume(index, information.along_each_within(&[u], basis)?)?;
+            }
+            Ok(true)
+        }
+
+        fn jeffreys_rotated_first_derivative(
+            &self,
+        ) -> Option<&dyn crate::custom_family::JeffreysRotatedFirstDerivative> {
+            Some(self)
+        }
+
+        fn jeffreys_axis_contractions(
+            &self,
+        ) -> Option<&dyn crate::custom_family::JeffreysAxisContractions> {
+            Some(self)
+        }
+    };
+}
+pub(crate) use jeffreys_information_hooks;
+
+/// The traits behind [`jeffreys_information_hooks`] and, with `third`, the third derivative of
+/// the information, which a family has whose rows go to three directions.
+macro_rules! jeffreys_information_forms {
+    ($family:ty) => {
+        impl crate::custom_family::JeffreysRotatedFirstDerivative for $family {
+            fn first_directional_rotated_all_axes(
+                &self,
+                block_states: &[ParameterBlockState],
+                specs: &[ParameterBlockSpec],
+                basis: ndarray::ArrayView2<'_, f64>,
+            ) -> Result<Array2<f64>, String> {
+                self.jeffreys_information(block_states, specs, 1)?.along_each_within(&[], basis)
+            }
+        }
+
+        impl crate::custom_family::JeffreysAxisContractions for $family {
+            fn second_directional_axis_contractions_each(
+                &self,
+                block_states: &[ParameterBlockState],
+                specs: &[ParameterBlockSpec],
+                directions: &[Array1<f64>],
+                kernels: &dyn Fn() -> Vec<Array2<f64>>,
+                consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
+            ) -> Result<(), String> {
+                let information = self.jeffreys_information(block_states, specs, 2)?;
+                let contractions = information.along_each_against(directions, &kernels())?;
+                let mut contractions = contractions.into_iter().enumerate();
+                contractions.try_for_each(|(index, contraction)| consume(index, contraction))
+            }
+        }
+    };
+    ($family:ty, third) => {
+        jeffreys_information_forms!($family);
+
+        impl crate::custom_family::JeffreysThirdInformationDerivative for $family {
+            fn third_directional_all_axes(
+                &self,
+                block_states: &[ParameterBlockState],
+                specs: &[ParameterBlockSpec],
+                u: &Array1<f64>,
+                v: &Array1<f64>,
+            ) -> Result<Option<Vec<Array2<f64>>>, String> {
+                self.jeffreys_information(block_states, specs, 3)?.along_each(&[u, v]).map(Some)
+            }
+
+            fn third_directional_rotated_all_axes(
+                &self,
+                block_states: &[ParameterBlockState],
+                specs: &[ParameterBlockSpec],
+                u: &Array1<f64>,
+                v: &Array1<f64>,
+                basis: ndarray::ArrayView2<'_, f64>,
+            ) -> Result<Option<Array2<f64>>, String> {
+                let information = self.jeffreys_information(block_states, specs, 3)?;
+                information.along_each_within(&[u, v], basis).map(Some)
+            }
+        }
+    };
+}
+pub(crate) use jeffreys_information_forms;

@@ -25,6 +25,7 @@ use crate::custom_family::{
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 use crate::fit_orchestration::FitFailure;
+use crate::gamlss::likelihood_rows::PointDerivatives;
 use crate::model_types::UnifiedFitResult;
 use crate::probability::{
     exact_binary64_sum_sign, log1mexp_positive, positive_log_sum_exp, signed_log_sum_exp,
@@ -46,10 +47,7 @@ use crate::survival::lognormal_kernel::{
     KERNEL_MAX_RUNG, KernelStore, LogLognormalKernelBundle, RowKernels,
 };
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, LinearOperator, SymmetricMatrix};
-use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
-// `value`/`compose_unary`/… now live on the shared `JetField` base (JetScalar: JetField);
-// the concrete `row_jet.base.value()` reads below need it in scope.
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::{JetField, JetScalar, Order2};
 use gam_solve::inference::alo::AloRowGeometry;
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec, build_term_collection_design};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, s};
@@ -177,97 +175,6 @@ impl<'a> ValidatedLikelihoodWeights<'a> {
     }
 }
 
-/// Multiply one already-finite row quantity by a validated positive weight.
-/// Overflow and non-zero underflow are explicit errors rather than silently
-/// changing the row's contribution. Exact zero row quantities remain zero.
-fn checked_weighted_row_value(
-    weight: f64,
-    value: f64,
-    row: usize,
-    quantity: &str,
-) -> Result<f64, String> {
-    assert!(weight.is_finite() && weight > 0.0);
-    if !value.is_finite() {
-        return Err(format!(
-            "latent likelihood row {} has non-finite unweighted {quantity}: {value:?}",
-            row + 1
-        ));
-    }
-    let weighted = weight * value;
-    if !weighted.is_finite() {
-        return Err(format!(
-            "latent likelihood row {} weighted {quantity} is not representable: {weight:?} * {value:?}",
-            row + 1
-        ));
-    }
-    if value != 0.0 && weighted == 0.0 {
-        return Err(format!(
-            "latent likelihood row {} weighted {quantity} underflowed and is not representable: {weight:?} * {value:?}",
-            row + 1
-        ));
-    }
-    Ok(weighted)
-}
-
-fn checked_weighted_row_matrix(
-    weight: f64,
-    values: &Array2<f64>,
-    row: usize,
-    quantity: &str,
-) -> Result<Array2<f64>, String> {
-    let mut weighted = Array2::<f64>::zeros(values.dim());
-    for ((left, right), &value) in values.indexed_iter() {
-        if !value.is_finite() {
-            return Err(format!(
-                "latent likelihood row {} has non-finite unweighted {quantity}[{left},{right}]: {value:?}",
-                row + 1
-            ));
-        }
-        let product = weight * value;
-        if !product.is_finite() || (value != 0.0 && product == 0.0) {
-            return Err(format!(
-                "latent likelihood row {} weighted {quantity}[{left},{right}] is not representable: {weight:?} * {value:?}",
-                row + 1
-            ));
-        }
-        weighted[[left, right]] = product;
-    }
-    Ok(weighted)
-}
-
-fn require_finite_likelihood_scalar(value: f64, quantity: &str) -> Result<f64, String> {
-    if value.is_finite() {
-        Ok(value)
-    } else {
-        Err(format!(
-            "latent likelihood accumulated {quantity} is not representable: {value:?}"
-        ))
-    }
-}
-
-fn require_finite_likelihood_vector(values: &Array1<f64>, quantity: &str) -> Result<(), String> {
-    if let Some((index, &value)) = values
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(format!(
-            "latent likelihood accumulated {quantity}[{index}] is not representable: {value:?}"
-        ));
-    }
-    Ok(())
-}
-
-fn require_finite_likelihood_matrix(values: &Array2<f64>, quantity: &str) -> Result<(), String> {
-    if let Some(((row, col), &value)) = values.indexed_iter().find(|(_, value)| !value.is_finite())
-    {
-        return Err(format!(
-            "latent likelihood accumulated {quantity}[{row},{col}] is not representable: {value:?}"
-        ));
-    }
-    Ok(())
-}
-
 #[derive(Clone)]
 pub struct LatentSurvivalTermSpec {
     pub age_entry: Array1<f64>,
@@ -341,14 +248,13 @@ pub struct LatentBinaryTermFitResult {
 
 #[derive(Clone)]
 struct PreparedLatentTimeBlock {
-    design_entry: Array2<f64>,
-    design_exit: Array2<f64>,
-    design_derivative_exit: Array2<f64>,
-    /// Dense time-basis design at the interval upper bound `R`. Falls back to a
-    /// clone of `design_exit` when the spec supplies no interval design, so the
-    /// `q_right` channel is always well-defined (and unused for non-interval
-    /// rows).
-    design_right: Array2<f64>,
+    design_entry: Arc<Array2<f64>>,
+    design_exit: Arc<Array2<f64>>,
+    design_derivative_exit: Arc<Array2<f64>>,
+    /// Dense time-basis design at the interval upper bound `R`. It is `design_exit`
+    /// itself when the spec supplies no interval design, so the `q_right` channel is
+    /// always well-defined (and unused for non-interval rows).
+    design_right: Arc<Array2<f64>>,
     /// [`guarded_by_time`] of the time designs.
     guard_design: DesignMatrix,
     derivative_guard_rows: Option<TimeDerivativeGuardRows>,
@@ -368,15 +274,15 @@ pub struct LatentSurvivalFamily {
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
     pub unloaded_hazard_exit: Array1<f64>,
-    pub x_time_entry: Array2<f64>,
-    pub x_time_exit: Array2<f64>,
-    pub x_time_derivative_exit: Array2<f64>,
+    pub x_time_entry: Arc<Array2<f64>>,
+    pub x_time_exit: Arc<Array2<f64>>,
+    pub x_time_derivative_exit: Arc<Array2<f64>>,
     /// Time-basis design evaluated at the interval upper bound `R` (so
     /// `q_right = x_time_right · β_time + time_offset_right`). For non-interval
     /// rows this row equals `x_time_exit`'s row (`q_right` is then unused by the
     /// likelihood), so the matrix always has `n` rows and the same column count
     /// as the other time designs.
-    pub x_time_right: Array2<f64>,
+    pub x_time_right: Arc<Array2<f64>>,
     /// Time-block offset at the interval upper bound `R` (length `n`).
     pub time_offset_right: Array1<f64>,
     /// Unloaded (background) cumulative mass at the interval upper bound `R`
@@ -407,8 +313,8 @@ pub(crate) struct LatentBinaryFamily {
     pub entry_at_origin: Array1<bool>,
     pub unloaded_mass_entry: Array1<f64>,
     pub unloaded_mass_exit: Array1<f64>,
-    pub x_time_entry: Array2<f64>,
-    pub x_time_exit: Array2<f64>,
+    pub x_time_entry: Arc<Array2<f64>>,
+    pub x_time_exit: Arc<Array2<f64>>,
     pub x_mean: DesignMatrix,
     pub time_derivative_guard_rows: Option<TimeDerivativeGuardRows>,
     pub(crate) kernels: Arc<KernelStore>,
@@ -1061,15 +967,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
     let exact_mode_branch = std::cell::RefCell::new(
         crate::exact_mode_branch::ExactCoefficientModeBranch::new(walk_signals.clone()),
     );
-    let outer_policy = seed_family.outer_derivative_policy(seed_blocks, options);
-    // The chart axes are family-owned hyper axes whose exact fixed-β first- and
-    // second-order terms and coefficient drift `D_β H_θ[u]` the latent families
-    // serve through their per-index ψ hooks, so the exact outer Hessian is
-    // available; the realized outer-derivative policy decides whether it is used.
-    // A first-order-only route certifies only against the caller's raw tolerance,
-    // with no Newton-decrement standard, and stalled short of it on the #2714
-    // loaded/unloaded fixture (#3321).
-    let analytic_outer_hessian_available = true;
     let kappa_options = gam_terms::smooth::SpatialLengthScaleOptimizationOptions {
         enabled: false,
         ..Default::default()
@@ -1080,10 +977,11 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
         &[Vec::new()],
         &kappa_options,
         &setup,
+        // Each family gives its exact terms up to the second order in the chart's axes. A search
+        // on the gradient alone stopped short of its tolerance on a loaded against an unloaded
+        // fit (#3321, #2714).
         true,
-        analytic_outer_hessian_available,
         Some(walk_signals),
-        outer_policy,
         // The final fit: the solver's error is carried whole (#2937). The family
         // and blocks are realized at a theta the driver produced on the chart
         // built above, so failing to realize them is an engine defect.
@@ -1095,7 +993,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                     fit_custom_family_arming_on_evidence(&family, &blocks, options)?
                 }
                 SpatialFitProvenance::Certified { outer, mode } => {
-                    let exact_options = crate::outer_subsample::exact_outer_options(options);
                     // The terminal evaluation published its mode by the gam#3173 rule, so the
                     // finalizer is the one that reads that rule: it requires an outer curvature
                     // certificate admitting a local minimum, not merely a stationary point. A
@@ -1103,7 +1000,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                     crate::custom_family::fit_custom_family_fixed_log_lambdas_from_mode_selection(
                         &family,
                         &blocks,
-                        &exact_options,
+                        options,
                         mode,
                         theta,
                         outer,
@@ -1124,7 +1021,6 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
             // The requested order is served as asked: the chart axes carry the exact
             // outer Hessian (see above), so a Hessian request is never demoted to a
             // gradient (#3321).
-            let eval_options = crate::outer_subsample::exact_outer_options(options);
             let (first_iterate, candidates) =
                 exact_mode_branch
                     .borrow_mut()
@@ -1144,7 +1040,7 @@ fn fit_latent_baseline_axes<F: LatentBaselineChartFamily + crate::custom_family:
                 crate::custom_family::evaluate_custom_family_joint_hyper_best_mode_shared(
                     &family,
                     &blocks,
-                    &eval_options,
+                    options,
                     &rho,
                     hyper_layout,
                     &candidates,
@@ -1435,13 +1331,16 @@ fn prepare_latent_time_block(
 ) -> Result<PreparedLatentTimeBlock, LatentSurvivalError> {
     let design_entry = input
         .design_entry
-        .try_to_dense_by_chunks("latent survival entry time design")?;
+        .try_to_dense_by_chunks("latent survival entry time design")
+        .map(Arc::new)?;
     let design_exit = input
         .design_exit
-        .try_to_dense_by_chunks("latent survival exit time design")?;
+        .try_to_dense_by_chunks("latent survival exit time design")
+        .map(Arc::new)?;
     let design_derivative_exit = input
         .design_derivative_exit
-        .try_to_dense_by_chunks("latent survival derivative time design")?;
+        .try_to_dense_by_chunks("latent survival derivative time design")
+        .map(Arc::new)?;
     // The interval upper-bound design shares the time-block coefficients with
     // the exit design; when the data has no interval rows we reuse the exit
     // design so `q_right` stays well-defined (its likelihood contribution is
@@ -1461,7 +1360,7 @@ fn prepare_latent_time_block(
                     ),
                 });
             }
-            dense
+            Arc::new(dense)
         }
         None => design_exit.clone(),
     };
@@ -1542,9 +1441,7 @@ fn build_time_blockspec(
     ]);
     ParameterBlockSpec {
         name: "time_transform".to_string(),
-        design: DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(
-            prepared.design_exit.clone(),
-        ))),
+        design: DesignMatrix::from(prepared.design_exit.clone()),
         offset: input.offset_exit.clone(),
         penalties: prepared
             .penalties
@@ -1757,6 +1654,7 @@ include!("row_kernel_jets.rs");
 
 #[cfg(test)]
 mod tests_multidir_row {
+    use super::row_likelihood::LatentBoundary;
     use super::tests_multidir_kernel::{LatentMultiDirJet, latent_kernel_sum_log_jet};
     use super::*;
 
@@ -1764,29 +1662,14 @@ mod tests_multidir_row {
         kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
-        directions: &[LatentSurvivalPrimaryDirection],
+        directions: &[[f64; LATENT_SURVIVAL_PRIMARY_DIM]],
     ) -> Result<LatentMultiDirJet, String> {
-        let LatentSurvivalPrimaryPoint {
-            q_entry,
-            q_exit,
-            qdot_exit,
-            mu,
-            sigma,
-            ..
-        } = point;
-        let log_sigma_factor = point.log_sigma_factor();
-        let entry_state = LatentKernelPrimaryState {
-            q: q_entry,
-            qdot: 1.0,
-            mu,
-            sigma,
-            log_sigma_factor,
+        let tangents = |boundary: LatentBoundary| {
+            directions
+                .iter()
+                .map(|direction| boundary.tangent(direction))
+                .collect::<Vec<_>>()
         };
-        let entry_directions = directions
-            .iter()
-            .copied()
-            .map(latent_survival_map_entry_direction)
-            .collect::<Vec<_>>();
 
         let denominator = latent_kernel_sum_log_jet(
             kernels,
@@ -1797,8 +1680,8 @@ mod tests_multidir_row {
                 tau_exp: 0,
                 k: 0,
             }],
-            entry_state,
-            &entry_directions,
+            LatentBoundary::ENTRY.state(point),
+            &tangents(LatentBoundary::ENTRY),
             "latent survival denominator",
         )?;
 
@@ -1808,18 +1691,10 @@ mod tests_multidir_row {
         // so it is assembled by `latent_survival_interval_numerator_log_jet` below.
         let numerator = match row.event_type {
             LatentSurvivalEventType::RightCensored | LatentSurvivalEventType::ExactEvent => {
-                let exit_state = LatentKernelPrimaryState {
-                    q: q_exit,
-                    qdot: qdot_exit,
-                    mu,
-                    sigma,
-                    log_sigma_factor,
+                let exit = match row.event_type {
+                    LatentSurvivalEventType::ExactEvent => LatentBoundary::EVENT,
+                    _ => LatentBoundary::EXIT,
                 };
-                let exit_directions = directions
-                    .iter()
-                    .copied()
-                    .map(|dir| latent_survival_map_exit_direction(dir, row.event_type))
-                    .collect::<Vec<_>>();
                 let numerator_terms = match row.event_type {
                     LatentSurvivalEventType::RightCensored => vec![LatentKernelPrimaryTerm {
                         coeff: 1.0,
@@ -1863,8 +1738,8 @@ mod tests_multidir_row {
                 latent_kernel_sum_log_jet(
                     kernels,
                     &numerator_terms,
-                    exit_state,
-                    &exit_directions,
+                    exit.state(point),
+                    &tangents(exit),
                     "latent survival numerator",
                 )?
             }
@@ -1911,16 +1786,8 @@ mod tests_multidir_row {
         kernels: RowKernels<'_>,
         row: &LatentSurvivalRow,
         point: LatentSurvivalPrimaryPoint,
-        directions: &[LatentSurvivalPrimaryDirection],
+        directions: &[[f64; LATENT_SURVIVAL_PRIMARY_DIM]],
     ) -> Result<LatentMultiDirJet, String> {
-        let LatentSurvivalPrimaryPoint {
-            q_exit,
-            q_right,
-            mu,
-            sigma,
-            ..
-        } = point;
-        let log_sigma_factor = point.log_sigma_factor();
         let single_k0 = [LatentKernelPrimaryTerm {
             coeff: 1.0,
             q_exp: 0,
@@ -1928,44 +1795,25 @@ mod tests_multidir_row {
             tau_exp: 0,
             k: 0,
         }];
-
-        let left_state = LatentKernelPrimaryState {
-            q: q_exit,
-            qdot: 1.0,
-            mu,
-            sigma,
-            log_sigma_factor,
+        let tangents = |boundary: LatentBoundary| {
+            directions
+                .iter()
+                .map(|direction| boundary.tangent(direction))
+                .collect::<Vec<_>>()
         };
-        let right_state = LatentKernelPrimaryState {
-            q: q_right,
-            qdot: 1.0,
-            mu,
-            sigma,
-            log_sigma_factor,
-        };
-        let left_directions = directions
-            .iter()
-            .copied()
-            .map(latent_survival_map_left_direction)
-            .collect::<Vec<_>>();
-        let right_directions = directions
-            .iter()
-            .copied()
-            .map(latent_survival_map_right_direction)
-            .collect::<Vec<_>>();
 
         let log_left = latent_kernel_sum_log_jet(
             kernels,
             &single_k0,
-            left_state,
-            &left_directions,
+            LatentBoundary::EXIT.state(point),
+            &tangents(LatentBoundary::EXIT),
             "latent survival interval left boundary",
         )?;
         let log_right = latent_kernel_sum_log_jet(
             kernels,
             &single_k0,
-            right_state,
-            &right_directions,
+            LatentBoundary::RIGHT.state(point),
+            &tangents(LatentBoundary::RIGHT),
             "latent survival interval right boundary",
         )?;
 
@@ -2000,7 +1848,7 @@ mod tests_multidir_row {
             "latent survival interval numerator",
         )
         .map_err(|error| error.to_string())?;
-        let out = weighted_left.add(&delta.compose_unary(derivatives));
+        let out = weighted_left.add(&delta.compose_unary(&derivatives));
         if !out.coeffs.iter().all(|value| value.is_finite()) {
             return Err(LatentSurvivalError::NumericalFailure {
                 reason: format!(
@@ -2011,304 +1859,6 @@ mod tests_multidir_row {
             .to_string());
         }
         Ok(out)
-    }
-}
-
-/// The single latent-survival row program, instantiated at an order-two,
-/// one-seed, or two-seed backend.  Event dispatch and the interval
-/// log-difference are intentionally expressed once here; a backend changes only
-/// the derivative layout used to lift each analytic kernel-sum primitive.
-fn latent_survival_row_primary_jet<const K: usize, B: LatentPrimaryJetBackend<K>>(
-    backend: &B,
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-) -> Result<B::Jet, LatentSurvivalError> {
-    let LatentSurvivalPrimaryPoint {
-        q_entry,
-        q_exit,
-        qdot_exit,
-        mu,
-        sigma,
-        ..
-    } = point;
-    let log_sigma_factor = point.log_sigma_factor();
-    let entry_state = LatentKernelPrimaryState {
-        q: q_entry,
-        qdot: 1.0,
-        mu,
-        sigma,
-        log_sigma_factor,
-    };
-    let entry_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-        latent_survival_map_entry_direction(latent_survival_basis_direction(a))
-    });
-    let denominator = if row.mass_entry == 0.0 {
-        // Entry at time zero truncates nothing.
-        B::Jet::row_constant(0.0)
-    } else {
-        backend.kernel_sum_log(
-            kernels,
-            &[LatentKernelPrimaryTerm {
-                coeff: 1.0,
-                q_exp: 0,
-                qdot_power: 0,
-                tau_exp: 0,
-                k: 0,
-            }],
-            entry_state,
-            &entry_directions,
-            "latent survival denominator",
-        )?
-    };
-
-    let numerator = match row.event_type {
-        LatentSurvivalEventType::RightCensored => {
-            let exit_state = LatentKernelPrimaryState {
-                q: q_exit,
-                qdot: qdot_exit,
-                mu,
-                sigma,
-                log_sigma_factor,
-            };
-            let exit_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-                latent_survival_map_exit_direction(
-                    latent_survival_basis_direction(a),
-                    row.event_type,
-                )
-            });
-            backend
-                .kernel_sum_log(
-                    kernels,
-                    &[LatentKernelPrimaryTerm {
-                        coeff: 1.0,
-                        q_exp: 0,
-                        qdot_power: 0,
-                        tau_exp: 0,
-                        k: 0,
-                    }],
-                    exit_state,
-                    &exit_directions,
-                    "latent survival numerator",
-                )?
-        }
-        LatentSurvivalEventType::ExactEvent => {
-            let exit_state = LatentKernelPrimaryState {
-                q: q_exit,
-                qdot: qdot_exit,
-                mu,
-                sigma,
-                log_sigma_factor,
-            };
-            let exit_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-                latent_survival_map_exit_direction(
-                    latent_survival_basis_direction(a),
-                    LatentSurvivalEventType::ExactEvent,
-                )
-            });
-            // A zero unloaded-hazard term remains in this stack array but the
-            // signed-log evaluator and derivative recurrences discard it.
-            let numerator_terms = [
-                LatentKernelPrimaryTerm {
-                    coeff: row.hazard_unloaded,
-                    q_exp: 0,
-                    qdot_power: 0,
-                    tau_exp: 0,
-                    k: 0,
-                },
-                LatentKernelPrimaryTerm {
-                    coeff: 1.0,
-                    q_exp: 1,
-                    qdot_power: 1,
-                    tau_exp: 0,
-                    k: 1,
-                },
-            ];
-            backend
-                .kernel_sum_log(
-                    kernels,
-                    &numerator_terms,
-                    exit_state,
-                    &exit_directions,
-                    "latent survival numerator",
-                )?
-        }
-        LatentSurvivalEventType::IntervalCensored => {
-            latent_survival_interval_numerator_jet(backend, kernels, row, point)?
-        }
-    };
-
-    let unloaded_offset = match row.event_type {
-        LatentSurvivalEventType::IntervalCensored => row.mass_unloaded_entry,
-        _ => -row.mass_unloaded_exit + row.mass_unloaded_entry,
-    };
-    Ok(numerator
-        .row_sub(&denominator)
-        .row_add(&B::Jet::row_constant(unloaded_offset)))
-}
-
-fn latent_survival_interval_numerator_jet<const K: usize, B: LatentPrimaryJetBackend<K>>(
-    backend: &B,
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-) -> Result<B::Jet, LatentSurvivalError> {
-    let LatentSurvivalPrimaryPoint {
-        q_exit,
-        q_right,
-        mu,
-        sigma,
-        ..
-    } = point;
-    let log_sigma_factor = point.log_sigma_factor();
-    let single_k0 = [LatentKernelPrimaryTerm {
-        coeff: 1.0,
-        q_exp: 0,
-        qdot_power: 0,
-        tau_exp: 0,
-        k: 0,
-    }];
-    let left_state = LatentKernelPrimaryState {
-        q: q_exit,
-        qdot: 1.0,
-        mu,
-        sigma,
-        log_sigma_factor,
-    };
-    let right_state = LatentKernelPrimaryState {
-        q: q_right,
-        qdot: 1.0,
-        mu,
-        sigma,
-        log_sigma_factor,
-    };
-    let left_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-        latent_survival_map_left_direction(latent_survival_basis_direction(a))
-    });
-    let right_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-        latent_survival_map_right_direction(latent_survival_basis_direction(a))
-    });
-    let log_left = backend
-        .kernel_sum_log(
-            kernels,
-            &single_k0,
-            left_state,
-            &left_directions,
-            "latent survival interval left boundary",
-        )?;
-    let log_right = backend
-        .kernel_sum_log(
-            kernels,
-            &single_k0,
-            right_state,
-            &right_directions,
-            "latent survival interval right boundary",
-        )?;
-
-    latent_survival_positive_log_difference_jet(
-        &log_left,
-        -row.mass_unloaded_left,
-        &log_right,
-        -row.mass_unloaded_right,
-        backend.derivative_order(),
-        "latent survival interval numerator",
-        |jet| backend.all_channels_finite(jet),
-    )
-}
-
-/// Log-likelihood, gradient and negative Hessian of one row in its primary
-/// coordinates.
-///
-/// Along `log σ` these are `σ²∂_a²` and `2σ²∂_a² + σ⁴∂_a⁴` of the kernel. Each is
-/// one integral once `σ` is large, so their error stays of order `ε` where the
-/// same sums over the rungs lose a factor `σ⁵`; [`latent_kernel_evaluate_terms`]
-/// takes whichever is more exact (#2566).
-fn latent_survival_row_primary_gradient_hessian(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    include_log_sigma: bool,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    if include_log_sigma {
-        let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &LatentOrder2Backend,
-            kernels,
-            row,
-            point,
-        )?;
-        let out_gradient = out.g();
-        let hessian = out.h();
-        Ok((
-            out.value(),
-            Array1::from_shape_fn(LATENT_SURVIVAL_PRIMARY_DIM, |a| out_gradient[a]),
-            Array2::from_shape_fn(
-                (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-                |(a, b)| -hessian[a][b],
-            ),
-        ))
-    } else {
-        let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-            &LatentOrder2Backend,
-            kernels,
-            row,
-            point,
-        )?;
-        let out_gradient = out.g();
-        let out_hessian = out.h();
-        Ok((
-            out.value(),
-            Array1::from_shape_fn(LATENT_SURVIVAL_PRIMARY_DIM, |a| {
-                if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA {
-                    out_gradient[a]
-                } else {
-                    0.0
-                }
-            }),
-            Array2::from_shape_fn(
-                (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-                |(a, b)| {
-                    if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                        && b < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                    {
-                        -out_hessian[a][b]
-                    } else {
-                        0.0
-                    }
-                },
-            ),
-        ))
-    }
-}
-
-/// The row log-likelihood, on the SAME surface as
-/// [`latent_survival_row_primary_gradient_hessian`]'s value channel — and, on a
-/// bundle whose basis does not depend on the derivative request, bit-identical
-/// to it (#2714).
-///
-/// The `include_log_sigma` switch selects the same `K` the gradient/Hessian
-/// entry point selects, because `K` is what sizes the kernel bundle.
-fn latent_survival_row_primary_value(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    include_log_sigma: bool,
-) -> Result<f64, LatentSurvivalError> {
-    if include_log_sigma {
-        latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &LatentValueBackend,
-            kernels,
-            row,
-            point,
-        )
-        .map(|jet| jet.value())
-    } else {
-        latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-            &LatentValueBackend,
-            kernels,
-            row,
-            point,
-        )
-        .map(|jet| jet.value())
     }
 }
 
@@ -2332,15 +1882,21 @@ pub fn latent_window_log_survival(
         .map_err(|error| LatentSurvivalError::InvalidDataset {
             reason: error.to_string(),
         })?;
-    let point = LatentSurvivalPrimaryPoint {
-        q_entry,
-        q_exit,
-        qdot_exit: 1.0,
-        q_right: q_exit,
-        mu,
-        sigma,
-    };
-    latent_survival_row_primary_value(RowKernels::once(quadctx), &row, point, false)
+    LatentRowPoint {
+        kernels: RowKernels::once(quadctx),
+        row,
+        point: LatentSurvivalPrimaryPoint {
+            q_entry,
+            q_exit,
+            qdot_exit: 1.0,
+            q_right: q_exit,
+            mu,
+            sigma,
+        },
+        estimates_sigma: false,
+        outcome: LatentOutcome::Survival,
+    }
+    .value()
 }
 
 /// Log-likelihood of one row at `mu` and `sigma`, its derivative along `log σ`,
@@ -2364,777 +1920,29 @@ pub fn latent_survival_row_frailty_score(
         ),
         LatentSurvivalEventType::IntervalCensored => (row.mass_left, row.mass_right, 1.0),
     };
-    let point = LatentSurvivalPrimaryPoint {
-        q_entry: row.mass_entry.ln(),
-        q_exit: exit.ln(),
-        qdot_exit,
-        q_right: right.ln(),
-        mu,
-        sigma,
-    };
-    let jet = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-        &LatentOrder2Backend,
-        RowKernels::once(quadctx),
-        row,
-        point,
-    )?;
+    let (value, gradient, hessian) = LatentRowPoint {
+        kernels: RowKernels::once(quadctx),
+        row: *row,
+        point: LatentSurvivalPrimaryPoint {
+            q_entry: row.mass_entry.ln(),
+            q_exit: exit.ln(),
+            qdot_exit,
+            q_right: right.ln(),
+            mu,
+            sigma,
+        },
+        estimates_sigma: true,
+        outcome: LatentOutcome::Survival,
+    }
+    .along(&[])?
+    .into_channels();
     let s = LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    Ok([jet.value(), jet.g()[s], -jet.h()[s][s]])
-}
-
-fn latent_survival_row_primary_one_seed_fixed_sigma(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction: &Array1<f64>,
-) -> Result<OneSeed<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA>, LatentSurvivalError> {
-    let backend = LatentOneSeedBackend {
-        direction: std::array::from_fn(|a| direction[a]),
-    };
-    latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        &backend, kernels, row, point,
-    )
-}
-
-fn latent_survival_row_primary_two_seed_fixed_sigma(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-) -> Result<TwoSeed<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA>, LatentSurvivalError> {
-    let backend = LatentTwoSeedBackend {
-        direction_u: std::array::from_fn(|a| direction_u[a]),
-        direction_v: std::array::from_fn(|a| direction_v[a]),
-    };
-    latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        &backend, kernels, row, point,
-    )
-}
-
-fn latent_survival_row_primary_third_contracted(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    if include_log_sigma {
-        let backend = LatentOneSeedBackend {
-            direction: std::array::from_fn(|a| direction[a]),
-        };
-        let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, kernels, row, point,
-        )?;
-        let third = out.contracted_third();
-        Ok(Array2::from_shape_fn(
-            (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-            |(a, b)| -third[a][b],
-        ))
-    } else {
-        let out = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
-        let third = out.contracted_third();
-        Ok(Array2::from_shape_fn(
-            (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-            |(a, b)| {
-                if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA && b < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA {
-                    -third[a][b]
-                } else {
-                    0.0
-                }
-            },
-        ))
-    }
-}
-
-/// One one-seed lift along a primary direction, read as the row's channels
-/// `(∇ℓ, −∇²ℓ, −∇³ℓ[u])` and masked to the live primaries (#2714). A
-/// baseline-chart axis moves only the offsets, so its row direction is a primary
-/// vector and one lift serves its value, score and information derivative.
-fn latent_survival_row_primary_one_seed_channels(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<(Array1<f64>, Array2<f64>, Array2<f64>), LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    if include_log_sigma {
-        let backend = LatentOneSeedBackend {
-            direction: std::array::from_fn(|a| direction[a]),
-        };
-        let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, kernels, row, point,
-        )?;
-        let gradient = out.base.g();
-        let hessian = out.base.h();
-        let third = out.contracted_third();
-        Ok((
-            Array1::from_shape_fn(dim, |a| gradient[a]),
-            Array2::from_shape_fn((dim, dim), |(a, b)| -hessian[a][b]),
-            Array2::from_shape_fn((dim, dim), |(a, b)| -third[a][b]),
-        ))
-    } else {
-        let out = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
-        let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        let gradient = out.base.g();
-        let hessian = out.base.h();
-        let third = out.contracted_third();
-        Ok((
-            Array1::from_shape_fn(dim, |a| if live(a) { gradient[a] } else { 0.0 }),
-            Array2::from_shape_fn((dim, dim), |(a, b)| {
-                if live(a) && live(b) {
-                    -hessian[a][b]
-                } else {
-                    0.0
-                }
-            }),
-            Array2::from_shape_fn((dim, dim), |(a, b)| {
-                if live(a) && live(b) {
-                    -third[a][b]
-                } else {
-                    0.0
-                }
-            }),
-        ))
-    }
-}
-
-/// `u ↦ eᵘ/(1 − eᵘ)` with its first four derivatives at a negative log-survival
-/// gap `u` (#2714).
-///
-/// With `ω = eᵘ/(1 − eᵘ)`: `ω′ = ω(1 + ω)`, `ω″ = ω′(1 + 2ω)`,
-/// `ω‴ = 2ω′² + (1 + 2ω)ω″` and `ω⁗ = 6ω′ω″ + (1 + 2ω)ω‴`. Every term is a
-/// product of positive factors, so no channel cancels.
-fn latent_unary_derivatives_survival_odds(
-    u: f64,
-    context: &str,
-) -> Result<[f64; 5], LatentSurvivalError> {
-    if !(u.is_finite() && u < 0.0) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!("{context} requires a finite negative log-survival gap, got {u:?}"),
-        });
-    }
-    let odds = u.exp() / -u.exp_m1();
-    let spread = 1.0 + 2.0 * odds;
-    let first = odds * (1.0 + odds);
-    let second = first * spread;
-    let third = 2.0 * first * first + spread * second;
-    let fourth = 6.0 * first * second + spread * third;
-    let stack = [odds, first, second, third, fourth];
-    if !stack.iter().all(|value| value.is_finite()) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "{context} odds derivatives are not representable at log-survival gap {u:?}: {stack:?}"
-            ),
-        });
-    }
-    Ok(stack)
-}
-
-/// A loaded/unloaded row's log-likelihood derivative along the background scale
-/// `ln m`, as a jet over the row primaries (#2714).
-///
-/// Every background component is linear in the Makeham rate `m`, so its
-/// `∂/∂ln m` is itself, and the row's derivative closes on the kernel jets its
-/// likelihood builds:
-///
-/// ```text
-///   right-censored:  φ = M_U(a_in) − M_U(a_out),
-///   exact event:     φ = M_U(a_in) − M_U(a_out) + h_U·K₀ / (h_U·K₀ + q̇·e^q·K₁),
-///   interval:        φ = M_U(a_in) − M_U(L) + (M_U(R) − M_U(L))·ω(b − a),
-/// ```
-///
-/// with `a = log K₀(L) − M_U(L)`, `b = log K₀(R) − M_U(R)` and
-/// `ω(u) = eᵘ/(1 − eᵘ)`. The jet's gradient and Hessian are `∂_{ln m}` of the
-/// row's.
-fn latent_survival_row_unloaded_scale_jet<
-    const K: usize,
-    B: LatentPrimaryJetBackend<K, Jet: JetScalar<K>>,
->(
-    backend: &B,
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-) -> Result<B::Jet, LatentSurvivalError> {
-    latent_survival_row_background_scale_jet(
-        backend,
-        kernels,
-        row,
-        point,
-        LatentBackgroundScaleOrder::First,
-    )
-}
-
-/// The background-scale derivative of order `order` of one latent survival row
-/// (#2677): `φ = ∂ℓ/∂ln m` ([`latent_survival_row_unloaded_scale_jet`]) or
-/// `∂φ/∂ln m = ∂²ℓ/∂(ln m)²`. Every background component is linear in `m`, so
-/// `∂_{ln m}` maps each component to itself:
-///
-/// ```text
-///   right-censored:  ∂φ = M_U(a_in) − M_U(a_out),
-///   exact event:     ∂φ = M_U(a_in) − M_U(a_out) + s·(1 − s),
-///   interval:        ∂φ = M_U(a_in) − M_U(L) + Δ·ω(u) − Δ²·ω′(u),
-/// ```
-///
-/// with `s` the background share, `u = b − a` and `Δ = M_U(R) − M_U(L)`, because
-/// `∂_{ln m} log s = 1 − s` and `∂_{ln m} u = −Δ`.
-fn latent_survival_row_background_scale_jet<
-    const K: usize,
-    B: LatentPrimaryJetBackend<K, Jet: JetScalar<K>>,
->(
-    backend: &B,
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    order: LatentBackgroundScaleOrder,
-) -> Result<B::Jet, LatentSurvivalError> {
-    let LatentSurvivalPrimaryPoint {
-        q_exit,
-        qdot_exit,
-        q_right,
-        mu,
-        sigma,
-        ..
-    } = point;
-    let log_sigma_factor = point.log_sigma_factor();
-    let single_k0 = [LatentKernelPrimaryTerm {
-        coeff: 1.0,
-        q_exp: 0,
-        qdot_power: 0,
-        tau_exp: 0,
-        k: 0,
-    }];
-    let out = match row.event_type {
-        LatentSurvivalEventType::RightCensored => {
-            B::Jet::constant(row.mass_unloaded_entry - row.mass_unloaded_exit)
-        }
-        LatentSurvivalEventType::ExactEvent => {
-            if !(row.hazard_unloaded.is_finite() && row.hazard_unloaded > 0.0) {
-                return Err(LatentSurvivalError::NumericalFailure {
-                    reason: format!(
-                        "latent survival background share requires a positive background hazard, got {:?}",
-                        row.hazard_unloaded
-                    ),
-                });
-            }
-            let exit_state = LatentKernelPrimaryState {
-                q: q_exit,
-                qdot: qdot_exit,
-                mu,
-                sigma,
-                log_sigma_factor,
-            };
-            let exit_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-                latent_survival_map_exit_direction(
-                    latent_survival_basis_direction(a),
-                    LatentSurvivalEventType::ExactEvent,
-                )
-            });
-            let numerator = backend.kernel_sum_log(
-                kernels,
-                &[
-                    LatentKernelPrimaryTerm {
-                        coeff: row.hazard_unloaded,
-                        q_exp: 0,
-                        qdot_power: 0,
-                        tau_exp: 0,
-                        k: 0,
-                    },
-                    LatentKernelPrimaryTerm {
-                        coeff: 1.0,
-                        q_exp: 1,
-                        qdot_power: 1,
-                        tau_exp: 0,
-                        k: 1,
-                    },
-                ],
-                exit_state,
-                &exit_directions,
-                "latent survival numerator",
-            )?;
-            let background = backend.kernel_sum_log(
-                kernels,
-                &single_k0,
-                exit_state,
-                &exit_directions,
-                "latent survival background share",
-            )?;
-            let log_share = background
-                .sub(&numerator)
-                .add(&B::Jet::constant(row.hazard_unloaded.ln()));
-            let share = log_share.value().exp();
-            let background_share = match order {
-                LatentBackgroundScaleOrder::First => log_share.compose_unary([share; 5]),
-                // `∂_{ln m} s = s·(1 − s) = eˣ − e²ˣ` at `x = log s`.
-                LatentBackgroundScaleOrder::Second => {
-                    log_share.compose_unary(std::array::from_fn(|k| {
-                        share - f64::from(1u32 << k) * share * share
-                    }))
-                }
-            };
-            background_share.add(&B::Jet::constant(
-                row.mass_unloaded_entry - row.mass_unloaded_exit,
-            ))
-        }
-        LatentSurvivalEventType::IntervalCensored => {
-            let left_state = LatentKernelPrimaryState {
-                q: q_exit,
-                qdot: 1.0,
-                mu,
-                sigma,
-                log_sigma_factor,
-            };
-            let right_state = LatentKernelPrimaryState {
-                q: q_right,
-                qdot: 1.0,
-                mu,
-                sigma,
-                log_sigma_factor,
-            };
-            let left_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-                latent_survival_map_left_direction(latent_survival_basis_direction(a))
-            });
-            let right_directions: [LatentKernelPrimaryDirection; K] = std::array::from_fn(|a| {
-                latent_survival_map_right_direction(latent_survival_basis_direction(a))
-            });
-            let log_left = backend.kernel_sum_log(
-                kernels,
-                &single_k0,
-                left_state,
-                &left_directions,
-                "latent survival interval left boundary",
-            )?;
-            let log_right = backend.kernel_sum_log(
-                kernels,
-                &single_k0,
-                right_state,
-                &right_directions,
-                "latent survival interval right boundary",
-            )?;
-            let gap = log_right
-                .add(&B::Jet::constant(-row.mass_unloaded_right))
-                .sub(&log_left.add(&B::Jet::constant(-row.mass_unloaded_left)));
-            let odds = latent_unary_derivatives_survival_odds(
-                gap.value(),
-                "latent survival interval background share",
-            )?;
-            let background_mass = row.mass_unloaded_right - row.mass_unloaded_left;
-            let share = match order {
-                LatentBackgroundScaleOrder::First => gap.compose_unary(odds).scale(background_mass),
-                LatentBackgroundScaleOrder::Second => {
-                    gap.compose_unary(latent_scaled_shifted_odds_stack(
-                        gap.value(),
-                        odds,
-                        background_mass,
-                        -background_mass,
-                        "latent survival interval background share",
-                    )?)
-                }
-            };
-            share.add(&B::Jet::constant(
-                row.mass_unloaded_entry - row.mass_unloaded_left,
-            ))
-        }
-    };
-    if !backend.all_channels_finite(&out) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "latent survival background share is not finite on a {:?} row",
-                row.event_type
-            ),
-        });
-    }
-    Ok(out)
-}
-
-/// Which background-scale derivative a row jet reads (#2677).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LatentBackgroundScaleOrder {
-    /// `φ = ∂ℓ/∂ln m`.
-    First,
-    /// `∂φ/∂ln m = ∂²ℓ/∂(ln m)²`.
-    Second,
-}
-
-/// `∂_{ln m}` of `scale·ω(u)` when `scale` is linear in `m` and `u` moves at
-/// `rate` along `ln m` (#2677): `scale·ω⁽ᵏ⁾(u) + scale·rate·ω⁽ᵏ⁺¹⁾(u)` for
-/// `k = 0..4`, from the stack of [`latent_unary_derivatives_survival_odds`] and
-/// `ω⁽⁵⁾ = (1 + 2ω)·ω⁗ + 8·ω′·ω‴ + 6·ω″²`.
-fn latent_scaled_shifted_odds_stack(
-    u: f64,
-    odds: [f64; 5],
-    scale: f64,
-    rate: f64,
-    context: &str,
-) -> Result<[f64; 5], LatentSurvivalError> {
-    let [omega, first, second, third, fourth] = odds;
-    let fifth = (1.0 + 2.0 * omega) * fourth + 8.0 * first * third + 6.0 * second * second;
-    let derivatives = [omega, first, second, third, fourth, fifth];
-    let stack: [f64; 5] =
-        std::array::from_fn(|k| scale * (derivatives[k] + rate * derivatives[k + 1]));
-    if !stack.iter().all(|value| value.is_finite()) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "{context} background-scale odds derivatives are not representable at log-survival gap {u:?}: {stack:?}"
-            ),
-        });
-    }
-    Ok(stack)
-}
-
-/// The background-scale channels of order `order` of one latent survival row from
-/// one order-2 lift, masked to the live primaries (#2677).
-fn latent_survival_row_background_scale_channels(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    include_log_sigma: bool,
-    order: LatentBackgroundScaleOrder,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    if include_log_sigma {
-        let jet = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &LatentOrder2Backend,
-            kernels,
-            row,
-            point,
-            order,
-        )?;
-        let gradient = jet.g();
-        let hessian = jet.h();
-        Ok((
-            jet.value(),
-            Array1::from_shape_fn(dim, |a| gradient[a]),
-            Array2::from_shape_fn((dim, dim), |(a, b)| hessian[a][b]),
-        ))
-    } else {
-        let jet = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-            &LatentOrder2Backend,
-            kernels,
-            row,
-            point,
-            order,
-        )?;
-        let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        let gradient = jet.g();
-        let hessian = jet.h();
-        Ok((
-            jet.value(),
-            Array1::from_shape_fn(dim, |a| if live(a) { gradient[a] } else { 0.0 }),
-            Array2::from_shape_fn((dim, dim), |(a, b)| {
-                if live(a) && live(b) {
-                    hessian[a][b]
-                } else {
-                    0.0
-                }
-            }),
-        ))
-    }
-}
-
-/// `∇³φ[u]` of [`latent_survival_row_unloaded_scale_jet`] from one one-seed lift,
-/// masked to the live primaries (#2714).
-fn latent_survival_row_unloaded_scale_third(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    if include_log_sigma {
-        let backend = LatentOneSeedBackend {
-            direction: std::array::from_fn(|a| direction[a]),
-        };
-        let third = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, kernels, row, point,
-        )?
-        .contracted_third();
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| third[a][b]))
-    } else {
-        let backend = LatentOneSeedBackend {
-            direction: std::array::from_fn(|a| direction[a]),
-        };
-        let third = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-            &backend, kernels, row, point,
-        )?
-        .contracted_third();
-        let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-            if live(a) && live(b) {
-                third[a][b]
-            } else {
-                0.0
-            }
-        }))
-    }
-}
-
-/// A latent-binary row's log-likelihood derivative along the background scale
-/// `ln m`, as a jet over the fixed-σ primaries (#2714).
-///
-/// The row's log survival `s` moves by the β-free background shift
-/// `c = M_U(a_in) − M_U(a_out)`. A survivor's log-likelihood is `s`, so `φ = c`;
-/// an event's is `log(1 − eˢ)`, so `φ = −c·ω(s)` with `ω(s) = eˢ/(1 − eˢ)`.
-fn latent_binary_row_unloaded_scale_jet<
-    B: LatentPrimaryJetBackend<
-            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-            Jet: JetScalar<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA>,
-        >,
->(
-    backend: &B,
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-) -> Result<B::Jet, LatentSurvivalError> {
-    latent_binary_row_background_scale_jet(
-        backend,
-        kernels,
-        row,
-        point,
-        event,
-        LatentBackgroundScaleOrder::First,
-    )
-}
-
-/// The background-scale derivative of order `order` of one latent-binary row
-/// (#2677): `φ = ∂ℓ/∂ln m` ([`latent_binary_row_unloaded_scale_jet`]) or
-/// `∂φ/∂ln m`. The shift `c` is linear in `m` and moves the log survival at rate
-/// `c`, so a survivor's `∂φ/∂ln m = c` and an event's is `−c·ω(s) − c²·ω′(s)`.
-fn latent_binary_row_background_scale_jet<
-    B: LatentPrimaryJetBackend<
-            LATENT_SURVIVAL_PRIMARY_LOG_SIGMA,
-            Jet: JetScalar<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA>,
-        >,
->(
-    backend: &B,
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    order: LatentBackgroundScaleOrder,
-) -> Result<B::Jet, LatentSurvivalError> {
-    let shift = row.mass_unloaded_entry - row.mass_unloaded_exit;
-    if event == 0 {
-        return Ok(B::Jet::constant(shift));
-    }
-    let log_survival = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-        backend, kernels, row, point,
-    )?;
-    let odds = latent_unary_derivatives_survival_odds(
-        log_survival.value(),
-        "latent binary background share",
-    )?;
-    let out = match order {
-        LatentBackgroundScaleOrder::First => log_survival.compose_unary(odds).scale(-shift),
-        LatentBackgroundScaleOrder::Second => {
-            log_survival.compose_unary(latent_scaled_shifted_odds_stack(
-                log_survival.value(),
-                odds,
-                -shift,
-                shift,
-                "latent binary background share",
-            )?)
-        }
-    };
-    if !backend.all_channels_finite(&out) {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: "latent binary background share is not finite on an event row".to_string(),
-        });
-    }
-    Ok(out)
-}
-
-/// The background-scale channels of order `order` of one latent-binary row from
-/// one order-2 lift, masked to the live primaries (#2677).
-fn latent_binary_row_background_scale_channels(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    order: LatentBackgroundScaleOrder,
-) -> Result<(f64, Array1<f64>, Array2<f64>), LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    let jet = latent_binary_row_background_scale_jet(
-        &LatentOrder2Backend,
-        kernels,
-        row,
-        point,
-        event,
-        order,
-    )?;
-    let gradient = jet.g();
-    let hessian = jet.h();
-    Ok((
-        jet.value(),
-        Array1::from_shape_fn(dim, |a| if live(a) { gradient[a] } else { 0.0 }),
-        Array2::from_shape_fn((dim, dim), |(a, b)| {
-            if live(a) && live(b) {
-                hessian[a][b]
-            } else {
-                0.0
-            }
-        }),
-    ))
-}
-
-/// `∇³φ[u]` of [`latent_binary_row_unloaded_scale_jet`] from one one-seed lift,
-/// masked to the live primaries (#2714).
-fn latent_binary_row_unloaded_scale_third(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    direction: &Array1<f64>,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    let backend = LatentOneSeedBackend {
-        direction: std::array::from_fn(|a| direction[a]),
-    };
-    let third =
-        latent_binary_row_unloaded_scale_jet(&backend, kernels, row, point, event)?.contracted_third();
-    Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-        if live(a) && live(b) {
-            third[a][b]
-        } else {
-            0.0
-        }
-    }))
-}
-
-fn latent_survival_row_primary_fourth_contracted(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    if include_log_sigma {
-        let backend = LatentTwoSeedBackend {
-            direction_u: std::array::from_fn(|a| direction_u[a]),
-            direction_v: std::array::from_fn(|a| direction_v[a]),
-        };
-        let out = latent_survival_row_primary_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, kernels, row, point,
-        )?;
-        let fourth = out.contracted_fourth();
-        Ok(Array2::from_shape_fn(
-            (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-            |(a, b)| -fourth[a][b],
-        ))
-    } else {
-        let out = latent_survival_row_primary_two_seed_fixed_sigma(
-            kernels,
-            row,
-            point,
-            direction_u,
-            direction_v,
-        )?;
-        let fourth = out.contracted_fourth();
-        Ok(Array2::from_shape_fn(
-            (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-            |(a, b)| {
-                if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA && b < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA {
-                    -fourth[a][b]
-                } else {
-                    0.0
-                }
-            },
-        ))
-    }
-}
-
-/// `−∂_u ∂_v ∂_w ∇²ℓ` of one latent survival row from one three-seed lift,
-/// masked to the live primaries (#2677): the row kernel of the third information
-/// derivative `D³H[u, v, e_a]`.
-fn latent_survival_row_primary_fifth_contracted(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-    direction_w: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    if include_log_sigma {
-        let backend = LatentThreeSeedBackend::<LATENT_SURVIVAL_PRIMARY_DIM> {
-            direction_u: std::array::from_fn(|a| direction_u[a]),
-            direction_v: std::array::from_fn(|a| direction_v[a]),
-            direction_w: std::array::from_fn(|a| direction_w[a]),
-        };
-        let fifth = *latent_survival_row_primary_jet(&backend, kernels, row, point)?.parts[7].h();
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| -fifth[a][b]))
-    } else {
-        let backend = LatentThreeSeedBackend::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA> {
-            direction_u: std::array::from_fn(|a| direction_u[a]),
-            direction_v: std::array::from_fn(|a| direction_v[a]),
-            direction_w: std::array::from_fn(|a| direction_w[a]),
-        };
-        let fifth = *latent_survival_row_primary_jet(&backend, kernels, row, point)?.parts[7].h();
-        let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-            if live(a) && live(b) {
-                -fifth[a][b]
-            } else {
-                0.0
-            }
-        }))
-    }
-}
-
-/// `−∂_u ∂_v ∂_w ∇²ℓ_bin` of a latent-binary row from one three-seed fixed-σ lift
-/// (#2677). A survivor's log-likelihood is its log survival `s`; an event's is
-/// `log(1 − eˢ)`, composed over the same lift.
-fn latent_binary_row_contracted_fifth(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-    direction_w: &Array1<f64>,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    let backend = LatentThreeSeedBackend::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA> {
-        direction_u: std::array::from_fn(|a| direction_u[a]),
-        direction_v: std::array::from_fn(|a| direction_v[a]),
-        direction_w: std::array::from_fn(|a| direction_w[a]),
-    };
-    let log_survival = latent_survival_row_primary_jet(&backend, kernels, row, point)?;
-    let log_likelihood = match event {
-        0 => log_survival,
-        1 => log_survival
-            .row_compose_log1mexp_negative(backend.derivative_order(), "latent binary event")?,
-        other => {
-            return Err(LatentSurvivalError::InvalidDataset {
-                reason: format!("latent-binary requires event targets in {{0,1}}, got {other}"),
-            });
-        }
-    };
-    if !log_likelihood.all_channels_finite() {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!("latent binary contracted fifth is not finite on an event={event} row"),
-        });
-    }
-    let fifth = *log_likelihood.parts[7].h();
-    let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-        if live(a) && live(b) {
-            -fifth[a][b]
-        } else {
-            0.0
-        }
-    }))
+    Ok([value, gradient[s], -hessian[s][s]])
 }
 
 #[cfg(test)]
 mod tests_multidir_channels {
+    use super::row_likelihood::primary_axis;
     use super::tests_multidir_row::latent_survival_row_primary_log_jet_multidir_reference;
     use super::*;
 
@@ -3156,7 +1964,7 @@ mod tests_multidir_channels {
             latent_survival_row_primary_log_jet_multidir_reference(kernels, row, point, &[])?
                 .coeff(0);
         for a in 0..active_primary {
-            let dir_a = latent_survival_basis_direction(a);
+            let dir_a = primary_axis(a);
             gradient[a] = latent_survival_row_primary_log_jet_multidir_reference(
                 kernels,
                 row,
@@ -3169,7 +1977,7 @@ mod tests_multidir_channels {
                     kernels,
                     row,
                     point,
-                    &[dir_a, latent_survival_basis_direction(b)],
+                    &[dir_a, primary_axis(b)],
                 )?
                 .coeff(3);
                 neg_hessian[[a, b]] = -coeff;
@@ -3191,24 +1999,17 @@ mod tests_multidir_channels {
         } else {
             LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
         };
-        let dir = LatentSurvivalPrimaryDirection {
-            dq_entry: direction[LATENT_SURVIVAL_PRIMARY_Q_ENTRY],
-            dq_exit: direction[LATENT_SURVIVAL_PRIMARY_Q_EXIT],
-            dqdot_exit: direction[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT],
-            dq_right: direction[LATENT_SURVIVAL_PRIMARY_Q_RIGHT],
-            dmu: direction[LATENT_SURVIVAL_PRIMARY_MU],
-            dlog_sigma: direction[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA],
-        };
+        let dir = std::array::from_fn(|a| direction[a]);
         let mut out =
             Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM));
         for a in 0..active_primary {
-            let dir_a = latent_survival_basis_direction(a);
+            let dir_a = primary_axis(a);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
                     kernels,
                     row,
                     point,
-                    &[dir_a, latent_survival_basis_direction(b), dir],
+                    &[dir_a, primary_axis(b), dir],
                 )?
                 .coeff(7);
                 out[[a, b]] = -coeff;
@@ -3231,32 +2032,18 @@ mod tests_multidir_channels {
         } else {
             LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
         };
-        let dir_u = LatentSurvivalPrimaryDirection {
-            dq_entry: direction_u[LATENT_SURVIVAL_PRIMARY_Q_ENTRY],
-            dq_exit: direction_u[LATENT_SURVIVAL_PRIMARY_Q_EXIT],
-            dqdot_exit: direction_u[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT],
-            dq_right: direction_u[LATENT_SURVIVAL_PRIMARY_Q_RIGHT],
-            dmu: direction_u[LATENT_SURVIVAL_PRIMARY_MU],
-            dlog_sigma: direction_u[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA],
-        };
-        let dir_v = LatentSurvivalPrimaryDirection {
-            dq_entry: direction_v[LATENT_SURVIVAL_PRIMARY_Q_ENTRY],
-            dq_exit: direction_v[LATENT_SURVIVAL_PRIMARY_Q_EXIT],
-            dqdot_exit: direction_v[LATENT_SURVIVAL_PRIMARY_QDOT_EXIT],
-            dq_right: direction_v[LATENT_SURVIVAL_PRIMARY_Q_RIGHT],
-            dmu: direction_v[LATENT_SURVIVAL_PRIMARY_MU],
-            dlog_sigma: direction_v[LATENT_SURVIVAL_PRIMARY_LOG_SIGMA],
-        };
+        let dir_u = std::array::from_fn(|a| direction_u[a]);
+        let dir_v = std::array::from_fn(|a| direction_v[a]);
         let mut out =
             Array2::<f64>::zeros((LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM));
         for a in 0..active_primary {
-            let dir_a = latent_survival_basis_direction(a);
+            let dir_a = primary_axis(a);
             for b in a..active_primary {
                 let coeff = latent_survival_row_primary_log_jet_multidir_reference(
                     kernels,
                     row,
                     point,
-                    &[dir_a, latent_survival_basis_direction(b), dir_u, dir_v],
+                    &[dir_a, primary_axis(b), dir_u, dir_v],
                 )?
                 .coeff(15);
                 out[[a, b]] = -coeff;
@@ -3272,74 +2059,6 @@ struct LatentSurvivalJointSlices {
     time: std::ops::Range<usize>,
     mean: std::ops::Range<usize>,
     log_sigma: Option<std::ops::Range<usize>>,
-    total: usize,
-}
-
-#[derive(Clone, Copy, Default)]
-struct CompensatedRowSum {
-    sum: f64,
-    correction: f64,
-}
-
-impl CompensatedRowSum {
-    #[inline]
-    fn add(&mut self, value: f64) {
-        let next = self.sum + value;
-        if self.sum.abs() >= value.abs() {
-            self.correction += (self.sum - next) + value;
-        } else {
-            self.correction += (value - next) + self.sum;
-        }
-        self.sum = next;
-    }
-
-    #[inline]
-    fn value(self) -> f64 {
-        self.sum + self.correction
-    }
-}
-
-/// Process latent-survival rows in fixed contiguous chunks, using one
-/// accumulator per rayon task and reducing those accumulators in chunk-index
-/// order so gradient/Hessian assembly stays deterministic across runs.
-fn deterministic_latent_survival_row_reduction<Acc, Init, Process, Combine>(
-    n_rows: usize,
-    init: Init,
-    process_row: Process,
-    mut combine: Combine,
-) -> Result<Acc, String>
-where
-    Acc: Send,
-    Init: Fn() -> Acc + Sync,
-    Process: Fn(usize, &mut Acc) -> Result<(), String> + Sync,
-    Combine: FnMut(&mut Acc, Acc),
-{
-    use rayon::iter::{IntoParallelIterator, ParallelIterator};
-
-    const TARGET_CHUNK_COUNT: usize = 32;
-    if n_rows == 0 {
-        return Ok(init());
-    }
-    let chunk_size = n_rows.div_ceil(TARGET_CHUNK_COUNT).max(1);
-    let n_chunks = n_rows.div_ceil(chunk_size);
-    let chunk_accumulators: Vec<Acc> = (0..n_chunks)
-        .into_par_iter()
-        .map(|chunk_idx| -> Result<Acc, String> {
-            let start = chunk_idx * chunk_size;
-            let end = (start + chunk_size).min(n_rows);
-            let mut acc = init();
-            for row_idx in start..end {
-                process_row(row_idx, &mut acc)?;
-            }
-            Ok(acc)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let mut total = init();
-    for acc in chunk_accumulators {
-        combine(&mut total, acc);
-    }
-    Ok(total)
 }
 
 impl LatentSurvivalFamily {
@@ -3378,54 +2097,6 @@ impl LatentSurvivalFamily {
     ) -> Result<(Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>, usize), String>
     {
         latent_baseline_theta_family_axis(self.baseline_theta_rows.as_ref(), hyper_layout, psi_index)
-    }
-}
-
-fn dense_outer_accumulate<S>(
-    target: &mut ndarray::ArrayBase<S, ndarray::Ix2>,
-    weight: f64,
-    x: ArrayView1<'_, f64>,
-) where
-    S: ndarray::DataMut<Elem = f64>,
-{
-    for a in 0..x.len() {
-        let xa = x[a];
-        if xa == 0.0 {
-            continue;
-        }
-        for b in 0..x.len() {
-            let xb = x[b];
-            if xb == 0.0 {
-                continue;
-            }
-            target[[a, b]] += weight * xa * xb;
-        }
-    }
-}
-
-fn dense_symmetric_cross_accumulate<S>(
-    target: &mut ndarray::ArrayBase<S, ndarray::Ix2>,
-    weight: f64,
-    x: ArrayView1<'_, f64>,
-    y: ArrayView1<'_, f64>,
-) where
-    S: ndarray::DataMut<Elem = f64>,
-{
-    for a in 0..x.len() {
-        let xa = x[a];
-        let ya = y[a];
-        if xa == 0.0 && ya == 0.0 {
-            continue;
-        }
-        for b in 0..x.len() {
-            let xb = x[b];
-            let yb = y[b];
-            let contribution = xa * yb + ya * xb;
-            if contribution == 0.0 {
-                continue;
-            }
-            target[[a, b]] += weight * contribution;
-        }
     }
 }
 
@@ -3577,192 +2248,6 @@ fn build_latent_survival_row(
             reason: e.to_string(),
         })?;
     Ok(row)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct BinaryFromLogSurvival {
-    log_lik: f64,
-    /// dℓ/ds where s = log_survival and ℓ = log_lik. For event=1 this is
-    /// ℓ' = -S/(1-S); for event=0 this is ℓ' = 1 (because ℓ ≡ s).
-    /// It scales the survival gradient and the survival curvature alike:
-    /// `-∇²ℓ = grad_scale · (-∇²s) + outer_scale · ∇s ∇sᵀ`.
-    grad_scale: f64,
-    /// -ℓ''(s). For event=1 this is +S/(1-S)²; for event=0 it is 0.
-    outer_scale: f64,
-}
-
-/// Exact binary log likelihood from a row log-survival `s`.
-///
-/// This value-only path deliberately does not evaluate derivatives: near
-/// `s = 0`, `log(1-exp(s))` can remain finite after one or more derivatives
-/// cease to be representable. A likelihood-only caller must not fail because
-/// of an output it did not request.
-fn binary_log_likelihood_from_log_survival(
-    log_survival: f64,
-    event: u8,
-) -> Result<f64, LatentSurvivalError> {
-    match event {
-        0 => {
-            if !log_survival.is_finite() || log_survival > 0.0 {
-                return Err(LatentSurvivalError::NumericalFailure {
-                    reason: format!(
-                        "latent-binary requires finite log survival <= 0 for a censored row, got {log_survival:?}"
-                    ),
-                });
-            }
-            Ok(log_survival)
-        }
-        1 => {
-            if !log_survival.is_finite() || log_survival >= 0.0 {
-                return Err(LatentSurvivalError::NumericalFailure {
-                    reason: format!(
-                        "latent-binary requires finite log survival < 0 for an observed event, got {log_survival:?}"
-                    ),
-                });
-            }
-            let event_prob = -log_survival.exp_m1();
-            if !(event_prob.is_finite() && event_prob > 0.0) {
-                return Err(LatentSurvivalError::NumericalFailure {
-                    reason: format!(
-                        "latent-binary event probability is not representable from log survival {log_survival:?}"
-                    ),
-                });
-            }
-            Ok(event_prob.ln())
-        }
-        _ => Err(LatentSurvivalError::InvalidDataset {
-            reason: format!("latent-binary requires event targets in {{0,1}}, got {event}"),
-        }),
-    }
-}
-
-/// Value and first log-survival derivative for the binary row transform.
-fn binary_from_log_survival_through_first(
-    log_survival: f64,
-    event: u8,
-) -> Result<(f64, f64), LatentSurvivalError> {
-    let log_lik = binary_log_likelihood_from_log_survival(log_survival, event)?;
-    if event == 0 {
-        return Ok((log_lik, 1.0));
-    }
-    let odds = (log_survival - log_lik).exp();
-    if !odds.is_finite() {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "latent-binary log-survival derivative order 1 is not representable at {log_survival:?}: {odds:?}"
-            ),
-        });
-    }
-    Ok((log_lik, -odds))
-}
-
-/// Analytic source of truth for derivatives of
-/// `ell(s) = log(1 - exp(s))`, evaluated directly in the log-survival
-/// coordinate `s < 0`.
-///
-/// `P = -expm1(s)` avoids cancellation when survival is near one. Writing the
-/// derivative algebra in terms of the odds `r = exp(s) / P` avoids the `P²`
-/// intermediate that previously underflowed before a finite ratio could be
-/// formed. This base routine computes only through order two; third/fourth
-/// derivatives are validated lazily by the directional-Hessian paths that
-/// consume them, so an unrepresentable unused fourth derivative cannot reject
-/// an otherwise representable likelihood, gradient, and Hessian.
-fn binary_log_survival_scales(log_survival: f64) -> Result<(f64, f64, f64), LatentSurvivalError> {
-    let (log_lik, ell_prime) = binary_from_log_survival_through_first(log_survival, 1)?;
-    let odds = -ell_prime;
-    let one_plus_odds = 1.0 + odds;
-    let ell_pp = -odds * one_plus_odds;
-    let scales = [log_lik, ell_prime, ell_pp];
-    if let Some((order, value)) = scales
-        .iter()
-        .enumerate()
-        .find(|(_, value)| !value.is_finite())
-    {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "latent-binary log-survival derivative order {order} is not representable at {log_survival:?}: {value:?}"
-            ),
-        });
-    }
-    Ok((log_lik, ell_prime, ell_pp))
-}
-
-fn binary_from_log_survival(
-    log_survival: f64,
-    event: u8,
-) -> Result<BinaryFromLogSurvival, LatentSurvivalError> {
-    if event == 0 {
-        // ℓ(s) = s ⇒ ℓ' = 1, ℓ'' = ℓ''' = ℓ'''' = 0.
-        return Ok(BinaryFromLogSurvival {
-            log_lik: binary_log_likelihood_from_log_survival(log_survival, event)?,
-            grad_scale: 1.0,
-            outer_scale: 0.0,
-        });
-    }
-    if event != 1 {
-        return Err(LatentSurvivalError::InvalidDataset {
-            reason: format!("latent-binary requires event targets in {{0,1}}, got {event}"),
-        });
-    }
-    let (log_lik, ell_prime, ell_pp) = binary_log_survival_scales(log_survival)?;
-    let outer_scale = -ell_pp;
-    assert!(
-        outer_scale >= 0.0 || !outer_scale.is_finite(),
-        "binary_from_log_survival invariant: outer_scale (= -ℓ'') must be non-negative for event=1; got {outer_scale}"
-    );
-    Ok(BinaryFromLogSurvival {
-        log_lik,
-        grad_scale: ell_prime,
-        outer_scale,
-    })
-}
-
-/// Binary log-survival chain rule through third order. The extra scalar is
-/// `d outer_scale / ds = -ℓ'''(s)`. The derivative of `grad_scale` is already
-/// available exactly as `-base.outer_scale = ℓ''(s)`.
-fn binary_from_log_survival_through_third(
-    log_survival: f64,
-    event: u8,
-) -> Result<(BinaryFromLogSurvival, f64), LatentSurvivalError> {
-    let base = binary_from_log_survival(log_survival, event)?;
-    if event == 0 {
-        return Ok((base, 0.0));
-    }
-    let odds = -base.grad_scale;
-    let ell_pp = -base.outer_scale;
-    let ell_ppp = ell_pp * (1.0 + 2.0 * odds);
-    if !ell_ppp.is_finite() {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "latent-binary log-survival derivative order 3 is not representable at {log_survival:?}: {ell_ppp:?}"
-            ),
-        });
-    }
-    Ok((base, -ell_ppp))
-}
-
-/// Binary log-survival chain rule through fourth order. Returns
-/// `(base, -ℓ''', -ℓ'''')`, the first and second derivatives of
-/// `base.outer_scale` with respect to log survival.
-fn binary_from_log_survival_through_fourth(
-    log_survival: f64,
-    event: u8,
-) -> Result<(BinaryFromLogSurvival, f64, f64), LatentSurvivalError> {
-    let (base, outer_scale_prime) = binary_from_log_survival_through_third(log_survival, event)?;
-    if event == 0 {
-        return Ok((base, 0.0, 0.0));
-    }
-    let odds = -base.grad_scale;
-    let ell_pp = -base.outer_scale;
-    let ell_pppp = ell_pp * (1.0 + 6.0 * odds + 6.0 * odds * odds);
-    if !ell_pppp.is_finite() {
-        return Err(LatentSurvivalError::NumericalFailure {
-            reason: format!(
-                "latent-binary log-survival derivative order 4 is not representable at {log_survival:?}: {ell_pppp:?}"
-            ),
-        });
-    }
-    Ok((base, outer_scale_prime, -ell_pppp))
 }
 
 /// Fitted frailty-scale coordinate used by exact saved latent-survival ALO.
@@ -3925,30 +2410,30 @@ pub fn latent_survival_alo_row_geometry(
         input.unloaded_hazard_exit,
     )
     .map_err(String::from)?;
-    let (_, log_likelihood_score, negative_log_likelihood_hessian) =
-        latent_survival_row_primary_gradient_hessian(
-            RowKernels::once(input.quadrature),
-            &row,
-            LatentSurvivalPrimaryPoint {
-                q_entry: input.q_entry,
-                q_exit: input.q_exit,
-                qdot_exit: input.qdot_exit,
-                q_right: input.q_right,
-                mu: input.mu,
-                sigma,
-            },
-            include_log_sigma,
-        )?;
+    let (_, gradient, hessian) = LatentRowPoint {
+        kernels: RowKernels::once(input.quadrature),
+        row,
+        point: LatentSurvivalPrimaryPoint {
+            q_entry: input.q_entry,
+            q_exit: input.q_exit,
+            qdot_exit: input.qdot_exit,
+            q_right: input.q_right,
+            mu: input.mu,
+            sigma,
+        },
+        estimates_sigma: include_log_sigma,
+        outcome: LatentOutcome::Survival,
+    }
+    .along(&[])?
+    .into_channels();
     let nll_score = checked_saved_alo_scale_vector(
-        log_likelihood_score.slice(s![0..dimension]).to_owned(),
+        Array1::from_shape_fn(dimension, |a| gradient[a]),
         -input.prior_weight,
         "latent-survival ALO NLL score",
     )?;
     let observed_hessian = checked_saved_alo_scale_matrix(
-        negative_log_likelihood_hessian
-            .slice(s![0..dimension, 0..dimension])
-            .to_owned(),
-        input.prior_weight,
+        Array2::from_shape_fn((dimension, dimension), |(a, b)| hessian[a][b]),
+        -input.prior_weight,
         "latent-survival ALO observed Hessian",
     )?;
     Ok(AloRowGeometry {
@@ -3958,9 +2443,8 @@ pub fn latent_survival_alo_row_geometry(
     })
 }
 
-/// Replay one saved latent-binary row through the exact right-censored latent
-/// survival authority and the fitter's analytic binary-from-log-survival
-/// chain. `W` is the observed NLL Hessian; the score outer product remains a
+/// Replay one saved latent-binary row through the row expression the fitter
+/// uses. `W` is the observed NLL Hessian; the score outer product remains a
 /// separate downstream ALO covariance channel.
 pub fn latent_binary_alo_row_geometry(
     input: LatentBinaryAloRowInput<'_>,
@@ -3975,12 +2459,7 @@ pub fn latent_binary_alo_row_geometry(
             coordinate_values,
         });
     }
-    if input.event > 1 {
-        return Err(format!(
-            "latent-binary ALO event must be 0 or 1, got {}",
-            input.event
-        ));
-    }
+    let outcome = LatentOutcome::of_binary(input.event)?;
     if !input.sigma.is_finite() || input.sigma < 0.0 {
         return Err(format!(
             "latent-binary ALO frailty sigma must be finite and non-negative, got {:?}",
@@ -4005,44 +2484,37 @@ pub fn latent_binary_alo_row_geometry(
         0.0,
     )
     .map_err(String::from)?;
-    let (log_survival, survival_score, survival_negative_hessian) =
-        latent_survival_row_primary_gradient_hessian(
-            RowKernels::once(input.quadrature),
-            &row,
-            LatentSurvivalPrimaryPoint {
-                q_entry: input.q_entry,
-                q_exit: input.q_exit,
-                qdot_exit: 1.0,
-                q_right: input.q_exit,
-                mu: input.mu,
-                sigma: input.sigma,
-            },
-            false,
-        )?;
-    let binary = binary_from_log_survival(log_survival, input.event).map_err(String::from)?;
-    let primary_indices = [
+    let (_, gradient, hessian) = LatentRowPoint {
+        kernels: RowKernels::once(input.quadrature),
+        row,
+        point: LatentSurvivalPrimaryPoint {
+            q_entry: input.q_entry,
+            q_exit: input.q_exit,
+            qdot_exit: 1.0,
+            q_right: input.q_exit,
+            mu: input.mu,
+            sigma: input.sigma,
+        },
+        estimates_sigma: false,
+        outcome,
+    }
+    .along(&[])?
+    .into_channels();
+    let coordinates: [usize; DIMENSION] = [
         LATENT_SURVIVAL_PRIMARY_Q_ENTRY,
         LATENT_SURVIVAL_PRIMARY_Q_EXIT,
         LATENT_SURVIVAL_PRIMARY_MU,
     ];
-    let binary_log_likelihood_score = Array1::from_shape_fn(DIMENSION, |axis| {
-        binary.grad_scale * survival_score[primary_indices[axis]]
-    });
-    let binary_negative_log_likelihood_hessian =
-        Array2::from_shape_fn((DIMENSION, DIMENSION), |(left, right)| {
-            let source_left = primary_indices[left];
-            let source_right = primary_indices[right];
-            binary.grad_scale * survival_negative_hessian[[source_left, source_right]]
-                + binary.outer_scale * survival_score[source_left] * survival_score[source_right]
-        });
     let nll_score = checked_saved_alo_scale_vector(
-        binary_log_likelihood_score,
+        Array1::from_iter(coordinates.map(|a| gradient[a])),
         -input.prior_weight,
         "latent-binary ALO NLL score",
     )?;
     let observed_hessian = checked_saved_alo_scale_matrix(
-        binary_negative_log_likelihood_hessian,
-        input.prior_weight,
+        Array2::from_shape_fn((DIMENSION, DIMENSION), |(a, b)| {
+            hessian[coordinates[a]][coordinates[b]]
+        }),
+        -input.prior_weight,
         "latent-binary ALO observed Hessian",
     )?;
     Ok(AloRowGeometry {
@@ -4117,151 +2589,6 @@ fn latent_time_guard_motion(
     Ok(guard
         .filter(|_| is_time_block)
         .map(|rows| ConstraintSet::Dense(rows.offset_motion(offset_rate.view()))))
-}
-
-/// A latent-binary row's NLL channels along one primary direction `u`, from one
-/// one-seed fixed-σ lift (#2714): `(∇ℓ_bin, −∇²ℓ_bin, D_u(−∇²ℓ_bin))`.
-///
-/// The binary chain reads the survival value, gradient `g`, Hessian `H` and the
-/// one-seed third contraction `T(u)`:
-///
-/// ```text
-///   ∇ℓ_bin        = grad_scale·g,
-///   −∇²ℓ_bin      = grad_scale·(−H) + outer_scale·g gᵀ,
-///   D_u(−∇²ℓ_bin) = grad_scale·(−T(u)) − outer_scale·(g·u)·(−H) + outer_scale′·(g·u)·g gᵀ
-///                   + outer_scale·((−H u) gᵀ + g (−H u)ᵀ),
-/// ```
-///
-/// where `grad_scale`, `outer_scale` and `outer_scale′` are functions of the row's
-/// value alone.
-fn latent_binary_row_one_seed_channels(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    direction: &Array1<f64>,
-) -> Result<(Array1<f64>, Array2<f64>, Array2<f64>), LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    // OneSeed already carries the ordinary value/gradient/Hessian in its base
-    // part; the binary outer chain reuses those channels instead of running a
-    // separate Order2 row first.
-    let row_jet = latent_survival_row_primary_one_seed_fixed_sigma(kernels, row, point, direction)?;
-    let (binary, outer_scale_prime) =
-        binary_from_log_survival_through_third(row_jet.base.value(), event)?;
-    let base_gradient = row_jet.base.g();
-    let base_hessian = row_jet.base.h();
-    let contracted_third = row_jet.contracted_third();
-    let survival_gradient =
-        Array1::from_shape_fn(dim, |a| if live(a) { base_gradient[a] } else { 0.0 });
-    let survival_hessian = Array2::from_shape_fn((dim, dim), |(a, b)| {
-        if live(a) && live(b) {
-            -base_hessian[a][b]
-        } else {
-            0.0
-        }
-    });
-    let third = Array2::from_shape_fn((dim, dim), |(a, b)| {
-        if live(a) && live(b) {
-            -contracted_third[a][b]
-        } else {
-            0.0
-        }
-    });
-    let g_u = -survival_hessian.dot(direction);
-    let t_u = survival_gradient.dot(direction);
-    let mut neg_third = binary.grad_scale * third;
-    neg_third.scaled_add(-binary.outer_scale * t_u, &survival_hessian);
-    let mut neg_hessian = binary.grad_scale * &survival_hessian;
-    for a in 0..dim {
-        for b in 0..dim {
-            neg_third[[a, b]] += outer_scale_prime * t_u * survival_gradient[a] * survival_gradient[b]
-                + binary.outer_scale
-                    * (g_u[a] * survival_gradient[b] + survival_gradient[a] * g_u[b]);
-            neg_hessian[[a, b]] += binary.outer_scale * survival_gradient[a] * survival_gradient[b];
-        }
-    }
-    let gradient = binary.grad_scale * &survival_gradient;
-    Ok((gradient, neg_hessian, neg_third))
-}
-
-/// `D_u D_v(−∇²ℓ_bin)` of a latent-binary row, from one two-seed fixed-σ lift
-/// (#2714). One TwoSeed row carries the base VGH, both one-seed Hessians and the
-/// mixed two-seed Hessian, so the binary chain closes without the four complete
-/// rows (Order2 + OneSeed(u) + OneSeed(v) + TwoSeed(u,v)) a composition would run.
-fn latent_binary_row_contracted_fourth(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let row_jet =
-        latent_survival_row_primary_two_seed_fixed_sigma(kernels, row, point, direction_u, direction_v)?;
-    let (binary, outer_scale_prime, outer_scale_second) =
-        binary_from_log_survival_through_fourth(row_jet.base.value(), event)?;
-    let base_gradient = row_jet.base.g();
-    let base_hessian = row_jet.base.h();
-    let contracted_third_u = row_jet.eps.h();
-    let contracted_third_v = row_jet.del.h();
-    let contracted_fourth = row_jet.contracted_fourth();
-    let survival_gradient = Array1::from_shape_fn(LATENT_SURVIVAL_PRIMARY_DIM, |a| {
-        if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA {
-            base_gradient[a]
-        } else {
-            0.0
-        }
-    });
-    let pad_matrix =
-        |matrix: &[[f64; LATENT_SURVIVAL_PRIMARY_LOG_SIGMA]; LATENT_SURVIVAL_PRIMARY_LOG_SIGMA]| {
-            Array2::from_shape_fn(
-                (LATENT_SURVIVAL_PRIMARY_DIM, LATENT_SURVIVAL_PRIMARY_DIM),
-                |(a, b)| {
-                    if a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA && b < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA
-                    {
-                        -matrix[a][b]
-                    } else {
-                        0.0
-                    }
-                },
-            )
-        };
-    let survival_hessian = pad_matrix(&base_hessian);
-    let third_u = pad_matrix(&contracted_third_u);
-    let third_v = pad_matrix(&contracted_third_v);
-    let fourth = pad_matrix(&contracted_fourth);
-    let g_u = -survival_hessian.dot(direction_u);
-    let g_v = -survival_hessian.dot(direction_v);
-    let g_uv = -third_v.dot(direction_u);
-    let t_u = survival_gradient.dot(direction_u);
-    let t_v = survival_gradient.dot(direction_v);
-    let l_uv = -direction_u.dot(&survival_hessian.dot(direction_v));
-    let grad_scale_prime = -binary.outer_scale;
-    let grad_scale_second = -outer_scale_prime;
-    let c_u = grad_scale_prime * t_u;
-    let c_v = grad_scale_prime * t_v;
-    let c_uv = grad_scale_second * t_u * t_v + grad_scale_prime * l_uv;
-    let o_u = outer_scale_prime * t_u;
-    let o_v = outer_scale_prime * t_v;
-    let o_uv = outer_scale_second * t_u * t_v + outer_scale_prime * l_uv;
-    let mut primary = binary.grad_scale * fourth;
-    primary.scaled_add(c_u, &third_v);
-    primary.scaled_add(c_v, &third_u);
-    primary.scaled_add(c_uv, &survival_hessian);
-    for a in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-        for b in 0..LATENT_SURVIVAL_PRIMARY_DIM {
-            primary[[a, b]] += o_uv * survival_gradient[a] * survival_gradient[b]
-                + o_v * (g_u[a] * survival_gradient[b] + survival_gradient[a] * g_u[b])
-                + o_u * (g_v[a] * survival_gradient[b] + survival_gradient[a] * g_v[b])
-                + binary.outer_scale
-                    * (g_uv[a] * survival_gradient[b]
-                        + g_u[a] * g_v[b]
-                        + g_v[a] * g_u[b]
-                        + survival_gradient[a] * g_uv[b]);
-        }
-    }
-    Ok(primary)
 }
 
 impl LatentBinaryFamily {
@@ -4348,13 +2675,8 @@ where
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessian_directional_derivative_dense(&self.block_states, d_beta_flat)
-            .map(Some)
-    }
-
-    fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family
-            .exact_newton_joint_hessian_directional_derivative_all_axes_dense(&self.block_states)
+            .negative_log_likelihood(&self.block_states)?
+            .hessian_along(d_beta_flat)
             .map(Some)
     }
 
@@ -4364,27 +2686,20 @@ where
         d_beta_v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
         self.family
-            .exact_newton_joint_hessian_second_directional_derivative_dense(
-                &self.block_states,
-                d_beta_u,
-                d_beta_v,
-            )
+            .negative_log_likelihood(&self.block_states)?
+            .hessian_along_both(d_beta_u, d_beta_v)
             .map(Some)
     }
 }
 
 mod baseline_chart_pairs;
 mod custom_family;
-mod jeffreys_rotated;
+mod row_likelihood;
 mod row_passes;
 
-use baseline_chart_pairs::{
-    LatentChartPasses, latent_binary_row_unloaded_scale_fourth,
-    latent_binary_row_unloaded_scale_second_third, latent_survival_row_unloaded_scale_fourth,
-    latent_survival_row_unloaded_scale_second_third,
-};
-use jeffreys_rotated::LatentRotatedRows;
-use row_passes::{LatentPassRow, LatentRowFamily, RowResult, unit_axis};
+use baseline_chart_pairs::LatentChartMotion;
+use row_likelihood::{LatentOutcome, LatentRowPoint, LatentSeed};
+use row_passes::{LatentRowFamily, LatentTerms, RowResult};
 
 #[cfg(test)]
 mod tests_moving_guard;

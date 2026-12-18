@@ -84,9 +84,9 @@
 //! dL/dθ = ½tr(Λ⁻¹Ṁ) + δ̄ᵀġ + ½δ̄ᵀṀδ̄ − (ν̃ − T̃ū)ᵀAβ̂̇,    ū = Aδ̄ + d.
 //! ```
 //!
-//! - **The trace term** is the log-determinant trace a criterion takes on `Λ`, the precision that
-//!   [`ConeLaplace::laplace_precision`] returns. [`ConeLaplace::first_order`] returns the rest,
-//!   the derivative of the share `L − ½ln|Λ|`.
+//! - **The trace term** is the log-determinant trace a criterion takes on `Λ`, which is `M` with
+//!   the rows that [`ConeLaplace::added_rows`] returns. [`ConeLaplace::first_order`] returns the
+//!   rest, the derivative of the share `L − ½ln|Λ|`.
 //! - **The Hessian** is not stationary in the sites. The sites move along the linearized fixed
 //!   point, a `2q × 2q` system in the posterior of `u`, `(Σ_u, ū) = (AΛ⁻¹Aᵀ, Aδ̄ + d)`.
 //! - **What [`ConeLaplace::second_order`] returns** is everything in `d²L` except the fixed-site
@@ -117,6 +117,7 @@
 //! scale and divides them by that row's norm there, a constant rescaling that leaves `L` unchanged.
 
 use super::normal_lift::{BindingFace, ConvergedSites, LiftedPosterior, NormalLift, NormalLiftRate, RaisedPrecision};
+use crate::estimate::reml::reml_outer_engine::SignedRows;
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerArrayView, FaerCholesky, FaerLu, array1_to_col_matmut};
 use gam_linalg::matrix::symmetrize;
@@ -332,7 +333,6 @@ fn site_update(
 /// The Gaussian part at a set of sites: `Λ = M + AᵀT̃A` and what the posterior of `u` reads off
 /// it.
 struct GaussianPart {
-    precision: Array2<f64>,
     inverse: Array2<f64>,
     log_det: f64,
     h: Array1<f64>,
@@ -349,7 +349,6 @@ struct GaussianPart {
 
 /// `Λ = M + AᵀT̃A` at a set of sites, with what is read through its Cholesky.
 struct SitePrecision {
-    precision: Array2<f64>,
     inverse: Array2<f64>,
     log_det: f64,
     h: Array1<f64>,
@@ -427,7 +426,7 @@ fn site_precision(
     if !value_forward_error.is_finite() {
         return Err(ConeLaplaceRefusal::NonFinite { what: "posterior of the sites" });
     }
-    Ok(SitePrecision { precision, inverse, log_det, h, mean_offset, condition_floor, value_forward_error })
+    Ok(SitePrecision { inverse, log_det, h, mean_offset, condition_floor, value_forward_error })
 }
 
 fn gaussian_part(
@@ -439,7 +438,7 @@ fn gaussian_part(
     nu: &Array1<f64>,
     sweep: usize,
 ) -> Result<GaussianPart, ConeLaplaceRefusal> {
-    let SitePrecision { precision, inverse, log_det, h, mean_offset, condition_floor, value_forward_error } =
+    let SitePrecision { inverse, log_det, h, mean_offset, condition_floor, value_forward_error } =
         site_precision(precision_m, gradient, rows, slack, tau, nu, sweep)?;
     let normal_solves = inverse.dot(&rows.t());
     let variance = (rows * &normal_solves.t()).sum_axis(Axis(1));
@@ -448,7 +447,6 @@ fn gaussian_part(
         return Err(ConeLaplaceRefusal::NonFinite { what: "posterior of the sites" });
     }
     Ok(GaussianPart {
-        precision,
         inverse,
         log_det,
         h,
@@ -663,7 +661,6 @@ pub struct ConeLaplace {
     mode: Array1<f64>,
     tau: Array1<f64>,
     nu: Array1<f64>,
-    precision: Array2<f64>,
     inverse: Array2<f64>,
     mean_offset: Array1<f64>,
     normal_solves: Array2<f64>,
@@ -1239,7 +1236,6 @@ impl ConeLaplace {
                     mode: beta.clone(),
                     tau,
                     nu,
-                    precision: part.precision,
                     inverse: part.inverse,
                     mean_offset: part.mean_offset,
                     normal_solves: part.normal_solves,
@@ -1268,7 +1264,7 @@ impl ConeLaplace {
         self.value
     }
 
-    /// `½ln|Λ|`, the log-determinant a criterion prices on [`Self::laplace_precision`].
+    /// `½ln|Λ|` for `Λ = M + AᵀT̃A` at the fixed point, which a criterion prices by itself.
     pub fn log_det_half(&self) -> f64 {
         self.log_det_half
     }
@@ -1285,17 +1281,12 @@ impl ConeLaplace {
         self.band
     }
 
-    /// `Λ = M + AᵀT̃A` at the fixed point.
-    pub fn laplace_precision(&self) -> &Array2<f64> {
-        &self.precision
-    }
-
-    /// `Λ − M`: `AᵀT̃A`, and what was added along the binding normals. It is never read off `Λ`,
-    /// whose own rounding a strong penalty in `M` can lift above it.
-    pub fn added_precision(&self) -> Array2<f64> {
-        let sites = self.rows.t().dot(&self.site_weighted_rows());
+    /// The rows of `Λ − M`: `AᵀT̃A`, and what was added along the binding normals. They are never
+    /// read off `Λ`, whose own rounding a strong penalty in `M` can lift above them.
+    pub fn added_rows(&self) -> SignedRows {
+        let sites = SignedRows::of(&self.tau, &self.rows);
         match &self.lifted {
-            Some(lifted) => sites + lifted.added_precision(),
+            Some(lifted) => sites.and(&lifted.added_rows()),
             None => sites,
         }
     }

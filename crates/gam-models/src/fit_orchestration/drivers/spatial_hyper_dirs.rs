@@ -23,37 +23,10 @@ fn try_build_spatial_term_log_kappa_derivative(
     };
 
     let derivative_bundle = match &termspec.basis {
-        SmoothBasisSpec::ThinPlate {
-            feature_cols,
-            spec,
-            input_scale,
-        } => {
-            let mut x = select_columns(data, feature_cols).map_err(EstimationError::from)?;
-            let mut spec_local = spec.clone();
-            if let Some(scale) = input_scale {
-                scale.standardize(&mut x);
-                spec_local.length_scale = scale
-                    .to_standardized_units(gam_terms::OriginalUnits::new(spec.length_scale))
-                    .standardized_value();
-            }
-            // Same fitted-chart replay as the Matérn arm below: the realizer's
-            // spec is in `z_local`; the metadata carries the composed chart.
-            if let BasisMetadata::ThinPlate {
-                identifiability_transform: Some(transform),
-                ..
-            } = &smooth_term.metadata
-            {
-                spec_local.identifiability = SpatialIdentifiability::FrozenTransform {
-                    transform: transform.clone(),
-                };
-            }
-            build_thin_plate_basis_log_kappa_derivatives(x.view(), &spec_local)
-                .map_err(EstimationError::from)?
-        }
-        SmoothBasisSpec::Sphere { .. } => return Ok(None),
+        SmoothBasisSpec::ThinPlate { .. } | SmoothBasisSpec::Sphere { .. } => return Ok(None),
         // Constant-curvature smooths expose κ as one signed, design-moving
-        // outer ψ-coordinate (#944 stage 3 final wiring). Unlike the Matérn /
-        // Duchon / TPS kernels — whose ψ-coordinate is `log κ = −log ℓ` — the
+        // outer ψ-coordinate (#944 stage 3 final wiring). Unlike the Matérn
+        // and Duchon kernels — whose ψ-coordinate is `log κ = −log ℓ` — the
         // constant-curvature ψ-coordinate is the **raw curvature κ itself**, so
         // κ = 0 stays an interior point of the `S^d ← ℝ^d → H^d` family. The
         // bundle therefore carries `∂·/∂κ` / `∂²·/∂κ²` directly, and the chart
@@ -271,7 +244,7 @@ fn try_build_spatial_log_kappa_hyper_dirs(
 fn spatial_log_kappa_hyper_dirs_frominfo_list(
     info_list: Vec<SpatialPsiDerivative>,
 ) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
-    use gam_solve::estimate::reml::ImplicitDerivLevel;
+    use gam_problem::PsiDerivative;
     use std::collections::HashMap;
 
     let log_kappa_dim = info_list.len();
@@ -291,7 +264,6 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
     let mut hyper_dirs = Vec::with_capacity(log_kappa_dim);
     for (i, info) in info_list.into_iter().enumerate() {
         let SpatialPsiDerivative {
-            penalty_index: _,
             penalty_indices,
             global_range,
             total_p,
@@ -311,7 +283,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
         xsecond[i] = Some(if let Some(ref op) = implicit_operator {
             gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
                 op.clone(),
-                ImplicitDerivLevel::SecondDiag(implicit_axis),
+                PsiDerivative::Second(implicit_axis, implicit_axis),
                 global_range.clone(),
                 total_p,
             )
@@ -338,7 +310,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
                         xsecond[j] = Some(if let Some(ref op) = implicit_operator {
                             gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
                                 op.clone(),
-                                ImplicitDerivLevel::SecondCross(implicit_axis, b_axis),
+                                PsiDerivative::Second(implicit_axis, b_axis),
                                 global_range.clone(),
                                 total_p,
                             )
@@ -450,7 +422,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
         let x_first_hyper = if let Some(ref op) = implicit_operator {
             gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
                 op.clone(),
-                ImplicitDerivLevel::First(implicit_axis),
+                PsiDerivative::First(implicit_axis),
                 global_range.clone(),
                 total_p,
             )

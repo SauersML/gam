@@ -9,10 +9,9 @@
 //! penalty tail, for a huge `λ` and for the Firth term.
 
 use crate::common::outer_criterion::Problem;
-use gam::mixture_link::state_from_sasspec;
 use gam::smooth::BlockwisePenalty;
 use gam::test_support::coefficient_difference_penalty;
-use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily, SasLinkSpec, StandardLink};
+use gam::types::{BetaLogisticState, InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use ndarray::{Array1, Array2, Axis, array};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -287,15 +286,15 @@ fn firth_term_matches() {
 }
 
 #[test]
-fn sas_link_state_reaches_the_criterion() {
-    let cost = |initial_epsilon: f64, initial_log_delta: f64| {
+fn the_shape_of_a_link_reaches_the_criterion() {
+    let cost = |epsilon: f64, log_delta: f64| {
         let data = uniform_columns(21, (120, 6), -0.15, coin);
         let (response, link) = (ResponseFamily::Binomial, StandardLink::Logit);
         let mut problem = Problem::new(data, vec![ridge(6, 1..6)], &[1], response, link);
-        let sas = SasLinkSpec { initial_epsilon, initial_log_delta };
-        let state = InverseLink::Sas(state_from_sasspec(sas).expect("SAS state"));
-        problem.options.family = LikelihoodSpec::new(ResponseFamily::Binomial, state);
-        problem.options.fit.sas_link = Some(sas);
+        let shape = BetaLogisticState { epsilon, log_delta };
+        let link = InverseLink::BetaLogistic(shape);
+        problem.options.family = LikelihoodSpec::new(ResponseFamily::Binomial, link);
+        problem.options.fit.beta_logistic = Some(shape);
         problem.cost(&[0.7]).expect("outer criterion")
     };
     assert!((cost(0.0, 0.0) - cost(0.45, -0.6)).abs() > 1e-6);

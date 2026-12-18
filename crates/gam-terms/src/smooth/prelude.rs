@@ -1,31 +1,28 @@
 use crate::basis::{
     AnisoSeedMode, BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError,
-    BasisMetadata, CenterStrategy, CenterStrategyKind, ConstantCurvatureBasisSpec,
+    BasisMetadata, CenterStrategy, ConstantCurvatureBasisSpec,
     ConstructiveQuadratic, DuchonBasisSpec, ActivePenalty, ActivePenaltyInfo, DroppedPenaltyInfo,
     MaternBasisSpec, MaternLengthScale, PenaltyCandidate, PenaltySource,
     SpatialIdentifiability,
     SphericalSplineBasisSpec, ThinPlateBasisSpec,
-    build_bspline_basis_1d, build_bspline_basis_1d_realizing, charted_design,
+    build_bspline_basis_1d, build_bspline_basis_1d_realizing,
     build_constant_curvature_basis,
     build_duchon_basiswithworkspace, build_matern_basis_seeded,
-    build_spherical_spline_basis, build_thin_plate_basis, center_strategy_is_auto,
-    center_strategy_kind, center_strategy_with_num_centers,
+    build_spherical_spline_basis_realizing, build_thin_plate_basis, center_strategy_is_auto,
+    center_strategy_with_num_centers,
     filter_penalty_candidates,
     pairwise_distance_bounds,
     pairwise_distance_bounds_sampled, points_in_aniso_y_space, select_centers_by_strategy,
-    sum_to_zero_transform,
 };
 
 pub use crate::basis::matern_operator_penalty_triplet_at_length_scale;
-
-use gam_problem::penalty_matrix::kronecker_product;
 
 use gam_problem::EstimationError;
 
 use gam_linalg::faer_ndarray::fast_ab;
 
 use gam_linalg::matrix::{
-    BlockDesignOperator, DesignBlock, DesignMatrix, LinearOperator, tensor_product_design,
+    BlockDesignOperator, DesignBlock, DesignMatrix, LinearOperator,
 };
 
 use gam_problem::LinearInequalityConstraints;

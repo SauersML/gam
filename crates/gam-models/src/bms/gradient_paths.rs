@@ -4,14 +4,6 @@ use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
 use gam_math::probability::normal_logcdf_derivatives;
 use gam_row_macros::row_program;
 
-/// The weighted location and scale of a latent score, with its effective sample
-/// size `(Σw)²/Σw²`.
-pub(crate) struct WeightedLocationScale {
-    pub(crate) mean: f64,
-    pub(crate) sd: f64,
-    pub(crate) effective_n: f64,
-}
-
 /// The weighted mean and standard deviation of `z`, refused where the weights
 /// carry fewer than two effective observations or the spread is inside the
 /// weighted mean's rounding band.
@@ -19,7 +11,7 @@ pub(crate) fn weighted_location_scale(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     context: &str,
-) -> Result<WeightedLocationScale, String> {
+) -> Result<(f64, f64), String> {
     if z.len() != weights.len() {
         return Err(format!(
             "{context} latent-score normalization length mismatch: z={}, weights={}",
@@ -65,109 +57,7 @@ pub(crate) fn weighted_location_scale(
             "{context} requires z with positive finite weighted standard deviation"
         ));
     }
-    Ok(WeightedLocationScale {
-        mean,
-        sd,
-        effective_n,
-    })
-}
-
-pub(crate) fn standardize_latent_z_with_policy(
-    z: &Array1<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-    policy: &LatentZPolicy,
-) -> Result<(Array1<f64>, LatentZNormalization), String> {
-    let WeightedLocationScale {
-        mean,
-        sd,
-        effective_n,
-    } = weighted_location_scale(z, weights, context)?;
-    let weight_sum = weights.iter().copied().sum::<f64>();
-    let target_norm = match policy.normalization {
-        LatentZNormalizationMode::None => LatentZNormalization { mean: 0.0, sd: 1.0 },
-        LatentZNormalizationMode::FitWeighted => LatentZNormalization { mean, sd },
-        LatentZNormalizationMode::Frozen {
-            mean: frozen_mean,
-            sd: frozen_sd,
-        } => LatentZNormalization {
-            mean: frozen_mean,
-            sd: frozen_sd,
-        },
-    };
-    let mean_tol = policy.mean_tol_multiplier / effective_n.sqrt();
-    let sd_tol = policy.sd_tol_multiplier / (2.0 * (effective_n - 1.0).max(1.0)).sqrt();
-    let check_msg = || {
-        format!(
-            "{context} requires z to already be approximately latent N(0,1) before identification normalization; got mean={mean:.6e}, sd={sd:.6e}, effective_n={effective_n:.1}, allowed_mean={mean_tol:.3e}, allowed_sd={sd_tol:.3e}"
-        )
-    };
-    if mean.abs() > mean_tol || (sd - 1.0).abs() > sd_tol {
-        match policy.check_mode {
-            LatentZCheckMode::Strict => return Err(check_msg()),
-            LatentZCheckMode::WarnOnly => log::debug!("{}", check_msg()),
-            LatentZCheckMode::Off => {}
-        }
-    }
-
-    let normalization = target_norm;
-    let z_std = normalization.apply(z, context)?;
-    // Standardized moments of z_std itself. `z_std` has weighted mean 0 and
-    // variance 1 only in `FitWeighted` mode; under `None`/`Frozen` its raw
-    // third/fourth moments are NOT the named statistics (a ×3-scaled Gaussian
-    // would read "excess_kurtosis≈240"), so center and scale by z_std's own
-    // weighted moments before labeling them skewness / excess kurtosis.
-    let std_mean = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let std_var = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean) * (zi - std_mean))
-        .sum::<f64>()
-        / weight_sum;
-    // `z` passed the spread test above, and `apply` divides by a positive finite sd.
-    // So a non-positive variance here can only come from the standardized scores
-    // underflowing, and the moments below would read 0/0.
-    if !(std_var.is_finite() && std_var > 0.0) {
-        return Err(format!(
-            "{context} latent-score standardization left no representable spread (weighted variance {std_var:e})"
-        ));
-    }
-    let skew = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean).powi(3))
-        .sum::<f64>()
-        / weight_sum
-        / std_var.powf(1.5);
-    let kurt = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean).powi(4))
-        .sum::<f64>()
-        / weight_sum
-        / (std_var * std_var)
-        - 3.0;
-    if skew.abs() > policy.max_abs_skew || kurt.abs() > policy.max_abs_excess_kurtosis {
-        let msg = format!(
-            "{context} requires z to be approximately Gaussian after identification normalization; got skewness={skew:.3}, excess_kurtosis={kurt:.3}"
-        );
-        match policy.check_mode {
-            LatentZCheckMode::Strict => return Err(msg),
-            LatentZCheckMode::WarnOnly => log::debug!("{}", msg),
-            LatentZCheckMode::Off => {}
-        }
-    }
-    if skew.abs() > 0.75 || kurt.abs() > 2.0 {
-        log::debug!(
-            "{context}: z has skewness={skew:.3} and excess kurtosis={kurt:.3}; latent-measure auto-selection will use empirical calibration unless stricter diagnostics pass"
-        );
-    }
-    Ok((z_std, normalization))
+    Ok((mean, sd))
 }
 
 pub fn padded_deviation_seed(seed: &Array1<f64>, min_iqr: f64, pad_fraction: f64) -> Array1<f64> {
@@ -1014,77 +904,6 @@ pub(crate) fn signed_probit_neglog_unary_stack(signed_margin: f64, weight: f64) 
     ]
 }
 
-#[inline]
-pub(super) fn signed_probit_neglog_unary_stack_fifth(signed_margin: f64, weight: f64) -> [f64; 6] {
-    if weight == 0.0 || signed_margin == f64::INFINITY {
-        return [0.0; 6];
-    }
-    gam_math::probability::normal_logcdf_derivatives_through_fifth(signed_margin)
-        .map(|derivative| -weight * derivative)
-}
-
-// The fifth Bell remainder of a unary function composed with an implicit
-// intercept whose derivatives through order four are already known. This
-// polynomial has no fifth coefficient: the missing intercept derivative enters
-// the constraint linearly through F_a and is solved analytically by the caller.
-row_program! {
-    fn implicit_fourth_polynomial(q, g;
-        a10, a01, a20, a11, a02, a30, a21, a12, a03,
-        a40, a31, a22, a13, a04, f0, f1, f2, f3, f4, f5
-    )
-    emit [fifth];
-    leaves { supplied_function => supplied }
-    witnesses [];
-    {
-        let q2 = mul(q, q);
-        let q3 = mul(q2, q);
-        let q4 = mul(q3, q);
-        let g2 = mul(g, g);
-        let g3 = mul(g2, g);
-        let g4 = mul(g3, g);
-        let linear = add(scale(q, a10), scale(g, a01));
-        let quadratic = add(add(scale(q2, a20), scale(mul(q, g), a11)), scale(g2, a02));
-        let cubic = add(add(scale(q3, a30), scale(mul(q2, g), a21)),
-            add(scale(mul(q, g2), a12), scale(g3, a03)));
-        let quartic = add(add(scale(q4, a40), scale(mul(q3, g), a31)),
-            add(scale(mul(q2, g2), a22), add(scale(mul(q, g3), a13), scale(g4, a04))));
-        let polynomial = add(add(linear, quadratic), add(cubic, quartic));
-        return compose(supplied_function, polynomial, f0, f1, f2, f3, f4, f5);
-    }
-}
-
-pub(super) fn implicit_intercept_fifth_composition(
-    intercept: &gam_math::jet_tower::Tower4<2>,
-    slope_coefficient: f64,
-    stack: [f64; 6],
-) -> [[[[[f64; 2]; 2]; 2]; 2]; 2] {
-    let a = intercept;
-    implicit_fourth_polynomial_fifth_full(
-        0.0,
-        0.0,
-        a.g[0],
-        a.g[1] + slope_coefficient,
-        a.h[0][0] / 2.0,
-        a.h[0][1],
-        a.h[1][1] / 2.0,
-        a.t3[0][0][0] / 6.0,
-        a.t3[0][0][1] / 2.0,
-        a.t3[0][1][1] / 2.0,
-        a.t3[1][1][1] / 6.0,
-        a.t4[0][0][0][0] / 24.0,
-        a.t4[0][0][0][1] / 6.0,
-        a.t4[0][0][1][1] / 4.0,
-        a.t4[0][1][1][1] / 6.0,
-        a.t4[1][1][1][1] / 24.0,
-        stack[0],
-        stack[1],
-        stack[2],
-        stack[3],
-        stack[4],
-        stack[5],
-    )
-}
-
 /// The OBSERVED slope `b = s·g`. Identity in `g`, exactly as in the survival
 /// family — see `survival::marginal_slope::row_math::rigid_observed_slope` for
 /// why the block's former `logslope` name was the thing that was wrong here
@@ -1704,15 +1523,6 @@ fn rigid_observed_scale_stack(observed_slope: f64) -> [f64; 5] {
     ]
 }
 
-#[inline(always)]
-fn rigid_observed_scale_stack_fifth(observed_slope: f64) -> [f64; 6] {
-    let d = rigid_observed_scale_stack(observed_slope);
-    let inverse = d[0].recip();
-    let fifth =
-        15.0 * observed_slope * (3.0 - 4.0 * observed_slope * observed_slope) * inverse.powi(9);
-    [d[0], d[1], d[2], d[3], d[4], fifth]
-}
-
 row_program! {
     fn rigid_standard_normal_program(
         marginal_eta,
@@ -1727,13 +1537,13 @@ row_program! {
         outcome_sign: sign,
         weight
     )
-    emit [generic, order2, fifth, full];
+    emit [generic, order2, full];
     leaves {
         // The marginal-link stack `[q, q1, q2, q3, q4]` is supplied: the map's
         // constructor evaluated it at the same `eta` the program composes at.
         supplied_link => supplied,
-        observed_scale => rigid_observed_scale_stack => rigid_observed_scale_stack_cuda => rigid_observed_scale_stack_fifth,
-        signed_probit => signed_probit_neglog_unary_stack => signed_probit_neglog_unary_stack_cuda => signed_probit_neglog_unary_stack_fifth,
+        observed_scale => rigid_observed_scale_stack,
+        signed_probit => signed_probit_neglog_unary_stack,
     }
     // The signed margin is the one intermediate a caller must inspect (a NaN or
     // `-inf` margin is a domain error, not a curvature to erase), so the program
@@ -1747,8 +1557,7 @@ row_program! {
             marginal_q1,
             marginal_q2,
             marginal_q3,
-            marginal_q4,
-            0.0
+            marginal_q4
         );
         let observed_slope = scale(slope, probit_scale);
         let observed_scale_value = compose(observed_scale, observed_slope);
@@ -1934,15 +1743,12 @@ fn non_finite_signed_margin(
 /// contraction `J_iᵀ` (marginal+slope design rows) is applied by the caller.
 ///
 /// It is computed by seeding `z` as a THIRD jet variable (index 2) in the SAME
-/// order-≤2 jet algebra the value/gradient/Hessian path uses, carried by the
-/// packed `Order2<3>`/`Tower2<3>` scalar rather than a dense `Tower4<3>`
-/// (#932 row-jet machinery, packed-scalar perf cutover): the
+/// order-≤2 jet algebra the value/gradient/Hessian path uses, `Order2<3>`. The
 /// rigid standard-normal observed index is `η = q·c(g) + g·(s·z)` with
 /// `c(g) = √(1 + (s·g)²)`, `s = probit_scale`, and `ℓ = −w·log Φ(sign·η)`. The
 /// converged-frame mixed partials of the NLL are the off-diagonal Hessian
 /// entries `tower.h[q][z]` and `tower.h[g][z]`, read off in one composition and
-/// NEGATED to the log-likelihood-score convention — the only extra cost over the
-/// production `Tower4<2>` evaluation is the third jet axis.
+/// NEGATED to the log-likelihood-score convention.
 #[inline]
 pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
     marginal: BernoulliMarginalLinkMap,
@@ -1954,20 +1760,14 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
 ) -> Result<[f64; 2], String> {
     // Three jet axes: q = marginal η (0), g = slope (1), z = latent score (2).
     //
-    // #932 perf: this consumer reads ONLY the two mixed Hessian channels
-    // `h[0][2]`/`h[1][2]`, so it needs only the value/gradient/Hessian stack —
-    // the packed `Order2<3>` scalar (operating on its inner `Tower2<3>`), NOT a
-    // dense `Tower4<3>` that would materialise the unused `K³`/`K⁴` `t3`/`t4`
-    // tensors. The order-≤2 channels are bit-identical to the dense tower
-    // (`Tower2::mul`/`compose_unary` match `Tower4` term-for-term), so the read
-    // entries are unchanged; the `q3`/`q4` marginal-link channels are dropped
-    // because no order-≤2 channel of the composed jet reads them.
-    use gam_math::jet_tower::Tower2;
-    let mut q = Tower2::<3>::constant(marginal.q);
+    // Only `h[0][2]` and `h[1][2]` are read, so second order is enough, and the marginal
+    // link's third and fourth derivatives don't enter.
+    use gam_math::jet_scalar::{JetField, JetScalar, Order2};
+    let mut q = Order2::<3>::constant(marginal.q);
     q.g[0] = marginal.q1;
     q.h[0][0] = marginal.q2;
-    let slope = Tower2::<3>::variable(g, 1);
-    let z_var = Tower2::<3>::variable(z, 2);
+    let slope = Order2::<3>::variable(g, 1);
+    let z_var = Order2::<3>::variable(z, 2);
     let observed_slope = slope * probit_scale;
     let c = (observed_slope * observed_slope + 1.0).sqrt();
     // η = q·c + g·(s·z): z enters linearly through the slope×z product, so the
@@ -1989,9 +1789,7 @@ pub(super) fn rigid_standard_normal_mixed_z_sensitivity(
             marginal.q
         ));
     }
-    // Order-≤2 composition consumes only the leading `[f, f', f'']` of the
-    // certified `[f64; 5]` derivative stack.
-    let tower = signed.compose_unary([stack[0], stack[1], stack[2]]);
+    let tower = signed.compose_unary(stack);
     // #1131: `tower` is the NLL `ℓ = −w·log Φ`, so `tower.h[·][z]` is the mixed
     // partial of the NLL. Negate to the LOG-LIKELIHOOD-score convention
     // `s = ∂²(log L)/∂(primary)∂z = −∂²ℓ/∂(primary)∂z`, under which the
@@ -2185,44 +1983,6 @@ pub(super) fn rigid_standard_normal_fourth_full(
         ));
     }
     Ok(rigid_standard_normal_program_fourth_full(
-        marginal.eta_value(),
-        g,
-        marginal.q,
-        marginal.q1,
-        marginal.q2,
-        marginal.q3,
-        marginal.q4,
-        probit_scale,
-        z,
-        outcome_sign,
-        w,
-    ))
-}
-
-/// Fifth likelihood derivatives for the third observed-information drift.
-/// The row compiler evaluates the six distinct symmetric components as scalar
-/// expressions; no runtime differentiation or fifth-order tensor arithmetic is
-/// used to evaluate the row.
-pub(super) fn rigid_standard_normal_fifth_full(
-    marginal: BernoulliMarginalLinkMap,
-    g: f64,
-    z: f64,
-    y: f64,
-    w: f64,
-    probit_scale: f64,
-) -> Result<[[[[[f64; 2]; 2]; 2]; 2]; 2], String> {
-    if w == 0.0 {
-        return Ok([[[[[0.0; 2]; 2]; 2]; 2]; 2]);
-    }
-    let outcome_sign = 2.0 * y - 1.0;
-    let signed_margin =
-        outcome_sign * marginal_slope_standard_normal_scalar_eta(marginal.q, g, z, probit_scale);
-    if !(signed_margin > f64::NEG_INFINITY) {
-        return Err(format!(
-            "non-finite signed margin in rigid probit fifth derivative: {signed_margin}"
-        ));
-    }
-    Ok(rigid_standard_normal_program_fifth_full(
         marginal.eta_value(),
         g,
         marginal.q,
@@ -2461,56 +2221,6 @@ mod jet_tower_oracle_tests {
     use super::*;
 
     use crate::bms::test_support::rigid_standard_normal_tower;
-
-    #[test]
-    fn rigid_fifth_tensor_matches_derivative_of_fourth_979() {
-        let link = InverseLink::Standard(gam_problem::StandardLink::Probit);
-        for (eta, slope, z, y, weight) in [
-            (0.3, 0.2, 0.4, 1.0, 1.0),
-            (-0.7, -0.5, -1.1, 0.0, 0.8),
-            (-3.0, 0.7, -0.5, 1.0, 1.4),
-            (2.5, -1.0, 0.8, 0.0, 0.6),
-        ] {
-            let marginal = bernoulli_marginal_link_map(&link, eta).unwrap();
-            let fifth =
-                rigid_standard_normal_fifth_full(marginal, slope, z, y, weight, 0.8).unwrap();
-            for axis in 0..2 {
-                let h = 2.0e-5;
-                let mut plus = [eta, slope];
-                let mut minus = plus;
-                plus[axis] += h;
-                minus[axis] -= h;
-                let eval = |point: [f64; 2]| {
-                    rigid_standard_normal_fourth_full(
-                        bernoulli_marginal_link_map(&link, point[0]).unwrap(),
-                        point[1],
-                        z,
-                        y,
-                        weight,
-                        0.8,
-                    )
-                    .unwrap()
-                };
-                let fp = eval(plus);
-                let fm = eval(minus);
-                for a in 0..2 {
-                    for b in 0..2 {
-                        for c in 0..2 {
-                            for d in 0..2 {
-                                let fd = (fp[a][b][c][d] - fm[a][b][c][d]) / (2.0 * h);
-                                let exact = fifth[a][b][c][d][axis];
-                                let band = 2.0e-7 * (1.0 + fd.abs());
-                                assert!(
-                                    (fd - exact).abs() < band,
-                                    "eta={eta} slope={slope} axes={a}{b}{c}{d}{axis}: exact={exact} fd={fd}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     #[test]
     fn signed_probit_stack_preserves_extreme_tail_derivatives_and_weight_sign() {
@@ -2860,6 +2570,9 @@ mod jet_tower_oracle_tests {
     /// per outcome branch, each a `faster` contract on the shared
     /// [`SpeedGate`], which is what the release lane derives and fails
     /// closed on.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, shipped / by hand: `y = 1`
+    /// 2676 / 2825, `y = 0` 2676 / 2870.
     #[test]
     fn release_measure_rigid_bernoulli_vgh_vs_hand_chain_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
@@ -2873,12 +2586,6 @@ mod jet_tower_oracle_tests {
         ];
         let probit_scale = 0.8;
 
-        // Repetitions x iterations, not rounds x iterations: the arms are timed
-        // adjacent within each repetition and in a randomised order, so drift
-        // slower than one repetition divides out of that repetition's ratio.
-        // The local `best_ns` this replaces timed each arm to completion in a
-        // fixed order and took a minimum, which is the shape that cannot
-        // separate a real margin from a systematic first-versus-second offset.
         // One arm call evaluates ROWS rows: a single row is ~90 ns, of the same
         // order as a closure call, and the harness must not be what is measured.
         const ROWS: usize = 64;

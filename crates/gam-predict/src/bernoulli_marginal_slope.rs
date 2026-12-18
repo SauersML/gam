@@ -13,7 +13,9 @@ use crate::predictor::{
 };
 use crate::{BernoulliMarginalSlopePredictor, PredictInput};
 use gam_linalg::matrix::DesignMatrix;
-use gam_math::probability::{normal_cdf, normal_pdf, standard_normal_quantile};
+use gam_math::probability::{
+    normal_cdf, signed_probit_logcdf_and_mills_ratio, standard_normal_quantile_from_log_cdf,
+};
 use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_problem::EstimationError;
 use gam_solve::quadrature::GhqValue;
@@ -43,6 +45,44 @@ fn anchored_expectations<R: GhqValue + Send>(
         },
         |row, q, b| f(row, b, kernels[row].eta(q, b)?),
     )
+}
+
+/// The mean over posterior nodes of a normal tail `Φ(x)` and of its slope `φ(x)·x′`, held as
+/// `e^log_scale·(mass, slope)` with the largest node's own tail as the scale, so that their ratio
+/// keeps its digits below the least positive `f64`.
+struct TailMean {
+    log_scale: f64,
+    mass: f64,
+    slope: f64,
+}
+
+impl TailMean {
+    /// One node: `Φ(x)` and `φ(x)·rate`.
+    fn node(x: f64, rate: f64) -> Self {
+        let (log_scale, hazard) = signed_probit_logcdf_and_mills_ratio(x);
+        Self { log_scale, mass: 1.0, slope: hazard * rate }
+    }
+}
+
+impl GhqValue for TailMean {
+    fn zero() -> Self {
+        Self { log_scale: f64::NEG_INFINITY, mass: 0.0, slope: 0.0 }
+    }
+
+    fn addweighted(&mut self, weight: f64, value: Self) {
+        let log_scale = self.log_scale.max(value.log_scale);
+        let kept = (self.log_scale - log_scale).exp();
+        let added = weight * (value.log_scale - log_scale).exp();
+        *self = Self {
+            log_scale,
+            mass: kept * self.mass + added * value.mass,
+            slope: kept * self.slope + added * value.slope,
+        };
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        Self { mass: self.mass * factor, slope: self.slope * factor, ..self }
+    }
 }
 
 /// Whether `η` depends on the coefficients through `(q, b)` alone.
@@ -96,9 +136,11 @@ impl Predictor for BernoulliMarginalSlopePredictor {
     }
 
     /// `E[Φ(η)]` and, from the same nodes, `E[φ(η)·∂η/∂z]`: the anchor never reads the row's own
-    /// score, so `∂η/∂z = s·b·∂ζ/∂z` for the fitted score map `ζ`. Where
-    /// the anchor reads more than `(q, b)` the point is `E[Φ(η)]` over the law of `η`, first
-    /// order in the coefficients, and no derivative is reported.
+    /// score, so `∂η/∂z = s·b·∂ζ/∂z` for the fitted score map `ζ`. Both are averaged in the tail
+    /// the centre of `η` points away from, `E[Φ(∓η)]`: with `x = Φ⁻¹(E[Φ(∓η)])` the probit of the
+    /// mean is `±x`, and its slope is the ratio of `φ/Φ` averaged over the nodes to `φ/Φ` at `x`.
+    /// Where the anchor reads more than `(q, b)` the point is `E[Φ(η)]` over the law of `η`,
+    /// first order in the coefficients, and no derivative is reported.
     fn posterior_mean(
         &self,
         posterior: &EtaPosterior<'_>,
@@ -111,28 +153,21 @@ impl Predictor for BernoulliMarginalSlopePredictor {
             .iter()
             .map(|kernel| kernel.eta_raw_score_derivative_per_slope())
             .collect();
-        let rows = anchored_expectations(self, posterior.input, posterior.covariance, |row, b, eta| {
-            Ok((normal_cdf(eta), normal_pdf(eta) * per_slope[row] * b))
+        let upper = |row: usize| posterior.eta[row] > 0.0;
+        let tails = anchored_expectations(self, posterior.input, posterior.covariance, |row, b, eta| {
+            Ok(TailMean::node(if upper(row) { -eta } else { eta }, per_slope[row] * b))
         })?;
-        let (mean, derivative): (Vec<f64>, Vec<f64>) = rows.into_iter().unzip();
-        let probit = mean
-            .iter()
-            .zip(&derivative)
-            .map(|(&mean, &derivative)| {
-                if mean > 0.0 && mean < 1.0 {
-                    standard_normal_quantile(mean)
-                        .map(|probit| derivative / normal_pdf(probit))
-                        .map_err(EstimationError::InvalidInput)
-                } else {
-                    Ok(f64::NAN)
-                }
-            })
-            .collect::<Result<Array1<f64>, _>>()?;
-        let score_derivative = Some(ScoreDerivative {
-            mean: Array1::from(derivative),
-            probit,
-        });
-        Ok((Array1::from(mean), score_derivative))
+        let mut mean = Array1::zeros(tails.len());
+        let mut derivative = ScoreDerivative { mean: mean.clone(), probit: mean.clone() };
+        for (row, TailMean { log_scale, mass, slope }) in tails.into_iter().enumerate() {
+            let tail = log_scale.exp() * mass;
+            mean[row] = if upper(row) { 1.0 - tail } else { tail };
+            derivative.mean[row] = log_scale.exp() * slope;
+            let x = standard_normal_quantile_from_log_cdf(log_scale + mass.ln())
+                .map_err(EstimationError::InvalidInput)?;
+            derivative.probit[row] = slope / mass / signed_probit_logcdf_and_mills_ratio(x).1;
+        }
+        Ok((mean, Some(derivative)))
     }
 
     fn posterior_moments(
@@ -158,25 +193,24 @@ mod tests {
     use crate::{BandRequest, InferenceCovarianceMode, RowTerms, with_posterior};
     use gam_models::bms::LatentMeasureKind;
     use gam_models::inference::model::SavedLatentZNormalization;
+    use gam_math::probability::{normal_pdf, standard_normal_quantile};
     use gam_models::inference::predict_io::LatentConditioningSpan;
     use gam_problem::{InverseLink, StandardLink};
     use ndarray::array;
 
-    /// gam#1049: the band is `Φ(η ± z·SE(η))` with `Var(η) = g·V·gᵀ`, and for a tight posterior the
-    /// standard error of the probability is `φ(η)·SE(η)`.
-    #[test]
-    fn the_band_reads_the_joint_covariance_of_marginal_and_slope_1049() {
-        let predictor = BernoulliMarginalSlopePredictor {
-            beta_marginal: array![0.7],
-            beta_slope: array![-0.4],
+    /// `η = c(b)·q + b·z` with one coefficient each for `q` and `b`.
+    fn rigid(q: f64, b: f64) -> BernoulliMarginalSlopePredictor {
+        BernoulliMarginalSlopePredictor {
+            beta_marginal: array![q],
+            beta_slope: array![b],
             beta_score_warp: None,
             beta_link_dev: None,
             base_link: InverseLink::Standard(StandardLink::Probit),
             z_column: "z".to_string(),
             latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
             latent_measure: LatentMeasureKind::StandardNormal,
-            baseline_marginal: 0.1,
-            baseline_slope: -0.2,
+            baseline_marginal: 0.0,
+            baseline_slope: 0.0,
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
@@ -184,6 +218,46 @@ mod tests {
             residual_repair: None,
             beta_residual: None,
             latent_z_conditional_calibration: None,
+        }
+    }
+
+    /// At a known slope `b` and `q ~ N(q̂, v)` the mean is `Φ(η̂/r)` with `r² = 1 + c(b)²·v`, so its
+    /// probit has the slope `b/r` in the score at every score: also where the mean rounds to 1,
+    /// and where its smaller tail is below the least positive `f64`.
+    #[test]
+    fn the_probit_slope_is_exact_far_into_both_tails() {
+        let (b, v) = (3.0_f64, 1e-5);
+        let predictor = rigid(0.0, b);
+        let scores = array![-15.0, -3.5, -0.4, 0.4, 3.5, 15.0];
+        let input = PredictInput {
+            auxiliary_scalar: Some(scores.clone()),
+            ..intercepts(Array1::zeros(6), Array1::zeros(6))
+        };
+        let fit = mean_fit(predictor.theta(), array![[v, 0.0], [0.0, 1e-14]]);
+        let found = with_posterior(&predictor, &fit, None, |posterior| {
+            posterior.predict(&input, RowTerms::default())
+        })
+        .and_then(|prediction| prediction)
+        .expect("a prediction");
+        let slope = found.score_derivative.expect("a slope");
+        let r = (1.0 + (1.0 + b * b) * v).sqrt();
+        for (row, &z) in scores.iter().enumerate() {
+            let (mean, density) = (normal_cdf(b * z / r), normal_pdf(b * z / r) * b / r);
+            assert!((found.mean[row] - mean).abs() <= 1e-10 * mean, "z = {z}");
+            assert!((slope.mean[row] - density).abs() <= 1e-10 * density, "z = {z}");
+            assert!((slope.probit[row] * r / b - 1.0).abs() <= 1e-10, "z = {z}");
+        }
+        assert_eq!((found.mean[0], found.mean[4]), (0.0, 1.0));
+    }
+
+    /// gam#1049: the band is `Φ(η ± z·SE(η))` with `Var(η) = g·V·gᵀ`, and for a tight posterior the
+    /// standard error of the probability is `φ(η)·SE(η)`.
+    #[test]
+    fn the_band_reads_the_joint_covariance_of_marginal_and_slope_1049() {
+        let predictor = BernoulliMarginalSlopePredictor {
+            baseline_marginal: 0.1,
+            baseline_slope: -0.2,
+            ..rigid(0.7, -0.4)
         };
         let input = PredictInput {
             auxiliary_scalar: Some(array![-0.3, 1.2, 0.4]),

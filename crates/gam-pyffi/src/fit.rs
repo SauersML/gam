@@ -13,10 +13,12 @@ use gam::families::fit_orchestration::{
 };
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(fit_table_columns, module)?)?;
+    module.add_function(wrap_pyfunction!(fit_factor_columns, module)?)?;
     module.add_function(wrap_pyfunction!(validate_formula, module)?)?;
     module.add_function(wrap_pyfunction!(fit_table, module)?)?;
     module.add_function(wrap_pyfunction!(select_topology_table, module)?)?;
@@ -36,6 +38,13 @@ fn fit_table_columns(
     headers: Vec<String>,
 ) -> PyResult<Vec<String>> {
     fit_orchestration::fit_table_columns(formula, &fit_config(config_json)?, headers)
+        .map_err(workflow_error_to_pyerr)
+}
+
+/// The columns that the fit reads as factors although they may hold numbers.
+#[pyfunction]
+fn fit_factor_columns(formula: &str, config_json: &str) -> PyResult<BTreeSet<String>> {
+    fit_orchestration::fit_factor_columns(formula, &fit_config(config_json)?)
         .map_err(workflow_error_to_pyerr)
 }
 

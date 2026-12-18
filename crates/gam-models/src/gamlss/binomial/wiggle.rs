@@ -194,11 +194,6 @@ pub struct BinomialLocationScaleWiggleFamily {
     pub log_sigma_design: Option<DesignMatrix>,
     pub wiggle_knots: Array1<f64>,
     pub wiggle_degree: usize,
-    /// Resource policy threaded into PsiDesignMap construction (and any other
-    /// per-call materialization decision) made during exact-Newton joint psi
-    /// derivative evaluation. Defaults to `ResourcePolicy::default_library()`
-    /// when the family is built without an explicit policy.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
@@ -345,6 +340,18 @@ impl ChannelRowFamily<6> for BinomialLocationScaleWiggleFamily {
         directions: usize,
     ) -> Result<LikelihoodRows<BinomialLsWiggleRow>, String> {
         self.likelihood_rows_over(&self.core(block_states)?, block_states, directions)
+    }
+
+    /// The expected information. The observed one grows on saturated misclassified rows exactly
+    /// where the expected one collapses and the prior must act (gam#1020).
+    fn jeffreys_information(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        directions: usize,
+    ) -> Result<Box<dyn PointDerivatives>, String> {
+        let designs = likelihood_rows::predictor_designs(self, specs)?;
+        self.information_rows(block_states, directions)?.derivatives(&designs)
     }
 }
 

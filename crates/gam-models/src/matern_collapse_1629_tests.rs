@@ -14,9 +14,9 @@
 //! starts in the maximally over-smoothed basin and parks there.
 //!
 //! FIX (landed on `main`, NOT in this test module — see `term_builder.rs`
-//! "gam#1629" comment and `term_specs::auto_initial_length_scale`): route Matérn
+//! "gam#1629" comment and `smooth/spatial_centers.rs`): route Matérn
 //! through the same `length_scale = 0.0` auto-init sentinel that thin-plate uses,
-//! so the planner's `auto_init_length_scale_in_place` replaces it with the
+//! so the planner's `auto_init_length_scale_in_basis` replaces it with the
 //! data-derived wiggly-side init `max_range / √n`. That seeds the basis in the
 //! resolving regime — the realized design Gram is full rank, the freeze keeps the
 //! requested columns, and the κ-optimizer refines the range from a non-degenerate

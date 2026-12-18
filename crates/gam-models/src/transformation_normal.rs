@@ -31,9 +31,9 @@ pub(crate) use crate::custom_family::{
     BlockWorkingSet, BlockwiseFitOptions, CustomFamily, CustomFamilyBlockPsiDerivative,
     CustomFamilyHyperLayout, CustomFamilyJointHyperModeSelection,
     CustomFamilyPsiDerivativeOperator, CustomFamilyWarmStart, ExactNewtonJointGradientEvaluation,
-    ExactNewtonJointHessianWorkspace, FamilyEvaluation,
-    MaterializablePsiDerivativeOperator, ParameterBlockSpec,
-    ParameterBlockState, PenaltyMatrix, SharedCustomFamilyHyperLayout,
+    ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec,
+    ParameterBlockState, PenaltyMatrix, PenaltyRate, PsiDerivative,
+    SharedCustomFamilyHyperLayout,
     evaluate_custom_family_joint_hyper_best_mode_shared, fit_custom_family,
     fit_custom_family_fixed_log_lambdas_from_mode_selection,
     fit_custom_family_user_fixed_log_lambdas_from_mode_selection,
@@ -58,8 +58,7 @@ pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
 pub(crate) use gam_terms::basis::{
-    ISplineBoundary, ispline_function_penalties, ispline_modelling_interval,
-    ispline_value_and_first_derivative,
+    ispline_function_penalties, ispline_modelling_interval, ispline_value_and_first_derivative,
 };
 pub(crate) use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,

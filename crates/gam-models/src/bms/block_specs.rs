@@ -8,7 +8,6 @@ use super::install_flex::validate_spec;
 use super::pilot_total_jacobian::{BmsCalibratedPilot, BmsPilotInputs};
 use super::*;
 use crate::fit_orchestration::FitFailure;
-use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{FittedLatentScoreMap, LatentConditioningSpan};
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
 use faer::Side;
@@ -1966,7 +1965,7 @@ fn inner_fit_from_certified_outer(
     theta: &Array1<f64>,
     outer: &gam_solve::rho_optimizer::CertifiedOuterResult,
 ) -> Result<UnifiedFitResult, FitFailure> {
-    let mut options = crate::outer_subsample::exact_outer_options(options);
+    let mut options = options.clone();
     options.use_outer_hessian = false;
     fit_custom_family_fixed_log_lambdas_from_mode_selection(
         family, blocks, &options, mode, theta, outer,
@@ -2176,7 +2175,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_terms(
     spec: BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<BernoulliMarginalSlopeFitResult, FitFailure> {
     // #3164: the Jeffreys/Firth arming lifecycle runs over the whole route, so
     // the fast path and the exact joint search solve one objective. Each run
@@ -2192,7 +2190,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_terms(
             &spec,
             options,
             kappa_options,
-            policy,
             armed,
             &search_refusal,
         )
@@ -2215,7 +2212,6 @@ fn fit_bernoulli_marginal_slope_route(
     spec: &BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
     armed: bool,
     search_refusal: &RefCell<Option<JeffreysArmingEvidence>>,
 ) -> Result<BernoulliMarginalSlopeFitResult, FitFailure> {
@@ -2228,7 +2224,6 @@ fn fit_bernoulli_marginal_slope_route(
         spec.clone(),
         options,
         kappa_options,
-        policy,
         None,
         armed,
         search_refusal,
@@ -2240,7 +2235,6 @@ fn fit_bernoulli_marginal_slope_route(
                 spec.clone(),
                 options,
                 kappa_options,
-                policy,
                 Some(fallback),
                 armed,
                 search_refusal,
@@ -2261,7 +2255,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     spec: BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
     fallback: Option<ClosedFormFallback>,
     armed: bool,
     search_refusal: &RefCell<Option<JeffreysArmingEvidence>>,
@@ -2289,23 +2282,12 @@ fn fit_bernoulli_marginal_slope_terms_under(
         );
         effective_kappa_options.enabled = false;
     }
-    let (z_standardized, z_normalization) = standardize_latent_z_with_policy(
-        &spec.z,
-        &spec.weights,
-        "bernoulli-marginal-slope",
-        &spec.latent_z_policy,
-    )
-    .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-    // The raw score is kept for the training score below, which is computed from
-    // it through the map prediction applies (gam#3016).
-    let z_raw = std::mem::replace(&mut spec.z, z_standardized);
     // gam#3231: the score's standard units, the axis a fit on an uncalibrated
-    // finite law solves in.
-    let standard_units = {
-        let units = weighted_location_scale(&spec.z, &spec.weights, "bernoulli marginal-slope")
+    // finite law solves in. A score without spread, or on fewer than two effective
+    // rows, has none and is refused.
+    let standard_units =
+        weighted_location_scale(&spec.z, &spec.weights, "bernoulli-marginal-slope")
             .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-        (units.mean, units.sd)
-    };
     let sigma_learnable = matches!(
         &spec.frailty,
         FrailtySpec::GaussianShift {
@@ -2400,21 +2382,17 @@ fn fit_bernoulli_marginal_slope_terms_under(
             let kind = LatentMeasureKind::GlobalEmpirical { grid: grid.clone() };
             kind.validate("bernoulli marginal-slope declared latent law")
                 .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-            LatentMeasureDecision {
+            LatentMeasureDecision::uncalibrated(
                 kind,
-                calibration: LatentMeasureCalibration::None,
-                empirical_build: None,
-                certificate_law: None,
-                moving_law: None,
-                consumed: LatentLawConsumed::DeclaredFiniteLaw {
+                LatentLawConsumed::DeclaredFiniteLaw {
                     nodes: grid.nodes.len(),
                 },
-            }
+            )
         }
         (None, None) => build_latent_measure_decision(
             &spec.z,
             &spec.weights,
-            &spec.latent_z_policy,
+            spec.latent_measure,
             Some(conditioning_dense.view()),
             local_context.as_ref(),
             EmpiricalLatentMeasureSupport::Available,
@@ -2436,11 +2414,9 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let (latent_measure, fit_units) =
         finite_law_in_standard_units(latent_measure, &latent_z_calibration, standard_units)
             .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    // The fit's score is `(z − m)/s` in the policy's units, so the saved map
-    // composes the policy's normalisation with it.
-    let z_normalization = LatentZNormalization {
-        mean: z_normalization.mean + z_normalization.sd * fit_units.0,
-        sd: z_normalization.sd * fit_units.1,
+    let z_normalization = SavedLatentZNormalization {
+        mean: fit_units.0,
+        sd: fit_units.1,
     };
 
     let y = Arc::new(spec.y.clone());
@@ -2459,22 +2435,18 @@ fn fit_bernoulli_marginal_slope_terms_under(
         LatentMeasureCalibration::None => None,
         LatentMeasureCalibration::ConditionalLocationScale(cal) => Some(cal),
     };
-    let saved_normalization = SavedLatentZNormalization {
-        mean: z_normalization.mean,
-        sd: z_normalization.sd,
-    };
     // The slope offset is a slope on the score as given; on the fit's score
     // `(z − mean)/sd` the same slope is `sd` times it (prediction applies the
     // identical factor).
-    spec.slope_offset *= saved_normalization.sd;
+    spec.slope_offset *= z_normalization.sd;
     let z = Arc::new(
         FittedLatentScoreMap {
-            normalization: &saved_normalization,
+            normalization: &z_normalization,
             conditional: conditional_calibration,
             span: LatentConditioningSpan::PrimaryDesign,
         }
         .apply_on_span(
-            &z_raw,
+            &spec.z,
             Some(conditioning_dense.view()),
             "bernoulli marginal-slope training rows",
         )
@@ -2879,7 +2851,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             slope_design: kernel_slope_design,
             score_warp: score_warp_runtime.clone(),
             link_dev: link_dev_runtime.clone(),
-            policy: policy.clone(),
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
             outer_start_levels: spec.outer_start_levels.clone(),
         }
@@ -2924,28 +2895,11 @@ fn fit_bernoulli_marginal_slope_terms_under(
     };
     let marginal_terms = spatial_length_scale_term_indices(&marginalspec_boot);
     let slope_terms = spatial_length_scale_term_indices(&slopespec_boot);
-    let marginal_has_spatial = !marginal_terms.is_empty();
-    let slope_has_spatial = !slope_terms.is_empty();
-    let analytic_joint_derivatives_available =
-        marginal_has_spatial || slope_has_spatial || setup.log_kappa_dim() == 0;
-    if setup.log_kappa_dim() > 0 && !analytic_joint_derivatives_available {
-        return Err(FitFailure::raised(
-            gam_problem::FailureCategory::Input,
-            "exact bernoulli marginal-slope spatial optimization requires analytic joint psi derivatives",
-        ));
-    }
     let initial_family = make_family(&marginal_design, &slope_design, initial_sigma);
-    let (joint_gradient, joint_hessian) =
-        custom_family_outer_derivatives(&initial_family, &initial_blocks, options);
-    let analytic_joint_gradient_available = analytic_joint_derivatives_available
-        && matches!(joint_gradient, gam_problem::Derivative::Analytic);
-    // Keep the analytic outer Hessian advertised at large scale. The
-    // row-tensor terms below are represented through block-local
-    // `HyperOperator`s and cached exact-Hessian workspaces, so ARC/trust-region
-    // can consume exact HVPs without falling back to BFGS merely because the
-    // realized problem is large.
-    let analytic_joint_hessian_available =
-        analytic_joint_derivatives_available && joint_hessian.is_analytic();
+    // The size of the problem doesn't take the outer Hessian away: the row terms are block-local
+    // operators, and the search applies them.
+    let outer_hessian_available =
+        custom_family_outer_hessian_absence(&initial_family, options).is_none();
     let kappa_options_ref: &SpatialLengthScaleOptimizationOptions = &effective_kappa_options;
     let sigma_from_theta = |theta: &Array1<f64>| -> Option<f64> {
         if sigma_learnable {
@@ -2984,7 +2938,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 Vec<Vec<crate::custom_family::CustomFamilyBlockPsiDerivative>>,
                 String,
             > {
-                let marginal_psi_derivs = if marginal_has_spatial {
+                let marginal_psi_derivs = if !marginal_terms.is_empty() {
                     build_block_spatial_psi_derivatives(data_view, &specs[0], &designs[0])?
                         .ok_or_else(|| {
                             "bernoulli marginal-slope: marginal block has spatial terms \
@@ -2994,7 +2948,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 } else {
                     Vec::new()
                 };
-                let slope_psi_derivs = if slope_has_spatial {
+                let slope_psi_derivs = if !slope_terms.is_empty() {
                     let built = if let Some(reparam) = slope_reduced_reparam.as_ref() {
                         let transform =
                             CoefficientSpatialPsiBlockTransform::new(&reparam.transform)?;
@@ -3038,7 +2992,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             Ok(layout)
         };
 
-    let outer_policy = initial_family.outer_derivative_policy(&initial_blocks, options);
     let exact_spatial_outer_tol = kappa_options_ref.rel_tol;
     // `warm_start_from` resumes the outer search that `fit_custom_family` owns on
     // the driver's fast path; a fit that also searches length-scale or auxiliary
@@ -3063,10 +3016,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
         &[marginal_terms.clone(), slope_terms.clone()],
         kappa_options_ref,
         &setup,
-        analytic_joint_gradient_available,
-        analytic_joint_hessian_available,
+        outer_hessian_available,
         Some(walk_signals),
-        outer_policy,
         |theta, specs: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
             if let Some(err) = runaway_error.borrow().as_ref().cloned() {
                 // A separation-scale runaway: the data leave the probit
@@ -3169,18 +3120,8 @@ fn fit_bernoulli_marginal_slope_terms_under(
             final_sigma_cell.set(sigma);
             let family = make_family(&designs[0], &designs[1], sigma);
             let hyper_layout = get_hyper_layout(theta, specs, designs)?;
-            // Downgrade to ValueAndGradient when the caller asks for a
-            // Hessian we can't provide; preserve ValueOnly probes for
-            // line-search cost-only evaluation.
-            let effective_mode = match eval_mode {
-                EvalMode::ValueGradientHessian if !analytic_joint_hessian_available => {
-                    EvalMode::ValueAndGradient
-                }
-                other => other,
-            };
-            let tolerance_options =
+            let eval_options =
                 joint_hyper_options_for_outer_tolerance(options, exact_spatial_outer_tol);
-            let eval_options = crate::outer_subsample::exact_outer_options(&tolerance_options);
             // At the θ of a value-only evaluation (a line search's accepted
             // step) the driver hands over that evaluation's converged mode.
             // Derivatives are assembled on it: re-solving from the anchor
@@ -3197,13 +3138,13 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     &rho,
                     hyper_layout,
                     value_selection,
-                    effective_mode,
+                    eval_mode,
                 )
                 .map_err(record_refusal)?
             } else {
                 let (first_iterate, candidates) = exact_mode_branch
                     .borrow_mut()
-                    .candidates(effective_mode, theta, &rho);
+                    .candidates(eval_mode, theta, &rho);
                 if first_iterate {
                     log::debug!(
                         "[BMS] first derivative-bearing outer evaluation: its certified mode becomes the coefficient-mode anchor every later probe starts from"
@@ -3216,7 +3157,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     &rho,
                     hyper_layout,
                     &candidates,
-                    effective_mode,
+                    eval_mode,
                 )
                 .map_err(record_refusal)?
             };
@@ -3242,7 +3183,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
                 );
             }
             if matches!(eval_mode, EvalMode::ValueGradientHessian)
-                && analytic_joint_hessian_available
                 && selection.result.outer_hessian.is_none()
             {
                 return Err("exact bernoulli marginal-slope joint [rho, psi] objective did not return an outer Hessian"
@@ -3412,18 +3352,14 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     certificate.summary()
                 );
                 return Ok(CertifiedFit::ReSolve(ClosedFormFallback {
-                    decision: LatentMeasureDecision {
-                        kind: LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
-                        calibration: LatentMeasureCalibration::None,
-                        empirical_build: None,
-                        certificate_law: None,
-                        consumed: LatentLawConsumed::EstimatedGlobalByResidual {
+                    decision: LatentMeasureDecision::uncalibrated(
+                        LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
+                        LatentLawConsumed::EstimatedGlobalByResidual {
                             evidence: evidence.clone(),
                             adequacy: adequacy.clone(),
                             residual: certificate,
                         },
-                        moving_law: None,
-                    },
+                    ),
                     // The closed form reads the score as given; the finite law
                     // is solved in its standard units.
                     hints: hints_across_score_axes(

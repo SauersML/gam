@@ -1,796 +1,278 @@
-//! The ψ (hyperparameter) design-derivative operators: every concrete operator
-//! (embedded-implicit / zero / embedded-dense / rowwise-Kronecker), the ψ
-//! design / second-design actions and linear-map refs, the joint ψ operator,
-//! the ψ-derivative-map resolvers, and the exact-Newton joint-ψ direct cache.
-//!
-//! Relocated from the pre-carve monolith `families/custom_family/psi_design.rs`
-//! (#1521). The neutral ψ-derivative carriers + operator traits
-//! (`CustomFamilyBlockPsiDerivative`, `CustomFamilyPsiDerivativeOperator`,
-//! `MaterializablePsiDerivativeOperator`, the joint-Hessian source-preference /
-//! materialization-intent enums) live in `gam-problem`; the
-//! `ExactNewtonJointHessianWorkspace` workspace trait lives in `gam-problem`.
-//! Both arrive here through the `custom_family` prelude glob (`use super::*`).
+//! How the designs of a joint fit move with the hyperparameters `ψ`: the operators that embed one
+//! term's derivatives among a block's columns or lift them over a time basis, the derivative of one
+//! block's design as the fit reads it ([`PsiDesignMap`]), and the joint curvature it moves.
 
 use super::*;
 use gam_linalg::matrix::{EmbeddedColumnBlock, dense_rowwise_kronecker};
-use gam_runtime::resource::{DerivativeStorageMode, ResourcePolicy};
+use gam_problem::BasisError;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Weak;
 
-pub struct EmbeddedImplicitPsiDerivativeOperator {
-    pub(crate) base: Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-    pub(crate) total_p: usize,
-    pub(crate) global_range: Range<usize>,
+/// The derivatives of one term's design among all columns of its block.
+pub struct EmbeddedPsiDerivatives {
+    term: Arc<dyn CustomFamilyPsiDerivativeOperator>,
+    columns: Range<usize>,
+    total_p: usize,
 }
 
-impl EmbeddedImplicitPsiDerivativeOperator {
+impl EmbeddedPsiDerivatives {
     pub fn new(
-        base: Arc<gam_terms::basis::ImplicitDesignPsiDerivative>,
-        global_range: Range<usize>,
+        term: Arc<dyn CustomFamilyPsiDerivativeOperator>,
+        columns: Range<usize>,
         total_p: usize,
     ) -> Result<Self, CustomFamilyError> {
-        if base.p_out() != global_range.len() {
+        if term.p_out() != columns.len() || columns.end > total_p {
             return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
-                    "embedded implicit psi operator width mismatch: got {}, expected {}",
-                    base.p_out(),
-                    global_range.len()
+                    "a design derivative of width {} does not fit columns {}..{} of {total_p}",
+                    term.p_out(),
+                    columns.start,
+                    columns.end
                 ),
             });
         }
-        if global_range.end > total_p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "embedded implicit psi operator range {}..{} exceeds total width {total_p}",
-                    global_range.start, global_range.end
-                ),
-            });
-        }
-        Ok(Self {
-            base,
-            total_p,
-            global_range,
-        })
+        Ok(Self { term, columns, total_p })
     }
 
-    pub(crate) fn embed_vector(&self, local: Array1<f64>) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(self.total_p);
-        out.slice_mut(ndarray::s![self.global_range.clone()])
-            .assign(&local);
-        out
-    }
-
-    pub(crate) fn local_coeffs(
-        &self,
-        u: &ArrayView1<'_, f64>,
-        context: &str,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        if u.len() != self.total_p {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "{context} expected coefficient length {}, got {}",
-                self.total_p,
-                u.len()
-            )));
-        }
-        Ok(u.slice(ndarray::s![self.global_range.clone()]).to_owned())
+    fn among_all_columns(&self, term: &Array2<f64>) -> Array2<f64> {
+        EmbeddedColumnBlock::new(term, self.columns.clone(), self.total_p).materialize()
     }
 }
 
-impl CustomFamilyPsiDerivativeOperator for EmbeddedImplicitPsiDerivativeOperator {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
+impl CustomFamilyPsiDerivativeOperator for EmbeddedPsiDerivatives {
     fn n_data(&self) -> usize {
-        self.base.n_data()
+        self.term.n_data()
     }
 
     fn p_out(&self) -> usize {
         self.total_p
     }
 
-    fn transpose_mul(
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        Ok(self.embed_vector(self.base.transpose_mul(axis, v)?))
-    }
-
-    fn forward_mul(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let local = self.local_coeffs(u, "embedded implicit psi forward_mul")?;
-        self.base.forward_mul(axis, &local.view())
+    ) -> Result<Array1<f64>, BasisError> {
+        assert_eq!(u.len(), self.total_p);
+        self.term.forward(derivative, &u.slice(s![self.columns.clone()]))
     }
 
-    fn transpose_mul_second_diag(
+    fn transpose(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        Ok(self.embed_vector(self.base.transpose_mul_second_diag(axis, v)?))
+    ) -> Result<Array1<f64>, BasisError> {
+        let mut out = Array1::zeros(self.total_p);
+        out.slice_mut(s![self.columns.clone()]).assign(&self.term.transpose(derivative, v)?);
+        Ok(out)
     }
 
-    fn transpose_mul_second_cross(
+    fn row_chunk(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        Ok(self.embed_vector(self.base.transpose_mul_second_cross(axis_d, axis_e, v)?))
-    }
-
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let local = self.local_coeffs(u, "embedded implicit psi forward_mul_second_diag")?;
-        self.base.forward_mul_second_diag(axis, &local.view())
-    }
-
-    fn forward_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        let local = self.local_coeffs(u, "embedded implicit psi forward_mul_second_cross")?;
-        self.base
-            .forward_mul_second_cross(axis_d, axis_e, &local.view())
-    }
-
-    fn row_chunk_first(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let local = self.base.row_chunk_first(axis, rows)?;
-        Ok(EmbeddedColumnBlock::new(&local, self.global_range.clone(), self.total_p).materialize())
+    ) -> Result<Array2<f64>, BasisError> {
+        Ok(self.among_all_columns(&self.term.row_chunk(derivative, rows)?))
     }
 
-    fn row_vector_first_into(
+    fn row_into(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         row: usize,
         mut out: ArrayViewMut1<'_, f64>,
-    ) -> Result<(), gam_terms::basis::BasisError> {
+    ) -> Result<(), BasisError> {
         out.fill(0.0);
-        let local_slice = out.slice_mut(ndarray::s![self.global_range.clone()]);
-        self.base.row_vector_first_into(axis, row, local_slice)
+        self.term.row_into(derivative, row, out.slice_mut(s![self.columns.clone()]))
     }
 
-    fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let local = self.base.row_chunk_second_diag(axis, rows)?;
-        Ok(EmbeddedColumnBlock::new(&local, self.global_range.clone(), self.total_p).materialize())
-    }
-
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let local = self.base.row_chunk_second_cross(axis_d, axis_e, rows)?;
-        Ok(EmbeddedColumnBlock::new(&local, self.global_range.clone(), self.total_p).materialize())
-    }
-
-    fn as_materializable(&self) -> Option<&dyn MaterializablePsiDerivativeOperator> {
-        Some(self)
+    fn matrix(&self, derivative: PsiDerivative) -> Result<Array2<f64>, BasisError> {
+        Ok(self.among_all_columns(&self.term.matrix(derivative)?))
     }
 }
 
-impl MaterializablePsiDerivativeOperator for EmbeddedImplicitPsiDerivativeOperator {
-    fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        Ok(EmbeddedColumnBlock::new(
-            &self.base.materialize_first(axis)?,
-            self.global_range.clone(),
-            self.total_p,
-        )
-        .materialize())
-    }
+/// The derivatives of a term's design in the coordinate `axis`, as matrices.
+struct DensePsiDerivatives {
+    axis: usize,
+    first: Array2<f64>,
+    /// The derivatives of `first` in each coordinate that has one, its own among them.
+    second: HashMap<usize, Array2<f64>>,
 }
 
-pub(crate) fn stack_dense_row_blocks(blocks: &[Array2<f64>]) -> Array2<f64> {
-    let total_rows = blocks.iter().map(Array2::nrows).sum();
-    let p = blocks.first().map(Array2::ncols).unwrap_or(0);
-    let mut stacked = Array2::<f64>::zeros((total_rows, p));
-    let mut row_start = 0usize;
-    for block in blocks {
-        assert_eq!(block.ncols(), p);
-        let row_end = row_start + block.nrows();
-        stacked
-            .slice_mut(ndarray::s![row_start..row_end, ..])
-            .assign(block);
-        row_start = row_end;
-    }
-    stacked
-}
-
-pub(crate) struct EmbeddedDensePsiDerivativeOperator {
-    pub(crate) axis: usize,
-    pub(crate) total_p: usize,
-    pub(crate) global_range: Range<usize>,
-    pub(crate) first_local: Array2<f64>,
-    pub(crate) second_diag_local: Array2<f64>,
-    pub(crate) second_cross_local: HashMap<usize, Array2<f64>>,
-}
-
-impl EmbeddedDensePsiDerivativeOperator {
-    pub fn new(
-        axis: usize,
-        total_p: usize,
-        global_range: Range<usize>,
-        first_local: Array2<f64>,
-        second_diag_local: Array2<f64>,
-        second_cross_local: HashMap<usize, Array2<f64>>,
-    ) -> Result<Self, CustomFamilyError> {
-        let local_p = global_range.len();
-        if first_local.ncols() != local_p {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "embedded dense psi operator first-derivative width mismatch: got {}, expected {local_p}",
-                first_local.ncols()
-            ) });
-        }
-        if second_diag_local.ncols() != local_p {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "embedded dense psi operator second-diag width mismatch: got {}, expected {local_p}",
-                second_diag_local.ncols()
-            ) });
-        }
-        for (cross_axis, local) in &second_cross_local {
-            if local.ncols() != local_p {
-                return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                    "embedded dense psi operator cross axis {cross_axis} width mismatch: got {}, expected {local_p}",
-                    local.ncols()
-                ) });
-            }
-        }
-        Ok(Self {
-            axis,
-            total_p,
-            global_range,
-            first_local,
-            second_diag_local,
-            second_cross_local,
-        })
-    }
-
-    pub(crate) fn validate_axis(
-        &self,
-        axis: usize,
-        context: &str,
-    ) -> Result<(), gam_terms::basis::BasisError> {
-        if axis == self.axis {
-            Ok(())
-        } else {
-            Err(gam_terms::basis::BasisError::Other(format!(
-                "{context} expected axis {}, got {axis}",
-                self.axis
-            )))
-        }
-    }
-
-    pub(crate) fn embed_vector(&self, local: Array1<f64>) -> Array1<f64> {
-        let mut out = Array1::<f64>::zeros(self.total_p);
-        out.slice_mut(ndarray::s![self.global_range.clone()])
-            .assign(&local);
-        out
-    }
-
-    pub(crate) fn local_coeffs(
-        &self,
-        u: &ArrayView1<'_, f64>,
-        context: &str,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        if u.len() != self.total_p {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "{context} expected coefficient length {}, got {}",
-                self.total_p,
-                u.len()
-            )));
-        }
-        Ok(u.slice(ndarray::s![self.global_range.clone()]).to_owned())
-    }
-
-    pub(crate) fn cross_local(
-        &self,
-        axis_e: usize,
-        context: &str,
-    ) -> Result<&Array2<f64>, gam_terms::basis::BasisError> {
-        self.second_cross_local.get(&axis_e).ok_or_else(|| {
-            gam_terms::basis::BasisError::Other(format!(
-                "{context} is missing cross-derivative data for axis {}",
-                axis_e
-            ))
+impl DensePsiDerivatives {
+    fn get(&self, derivative: PsiDerivative) -> Result<&Array2<f64>, BasisError> {
+        let known = match derivative {
+            PsiDerivative::First(axis) if axis == self.axis => Some(&self.first),
+            PsiDerivative::Second(axis, other) if axis == self.axis => self.second.get(&other),
+            _ => None,
+        };
+        known.ok_or_else(|| {
+            BasisError::Other(format!("the matrices of axis {} have no {derivative:?}", self.axis))
         })
     }
 }
 
-impl CustomFamilyPsiDerivativeOperator for EmbeddedDensePsiDerivativeOperator {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
+impl CustomFamilyPsiDerivativeOperator for DensePsiDerivatives {
     fn n_data(&self) -> usize {
-        self.first_local.nrows()
+        self.first.nrows()
     }
 
     fn p_out(&self) -> usize {
-        self.total_p
+        self.first.ncols()
     }
 
-    fn transpose_mul(
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi transpose_mul")?;
-        if v.len() != self.n_data() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "embedded dense psi transpose_mul expected {} rows, got {}",
-                self.n_data(),
-                v.len()
-            )));
-        }
-        Ok(self.embed_vector(gam_linalg::faer_ndarray::fast_atv(&self.first_local, v)))
-    }
-
-    fn forward_mul(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi forward_mul")?;
-        Ok(self
-            .first_local
-            .dot(&self.local_coeffs(u, "embedded dense psi forward_mul")?))
+    ) -> Result<Array1<f64>, BasisError> {
+        Ok(self.get(derivative)?.dot(u))
     }
 
-    fn transpose_mul_second_diag(
+    fn transpose(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi transpose_mul_second_diag")?;
-        if v.len() != self.second_diag_local.nrows() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "embedded dense psi transpose_mul_second_diag expected {} rows, got {}",
-                self.second_diag_local.nrows(),
-                v.len()
-            )));
-        }
-        Ok(self.embed_vector(gam_linalg::faer_ndarray::fast_atv(
-            &self.second_diag_local,
-            v,
-        )))
+    ) -> Result<Array1<f64>, BasisError> {
+        Ok(gam_linalg::faer_ndarray::fast_atv(self.get(derivative)?, v))
     }
 
-    fn transpose_mul_second_cross(
+    fn row_chunk(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis_d, "embedded dense psi transpose_mul_second_cross")?;
-        let local = self.cross_local(axis_e, "embedded dense psi transpose_mul_second_cross")?;
-        if v.len() != local.nrows() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "embedded dense psi transpose_mul_second_cross expected {} rows, got {}",
-                local.nrows(),
-                v.len()
-            )));
-        }
-        Ok(self.embed_vector(gam_linalg::faer_ndarray::fast_atv(local, v)))
-    }
-
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi forward_mul_second_diag")?;
-        Ok(self
-            .second_diag_local
-            .dot(&self.local_coeffs(u, "embedded dense psi forward_mul_second_diag")?))
-    }
-
-    fn forward_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis_d, "embedded dense psi forward_mul_second_cross")?;
-        Ok(self
-            .cross_local(axis_e, "embedded dense psi forward_mul_second_cross")?
-            .dot(&self.local_coeffs(u, "embedded dense psi forward_mul_second_cross")?))
-    }
-
-    fn row_chunk_first(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi row_chunk_first")?;
-        let local = self.first_local.slice(ndarray::s![rows, ..]).to_owned();
-        Ok(EmbeddedColumnBlock::new(&local, self.global_range.clone(), self.total_p).materialize())
+    ) -> Result<Array2<f64>, BasisError> {
+        Ok(self.get(derivative)?.slice(s![rows, ..]).to_owned())
     }
 
-    fn row_vector_first_into(
+    fn row_into(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         row: usize,
         mut out: ArrayViewMut1<'_, f64>,
-    ) -> Result<(), gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi row_vector_first_into")?;
-        if row >= self.first_local.nrows() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "embedded dense psi row_vector_first_into row {row} out of bounds for {}",
-                self.first_local.nrows()
-            )));
-        }
-        if out.len() != self.total_p {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "embedded dense psi row_vector_first_into expected length {}, got {}",
-                self.total_p,
-                out.len()
-            )));
-        }
-        out.fill(0.0);
-        out.slice_mut(ndarray::s![self.global_range.clone()])
-            .assign(&self.first_local.row(row));
+    ) -> Result<(), BasisError> {
+        out.assign(&self.get(derivative)?.row(row));
         Ok(())
     }
-
-    fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi row_chunk_second_diag")?;
-        let local = self
-            .second_diag_local
-            .slice(ndarray::s![rows, ..])
-            .to_owned();
-        Ok(EmbeddedColumnBlock::new(&local, self.global_range.clone(), self.total_p).materialize())
-    }
-
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis_d, "embedded dense psi row_chunk_second_cross")?;
-        let local = self
-            .cross_local(axis_e, "embedded dense psi row_chunk_second_cross")?
-            .slice(ndarray::s![rows, ..])
-            .to_owned();
-        Ok(EmbeddedColumnBlock::new(&local, self.global_range.clone(), self.total_p).materialize())
-    }
-
-    fn as_materializable(&self) -> Option<&dyn MaterializablePsiDerivativeOperator> {
-        Some(self)
-    }
 }
 
-impl MaterializablePsiDerivativeOperator for EmbeddedDensePsiDerivativeOperator {
-    fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.validate_axis(axis, "embedded dense psi materialize_first")?;
-        Ok(
-            EmbeddedColumnBlock::new(&self.first_local, self.global_range.clone(), self.total_p)
-                .materialize(),
-        )
-    }
-}
-
+/// The derivatives of one term's design in the coordinate `axis`, given as matrices over the term's
+/// own columns, among all columns of its block. `second_cross` has the derivatives of `first` in
+/// other coordinates.
 pub fn build_embedded_dense_psi_operator(
-    first_local: &Array2<f64>,
-    second_diag_local: &Array2<f64>,
-    second_cross_local: Option<&Vec<(usize, Array2<f64>)>>,
-    global_range: Range<usize>,
+    first: &Array2<f64>,
+    second_diag: &Array2<f64>,
+    second_cross: Option<&Vec<(usize, Array2<f64>)>>,
+    columns: Range<usize>,
     total_p: usize,
     axis: usize,
 ) -> Result<Arc<dyn CustomFamilyPsiDerivativeOperator>, CustomFamilyError> {
-    let second_cross_local = second_cross_local
-        .map(|rows| {
-            rows.iter()
-                .map(|(axis, local)| (*axis, local.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(Arc::new(EmbeddedDensePsiDerivativeOperator::new(
-        axis,
-        total_p,
-        global_range,
-        first_local.clone(),
-        second_diag_local.clone(),
-        second_cross_local,
-    )?))
+    let mut second: HashMap<usize, Array2<f64>> =
+        second_cross.into_iter().flatten().cloned().collect();
+    second.insert(axis, second_diag.clone());
+    if let Some((other, matrix)) = second.iter().find(|(_, matrix)| matrix.dim() != first.dim()) {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "the derivative of a design in axes {axis} and {other} is {:?}, its first is {:?}",
+                matrix.dim(),
+                first.dim()
+            ),
+        });
+    }
+    let term = Arc::new(DensePsiDerivatives { axis, first: first.clone(), second });
+    Ok(Arc::new(EmbeddedPsiDerivatives::new(term, columns, total_p)?))
 }
 
-pub(crate) struct RowwiseKroneckerPsiDerivativeOperator {
-    pub(crate) base: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-    pub(crate) time_bases: Vec<Arc<Array2<f64>>>,
-    pub(crate) n_per_block: usize,
-    pub(crate) p_time: usize,
-    pub(crate) p_out: usize,
+/// The derivatives of a design whose row `i` is `x_i ⊗ t_i`, once for each time basis `t`, one below
+/// the other. Only `x` moves.
+struct RowwiseKroneckerPsiDerivatives {
+    base: Arc<dyn CustomFamilyPsiDerivativeOperator>,
+    time_bases: Vec<Arc<Array2<f64>>>,
+    n_per_block: usize,
+    p_time: usize,
 }
 
-impl RowwiseKroneckerPsiDerivativeOperator {
-    pub fn new(
-        base: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-        time_bases: Vec<Arc<Array2<f64>>>,
-    ) -> Result<Self, CustomFamilyError> {
-        let first = time_bases.first().ok_or_else(|| {
-            "rowwise kronecker psi operator needs at least one time basis".to_string()
-        })?;
-        let n_per_block = first.nrows();
-        let p_time = first.ncols();
-        for (idx, basis) in time_bases.iter().enumerate() {
-            if basis.nrows() != n_per_block || basis.ncols() != p_time {
-                return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                    "rowwise kronecker psi operator time basis {idx} shape mismatch: got {}x{}, expected {}x{}",
-                    basis.nrows(),
-                    basis.ncols(),
-                    n_per_block,
-                    p_time
-                ) });
-            }
-        }
-        if base.n_data() != n_per_block {
-            return Err(CustomFamilyError::DimensionMismatch { reason: format!(
-                "rowwise kronecker psi operator base row mismatch: got {}, expected {n_per_block}",
-                base.n_data()
-            ) });
-        }
-        Ok(Self {
-            p_out: base.p_out() * p_time,
-            base,
-            time_bases,
-            n_per_block,
-            p_time,
-        })
-    }
-
-    pub(crate) fn split_time_columns(&self, u: &ArrayView1<'_, f64>) -> Vec<Array1<f64>> {
-        let p_base = self.base.p_out();
-        assert_eq!(u.len(), self.p_out);
-        let mut cols = vec![Array1::<f64>::zeros(p_base); self.p_time];
-        for j in 0..p_base {
-            for t in 0..self.p_time {
-                cols[t][j] = u[j * self.p_time + t];
-            }
-        }
-        cols
-    }
-
-    pub(crate) fn lifted_row_chunk_with_base<F>(
-        &self,
-        rows: Range<usize>,
-        mut base_chunk: F,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError>
-    where
-        F: FnMut(Range<usize>) -> Result<Array2<f64>, gam_terms::basis::BasisError>,
-    {
-        if rows.start > rows.end || rows.end > self.n_data() {
-            return Err(gam_terms::basis::BasisError::Other(format!(
-                "rowwise kronecker psi row chunk {}..{} out of bounds for {} rows",
-                rows.start,
-                rows.end,
-                self.n_data()
-            )));
-        }
-        if rows.is_empty() {
-            return Ok(Array2::<f64>::zeros((0, self.p_out)));
-        }
-
-        let first_block = rows.start / self.n_per_block;
-        let last_block = (rows.end - 1) / self.n_per_block;
-        let mut blocks = Vec::with_capacity(last_block + 1 - first_block);
-        for block_idx in first_block..=last_block {
-            let block_global_start = block_idx * self.n_per_block;
-            let local_start = rows.start.saturating_sub(block_global_start);
-            let local_end = (rows.end - block_global_start).min(self.n_per_block);
-            let local_rows = local_start..local_end;
-            let base = base_chunk(local_rows.clone())?;
-            let time = self.time_bases[block_idx]
-                .slice(ndarray::s![local_rows, ..])
-                .to_owned();
-            blocks.push(dense_rowwise_kronecker(base.view(), time.view()));
-        }
-        Ok(stack_dense_row_blocks(&blocks))
-    }
-
-    /// Canonical transpose-direction lifted matvec: for each time column `t`,
-    /// weight `v` by the time basis column, delegate to the base operator via
-    /// `base_op`, and scatter the per-base accumulator into the lifted layout.
-    pub(crate) fn lifted_transpose_mul_with_base<F>(
-        &self,
-        v: &ArrayView1<'_, f64>,
-        mut base_op: F,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError>
-    where
-        F: FnMut(&ArrayView1<'_, f64>) -> Result<Array1<f64>, gam_terms::basis::BasisError>,
-    {
-        assert_eq!(v.len(), self.n_data());
-        let p_base = self.base.p_out();
-        let mut out = Array1::<f64>::zeros(self.p_out);
-        for t in 0..self.p_time {
-            let mut accum = Array1::<f64>::zeros(p_base);
-            for (block_idx, time_basis) in self.time_bases.iter().enumerate() {
-                let row_start = block_idx * self.n_per_block;
-                let row_end = row_start + self.n_per_block;
-                let weighted = &v.slice(ndarray::s![row_start..row_end]).to_owned()
-                    * &time_basis.column(t).to_owned();
-                accum += &base_op(&weighted.view())?;
-            }
-            for j in 0..p_base {
-                out[j * self.p_time + t] = accum[j];
-            }
-        }
-        Ok(out)
-    }
-
-    /// Canonical forward-direction lifted matvec: split `u` into per-time-column
-    /// coefficient vectors, delegate each to the base operator via `base_op`, and
-    /// accumulate the time-basis-weighted contributions into the block rows.
-    pub(crate) fn lifted_forward_mul_with_base<F>(
-        &self,
-        u: &ArrayView1<'_, f64>,
-        mut base_op: F,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError>
-    where
-        F: FnMut(&ArrayView1<'_, f64>) -> Result<Array1<f64>, gam_terms::basis::BasisError>,
-    {
-        let time_cols = self.split_time_columns(u);
-        let mut out = Array1::<f64>::zeros(self.n_data());
-        for (t, coeffs) in time_cols.iter().enumerate() {
-            let base_eval = base_op(&coeffs.view())?;
-            for (block_idx, time_basis) in self.time_bases.iter().enumerate() {
-                let row_start = block_idx * self.n_per_block;
-                let row_end = row_start + self.n_per_block;
-                let contrib = &base_eval * &time_basis.column(t).to_owned();
-                let mut out_block = out.slice_mut(ndarray::s![row_start..row_end]);
-                out_block += &contrib;
-            }
-        }
-        Ok(out)
+impl RowwiseKroneckerPsiDerivatives {
+    /// Each time basis with the rows of the whole design it stands for.
+    fn blocks(&self) -> impl Iterator<Item = (Range<usize>, &Array2<f64>)> {
+        let n = self.n_per_block;
+        self.time_bases.iter().enumerate().map(move |(k, time)| (k * n..(k + 1) * n, time.as_ref()))
     }
 }
 
-impl CustomFamilyPsiDerivativeOperator for RowwiseKroneckerPsiDerivativeOperator {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
+impl CustomFamilyPsiDerivativeOperator for RowwiseKroneckerPsiDerivatives {
     fn n_data(&self) -> usize {
         self.n_per_block * self.time_bases.len()
     }
 
     fn p_out(&self) -> usize {
-        self.p_out
+        self.base.p_out() * self.p_time
     }
 
-    fn transpose_mul(
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.lifted_transpose_mul_with_base(v, |weighted| self.base.transpose_mul(axis, weighted))
-    }
-
-    fn forward_mul(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.lifted_forward_mul_with_base(u, |coeffs| self.base.forward_mul(axis, coeffs))
+    ) -> Result<Array1<f64>, BasisError> {
+        assert_eq!(u.len(), self.p_out());
+        let mut out = Array1::zeros(self.n_data());
+        let step = self.p_time as isize;
+        for t in 0..self.p_time {
+            let along = u.slice(s![t..;step]).to_owned();
+            let moved = self.base.forward(derivative, &along.view())?;
+            for (rows, time) in self.blocks() {
+                let mut block = out.slice_mut(s![rows]);
+                block += &(&moved * &time.column(t));
+            }
+        }
+        Ok(out)
     }
 
-    fn transpose_mul_second_diag(
+    fn transpose(
         &self,
-        axis: usize,
+        derivative: PsiDerivative,
         v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.lifted_transpose_mul_with_base(v, |weighted| {
-            self.base.transpose_mul_second_diag(axis, weighted)
-        })
+    ) -> Result<Array1<f64>, BasisError> {
+        assert_eq!(v.len(), self.n_data());
+        let mut out = Array1::zeros(self.p_out());
+        let step = self.p_time as isize;
+        for t in 0..self.p_time {
+            let mut column = out.slice_mut(s![t..;step]);
+            for (rows, time) in self.blocks() {
+                let weighted = &v.slice(s![rows]) * &time.column(t);
+                column += &self.base.transpose(derivative, &weighted.view())?;
+            }
+        }
+        Ok(out)
     }
 
-    fn transpose_mul_second_cross(
+    fn row_chunk(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.lifted_transpose_mul_with_base(v, |weighted| {
-            self.base
-                .transpose_mul_second_cross(axis_d, axis_e, weighted)
-        })
-    }
-
-    fn forward_mul_second_diag(
-        &self,
-        axis: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.lifted_forward_mul_with_base(u, |coeffs| {
-            self.base.forward_mul_second_diag(axis, coeffs)
-        })
-    }
-
-    fn forward_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<'_, f64>,
-    ) -> Result<Array1<f64>, gam_terms::basis::BasisError> {
-        self.lifted_forward_mul_with_base(u, |coeffs| {
-            self.base.forward_mul_second_cross(axis_d, axis_e, coeffs)
-        })
-    }
-
-    fn row_chunk_first(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.lifted_row_chunk_with_base(rows, |local_rows| {
-            self.base.row_chunk_first(axis, local_rows)
-        })
+    ) -> Result<Array2<f64>, BasisError> {
+        assert!(rows.end <= self.n_data());
+        let mut out = Array2::zeros((rows.len(), self.p_out()));
+        for (block, time) in self.blocks() {
+            let (start, end) = (rows.start.max(block.start), rows.end.min(block.end));
+            if start < end {
+                let local = start - block.start..end - block.start;
+                let base = self.base.row_chunk(derivative, local.clone())?;
+                out.slice_mut(s![start - rows.start..end - rows.start, ..])
+                    .assign(&dense_rowwise_kronecker(base.view(), time.slice(s![local, ..])));
+            }
+        }
+        Ok(out)
     }
 
-    fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.lifted_row_chunk_with_base(rows, |local_rows| {
-            self.base.row_chunk_second_diag(axis, local_rows)
-        })
-    }
-
-    fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: Range<usize>,
-    ) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        self.lifted_row_chunk_with_base(rows, |local_rows| {
-            self.base.row_chunk_second_cross(axis_d, axis_e, local_rows)
-        })
-    }
-
-    fn as_materializable(&self) -> Option<&dyn MaterializablePsiDerivativeOperator> {
-        Some(self)
-    }
-}
-
-impl MaterializablePsiDerivativeOperator for RowwiseKroneckerPsiDerivativeOperator {
-    fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, gam_terms::basis::BasisError> {
-        let base_mat = self.base.as_materializable().ok_or_else(|| {
-            gam_terms::basis::BasisError::Other(
-                "rowwise kronecker psi operator: base operator does not support materialization"
-                    .to_string(),
-            )
-        })?;
-        let base = base_mat.materialize_first(axis)?;
-        let blocks: Vec<Array2<f64>> = self
-            .time_bases
-            .iter()
-            .map(|basis| dense_rowwise_kronecker(base.view(), basis.view()))
-            .collect();
-        Ok(stack_dense_row_blocks(&blocks))
+    fn matrix(&self, derivative: PsiDerivative) -> Result<Array2<f64>, BasisError> {
+        let base = self.base.matrix(derivative)?;
+        let mut out = Array2::zeros((self.n_data(), self.p_out()));
+        for (rows, time) in self.blocks() {
+            let lifted = dense_rowwise_kronecker(base.view(), time.view());
+            out.slice_mut(s![rows, ..]).assign(&lifted);
+        }
+        Ok(out)
     }
 }
 
@@ -798,124 +280,70 @@ pub fn build_rowwise_kronecker_psi_operator(
     base: Arc<dyn CustomFamilyPsiDerivativeOperator>,
     time_bases: Vec<Arc<Array2<f64>>>,
 ) -> Result<Arc<dyn CustomFamilyPsiDerivativeOperator>, CustomFamilyError> {
-    Ok(Arc::new(RowwiseKroneckerPsiDerivativeOperator::new(
-        base, time_bases,
-    )?))
+    let (n_per_block, p_time) = time_bases.first().map_or((0, 0), |time| time.dim());
+    if n_per_block != base.n_data()
+        || time_bases.iter().any(|time| time.dim() != (n_per_block, p_time))
+    {
+        return Err(CustomFamilyError::DimensionMismatch {
+            reason: format!(
+                "time bases of shapes {:?} do not lift a design derivative of {} rows",
+                time_bases.iter().map(|time| time.dim()).collect::<Vec<_>>(),
+                base.n_data()
+            ),
+        });
+    }
+    Ok(Arc::new(RowwiseKroneckerPsiDerivatives { base, time_bases, n_per_block, p_time }))
 }
 
-/// Which ψ derivative of a design an action applies, by axis.
-#[derive(Clone, Copy)]
-pub(crate) enum PsiDerivativeLevel {
-    First(usize),
-    SecondDiag(usize),
-    SecondCross(usize, usize),
-}
-
-/// A first or second ψ derivative of a design, on a range of its rows.
+/// One derivative of a design, on a range of its rows.
 #[derive(Clone)]
 pub struct CustomFamilyPsiDesignAction {
     operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-    level: PsiDerivativeLevel,
+    derivative: PsiDerivative,
     row_range: Range<usize>,
-    p: usize,
 }
 
-/// The action of a second derivative.
-pub type CustomFamilyPsiSecondDesignAction = CustomFamilyPsiDesignAction;
-
 impl CustomFamilyPsiDesignAction {
-    pub fn from_first_derivative(
-        deriv: &CustomFamilyBlockPsiDerivative,
-        total_rows: usize,
-        p: usize,
+    fn new(
+        operator: &Arc<dyn CustomFamilyPsiDerivativeOperator>,
+        derivative: PsiDerivative,
+        (n, p): (usize, usize),
         row_range: Range<usize>,
         label: &str,
     ) -> Result<Self, CustomFamilyError> {
-        check_psi_rows(&row_range, total_rows, label)?;
-        if let Some(op) = deriv.implicit_operator.as_ref()
-            && op.n_data() == total_rows
-            && op.p_out() == p
-        {
-            return Ok(Self {
-                operator: Arc::clone(op),
-                level: PsiDerivativeLevel::First(deriv.implicit_axis),
-                row_range,
-                p,
-            });
-        }
-        Err(CustomFamilyError::UnsupportedConfiguration { reason: format!(
-            "{label} is missing an implicit x_psi operator with shape {}x{}; got dense payload {}x{} instead",
-            total_rows,
-            p,
-            deriv.x_psi.nrows(),
-            deriv.x_psi.ncols(),
-        ) })
-    }
-
-    /// `None` where the two axes share no operator ([`shared_psi_operator`]).
-    pub(crate) fn from_second_derivative(
-        deriv_i: &CustomFamilyBlockPsiDerivative,
-        deriv_j: &CustomFamilyBlockPsiDerivative,
-        total_rows: usize,
-        p: usize,
-        row_range: Range<usize>,
-        label: &str,
-    ) -> Result<Option<Self>, CustomFamilyError> {
-        check_psi_rows(&row_range, total_rows, label)?;
-        let Some(op) = shared_psi_operator(deriv_i, deriv_j) else {
-            return Ok(None);
-        };
-        if op.n_data() != total_rows || op.p_out() != p {
-            return Err(CustomFamilyError::UnsupportedConfiguration {
+        // Another width is an error of the coordinate frame, not a design that stands still.
+        if (operator.n_data(), operator.p_out()) != (n, p) {
+            return Err(CustomFamilyError::DimensionMismatch {
                 reason: format!(
-                    "{label} is missing an implicit x_psi_psi operator with shape {total_rows}x{p}"
+                    "{label}: the design's derivative is {}x{}, the design {n}x{p}",
+                    operator.n_data(),
+                    operator.p_out(),
                 ),
             });
         }
-        let level = if deriv_i.implicit_axis == deriv_j.implicit_axis {
-            PsiDerivativeLevel::SecondDiag(deriv_i.implicit_axis)
-        } else {
-            PsiDerivativeLevel::SecondCross(deriv_i.implicit_axis, deriv_j.implicit_axis)
-        };
-        Ok(Some(Self {
-            operator: Arc::clone(op),
-            level,
-            row_range,
-            p,
-        }))
+        Ok(Self { operator: Arc::clone(operator), derivative, row_range })
     }
 
     pub fn nrows(&self) -> usize {
         self.row_range.len()
     }
 
+    pub fn ncols(&self) -> usize {
+        self.operator.p_out()
+    }
+
     /// The operator's rows behind `rows` of this action.
     fn absolute_rows(&self, rows: Range<usize>) -> Result<Range<usize>, CustomFamilyError> {
-        if rows.end > self.nrows() {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "psi design row range {}..{} exceeds available rows {}",
-                    rows.start,
-                    rows.end,
-                    self.nrows()
-                ),
-            });
-        }
+        check_psi_rows(&rows, self.nrows(), "design derivative")?;
         Ok(self.row_range.start + rows.start..self.row_range.start + rows.end)
     }
 
     pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
-        assert_eq!(u.len(), self.p);
-        match self.level {
-            PsiDerivativeLevel::First(axis) => self.operator.forward_mul(axis, &u),
-            PsiDerivativeLevel::SecondDiag(axis) => self.operator.forward_mul_second_diag(axis, &u),
-            PsiDerivativeLevel::SecondCross(axis_d, axis_e) => {
-                self.operator.forward_mul_second_cross(axis_d, axis_e, &u)
-            }
-        }
-        .expect("radial scalar evaluation failed during implicit psi forward_mul")
-        .slice(ndarray::s![self.row_range.clone()])
-        .to_owned()
+        self.operator
+            .forward(self.derivative, &u)
+            .expect("radial scalar evaluation failed during implicit psi forward_mul")
+            .slice(s![self.row_range.clone()])
+            .to_owned()
     }
 
     pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
@@ -923,45 +351,26 @@ impl CustomFamilyPsiDesignAction {
         let total_rows = self.operator.n_data();
         let expanded = (self.row_range != (0..total_rows)).then(|| {
             let mut expanded = Array1::<f64>::zeros(total_rows);
-            expanded
-                .slice_mut(ndarray::s![self.row_range.clone()])
-                .assign(&v);
+            expanded.slice_mut(s![self.row_range.clone()]).assign(&v);
             expanded
         });
         let v = expanded.as_ref().map_or(v, |expanded| expanded.view());
-        match self.level {
-            PsiDerivativeLevel::First(axis) => self.operator.transpose_mul(axis, &v),
-            PsiDerivativeLevel::SecondDiag(axis) => {
-                self.operator.transpose_mul_second_diag(axis, &v)
-            }
-            PsiDerivativeLevel::SecondCross(axis_d, axis_e) => {
-                self.operator.transpose_mul_second_cross(axis_d, axis_e, &v)
-            }
-        }
-        .expect("radial scalar evaluation failed during implicit psi transpose_mul")
+        self.operator
+            .transpose(self.derivative, &v)
+            .expect("radial scalar evaluation failed during implicit psi transpose_mul")
     }
 
     pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
-        let rows = self.absolute_rows(rows)?;
-        match self.level {
-            PsiDerivativeLevel::First(axis) => self.operator.row_chunk_first(axis, rows),
-            PsiDerivativeLevel::SecondDiag(axis) => self.operator.row_chunk_second_diag(axis, rows),
-            PsiDerivativeLevel::SecondCross(axis_d, axis_e) => {
-                self.operator.row_chunk_second_cross(axis_d, axis_e, rows)
-            }
-        }
-        .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() })
+        self.operator
+            .row_chunk(self.derivative, self.absolute_rows(rows)?)
+            .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() })
     }
 
     pub fn row_vector(&self, row: usize) -> Result<Array1<f64>, CustomFamilyError> {
-        let PsiDerivativeLevel::First(axis) = self.level else {
-            return self.row_chunk(row..row + 1).map(|chunk| chunk.row(0).to_owned());
-        };
-        // One row of a first derivative needs no temporary matrix.
-        let absolute_row = self.absolute_rows(row..row + 1)?.start;
-        let mut out = Array1::<f64>::zeros(self.p);
+        let row = self.absolute_rows(row..row + 1)?.start;
+        let mut out = Array1::<f64>::zeros(self.ncols());
         self.operator
-            .row_vector_first_into(axis, absolute_row, out.view_mut())
+            .row_into(self.derivative, row, out.view_mut())
             .map_err(|e| CustomFamilyError::BasisDecompositionFailed { reason: e.to_string() })?;
         Ok(out)
     }
@@ -989,132 +398,63 @@ pub fn shared_psi_operator<'a>(
     shared.then_some(operator)
 }
 
-#[derive(Clone, Copy)]
-pub enum CustomFamilyPsiLinearMapRef<'a> {
-    Dense(&'a Array2<f64>),
-    First(&'a CustomFamilyPsiDesignAction),
-    Second(&'a CustomFamilyPsiSecondDesignAction),
-    Zero { nrows: usize, ncols: usize },
+/// How the design of one block moves with one hyperparameter or with two, on a range of its rows.
+#[derive(Clone)]
+pub enum PsiDesignMap {
+    /// It stands still.
+    Zero {
+        nrows: usize,
+        ncols: usize,
+    },
+    Operator {
+        action: CustomFamilyPsiDesignAction,
+    },
 }
 
-impl CustomFamilyPsiLinearMapRef<'_> {
+impl PsiDesignMap {
     pub fn nrows(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.nrows(),
-            Self::First(action) | Self::Second(action) => action.nrows(),
             Self::Zero { nrows, .. } => *nrows,
+            Self::Operator { action } => action.nrows(),
         }
     }
 
     pub fn ncols(&self) -> usize {
         match self {
-            Self::Dense(mat) => mat.ncols(),
-            Self::First(action) | Self::Second(action) => action.p,
             Self::Zero { ncols, .. } => *ncols,
+            Self::Operator { action } => action.ncols(),
         }
     }
 
     pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
-            Self::Dense(mat) => mat.dot(&u),
-            Self::First(action) | Self::Second(action) => action.forward_mul(u),
-            Self::Zero { nrows, .. } => Array1::<f64>::zeros(*nrows),
+            Self::Zero { nrows, .. } => Array1::zeros(*nrows),
+            Self::Operator { action } => action.forward_mul(u),
         }
     }
 
     pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
-            Self::Dense(mat) => gam_linalg::faer_ndarray::fast_atv(mat, &v),
-            Self::First(action) | Self::Second(action) => action.transpose_mul(v),
-            Self::Zero { ncols, .. } => Array1::<f64>::zeros(*ncols),
+            Self::Zero { ncols, .. } => Array1::zeros(*ncols),
+            Self::Operator { action } => action.transpose_mul(v),
         }
     }
 
     pub fn row_vector(&self, row: usize) -> Result<Array1<f64>, CustomFamilyError> {
-        if row >= self.nrows() {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "psi linear-map row {row} out of bounds for {} rows",
-                    self.nrows()
-                ),
-            });
-        }
+        check_psi_rows(&(row..row + 1), self.nrows(), "design derivative")?;
         Ok(match self {
-            Self::Dense(mat) => mat.row(row).to_owned(),
-            Self::First(action) | Self::Second(action) => action.row_vector(row)?,
-            Self::Zero { ncols, .. } => Array1::<f64>::zeros(*ncols),
+            Self::Zero { ncols, .. } => Array1::zeros(*ncols),
+            Self::Operator { action } => action.row_vector(row)?,
         })
     }
 
     pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
-        if rows.end > self.nrows() {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "psi linear-map row range {}..{} out of bounds for {} rows",
-                    rows.start,
-                    rows.end,
-                    self.nrows()
-                ),
-            });
-        }
+        check_psi_rows(&rows, self.nrows(), "design derivative")?;
         Ok(match self {
-            Self::Dense(mat) => mat.slice(ndarray::s![rows, ..]).to_owned(),
-            Self::First(action) | Self::Second(action) => action.row_chunk(rows)?,
-            Self::Zero { ncols, .. } => Array2::<f64>::zeros((rows.end - rows.start, *ncols)),
+            Self::Zero { ncols, .. } => Array2::zeros((rows.len(), *ncols)),
+            Self::Operator { action } => action.row_chunk(rows)?,
         })
     }
-}
-
-#[derive(Clone)]
-pub enum PsiDesignMap {
-    Zero {
-        nrows: usize,
-        ncols: usize,
-    },
-    Dense {
-        matrix: Arc<Array2<f64>>,
-    },
-    First {
-        action: CustomFamilyPsiDesignAction,
-    },
-    Second {
-        action: CustomFamilyPsiSecondDesignAction,
-    },
-}
-
-impl PsiDesignMap {
-    pub fn ncols(&self) -> usize {
-        self.as_linear_map_ref().ncols()
-    }
-
-    pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Result<Array1<f64>, CustomFamilyError> {
-        Ok(self.as_linear_map_ref().forward_mul(u))
-    }
-
-    pub fn row_chunk(&self, rows: Range<usize>) -> Result<Array2<f64>, CustomFamilyError> {
-        self.as_linear_map_ref().row_chunk(rows)
-    }
-
-    pub fn row_vector(&self, row: usize) -> Result<Array1<f64>, CustomFamilyError> {
-        self.as_linear_map_ref().row_vector(row)
-    }
-
-    /// Borrow this map as a `CustomFamilyPsiLinearMapRef`.
-    pub fn as_linear_map_ref(&self) -> CustomFamilyPsiLinearMapRef<'_> {
-        match self {
-            Self::Zero { nrows, ncols } => CustomFamilyPsiLinearMapRef::Zero {
-                nrows: *nrows,
-                ncols: *ncols,
-            },
-            Self::Dense { matrix } => CustomFamilyPsiLinearMapRef::Dense(matrix.as_ref()),
-            Self::First { action } => CustomFamilyPsiLinearMapRef::First(action),
-            Self::Second { action } => CustomFamilyPsiLinearMapRef::Second(action),
-        }
-    }
-}
-
-pub(crate) fn is_zero_array(a: &Array2<f64>) -> bool {
-    a.iter().all(|x| *x == 0.0)
 }
 
 pub struct CustomFamilyJointDesignChannel {
@@ -1140,7 +480,7 @@ impl CustomFamilyJointDesignChannel {
     }
 
     pub fn coefficients(&self, full: &Array1<f64>) -> Array1<f64> {
-        full.slice(ndarray::s![self.range.clone()]).to_owned()
+        full.slice(s![self.range.clone()]).to_owned()
     }
 
     pub fn apply(&self, full: &Array1<f64>) -> Array1<f64> {
@@ -1201,7 +541,7 @@ impl CustomFamilyJointPsiOperator {
         self.channels
             .iter()
             .map(|channel| {
-                let coefficients = v.slice(ndarray::s![channel.range.clone()]);
+                let coefficients = v.slice(s![channel.range.clone()]);
                 let moved = channel.psi_derivative.as_ref();
                 (channel.apply(v), moved.map(|derivative| derivative.forward_mul(coefficients)))
             })
@@ -1227,7 +567,7 @@ impl HyperOperator for CustomFamilyJointPsiOperator {
             if let Some(right_moved) = right_moved {
                 contrib += &left.apply_transpose(&(&pair.weights * right_moved));
             }
-            let mut out_slice = out.slice_mut(ndarray::s![left.range.clone()]);
+            let mut out_slice = out.slice_mut(s![left.range.clone()]);
             out_slice += &contrib;
         }
         out
@@ -1313,110 +653,43 @@ fn check_psi_rows(rows: &Range<usize>, n: usize, label: &str) -> Result<(), Cust
     Ok(())
 }
 
-/// The map of a dense derivative `slot`. An empty one says that the design stands still.
-fn dense_psi_design_map(
-    dense: &Array2<f64>,
-    slot: &str,
-    n: usize,
-    p: usize,
-    rows: Range<usize>,
-    label: &str,
-    policy: &ResourcePolicy,
-) -> Result<PsiDesignMap, CustomFamilyError> {
-    let still = PsiDesignMap::Zero { nrows: rows.len(), ncols: p };
-    if dense.is_empty() {
-        return Ok(still);
-    }
-    if dense.dim() != (n, p) {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!("{label}: {slot} shape {:?} does not match ({n}, {p})", dense.dim()),
-        });
-    }
-    if matches!(
-        policy.derivative_storage_mode,
-        DerivativeStorageMode::AnalyticOperatorRequired
-    ) {
-        if is_zero_array(dense) {
-            return Ok(still);
-        }
-        return Err(CustomFamilyError::UnsupportedConfiguration {
-            reason: format!(
-                "{label}: dense {slot} fallback disabled by AnalyticOperatorRequired"
-            ),
-        });
-    }
-    Ok(PsiDesignMap::Dense {
-        matrix: Arc::new(dense.slice(ndarray::s![rows, ..]).to_owned()),
-    })
-}
-
+/// The derivative of a block's design along `deriv`, on the rows `row_range`.
 pub fn resolve_custom_family_x_psi_map(
     deriv: &CustomFamilyBlockPsiDerivative,
     n: usize,
     p: usize,
     row_range: Range<usize>,
     label: &str,
-    policy: &ResourcePolicy,
 ) -> Result<PsiDesignMap, CustomFamilyError> {
-    check_psi_rows(&row_range, n, label)?;
-    // An explicitly supplied operator is authoritative. A width mismatch is a
-    // coordinate-frame error, not permission to reinterpret the derivative as
-    // a design that stands still.
-    if let Some(op) = deriv.implicit_operator.as_ref() {
-        if op.n_data() != n || op.p_out() != p {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "{label}: implicit x_psi operator shape ({}, {}) does not match ({n}, {p})",
-                    op.n_data(),
-                    op.p_out(),
-                ),
-            });
-        }
-        return Ok(PsiDesignMap::First {
-            action: CustomFamilyPsiDesignAction::from_first_derivative(
-                deriv, n, p, row_range, label,
-            )?,
-        });
-    }
-    dense_psi_design_map(&deriv.x_psi, "x_psi", n, p, row_range, label, policy)
+    let first = PsiDerivative::First(deriv.implicit_axis);
+    psi_design_map(deriv.implicit_operator.as_ref(), first, (n, p), row_range, label)
 }
 
+/// The derivative of that derivative along `deriv_j`.
 pub fn resolve_custom_family_x_psi_psi_map(
     deriv_i: &CustomFamilyBlockPsiDerivative,
     deriv_j: &CustomFamilyBlockPsiDerivative,
-    local_j: usize,
     n: usize,
     p: usize,
     row_range: Range<usize>,
     label: &str,
-    policy: &ResourcePolicy,
+) -> Result<PsiDesignMap, CustomFamilyError> {
+    let second = PsiDerivative::Second(deriv_i.implicit_axis, deriv_j.implicit_axis);
+    psi_design_map(shared_psi_operator(deriv_i, deriv_j), second, (n, p), row_range, label)
+}
+
+/// A block's design without an operator stands still.
+fn psi_design_map(
+    operator: Option<&Arc<dyn CustomFamilyPsiDerivativeOperator>>,
+    derivative: PsiDerivative,
+    (n, p): (usize, usize),
+    row_range: Range<usize>,
+    label: &str,
 ) -> Result<PsiDesignMap, CustomFamilyError> {
     check_psi_rows(&row_range, n, label)?;
-    // As for the first derivative, a supplied operator is authoritative: one of another
-    // shape is an error, not a design that stands still.
-    if deriv_i.implicit_operator.is_some() {
-        let action = CustomFamilyPsiSecondDesignAction::from_second_derivative(
-            deriv_i,
-            deriv_j,
-            n,
-            p,
-            row_range.clone(),
-            label,
-        )?;
-        return Ok(match action {
-            Some(action) => PsiDesignMap::Second { action },
-            None => PsiDesignMap::Zero {
-                nrows: row_range.len(),
-                ncols: p,
-            },
-        });
-    }
-
-    match deriv_i.x_psi_psi.as_ref().and_then(|slots| slots.get(local_j)) {
-        Some(dense) => dense_psi_design_map(dense, "x_psi_psi", n, p, row_range, label, policy),
-        None => Ok(PsiDesignMap::Zero {
-            nrows: row_range.len(),
-            ncols: p,
-        }),
-    }
+    let Some(operator) = operator else {
+        return Ok(PsiDesignMap::Zero { nrows: row_range.len(), ncols: p });
+    };
+    let action = CustomFamilyPsiDesignAction::new(operator, derivative, (n, p), row_range, label)?;
+    Ok(PsiDesignMap::Operator { action })
 }

@@ -47,6 +47,27 @@ impl SchemaColumn {
             .collect()
     }
 
+    /// The code in `codes` ([`Self::level_codes`]) of the level that `label` names.
+    ///
+    /// A whole number has two usual spellings: pandas writes a column of whole numbers as `1.0`
+    /// once a cell is missing, and a typed table names the level of 1 and of 1.0 `1`. So a label
+    /// that is no level is looked up in its other spelling. `01` and `1.00` are text that someone
+    /// chose, and match only themselves.
+    pub(crate) fn level_code(codes: &HashMap<&str, f64>, label: &str) -> Option<f64> {
+        codes.get(label).copied().or_else(|| {
+            let whole = label.strip_suffix(".0").unwrap_or(label);
+            let digits = whole.strip_prefix('-').unwrap_or(whole);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            if whole.len() < label.len() {
+                codes.get(whole).copied()
+            } else {
+                codes.get(format!("{label}.0").as_str()).copied()
+            }
+        })
+    }
+
     /// The source label of one present encoded cell: the level name of a categorical code,
     /// `"0"`/`"1"` for a binary cell, the value itself for a continuous one.
     ///
@@ -497,9 +518,7 @@ pub fn project_encoded_to_schema(
                         });
                     } else {
                         let label = inferred_levels[code as usize].as_str();
-                        schema_level_map
-                            .get(label)
-                            .copied()
+                        SchemaColumn::level_code(&schema_level_map, label)
                             .or_else(unseen)
                             .ok_or_else(|| {
                                 DataError::unseen_level_cell(name, i + 1, label, &sc.levels)

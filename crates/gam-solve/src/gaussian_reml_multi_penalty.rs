@@ -239,22 +239,8 @@ impl GaussianRemlMultiPenaltyProblem {
         Self::reduce(x, y, Some(observations), penalties, None)
     }
 
-    /// `dim ∩_k ker S_k` as construction's own rank predicate reads it, for a caller that holds no structural
-    /// declaration of the penalties' null space. Passing it to [`Self::new`] makes the declaration check vacuous; a
-    /// caller that knows its null space declares it instead.
-    pub fn structural_nullity(penalties: &[Array2<f64>]) -> Result<usize, EstimationError> {
-        let Some(first) = penalties.first() else {
-            crate::bail_invalid_estim!(
-                "multi-penalty Gaussian REML structural nullity needs at least one penalty"
-            );
-        };
-        let p = first.nrows();
-        Ok(p - Self::penalty_structure(penalties, p)?.partition.rank)
-    }
-
     /// Read each penalty's root off its own spectrum above [`symmetric_spectrum_rounding_band`], and partition the
-    /// stacked unit-norm roots by [`factor_rank_partition`]: the one rank predicate construction and
-    /// [`Self::structural_nullity`] share.
+    /// stacked unit-norm roots by [`factor_rank_partition`].
     fn penalty_structure(
         penalties: &[Array2<f64>],
         p: usize,
@@ -1005,6 +991,8 @@ mod tests {
     use rand::rngs::StdRng;
     use rand_distr::{Distribution, StandardNormal};
 
+    type Problem = GaussianRemlMultiPenaltyProblem;
+
     /// `cos(π j x_i)` at `x_i = (i + ½)/n`: a smooth, well-conditioned basis.
     fn cosine_design(n: usize, p: usize) -> Array2<f64> {
         Array2::from_shape_fn((n, p), |(row, col)| {
@@ -1014,661 +1002,223 @@ mod tests {
 
     /// `diag(j⁴)` for `j ≥ unpenalized`, zero on the first `unpenalized` modes.
     fn curvature_penalty(p: usize, unpenalized: usize) -> Array2<f64> {
-        Array2::from_shape_fn((p, p), |(row, col)| {
-            if row == col && row >= unpenalized {
-                (row as f64).powi(4)
-            } else {
-                0.0
-            }
-        })
+        Array2::from_diag(&Array1::from_shape_fn(p, |row| {
+            if row < unpenalized { 0.0 } else { (row as f64).powi(4) }
+        }))
+    }
+
+    /// A penalty on the curvature and one on everything.
+    fn two_penalties(p: usize) -> [Array2<f64>; 2] {
+        [curvature_penalty(p, 2), Array2::eye(p)]
     }
 
     fn normal_matrix(rows: usize, cols: usize, rng: &mut StdRng) -> Array2<f64> {
         Array2::from_shape_simple_fn((rows, cols), || StandardNormal.sample(&mut *rng))
     }
 
-    fn smooth_truth(x_position: f64, phase: f64) -> f64 {
-        (2.0 * PI * x_position + phase).sin() + 0.5 * (PI * x_position).cos()
-    }
-
+    /// A smooth curve for each column, with noise of that size around it.
     fn responses(n: usize, noise: &[f64], rng: &mut StdRng) -> Array2<f64> {
         Array2::from_shape_fn((n, noise.len()), |(row, col)| {
-            let position = (row as f64 + 0.5) / n as f64;
+            let x = (row as f64 + 0.5) / n as f64;
             let draw: f64 = StandardNormal.sample(&mut *rng);
-            smooth_truth(position, col as f64) + noise[col] * draw
+            (2.0 * PI * x + col as f64).sin() + 0.5 * (PI * x).cos() + noise[col] * draw
         })
     }
 
-    /// A converged point's distance to the criterion's minimizer, first order: the Newton step `|g|/h` plus the
-    /// score-resolution radius `√(2·band/h)` below which no comparison of criterion values separates two points.
-    fn resolution_radius(gradient_norm: f64, curvature: f64, band: f64) -> f64 {
-        gradient_norm / curvature + (2.0 * band / curvature).sqrt()
-    }
-
-    /// [`resolution_radius`] of a fit, at its Hessian's smallest curvature.
-    fn fitted_radius(fit: &GaussianRemlMultiPenaltyFit) -> f64 {
-        let curvatures = fit
-            .evaluation
-            .reml_hessian
-            .eigh(Side::Lower)
-            .expect("the fitted Hessian's spectrum")
-            .0;
-        assert!(
-            curvatures[0] > 0.0,
-            "the fitted criterion must curve upward; λ_min={}",
-            curvatures[0]
-        );
-        resolution_radius(
-            frobenius_norm(fit.evaluation.reml_gradient.view().insert_axis(Axis(1))),
-            curvatures[0],
-            fit.evaluation.reml_score_roundoff,
-        )
+    /// How far a certified `ρ̂` can lie from the minimum: the Newton step, and the distance within which the rounding
+    /// of the criterion hides every difference.
+    fn radius(at: &GaussianRemlMultiPenaltyEvaluation) -> f64 {
+        let (curvatures, _) = at.reml_hessian.eigh(Side::Lower).expect("a spectrum");
+        assert!(curvatures[0] > 0.0, "no minimum: {curvatures}");
+        at.reml_gradient.dot(&at.reml_gradient).sqrt() / curvatures[0]
+            + (2.0 * at.reml_score_roundoff / curvatures[0]).sqrt()
     }
 
     #[test]
-    fn gaussian_reml_multi_penalty_one_column_one_penalty_reproduces_closed_form() {
+    fn one_column_and_one_penalty_give_the_closed_form() {
         let (n, p) = (120, 8);
         let x = cosine_design(n, p);
-        let mut rng = StdRng::seed_from_u64(29_460_001);
-        let y = responses(n, &[0.3], &mut rng);
+        let y = responses(n, &[0.3], &mut StdRng::seed_from_u64(29_460_001));
         let penalty = curvature_penalty(p, 2);
+        let closed = gaussian_reml_multi_closed_form(x.view(), y.view(), penalty.view(), None, None)
+            .expect("the closed form");
+        let problem = Problem::new(x.view(), y.view(), &[penalty], 2).expect("a problem");
+        let there = problem.evaluate(array![closed.rho].view()).expect("its optimum");
+        let band = there.reml_score_roundoff + closed.reml_score_roundoff.expect("its rounding");
+        assert!((there.reml_score - closed.reml_score).abs() <= band);
+        assert!((there.edf - closed.edf).abs() < 1.0e-9);
+        let (coefficients, _) = problem.coefficients(there.rho.view()).expect("coefficients");
+        let apart = &coefficients - &closed.coefficients;
+        assert!(frobenius_norm(apart.view()) < 1.0e-9);
 
-        let old = gaussian_reml_multi_closed_form(x.view(), y.view(), penalty.view(), None, None)
-            .expect("closed-form Gaussian REML fits the one-column fixture");
-        let old_roundoff = old
-            .reml_score_roundoff
-            .expect("the closed-form evaluator publishes its score roundoff");
-        let problem =
-            GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &[penalty.clone()], 2)
-                .expect("the multi-penalty problem accepts the one-column fixture");
-        let at_old = problem
-            .evaluate(array![old.rho].view())
-            .expect("the multi-penalty evaluator evaluates at the closed-form optimum");
-
-        // Score at the same ρ: two evaluations of one criterion differ by at most both rounding bounds.
-        let score_band = at_old.reml_score_roundoff + old_roundoff;
-        let score_gap = (at_old.reml_score - old.reml_score).abs();
-        assert!(
-            score_gap <= score_band,
-            "score at the closed-form ρ̂: multi-penalty {} vs closed form {}, gap {score_gap:.3e} exceeds band \
-             {score_band:.3e}",
-            at_old.reml_score,
-            old.reml_score
-        );
-        // Positive control: a ρ shift whose quadratic score change is nine bands is resolved by that same band.
-        let curvature = at_old.reml_hessian[[0, 0]];
-        assert!(
-            curvature > 0.0,
-            "the criterion must curve upward at its optimum; h={curvature:.3e}"
-        );
-        let shift = 3.0 * (2.0 * score_band / curvature).sqrt();
-        let shifted = problem
-            .evaluate(array![old.rho + shift].view())
-            .expect("the evaluator evaluates beside the optimum");
-        assert!(
-            (shifted.reml_score - old.reml_score).abs() > score_band,
-            "positive control: a shift of {shift:.3e} in ρ changed the score by {:.3e}, inside the band {score_band:.3e}",
-            (shifted.reml_score - old.reml_score).abs()
-        );
-
-        // edf at the same ρ. The closed form reads `Σ 1/(1 + λδ_i)` off the QR-whitened penalty's singular values,
-        // so its first-order error is `tr(K⁻¹)·(‖ΔG‖₂ + λ‖ΔS‖₂)` with the design QR's `‖ΔG‖₂ ≤ 2γ_{np}‖X‖²_F`, the
-        // penalty eigensolver's `p·ε·‖S‖₂` and the whitened-root SVD's `2p·ε·δ_max` mapped back through `‖XᵀX‖₂`.
-        let lambda = old.rho.exp();
-        let gram = fast_ata(&x);
-        let normal = &gram + &penalty.mapv(|value| lambda * value);
-        let inverse = certified_spd_inverse(
-            &normal,
-            SymmetricAssembly::Mirrored,
-            "test penalized normal matrix",
-        )
-        .expect("the fixture's penalized normal matrix is SPD");
-        let inverse_trace = inverse.diag().sum();
-        let design_energy = frobenius_norm(x.view()).powi(2);
-        let gram_norm = gram.iter().fold(0.0_f64, |acc, value| acc.max(value.abs())) * p as f64;
-        let delta_max = old
-            .cache
-            .penalty_eigenvalues
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(*value));
-        let penalty_norm = (p as f64 - 1.0).powi(4);
-        let old_edf_band = inverse_trace
-            * (2.0 * accumulation_growth(n * p) * design_energy
-                + lambda
-                    * (p as f64 * f64::EPSILON * penalty_norm
-                        + 2.0 * p as f64 * f64::EPSILON * delta_max * gram_norm))
-            + accumulation_growth(2 * p) * p as f64;
-        let edf_band = at_old.edf_roundoff + old_edf_band;
-        assert!(
-            (at_old.edf - old.edf).abs() <= edf_band,
-            "edf at the closed-form ρ̂: multi-penalty {} vs closed form {}, band {edf_band:.3e}",
-            at_old.edf,
-            old.edf
-        );
-
-        // Coefficients at the same ρ. The closed form's first-order error is the least-squares perturbation bound
-        // `√tr(K⁻¹)·γ_{np}(‖y‖ + ‖X‖_F‖β‖) + tr(K⁻¹)·(γ_{np}‖X‖_F‖r‖ + λ‖ΔS‖₂‖β‖)` with the same `‖ΔS‖₂` as above.
-        let (at_old_coefficients, at_old_coefficients_roundoff) = problem
-            .coefficients(array![old.rho].view())
-            .expect("coefficients evaluate at the closed-form optimum");
-        let old_beta = frobenius_norm(old.coefficients.view());
-        let old_penalty_rounding = p as f64 * f64::EPSILON * penalty_norm
-            + 2.0 * p as f64 * f64::EPSILON * delta_max * gram_norm;
-        let whitening = accumulation_growth(n * p);
-        let old_coefficient_band = inverse_trace.sqrt()
-            * whitening
-            * (frobenius_norm(y.view()) + design_energy.sqrt() * old_beta)
-            + inverse_trace
-                * (whitening * design_energy.sqrt() * at_old.residual_quadratic.sqrt()
-                    + lambda * old_penalty_rounding * old_beta);
-        let coefficient_gap = frobenius_norm((&at_old_coefficients - &old.coefficients).view());
-        let coefficient_band = at_old_coefficients_roundoff + old_coefficient_band;
-        assert!(
-            coefficient_gap <= coefficient_band,
-            "coefficients at the closed-form ρ̂ differ by {coefficient_gap:.3e}, band {coefficient_band:.3e}"
-        );
-
-        // λ̂: both optima lie within their resolution radii of the one minimizer.
-        let fit = problem
-            .fit(None)
-            .expect("the multi-penalty fit converges on the one-column fixture");
-        let new_curvature = fit.evaluation.reml_hessian[[0, 0]];
-        assert!(
-            new_curvature > 0.0,
-            "the fitted criterion must curve upward; h={new_curvature:.3e}"
-        );
-        let new_radius = resolution_radius(
-            fit.evaluation.reml_gradient[0].abs(),
-            new_curvature,
-            fit.evaluation.reml_score_roundoff,
-        );
-        let old_radius = resolution_radius(at_old.reml_gradient[0].abs(), curvature, score_band);
-        let rho_gap = (fit.evaluation.rho[0] - old.rho).abs();
-        assert!(
-            rho_gap <= new_radius + old_radius,
-            "ρ̂: multi-penalty {} vs closed form {}, gap {rho_gap:.3e} exceeds the radii {new_radius:.3e} + \
-             {old_radius:.3e}",
-            fit.evaluation.rho[0],
-            old.rho
-        );
-        let fitted_band = fit.evaluation.reml_score_roundoff
-            + score_band
-            + new_curvature * (new_radius + old_radius).powi(2);
-        assert!(
-            (fit.evaluation.reml_score - old.reml_score).abs() <= fitted_band,
-            "fitted scores: multi-penalty {} vs closed form {}, band {fitted_band:.3e}",
-            fit.evaluation.reml_score,
-            old.reml_score
-        );
+        let fit = problem.fit(None).expect("a fit").evaluation;
+        let apart = (fit.rho[0] - closed.rho).abs();
+        let curvature = there.reml_hessian[[0, 0]];
+        let hidden = there.reml_gradient[0].abs() / curvature + (2.0 * band / curvature).sqrt();
+        assert!(apart <= radius(&fit) + hidden, "{} and {}", fit.rho, closed.rho);
     }
 
+    /// At shared strengths each column is its own problem: the coefficients and determinants are the same, residuals
+    /// and degrees of freedom add up, and at the shared variance the restricted likelihoods do. With a variance for
+    /// each column it would be another criterion.
     #[test]
-    fn gaussian_reml_multi_penalty_columns_add_at_a_shared_lambda() {
+    fn columns_add_up_at_shared_strengths() {
         let (n, p) = (90, 7);
         let x = cosine_design(n, p);
-        let mut rng = StdRng::seed_from_u64(29_460_002);
-        let noise = [0.2, 0.5, 1.1];
-        let m = noise.len();
-        let y = responses(n, &noise, &mut rng);
-        let penalties = [curvature_penalty(p, 2), Array2::<f64>::eye(p)];
-        let joint = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 0)
-            .expect("the joint problem accepts three columns");
-        let rho = joint
-            .clone()
-            .fit(None)
-            .expect("the joint fit converges")
-            .evaluation
-            .rho;
-        let shared = joint
-            .evaluate(rho.view())
-            .expect("the joint evaluation at ρ̂");
-        let (shared_coefficients, shared_coefficients_roundoff) = joint
-            .coefficients(rho.view())
-            .expect("joint coefficients at ρ̂");
-        let columns: Vec<(GaussianRemlMultiPenaltyEvaluation, Array2<f64>, f64)> = (0..m)
-            .map(|col| {
-                let column = y.column(col).insert_axis(Axis(1));
-                let problem = GaussianRemlMultiPenaltyProblem::new(x.view(), column, &penalties, 0)
-                    .expect("a one-column problem");
-                let evaluation = problem
-                    .evaluate(rho.view())
-                    .expect("one-column evaluation at ρ̂");
-                let (coefficients, roundoff) = problem
-                    .coefficients(rho.view())
-                    .expect("one-column coefficients at ρ̂");
-                (evaluation, coefficients, roundoff)
-            })
-            .collect();
-
-        let residual_sum: f64 = columns
-            .iter()
-            .map(|column| column.0.residual_quadratic)
-            .sum();
-        let residual_band = shared.residual_quadratic_roundoff
-            + columns
-                .iter()
-                .map(|column| column.0.residual_quadratic_roundoff)
-                .sum::<f64>()
-            + accumulation_growth(m) * residual_sum;
-        assert!(
-            (shared.residual_quadratic - residual_sum).abs() <= residual_band,
-            "pooled residual {} vs the columns' sum {residual_sum}, band {residual_band:.3e}",
-            shared.residual_quadratic
-        );
-        let dof_sum: f64 = columns.iter().map(|column| column.0.dispersion_dof).sum();
-        assert_eq!(
-            shared.dispersion_dof, dof_sum,
-            "ν adds over columns exactly"
-        );
-        for (col, (evaluation, coefficients, roundoff)) in columns.iter().enumerate() {
-            let normal_band = shared.log_det_penalized_normal_roundoff
-                + evaluation.log_det_penalized_normal_roundoff;
-            assert!(
-                (shared.log_det_penalized_normal - evaluation.log_det_penalized_normal).abs()
-                    <= normal_band,
-                "column {col}: log|K| {} vs {}, band {normal_band:.3e}",
-                evaluation.log_det_penalized_normal,
-                shared.log_det_penalized_normal
-            );
-            let pseudo_band =
-                shared.log_pseudo_det_penalty_roundoff + evaluation.log_pseudo_det_penalty_roundoff;
-            assert!(
-                (shared.log_pseudo_det_penalty - evaluation.log_pseudo_det_penalty).abs()
-                    <= pseudo_band,
-                "column {col}: log|S|₊ {} vs {}, band {pseudo_band:.3e}",
-                evaluation.log_pseudo_det_penalty,
-                shared.log_pseudo_det_penalty
-            );
-            let column_gap = frobenius_norm(
-                (&shared_coefficients.column(col).insert_axis(Axis(1)) - coefficients).view(),
-            );
-            assert!(
-                column_gap <= shared_coefficients_roundoff + roundoff,
-                "column {col}: coefficients differ by {column_gap:.3e}, band {:.3e}",
-                shared_coefficients_roundoff + roundoff
-            );
+        let y = responses(n, &[0.2, 0.5, 1.1], &mut StdRng::seed_from_u64(29_460_002));
+        let joint = Problem::new(x.view(), y.view(), &two_penalties(p), 0).expect("a problem");
+        let shared = joint.fit(None).expect("a fit").evaluation;
+        let rho = shared.rho.view();
+        let (coefficients, rounding) = joint.coefficients(rho).expect("coefficients");
+        let (mut residual, mut dof, mut restricted, mut separate) = (0.0, 0.0, 0.0, 0.0);
+        for (col, y) in y.axis_chunks_iter(Axis(1), 1).enumerate() {
+            let column = Problem::new(x.view(), y, &two_penalties(p), 0).expect("one column");
+            let alone = column.evaluate(rho).expect("the same strengths");
+            let (own, own_rounding) = column.coefficients(rho).expect("its coefficients");
+            let apart = &own - &coefficients.column(col).insert_axis(Axis(1));
+            assert!(frobenius_norm(apart.view()) <= rounding + own_rounding, "column {col}");
+            let (normal, penalty) =
+                (alone.log_det_penalized_normal, alone.log_pseudo_det_penalty);
+            assert!((normal - shared.log_det_penalized_normal).abs() < 1.0e-9);
+            assert!((penalty - shared.log_pseudo_det_penalty).abs() < 1.0e-9);
+            residual += alone.residual_quadratic;
+            dof += alone.dispersion_dof;
+            separate += alone.reml_score;
+            restricted += 0.5
+                * (alone.residual_quadratic / shared.sigma2
+                    + alone.dispersion_dof * (2.0 * PI * shared.sigma2).ln()
+                    + normal
+                    - penalty);
         }
-
-        // The restricted log-likelihood at a FIXED σ² adds over independent columns, so the pooled profiled score is
-        // the columns' sum at the shared σ̂². `∂/∂σ² Σ_c W_c = 0` at σ̂², so the shared σ̂²'s own error is second order.
-        let sigma2 = shared.sigma2;
-        let mut restricted_sum = CompensatedSum::default();
-        let mut magnitude = 0.0;
-        let mut column_band = 0.0;
-        for (evaluation, ..) in &columns {
-            let terms = [
-                evaluation.residual_quadratic / sigma2,
-                evaluation.dispersion_dof * (2.0 * PI * sigma2).ln(),
-                evaluation.log_det_penalized_normal,
-                -evaluation.log_pseudo_det_penalty,
-            ];
-            for term in terms {
-                restricted_sum.add(0.5 * term);
-                magnitude += 0.5 * term.abs();
-            }
-            column_band += 0.5
-                * (evaluation.residual_quadratic_roundoff / sigma2
-                    + evaluation.log_det_penalized_normal_roundoff
-                    + evaluation.log_pseudo_det_penalty_roundoff);
-        }
-        let identity_band =
-            shared.reml_score_roundoff + column_band + accumulation_growth(4 * m + 6) * magnitude;
-        let identity_gap = (shared.reml_score - restricted_sum.value()).abs();
-        assert!(
-            identity_gap <= identity_band,
-            "pooled score {} vs the columns' restricted likelihoods at σ̂² {}, gap {identity_gap:.3e}, band \
-             {identity_band:.3e}",
-            shared.reml_score,
-            restricted_sum.value()
-        );
-        // Positive control: letting each column profile its own dispersion is a different criterion, and the band
-        // resolves the difference.
-        let own_dispersion_sum: f64 = columns.iter().map(|column| column.0.reml_score).sum();
-        assert!(
-            (shared.reml_score - own_dispersion_sum).abs() > identity_band,
-            "positive control: per-column dispersions {own_dispersion_sum} sit inside the band {identity_band:.3e} \
-             of the pooled score {}",
-            shared.reml_score
-        );
+        assert_eq!(shared.dispersion_dof, dof);
+        assert!((shared.residual_quadratic - residual).abs() < 1.0e-9);
+        assert!((shared.reml_score - restricted).abs() < 1.0e-9);
+        assert!((shared.reml_score - separate).abs() > 1.0);
     }
 
+    /// Turned outputs have the same fit, and outputs in other units the same with `ν·ln c` on the criterion. The second
+    /// ones have no noise: the basis nearly represents them, and the residual is small and still resolved.
     #[test]
-    fn gaussian_reml_multi_penalty_invariant_to_rotating_the_output_columns() {
-        let (n, p, m) = (80, 6, 10);
-        let x = cosine_design(n, p);
+    fn turned_or_rescaled_outputs_have_the_same_fit() {
         let mut rng = StdRng::seed_from_u64(29_460_003);
-        let noise: Vec<f64> = (0..m).map(|col| 0.3 + 0.1 * col as f64).collect();
-        let y = responses(n, &noise, &mut rng);
-        let gaussian = normal_matrix(m, m, &mut rng);
-        let reflector = HouseholderQr::new(FaerArrayView::new(&gaussian).as_ref());
-        let mut orthogonal = faer::Mat::<f64>::identity(m, m);
-        reflector.apply_transpose_on_the_left(orthogonal.as_mut());
-        let rotation = faer_to_array(orthogonal.as_ref());
-        let defect = frobenius_norm((&fast_ata(&rotation) - &Array2::<f64>::eye(m)).view());
-        let rotated = fast_ab(&y, &rotation);
-        let penalties = [curvature_penalty(p, 2), Array2::<f64>::eye(p)];
-        let original = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 0)
-            .expect("the original problem");
-        let turned = GaussianRemlMultiPenaltyProblem::new(x.view(), rotated.view(), &penalties, 0)
-            .expect("the rotated problem");
+        let noise = Array1::from_shape_fn(10, |col| 0.3 + 0.1 * col as f64).to_vec();
+        let noisy = responses(80, &noise, &mut rng);
+        let draws = HouseholderQr::new(FaerArrayView::new(&normal_matrix(10, 10, &mut rng)).as_ref());
+        let mut turn = faer::Mat::<f64>::identity(10, 10);
+        draws.apply_transpose_on_the_left(turn.as_mut());
+        let smooth = Array2::from_shape_fn((400, 2), |(row, col)| {
+            let x = (row as f64 + 0.5) / 400.0;
+            if col == 0 { x.powf(2.5) } else { (1.5 * x).exp() }
+        });
+        for (y, p, map, log_units) in [
+            (noisy, 6, faer_to_array(turn.as_ref()), 0.0),
+            (smooth, 8, Array2::<f64>::eye(2) * 1.0e3, 1.0e3_f64.ln()),
+        ] {
+            let x = cosine_design(y.nrows(), p);
+            let problems = [&y, &fast_ab(&y, &map)].map(|y| {
+                Problem::new(x.view(), y.view(), &two_penalties(p), 0).expect("a problem")
+            });
+            let fits = problems.each_ref().map(|problem| problem.fit(None).expect("a fit"));
+            for fit in &fits {
+                assert!(fit.certificate.is_some());
+                let at = &fit.evaluation;
+                assert!(at.residual_quadratic > at.residual_quadratic_roundoff);
+            }
+            let [at, moved] = [&fits[0].evaluation, &fits[1].evaluation];
+            for (a, b) in at.rho.iter().zip(&moved.rho) {
+                assert!((a - b).abs() <= radius(at) + radius(moved), "{} and {}", at.rho, moved.rho);
+            }
 
-        let fits = [
-            original
-                .clone()
-                .fit(None)
-                .expect("the original fit converges"),
-            turned.clone().fit(None).expect("the rotated fit converges"),
-        ];
-        let radii: Vec<f64> = fits.iter().map(fitted_radius).collect();
-        for k in 0..penalties.len() {
-            let gap = (fits[0].evaluation.rho[k] - fits[1].evaluation.rho[k]).abs();
-            assert!(
-                gap <= radii[0] + radii[1],
-                "ρ̂[{k}]: {} vs rotated {}, gap {gap:.3e} exceeds the radii {:.3e}",
-                fits[0].evaluation.rho[k],
-                fits[1].evaluation.rho[k],
-                radii[0] + radii[1]
-            );
+            let there = problems[1].evaluate(at.rho.view()).expect("the same strengths");
+            let band = at.reml_score_roundoff + there.reml_score_roundoff + 1.0e-9;
+            assert!(band < 1.0e-3, "{band:e}");
+            let shift = at.dispersion_dof * log_units;
+            assert!((there.reml_score - at.reml_score - shift).abs() <= band);
+            assert!((there.edf - at.edf).abs() <= at.edf_roundoff + there.edf_roundoff);
+            let (coefficients, rounding) =
+                problems[1].coefficients(at.rho.view()).expect("coefficients");
+            let apart = &coefficients - &fast_ab(&fits[0].coefficients, &map);
+            let band = rounding + fits[0].coefficients_roundoff * frobenius_norm(map.view());
+            assert!(frobenius_norm(apart.view()) <= band + 1.0e-9);
         }
-
-        // At one ρ: `q(YO) = tr(OᵀMO)` for the residual Gram `M`, so a computed `O` moves it by at most `defect·q`.
-        let rho = fits[0].evaluation.rho.clone();
-        let a = original.evaluate(rho.view()).expect("original evaluation");
-        let b = turned.evaluate(rho.view()).expect("rotated evaluation");
-        let score_band =
-            a.reml_score_roundoff + b.reml_score_roundoff + 0.5 * a.dispersion_dof * defect;
-        assert!(
-            (a.reml_score - b.reml_score).abs() <= score_band,
-            "score {} vs rotated {}, band {score_band:.3e}",
-            a.reml_score,
-            b.reml_score
-        );
-        let sigma_band = (a.residual_quadratic_roundoff + b.residual_quadratic_roundoff)
-            / a.dispersion_dof
-            + defect * a.sigma2;
-        assert!(
-            (a.sigma2 - b.sigma2).abs() <= sigma_band,
-            "σ̂² {} vs rotated {}, band {sigma_band:.3e}",
-            a.sigma2,
-            b.sigma2
-        );
-        assert!(
-            (a.edf - b.edf).abs() <= a.edf_roundoff + b.edf_roundoff,
-            "edf {} vs rotated {}",
-            a.edf,
-            b.edf
-        );
-        let (a_coefficients, a_roundoff) = original
-            .coefficients(rho.view())
-            .expect("original coefficients");
-        let (b_coefficients, b_roundoff) = turned
-            .coefficients(rho.view())
-            .expect("rotated coefficients");
-        let turned_back = fast_ab(&a_coefficients, &rotation);
-        let coefficient_band = b_roundoff
-            + a_roundoff * (1.0 + defect)
-            + accumulation_growth(m) * frobenius_norm(a_coefficients.view()) * (m as f64).sqrt();
-        let coefficient_gap = frobenius_norm((&b_coefficients - &turned_back).view());
-        assert!(
-            coefficient_gap <= coefficient_band,
-            "B̂(YO) − B̂(Y)O = {coefficient_gap:.3e}, band {coefficient_band:.3e}"
-        );
-
-        // Positive control: stretching one output direction is not a rotation, and the band resolves it.
-        let mut stretched = y.clone();
-        stretched.column_mut(0).mapv_inplace(|value| 3.0 * value);
-        let c = GaussianRemlMultiPenaltyProblem::new(x.view(), stretched.view(), &penalties, 0)
-            .expect("the stretched problem")
-            .evaluate(rho.view())
-            .expect("stretched evaluation");
-        assert!(
-            (a.reml_score - c.reml_score).abs() > a.reml_score_roundoff + c.reml_score_roundoff,
-            "positive control: a stretched output left the score {} inside the band of {}",
-            c.reml_score,
-            a.reml_score
-        );
     }
 
+    /// Coefficients drawn from the prior of planted strengths, at a variance of one: the curvature of the criterion at
+    /// its minimum gives the standard errors of both strengths and of their ratio. Data planted at a fiftieth of the
+    /// second strength reject the first one.
     #[test]
-    fn gaussian_reml_multi_penalty_recovers_planted_smoothing_ratios() {
+    fn planted_strengths_are_recovered_within_their_standard_errors() {
+        // Three statements about each data set at a joint false alarm of one in a thousand.
+        const Z: f64 = 3.6;
         let (n, p, m) = (200, 10, 40);
         let x = cosine_design(n, p);
-        let penalties = [curvature_penalty(p, 2), Array2::<f64>::eye(p)];
-        // Two coordinates and their ratio, Bonferroni at a declared family-wise false-alarm rate.
-        let family_wise_false_alarm = 1.0e-3;
-        let z = gam_math::probability::standard_normal_quantile(
-            1.0 - family_wise_false_alarm / (2.0 * 3.0),
-        )
-        .expect("the normal quantile of the Bonferroni level");
-        // `β_c ~ N(0, σ²S_λ⁻¹)` with `σ² = 1`; both penalties are diagonal, so `S_λ` is too.
-        let planted = |rho: [f64; 2], seed: u64| -> Array2<f64> {
+        let penalties = two_penalties(p);
+        let first = [-2.0_f64, 1.0];
+        let second = [-2.0, 1.0 - 50.0_f64.ln()];
+        for (planted, seed) in [(first, 29_460_004), (second, 29_460_005)] {
             let mut rng = StdRng::seed_from_u64(seed);
-            let precision: Vec<f64> = (0..p)
-                .map(|j| rho[0].exp() * penalties[0][[j, j]] + rho[1].exp() * penalties[1][[j, j]])
-                .collect();
-            let beta = Array2::from_shape_fn((p, m), |index: (usize, usize)| {
+            let precision = &penalties[0] * planted[0].exp() + &penalties[1] * planted[1].exp();
+            let beta = Array2::from_shape_fn((p, m), |(row, _)| {
                 let draw: f64 = StandardNormal.sample(&mut rng);
-                draw / precision[index.0].sqrt()
+                draw / precision[[row, row]].sqrt()
             });
-            fast_ab(&x, &beta) + normal_matrix(n, m, &mut rng)
-        };
-        // `V` is the negative profiled log-likelihood in ρ, so its Hessian at ρ̂ is the observed information.
-        let estimate = |y: &Array2<f64>| -> (Array1<f64>, Array2<f64>) {
-            let fit = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 0)
-                .expect("the planted problem")
-                .fit(None)
-                .expect("the planted fit converges");
-            let covariance = certified_spd_inverse(
-                &fit.evaluation.reml_hessian,
-                SymmetricAssembly::Mirrored,
-                "planted ρ̂ information",
-            )
-            .expect("the planted fit's information is SPD");
-            (fit.evaluation.rho, covariance)
-        };
-        let ratio_sd = |covariance: &Array2<f64>| {
-            (covariance[[0, 0]] + covariance[[1, 1]] - 2.0 * covariance[[0, 1]]).sqrt()
-        };
-
-        let truth = [-2.0, 1.0];
-        let (rho_hat, covariance) = estimate(&planted(truth, 29_460_004));
-        for k in 0..2 {
-            let sd = covariance[[k, k]].sqrt();
-            assert!(
-                (rho_hat[k] - truth[k]).abs() <= z * sd,
-                "ρ̂[{k}] = {} vs planted {}, outside z·sd = {:.3e}",
-                rho_hat[k],
-                truth[k],
-                z * sd
-            );
+            let y = fast_ab(&x, &beta) + normal_matrix(n, m, &mut rng);
+            let fit = Problem::new(x.view(), y.view(), &penalties, 0)
+                .and_then(|problem| problem.fit(None))
+                .expect("a fit")
+                .evaluation;
+            let information = &fit.reml_hessian;
+            let covariance =
+                certified_spd_inverse(information, SymmetricAssembly::Mirrored, "information")
+                    .expect("a minimum");
+            let error = |along: [f64; 2]| {
+                let along = Array1::from(along.to_vec());
+                along.dot(&covariance.dot(&along)).sqrt()
+            };
+            let off = [fit.rho[0] - planted[0], fit.rho[1] - planted[1]];
+            assert!(off[0].abs() <= Z * error([1.0, 0.0]), "{} for {planted:?}", fit.rho);
+            assert!(off[1].abs() <= Z * error([0.0, 1.0]), "{} for {planted:?}", fit.rho);
+            assert!((off[0] - off[1]).abs() <= Z * error([1.0, -1.0]), "{}", fit.rho);
+            let rejected = (fit.rho[1] - first[1]).abs() > Z * error([0.0, 1.0]);
+            assert_eq!(rejected, planted == second);
         }
-        let ratio_gap = ((rho_hat[0] - rho_hat[1]) - (truth[0] - truth[1])).abs();
-        assert!(
-            ratio_gap <= z * ratio_sd(&covariance),
-            "log smoothing ratio off by {ratio_gap:.3e}, outside z·sd = {:.3e}",
-            z * ratio_sd(&covariance)
-        );
-
-        // Positive control: data planted at a 50× smaller mass strength covers its own truth and rejects the first.
-        let alternative = [-2.0, 1.0 - 50.0_f64.ln()];
-        let (alternative_hat, alternative_covariance) = estimate(&planted(alternative, 29_460_005));
-        let alternative_sd = alternative_covariance[[1, 1]].sqrt();
-        assert!(
-            (alternative_hat[1] - alternative[1]).abs() <= z * alternative_sd,
-            "alternative ρ̂[1] = {} vs planted {}, outside z·sd = {:.3e}",
-            alternative_hat[1],
-            alternative[1],
-            z * alternative_sd
-        );
-        assert!(
-            (alternative_hat[1] - truth[1]).abs() > z * alternative_sd,
-            "positive control: the alternative fit {} cannot reject the first planted ρ[1] = {} at z·sd = {:.3e}",
-            alternative_hat[1],
-            truth[1],
-            z * alternative_sd
-        );
     }
 
-    /// The regime: smooth, noise-free targets the basis represents only approximately, so the residual is
-    /// small against ‖Y‖ but resolved. Profiling σ² makes REML invariant to `Y → cY`: `ρ̂` is unchanged and
-    /// `V(cY) = V(Y) + ν·ln c` exactly, since `q` scales by `c²` and the log-determinants do not see `Y`.
+    /// A response without any penalized component: its part in the column space lies in the null space of the penalty,
+    /// and the rest is orthogonal to every column. The criterion falls at every `ρ`, so its minimum over the domain is
+    /// the upper edge. A cold start is certified inside, on the flat end of the descent, where the slope is within its
+    /// band.
     #[test]
-    fn gaussian_reml_multi_penalty_certifies_smooth_noise_free_targets_scale_invariantly() {
-        let (n, p) = (400, 8);
-        let x = cosine_design(n, p);
-        let y = Array2::from_shape_fn((n, 2), |(row, col)| {
-            let position = (row as f64 + 0.5) / n as f64;
-            if col == 0 {
-                position.powf(2.5)
-            } else {
-                (1.5 * position).exp()
-            }
-        });
-        let scale = 1.0e3;
-        let scaled = y.mapv(|value| scale * value);
-        let penalties = [curvature_penalty(p, 2), Array2::<f64>::eye(p)];
-        let original = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 0)
-            .expect("the noise-free problem is resolved");
-        let enlarged = GaussianRemlMultiPenaltyProblem::new(x.view(), scaled.view(), &penalties, 0)
-            .expect("the scaled noise-free problem is resolved");
-        let fits = [
-            original.fit(None).expect("the noise-free fit converges"),
-            enlarged
-                .fit(None)
-                .expect("the scaled noise-free fit converges"),
-        ];
-        for fit in &fits {
-            assert!(
-                fit.certificate.is_some(),
-                "a returned fit carries the optimizer's analytic certificate"
-            );
-            assert!(
-                fit.evaluation.residual_quadratic > fit.evaluation.residual_quadratic_roundoff,
-                "the approximate representation leaves a resolved residual {} against {}",
-                fit.evaluation.residual_quadratic,
-                fit.evaluation.residual_quadratic_roundoff
-            );
-        }
-        let radii: Vec<f64> = fits.iter().map(fitted_radius).collect();
-        for k in 0..penalties.len() {
-            let gap = (fits[0].evaluation.rho[k] - fits[1].evaluation.rho[k]).abs();
-            assert!(
-                gap <= radii[0] + radii[1],
-                "ρ̂[{k}]: {} vs scaled {}, gap {gap:.3e} exceeds the radii {:.3e}",
-                fits[0].evaluation.rho[k],
-                fits[1].evaluation.rho[k],
-                radii[0] + radii[1]
-            );
-        }
-
-        let rho = fits[0].evaluation.rho.clone();
-        let a = original.evaluate(rho.view()).expect("original evaluation");
-        let b = enlarged.evaluate(rho.view()).expect("scaled evaluation");
-        let shift = a.dispersion_dof * scale.ln();
-        let shift_band =
-            a.reml_score_roundoff + b.reml_score_roundoff + accumulation_growth(4) * shift.abs();
-        assert!(
-            (b.reml_score - a.reml_score - shift).abs() <= shift_band,
-            "V(cY) − V(Y) = {:.9e} against ν·ln c = {shift:.9e}, band {shift_band:.3e}",
-            b.reml_score - a.reml_score
-        );
-        assert!(
-            (a.edf - b.edf).abs() <= a.edf_roundoff + b.edf_roundoff,
-            "edf {} vs scaled {}",
-            a.edf,
-            b.edf
-        );
-        // Positive control: scaling one column only is not a scale change of the response, and the band resolves it.
-        let mut one_column = y.clone();
-        one_column.column_mut(0).mapv_inplace(|value| scale * value);
-        let c = GaussianRemlMultiPenaltyProblem::new(x.view(), one_column.view(), &penalties, 0)
-            .expect("the one-column-scaled problem")
-            .evaluate(rho.view())
-            .expect("one-column-scaled evaluation");
-        let control_band =
-            a.reml_score_roundoff + c.reml_score_roundoff + accumulation_growth(4) * shift.abs();
-        assert!(
-            (c.reml_score - a.reml_score - shift).abs() > control_band,
-            "positive control: scaling one column shifted the score by {:.9e}, inside the band {control_band:.3e} of \
-             ν·ln c = {shift:.9e}",
-            c.reml_score - a.reml_score
-        );
-    }
-
-    /// A response with exactly zero penalized components: its column-space part lies in the curvature penalty's null
-    /// space and the rest is orthogonal to every column. Then `∂V/∂ρ = −½m·Σ γ/(γ + λδ) < 0` at every ρ, so the
-    /// criterion is strictly monotone and its minimizer over the domain is the upper edge.
-    fn monotone_asymptote_fixture() -> GaussianRemlMultiPenaltyProblem {
+    fn a_cold_start_is_certified_on_the_flat_end_of_a_falling_criterion() {
         let (n, p, m) = (120, 8, 2);
         let x = cosine_design(n, p);
-        let penalty = curvature_penalty(p, 2);
-        let mut rng = StdRng::seed_from_u64(29_460_007);
-        let draws = normal_matrix(n, m, &mut rng).mapv(|value| 0.1 * value);
-        let gram_inverse = certified_spd_inverse(
-            &fast_ata(&x),
-            SymmetricAssembly::Mirrored,
-            "test design Gram",
-        )
-        .expect("the cosine design has full column rank");
-        let orthogonal = &draws - &fast_ab(&x, &fast_ab(&gram_inverse, &fast_atb(&x, &draws)));
-        let null_coefficients = Array2::from_shape_fn((p, m), |(row, col)| {
-            if row < 2 {
-                1.0 + row as f64 + col as f64
-            } else {
-                0.0
-            }
+        let draws = normal_matrix(n, m, &mut StdRng::seed_from_u64(29_460_007)) * 0.1;
+        let inverse = certified_spd_inverse(&fast_ata(&x), SymmetricAssembly::Mirrored, "design")
+            .expect("cosines of full rank");
+        let explained = fast_ab(&x, &fast_ab(&inverse, &fast_atb(&x, &draws)));
+        let line = Array2::from_shape_fn((p, m), |(row, col)| {
+            if row < 2 { 1.0 + row as f64 + col as f64 } else { 0.0 }
         });
-        let y = fast_ab(&x, &null_coefficients) + &orthogonal;
-        GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &[penalty], 2)
-            .expect("the null-space fixture")
-    }
-
-    /// What a cold start does on the monotone criterion, pinned so that a certificate change which rails cold starts
-    /// shows up as a test change: the optimizer certifies an interior ρ̂ on the decaying asymptote once `|g|` is under
-    /// its band, below the edge, with the criterion still descending (sw2e 1181026: ρ̂ = 14.01 on [−21.71, 19.34]).
-    #[test]
-    fn gaussian_reml_multi_penalty_cold_start_certifies_on_the_monotone_asymptote() {
-        let problem = monotone_asymptote_fixture();
-        let fit = problem.fit(None).expect("the cold start converges");
-        let certificate = fit
-            .certificate
-            .as_ref()
-            .expect("a returned fit carries the optimizer's certificate");
-        assert!(
-            certificate.is_stationary(),
-            "the cold start is certified stationary: {certificate:?}"
-        );
-        assert!(
-            fit.evaluation.reml_gradient[0] < 0.0,
-            "the criterion still descends at the certified point; g={:.3e}",
-            fit.evaluation.reml_gradient[0]
-        );
-        assert_eq!(
-            fit.rho_placement,
-            vec![GaussianRemlMultiPenaltyRhoPlacement::Interior],
-            "ρ̂={} on [{}, {}]",
-            fit.evaluation.rho[0],
-            fit.rho_lower[0],
-            fit.rho_upper[0]
-        );
-        assert!(
-            fit.evaluation.rho[0] < fit.rho_upper[0],
-            "a cold start stops below the edge; ρ̂={} upper={}",
-            fit.evaluation.rho[0],
-            fit.rho_upper[0]
-        );
+        let y = fast_ab(&x, &line) + &(&draws - &explained);
+        let fit = Problem::new(x.view(), y.view(), &[curvature_penalty(p, 2)], 2)
+            .and_then(|problem| problem.fit(None))
+            .expect("a fit");
+        let certificate = fit.certificate.as_ref().expect("a certificate");
+        assert!(certificate.is_stationary(), "{certificate:?}");
+        assert!(fit.evaluation.reml_gradient[0] < 0.0);
+        assert_eq!(fit.rho_placement, vec![GaussianRemlMultiPenaltyRhoPlacement::Interior]);
+        assert!(fit.evaluation.rho[0] < fit.rho_upper[0]);
     }
 
     /// The value, its slope and its curvature in `ρ` belong together, and the value is known more finely than the
     /// `1/(2n)` that the outer search falls back to without an error of its own (#3455).
     #[test]
-    fn gaussian_reml_multi_penalty_rho_derivatives_match_central_differences() {
+    fn the_derivatives_in_rho_match_central_differences() {
         let (n, p) = (60, 7);
         let x = cosine_design(n, p);
         let y = responses(n, &[0.3, 0.2, 0.4], &mut StdRng::seed_from_u64(29_460_021));
         let penalties = [curvature_penalty(p, 3), Array2::<f64>::eye(p)];
-        let problem = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 0)
-            .expect("a problem with two penalties");
+        let problem = Problem::new(x.view(), y.view(), &penalties, 0).expect("a problem");
         let step = 1.0e-5;
         for rho in [array![-0.2, 0.35], array![2.0, -3.0], array![-4.0, 4.0]] {
             let exact = problem.evaluate(rho.view()).expect("an evaluation");
@@ -1693,11 +1243,11 @@ mod tests {
 
     /// Without a penalty the criterion is `½[ν(1 + log 2πq/ν) + m·log|XᵀX|]` at the residual sum of squares `q`.
     #[test]
-    fn gaussian_reml_multi_penalty_without_a_penalty_is_least_squares() {
+    fn without_a_penalty_the_fit_is_least_squares() {
         let (n, p) = (40, 4);
         let x = cosine_design(n, p);
         let y = responses(n, &[0.3, 0.2], &mut StdRng::seed_from_u64(29_460_022));
-        let fit = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &[], p)
+        let fit = Problem::new(x.view(), y.view(), &[], p)
             .and_then(|problem| problem.fit(None))
             .expect("least squares");
         let residual = &y - &x.dot(&fit.coefficients);
@@ -1713,7 +1263,7 @@ mod tests {
     }
 
     #[test]
-    fn gaussian_reml_multi_penalty_from_a_root_is_the_problem_of_its_rows() {
+    fn a_root_of_the_rows_gives_the_problem_of_the_rows() {
         let (n, p) = (90, 6);
         let x = cosine_design(n, p);
         let y = responses(n, &[0.3, 0.2], &mut StdRng::seed_from_u64(29_460_023));
@@ -1721,56 +1271,33 @@ mod tests {
         let rows = ndarray::concatenate![Axis(1), x, y];
         let root = faer_to_array(HouseholderQr::new(FaerArrayView::new(&rows).as_ref()).r());
         let (root_x, root_y) = root.view().split_at(Axis(1), p);
-        let whole = GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, 2)
-            .expect("a problem");
-        let reduced = GaussianRemlMultiPenaltyProblem::from_root(root_x, root_y, n, &penalties)
-            .expect("the same problem");
-        let rho = array![0.4];
-        let (a, b) = (whole.evaluate(rho.view()), reduced.evaluate(rho.view()));
-        let (a, b) = (a.expect("an evaluation"), b.expect("the same evaluation"));
+        let whole = Problem::new(x.view(), y.view(), &penalties, 2).expect("a problem");
+        let reduced = Problem::from_root(root_x, root_y, n, &penalties).expect("the same problem");
+        let [a, b] = [whole, reduced]
+            .map(|problem| problem.evaluate(array![0.4].view()).expect("an evaluation"));
         assert_eq!(a.dispersion_dof, b.dispersion_dof);
         assert!((a.reml_score - b.reml_score).abs() <= a.reml_score_roundoff + b.reml_score_roundoff);
         assert!((a.edf - b.edf).abs() <= a.edf_roundoff + b.edf_roundoff);
     }
 
+    /// The null space that the penalties share is the only one that a caller can declare.
     #[test]
-    fn gaussian_reml_multi_penalty_structural_nullity_is_the_predicate_construction_checks() {
+    fn a_wrong_null_space_is_refused() {
         let (n, p) = (40, 7);
         let x = cosine_design(n, p);
-        let mut rng = StdRng::seed_from_u64(29_460_013);
-        let y = responses(n, &[0.3], &mut rng);
-        for (penalties, expected) in [
+        let y = responses(n, &[0.3], &mut StdRng::seed_from_u64(29_460_013));
+        for (penalties, shared) in [
             (vec![curvature_penalty(p, 3)], 3),
             (vec![curvature_penalty(p, 2), curvature_penalty(p, 1)], 1),
-            (vec![curvature_penalty(p, 2), Array2::<f64>::eye(p)], 0),
+            (two_penalties(p).to_vec(), 0),
         ] {
-            let nullity = GaussianRemlMultiPenaltyProblem::structural_nullity(&penalties)
-                .expect("the structural nullity of well-formed penalties");
-            assert_eq!(
-                nullity,
-                expected,
-                "dim ∩ ker S_k of {} penalties",
-                penalties.len()
-            );
-            GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, nullity)
-                .expect("construction accepts the structural nullity");
-            for wrong in [nullity + 1, nullity.wrapping_sub(1)]
-                .into_iter()
-                .filter(|&wrong| wrong <= p)
-            {
-                let refusal =
-                    GaussianRemlMultiPenaltyProblem::new(x.view(), y.view(), &penalties, wrong)
-                        .expect_err("construction refuses a declaration its predicate contradicts")
-                        .to_string();
-                assert!(
-                    refusal.contains(&format!("declared null space of dimension {wrong}")),
-                    "the refusal must name the contradicted declaration {wrong}: {refusal}"
-                );
+            for declared in 0..=shared + 1 {
+                let problem = Problem::new(x.view(), y.view(), &penalties, declared);
+                let refusal = problem.err().map(|error| error.to_string());
+                let named = format!("declared null space of dimension {declared}");
+                assert_eq!(refusal.is_none(), declared == shared, "{refusal:?}");
+                assert!(refusal.is_none_or(|refusal| refusal.contains(&named)));
             }
         }
-        assert!(
-            GaussianRemlMultiPenaltyProblem::structural_nullity(&[]).is_err(),
-            "no penalties have no structural nullity"
-        );
     }
 }

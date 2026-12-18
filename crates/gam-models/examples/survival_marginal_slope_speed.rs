@@ -205,6 +205,11 @@ fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> 
         let censor = 0.35 + 5.0 * unit(&mut state);
         rows.push(vec![time.min(censor).clamp(1e-3, 1e3), f64::from(time <= censor), z, x]);
     }
+    // A time wiggle is the whole time structure, so its fit has no time basis to size.
+    let mut base = base_config(frame);
+    if !wiggles {
+        base.time_num_internal_knots = 3;
+    }
     Ok(Shape {
         formula: if wiggles {
             "Surv(time, event) ~ x + timewiggle(internal_knots=8) + linkwiggle(internal_knots=8)"
@@ -218,8 +223,7 @@ fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> 
                 if wiggles { "1 + linkwiggle(internal_knots=8)" } else { "1 + linkwiggle()" }.to_string(),
             ),
             frozen_score: true,
-            time_num_internal_knots: 3,
-            ..base_config(frame)
+            ..base
         },
     })
 }

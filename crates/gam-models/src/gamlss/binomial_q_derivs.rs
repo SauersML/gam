@@ -281,11 +281,26 @@ mod tests {
         assert!(m3 > 0.0 && m3.is_finite());
         assert_eq!(m4, 0.0);
 
+        // The Mills ratio `λ = φ(40)/Φ(−40)` and `λ(λ − 40)` in 40-digit arithmetic.
+        let [m1, m2, ..] = probit_stack(0.0, 1.0, 40.0);
+        assert!((m1 / 40.024_968_847_207_26 - 1.0).abs() <= 1e-10, "{m1}");
+        assert!((m2 / 0.999_377_331_621_408_6 - 1.0).abs() <= 1e-10, "{m2}");
+
         let [m1, m2, m3, m4] = probit_stack(1.0, 1.0, 38.6);
         assert_eq!(m1, 0.0);
         assert!(m2 > 0.0 && m2.is_subnormal());
         assert!(m3 < 0.0 && m3.is_subnormal());
         assert!(m4 > 0.0 && m4.is_subnormal());
+    }
+
+    /// Once `exp(−e^q)` has underflowed a success owes nothing, and what is left of a fraction is
+    /// `w(1 − y)e^q` at every order.
+    #[test]
+    fn cloglog_closed_form_keeps_its_limits_in_the_right_tail() {
+        for (y, q, left) in [(1.0, 300.0, 0.0), (1.0, 1000.0, 0.0), (0.25, 300.0_f64, 0.75)] {
+            let want = if left == 0.0 { 0.0 } else { 2.0 * left * q.exp() };
+            assert_eq!(cloglog_stack(y, 2.0, q), [want; 4], "y={y}, q={q}");
+        }
     }
 
     // Each `*_jet` is μ(q) and its first four derivatives, derived independently of
@@ -457,6 +472,7 @@ mod tests {
 
     /// The dispatch prefers a closed form to the generic jet, so the closed form
     /// must be the faster one (#932).
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows: 572 against 1913.
     #[test]
     fn release_measure_binomial_q_closed_forms_vs_generic_jet_932() {
         use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};

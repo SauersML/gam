@@ -380,16 +380,15 @@ pub(crate) fn build_closed_duchon_basis(
         match (length_scale, periods) {
             (Some(length_scale), [Some(length)]) => {
                 let kappa = duchon_inverse_length_scale(length_scale, "closed Duchon spline")?;
-                let amplification = duchon_kernel_amplification(
+                let amplification = DuchonKernel::new(
                     centers.view(),
                     Some(length_scale),
-                    order,
-                    power,
-                    1,
+                    power as f64,
+                    nullspace_order,
                     None,
-                    Some(&duchon_partial_fraction_coeffs(order, power, kappa)),
-                    None,
-                );
+                )?
+                .chart
+                .scale;
                 let kernel = BlendedCircleKernel::new(*length, kappa, order, power)?;
                 Box::new(move |x, center| amplification * kernel.value(x[0], center[0]))
             }

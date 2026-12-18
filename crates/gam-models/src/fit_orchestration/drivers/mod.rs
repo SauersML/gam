@@ -11,21 +11,19 @@ use crate::fit_orchestration::FitFailure;
 use gam_terms::basis::{
     BasisError, BasisMetadata, BasisPsiDerivativeResult, BasisPsiSecondDerivativeResult,
     BasisWorkspace, CenterStrategy, FixedRowSpaceProjector, MaternIdentifiability,
-    SpatialIdentifiability, build_constant_curvature_basis_kappa_derivatives,
+    build_constant_curvature_basis_kappa_derivatives,
     build_matern_basis_log_kappa_aniso_derivatives, build_matern_basis_log_kappa_derivatives,
-    build_thin_plate_basis_log_kappa_derivatives,
 };
 
 use gam_custom_family::{
-    BlockEffectiveJacobian, BlockGeometryDirectionalDerivative, BlockWorkingSet,
-    BlockwiseFitOptions, CustomFamily, FamilyEvaluation, FamilyLinearizationState,
-    JeffreysArming, ParameterBlockSpec, ParameterBlockState,
+    BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation,
+    FamilyLinearizationState, JeffreysArming, ParameterBlockSpec, ParameterBlockState,
     fit_custom_family_arming_on_evidence,
 };
 
 use gam_solve::estimate::{
-    EstimationError, ExternalOptimOptions, FitInference, FitOptions, PenaltySpec,
-    UnifiedFitResult, UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
+    EstimationError, ExternalOptimOptions, FitInference, FitOptions, UnifiedFitResult,
+    UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
 };
 
 use gam_solve::estimate::reml::DirectionalHyperParam;
@@ -84,6 +82,8 @@ pub struct FittedTermCollectionWithSpec {
 }
 
 include!("design_construction.rs");
+// Coefficients held between two bounds: the family they are fitted with and the fit itself.
+include!("bounded.rs");
 include!("spatial_optimization.rs");
 // #2458: the κ-profile derivative jet, kept out of the 9k-line driver file.
 include!("constant_curvature_kappa_jet.rs");
@@ -169,7 +169,7 @@ include!("design_assembly_constraint_tests.rs");
 // left with the engine they tested, #2670). Same story:
 // commented out of `gam_terms::smooth::tests` by #1601 "for relocation" and
 // parked in the `tests/src_modules/` tree that compiled into no binary. Re-homed
-// here where its `build_term_collection_design` / freeze / SAS-link-state /
+// here where its `build_term_collection_design` / freeze / link-state /
 // joint-hyper FD deps resolve post-#1521 carve. Self-contained `#[cfg(test)] mod`.
 include!("adaptive_bounded_duchon_tests.rs");
 

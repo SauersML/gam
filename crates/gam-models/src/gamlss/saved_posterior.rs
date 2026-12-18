@@ -8,7 +8,6 @@ use crate::inference::model::{
 };
 use crate::saved_prior::SavedPrior;
 use crate::survival::predict::resolve_termspec_for_prediction;
-use gam_runtime::resource::ResourcePolicy;
 use std::collections::HashMap;
 
 /// The rows a saved model was fitted to.
@@ -50,7 +49,6 @@ impl LocationScalePosterior {
         let class = model.predict_model_class();
         let warp = model.saved_link_wiggle().map_err(|error| error.to_string())?;
 
-        let policy = ResourcePolicy::default_library();
         let design = |spec: &Option<TermCollectionSpec>,
                       label: &'static str,
                       offset: &Array1<f64>| {
@@ -62,7 +60,7 @@ impl LocationScalePosterior {
             let offset = design
                 .compose_offset(offset.view(), label)
                 .map_err(|error| error.to_string())?;
-            let columns = design.design.try_to_dense_arc_with_policy(label, &policy)?;
+            let columns = design.design.try_to_dense_arc(label)?;
             Ok::<_, String>((columns, offset))
         };
         let (location, location_offset) =
@@ -105,7 +103,6 @@ impl LocationScalePosterior {
                     mu_design: None,
                     log_sigma_design: None,
                     sigma_floor,
-                    policy,
                     cached_row_scalars: std::sync::RwLock::new(None),
                 }),
                 Some((wiggle_knots, wiggle_degree)) => {
@@ -117,7 +114,6 @@ impl LocationScalePosterior {
                         sigma_floor,
                         wiggle_knots,
                         wiggle_degree,
-                        policy,
                         jeffreys_armed: false,
                     })
                 }
@@ -134,7 +130,6 @@ impl LocationScalePosterior {
                     link_kind,
                     threshold_design: None,
                     log_sigma_design: None,
-                    policy,
                     jeffreys_armed: false,
                 }),
                 Some((wiggle_knots, wiggle_degree)) => {
@@ -146,7 +141,6 @@ impl LocationScalePosterior {
                         log_sigma_design: None,
                         wiggle_knots,
                         wiggle_degree,
-                        policy,
                         jeffreys_armed: false,
                     })
                 }
@@ -221,7 +215,7 @@ impl LocationScalePosterior {
         family: &F,
         states: &[ParameterBlockState],
     ) -> Result<(f64, Array1<f64>), String> {
-        let loss = family.likelihood_rows(states, 0)?.gradient(&self.designs)?;
+        let loss = family.likelihood_rows(states, 0)?.derivatives(&self.designs)?.gradient()?;
         Ok((family.log_likelihood_only(states)?, -loss))
     }
 }
@@ -232,7 +226,8 @@ mod tests {
     use crate::fit_orchestration::{FitConfig, fit_formula_to_payload};
     use crate::saved_prior::assert_posterior_of_fit;
 
-    /// Rows that weigh differently and carry offsets, for each family and with a link wiggle.
+    /// Rows that weigh differently and carry offsets, for each family and, where the formula takes
+    /// one, with a link wiggle.
     #[test]
     fn saved_location_scale_posterior_has_the_slope_and_curvature_of_the_fit() {
         let gaussian = ("gaussian", None, 500.0);
@@ -241,7 +236,6 @@ mod tests {
         for ((family, link, unit), formula) in [
             (gaussian, "y ~ s(x)"),
             (binomial, "y ~ s(x)"),
-            (gaussian, "y ~ s(x) + linkwiggle(internal_knots=4)"),
             (binomial, "y ~ s(x) + linkwiggle(internal_knots=4)"),
             (other("gamma"), "y ~ s(x)"),
             (other("negative-binomial"), "y ~ s(x)"),

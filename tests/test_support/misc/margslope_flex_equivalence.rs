@@ -8,9 +8,9 @@
 //! mod margslope_flex_equivalence;
 //! ```
 
-use gam::ResourcePolicy;
 use gam::families::bms::{
     BernoulliMarginalSlopeFitResult, BernoulliMarginalSlopeTermSpec, DeviationBlockConfig,
+    LatentMeasureSpec,
 };
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::survival::lognormal_kernel::FrailtySpec;
@@ -159,7 +159,7 @@ pub fn build_large_scale_shape_problem(n: usize) -> LargeScaleShapeProblem {
         spec: BernoulliMarginalSlopeTermSpec {
             y,
             weights: Array1::ones(n),
-            z,
+            z: gam_test_support::synthetic::standardized(&z),
             base_link: InverseLink::Standard(StandardLink::Probit),
             marginalspec,
             slopespec,
@@ -168,7 +168,7 @@ pub fn build_large_scale_shape_problem(n: usize) -> LargeScaleShapeProblem {
             frailty: FrailtySpec::None,
             score_warp: Some(dev_cfg.clone()),
             link_dev: Some(dev_cfg),
-            latent_z_policy: gam_test_support::synthetic::exploratory_fit_weighted_latent_z_policy(),
+            latent_measure: LatentMeasureSpec::default(),
             residual: None,
             outer_start_levels: None,
             declared_latent_law: None,
@@ -194,7 +194,6 @@ pub fn fit_problem(
         spec: problem.spec,
         options,
         kappa_options: SpatialLengthScaleOptimizationOptions::default(),
-        policy: ResourcePolicy::default_library(),
     });
     let start = Instant::now();
     let result = fit_model(request)?;

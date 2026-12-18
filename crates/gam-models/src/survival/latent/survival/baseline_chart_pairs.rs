@@ -1,36 +1,14 @@
 //! A latent family's terms along its baseline-chart axes: first order (#2714), axis pairs
 //! (#2677) and their coefficient motion (#4510).
 //!
-//! The chart moves only the additive time offsets, so with `d_a = ∂q_i/∂θ_a` and
-//! `d_ab = ∂²q_i/∂θ_a∂θ_b` every term is a row derivative along those directions. The
-//! background-scale axis `ln m` of a loaded/unloaded chart moves no offset; it is read through
-//! `φ_i = ∂ℓ_i/∂ln m`.
+//! The chart moves the additive time offsets, by `d_a = ∂q_i/∂θ_a` and `d_ab = ∂²q_i/∂θ_a∂θ_b`, and
+//! one axis of a loaded/unloaded chart is instead the log scale `ln m` of the background. Both are
+//! seeds `s_a` of the row's log-likelihood `ℓ_i`, so every term is the loss of derivatives of `ℓ_i`
+//! along them ([`LatentRowFamily::loss`]), or a derivative of that loss in the coefficients.
 
 use super::*;
 use crate::survival::construction::SurvivalBaselineOffsetGeometry;
-
-/// Which axes of a chart pair move the offsets.
-enum ChartPair {
-    /// `(ln m, ln m)`.
-    Scale,
-    /// `ln m` with this loaded axis.
-    ScaleAndOffset(usize),
-    /// Two loaded axes.
-    Offsets,
-}
-
-fn is_scale_axis(rows: &SurvivalBaselineOffsetGeometry, axis: usize) -> bool {
-    rows.unloaded.as_ref().is_some_and(|unloaded| unloaded.axis == axis)
-}
-
-fn chart_pair(rows: &SurvivalBaselineOffsetGeometry, axis_i: usize, axis_j: usize) -> ChartPair {
-    match (is_scale_axis(rows, axis_i), is_scale_axis(rows, axis_j)) {
-        (true, true) => ChartPair::Scale,
-        (true, false) => ChartPair::ScaleAndOffset(axis_j),
-        (false, true) => ChartPair::ScaleAndOffset(axis_i),
-        (false, false) => ChartPair::Offsets,
-    }
-}
+use smallvec::smallvec;
 
 pub(super) trait LatentChartPasses: LatentRowFamily {
     /// Refuses a chart without one of `axes`, or one realized over other rows.
@@ -54,15 +32,24 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         ))
     }
 
-    /// `d_a`, over the primaries this family's time designs move.
-    fn chart_direction(
+    /// The primaries that a chart moves, those this family has a time design for.
+    fn charted_primaries(&self) -> impl Iterator<Item = usize> {
+        let designs = self.time_designs();
+        (0..designs.len()).filter(move |&primary| designs[primary].is_some())
+    }
+
+    /// `s_a`: the background's scale, or `d_a` over the primaries this family's time designs move.
+    fn chart_seed(
         &self,
         rows: &SurvivalBaselineOffsetGeometry,
         row: usize,
         axis: usize,
-    ) -> Array1<f64> {
-        let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        for (primary, _) in self.time_designs() {
+    ) -> LatentSeed {
+        if rows.unloaded.as_ref().is_some_and(|unloaded| unloaded.axis == axis) {
+            return LatentSeed::Background;
+        }
+        let mut direction = [0.0; LATENT_SURVIVAL_PRIMARY_DIM];
+        for primary in self.charted_primaries() {
             direction[primary] = match primary {
                 LATENT_SURVIVAL_PRIMARY_Q_ENTRY => &rows.offset_entry_theta_first,
                 LATENT_SURVIVAL_PRIMARY_Q_EXIT => &rows.offset_exit_theta_first,
@@ -70,19 +57,19 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
                 _ => &rows.offset_right_theta_first,
             }[[row, axis]];
         }
-        direction
+        LatentSeed::Primaries(direction)
     }
 
-    /// `d_ab`, over the same primaries.
-    fn chart_second_direction(
+    /// `d_ab`, over the same primaries. It is zero where one of the axes is the background's scale.
+    fn chart_second_seed(
         &self,
         rows: &SurvivalBaselineOffsetGeometry,
         row: usize,
         axis_a: usize,
         axis_b: usize,
-    ) -> Array1<f64> {
-        let mut direction = Array1::<f64>::zeros(LATENT_SURVIVAL_PRIMARY_DIM);
-        for (primary, _) in self.time_designs() {
+    ) -> LatentSeed {
+        let mut direction = [0.0; LATENT_SURVIVAL_PRIMARY_DIM];
+        for primary in self.charted_primaries() {
             direction[primary] = match primary {
                 LATENT_SURVIVAL_PRIMARY_Q_ENTRY => &rows.offset_entry_theta_second,
                 LATENT_SURVIVAL_PRIMARY_Q_EXIT => &rows.offset_exit_theta_second,
@@ -90,19 +77,18 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
                 _ => &rows.offset_right_theta_second,
             }[[row, axis_a, axis_b]];
         }
-        direction
+        LatentSeed::Primaries(direction)
     }
 
     /// Fixed-β first-order terms of baseline-chart axis `axis` (#2714):
     ///
     /// ```text
-    ///   V_θ = −Σ_i w_i ∇ℓ_i·d_i,
-    ///   g_θ = Σ_i w_i X_iᵀ (−∇²ℓ_i d_i),
-    ///   H_θ = Σ_i w_i X_iᵀ (−∇³ℓ_i[d_i]) X_i,
+    ///   V_θ = −Σ_i w_i ∂_s ℓ_i,
+    ///   g_θ = −Σ_i w_i X_iᵀ ∇∂_s ℓ_i,
+    ///   H_θ = −Σ_i w_i X_iᵀ (∇²∂_s ℓ_i) X_i.
     /// ```
     ///
-    /// and for `ln m` the same with `−φ_i`, `−∇φ_i` and `−∇²φ_i`. The Jeffreys information is the
-    /// observed Hessian, so `H_θ` is also its explicit θ-derivative.
+    /// The Jeffreys information is the observed Hessian, so `H_θ` is also its explicit θ-derivative.
     fn baseline_theta_psi_terms_dense(
         &self,
         block_states: &[ParameterBlockState],
@@ -110,17 +96,9 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         axis: usize,
     ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
         self.require_chart_axes(rows, &[axis])?;
-        let scale = is_scale_axis(rows, axis);
-        let (objective_psi, score_psi, hessian_psi) =
-            self.sum_channels(block_states, "baseline psi terms", |at| {
-                if scale {
-                    let (value, gradient, curvature) =
-                        self.row_scale_channels(at, LatentBackgroundScaleOrder::First)?;
-                    return Ok((-value, -gradient, -curvature));
-                }
-                let direction = self.chart_direction(rows, at.row_idx, axis);
-                let (gradient, information, third) = self.row_one_seed(at, &direction)?;
-                Ok((-gradient.dot(&direction), information.dot(&direction), third))
+        let (objective_psi, score_psi, hessian_psi) = self
+            .loss_to_second_order(block_states, |row| {
+                smallvec![smallvec![self.chart_seed(rows, row, axis)]]
             })?;
         Ok(gam_problem::ExactNewtonJointPsiTerms {
             objective_psi,
@@ -130,9 +108,9 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         })
     }
 
-    /// `D_β H_θ[u] = Σ_i w_i X_iᵀ (−∇⁴ℓ_i[d_i, X_i u]) X_i` for baseline-chart axis `axis`
-    /// (#2714), and `−∇³φ_i[X_i u]` for `ln m`: the mixed information derivative the explicit
-    /// Jeffreys score and curvature read along every coefficient axis.
+    /// `D_β H_θ[u] = −Σ_i w_i X_iᵀ (∇²∂_s∂_{X_i u} ℓ_i) X_i` for baseline-chart axis `axis` (#2714):
+    /// the mixed information derivative the explicit Jeffreys score and curvature read along every
+    /// coefficient axis.
     fn baseline_theta_hessian_directional_derivative_dense(
         &self,
         block_states: &[ParameterBlockState],
@@ -141,29 +119,30 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Array2<f64>, String> {
         self.require_chart_axes(rows, &[axis])?;
-        let slices = self.slices_for("baseline psi dH", &[d_beta_flat])?;
-        let scale = is_scale_axis(rows, axis);
-        self.sum_information(block_states, "baseline psi information derivative", |at| {
-            let moved = self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_flat);
-            if scale {
-                self.row_scale_third(at, &moved).map(|third| -third)
-            } else {
-                self.row_fourth(at, &self.chart_direction(rows, at.row_idx, axis), &moved)
-            }
-        })
+        self.loss(block_states, |row| smallvec![smallvec![self.chart_seed(rows, row, axis)]])?
+            .hessian_along(d_beta_flat)
     }
 
-    /// Fixed-β second-order terms of baseline-chart axes `axis_i` and `axis_j` (#2677):
+    /// The seeds of `ℓ_i,ab = ∂_{s_a}∂_{s_b} ℓ_i + ∂_{d_ab} ℓ_i`.
+    fn chart_pair_terms(
+        &self,
+        rows: &SurvivalBaselineOffsetGeometry,
+        row: usize,
+        axis_a: usize,
+        axis_b: usize,
+    ) -> LatentTerms {
+        smallvec![
+            smallvec![self.chart_seed(rows, row, axis_a), self.chart_seed(rows, row, axis_b)],
+            smallvec![self.chart_second_seed(rows, row, axis_a, axis_b)],
+        ]
+    }
+
+    /// Fixed-β second-order terms of baseline-chart axes `a` and `b` (#2677):
     ///
     /// ```text
-    ///   V_ab = −Σ_i w_i (∇ℓ_i·d_ab + ∇²ℓ_i[d_a, d_b]),
-    ///   g_ab = Σ_i w_i X_iᵀ (−∇³ℓ_i[d_a, d_b] − ∇²ℓ_i d_ab),
-    ///   H_ab = Σ_i w_i X_iᵀ (−∇⁴ℓ_i[d_a, d_b] − ∇³ℓ_i[d_ab]) X_i.
+    ///   V_ab = −Σ_i w_i ℓ_i,ab,   g_ab = −Σ_i w_i X_iᵀ ∇ℓ_i,ab,   H_ab = −Σ_i w_i X_iᵀ (∇²ℓ_i,ab) X_i,
+    ///   ℓ_i,ab = ∂_{s_a}∂_{s_b} ℓ_i + ∂_{d_ab} ℓ_i.
     /// ```
-    ///
-    /// The pair of `ln m` with a loaded axis `a` reads `φ_i` along `d_a`: `V = −Σ w ∇φ·d_a`,
-    /// `g = −Σ w Xᵀ ∇²φ d_a`, `H = −Σ w Xᵀ ∇³φ[d_a] X`. The pair `(ln m, ln m)` reads
-    /// `∂²ℓ_i/∂(ln m)²` ([`latent_survival_row_background_scale_jet`]).
     fn baseline_theta_psisecond_order_terms_dense(
         &self,
         block_states: &[ParameterBlockState],
@@ -172,37 +151,9 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         axis_j: usize,
     ) -> Result<gam_problem::ExactNewtonJointPsiSecondOrderTerms, String> {
         self.require_chart_axes(rows, &[axis_i, axis_j])?;
-        let (objective_psi_psi, score_psi_psi, hessian_psi_psi) =
-            self.sum_channels(block_states, "baseline psi pair terms", |at| {
-                match chart_pair(rows, axis_i, axis_j) {
-                    ChartPair::Scale => {
-                        let (value, gradient, curvature) =
-                            self.row_scale_channels(at, LatentBackgroundScaleOrder::Second)?;
-                        Ok((-value, -gradient, -curvature))
-                    }
-                    ChartPair::ScaleAndOffset(loaded) => {
-                        let direction = self.chart_direction(rows, at.row_idx, loaded);
-                        let (_, gradient, curvature) =
-                            self.row_scale_channels(at, LatentBackgroundScaleOrder::First)?;
-                        let third = self.row_scale_third(at, &direction)?;
-                        Ok((-gradient.dot(&direction), -curvature.dot(&direction), -third))
-                    }
-                    ChartPair::Offsets => {
-                        let direction_i = self.chart_direction(rows, at.row_idx, axis_i);
-                        let direction_j = self.chart_direction(rows, at.row_idx, axis_j);
-                        let direction_ij =
-                            self.chart_second_direction(rows, at.row_idx, axis_i, axis_j);
-                        let (gradient, information, third_i) = self.row_one_seed(at, &direction_i)?;
-                        let third_ij = self.row_third(at, &direction_ij)?;
-                        let fourth = self.row_fourth(at, &direction_i, &direction_j)?;
-                        Ok((
-                            -gradient.dot(&direction_ij)
-                                + direction_i.dot(&information.dot(&direction_j)),
-                            third_i.dot(&direction_j) + information.dot(&direction_ij),
-                            fourth + third_ij,
-                        ))
-                    }
-                }
+        let (objective_psi_psi, score_psi_psi, hessian_psi_psi) = self
+            .loss_to_second_order(block_states, |row| {
+                self.chart_pair_terms(rows, row, axis_i, axis_j)
             })?;
         Ok(gam_problem::ExactNewtonJointPsiSecondOrderTerms {
             objective_psi_psi,
@@ -215,15 +166,7 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
     /// `{D_β ∂²_{ψ_iψ_j}H[e_a]}` over every coefficient axis (#4510): the
     /// coefficient motion of [`Self::baseline_theta_psisecond_order_terms_dense`]'s
     /// information derivative, which an armed Jeffreys curvature reads for every
-    /// active chart pair. Differentiating that pair's row kernel once more in β
-    /// adds one seed and nothing else, because the chart moves only the offsets:
-    ///
-    /// ```text
-    ///   D_βH_ab[e_γ]_i = X_iᵀ (−∇⁵ℓ_i[d_a, d_b, e_γ] − ∇⁴ℓ_i[d_ab, e_γ]) X_i.
-    /// ```
-    ///
-    /// A pair `(ln m, a)` reads `−∇⁴φ_i[d_a, e_γ]` and the pair `(ln m, ln m)` reads
-    /// `−∇³(∂φ_i/∂ln m)[e_γ]`.
+    /// active chart pair.
     fn baseline_theta_psisecond_order_hessian_axes_dense(
         &self,
         block_states: &[ParameterBlockState],
@@ -232,40 +175,12 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         axis_j: usize,
     ) -> Result<Vec<Array2<f64>>, String> {
         self.require_chart_axes(rows, &[axis_i, axis_j])?;
-        self.joint_hessian_axes_from_primary_lifts(
-            block_states,
-            "baseline psi pair coefficient motion",
-            |at, seed| match chart_pair(rows, axis_i, axis_j) {
-                ChartPair::Scale => self.row_second_scale_third(at, seed).map(|third| -third),
-                ChartPair::ScaleAndOffset(loaded) => self
-                    .row_scale_fourth(at, &self.chart_direction(rows, at.row_idx, loaded), seed)
-                    .map(|fourth| -fourth),
-                ChartPair::Offsets => {
-                    let fifth = self.row_fifth(
-                        at,
-                        &self.chart_direction(rows, at.row_idx, axis_i),
-                        &self.chart_direction(rows, at.row_idx, axis_j),
-                        seed,
-                    )?;
-                    let fourth = self.row_fourth(
-                        at,
-                        &self.chart_second_direction(rows, at.row_idx, axis_i, axis_j),
-                        seed,
-                    )?;
-                    Ok(fifth + fourth)
-                }
-            },
-        )
+        self.loss(block_states, |row| self.chart_pair_terms(rows, row, axis_i, axis_j))?
+            .along_each(&[])
     }
 
     /// `{∂_ψ D²_βH[v, e_a]}` over every coefficient axis (#4510): the mixed third
-    /// information derivative the ψ-moving Jeffreys completion reads. A loaded axis enters as one
-    /// more seed of the same row lift:
-    ///
-    /// ```text
-    ///   loaded θ:  ∂_θ D²_βH[v, e_γ]_i = X_iᵀ (−∇⁵ℓ_i[d_θ, X_i v, e_γ]) X_i,
-    ///   ln m:      ∂_{ln m} D²_βH[v, e_γ]_i = X_iᵀ (−∇⁴φ_i[X_i v, e_γ]) X_i.
-    /// ```
+    /// information derivative the ψ-moving Jeffreys completion reads.
     fn baseline_theta_psihessian_second_directional_axes_dense(
         &self,
         block_states: &[ParameterBlockState],
@@ -274,169 +189,83 @@ pub(super) trait LatentChartPasses: LatentRowFamily {
         d_beta_flat: &Array1<f64>,
     ) -> Result<Vec<Array2<f64>>, String> {
         self.require_chart_axes(rows, &[axis])?;
-        let slices = self.slices_for("baseline psi d2H", &[d_beta_flat])?;
-        let scale = is_scale_axis(rows, axis);
-        self.joint_hessian_axes_from_primary_lifts(
-            block_states,
-            "baseline psi second coefficient motion",
-            |at, seed| {
-                let moved = self.row_primary_direction_from_flat(at.row_idx, &slices, d_beta_flat);
-                if scale {
-                    self.row_scale_fourth(at, &moved, seed).map(|fourth| -fourth)
-                } else {
-                    self.row_fifth(at, &self.chart_direction(rows, at.row_idx, axis), &moved, seed)
-                }
-            },
-        )
+        self.loss(block_states, |row| smallvec![smallvec![self.chart_seed(rows, row, axis)]])?
+            .along_each(&[d_beta_flat])
     }
 }
 
 impl<F: LatentRowFamily> LatentChartPasses for F {}
 
-/// `∇⁴φ[u, v]` of [`latent_survival_row_unloaded_scale_jet`] from one two-seed
-/// lift, masked to the live primaries (#4510).
-///
-/// `∇³φ[u]` ([`latent_survival_row_unloaded_scale_third`]) is what a chart pair
-/// `(ln m, loaded)` contributes to the information derivative; this is its motion
-/// in a second coefficient direction, the one an armed Jeffreys curvature reads.
-pub(super) fn latent_survival_row_unloaded_scale_fourth(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    if include_log_sigma {
-        let backend = LatentTwoSeedBackend {
-            direction_u: std::array::from_fn(|a| direction_u[a]),
-            direction_v: std::array::from_fn(|a| direction_v[a]),
-        };
-        let fourth = latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend, kernels, row, point,
-        )?
-        .contracted_fourth();
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| fourth[a][b]))
-    } else {
-        let backend = LatentTwoSeedBackend {
-            direction_u: std::array::from_fn(|a| direction_u[a]),
-            direction_v: std::array::from_fn(|a| direction_v[a]),
-        };
-        let fourth =
-            latent_survival_row_unloaded_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-                &backend, kernels, row, point,
-            )?
-            .contracted_fourth();
-        let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-            if live(a) && live(b) {
-                fourth[a][b]
-            } else {
-                0.0
-            }
-        }))
+/// A latent family's motion along its ψ axes, all of them axes of its baseline chart.
+pub(super) struct LatentChartMotion<F> {
+    pub(super) family: F,
+    pub(super) states: Vec<ParameterBlockState>,
+    /// The chart and the axis in it that each ψ stands for.
+    pub(super) axes: Vec<(Arc<SurvivalBaselineOffsetGeometry>, usize)>,
+}
+
+impl<F: LatentRowFamily + Send> gam_problem::ExactNewtonJointPsiWorkspace
+    for LatentChartMotion<F>
+{
+    fn first_order_terms(
+        &self,
+        psi: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiTerms>, String> {
+        let (chart, axis) = &self.axes[psi];
+        self.family.baseline_theta_psi_terms_dense(&self.states, chart, *axis).map(Some)
     }
-}
 
-/// `∇³(∂φ/∂ln m)[u]` of [`latent_survival_row_background_scale_jet`] at order
-/// `Second`, from one one-seed lift, masked to the live primaries (#4510): the
-/// coefficient motion of the `(ln m, ln m)` pair's information derivative
-/// `−∇²(∂φ/∂ln m)`.
-pub(super) fn latent_survival_row_unloaded_scale_second_third(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    direction: &Array1<f64>,
-    include_log_sigma: bool,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    if include_log_sigma {
-        let backend = LatentOneSeedBackend {
-            direction: std::array::from_fn(|a| direction[a]),
-        };
-        let third = latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_DIM, _>(
-            &backend,
-            kernels,
-            row,
-            point,
-            LatentBackgroundScaleOrder::Second,
-        )?
-        .contracted_third();
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| third[a][b]))
-    } else {
-        let backend = LatentOneSeedBackend {
-            direction: std::array::from_fn(|a| direction[a]),
-        };
-        let third =
-            latent_survival_row_background_scale_jet::<LATENT_SURVIVAL_PRIMARY_LOG_SIGMA, _>(
-                &backend,
-                kernels,
-                row,
-                point,
-                LatentBackgroundScaleOrder::Second,
-            )?
-            .contracted_third();
-        let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-        Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-            if live(a) && live(b) { third[a][b] } else { 0.0 }
-        }))
+    fn second_order_terms(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderTerms>, String> {
+        let ((chart, i), (_, j)) = (&self.axes[psi_i], &self.axes[psi_j]);
+        self.family
+            .baseline_theta_psisecond_order_terms_dense(&self.states, chart, *i, *j)
+            .map(Some)
     }
-}
 
-/// `∇⁴φ_bin[u, v]` of [`latent_binary_row_unloaded_scale_jet`] from one two-seed
-/// fixed-σ lift, masked to the live primaries (#4510): the binary twin of
-/// [`latent_survival_row_unloaded_scale_fourth`].
-pub(super) fn latent_binary_row_unloaded_scale_fourth(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    direction_u: &Array1<f64>,
-    direction_v: &Array1<f64>,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    let backend = LatentTwoSeedBackend {
-        direction_u: std::array::from_fn(|a| direction_u[a]),
-        direction_v: std::array::from_fn(|a| direction_v[a]),
-    };
-    let fourth = latent_binary_row_unloaded_scale_jet(&backend, kernels, row, point, event)?
-        .contracted_fourth();
-    Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-        if live(a) && live(b) {
-            fourth[a][b]
-        } else {
-            0.0
-        }
-    }))
-}
+    fn hessian_directional_derivative(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<gam_problem::DriftDerivResult>, String> {
+        let (chart, axis) = &self.axes[psi];
+        self.family
+            .baseline_theta_hessian_directional_derivative_dense(
+                &self.states,
+                chart,
+                *axis,
+                direction,
+            )
+            .map(|drift| Some(gam_problem::DriftDerivResult::Dense(drift)))
+    }
 
-/// `∇³(∂φ_bin/∂ln m)[u]` of [`latent_binary_row_background_scale_jet`] at order
-/// `Second`, from one one-seed fixed-σ lift, masked to the live primaries
-/// (#4510): the binary twin of [`latent_survival_row_unloaded_scale_second_third`].
-pub(super) fn latent_binary_row_unloaded_scale_second_third(
-    kernels: RowKernels<'_>,
-    row: &LatentSurvivalRow,
-    point: LatentSurvivalPrimaryPoint,
-    event: u8,
-    direction: &Array1<f64>,
-) -> Result<Array2<f64>, LatentSurvivalError> {
-    let dim = LATENT_SURVIVAL_PRIMARY_DIM;
-    let live = |a: usize| a < LATENT_SURVIVAL_PRIMARY_LOG_SIGMA;
-    let backend = LatentOneSeedBackend {
-        direction: std::array::from_fn(|a| direction[a]),
-    };
-    let third = latent_binary_row_background_scale_jet(
-        &backend,
-        kernels,
-        row,
-        point,
-        event,
-        LatentBackgroundScaleOrder::Second,
-    )?
-    .contracted_third();
-    Ok(Array2::from_shape_fn((dim, dim), |(a, b)| {
-        if live(a) && live(b) { third[a][b] } else { 0.0 }
-    }))
+    fn hessian_second_directional_derivative_all_beta_axes(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let (chart, axis) = &self.axes[psi];
+        self.family
+            .baseline_theta_psihessian_second_directional_axes_dense(
+                &self.states,
+                chart,
+                *axis,
+                direction,
+            )
+            .map(Some)
+    }
+
+    fn second_order_hessian_directional_derivative_all_beta_axes(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<Vec<Array2<f64>>>, String> {
+        let ((chart, i), (_, j)) = (&self.axes[psi_i], &self.axes[psi_j]);
+        self.family
+            .baseline_theta_psisecond_order_hessian_axes_dense(&self.states, chart, *i, *j)
+            .map(Some)
+    }
 }

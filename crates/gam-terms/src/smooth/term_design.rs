@@ -11,10 +11,8 @@ use crate::basis::{
 };
 use ndarray::ArrayView1;
 
-/// Empirical L² mass of a scalar basis function under the uniform measure on
-/// the observed rows. A linear term has one realized basis column `b`; using
-/// `G = n⁻¹ bᵀb` makes its shrinkage energy `β²G = n⁻¹‖bβ‖²`, a property of
-/// the fitted function values rather than of the arbitrary coefficient scale.
+/// `n⁻¹ bᵀb` for the column `b` of a linear term. A ridge with it charges `n⁻¹‖bβ‖²`, which belongs
+/// to the fitted effect and not to the units of `b`.
 pub(super) fn linear_function_mass(
     column: ArrayView1<'_, f64>,
     term_name: &str,
@@ -371,13 +369,9 @@ fn with_planned_centers(
     })
 }
 
-/// Evaluate a fitted (frozen) spec's design and affine offset on new rows.
-///
-/// The result is the `design` and `affine_offset` that
-/// [`build_term_collection_design`] returns for the same rows, without
-/// realizing the penalties: prediction reads only the row map, and rebuilding
-/// the penalties re-ran their normalization, PSD projection and collection
-/// chart filtering on every call.
+/// The design and the affine offset of a fitted spec on new rows, as
+/// [`build_term_collection_design`] makes them, without the penalties. A prediction doesn't read
+/// those.
 pub fn build_term_collection_prediction_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
@@ -397,16 +391,12 @@ pub fn build_term_collection_prediction_design(
     })
 }
 
-/// The global coefficient layout of a fitted (frozen) spec, as the design
-/// builder realizes it.
+/// Which coefficients each term of a fitted spec has.
 ///
-/// Every width is a property of the frozen spec: a random effect owns one
-/// column per frozen level, and each smooth owns the columns its frozen basis
-/// realizes. The layout is read off one prediction build over two anchor rows,
-/// each training column's minimum and maximum, so it is by construction the
-/// layout every prediction design of this spec carries. A random effect with no
-/// frozen levels would take its width from the anchor rows rather than from the
-/// fit, so it is rejected, as is a range that is not a finite interval.
+/// It is read from one prediction design on two rows, the smallest and the largest value of each
+/// training column, so it is the layout of every such design. A random effect without frozen levels
+/// would take its width from these two rows and is refused, as is a range that is not a finite
+/// interval.
 pub fn frozen_term_collection_layout(
     spec: &TermCollectionSpec,
     training_feature_ranges: &[(f64, f64)],
@@ -436,17 +426,12 @@ pub fn frozen_term_collection_layout(
     Ok(build_term_collection_prediction_design(anchors.view(), spec)?.layout)
 }
 
-/// One linear, random-effect or smooth term's design columns on new rows: the
-/// columns [`build_term_collection_prediction_design`] realizes over that
-/// term's range, built without realizing the terms its columns do not read.
+/// The columns that one term has in [`build_term_collection_prediction_design`], without building
+/// the terms that these don't read.
 ///
-/// A smooth's realized block reads the blocks of the smooths it is
-/// residualized against (the owners a frozen chart names, or the ownership
-/// hierarchy when nothing is frozen) and, under an automatic center strategy,
-/// the joint spatial center plan; a random effect's indicator block reads only
-/// its own frozen levels. Everything else — the other random effects and every
-/// unrelated smooth — only widens the rows' design. The fixed affine channel is
-/// not a column, so it is not part of the result.
+/// A smooth reads those that it gives columns up to, and with automatic centers the plan of all
+/// centers. A random effect reads its own levels. The affine offset is no column and is not in the
+/// result.
 pub fn build_term_prediction_columns(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
@@ -562,38 +547,16 @@ impl TermCollectionDerivativeDesign {
     }
 }
 
-/// Build the EXACT analytic average-derivative realization of a term
-/// collection: `D = ∂design/∂x_c` plus the distinct fixed channel
-/// `d = ∂affine_offset/∂x_c`. The two are laid out on the same rows as
-/// `build_term_collection_design`, so the fitted derivative is `d + D * beta`
-/// (#1120/#2297).
+/// The derivative of [`build_term_collection_design`] by a covariate, exactly: `D = ∂design/∂x_c`
+/// and `d = ∂affine_offset/∂x_c` on the same rows. The derivative of the fitted function is
+/// `d + D·β` (#1120, #2297).
 ///
-/// This is a provably exact analytic derivative of the design, so the production
-/// path differentiates the model basis (a known analytic function) in closed form.
+/// A smooth has the design `B(x)·M` with the chart `M` in its metadata, and so the derivative
+/// `B'(x)·M`. The intercept, random effects and terms without `x_c` have 0, and a product of
+/// variables follows the product rule.
 ///
-/// The construction differentiates each term's BASIS w.r.t. `deriv_col` and pushes
-/// the basis derivative through the SAME frozen identifiability/orthogonalization
-/// transform the value design uses. That transform is captured exactly by the
-/// per-term `metadata.identifiability_transform` from the value build: for every
-/// 1-D B-spline term the term's value design equals `B_raw(x) · M` where
-/// `M = metadata.identifiability_transform` is the composed
-/// `raw → boundary → sum-to-zero/joint-null/global-orthogonality` chart (it is a
-/// pure linear operator with no additive offset — sum-to-zero centering is a
-/// column reparameterization `Z`, not a subtracted mean). Differentiating gives
-/// `∂(design)/∂x = B'_raw(x) · M`. Additive constants (the intercept column) drop
-/// to zero; terms not involving `deriv_col`, and random-effect blocks, contribute
-/// zero columns; a linear main effect equal to `deriv_col` differentiates to 1.
-///
-/// # Supported structure
-///
-/// The realistic, tested usage is a single 1-D B-spline / P-spline smooth `s(x)`
-/// differentiated w.r.t. its one covariate. Supported: `SmoothBasisSpec::BSpline1D`
-/// (non-periodic) over the differentiated feature column, the intercept (zero),
-/// random-effect blocks (zero), smooths over other columns (zero), and linear
-/// terms (analytic product rule). Any other basis that actually involves
-/// `deriv_col` (tensor products, `ByVariable`, factor smooths, Duchon/thin-plate,
-/// sphere, periodic B-splines, …) returns a clear `Err` rather than a wrong
-/// number or a silent numeric approximation.
+/// Smooths of `x_c` have to be [`SmoothBasisSpec::BSpline1D`] and not periodic. Any other basis of
+/// `x_c` is an error, never an approximation.
 pub fn build_term_collection_derivative_design(
     data: ArrayView2<'_, f64>,
     spec: &TermCollectionSpec,
@@ -716,23 +679,12 @@ fn column_product_derivative(
     Ok(Some(derivative))
 }
 
-/// Analytic first-derivative design block for a single smooth term over
-/// `deriv_col`, aligned column-for-column with that term's value design block.
+/// The derivative by `deriv_col` of one smooth's columns: `B'(x)·M − C'(x)·R`, with the chart `M`
+/// in its metadata. `X·T − C·R` is what a smooth has that gives up columns `C` of other terms
+/// (#2747). `R` is from the training rows, `C` is made on these rows and moves with `x`.
 ///
-/// Only non-periodic 1-D B-splines are analytically supported. The block is
-/// `B'_raw(x) · M − C'(x) · R` where `B'_raw` is the raw B-spline basis FIRST
-/// DERIVATIVE on the term's frozen knots/degree, `M =
-/// metadata.identifiability_transform` is the same linear chart the value
-/// design applied (see `build_term_collection_derivative_design`), and `C'·R`
-/// is the derivative of the row-space correction a span-preserving parametric
-/// residualization subtracted from the value block (`X·T − C·R`, #2747). `R`
-/// is frozen training-row data; `C` is `[intercept | owned linear axes | owner
-/// smooth blocks]` rebuilt at these rows, so it moves with `x` and its
-/// derivative is part of the realized block's derivative.
-///
-/// `linear_terms`, `smooth_specs` and `smooth_values` are the whole
-/// collection's, so an owner smooth named by the correction can be
-/// differentiated through this same function.
+/// `linear_terms`, `smooth_specs` and `smooth_values` are those of the whole collection, so that
+/// the smooths in `C` can be differentiated here too.
 fn smooth_term_first_derivative_block(
     data: ArrayView2<'_, f64>,
     termspec: &SmoothTermSpec,
@@ -877,19 +829,13 @@ fn smooth_term_first_derivative_block(
     Ok((block, affine_derivative))
 }
 
-/// `∂C/∂x_{deriv_col}` for the constraint block `C` a residualized term's
-/// value block was corrected against, in the column order
-/// `build_constraint_block` stacks it: the parametric block (when the chart
-/// says one led), then each owner smooth's realized block in the chart's order.
+/// `∂C/∂x_{deriv_col}` in the order of `build_constraint_block`: the parametric block, if there is
+/// one, and then the smooths that the chart names.
 ///
-/// The parametric block is `[1 | products]` over [`parametric_products`], which
-/// the product rule differentiates; a factor-by level's block is
-/// `[1_g | x·1_g …]` over [`factor_by_level_slope_axes`], whose indicator is
-/// constant in any continuous covariate and whose slope column for `deriv_col`
-/// differentiates to that same indicator. An owner's realized
-/// block is differentiated by [`smooth_term_first_derivative_block`] itself,
-/// which refuses any basis it cannot differentiate exactly; an owner that does
-/// not involve `deriv_col` contributes zero columns.
+/// The parametric block is `[1 | products]` ([`parametric_products`]), or `[1_g | x·1_g …]` for the
+/// level of a factor ([`factor_by_level_slope_axes`]), where `1_g` does not depend on `x`. The
+/// smooths go through [`smooth_term_first_derivative_block`], which refuses what it can't
+/// differentiate.
 fn constraint_block_first_derivative(
     data: ArrayView2<'_, f64>,
     termspec: &SmoothTermSpec,
@@ -1027,14 +973,6 @@ fn new_collection_frame(
     // Relative cross product above which two blocks share columns.
     const OVERLAP_REL_RESIDUAL_TOL: f64 = 1e-10;
     let basis = &termspec.basis;
-    // `ti()` and `bs="sz"` took the main effects out of their coefficients. Off a grid their
-    // columns keep a small projection on those of `s(x)`, and projecting that out as well
-    // takes part of the interaction (#1470).
-    let owners = if basis.is_marginally_centered_tensor() || basis.is_sum_to_zero_factor_smooth() {
-        Vec::new()
-    } else {
-        owners
-    };
     let (owner_terms, owner_blocks): (Vec<_>, Vec<_>) = owners
         .into_par_iter()
         .map(|(idx, block)| {
@@ -1079,7 +1017,7 @@ fn new_collection_frame(
         Err(BasisError::ConstraintNullspaceCollapsed { .. }) if block_is_owned => {
             Array2::zeros((local.design.ncols(), 0))
         }
-        chart => chart?,
+        chart => along_penalty_axes(chart?, &local.active_penalties)?,
     };
     let correction = Array2::zeros((block.ncols(), coefficient_transform.ncols()));
     let chart = ParametricResidualizationChart {
@@ -1092,54 +1030,37 @@ fn new_collection_frame(
     Ok(Some((block, chart)))
 }
 
-/// Choose the collection chart: the directions of the span of `frame` that the rows see or a
-/// penalty charges, and their coordinates.
+/// The coordinates of a smooth in its collection: the directions in the span of `frame` that the
+/// rows see or a penalty charges.
 ///
-/// A direction that neither sees is nothing the fit can tell from zero, and it goes. One that
-/// only a penalty charges stays: a spline whose support lies in a gap of the data, or outside
-/// the range of one level of a factor. The penalty says how the curve runs there. Without that
-/// spline its coefficient is zero, the curve falls towards zero in the gap, and the span has no
-/// straight line any more, so the roughness charges the line the data show.
+/// A direction that neither sees goes. One that only a penalty charges stays: a spline in a gap of
+/// the data, or outside the range of one level of a factor. The penalty says how the curve runs
+/// there. Without that spline the curve would fall to 0 in the gap, and the roughness would charge
+/// the straight line that the data show.
 ///
-/// The chart is frozen at the reference realization and every later trial of
-/// the term's basis parameters is read in it: the penalties are re-evaluated
-/// there and each block's frozen structural rank is re-checked against its own
-/// rounding band `n·ε·λ_max`. So the chart decides which spectral spread a
-/// penalty must survive, and it has to measure a penalty against the energy
-/// the design and the penalties themselves give each direction, not against
-/// absolute coefficient size. With
+/// The chart is made once, and all later length scales of the term are read in it, with the ranks
+/// of its penalties checked against `n·ε·λ_max`. So it must not make a penalty's spectrum wider
+/// than it is. With
 ///
-/// `G = (P_C X F)ᵀ(P_C X F)`, `P_k = Fᵀ S_k F`, `M = G + ‖G‖₂ Σ_k P_k/‖P_k‖₂`,
-/// `M = VΛVᵀ`, `T = F V Λ^{-1/2}` (so `TᵀMT = I`), over the `Λ` above the rounding of `M`:
+/// `G = (P_C X F)ᵀ(P_C X F)`, `P_k = Fᵀ S_k F`, `M = G + ‖G‖₂ Σ_k P_k/‖P_k‖₂`, `M = VΛVᵀ`,
 ///
-/// * **Design scale.** `TᵀGT ≤ TᵀMT = I`, so no realized column carries more
-///   than unit energy on the fit rows. A direction the rows barely see but a
-///   penalty charges — a basis function inside a data gap — keeps `M` large
-///   through that penalty, so the chart does not blow it up at a new row in
-///   the gap. That is what the pure whitener `F Λ_G^{-1/2}` did.
-/// * **Penalty spectrum.** `M ⪰ ‖G‖₂ P_k/‖P_k‖₂` gives
-///   `λ_max(TᵀP_kT) ≤ ‖P_k‖₂/‖G‖₂`, and `M ⪯ (1+K)‖G‖₂ I` gives
-///   `λ_j(TᵀP_kT) ≥ λ_j(P_k)/((1+K)‖G‖₂)` (Courant–Fischer, `K` penalties).
-///   So a penalty's spectrum relative to its largest eigenvalue is never
-///   below `1/(1+K)` of what the orthonormal frame gives it, and a rank the
-///   frame resolves stays resolved. That was the pure whitener's failure the
-///   other way round.
-/// * **Collinear directions.** Where design and penalties both nearly vanish
-///   — kernel columns that become collinear at a long length scale — `M` is
-///   small too, and the chart measures the penalty relative to that small
-///   energy. In the orthonormal frame the same penalty is measured in
-///   absolute coefficient units, so a Matérn mass block frozen at full rank
-///   sat at `1.2e-21` against a band of `1.3e-14` one κ step away and every
-///   longer length scale was refused (gam#3502, #3344).
+/// it is `T = F V Λ^{-1/2}` over the `Λ` above the rounding of `M`, so that `TᵀMT = I`:
 ///
-/// `T` is invariant to rescaling the design and to rescaling each penalty
-/// independently, and to the choice of orthonormal basis for the span, so no
-/// constant here is a tuning choice. With no penalty there is nothing to
-/// balance, and `T` is an orthonormal frame of what the rows see.
+/// * **Design.** `TᵀGT ≤ I`, so no column has more than unit energy. `F Λ_G^{-1/2}` instead makes a
+///   spline in a gap of the data huge at a new row there.
+/// * **Penalties.** `λ_max(TᵀP_kT) ≤ ‖P_k‖₂/‖G‖₂`, and with `K` penalties
+///   `λ_j(TᵀP_kT) ≥ λ_j(P_k)/((1+K)‖G‖₂)` by Courant and Fischer. So the relative spectrum shrinks
+///   by at most `1/(1+K)`, and a rank that the frame resolves stays resolved.
+/// * **Collinear columns.** At a long length scale kernel columns become equal, and design and
+///   penalties are both small in some direction. `M` is small there too, so the penalty is measured
+///   against that. In the orthonormal frame a Matérn penalty had `1.2e-21` against a band of
+///   `1.3e-14` there, and every longer length scale was refused (gam#3502, #3344).
 ///
-/// When `G` is the rounding of `P_C X F` alone, terms of the model already fit
-/// everything this one can (the smooth of a factor level with one row), and an
-/// owned block keeps no coefficient.
+/// `T` depends neither on the scales of the design and of each penalty nor on the basis of the
+/// span. Without a penalty it is an orthonormal frame of what the rows see.
+///
+/// When `G` is only the rounding of `P_C X F`, other terms fit everything that this one can, such
+/// as the smooth of a factor level with one row. It keeps no coefficient then.
 fn penalty_balanced_collection_chart(
     design_local: &DesignMatrix,
     projector: &FixedRowSpaceProjector,
@@ -1159,7 +1080,8 @@ fn penalty_balanced_collection_chart(
                 "collection chart for term '{termname}': a penalty or the design is not finite on the kept span"
             );
         }
-        let (eigenvalues, _) = matrix.eigh(faer::Side::Lower).map_err(BasisError::LinalgError)?;
+        let eigenvalues =
+            matrix.eigenvalues(faer::Side::Lower).map_err(BasisError::LinalgError)?;
         Ok(eigenvalues.iter().copied().fold(0.0_f64, f64::max))
     };
     let symmetrized = |matrix: Array2<f64>| (&matrix + &matrix.t()) * 0.5;
@@ -1174,12 +1096,9 @@ fn penalty_balanced_collection_chart(
         }
         let restricted = symmetrized(fast_atb(&frame, &fast_ab(&penalty.matrix, &frame)));
         let norm = top_eigenvalue(&restricted)?;
-        // A penalty that vanishes on the kept span restricts to the rounding of the congruence
-        // `FᵀSF` alone: with `F` orthonormal each entry is two length-`p` accumulations over
-        // `S`, so its spectrum is resolved only to `γ_{2p}·‖S‖_F`. Its top eigenvalue is then
-        // that rounding, and dividing by it lifts the rounding's negative eigenvalues to O(1),
-        // which is how `y ~ s(x) + te(x, z)` built a balanced metric with eigenvalue −3.48. Such a
-        // penalty charges nothing on the span and contributes nothing to `M`.
+        // A penalty that is 0 on the span leaves the rounding of `FᵀSF` there, up to
+        // `γ_{2p}·‖S‖_F`. Divided by its own largest eigenvalue it would count like a real one:
+        // `y ~ s(x) + te(x, z)` got an `M` with the eigenvalue −3.48. So it is left out.
         let full_norm = penalty.matrix.iter().map(|value| value * value).sum::<f64>().sqrt();
         let congruence_band = gam_linalg::roundoff::accumulation_growth(2 * p) * full_norm;
         if norm > congruence_band {
@@ -1204,6 +1123,69 @@ fn penalty_balanced_collection_chart(
         }
     }
     Ok(fast_ab(&frame, &balance))
+}
+
+/// `T·Q`, with the orthogonal `Q` in which a smooth's roughness and its ridge are diagonal. What
+/// [`penalty_balanced_collection_chart`] says of `T` holds for every `Q`.
+///
+/// The fit reads the spectrum of the penalties at every set of strengths. Of diagonal ones it reads
+/// it off, others it decomposes each time. The ridge acts on the functions that the roughness leaves
+/// free and on no others, so both have one set of axes. A smooth with more than one curvature has
+/// none in general and keeps `T`.
+fn along_penalty_axes(
+    transform: Array2<f64>,
+    active_penalties: &[ActivePenalty],
+) -> Result<Array2<f64>, BasisError> {
+    use gam_linalg::faer_ndarray::{FaerLinalgError, FaerSvd, fast_ab, rrqr_nullspace_basis};
+    let mut curvatures =
+        active_penalties.iter().filter(|penalty| penalty.info.source.is_curvature());
+    let (Some(roughness), None) = (curvatures.next(), curvatures.next()) else {
+        return Ok(transform);
+    };
+    if transform.ncols() == 0 {
+        return Ok(transform);
+    }
+    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
+    let in_chart = |penalty: &ActivePenalty| {
+        penalty.quadratic("smooth penalty")?.restricted(&gauge, "restricted smooth penalty")
+    };
+    // `span·V`, on which the penalty of `factor` is diagonal.
+    let turned = |span: Array2<f64>, factor: &Array2<f64>| -> Result<Array2<f64>, BasisError> {
+        if span.ncols() == 0 {
+            return Ok(span);
+        }
+        let on_span = fast_ab(factor, &span);
+        // The right factor is complete only where every column has a row.
+        let mut rows = Array2::<f64>::zeros((on_span.nrows().max(span.ncols()), span.ncols()));
+        rows.slice_mut(s![..on_span.nrows(), ..]).assign(&on_span);
+        let (_, _, right) = rows.svd(false, true).map_err(BasisError::LinalgError)?;
+        let right = right.ok_or(BasisError::LinalgError(FaerLinalgError::SvdNoConvergence {
+            context: "axes of a smooth's penalty: no right singular vectors",
+        }))?;
+        Ok(fast_ab(&span, &right.t()))
+    };
+    let roughness = in_chart(roughness)?;
+    let axes = match crate::basis::free_functions(&roughness)? {
+        None => turned(Array2::eye(transform.ncols()), roughness.factor())?,
+        Some(free) => {
+            let (charged, _) = rrqr_nullspace_basis(&free).map_err(BasisError::LinalgError)?;
+            let ridge = active_penalties
+                .iter()
+                .find(|penalty| penalty.info.source == PenaltySource::DoublePenaltyNullspace)
+                .map(in_chart)
+                .transpose()?;
+            let free = match ridge {
+                Some(ridge) => turned(free, ridge.factor())?,
+                None => free,
+            };
+            let charged = turned(charged, roughness.factor())?;
+            let mut axes = Array2::<f64>::zeros((free.nrows(), charged.ncols() + free.ncols()));
+            axes.slice_mut(s![.., ..charged.ncols()]).assign(&charged);
+            axes.slice_mut(s![.., charged.ncols()..]).assign(&free);
+            axes
+        }
+    };
+    Ok(fast_ab(&transform, &axes))
 }
 
 /// A smooth's own build in the place its collection has for it: the block `X·T − C·R`, and its
@@ -1314,7 +1296,7 @@ fn place_smooth_terms(
     locals: Vec<LocalSmoothTermBuild>,
     demand: SmoothPenaltyDemand,
 ) -> Result<(SmoothDesign, Array1<f64>), BasisError> {
-    let SmoothStructureAnalysis { ownership_order, term_owners, .. } =
+    let SmoothStructureAnalysis { ownership_order, term_owners } =
         analyze_smooth_ownership(termspecs);
     let mut affine_offset = Array1::<f64>::zeros(data.nrows());
     let mut locals: Vec<_> = locals.into_iter().map(Some).collect();
@@ -1407,7 +1389,12 @@ fn penalties_in_collection_chart(
         return Ok((active_penalties, local_dropped));
     };
     let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
-    let candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
+    let mut candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
+    if termspec.basis.is_sum_to_zero_factor_smooth() {
+        crate::basis::project_null_ridges(&mut candidates)?;
+    } else {
+        crate::basis::rebuild_null_ridges(&mut candidates)?;
+    }
     // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
     // and the frozen replay builds it there; so does the fit.
     let candidates = match bspline_null_ridge_request(termspec) {
@@ -1420,10 +1407,12 @@ fn penalties_in_collection_chart(
         }
         None => candidates,
     };
-    // `filter_penalty_candidates` numbers its input from zero, but that input is
-    // the term-local build's ACTIVE penalties, one candidate each and in order,
-    // so it hands back the local build's numbering, whose dropped blocks travel
-    // alongside in `local_dropped` (#2817).
+    let candidates = candidates
+        .into_iter()
+        .map(|candidate| PenaltyCandidate { matrix: candidate.matrix.on_axes(), ..candidate })
+        .collect();
+    // `filter_penalty_candidates` counts from 0, but its input are the active penalties of the
+    // smooth's own build, whose dropped ones are in `local_dropped` (#2817).
     let build_numbering: Vec<usize> = active_penalties
         .iter()
         .map(|penalty| penalty.info.original_index)
@@ -1455,10 +1444,8 @@ fn assert_orthogonal_to_constraint_block(
     Ok(())
 }
 
-/// `X − C·R`, keeping `X`'s storage decision: the two are stacked into one
-/// [`gam_linalg::matrix::BlockDesignOperator`] and the subtraction becomes the
-/// sign of `R` inside a single coefficient transform, so a lazy design stays
-/// lazy and the correction is never materialized as an `n × k` block of its own.
+/// `X − C·R` as one coefficient transform of a [`gam_linalg::matrix::BlockDesignOperator`] of both,
+/// so that a lazy design stays lazy and `C·R` is never a matrix of its own.
 fn subtract_row_space_correction(
     design: DesignMatrix,
     constraint: ArrayView2<'_, f64>,
@@ -1587,19 +1574,15 @@ fn design_cross_relative_residual(
     Ok(num / denom)
 }
 
-/// The products of a smooth's own variables that the linear terms carry, each once: `x`
-/// and `x:z` beside `s(x, z)`. They follow the intercept in the smooth's constraint block
-/// `[1 | products]`, and the smooth gives them up. It keeps every other direction of its
-/// null space, which nothing else in the model has: beside `s(x)` the term `x:z` takes
-/// nothing, for it is no function of `x`.
+/// The products of a smooth's own variables that linear terms have, each once: `x` and `x:z` beside
+/// `s(x, z)`. After the intercept they are the constraint block `[1 | products]`, and the smooth
+/// gives them up. It keeps all other directions of its null space: beside `s(x)` the term `x:z`
+/// takes nothing, as it is no function of `x`.
 ///
-/// A factor does not count. `x:g` has a slope for every level unless `x` is a term of its
-/// own, so its columns carry `x` together.
+/// `x:g` with a factor `g` has a slope for every level unless `x` is a term too, so its columns
+/// together have `x`. A random curve gives up nothing ([`SmoothBasisSpec::is_random_curve`]).
 ///
-/// A random curve gives up nothing ([`SmoothBasisSpec::is_random_curve`]).
-///
-/// The value design stacks the block and the derivative design differentiates it in this
-/// order, so a row of the correction means the same column in both.
+/// The derivative of the design has the products in this order as well.
 pub(super) fn parametric_products(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
@@ -1622,32 +1605,17 @@ pub(super) fn parametric_products(
     products
 }
 
-/// If `termspec` is a single-level factor-by smooth (`s(x, by=fac)` expanded
-/// into one `ByVariable { kind: Level }` block per factor level), return the
-/// `(by_col, value_bits)` pair identifying which rows that level's block gates
-/// to. `None` for numeric-by smooths and every other basis.
+/// `(by_col, value_bits)` of the level whose rows this smooth is for, when it is one of those that
+/// `s(x, by=fac)` becomes. `None` for all others.
 ///
-/// A factor-by smooth's per-level block is the inner basis multiplied by the
-/// level indicator (zero on every other level's rows). Its column span
-/// therefore contains the per-level CONSTANT — a vector that is `1` on this
-/// level's rows and `0` elsewhere — which is exactly the column the
-/// treatment-coded factor main effect (`build_termspec` auto-adds one as an
-/// unpenalized random-effect term) already carries. Centering each level's
-/// smooth against the *global* intercept (`build_parametric_constraint_block_for_term`'s
-/// default) removes only its global mean, leaving that within-level constant
-/// to collide with the factor main effect: a rank-1 collinearity that lets the
-/// penalty/ridge split the per-group baseline level between the two blocks and
-/// under-recover it (the per-group log-cumulative-hazard offset leaks out — the
-/// #900 weibull-AFT-by-factor surface miscalibration). Centering against the
-/// gated level indicator instead removes the within-level constant cleanly,
-/// leaving the per-group level entirely to the factor main effect.
+/// Such a smooth contains the constant on the rows of its level, which is a column of the factor's
+/// own effect. Centered on all rows it would keep that constant, and penalty and ridge would share
+/// each level's height between the two: a Weibull model by factor had wrong offsets for its groups
+/// (#900). So it is centered on its own rows, and gives up the line `x·1_g` too for the axes of
+/// [`factor_by_level_slope_axes`].
 ///
-/// The same holds for the per-level line `x·1_g` on every axis that
-/// [`factor_by_level_slope_axes`] reports: the slopes belong to `x` and to the
-/// interaction `x:g`, which the term builder adds.
-///
-/// `None` for random curves within the level too: the average of the curves is part of the draw
-/// ([`SmoothBasisSpec::is_random_curve`]), and the level's effect must not take it over.
+/// Also `None` for random curves in each level. Their mean belongs to them
+/// ([`SmoothBasisSpec::is_random_curve`]), and the effect of the level must not take it.
 pub(super) fn factor_by_level_gate(termspec: &SmoothTermSpec) -> Option<(usize, u64)> {
     match &termspec.basis {
         SmoothBasisSpec::ByVariable {
@@ -1674,20 +1642,15 @@ fn factor_by_level_indicator(
     }
 }
 
-/// The continuous axes whose per-level linear direction `x·1_g` a factor-by
-/// level smooth hands to the interaction `x:g`.
+/// The axes on which the smooth of one factor level leaves its line `x·1_g` to the interaction
+/// `x:g`. Both of these have to hold:
+/// * The penalty leaves the line in `x` free: an open B-spline in `x` of degree 1 or more with a
+///   roughness of order 2 or more and free ends, or a thin plate with `x` among its axes and not
+///   periodic there.
+/// * `x` is a linear term of the model, so the slope that all levels share is in it.
 ///
-/// An axis qualifies only when BOTH halves of the hand-off hold:
-/// * the level smooth's inner basis carries `x` in its penalty null space — an
-///   open B-spline in `x` of degree `≥ 1` with roughness order `≥ 2` and free
-///   endpoints, or a thin plate with `x` among its non-periodic coordinates — so the
-///   projection removes a direction that only a null-space ridge priced;
-/// * the collection carries a plain linear `x` main effect, so the shared slope
-///   the deviations are measured from is in the model.
-///
-/// A shape-constrained smooth keeps its own geometry and hands off nothing.
-/// The term builder (which adds `x:g`) and the constraint block below read this
-/// one predicate, so the two can never disagree.
+/// A smooth with a shape constraint leaves nothing. The term builder, which adds `x:g`, and the
+/// constraint block both ask here.
 pub(crate) fn factor_by_level_slope_axes(
     linear_terms: &[LinearTermSpec],
     termspec: &SmoothTermSpec,
@@ -1741,11 +1704,8 @@ fn build_parametric_constraint_block_for_term(
 ) -> Result<Array2<f64>, BasisError> {
     let n = data.nrows();
 
-    // Factor-by-level smooth: center against the gated level indicator `1_g`
-    // so the within-level constant is removed (it belongs to the
-    // treatment-coded factor main effect), and against `x·1_g` for every
-    // handed-off slope axis (it belongs to the interaction `x:g`) — not
-    // against the global `[1 | overlapping axes]`.
+    // The constant on the rows of its level belongs to the factor's effect, and `x·1_g` to the
+    // interaction `x:g`.
     if let Some(indicator) = factor_by_level_indicator(data, termspec)? {
         let slope_axes = factor_by_level_slope_axes(linear_terms, termspec);
         let mut c = Array2::<f64>::zeros((n, 1 + slope_axes.len()));
@@ -1836,19 +1796,14 @@ fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
     Ok(sumsq.sqrt())
 }
 
-/// A term's penalties restricted through its collection's gauge.
-///
-/// The collection build and the outer search's rebuild of a single term both come here, so a
-/// rebuilt term is in its collection's gauge.
-///
-/// Each null-space ridge is rebuilt on the null space of the restricted curvature
-/// ([`crate::basis::rebuild_null_ridges`]).
+/// A term's penalties in the coordinates of its collection, for its build and for each rebuild in a
+/// search. Its null-space ridges are not yet those of the functions that are free there.
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
     gauge: &gam_problem::Gauge,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    let mut candidates = active_penalties
+    active_penalties
         .par_iter()
         .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
             let (matrix, scale) = penalty
@@ -1861,9 +1816,7 @@ fn penalty_candidates_under_collection_gauge(
                 normalization_scale: penalty.info.normalization_scale * scale,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    crate::basis::rebuild_null_ridges(&mut candidates)?;
-    Ok(candidates)
+        .collect()
 }
 
 /// Whether a smooth's design on the data rows must be made orthogonal to the intercept and
@@ -1904,9 +1857,9 @@ fn smooth_requires_parametric_orthogonality(basis: &SmoothBasisSpec) -> bool {
     }
 }
 
-/// `metadata` with `transform` composed onto the chart it already has. A kind without a slot
-/// stays as it is: the metadata of a factor smooth describes the curve of one level, for
-/// example. The gauge of the placed term keeps `T` for every kind, and a replay reads it there.
+/// `metadata` with `transform` after the chart that it has. A kind without a chart stays as it is:
+/// that of a factor smooth describes the curve of one level. The placed term keeps `T` for every
+/// kind, and a replay reads it there.
 fn with_identifiability_transform(
     metadata: &BasisMetadata,
     transform: Option<&Array2<f64>>,
@@ -2012,13 +1965,27 @@ mod gauged_ridge_tests {
     use super::*;
     use ndarray::array;
 
-    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels. In the
-    /// gauge only `e₂` is free of both curvatures, and there the ridge charges what it did:
-    /// `‖R^½ Z e₂‖² = 2`. A rebuild on the null space of one of the curvatures alone also charges
-    /// the other's directions.
+    /// Two curvature penalties and a ridge `AᵀA` beside them, as `bs="sz"` has for its levels.
+    /// Without a gauge the ridge stays what it is. The gauge `Z` leaves only `e₂` free of both
+    /// curvatures. There `AZe₂ = (1, 1)`, and what the ridge charges is `|(1, 1)·AZγ|²/2`. Another
+    /// choice `ZQ` of the coordinates gives the same penalty of the same functions.
     #[test]
-    fn a_gauged_ridge_charges_no_level_s_curvature() {
+    fn a_ridge_of_curves_does_not_depend_on_the_coordinates() {
+        let whole = Array2::<f64>::eye(4);
         let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        let q = array![[1.0, 0.0, 0.5], [0.4, 2.0, -1.0], [0.3, 0.0, 3.0]];
+        let half = 0.5_f64.sqrt();
+        let root = array![[half, 2.0 * half, half]];
+        let kept = array![[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (gauge, root) in [(whole, kept), (z.clone(), root.clone()), (z.dot(&q), root.dot(&q))] {
+            let ridge = ridge_in_gauge(gauge);
+            for (got, want) in ridge.iter().zip(&root.t().dot(&root)) {
+                assert!((got - want).abs() < 1e-12, "{ridge:?}");
+            }
+        }
+    }
+
+    fn ridge_in_gauge(gauge: Array2<f64>) -> Array2<f64> {
         let candidates = [
             (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
             (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
@@ -2033,14 +2000,11 @@ mod gauged_ridge_tests {
         })
         .collect();
         let active = filter_penalty_candidates(candidates).expect("three penalties").active;
-        let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-        let gauged = penalty_candidates_under_collection_gauge(&active, &gauge)
+        let gauge = gam_problem::Gauge::from_block_transforms(&[gauge]);
+        let mut gauged = penalty_candidates_under_collection_gauge(&active, &gauge)
             .expect("the gauge restricts them");
-        let ridge = gauged[2].matrix.dense() * gauged[2].normalization_scale;
-        let expected = Array2::from_diag(&array![0.0, 2.0, 0.0]);
-        for (got, want) in ridge.iter().zip(&expected) {
-            assert!((got - want).abs() < 1e-12, "{ridge:?}");
-        }
+        crate::basis::project_null_ridges(&mut gauged).expect("the ridge of the free functions");
+        gauged[2].matrix.dense() * gauged[2].normalization_scale
     }
 }
 
@@ -2174,16 +2138,12 @@ mod sparse_transform_tests {
 mod frozen_linear_term_mass_rebuild_tests {
     use super::*;
 
-    /// The scratch allowance is the final n*p design plus two n-row columns
-    /// (one live realization and one allocator-retained column). The previous
-    /// collect-then-copy path needed two complete n*p payloads.
+    /// The design takes `n·p` numbers, and two columns beside it are allowed: the one being made
+    /// and one that the allocator keeps. Two designs were needed once.
     ///
-    /// `VmHWM` is the high-water mark of the whole process, and libtest runs this
-    /// crate's lib tests on parallel threads in one process, so another test's
-    /// allocation during the build would count as the build's growth (#2958). The
-    /// build is measured in a child run of this test binary that runs only this
-    /// test. A `--skip` filter that matches no test carries the child role through
-    /// libtest's argument parser.
+    /// `VmHWM` is the largest size of the whole process, in which other tests run at the same time
+    /// (#2958). So the build is measured in a process of its own that runs this test alone. A
+    /// `--skip` that fits no test tells it so.
     #[cfg(target_os = "linux")]
     #[test]
     fn million_row_linear_design_stays_below_derived_peak_rss() {
@@ -2270,11 +2230,7 @@ mod frozen_linear_term_mass_rebuild_tests {
         Array2::<f64>::zeros((n_rows, 1))
     }
 
-    /// Sanity check that the guard this fix must NOT weaken is still live: an
-    /// UNFROZEN spec built directly over a genuinely all-zero column (the
-    /// fit-time case — `data` really is what will be fit on) still reports the
-    /// "identically zero" identifiability failure instead of silently fitting
-    /// an unrecoverable term.
+    /// A column that is 0 on all rows of a fit is an error.
     #[test]
     fn unfrozen_spec_still_rejects_a_genuinely_zero_training_column() {
         let spec = one_linear_term_spec();
@@ -2288,16 +2244,8 @@ mod frozen_linear_term_mass_rebuild_tests {
         );
     }
 
-    /// The regression this fix targets (#1561 rebuild-design triage, shortlist
-    /// item 1): fit on a TRAINING set where `x` genuinely varies, freeze the
-    /// spec, then rebuild the design at a small EVALUATION set where `x`
-    /// happens to be constant (e.g. an anchor grid that holds a covariate
-    /// fixed to isolate another term's effect — the exact pattern in
-    /// `quality_vs_mass_ordinal_polr` and
-    /// `quality_vs_inla_survival_random_intercept_baseline`). The rebuild must
-    /// succeed and must reuse the TRAINING-time mass rather than recomputing
-    /// (which would be a bogus "identically zero" recomputed from the
-    /// constant evaluation rows).
+    /// A design made on rows where a covariate is constant takes the mass of the fitted rows, and
+    /// does not call the column zero (#1561).
     #[test]
     fn frozen_spec_rebuilds_at_a_constant_evaluation_column_using_the_training_mass() {
         let spec = one_linear_term_spec();
@@ -2371,11 +2319,9 @@ mod random_effect_penalty_index_tests {
         RandomEffectTermSpec::of_factor(name, col, true)
     }
 
-    /// `random_effect_penalty_index` must name the block the design builder
-    /// actually emitted for each random-effect term. Two ridged slopes, one
-    /// unpenalized slope and one bounded-shrinkage slope put three linear
-    /// blocks ahead of the random-effect ridges; the index formerly counted
-    /// at most one, so a saved fit's unseen-level prior read a slope's `λ`.
+    /// Two slopes with a ridge, one without and one with bounds stand before the random effects.
+    /// The index once counted one of them, and an unknown level of a random effect was predicted
+    /// with the λ of a slope.
     #[test]
     fn random_effect_penalty_index_names_the_emitted_random_effect_ridge() {
         let n = 24;

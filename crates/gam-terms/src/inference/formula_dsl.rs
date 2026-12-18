@@ -535,7 +535,6 @@ pub fn default_linkwiggle_formulaspec() -> LinkWiggleFormulaSpec {
 pub struct LinkFormulaSpec {
     pub link: String,
     pub mixture_rho: Option<String>,
-    pub sas_init: Option<String>,
     pub beta_logistic_init: Option<String>,
 }
 
@@ -679,6 +678,39 @@ pub fn parsed_term_column_names(terms: &[ParsedTerm], out: &mut BTreeSet<String>
     }
 }
 
+/// What the terms ask of their columns: those in `factors` are written in `group()` or
+/// `factor()`, and of those in `numbers` a term uses the value.
+///
+/// A `by=` and a product take a column as it is and ask for nothing. Nor does the group of a
+/// curve or a line per level: the second column of `fs(x, g)` and `s(x, g, bs="re")`, and either
+/// one of `sz(g, x)`, which is written in both orders.
+pub fn parsed_term_column_roles(
+    terms: &[ParsedTerm],
+    factors: &mut BTreeSet<String>,
+    numbers: &mut BTreeSet<String>,
+) {
+    for term in terms {
+        match term {
+            ParsedTerm::RandomEffect { name, .. } => {
+                factors.insert(name.clone());
+            }
+            ParsedTerm::Linear { name, .. } | ParsedTerm::BoundedLinear { name, .. } => {
+                numbers.insert(name.clone());
+            }
+            ParsedTerm::Smooth { vars, kind, options, .. } => {
+                let basis = options.get("bs").map(|basis| basis.to_ascii_lowercase());
+                let coordinates = match (kind, basis.as_deref()) {
+                    (SmoothKind::S, Some("sz")) => 0,
+                    (SmoothKind::S, Some("fs" | "re")) => 1,
+                    _ => vars.len(),
+                };
+                numbers.extend(vars.iter().take(coordinates).cloned());
+            }
+            ParsedTerm::Interaction { .. } | ParsedTerm::NoIntercept => {}
+        }
+    }
+}
+
 fn parsed_terms_reference_column(terms: &[ParsedTerm], column_name: &str) -> bool {
     let mut columns = BTreeSet::new();
     parsed_term_column_names(terms, &mut columns);
@@ -789,69 +821,37 @@ pub fn effectivelinkwiggle_formulaspec(
     })
 }
 
-pub(crate) const fn linkname_supports_joint_wiggle(link: LinkFunction) -> bool {
-    !matches!(link, LinkFunction::Sas | LinkFunction::BetaLogistic)
-}
-
-/// The base inverse links a monotone warp can be fitted over and rebuilt from at
-/// predict time. The links with fitted state of their own (SAS, BetaLogistic,
-/// Mixture, LatentCLogLog) are not among them.
-pub const fn inverse_link_supports_joint_wiggle(link: &InverseLink) -> bool {
-    matches!(
-        link,
-        InverseLink::Standard(StandardLink::Identity)
-            | InverseLink::Standard(StandardLink::Log)
-            | InverseLink::Standard(StandardLink::Logit)
-            | InverseLink::Standard(StandardLink::Probit)
-            | InverseLink::Standard(StandardLink::CLogLog)
-            | InverseLink::Standard(StandardLink::LogLog)
-            | InverseLink::Standard(StandardLink::Cauchit)
-    )
-}
-
+/// Refuse a link that a monotone warp cannot flex: one with a fitted state of its own, and `sqrt`,
+/// `inverse` and `inverse-squared`.
 pub fn require_inverse_link_supports_joint_wiggle(
     link: &InverseLink,
     context: &str,
 ) -> Result<(), String> {
-    if inverse_link_supports_joint_wiggle(link) {
-        Ok(())
-    } else {
-        Err(joint_wiggle_unsupported_link_message(context))
+    match link {
+        InverseLink::Standard(StandardLink::Identity | StandardLink::Log) => Ok(()),
+        _ => require_probability_link(link, context, "identity, log, "),
     }
 }
 
-/// The binomial base links a joint link-wiggle can be fitted over: every
-/// probability link without fitted state of its own (#2155).
-pub(crate) const fn binomial_inverse_link_supports_joint_wiggle(link: &InverseLink) -> bool {
-    matches!(
-        link,
-        InverseLink::Standard(StandardLink::Logit)
-            | InverseLink::Standard(StandardLink::Probit)
-            | InverseLink::Standard(StandardLink::CLogLog)
-            | InverseLink::Standard(StandardLink::LogLog)
-            | InverseLink::Standard(StandardLink::Cauchit)
-    )
-}
-
+/// The same for a binomial response, where only the links of a probability can be flexed (#2155).
 pub fn require_binomial_inverse_link_supports_joint_wiggle(
     link: &InverseLink,
     context: &str,
 ) -> Result<(), String> {
-    if binomial_inverse_link_supports_joint_wiggle(link) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context} does not support identity, log, latent-cloglog, SAS, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard binomial probability links (logit/probit/cloglog/loglog/cauchit)"
-        ))
+    require_probability_link(link, context, "")
+}
+
+fn require_probability_link(link: &InverseLink, context: &str, also: &str) -> Result<(), String> {
+    use StandardLink::{CLogLog, Cauchit, LogLog, Logit, Probit};
+    match link {
+        InverseLink::Standard(Logit | Probit | CLogLog | LogLog | Cauchit) => Ok(()),
+        _ => Err(format!(
+            "{context} cannot flex the link '{}'; it takes {also}logit, probit, cloglog, loglog \
+             or cauchit",
+            link.name()
+        )),
     }
 }
-
-pub fn joint_wiggle_unsupported_link_message(context: &str) -> String {
-    format!(
-        "{context} does not support latent-cloglog, SAS, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard links"
-    )
-}
-
 
 // ---------------------------------------------------------------------------
 // Option values
@@ -1052,7 +1052,7 @@ fn parse_link_formulaspec(
     validate_known_term_options(
         "link",
         options,
-        &["beta_logistic_init", "rho", "sas_init", "type"],
+        &["beta_logistic_init", "rho", "type"],
         raw,
     )?;
     let text = |key: &str| options.get(key).map(|value| value.trim().to_string());
@@ -1061,7 +1061,6 @@ fn parse_link_formulaspec(
             .filter(|link| !link.is_empty())
             .ok_or_else(|| format!("link() requires type=<link-name>: {raw}"))?,
         mixture_rho: text("rho"),
-        sas_init: text("sas_init"),
         beta_logistic_init: text("beta_logistic_init"),
     })
 }
@@ -1734,8 +1733,8 @@ pub fn parse_link_choice(raw: Option<&str>) -> Result<Option<LinkChoice>, Formul
         }));
     }
     let link = parse_linkname(name)?;
-    if wrapped.is_some() && !linkname_supports_joint_wiggle(link) {
-        return refuse_wiggle("sas/beta-logistic");
+    if wrapped.is_some() && link == LinkFunction::BetaLogistic {
+        return refuse_wiggle("beta-logistic");
     }
     Ok(Some(LinkChoice {
         mode: if wrapped.is_some() { LinkMode::Flexible } else { LinkMode::Strict },

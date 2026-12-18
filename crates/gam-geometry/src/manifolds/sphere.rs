@@ -1,5 +1,5 @@
 use faer::Side;
-use gam_linalg::faer_ndarray::{FaerEigh, fast_atv, fast_av, fast_xt_diag_x};
+use gam_linalg::faer_ndarray::{FaerEigh, fast_atv, fast_xt_diag_x};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use crate::manifold::{
@@ -10,6 +10,18 @@ use crate::normalize_weights;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SphereManifold {
     intrinsic_dim: usize,
+}
+
+/// The angle between two unit vectors. `acos(p·q)` is zero for all angles below about 1e-8, and the
+/// arcsine of half the chord loses digits next to the antipode; this form is right to rounding
+/// everywhere, because `q − p` and `q + p` come straight from the coordinates.
+fn angle(p: ArrayView1<'_, f64>, q: ArrayView1<'_, f64>) -> f64 {
+    let (mut apart, mut together) = (0.0_f64, 0.0_f64);
+    for (a, b) in p.iter().zip(q) {
+        apart += (b - a) * (b - a);
+        together += (b + a) * (b + a);
+    }
+    2.0 * apart.sqrt().atan2(together.sqrt())
 }
 
 impl SphereManifold {
@@ -24,7 +36,7 @@ impl SphereManifold {
     /// The band is the widest `|‖p‖² − 1|` an f64 normalization leaves
     /// ([`unit_normalization_band`](gam_math::roundoff::unit_normalization_band)); see
     /// [`GeometryError::PointOffUnitSphere`].
-    fn require_unit(&self, point: ArrayView1<'_, f64>) -> GeometryResult<()> {
+    pub(crate) fn require_unit(&self, point: ArrayView1<'_, f64>) -> GeometryResult<()> {
         let n2 = dot(point, point);
         let squared_norm_defect = (n2 - 1.0).abs();
         let band = gam_math::roundoff::unit_normalization_band(point.len());
@@ -151,15 +163,7 @@ impl RiemannianManifold for SphereManifold {
         self.require_unit(p_from)?;
         self.require_unit(p_to)?;
         let c = dot(p_from, p_to).clamp(-1.0, 1.0);
-        // The length is θ = 2·arcsin(‖p − q‖/2), not acos(p·q). For near points the product,
-        // 1 − ‖p − q‖²/2, saturates at 1, and acos turns its rounding into a relative error of
-        // about ε/θ² in θ. The chord comes straight from the coordinates, accurate to about 1e-12.
-        let mut chord_sq = 0.0_f64;
-        for i in 0..m {
-            let d = p_to[i] - p_from[i];
-            chord_sq += d * d;
-        }
-        let theta = 2.0 * (0.5 * chord_sq.sqrt()).min(1.0).asin();
+        let theta = angle(p_from, p_to);
         if theta == 0.0 {
             return Ok(Array1::<f64>::zeros(m));
         }
@@ -296,28 +300,20 @@ impl RiemannianManifold for SphereManifold {
     }
 }
 
-pub(crate) fn validate_sphere_matrix(values: ArrayView2<'_, f64>) -> Result<(), String> {
+/// Refuse rows that are not on the unit sphere within the band an f64 normalization leaves. That
+/// is the entry rule of `SphereManifold`, so `"sphere"` and `stiefel(k=1)` accept the same data.
+fn require_unit_rows(values: ArrayView2<'_, f64>) -> Result<(), String> {
     let (n, d) = values.dim();
     if n == 0 || d < 2 {
         return Err(
             "spherical values must have at least one row and at least two columns".to_string(),
         );
     }
-    if let Some(((row, col), value)) = values.indexed_iter().find(|(_, v)| !v.is_finite()) {
-        return Err(format!(
-            "spherical values must contain only finite values; got {value} at ({row}, {col})"
-        ));
-    }
-    Ok(())
-}
-
-/// The rows of `values` as points on the unit sphere, each unit-norm within the band an f64
-/// normalization leaves. That is the entry rule of `SphereManifold`, so `"sphere"` and
-/// `stiefel(k=1)` accept the same data. A row off the sphere is refused with its defect.
-pub(crate) fn require_unit_sphere_rows(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
-    validate_sphere_matrix(values)?;
-    let band = gam_math::roundoff::unit_normalization_band(values.ncols());
+    let band = gam_math::roundoff::unit_normalization_band(d);
     for (row, point) in values.outer_iter().enumerate() {
+        if let Some(value) = point.iter().find(|value| !value.is_finite()) {
+            return Err(format!("spherical row {row} is not finite: {value}"));
+        }
         let squared_norm_defect = (dot(point, point) - 1.0).abs();
         if !(squared_norm_defect <= band) {
             return Err(format!(
@@ -327,118 +323,7 @@ pub(crate) fn require_unit_sphere_rows(values: ArrayView2<'_, f64>) -> Result<Ar
             ));
         }
     }
-    Ok(values.to_owned())
-}
-
-/// Logarithm of each row of `values` at one `base`, in ambient tangent coordinates.
-///
-/// # Errors
-///
-/// When a row or the base is not unit-norm (`require_unit_sphere_rows`), or a row is antipodal to
-/// the base.
-pub fn response_sphere_log_map(
-    values: ArrayView2<'_, f64>,
-    base: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    let y = require_unit_sphere_rows(values)?;
-    let base2 = Array2::from_shape_fn((1, base.len()), |(_, j)| base[j]);
-    let b_mat = require_unit_sphere_rows(base2.view())?;
-    let (n, d) = y.dim();
-    if d != b_mat.ncols() {
-        return Err("spherical values and base point have different dimensions".to_string());
-    }
-    let dots = fast_av(&y, &b_mat.row(0));
-    let mut out = Array2::<f64>::zeros((n, d));
-    let base_l1: f64 = b_mat.row(0).iter().map(|v| v.abs()).sum();
-    // `u = q − (p·q)·p` is a d-term inner product and one subtraction per
-    // coordinate, so its rounding is at most `γ_{d+2}·(‖q‖₁ + |p·q|·‖p‖₁)` in
-    // ℓ1, which bounds it in ℓ2 too.
-    let growth = gam_linalg::roundoff::accumulation_growth(d + 2);
-    for row in 0..n {
-        let mut dot = dots[row];
-        dot = dot.clamp(-1.0, 1.0);
-        // θ = atan2(‖u‖, p·q) with u = q − (p·q)p and ‖u‖ = sin θ. For near points p·q rounds to
-        // 1.0 and acos would turn a distance of about 1e-9 into 0, while ‖u‖ comes straight from
-        // the coordinates.
-        let mut s_sq = 0.0_f64;
-        let mut row_l1 = 0.0_f64;
-        for col in 0..d {
-            let uc = y[[row, col]] - dot * b_mat[[0, col]];
-            s_sq += uc * uc;
-            row_l1 += y[[row, col]].abs();
-        }
-        let s = s_sq.sqrt();
-        if !(s > growth * (row_l1 + dot.abs() * base_l1)) {
-            // The direction is inside its rounding band. Opposite `base` that is the antipode;
-            // beside `base` the row coincides with it and its logarithm is zero.
-            if dot < 0.0 {
-                return Err("spherical log map is undefined at antipodal points".to_string());
-            }
-            for col in 0..d {
-                out[[row, col]] = 0.0;
-            }
-        } else {
-            let scale = s.atan2(dot) / s;
-            for col in 0..d {
-                out[[row, col]] = (y[[row, col]] - dot * b_mat[[0, col]]) * scale;
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Exponential of each tangent row at one unit-norm `base`: `cos(r)·p + (sin r / r)·z`, with `z`
-/// the component of the tangent orthogonal to `p` and `r = ‖z‖`, normalized.
-pub fn response_sphere_exp_map(
-    tangent: ArrayView2<'_, f64>,
-    base: ArrayView1<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    let base2 = Array2::from_shape_fn((1, base.len()), |(_, j)| base[j]);
-    let b_mat = require_unit_sphere_rows(base2.view())?;
-    let (n, d) = tangent.dim();
-    if d != b_mat.ncols() {
-        return Err("spherical tangent and base point have different dimensions".to_string());
-    }
-    if !tangent.iter().all(|v| v.is_finite()) {
-        return Err("spherical tangent must contain only finite values".to_string());
-    }
-    let radials = fast_av(&tangent, &b_mat.row(0));
-    let mut out = Array2::<f64>::zeros((n, d));
-    for row in 0..n {
-        let radial = radials[row];
-        let mut z = vec![0.0_f64; d];
-        let mut r_sq = 0.0_f64;
-        for col in 0..d {
-            let v = tangent[[row, col]] - radial * b_mat[[0, col]];
-            z[col] = v;
-            r_sq += v * v;
-        }
-        let r = r_sq.sqrt();
-        let mut norm_sq = 0.0_f64;
-        if r == 0.0 {
-            for col in 0..d {
-                let v = b_mat[[0, col]] + z[col];
-                out[[row, col]] = v;
-                norm_sq += v * v;
-            }
-        } else {
-            let cos_r = r.cos();
-            let sin_scale = r.sin() / r;
-            for col in 0..d {
-                let v = cos_r * b_mat[[0, col]] + sin_scale * z[col];
-                out[[row, col]] = v;
-                norm_sq += v * v;
-            }
-        }
-        let norm = norm_sq.sqrt();
-        if !norm.is_finite() || norm <= 0.0 {
-            return Err("spherical exponential map produced a non-finite point".to_string());
-        }
-        for col in 0..d {
-            out[[row, col]] /= norm;
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn sphere_orthogonal_unit(vector: ArrayView1<'_, f64>) -> Result<Array1<f64>, String> {
@@ -614,76 +499,31 @@ fn sphere_weighted_log_step(
         gam_linalg::roundoff::accumulation_growth(n + 2 * d + 8) * (d as f64).sqrt();
     let mut step = Array1::<f64>::zeros(d);
     let mut band = 0.0_f64;
-    let mut tangent = Array1::<f64>::zeros(d);
-    for row in 0..n {
-        let mut dot_value = 0.0_f64;
-        let mut chord_sq = 0.0_f64;
-        let mut row_l1 = 0.0_f64;
-        for col in 0..d {
-            dot_value += values[[row, col]] * base[col];
-            let diff = values[[row, col]] - base[col];
-            chord_sq += diff * diff;
-            row_l1 += values[[row, col]].abs();
-        }
-        let dot_value = dot_value.clamp(-1.0, 1.0);
-        // Chord form, as in `SphereManifold::log_map`.
-        let theta = 2.0 * (0.5 * chord_sq.sqrt()).min(1.0).asin();
-        if theta == 0.0 {
+    for (value, &weight) in values.outer_iter().zip(weights) {
+        let theta = angle(base, value);
+        // A row of weight zero pulls nowhere, not even from the antipode, where it has no
+        // direction.
+        if theta == 0.0 || weight == 0.0 {
             continue;
         }
-        for col in 0..d {
-            tangent[col] = values[[row, col]] - dot_value * base[col];
-        }
+        let along = dot(value, base).clamp(-1.0, 1.0);
+        let tangent = &value - &(&base * along);
         let tangent_norm = norm(tangent.view());
-        let resolution = growth * (row_l1 + dot_value.abs() * base_l1);
+        let value_l1: f64 = value.iter().map(|v| v.abs()).sum();
+        let resolution = growth * (value_l1 + along.abs() * base_l1);
         if !(tangent_norm > resolution) {
             // The antipode, or a row that coincides with `base` to rounding.
-            if dot_value < 0.0 {
+            if along < 0.0 {
                 return Err("spherical log map is undefined at antipodal points".to_string());
             }
-            band += weights[row].abs() * theta;
+            band += weight.abs() * theta;
             continue;
         }
         // `θ·û` with `û = u/‖u‖`: the stable magnitude `‖u‖` stands in for `sin θ`.
-        let scale = theta / tangent_norm;
-        for col in 0..d {
-            step[col] += weights[row] * tangent[col] * scale;
-        }
-        band += weights[row].abs() * theta * (resolution / tangent_norm + formation);
+        step.scaled_add(weight * (theta / tangent_norm), &tangent);
+        band += weight.abs() * theta * (resolution / tangent_norm + formation);
     }
     Ok((step, band))
-}
-
-fn sphere_exp_single(
-    tangent: ArrayView1<'_, f64>,
-    base: ArrayView1<'_, f64>,
-) -> Result<Array1<f64>, String> {
-    let mut radial = 0.0_f64;
-    for i in 0..base.len() {
-        radial += tangent[i] * base[i];
-    }
-    let mut z = Array1::<f64>::zeros(base.len());
-    for col in 0..base.len() {
-        z[col] = tangent[col] - radial * base[col];
-    }
-    let r = norm(z.view());
-    let mut out = Array1::<f64>::zeros(base.len());
-    if r == 0.0 {
-        for col in 0..base.len() {
-            out[col] = base[col] + z[col];
-        }
-    } else {
-        let cos_r = r.cos();
-        let sin_scale = r.sin() / r;
-        for col in 0..base.len() {
-            out[col] = cos_r * base[col] + sin_scale * z[col];
-        }
-    }
-    let out_norm = norm(out.view());
-    if !out_norm.is_finite() || out_norm <= 0.0 {
-        return Err("spherical exponential map produced a non-finite point".to_string());
-    }
-    Ok(out.mapv(|v| v / out_norm))
 }
 
 fn sphere_frechet_objective(
@@ -691,29 +531,23 @@ fn sphere_frechet_objective(
     weights: ArrayView1<'_, f64>,
     base: ArrayView1<'_, f64>,
 ) -> f64 {
-    let mut obj = 0.0_f64;
-    for row in 0..values.nrows() {
-        // Chord form, as in `SphereManifold::log_map`: rows collapse onto the base here.
-        let mut chord_sq = 0.0_f64;
-        for col in 0..base.len() {
-            let d = values[[row, col]] - base[col];
-            chord_sq += d * d;
-        }
-        let theta = 2.0 * (0.5 * chord_sq.sqrt()).min(1.0).asin();
-        obj += weights[row] * theta * theta;
-    }
-    obj
+    let squares = values.outer_iter().zip(weights).map(|(value, weight)| {
+        let theta = angle(base, value);
+        weight * theta * theta
+    });
+    squares.sum()
 }
 
 pub fn sphere_frechet_mean(
-    points: ArrayView2<'_, f64>,
+    values: ArrayView2<'_, f64>,
     weights: Option<ArrayView1<'_, f64>>,
 ) -> Result<Vec<f64>, String> {
-    let y = require_unit_sphere_rows(points)?;
-    let w = normalize_weights(y.nrows(), weights)?;
-    let mut candidates = sphere_mean_candidates(y.view(), w.view())?;
+    require_unit_rows(values)?;
+    let w = normalize_weights(values.nrows(), weights)?;
+    let sphere = SphereManifold::new(values.ncols() - 1);
+    let mut candidates = sphere_mean_candidates(values, w.view())?;
     if candidates.is_empty() {
-        candidates.push(sphere_orthogonal_unit(y.row(0))?);
+        candidates.push(sphere_orthogonal_unit(values.row(0))?);
     }
     let mut best_mu: Option<Array1<f64>> = None;
     let mut best_obj = f64::INFINITY;
@@ -724,7 +558,7 @@ pub fn sphere_frechet_mean(
         // stationary. A step that stops shrinking above the band refuses the seed.
         let mut previous_norm = f64::INFINITY;
         let certified = loop {
-            let (step, band) = match sphere_weighted_log_step(y.view(), w.view(), mu.view()) {
+            let (step, band) = match sphere_weighted_log_step(values, w.view(), mu.view()) {
                 Ok(pair) => pair,
                 Err(_) => {
                     antipodal_refusal = true;
@@ -739,12 +573,12 @@ pub fn sphere_frechet_mean(
                 break false;
             }
             previous_norm = step_norm;
-            mu = sphere_exp_single(step.view(), mu.view())?;
+            mu = sphere.exp_map(mu.view(), step.view()).map_err(|error| error.to_string())?;
         };
         if !certified {
             continue;
         }
-        let obj = sphere_frechet_objective(y.view(), w.view(), mu.view());
+        let obj = sphere_frechet_objective(values, w.view(), mu.view());
         if obj < best_obj {
             best_obj = obj;
             best_mu = Some(mu);
@@ -761,7 +595,7 @@ pub fn sphere_frechet_mean(
     }
     // No seed was certified, and an antipode blocked one: the data are degenerate (equal weights
     // on {e1, −e1}, whose minimizers are the whole orthogonal equator). Return one minimizer.
-    if let Some(mu) = sphere_equatorial_minimizer(y.view(), w.view()) {
+    if let Some(mu) = sphere_equatorial_minimizer(values, w.view()) {
         return Ok(mu.to_vec());
     }
     Err("spherical Fréchet mean is not identifiable for these points".to_string())
@@ -786,10 +620,42 @@ mod tests {
 
     #[test]
     fn a_direction_opposite_the_base_has_no_logarithm() {
-        let base = ndarray::array![0.6, 0.8];
-        let error = response_sphere_log_map(ndarray::array![[-0.6, -0.8]].view(), base.view())
-            .expect_err("every direction leads to the opposite point");
-        assert!(error.contains("antipodal"), "{error}");
+        let (base, opposite) = (array![0.6, 0.8], array![-0.6, -0.8]);
+        let refused = SphereManifold::new(1).log_map(base.view(), opposite.view());
+        assert!(matches!(refused, Err(GeometryError::Singular(_))), "{refused:?}");
+    }
+
+    /// The length of a logarithm is the angle, for the nearest points and next to the antipode.
+    #[test]
+    fn a_logarithm_is_as_long_as_the_angle() {
+        let circle = SphereManifold::new(1);
+        let base = array![1.0, 0.0];
+        for from_antipode in [false, true] {
+            for small in [1.0e-12_f64, 1.0e-7, 0.01, 1.0] {
+                let (sine, cosine) = small.sin_cos();
+                let (point, angle) = if from_antipode {
+                    (array![-cosine, sine], std::f64::consts::PI - small)
+                } else {
+                    (array![cosine, sine], small)
+                };
+                let length = norm(circle.log_map(base.view(), point.view()).expect("log").view());
+                assert!(
+                    (length - angle).abs() <= 4.0 * f64::EPSILON * angle,
+                    "{length:e} is not {angle:e}"
+                );
+            }
+        }
+    }
+
+    /// The mean of one point is that point, whatever stands opposite with weight zero.
+    #[test]
+    fn a_point_of_weight_zero_does_not_move_the_mean() {
+        let values = array![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]];
+        let weights = array![2.0_f64, 0.0];
+        let mean = sphere_frechet_mean(values.view(), Some(weights.view())).expect("one point");
+        for (axis, expected) in [1.0, 0.0, 0.0].into_iter().enumerate() {
+            assert!((mean[axis] - expected).abs() < 1e-14, "expected e1, got {mean:?}");
+        }
     }
 
     #[test]

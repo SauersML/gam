@@ -192,7 +192,7 @@ where
     reml_state.set_rho_prior(opts.fit.rho_prior.clone());
     reml_state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
-        cfg.link_kind.sas_state().copied(),
+        cfg.link_kind.beta_logistic_state().copied(),
     );
 
     evaluate(&reml_state, &conditioning)

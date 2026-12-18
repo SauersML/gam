@@ -268,7 +268,7 @@ pub enum EstimationError {
         "Pre-fit perfect separation detected in the realized binomial inverse-link design: column {column_index} \
         has a threshold {threshold:.6e} that separates the binary outcomes \
         (positive_above_threshold={positive_above_threshold}). The likelihood has no finite maximizer along that column, and the Jeffreys prior that bounds it \
-        cannot be combined with optimized SAS or mixture link parameters; fix the link parameters or \
+        cannot be combined with optimized beta-logistic or mixture link parameters; fix the link parameters or \
         remove/reparameterize the separating column."
     )]
     PrefitPerfectSeparationDetected {
@@ -283,7 +283,7 @@ pub enum EstimationError {
         unpenalized or penalized only by a ridge) admit a separating direction \
         with minimum signed margin {min_signed_margin:.6e}, zero for quasi-complete separation (columns {column_indices:?}). \
         The likelihood has no finite maximizer along that direction, and the Jeffreys prior that bounds it \
-        cannot be combined with optimized SAS or mixture link parameters; fix the link parameters or \
+        cannot be combined with optimized beta-logistic or mixture link parameters; fix the link parameters or \
         remove/reparameterize the separating columns."
     )]
     PrefitLinearSeparationDetected {
@@ -514,9 +514,8 @@ pub enum EstimationError {
     #[error(
         "Fit assembly rejected a non-converged optimization state: inner status \
          {inner_status}, outer status {outer_status}, after {outer_iterations} outer \
-         iteration(s); final objective {}; stationarity {stationarity}, \
-         step {step}. The best rho checkpoint is \
-         {rho_checkpoint:?}; no fitted-model API was constructed.",
+         iteration(s); final objective {}; stationarity {stationarity}. The best rho checkpoint \
+         is {rho_checkpoint:?}; no fitted-model API was constructed.",
         .final_value.map_or_else(
             || "unavailable (this fit has no criterion value)".to_string(),
             |value| format!("{value:.6e}"),
@@ -534,9 +533,6 @@ pub enum EstimationError {
         final_value: Option<f64>,
         /// The first-order residual and its bound.
         stationarity: FitStationarityEvidence,
-        /// The accepted step and its bound. The one production site has no such comparison to
-        /// report and passes `NoComparison`.
-        step: FitStationarityEvidence,
         /// Smoothing parameters to resume from. Not a fit.
         rho_checkpoint: Vec<f64>,
     },
@@ -747,7 +743,7 @@ impl EstimationError {
         // A binomial fit that can use Firth takes the Jeffreys prior when the pre-fit certificate
         // finds separation (#3129). So the certificate reaches a caller only where that prior
         // cannot be armed: with optimized link parameters (#2654).
-        const PREFIT_SEPARATION: &str = "Fix the SAS or mixture link parameters instead of \
+        const PREFIT_SEPARATION: &str = "Fix the beta-logistic or mixture link parameters instead of \
              optimizing them so the Jeffreys prior can be fitted, remove or regularize the \
              separating predictor, or switch link via link(type=...).";
         const NOT_CONVERGED: &str = "There is no model, because the fit stopped before it reached \
@@ -1141,7 +1137,7 @@ mod advice_policy_tests {
         let advice = separation.advice().expect("separation advice");
         assert!(advice.contains("column 3"), "{advice}");
         assert!(advice.contains("Jeffreys"), "{advice}");
-        assert!(advice.contains("Fix the SAS or mixture link parameters"), "{advice}");
+        assert!(advice.contains("Fix the beta-logistic or mixture link parameters"), "{advice}");
 
         let conditioning = EstimationError::ModelIsUnidentified {
             context: "weighted design range",

@@ -26,8 +26,6 @@ struct PsiRow {
 
 pub struct PsiCalculus<F> {
     family: F,
-    states: Vec<ParameterBlockState>,
-    specs: Vec<ParameterBlockSpec>,
     layout: SharedCustomFamilyHyperLayout,
     beta: Array1<f64>,
     ranges: Vec<(usize, usize)>,
@@ -47,12 +45,9 @@ pub struct PsiCalculus<F> {
 /// Whether the axis moves its block's design. The likelihood does not depend on a design axis
 /// that moves only the penalty.
 fn moves_design(layout: &CustomFamilyHyperLayout, psi: usize) -> bool {
-    layout.design_derivative(psi).is_some_and(|(_, _, derivative)| {
-        derivative.implicit_operator.is_some()
-            || std::iter::once(&derivative.x_psi)
-                .chain(derivative.x_psi_psi.iter().flatten())
-                .any(|matrix| matrix.iter().any(|&value| value != 0.0))
-    })
+    layout
+        .design_derivative(psi)
+        .is_some_and(|(_, _, derivative)| derivative.implicit_operator.is_some())
 }
 
 /// A likelihood ψ curvature as one matrix.
@@ -66,20 +61,16 @@ pub(crate) fn dense_hessian(
     }
 }
 
-pub(crate) fn dense_drift(drift: &DriftDerivResult) -> Array2<f64> {
+fn dense_drift(drift: &DriftDerivResult) -> Array2<f64> {
     match drift {
         DriftDerivResult::Dense(matrix) => matrix.clone(),
         DriftDerivResult::Operator(operator) => operator.mul_mat(&Array2::eye(operator.dim())),
     }
 }
 
-/// Every axis's exact first-order likelihood terms: from the workspace, and from the family's
-/// hook for an axis no workspace serves. Only an axis that moves the penalty alone may go
-/// unserved.
-fn first_order_terms<F: CustomFamily + ?Sized>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
+/// Every axis's exact first-order likelihood terms. Only an axis that moves the penalty alone may
+/// go unserved.
+fn first_order_terms(
     layout: &CustomFamilyHyperLayout,
     workspace: Option<&Arc<dyn ExactNewtonJointPsiWorkspace>>,
     total: usize,
@@ -98,13 +89,9 @@ fn first_order_terms<F: CustomFamily + ?Sized>(
     }
     (0..layout.len())
         .map(|psi| {
-            let served = match workspace {
+            let terms = match workspace {
                 Some(workspace) => workspace.first_order_terms(psi)?,
                 None => None,
-            };
-            let terms = match served {
-                Some(terms) => Some(terms),
-                None => family.exact_newton_joint_psi_terms(states, specs, layout, psi)?,
             };
             match (terms, layout.family_axis(psi)) {
                 (Some(terms), _) => Ok(terms),
@@ -127,10 +114,7 @@ fn first_order_terms<F: CustomFamily + ?Sized>(
 
 /// A pair's exact second-order likelihood terms. A pair that touches a family-owned axis moves
 /// the likelihood, so its absence is an error.
-pub(crate) fn second_order_terms<F: CustomFamily + ?Sized>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
+fn second_order_terms(
     layout: &CustomFamilyHyperLayout,
     workspace: Option<&Arc<dyn ExactNewtonJointPsiWorkspace>>,
     i: usize,
@@ -138,7 +122,7 @@ pub(crate) fn second_order_terms<F: CustomFamily + ?Sized>(
 ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, CustomFamilyError> {
     let terms = match workspace {
         Some(workspace) => workspace.second_order_terms(i, j)?,
-        None => family.exact_newton_joint_psisecond_order_terms(states, specs, layout, i, j)?,
+        None => None,
     };
     if terms.is_none() && (layout.family_axis(i).is_some() || layout.family_axis(j).is_some()) {
         return Err(CustomFamilyError::trial_point(format!(
@@ -163,12 +147,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
         eval_mode: EvalMode,
     ) -> Result<ExtCoordBundle, CustomFamilyError> {
         let second_order = eval_mode == EvalMode::ValueGradientHessian;
-        let workspace = if second_order || family.exact_newton_joint_psi_workspace_for_first_order_terms()
-        {
-            family.exact_newton_joint_psi_workspace(states, specs, layout)?
-        } else {
-            None
-        };
+        let workspace = family.exact_newton_joint_psi_workspace(states, specs, layout)?;
         Self::with_workspace(
             family,
             states,
@@ -212,8 +191,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             .collect::<Result<Vec<_>, CustomFamilyError>>()?;
         let calculus = Self {
             family: family.clone(),
-            states: states.to_vec(),
-            specs: specs.to_vec(),
             layout: Arc::clone(layout),
             beta: flatten_state_betas(states, specs),
             ranges,
@@ -275,14 +252,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
 
     fn first_order(&self, second_order: bool) -> Result<Vec<HyperCoord>, CustomFamilyError> {
         let total = self.total();
-        let terms = first_order_terms(
-            &self.family,
-            &self.states,
-            &self.specs,
-            &self.layout,
-            self.workspace.as_ref(),
-            total,
-        )?;
+        let terms = first_order_terms(&self.layout, self.workspace.as_ref(), total)?;
         if let Some(jeffreys) = self.jeffreys.as_ref() {
             let penalties = self.penalties.iter().flatten();
             jeffreys.refuse_a_moving_span(
@@ -441,20 +411,12 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
                 self.layout.len()
             )));
         }
-        let terms = second_order_terms(
-            &self.family,
-            &self.states,
-            &self.specs,
-            &self.layout,
-            self.workspace.as_ref(),
-            i,
-            j,
-        )?
-        .unwrap_or_else(|| {
-            if moves_design(&self.layout, i) && moves_design(&self.layout, j) {
-                self.missing.get_or_init(|| {
-                    "the likelihood's second derivatives along two moving design axes"
-                });
+        let terms = second_order_terms(&self.layout, self.workspace.as_ref(), i, j)?
+            .unwrap_or_else(|| {
+                if moves_design(&self.layout, i) && moves_design(&self.layout, j) {
+                    self.missing.get_or_init(|| {
+                        "the likelihood's second derivatives along two moving design axes"
+                    });
             }
             ExactNewtonJointPsiSecondOrderTerms {
                 objective_psi_psi: 0.0,
@@ -494,9 +456,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
             Some(jeffreys) => Some((jeffreys.as_ref(), jeffreys.psi_direction(&alpha)?)),
             None => None,
         };
-        let observed = self.family.joint_jeffreys_information_matches_observed_hessian();
-        let mixed = match self.jeffreys.as_ref().filter(|_| !observed) {
-            Some(jeffreys) => Some(jeffreys.psi_psi_information(i, j)?),
+        let mixed = match self.jeffreys.as_ref() {
+            Some(jeffreys) => jeffreys.own_information_pair(i, j)?,
             None => None,
         };
         let row = self.close(
@@ -670,16 +631,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> PsiCalculus<F> {
     ) -> Result<Option<DriftDerivResult>, CustomFamilyError> {
         let likelihood = match self.workspace.as_ref() {
             Some(workspace) => workspace.hessian_directional_derivative(psi, direction)?,
-            None => self
-                .family
-                .exact_newton_joint_psihessian_directional_derivative(
-                    &self.states,
-                    &self.specs,
-                    &self.layout,
-                    psi,
-                    direction,
-                )?
-                .map(DriftDerivResult::Dense),
+            None => None,
         };
         if likelihood.is_none() {
             if self.layout.family_axis(psi).is_some() {

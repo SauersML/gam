@@ -5,7 +5,7 @@
 // here is what it is given: the finer basis of a term, the rows, and the fitted model on them.
 
 use gam_terms::inference::basis_adequacy::{
-    BasisAdequacyResult, CanonicalExponentialFamily, DesignRows, NullModel, Refusal,
+    BasisAdequacyResult, CanonicalExponentialFamily, CellColumns, DesignRows, NullModel, Refusal,
     gather_design_rows,
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -28,9 +28,8 @@ pub enum BasisAdequacyProvenance {
     /// Every structural covariate of the term is constant on the training rows,
     /// so no enrichment of it can carry information.
     DegenerateCovariates,
-    /// The enrichment budget (set by `n`, the term's dimension and the memory
-    /// ceiling) does not admit a basis WIDER than the one the term already
-    /// realized. Testing a lower-resolution alternative than the fit already
+    /// The alternative, of at most 256 functions and one for eight rows, would be no WIDER
+    /// than the term's own basis. Testing a lower-resolution alternative than the fit already
     /// uses would answer a different question, so nothing is reported.
     EnrichmentBudgetBelowRealizedWidth,
     /// The enrichment basis could not be built (degenerate center geometry,
@@ -150,19 +149,17 @@ const ENRICHMENT_WIDTH_MIN: usize = 32;
 /// expensive.
 const ENRICHMENT_WIDTH_MAX: usize = 256;
 
-/// Flop budget for the `O(n·q²)` Gram accumulation, in multiply-adds. At
-/// `n = 200_000` this caps `q` at 100; the diagnostic then costs ~1% of a fit
-/// that already takes tens of seconds at that size.
-const ENRICHMENT_FLOP_BUDGET: f64 = 2.0e9;
-
-/// Byte budget for the materialized `n × q` enrichment. Keeps the diagnostic
-/// from being the peak-memory term of a fit at very large `n`.
-const ENRICHMENT_BYTE_BUDGET: f64 = 2.56e8;
-
 /// Rows per center: never ask for a kernel chart the data cannot condition.
 const ENRICHMENT_ROWS_PER_CENTER: usize = 8;
 
-/// The enrichment width a term asks for before any row-count budget applies —
+/// Cells along each covariate for one center. The finest functions between the centers lose about a
+/// tenth of their square to the steps from cell to cell, and the others less.
+const CELLS_PER_CENTER_AND_AXIS: usize = 3;
+
+/// Bytes for the terms that are tested side by side.
+const TESTS_BYTE_BUDGET: f64 = 2.56e8;
+
+/// The enrichment width a term asks for before the row count limits it —
 /// an upper bound on the width [`enrichment_width`] returns at any `n`.
 fn enrichment_target(realized_width: usize) -> usize {
     realized_width
@@ -174,10 +171,7 @@ fn enrichment_target(realized_width: usize) -> usize {
 /// canonical binomial/Poisson fit. Its third-order terms cost
 /// `O(m·(q·p²/2 + q²·p))` — the `H ∘ H` coupling of the enrichment's rows
 /// through the design's leverage, or `O(m²·(p + 2q))` over pairs of rows where
-/// that is less — against the `O(m·q²)` of the Gaussian reference. The budget is ten
-/// times [`ENRICHMENT_FLOP_BUDGET`] because this sweep is the whole of the
-/// canonical test's cost, where the Gaussian one pays the enrichment Gram
-/// several times over.
+/// that is less — where the Gaussian reference takes `O(m·p)`.
 const CONDITIONAL_REFERENCE_FLOP_BUDGET: f64 = 2.0e10;
 
 /// Row cap under which the conditional reference fits its flop budget for a
@@ -191,21 +185,54 @@ fn conditional_reference_row_cap(design_width: usize, enrichment_width: usize) -
     (CONDITIONAL_REFERENCE_FLOP_BUDGET / per_row).floor() as usize
 }
 
-/// The enrichment width for one term, or `None` when the budget cannot beat the
-/// realized width. The test reads `n_rows`, of which the term's curves are fitted
-/// on `fitted_rows`.
-fn enrichment_width(realized_width: usize, n_rows: usize, fitted_rows: usize) -> Option<usize> {
-    let target = enrichment_target(realized_width);
-    let flop_cap = (ENRICHMENT_FLOP_BUDGET / (n_rows.max(1) as f64))
-        .sqrt()
-        .floor();
-    let byte_cap = ENRICHMENT_BYTE_BUDGET / (8.0 * n_rows.max(1) as f64);
-    let cap = flop_cap
-        .min(byte_cap)
-        .min(ENRICHMENT_WIDTH_MAX as f64)
-        .max(0.0) as usize;
-    let width = target.min(cap).min(fitted_rows / ENRICHMENT_ROWS_PER_CENTER);
+/// The enrichment width for a term whose curves are fitted on `fitted_rows`, or `None` when that
+/// cannot beat the realized width.
+fn enrichment_width(realized_width: usize, fitted_rows: usize) -> Option<usize> {
+    let width = enrichment_target(realized_width).min(fitted_rows / ENRICHMENT_ROWS_PER_CENTER);
     (width > realized_width).then_some(width)
+}
+
+/// How many cells the finer columns with `centers` centers over `dimension` covariates get, out of
+/// `rows` rows: a power of two, or one for each row.
+fn cell_count(centers: usize, dimension: usize, rows: usize) -> usize {
+    let each = CELLS_PER_CENTER_AND_AXIS.saturating_pow(dimension as u32);
+    let wanted = each.saturating_mul(centers).clamp(1, rows.max(1));
+    wanted.next_power_of_two().min(rows)
+}
+
+/// The rows of `covariates` in `cells` parts of nearly equal size, a number from [`cell_count`].
+/// Each part is halved again at its median along the axis on which it is longest.
+fn equal_mass_cells(covariates: ArrayView2<'_, f64>, cells: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..covariates.nrows()).collect();
+    let mut parts: Vec<&mut [usize]> = vec![order.as_mut_slice()];
+    for _ in 0..cells.next_power_of_two().ilog2() {
+        parts = gam_runtime::parallel::fan_out(|| {
+            parts.into_par_iter().flat_map_iter(|part| halves(part, covariates)).collect()
+        });
+    }
+    parts.into_iter().map(|part| part.to_vec()).collect()
+}
+
+fn halves<'a>(part: &'a mut [usize], covariates: ArrayView2<'_, f64>) -> Vec<&'a mut [usize]> {
+    let middle = part.len() / 2;
+    if middle == 0 {
+        return vec![part];
+    }
+    let length = |axis: usize| {
+        let ends = part.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &row| {
+            let value = covariates[[row, axis]];
+            (value.min(low), value.max(high))
+        });
+        ends.1 - ends.0
+    };
+    let axes = (0..covariates.ncols()).map(|axis| (length(axis), axis));
+    let first = (f64::NEG_INFINITY, 0);
+    let axis = axes.fold(first, |longest, next| if next.0 > longest.0 { next } else { longest }).1;
+    part.select_nth_unstable_by(middle, |&a, &b| {
+        covariates[[a, axis]].total_cmp(&covariates[[b, axis]]).then(a.cmp(&b))
+    });
+    let (low, high) = part.split_at_mut(middle);
+    vec![low, high]
 }
 
 /// Cap on the number of rows the report is computed on.
@@ -398,7 +425,8 @@ fn term_enrichment(
     data: ArrayView2<'_, f64>,
     rows: &[usize],
     realized_width: usize,
-) -> Result<Array2<f64>, BasisAdequacyProvenance> {
+    by_rows: bool,
+) -> Result<CellColumns, BasisAdequacyProvenance> {
     let features = basis.structural_feature_cols();
     if features.is_empty() {
         return Err(BasisAdequacyProvenance::NoContinuousCovariates);
@@ -406,48 +434,62 @@ fn term_enrichment(
     let curves = fitted_curves(basis, data, rows)
         .ok_or(BasisAdequacyProvenance::DegenerateCovariates)?;
     let fitted_rows: usize = curves.iter().map(Vec::len).sum();
-    // The budget bounds the whole alternative, so the curves share it.
-    let width = enrichment_width(realized_width, rows.len(), fitted_rows)
+    // This is the width of the whole alternative, so the curves share it.
+    let width = enrichment_width(realized_width, fitted_rows)
         .ok_or(BasisAdequacyProvenance::EnrichmentBudgetBelowRealizedWidth)?;
-    finer_columns(data, &features, rows, &curves, width)
+    finer_columns(data, &features, rows, &curves, width, by_rows)
 }
 
 /// Radial bases over the covariates `features` for each of `curves`, with `width` centers
-/// together.
+/// together. They are evaluated at the middle of each of the [`cell_count`] cells of a curve's
+/// rows, or `by_rows`.
 fn finer_columns(
     data: ArrayView2<'_, f64>,
     features: &[usize],
     rows: &[usize],
     curves: &[Vec<(usize, f64)>],
     width: usize,
-) -> Result<Array2<f64>, BasisAdequacyProvenance> {
+    by_rows: bool,
+) -> Result<CellColumns, BasisAdequacyProvenance> {
     let mut missing = BasisAdequacyProvenance::DegenerateCovariates;
-    let mut blocks = Vec::new();
+    let (mut members, mut ends, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
     for curve in curves {
         let own: Vec<usize> = curve.iter().map(|&(row, _)| rows[row]).collect();
         let Some(covariates) = standardized_covariates(data, features, &own) else {
             continue;
         };
         missing = BasisAdequacyProvenance::EnrichmentBuildFailed;
-        let centers = (width / curves.len()).min(own.len() / ENRICHMENT_ROWS_PER_CENTER);
-        if let Some(radial) = radial_enrichment(covariates.view(), centers) {
-            blocks.push((curve, radial));
+        let (rows, dimension) = covariates.dim();
+        let centers = (width / curves.len()).min(rows / ENRICHMENT_ROWS_PER_CENTER);
+        let count = if by_rows { rows } else { cell_count(centers, dimension, rows) };
+        let cells = equal_mass_cells(covariates.view(), count);
+        let mut middles = Array2::<f64>::zeros((cells.len(), dimension));
+        for (mut middle, cell) in middles.rows_mut().into_iter().zip(&cells) {
+            for &row in cell {
+                middle += &covariates.row(row);
+            }
+            middle /= cell.len() as f64;
+        }
+        if let Some(radial) = radial_enrichment(middles.view(), centers) {
+            for cell in &cells {
+                members.extend(cell.iter().map(|&row| curve[row]));
+                ends.push(members.len());
+            }
+            blocks.push(radial);
         }
     }
     if blocks.is_empty() {
         return Err(missing);
     }
-    let total: usize = blocks.iter().map(|(_, radial)| radial.ncols()).sum();
-    let mut enrichment = Array2::<f64>::zeros((rows.len(), total));
-    let mut start = 0;
-    for (curve, radial) in &blocks {
-        let end = start + radial.ncols();
-        for (values, &(row, weight)) in radial.rows().into_iter().zip(curve.iter()) {
-            enrichment.slice_mut(s![row, start..end]).scaled_add(weight, &values);
-        }
-        start = end;
+    let columns: usize = blocks.iter().map(|radial| radial.ncols()).sum();
+    let mut values = Array2::<f64>::zeros((ends.len(), columns));
+    let (mut row, mut column) = (0, 0);
+    for radial in &blocks {
+        let (rows, columns) = radial.dim();
+        values.slice_mut(s![row..row + rows, column..column + columns]).assign(radial);
+        (row, column) = (row + rows, column + columns);
     }
-    Ok(enrichment)
+    Ok(CellColumns { members, ends, values })
 }
 
 /// The response side of a standard fit, for the conditional law of a canonical family.
@@ -576,13 +618,13 @@ fn refinement_rows(n_rows: usize, width: usize) -> Vec<usize> {
 }
 
 /// The least lack-of-fit p-value of `fit` on `design` against radial bases with each of these
-/// numbers of `centers` over the covariates of its smooth `basis`. `None` where the rows leave no
-/// test.
+/// numbers of `centers` over the covariates of its smooth `basis` with the columns `own`. `None`
+/// where the rows leave no test.
 ///
 /// The larger sizes of that smooth themselves would answer the same question, but their penalties
 /// take longer than the test: for 688 centers seconds, on any number of rows.
 pub(crate) fn finer_centers_lack_of_fit(
-    basis: &SmoothBasisSpec,
+    (basis, own): (&SmoothBasisSpec, Range<usize>),
     data: ArrayView2<'_, f64>,
     design: &DesignMatrix,
     centers: &[usize],
@@ -594,8 +636,8 @@ pub(crate) fn finer_centers_lack_of_fit(
     let features = basis.structural_feature_cols();
     let curves = fitted_curves(basis, data, &rows)?;
     let tested = centers.iter().filter_map(|&centers| {
-        let finer = finer_columns(data, &features, &rows, &curves, centers).ok()?;
-        Some(model.test(finer).ok()?.p_value)
+        let finer = finer_columns(data, &features, &rows, &curves, centers, false).ok()?;
+        Some(model.test_on_cells(own.clone(), &finer).ok()?.p_value)
     });
     tested.reduce(f64::min)
 }
@@ -620,12 +662,10 @@ pub fn basis_adequacy_report(
     let widths: Vec<usize> = terms.iter().map(|term| term.coeff_range.len()).collect();
     let widest = widths.iter().map(|&width| enrichment_target(width)).max();
     let widest = widest.unwrap_or(ENRICHMENT_WIDTH_MIN);
-    let smooth_start = design.design.ncols().saturating_sub(design.smooth.total_smooth_cols());
+    let columns = design.column_layout().smooth_ranges;
     let per_term_edf = |idx: usize| -> Option<f64> {
         let penalties = design.smooth_term_penalty_range(idx).ok().flatten()?;
-        let own = &terms[idx].coeff_range;
-        let columns = (smooth_start + own.start)..(smooth_start + own.end);
-        let edf = fit.per_term_edf(columns, penalties.start, penalties.len());
+        let edf = fit.per_term_edf(columns[idx].1.clone(), penalties.start, penalties.len());
         edf.is_finite().then_some(edf)
     };
     // The conditional law costs more the wider the design is, so it has a row budget of its
@@ -642,20 +682,27 @@ pub fn basis_adequacy_report(
             .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
             .and_then(|gathered| model_at_fit(gathered, n_rows, fit, &rows)),
     };
+    // The conditional law reads the finer columns row by row.
+    let by_rows = response.canonical_family.is_some();
     let test = |idx: usize| -> Result<(usize, BasisAdequacyResult), BasisAdequacyProvenance> {
         let model = model.as_ref().map_err(|reason| *reason)?;
         let basis = &spec.smooth_terms[idx].basis;
-        let enrichment = term_enrichment(basis, data, &rows, widths[idx])?;
-        let columns = enrichment.ncols();
-        let result = model.test(enrichment).map_err(|refusal| match refusal {
+        let finer = term_enrichment(basis, data, &rows, widths[idx], by_rows)?;
+        let tested = model.test_on_cells(columns[idx].1.clone(), &finer);
+        let result = tested.map_err(|refusal| match refusal {
             Refusal::NoTest => BasisAdequacyProvenance::StatisticUnavailable,
             Refusal::OutsideExpansion => BasisAdequacyProvenance::ConditionalReferenceUnavailable,
         })?;
-        Ok((columns, result))
+        Ok((finer.values.ncols(), result))
     };
-    // Side by side, as many as have their finer bases in the memory that one may use.
-    let bytes = 8.0 * (rows.len() * widest) as f64;
-    let together = ((ENRICHMENT_BYTE_BUDGET / bytes) as usize).clamp(1, terms.len());
+    // Side by side, as many as have their finer columns and the sums of the design over their cells
+    // in the memory for all.
+    let cells = |term: &gam_terms::smooth::SmoothTermSpec| {
+        cell_count(widest, term.basis.structural_feature_cols().len(), rows.len())
+    };
+    let cells = if by_rows { None } else { spec.smooth_terms.iter().map(cells).max() };
+    let bytes = 8.0 * cells.unwrap_or(rows.len()) as f64 * (design.design.ncols() + widest) as f64;
+    let together = ((TESTS_BYTE_BUDGET / bytes) as usize).clamp(1, terms.len());
     (0..terms.len())
         .step_by(together)
         .flat_map(|first| {
