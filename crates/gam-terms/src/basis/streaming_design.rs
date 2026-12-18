@@ -33,97 +33,54 @@ impl RadialScalarKind {
         }
     }
 
-    /// Return radial carriers `(phi, q_psi, t_psi, s_psi)` for a scalar-total
-    /// `psi = log(kappa)` design derivative.
-    ///
-    /// The generic implicit operator realizes
+    /// `(φ, q_ψ, t_ψ, s_ψ)`, by which one `ψ = log κ` moves the design:
     ///
     /// ```text
-    /// K_psi     = q_psi s_psi + delta K
-    /// K_psi_psi = t_psi s_psi^2 + 2(1 + delta) q_psi s_psi + delta^2 K.
+    /// K_ψ  = q_ψ s_ψ + δ K
+    /// K_ψψ = t_ψ s_ψ² + 2(1 + δ) q_ψ s_ψ + δ² K.
     /// ```
     ///
-    /// For kernels whose chosen representative is homogeneous, the ordinary
-    /// radial `(q, t)` and geometric component `s_psi = r^2` are already those
-    /// carriers. Low-dimensional hybrid Duchon uses a partial-fraction
-    /// representative with logarithmic Riesz blocks; it is homogeneous only
-    /// modulo polynomials, so its carriers must be derived from the exact psi
-    /// value jet actually shipped.
-    ///
-    /// That distinction is essential at a data/center collision. There the
-    /// finite-part representative can have `K_psi(0) != delta K(0)`, so no
-    /// finite `q_psi` multiplied by the geometric `r^2 = 0` can represent the
-    /// derivative. Scalar-total derivatives have no per-axis geometry to
-    /// preserve, so the partial-fraction route uses the exact algebraic carrier
-    /// `s_psi = 1` and solves for `(q_psi, t_psi)` from `(K, K_psi,
-    /// K_psipsi)`. This represents the direct jet without a singular division,
-    /// at collisions and away from them. The per-axis sibling below retains
-    /// genuine geometric components away from a collision and uses one marked
-    /// algebraic carrier at the collision itself, where every geometric
-    /// component is identically zero.
+    /// For a homogeneous kernel these are its `(q, t)` and `s_ψ = r²`. A hybrid Duchon kernel with
+    /// logarithmic Riesz blocks is homogeneous only modulo polynomials. At a center its `K_ψ(0)`
+    /// need not be `δ K(0)`, and no finite `q_ψ` times `r² = 0` gives that. One ψ has no axes to
+    /// keep apart, so `s_ψ` is 1 for such a kernel, at every `r`, and `q_ψ` and `t_ψ` follow from
+    /// its exact derivatives without a division.
     pub(crate) fn eval_scalar_total_psi_carriers(
         &self,
         r: f64,
     ) -> Result<(f64, f64, f64, f64), BasisError> {
-        let ordinary = self.eval_design_triplet(r)?;
+        let (phi, q, t) = self.eval_design_triplet(r)?;
         let Some(kernel) = self.inhomogeneous() else {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, r * r));
+            return Ok((phi, q, t, r * r));
         };
-        let (value, first, second) = kernel.psi_triplet(r)?;
-        let scale = ordinary.0.abs().max(value.abs()).max(1.0);
-        if (ordinary.0 - value).abs() > 256.0 * f64::EPSILON * scale {
-            crate::bail_invalid_basis!(
-                "Duchon scalar psi authority disagrees with its value path at r={r}: radial value={}, exact value={value}",
-                ordinary.0
-            );
-        }
+        let (value, first, second) = exact_psi_jet(kernel, phi, r)?;
         let delta = kernel.scaling_exponent();
-        let carrier = 1.0;
-        let q_psi = first - delta * value;
-        let t_psi = (second
-            - 2.0 * (1.0 + delta) * q_psi * carrier
-            - delta * delta * value)
-            / (carrier * carrier);
-        if !(q_psi.is_finite() && t_psi.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon scalar psi carriers at r={r}: q_psi={q_psi}, t_psi={t_psi}"
-            );
-        }
-        Ok((value, q_psi, t_psi, carrier))
+        let q = first - delta * value;
+        let t = second - 2.0 * (1.0 + delta) * q - delta * delta * value;
+        refuse_infinite_carriers(r, q, t)?;
+        Ok((value, q, t, 1.0))
     }
 
-    /// The raw per-axis ψ carrier at an exact center collision.
+    /// `(φ, q, t, marked)`, by which the ψ of the axes move the design.
     ///
-    /// For the low-dimensional partial-fraction Duchon representative,
-    /// `K_ψ(0) != δ K(0)` in general. A raw axis owns `1/d` of the global
-    /// log-κ direction and its centered anisotropy direction does not move an
-    /// exact collision, hence
+    /// At a center every component `s_a` is zero, while an inhomogeneous kernel has a `K_ψ(0)` that
+    /// is not `δ K(0)`. One axis has `1/d` of the direction of `log κ`, and a centered anisotropy
+    /// does not move `r = 0`, so there
     ///
     /// ```text
     /// K_a(0)  = K_ψ(0) / d,       K_ab(0) = K_ψψ(0) / d².
     /// ```
     ///
-    /// The ordinary `(q,t,s_a)` representation cannot express these values:
-    /// every genuine `s_a` is zero. Return an algebraic `(q,t)` pair together
-    /// with `marked=true`; [`ALGEBRAIC_PER_AXIS_COMPONENT`] then stands
-    /// for every component. Away from the
-    /// collision the usual geometric carrier remains authoritative.
+    /// Then `marked` is true, and [`ALGEBRAIC_PER_AXIS_COMPONENT`] stands for every `s_a`.
     pub(crate) fn eval_per_axis_psi_carriers(
         &self,
         r: f64,
     ) -> Result<(f64, f64, f64, bool), BasisError> {
-        let ordinary = self.eval_design_triplet(r)?;
+        let (phi, q, t) = self.eval_design_triplet(r)?;
         let Some(kernel) = self.inhomogeneous().filter(|_| r == 0.0) else {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, false));
+            return Ok((phi, q, t, false));
         };
-        let (value, first, second) = kernel.psi_triplet(r)?;
-        let scale = ordinary.0.abs().max(value.abs()).max(1.0);
-        if (ordinary.0 - value).abs() > 256.0 * f64::EPSILON * scale {
-            crate::bail_invalid_basis!(
-                "Duchon per-axis psi authority disagrees with its value path at the collision: radial value={}, exact value={value}",
-                ordinary.0
-            );
-        }
+        let (value, first, second) = exact_psi_jet(kernel, phi, r)?;
         let inv_d = 1.0 / kernel.dim() as f64;
         let c = kernel.scaling_exponent() * inv_d;
         // The marked evaluator computes
@@ -133,11 +90,7 @@ impl RadialScalarKind {
         // `c`; chart log-jets can then enter through `g_a = c + L_a` exactly.
         let q = first * inv_d - c * value;
         let t = second * inv_d * inv_d - 2.0 * c * q - c * c * value;
-        if !(q.is_finite() && t.is_finite()) {
-            crate::bail_invalid_basis!(
-                "non-finite Duchon per-axis collision carriers: q={q}, t={t}"
-            );
-        }
+        refuse_infinite_carriers(r, q, t)?;
         Ok((value, q, t, true))
     }
 
@@ -168,6 +121,35 @@ impl RadialScalarKind {
     pub(crate) fn has_elementary_triplet(&self) -> bool {
         matches!(self, RadialScalarKind::Matern { .. })
     }
+}
+
+/// `(K, K_ψ, K_ψψ)` of a kernel that is not homogeneous. `phi` is its value by the way that the
+/// design takes, and has to be the same one.
+fn exact_psi_jet(
+    kernel: &BlendedKernel,
+    phi: f64,
+    r: f64,
+) -> Result<(f64, f64, f64), BasisError> {
+    let jet = kernel.psi_triplet(r)?;
+    let scale = phi.abs().max(jet.0.abs()).max(1.0);
+    if (phi - jet.0).abs() > 256.0 * f64::EPSILON * scale {
+        crate::bail_invalid_basis!(
+            "the Duchon kernel at r={r} is {phi} in the design and {} in its derivatives by the \
+             length scale",
+            jet.0
+        );
+    }
+    Ok(jet)
+}
+
+fn refuse_infinite_carriers(r: f64, q: f64, t: f64) -> Result<(), BasisError> {
+    if q.is_finite() && t.is_finite() {
+        return Ok(());
+    }
+    crate::bail_invalid_basis!(
+        "the derivatives of the Duchon kernel by the length scale at r={r} are not finite: \
+         q={q}, t={t}"
+    );
 }
 
 /// `X·T` for a sparse `X`.
