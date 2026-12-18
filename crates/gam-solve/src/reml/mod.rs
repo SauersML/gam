@@ -28,7 +28,6 @@ pub(crate) mod penalized_root;
 pub mod outer_eval;
 pub mod penalty_logdet;
 pub mod reml_outer_engine;
-pub mod reparameterized_inner;
 mod rho_key;
 mod sparse_exact_penalty;
 
