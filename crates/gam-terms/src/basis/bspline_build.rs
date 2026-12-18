@@ -494,22 +494,6 @@ fn bspline_identifiability_transform(
     })
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct PsdSpectralSummary {
-    pub(crate) min_eigenvalue: f64,
-    pub(crate) max_abs_eigenvalue: f64,
-    /// The bound [`validate_psd_penalty`] refused a negative eigenvalue beyond:
-    /// the NOISE cutoff [`spectral_noise_tolerance`], not the rank cutoff
-    /// `effective_rank` was counted at. The two were one number until
-    /// `0f72c1e70e` (#2901) moved the rank cutoff to `dim·ε·max|λ|`, and this
-    /// field kept reporting the rank cutoff while the check applied the noise
-    /// cutoff, 4.5e5 times wider. A caller asserting `min_eigenvalue ≥
-    /// −tolerance` on a summary the check had just accepted could then fail on
-    /// roundoff the check deliberately admits.
-    pub(crate) tolerance: f64,
-    pub(crate) effective_rank: usize,
-}
-
 pub(crate) fn symmetrize_penalty(penalty: &Array2<f64>) -> Array2<f64> {
     gam_linalg::matrix::symmetrize(penalty)
 }
@@ -800,39 +784,24 @@ pub(crate) fn spectral_summary(
     Ok((sym, evals, evecs))
 }
 
+/// Refuse a penalty with an eigenvalue below zero by more than rounding
+/// ([`spectral_noise_tolerance`]). As a free direction or a penalized one it would be another
+/// penalty (#1425).
 pub(crate) fn validate_psd_penalty(
     penalty: &Array2<f64>,
     context: &str,
     guidance: &str,
-) -> Result<PsdSpectralSummary, BasisError> {
+) -> Result<(), BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("{context}: penalty matrix must be square for PSD validation");
     }
-    if penalty.nrows() == 0 {
-        return Ok(PsdSpectralSummary {
-            min_eigenvalue: 0.0,
-            max_abs_eigenvalue: 0.0,
-            // An empty block has no spectrum to scale against; carry the noise
-            // convention itself, as `analyze_penalty_block` does.
-            tolerance: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
-            effective_rank: 0,
-        });
+    if penalty.is_empty() {
+        return Ok(());
     }
-
     let (_, evals, _) = spectral_summary(penalty)?;
-    let tolerance = spectral_noise_tolerance(&evals);
-    let classes = SpectralClassification::new(&evals, spectral_tolerance(&evals), tolerance);
     let min_eigenvalue = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_abs_eigenvalue = evals
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    let effective_rank = classes.rank();
-
-    // A PSD penalty has no negative-curvature class. Surface any genuine
-    // negative eigendirection as an indefinite-penalty error rather than
-    // letting it masquerade as range or null downstream (#1425).
-    if classes.is_indefinite() {
+    let tolerance = spectral_noise_tolerance(&evals);
+    if min_eigenvalue < -tolerance {
         return Err(BasisError::IndefinitePenalty {
             context: context.to_string(),
             min_eigenvalue,
@@ -840,13 +809,7 @@ pub(crate) fn validate_psd_penalty(
             guidance: guidance.to_string(),
         });
     }
-
-    Ok(PsdSpectralSummary {
-        min_eigenvalue,
-        max_abs_eigenvalue,
-        tolerance,
-        effective_rank,
-    })
+    Ok(())
 }
 
 pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBlock, BasisError> {
@@ -2352,38 +2315,20 @@ mod anchor_offset_tests {
 }
 
 #[cfg(test)]
-mod psd_summary_tolerance_tests {
+mod psd_penalty_tests {
     use super::*;
     use ndarray::array;
 
-    /// A summary the PSD check accepted must satisfy its own reported bound.
-    ///
-    /// `−1e-13` relative to `λ_max = 1` is inside the noise cutoff the check
-    /// refuses beyond (`2·1e-10`) and outside the rank cutoff (`2·ε`). Before the
-    /// fix the summary reported the rank cutoff, so `min ≥ −tolerance` failed on
-    /// a penalty `validate_psd_penalty` had just accepted, which is what the
-    /// thin-plate builder asserts after calling it: the positive control is this
-    /// assertion on the old field.
+    /// `−1e-13` beside 1 is rounding, though it is beyond the cutoff at which the rank is counted.
+    /// `−1e-3` is not.
     #[test]
-    fn an_accepted_penalty_satisfies_the_bound_its_summary_reports() {
-        let penalty = array![[1.0, 0.0], [0.0, -1.0e-13]];
+    fn a_negative_eigenvalue_is_refused_beyond_rounding_alone() {
         let evals = array![-1.0e-13, 1.0];
-        assert!(
-            -1.0e-13 < -spectral_tolerance(&evals) && -1.0e-13 > -spectral_noise_tolerance(&evals),
-            "the fixture's negative eigenvalue must sit between the two cutoffs"
-        );
-        let summary = validate_psd_penalty(
-            &penalty,
-            "noise-band penalty",
-            "roundoff inside the noise band is not indefiniteness",
-        )
-        .expect("a negative eigenvalue inside the noise cutoff is accepted");
-        assert!(
-            summary.min_eigenvalue >= -summary.tolerance,
-            "accepted summary violates its own bound: min_eigenvalue={:e}, tolerance={:e}",
-            summary.min_eigenvalue,
-            summary.tolerance
-        );
-        assert_eq!(summary.effective_rank, 1, "the rank is still counted at the rank cutoff");
+        assert!(evals[0] < -spectral_tolerance(&evals));
+        let check = |smallest: f64| {
+            validate_psd_penalty(&array![[1.0, 0.0], [0.0, smallest]], "a penalty", "")
+        };
+        check(-1.0e-13).expect("rounding is accepted");
+        assert!(matches!(check(-1.0e-3), Err(BasisError::IndefinitePenalty { .. })));
     }
 }

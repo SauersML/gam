@@ -1723,28 +1723,11 @@ pub(crate) fn create_thin_plate_spline_basis_scaledwithworkspace(
         let zt_o = fast_atb(&z, &omega);
         symmetrize_penalty(&fast_ab(&zt_o, &z))
     };
-    let omega_psd = validate_psd_penalty(
+    validate_psd_penalty(
         &omega_constrained,
         &format!("thin_plate bending penalty (dimension={d})"),
         "thin-plate kernel and side-constraint assembly must yield a PSD penalty on the constrained subspace",
     )?;
-    assert!(
-        omega_psd.min_eigenvalue >= -omega_psd.tolerance,
-        "thin-plate constrained penalty PSD validation violated tolerance after validation: min_eigenvalue={}, tolerance={}",
-        omega_psd.min_eigenvalue,
-        omega_psd.tolerance
-    );
-    assert!(
-        omega_psd.max_abs_eigenvalue.is_finite(),
-        "thin-plate constrained penalty has non-finite max eigenvalue after validation: max_abs_eigenvalue={}",
-        omega_psd.max_abs_eigenvalue
-    );
-    assert!(
-        omega_psd.effective_rank <= omega_constrained.nrows(),
-        "thin-plate constrained penalty rank exceeds constrained rows: effective_rank={}, rows={}",
-        omega_psd.effective_rank,
-        omega_constrained.nrows()
-    );
 
     let constrained_kernel_cols = z.ncols();
 
