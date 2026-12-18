@@ -11,7 +11,7 @@
 
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
-    CustomFamily, EvalMode,
+    CustomFamily,
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
 };
@@ -26,10 +26,6 @@ use crate::probability::{
     chi_square_sf, fisher_snedecor_sf, normal_cdf, normal_logcdf, normal_pdf,
     normal_two_sided_probability,
     signed_probit_logcdf_and_mills_ratio, standard_normal_quantile,
-};
-use crate::row_kernel::{
-    RowKernel, RowKernelHessianWorkspace, build_row_kernel_cache, row_kernel_gradient,
-    row_kernel_hessian_dense, row_kernel_log_likelihood,
 };
 use crate::survival::lognormal_kernel::FrailtySpec;
 use gam_linalg::matrix::{DesignMatrix, SymmetricMatrix};

@@ -1089,6 +1089,7 @@ pub(crate) use in_slope_frame;
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::rigid_row_nll;
     use super::*;
     use gam_linalg::matrix::DesignMatrix;
     use ndarray::array;
@@ -1310,7 +1311,7 @@ mod tests {
 /// direct lowering.
 #[cfg(test)]
 mod anchored_frame_tests {
-    use super::super::test_support::{gauss_hermite_probabilists, skewed_grid};
+    use super::super::test_support::{gauss_hermite_probabilists, rigid_row_nll, skewed_grid};
     use super::*;
     use gam_math::jet_scalar::JetScalar;
     use gam_math::jet_tower::Tower4;

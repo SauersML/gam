@@ -730,8 +730,6 @@ fn validate_time_qd1_accepts_scaled_boundary_overshoot_rejects_real_violation() 
 /// tree, so the assembled Hessian is the same bits whatever the worker count.
 #[test]
 fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
-    use crate::row_kernel::RowKernel;
-
     let n = 20_000usize;
     let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.37).sin() * 1.1).collect();
     let weights: Vec<f64> = (0..n).map(|r| 0.7 + 0.5 * ((r % 5) as f64) / 5.0).collect();
@@ -763,24 +761,18 @@ fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
             eta: slope_design.dot(&beta_slope),
         },
     ];
-    let kernel = SurvivalMarginalSlopeRowKernel::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>::new(
-        family,
-        block_states,
-    );
-    let cache = crate::row_kernel::build_row_kernel_cache(&kernel)
-        .expect("rigid row-kernel cache");
+    let (_, loss) = family.rigid_second_order(&block_states).expect("the rigid rows");
     let assemble = |workers: usize| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
             .expect("test worker pool")
-            .install(|| crate::row_kernel::row_kernel_hessian_dense(&kernel, &cache))
+            .install(|| loss.hessian())
             .expect("dense survival Hessian")
     };
     let one_worker = assemble(1);
     let four_workers = assemble(4);
-    let p = RowKernel::n_coefficients(&kernel);
-    assert_eq!(one_worker.dim(), (p, p));
+    assert_eq!(one_worker.dim(), (5, 5));
     for (index, (a, b)) in one_worker.iter().zip(four_workers.iter()).enumerate() {
         assert_eq!(
             a.to_bits(),

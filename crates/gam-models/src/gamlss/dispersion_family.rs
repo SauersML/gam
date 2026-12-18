@@ -835,6 +835,13 @@ fn softplus_stack(value: f64, share: f64, complement: f64) -> [f64; 5] {
     ]
 }
 
+/// The logistic mean and its derivatives through fourth order.
+#[inline(always)]
+fn logistic_stack(eta: f64) -> [f64; 5] {
+    let logit = gam_solve::mixture_link::logit_inverse_link_jet5(eta);
+    [logit.mu, logit.d1, logit.d2, logit.d3, logit.d4]
+}
+
 /// A value and its derivatives through fourth order as one stack.
 #[inline(always)]
 fn through_fourth((value, [first, second, third, fourth, _]): (f64, [f64; 5])) -> [f64; 5] {
@@ -869,10 +876,14 @@ impl DispersionRowStacks {
                 Self::gamma(yi, em.exp(), nu, stirling_gap_stack(nu, order), value)
             }
             DispersionFamilyKind::Beta => {
-                let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
+                let mean = if value {
+                    [gam_math::special::logistic(em), 0.0, 0.0, 0.0, 0.0]
+                } else {
+                    logistic_stack(em)
+                };
                 let phi = ed.exp();
-                let shapes = [phi, logit.mu * phi, (1.0 - logit.mu) * phi];
-                Self::beta(yi, &logit, phi, shapes.map(|x| stirling_gap_stack(x, order)), value)
+                let shapes = [phi, mean[0] * phi, (1.0 - mean[0]) * phi];
+                Self::beta(yi, mean, phi, shapes.map(|x| stirling_gap_stack(x, order)), value)
             }
             DispersionFamilyKind::Tweedie { p } => Self::tweedie(
                 yi,
@@ -923,19 +934,20 @@ impl DispersionRowStacks {
         }
     }
 
-    /// `gaps` are the Stirling-gap stacks at `φ`, `μφ` and `(1 − μ)φ`.
+    /// `mean` is the [`logistic_stack`] at `η_μ`, `gaps` are the Stirling-gap stacks
+    /// at `φ`, `μφ` and `(1 − μ)φ`.
     #[inline(always)]
     fn beta(
         yi: f64,
-        logit: &gam_solve::mixture_link::LogitJet5,
+        mean: [f64; 5],
         phi: f64,
         gaps: [(f64, [f64; 5]); 3],
         value: bool,
     ) -> Self {
         Self::Beta {
             phi,
-            mean: [logit.mu, logit.d1, logit.d2, logit.d3, logit.d4],
-            divergence: beta_divergence_stack(yi, logit.mu, 1.0 - logit.mu),
+            mean,
+            divergence: beta_divergence_stack(yi, mean[0], 1.0 - mean[0]),
             gaps: gaps.map(through_fourth),
             log_responses: if value { yi.ln() + (-yi).ln_1p() } else { 0.0 },
         }
@@ -1291,10 +1303,9 @@ pub(super) fn dispersion_row_kernel(
         }
         DispersionFamilyKind::Beta => {
             // logit mean link.
-            let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
-            let mu = logit.mu;
+            let mean = logistic_stack(em);
+            let [mu, q, ..] = mean;
             let phi = ed.exp(); // precision
-            let q = logit.d1;
             let one_minus_mu = 1.0 - mu;
             let a = mu * phi;
             let b = one_minus_mu * phi;
@@ -1312,7 +1323,7 @@ pub(super) fn dispersion_row_kernel(
             // value's g, the score's g′ and the information's g″.
             let gaps = [phi, a, b].map(|x| gam_math::special::stirling_gap_stack(x, 2));
             let (value, [score_mu, score_eta], _) =
-                DispersionRowStacks::beta(yi, &logit, phi, gaps, true).order2();
+                DispersionRowStacks::beta(yi, mean, phi, gaps, true).order2();
             let loglik = wi * value;
             let [curvature_phi, curvature_a, curvature_b] = gaps.map(|(_, derivatives)| derivatives[1]);
             let info_mu = phi * phi * (a.recip() + b.recip() - curvature_a - curvature_b);

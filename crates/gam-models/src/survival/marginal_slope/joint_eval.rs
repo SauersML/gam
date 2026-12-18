@@ -20,16 +20,8 @@ impl SurvivalMarginalSlopeFamily {
                 .row_composition(block_states)?
                 .joint();
         }
-        in_slope_frame!(self, P, Frame, {
-            let kernel =
-                SurvivalMarginalSlopeRowKernel::<P, Frame>::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel)?;
-            Ok((
-                row_kernel_log_likelihood(&cache),
-                -row_kernel_gradient(&kernel, &cache),
-                row_kernel_hessian_dense(&kernel, &cache)?,
-            ))
-        })
+        let (log_likelihood, loss) = self.rigid_second_order(block_states)?;
+        Ok((log_likelihood, -loss.gradient()?, loss.hessian()?))
     }
 
     /// The log-likelihood and its coefficient gradient.
@@ -42,14 +34,8 @@ impl SurvivalMarginalSlopeFamily {
         } else if self.composed() {
             self.row_composition(block_states)?.joint_gradient()?
         } else {
-            in_slope_frame!(self, P, Frame, {
-                let kernel = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                let cache = build_row_kernel_cache(&kernel)?;
-                (row_kernel_log_likelihood(&cache), -row_kernel_gradient(&kernel, &cache))
-            })
+            let (log_likelihood, loss) = self.rigid_second_order(block_states)?;
+            (log_likelihood, -loss.gradient()?)
         };
         Ok(ExactNewtonJointGradientEvaluation { log_likelihood, gradient })
     }

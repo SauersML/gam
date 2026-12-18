@@ -496,6 +496,26 @@ fn a_composed_design_asks_its_parts_for_no_more_than_it_needs() {
     assert!(stored.as_dense_ref().is_some());
 }
 
+/// Few levels beside a dense block leave the rows full, many do not, and an operator with a
+/// structure of its own is not read by rows.
+#[test]
+fn a_row_of_blocks_has_full_rows_where_dense_blocks_make_up_most_of_it() {
+    let beside = |levels: usize| {
+        let groups = (0..6).map(|row| Some(row % levels)).collect();
+        let blocks = vec![
+            DesignBlock::Intercept(6),
+            DesignBlock::Dense(dense(&matrix(6, 8, 1.0))),
+            DesignBlock::RandomEffect(Arc::new(RandomEffectOperator::new(groups, levels))),
+        ];
+        let blocks = BlockDesignOperator::new(blocks).expect("blocks");
+        DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(blocks)))
+    };
+    assert!(beside(3).has_full_rows());
+    assert!(!beside(6).has_full_rows());
+    let streamed = DenseDesignMatrix::from(Counting::new(matrix(6, 3, 1.0)));
+    assert!(!DesignMatrix::Dense(streamed).has_full_rows());
+}
+
 /// A design is written out in row chunks, and only within the memory of the process.
 #[test]
 fn a_design_is_written_out_within_the_memory() {

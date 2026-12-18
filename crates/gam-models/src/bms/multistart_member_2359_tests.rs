@@ -4,7 +4,7 @@
 use super::expected_information::InformationSlot;
 use super::family::*;
 use super::row_kernel::{
-    BernoulliMarginalSlopeExactNewtonJointHessianWorkspace, BernoulliRigidRowKernel,
+    BernoulliMarginalSlopeExactNewtonJointHessianWorkspace, RigidRows,
 };
 use super::*;
 use crate::custom_family::ExactNewtonJointHessianWorkspace;
@@ -71,16 +71,15 @@ fn member(family: &BernoulliMarginalSlopeFamily) -> BernoulliMarginalSlopeFamily
     )))
 }
 
-/// Two kernels of one member at one β read one set of third and fourth tensors. Without that a fit
-/// is as right, but slower.
+/// The rows of one member, taken twice at one β, read one set of third and fourth tensors.
+/// Without that a fit is as right, but slower.
 #[test]
 fn a_members_rigid_tensors_are_built_once_at_a_point_2359() {
     let (family, states) = rigid_fixture();
     let family = member(&family);
-    let [first, second] =
-        [(); 2].map(|()| BernoulliRigidRowKernel::new(family.clone(), states.clone()));
-    assert!(std::ptr::eq(first.third_rows(), second.third_rows()), "third tensors");
-    assert!(std::ptr::eq(first.fourth_rows(), second.fourth_rows()), "fourth tensors");
+    let [first, second] = [(); 2].map(|()| RigidRows::new(&family, &states));
+    assert!(Arc::ptr_eq(&first.third_table(), &second.third_table()), "third tensors");
+    assert!(Arc::ptr_eq(&first.fourth_table(), &second.fourth_table()), "fourth tensors");
 }
 
 /// A link deviation with its lowest knot at `lowest`.

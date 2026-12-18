@@ -2,6 +2,7 @@
 
 use super::*;
 pub(crate) use crate::test_support::{gauss_hermite_probabilists, skewed_grid};
+use gam_math::jet_scalar::JetScalar;
 
 /// A rigid family of one score on `n` rows of weight one that all see their event, with a score and
 /// an index of zero, whose rate is one. No block has a column, and the fit armed its Jeffreys prior.
@@ -107,4 +108,32 @@ impl SurvivalMarginalSlopeFamily {
         let flex = self.flex_rows_at(states)?.ok_or("a fit without a deviation")?;
         flex.at(row, [q.q0, q.q1, q.qd1], states[2].eta[row])
     }
+}
+
+/// The rigid row's loss over any [`JetScalar`], from the frame's feature map and the one row program
+/// (#932). Over `Tower4` it is what the direct lowerings and [`rigid_row_derivative`] are compared
+/// with.
+pub(crate) fn rigid_row_nll<const P: usize, G: SlopeRowGeometry<P>, S: JetScalar<P>>(
+    vars: &[S; P],
+    inputs: &RigidRowInputs,
+) -> Result<S, String> {
+    let features = G::feature_frame(vars, inputs);
+    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) =
+        rigid_feature_frame_program::<P, S>(
+            &features,
+            inputs.wi,
+            inputs.wi_entry,
+            inputs.di,
+            inputs.probit_scale,
+            follow_up_varying_flag::<P, G>(),
+        );
+
+    validate_rigid_row_admission::<P, G>(
+        vars[PRIMARY_QD1].value(),
+        inputs,
+        neg_eta0,
+        neg_eta1,
+        adjusted_derivative,
+    )?;
+    Ok(nll)
 }
