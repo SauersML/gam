@@ -992,11 +992,8 @@ impl CustomFamily for CauseSpecificRoystonParmarFamily {
         // tolerance) and landing ON the blocking face so the row can enter the
         // working face — see `time_block_linear_constraint_system`. The system is the one
         // built and charged at construction, borrowed on every trial step.
-        crate::marginal_slope_shared::feasible_step_fraction(
-            &self.constraint_systems[block_idx],
-            &state.beta,
-            delta,
-        )
+        self.constraint_systems[block_idx]
+            .feasible_step_fraction(&state.beta, delta)
             .map(Some)
             .map_err(|error| {
                 SurvivalError::InvalidInput {

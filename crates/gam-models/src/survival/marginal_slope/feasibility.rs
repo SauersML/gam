@@ -26,7 +26,8 @@ impl SurvivalMarginalSlopeFamily {
         let Some(constraints) = self.effective_time_linear_constraints()? else {
             return Ok(None);
         };
-        crate::marginal_slope_shared::feasible_step_fraction(&constraints, beta, delta)
+        constraints
+            .feasible_step_fraction(beta, delta)
             .map(Some)
             .map_err(map_time_barrier_step_error)
     }

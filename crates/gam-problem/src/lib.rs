@@ -71,8 +71,6 @@ pub use block_spec::{
 };
 pub use constraint_set::{
     ConstraintSet,
-    ContractFeasibleStep,
-    ContractFeasibleStepError,
     KhatriRaoConeConstraints,
     PRIMAL_FEASIBILITY_TOL,
     PlacedConstraintBlock,
@@ -129,7 +127,7 @@ pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
 };
-pub use linear_constraints::LinearInequalityConstraints;
+pub use linear_constraints::{ContractFeasibleStepError, LinearInequalityConstraints};
 pub use log_strength::{
     log_gradient_resolution,
     precision_box,
