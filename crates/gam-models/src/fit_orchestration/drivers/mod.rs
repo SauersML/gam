@@ -82,6 +82,8 @@ pub struct FittedTermCollectionWithSpec {
 }
 
 include!("design_construction.rs");
+// Coefficients held between two bounds: the family they are fitted with and the fit itself.
+include!("bounded.rs");
 include!("spatial_optimization.rs");
 // #2458: the κ-profile derivative jet, kept out of the 9k-line driver file.
 include!("constant_curvature_kappa_jet.rs");
