@@ -21,7 +21,7 @@ use crate::fit_orchestration::FitConfig;
 use crate::multinomial_reml::MultinomialFamily;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_problem::{DeclaredHessianForm, Derivative, EvalMode, HessianValue, JointPenaltyBundle};
+use gam_problem::{Derivative, EvalMode, JointPenaltyBundle};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -152,7 +152,7 @@ fn formula_fits_declare_their_exact_outer_hessian_at_27_coordinates() {
             let family = parts.family.clone().with_joint_jeffreys_term(armed);
             assert_eq!(
                 custom_family_outer_derivatives(&family, &parts.blocks, &parts.options),
-                (Derivative::Analytic, DeclaredHessianForm::Either),
+                (Derivative::Analytic, Derivative::Analytic),
                 "Jeffreys armed={armed}: the fit must declare an analytic gradient and an exact \
                  outer Hessian"
             );
@@ -166,8 +166,8 @@ fn gap_over_bar(analytic: f64, difference: f64, tolerance: f64) -> f64 {
     (analytic - difference).abs() / (tolerance * (1.0 + analytic.abs().max(difference.abs())))
 }
 
-fn dense(hessian: &HessianValue) -> &Array2<f64> {
-    let HessianValue::Dense(hessian) = hessian else {
+fn dense(hessian: &Option<Array2<f64>>) -> &Array2<f64> {
+    let Some(hessian) = hessian else {
         panic!("the criterion must supply dense exact outer curvature");
     };
     hessian

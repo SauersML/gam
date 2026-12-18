@@ -33,7 +33,7 @@ pub struct RemlLamlResult {
     /// Gradient ∂V/∂ρ (present if mode ≥ ValueAndGradient).
     pub gradient: Option<Array1<f64>>,
     /// Outer Hessian ∂²V/∂ρ² (present if mode = ValueGradientHessian).
-    pub hessian: gam_problem::HessianValue,
+    pub hessian: Option<Array2<f64>>,
     /// Extended-coordinate mode responses, one `K · g_j` vector per column,
     /// when extended derivative coordinates required them.
     pub ext_mode_response_cols: Option<Array2<f64>>,
@@ -45,9 +45,8 @@ pub struct RemlLamlResult {
     pub inner_mode_fold: Option<InnerModeFold>,
     /// WHY this evaluation carries no outer Hessian.
     ///
-    /// `Some` exactly when `hessian` is `HessianValue::Unavailable`, and set
-    /// beside it so the two cannot drift. `HessianValue` is `opt`'s enum and
-    /// has no room for a reason.
+    /// `Some` exactly when `hessian` is `None`, and set beside it so the two
+    /// cannot drift.
     pub hessian_absence: Option<OuterHessianAbsence>,
 }
 

@@ -14,7 +14,7 @@ fn cached_beta_binds_only_to_its_bitwise_matching_generated_seed() {
         fn capability(&self) -> OuterCapability {
             OuterCapability {
                 gradient: Derivative::Analytic,
-                hessian: DeclaredHessianForm::Unavailable,
+                hessian: Derivative::Unavailable,
                 n_params: 2,
                 psi_dim: 0,
                 fixed_point_available: false,
@@ -31,7 +31,7 @@ fn cached_beta_binds_only_to_its_bitwise_matching_generated_seed() {
             Ok(OuterEval {
                 cost: theta.dot(theta),
                 gradient: 2.0 * theta,
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         }
@@ -101,7 +101,7 @@ fn a_warm_start_installs_its_mode_before_the_first_evaluation() {
             // Unavailable here would test a degenerate plan.
             OuterCapability {
                 gradient: Derivative::Analytic,
-                hessian: DeclaredHessianForm::Dense,
+                hessian: Derivative::Analytic,
                 n_params: 2,
                 psi_dim: 0,
                 fixed_point_available: false,
@@ -122,7 +122,7 @@ fn a_warm_start_installs_its_mode_before_the_first_evaluation() {
             Ok(OuterEval {
                 cost: theta.dot(theta),
                 gradient: 2.0 * theta,
-                hessian: HessianValue::Dense(2.0 * Array2::<f64>::eye(theta.len())),
+                hessian: Some(2.0 * Array2::<f64>::eye(theta.len())),
                 inner_beta_hint: None,
             })
         }
@@ -153,7 +153,7 @@ fn a_warm_start_installs_its_mode_before_the_first_evaluation() {
 
     let problem = OuterProblem::new(2)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Unavailable)
+        .with_hessian(Derivative::Unavailable)
         .with_max_iter(1)
         .with_warm_start(&parent);
     match problem.run(&mut obj, "seed-inner-state-call") {

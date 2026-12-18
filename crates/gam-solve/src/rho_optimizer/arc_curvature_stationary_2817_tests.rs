@@ -23,7 +23,6 @@
 
 use super::*;
 use ndarray::array;
-use opt::OperatorObjective;
 
 /// The criterion value the flat fixtures sit at. A REML score of `O(1e3)` is
 /// the ordinary scale of the fits this defect was measured on. The resolution
@@ -146,7 +145,7 @@ fn drive_arc_oracle_publishing_2817(
     let calls = Arc::new(AtomicUsize::new(0));
     let problem = OuterProblem::new(point.len())
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let scripted_hessian = hessian;
     let mut obj = problem.build_objective_with_eval_order(
         (),
@@ -177,9 +176,9 @@ fn drive_arc_oracle_publishing_2817(
                 gradient,
                 hessian: match order {
                     OuterEvalOrder::ValueGradientHessian => {
-                        HessianValue::Dense(scripted_hessian.clone())
+                        Some(scripted_hessian.clone())
                     }
-                    _ => HessianValue::Unavailable,
+                    _ => None,
                 },
                 inner_beta_hint: None,
             })
@@ -1206,105 +1205,6 @@ fn a_stall_whose_residual_contracted_between_windows_keeps_moving_2817() {
     );
 }
 
-/// Drive `samples.len()` evaluations of the matrix-free route's operator oracle
-/// at `point`, one per entry, and report each outcome plus whatever the bridge
-/// published to its unprogressing-stop slot. `opt` accepts every scripted trial.
-/// Evaluation stops at the first error.
-fn drive_operator_oracle_2817(
-    point: Array1<f64>,
-    samples: Vec<(f64, Array1<f64>)>,
-) -> (Vec<Result<f64, String>>, Option<CostStallExit>) {
-    let table = Arc::new(samples.clone());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let problem = OuterProblem::new(point.len())
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
-    let flat = samples[0].0;
-    let mut obj = problem.build_objective_with_eval_order(
-        (),
-        move |_: &mut (), _: &Array1<f64>| Ok(flat),
-        |_: &mut (), _: &Array1<f64>| {
-            Err(EstimationError::InvalidInput(
-                "legacy eager eval should not run".to_string(),
-            ))
-        },
-        move |_: &mut (), theta: &Array1<f64>, _: OuterEvalOrder| {
-            let idx = calls.fetch_add(1, Ordering::Relaxed);
-            let (cost, gradient) = table[idx.min(table.len() - 1)].clone();
-            Ok(OuterEval {
-                cost,
-                gradient,
-                hessian: HessianValue::Dense(Array2::eye(theta.len())),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
-    );
-    let stop: Arc<Mutex<Option<CostStallExit>>> = Arc::new(Mutex::new(None));
-    let guard = CostStallGuard::new(
-        &claim_band_config_2817(CLAIM_BAND_2817),
-        Arc::new(Mutex::new(None)),
-    );
-    let ledger: Arc<AcceptedStepLedger> = Arc::default();
-    let feedback = terminal_fidelity_feedback();
-    feedback.last_converged.store(true, Ordering::Relaxed);
-    let mut bridge = OuterOperatorBridge {
-        obj: &mut obj,
-        layout: OuterThetaLayout::new(point.len(), 0),
-        inner_progress: Some(feedback),
-        eval_count: 0,
-        last_value_grad_rho: None,
-        cost_stall: Some(guard),
-        cost_stall_bounds: Some(wide_box_2817(point.len())),
-        unprogressing_stop: Arc::clone(&stop),
-        accepted_trials: AcceptedTrialGate::new(Arc::clone(&ledger)),
-    };
-    let mut outcomes = Vec::new();
-    for iter in 0..samples.len() {
-        let outcome = OperatorObjective::eval_value_grad_op(&mut bridge, &point)
-            .and_then(|sample| {
-                report_accepted_trial_3017(&ledger, iter);
-                bridge.settle_pending_trial().map_or(Ok(sample.value), Err)
-            });
-        match outcome {
-            Ok(value) => outcomes.push(Ok(value)),
-            Err(err) => {
-                outcomes.push(Err(err.into_message()));
-                break;
-            }
-        }
-    }
-    let published = stop.lock().expect("stop cell").take();
-    (outcomes, published)
-}
-
-/// The matrix-free route stops the same way (#2817). opt's matrix-free trust
-/// region has no stall stop of its own, so this flat stall, whose residual is
-/// above the guard's first-order band and whose Newton decrement is 5000× the
-/// criterion's resolution, used to end only when the iteration count ran out.
-#[test]
-fn an_operator_route_stall_that_buys_nothing_stops_at_its_second_window_2817() {
-    let (outcomes, published) = drive_operator_oracle_2817(
-        array![0.5],
-        flatlined_2817(array![1.0], SECOND_STALL_2817 + 1),
-    );
-    assert_stops_at_the_second_stall_2817(&outcomes, published);
-}
-
-/// NEGATIVE CONTROL on the matrix-free route: resolved descent between the two
-/// stalls licenses the second one.
-#[test]
-fn an_operator_route_stall_that_bought_resolved_descent_keeps_moving_2817() {
-    let (outcomes, published) =
-        drive_operator_oracle_2817(array![0.5], stall_descend_stall_2817());
-    assert!(
-        outcomes.iter().all(|outcome| outcome.is_ok()),
-        "a unit of descent, 10000 resolutions, must license the next stall: {outcomes:?}"
-    );
-    assert!(published.is_none(), "a licensed run publishes no stop");
-}
-
 /// A stall at a certified strict saddle is granted its escape, and a proven
 /// replay of that escape stops the run non-converged (#2817, #2668 row 30).
 ///
@@ -1442,7 +1342,7 @@ fn drive_arc_crawl_3018(
     let calls = Arc::new(AtomicUsize::new(0));
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either);
+        .with_hessian(Derivative::Analytic);
     let flat = schedule[0].0;
     let mut obj = problem.build_objective_with_eval_order(
         (),
@@ -1462,8 +1362,8 @@ fn drive_arc_crawl_3018(
                 cost,
                 gradient,
                 hessian: match order {
-                    OuterEvalOrder::ValueGradientHessian => HessianValue::Dense(array![[1.0]]),
-                    _ => HessianValue::Unavailable,
+                    OuterEvalOrder::ValueGradientHessian => Some(array![[1.0]]),
+                    _ => None,
                 },
                 inner_beta_hint: None,
             })
@@ -1734,7 +1634,7 @@ fn an_exhausted_arc_budget_refuses_instead_of_retrying_2817() {
     const SCALE: f64 = 1.0e6;
     let problem = OuterProblem::new(1)
         .with_gradient(Derivative::Analytic)
-        .with_hessian(DeclaredHessianForm::Either)
+        .with_hessian(Derivative::Analytic)
         .with_initial_rho(array![5.0])
         .with_max_iter(1)
         .with_fallback_policy(FallbackPolicy::Disabled);
@@ -1746,7 +1646,7 @@ fn an_exhausted_arc_budget_refuses_instead_of_retrying_2817() {
         Ok(OuterEval {
             cost: SCALE * d.powi(4),
             gradient: array![SCALE * 4.0 * d.powi(3)],
-            hessian: HessianValue::Dense(array![[SCALE * 12.0 * d.powi(2)]]),
+            hessian: Some(array![[SCALE * 12.0 * d.powi(2)]]),
             inner_beta_hint: None,
         })
     };

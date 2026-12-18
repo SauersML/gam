@@ -1,31 +1,5 @@
 use super::*;
 
-/// Wrapper to send a raw pointer across thread boundaries for parallel buffer fills.
-/// SAFETY: every `SendPtr` value must be built from live, properly aligned `f64`
-/// storage whose mutable borrow is held until all worker threads finish; callers
-/// may only dereference offsets that are in-bounds and disjoint across workers.
-#[derive(Clone, Copy)]
-pub(crate) struct SendPtr(pub(crate) *mut f64);
-
-// SAFETY: SendPtr only grants raw-pointer transport. Actual dereferences occur
-// at call sites after row-chunk partitioning proves each thread writes a
-// distinct in-bounds element of the backing Array/Vec allocation.
-unsafe impl Send for SendPtr {}
-
-// SAFETY: shared references to SendPtr are sound because the pointee is never
-// accessed through the wrapper without the call-site disjoint-offset proof.
-unsafe impl Sync for SendPtr {}
-
-impl SendPtr {
-    #[inline(always)]
-    pub(crate) fn add(self, offset: usize) -> *mut f64 {
-        // SAFETY: callers pass offsets within the backing allocation and only
-        // dereference the returned pointer after proving the target element is
-        // uniquely owned by that worker's chunk for the whole parallel region.
-        unsafe { self.0.add(offset) }
-    }
-}
-
 /// Re-export of the neutral basis-error contract. #1521: `BasisError` lives
 /// in `gam-problem` so `EstimationError` can wrap it (`#[from]`) without a
 /// back-edge; gam-terms re-exports it to preserve `gam_terms::basis::BasisError`.

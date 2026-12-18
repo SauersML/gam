@@ -83,7 +83,7 @@ fn proven_face_certifies_a_shallow_rail_without_a_value_probe() {
                 Ok(OuterEval {
                     cost: 2.0 * (-rho[0]).exp(),
                     gradient: array![-2.0 * (-rho[0]).exp()],
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             },
@@ -162,7 +162,7 @@ fn zero_smoothing_objective(
             Ok(OuterEval {
                 cost: slope * rho[0].exp(),
                 gradient: array![slope * rho[0].exp()],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },
@@ -340,7 +340,7 @@ fn upper_tail_objective(
             Ok(OuterEval {
                 cost: value(r),
                 gradient: array![g],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: Some(array![a * (-r).exp()]),
             })
         },
@@ -470,7 +470,7 @@ fn tail_probe_resolves_narrow_regular_band_before_finite_box_2358() {
             Ok(OuterEval {
                 cost: c * tau + 0.5 * d * tau * tau,
                 gradient: array![g],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: Some(array![a * tau]),
             })
         },
@@ -636,7 +636,7 @@ fn tail_probe_ladder_never_leaves_the_coordinate_box_2388() {
             Ok(OuterEval {
                 cost: (c * (-r).exp()).abs(),
                 gradient: array![grad],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: Some(array![(-r).exp()]),
             })
         },
@@ -765,7 +765,7 @@ fn upper_tail_with_interior(c: f64, a: f64) -> impl OuterObjective {
             Ok(OuterEval {
                 cost: (c * (-r).exp()).abs(),
                 gradient: array![-c * (-r).exp(), 0.0],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: Some(array![a * (-r).exp(), 0.0]),
             })
         },

@@ -79,8 +79,6 @@ impl<'a> RemlState<'a> {
         let result = self.evaluate_unified(rho, bundle, mode)?;
         result
             .hessian
-            .materialize_dense()
-            .map_err(|error| EstimationError::RemlOptimizationFailed(error.to_string()))?
             .ok_or_else(|| {
                 EstimationError::RemlOptimizationFailed(format!(
                     "the evaluation returned no outer rho-Hessian: {:?}",

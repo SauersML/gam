@@ -6,7 +6,7 @@ use super::*;
 impl SurvivalMarginalSlopeFamily {
     pub(crate) fn rigid_baseline_geometry(
         &self,
-    ) -> Result<&crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry, String> {
+    ) -> Result<&crate::survival::construction::SurvivalBaselineOffsetGeometry, String> {
         self.family_hyper.baseline_geometry.as_deref().ok_or_else(|| {
             "survival marginal-slope baseline family derivative requested without frozen baseline geometry"
                 .to_string()
@@ -17,7 +17,7 @@ impl SurvivalMarginalSlopeFamily {
     /// It cannot move the slope, so every slope primary of the frame is exactly
     /// zero here whichever frame is in play.
     pub(crate) fn rigid_baseline_primary_first<const P: usize>(
-        geometry: &crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry,
+        geometry: &crate::survival::construction::SurvivalBaselineOffsetGeometry,
         row: usize,
         axis: usize,
     ) -> Result<[f64; P], String> {
@@ -35,7 +35,7 @@ impl SurvivalMarginalSlopeFamily {
     }
 
     pub(crate) fn rigid_baseline_primary_second<const P: usize>(
-        geometry: &crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry,
+        geometry: &crate::survival::construction::SurvivalBaselineOffsetGeometry,
         row: usize,
         axis: usize,
         other_axis: usize,
@@ -57,7 +57,7 @@ impl SurvivalMarginalSlopeFamily {
     /// The primary motions of a pair of baseline-chart coordinates: the first
     /// motion of each and their second motion.
     pub(crate) fn rigid_baseline_pair_shifts<const P: usize>(
-        geometry: &crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry,
+        geometry: &crate::survival::construction::SurvivalBaselineOffsetGeometry,
         row: usize,
         axis: usize,
         other_axis: usize,

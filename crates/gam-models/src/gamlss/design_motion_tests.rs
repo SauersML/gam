@@ -629,8 +629,6 @@ fn the_outer_derivatives_match_differences_3201() {
         assert_eq!(room < 1e-6, on_the_bound, "least room {room:.3e} at {theta}");
         let hessian = point
             .outer_hessian
-            .materialize_dense()
-            .expect("outer Hessian")
             .expect("the criterion has an exact Hessian");
         let along = |k: usize, h: f64, mode: EvalMode| {
             let mut moved = theta.clone();

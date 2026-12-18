@@ -26,7 +26,7 @@
 
 use super::*;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
-use crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry;
+use crate::survival::construction::SurvivalBaselineOffsetGeometry;
 use super::timepoint_exact::flex_row::trace::{LANES, Pairs, TraceFrame, TracedMarginal};
 
 /// z-block positions of the entry index, the exit index and the raw derivative index; the
@@ -872,7 +872,7 @@ impl<T: RowSum> RowSum for Vec<T> {
 enum Mover<'a> {
     Coefficients(&'a Array1<f64>),
     Design(usize, PsiDesignMap),
-    BaselineChart(&'a SurvivalMarginalSlopeOffsetGeometry, usize),
+    BaselineChart(&'a SurvivalBaselineOffsetGeometry, usize),
 }
 
 /// The axes of one derivative, and the second design motion where two design hyperparameters move

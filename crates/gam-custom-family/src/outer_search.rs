@@ -262,7 +262,6 @@ impl OuterCriterion<'_> {
         mode: EvalMode,
         dimension: usize,
     ) -> Option<CustomFamilyError> {
-        use gam_problem::HessianValue;
         if !eval.inner_converged {
             return Some(inner_solve_not_converged_error(
                 &eval.inner,
@@ -278,10 +277,10 @@ impl OuterCriterion<'_> {
             "the outer gradient is non-finite"
         } else {
             match &eval.outer_hessian {
-                HessianValue::Unavailable if requested => {
+                None if requested => {
                     "the outer Hessian was requested and is unavailable"
                 }
-                HessianValue::Dense(hessian) if hessian.iter().any(|value| !value.is_finite()) => {
+                Some(hessian) if hessian.iter().any(|value| !value.is_finite()) => {
                     "the outer Hessian is non-finite"
                 }
                 _ => return None,
@@ -420,7 +419,7 @@ impl PublishedAt {
         }
         let mut evaluation = self.evaluation.clone();
         if mode != EvalMode::ValueGradientHessian {
-            evaluation.outer_hessian = gam_problem::HessianValue::Unavailable;
+            evaluation.outer_hessian = None;
         }
         Some(evaluation)
     }

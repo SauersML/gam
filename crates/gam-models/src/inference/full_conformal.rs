@@ -724,38 +724,6 @@ fn response_solve_growth(n: usize, p: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(2 * p * p * p + 8 * p * p + 8 * p + 4 * n * p + 8 * n)
 }
 
-/// `L⁻¹·B` for a lower-triangular `L`, by forward substitution.
-fn solve_lower_triangular(lower: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
-    let p = lower.nrows();
-    let mut out = b.clone();
-    for col in 0..out.ncols() {
-        for i in 0..p {
-            let mut acc = out[[i, col]];
-            for k in 0..i {
-                acc -= lower[[i, k]] * out[[k, col]];
-            }
-            out[[i, col]] = acc / lower[[i, i]];
-        }
-    }
-    out
-}
-
-/// `L⁻ᵀ·B` for a lower-triangular `L`, by back substitution.
-fn solve_lower_triangular_transposed(lower: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
-    let p = lower.nrows();
-    let mut out = b.clone();
-    for col in 0..out.ncols() {
-        for i in (0..p).rev() {
-            let mut acc = out[[i, col]];
-            for k in (i + 1)..p {
-                acc -= lower[[k, i]] * out[[k, col]];
-            }
-            out[[i, col]] = acc / lower[[i, i]];
-        }
-    }
-    out
-}
-
 /// Persisted frozen penalty for the Gaussian-identity full-conformal set
 /// (#942 Layers 1 and 3).
 ///

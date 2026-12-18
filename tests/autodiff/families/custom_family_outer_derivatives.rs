@@ -202,8 +202,7 @@ fn coupled_blocks_hessian_matches_autodiff() {
     for rho in [-0.9, -0.15, 0.75] {
         let mode = EvalMode::ValueGradientHessian;
         let result = evaluate(&COUPLED, &CoupledQuartic::blocks(), &[rho], None, 1e-6, mode);
-        let hessian = result.outer_hessian.materialize_dense().expect("dense outer Hessian");
-        let actual = hessian.expect("analytic outer Hessian")[[0, 0]];
+        let actual = result.outer_hessian.expect("analytic outer Hessian")[[0, 0]];
         let (_, _, exact) = second_derivative(|rho| COUPLED.criterion(rho), rho);
         assert!(
             (actual - exact).abs() <= 1e-7,

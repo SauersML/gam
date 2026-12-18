@@ -513,7 +513,7 @@ impl SeedReleaseHandle {
 
 /// A derivative-bearing evaluation the release test reads: its point, value,
 /// gradient and Hessian.
-type LocalModel = (Array1<f64>, f64, Array1<f64>, HessianValue);
+type LocalModel = (Array1<f64>, f64, Array1<f64>, Option<Array2<f64>>);
 
 /// A multistart seed's objective behind its release guard ([`SeedQuorum`]).
 ///
@@ -620,7 +620,7 @@ fn local_model_floor(
     (lower, upper): &(Array1<f64>, Array1<f64>),
 ) -> f64 {
     use gam_linalg::faer_ndarray::FaerEigh;
-    let Ok(Some(hessian)) = hessian.materialize_dense() else {
+    let Some(hessian) = hessian else {
         return f64::NEG_INFINITY;
     };
     let dim = gradient.len();

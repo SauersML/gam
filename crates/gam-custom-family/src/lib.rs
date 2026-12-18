@@ -155,7 +155,10 @@ pub(crate) use blockwise_solve::*;
 pub(crate) use covariance::*;
 // Public beside the crate's own glob above: what the relocated families call, and the corrected
 // law a fit's parts carry.
-pub use covariance::{SmoothingCorrected, projected_linear_constraint_stationarity_vector};
+pub use covariance::{
+    LikelihoodQuadratic, OuterOptimum, SmoothingCorrected,
+    projected_linear_constraint_stationarity_vector, smoothing_corrected,
+};
 pub use fit::*;
 pub use fit_result::*;
 pub(crate) use inner_blockwise_fit::*;

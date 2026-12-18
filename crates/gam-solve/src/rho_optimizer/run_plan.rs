@@ -428,21 +428,7 @@ impl crate::estimate::outer_eval_capture::OuterSeedProbe for RunnerSeedProbe<'_>
             crate::estimate::outer_eval_capture::OuterSeedOrder::ValueGradientHessian => self
                 .obj
                 .eval_with_order(theta, OuterEvalOrder::ValueGradientHessian)
-                .and_then(|eval| {
-                    let hessian = match eval.hessian {
-                        HessianValue::Dense(hessian) => Some(hessian),
-                        HessianValue::Operator(op) => {
-                            Some(op.materialize_dense().map_err(|message| {
-                                EstimationError::RemlOptimizationFailed(format!(
-                                    "outer-seed probe Hessian operator materialization failed: \
-                                     {message}"
-                                ))
-                            })?)
-                        }
-                        HessianValue::Unavailable => None,
-                    };
-                    Ok((eval.cost, Some(eval.gradient), hessian))
-                }),
+                .map(|eval| (eval.cost, Some(eval.gradient), eval.hessian)),
         };
         let published = crate::estimate::outer_eval_capture::end_outer_seed_capture();
         let (cost, gradient, hessian) = evaluated?;
@@ -612,7 +598,7 @@ pub(crate) fn run_outer_with_plan(
                     }
                 };
                 let seed_eval = finite_outer_eval_or_error("outer eval failed", layout, seed_eval);
-                let mut seed_eval = match seed_eval {
+                let seed_eval = match seed_eval {
                     Ok(seed_eval) => seed_eval,
                     Err(err) if err.is_recoverable() => {
                         log::debug!(
@@ -632,621 +618,346 @@ pub(crate) fn run_outer_with_plan(
                         ));
                     }
                 };
-                if let Err(err) = validate_second_order_seed_hessian(context, layout, &seed_eval) {
-                    if err.is_recoverable() {
-                        log::debug!(
-                            "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                        );
-                        seed_rejections.push(SeedRejection::from_objective_error(
-                            seed_idx,
-                            "validation",
-                            &err,
-                        ));
-                        break 'seed_attempt;
-                    }
-                    return Err(EstimationError::fatal_objective_evaluation(
-                        "outer ARC second-order seed validation",
-                        err,
-                    ));
-                }
                 started_seeds += 1;
 
-                let cheap_materializable_operator = matches!(
-                    seed_eval.hessian,
-                    HessianValue::Operator(ref op) if operator_hessian_densifies(op.as_ref())
-                );
-                if cheap_materializable_operator {
-                    // The operator already holds its dense Hessian and it fits the
-                    // materialization cap; convert the seed Hessian to dense in-place.
-                    // Subsequent bridge evaluations apply the same predicate.
-                    if let HessianValue::Operator(op) = &seed_eval.hessian {
-                        match op.materialize_dense() {
-                            Ok(dense) => {
-                                seed_eval.hessian = HessianValue::Dense(dense);
-                            }
-                            Err(message) => {
-                                let err = EstimationError::RemlOptimizationFailed(format!(
-                                    "outer Hessian operator materialization failed: {message}"
-                                ));
-                                log::debug!(
-                                    "[OUTER] {context}: rejecting seed {seed_idx} before solver start: {err}"
-                                );
-                                // No producer verdict: a Hessian operator that
-                                // cannot be densified is a statement about the
-                                // operator, not about this seed's rho.
-                                seed_rejections.push(SeedRejection::from_estimation_error(
-                                    seed_idx,
-                                    "validation",
-                                    &err,
-                                ));
-                                break 'seed_attempt;
-                            }
-                        }
-                    }
-                }
-                if matches!(seed_eval.hessian, HessianValue::Operator(_)) {
-                    log::trace!(
-                        "[OUTER] {context}: analytic Hessian provided as Hv operator; \
-                        routing to opt::MatrixFreeTrustRegion (Steihaug-Toint CG)"
-                    );
-                    let (lo, hi) = &bounds_template;
-                    let bounds_obj = outer_bounds(lo, hi)?;
-                    // Scale-aware tolerance via opt 0.5.0:
-                    // `relative_to_cost(τ)` = `τ * (1 + |f|)` resolved
-                    // at run time from the seed cost and initial grad
-                    // norm. Replaces the previous gam-side
-                    // precomputed `outer_scaled_tolerance` hack.
-                    let grad_tol = outer_gradient_tolerance(config);
-                    let max_iter = outer_max_iterations(config.max_iter)?;
+                let hessian_source = the_plan.hessian_source;
+                let (lo, hi) = &bounds_template;
+                let bounds = outer_bounds(lo, hi)?;
+                let grad_tol = outer_gradient_tolerance(config);
+                let max_iter = outer_max_iterations(config.max_iter)?;
 
-                    // Translate the seed_eval into an opt::OperatorSample
-                    // so the matrix-free TR solver can serve its first
-                    // call from cache without redoing the full outer
-                    // eval. The Hessian translation goes through the
-                    // gam->opt operator adapter when the seed Hessian is
-                    // an Hv operator; Analytic seeds become Dense.
-                    let initial_op_sample = OperatorSample {
-                        value: seed_eval.cost,
-                        gradient: seed_eval.gradient.clone(),
-                        hessian: seed_eval.hessian.clone(),
-                    };
+                // Cost-stall convergence guard for the ARC outer loop
+                // (#1089/#1237). Identical wiring to the BFGS branch below:
+                // a near-separable multinomial REML criterion decreases
+                // monotonically as λ→0, so several log-λ directions slam to
+                // the lower bound and bounce and ARC otherwise cycles to its
+                // `max_iter` cap (the #1082 multinomial timeout) without
+                // certifying a stationary point. The guard halts ARC at the
+                // best iterate; the bound-PROJECTED gradient norm decides the
+                // converged verdict (a bound-pinned separating direction is
+                // KKT-stationary even though its raw ∂V/∂ρ never vanishes).
+                let cost_stall_exit: Arc<Mutex<Option<CostStallExit>>> =
+                    Arc::new(Mutex::new(None));
+                let criterion_resolution = super::run::outer_criterion_resolution(config);
 
-                    // opt's matrix-free trust region has no stall stop of its
-                    // own, so a boundary-limited crawl buying sub-resolution
-                    // descent ended only when its iteration count ran out. The
-                    // same progress certificate the dense route uses ends it
-                    // instead (#2817), on the same stall rule (#3018).
-                    let mut cost_stall_guard =
-                        CostStallGuard::new(config, Arc::new(Mutex::new(None)));
-                    let seed_resolution =
-                        cost_stall_guard.value_resolution(seed_eval.cost, &seed_evidence);
-                    cost_stall_guard.observe_seed(
-                        &seed,
-                        seed_eval.cost,
-                        seed_resolution,
-                        rail_projected_gradient_norm(
-                            &seed,
-                            &seed_eval.gradient,
-                            Some(&(lo.clone(), hi.clone())),
-                        ),
-                    );
-                    let unprogressing_stop: Arc<Mutex<Option<CostStallExit>>> =
-                        Arc::new(Mutex::new(None));
-                    // The observer reports each ratio-test decision here, and the
-                    // bridge folds only the accepted trials into the guard (#3017).
-                    let accepted_steps: Arc<AcceptedStepLedger> = Arc::default();
-                    let bridge_obj = OuterOperatorBridge {
-                        obj,
-                        layout,
-                        inner_progress: config.inner_progress.clone(),
-                        eval_count: 0,
-                        last_value_grad_rho: None,
-                        cost_stall: Some(cost_stall_guard),
-                        cost_stall_bounds: Some((lo.clone(), hi.clone())),
-                        unprogressing_stop: Arc::clone(&unprogressing_stop),
-                        accepted_trials: AcceptedTrialGate::new(Arc::clone(&accepted_steps)),
-                    };
-
-                    let mut solver = MatrixFreeTrustRegion::new(seed.clone(), bridge_obj)
-                        .with_bounds(bounds_obj)
-                        .with_gradient_tolerance(grad_tol)
-                        .with_max_iterations(max_iter)
-                        .with_initial_sample(seed.clone(), initial_op_sample)
-                        // The search stops on the test that judges it (#2817). The certificate
-                        // accepts a point whose Newton decrement `½gᵀH⁻¹g` is below the criterion's
-                        // statistical resolution `τ_stat = 1/(2n)`. An absolute bound on the
-                        // projected gradient is far stricter on a flat REML valley, and no search
-                        // could stop itself there.
-                        //
-                        // On an interior step the predicted decrease of opt's Steihaug–Toint
-                        // subsolve is `½gᵀH⁻¹g`. opt takes one number for the run, so it gets the
-                        // criterion's resolution at the seed's value (`outer_resolution` of its
-                        // band, #3286): `τ_stat` less that band, or the band itself on a route that
-                        // declares no size. The bare `τ_stat` would be 0 there, which opt reads as
-                        // "no decrement stop".
-                        .with_model_decrement_tolerance(super::decrement_bands::outer_resolution(
-                            super::run::outer_criterion_resolution(config),
-                            super::decrement_bands::outer_value_band(
-                                config,
-                                seed_eval.cost,
-                                Some(&seed_evidence),
-                            ),
-                        ));
-                    // Installed unconditionally now that it also carries the
-                    // trajectory census (#2735): a walk that ends on its budget
-                    // has to be able to say whether it crawled or thrashed, and
-                    // the inner-cap channel it used to be gated on is unrelated
-                    // to that question.
-                    let census = Arc::new(OuterStepCensus::default());
-                    solver = solver.with_observer(OuterAcceptObserver {
-                        feedback: config.inner_progress.clone(),
-                        accepted_steps: Arc::clone(&accepted_steps),
-                        census: Some(Arc::clone(&census)),
-                    });
-                    let mf_start = std::time::Instant::now();
-                    let report = solver.run_report();
-                    let mf_elapsed = mf_start.elapsed().as_secs_f64();
-                    let final_radius = report.diagnostics.final_trust_radius;
-                    log::debug!(
-                        "[OUTER summary] matrix-free TR finished status={:?} in {} iters \
-                         elapsed={:.3}s final_value={:.6e} final_trust_radius={} | {}",
-                        report.status,
-                        report.solution.iterations,
-                        mf_elapsed,
-                        report.solution.final_value,
-                        match final_radius {
-                            Some(r) => format!("{:.3e}", r),
-                            None => "n/a".to_string(),
-                        },
-                        census
-                            .describe()
-                            .unwrap_or_else(|| "no step observed".to_string()),
-                    );
-                    // Translate the structured report into an `OuterResult`.
-                    // `operator_stop_reason` wiring (read by the gam-side
-                    // retry orchestrator in `run_outer_with_plan`) maps
-                    // directly from `OptimizationStatus`.
-                    let outcome = match report.status {
-                        OptimizationStatus::Converged
-                        | OptimizationStatus::NumericallyConverged => {
-                            Ok(solution_into_outer_result(report.solution, true, *the_plan))
-                        }
-                        OptimizationStatus::MaxIterations => {
-                            log::debug!(
-                                "[OUTER warning] {context}: matrix-free TR hit max_iter={} at final_value={:.6e} |g|={:.3e} final_trust_radius={}",
-                                config.max_iter,
-                                report.solution.final_value,
-                                report.solution.final_gradient_norm.unwrap_or(f64::NAN),
-                                match final_radius {
-                                    Some(r) => format!("{:.3e}", r),
-                                    None => "n/a".to_string(),
-                                },
-                            );
-                            Ok(solution_into_outer_result(report.solution, false, *the_plan))
-                        }
-                        OptimizationStatus::TrustRegionRejectFloor => {
-                            log::debug!(
-                                "[OUTER warning] {context}: matrix-free TR reached trust-radius reject floor at final_value={:.6e} |g|={:.3e} final_trust_radius={}",
-                                report.solution.final_value,
-                                report.solution.final_gradient_norm.unwrap_or(f64::NAN),
-                                match final_radius {
-                                    Some(r) => format!("{:.3e}", r),
-                                    None => "n/a".to_string(),
-                                },
-                            );
-                            // The guard's own best feasible iterate is not published on
-                            // this route, so the stopped iterate is the checkpoint.
-                            Ok(stopped_run_checkpoint(
-                                context,
-                                "matrix-free TR reject-floor",
-                                report.solution,
-                                None,
-                                *the_plan,
-                            ))
-                        }
-                        // opt 0.5.13 native cost-stall exits: `CostStallConverged`
-                        // means the cost flatlined AND the bound-projected
-                        // gradient at the best iterate cleared the outer
-                        // tolerance — a KKT-stationary success, same verdict as
-                        // `Converged`. `CostStallFloor` is the flat-valley floor
-                        // with residual non-stationarity: halt is correct but
-                        // NOT a success; map it to `CostStallFlatValley` so the
-                        // retry orchestrator (run.rs) skips the wasted replay
-                        // and the shipped-β gradient reconciliation
-                        // (estimate/optimizer.rs) can still upgrade a
-                        // score-relative near-stationary floor.
-                        OptimizationStatus::CostStallConverged => {
-                            Ok(solution_into_outer_result(report.solution, true, *the_plan))
-                        }
-                        OptimizationStatus::CostStallFloor => {
-                            log::debug!(
-                                "[OUTER warning] {context}: matrix-free TR stopped on a cost stall \
-                                 with non-stationary projected gradient at final_value={:.6e} |g|={:.3e}",
-                                report.solution.final_value,
-                                report.solution.final_gradient_norm.unwrap_or(f64::NAN),
-                            );
-                            Ok(solution_into_outer_result(report.solution, false, *the_plan))
-                        }
-                        // `opt` reports an objective failure without its
-                        // message, so the bridge's stop slot is what tells the
-                        // guard's unprogressing stop from a genuine failure.
-                        OptimizationStatus::ObjectiveFailed => {
-                            match unprogressing_stop.lock().ok().and_then(|mut slot| slot.take()) {
-                                Some(exit) => {
-                                    let mut result = outer_result_with_gradient_norm(
-                                        exit.rho,
-                                        exit.value,
-                                        exit.iterations,
-                                        Some(exit.grad_norm),
-                                        false,
-                                        *the_plan,
-                                    );
-                                    result.origin =
-                                        OuterResultOrigin::OperatorUnprogressingStallCheckpoint;
-                                    result.domain_wall_refusals = exit.wall_refusals;
-                                    Ok(result)
-                                }
-                                None => Err(EstimationError::fatal_outer_evaluation(
-                                    "matrix-free trust-region evaluation",
-                                    EstimationError::RemlOptimizationFailed(
-                                        "matrix-free trust-region objective evaluation failed"
-                                            .to_string(),
-                                    ),
-                                )),
-                            }
-                        }
-                        OptimizationStatus::NumericalFailure
-                        | OptimizationStatus::LineSearchFailed => {
-                            Err(EstimationError::RemlOptimizationFailed(format!(
-                                "matrix-free TR solver failed with status={:?}", report.status
-                            )))
-                        }
-                    };
-                    with_refused_trials(outcome, &accepted_steps)
-                } else {
-                    let hessian_source = the_plan.hessian_source;
-                    let (lo, hi) = &bounds_template;
-                    let bounds = outer_bounds(lo, hi)?;
-                    let grad_tol = outer_gradient_tolerance(config);
-                    let max_iter = outer_max_iterations(config.max_iter)?;
-
-                    // Cost-stall convergence guard for the ARC outer loop
-                    // (#1089/#1237). Identical wiring to the BFGS branch below:
-                    // a near-separable multinomial REML criterion decreases
-                    // monotonically as λ→0, so several log-λ directions slam to
-                    // the lower bound and bounce and ARC otherwise cycles to its
-                    // `max_iter` cap (the #1082 multinomial timeout) without
-                    // certifying a stationary point. The guard halts ARC at the
-                    // best iterate; the bound-PROJECTED gradient norm decides the
-                    // converged verdict (a bound-pinned separating direction is
-                    // KKT-stationary even though its raw ∂V/∂ρ never vanishes).
-                    let cost_stall_exit: Arc<Mutex<Option<CostStallExit>>> =
-                        Arc::new(Mutex::new(None));
-                    let criterion_resolution = super::run::outer_criterion_resolution(config);
-
-                    // Build the exact seed Hessian before enrolling the seed in
-                    // the stall guard. The guard must know whether its incumbent
-                    // is a second-order point: repeated infeasible trials cannot
-                    // justify halting at a certified strict saddle.
-                    let seed_hessian = build_bridge_hessian_for_source(
-                        hessian_source,
-                        seed_eval.hessian,
+                // Build the exact seed Hessian before enrolling the seed in
+                // the stall guard. The guard must know whether its incumbent
+                // is a second-order point: repeated infeasible trials cannot
+                // justify halting at a certified strict saddle.
+                let seed_hessian = hessian_for_source(hessian_source, seed_eval.hessian).map_err(|err| {
+                    EstimationError::fatal_objective_evaluation(
+                        "outer ARC seed Hessian preparation",
+                        err,
                     )
-                    .map_err(|err| {
-                        EstimationError::fatal_objective_evaluation(
-                            "outer ARC seed Hessian preparation",
-                            err,
-                        )
-                    })?;
-                    // Same rail-relaxed box the guard's later curvature reads
-                    // use (#2412); the seed must not be judged against a
-                    // different critical cone than the iterates that follow it.
-                    let seed_rail_bounds = rail_relaxed_bounds(&(lo.clone(), hi.clone()));
-                    // Judged at the same criterion curvature resolution the
-                    // bridge's later verdicts use (#1082), at the seed's own
-                    // value (#3286), so the seed is not a strict saddle by a
-                    // standard the iterates never face.
-                    let seed_curvature_resolution = super::run::criterion_curvature_resolution(
-                        super::decrement_bands::outer_resolution(
-                            criterion_resolution,
-                            super::decrement_bands::outer_value_band(
-                                config,
-                                seed_eval.cost,
-                                Some(&seed_evidence),
-                            ),
+                })?;
+                // Same rail-relaxed box the guard's later curvature reads
+                // use (#2412); the seed must not be judged against a
+                // different critical cone than the iterates that follow it.
+                let seed_rail_bounds = rail_relaxed_bounds(&(lo.clone(), hi.clone()));
+                // Judged at the same criterion curvature resolution the
+                // bridge's later verdicts use (#1082), at the seed's own
+                // value (#3286), so the seed is not a strict saddle by a
+                // standard the iterates never face.
+                let seed_curvature_resolution = super::run::criterion_curvature_resolution(
+                    super::decrement_bands::outer_resolution(
+                        criterion_resolution,
+                        super::decrement_bands::outer_value_band(
+                            config,
+                            seed_eval.cost,
+                            Some(&seed_evidence),
                         ),
-                    );
-                    let seed_hessian_psd = seed_hessian.as_ref().and_then(|dense| {
-                        reduced_hessian_psd_at_point(
-                            &seed,
-                            &seed_eval.gradient,
-                            dense,
-                            Some((&seed_rail_bounds.0, &seed_rail_bounds.1)),
-                            seed_curvature_resolution,
-                        )
-                    });
-
-                    let mut cost_stall_guard =
-                        CostStallGuard::new(config, cost_stall_exit.clone());
-                    let seed_resolution =
-                        cost_stall_guard.value_resolution(seed_eval.cost, &seed_evidence);
-                    cost_stall_guard.observe_second_order_seed(
+                    ),
+                );
+                let seed_hessian_psd = seed_hessian.as_ref().and_then(|dense| {
+                    reduced_hessian_psd_at_point(
                         &seed,
-                        seed_eval.cost,
-                        seed_resolution,
-                        // Same rail-relaxed box the guard's later observations
-                        // and the terminal certificate use (#2412); a seed that
-                        // starts on a rail must not be scored against a
-                        // different box than the iterates that follow it.
-                        rail_projected_gradient_norm(
-                            &seed,
-                            &seed_eval.gradient,
-                            Some(&(lo.clone(), hi.clone())),
-                        ),
-                        seed_hessian_psd,
-                    );
+                        &seed_eval.gradient,
+                        dense,
+                        Some((&seed_rail_bounds.0, &seed_rail_bounds.1)),
+                        seed_curvature_resolution,
+                    )
+                });
 
-                    let last_objective_error: Arc<Mutex<Option<ObjectiveEvalError>>> =
-                        Arc::new(Mutex::new(None));
-                    // See the matrix-free route: only accepted trials reach the
-                    // guard (#3017).
-                    let accepted_steps: Arc<AcceptedStepLedger> = Arc::default();
-                    let objective = RetainingObjective::new(
-                        OuterSecondOrderBridge {
-                        obj,
-                        layout,
-                        hessian_source,
-                        eval_count: 0,
-                        inner_progress: config.inner_progress.clone(),
-                        last_value_grad_rho: None,
-                        cost_stall: Some(cost_stall_guard),
-                        cost_stall_bounds: Some((lo.clone(), hi.clone())),
-                        // The dense route's half of the rule above
-                        // (`with_model_decrement_tolerance`): the bridge stops at the resolution
-                        // the certificate accepts a Newton decrement at (#2817).
-                        curvature_stationary_resolution: Some(criterion_resolution),
-                        accepted_trials: AcceptedTrialGate::new(Arc::clone(&accepted_steps)),
-                        // #2954 — and on the rung it judges on. Where the route
-                        // declares its size the certificate decides on the
-                        // Newton-decrement verdict on rounding bands, not on
-                        // a relative `(1 + |V|)` rung; without the config the loop kept
-                        // stopping on the older rung at points the certificate
-                        // then refused.
-                        decrement_verdict_config: Some(config),
-                        },
-                        Arc::clone(&last_objective_error),
-                    );
+                let mut cost_stall_guard =
+                    CostStallGuard::new(config, cost_stall_exit.clone());
+                let seed_resolution =
+                    cost_stall_guard.value_resolution(seed_eval.cost, &seed_evidence);
+                cost_stall_guard.observe_second_order_seed(
+                    &seed,
+                    seed_eval.cost,
+                    seed_resolution,
+                    // Same rail-relaxed box the guard's later observations
+                    // and the terminal certificate use (#2412); a seed that
+                    // starts on a rail must not be scored against a
+                    // different box than the iterates that follow it.
+                    rail_projected_gradient_norm(
+                        &seed,
+                        &seed_eval.gradient,
+                        Some(&(lo.clone(), hi.clone())),
+                    ),
+                    seed_hessian_psd,
+                );
 
-                    let initial_sample = SecondOrderSample {
-                        value: seed_eval.cost,
-                        gradient: seed_eval.gradient,
-                        hessian: seed_hessian,
-                        decrement_bands: None,
-                    };
+                let last_objective_error: Arc<Mutex<Option<ObjectiveEvalError>>> =
+                    Arc::new(Mutex::new(None));
+                // The observer reports each ratio-test decision here, and the
+                // bridge folds only the accepted trials into the guard (#3017).
+                let accepted_steps: Arc<AcceptedStepLedger> = Arc::default();
+                let objective = RetainingObjective::new(
+                    OuterSecondOrderBridge {
+                    obj,
+                    layout,
+                    hessian_source,
+                    eval_count: 0,
+                    inner_progress: config.inner_progress.clone(),
+                    last_value_grad_rho: None,
+                    cost_stall: Some(cost_stall_guard),
+                    cost_stall_bounds: Some((lo.clone(), hi.clone())),
+                    // The search stops on the test that will judge it: the bridge
+                    // stops at the resolution the certificate accepts a Newton
+                    // decrement at (#2817).
+                    curvature_stationary_resolution: Some(criterion_resolution),
+                    accepted_trials: AcceptedTrialGate::new(Arc::clone(&accepted_steps)),
+                    // #2954 — and on the rung it judges on. Where the route
+                    // declares its size the certificate decides on the
+                    // Newton-decrement verdict on rounding bands, not on
+                    // a relative `(1 + |V|)` rung; without the config the loop kept
+                    // stopping on the older rung at points the certificate
+                    // then refused.
+                    decrement_verdict_config: Some(config),
+                    },
+                    Arc::clone(&last_objective_error),
+                );
 
-                    let mut optimizer = ArcOptimizer::new(seed.clone(), objective)
-                        .with_bounds(bounds)
-                        .with_gradient_tolerance(grad_tol)
-                        .with_max_iterations(max_iter)
-                        .with_initial_sample(seed.clone(), initial_sample);
-                    if let Some(sigma) = config.arc_initial_regularization {
-                        optimizer = optimizer.with_initial_regularization(sigma);
-                    }
-                    // Same reason as the matrix-free route above: the census
-                    // is what a budget-exhausted ARC run needs to report (#2735).
-                    let arc_census = Arc::new(OuterStepCensus::default());
-                    optimizer = optimizer.with_observer(OuterAcceptObserver {
-                        feedback: config.inner_progress.clone(),
-                        accepted_steps: Arc::clone(&accepted_steps),
-                        census: Some(Arc::clone(&arc_census)),
-                    });
-                    // On the exact-Hessian ARC route, forbid `opt`'s
-                    // internal AutoBfgs demotion on step failure, so the
-                    // run stays inside analytic-Hessian geometry and
-                    // surfaces mismatches loudly. opt itself refuses a
-                    // missing Hessian (`SecondOrderSample { hessian: None }`)
-                    // as a fatal evaluation error; it never estimates one.
-                    if matches!(hessian_source, HessianSource::Analytic) {
-                        optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
-                    }
-                    let outcome = match optimizer.run() {
-                        Ok(sol) => {
-                            // #3279 — opt's ARC ends on a trial whose projected gradient
-                            // clears its tolerance before that trial meets the ratio test,
-                            // so the point it returns can sit above the iterate the run
-                            // stood on. On the λ→∞ face of a REML criterion the gradient
-                            // vanishes at any height: the enriched Duchon fit stepped from
-                            // an accepted 7857.5 onto the face at 26383.9 and returned it
-                            // as its optimum. The claim stays a claim, but the lower
-                            // iterate the guard kept is an evaluated state of this attempt,
-                            // so it is the attempt's checkpoint, and the dominated-plateau
-                            // adjudication below declines a claim it beats (#2596, #2627)
-                            // and continues the search from it.
-                            let best_exit =
-                                cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                            if let Some(best) = best_exit.filter(|best| {
-                                best.value.is_finite()
-                                    && (!sol.final_value.is_finite()
-                                        || best.value < sol.final_value)
-                            }) {
-                                retain_best_outer_checkpoint(
-                                    &mut best_checkpoint,
-                                    best_iterate_checkpoint(best, sol.iterations, *the_plan),
-                                );
-                            }
-                            Ok(solution_into_outer_result(sol, true, *the_plan))
-                        }
-                        Err(ArcError::MaxIterationsReached { last_solution, .. }) => {
-                            log::debug!(
-                                "[OUTER warning] {context}: ARC hit max_iter={} at final_value={:.6e} |g|={:.3e} | {}",
-                                config.max_iter,
-                                last_solution.final_value,
-                                last_solution.final_gradient_norm.unwrap_or(f64::NAN),
-                                arc_census
-                                    .describe()
-                                    .unwrap_or_else(|| "no step observed".to_string()),
-                            );
-                            // Budget exhaustion (#1371): the last iterate can be a degenerate box
-                            // corner that an indefinite Hessian step led to, such as
-                            // `ρ_nullspace → +∞` on a double-penalty smooth, which shrinks a
-                            // supported linear trend to nothing. The cost-stall guard published the
-                            // best feasible iterate the trajectory evaluated, and none with a worse
-                            // objective is returned (#1355).
-                            let best_exit =
-                                cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                            // The best-feasible-iterate substitution produces this
-                            // run's non-converged `result`; it never counts as a
-                            // converged fit, so it flows into the checkpoint slot
-                            // and the post-run certify/reseed ladder decides
-                            // whether it can be minted (#1371, #1476).
-                            Ok(stopped_run_checkpoint(
-                                context,
-                                "ARC budget-exhaustion",
-                                *last_solution,
-                                best_exit,
-                                *the_plan,
-                            ))
-                        }
-                        // The cubic regularisation reached its ceiling with no accepted step
-                        // (#2953). `opt` hands back the iterate the run stopped at, so it is a
-                        // checkpoint like a budget exit, not a failure that loses it.
-                        Err(ArcError::TrustRegionRejectFloor { last_solution }) => {
-                            log::debug!(
-                                "[OUTER warning] {context}: ARC regularization reached its ceiling \
-                                 with no accepted step at final_value={:.6e} |g|={:.3e} | {}; the \
-                                 iterate is kept as a checkpoint for the terminal certificate \
-                                 (#2953)",
-                                last_solution.final_value,
-                                last_solution.final_gradient_norm.unwrap_or(f64::NAN),
-                                arc_census
-                                    .describe()
-                                    .unwrap_or_else(|| "no step observed".to_string()),
-                            );
-                            let best_exit =
-                                cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
-                            Ok(stopped_run_checkpoint(
-                                context,
-                                "ARC reject-floor",
-                                *last_solution,
-                                best_exit,
-                                *the_plan,
-                            ))
-                        }
-                        Err(ArcError::ObjectiveFailed { message })
-                            if message == ARC_INFEASIBLE_STALL_SENTINEL =>
-                        {
-                            // ARC received a consecutive run of non-finite
-                            // probes, so there was no current Hessian with which
-                            // to certify the stored best. Rebuild a checkpoint
-                            // from that best, but never report bridge-level
-                            // convergence: only ARC's synchronized projected-
-                            // gradient + reduced-Hessian gate can own a finite
-                            // second-order convergence verdict (#979).
-                            let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                            match exit {
-                                Some(exit) => {
-                                    let mut result = outer_result_with_gradient_norm(
-                                        exit.rho,
-                                        exit.value,
-                                        // The exit counts accepted iterates only; the
-                                        // run also spent its rejected steps (#2817).
-                                        exit.iterations.max(arc_census.steps_taken()),
-                                        Some(exit.grad_norm),
-                                        false,
-                                        *the_plan,
-                                    );
-                                    result.origin =
-                                        OuterResultOrigin::ArcInfeasibleStallCheckpoint;
-                                    result.domain_wall_refusals = exit.wall_refusals;
-                                    // The stall window's evidence travels with the
-                                    // checkpoint as reported text only (#2817).
-                                    result.cost_stall_probe_scale = exit.probe_scale;
-                                    // Preserve HOW ARC stopped so the mandatory
-                                    // final analytic certificate can report the
-                                    // checkpoint provenance without confusing it
-                                    // with an optimizer convergence result.
-                                    Ok(result)
-                                }
-                                None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                    "ARC infeasible-stall sentinel fired without a published best \
-                                     iterate ({context})"
-                                ))),
-                            }
-                        }
-                        Err(ArcError::ObjectiveFailed { message })
-                            if message == ARC_UNPROGRESSING_STALL_SENTINEL =>
-                        {
-                            // A stall window carried no progress since the last
-                            // one, so the run stopped at its incumbent without a
-                            // convergence claim; the terminal certificate judges
-                            // that point from a fresh evaluation (#2817).
-                            let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                            match exit {
-                                Some(exit) => {
-                                    let mut result = outer_result_with_gradient_norm(
-                                        exit.rho,
-                                        exit.value,
-                                        exit.iterations.max(arc_census.steps_taken()),
-                                        Some(exit.grad_norm),
-                                        false,
-                                        *the_plan,
-                                    );
-                                    result.origin =
-                                        OuterResultOrigin::ArcUnprogressingStallCheckpoint;
-                                    result.domain_wall_refusals = exit.wall_refusals;
-                                    Ok(result)
-                                }
-                                None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                    "ARC unprogressing-stall sentinel fired without a published \
-                                     best iterate ({context})"
-                                ))),
-                            }
-                        }
-                        Err(ArcError::ObjectiveFailed { message })
-                            if message == ARC_CURVATURE_STATIONARY_SENTINEL =>
-                        {
-                            // The bridge stopped ARC at a point its own certificate accepts
-                            // (#2817): positive semidefinite reduced Hessian and a Newton decrement
-                            // within the criterion's resolution, or a strict-saddle incumbent
-                            // inside the solver band whose negative curvature the criterion
-                            // contradicts (#1082). It held the analytic Hessian at this point,
-                            // unlike the infeasible-stall sentinel above, so the result is reported
-                            // converged. The final certificate still judges the point from a fresh
-                            // evaluation.
-                            let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
-                            match exit {
-                                Some(exit) => {
-                                    let mut result = outer_result_with_gradient_norm(
-                                        exit.rho,
-                                        exit.value,
-                                        exit.iterations.max(arc_census.steps_taken()),
-                                        Some(exit.grad_norm),
-                                        exit.claim.converged(),
-                                        *the_plan,
-                                    );
-                                    result.origin =
-                                        OuterResultOrigin::ArcCurvatureStationaryStop;
-                                    Ok(result)
-                                }
-                                None => Err(EstimationError::RemlOptimizationFailed(format!(
-                                    "ARC curvature-stationary sentinel fired without a published \
-                                     iterate ({context})"
-                                ))),
-                            }
-                        }
-                        Err(ArcError::ObjectiveFailed { message }) => {
-                            Err(objective_failure_from_publication(
-                                "outer ARC evaluation",
-                                message,
-                                &last_objective_error,
-                            ))
-                        }
-                        Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
-                            "Arc solver failed: {e:?}"
-                        ))),
-                    };
-                    with_refused_trials(outcome, &accepted_steps)
+                let initial_sample = SecondOrderSample {
+                    value: seed_eval.cost,
+                    gradient: seed_eval.gradient,
+                    hessian: seed_hessian,
+                    decrement_bands: None,
+                };
+
+                let mut optimizer = ArcOptimizer::new(seed.clone(), objective)
+                    .with_bounds(bounds)
+                    .with_gradient_tolerance(grad_tol)
+                    .with_max_iterations(max_iter)
+                    .with_initial_sample(seed.clone(), initial_sample);
+                if let Some(sigma) = config.arc_initial_regularization {
+                    optimizer = optimizer.with_initial_regularization(sigma);
                 }
+                // A walk that ends on its budget has to be able to say whether it
+                // crawled or thrashed (#2735).
+                let arc_census = Arc::new(OuterStepCensus::default());
+                optimizer = optimizer.with_observer(OuterAcceptObserver {
+                    feedback: config.inner_progress.clone(),
+                    accepted_steps: Arc::clone(&accepted_steps),
+                    census: Some(Arc::clone(&arc_census)),
+                });
+                // On the exact-Hessian ARC route, forbid `opt`'s
+                // internal AutoBfgs demotion on step failure, so the
+                // run stays inside analytic-Hessian geometry and
+                // surfaces mismatches loudly. opt itself refuses a
+                // missing Hessian (`SecondOrderSample { hessian: None }`)
+                // as a fatal evaluation error; it never estimates one.
+                if matches!(hessian_source, HessianSource::Analytic) {
+                    optimizer = optimizer.with_fallback_policy(OptFallbackPolicy::Never);
+                }
+                let outcome = match optimizer.run() {
+                    Ok(sol) => {
+                        // #3279 — opt's ARC ends on a trial whose projected gradient
+                        // clears its tolerance before that trial meets the ratio test,
+                        // so the point it returns can sit above the iterate the run
+                        // stood on. On the λ→∞ face of a REML criterion the gradient
+                        // vanishes at any height: the enriched Duchon fit stepped from
+                        // an accepted 7857.5 onto the face at 26383.9 and returned it
+                        // as its optimum. The claim stays a claim, but the lower
+                        // iterate the guard kept is an evaluated state of this attempt,
+                        // so it is the attempt's checkpoint, and the dominated-plateau
+                        // adjudication below declines a claim it beats (#2596, #2627)
+                        // and continues the search from it.
+                        let best_exit =
+                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
+                        if let Some(best) = best_exit.filter(|best| {
+                            best.value.is_finite()
+                                && (!sol.final_value.is_finite()
+                                    || best.value < sol.final_value)
+                        }) {
+                            retain_best_outer_checkpoint(
+                                &mut best_checkpoint,
+                                best_iterate_checkpoint(best, sol.iterations, *the_plan),
+                            );
+                        }
+                        Ok(solution_into_outer_result(sol, true, *the_plan))
+                    }
+                    Err(ArcError::MaxIterationsReached { last_solution, .. }) => {
+                        log::debug!(
+                            "[OUTER warning] {context}: ARC hit max_iter={} at final_value={:.6e} |g|={:.3e} | {}",
+                            config.max_iter,
+                            last_solution.final_value,
+                            last_solution.final_gradient_norm.unwrap_or(f64::NAN),
+                            arc_census
+                                .describe()
+                                .unwrap_or_else(|| "no step observed".to_string()),
+                        );
+                        // Budget exhaustion (#1371): the last iterate can be a degenerate box
+                        // corner that an indefinite Hessian step led to, such as
+                        // `ρ_nullspace → +∞` on a double-penalty smooth, which shrinks a
+                        // supported linear trend to nothing. The cost-stall guard published the
+                        // best feasible iterate the trajectory evaluated, and none with a worse
+                        // objective is returned (#1355).
+                        let best_exit =
+                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
+                        // The best-feasible-iterate substitution produces this
+                        // run's non-converged `result`; it never counts as a
+                        // converged fit, so it flows into the checkpoint slot
+                        // and the post-run certify/reseed ladder decides
+                        // whether it can be minted (#1371, #1476).
+                        Ok(stopped_run_checkpoint(
+                            context,
+                            "ARC budget-exhaustion",
+                            *last_solution,
+                            best_exit,
+                            *the_plan,
+                        ))
+                    }
+                    // The cubic regularisation reached its ceiling with no accepted step
+                    // (#2953). `opt` hands back the iterate the run stopped at, so it is a
+                    // checkpoint like a budget exit, not a failure that loses it.
+                    Err(ArcError::TrustRegionRejectFloor { last_solution }) => {
+                        log::debug!(
+                            "[OUTER warning] {context}: ARC regularization reached its ceiling \
+                             with no accepted step at final_value={:.6e} |g|={:.3e} | {}; the \
+                             iterate is kept as a checkpoint for the terminal certificate \
+                             (#2953)",
+                            last_solution.final_value,
+                            last_solution.final_gradient_norm.unwrap_or(f64::NAN),
+                            arc_census
+                                .describe()
+                                .unwrap_or_else(|| "no step observed".to_string()),
+                        );
+                        let best_exit =
+                            cost_stall_exit.lock().ok().and_then(|slot| slot.clone());
+                        Ok(stopped_run_checkpoint(
+                            context,
+                            "ARC reject-floor",
+                            *last_solution,
+                            best_exit,
+                            *the_plan,
+                        ))
+                    }
+                    Err(ArcError::ObjectiveFailed { message })
+                        if message == ARC_INFEASIBLE_STALL_SENTINEL =>
+                    {
+                        // ARC received a consecutive run of non-finite
+                        // probes, so there was no current Hessian with which
+                        // to certify the stored best. Rebuild a checkpoint
+                        // from that best, but never report bridge-level
+                        // convergence: only ARC's synchronized projected-
+                        // gradient + reduced-Hessian gate can own a finite
+                        // second-order convergence verdict (#979).
+                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
+                        match exit {
+                            Some(exit) => {
+                                let mut result = outer_result_with_gradient_norm(
+                                    exit.rho,
+                                    exit.value,
+                                    // The exit counts accepted iterates only; the
+                                    // run also spent its rejected steps (#2817).
+                                    exit.iterations.max(arc_census.steps_taken()),
+                                    Some(exit.grad_norm),
+                                    false,
+                                    *the_plan,
+                                );
+                                result.origin =
+                                    OuterResultOrigin::ArcInfeasibleStallCheckpoint;
+                                result.domain_wall_refusals = exit.wall_refusals;
+                                // The stall window's evidence travels with the
+                                // checkpoint as reported text only (#2817).
+                                result.cost_stall_probe_scale = exit.probe_scale;
+                                // Preserve HOW ARC stopped so the mandatory
+                                // final analytic certificate can report the
+                                // checkpoint provenance without confusing it
+                                // with an optimizer convergence result.
+                                Ok(result)
+                            }
+                            None => Err(EstimationError::RemlOptimizationFailed(format!(
+                                "ARC infeasible-stall sentinel fired without a published best \
+                                 iterate ({context})"
+                            ))),
+                        }
+                    }
+                    Err(ArcError::ObjectiveFailed { message })
+                        if message == ARC_UNPROGRESSING_STALL_SENTINEL =>
+                    {
+                        // A stall window carried no progress since the last
+                        // one, so the run stopped at its incumbent without a
+                        // convergence claim; the terminal certificate judges
+                        // that point from a fresh evaluation (#2817).
+                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
+                        match exit {
+                            Some(exit) => {
+                                let mut result = outer_result_with_gradient_norm(
+                                    exit.rho,
+                                    exit.value,
+                                    exit.iterations.max(arc_census.steps_taken()),
+                                    Some(exit.grad_norm),
+                                    false,
+                                    *the_plan,
+                                );
+                                result.origin =
+                                    OuterResultOrigin::ArcUnprogressingStallCheckpoint;
+                                result.domain_wall_refusals = exit.wall_refusals;
+                                Ok(result)
+                            }
+                            None => Err(EstimationError::RemlOptimizationFailed(format!(
+                                "ARC unprogressing-stall sentinel fired without a published \
+                                 best iterate ({context})"
+                            ))),
+                        }
+                    }
+                    Err(ArcError::ObjectiveFailed { message })
+                        if message == ARC_CURVATURE_STATIONARY_SENTINEL =>
+                    {
+                        // The bridge stopped ARC at a point its own certificate accepts
+                        // (#2817): positive semidefinite reduced Hessian and a Newton decrement
+                        // within the criterion's resolution, or a strict-saddle incumbent
+                        // inside the solver band whose negative curvature the criterion
+                        // contradicts (#1082). It held the analytic Hessian at this point,
+                        // unlike the infeasible-stall sentinel above, so the result is reported
+                        // converged. The final certificate still judges the point from a fresh
+                        // evaluation.
+                        let exit = cost_stall_exit.lock().ok().and_then(|mut slot| slot.take());
+                        match exit {
+                            Some(exit) => {
+                                let mut result = outer_result_with_gradient_norm(
+                                    exit.rho,
+                                    exit.value,
+                                    exit.iterations.max(arc_census.steps_taken()),
+                                    Some(exit.grad_norm),
+                                    exit.claim.converged(),
+                                    *the_plan,
+                                );
+                                result.origin =
+                                    OuterResultOrigin::ArcCurvatureStationaryStop;
+                                Ok(result)
+                            }
+                            None => Err(EstimationError::RemlOptimizationFailed(format!(
+                                "ARC curvature-stationary sentinel fired without a published \
+                                 iterate ({context})"
+                            ))),
+                        }
+                    }
+                    Err(ArcError::ObjectiveFailed { message }) => {
+                        Err(objective_failure_from_publication(
+                            "outer ARC evaluation",
+                            message,
+                            &last_objective_error,
+                        ))
+                    }
+                    Err(e) => Err(EstimationError::RemlOptimizationFailed(format!(
+                        "Arc solver failed: {e:?}"
+                    ))),
+                };
+                with_refused_trials(outcome, &accepted_steps)
             }
             Solver::Bfgs => {
                 // Production invariant: the outer BFGS runner requires an

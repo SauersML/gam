@@ -681,14 +681,14 @@ impl<'d> SpatialJointContext<'d> {
         theta: &Array1<f64>,
         order: gam_solve::rho_optimizer::OuterEvalOrder,
         analytic_outer_hessian_available: bool,
-    ) -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+    ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
         use gam_solve::rho_optimizer::OuterEvalOrder;
         // A rejected value trial never needs spatial derivative slabs. Keep
         // its cache entry value-only so a later accepted-point request still
         // computes the gradient rather than reading a placeholder (#2735).
         if matches!(order, OuterEvalOrder::Value) {
             return self.eval_cost(theta).map(|cost| {
-                (cost, Array1::zeros(theta.len()), gam_problem::HessianValue::Unavailable)
+                (cost, Array1::zeros(theta.len()), None)
             });
         }
         let order = if analytic_outer_hessian_available {
@@ -945,7 +945,7 @@ fn run_exact_joint_spatial_optimization(
     // response.
     let y = inputs.response(y);
     let offset = inputs.offset.view();
-    use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::rho_optimizer::OuterEvalOrder;
 
     let theta_dim = theta0.len();
@@ -998,9 +998,9 @@ fn run_exact_joint_spatial_optimization(
         theta_dim,
         Derivative::Analytic,
         if analytic_outer_hessian_available {
-            DeclaredHessianForm::Either
+            Derivative::Analytic
         } else {
-            DeclaredHessianForm::Unavailable
+            Derivative::Unavailable
         },
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
@@ -2145,7 +2145,7 @@ pub struct SpatialLengthScaleOptimizationResult<FitOut> {
 pub struct ExactJointEvaluation<M> {
     pub objective: f64,
     pub gradient: Array1<f64>,
-    pub hessian: gam_problem::HessianValue,
+    pub hessian: Option<Array2<f64>>,
     pub mode: M,
 }
 
@@ -2877,7 +2877,7 @@ fn finite_eval_or_infeasible(
     theta: &Array1<f64>,
     cost: f64,
     gradient: Array1<f64>,
-    hessian: gam_problem::HessianValue,
+    hessian: Option<Array2<f64>>,
 ) -> gam_problem::OuterEval {
     if !cost.is_finite() || gradient.iter().any(|value| !value.is_finite()) {
         return gam_problem::OuterEval::infeasible(theta.len());
@@ -2893,7 +2893,7 @@ pub(crate) fn exact_joint_outer_problem(
     auxiliary_dim: usize,
     n_params: usize,
     gradient: gam_problem::Derivative,
-    hessian: gam_problem::DeclaredHessianForm,
+    hessian: gam_problem::Derivative,
     tolerance: f64,
     max_iter: usize,
     // `Some((n_obs, p_cols))` declares the profiled REML/LAML criterion's size,
@@ -2935,10 +2935,7 @@ pub(crate) fn exact_joint_outer_problem(
         //
         // Only where a Hessian was declared: a problem that both withholds the analytic Hessian and
         // requires a measured one can never be satisfied.
-        .with_require_measured_psd(!matches!(
-            hessian,
-            gam_problem::DeclaredHessianForm::Unavailable
-        ))
+        .with_require_measured_psd(hessian.is_analytic())
         .with_psi_dim(auxiliary_dim)
         .with_tolerance(tolerance)
         .with_max_iter(max_iter)
@@ -2959,7 +2956,7 @@ pub(crate) fn exact_joint_outer_problem(
 #[cfg(test)]
 mod exact_joint_outer_step_budget_tests {
     use super::*;
-    use gam_problem::{DeclaredHessianForm, Derivative, EfsEval, HessianValue, OuterEval};
+    use gam_problem::{Derivative, EfsEval, OuterEval};
 
     #[test]
     fn a_distant_kernel_scale_is_reached_without_a_per_iteration_step_budget() {
@@ -2972,7 +2969,7 @@ mod exact_joint_outer_step_budget_tests {
             1,
             2,
             Derivative::Analytic,
-            DeclaredHessianForm::Unavailable,
+            Derivative::Unavailable,
             1e-8,
             200,
             None,
@@ -2991,7 +2988,7 @@ mod exact_joint_outer_step_budget_tests {
                 Ok(OuterEval {
                     cost: 0.5 * d.dot(&d),
                     gradient: d,
-                    hessian: HessianValue::Unavailable,
+                    hessian: None,
                     inner_beta_hint: None,
                 })
             },
@@ -3158,14 +3155,8 @@ where
     // a feature drop: quasi-Newton picks up curvature from successive
     // analytic gradients, and the per-eval cost saving (`O(p)` instead of
     // `O(p²)`) more than pays for the iteration overhead at large scale.
-    let policy_hessian_form = outer_derivative_policy.declared_hessian_form();
     let analytic_outer_hessian_available = analytic_joint_hessian_available
-        && matches!(
-            policy_hessian_form,
-            gam_problem::DeclaredHessianForm::Either
-                | gam_problem::DeclaredHessianForm::Dense
-                | gam_problem::DeclaredHessianForm::Operator { .. }
-        );
+        && outer_derivative_policy.declared_hessian().is_analytic();
     let theta_dim = theta0.len();
     let psi_dim = theta_dim - rho_dim;
 
@@ -3244,7 +3235,7 @@ where
     let clock =
         SearchClock::start(n_total, theta_dim, log_kappa_dim, state.cache.design_revision());
 
-    use gam_problem::{DeclaredHessianForm, Derivative, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
     use gam_solve::rho_optimizer::OuterEvalOrder;
 
     // Joint design width across blocks → the `p` reported to the outer solver's
@@ -3269,9 +3260,9 @@ where
             Derivative::Unavailable
         },
         if analytic_outer_hessian_available {
-            DeclaredHessianForm::Either
+            Derivative::Analytic
         } else {
-            DeclaredHessianForm::Unavailable
+            Derivative::Unavailable
         },
         kappa_options.rel_tol,
         kappa_options.max_outer_iter.max(1),
@@ -3294,11 +3285,11 @@ where
         let evaluate = |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
                         theta: &Array1<f64>,
                         order: OuterEvalOrder|
-         -> Result<(f64, Array1<f64>, gam_problem::HessianValue), EstimationError> {
+         -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
             let value_only = matches!(order, OuterEvalOrder::Value);
             let held = if value_only {
                 ctx.cache.memo.cost(theta).map(|cost| {
-                    (cost, Array1::zeros(theta.len()), gam_problem::HessianValue::Unavailable)
+                    (cost, Array1::zeros(theta.len()), None)
                 })
             } else {
                 ctx.cache.memo.eval(theta, order)
@@ -3403,7 +3394,7 @@ where
             // The order must match what certification requests or the memo is
             // missed anyway: `certify_outer_optimality_at_terminal_fidelity` asks
             // for `ValueGradientHessian` iff the capability reports an analytic
-            // Hessian, and this problem declares `DeclaredHessianForm::Either`
+            // Hessian, and this problem declares one
             // from the same `analytic_outer_hessian_available` flag.
             //
             // The `reset_fn` above drops a mode only where the walk followed it without

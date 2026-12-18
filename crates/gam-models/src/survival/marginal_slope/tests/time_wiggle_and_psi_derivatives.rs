@@ -159,7 +159,7 @@ fn survival_marginal_slope_advertises_outer_hvp_at_large_psi_dim() {
         ExactOuterDerivativeOrder::Second
     );
     assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
+    assert_eq!(hessian, gam_problem::Derivative::Analytic);
 }
 
 #[test]

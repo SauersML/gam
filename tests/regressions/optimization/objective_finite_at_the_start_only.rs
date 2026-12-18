@@ -1,5 +1,5 @@
 use gam::solver::estimate::EstimationError;
-use gam::solver::rho_optimizer::{Derivative, EfsEval, HessianValue, OuterEval, OuterProblem};
+use gam::solver::rho_optimizer::{Derivative, EfsEval, OuterEval, OuterProblem};
 use ndarray::{Array1, array};
 
 /// The gradient asks for a step, and every step leads to an infinite value. The search may
@@ -19,7 +19,7 @@ fn a_search_does_not_leave_the_only_finite_point() {
             Ok(OuterEval {
                 cost: cost(rho),
                 gradient: array![if cost(rho).is_finite() { 1.175 } else { 0.0 }, 0.0, 0.0],
-                hessian: HessianValue::Unavailable,
+                hessian: None,
                 inner_beta_hint: None,
             })
         },

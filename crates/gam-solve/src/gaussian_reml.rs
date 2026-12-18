@@ -9,6 +9,9 @@ use gam_linalg::faer_ndarray::{
 use gam_linalg::matrix::array2_bits_fingerprint;
 
 use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_problem::StationarityStandard;
 use gam_terms::construction::CanonicalPenalty;
 use gam_terms::smooth::BlockwisePenalty;
@@ -3309,7 +3312,7 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
             natural_eigenvectors[[row, col]] * natural_eigenvalues[col].sqrt()
         }
     });
-    let whitened_root = solve_lower_triangular_matrix(&lower, &root_transpose)?;
+    let whitened_root = forward_substitution_lower_matrix(&lower, &root_transpose);
     let (_, singular, vt) = whitened_root
         .t()
         .svd(false, true)
@@ -3345,7 +3348,7 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     penalty_eigenvalues.slice_mut(s![..nullity]).fill(0.0);
     let logdet_penalty_positive = natural_eigenvalues.iter().skip(nullity)
         .map(|value| value.ln()).sum();
-    let coefficient_basis = solve_upper_triangular_matrix(&lower.t().to_owned(), &eigenvectors)?;
+    let coefficient_basis = back_substitution_lower_transpose_matrix(&lower, &eigenvectors);
 
     Ok(GaussianRemlEigenCache {
         penalty_eigenvalues,
@@ -4686,71 +4689,6 @@ fn evaluate_reml_parts(
     eval
 }
 
-fn solve_lower_triangular_matrix(
-    lower: &Array2<f64>,
-    rhs: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    let n = lower.nrows();
-    if lower.ncols() != n || rhs.nrows() != n {
-        crate::bail_invalid_estim!("lower-triangular solve dimension mismatch");
-    }
-    if let Some(out) = gam_gpu::try_solve_lower_triangular_matrix(lower.view(), rhs.view()) {
-        return Ok(out);
-    }
-    let mut out = Array2::<f64>::zeros(rhs.dim());
-    for col in 0..rhs.ncols() {
-        for i in 0..n {
-            let mut value = rhs[[i, col]];
-            for k in 0..i {
-                value -= lower[[i, k]] * out[[k, col]];
-            }
-            let diag = lower[[i, i]];
-            if !(diag.is_finite() && diag.abs() > 0.0) {
-                return Err(EstimationError::SingularFactorPivot {
-                    context: "lower-triangular solve",
-                    index: i,
-                    pivot: diag,
-                });
-            }
-            out[[i, col]] = value / diag;
-        }
-    }
-    Ok(out)
-}
-
-fn solve_upper_triangular_matrix(
-    upper: &Array2<f64>,
-    rhs: &Array2<f64>,
-) -> Result<Array2<f64>, EstimationError> {
-    let n = upper.nrows();
-    if upper.ncols() != n || rhs.nrows() != n {
-        crate::bail_invalid_estim!("upper-triangular solve dimension mismatch");
-    }
-    if let Some(out) = gam_gpu::try_solve_upper_triangular_matrix(upper.view(), rhs.view()) {
-        return Ok(out);
-    }
-    let mut out = Array2::<f64>::zeros(rhs.dim());
-    for col in 0..rhs.ncols() {
-        for i_rev in 0..n {
-            let i = n - 1 - i_rev;
-            let mut value = rhs[[i, col]];
-            for k in (i + 1)..n {
-                value -= upper[[i, k]] * out[[k, col]];
-            }
-            let diag = upper[[i, i]];
-            if !(diag.is_finite() && diag.abs() > 0.0) {
-                return Err(EstimationError::SingularFactorPivot {
-                    context: "upper-triangular solve",
-                    index: i,
-                    pivot: diag,
-                });
-            }
-            out[[i, col]] = value / diag;
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5785,7 +5723,7 @@ mod tests {
         penalty: &Array2<f64>,
     ) -> (GaussianRemlEigenCache, Array2<f64>, Array1<f64>) {
         let lower = gram.cholesky(Side::Lower).unwrap().lower_triangular();
-        let head = solve_lower_triangular_matrix(&lower, rhs).unwrap();
+        let head = forward_substitution_lower_matrix(&lower, rhs);
         let cache = gaussian_reml_eigen_cache_from_lower(
             lower,
             penalty.view(),
@@ -6298,12 +6236,8 @@ mod tests {
                 let rhs = fast_xt_diag_y(design, &weight, &y);
                 let ridge = Array2::<f64>::eye(p_block) * lambda;
                 let hessian = canonicalize_penalty((&gram + &ridge).view());
-                let lower = hessian
-                    .cholesky(Side::Lower)
-                    .expect("the block Hessian factors")
-                    .lower_triangular();
-                let forward = solve_lower_triangular_matrix(&lower, &rhs).unwrap();
-                let beta = solve_upper_triangular_matrix(&lower.t().to_owned(), &forward).unwrap();
+                let factor = hessian.cholesky(Side::Lower).expect("the block Hessian factors");
+                let beta = factor.solve_mat(&rhs);
                 explained += (&rhs * &beta).sum();
             }
             let subtraction = ywy - explained;
