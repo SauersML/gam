@@ -377,14 +377,14 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
         FitRequest::Standard(request) if request.wiggle.is_none() => return Ok(()),
         FitRequest::Standard(request) => ("a link-wiggle fit", vec![&request.spec]),
         FitRequest::GaussianLocationScale(request) => {
-            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.log_sigmaspec]);
+            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.noisespec]);
         }
         FitRequest::BinomialLocationScale(request) => (
             "a binomial location-scale fit",
-            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
+            vec![&request.spec.meanspec, &request.spec.noisespec],
         ),
         FitRequest::DispersionLocationScale(request) => {
-            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.log_dispspec]);
+            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.noisespec]);
         }
         FitRequest::BernoulliMarginalSlope(request) => (
             "a marginal-slope fit",

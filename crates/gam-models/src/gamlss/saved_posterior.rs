@@ -21,6 +21,26 @@ pub struct SavedRows<'a> {
     pub offset_noise: Array1<f64>,
 }
 
+impl SavedRows<'_> {
+    /// The columns of a saved predictor on these rows, and its offset with what its terms add.
+    pub(crate) fn design(
+        &self,
+        spec: &Option<TermCollectionSpec>,
+        label: &'static str,
+        offset: &Array1<f64>,
+    ) -> Result<(Arc<Array2<f64>>, Array1<f64>), String> {
+        let spec =
+            resolve_termspec_for_prediction(spec, self.training_headers, self.col_map, label)
+                .map_err(|error| error.to_string())?;
+        let design = build_term_collection_design(self.data, &spec)
+            .map_err(|error| format!("{label}: {error}"))?;
+        let offset = design
+            .compose_offset(offset.view(), label)
+            .map_err(|error| error.to_string())?;
+        Ok((design.design.try_to_dense_arc(label)?, offset))
+    }
+}
+
 enum Family {
     Gaussian(GaussianLocationScaleFamily),
     WarpedGaussian(GaussianLocationScaleWiggleFamily),
@@ -49,24 +69,13 @@ impl LocationScalePosterior {
         let class = model.predict_model_class();
         let warp = model.saved_link_wiggle().map_err(|error| error.to_string())?;
 
-        let design = |spec: &Option<TermCollectionSpec>,
-                      label: &'static str,
-                      offset: &Array1<f64>| {
-            let spec =
-                resolve_termspec_for_prediction(spec, rows.training_headers, rows.col_map, label)
-                    .map_err(|error| error.to_string())?;
-            let design = build_term_collection_design(rows.data, &spec)
-                .map_err(|error| format!("{label}: {error}"))?;
-            let offset = design
-                .compose_offset(offset.view(), label)
-                .map_err(|error| error.to_string())?;
-            let columns = design.design.try_to_dense_arc(label)?;
-            Ok::<_, String>((columns, offset))
-        };
         let (location, location_offset) =
-            design(&model.resolved_termspec, "resolved_termspec", &rows.offset)?;
-        let (log_scale, log_scale_offset) =
-            design(&model.resolved_termspec_noise, "resolved_termspec_noise", &rows.offset_noise)?;
+            rows.design(&model.resolved_termspec, "resolved_termspec", &rows.offset)?;
+        let (log_scale, log_scale_offset) = rows.design(
+            &model.resolved_termspec_noise,
+            "resolved_termspec_noise",
+            &rows.offset_noise,
+        )?;
 
         let width = location.ncols()
             + log_scale.ncols()

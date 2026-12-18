@@ -33,6 +33,29 @@ def test_standalone_ctn_schema_uses_fit_request(tmp_path):
         gamfit.loads(json.dumps(declined).encode()).transformation_score(data)
 
 
+def test_the_prediction_is_the_mean_of_the_response_given_the_covariates_1612():
+    """It was once the score of the response in the row, which had to be there."""
+    rng = np.random.default_rng(1612)
+    x, z = rng.uniform(-1.0, 1.0, (2, 400))
+    data = pd.DataFrame({"x": x, "z": z, "y": 2.0 + x - 0.5 * z + 0.5 * rng.normal(size=400)})
+    model = gamfit.fit(data, "y ~ x + z", family="transformation-normal")
+    new = data[["x", "z"]].head(50)
+    assert model.check(new).ok
+    mean = np.asarray(model.predict(new))
+    np.testing.assert_allclose(mean, 2.0 + new["x"] - 0.5 * new["z"], rtol=0.0, atol=0.25)
+    score = np.asarray(model.transformation_score(data))
+    assert abs(score.mean()) < 0.1 and abs(score.std() - 1.0) < 0.1
+
+    band = model.predict(new, interval=0.95, observation_interval=True, return_type="dict")
+    np.testing.assert_array_equal(band["mean"], mean)
+    low, high = (np.asarray(band[f"observation_{end}"]) for end in ("lower", "upper"))
+    assert np.all((low < mean) & (mean < high))
+    # Two standard deviations of 0.5 to each side.
+    np.testing.assert_allclose(high - low, 1.96, rtol=0.25)
+    # What the model gives is a law of the response, not an error of its mean.
+    assert "std_error" not in band and "mean_lower" not in band
+
+
 def test_native_ctn_chain_save_load_and_batches(tmp_path):
     rng = np.random.default_rng(714)
     n = 160

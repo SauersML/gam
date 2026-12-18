@@ -62,6 +62,22 @@ def test_the_posterior_of_a_survival_model_reads_its_events(weibull_fit) -> None
         model.sample(data.drop(columns="event"))
 
 
+def test_the_restricted_mean_names_the_time_at_which_it_stops(weibull) -> None:
+    model, rows = weibull
+    result = model.predict(rows)
+    survival, mean = np.asarray(result.survival)[:, -1], result.columns["rmst"]
+    np.testing.assert_array_equal(result.columns["survival_prob"], survival)
+    np.testing.assert_allclose(result.columns["failure_prob"], 1.0 - survival)
+    assert result.rmst_tau == result.times[-1] and np.all((0.0 < mean) & (mean < result.rmst_tau))
+
+
+def test_a_weibull_fit_has_no_wiggle_of_time(weibull_fit) -> None:
+    """The term was first an error of the search and then without any effect (#369)."""
+    formula = "Surv(entry, exit, event) ~ age + timewiggle(internal_knots=4)"
+    with pytest.raises(gamfit.errors.GamfitError, match=r"timewiggle\(\.\.\.\) is not defined for"):
+        gamfit.fit(weibull_fit[1], formula, survival_likelihood="weibull")
+
+
 def test_every_real_time_has_a_value() -> None:
     curve = _prediction([1.0, 2.0], [[-np.log(0.8), -np.log(0.5)]])
     times = [-5.0, 0.0, 1.0, 1.5, 2.0, 100.0, np.inf]

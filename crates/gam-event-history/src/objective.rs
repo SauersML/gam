@@ -130,9 +130,10 @@ impl EventHistoryFamily {
         let latent = &beta[self.block_offsets()[marks]..];
         let rates = self.atom_rates(latent);
         let log_noise = self.log_noise(beta);
-        let charts: Vec<Option<[S; 2]>> = self.free_rate_slots().iter()
-            .map(|slot| slot.map(|slot| rate_chart_derivatives(self.rate_band, &latent[slot])))
-            .collect();
+        let rate_slots: Vec<usize> =
+            self.free_rate_slots().into_iter().flatten().map(|slot| self.block_offsets()[marks] + slot).collect();
+        // What a subject's node terms read: every coefficient but the free rates.
+        let read: Vec<usize> = (0..total).filter(|q| !rate_slots.contains(q)).collect();
         let slopes = match self.centring() {
             Some(tables) => Some((tables, self.log_normaliser_slopes(tables, beta)?)),
             None => None,
@@ -141,14 +142,14 @@ impl EventHistoryFamily {
             let rows = subject.first_row..subject.first_row + subject.len();
             let designs: Vec<ArrayView2<'_, f64>> =
                 self.designs.iter().map(|design| design.slice(s![rows.clone(), ..])).collect();
-            // `log M` at the subject's nodes, and its slope in every coefficient.
+            // `log M` at the subject's nodes, and its slope in every coefficient but the rates.
             let held: Option<(Vec<S>, Vec<S>)> = slopes.as_ref().map(|(tables, sweeps)| {
                 let sweeps: Vec<Vec<Rows<S, TANGENT_WIDTH>>> =
                     sweeps.iter().map(|held| tables.carry_rows(held, marks, rows.clone())).collect();
                 (
                     sweeps[0].iter().map(|value| value.base.clone()).collect(),
                     (0..rows.len() * marks)
-                        .flat_map(|at| (0..total).map(move |q| (at, q)))
+                        .flat_map(|at| read.iter().map(move |&q| (at, q)))
                         .map(|(at, q)| sweeps[q / TANGENT_WIDTH][at].rows[q % TANGENT_WIDTH].clone())
                         .collect(),
                 )
@@ -160,7 +161,7 @@ impl EventHistoryFamily {
                 log_normaliser: held.as_ref().map(|(values, _)| values.as_slice()), log_noise: &log_noise,
             };
             let coefficients = Coefficients {
-                designs: &designs, charts: &charts,
+                designs: &designs,
                 normaliser_slopes: held.as_ref().map(|(_, slopes)| slopes.as_slice()),
             };
             subject_marginal(&inputs, Evaluation::Derivatives { tolerance: self.quadrature_tolerance, coefficients })
@@ -177,9 +178,13 @@ impl EventHistoryFamily {
             None => vec![zero.clone(); total * total],
         };
         for output in &subjects {
-            hessian.iter_mut().zip(&output.hessian).for_each(|(sum, entry)| *sum = sum.add(entry));
+            for (row, &q) in output.hessian.chunks_exact(read.len()).zip(&read) {
+                for (entry, &r) in row.iter().zip(&read) {
+                    hessian[q * total + r] = hessian[q * total + r].add(entry);
+                }
+            }
         }
-        for q in self.free_rate_slots().into_iter().flatten().map(|slot| self.block_offsets()[marks] + slot) {
+        for q in rate_slots {
             for (r, entry) in self.slope_change(states, beta, q)?.into_iter().enumerate() {
                 hessian[r * total + q] = entry.clone();
                 hessian[q * total + r] = entry;
@@ -192,11 +197,11 @@ impl EventHistoryFamily {
     /// How the computed log-likelihood's slope changes along coefficient `q`: one row of
     /// its Hessian.
     ///
-    /// Louis' identity reads a rate from how far the state moves across each gap, divided
-    /// by the gap, and the error of the quadrature is divided with it. For a slow atom
-    /// that error is larger than the curvature. At the low end of the rate band Louis'
-    /// curvature was 6 and 17 times the slope's own change in two fits, and Newton's steps
-    /// were too short by as much.
+    /// Louis' identity would read a rate from how far the state moves across each gap,
+    /// divided by the gap, and the error of the quadrature is divided with it. For a slow
+    /// atom that error is larger than the curvature: at the low end of the rate band it made
+    /// the curvature 6 and 17 times the slope's own change in two fits, and Newton's steps
+    /// too short by as much.
     fn slope_change<S: Jet + Send + Sync>(
         &self, states: &[ParameterBlockState], beta: &[S], q: usize,
     ) -> Result<Vec<S>, EventHistoryError> {

@@ -87,11 +87,34 @@ def test_hyperbolic_space_has_its_closed_forms() -> None:
     np.testing.assert_allclose(ball.metric(p), (2.0 / (1.0 - p @ p)) ** 2 * np.eye(2), rtol=1e-14)
 
 
-def test_the_end_of_a_geodesic_is_differentiable_in_a_curved_space() -> None:
+def test_a_point_of_the_circle_is_its_angle() -> None:
+    """It was once described as a unit vector, which was then refused (#397)."""
+    assert float(Circle().exp(np.array([0.5]), np.array([0.1]))[0]) == pytest.approx(0.6, abs=1e-15)
+    around = float(Circle().exp(np.array([3.0]), np.array([0.5]))[0])
+    assert around == pytest.approx(3.5 - 2.0 * math.pi, abs=1e-14)
+
+
+@pytest.mark.parametrize(
+    ("manifold", "start", "velocity"),
+    [
+        (Circle(), [0.5], [0.1]),
+        (Poincare(2), [0.2, -0.1], [0.15, 0.25]),
+        (Grassmann(k=2, n=4), np.eye(4, 2).ravel(), [0.2, -0.1, 0.05, 0.3, 0.7, -0.2, 0.1, 1.1]),
+        (Spd(2), [1.3, 0.15, 0.9], [0.1, 0.04, -0.2]),
+    ],
+    ids=repr,
+)
+def test_the_end_of_a_geodesic_is_differentiable(manifold, start, velocity) -> None:
     torch = pytest.importorskip("torch")
-    p = torch.tensor([[0.2, -0.1]], dtype=torch.float64, requires_grad=True)
-    v = torch.tensor([[0.15, 0.25]], dtype=torch.float64, requires_grad=True)
-    assert torch.autograd.gradcheck(Poincare(2).exp, (p, v))
+
+    def end(p, v):
+        if isinstance(manifold, Spd):
+            # The three numbers of a symmetric matrix.
+            p, v = (torch.stack((m[0], m[1], m[1], m[2])) for m in (p, v))
+        return manifold.exp(p, v)
+
+    inputs = [torch.tensor(a, dtype=torch.float64, requires_grad=True) for a in (start, velocity)]
+    assert torch.autograd.gradcheck(end, inputs, eps=1e-6, atol=2e-5, rtol=2e-4)
 
 
 def test_a_manifold_shows_how_it_was_made() -> None:

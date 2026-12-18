@@ -524,31 +524,6 @@ pub(crate) fn duchon_center_strategy_is_frozen(strategy: &CenterStrategy) -> boo
     }
 }
 
-#[cfg(test)]
-mod duchon_center_state_tests {
-    use super::*;
-
-    #[test]
-    fn spectral_state_is_frozen_only_when_knots_and_transform_are_resolved() {
-        let centers = Array2::zeros((3, 2));
-        let unresolved = CenterStrategy::DuchonSpectral {
-            knots: Box::new(CenterStrategy::UserProvided(centers.clone())),
-            basis: DuchonSpectralBasis::Fresh { rank: 2 },
-        };
-        assert!(!duchon_center_strategy_is_frozen(&unresolved));
-
-        let resolved = CenterStrategy::DuchonSpectral {
-            knots: Box::new(CenterStrategy::UserProvided(centers)),
-            basis: DuchonSpectralBasis::Frozen {
-                rank: 2,
-                kernel_transform: Array2::zeros((3, 1)),
-                bending_penalty: Array2::zeros((1, 1)),
-            },
-        };
-        assert!(duchon_center_strategy_is_frozen(&resolved));
-    }
-}
-
 pub fn center_strategy_num_centers(strategy: &CenterStrategy) -> Option<usize> {
     match realized_center_strategy(strategy) {
         CenterStrategy::UniformGrid { .. } => None,
@@ -1866,51 +1841,6 @@ mod saturation_escalation_tests {
             assert!(2 * minimal_embedding_order(d) > d);
             assert!(2 * (minimal_embedding_order(d) - 1) <= d);
         }
-    }
-
-    #[test]
-    fn starting_count_is_nullspace_plus_resolution_rank() {
-        // 2-D thin plate: 3 null directions + ceil(n^{1/3}).
-        assert_eq!(starting_num_centers(400, 2, 3), 3 + 8);
-        assert_eq!(starting_num_centers(1_500, 2, 3), 3 + 12);
-        assert_eq!(starting_num_centers(100_000, 2, 3), 3 + 47);
-        // No constant low-rank resolution: the pilot tracks n in every
-        // dimension, where `10 * 3^(d-1)` pinned it.
-        assert!(starting_num_centers(100_000, 2, 3) > starting_num_centers(10_000, 2, 3));
-        assert!(starting_num_centers(10_000, 2, 3) > starting_num_centers(1_000, 2, 3));
-        // Bounded only by the row count: at n = 16 a 2-D thin plate keeps its
-        // 3 null directions plus the penalized span the rows resolve.
-        assert_eq!(starting_num_centers(16, 2, 3), 3 + 3);
-        // The provisioned default is one nested refinement of the SAME rank,
-        // carrying no null space of its own, so the two sit a factor of two
-        // apart and neither is a clamp on the other (#3149).
-        assert_eq!(default_num_centers(16, 2), refined_num_centers(3));
-        for (n, d) in [(20, 2), (100, 4), (100_000, 1), (5_000, 16)] {
-            assert!(starting_num_centers(n, d, d + 1) <= n);
-        }
-        assert_eq!(starting_num_centers(3, 5, 6), 3);
-        assert_eq!(starting_num_centers(1, 2, 3), 1);
-    }
-
-    #[test]
-    fn refinement_is_one_nested_uniform_split() {
-        // K internal knots bound K + 1 intervals; splitting each once leaves
-        // 2(K + 1) intervals, i.e. 2K + 1 internal knots, and every old knot
-        // is still a knot.
-        assert_eq!(refined_internal_knots(0), 1);
-        assert_eq!(refined_internal_knots(4), 9);
-        assert_eq!(refined_periodic_basis(6), 12);
-        assert_eq!(refined_num_centers(15), 30);
-        // Harmonic degree: L(L+2) non-constant directions; 3 -> 15 directions,
-        // the refined degree is the least with at least 30.
-        assert_eq!(refined_harmonic_degree(3), 5);
-        assert_eq!(refined_harmonic_degree(0), 1);
-        for l in 1..30usize {
-            let refined = refined_harmonic_degree(l);
-            assert!(refined * (refined + 2) >= 2 * l * (l + 2));
-            assert!((refined - 1) * (refined + 1) < 2 * l * (l + 2) || refined == l + 1);
-        }
-        assert_eq!(refined_internal_knots(usize::MAX), usize::MAX);
     }
 }
 

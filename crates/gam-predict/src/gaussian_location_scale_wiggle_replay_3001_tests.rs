@@ -123,7 +123,7 @@ fn the_frozen_term_collection_rebuilds_its_design_bit_for_bit_3001() {
     };
     for (channel, spec) in [
         ("location", &request.spec.meanspec),
-        ("log-σ", &request.spec.log_sigmaspec),
+        ("log-σ", &request.spec.noisespec),
     ] {
         let built = build_term_collection_design(request.data, spec).expect("build the design");
         assert!(
@@ -194,7 +194,7 @@ fn a_saved_gaussian_location_scale_wiggle_model_predicts_its_own_fitted_mean_and
         panic!("expected a Gaussian location-scale fit");
     };
     assert!(
-        fitted.wiggle_knots.is_some(),
+        fitted.wiggle.is_some(),
         "the request's link wiggle must be fitted"
     );
     let formula = format!("y ~ {TERMS} + linkwiggle()");

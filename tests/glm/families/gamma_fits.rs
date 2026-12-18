@@ -1,6 +1,7 @@
 //! Gamma fits with a log link that once did not end, or ended with a wrong shape.
 
 use crate::common::{config, dataset, fit_standard};
+use gam::test_support::reference::rmse;
 use gam::test_support::rng::{Distributions, TestRng};
 use gam::{FitConfig, fit_from_formula};
 use rand::SeedableRng;
@@ -70,22 +71,29 @@ fn gamma_of_shape_4(mean: f64, rng: &mut StdRng) -> f64 {
 }
 
 /// Each step of the search once had its own shape, so the gradient was not that of the
-/// criterion, and the search ended at the smoothest fit with four degrees of freedom.
+/// criterion, and the search ended at the smoothest fit with four degrees of freedom. The search
+/// for the range of the Matérn kernel took no gamma response at all.
 #[test]
-fn a_tensor_smooth_keeps_its_degrees_of_freedom_1074() {
+fn a_surface_is_recovered_with_its_degrees_of_freedom_1074() {
     let mut rng = StdRng::seed_from_u64(20260602);
     let unit = Uniform::new(0.0_f64, 1.0).expect("a range");
-    let mut columns = [const { Vec::new() }; 3];
+    let mut columns = [const { Vec::new() }; 4];
     for _ in 0..300 {
         let (x, z) = (unit.sample(&mut rng), unit.sample(&mut rng));
-        let y = gamma_of_shape_4((2.0 + (PI * x).sin() * (PI * z).cos()).exp(), &mut rng);
-        columns.iter_mut().zip([x, z, y]).for_each(|(column, value)| column.push(value));
+        let eta = 2.0 + (PI * x).sin() * (PI * z).cos();
+        let y = gamma_of_shape_4(eta.exp(), &mut rng);
+        columns.iter_mut().zip([x, z, y, eta]).for_each(|(column, value)| column.push(value));
     }
-    let [x, z, y] = &columns;
+    let [x, z, y, eta] = &columns;
     let data = dataset(&[("x", x), ("z", z), ("y", y)]);
-    let fit = fit_standard("y ~ te(x, z, k=7)", &data, &config("gamma"));
-    let edf = fit.fit.edf_total().expect("the degrees of freedom");
-    assert!(edf > 6.0, "{edf} degrees of freedom, not about 8");
+    for terms in ["te(x, z, k=7)", "matern(x, z)"] {
+        let fit = fit_standard(&format!("y ~ {terms}"), &data, &config("gamma"));
+        let edf = fit.fit.edf_total().expect("the degrees of freedom");
+        assert!(edf > 6.0, "{terms}: {edf} degrees of freedom, not about 8");
+        // Eight degrees of freedom and noise of 0.5 on the log scale leave 0.08.
+        let miss = rmse(&fit.design.design.dot(&fit.fit.beta).to_vec(), eta);
+        assert!(miss < 0.2, "{terms} misses the surface by {miss}");
+    }
 }
 
 /// The shape for the search came from a fit that had not ended. It was 1.2 here, and the search

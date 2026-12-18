@@ -34,7 +34,7 @@ pub struct StandardFitRequest<'a> {
 
 pub struct GaussianLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
-    pub spec: GaussianLocationScaleTermSpec,
+    pub spec: LocationScaleTermSpec,
     pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
@@ -42,7 +42,8 @@ pub struct GaussianLocationScaleFitRequest<'a> {
 
 pub struct BinomialLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
-    pub spec: BinomialLocationScaleTermSpec,
+    pub spec: LocationScaleTermSpec,
+    pub link_kind: InverseLink,
     pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
@@ -50,7 +51,8 @@ pub struct BinomialLocationScaleFitRequest<'a> {
 
 pub struct DispersionLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
-    pub spec: DispersionGlmLocationScaleTermSpec,
+    pub kind: DispersionFamilyKind,
+    pub spec: LocationScaleTermSpec,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }

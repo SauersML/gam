@@ -132,8 +132,8 @@ fn fit_term_collection_on_realized_design(
                 .collect::<Vec<_>>()
         });
     let heuristic_log_lambdas = heuristic_log_lambdas.or(carried_start.as_deref());
-    if spec.has_bounded_linear_terms() {
-        return fit_bounded_term_collection_with_design(
+    let fitted = if spec.has_bounded_linear_terms() {
+        fit_bounded_term_collection_with_design(
             y,
             weights,
             offset,
@@ -142,25 +142,25 @@ fn fit_term_collection_on_realized_design(
             heuristic_log_lambdas,
             family,
             options,
-        );
-    }
-    let base_fit_opts = adaptive_fit_options_base(options, design);
-    let fitted = FittedTermCollection {
-        fit: fit_gamwith_heuristic_log_lambdas(
-            design.design.clone(),
-            y,
-            weights,
-            offset,
-            &design.penalties,
-            heuristic_log_lambdas,
-            family.clone(),
-            &base_fit_opts,
-        )?,
-        design: design.clone(),
+        )?
+    } else {
+        FittedTermCollection {
+            fit: fit_gamwith_heuristic_log_lambdas(
+                design.design.clone(),
+                y,
+                weights,
+                offset,
+                &design.penalties,
+                heuristic_log_lambdas,
+                family.clone(),
+                &adaptive_fit_options_base(options, design),
+            )?,
+            design: design.clone(),
+        }
     };
     // The solver's tolerance is absolute in its own coefficient unit, which only the
     // posterior carries. A fit for the evidence alone has none and is never returned.
-    if !base_fit_opts.evidence_only {
+    if !options.evidence_only {
         enforce_term_constraint_feasibility(&fitted.design, &fitted.fit)?;
     }
     Ok(fitted)

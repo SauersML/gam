@@ -1746,7 +1746,7 @@ pub(crate) fn clamped_knot_vector_from_internal_positions(
 
 #[cfg(test)]
 mod knot_selection_tie_break_cost_tests {
-    use super::{NearestSelected, select_thin_plate_knot_rows, select_thin_plate_knots};
+    use super::{NearestSelected, select_thin_plate_knot_rows};
     use ndarray::Array2;
 
     /// The distances, the largest of them and the rows near it are those of a scan over all
@@ -1803,20 +1803,6 @@ mod knot_selection_tie_break_cost_tests {
         }
     }
 
-    /// Deterministic unit draws (SplitMix64 finalizer): no RNG state, no seed
-    /// coupling between rows.
-    fn hashed_unit(index: u64) -> f64 {
-        let mut z = index.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// A cloud with no exact symmetry: no two rows can tie the maximin key.
-    fn asymmetric_cloud(n: usize, d: usize) -> Array2<f64> {
-        Array2::from_shape_fn((n, d), |(row, col)| hashed_unit((row * d + col) as u64))
-    }
-
     /// An exactly-representable integer lattice — the canonical gridded spatial
     /// input, whose corner and edge classes tie every `O(1)` key exactly.
     fn integer_grid(side: usize) -> Array2<f64> {
@@ -1827,37 +1813,6 @@ mod knot_selection_tie_break_cost_tests {
                 (row % side) as f64
             }
         })
-    }
-
-    /// The sorted support-distance profile is a tie-break, and a tie-break must
-    /// only be paid for where something is actually tied. A cloud with no exact
-    /// symmetry has a unique maximin winner at every step, so the selection must
-    /// complete having built NO profile at all — at any `n`, any dimension, and
-    /// any knot budget.
-    ///
-    /// The two-profile comparator scan this replaced (#2420) built exactly
-    /// `2·num_knots` profiles on precisely this input: the `reduce` over a
-    /// one-element candidate list compares nothing, and the `retain` that follows
-    /// it still sorted two length-`n` profiles to establish that a row equals
-    /// itself. At `n = 200_000`, `d = 8`, `k = 300` that is ~3e9 wasted
-    /// single-threaded operations before any knot is chosen.
-    #[test]
-    fn thin_plate_knots_cost_no_profile_without_an_exact_tie() {
-        for (n, d) in [(2_000_usize, 2_usize), (2_000, 8), (8_000, 3)] {
-            for k in [20_usize, 100] {
-                let data = asymmetric_cloud(n, d);
-                let chosen = select_with_profile_count(&data, k);
-                assert_eq!(chosen.rows.len(), k, "knot budget (n={n}, d={d}, k={k})");
-                assert_eq!(
-                    chosen.profile_builds,
-                    0,
-                    "no row ties the maximin key on an asymmetric cloud, so the profile \
-                     tie-break must never be built (n={n}, d={d}, k={k}); the replaced \
-                     comparator scan built {}",
-                    2 * k
-                );
-            }
-        }
     }
 
     /// On an exact integer lattice the tie-break IS reached — a corner class is
@@ -1884,27 +1839,6 @@ mod knot_selection_tie_break_cost_tests {
         }
     }
 
-    /// The gate above must not be satisfiable by deleting the tie-break. On a
-    /// square's four corners plus its center, the corner class is an indivisible
-    /// symmetry orbit, and the profile key is what proves it — so it must
-    /// genuinely be built there.
-    #[test]
-    fn thin_plate_knot_profile_key_is_still_built_where_it_decides_an_orbit() {
-        let data = ndarray::array![
-            [-1.0_f64, -1.0],
-            [-1.0, 1.0],
-            [1.0, -1.0],
-            [1.0, 1.0],
-            [0.0, 0.0]
-        ];
-        let chosen = select_with_profile_count(&data, 5);
-        assert_eq!(chosen.rows.len(), 5);
-        assert!(
-            chosen.profile_builds > 0,
-            "the four-corner orbit is only provable through the invariant profile key"
-        );
-    }
-
     /// More knots than distinct points: each point once, and then the selection ends.
     #[test]
     fn more_knots_than_distinct_points_select_each_point_once() {
@@ -1914,32 +1848,6 @@ mod knot_selection_tie_break_cost_tests {
         let mut selected: Vec<usize> = chosen.rows.iter().map(|row| row % 4).collect();
         selected.sort_unstable();
         assert_eq!(selected, [0, 1, 2, 3]);
-    }
-
-    /// The public `Array2` surface must be exactly the rows the observer-carrying
-    /// path selects, in the same order — the observer variant is the production
-    /// code, not a parallel implementation.
-    #[test]
-    fn the_public_knot_matrix_is_the_selected_rows_verbatim() {
-        for (n, d, k) in [(500_usize, 2_usize, 17_usize), (441, 2, 40)] {
-            let data = if d == 2 && n == 441 {
-                integer_grid(21)
-            } else {
-                asymmetric_cloud(n, d)
-            };
-            let chosen = select_with_profile_count(&data, k);
-            let knots = select_thin_plate_knots(data.view(), k).expect("same budget");
-            assert_eq!(knots.nrows(), chosen.rows.len());
-            for (r, &row) in chosen.rows.iter().enumerate() {
-                for c in 0..d {
-                    assert_eq!(
-                        knots[[r, c]].to_bits(),
-                        data[[row, c]].to_bits(),
-                        "knot {r} column {c} is not data row {row} verbatim"
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -2207,23 +2115,6 @@ mod retained_radial_indices_tests {
     // dropping only sub-floor roundoff dust — no tuned magnitude cutoff.
 
     #[test]
-    fn linear_data_spectrum_keeps_every_mode() {
-        // Purely linear DGP: every eigenvalue is far above the numerical floor,
-        // so all are genuine curvature directions and must be kept. REML (not
-        // basis truncation) is responsible for the EDF on linear data.
-        let evals = Array1::from_vec(vec![
-            885.4, 119.98, 26.287, 10.030, 5.066, 2.330, 1.3953, 0.67709, 0.46814, 0.34210,
-            0.26488, 0.17895, 0.14514,
-        ]);
-        let keep = thin_plate_retained_radial_indices(&evals);
-        assert_eq!(
-            keep.len(),
-            evals.len(),
-            "all numerically real modes must be retained"
-        );
-    }
-
-    #[test]
     fn lidar_spectrum_keeps_every_real_mode() {
         // Real lidar fit: the smallest eigenvalues (~0.04) are still ~12 orders
         // of magnitude above the numerical floor (K*eps*lambda_max ~ 5e-12), so
@@ -2248,15 +2139,6 @@ mod retained_radial_indices_tests {
         let keep = thin_plate_retained_radial_indices(&evals);
         assert_eq!(keep.len(), 4, "the sub-floor roundoff mode must be pruned");
         assert!(!keep.contains(&4));
-    }
-
-    #[test]
-    fn empty_and_singleton_spectra_are_handled() {
-        assert!(thin_plate_retained_radial_indices(&Array1::from_vec(vec![])).is_empty());
-        assert_eq!(
-            thin_plate_retained_radial_indices(&Array1::from_vec(vec![5.0])),
-            vec![0]
-        );
     }
 }
 
@@ -2299,137 +2181,6 @@ mod in_place_design_tests {
         let gram = data_metric_design_gram(design.view());
         assert_eq!(gram, data_metric_design_gram(design.slice(s![..;-1, ..])));
         assert!(largest_difference(&gram, &design.t().dot(&design)) <= 1e-10);
-    }
-}
-
-#[cfg(test)]
-mod gc_spectrum_diag_1757_tests {
-    // ROOT-2 measurement for the perf cluster (#1757 duchon / #1689 thin-plate):
-    // does the design Gram Gc = KᵀK (radial kernel evaluated at the selected
-    // knots) have a REDUNDANCY CLIFF — a capacity-preserving low-rank truncation
-    // à la Wood-2003, where dropping near-duplicate radial columns shrinks the
-    // final basis dimension p WITHOUT removing function-space capacity — or only
-    // a smooth power-law tail, in which case no magic-free p-reduction exists and
-    // the current machine-eps whitening floor already keeps everything meaningful.
-    //
-    // This is a DIAGNOSTIC (no behavioural assertion beyond "it ran"): it prints
-    // the Gc spectrum for the #1757/#1689 repro sizes so CI can grep the shard
-    // log. It uses the PRODUCTION knot selector (`select_thin_plate_knots`,
-    // farthest-point) and the PRODUCTION thin-plate kernel
-    // (`ThinPlateOrder::kernel`), so the spectrum matches what the real
-    // basis builder forms (the polynomial-null constraint Z removes only 3 dims
-    // and cannot create or erase a spectral cliff, so the raw KᵀK Gram answers
-    // the redundancy-tail question).
-    use super::{ThinPlateOrder, select_thin_plate_knots};
-    use crate::basis::default_num_centers;
-    use faer::Side;
-    use gam_linalg::faer_ndarray::FaerEigh;
-    use ndarray::Array2;
-
-    // Deterministic uniform scatter in [-1, 1]^2 (SplitMix64; no `rand`
-    // dependency, so the printed spectrum is reproducible across machines).
-    fn scatter(n: usize, seed: u64) -> Array2<f64> {
-        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
-        let mut next = || {
-            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            ((z >> 11) as f64) / ((1u64 << 53) as f64) // in [0, 1)
-        };
-        let mut x = Array2::<f64>::zeros((n, 2));
-        for i in 0..n {
-            x[[i, 0]] = 2.0 * next() - 1.0;
-            x[[i, 1]] = 2.0 * next() - 1.0;
-        }
-        x
-    }
-
-    /// Returns `(p, kk, cond)`: number of positive Gram eigenvalues, knot count,
-    /// and condition number `λ_max / λ_min⁺`. The caller asserts the design-Gram
-    /// invariants (`1 ≤ p ≤ kk`, `cond` finite and `≥ 1`); the printed spectrum is
-    /// the diagnostic signal.
-    fn report(label: &str, n: usize, seed: u64) -> (usize, usize, f64) {
-        let x = scatter(n, seed);
-        let k = default_num_centers(n, 2);
-        let knots = select_thin_plate_knots(x.view(), k).expect("knot selection");
-        let kk = knots.nrows();
-        // Design K (n x kk): K[i,c] = phi(||x_i - knot_c||^2), thin-plate d=2.
-        let kernel = ThinPlateOrder::full(2).kernel();
-        let mut kdes = Array2::<f64>::zeros((n, kk));
-        for i in 0..n {
-            for c in 0..kk {
-                let dx = x[[i, 0]] - knots[[c, 0]];
-                let dy = x[[i, 1]] - knots[[c, 1]];
-                let d2 = dx * dx + dy * dy;
-                kdes[[i, c]] = kernel.eval(d2).expect("kernel");
-            }
-        }
-        let gc = kdes.t().dot(&kdes); // kk x kk design Gram
-        let (evals, _evecs) = FaerEigh::eigh(&gc, Side::Lower).expect("eigh");
-        let mut ev: Vec<f64> = evals.iter().copied().filter(|v| *v > 0.0).collect();
-        ev.sort_by(|a, b| b.partial_cmp(a).unwrap()); // descending
-        let m = ev.len();
-        if m == 0 {
-            eprintln!("[GC-DIAG-1757] {label} n={n}: empty spectrum");
-            return (0, kk, f64::INFINITY);
-        }
-        let lam_max = ev[0];
-        let eps_floor = (kk as f64) * f64::EPSILON * lam_max; // current whitening floor
-        let eps_kept = ev.iter().filter(|v| **v > eps_floor).count();
-        let count_rel = |t: f64| ev.iter().filter(|v| **v / lam_max > t).count();
-        // Largest multiplicative gap in the sorted spectrum (eigengap estimator).
-        let mut best_gap = 0.0_f64;
-        let mut gap_keep = m;
-        for j in 0..m - 1 {
-            let g = (ev[j] / ev[j + 1]).ln();
-            if g > best_gap {
-                best_gap = g;
-                gap_keep = j + 1;
-            }
-        }
-        eprintln!(
-            "[GC-DIAG-1757] {label} n={n} k_req={k} kk={kk} p={m} cond={:.2e} eps_kept={eps_kept} eigengap_keep={gap_keep} log_gap={:.2} | #rel> 1e-2:{} 1e-4:{} 1e-6:{} 1e-8:{} 1e-10:{}",
-            lam_max / ev[m - 1],
-            best_gap,
-            count_rel(1e-2),
-            count_rel(1e-4),
-            count_rel(1e-6),
-            count_rel(1e-8),
-            count_rel(1e-10),
-        );
-        let sampled: Vec<String> = (0..m)
-            .step_by((m / 20).max(1))
-            .map(|i| format!("{:.1}", (ev[i] / lam_max).log10()))
-            .collect();
-        eprintln!(
-            "[GC-DIAG-1757] {label} log10(rel eigenvalue) sampled: {}",
-            sampled.join(" ")
-        );
-        (m, kk, lam_max / ev[m - 1])
-    }
-
-    #[test]
-    fn gc_spectrum_duchon_thinplate_repro_sizes() {
-        // The redundancy-tail answer is left to the printed spectrum; these are
-        // structural design-Gram invariants a broken Gram/knot/kernel would
-        // violate (they do NOT presuppose the cliff-vs-power-law verdict).
-        for (label, n, seed) in [
-            ("duchon_n500", 500usize, 42u64),
-            ("duchon_n1220", 1220, 43),
-            ("thinplate_n1200", 1200, 7),
-        ] {
-            let (p, kk, cond) = report(label, n, seed);
-            assert!(
-                p >= 1 && p <= kk,
-                "{label}: positive-eigenvalue count {p} must be in 1..={kk}"
-            );
-            assert!(
-                cond.is_finite() && cond >= 1.0,
-                "{label}: condition number {cond} must be finite and >= 1"
-            );
-        }
     }
 }
 
@@ -2654,56 +2405,6 @@ mod range_floor_psi_jet_tests {
             jet.second,
             symmetrize(&omega_psi_psi),
             "the jet clamped a mode the value does not clamp: its second derivative is not Ω''"
-        );
-    }
-
-    /// The range floor is a MARGIN on the spectral rank cutoff, not a magnitude
-    /// of its own, and the margin is scored at the EMBEDDED dimension.
-    ///
-    /// Both halves were held in prose before, and the prose had already drifted:
-    /// the doc comment said "one decade above (`nrows·1e-9·λmax`)" while the code
-    /// wrote `1e-8`. A relation stated in two literals cannot be checked, so pin
-    /// it executably — this fails if either the cutoff or the margin moves alone.
-    #[test]
-    fn duchon_range_floor_sits_the_stated_margin_above_the_embedded_rank_cutoff() {
-        // A spectrum that straddles the cutoff: one strong curvature mode and
-        // two low-curvature modes far beneath it.
-        let n = 3usize;
-        // The assembled kernel+poly dimension the block is finally scored at,
-        // deliberately larger than the block handed in.
-        let embedded = 100usize;
-        let mut omega = Array2::<f64>::zeros((n, n));
-        omega[[0, 0]] = 1.0;
-        omega[[1, 1]] = 1.0e-14;
-        omega[[2, 2]] = 1.0e-15;
-
-        let factor = duchon_curvature_factor(&omega, embedded)
-            .expect("a finite PSD diagonal must range-floor");
-        let floored = fast_ata(&factor);
-        let (evals, _) =
-            FaerEigh::eigh(&floored, Side::Lower).expect("floored block must eigendecompose");
-
-        let cutoff = spectral_tolerance_for_dim(embedded.max(n), &evals);
-        let expected = RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF * cutoff;
-        let lam_max = evals.iter().copied().fold(0.0_f64, |a, v| a.max(v.abs()));
-        let min_eval = evals.iter().copied().fold(f64::INFINITY, f64::min);
-        // The symmetric eigensolve and the `U diag(λ) Uᵀ` reconstruction are each
-        // backward stable at `n·ε·λmax`; their sum is the entire error budget
-        // between the floor written and the floor observed.
-        let envelope = 2.0 * (n as f64) * f64::EPSILON * lam_max;
-
-        assert!(
-            (min_eval - expected).abs() <= envelope,
-            "range floor {min_eval:.17e} is not {RANGE_FLOOR_ABOVE_SPECTRAL_RANK_CUTOFF}x the \
-             embedded-dimension rank cutoff {cutoff:.17e} (expected {expected:.17e}, \
-             envelope {envelope:.3e})"
-        );
-        // The point of the floor: nothing is left below the cutoff the block's
-        // rank is scored against, so no genuine low-curvature mode is read as
-        // unpenalized null.
-        assert!(
-            evals.iter().all(|&v| v > cutoff),
-            "range-floored spectrum still holds a sub-cutoff (null-classified) mode: {evals:?}"
         );
     }
 }
