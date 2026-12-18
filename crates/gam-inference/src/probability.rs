@@ -117,14 +117,6 @@ fn zero_point_mass(mu: f64, total_var: f64) -> Option<(f64, f64)> {
     (mu == 0.0 && total_var == 0.0).then_some((0.0, 0.0))
 }
 
-/// Mass the point mass at zero of [`zero_point_mass`] puts on `[lower, upper]`:
-/// one when the set holds zero, else none. `None` when the moments are not that
-/// law's.
-fn zero_point_mass_content(mu: f64, total_var: f64, lower: f64, upper: f64) -> Option<f64> {
-    zero_point_mass(mu, total_var)
-        .map(|_| if lower <= 0.0 && 0.0 <= upper { 1.0 } else { 0.0 })
-}
-
 /// Equal-tailed predictive interval for a strictly-positive, right-skewed
 /// response modelled as a Gamma whose first two moments match a point
 /// prediction: mean `mu` and total predictive variance `total_var`
@@ -446,72 +438,6 @@ pub(crate) fn negative_binomial_quantile(p: f64, mu: f64, theta: f64) -> f64 {
     count_quantile_bracket_bisect(&cdf, seed, p)
 }
 
-/// The moment-matched count predictive a count band and its content are both read
-/// from: the exact conditional Poisson, or the Negative-Binomial that carries the
-/// excess variance. One constructor fixes the law, so the edges and the mass
-/// reported for them cannot come from two different laws.
-#[derive(Clone, Copy, Debug)]
-enum CountPredictive {
-    Poisson { mu: f64 },
-    NegativeBinomial { mu: f64, theta: f64 },
-}
-
-impl CountPredictive {
-    /// Count predictive with mean `mu` and total variance `total_var ≥ μ`: the
-    /// Gamma–Poisson NB carrying the excess, or the exact
-    /// Poisson when there is none (see [`poisson_moment_matched_interval`]).
-    fn new(mu: f64, total_var: f64) -> Option<Self> {
-        if !(mu.is_finite() && mu > 0.0 && total_var.is_finite() && total_var > 0.0) {
-            return None;
-        }
-        // Estimation uncertainty inflates the count variance beyond the Poisson
-        // floor `Var(Y|μ) = μ`; the excess is the (approximate) sampling variance
-        // of `μ̂`. A `total_var` below `μ` is degenerate (a caller broke the
-        // contract).
-        let excess = total_var - mu;
-        if excess < 0.0 {
-            return None;
-        }
-        let theta = mu * mu / excess;
-        Some(if theta.is_finite() {
-            Self::NegativeBinomial { mu, theta }
-        } else {
-            Self::Poisson { mu }
-        })
-    }
-
-    fn quantile(self, p: f64) -> f64 {
-        match self {
-            Self::Poisson { mu } => poisson_quantile(p, mu),
-            Self::NegativeBinomial { mu, theta } => negative_binomial_quantile(p, mu, theta),
-        }
-    }
-
-    /// `P(Y ≤ k)` at an integer `k`; zero below the support.
-    fn cdf(self, k: f64) -> f64 {
-        if k < 0.0 {
-            return 0.0;
-        }
-        match self {
-            Self::Poisson { mu } => poisson_cdf_at(k, mu),
-            Self::NegativeBinomial { mu, theta } => negative_binomial_cdf_at(k, mu, theta),
-        }
-    }
-
-    /// Equal-tailed band `[F⁻¹(p_lo), F⁻¹(p_hi)]`, or `None` when the quantiles
-    /// come out non-finite or mis-ordered.
-    fn band(self, p_lo: f64, p_hi: f64) -> Option<(f64, f64)> {
-        let q_lo = self.quantile(p_lo);
-        let q_hi = self.quantile(p_hi);
-        (q_lo.is_finite() && q_hi.is_finite() && q_hi >= q_lo).then_some((q_lo, q_hi))
-    }
-
-    /// Mass on the integer set `{lower, …, upper}`: `F(upper) − F(lower − 1)`.
-    fn content(self, lower: f64, upper: f64) -> f64 {
-        self.cdf(upper) - self.cdf(lower - 1.0)
-    }
-}
-
 /// CDF of a Poisson with mean `mu ≥ 0` at the integer count `k ≥ 0`:
 /// `P(Y ≤ k) = Q(k+1, μ)`, the regularized *upper* incomplete gamma (the standard
 /// Poisson↔gamma identity). Increasing in `k`; `P(Y ≤ 0) = e^{−μ}` is the zero mass.
@@ -606,26 +532,19 @@ pub fn poisson_moment_matched_interval(
     if let Some(band) = zero_point_mass(mu, total_var) {
         return Some(band);
     }
-    CountPredictive::new(mu, total_var)?.band(p_lo, p_hi)
-}
-
-/// Mass the count predictive of [`poisson_moment_matched_interval`] — the same
-/// law, in the same regime — puts on the integer set `{lower, …, upper}`.
-///
-/// A discrete law's quantile set cannot carry an arbitrary mass: it carries
-/// `F(upper) − F(lower − 1) ≥ p_hi − p_lo`, the excess being the atoms at its
-/// edges. That is the coverage the band promises, so a coverage audit targets it
-/// rather than `p_hi − p_lo`. `None` for the moments the interval also refuses.
-pub fn poisson_moment_matched_content(
-    mu: f64,
-    total_var: f64,
-    lower: f64,
-    upper: f64,
-) -> Option<f64> {
-    if let Some(content) = zero_point_mass_content(mu, total_var, lower, upper) {
-        return Some(content);
+    if !(mu.is_finite() && mu > 0.0 && total_var.is_finite() && total_var >= mu) {
+        return None;
     }
-    Some(CountPredictive::new(mu, total_var)?.content(lower, upper))
+    let theta = mu * mu / (total_var - mu);
+    let quantile = |p: f64| {
+        if theta.is_finite() {
+            negative_binomial_quantile(p, mu, theta)
+        } else {
+            poisson_quantile(p, mu)
+        }
+    };
+    let (lower, upper) = (quantile(p_lo), quantile(p_hi));
+    (lower.is_finite() && upper.is_finite() && upper >= lower).then_some((lower, upper))
 }
 
 /// Equal-tailed predictive interval for the observed proportion `K/m` of a new
@@ -961,9 +880,7 @@ pub fn tweedie_moment_matched_interval(
 }
 
 /// Effective dispersion `φ_eff = total_var / μ^p` of the Tweedie predictive with
-/// mean `mu` and total variance `total_var`, the one law both
-/// [`tweedie_moment_matched_interval`] and [`tweedie_moment_matched_content`]
-/// read. `None` for degenerate inputs.
+/// mean `mu` and total variance `total_var`. `None` for degenerate inputs.
 fn tweedie_effective_dispersion(mu: f64, phi: f64, power: f64, total_var: f64) -> Option<f64> {
     if !(mu.is_finite()
         && mu > 0.0
@@ -979,35 +896,6 @@ fn tweedie_effective_dispersion(mu: f64, phi: f64, power: f64, total_var: f64) -
     }
     let phi_eff = total_var / mu.powf(power);
     (phi_eff.is_finite() && phi_eff > 0.0).then_some(phi_eff)
-}
-
-/// Mass the Tweedie predictive of [`tweedie_moment_matched_interval`] puts on
-/// `[lower, upper]`: `F(upper) − P(Y < lower)`. Above zero the law is continuous,
-/// so `P(Y < lower) = F(lower)`; a band whose lower edge is the support floor
-/// holds the zero atom whole. The content is `p_hi − p_lo` wherever both edges sit
-/// on the continuous part and exceeds it by the atom's surplus when the band
-/// starts at zero. `None` for the moments the interval also refuses.
-pub fn tweedie_moment_matched_content(
-    mu: f64,
-    phi: f64,
-    power: f64,
-    total_var: f64,
-    lower: f64,
-    upper: f64,
-) -> Option<f64> {
-    if let Some(content) = zero_point_mass_content(mu, total_var, lower, upper) {
-        return Some(content);
-    }
-    let phi_eff = tweedie_effective_dispersion(mu, phi, power, total_var)?;
-    if !(upper.is_finite() && upper >= 0.0) {
-        return None;
-    }
-    let below = if lower > 0.0 {
-        tweedie_cdf_at(lower, mu, phi_eff, power)
-    } else {
-        0.0
-    };
-    Some(tweedie_cdf_at(upper, mu, phi_eff, power) - below)
 }
 
 /// Regularized lower incomplete gamma `P(a, x)` alone — see
