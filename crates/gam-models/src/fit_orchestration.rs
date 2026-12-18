@@ -24,9 +24,8 @@ use crate::gamlss::{
 };
 
 use crate::survival::latent::{
-    LatentBinaryTermFitResult, LatentBinaryTermSpec, LatentSurvivalTermFitResult,
-    LatentSurvivalTermSpec, fit_latent_binary_terms, fit_latent_survival_terms,
-    latent_hazard_loading,
+    LatentResponse, LatentSurvivalTermFitResult, LatentSurvivalTermSpec,
+    fit_latent_survival_terms, latent_hazard_loading,
 };
 
 use crate::survival::lognormal_kernel::FrailtySpec;

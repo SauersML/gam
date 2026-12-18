@@ -73,9 +73,6 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
         FitRequest::LatentSurvival(request) => fit_latent_survival_model(request)
             .map(FitResult::LatentSurvival)
             .map_err(wrap_solver_err),
-        FitRequest::LatentBinary(request) => fit_latent_binary_model(request)
-            .map(FitResult::LatentBinary)
-            .map_err(wrap_solver_err),
         FitRequest::TransformationNormal(request) => fit_transformation_normal_model(request)
             .map(FitResult::TransformationNormal)
             .map_err(wrap_solver_err),
@@ -355,9 +352,6 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
             ("a survival fit", specs)
         }
         FitRequest::LatentSurvival(request) => ("a survival fit", vec![&request.spec.meanspec]),
-        FitRequest::LatentBinary(request) => {
-            ("a latent-binary fit", vec![&request.spec.meanspec])
-        }
     };
     TermCollectionSpec::refuse_constrained_terms(model, specs)
         .map_err(|reason| WorkflowError::InvalidConfig { reason })

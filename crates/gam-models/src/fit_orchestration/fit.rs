@@ -2253,17 +2253,6 @@ pub(crate) fn fit_latent_survival_model(
     )
 }
 
-pub(crate) fn fit_latent_binary_model(
-    request: LatentBinaryFitRequest<'_>,
-) -> Result<LatentBinaryTermFitResult, FitFailure> {
-    fit_latent_binary_terms(
-        request.data,
-        request.spec,
-        request.frailty,
-        &request.options,
-    )
-}
-
 pub(crate) fn fit_transformation_normal_model(
     request: TransformationNormalFitRequest<'_>,
 ) -> Result<TransformationNormalFitResult, FitFailure> {
