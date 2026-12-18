@@ -1,13 +1,5 @@
 //! Results of the cross-block identifiability audit.
 
-/// What one block keeps.
-#[derive(Debug, Clone)]
-pub struct BlockIdentity {
-    pub block_name: String,
-    pub original_dim: usize,
-    pub effective_dim: usize,
-}
-
 /// A column that yields to the columns `reason` names.
 #[derive(Debug, Clone)]
 pub struct DroppedColumn {
@@ -18,7 +10,8 @@ pub struct DroppedColumn {
 
 #[derive(Debug, Clone)]
 pub struct IdentifiabilityAudit {
-    pub blocks: Vec<BlockIdentity>,
+    /// The columns that stay, over all blocks.
+    pub rank: usize,
     pub dropped_columns: Vec<DroppedColumn>,
     /// Some redundancy has no owner, so no reduction is the model the caller
     /// asked for and the fit must be refused.

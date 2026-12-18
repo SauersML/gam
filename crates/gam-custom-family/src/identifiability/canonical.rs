@@ -138,7 +138,7 @@ pub fn check_converged_identifiability(
     mode: &FamilyLinearizationState<'_>,
 ) -> Result<(), CustomFamilyError> {
     let information = Information::assemble(raw_specs, joint_penalties, mode)?;
-    let pilot: usize = canonical.audit.blocks.iter().map(|block| block.effective_dim).sum();
+    let pilot = canonical.audit.rank;
     let dropped: Vec<usize> = (0..information.width())
         .filter(|column| {
             [&canonical.kept, &canonical.near_copies]

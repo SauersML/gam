@@ -118,11 +118,7 @@ pub use roundoff::weighted_residual_is_at_roundoff_floor;
 use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
 pub use gauge::Gauge;
-pub use identifiability_audit::{
-    BlockIdentity,
-    DroppedColumn,
-    IdentifiabilityAudit,
-};
+pub use identifiability_audit::{DroppedColumn, IdentifiabilityAudit};
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
     structural_penalty_root,
