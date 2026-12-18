@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
 
 pub mod assembly;
+mod block_quadrature_contract;
 pub(crate) mod eval;
 mod expected_curvature;
 mod firth;
@@ -1647,7 +1648,7 @@ pub(crate) enum LatchedPieceRule {
     /// admission adapted, in the logistic image of the standardized axis `z = √λ·t`
     /// oriented so its standardized skewness is positive.
     Composite {
-        breakpoints: Vec<gam_problem::laplace_sampler_contract::AxisBreakpoint>,
+        breakpoints: Vec<crate::estimate::reml::block_quadrature_contract::AxisBreakpoint>,
     },
 }
 

@@ -7,13 +7,14 @@ use crate::saved_prior::SavedPrior;
 use crate::survival::predict::{FittedSurvivalBlocks, FittedSurvivalRows};
 
 /// The log posterior in the saved coefficients: those of the time transform, of the marginal
-/// index, of the slope, of the score warp and of the link deviation, in this order. The law of the
-/// score is the one the fit used.
+/// index, of the slope of each score, of the score warp and of the link deviation, in this order.
+/// The law of the scores is the one the fit used.
 pub struct SurvivalMarginalSlopePosterior {
     family: SurvivalMarginalSlopeFamily,
     at_fit: Vec<ParameterBlockState>,
-    /// Design and offset of the time block at the exit, of the marginal index and of the slope.
-    indices: [(DesignMatrix, Array1<f64>); 3],
+    /// What the time block at the exit, the marginal index and the slope have beside their
+    /// coefficients.
+    offsets: [Array1<f64>; 3],
     prior: SavedPrior,
 }
 
@@ -31,22 +32,23 @@ impl SurvivalMarginalSlopePosterior {
         let (family, at_fit) =
             saved_family_of_model(model, &blocks, &rows.entry_at_origin, events, prior_weights)?;
         let fit = model.unified().ok_or("a marginal-slope posterior needs the saved fit")?;
-        let posterior = Self {
-            family,
-            at_fit,
-            indices: [
-                (blocks.time.exit, blocks.time.exit_offset),
-                (blocks.marginal, blocks.marginal_offset),
-                (blocks.slope, blocks.slope_offset),
-            ],
-            prior: SavedPrior::of_fit(fit)?,
-        };
+        let designs = Self::designs(&family);
+        let offsets = std::array::from_fn(|k| &at_fit[k].eta - &designs[k].dot(&at_fit[k].beta));
+        let posterior = Self { family, at_fit, offsets, prior: SavedPrior::of_fit(fit)? };
         // A sampler only learns that a point has no density. Why the fitted one has none is said
         // here.
         posterior
             .log_likelihood(&fit.beta)
             .map_err(|error| format!("the likelihood at the fitted coefficients: {error}"))?;
         Ok(posterior)
+    }
+
+    fn designs(family: &SurvivalMarginalSlopeFamily) -> [&DesignMatrix; 3] {
+        [
+            &family.design_exit,
+            &family.marginal_design,
+            family.slope_layout.coefficient_design(),
+        ]
     }
 
     /// The log density at `beta` up to a constant, with its gradient. `None` where there is none.
@@ -63,7 +65,8 @@ impl SurvivalMarginalSlopePosterior {
             block.beta.assign(&beta.slice(ndarray::s![start..end]));
             start = end;
         }
-        for (block, (design, offset)) in blocks.iter_mut().zip(&self.indices) {
+        let designs = Self::designs(&self.family);
+        for ((block, design), offset) in blocks.iter_mut().zip(designs).zip(&self.offsets) {
             block.eta = design.dot(&block.beta) + offset;
         }
         let ExactNewtonJointGradientEvaluation { log_likelihood, gradient } =
@@ -74,6 +77,7 @@ impl SurvivalMarginalSlopePosterior {
 
 #[cfg(test)]
 mod tests {
+    use super::super::alo_replay::row_program;
     use super::*;
     use crate::fit_orchestration::{FitConfig, fit_formula_to_payload};
     use crate::probability::standard_normal_quantile;
@@ -84,7 +88,8 @@ mod tests {
 
     /// Rows that enter late, are censored, weigh differently and carry offsets: for a normal
     /// score, for one whose law the fit takes from the data, for a slope that changes along
-    /// follow-up, and with a warp of the score and a deviation of the link.
+    /// follow-up, with a warp of the score and a deviation of the link, and for two scores. The rows
+    /// leave-one-out reads add up to the gradient of the likelihood.
     #[test]
     fn saved_survival_marginal_slope_posterior_has_the_slope_and_curvature_of_the_fit() {
         for (formula, slope_formula, skewed, slope_time_k) in [
@@ -97,6 +102,7 @@ mod tests {
                 false,
                 None,
             ),
+            ("Surv(entry, exit, event) ~ x", "slope(z, x) + slope(z2, 1)", true, None),
         ] {
             let name = format!("{formula}, slope {slope_formula} over {slope_time_k:?}, {skewed}");
             let rows = (0..400).map(|i| {
@@ -108,19 +114,20 @@ mod tests {
                 let x = -1.0 + at / 200.0;
                 let score = normal(0.618_033_988_75);
                 let z = if skewed { (0.8 * score).exp() } else { score };
+                let z2 = 0.6 * score + 0.8 * normal(0.707_106_781_19);
                 let [offset, slope_offset] = [0.2 * f64::from(i % 3), 0.1 * f64::from(i % 2)];
-                let index = 0.4 * x + offset + (0.4 + slope_offset) * score;
+                let index = 0.4 * x + offset + (0.4 + slope_offset) * score + 0.2 * z2;
                 let failure = (1.1 - index - normal(0.754_877_666_25)).exp();
                 let window = 1.0 + 9.0 * uniform(0.569_840_290_99);
                 let exit = failure.min(window).max(1e-3);
                 let entry = if i % 4 == 0 { 0.3 * exit } else { 0.0 };
                 let event = f64::from(u8::from(failure <= window));
-                [entry, exit, event, x, z, f64::from(1 + i % 2), offset, slope_offset]
+                [entry, exit, event, x, z, z2, f64::from(1 + i % 2), offset, slope_offset]
                     .map(|value| format!("{value:.17e}"))
                     .to_vec()
                     .into()
             });
-            let headers = ["entry", "exit", "event", "x", "z", "w", "o", "os"];
+            let headers = ["entry", "exit", "event", "x", "z", "z2", "w", "o", "os"];
             let data = gam_data::encode_recordswith_inferred_schema(
                 headers.map(str::to_string).to_vec(),
                 rows.collect(),
@@ -165,6 +172,17 @@ mod tests {
             assert_posterior_of_fit(&name, fit, |beta, gradient| {
                 posterior.log_density(beta, gradient)
             });
+
+            let (_, gradient) = posterior.log_likelihood(&fit.beta).expect("a likelihood");
+            let by_row = row_program(posterior.family.clone(), posterior.at_fit.clone())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut summed = Array1::<f64>::zeros(gradient.len());
+            for row in 0..data.values.nrows() {
+                summed -= &(by_row.row)(row).expect("a row").nll_score;
+            }
+            for (rows, joint) in summed.iter().zip(&gradient) {
+                approx::assert_relative_eq!(*rows, *joint, epsilon = 1e-7, max_relative = 1e-7);
+            }
         }
     }
 }

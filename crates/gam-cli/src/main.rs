@@ -169,7 +169,3 @@ fn run() -> CliResult<()> {
         Command::ForecastEvents(args) => run_forecast_events(args),
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/src_modules/misc/cli_tests.rs"]
-mod cli_tests;

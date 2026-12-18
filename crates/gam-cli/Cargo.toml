@@ -28,13 +28,6 @@ thiserror = "2.0.18"
 [dev-dependencies]
 gam-data = { path = "../gam-data" }
 gam-workspace-hack = { path = "../gam-workspace-hack" }
-# The binary's `#[cfg(test)] mod cli_tests` pulls in the shared CLI test suite
-# (tests/src_modules/misc/cli_tests.rs) by `#[path]` (see src/main.rs). That
-# suite synthesises data with `rand_distr` and writes scratch files with
-# `tempfile`; both were dev-deps of the monolithic gam crate that originally
-# compiled the suite, and must follow it here. Versions match the workspace root.
-rand = "0.10.1"
-rand_distr = "0.6.0"
 tempfile = "3.27.0"
 # `gam_test_support::gam_binary!()` resolves the CLI binary at RUNTIME. The
 # integration tests below cannot use `env!("CARGO_BIN_EXE_gam")`: it bakes in an

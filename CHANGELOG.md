@@ -126,7 +126,9 @@
   for survival times the draws came from a normal approximation, cut at the constraints of the model.
   They now come from the model's own likelihood, with `method == "hmc"`. A yes/no model without a
   warp or a link deviation has no constraints, and its draws carry the uncertainty of the score's
-  estimated law, as before. A survival model with several scores keeps the approximation.
+  estimated law, as before.
+- **`gam diagnose` leaves out rows of a survival marginal slope with several scores.** It refused such a
+  saved model, because it could not rebuild the likelihood of its rows.
 - **`sample()` draws from the exact posterior of the latent survival models.** With
   `survival_likelihood="latent"` or `"latent-binary"` the draws came from a normal approximation. They
   now come from the model's own likelihood, with `method == "hmc"`. A fit whose events are separated by

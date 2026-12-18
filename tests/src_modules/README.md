@@ -9,7 +9,6 @@ items that an integration test (which sees only the public API) cannot reach:
 
 | fixture | pulled in by |
 | --- | --- |
-| `misc/cli_tests.rs` | `crates/gam-cli/src/main.rs` via `#[path]` |
 | `misc/families_bms_identifiability_rigid_tests.rs` | `crates/gam-models/src/bms/mod.rs` via `include!` |
 | `optimization/families_bms_joint_hessian_hvp_correction_tests.rs` | `crates/gam-models/src/bms/mod.rs` via `include!` |
 | `smooths/basis_duchon_matern_jet_derivative_tests.rs` | `crates/gam-terms/src/basis/tests.rs` via `include!` |

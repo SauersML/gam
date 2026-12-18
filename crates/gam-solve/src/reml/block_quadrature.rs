@@ -8,10 +8,10 @@
 
 use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::laplace_sampler_contract::{
+use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
+use crate::estimate::reml::block_quadrature_contract::{
     AxisBreakpoint, BlockExcessTarget, BlockQuadratureMarginal, BlockQuadratureMoments,
-    BlockQuadratureOrderRefusal, BlockQuadratureOrderStep, BlockQuadratureRefusal,
-    CompositeAxisMarginal, CompositeNode, LaplaceMarginalCorrector,
+    BlockQuadratureOrderStep, CompositeAxisMarginal, CompositeNode, LaplaceMarginalCorrector,
 };
 use ndarray::{Array1, Array2, ArrayView2, s};
 
@@ -1841,7 +1841,7 @@ mod tests {
     };
     use gam_linalg::matrix::SparseDesignMatrix;
     use gam_math::quadrature::standard_normal_gauss_hermite_order_is_representable as representable;
-    use gam_problem::laplace_sampler_contract::{
+    use crate::estimate::reml::block_quadrature_contract::{
         BlockAxisCut, BlockAxisTruncation, select_block_quadrature_orders,
     };
     use ndarray::array;

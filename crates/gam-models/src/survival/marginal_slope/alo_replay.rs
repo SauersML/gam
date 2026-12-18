@@ -11,7 +11,7 @@ use crate::inference::model::FittedModel;
 use crate::survival::construction::{
     SurvivalLikelihoodMode, survival_derivative_guard_for_likelihood,
 };
-use crate::survival::predict::MarginalSlopeRows;
+use crate::survival::predict::{MarginalSlopeRows, ScoreRows};
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
 pub(super) struct SurvivalMarginalSlopeSavedRows<'a> {
@@ -27,22 +27,12 @@ pub(super) struct SurvivalMarginalSlopeSavedRows<'a> {
     pub entry_at_origin: &'a Array1<bool>,
     pub marginal_design: &'a DesignMatrix,
     pub marginal_offset: &'a Array1<f64>,
-    pub slope_design: &'a DesignMatrix,
-    /// The other two follow-up channels of a slope that varies along follow-up
-    /// (gam#2765, gam#2767): the same coefficients read against the time margin
-    /// at the row's ENTRY time, and against the exit-time derivative of that
-    /// margin. `None` is the time-constant slope, where `g₀ = g₁` and `ġ₁ = 0`
-    /// identically.
-    ///
-    /// Passing `None` for a fit that HAS a margin does not merely lose
-    /// precision — it replays a different model, so the caller must supply these
-    /// whenever the saved model carries a slope time basis.
-    pub slope_follow_up: Option<(&'a DesignMatrix, &'a DesignMatrix)>,
-    pub slope_offset: &'a Array1<f64>,
-    pub latent_z: &'a Array1<f64>,
+    pub slope_layout: SlopeLayout,
+    /// The scores on the axes of the fit, one column each.
+    pub scores: Array2<f64>,
     pub event: &'a Array1<f64>,
     pub prior_weights: &'a Array1<f64>,
-    pub score_variance: f64,
+    pub score_covariance: MarginalSlopeCovariance,
     pub derivative_guard: f64,
     pub time_wiggle_knots: Option<&'a Array1<f64>>,
     pub time_wiggle_degree: Option<usize>,
@@ -55,21 +45,9 @@ pub(super) struct SurvivalMarginalSlopeSavedRows<'a> {
     pub score_warp_runtime: Option<&'a DeviationRuntime>,
     pub link_deviation_runtime: Option<&'a DeviationRuntime>,
     pub gaussian_frailty_sd: Option<f64>,
-    /// The latent measure the saved fit integrated against (gam#2923). A
-    /// declared empirical law is replayed by the anchored frame, exactly as the
-    /// fit ran it; `None` or `StandardNormal` is the Gaussian closed form.
-    pub latent_measure: Option<&'a crate::bms::LatentMeasureKind>,
-    /// The scaled conditioning covariates a LOCAL latent law reads, one row per
-    /// replayed row, in the law's own feature order (gam#2929).
-    ///
-    /// A saved local law carries its centres, grids, bandwidth and mixture rule
-    /// but not its training rows' mixtures, which are a function of exactly
-    /// these covariates
-    /// ([`crate::bms::LatentMeasureKind::with_rebuilt_training_mixtures`]), so
-    /// the replay rebuilds them here the way prediction rebuilds a prediction
-    /// row's. `None` for every other law; a local law without them names no
-    /// per-row grid and is refused rather than replayed on the pooled one.
-    pub local_law_conditioning: Option<&'a Array2<f64>>,
+    /// The law the fit's index is anchored on (gam#2923). `None` is the normal law, on which the
+    /// anchor has a closed form.
+    pub latent_law: Option<SurvivalLatentLaw>,
 }
 
 pub struct SurvivalMarginalSlopeSavedAloReplay {
@@ -85,17 +63,16 @@ fn validate_replay_input(
     let n = input.event.len();
     if n == 0
         || input.prior_weights.len() != n
-        || input.latent_z.len() != n
+        || input.scores.nrows() != n
         || input.offset_entry.len() != n
         || input.offset_exit.len() != n
         || input.derivative_offset_exit.len() != n
         || input.marginal_offset.len() != n
-        || input.slope_offset.len() != n
         || input.design_entry.nrows() != n
         || input.design_exit.nrows() != n
         || input.design_derivative_exit.nrows() != n
         || input.marginal_design.nrows() != n
-        || input.slope_design.nrows() != n
+        || input.slope_layout.coefficient_design().nrows() != n
     {
         return Err("saved survival marginal-slope row channels are not aligned".to_string());
     }
@@ -108,7 +85,7 @@ fn validate_replay_input(
             input.time_beta,
         ),
         ("marginal", input.marginal_design, input.marginal_beta),
-        ("slope", input.slope_design, input.slope_beta),
+        ("slope", input.slope_layout.coefficient_design(), input.slope_beta),
     ] {
         if design.ncols() != beta.len() {
             return Err(format!(
@@ -124,23 +101,18 @@ fn validate_replay_input(
             input.derivative_guard,
         ));
     }
-    if !input.score_variance.is_finite() || input.score_variance < 0.0 {
-        return Err(format!(
-            "saved survival marginal-slope score variance must be finite and non-negative, got {}",
-            input.score_variance,
-        ));
-    }
+    input.slope_layout.validate_for(input.scores.ncols())?;
     for (row, ((event, weight), z)) in input
         .event
         .iter()
         .zip(input.prior_weights)
-        .zip(input.latent_z)
+        .zip(input.scores.rows())
         .enumerate()
     {
         if (*event != 0.0 && *event != 1.0)
             || !weight.is_finite()
             || *weight < 0.0
-            || !z.is_finite()
+            || z.iter().any(|score| !score.is_finite())
         {
             return Err(format!(
                 "saved survival marginal-slope invalid event/weight/z at row {row}: event={event}, weight={weight}, z={z}"
@@ -205,8 +177,62 @@ fn validate_replay_input(
     Ok(())
 }
 
-/// The family of the saved fit of a model with one score, on its rebuilt rows, and its blocks at
-/// the fitted coefficients.
+/// The law one score's index is anchored on. A local law's mixture at a row is a function of the
+/// row's covariates and the saved centres, and is formed from them as for a prediction (gam#2929).
+fn law_of_one_score(
+    kind: Option<&crate::bms::LatentMeasureKind>,
+    conditioning: Option<&Array2<f64>>,
+    n: usize,
+) -> Result<Option<SurvivalLatentLaw>, String> {
+    let Some(kind) = kind else { return Ok(None) };
+    if !matches!(kind, crate::bms::LatentMeasureKind::LocalEmpirical { .. }) {
+        return SurvivalLatentLaw::from_kind(kind, n);
+    }
+    let conditioning = conditioning.ok_or(
+        "a saved survival marginal-slope model on a local empirical latent law needs that law's \
+         conditioning covariates: each row's mixture is rebuilt from them, as prediction rebuilds \
+         a prediction row's",
+    )?;
+    if conditioning.nrows() != n {
+        return Err(format!(
+            "saved survival marginal-slope local latent-law conditioning has {} rows; the replay \
+             has {n}",
+            conditioning.nrows(),
+        ));
+    }
+    SurvivalLatentLaw::from_kind(&kind.with_rebuilt_training_mixtures(conditioning.view())?, n)
+}
+
+/// The slope of every score on its own coefficients.
+fn slope_layout_of_rows(rows: &MarginalSlopeRows) -> Result<SlopeLayout, String> {
+    let layout = match rows.slopes.as_slice() {
+        [(design, offset)] => {
+            SlopeTopology::shared().materialize_identity(design.clone(), offset)?
+        }
+        slopes => {
+            let mut width = 0;
+            let mut ranges = Vec::with_capacity(slopes.len());
+            let mut offsets = Array2::<f64>::zeros((rows.marginal.nrows(), slopes.len()));
+            for ((design, offset), mut column) in slopes.iter().zip(offsets.columns_mut()) {
+                ranges.push(width..width + design.ncols());
+                width += design.ncols();
+                column.assign(offset);
+            }
+            let designs = slopes.iter().map(|(design, _)| design.clone()).collect();
+            let design = DesignMatrix::hstack(designs)
+                .map_err(|error| format!("the slopes of a saved survival model: {error}"))?;
+            SlopeTopology::per_score(ranges, width)?
+                .materialize_identity_with_channel_offsets(design, offsets)?
+        }
+    };
+    match &rows.slope_follow_up {
+        None => Ok(layout),
+        Some((entry, rate)) => layout.with_follow_up(entry.clone(), rate.clone()),
+    }
+}
+
+/// The family of the saved fit of a model on its rebuilt rows, and its blocks at the fitted
+/// coefficients.
 pub(super) fn saved_family_of_model(
     model: &FittedModel,
     rows: &MarginalSlopeRows,
@@ -228,16 +254,34 @@ pub(super) fn saved_family_of_model(
         ));
     }
     let beta = |block: usize| &fit.blocks[block].beta;
-    // The fitted coefficients are defined on the calibrated latent axis (gam#2768). The fit
-    // regressed the score on the marginal design.
-    let latent_z = model
-        .fitted_latent_score(&rows.score, &rows.marginal, "saved survival marginal-slope model")
-        .map_err(|error| error.to_string())?;
-    let score_variance = match payload.survival_marginal_slope_score_covariance.as_deref() {
-        Some([row]) if row.len() == 1 => row[0],
+    let (scores, latent_law) = match &rows.scores {
+        // The fitted coefficients are defined on the calibrated latent axis (gam#2768). The fit
+        // regressed the score on the marginal design.
+        ScoreRows::One { score, local_law_conditioning } => {
+            let score = model
+                .fitted_latent_score(score, &rows.marginal, "saved survival marginal-slope model")
+                .map_err(|error| error.to_string())?;
+            let kind = payload.latent_measure.as_ref();
+            let law = law_of_one_score(kind, local_law_conditioning.as_ref(), event.len())?;
+            (score.insert_axis(Axis(1)), law)
+        }
+        ScoreRows::Joint { scores, law } => {
+            let kind = payload.latent_measure.clone();
+            let kind = kind.unwrap_or(crate::bms::LatentMeasureKind::StandardNormal);
+            (scores.clone(), Some(SurvivalLatentLaw::from_joint(kind, (**law).clone())))
+        }
+    };
+    let score_covariance = match payload.survival_marginal_slope_score_covariance.as_deref() {
+        Some([row]) if row.len() == 1 => {
+            MarginalSlopeCovariance::diagonal(Array1::from_elem(1, row[0]))?
+        }
+        Some(rows) if rows.iter().all(|row| row.len() == rows.len()) => {
+            let covariance = Array2::from_shape_fn((rows.len(), rows.len()), |(i, j)| rows[i][j]);
+            MarginalSlopeCovariance::full(covariance)?
+        }
         _ => {
             return Err(
-                "a saved survival marginal-slope model has no variance of its one score".to_string(),
+                "a saved survival marginal-slope model has no covariance of its scores".to_string(),
             );
         }
     };
@@ -257,13 +301,11 @@ pub(super) fn saved_family_of_model(
         entry_at_origin,
         marginal_design: &rows.marginal,
         marginal_offset: &rows.marginal_offset,
-        slope_design: &rows.slope,
-        slope_follow_up: rows.slope_follow_up.as_ref().map(|(entry, rate)| (entry, rate)),
-        slope_offset: &rows.slope_offset,
-        latent_z: &latent_z,
+        slope_layout: slope_layout_of_rows(rows)?,
+        scores,
         event,
         prior_weights,
-        score_variance,
+        score_covariance,
         derivative_guard: survival_derivative_guard_for_likelihood(
             SurvivalLikelihoodMode::MarginalSlope,
         ),
@@ -278,8 +320,7 @@ pub(super) fn saved_family_of_model(
         score_warp_runtime: runtime.score_warp.as_ref(),
         link_deviation_runtime: runtime.link_deviation.as_ref(),
         gaussian_frailty_sd,
-        latent_measure: payload.latent_measure.as_ref(),
-        local_law_conditioning: rows.local_law_conditioning.as_ref(),
+        latent_law,
     })?;
     let width: usize = block_states.iter().map(|state| state.beta.len()).sum();
     if width != fit.beta.len() {
@@ -311,59 +352,23 @@ fn saved_family_at_fit(
 ) -> Result<(SurvivalMarginalSlopeFamily, Vec<ParameterBlockState>), String> {
     validate_replay_input(&input)?;
     let n = input.event.len();
-    let score_warp = input.score_warp_runtime.cloned();
-    let link_dev = input.link_deviation_runtime.cloned();
-
-    let z_matrix = input.latent_z.clone().insert_axis(Axis(1));
-    let score_covariance =
-        MarginalSlopeCovariance::diagonal(Array1::from_vec(vec![input.score_variance]))?;
-    let slope_layout = {
-        let shared = SlopeTopology::shared()
-            .materialize_identity(input.slope_design.clone(), input.slope_offset)?;
-        match input.slope_follow_up {
-            None => shared,
-            Some((entry, derivative_exit)) => {
-                shared.with_follow_up(entry.clone(), derivative_exit.clone())?
-            }
-        }
+    // The rows of several scores read their slopes from the coefficients.
+    let slope_offset = match input.scores.ncols() {
+        1 => (0..n)
+            .map(|row| input.slope_layout.shared_offset(row))
+            .collect::<Result<Array1<f64>, String>>()?,
+        _ => Array1::zeros(n),
     };
-    // gam#2923: the coefficients of a fit on a declared latent law are defined
-    // against that law's anchor, so the replay runs the same anchored frame.
-    // gam#2929: a local law's per-row mixtures are a function of the row's own
-    // conditioning covariates and the saved centres, so the replay rebuilds
-    // them from the covariates rather than reading persisted values — the same
-    // rule, and the same composer, prediction replays a prediction row with.
-    let latent_law = match input.latent_measure {
-        None | Some(crate::bms::LatentMeasureKind::StandardNormal) => None,
-        Some(kind @ crate::bms::LatentMeasureKind::GlobalEmpirical { .. }) => {
-            SurvivalLatentLaw::from_kind(kind, n)?.map(Arc::new)
-        }
-        Some(kind @ crate::bms::LatentMeasureKind::LocalEmpirical { .. }) => {
-            let conditioning = input.local_law_conditioning.ok_or_else(|| {
-                "a saved survival marginal-slope model on a local empirical latent law needs that \
-                 law's conditioning covariates: each row's mixture is rebuilt from them, as \
-                 prediction rebuilds a prediction row's"
-                    .to_string()
-            })?;
-            if conditioning.nrows() != n {
-                return Err(format!(
-                    "saved survival marginal-slope local latent-law conditioning has {} rows; \
-                     the replay has {n}",
-                    conditioning.nrows(),
-                ));
-            }
-            let rebuilt = kind.with_rebuilt_training_mixtures(conditioning.view())?;
-            SurvivalLatentLaw::from_kind(&rebuilt, n)?.map(Arc::new)
-        }
-    };
+    let slope_eta =
+        input.slope_layout.coefficient_design().dot(input.slope_beta) + &slope_offset;
     let family = SurvivalMarginalSlopeFamily {
         jeffreys_armed: false,
-        latent_law,
+        latent_law: input.latent_law.map(Arc::new),
         n,
         event: Arc::new(input.event.clone()),
         weights: Arc::new(input.prior_weights.clone()),
-        z: Arc::new(z_matrix),
-        score_covariance: score_covariance.into(),
+        z: Arc::new(input.scores),
+        score_covariance: input.score_covariance.into(),
         gaussian_frailty_sd: input.gaussian_frailty_sd,
         family_hyper: SurvivalMarginalSlopeFamilyHyperState::default(),
         derivative_guard: input.derivative_guard,
@@ -375,9 +380,9 @@ fn saved_family_at_fit(
         derivative_offset_exit: Arc::new(input.derivative_offset_exit.clone()),
         entry_at_origin: Arc::new(input.entry_at_origin.clone()),
         marginal_design: input.marginal_design.clone(),
-        slope_layout,
-        score_warp,
-        link_dev,
+        slope_layout: input.slope_layout,
+        score_warp: input.score_warp_runtime.cloned(),
+        link_dev: input.link_deviation_runtime.cloned(),
         time_linear_constraints: None,
         time_wiggle_knots: input.time_wiggle_knots.cloned(),
         time_wiggle_degree: input.time_wiggle_degree,
@@ -395,7 +400,7 @@ fn saved_family_at_fit(
         },
         ParameterBlockState {
             beta: input.slope_beta.clone(),
-            eta: input.slope_design.dot(input.slope_beta) + input.slope_offset,
+            eta: slope_eta,
         },
     ];
     for beta in [input.score_warp_beta, input.link_deviation_beta]
@@ -411,7 +416,7 @@ fn saved_family_at_fit(
     Ok((family, block_states))
 }
 
-fn row_program(
+pub(super) fn row_program(
     family: SurvivalMarginalSlopeFamily,
     block_states: Vec<ParameterBlockState>,
 ) -> Result<SurvivalMarginalSlopeSavedAloReplay, String> {
@@ -438,7 +443,7 @@ fn row_program(
         let (nll_score, observed_hessian) = if family.weights[row] == 0.0 {
             (Array1::zeros(slices.total), Array2::zeros((slices.total, slices.total)))
         } else {
-            family.row_composition(&block_states)?.row_score_hessian(row)?
+            family.row_score_hessian(row, &block_states)?
         };
         Ok(AloRowGeometry {
             nll_score,
@@ -500,13 +505,14 @@ mod tests {
                 entry_at_origin: &Array1::from_elem(n, false),
                 marginal_design: &marginal_design,
                 marginal_offset: &zero,
-                slope_design: &slope_design,
-                slope_follow_up: None,
-                slope_offset: &zero,
-                latent_z: &latent_z,
+                slope_layout: SlopeTopology::shared()
+                    .materialize_identity(slope_design, &zero)
+                    .expect("one slope"),
+                scores: latent_z.insert_axis(Axis(1)),
                 event: &events,
                 prior_weights: &weights,
-                score_variance: 1.0,
+                score_covariance: MarginalSlopeCovariance::diagonal(Array1::ones(1))
+                    .expect("a variance"),
                 derivative_guard: 1.0e-6,
                 time_wiggle_knots: None,
                 time_wiggle_degree: None,
@@ -519,8 +525,7 @@ mod tests {
                 score_warp_runtime: None,
                 link_deviation_runtime: None,
                 gaussian_frailty_sd: None,
-                latent_measure: None,
-                local_law_conditioning: None,
+                latent_law: None,
             })
             .expect("rigid saved survival rows");
         let replay = row_program(family, block_states).expect("a row program");
