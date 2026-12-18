@@ -71,12 +71,13 @@ use crate::custom_family::{
 use crate::vector_response::{
     MultinomialLogitLikelihood, validate_multinomial_simplex,
 };
-use gam_linalg::faer_ndarray::{FaerCholesky, fast_ab, fast_atb, fast_xt_diag_x};
+use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_xt_diag_x};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam_math::jet_scalar::JetScalar;
 use gam_math::nested_dual::JetField;
 use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::{HyperOperator, PseudoLogdetMode};
+use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan;
 use gam_solve::pirls::dense_block_xtwx;
 use ndarray::{Array1, Array2, Array3, ArrayView2};
 use rayon::prelude::*;
@@ -968,9 +969,9 @@ impl MultinomialFamily {
     }
 
     /// How many observations the Jeffreys prior counts for on each row at a mode (see
-    /// [`crate::multinomial_predictive`]): `h_i·K/(2(K − 1))`, with `h_i = tr(W_iH_i)` the
-    /// leverage of row `i` along the directions the prior acts on, and `H_i` the covariance of the
-    /// row's logits along them.
+    /// [`crate::multinomial_predictive`]): `h_i·K/(2(K − 1))`, with `h_i = tr(W_iH_i)` and `H_i` the
+    /// form of the row's logits under the matrix that contracts the information's derivatives to the
+    /// prior's gradient.
     pub(crate) fn jeffreys_row_weights(
         &self,
         specs: &[ParameterBlockSpec],
@@ -984,13 +985,10 @@ impl MultinomialFamily {
         };
         let eta = self.collect_eta_matrix(block_states)?;
         let (_, fisher, _) = self.evaluate_row_kernels(eta.view())?;
-        let along = self.assemble_joint_hessian(&fisher)?.dot(&directions);
-        let information = directions.t().dot(&along).cholesky(faer::Side::Lower).map_err(|error| {
-            format!("the information along the prior's directions is not definite: {error}")
-        })?;
-        let covariance =
-            directions.dot(&information.solve_mat(&directions.t().to_owned()));
-        let forms = row_forms(self.design.view(), covariance.view(), self.active_classes());
+        let information = self.assemble_joint_hessian(&fisher)?;
+        let prior = JointJeffreysPlan::prepare(information.view(), directions.view())?;
+        let weight = prior.contracted_trace_weight();
+        let forms = row_forms(self.design.view(), weight.view(), self.active_classes());
         for (row, total) in leverage.iter_mut().enumerate() {
             let of = |blocks: &Array3<f64>| blocks.index_axis(ndarray::Axis(0), row).to_owned();
             *total = (of(&fisher) * of(&forms)).sum();
@@ -2620,29 +2618,37 @@ mod tests {
         }
     }
 
-    /// Where groups have their own parameters, the prior is half an observation of every class in
-    /// every group, whatever the number of its rows, their weights and the probabilities are.
+    /// Where groups have their own parameters and the data say little, the prior is half an
+    /// observation of every class in every group, whatever the number of its rows, their weights and
+    /// the probabilities are. Where the data say enough it is none.
     #[test]
     fn the_prior_is_half_an_observation_of_each_class_of_a_group() {
         let group = |row: usize| [0, 0, 1, 0, 2, 0, 0, 1][row % 8];
         let design = Array2::from_shape_fn((40, 3), |(row, j)| {
             f64::from(u8::from(j == 0 || group(row) == j))
         });
-        let family = MultinomialFamily::new(
-            one_hot(40, 4, |row| row % 4),
-            Array1::from_shape_fn(40, |row| 0.5 + (row % 3) as f64),
-            4,
-            Arc::new(design),
-            Arc::new(Vec::new()),
-        )
-        .expect("a valid family");
-        let states = states_at(&family, &sample_betas(&family, 2.0));
-        let counts = family
-            .jeffreys_row_weights(&family.build_block_specs(), &states)
-            .expect("an informed design");
-        for of in 0..3 {
-            let total: f64 = (0..40).filter(|&row| group(row) == of).map(|row| counts[row]).sum();
-            assert!((total - 2.0).abs() <= 1e-12, "group {of} has {total} observations");
+        let design = Arc::new(design);
+        for (weight, expected, tolerance) in [(1e-2, 2.0, 0.05), (1e4, 0.0, 1e-9)] {
+            let family = MultinomialFamily::new(
+                one_hot(40, 4, |row| row % 4),
+                Array1::from_shape_fn(40, |row| weight * (0.5 + (row % 3) as f64)),
+                4,
+                Arc::clone(&design),
+                Arc::new(Vec::new()),
+            )
+            .expect("a valid family");
+            let states = states_at(&family, &sample_betas(&family, 1.0));
+            let counts = family
+                .jeffreys_row_weights(&family.build_block_specs(), &states)
+                .expect("an informed design");
+            for of in 0..3 {
+                let own = (0..40).filter(|&row| group(row) == of);
+                let total: f64 = own.map(|row| counts[row]).sum();
+                assert!(
+                    (total - expected).abs() <= tolerance,
+                    "group {of} of weight {weight} has {total} observations"
+                );
+            }
         }
     }
 
@@ -2652,7 +2658,6 @@ mod tests {
     #[test]
     fn the_prior_bounds_a_separated_fit() {
         use gam_linalg::faer_ndarray::FaerEigh;
-        use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan;
         let x = |row: usize| -3.0 + 6.0 * row as f64 / 59.0;
         let class = |row: usize| {
             if x(row) < -1.0 {
