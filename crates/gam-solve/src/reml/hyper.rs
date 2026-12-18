@@ -612,7 +612,8 @@ impl<'a> RemlState<'a> {
                 let jets = links::beta_logistic_inverse_link_jetwith_param_partials(
                     eta[i], log_delta, epsilon,
                 );
-                let complement = links::beta_logistic_link_complement(eta[i], log_delta, epsilon);
+                let [_, complement] =
+                    links::beta_logistic_probabilities(eta[i], log_delta, epsilon);
                 BinomialLinkRow::at(
                     i,
                     y[i],

@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::estimate::EstimationError;
 use crate::mixture_link::{
-    CLOGLOG_POLYNOMIALS, beta_logistic_inverse_link_jet, component_complement,
-    component_derivatives, component_inverse_link_jet, component_mean, standard_component,
+    CLOGLOG_POLYNOMIALS, beta_logistic_probabilities, component_complement, component_derivatives,
+    component_mean, standard_component,
 };
 use gam_math::probability::erfcx_nonnegative;
 use gam_math::quadrature::{GaussHermiteRule, gauss_hermite_rule};
@@ -294,8 +294,8 @@ fn compute_clenshaw_curtis_n(n: usize) -> ClenshawCurtisRule {
 
 // ── Logistic-normal integral (F7) ───────────────────────────────────────────
 //
-// `E[σ⁽ᵏ⁾(η)]`, `k = 0…3`, `η ~ N(μ, s²)`, from ONE accelerated series whose
-// error is bounded a priori, uniformly over `(μ, s)`.
+// `E[σ(η)]`, `E[σ'(η)]` and `E[σ(η)²]`, `η ~ N(μ, s²)`, from ONE accelerated series
+// whose error is bounded a priori, uniformly over `(μ, s)`.
 //
 // Split the real line at the kink-free point `η = 0` and write `t = e^{−|η|}`,
 // so `t ∈ (0, 1]` on both halves. There the logistic and its slope are
@@ -330,22 +330,8 @@ fn compute_clenshaw_curtis_n(n: usize) -> ClenshawCurtisRule {
 // with RELATIVE errors at most `1/T_n(3)` for the mean (both truncated sums are
 // bounded by the mean itself, since `t/(1+t) ≤ σ` pointwise) and
 // `(4n²+1)/T_n(3)` for the slope (Markov's inequality `|P_n'| ≤ 2n²` on the
-// unit interval). The next two derivatives apply `±t·d/dt` again, `+` below zero
-// and `−` above it:
-//
-// ```text
-//   E[σ''(η)]  = −Σ_{k≥1} k² w_k (m⁻_k − m⁺_k),
-//   E[σ'''(η)] = −Σ_{k≥1} k³ w_k (m⁻_k + m⁺_k).
-// ```
-//
-// Relative to `E[σ']`, which bounds both, these hold to about `1e-12` and
-// `3e-11`: Markov's inequality for the higher derivatives of `P_n`, plus the
-// rounding of an alternating sum of size `Σ k³|w_k|`. All four bounds are
-// pointwise-in-`t` bounds, so they hold for every
-// `(μ, s)` — there is no regime split, no eligibility window, and nothing for a
-// second evaluator to cross-check. The series this replaces (a heat-kernel /
-// erfcx / tail-asymptotic ladder behind an adaptive-Simpson drift check) spent
-// ~70 µs per row on the check alone.
+// unit interval). Both are pointwise-in-`t` bounds, so they hold for every `(μ, s)`:
+// there is no regime split and nothing for a second evaluator to cross-check.
 
 /// Geometric convergence rate `3 + √8` of the CRVZ acceleration: the degree-`n`
 /// error denominator is `T_n(3) = ((3+√8)^n + (3+√8)^{−n}) / 2`.
@@ -370,13 +356,12 @@ const fn logistic_normal_series_terms() -> usize {
     }
 }
 
-/// CRVZ weights `w_k`, plus the suffix sums `Σ_{i≥k} iᵖ·|w_i|`, `p = 0, 1, 3`,
+/// CRVZ weights `w_k`, plus the suffix sums `Σ_{i≥k} |w_i|` and `Σ_{i≥k} i·|w_i|`
 /// that bound the part of each series not yet summed.
 struct LogisticNormalSeriesWeights {
     weight: [f64; LOGISTIC_NORMAL_SERIES_TERMS],
     abs_tail: [f64; LOGISTIC_NORMAL_SERIES_TERMS + 1],
     index_abs_tail: [f64; LOGISTIC_NORMAL_SERIES_TERMS + 1],
-    cube_abs_tail: [f64; LOGISTIC_NORMAL_SERIES_TERMS + 1],
 }
 
 const LOGISTIC_NORMAL_SERIES_WEIGHTS: LogisticNormalSeriesWeights =
@@ -405,21 +390,14 @@ const fn logistic_normal_series_weights() -> LogisticNormalSeriesWeights {
     }
     let mut abs_tail = [0.0; N + 1];
     let mut index_abs_tail = [0.0; N + 1];
-    let mut cube_abs_tail = [0.0; N + 1];
     let mut k = N;
     while k > 0 {
         k -= 1;
         abs_tail[k] = abs_tail[k + 1] + weight[k].abs();
         let kf = k as f64;
         index_abs_tail[k] = index_abs_tail[k + 1] + kf * weight[k].abs();
-        cube_abs_tail[k] = cube_abs_tail[k + 1] + kf * kf * kf * weight[k].abs();
     }
-    LogisticNormalSeriesWeights {
-        weight,
-        abs_tail,
-        index_abs_tail,
-        cube_abs_tail,
-    }
+    LogisticNormalSeriesWeights { weight, abs_tail, index_abs_tail }
 }
 
 /// Half-line lognormal moment `m_j⁻(μ) = E[e^{jη}; η ≤ 0]`, `η ~ N(μ, s²)`.
@@ -443,15 +421,6 @@ fn logistic_normal_half_moment(mu: f64, j: f64, s2: f64, sqrt2_s: f64, half_gaus
 
 /// Posterior mean `E[σ(η)]` of a logistic response, `η ~ N(mu, sigma²)`, to working precision
 /// at every finite `(mu, sigma)`.
-///
-/// The CRVZ series above, summed until the unsummed remainder — bounded by the
-/// suffix weight sums times the current (largest remaining) moment, since
-/// `m_j` decreases in `j` — falls below the unit roundoff of a lower bound of
-/// the mean (`E[σ] ≥ ½(Φ(μ/s) + m_1⁻)`, from `σ ≥ ½` on `η > 0` and `σ ≥ t/2`
-/// on `η ≤ 0`) and, for the derivatives, of the slope
-/// (`E[σ'] ≥ ¼(m_1⁺ + m_1⁻)`, from `σ' ≥ t/4`). Central rows use all
-/// `LOGISTIC_NORMAL_SERIES_TERMS` pairs; tail rows stop early. No allocation:
-/// the weights are compile-time constants.
 pub fn logit_posterior_mean(mu: f64, sigma: f64) -> Result<f64, EstimationError> {
     if !(mu.is_finite() && sigma.is_finite()) {
         crate::bail_invalid_estim!("the logit posterior mean requires finite mu and sigma");
@@ -462,11 +431,17 @@ pub fn logit_posterior_mean(mu: f64, sigma: f64) -> Result<f64, EstimationError>
     if sigma <= f64::EPSILON.sqrt() {
         return Ok(component_mean(LinkComponent::Logit, mu));
     }
-    Ok(logistic_normal_series(mu, sigma, false).mean)
+    Ok(logistic_normal_series(mu, sigma).mean)
 }
 
-/// `E[σ⁽ᵏ⁾(η)]`, `k = 0…3`, and (when asked for) `E[σ(η)²]`, `η ~ N(μ, s²)`,
-/// `s > √ε`, from one pass of the CRVZ series.
+/// `E[σ(η)]`, `E[σ'(η)]` and `E[σ(η)²]`, `η ~ N(μ, s²)`, `s > √ε`, from one pass of the
+/// CRVZ series.
+///
+/// The pass ends once the unsummed remainder of each — bounded by the suffix weight sums
+/// times the current (largest remaining) moment, since `m_j` decreases in `j` — falls below
+/// the unit roundoff of a lower bound: `E[σ] ≥ ½(Φ(μ/s) + m_1⁻)`, from `σ ≥ ½` on `η > 0`
+/// and `σ ≥ t/2` on `η ≤ 0`, and `E[σ'] ≥ ¼(m_1⁺ + m_1⁻)`, from `σ' ≥ t/4`. Central rows
+/// use all `LOGISTIC_NORMAL_SERIES_TERMS` pairs; tail rows stop early.
 ///
 /// The second moment uses the same polynomial `Q ≈ 1/(1+t)` and its
 /// derivative, split at `η = 0` exactly as the mean is:
@@ -483,17 +458,14 @@ pub fn logit_posterior_mean(mu: f64, sigma: f64) -> Result<f64, EstimationError>
 /// `σ² ≥ t²/4` (below) and `σ² ≥ ¼` (above) that is a relative error of at
 /// most `4(2n²+3)/T_n(3)`, about twice the slope's `(4n²+1)/T_n(3) ≤ u`. The
 /// remainder after term `j` is at most `(m⁺_j + m⁻_j)·Σ_{k≥j} (k+2)|w_k|`, and
-/// the series stops once that is below `u` times the lower bound
-/// `¼(Φ(μ/s) + m⁻_2)` of `E[σ²]`, as the mean and slope stop against theirs.
+/// the lower bound of `E[σ²]` it is read against is `¼(Φ(μ/s) + m⁻_2)`.
 struct LogisticNormalSeries {
     mean: f64,
     slope: f64,
-    curvature: f64,
-    third: f64,
     second: f64,
 }
 
-fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNormalSeries {
+fn logistic_normal_series(mu: f64, sigma: f64) -> LogisticNormalSeries {
     const N: usize = LOGISTIC_NORMAL_SERIES_TERMS;
     let weights = &LOGISTIC_NORMAL_SERIES_WEIGHTS;
     let unit_roundoff = gam_linalg::roundoff::UNIT_ROUNDOFF;
@@ -505,8 +477,6 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
 
     let mut mean_series = 0.0;
     let mut slope_series = 0.0;
-    let mut curvature_series = 0.0;
-    let mut third_series = 0.0;
     let mut second_series = 0.0;
     let mut mean_floor = 0.0;
     let mut slope_floor = 0.0;
@@ -515,37 +485,27 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
         let jf = j as f64;
         let lower = logistic_normal_half_moment(mu, jf, s2, sqrt2_s, half_gauss);
         let upper = logistic_normal_half_moment(-mu, jf, s2, sqrt2_s, half_gauss);
-        // m_j enters the mean with w_{j−1} and the k-th derivative with jᵏ·w_j.
+        // m_j enters the mean and the second moment with w_{j−1}, the slope with j·w_j.
         mean_series += weights.weight[j - 1] * (lower - upper);
+        second_series += weights.weight[j - 1] * ((jf + 1.0) * upper + (jf - 1.0) * lower);
         if j < N {
-            let weight = jf * weights.weight[j];
-            slope_series += weight * (lower + upper);
-            curvature_series += jf * weight * (lower - upper);
-            third_series += jf * jf * weight * (lower + upper);
+            slope_series += jf * weights.weight[j] * (lower + upper);
         }
         if j == 1 {
             mean_floor = 0.5 * (upper_mass + lower);
             slope_floor = 0.25 * (lower + upper);
         }
+        if j == 2 {
+            second_floor += 0.25 * lower;
+        }
         let largest_remaining = lower + upper;
-        let second_resolved = if with_second {
-            second_series +=
-                weights.weight[j - 1] * ((jf + 1.0) * upper + (jf - 1.0) * lower);
-            if j == 2 {
-                second_floor += 0.25 * lower;
-            }
-            // `j ≥ 2`: the floor needs `m⁻_2`.
-            j >= 2
-                && largest_remaining
-                    * (weights.index_abs_tail[j] + 2.0 * weights.abs_tail[j])
-                    <= unit_roundoff * second_floor
-        } else {
-            true
-        };
-        if largest_remaining * weights.abs_tail[j] <= unit_roundoff * mean_floor
-            && largest_remaining * weights.cube_abs_tail[(j + 1).min(N)]
+        // `j ≥ 2`: the second moment's floor needs `m⁻_2`.
+        if j >= 2
+            && largest_remaining * weights.abs_tail[j] <= unit_roundoff * mean_floor
+            && largest_remaining * weights.index_abs_tail[(j + 1).min(N)]
                 <= unit_roundoff * slope_floor
-            && second_resolved
+            && largest_remaining * (weights.index_abs_tail[j] + 2.0 * weights.abs_tail[j])
+                <= unit_roundoff * second_floor
         {
             break;
         }
@@ -553,8 +513,6 @@ fn logistic_normal_series(mu: f64, sigma: f64, with_second: bool) -> LogisticNor
     LogisticNormalSeries {
         mean: (upper_mass + mean_series).clamp(0.0, 1.0),
         slope: (-slope_series).max(0.0),
-        curvature: -curvature_series,
-        third: -third_series,
         second: upper_mass - second_series,
     }
 }
@@ -597,7 +555,7 @@ fn logit_posterior_variance(mu: f64, sigma: f64) -> Result<f64, EstimationError>
         let scaled = sigma * slope;
         return Ok(scaled * scaled);
     }
-    let series = logistic_normal_series(mu, sigma, true);
+    let series = logistic_normal_series(mu, sigma);
     let raw_difference = series.second - series.mean * series.mean;
     let leading = sigma * series.slope;
     let lower_bound = leading * leading;
@@ -1262,13 +1220,9 @@ pub fn link_posterior_mean(
             validate_latent_cloglog_inputs(mu, sigma)?;
             Ok(cloglog_posterior_mean(ctx, mu, sigma))
         }
-        InverseLink::BetaLogistic(state) => {
-            let [mean, ..] = integrate_normal(mu, sigma, |x| {
-                let jet = beta_logistic_inverse_link_jet(x, state.log_delta, state.epsilon);
-                [jet.mu, jet.d1, jet.d2, jet.d3]
-            });
-            Ok(mean)
-        }
+        InverseLink::BetaLogistic(state) => Ok(normal_expectation_1d_adaptive(mu, sigma, |x| {
+            beta_logistic_probabilities(x, state.log_delta, state.epsilon)[0]
+        })),
         InverseLink::Mixture(state) => {
             let mut mean = 0.0;
             for (&component, &weight) in state.components.iter().zip(state.pi.iter()) {
@@ -1291,11 +1245,7 @@ fn component_posterior_mean(
         LinkComponent::Probit => Ok(probit_posterior_mean(mu, sigma)),
         LinkComponent::CLogLog => Ok(cloglog_posterior_mean(ctx, mu, sigma)),
         LinkComponent::LogLog | LinkComponent::Cauchit => {
-            let [mean, ..] = integrate_normal(mu, sigma, |x| {
-                let jet = component_inverse_link_jet(component, x);
-                [jet.mu, jet.d1, jet.d2, jet.d3]
-            });
-            Ok(mean)
+            Ok(normal_expectation_1d_adaptive(mu, sigma, |x| component_mean(component, x)))
         }
     }
 }
@@ -2254,7 +2204,10 @@ mod tests {
             let orders = [(jet.mean, 4e-8), (jet.d1, 4e-8), (jet.d2, 2e-7), (jet.d3, 2e-7)];
             for (order, (value, tolerance)) in orders.into_iter().enumerate() {
                 let exact = reference_mean(mu, sigma, |x| {
-                    let jet = component_inverse_link_jet(LinkComponent::CLogLog, x);
+                    let jet = crate::mixture_link::component_inverse_link_jet(
+                        LinkComponent::CLogLog,
+                        x,
+                    );
                     [jet.mu, jet.d1, jet.d2, jet.d3][order]
                 });
                 let absolute = if order < 2 { 4e-8 } else { 2e-9 };
@@ -2590,7 +2543,7 @@ mod tests {
         let mut worst_slope = 0.0_f64;
         for &(sigma, rows) in table {
             for &(mu, ref_mean, ref_slope) in rows {
-                let out = logistic_normal_series(mu, sigma, false);
+                let out = logistic_normal_series(mu, sigma);
                 let mean_error = ((out.mean - ref_mean) / ref_mean).abs();
                 let slope_error = ((out.slope - ref_slope) / ref_slope).abs();
                 worst_mean = worst_mean.max(mean_error);
