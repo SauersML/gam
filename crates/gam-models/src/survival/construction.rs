@@ -2531,13 +2531,20 @@ fn log_cumulative_hazard_offset_theta_second_partials(
     age: f64,
     cfg: &SurvivalBaselineConfig,
 ) -> Result<Vec<Vec<(f64, f64)>>, String> {
+    let hazard = BaselineHazard::new(age, cfg)?
+        .ok_or_else(|| "a linear survival baseline has no θ geometry".to_string())?;
+    // `η = shape·ln t + 2(b − l) + ln 2` and `η′ = shape/t`, with `shape = e^l`, are curved in `l`
+    // alone. `H` stays out of it: at an early age `H²` is below the range of f64 (#2714).
+    if let BaselineHazard::Weibull { shape, .. } = hazard {
+        let flat = (0.0, 0.0);
+        let curved = (shape * age.ln(), shape / age);
+        return Ok(vec![vec![flat, flat], vec![flat, curved]]);
+    }
     let BaselineJet {
         value: (cumulative, instant),
         first,
         second,
-    } = BaselineHazard::new(age, cfg)?
-        .ok_or_else(|| "a linear survival baseline has no θ geometry".to_string())?
-        .jet(age);
+    } = hazard.jet(age);
     let rate = instant / cumulative;
     let rate_first: Vec<f64> = first
         .iter()
@@ -2553,7 +2560,7 @@ fn log_cumulative_hazard_offset_theta_second_partials(
                     let (cumulative_kl, instant_kl) = second[k][l];
                     (
                         cumulative_kl / cumulative
-                            - cumulative_k * cumulative_l / (cumulative * cumulative),
+                            - (cumulative_k / cumulative) * (cumulative_l / cumulative),
                         (instant_kl
                             - rate * cumulative_kl
                             - rate_first[l] * cumulative_k

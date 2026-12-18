@@ -160,6 +160,42 @@ fn the_offsets_have_the_derivatives_they_report() {
     }
 }
 
+/// `ln H` of a steep Weibull law is as smooth at the first age of a row without delayed entry as at
+/// any other, though `H²` is below the range of f64 there. The search refused these laws (#2714).
+#[test]
+fn a_steep_weibull_law_has_its_curvature_at_the_first_age() {
+    let ages = array![1e-9, 1.4];
+    let none = Array1::zeros(ages.len());
+    for shape in [1.3, 17.5, 24.0, 60.0] {
+        let law = weibull(1.8, shape);
+        let chart = SurvivalBaselineOffsetChart::new(
+            &ages,
+            &ages,
+            None,
+            &law,
+            HazardLoading::Full.into(),
+            &none,
+            &none,
+            &none,
+            &none,
+        )
+        .expect("a chart")
+        .expect("coordinates");
+        let at = chart.evaluate(chart.initial_theta()).expect("the seed");
+        for (i, &age) in ages.iter().enumerate() {
+            let what = format!("shape {shape} at {age:e}");
+            let eta = &at.offset_exit_theta_second;
+            let slope = &at.derivative_offset_exit_theta_second;
+            assert_close(eta[[i, 1, 1]], shape * age.ln(), 1e-12, &what);
+            assert_close(slope[[i, 1, 1]], shape / age, 1e-12, &what);
+            for (j, k) in [(0, 0), (0, 1), (1, 0)] {
+                assert_close(eta[[i, j, k]], 0.0, 1e-12, &what);
+                assert_close(slope[[i, j, k]], 0.0, 1e-12, &what);
+            }
+        }
+    }
+}
+
 /// `ln(exp(θ))` is another number, and a fit refuses a geometry of other coordinates (#2765). These
 /// are the coordinates at which it did.
 #[test]
