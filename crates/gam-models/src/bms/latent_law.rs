@@ -5,20 +5,15 @@ use super::*;
 
 pub(crate) const DEFAULT_EMPIRICAL_LATENT_GRID_SIZE: usize = 65;
 
-/// Which law of the latent score a marginal-slope fit anchors on (gam#2926).
-///
-/// The anchoring equation `E_p[Φ(α + b·z) | a] = π(a)` has a unique solution on
-/// every finite law, and the closed-form Gaussian lowering is its `N(0, 1)`
-/// case, so the default is the law the score HAS and the Gaussian form is a
-/// declaration a caller makes about the score, never the target of a transform.
+/// Which law of the score a marginal slope anchors on (gam#2926). `E_p[Φ(α + b·z) | a] = π(a)` has a
+/// unique solution on every finite law, so the default is the law the score has. The Gaussian closed
+/// form is what a caller can declare about the score, never the target of a transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LatentMeasureSpec {
-    /// The default: estimate the conditional law of the score on the
-    /// marginal-index span and anchor on it, the score on its own axis — the
-    /// closed-form Gaussian law when the span shows no structure in that law and
-    /// the score passes the standard-normal adequacy check, one global finite law
-    /// when it fails the check, and when the law moves the simplest of the
-    /// Gaussian, location-scale and local laws its cross-fitted certificate admits.
+    /// The default: estimate the conditional law of the score on the marginal-index span. Where it
+    /// does not move, the Gaussian closed form if the score passes the adequacy check and one global
+    /// finite law if not. Where it moves, the simplest of the Gaussian, location-scale and local laws
+    /// that its cross-fitted certificate admits.
     Auto { grid_size: usize },
     /// A declared Gaussian law: the closed-form lowering, refused when the score's
     /// conditional moments move on the span, and warned about with its estimated
@@ -47,13 +42,10 @@ impl Default for LatentMeasureSpec {
     }
 }
 
-/// What the conditional-law structure test measured on the marginal-index span
-/// (gam#2926): robust Rao score tests of `E[z|a]`, `Var(z|a)` and the third
-/// standardised moment against the span's non-constant directions, each at
-/// level `AUTO_Z_CONDITIONAL_RAO_ALPHA`.
-///
-/// A `None` p-value means the test could not be formed — no span was supplied,
-/// or the span has no usable direction — which is not evidence of structure.
+/// What `estimated_latent_law::conditional_law_evidence` measured on the marginal-index span: the
+/// p-values for `E[z|a]`, `Var(z|a)` and the third standardised moment, each read at
+/// `AUTO_Z_CONDITIONAL_RAO_ALPHA`. `None` where a test could not be formed, for want of a span or of a
+/// usable direction in it, which is no evidence of structure.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConditionalLawEvidence {
     pub mean_p_value: Option<f64>,
@@ -106,12 +98,9 @@ impl ConditionalLawEvidence {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "law", rename_all = "kebab-case")]
 pub enum LatentLawConsumed {
-    /// Default, span without structure, a score the standard-normal adequacy
-    /// screen cannot tell from `N(0, 1)`, and a converged closed-form fit whose
-    /// excess-KL certificate ([`ClosedFormAnchorResidual`]) keeps the closed form:
-    /// the closed-form Gaussian lowering, chosen by that evidence and never by
-    /// transforming the score. `evidence` is the span test, `adequacy` every
-    /// pooled statistic beside its bound, `residual` the certificate.
+    /// The default where the span shows no structure, the score passes for `N(0, 1)`, and the excess
+    /// loss at the converged fit ([`ClosedFormAnchorResidual`]) keeps the closed form. `evidence` is the
+    /// span test, `adequacy` every pooled statistic beside its bound, `residual` the certificate.
     EstimatedGaussianAdequate {
         evidence: ConditionalLawEvidence,
         adequacy: LatentNormalAdequacy,
@@ -129,13 +118,10 @@ pub enum LatentLawConsumed {
         adequacy: LatentNormalAdequacy,
         residual: ClosedFormAnchorResidual,
     },
-    /// Default on a configuration whose kernel evaluates only the closed form, where
-    /// no certified choice exists yet: the score's law departs or moves and the
-    /// kernel cannot anchor on a finite law, the anchoring residual cannot yet be
-    /// evaluated on the configuration, or the estimated law is the more accurate
-    /// anchor and nothing can re-solve on it. The closed-form lowering on the score as
-    /// given, recorded with what is missing and warned about, never as a certified
-    /// closed form.
+    /// The default where only the closed form can be evaluated and nothing certifies it: the law of the
+    /// score departs or moves and the kernel has no finite law, its anchoring residual can't be
+    /// evaluated, or the estimated law is the better anchor and nothing can solve on it. The fit is the
+    /// closed form on the score as given, with what is missing recorded and warned about.
     GaussianUncertified {
         evidence: ConditionalLawEvidence,
         adequacy: Option<LatentNormalAdequacy>,
@@ -145,11 +131,8 @@ pub enum LatentLawConsumed {
     /// Default, span without structure, and a score that fails the adequacy
     /// check: one finite law estimated from the training score on its own axis.
     EstimatedGlobal { evidence: ConditionalLawEvidence },
-    /// Default, span with structure: the arm the moving-law certificate
-    /// ([`MovingLawCertificate`]) chose at the converged fit, the simplest of the
-    /// Gaussian, location-scale and local laws whose cross-fitted excess anchoring
-    /// loss is within one paired standard error of the lowest. `contexts` is the
-    /// local arm's context count, whichever arm was chosen.
+    /// The default where the span shows structure: the arm that [`MovingLawCertificate`] chose at the
+    /// converged fit. `contexts` is the number of contexts of the local arm, whichever was chosen.
     EstimatedMovingLaw {
         evidence: ConditionalLawEvidence,
         arm: MovingLawArm,
@@ -176,25 +159,18 @@ pub enum LatentLawConsumed {
         calibrated: bool,
         evidence: ConditionalLawEvidence,
     },
-    /// `latent_measure = "gaussian"`, `frozen_score`, or the CTN chain: the
-    /// closed-form `N(0, 1)` lowering, admitted because the score's conditional
-    /// moments do not move on the span. When the pooled score fails the adequacy
-    /// screen, `adequacy` is the failing ledger and `residual` the declaration's
-    /// estimated excess anchoring loss at the converged fit, both warned about. A
-    /// failed screen alone does not refuse the declaration; a loss beyond its
-    /// sampling noise does (`declared_gaussian_loss_test`,
-    /// [`LatentLawRefusal::DeclaredGaussianAnchoringLoss`], gam#2968), so a
-    /// persisted declaration's loss is within it.
+    /// `latent_measure = "gaussian"`, `frozen_score`, or the CTN chain: the closed form, because the
+    /// score's conditional moments don't move on the span. A pooled score that fails the adequacy
+    /// screen is warned about, with the failing statistics in `adequacy` and the declaration's excess
+    /// loss at the converged fit in `residual`. Only a loss beyond its sampling noise refuses the
+    /// declaration (`declared_gaussian_loss_test`, [`LatentLawRefusal::DeclaredGaussianAnchoringLoss`],
+    /// gam#2968).
     DeclaredGaussian {
         evidence: ConditionalLawEvidence,
         adequacy: Option<LatentNormalAdequacy>,
-        /// `None` when the screen passed, or between the gate and the family's
-        /// certificate pass, or where the measurement cannot be taken, which
-        /// `uncertified` then names; a model whose screen failed is never persisted
-        /// with neither.
+        /// `None` when the screen passed, or until the converged fit is measured: a model whose
+        /// screen failed is never saved without it.
         residual: Option<ClosedFormAnchorResidual>,
-        /// Why the excess anchoring loss of a failing declaration was not measured.
-        uncertified: Option<String>,
     },
 }
 
@@ -226,9 +202,9 @@ impl LatentLawConsumed {
     pub fn uncertified_reason(&self) -> Option<&str> {
         match self {
             Self::GaussianUncertified { missing, .. } => Some(missing),
-            Self::EstimatedMovingLaw { uncertified, .. }
-            | Self::DeclaredGaussian { uncertified, .. } => uncertified.as_deref(),
-            Self::EstimatedGaussianAdequate { .. }
+            Self::EstimatedMovingLaw { uncertified, .. } => uncertified.as_deref(),
+            Self::DeclaredGaussian { .. }
+            | Self::EstimatedGaussianAdequate { .. }
             | Self::EstimatedGlobalByResidual { .. }
             | Self::EstimatedGlobal { .. }
             | Self::RequestedGlobalEmpirical
@@ -256,22 +232,10 @@ impl LatentLawConsumed {
     /// which states no reason: the gate a saved model passes (gam#2926). A default
     /// the certificate cannot evaluate records why and is saved, uncertified.
     pub(crate) fn require_recorded(&self, context: &str) -> Result<(), String> {
-        if let Self::EstimatedGaussianAdequate { residual: None, .. } = self {
+        if self.awaits_closed_form_certificate() {
             return Err(format!(
-                "{context}: the closed form was chosen by the adequacy screen, and its anchoring \
-                 residual was never certified at the converged fit"
-            ));
-        }
-        if let Self::DeclaredGaussian {
-            adequacy: Some(_),
-            residual: None,
-            uncertified: None,
-            ..
-        } = self
-        {
-            return Err(format!(
-                "{context}: the declared Gaussian law failed the adequacy screen, and its excess \
-                 anchoring loss was never measured at the converged fit"
+                "{context}: the anchoring loss of the {} law was never measured at the converged fit",
+                self.label()
             ));
         }
         if let Self::EstimatedMovingLaw {
@@ -412,13 +376,9 @@ pub struct EmpiricalZGrid {
 }
 
 impl EmpiricalZGrid {
-    /// Construct a grid whose node/weight invariants (equal length ≥ 2, finite
-    /// ascending nodes, finite positive weights, weights summing to 1 within
-    /// `empirical_weight_sum_band`) are enforced up-front. Sorted order is part of the input contract
-    /// so row kernels can walk its cells in order without a
-    /// constructor-side reorder or allocation. Prefer this over building the
-    /// struct literally; every code path that goes through `new` satisfies the
-    /// same contract that `validate_empirical_z_grid` checks on read.
+    /// A grid of at least two finite ascending nodes and as many finite positive weights that sum to 1
+    /// within `empirical_weight_sum_band`. The row kernels walk the nodes in order, so they have to come
+    /// sorted.
     pub fn new(nodes: Vec<f64>, weights: Vec<f64>, context: &str) -> Result<Self, String> {
         validate_empirical_z_grid(&nodes, &weights, context)?;
         Ok(Self { nodes, weights })
@@ -551,13 +511,8 @@ impl LatentMeasureKind {
         }
     }
 
-    /// Per-row empirical latent grid, borrowed where possible. This sits in
-    /// the innermost per-row loops of every criterion/gradient/Hessian
-    /// evaluation, so the global grid MUST come back as a borrow — the old
-    /// `grid.clone()` here allocated two `grid_size`-length vectors per row
-    /// per evaluation across the whole fit. Only the local-mixture path,
-    /// which genuinely synthesizes a new grid per row, returns an owned
-    /// value.
+    /// The grid of one row. It is read in the innermost loop of every evaluation, so the global grid
+    /// is borrowed; only a local mixture makes a new one for each row.
     pub(crate) fn empirical_grid_for_training_row(
         &self,
         row: usize,
@@ -582,23 +537,13 @@ impl LatentMeasureKind {
         }
     }
 
-    /// The same law with every training row's mixture rebuilt from the scaled
-    /// conditioning covariates `conditioning`, one row per training row
-    /// (gam#2929).
+    /// The same law with every training row's mixture rebuilt from the scaled covariates
+    /// `conditioning`, one row each (gam#2929).
     ///
-    /// A local law's `train_row_mixtures` is `#[serde(skip)]`, and that is not
-    /// an omission: a row's mixture is a function of its own covariates and the
-    /// saved centres, so the saved law carries the function and the values are
-    /// rebuilt wherever the fitted rows are replayed. This is the one rule that
-    /// rebuilds them, and it composes each row's weights with
-    /// `estimated_latent_law::local_empirical_mixture_for_point` — the same
-    /// composer the fit used for its training rows (gam#2926) and prediction
-    /// uses for a prediction row — so the law a row was fitted under and the law
-    /// it is replayed under are one object.
-    ///
-    /// A law with no per-row mixtures (the standard-normal closed form, one
-    /// global grid) has nothing to rebuild and is returned unchanged, so a
-    /// caller does not have to know which kind it holds.
+    /// The saved law keeps its centres and not the mixtures (`#[serde(skip)]`), which are a function of
+    /// a row's covariates. They are formed here as in the fit and in a prediction
+    /// (`estimated_latent_law::local_empirical_mixture_for_point`), so a row is replayed under the law it
+    /// was fitted under. A law without mixtures comes back unchanged.
     pub fn with_rebuilt_training_mixtures(
         &self,
         conditioning: ndarray::ArrayView2<'_, f64>,
@@ -691,28 +636,18 @@ fn sort_empirical_node_weight_pairs(nodes: &mut [f64], weights: &mut [f64]) {
     }
 }
 
-/// The band within which the stored weights of an `n`-node empirical latent
-/// measure may miss summing to one.
+/// How far the stored weights of an empirical law of `n` nodes may miss summing to one.
 ///
-/// A grid's weights are produced by normalizing raw masses,
-/// `wᵢ = fl(rᵢ / fl(Σ r_j))`: that is what [`combine_empirical_grids`] does
-/// below, and what
-/// `empirical_measure_sensitivity::build_empirical_z_grid_with_alpha` does
-/// before handing a grid to [`EmpiricalZGrid::new`]. The divisor is an `n`-term
-/// sum carrying `γ_{n−1}`, each quotient rounds once, and re-summing the stored
-/// weights here costs another `n − 1` additions. With Higham's
-/// `γ_a + γ_b + γ_aγ_b ≤ γ_{a+b}` (*ASNA* 2nd ed., Lemma 3.3) the three stages
-/// compose to
+/// They are normalized masses `wᵢ = fl(rᵢ / fl(Σ r_j))`. The divisor carries `γ_{n−1}`, each quotient
+/// rounds once, and summing them again costs `n − 1` additions, which with
+/// `γ_a + γ_b + γ_aγ_b ≤ γ_{a+b}` (Higham, *ASNA* 2nd ed., Lemma 3.3) gives
 ///
 /// ```text
 ///   |fl(Σ wᵢ) − 1|  ≤  (γ_n + γ_{n−1}) / (1 − γ_{n−1})  ≤  γ_{2n} / (1 − γ_{n−1}),
 /// ```
 ///
-/// which is what this returns, and it is infinite once the re-summation's own
-/// growth reaches one, where no bound holds. The band moves with the node
-/// count, which a fixed allowance does not: a three-node law that misses by
-/// `1e-9` is not a probability measure, while a ten-thousand-node one that
-/// misses by `1e-12` is exactly what binary64 normalization leaves.
+/// infinite once `γ_{n−1}` reaches one. A fixed allowance would be too wide for three nodes or too
+/// narrow for ten thousand.
 fn empirical_weight_sum_band(nodes: usize) -> f64 {
     let resummation = gam_linalg::roundoff::accumulation_growth(nodes.saturating_sub(1));
     if !(resummation < 1.0) {

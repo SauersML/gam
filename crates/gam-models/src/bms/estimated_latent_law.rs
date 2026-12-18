@@ -1,25 +1,17 @@
-//! The estimated latent law the marginal-slope default anchors on (gam#2926).
+//! The estimated law of the score that a marginal slope anchors on by default (gam#2926).
 //!
-//! The anchoring equation `E_p[Φ(α + b·z) | a] = π(a)` has a unique solution on
-//! every finite law `p`, and the closed-form Gaussian lowering is its `N(0, 1)`
-//! case. So the default fit does not make the score look Gaussian; it estimates
-//! the law the score has, on the score's own axis, and anchors on that:
+//! `E_p[Φ(α + b·z) | a] = π(a)` has a unique solution on every finite law `p`, and the closed form is
+//! its `N(0, 1)` case. So the fit doesn't make the score look Gaussian; it estimates the law the score
+//! has, on the score's own axis:
 //!
-//! * [`conditional_law_evidence`] tests whether that law moves on the
-//!   marginal-index span — robust Rao score tests of the first three conditional
-//!   moments, the span the conditional gate has always used;
+//! * [`conditional_law_evidence`] tests whether that law moves on the marginal-index span;
 //! * where it does not, one finite law ([`build_empirical_law_on_own_axis`]);
-//! * where it does, local finite laws by context
-//!   ([`local_law_parts`]). The contexts are the covariates
-//!   the marginal formula reads, so a saved model replays the law from the
-//!   prediction table exactly as `LatentMeasureKind::LocalEmpirical` always has:
-//!   scale the columns, mix the `top_k` nearest centres and a share of the
-//!   pooled law, combine their grids. Every training row's mixture comes from the
-//!   same [`nearest_centres`] and [`mixture_from_neighbours`] that prediction's
-//!   [`local_empirical_mixture_for_point`] composes, so the law a row is fitted
-//!   under and the law it is predicted under are one object. The kernel width
-//!   and the pooled share are chosen from the data
-//!   ([`super::local_law_resolution`]).
+//! * where it does, local finite laws by context ([`local_law_parts`]).
+//!
+//! The contexts are the covariates of the marginal formula, so a prediction can replay a row's law
+//! from its table. Fit and prediction form a row's mixture with the same functions
+//! ([`nearest_centres`], [`mixture_from_neighbours`]). The kernel width and the pooled share come from
+//! the data ([`super::local_law_resolution`]).
 
 use super::*;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator};
@@ -54,11 +46,9 @@ pub(crate) struct LocalLawContext<'a> {
     pub(crate) feature_cols: Vec<usize>,
 }
 
-/// The data columns a marginal formula reads, sorted and deduplicated: the
-/// covariates its marginal-index span is built from, and so the contexts a local
-/// law is estimated over. `remap_feature_columns` visits every index-bearing
-/// field of the spec; the map collects each column and checks it is a column of
-/// the `data_columns`-wide table the context covariates are read from.
+/// The data columns that a marginal formula reads, sorted and without repeats: the contexts of a local
+/// law. `remap_feature_columns` visits every field of the spec that holds an index; here it only
+/// collects them and checks that each is a column of the table.
 pub(crate) fn marginal_formula_context_columns(
     spec: &TermCollectionSpec,
     data_columns: usize,
@@ -79,16 +69,12 @@ pub(crate) fn marginal_formula_context_columns(
     Ok(columns)
 }
 
-/// Robust Rao score tests of whether the conditional law of `z` moves on the
-/// marginal-index span `a(C)`: the conditional mean `z − z̄`, and on the
-/// conditional-mean residual `û = z − m̂(C)` the conditional variance
-/// `û² − σ̂²_û` and the third standardised moment `(û/σ̂_û)³ − μ̂₃`, each
-/// against the weighted-centred span. The higher moments are tested on `û`,
-/// not on `z − z̄`: a moving mean puts `(m(a) − m̄)²` into `(z − z̄)²`, which
-/// masks or fakes a moving variance (gam#3335).
+/// Robust Rao tests of whether the conditional law of `z` moves on the marginal-index span `a(C)`: the
+/// mean by `z − z̄`, and on the residual `û = z − m̂(C)` the variance by `û² − σ̂²_û` and the third
+/// standardised moment by `(û/σ̂_û)³ − μ̂₃`.
 ///
-/// Centring the columns makes each test about structure beyond the global
-/// level; a constant column collapses and is dropped by the pseudo-inverse rank.
+/// The higher moments are tested on `û` because a moving mean puts `(m(a) − m̄)²` into `(z − z̄)²` and
+/// hides or feigns a moving variance (gam#3335). The span is centred, so a level is no evidence.
 pub(crate) fn conditional_law_evidence(
     z: &Array1<f64>,
     weights: &Array1<f64>,
@@ -203,26 +189,20 @@ pub(crate) fn conditional_law_evidence(
     })
 }
 
-/// Robust score test of a residual moment `g(û_i) − ḡ` against the centred span
-/// `ã`, with the conditional-mean stage `β̂` ESTIMATED.
+/// Robust score test of a moment `g(û_i) − ḡ` of the residual against the centred span `ã`, with the
+/// conditional mean `β̂` estimated.
 ///
-/// The score `S(β̂) = Σ_i w_i (g(û_i) − ḡ) ã_i` moves with the mean stage at
-/// first order, `∂S/∂β = −G` with `G = Σ_i w_i g'(û_i) ã_i A_iᵀ`, and the ridge
-/// solve gives `β̂ − β = M⁻¹ Σ_i w_i A_i û_i`. `G` is not small: a curved mean
-/// (`E[û | a] ≠ 0`) makes it `O(n)` for the variance moment, and
-/// `E[ã·aᵀ·û²] = Var(a)·σ²` makes it `O(n)` for the third moment on any mean.
-/// The naive meat is then the variance of a score whose nuisance is known,
-/// which this one's is not, so the contributions carry the propagated stage,
+/// The score `S(β̂) = Σ_i w_i (g(û_i) − ḡ) ã_i` moves with `β̂` at first order: `∂S/∂β = −G`,
+/// `G = Σ_i w_i g'(û_i) ã_i A_iᵀ`, and `β̂ − β = M⁻¹ Σ_i w_i A_i û_i`. `G` is `O(n)`, for the variance
+/// where the mean is curved and for the third moment always, so the contributions carry it:
 ///
 /// ```text
 /// ψ_i = w_i (g(û_i) − ḡ) ã_i − G M⁺ (w_i û_i A_i),
 /// ```
 ///
-/// the cross-stage channel of the stacked first-stage bread
-/// ([`LatentZConditionalCalibration::theta1_cov`]). The estimated `ḡ` and the weighted
-/// centring of `ã` need no term: `Σ_i w_i ã_i = 0` and
-/// `Σ_i w_i (g(û_i) − ḡ) = 0` exactly. `moment` holds `g(û_i) − ḡ` and
-/// `moment_slope` holds `g'(û_i)`.
+/// as the stacked first stage does ([`LatentZConditionalCalibration::theta1_cov`]). The estimated `ḡ`
+/// and the centring need no term: `Σ_i w_i ã_i = 0` and `Σ_i w_i (g(û_i) − ḡ) = 0` exactly. `moment` is
+/// `g(û_i) − ḡ` and `moment_slope` is `g'(û_i)`.
 fn residual_moment_score_pvalue(
     a_centered: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -266,16 +246,12 @@ fn residual_moment_score_pvalue(
     robust_score_contributions_pvalue(&contributions, p + 6, super::ScoreReference::LargeSample)
 }
 
-/// Equal-mass compression of `(z, weights)` into an at-most-`grid_size`-node
-/// law ON THE SCORE'S OWN AXIS.
+/// `(z, weights)` compressed into a law of at most `grid_size` nodes of equal mass, on the score's own
+/// axis.
 ///
-/// The shared builder returns its nodes standardised, which is the right object
-/// for a residual `ζ` that is unit-variance by construction and the wrong one
-/// for a score whose law is the thing being anchored on: a shifted or rescaled
-/// law would reach the kernel recentred. The standardised nodes are mapped back
-/// through the sample's weighted mean and standard deviation, so the law keeps
-/// the score's location and scale, and the compression's within-bin variance
-/// loss is repaired rather than inherited.
+/// The shared builder standardises its nodes, which suits a residual `ζ` of unit variance. Here the
+/// law itself is anchored on, so the nodes are mapped back by the sample's weighted mean and standard
+/// deviation. That also restores the variance that the bins lose.
 pub(crate) fn build_empirical_law_on_own_axis(
     z: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -308,12 +284,9 @@ pub(crate) fn build_empirical_law_on_own_axis(
     EmpiricalZGrid::new(nodes, build.grid.weights, context)
 }
 
-/// The Gaussian closed form's anchoring residual at one survival anchor under a
-/// finite law (gam#2926): `r = Σ_k w_k Φ(−(α_cf + b·u_k)) − Φ(−q)` at
-/// `α_cf = q·√(1+b²)`, the standard deviation of `Φ(−(α_cf + b·U))` under the
-/// law, `π(1−π)` with `π = Φ(−q)`, and the smaller-tail probabilities at the law's
-/// nodes. The sums run on the smaller tail, so a survival probability near one keeps
-/// its precision.
+/// How far the Gaussian closed form is off at one survival anchor under a finite law (gam#2926):
+/// `r = Σ_k w_k Φ(−(α_cf + b·u_k)) − Φ(−q)` at `α_cf = q·√(1+b²)`, with the standard deviation of
+/// `Φ(−(α_cf + b·U))` under the law, `π(1−π)` for `π = Φ(−q)`, and the smaller tail at each node.
 pub(crate) fn closed_form_survival_anchoring_residual(
     q: f64,
     observed_slope: f64,
@@ -336,11 +309,9 @@ pub(crate) fn survival_tail_probability(q: f64, eta: f64) -> f64 {
     if q < 0.0 { normal_cdf(eta) } else { normal_cdf(-eta) }
 }
 
-/// `(r, sd, π(1−π))` of one survival anchor from a finite law's node weights and
-/// per-node tail probabilities ([`survival_tail_probability`]):
-/// `r = Σ_k w_k Φ(−η_k) − Φ(−q)`, the standard deviation of the node probabilities
-/// under the law, and `Φ(q)Φ(−q)`. With `q < 0` the upper tail is summed, and
-/// because the weights sum to one, `Σ_k w_k Φ(−η_k) − Φ(−q) = Φ(q) − Σ_k w_k Φ(η_k)`.
+/// `(r, sd, π(1−π))` of one survival anchor from the weights of a finite law and its nodes'
+/// [`survival_tail_probability`]: `r = Σ_k w_k Φ(−η_k) − Φ(−q)`, summed on the smaller tail, which for
+/// `q < 0` is `Φ(q) − Σ_k w_k Φ(η_k)`.
 pub(crate) fn anchoring_residual_from_tail_probabilities(
     q: f64,
     weights: &[f64],
@@ -406,14 +377,11 @@ fn nearest_center(point: &[f64], centers: &[Vec<f64>], guess: usize) -> (usize, 
     (best, best_d2, next_d2)
 }
 
-/// Lloyd's passes from `centers`, until one moves no row; returns every active
-/// row's context.
+/// Lloyd's passes from `centers` until one moves no row; returns every active row's context.
 ///
-/// A row is measured again only when its context can have changed (Hamerly, 2010).
-/// Its distance to its own centre has grown by at most that centre's path since,
-/// and the distance to any other has shrunk by at most the sum of every pass's
-/// longest step. While the first bound stays under the second by more than their
-/// rounding, a scan would return the same context.
+/// A row is measured again only when its context can have changed (Hamerly 2010): its distance to its
+/// own centre grew by at most that centre's path, and that to any other shrank by at most the sum of
+/// each pass's longest step.
 fn lloyd(
     points: &Array2<f64>,
     weights: &Array1<f64>,
@@ -597,12 +565,9 @@ impl LocalLawParts {
         nearest_centres(&point, &self.centers, self.top_k)
     }
 
-    /// The law, keeping only the nearest centres of `rows`, in that order: a
-    /// held-out law of the moving-law certificate is read at its own fold's rows
-    /// alone, so it stores `top_k + 1` `(centre, squared distance)` pairs per such
-    /// row and nothing for the rest. The pairs do not depend on the resolution, so
-    /// the resolution is chosen on them ([`HeldOutLocalLaw::grid`] reads a row's
-    /// law at any).
+    /// The law with the nearest centres of `rows` only, for a fold of the moving-law certificate:
+    /// `top_k + 1` pairs of centre and squared distance for each. They don't depend on the resolution,
+    /// so it is chosen on them ([`HeldOutLocalLaw::grid`]).
     pub(crate) fn held_out(self, rows: &[usize]) -> Result<HeldOutLocalLaw, String> {
         let neighbours = rows
             .par_iter()
@@ -623,11 +588,8 @@ impl LocalLawParts {
         })
     }
 
-    /// The local latent measure at `resolution`, with the mixture of every row of
-    /// the table the law was built over: the rows it was estimated from and the
-    /// zero-weight rows alike, since a row's mixture reads only its covariates. A
-    /// held-out law of the moving-law certificate keeps its fold's rows alone
-    /// ([`Self::held_out`]); the full-data law is the one copy with all `n`.
+    /// The local measure at `resolution` with the mixture of every row of the table, those of zero
+    /// weight too, because a mixture reads only covariates.
     pub(crate) fn into_kind(
         self,
         resolution: LocalLawResolution,
@@ -717,22 +679,14 @@ impl HeldOutLocalLaw {
     }
 }
 
-/// Estimate local finite laws of `z` by context over `context.features`; the
-/// per-row mixtures follow from [`LocalLawParts::into_kind`] (every row) or
-/// [`LocalLawParts::held_out`] (the rows a held-out law is read at).
+/// Finite laws of `z` by context over `context.features`.
 ///
-/// The columns are scaled by their weighted standard deviation (no centring:
-/// prediction divides by the persisted scale and nothing else), constant columns
-/// are dropped, and the positive-weight rows are partitioned into weighted
-/// k-means contexts. With `contexts = None` there are about
-/// `LOCAL_LAW_ROWS_PER_NODE · grid_size` rows per context, the default's sizing;
-/// `Some(k)` seeds exactly `k`, the configuration a held-out law of the moving-law
-/// certificate reuses from its full-data law. Each context's grid is the
-/// equal-mass law of its own rows on the score's own axis, and the pooled law of
-/// every row follows the context grids. A row's law mixes its four nearest
-/// centres, with Gaussian-kernel weights that vanish where a centre leaves the
-/// four, and the pooled law; the kernel width and the pooled share are the
-/// [`LocalLawResolution`] a caller chooses from the held-out laws.
+/// The columns are divided by their weighted standard deviation and not centred, as a prediction
+/// does it; constant ones are dropped. The rows of positive weight are split into weighted k-means
+/// contexts: `contexts` of them, or without a number about `LOCAL_LAW_ROWS_PER_NODE · grid_size` rows
+/// in each. A held-out law takes the number of its full-data law. Each context has the equal-mass law
+/// of its rows on the score's own axis, and the pooled law of all rows comes last. How a row mixes
+/// them is in [`local_empirical_mixture_for_point`].
 pub(crate) fn local_law_parts(
     z: &Array1<f64>,
     weights: &Array1<f64>,
@@ -936,16 +890,11 @@ fn partition_contexts(
     Ok(Contexts { kept, scales, points, active, assignment, centers })
 }
 
-/// The kernel mixture over the `top_k` nearest context centres of one scaled
-/// covariate point, as `(grid index, weight)` pairs. Shared by the fit, which
-/// computes every training row's mixture with it, and by prediction, which
-/// computes a new row's.
+/// The mixture of one scaled covariate point as pairs of grid and weight, for fit and prediction.
 ///
-/// A kept centre's weight is its kernel value `K(d) = exp(−d²/2h²)` less the
-/// `(top_k + 1)`-th centre's, which is zero exactly where the centre enters or
-/// leaves the top `top_k`, and the pooled law — the grid after the context
-/// grids — enters at the weight `floor`, so the normaliser never vanishes and
-/// every weight is continuous in the point.
+/// Of the `top_k` nearest centres each weighs its kernel `K(d) = exp(−d²/2h²)` less that of the next
+/// centre, which is zero where a centre enters or leaves the `top_k`. The pooled law, the last grid,
+/// weighs `floor`, so the sum never vanishes and every weight is continuous in the point.
 pub(crate) fn local_empirical_mixture_for_point(
     point: &[f64],
     centers: &[Vec<f64>],

@@ -42,13 +42,7 @@ fn breakpoints_from_knots(knots: &[f64], label: &str) -> Result<Vec<f64>, String
     Ok(breakpoints)
 }
 
-/// Typed errors emitted by the deviation runtime construction and evaluation
-/// helpers in this module.
-///
-/// Each variant carries a pre-formatted `reason` string so `Display` is
-/// byte-equivalent to the original `format!(...)` outputs the module used
-/// before the typed-error migration. The category split lets callers
-/// pattern-match on the failure kind without parsing the message.
+/// Why a deviation could not be built or evaluated.
 #[derive(Debug, Clone)]
 pub enum DeviationRuntimeError {
     /// A scalar configuration value, index, derivative order, runtime value,
@@ -82,26 +76,18 @@ pub(crate) fn integrate_polynomial_product(left: &[f64], right: &[f64], width: f
     total
 }
 
-/// Precomputed per-span polynomial coefficient matrices for a structurally
-/// monotone anchored deviation basis.
+/// A deviation `w(x)` whose transform `x + w(x)` is monotone, as polynomials on each span.
 ///
-/// Raw coefficients are monotone I-spline ramp coefficients
-/// ([`ispline_ramp_basis_dense`]). At degree `d` the deviation derivative `w'(x)` is a
-/// B-spline combination of degree `d − 1`, so `w(x)` is an I-spline combination of degree `d`,
-/// constant outside the union of the ramps' supports and `C^{d−1}` at every simple
-/// knot. On a warp (simple-ended) knot vector that makes `w` one `C^{d−1}` function
-/// on all of `ℝ`, the two support ends included. A clamped vector's end knots have
-/// multiplicity `d + 1`, where every derivative jumps, so a clamped
-/// deviation is only `C0` at its support ends. That is admissible only for a
-/// deviation evaluated at fixed arguments (the score warp, at the data's `z`);
-/// a deviation whose argument moves with β (the link deviation, at `a + b·z`)
-/// is built on simple ends (gam#2695, gam#3011). Zero coefficients still mean
-/// the identity map. The fitted coefficients live in the configured
-/// moment-anchor nullspace and are mapped back to these raw coefficients for
-/// monotonicity.
+/// The raw coefficients belong to monotone I-spline ramps ([`ispline_ramp_basis_dense`]). At degree `d`
+/// `w` is an I-spline combination, constant outside the ramps' supports and `C^{d−1}` at every simple
+/// knot. On a knot vector with simple ends `w` is `C^{d−1}` on all of `ℝ`. A clamped vector has ends of
+/// multiplicity `d + 1`, where `w` is only `C0`. That will do for a deviation read at fixed arguments
+/// (the score warp, at the data's `z`), but one whose argument moves with β (the link deviation, at
+/// `a + b·z`) needs simple ends (gam#2695, gam#3011).
 ///
-/// Monotonicity of the full transform `x + w(x)` is enforced by lower bounds
-/// on each span's Bernstein controls for `w'(x)`.
+/// Zero coefficients are the identity. The fitted coefficients live in the directions that the
+/// penalties see, and are mapped back to the ramps for monotonicity, which is a lower bound on the
+/// Bernstein controls of `w'(x)` on each span.
 ///
 /// A saved model holds the breakpoints and the tables, not the knots: rebuilding from knots would
 /// choose the directions again and could change both the coefficients' frame and the function.
@@ -208,12 +194,8 @@ fn span_derivative(tables: &[Array2<f64>], span: usize, basis: usize, order: usi
         .collect()
 }
 
-/// `P_{ij} = ∫ b_i^(k)(x) b_j^(k)(x) dx` over the support of the basis in `tables`. Its null space
-/// are the polynomials of degree `< k` that the basis represents. Dropping these directions
-/// at construction time is what gives the link-deviation block
-/// β-independent identifiability (the location block's intercept and any
-/// unpenalized location-linear absorb constants/linears in η; β_dev contains
-/// only the wiggle).
+/// `P_{ij} = ∫ b_i^(k)(x) b_j^(k)(x) dx` over the support of the basis in `tables`. Its null space are
+/// the polynomials of degree `< k` that the basis represents.
 fn integrated_derivative_penalty(
     endpoints: &Array1<f64>,
     tables: &[Array2<f64>],
@@ -238,24 +220,13 @@ fn integrated_derivative_penalty(
     penalty
 }
 
-/// Compute `Z` = orthonormal columns spanning the orthogonal complement of
-/// the null space of `P_raw` (the integrated derivative penalty in raw
-/// coordinates). Eigenvectors with strictly-positive eigenvalues are taken;
-/// near-zero eigenvalues correspond to functions with zero `derivative_order`-
-/// th derivative, i.e., polynomials of degree `< derivative_order` evaluated
-/// in the raw basis.
+/// Orthonormal columns `Z` of shape `raw_dim × (raw_dim − nullity)` that span the complement of the
+/// null space of the integrated derivative penalty `P_raw`. `raw_basis · Z` represents no polynomial of
+/// degree `< derivative_order`: the location block carries those, at every β.
 ///
-/// Returned `Z` has shape `raw_dim × (raw_dim − nullity)`. After applying it
-/// (`raw_basis · Z`), the transformed basis cannot represent any polynomial
-/// of degree < `derivative_order` — that direction is structurally absent
-/// from the parameterization. This is the β-independent identifiability
-/// constraint that replaces the data-distribution-dependent moment anchor.
-///
-/// A null space can be empty. A ramp basis on simple ends is flat to second
-/// order at both support ends, so it represents no polynomial at all: a
-/// quadratic with `w = w' = w'' = 0` at one end is zero. Every direction is
-/// then penalized, nothing is dropped, and `Z` is the identity, which keeps
-/// each coefficient a local ramp and each monotonicity row sparse.
+/// The null space can be empty. A ramp basis on simple ends is flat to second order at both of them and
+/// so represents no polynomial at all: a quadratic with `w = w' = w'' = 0` at one end is zero. Then `Z`
+/// is the identity, which keeps each coefficient a local ramp and each monotonicity row sparse.
 pub(crate) fn smoothness_nullspace_orthogonal_complement(
     raw_penalty: &Array2<f64>,
 ) -> Result<Array2<f64>, String> {
@@ -385,20 +356,11 @@ impl DeviationRuntime {
         })
     }
 
-    /// Construct the link-deviation runtime with a smoothness-null-space-drop
-    /// basis transform, of the given `degree`. `max_penalty_derivative_order` is the highest
-    /// derivative order of any penalty that will subsequently be applied to
-    /// this block (computed by the caller from its `DeviationBlockConfig`).
-    /// The returned basis structurally excludes polynomials of degree
-    /// `< max_penalty_derivative_order`, so the configured smoothness
-    /// penalties have no null space on the transformed basis and the
-    /// joint Hessian + penalty system is well-conditioned at every PIRLS
-    /// iteration regardless of how β shifts the linear predictor distribution.
-    ///
-    /// This replaces the previous data-distribution moment anchor (at the
-    /// rigid-pilot η₀), which gave a β-dependent identifiability constraint
-    /// that drifted out of alignment with η_current during PIRLS and produced
-    /// near-singular joint Hessians (σ_min ≈ ridge_floor).
+    /// A deviation of the given `degree` without the polynomials of degree
+    /// `< max_penalty_derivative_order`, the highest derivative order among the penalties of its block.
+    /// So those penalties have no null space on it, and the joint penalized Hessian stays well
+    /// conditioned however β moves the linear predictor. A constraint at the pilot's predictor would
+    /// not do that: it depends on β and drifts away from the current one.
     pub(crate) fn try_new(
         knots: Array1<f64>,
         degree: usize,
@@ -484,29 +446,14 @@ impl DeviationRuntime {
         Self::from_tables(endpoint_points.to_vec(), monotonicity_eps, span_coefficients)
     }
 
-    // The per-block `smoothness_nullspace_orthogonal_complement` transform
-    // above eliminates within-block polynomial aliasing (constants/linears in
-    // η_pilot) so the location block can carry the intercept. That handles
-    // single-flex-block configurations. When two flex blocks of η_pilot are
-    // simultaneously active (score-warp + linkwiggle), each is individually
-    // orthogonal to constants, but their column spans still overlap inside
-    // the orthogonal complement of constants — both are I-spline bases
-    // of the same scalar argument. The overlap manifests as a near-null
-    // direction in the joint penalized Hessian: a linear combination of
-    // β_score_warp and β_link_dev that produces zero net η-contribution at
-    // the rigid-pilot training points yet costs only the (penalised) basis
-    // norm, so Newton steps along that direction blow up.
+    // `try_new` takes the polynomials out of each block. But a score warp and a link deviation are both
+    // I-spline bases of one scalar argument, so their spans still overlap: a combination of the two that
+    // changes no η at the training points would be a nearly free direction of the joint Hessian.
     //
-    // Compose an external column transform `T` (shape `basis_dim × new_dim`)
-    // into the span tables and monotonicity constraints. After this
-    // call every `design(...)`-style method returns matrices in the new
-    // `new_dim`-column parameterisation: `runtime.design(values) ==
-    // old_runtime.design(values) · T`. Penalties built later via
-    // `integrated_derivative_penalty_with_nullity` are also expressed in
-    // the new parameterisation.
-    //
-    // The cross-block install picks T as the directions the anchors do not
-    // reproduce in the W-metric.
+    // This composes a column transform `T` (`basis_dim × new_dim`) into the tables and the monotonicity
+    // rows, so that every design, and every penalty built from it later, is in the new columns:
+    // `design(values)` becomes `design(values) · T`. The caller chooses `T` as the directions that the
+    // blocks before it do not reproduce in the metric `W`.
     pub(crate) fn select_directions(&mut self, right_selector: &Array2<f64>) -> Result<(), String> {
         let old_dim = self.basis_dim;
         if right_selector.nrows() != old_dim {
