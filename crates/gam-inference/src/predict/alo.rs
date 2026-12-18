@@ -141,7 +141,8 @@ pub fn saved_alo_input(
             noise_offset,
             model.noise_offset_column.is_some(),
         )
-        .map(SavedModelAloInput::Affine),
+        .map(SavedModelAloInput::Affine)
+        .map_err(String::from),
     }
 }
 
