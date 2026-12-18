@@ -50,7 +50,7 @@ fn band(model: &FittedModel, rows: &Array2<f64>) -> Band {
 }
 
 fn draws(model: &FittedModel, data: &EncodedDataset) -> Array2<f64> {
-    let config = SamplingConfig { n_samples: 1000, seed: 4633 };
+    let config = SamplingConfig { n_samples: std::env::var("ISO_DRAWS").map_or(1000, |n| n.parse().expect("a count")), seed: 4633 };
     let headers = model.training_headers.as_ref();
     let rows = data.values.view();
     let result = sample_saved_model(model, rows, &data.column_map(), headers, &config);
@@ -182,6 +182,10 @@ fn draws_and_intervals_are_of_one_law() {
                 let (low, high) = limits[0];
                 for (p, exact) in [(0.5 - 0.5 * level, low), (0.5 + 0.5 * level, high)] {
                     let counted = sorted[(p * sorted.len() as f64) as usize];
+                    eprintln!("LIMIT {family} {from} {to} {p} {exact:.5} {counted:.5} {spread:.5}");
+                    if std::env::var("ISO_LOOK").is_ok() {
+                        continue;
+                    }
                     assert!(
                         (exact - counted).abs() <= 0.2 * spread,
                         "{family}, points {from} and {to}: quantile {p} is {exact} and {counted} \

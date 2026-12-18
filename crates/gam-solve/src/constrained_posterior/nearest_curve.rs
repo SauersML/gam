@@ -102,6 +102,11 @@ const MEAN_STANDARD_ERROR: f64 = 0.02;
 /// judged against that part.
 const RESOLVED_VARIANCE: f64 = 0.01;
 
+static LOOK: std::sync::LazyLock<[Option<f64>; 4]> = std::sync::LazyLock::new(|| {
+    ["ISO_OLD", "ISO_SEED", "ISO_ERROR", "ISO_NODES"]
+        .map(|name| std::env::var(name).ok().and_then(|value| value.parse().ok()))
+});
+
 /// A square matrix by rows.
 struct Square {
     side: usize,
@@ -431,6 +436,9 @@ impl ScaledLaw {
         chain.at.renew_table(&self.metric);
         for _ in 0..ROUNDS_PER_NODE {
             self.slice(chain)?;
+            if LOOK[0].is_some() {
+                continue;
+            }
             self.draw_each(&mut chain.at, &mut chain.random)?;
             self.slice_within(&mut chain.at, &mut chain.random)?;
             chain.v = self.point(&chain.at);
@@ -742,6 +750,7 @@ impl NearestCurveLaw {
         let chains = (0..CHAINS as u64)
             .into_par_iter()
             .map(|chain| {
+                let seed = seed + LOOK[1].unwrap_or(0.0) as u64 * 1000;
                 let mut random = seed.wrapping_mul(CHAINS as u64).wrapping_add(chain);
                 law.start(splitmix64(&mut random)).map(Mutex::new)
             })
@@ -833,6 +842,8 @@ impl NearestCurveRule {
     /// deviations, the root mean square over all directions.
     fn moments(&self, error: f64) -> Result<NearestCurveMoments, String> {
         let side = self.units.len();
+        let begun = std::time::Instant::now();
+        let error = if error == MEAN_STANDARD_ERROR { LOOK[2].unwrap_or(error) } else { error };
         let mut count = FIRST_NODES;
         loop {
             let own = (0..CHAINS)
@@ -857,6 +868,40 @@ impl NearestCurveRule {
             let of_mean = means.covariance() / (CHAINS - 1) as f64;
             let relative = inverse(&resolved, "the posterior")?.dot(&of_mean).diag().sum();
             let reached = (relative / side as f64).max(0.0).sqrt();
+            let last = count >= LOOK[3].map_or(MAXIMUM_NODES, |nodes| nodes as usize);
+            if reached <= error || last {
+                let factor = resolved.cholesky(faer::Side::Lower).expect("a factor").lower_triangular();
+                let solve = |mut right: Array2<f64>| {
+                    for k in 0..side {
+                        for l in 0..k {
+                            let row = right.row(l).to_owned();
+                            right.row_mut(k).scaled_add(-factor[[k, l]], &row);
+                        }
+                        right.row_mut(k).mapv_inplace(|entry| entry / factor[[k, k]]);
+                    }
+                    right
+                };
+                let seen = solve(solve(of_mean.clone()).t().to_owned());
+                let (worst, _) = seen.eigh(faer::Side::Lower).expect("values");
+                let mut spread = 0.0_f64;
+                for k in 0..side {
+                    let (mut sum, mut squares, mut seen) = (0.0, 0.0, 0.0);
+                    for chain in &self.chains {
+                        let chain = chain.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        for v in chain.free[..count * side].chunks(side) {
+                            sum += v[k];
+                            squares += v[k] * v[k];
+                            seen += 1.0;
+                        }
+                    }
+                    spread = spread.max((squares / seen - (sum / seen) * (sum / seen)).sqrt());
+                }
+                eprintln!(
+                    "LAW side {side} old {} seed {} nodes {count} error {reached:.4} worst {:.4} spread {spread:.1} seconds {:.3} {}",
+                    LOOK[0].is_some(), LOOK[1].unwrap_or(0.0), worst[side - 1].max(0.0).sqrt(),
+                    begun.elapsed().as_secs_f64(), if reached <= error { "ok" } else { "REFUSED" }
+                );
+            }
             if reached <= error {
                 let covariance = Array2::from_shape_fn((side, side), |(i, j)| {
                     self.units[i] * covariance[[i, j]] * self.units[j]
@@ -867,7 +912,7 @@ impl NearestCurveRule {
                     covariance,
                 });
             }
-            if count >= MAXIMUM_NODES {
+            if last {
                 return Err(format!(
                     "the posterior mean of the smooths with a shape has a standard error of \
                      {reached:.3} standard deviations after {count} nodes of {CHAINS} chains, \
