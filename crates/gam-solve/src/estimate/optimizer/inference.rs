@@ -35,8 +35,8 @@ fn failed(reason: String) -> EstimationError {
 const SMOOTHING_WORKSPACES: usize = 8;
 
 /// The square matrices alive in the average over the strengths of a fit without a
-/// dense covariance (#3283): the Gram matrix, the penalties, `M` with its solutions and `B`, and for
-/// one strength its Hessian, the factor and the directions.
+/// dense covariance (#3283): the Gram matrix, the penalties, a root of `H⁻¹` and the factor behind it, `M`
+/// with its solutions and `B`, and for one strength its directions.
 const AVERAGE_WORKSPACES: usize = 13;
 
 /// `H + M·Mᵀ`, its factor and the product it is assembled from. The averaged
@@ -848,7 +848,14 @@ impl CoefficientCovariance {
             &gradient.to_owned(),
             "the step to the minimum of the penalized deviance",
         )?;
-        let step = fit.pirls.reparam_result.qs.dot(&step.column(0));
+        let qs = &fit.pirls.reparam_result.qs;
+        let step = qs.dot(&step.column(0));
+        let label = "the average over the smoothing parameters";
+        let original =
+            OriginalBasisHessianFactor::new(fit.hessian, Some(&factors.transformed), qs, label)
+                .map_err(uncertified)?;
+        let inverse_root = inverse_root(fit, &original)?;
+        drop(original);
         let average = |walls: Option<&Walls>| {
             let averaged = with_parabola(
                 fit.state,
@@ -858,7 +865,7 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &step,
                 walls,
-                |quadratic| quadratic.averaged_law(rho_covariance, slopes, walls),
+                |quadratic| quadratic.averaged_law(&inverse_root, rho_covariance, slopes, walls),
             );
             let Some(averaged) = averaged.map_err(|error| error.to_string())? else {
                 return Ok(None);

@@ -139,15 +139,6 @@ impl WorkingState {
     pub fn certifies_kkt(&self, g_norm: f64, tol: f64) -> bool {
         self.relative_gradient_norm(g_norm) < tol
     }
-
-    /// Near-stationary band, 10 times the strict KKT tolerance, on the same dimensionless residual.
-    /// A plateau inside it is classified as `StalledAtValidMinimum` and not as a hard
-    /// non-convergence. It has no floor, so a caller who asks for `tol = 1e-12` gets a band of
-    /// 1e-11.
-    #[inline]
-    pub(crate) fn near_stationary_kkt(&self, g_norm: f64, tol: f64) -> bool {
-        self.relative_gradient_norm(g_norm) <= tol * 10.0
-    }
 }
 
 /// `‖g‖ / natural_scale`, the dimensionless stationarity residual of
@@ -229,13 +220,9 @@ pub struct WorkingModelPirlsResult {
 pub enum PirlsStatus {
     /// Converged successfully within tolerance.
     Converged,
-    /// Reached the iteration limit at a near-stationary checkpoint whose local
-    /// gradient/Hessian diagnostics look minimum-like. This remains a
-    /// non-converged checkpoint; only `Converged` may mint a fit.
-    StalledAtValidMinimum,
     /// Reached maximum iterations without converging.
     MaxIterationsReached,
-    /// No damping gave an acceptable step before the gradient came near its band.
+    /// No damping gave an acceptable step, or none whose gain could be told from rounding.
     /// `MaxIterationsReached` is a fit that kept making progress. This is one that found no
     /// direction, which points at the curvature or a saturated likelihood.
     LmStepSearchExhausted,
@@ -262,7 +249,6 @@ impl PirlsStatus {
     pub const fn label(self) -> &'static str {
         match self {
             PirlsStatus::Converged => "Converged",
-            PirlsStatus::StalledAtValidMinimum => "Stalled at valid minimum",
             PirlsStatus::MaxIterationsReached => "Max iterations reached",
             PirlsStatus::LmStepSearchExhausted => "LM step search exhausted",
             PirlsStatus::Unstable => "Unstable (possible separation)",

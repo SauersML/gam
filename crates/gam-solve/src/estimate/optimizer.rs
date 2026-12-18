@@ -149,7 +149,7 @@ pub(crate) fn optimize_external_design_with_specs(
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     // Before any warm start can reach the state (#2363).
-    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, heuristic_log_lambdas, 0)?;
+    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, 0)?;
     // `W` is the working weight at the cold P-IRLS start under the frozen
     // nuisance, so the domain follows the response's units (#2812, #2902). It
     // needs no inner solve.

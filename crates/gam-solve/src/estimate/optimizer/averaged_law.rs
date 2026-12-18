@@ -133,8 +133,10 @@ pub(super) fn averaged_law(
         let at = reference.as_ref().map_or(*fit, |reference| reference.place.accepted(fit));
         let noise = scale * profiled_ratio(at.pirls, fit.pirls);
         let look = |quadratic: &QuadraticFit<'_>| {
+            let own = reference.as_ref().map(|reference| &reference.inverse_root);
+            let inverse_root = own.unwrap_or(inverse_root);
             let averages = quadratic
-                .averages(searched, None, Some(&information))
+                .averages(inverse_root, searched, None, Some(&information))
                 .map_err(|error| error.to_string())?;
             let (centres, farthest) = quadratic.centres(&averages, &information);
             if farthest > SETTLED && fits < MOST_FITS {
@@ -146,8 +148,6 @@ pub(super) fn averaged_law(
                      deviations from where they have their mass."
                 );
             }
-            let own = reference.as_ref().map(|reference| &reference.inverse_root);
-            let inverse_root = own.unwrap_or(inverse_root);
             let law = quadratic
                 .combined(averages, rho_covariance, slopes)
                 .map_err(|error| error.to_string())?;

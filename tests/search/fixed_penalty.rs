@@ -6,7 +6,7 @@
 use gam::construction::canonicalize_penalty_spec;
 use gam::estimate::PenaltySpec;
 use gam::pirls::{
-    PenaltyConfig, PirlsConfig, PirlsCoordinateFrame, PirlsProblem, PirlsResult, PirlsStatus,
+    PenaltyConfig, PirlsConfig, PirlsCoordinateFrame, PirlsProblem, PirlsResult,
     fit_model_for_fixed_rho,
 };
 use gam::test_support::rng::TestRng;
@@ -87,11 +87,7 @@ impl Problem {
 
     fn converged(&self, lambda: Option<f64>, start: Option<&Coefficients>) -> PirlsResult {
         let fit = self.fit(lambda, start);
-        assert!(
-            matches!(fit.status, PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum),
-            "lambda {lambda:?}: {:?}",
-            fit.status
-        );
+        assert!(fit.status.is_converged(), "lambda {lambda:?}: {:?}", fit.status);
         fit
     }
 }

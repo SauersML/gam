@@ -17,6 +17,7 @@ pub mod mixture_link;
 pub mod model_types;
 pub mod objective_base;
 pub mod parallel_strategy;
+mod penalty_directions;
 pub mod penalty_invariance;
 pub mod pirls;
 pub mod progress_log;
