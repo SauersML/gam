@@ -259,6 +259,8 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         .with_bounds(domain.lower, domain.upper)
         // Which bounds are a term's limit model, where the certificate may rail (#2954).
         .with_limit_faces(domain.lower_is_limit, domain.upper_is_limit);
+    // A search along a line starts where the one before it ended, and from no other fit's point.
+    let problem_along_a_line = problem.clone();
     if let Some(warm_start) = options.warm_start.as_ref() {
         problem = problem.with_warm_start(warm_start);
     }
@@ -272,13 +274,17 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     };
     // One complete search from `problem`'s seeds with its own state. The search advances
     // `accepted_steps`, so that only an accepted step's mode seeds the next one (#2668).
-    let run_search = |family: &F, problem: OuterProblem| {
+    let run_search = |family: &F,
+                      problem: OuterProblem,
+                      starting_mode: &Option<ConstrainedWarmStart>,
+                      line: Option<ModeLine>| {
         let accepted_steps = Arc::new(AtomicUsize::new(0));
         let problem = problem.with_accepted_step_counter(Arc::clone(&accepted_steps));
         let mut objective = problem
             .build_objective_with_eval_order(
                 CustomOuterState::with_accepted_steps(starting_mode.clone(), accepted_steps)
-                    .with_fixed_starts(fixed_starts.clone()),
+                    .with_fixed_starts(fixed_starts.clone())
+                    .along(line),
                 |outer: &mut CustomOuterState, rho: &Array1<f64>| {
                     let eval = criterion.evaluate(family, outer, rho, OuterEvalOrder::Value)?;
                     Ok(eval.cost)
@@ -316,7 +322,7 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let independent_search = family
         .independent_outer_search()
         .filter(|search| !search.additional_outer_start_levels().is_empty());
-    let (outer_result, mut outer_state) = if let Some(search) = independent_search {
+    let (mut outer_result, mut outer_state) = if let Some(search) = independent_search {
         let serial_available =
             gam_runtime::resource::resample_memory_availability().available_bytes();
         let working_set = search.outer_search_working_set_bytes(specs, serial_available);
@@ -325,7 +331,9 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             "custom family",
             serial_available,
             usize::try_from(working_set).unwrap_or(usize::MAX),
-            |_, seed_problem, lane| run_search(&search.outer_search_member(lane), seed_problem),
+            |_, seed_problem, lane| {
+                run_search(&search.outer_search_member(lane), seed_problem, &starting_mode, None)
+            },
         );
         match multistart {
             Ok(mut outcome) => match outcome.winner {
@@ -338,8 +346,36 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
             ),
         }
     } else {
-        run_search(family, problem)
+        run_search(family, problem, &starting_mode, None)
     };
+
+    // Whether that search ended with a certificate or not, its criterion was the whole posterior's
+    // only where the coefficients have one solution.
+    let ended_at = match &outer_result {
+        Ok(certified) => Some(certified.rho().clone()),
+        Err(EstimationError::RemlDidNotConverge { rho_checkpoint, .. }) => {
+            Some(Array1::from_vec(rho_checkpoint.clone()))
+        }
+        Err(_) => None,
+    };
+    if inner_objective_may_have_several_modes(family)
+        && let Some(rho) = ended_at
+    {
+        let last = outer_state.published.as_ref().map(PublishedAt::mode);
+        let mut starts = vec![outer_state.seed_for(&rho)];
+        starts.extend(fixed_starts.iter().map(Option::as_ref));
+        starts.extend(last.map(Some));
+        if let Some((line, first)) =
+            criterion.line_through_two_solutions(family, &rho, &starts).map_err(&in_raw_frame)?
+        {
+            log::info!(
+                "[OUTER] custom family: the coefficients have two solutions that count at \
+                 rho={rho:.4}; the criterion goes on as the average over both"
+            );
+            let problem = problem_along_a_line.with_initial_rho(rho);
+            (outer_result, outer_state) = run_search(family, problem, &Some(first), Some(line));
+        }
+    }
 
     let last_error_detail = outer_state
         .last_error
@@ -390,6 +426,14 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
         psi_scores,
         ..
     } = bind_certified_custom_family_terminal_mode(terminal, &certified_outer)?;
+    let (inner, psi_scores) = match &outer_state.line {
+        None => (inner, psi_scores),
+        Some(line) => {
+            let average =
+                criterion.posterior_along(family, line, &rho_star, &inner, penalized_objective)?;
+            (average.inner, average.psi_scores)
+        }
+    };
     let final_options = labeled_options_for_rho(options, specs, &label_layout, &rho_star)?;
     // The certified point in the outer objective's own coordinates, for a later fit that
     // resumes from this model. The fit entry adds the input fingerprint.

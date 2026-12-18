@@ -59,14 +59,15 @@ pub fn extent_along<F: CustomFamily + Clone + Send + Sync + 'static>(
 }
 
 /// The average of `places` as one normal law with its mean and covariance, which the fit's
-/// assembly cuts at the family's bounds like every other law. `specs` hold no direction, and
-/// `objective` is the criterion the fit reports. The shares add up to one.
+/// assembly cuts at the family's bounds like every other law. `specs` and the `joint` penalties
+/// hold no direction, and `objective` is the criterion the fit reports. The shares add up to one.
 ///
 /// The published coefficients are a mean and not a mode, so nothing is stationary at them but the
 /// law itself. Its precision is `C⁻¹`, and what the penalties do not account for is the data's.
 pub fn average_of_held_modes<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     specs: &[ParameterBlockSpec],
+    joint: Option<&gam_problem::JointPenaltyBundle>,
     places: Vec<HeldMode>,
     objective: f64,
 ) -> Result<CustomFamilyOwnedMode, CustomFamilyError> {
@@ -114,10 +115,10 @@ pub fn average_of_held_modes<F: CustomFamily + Clone + Send + Sync + 'static>(
     set_states_from_flat_beta(&mut inner.block_states, specs, &mean)?;
     refresh_all_block_etas(family, specs, &mut inner.block_states)?;
     let log_likelihood = family.log_likelihood_only(&inner.block_states).map_err(failed)?;
-    let penalties = BlockPenaltyRoots::new(specs, &split_log_lambdas(&rho, &penalty_counts)?, None)?;
+    let penalties = BlockPenaltyRoots::new(specs, &split_log_lambdas(&rho, &penalty_counts)?, joint)?;
     let penalty = penalties.value(&inner.block_states);
     let mut of_the_penalties = Array2::<f64>::zeros((width, width));
-    add_joint_penalty_to_matrix(&mut of_the_penalties, &ranges, penalties.s_lambdas(), None);
+    add_joint_penalty_to_matrix(&mut of_the_penalties, &ranges, penalties.s_lambdas(), joint);
     let mode_objective = PenalizedObjective::new(
         log_likelihood,
         joint_observation_count(&inner.block_states),
@@ -282,7 +283,7 @@ mod tests {
         let total: f64 = places.iter().map(|place| place.share).sum();
         places.iter_mut().for_each(|place| place.share /= total);
 
-        let average = average_of_held_modes(&family, &specs, places, 0.25).expect("the average");
+        let average = average_of_held_modes(&family, &specs, None, places, 0.25).expect("the average");
         let near = |found: &Array2<f64>, exact: &Array2<f64>, what: &str| {
             for (found, exact) in found.iter().zip(exact) {
                 assert!((found - exact).abs() < 1e-9, "{what}: {found}, exactly {exact}");

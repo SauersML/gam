@@ -344,7 +344,15 @@ pub(crate) fn fold_crossing_seed(
     if !fold.barrier_is_below_its_own_correction() {
         return None;
     }
-    let displacement = fold.saddle_crossing_displacement()?;
+    start_past_the_saddle(rho_current, published)
+}
+
+/// A start past the saddle that the cubic model of `published` places next to that mode.
+pub(crate) fn start_past_the_saddle(
+    rho_current: &Array1<f64>,
+    published: &OuterObjectiveEvalResult,
+) -> Option<ConstrainedWarmStart> {
+    let displacement = published.inner_mode_fold.as_ref()?.saddle_crossing_displacement()?;
     let width: usize = published
         .inner
         .block_states
