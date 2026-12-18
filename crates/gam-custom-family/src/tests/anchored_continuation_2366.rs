@@ -1069,15 +1069,19 @@ fn observed_a_thousand_times(potential: Potential, start: f64) -> Setting {
     setting
 }
 
-/// `−ln ∫ β^k·e^{−f} dβ` for `f` with the ridge `½e^ρβ²`, by the trapezoidal rule, in the
-/// criterion's units: the prior's normalizer is in it.
-fn exact_criterion(potential: Potential, rho: f64, k: i32) -> f64 {
+/// `∫ β^k·e^{−f} dβ` for `f` with the ridge `½e^ρβ²`, by the trapezoidal rule.
+fn moment(potential: Potential, rho: f64, k: i32) -> f64 {
     let step = 1e-3;
-    let mass: f64 = (-5000..=5000)
+    let sum: f64 = (-5000..=5000)
         .map(|place| step * f64::from(place))
         .map(|beta| beta.powi(k) * (-potential(beta, 0) - 0.5 * rho.exp() * beta * beta).exp())
         .sum();
-    -(mass * step).ln() + 0.5 * std::f64::consts::TAU.ln() - 0.5 * rho
+    sum * step
+}
+
+/// The criterion without an approximation: the prior's normalizer is in it.
+fn exact_criterion(potential: Potential, rho: f64) -> f64 {
+    -moment(potential, rho, 0).ln() + 0.5 * std::f64::consts::TAU.ln() - 0.5 * rho
 }
 
 /// The average along the line through two solutions is the whole integral, below the fold that ends
@@ -1106,7 +1110,7 @@ fn the_average_over_two_wells_is_the_integral() {
     };
     for rho in [-6.0, -1.0, 0.0, 0.5, 0.9, 1.1, 2.0, 4.0] {
         let found = along(rho);
-        let exact = exact_criterion(double_well, rho, 0);
+        let exact = exact_criterion(double_well, rho);
         assert!((found.objective - exact).abs() < 1e-3, "{} at {rho}: {exact}", found.objective);
 
         let step = 1e-3;
@@ -1119,6 +1123,44 @@ fn the_average_over_two_wells_is_the_integral() {
     }
 }
 
+/// A driver with hyperparameters of its own averages the same way. The derivatives are taken at the
+/// fits that its value has solved, and the fit is assembled from the posterior's own mean.
+#[test]
+fn a_joint_evaluation_averages_over_both_wells() {
+    let setting = observed_a_thousand_times(double_well, 2.0);
+    let rho = array![0.5];
+    let mut specs = setting.specs.clone();
+    specs[0].initial_log_lambdas = rho.clone();
+    let layout = Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+    let point = JointPoint::new(&setting.family, &specs, &setting.options, &rho, layout)
+        .expect("a point");
+    let deep = CustomFamilyWarmStart { inner: start_at(-2.0) };
+    let (line, first) = point
+        .line_through_two_solutions(&[Some(deep)])
+        .expect("both wells solve")
+        .expect("both wells count");
+
+    let value = point.along(&line, Some(&first), EvalMode::ValueOnly).expect("an average");
+    let (cost, places) = (value.result.objective, value.held.len());
+    let exact = |rho: f64| exact_criterion(double_well, rho);
+    assert!((cost - exact(0.5)).abs() < 1e-3, "{cost}, exactly {}", exact(0.5));
+
+    let sloped = point.with_derivatives(value, EvalMode::ValueAndGradient).expect("its slope");
+    assert_eq!(sloped.result.objective.to_bits(), cost.to_bits());
+    assert_eq!(sloped.held.len(), places);
+    let slope = (exact(0.501) - exact(0.499)) / 0.002;
+    let found = sloped.result.gradient[0];
+    assert!((found - slope).abs() < 1e-3, "a slope of {found}, exactly {slope}");
+
+    let posterior = sloped
+        .into_posterior(&setting.family, &specs, &setting.options)
+        .expect("a mean and a variance");
+    let mean = posterior.inner.block_states[0].beta[0];
+    let exact = moment(double_well, 0.5, 1) / moment(double_well, 0.5, 0);
+    assert!((mean - exact).abs() < 1e-3, "a mean of {mean}, exactly {exact}");
+    assert_eq!(posterior.objective.to_bits(), cost.to_bits());
+}
+
 /// Two solutions with the same mass give a fit with the mean and the variance of the whole
 /// posterior, at the strength with the best integral. Laplace's rule at one of them falls without
 /// bound where the two meet, at `e^ρ = 4`, and has no best strength.
@@ -1126,12 +1168,12 @@ fn the_average_over_two_wells_is_the_integral() {
 fn a_fit_with_two_equal_solutions_is_their_average() {
     let fit = observed_a_thousand_times(equal_wells, 2.0).fit().expect("a fit");
     let rho = fit.log_lambdas[0];
-    let value = |rho: f64| exact_criterion(equal_wells, rho, 0);
+    let value = |rho: f64| exact_criterion(equal_wells, rho);
     let [below, here, above] = [rho - 0.2, rho, rho + 0.2].map(value);
     assert!(here < below && here < above, "{below}, {here}, {above} around {rho}");
     let mean = fit.beta_flat()[0];
     assert!(mean.abs() < 1e-3, "a mean of {mean}");
     let variance = fit.covariance_conditional.expect("a covariance")[[0, 0]];
-    let exact = (here - exact_criterion(equal_wells, rho, 2)).exp();
+    let exact = moment(equal_wells, rho, 2) / moment(equal_wells, rho, 0);
     assert!((variance / exact - 1.0).abs() < 1e-2, "a variance of {variance}, exactly {exact}");
 }
