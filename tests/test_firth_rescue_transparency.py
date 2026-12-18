@@ -1,14 +1,8 @@
-"""The Firth/Jeffreys estimator is never adopted silently.
+"""Separated yes-or-no responses are fitted with the Jeffreys prior, and the model says so.
 
-* An ordinary fit that fails for a reason other than proven separation is not
-  retried under the Jeffreys prior: the non-separated binomial MC cell that
-  used to switch estimators (pyGAM audit, inference cell ``binom``, rep 21)
-  is fitted by plain penalized likelihood and says so.
-* When the estimator does change, the model says which estimator ran and
-  why, in the same words in ``summary()``, the model ``repr`` and the CLI's
-  ``gam summary``: all three print the line rendered by the engine.
-* Posterior draws under the Jeffreys prior match the posterior computed by
-  quadrature within Monte Carlo error.
+Its summary, its ``repr`` and the program give the estimator and the reason in the same words. Data
+that are not separated keep the plain penalized likelihood. Draws with the prior are those of the
+posterior on a grid.
 """
 
 from __future__ import annotations

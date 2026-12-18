@@ -1,8 +1,10 @@
 """A link can be named in the formula, by ``link=`` or in both.
 
 A spelling that a fit does not read, or that disagrees with another one, once made no difference
-and no error (#3014, #3298).
+and no error (#2999, #3014, #3298).
 """
+
+import re
 
 import numpy as np
 import pytest
@@ -24,6 +26,7 @@ def data():
         "z": rng.normal(size=n),
         "y": (rng.uniform(size=n) < chance).astype(float),
         "label": rng.choice(["a", "b", "c"], n),
+        "entry": np.zeros(n),
         "time": rng.weibull(1.5, n) * np.exp(-0.5 * x),
         "event": (rng.uniform(size=n) < 0.8).astype(float),
     }
@@ -107,3 +110,45 @@ def test_every_spelling_of_a_link_gives_the_same_fit(data):
     np.testing.assert_array_equal(fit("flexible(probit)")[0], flexible)
     assert np.max(np.abs(flexible - fixed)) > 1e-3, "the flexible link is the fixed one"
     assert flexible_deviance < deviance
+
+
+@pytest.mark.parametrize("link", ["logit", "cloglog", "cauchit", "flexible(logit)"])
+def test_a_marginal_slope_has_a_probit_link(data, link):
+    for formula, options in (
+        ("y ~ x", {"family": "bernoulli-marginal-slope"}),
+        ("Surv(entry, time, event) ~ x", {"survival_likelihood": "marginal-slope"}),
+    ):
+        words = re.escape(f"the link argument names '{link}'")
+        with pytest.raises(gamfit.errors.FormulaError, match=words):
+            gamfit.fit(data, formula, z_column="z", slope_formula="1", link=link, **options)
+
+
+def test_a_marginal_slope_bends_its_link_in_every_spelling():
+    rng = np.random.default_rng(7)
+    x = rng.uniform(-1.0, 1.0, 600)
+    z = (rng.gamma(3.0, 1.0, 600) - 3.0) / np.sqrt(3.0)
+    chance = 1.0 / (1.0 + np.exp(0.8 - 0.6 * x - (0.5 + 0.2 * x) * z))
+    data = {"x": x, "z": z, "y": (rng.uniform(size=600) < chance).astype(float)}
+
+    def fit(formula="y ~ s(x, k=5)", **options):
+        model = gamfit.fit(
+            data,
+            formula,
+            family="bernoulli-marginal-slope",
+            z_column="z",
+            slope_formula="1 + x",
+            config={"latent_measure": "global-empirical"},
+            **options,
+        )
+        return model, np.asarray(model.predict(data), dtype=float)
+
+    _, plain = fit()
+    np.testing.assert_array_equal(fit(link="probit")[1], plain)
+    by_formula, bent = fit("y ~ s(x, k=5) + linkwiggle()")
+    by_keyword, same = fit(link="flexible(probit)")
+    np.testing.assert_array_equal(same, bent)
+    np.testing.assert_array_equal(by_keyword.coefficients, by_formula.coefficients)
+    np.testing.assert_array_equal(
+        by_keyword.summary().covariance, by_formula.summary().covariance
+    )
+    assert not np.array_equal(bent, plain), "the flexible link is the fixed one"

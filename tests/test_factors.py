@@ -114,6 +114,15 @@ def groups() -> pd.DataFrame:
     return pd.DataFrame({"g": np.array(["a", "b", "c"])[code], "year": 2000.0 + code, "y": y})
 
 
+@pytest.mark.parametrize("term", ["g", "factor(g)", "group(g)"])
+def test_a_factor_has_a_coefficient_for_each_level_and_one_strength(
+    groups: pd.DataFrame, term: str
+) -> None:
+    model = gamfit.fit(groups, f"y ~ {term}")
+    assert _names(model) == ["Intercept", "g[a]", "g[b]", "g[c]"]
+    assert len(model.smoothing_parameters()) == 1
+
+
 # A new level once got the mean of the levels without a word (#2102, #2137).
 def test_only_a_random_effect_takes_a_new_level(groups: pd.DataFrame) -> None:
     levels = {"g": ["a", "b", "c", "z"], "year": [2000.0, 2001.0, 2002.0, 1999.0]}
