@@ -357,7 +357,7 @@ fn saturated_binomial_variance_is_positive_past_the_mu_rounding_point_2273() {
 
 /// #2273: the tail complement now covers the COMPOSITE bounded links too.
 ///
-/// `inverse_link_complement_for_inverse_link` wired the standard links and SAS
+/// `inverse_link_complement_for_inverse_link` wired the standard links
 /// and left the beta-logistic and mixture links on the naive `1.0 - mu`, so
 /// those two kept the `V = μ(1−μ) → 0` refusal the standard links no longer
 /// have. Both have exact identities:
@@ -380,14 +380,11 @@ fn saturated_binomial_variance_is_positive_past_the_mu_rounding_point_2273() {
 /// still there, which is the whole point.
 #[test]
 fn composite_bounded_links_carry_an_exact_tail_complement_2273() {
-    use gam_problem::{InverseLink, LinkComponent, MixtureLinkState, SasLinkState};
+    use gam_problem::{BetaLogisticState, InverseLink, LinkComponent, MixtureLinkState};
     use ndarray::array;
 
-    let beta_logistic = InverseLink::BetaLogistic(SasLinkState {
-        epsilon: 0.35,
-        log_delta: 0.6,
-        delta: 0.6_f64.exp(),
-    });
+    let beta_logistic =
+        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.35, log_delta: 0.6 });
     let mixture = InverseLink::Mixture(MixtureLinkState {
         components: vec![LinkComponent::CLogLog, LinkComponent::Probit],
         rho: array![0.4],

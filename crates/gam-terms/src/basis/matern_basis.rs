@@ -553,9 +553,9 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             .expect("Matérn κ-derivative bundle")
             .implicit_operator
             .expect("design derivative operator");
-        let first = operator.materialize_first(0).expect("first derivative");
+        let first = operator.matrix(PsiDerivative::First(0)).expect("first derivative");
         let second = operator
-            .materialize_second_diag(0)
+            .matrix(PsiDerivative::Second(0, 0))
             .expect("second derivative");
         for i in 0..n {
             for j in 0..k {

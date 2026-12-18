@@ -303,7 +303,7 @@ impl BernoulliMarginalSlopeFamily {
         second_design: Option<&PsiDesignMap>,
         all_axes: bool,
     ) -> Result<Vec<Array2<f64>>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let order = slots.len() + usize::from(all_axes);
         let mut maps = slots
@@ -547,7 +547,7 @@ impl BernoulliMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let cache = self.build_exact_eval_cache(block_states)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let (slices, primary) = (&cache.slices, &cache.primary);
         let (p, r) = (slices.total, primary.total);
         if weight.dim() != (p, p) {
@@ -648,7 +648,9 @@ impl BernoulliMarginalSlopeFamily {
 #[cfg(test)]
 mod expected_information_2922_tests {
     use super::InformationSlot::{Coefficients, Design, LogFrailtyScale};
+    use super::super::test_support::{FlexFixture, difference_misses};
     use super::*;
+    use crate::test_support::design_derivative;
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use std::sync::Arc;
 
@@ -718,8 +720,8 @@ mod expected_information_2922_tests {
         );
     }
 
-    /// The six standard-normal rows of `flex_verify_932_tests`' coefficient-surface
-    /// gate, with both flexible blocks, or on the rigid kernel.
+    /// The shared six rows under the standard normal, with both flexible blocks or on the rigid
+    /// kernel.
     fn six_row_fixture(
         flexible: bool,
     ) -> (
@@ -727,103 +729,13 @@ mod expected_information_2922_tests {
         Array1<f64>,
         Box<dyn Fn(&Array1<f64>) -> Vec<ParameterBlockState>>,
     ) {
-        let (mut family, one_row_states) =
-            crate::bms::flex_verify_932_tests::standard_normal_flex_fixture();
-        let n = 6usize;
-        let covariate = Array1::linspace(-0.9, 1.1, n);
-        let marginal_x =
-            Array2::from_shape_fn((n, 2), |(i, j)| if j == 0 { 1.0 } else { covariate[i] });
-        let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 { 1.0 } else { 0.5 * covariate[n - 1 - i] }
-        });
-        family.y = Arc::new(Array1::from_vec(vec![1.0, 0.0, 1.0, 1.0, 0.0, 0.0]));
-        family.weights = Arc::new(Array1::from_vec(vec![0.9, 1.1, 0.8, 1.0, 1.2, 0.7]));
-        family.z = Arc::new(Array1::linspace(-1.2, 1.4, n));
-        family.marginal_design = DesignMatrix::Dense(DenseDesignMatrix::from(marginal_x.clone()));
-        family.slope_design = DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone()));
-        let (score_beta, link_beta) = if flexible {
-            (one_row_states[2].beta.clone(), one_row_states[3].beta.clone())
-        } else {
-            family.score_warp = None;
-            family.link_dev = None;
-            (Array1::zeros(0), Array1::zeros(0))
-        };
-        let score_dim = score_beta.len();
-        let mut beta = Array1::<f64>::zeros(4 + score_dim + link_beta.len());
-        beta[0] = 0.18;
-        beta[1] = -0.12;
-        beta[2] = 0.32;
-        beta[3] = 0.08;
-        beta.slice_mut(s![4..4 + score_dim]).assign(&score_beta);
-        beta.slice_mut(s![4 + score_dim..]).assign(&link_beta);
-        let states_at = move |beta: &Array1<f64>| -> Vec<ParameterBlockState> {
-            let marginal_beta = beta.slice(s![0..2]).to_owned();
-            let slope_beta = beta.slice(s![2..4]).to_owned();
-            let mut states = vec![
-                ParameterBlockState {
-                    eta: marginal_x.dot(&marginal_beta),
-                    beta: marginal_beta,
-                },
-                ParameterBlockState {
-                    eta: slope_x.dot(&slope_beta),
-                    beta: slope_beta,
-                },
-            ];
-            if flexible {
-                states.push(ParameterBlockState {
-                    eta: Array1::zeros(n),
-                    beta: beta.slice(s![4..4 + score_dim]).to_owned(),
-                });
-                states.push(ParameterBlockState {
-                    eta: Array1::zeros(n),
-                    beta: beta.slice(s![4 + score_dim..]).to_owned(),
-                });
-            }
-            states
-        };
-        (family, beta, Box::new(states_at))
+        let fixture = FlexFixture::new(LatentMeasureKind::StandardNormal, 3).keep([flexible; 2]);
+        let (family, beta) = (fixture.family.clone(), fixture.beta.clone());
+        (family, beta, Box::new(move |beta: &Array1<f64>| fixture.states(beta)))
     }
 
     fn fixture_direction(p: usize, stride: usize, offset: usize, modulus: usize, shift: f64) -> Array1<f64> {
         Array1::from_shape_fn(p, |i| ((i * stride + offset) % modulus) as f64 / modulus as f64 - shift)
-    }
-
-    /// A Richardson central difference of `at` compared with `analytic`, on the bar of
-    /// `flex_verify_932_tests`' coefficient-surface gate: a resolved difference, agreement
-    /// to `1e-5` of the surface scale plus four difference uncertainties, and a surface
-    /// with curvature to compare.
-    fn difference_misses(
-        what: &str,
-        analytic: &Array2<f64>,
-        at: &dyn Fn(f64) -> Array2<f64>,
-    ) -> Vec<String> {
-        let step = 1e-3;
-        let coarse = (at(step) - at(-step)) / (2.0 * step);
-        let fine = (at(0.5 * step) - at(-0.5 * step)) / step;
-        let scale = analytic.iter().fold(0.0_f64, |acc, value| acc.max(value.abs()));
-        let mut misses = Vec::new();
-        if !(scale > 1e-6) {
-            misses.push(format!("{what} carries no curvature on this fixture ({scale:.3e})"));
-        }
-        for (((row, column), &want), (&c, &f)) in analytic
-            .indexed_iter()
-            .zip(coarse.iter().zip(fine.iter()))
-        {
-            let value = (4.0 * f - c) / 3.0;
-            let uncertainty = (f - c).abs() / 3.0;
-            let denominator = scale.max(want.abs()).max(value.abs());
-            if !(uncertainty <= 0.05 * denominator) {
-                misses.push(format!(
-                    "{what}[{row}, {column}]: unresolved difference {value:.6e} ± {uncertainty:.3e}"
-                ));
-            }
-            if !((want - value).abs() <= 1e-5 * denominator + 4.0 * uncertainty) {
-                misses.push(format!(
-                    "{what}[{row}, {column}]: analytic={want:.9e} difference={value:.9e} uncertainty={uncertainty:.3e}"
-                ));
-            }
-        }
-        misses
     }
 
     /// gam#2922 condition (d): the first, second and third coefficient derivatives are
@@ -1065,11 +977,13 @@ mod expected_information_2922_tests {
         // Axes 0 and 1 move the marginal design, axis 0 along the second design map `x_ab`
         // as axis 1 moves; axis 2 moves the slope design. `t_ab` displaces axis 0's own map.
         let blocks_at = |t_ab: f64| {
-            let mut derivative_a = design_psi_derivative(&x_a + &(&x_ab * t_ab));
-            derivative_a.x_psi_psi = Some(vec![Array2::zeros((n, 2)), x_ab.clone()]);
+            let second = vec![Array2::zeros((n, 2)), x_ab.clone()];
             vec![
-                vec![derivative_a, design_psi_derivative(x_b.clone())],
-                vec![design_psi_derivative(x_c.clone())],
+                vec![
+                    design_derivative(0, &x_a + &(&x_ab * t_ab), second),
+                    design_derivative(1, x_b.clone(), Vec::new()),
+                ],
+                vec![design_derivative(0, x_c.clone(), Vec::new())],
             ]
         };
         let mut misses = Vec::new();
@@ -1080,14 +994,15 @@ mod expected_information_2922_tests {
             let label = if flexible { "flexible" } else { "rigid" };
             let base_blocks = blocks_at(0.0);
             for (psi_i, psi_j, block_j, x_j) in [(0usize, 1usize, 0usize, &x_b), (0, 2, 1, &x_c), (2, 2, 1, &x_c)] {
-                let pair = family
-                    .psi_pair(&base_blocks, psi_i, psi_j)
-                    .expect("psi pair")
-                    .expect("the fixture axes move designs");
-                let along_pair = [Design(&pair.first), Design(&pair.second)];
+                let [first, second] =
+                    [psi_i, psi_j].map(|psi| axis_at(&family, &base_blocks, psi));
+                let second_design = family
+                    .psi_second_design(&base_blocks, &first, &second)
+                    .expect("second design");
+                let along_pair = [Design(&first), Design(&second)];
                 let what = format!("{label} d_psi{psi_j} d_psi{psi_i} I");
                 let value = family
-                    .expected_information(&states, &along_pair, pair.second_design.as_ref())
+                    .expected_information(&states, &along_pair, second_design.as_ref())
                     .expect("d2_psi I");
                 misses.extend(difference_misses(&what, &value, &|t| {
                     let (displaced, moved) = displaced_design(&family, &states, block_j, x_j, t);
@@ -1097,7 +1012,7 @@ mod expected_information_2922_tests {
                         .expect("displaced d_psi I")
                 }));
                 let drifts = family
-                    .expected_information_all_axes(&states, &along_pair, pair.second_design.as_ref())
+                    .expected_information_all_axes(&states, &along_pair, second_design.as_ref())
                     .expect("d2_psi D I");
                 assert_eq!(drifts.len(), p);
                 for (coefficient_axis, analytic) in drifts.iter().enumerate() {
@@ -1108,7 +1023,7 @@ mod expected_information_2922_tests {
                         analytic,
                         &|t| {
                             family
-                                .expected_information(&states_at(&(&beta + &(&unit * t))), &along_pair, pair.second_design.as_ref())
+                                .expected_information(&states_at(&(&beta + &(&unit * t))), &along_pair, second_design.as_ref())
                                 .expect("shifted d2_psi I")
                         },
                     ));
@@ -1183,7 +1098,7 @@ mod expected_information_2922_tests {
             moved
         };
         let x_psi = Array2::from_shape_fn((6, 2), |(i, j)| 0.3 * ((i + 2 * j) as f64 * 0.41).sin());
-        let derivative_blocks = vec![vec![design_psi_derivative(x_psi)], Vec::new()];
+        let derivative_blocks = vec![vec![design_derivative(0, x_psi, Vec::new())], Vec::new()];
         let axis = axis_at(&family, &derivative_blocks, 0);
         let published = |slots: &[InformationSlot<'_>], at: &BernoulliMarginalSlopeFamily, states: &[ParameterBlockState]| {
             at.expected_information(states, slots, None).expect("frailty-scale derivative")
@@ -1340,7 +1255,8 @@ mod expected_information_2922_tests {
         states: &[ParameterBlockState],
     ) -> Vec<(String, Array2<f64>)> {
         let n = family.y.len();
-        let derivative_blocks = vec![vec![design_psi_derivative(Array2::from_elem((n, 1), 0.3))], Vec::new()];
+        let moved = Array2::from_elem((n, 1), 0.3);
+        let derivative_blocks = vec![vec![design_derivative(0, moved, Vec::new())], Vec::new()];
         let axis = axis_at(family, &derivative_blocks, 0);
         let direction = Array1::from_vec(vec![0.6, -0.8]);
         let mut out = Vec::new();
@@ -1487,25 +1403,6 @@ mod expected_information_2922_tests {
             .expect("the fixture axis moves a design")
     }
 
-    /// A design hyperparameter derivative that moves only the design (no penalty motion).
-    fn design_psi_derivative(x_psi: Array2<f64>) -> crate::custom_family::CustomFamilyBlockPsiDerivative {
-        let width = x_psi.ncols();
-        crate::custom_family::CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi,
-            s_psi: Array2::zeros((width, width)),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: None,
-            s_psi_psi: None,
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }
-    }
-
     /// The six-row fixture with design block `block_idx` (marginal or slope) moved to
     /// `X + t·∂_ψX` at fixed `β`.
     fn displaced_design(
@@ -1549,7 +1446,7 @@ mod expected_information_2922_tests {
             let states = states_at(&beta);
             let p = beta.len();
             let x_psi = Array2::from_shape_fn((6, 2), |(i, j)| 0.3 * ((i + 2 * j) as f64 * 0.41).sin());
-            let derivative_blocks = vec![vec![design_psi_derivative(x_psi.clone())], Vec::new()];
+            let derivative_blocks = vec![vec![design_derivative(0, x_psi.clone(), Vec::new())], Vec::new()];
             let axis = axis_at(&family, &derivative_blocks, 0);
             let label = if flexible { "flexible" } else { "rigid" };
             let value = family

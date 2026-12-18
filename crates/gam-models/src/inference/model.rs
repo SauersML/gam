@@ -17,11 +17,10 @@ use crate::wiggle::{
 };
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_problem::types::{
-    InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState, ResponseFamily, SasLinkSpec,
-    SasLinkState, StandardLink,
+    BetaLogisticState, InverseLink, LatentCLogLogState, LikelihoodSpec, MixtureLinkState,
+    ResponseFamily, StandardLink,
 };
 use gam_solve::estimate::{BlockRole, FittedLinkState, UnifiedFitResult};
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec};
 use gam_terms::basis::BasisOptions;
 use gam_terms::inference::formula_dsl::{
     formula_text, inverse_link_supports_joint_wiggle,
@@ -100,7 +99,9 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 ///
 /// 56 averages over the smoothing parameters of a fit without a dense covariance too, and keeps what
 /// that narrows beside what it widens (`SmoothingFactors`).
-pub const MODEL_PAYLOAD_VERSION: u32 = 56;
+///
+/// 57 has no `sas` link and keeps a beta-logistic one as its two parameters.
+pub const MODEL_PAYLOAD_VERSION: u32 = 57;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.
@@ -874,6 +875,19 @@ pub fn expectile_display_name(tau: f64) -> String {
     format!("Expectile(tau={tau})")
 }
 
+/// The refusal of a document of an older version. One that holds the removed `sas` link also says
+/// which link to refit it with.
+fn name_the_removed_link(document: &[u8], refusal: FittedModelError) -> FittedModelError {
+    // A quote inside a string is escaped, so these bytes are a link and never a name.
+    const LINK: &[u8] = br#"{"Sas":{"#;
+    let older = matches!(refusal, FittedModelError::SchemaMismatch { .. });
+    if older && document.windows(LINK.len()).any(|bytes| bytes == LINK) {
+        return refusal
+            .with_context(&gam_problem::UnknownLinkName("sas".to_string()).to_string());
+    }
+    refusal
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "family_kind", rename_all = "kebab-case")]
 pub enum FittedFamily {
@@ -882,7 +896,7 @@ pub enum FittedFamily {
         link: Option<StandardLink>,
         latent_cloglog_state: Option<LatentCLogLogState>,
         mixture_state: Option<MixtureLinkState>,
-        sas_state: Option<SasLinkState>,
+        beta_logistic_state: Option<BetaLogisticState>,
     },
     LocationScale {
         likelihood: LikelihoodSpec,
@@ -1851,7 +1865,7 @@ impl FittedModel {
             likelihood,
             latent_cloglog_state,
             mixture_state,
-            sas_state,
+            beta_logistic_state,
             ..
         } = &mut payload.family_state
         else {
@@ -1879,19 +1893,9 @@ impl FittedModel {
             }
             // The link-parameter covariance stays on `fit_result.fitted_link`,
             // its single serialized home; only the point state has a family slot.
-            FittedLinkState::Sas { state, .. } => {
-                if likelihood.is_binomial_sas() {
-                    *sas_state = Some(*state);
-                } else {
-                    log::debug!(
-                        "fitted SAS link state discarded: likelihood {likelihood:?} is not \
-                         binomial-SAS"
-                    );
-                }
-            }
             FittedLinkState::BetaLogistic { state, .. } => {
                 if likelihood.is_binomial_beta_logistic() {
-                    *sas_state = Some(*state);
+                    *beta_logistic_state = Some(*state);
                 } else {
                     log::debug!(
                         "fitted beta-logistic link state discarded: likelihood {likelihood:?} is \
@@ -2316,57 +2320,29 @@ impl FittedModel {
         self.survival_likelihood().is_some_and(|value| value.eq_ignore_ascii_case(name))
     }
 
-    pub fn saved_sas_state(&self) -> Result<Option<SasLinkState>, FittedModelError> {
-        self.saved_two_parameter_state(
-            "binomial-sas",
-            LikelihoodSpec::is_binomial_sas,
-            |link| match link {
-                InverseLink::Sas(state) => Some(*state),
-                _ => None,
-            },
-            state_from_sasspec,
-        )
-    }
-
-    pub(crate) fn saved_beta_logistic_state(&self) -> Result<Option<SasLinkState>, FittedModelError> {
-        self.saved_two_parameter_state(
-            "binomial-beta-logistic",
-            LikelihoodSpec::is_binomial_beta_logistic,
-            |link| match link {
-                InverseLink::BetaLogistic(state) => Some(*state),
-                _ => None,
-            },
-            state_from_beta_logisticspec,
-        )
-    }
-
-    /// The link state of a model whose likelihood `is_family` accepts, made again by
-    /// `state_from_spec` from its two saved parameters; `None` for any other model.
-    fn saved_two_parameter_state<E: std::fmt::Display>(
+    /// The link state of a beta-logistic model; `None` for any other model.
+    pub fn saved_beta_logistic_state(
         &self,
-        family: &str,
-        is_family: fn(&LikelihoodSpec) -> bool,
-        state_of_link: fn(&InverseLink) -> Option<SasLinkState>,
-        state_from_spec: fn(SasLinkSpec) -> Result<SasLinkState, E>,
-    ) -> Result<Option<SasLinkState>, FittedModelError> {
+    ) -> Result<Option<BetaLogisticState>, FittedModelError> {
         let saved = match &self.family_state {
-            FittedFamily::Standard { likelihood, sas_state, .. } if is_family(likelihood) => {
-                *sas_state
+            FittedFamily::Standard { likelihood, beta_logistic_state, .. }
+                if likelihood.is_binomial_beta_logistic() =>
+            {
+                *beta_logistic_state
             }
-            FittedFamily::LocationScale { likelihood, base_link } if is_family(likelihood) => {
-                base_link.as_ref().and_then(state_of_link)
+            FittedFamily::LocationScale { likelihood, base_link }
+                if likelihood.is_binomial_beta_logistic() =>
+            {
+                base_link.as_ref().and_then(|link| link.beta_logistic_state().copied())
             }
             _ => return Ok(None),
         };
         let saved = saved.ok_or_else(|| {
-            FittedModelError::missing(format!("{family} model is missing its link state; refit"))
+            FittedModelError::missing("a beta-logistic model is missing its link state; refit")
         })?;
-        state_from_spec(SasLinkSpec {
-            initial_epsilon: saved.epsilon,
-            initial_log_delta: saved.log_delta,
-        })
-        .map(Some)
-        .map_err(|e| FittedModelError::corrupt(format!("invalid saved {family} link state: {e}")))
+        BetaLogisticState::new(saved.epsilon, saved.log_delta)
+            .map(Some)
+            .map_err(FittedModelError::corrupt)
     }
 
     pub(crate) fn saved_mixture_state(&self) -> Result<Option<MixtureLinkState>, FittedModelError> {
@@ -2424,10 +2400,8 @@ impl FittedModel {
             Some(InverseLink::Mixture(state))
         } else if let Some(state) = self.saved_latent_cloglog_state()? {
             Some(InverseLink::LatentCLogLog(state))
-        } else if let Some(state) = self.saved_beta_logistic_state()? {
-            Some(InverseLink::BetaLogistic(state))
         } else {
-            self.saved_sas_state()?.map(InverseLink::Sas)
+            self.saved_beta_logistic_state()?.map(InverseLink::BetaLogistic)
         })
     }
 
@@ -2439,10 +2413,11 @@ impl FittedModel {
                 Ok(stateful.or_else(|| link.map(InverseLink::Standard)))
             }
             FittedFamily::MarginalSlope { base_link, .. } => Ok(Some(base_link.clone())),
-            FittedFamily::Survival { .. }
-            | FittedFamily::LatentSurvival { .. }
-            | FittedFamily::LatentBinary { .. } => Ok(None),
-            FittedFamily::TransformationNormal { .. } => Ok(None),
+            // Its family state has no field for a link. A likelihood on the hazard has none.
+            FittedFamily::Survival { .. } => Ok(self.payload().link.clone()),
+            FittedFamily::LatentSurvival { .. }
+            | FittedFamily::LatentBinary { .. }
+            | FittedFamily::TransformationNormal { .. } => Ok(None),
         }
     }
 
@@ -2481,7 +2456,7 @@ impl FittedModel {
     pub fn from_saved_bytes(bytes: &[u8]) -> Result<Self, FittedModelError> {
         let model: Self =
             read_saved_model_bytes(bytes, SAVED_MODEL_KIND, u64::from(MODEL_PAYLOAD_VERSION))
-                .map_err(FittedModelError::from)?;
+                .map_err(|error| name_the_removed_link(bytes, error.into()))?;
         let model = model.with_synchronized_stateful_link_metadata();
         model.validate_for_persistence()?;
         model.validate_numeric_finiteness()?;
@@ -3286,7 +3261,7 @@ mod tests {
                 link: Some(StandardLink::Identity),
                 latent_cloglog_state: None,
                 mixture_state: None,
-                sas_state: None,
+                beta_logistic_state: None,
             },
             "gaussian".to_string(),
         )
@@ -3368,7 +3343,7 @@ mod tests {
                 link: Some(StandardLink::Probit),
                 latent_cloglog_state: None,
                 mixture_state: None,
-                sas_state: None,
+                beta_logistic_state: None,
             },
             "binomial".to_string(),
         );
@@ -4368,6 +4343,10 @@ mod tests {
             assert!(error.to_string().contains("refit"), "{name}: {error}");
             assert!(error.to_string().contains(&named), "{name} must be refused as {named}: {error}");
         }
+        let sas = serde_json::json!({"link": {"Sas": {"epsilon": 0.1, "log_delta": 0.0, "delta": 1.0}}});
+        let error = refused(&document("gam", 56, &sas)).to_string();
+        assert!(error.starts_with("unknown link `sas`; use `beta-logistic`"), "{error}");
+        assert!(error.contains("refit"), "{error}");
         let error = refused(&document("gam", MODEL_PAYLOAD_VERSION, &serde_json::json!({"formula": 42})));
         assert!(matches!(error, FittedModelError::PayloadCorrupt { .. }), "{error}");
     }
@@ -4409,11 +4388,7 @@ mod tests {
     /// through the same standardized link it was fitted with.
     #[test]
     fn a_beta_logistic_model_round_trips_its_standardized_link_2902() {
-        let state = SasLinkState {
-            epsilon: 0.1,
-            log_delta: -0.2,
-            delta: (-0.2_f64).exp(),
-        };
+        let state = BetaLogisticState { epsilon: 0.1, log_delta: -0.2 };
         let fit = saved_fit(vec![FittedBlock {
             beta: array![0.25],
             role: BlockRole::Mean,
@@ -4430,7 +4405,7 @@ mod tests {
                 link: None,
                 latent_cloglog_state: None,
                 mixture_state: None,
-                sas_state: Some(state),
+                beta_logistic_state: Some(state),
             },
             "binomial".to_string(),
         );
@@ -4523,7 +4498,7 @@ mod tests {
                 link: Some(StandardLink::Probit),
                 latent_cloglog_state: None,
                 mixture_state: None,
-                sas_state: None,
+                beta_logistic_state: None,
             },
             "binomial".to_string(),
         );

@@ -22,7 +22,7 @@ pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, us
 /// their sum, and the span is its kernel ([`CustomFamily::jeffreys_span_aggregate_penalty`]).
 /// Every other one has the kernels of its blocks' penalties ([`unpenalized_directions`]). All are
 /// constant in `β` and `ρ`, so every derivative of `Φ` holds `Z_J` fixed (gam#2612).
-pub(crate) fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
+pub fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     family: &F,
     specs: &[ParameterBlockSpec],
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {

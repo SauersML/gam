@@ -49,26 +49,31 @@ fn a_fit_asked_of_the_solver_itself_is_the_formula_fit_784() {
     let design = build_term_collection_design(request.data.view(), &request.spec)
         .expect("build the design");
     let offset: Array1<f64> = &*request.offset + &design.affine_offset;
-    enable_rho_outer_audit();
-    let direct = fit_gamwith_heuristic_log_lambdas(
-        design.design.clone(),
-        request.y.view(),
-        request.weights.view(),
-        offset.view(),
-        &design.penalties,
-        None,
-        request.family.clone(),
-        &FitOptions {
-            // The inference evaluates the criterion elsewhere, and the audit keeps the last one.
-            compute_inference: false,
-            nullspace_dims: design.nullspace_dims.clone(),
-            linear_constraints: design.linear_constraints.clone(),
-            ..request.options.clone()
-        },
-    )
-    .expect("the solver fits the model");
-    let correction = take_rho_outer_audit()
-        .and_then(|audit| audit.quadrature_marginal)
+    let solve = |preliminary: bool| {
+        enable_rho_outer_audit();
+        let fit = fit_gamwith_heuristic_log_lambdas(
+            design.design.clone(),
+            request.y.view(),
+            request.weights.view(),
+            offset.view(),
+            &design.penalties,
+            None,
+            request.family.clone(),
+            &FitOptions {
+                // The inference evaluates the criterion elsewhere, and the audit keeps the last
+                // one.
+                compute_inference: false,
+                nullspace_dims: design.nullspace_dims.clone(),
+                linear_constraints: design.linear_constraints.clone(),
+                preliminary,
+                ..request.options.clone()
+            },
+        )
+        .expect("the solver fits the model");
+        (fit, take_rho_outer_audit().and_then(|audit| audit.quadrature_marginal))
+    };
+    let (direct, correction) = solve(false);
+    let correction = correction
         .expect("the solver corrects this model's criterion by itself")
         .delta_b;
 
@@ -79,5 +84,9 @@ fn a_fit_asked_of_the_solver_itself_is_the_formula_fit_784() {
         (own - formulas).abs() < 0.5 * correction.abs(),
         "the solver itself ends at {own}, the formula fit at {formulas}, and the correction is \
          {correction}"
+    );
+    assert!(
+        solve(true).1.is_none(),
+        "a fit that only starts another search leaves the correction to that one"
     );
 }

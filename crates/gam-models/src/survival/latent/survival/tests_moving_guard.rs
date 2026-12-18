@@ -277,7 +277,7 @@ fn an_interval_row_keeps_the_rise_its_likelihood_needs() {
         let prepared = prepare_latent_time_block(&time, Some(&design_right), &offset_right, &codes, GUARD)
             .expect("time block");
         let start = prepared.initial_beta.expect("a guarded block has a start");
-        let rise = (&prepared.design_right - &prepared.design_exit).dot(&start) + &offset_right - &time.offset_exit;
+        let rise = (&*prepared.design_right - &*prepared.design_exit).dot(&start) + &offset_right - &time.offset_exit;
         rise.iter().copied().fold(f64::INFINITY, f64::min)
     };
     assert!(least_rise(0) < -0.1, "the start falls: {}", least_rise(0));

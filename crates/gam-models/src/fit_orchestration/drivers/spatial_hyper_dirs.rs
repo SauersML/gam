@@ -244,7 +244,7 @@ fn try_build_spatial_log_kappa_hyper_dirs(
 fn spatial_log_kappa_hyper_dirs_frominfo_list(
     info_list: Vec<SpatialPsiDerivative>,
 ) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
-    use gam_solve::estimate::reml::ImplicitDerivLevel;
+    use gam_problem::PsiDerivative;
     use std::collections::HashMap;
 
     let log_kappa_dim = info_list.len();
@@ -264,7 +264,6 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
     let mut hyper_dirs = Vec::with_capacity(log_kappa_dim);
     for (i, info) in info_list.into_iter().enumerate() {
         let SpatialPsiDerivative {
-            penalty_index: _,
             penalty_indices,
             global_range,
             total_p,
@@ -284,7 +283,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
         xsecond[i] = Some(if let Some(ref op) = implicit_operator {
             gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
                 op.clone(),
-                ImplicitDerivLevel::SecondDiag(implicit_axis),
+                PsiDerivative::Second(implicit_axis, implicit_axis),
                 global_range.clone(),
                 total_p,
             )
@@ -311,7 +310,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
                         xsecond[j] = Some(if let Some(ref op) = implicit_operator {
                             gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
                                 op.clone(),
-                                ImplicitDerivLevel::SecondCross(implicit_axis, b_axis),
+                                PsiDerivative::Second(implicit_axis, b_axis),
                                 global_range.clone(),
                                 total_p,
                             )
@@ -423,7 +422,7 @@ fn spatial_log_kappa_hyper_dirs_frominfo_list(
         let x_first_hyper = if let Some(ref op) = implicit_operator {
             gam_solve::estimate::reml::HyperDesignDerivative::from_implicit(
                 op.clone(),
-                ImplicitDerivLevel::First(implicit_axis),
+                PsiDerivative::First(implicit_axis),
                 global_range.clone(),
                 total_p,
             )

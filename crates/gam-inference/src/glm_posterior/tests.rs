@@ -11,17 +11,18 @@ use crate::draws::{CHAINS, PosteriorSampler, PosteriorSamples, SamplingConfig};
 use crate::mixing::worst_rhat_and_ess;
 use crate::truncated_gaussian::{GaussianReference, sample_reflective_hmc};
 use gam_math::probability::normal_logcdf;
+use gam_math::special::{digamma, trigamma};
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_models::wiggle::CentredWarp;
 use gam_problem::types::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec, LinkComponent,
-    LogLikelihoodNormalization, MixtureLinkSpec, ResponseFamily, SasLinkSpec, StandardLink,
+    BetaLogisticState, GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec,
+    LinkComponent, LogLikelihoodNormalization, MixtureLinkSpec, ResponseFamily, StandardLink,
 };
 use gam_solve::estimate::{
     BlockRole, Dispersion, FitGeometry, FitInference, FittedBlock, FittedLinkState,
     UnifiedFitResult, UnifiedFitResultParts, dispersion_from_likelihood,
 };
-use gam_solve::mixture_link::{state_from_sasspec, state_fromspec};
+use gam_solve::mixture_link::state_fromspec;
 use gam_solve::pirls::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, Array3, array};
 use statrs::function::gamma::ln_gamma;
@@ -505,17 +506,18 @@ fn draws_under_learnable_links_match_quadrature() {
         case.likelihood.spec.link = link;
         case.check();
     };
-    let (epsilon, log_delta) = (0.3_f64, -0.2_f64);
-    let sas = SasLinkSpec {
-        initial_epsilon: epsilon,
-        initial_log_delta: log_delta,
-    };
+    // The first shape is 1, so a failure has the probability `(1 − u)^b` at `u = logistic(m + s·η)`,
+    // `m` and `s` the mean and the relative spread of the logit of a Beta(1, b) variable.
+    let epsilon = 0.3_f64;
+    let b = (2.0 * epsilon).exp();
+    let location = digamma(1.0) - digamma(b);
+    let scale = ((trigamma(1.0) + trigamma(b)) / (2.0 * trigamma(1.0))).sqrt();
     with_link(
-        "sinh-arcsinh link",
-        InverseLink::Sas(state_from_sasspec(sas).expect("SAS state")),
+        "beta-logistic link",
+        InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta: epsilon }),
         Box::new(move |y, eta| {
-            let z = (log_delta.exp() * eta.asinh() + epsilon).sinh();
-            normal_logcdf(if y > 0.5 { z } else { -z })
+            let failure = -b * softplus(location + scale * eta);
+            if y > 0.5 { (-failure.exp_m1()).ln() } else { failure }
         }),
     );
     let blend = MixtureLinkSpec {
@@ -1190,7 +1192,7 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
     };
 
     assert!(
-        err.contains("the Jeffreys prior requires a Binomial inverse link"),
+        err.contains("the Jeffreys prior requires a fixed Binomial inverse link"),
         "unexpected error: {err}"
     );
 }

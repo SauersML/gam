@@ -1,13 +1,11 @@
 use super::empirical_measure_sensitivity::ScoreZetaChannels;
 use super::exact_eval_cache::*;
 use super::family::*;
-use super::flex_index::ScoreLaw;
 use super::flex_row::{FOURTH_DEGREE, HESSIAN_DEGREE, THIRD_DEGREE};
 use super::gradient_paths::*;
 use super::hessian_paths::*;
 use super::joint_rows::fold_rows;
 use super::*;
-use crate::latent_anchor::{smaller_tail_log_target, solve_log_tail_root};
 
 impl BernoulliMarginalSlopeFamily {
     pub(super) fn intercept_primary_point(
@@ -78,11 +76,8 @@ impl BernoulliMarginalSlopeFamily {
     /// calibration's unit `N = Φ(−|q|)`
     /// ([`CalibrationUnit`](crate::latent_anchor::CalibrationUnit), gam#3639).
     ///
-    /// The root is solved on the smaller marginal tail in log units,
-    /// `log E[Φ(∓η)] = log Φ(∓q)` (gam#3216), by the safeguarded solve the
-    /// survival anchor uses ([`solve_log_tail_root`]): accepted at the
-    /// residual the arithmetic resolves and finished by a Newton step. So the
-    /// root is a function of `β` to rounding whatever the seed, and every
+    /// The root is the index's own ([`FlexIndex::solve`](super::flex_index::FlexIndex::solve)), a
+    /// function of `β` to rounding whatever the seed (gam#3216), so every
     /// evaluator of the row — the line search's cached and cold paths, the
     /// saved model's prediction — reads one root (gam#3333). The
     /// implicit-function derivatives `a_u = −P_u/P′` hold only there.
@@ -111,7 +106,8 @@ impl BernoulliMarginalSlopeFamily {
         // one. The cached root is tagged with β_h and β_w too, since it depends on the
         // joint coefficient vector, not just `(marginal_eta, slope)`. A cold row
         // starts at the closed form.
-        let index = self.flex_index(beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(slope);
         let warm_seed = self.intercept_warm_starts.as_ref().and_then(|cache| {
             let point = Self::intercept_primary_point(marginal_eta, slope, beta_h, beta_w);
             cache.predictor_seed(row, &point).or_else(|| {
@@ -119,40 +115,13 @@ impl BernoulliMarginalSlopeFamily {
                 cache.load_tagged(row, tag)
             })
         });
-        let a_init = match warm_seed {
-            Some(seed) => seed,
-            None => self.row_intercept_closed_form_seed(marginal, slope, &index),
-        };
-
-        let survival_side = marginal.q >= 0.0;
-        let log_target = smaller_tail_log_target(marginal.q);
-        let grid = self.training_row_grid(row)?;
-        let law = ScoreLaw::declared(grid.as_deref());
-        let mut density = f64::NAN;
-        let (a, _) = solve_log_tail_root(
-            a_init,
-            survival_side,
-            |a| {
-                let tail = index.tail(a, slope, law, survival_side)?;
-                let residual = tail.log_residual(survival_side, log_target)?;
-                density = tail.density_in_unit(log_target);
-                Ok(residual)
-            },
-            "bernoulli marginal-slope intercept",
-            || format!("row {row}, q={}, b={slope}", marginal.q),
-        )?;
-        // The residual admits a probe whose tail underflowed or whose `P′`
-        // vanished (it only reads its sign), so the root's own `P′` is checked
-        // here: the implicit derivatives divide by it (gam#3216).
-        if !(density.is_finite() && density > 0.0) {
-            return Err(format!(
-                "bernoulli marginal-slope intercept has invalid F_a={density:e} at its root \
-                 (row {row}, q={}, b={slope})",
-                marginal.q
-            ));
-        }
+        let start = warm_seed.unwrap_or_else(|| index.cold_start(marginal.q));
+        let (a, rate) = self
+            .with_row_law(row, |law| index.solve(law, marginal.q, start))
+            .map_err(|error| format!("row {row}: {error}"))?;
         self.cache_row_intercept(row, a, marginal_eta, slope, beta_h, beta_w);
-        Ok((a, density))
+        // The smaller tail is `N` at the root.
+        Ok((a, rate.abs()))
     }
 
     pub(super) fn build_row_exact_context(
@@ -442,7 +411,7 @@ impl BernoulliMarginalSlopeFamily {
                     .to_string(),
             );
         }
-        let cache = self.build_or_reuse_shared_exact_cache(block_states, false)?;
+        let cache = self.exact_eval_cache(block_states)?;
         let slices = &cache.slices;
         if slices.total != width {
             return Err(format!(

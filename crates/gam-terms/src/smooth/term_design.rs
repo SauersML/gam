@@ -1333,7 +1333,12 @@ fn penalties_in_collection_chart(
         return Ok((active_penalties, local_dropped));
     };
     let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
-    let candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
+    let mut candidates = penalty_candidates_under_collection_gauge(&active_penalties, &gauge)?;
+    if termspec.basis.is_sum_to_zero_factor_smooth() {
+        crate::basis::project_null_ridges(&mut candidates)?;
+    } else {
+        crate::basis::rebuild_null_ridges(&mut candidates)?;
+    }
     // The ridge of a one-dimensional smooth belongs to the chart it is placed in,
     // and the frozen replay builds it there; so does the fit.
     let candidates = match bspline_null_ridge_request(termspec) {
@@ -1732,14 +1737,13 @@ fn design_frobenius_norm(design: &DesignMatrix) -> Result<f64, BasisError> {
 }
 
 /// A term's penalties in the coordinates of its collection, for its build and for each rebuild in a
-/// search. The ridges are made anew on the null space of the curvature there
-/// ([`crate::basis::rebuild_null_ridges`]).
+/// search. Its null-space ridges are not yet those of the functions that are free there.
 fn penalty_candidates_under_collection_gauge(
     active_penalties: &[ActivePenalty],
     gauge: &gam_problem::Gauge,
 ) -> Result<Vec<PenaltyCandidate>, BasisError> {
     use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
-    let mut candidates = active_penalties
+    active_penalties
         .par_iter()
         .map(|penalty| -> Result<PenaltyCandidate, BasisError> {
             let (matrix, scale) = penalty
@@ -1752,9 +1756,7 @@ fn penalty_candidates_under_collection_gauge(
                 normalization_scale: penalty.info.normalization_scale * scale,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    crate::basis::rebuild_null_ridges(&mut candidates)?;
-    Ok(candidates)
+        .collect()
 }
 
 /// Whether a smooth's design on the data rows must be made orthogonal to the intercept and
@@ -1903,13 +1905,27 @@ mod gauged_ridge_tests {
     use super::*;
     use ndarray::array;
 
-    /// Two curvature penalties and a ridge beside them, as `bs="sz"` has for its levels. In the
-    /// gauge only `e₂` is free of both curvatures, and there the ridge charges what it did:
-    /// `‖R^½ Z e₂‖² = 2`. A rebuild on the null space of one of the curvatures alone also charges
-    /// the other's directions.
+    /// Two curvature penalties and a ridge `AᵀA` beside them, as `bs="sz"` has for its levels.
+    /// Without a gauge the ridge stays what it is. The gauge `Z` leaves only `e₂` free of both
+    /// curvatures. There `AZe₂ = (1, 1)`, and what the ridge charges is `|(1, 1)·AZγ|²/2`. Another
+    /// choice `ZQ` of the coordinates gives the same penalty of the same functions.
     #[test]
-    fn a_gauged_ridge_charges_no_level_s_curvature() {
+    fn a_ridge_of_curves_does_not_depend_on_the_coordinates() {
+        let whole = Array2::<f64>::eye(4);
         let z = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        let q = array![[1.0, 0.0, 0.5], [0.4, 2.0, -1.0], [0.3, 0.0, 3.0]];
+        let half = 0.5_f64.sqrt();
+        let root = array![[half, 2.0 * half, half]];
+        let kept = array![[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (gauge, root) in [(whole, kept), (z.clone(), root.clone()), (z.dot(&q), root.dot(&q))] {
+            let ridge = ridge_in_gauge(gauge);
+            for (got, want) in ridge.iter().zip(&root.t().dot(&root)) {
+                assert!((got - want).abs() < 1e-12, "{ridge:?}");
+            }
+        }
+    }
+
+    fn ridge_in_gauge(gauge: Array2<f64>) -> Array2<f64> {
         let candidates = [
             (array![1.0, 0.0, 0.0, 0.0], PenaltySource::Primary),
             (array![0.0, 0.0, 1.0, 0.0], PenaltySource::Primary),
@@ -1924,14 +1940,11 @@ mod gauged_ridge_tests {
         })
         .collect();
         let active = filter_penalty_candidates(candidates).expect("three penalties").active;
-        let gauge = gam_problem::Gauge::from_block_transforms(&[z]);
-        let gauged = penalty_candidates_under_collection_gauge(&active, &gauge)
+        let gauge = gam_problem::Gauge::from_block_transforms(&[gauge]);
+        let mut gauged = penalty_candidates_under_collection_gauge(&active, &gauge)
             .expect("the gauge restricts them");
-        let ridge = gauged[2].matrix.dense() * gauged[2].normalization_scale;
-        let expected = Array2::from_diag(&array![0.0, 2.0, 0.0]);
-        for (got, want) in ridge.iter().zip(&expected) {
-            assert!((got - want).abs() < 1e-12, "{ridge:?}");
-        }
+        crate::basis::project_null_ridges(&mut gauged).expect("the ridge of the free functions");
+        gauged[2].matrix.dense() * gauged[2].normalization_scale
     }
 }
 

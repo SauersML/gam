@@ -148,7 +148,7 @@ fn check_fit(law: Law) {
         frailty: crate::survival::lognormal_kernel::FrailtySpec::None,
         score_warp: None,
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -161,7 +161,6 @@ fn check_fit(law: Law) {
             ..Default::default()
         },
         &SpatialLengthScaleOptimizationOptions::default(),
-        &gam_runtime::resource::ResourcePolicy::default_library(),
     )
     .expect("family fit");
     assert!(fit.latent_z_conditional_calibration.is_some());

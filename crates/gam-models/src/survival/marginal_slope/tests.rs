@@ -474,7 +474,7 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
             monotonicity_eps: 1e-4,
         }),
         link_dev: None,
-        latent_z_policy: LatentZPolicy::default(),
+        latent_measure: LatentMeasureSpec::default(),
         declared_latent_law: None,
     }
 }
@@ -2483,8 +2483,9 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let log_target = crate::probability::normal_logcdf(q1v);
     let log_slope = rate_cold.abs();
     let [.., summed] = cold
-        .flex_index(gv, Some(&beta_h), Some(&beta_w))
-        .expect("row index")
+        .flex_deviations(Some(&beta_h), Some(&beta_w))
+        .expect("deviations")
+        .at_slope(gv)
         .log_tail(CalibrationLaw::declared(law), a_cold, 1.0)
         .expect("row calibration at its root");
     let rounding = crate::latent_anchor::anchor_residual_rounding(log_target, 0) + summed;
@@ -2650,7 +2651,7 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     };
 
     // The argument rises with q₁; bisect until the bracket stops shrinking.
-    let (mut lo, mut hi) = (-4.0_f64, 4.0_f64);
+    let (mut lo, mut hi) = (-4.0_f64, right_end + 2.0);
     assert!(
         argument(lo) < right_end && argument(hi) > right_end,
         "the bracket must straddle the support end {right_end}: u(lo)={:.6} u(hi)={:.6}",

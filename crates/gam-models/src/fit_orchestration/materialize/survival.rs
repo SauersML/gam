@@ -520,7 +520,6 @@ impl<'a> SurvivalModel<'a, '_> {
             crate::survival::construction::SurvivalInverseLinkInput {
                 link: formula_link.map(|spec| spec.link.as_str()).or(argument),
                 mixture_rho: formula_link.and_then(|spec| spec.mixture_rho.as_deref()),
-                sas_init: formula_link.and_then(|spec| spec.sas_init.as_deref()),
                 beta_logistic_init: formula_link
                     .and_then(|spec| spec.beta_logistic_init.as_deref()),
                 survival_distribution: self
@@ -786,7 +785,7 @@ impl<'a> SurvivalModel<'a, '_> {
                 slope_offset,
                 score_warp: routing.score_warp,
                 link_dev: routing.link_dev,
-                latent_z_policy: config.marginal_slope_latent_policy(),
+                latent_measure: config.marginal_slope_latent_measure(),
                 declared_latent_law: config.declared_latent_law_grid()?,
             },
             options: blockwise_fit_options(config),

@@ -87,22 +87,13 @@ pub fn geo_disease_columns(n: usize, seed: u64) -> (Array2<f64>, Array1<f64>) {
     (x, y)
 }
 
-/// The fit-weighted latent-z policy the marginal-slope fixtures fit under:
-/// warn-only adequacy checks, the latent score normalized by its own
-/// fit-weighted mean and sd, and 8x mean/sd tolerance multipliers.
-pub fn exploratory_fit_weighted_latent_z_policy() -> gam_models::bms::LatentZPolicy {
-    use gam_models::bms::{
-        LatentMeasureSpec, LatentZCheckMode, LatentZNormalizationMode, LatentZPolicy,
-    };
-    LatentZPolicy {
-        check_mode: LatentZCheckMode::WarnOnly,
-        normalization: LatentZNormalizationMode::FitWeighted,
-        latent_measure: LatentMeasureSpec::auto_default(),
-        mean_tol_multiplier: 8.0,
-        sd_tol_multiplier: 8.0,
-        max_abs_skew: 4.0,
-        max_abs_excess_kurtosis: 20.0,
-    }
+/// `values` less their mean, over their standard deviation.
+pub fn standardized(values: &Array1<f64>) -> Array1<f64> {
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let variance = values.iter().map(|&value| (value - mean) * (value - mean)).sum::<f64>() / n;
+    let sd = variance.sqrt();
+    values.mapv(|value| (value - mean) / sd)
 }
 
 #[cfg(test)]

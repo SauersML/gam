@@ -2,7 +2,8 @@
 //! The product rule summed over subsets and the chain rule summed over set
 //! partitions, and the towers' written-out formulas checked against both sums.
 
-use crate::jet_tower::{Tower2, Tower3, Tower4};
+use crate::jet_scalar::{JetField, Order2};
+use crate::jet_tower::{Tower3, Tower4};
 use crate::roundoff::accumulation_growth;
 use std::array::from_fn;
 
@@ -109,7 +110,7 @@ fn towers_follow_the_subset_and_partition_rules() {
     let b = dense_tower(1.1);
     let derivs = [0.7, -1.3, 0.9, 2.1, -0.6];
     let truncate3 = |t: &Tower4<K>| Tower3 { v: t.v, g: t.g, h: t.h, t3: t.t3 };
-    let truncate2 = |t: &Tower4<K>| Tower2 { v: t.v, g: t.g, h: t.h };
+    let truncate2 = |t: &Tower4<K>| Order2 { v: t.v, g: t.g, h: t.h };
     let size = |value: f64, absolute: bool| if absolute { value.abs() } else { value };
 
     let product = a.mul(&b);
@@ -139,7 +140,7 @@ fn towers_follow_the_subset_and_partition_rules() {
         (
             composed,
             truncate3(&a).compose_unary([derivs[0], derivs[1], derivs[2], derivs[3]]),
-            truncate2(&a).compose_unary([derivs[0], derivs[1], derivs[2]]),
+            truncate2(&a).compose_unary(derivs),
         ),
     ] {
         assert_eq!((third.v, third.g, third.h, third.t3), (full.v, full.g, full.h, full.t3));

@@ -49,32 +49,31 @@ pub struct DenseSpectralOperator {
     pub(crate) raw_eigenvalues: Vec<f64>,
     /// The spectral regularization scale ε used to build every kernel.
     pub(crate) epsilon: f64,
-    /// The root this operator was priced from (#2959 D2). `None` for one from an
-    /// eigendecomposition, whose eigenvalues carry the band `p·ε·‖H‖₂` instead.
+    /// The root this operator was priced from (#2959 D2). `None` for one of a formed matrix, whose
+    /// eigenvalues carry the band `p·ε·‖H‖₂` instead.
     pub(crate) root: Option<HessianRoot>,
     /// The parts `H` was summed from, where it was.
     pub(crate) parts: Option<Arc<PenalizedCurvature>>,
-    /// `log|H|` and its forward-error bound from a Cholesky factor: that of [`Self::parts`], or
-    /// that of the matrix where its bound is tighter than the eigensolver's Weyl bound (#1561).
-    /// `None` for every other operator.
+    /// `log|H|` and its forward-error bound from a factor: that of [`Self::root`], the Cholesky
+    /// factor of [`Self::parts`], or that of the matrix where its bound is tighter than the
+    /// eigensolver's Weyl bound (#1561). `None` for every other operator.
     pub(crate) factored_logdet: Option<(f64, f64)>,
     /// A proved lower bound on `H`'s smallest eigenvalue, positive, from the same factor.
     /// `None` where no factor proved one.
     pub(crate) softest_floor: Option<f64>,
 }
 
-/// What an operator priced from a root `B = UΣVᵀ` of `H = BᵀB` keeps of that root
-/// beside `Σ²` and `V`.
+/// What the eigenpairs of `H = BᵀB − CᵀC` keep of the root they were read off.
 pub(crate) struct HessianRoot {
-    /// The rounding band of the singular values, every one of which exceeds it.
-    pub(crate) band: f64,
-    /// How far the rounding of the data's rows can move `log|H|`.
-    pub(crate) rows_error: f64,
-    /// `U`, one row per row of `B` and one column per mode, in eigenpair order.
+    /// `B·V·Σ^{−1/2}`, one row per row of `B` and one column per mode, in eigenpair order.
     pub(crate) left: Array2<f64>,
-    /// Per penalty, the rows of `B` that are its `√λ·R` and that `λ`; `None` for a
-    /// penalty at `λ = 0`, which has none.
+    /// The same for `C`.
+    pub(crate) against: Array2<f64>,
+    /// Per penalty, the rows of `B` that are its `√λ·R` and that `λ`.
     pub(crate) penalties: Vec<Option<(std::ops::Range<usize>, f64)>>,
+    /// `log|H|₊` and how far the root's rounding can move it.
+    pub(crate) logdet: f64,
+    pub(crate) logdet_error: f64,
 }
 
 /// `‖column‖²` of each column.
@@ -131,46 +130,6 @@ impl DenseSpectralOperator {
             .count();
         let positive = eigenvalues.iter().filter(|&&sigma| sigma > 0.0).count();
         resolved.max(penalty_rank.min(positive))
-    }
-
-    /// Exact pseudodeterminant on `H`'s numerically identified subspace: the
-    /// top [`identified_rank`](Self::identified_rank) eigenpairs, with exact
-    /// kernels and no spectral floor, so `log|H|₊`, its traces and `H⁺` solves
-    /// are one object (#2901 V22). Every discarded eigenvalue lies inside the
-    /// rounding band, so only material indefiniteness is refused.
-    pub(crate) fn from_symmetric_on_identified_subspace(
-        h: &Array2<f64>,
-        penalty_rank: usize,
-    ) -> Result<Self, String> {
-        use faer::Side;
-
-        let n = h.nrows();
-        if n != h.ncols() {
-            return Err(RemlError::DimensionMismatch {
-                reason: format!(
-                    "HessianFactorization: expected square matrix, got {}×{}",
-                    n,
-                    h.ncols()
-                ),
-            }
-            .into());
-        }
-        let (eigenvalues, eigenvectors) = h
-            .eigh(Side::Lower)
-            .map_err(|e| format!("Eigendecomposition failed: {e}"))?;
-        let rank = Self::identified_rank(
-            eigenvalues.as_slice().ok_or_else(|| {
-                "dense spectral pseudo-logdet: the eigenvalue array is not contiguous".to_string()
-            })?,
-            penalty_rank,
-        );
-        Self::from_eigenpairs(
-            h,
-            eigenvalues,
-            eigenvectors,
-            PseudoLogdetMode::PositiveDefinite,
-            Some(rank),
-        )
     }
 
     fn from_symmetric_with_rank_policy(
@@ -278,8 +237,7 @@ impl DenseSpectralOperator {
         // `Smooth` is the regularized full-spectrum mode: every eigenpair stays
         // active and singular directions are handled only through
         // `r_ε(σ)`. The standard dense REML/LAML assemblies do not use it: they
-        // price H on its identified subspace
-        // (`from_symmetric_on_identified_subspace`, #2901 V22).
+        // price H on the directions its rows see (`PenalizedRoot`).
         //
         // `HardPseudo` is the identified-subspace mode: numerically singular
         // eigenpairs are excluded consistently from logdet, traces, and solves.
@@ -519,8 +477,9 @@ impl DenseSpectralOperator {
         self
     }
 
-    /// This operator as priced from `root`.
+    /// This operator as read off `root`, whose `log|H|₊` it takes.
     pub(crate) fn with_root(mut self, root: HessianRoot) -> Self {
+        self.factored_logdet = Some((root.logdet, root.logdet_error));
         self.root = Some(root);
         self
     }
@@ -1095,8 +1054,7 @@ pub(crate) fn dense_spectral_stage_log(signature: &str, elapsed_s: f64) {
 }
 
 impl DenseSpectralOperator {
-    /// Raw eigenvalues in eigenpair order. The assembled-operator caller uses
-    /// them to bound its error before requesting a root-scale operator.
+    /// Raw eigenvalues in eigenpair order.
     pub(crate) fn raw_spectrum(&self) -> &[f64] {
         &self.raw_eigenvalues
     }
@@ -1114,12 +1072,25 @@ impl HessianFactorization for DenseSpectralOperator {
         Some(self)
     }
 
-    fn penalized_parts(&self) -> Option<&PenalizedCurvature> {
-        self.parts.as_deref()
+    fn with_added(
+        &self,
+        scale: f64,
+        added: &SignedRows,
+    ) -> Result<Arc<dyn HessianFactorization>, String> {
+        let added = added.curvature();
+        let mode = PseudoLogdetMode::PositiveDefinite;
+        match self.parts.as_deref() {
+            Some(parts) => factor_penalized_curvature(parts.with_added(scale, &added), mode),
+            None => factor_joint_hessian(&(&self.matrix + &(added * scale)), mode),
+        }
     }
 
     fn root_range(&self) -> Option<RootRange<'_>> {
-        self.root.as_ref().map(|root| (&root.left, root.penalties.as_slice()))
+        self.root.as_ref().map(|root| RootRange {
+            basis: &root.left,
+            against: &root.against,
+            penalties: &root.penalties,
+        })
     }
 
     fn assemble_h_dense_for_tangent_projection(&self) -> Result<Array2<f64>, String> {
@@ -1359,28 +1330,17 @@ impl HessianFactorization for DenseSpectralOperator {
     /// most `p·ε·‖H‖₂·Σ_active 1/σ_i` to first order. The error is normwise, so
     /// no diagonal equilibration tightens it; where an LLT's componentwise bound
     /// is tighter, [`DenseSpectralOperator::with_cholesky_logdet`] prices the
-    /// value and this reports that bound.
-    ///
-    /// An operator priced from a root carries that root's error instead: its singular values
-    /// `√σ_i` move by at most their band, so `log|H|` moves by at most `2·band·Σ_i 1/√σ_i`,
-    /// and by [`HessianRoot::rows_error`] for the rounding of the rows it was formed from.
+    /// value and this reports that bound. So does an operator read off a root.
     fn logdet_forward_error(&self) -> Option<f64> {
-        if let Some((_, bound)) = self.factored_logdet {
-            return Some(bound);
-        }
-        let active = self
-            .reg_eigenvalues
-            .iter()
-            .zip(self.active_mask.iter())
-            .filter(|(_, active)| **active);
-        let bound = match &self.root {
-            Some(root) => {
-                2.0 * root.band * active.map(|(value, _)| value.sqrt().recip()).sum::<f64>()
-                    + root.rows_error
-            }
+        let bound = match self.factored_logdet {
+            Some((_, bound)) => bound,
             None => {
+                let active = self.reg_eigenvalues.iter().zip(&self.active_mask);
                 gam_linalg::roundoff::symmetric_spectrum_rounding_band(&self.raw_eigenvalues)
-                    * active.map(|(value, _)| value.abs().recip()).sum::<f64>()
+                    * active
+                        .filter(|(_, active)| **active)
+                        .map(|(value, _)| value.abs().recip())
+                        .sum::<f64>()
             }
         };
         bound.is_finite().then_some(bound)

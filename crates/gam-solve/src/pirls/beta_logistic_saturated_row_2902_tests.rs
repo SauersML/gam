@@ -21,7 +21,9 @@
 
 use super::*;
 use approx::assert_relative_eq;
-use gam_problem::{GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, SasLinkState};
+use gam_problem::{
+    BetaLogisticState, GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily,
+};
 
 /// One mpmath reference point.
 struct Reference {
@@ -86,11 +88,7 @@ const LOWER: [Reference; 2] = [
 const REFERENCE_RELATIVE: f64 = 1.0e-12;
 
 fn beta_logistic(epsilon: f64, log_delta: f64) -> InverseLink {
-    InverseLink::BetaLogistic(SasLinkState {
-        epsilon,
-        log_delta,
-        delta: log_delta.exp(),
-    })
+    InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta })
 }
 
 fn row(inverse_link: &InverseLink, y: f64, eta: f64) -> Result<DevianceEtaRow, EstimationError> {
@@ -244,8 +242,7 @@ fn saturated_eta_score_matches_a_central_difference_of_its_value_2902() {
 /// `1 − μ` are both zero in `f64`. The ratio of the two gave NaN there and ended the fit.
 #[test]
 fn the_information_is_the_derivative_of_the_score_in_both_tails() {
-    let sas = InverseLink::Sas(SasLinkState { epsilon: 0.3, log_delta: 0.25, delta: 0.25_f64.exp() });
-    for link in [beta_logistic(0.55, 0.6), beta_logistic(-0.55, 0.6), sas] {
+    for link in [beta_logistic(0.55, 0.6), beta_logistic(-0.55, 0.6)] {
         for y in [0.0, 0.25, 1.0] {
             for eta in [-764.0_f64, -60.0, -4.0, 0.42, 15.0, 60.0, 764.0] {
                 let h = 1.0e-5 * eta.abs().max(1.0);

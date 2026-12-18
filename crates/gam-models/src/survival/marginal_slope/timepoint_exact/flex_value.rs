@@ -22,7 +22,8 @@ impl SurvivalMarginalSlopeFamily {
     ) -> Result<f64, String> {
         let FlexRowPoint { q: [q0, q1, qd1], slope, beta_h, beta_w } = *point;
         self.require_rising_index(row, qd1)?;
-        let index = self.flex_index(slope, beta_h, beta_w)?;
+        let deviations = self.flex_deviations(beta_h, beta_w)?;
+        let index = deviations.at_slope(slope);
         let z = self.observed_score_projection(row);
         let intercept = |q: f64, slot: SurvivalInterceptSlotKind| {
             self.solve_row_survival_intercept_with_slot(q, slope, beta_h, beta_w, Some((row, slot)))
@@ -32,10 +33,10 @@ impl SurvivalMarginalSlopeFamily {
         let entry_weight = self.entry_weight(row);
         if entry_weight != 0.0 {
             let (a, _) = intercept(q0, SurvivalInterceptSlotKind::Entry)?;
-            value += entry_weight * log_survival(index.at(a, z)?[0]);
+            value += entry_weight * log_survival(index.at(a, z)[0]);
         }
         let (a, rate) = intercept(q1, SurvivalInterceptSlotKind::Exit)?;
-        let [eta, chi, _] = index.at(a, z)?;
+        let [eta, chi, _] = index.at(a, z);
         let event = self.weights[row] * self.event[row];
         let censored = self.weights[row] * (1.0 - self.event[row]);
         if censored != 0.0 {

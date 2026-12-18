@@ -1,270 +1,86 @@
-// Child module of `run_plan::run_plan_tests` (see the `#[path]` declaration
-// there): the outer search's one derived start. Every run enters from exactly
-// one point — the caller's `initial_rho`, else the problem's data-derived
-// heuristic, else ρ=0 — projected into the box, and follows one trajectory
-// from it. Child modules see the parent's entire scope via `use super::*`.
+// A child of `run_plan_tests`: where a search starts. It is one point, what the caller gives, else
+// what the data suggest, else zero, moved into the box; and the search is one walk from it.
 
 use super::*;
+use gam_problem::custom_family::WarmStart;
 use ndarray::array;
 
-fn quadratic_bowl_objective(
-    problem: &OuterProblem,
-    center: Array1<f64>,
-    seen: Arc<Mutex<Vec<Array1<f64>>>>,
-) -> impl OuterObjective {
-    let cost_center = center.clone();
-    let cost_seen = Arc::clone(&seen);
-    problem.build_objective(
-        (),
-        move |_: &mut (), theta: &Array1<f64>| {
-            cost_seen.lock().expect("cost log lock").push(theta.clone());
-            let d = theta - &cost_center;
-            Ok(0.5 * d.dot(&d))
-        },
-        move |_: &mut (), theta: &Array1<f64>| {
-            seen.lock()
-                .expect("evaluation log lock")
-                .push(theta.clone());
-            let d = theta - &center;
-            Ok(OuterEval {
-                cost: 0.5 * d.dot(&d),
-                gradient: d,
-                hessian: Some(Array2::eye(theta.len())),
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-    )
+/// `½|ρ − center|²`.
+fn bowl(center: &Array1<f64>, rho: &Array1<f64>) -> OuterEval {
+    let away = rho - center;
+    evaluation(0.5 * away.dot(&away), away, Some(Array2::eye(rho.len())))
 }
 
-/// The outer search runs ONE trajectory from ONE start. Before the single-start
-/// refactor the run generated a seed lattice around the start and, on a
-/// Gaussian-profile problem, drove every certified seed to the same optimum
-/// (speed.md F3: three ARC seeds converging to one ρ̂ cost ~60% of the outer
-/// time). Here the first evaluation is the declared start, and once the
-/// trajectory reaches the optimum no later evaluation jumps back out to a
-/// distant restart point.
+/// The first request is for a derivative at the start itself, with either solver.
 #[test]
-fn outer_search_follows_one_trajectory_from_one_start() {
-    let center = array![1.0, -1.0, 0.5];
-    let start = array![4.0, 4.0, -4.0];
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let problem = OuterProblem::new(3)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Analytic)
-        .with_initial_rho(start.clone())
-        .with_max_iter(64);
-    let mut obj = quadratic_bowl_objective(&problem, center.clone(), Arc::clone(&seen));
-    let result = problem
-        .run(&mut obj, "single outer start")
-        .expect("a convex quadratic certifies from its one start");
-    let dist = |p: &Array1<f64>| (p - &center).mapv(|v| v * v).sum().sqrt();
-    assert!(dist(&result.rho) < 1e-4, "converged rho={:?}", result.rho);
-    let seen = seen.lock().expect("evaluation log lock");
-    assert_eq!(
-        seen.first(),
-        Some(&start),
-        "the first evaluation is the declared start"
-    );
-    let reached = seen
-        .iter()
-        .position(|p| dist(p) < 1e-3)
-        .expect("the trajectory reaches the optimum");
-    let start_dist = dist(&start);
-    let farthest_after = seen[reached..].iter().map(dist).fold(0.0_f64, f64::max);
-    assert!(
-        farthest_after < 0.5 * start_dist,
-        "after reaching the optimum the run evaluated a point {farthest_after:.3} away — a \
-         restart, not one trajectory (start distance {start_dist:.3}); trace={seen:?}",
-    );
-}
-
-/// With no caller start, the run enters from the problem's data-derived
-/// heuristic start, projected into the box, and nowhere else first.
-#[test]
-fn outer_search_enters_from_the_projected_heuristic_start() {
-    let center = array![0.5, 0.5];
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let problem = OuterProblem::new(2)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Analytic)
+fn a_search_starts_at_a_point_of_its_box() {
+    let unit = |curvature: Derivative| analytic(1, curvature).with_bounds(array![0.0], array![1.0]);
+    let suggested = analytic(2, Derivative::Analytic)
         .with_bounds(array![-2.0, -2.0], array![2.0, 2.0])
-        .with_heuristic_log_lambdas(vec![1.5, 9.0])
-        .with_max_iter(64);
-    let mut obj = quadratic_bowl_objective(&problem, center, Arc::clone(&seen));
-    problem
-        .run(&mut obj, "heuristic outer start")
-        .expect("a convex quadratic certifies from its one start");
-    assert_eq!(
-        seen.lock().expect("evaluation log lock").first().cloned(),
-        Some(array![1.5, 2.0]),
-        "the heuristic start is clamped into the box and evaluated first",
-    );
+        .with_heuristic_log_lambdas(vec![1.5, 9.0]);
+    for (problem, start) in [
+        (suggested, array![1.5, 2.0]),
+        (unit(Derivative::Analytic).with_initial_rho(array![2.0]), array![1.0]),
+        (unit(Derivative::Unavailable).with_initial_rho(array![2.0]), array![1.0]),
+    ] {
+        let center = Array1::from_elem(start.len(), 0.25);
+        let mut objective = problem.closed_form(|rho: &Array1<f64>| Ok(bowl(&center, rho)));
+        problem.run(&mut objective, "a bowl").expect("its minimum is in the box");
+        let (order, first) = &objective.asked[0];
+        assert!(*order != OuterEvalOrder::Value && *first == start, "{order:?} at {first}");
+    }
+}
+
+/// Once a search has been at the optimum it asks about nothing far from it. Searches from a grid of
+/// starts, all of which ended at one optimum, once took most of the time.
+#[test]
+fn a_search_is_one_walk() {
+    let (center, start) = (array![1.0, -1.0, 0.5], array![4.0, 4.0, -4.0]);
+    let off = |rho: &Array1<f64>| (2.0 * bowl(&center, rho).cost).sqrt();
+    let problem = analytic(3, Derivative::Analytic).with_initial_rho(start.clone());
+    let mut objective = problem.closed_form(|rho: &Array1<f64>| Ok(bowl(&center, rho)));
+    let end = problem.run(&mut objective, "a bowl").expect("one minimum");
+    assert!(off(&end.rho) < 1.0e-4, "{}", end.rho);
+    let walk: Vec<f64> = objective.asked.iter().map(|(_, rho)| off(rho)).collect();
+    let arrived = walk.iter().position(|&off| off < 1.0e-3).expect("the optimum is reached");
+    assert!(walk[arrived..].iter().all(|&later| later < 0.5 * off(&start)), "{walk:?}");
 }
 
 #[test]
-fn run_starts_solver_with_direct_startup_eval() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Analytic)
-        .with_max_iter(1);
-    let mut obj = problem.build_objective(
-        (),
-        {
-            let calls = Arc::clone(&calls);
-            move |_: &mut (), theta: &Array1<f64>| {
-                calls.lock().expect("call log lock").push("cost");
-                Ok(theta[0] * theta[0])
-            }
-        },
-        {
-            let calls = Arc::clone(&calls);
-            move |_: &mut (), theta: &Array1<f64>| {
-                calls.lock().expect("call log lock").push("eval");
-                Ok(OuterEval {
-                    cost: theta[0] * theta[0],
-                    gradient: array![2.0 * theta[0]],
-                    hessian: Some(array![[2.0]]),
-                    inner_beta_hint: None,
-                })
-            }
-        },
-        None::<fn(&mut ())>,
-    );
-    // This test pins the STARTUP eval ORDER, not convergence. The single-iter
-    // budget leaves a small residual gradient above the tight stationarity bound,
-    // so the run may legitimately refuse to certify — that outcome is orthogonal
-    // to what is asserted here. The `calls` trace records the startup sequence
-    // whether or not the run mints, so the run's Result is deliberately ignored.
-    drop(problem.run(&mut obj, "solver should start from a direct startup eval"));
-    let calls = calls.lock().expect("call log lock");
-    let first_eval_idx = calls
-        .iter()
-        .position(|call| *call == "eval")
-        .expect("solver should eventually request a full eval");
-    assert!(
-        first_eval_idx == 0,
-        "startup should not perform a separate cost-screening pass first: {calls:?}"
-    );
+fn a_search_of_fewer_coordinates_than_the_kernels_own_is_refused() {
+    let problem = analytic(1, Derivative::Unavailable).with_psi_dim(2);
+    let mut objective =
+        problem.closed_form(|rho: &Array1<f64>| Ok(bowl(&Array1::zeros(rho.len()), rho)));
+    let refusal = problem.run(&mut objective, "two of one").expect_err("no layout").to_string();
+    assert!(refusal.contains("invalid outer theta layout"), "{refusal}");
 }
 
+/// The coefficients of an earlier fit are installed at the point they were found at, to the last
+/// bit, and nowhere else. A search that starts there has them before its first evaluation.
 #[test]
-fn run_rejects_invalid_theta_layout() {
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Unavailable)
-        .with_psi_dim(2)
-        .with_initial_rho(Array1::zeros(1))
-        .with_max_iter(1);
-    let mut obj = problem.build_objective(
-        (),
-        |_: &mut (), _: &Array1<f64>| Ok(0.0),
-        |_: &mut (), _: &Array1<f64>| {
-            Ok(OuterEval {
-                cost: 0.0,
-                gradient: Array1::zeros(1),
-                hessian: None,
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-    );
-    let err = problem
-        .run(&mut obj, "test invalid layout")
-        .expect_err("invalid theta layout should fail cleanly");
-    assert!(
-        err.to_string().contains("invalid outer theta layout"),
-        "unexpected error: {err}"
-    );
-}
+fn an_earlier_fit_gives_its_coefficients_to_its_own_point() {
+    let (theta, beta) = (array![1.0, 2.0], array![7.5, 8.5, 9.5]);
+    let problem = analytic(2, Derivative::Analytic);
+    let formula = |rho: &Array1<f64>| Ok(bowl(&Array1::zeros(2), rho));
+    let config = OuterConfig {
+        initial_inner_seed: Some(BoundInnerSeed { theta: theta.clone(), beta: beta.clone() }),
+        ..OuterConfig::default()
+    };
+    for (point, own) in [
+        (array![1.0_f64.next_up(), 2.0], false),
+        (theta.clone(), true),
+        (array![-1.0, 2.0], false),
+    ] {
+        let mut objective = problem.closed_form(formula);
+        install_matching_initial_inner_seed(&mut objective, &config, &point, "an earlier fit")
+            .expect("installed or left out");
+        assert_eq!(objective.mode, own.then(|| beta.clone()), "at {point}");
+    }
 
-#[test]
-fn run_arc_projects_seed_before_seed_validation_eval() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Analytic)
-        .with_bounds(array![0.0], array![1.0])
-        .with_initial_rho(array![2.0])
-        // The subject is WHICH point the first evaluation sees, and that is
-        // settled before the optimizer takes any step — `seen.first()` proves
-        // the ordering on its own. The iteration budget is incidental here, and
-        // at `1` it was actively harmful: one ARC step from the projected seed
-        // `1.0` toward the optimum `0.25` lands at `0.2504` with
-        // `|Pg| = 8.541e-4` against a `6.325e-4` stationarity bound — 1.35×
-        // short — so the run refused ("claimed_converged=false after 1 outer
-        // iteration(s)") and the `expect` below fired on a convergence budget
-        // that has nothing to do with seed projection. Give the quadratic room
-        // to certify, so projection is the only thing that can fail here.
-        .with_max_iter(16);
-    let mut obj = problem.build_objective(
-        (),
-        |_: &mut (), theta: &Array1<f64>| Ok((theta[0] - 0.25).powi(2)),
-        {
-            let seen = Arc::clone(&seen);
-            move |_: &mut (), theta: &Array1<f64>| {
-                seen.lock()
-                    .expect("evaluation log lock")
-                    .push(theta.clone());
-                Ok(OuterEval {
-                    cost: (theta[0] - 0.25).powi(2),
-                    gradient: array![2.0 * (theta[0] - 0.25)],
-                    hessian: Some(array![[2.0]]),
-                    inner_beta_hint: None,
-                })
-            }
-        },
-        None::<fn(&mut ())>,
-    );
-    problem
-        .run(&mut obj, "arc seed projection")
-        .expect("arc should evaluate the projected seed");
-    assert_eq!(
-        seen.lock().expect("evaluation log lock").first().cloned(),
-        Some(array![1.0]),
-        "Arc must project the seed before validating the initial sample",
-    );
-}
-
-#[test]
-fn run_bfgs_projects_seed_before_seed_validation_eval() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let problem = OuterProblem::new(1)
-        .with_gradient(Derivative::Analytic)
-        .with_hessian(Derivative::Unavailable)
-        .with_bounds(array![0.0], array![1.0])
-        .with_initial_rho(array![2.0])
-        .with_max_iter(1);
-    let mut obj = problem.build_objective(
-        (),
-        |_: &mut (), theta: &Array1<f64>| Ok((theta[0] - 0.25).powi(2)),
-        {
-            let seen = Arc::clone(&seen);
-            move |_: &mut (), theta: &Array1<f64>| {
-                seen.lock()
-                    .expect("evaluation log lock")
-                    .push(theta.clone());
-                Ok(OuterEval {
-                    cost: (theta[0] - 0.25).powi(2),
-                    gradient: array![2.0 * (theta[0] - 0.25)],
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            }
-        },
-        None::<fn(&mut ())>,
-    );
-    // This test pins seed PROJECTION (the initial ρ=[2.0] is clamped to the box
-    // upper bound [1.0] before the first sample eval), not convergence. The
-    // single-iter budget from the projected seed need not reach the [0.25]
-    // optimum, so the run may legitimately refuse to certify — orthogonal to the
-    // projection assertion. The `seen` trace records the first evaluated point
-    // whether or not the run mints, so the run's Result is deliberately ignored.
-    drop(problem.run(&mut obj, "bfgs seed projection"));
-    assert_eq!(
-        seen.lock().expect("evaluation log lock").first().cloned(),
-        Some(array![1.0]),
-        "BFGS must project the seed before validating the initial sample",
-    );
+    let value = formula(&theta).map(|told| told.cost).expect("a value");
+    let outcome = Default::default();
+    let earlier = WarmStart { theta, beta: beta.clone(), value, same_inputs: true, outcome };
+    let mut objective = problem.closed_form(formula);
+    let outcome = problem.with_warm_start(&earlier).run(&mut objective, "an earlier fit");
+    assert_eq!(objective.began_from, Some(beta), "{:?}", outcome.err());
 }

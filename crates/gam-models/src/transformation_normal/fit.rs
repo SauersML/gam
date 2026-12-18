@@ -303,20 +303,9 @@ pub(crate) fn fit_transformation_normal(
         kappa0.len(),
         kappa_dims,
     );
-    let probe_blocks = vec![probe_block.clone()];
-    let (_, cap_hessian) = crate::custom_family::custom_family_outer_derivatives(
-        &probe_family,
-        &probe_blocks,
-        &options,
-    );
-    let analytic_gradient = analytic_psi_available;
-    let analytic_hessian_supported = analytic_gradient && cap_hessian.is_analytic();
-    let analytic_hessian = analytic_hessian_supported;
-    if analytic_hessian {
-        log::debug!(
-            "[transformation-normal] CTN exact joint analytic outer Hessian is available for spatial kappa optimization; using exact second-order outer geometry"
-        );
-    }
+    let outer_hessian_available =
+        crate::custom_family::custom_family_outer_hessian_absence(&probe_family, &options)
+            .is_none();
 
     let (rho0_min, rho0_max) = if rho0.is_empty() {
         (0.0, 0.0)
@@ -361,7 +350,7 @@ pub(crate) fn fit_transformation_normal(
     // precision box ±ln(1/√ε) and railed ρ at −18.022 in large_scale run
     // 34666040783 (#2896).
     let (rho_lower, rho_upper) = crate::fit_orchestration::drivers::realized_blocks_rho_domain(
-        &probe_blocks,
+        std::slice::from_ref(&probe_block),
         &options,
         rho0.len(),
     )
@@ -445,25 +434,20 @@ pub(crate) fn fit_transformation_normal(
 
     log::debug!(
         "[transformation-normal] entering exact joint outer optimization \
-         (analytic_gradient={}, analytic_hessian={})",
-        analytic_gradient,
-        analytic_hessian,
+         (outer_hessian_available={outer_hessian_available})"
     );
-    let outer_derivative_policy = probe_family.outer_derivative_policy(&probe_blocks, &options);
     let solved = optimize_spatial_length_scale_exact_joint_typed(
         covariate_data,
         &block_specs_slice,
         &block_term_indices_slice,
         kappa_options,
         &joint_setup,
-        analytic_gradient,
-        analytic_hessian,
+        outer_hessian_available,
         // The exact outer Hessian is exposed to ARC: hiding it forces this
         // three-coordinate problem onto BFGS, whose Strong-Wolfe probes each
         // repeat a full CTN inner solve and caused every large-scale lane to
         // exhaust the 2400-second command budget before marginal-slope began.
         Some(walk_signals),
-        outer_derivative_policy,
         // fit_fn
         |theta,
          specs: &[TermCollectionSpec],
@@ -484,7 +468,6 @@ pub(crate) fn fit_transformation_normal(
                     "missing transformation exact geometry cache",
                 )
             })?;
-            let final_options = crate::outer_subsample::exact_outer_options(&options);
             let fit = match provenance {
                 SpatialFitProvenance::NoOuterOptimization => {
                     let warm_starts =
@@ -492,7 +475,7 @@ pub(crate) fn fit_transformation_normal(
                     let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
                         &geometry.family,
                         &geometry.blocks,
-                        &final_options,
+                        &options,
                         &rho,
                         Arc::clone(&geometry.hyper_layout),
                         &warm_starts,
@@ -507,7 +490,7 @@ pub(crate) fn fit_transformation_normal(
                     fit_custom_family_user_fixed_log_lambdas_from_mode_selection(
                         &geometry.family,
                         &geometry.blocks,
-                        &final_options,
+                        &options,
                         selection,
                     )
                 }
@@ -520,7 +503,7 @@ pub(crate) fn fit_transformation_normal(
                     fit_custom_family_fixed_log_lambdas_from_mode_selection(
                         &geometry.family,
                         &geometry.blocks,
-                        &final_options,
+                        &options,
                         selection,
                         theta,
                         outer,
@@ -556,9 +539,6 @@ pub(crate) fn fit_transformation_normal(
             let geometry = cache_ref
                 .as_mut()
                 .ok_or_else(|| "missing transformation exact geometry cache".to_string())?;
-            // Rebuild the family-facing options on every evaluation so no
-            // inherited pilot mask or automatic sample reaches the family.
-            let eval_options = crate::outer_subsample::exact_outer_options(&options);
             // When the driver asks for derivatives at the θ of a value-only
             // evaluation (a line search's accepted step), it hands over that
             // evaluation's converged mode. The mode already is the profile's
@@ -573,7 +553,7 @@ pub(crate) fn fit_transformation_normal(
                 upgrade_custom_family_joint_hyper_mode_shared(
                     &geometry.family,
                     &geometry.blocks,
-                    &eval_options,
+                    &options,
                     &rho,
                     Arc::clone(&geometry.hyper_layout),
                     value_selection,
@@ -600,7 +580,7 @@ pub(crate) fn fit_transformation_normal(
                 let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
                     &geometry.family,
                     &geometry.blocks,
-                    &eval_options,
+                    &options,
                     &rho,
                     Arc::clone(&geometry.hyper_layout),
                     &warm_starts,

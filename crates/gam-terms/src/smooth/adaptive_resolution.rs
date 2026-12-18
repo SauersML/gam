@@ -76,6 +76,17 @@ impl AdaptiveResolution {
         }
     }
 
+    /// The tensor halfway to `finer` in coefficients, each margin at the geometric mean of its two
+    /// numbers of intervals. `None` where no whole number lies between them in any margin.
+    pub fn halfway_to(&self, finer: &Self) -> Option<Self> {
+        let (Self::TensorIntervals(from), Self::TensorIntervals(to)) = (self, finer) else {
+            return None;
+        };
+        let mean = |(&a, &b): (&usize, &usize)| ((a * b) as f64).sqrt().round() as usize;
+        let halfway = Self::TensorIntervals(from.iter().zip(to).map(mean).collect());
+        (halfway.exceeds(self) && finer.exceeds(&halfway)).then_some(halfway)
+    }
+
     fn same_kind(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::TensorIntervals(a), Self::TensorIntervals(b)) => a.len() == b.len(),
@@ -268,11 +279,31 @@ fn bspline_nests(
     coarse: &crate::basis::BSplineBasisSpec,
     fine: &crate::basis::BSplineBasisSpec,
 ) -> bool {
-    coarse.degree == fine.degree
-        && coarse.penalty_order == fine.penalty_order
-        && coarse.double_penalty == fine.double_penalty
-        && std::mem::discriminant(&coarse.boundary) == std::mem::discriminant(&fine.boundary)
-        && knotspec_nests(&coarse.knotspec, &fine.knotspec)
+    same_penalty(coarse, fine) && knotspec_nests(&coarse.knotspec, &fine.knotspec)
+}
+
+/// Whether two B-splines are penalized by the same functional of their curves, but for the range
+/// of their knots.
+fn same_penalty(a: &crate::basis::BSplineBasisSpec, b: &crate::basis::BSplineBasisSpec) -> bool {
+    a.degree == b.degree
+        && a.penalty_order == b.penalty_order
+        && a.double_penalty == b.double_penalty
+        && std::mem::discriminant(&a.boundary) == std::mem::discriminant(&b.boundary)
+}
+
+/// Whether the knots of two B-splines of one kind cover the same range.
+fn same_range(a: &BSplineKnotSpec, b: &BSplineKnotSpec) -> bool {
+    use BSplineKnotSpec as K;
+    match (a, b) {
+        (K::Provided(a), K::Provided(b))
+        | (K::NaturalCubicRegression { knots: a }, K::NaturalCubicRegression { knots: b }) => {
+            a.first() == b.first() && a.last() == b.last()
+        }
+        (K::PeriodicUniform { data_range: a, .. }, K::PeriodicUniform { data_range: b, .. }) => {
+            a == b
+        }
+        _ => false,
+    }
 }
 
 fn rows_nest(coarse: &Array2<f64>, fine: &Array2<f64>) -> bool {
@@ -290,6 +321,10 @@ fn rows_nest(coarse: &Array2<f64>, fine: &Array2<f64>) -> bool {
 /// centers the fits actually used, not the requests that produced them. The
 /// check is exact: a refinement whose realized knots or centers drifted is not
 /// nested and its evidence is never compared against the coarse fit's.
+///
+/// The margins of a tensor only have to cover the same ranges, because a tensor also grows by
+/// less than a split of its intervals. Its penalties are functionals of the surface and leave the
+/// same functions free in every size, so the evidence compares two sizes nested or not.
 pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) -> bool {
     use SmoothBasisSpec as B;
     match (coarse, fine) {
@@ -333,7 +368,7 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
                 && a.marginalspecs
                     .iter()
                     .zip(&b.marginalspecs)
-                    .all(|(x, y)| bspline_nests(x, y))
+                    .all(|(x, y)| same_penalty(x, y) && same_range(&x.knotspec, &y.knotspec))
         }
         (B::Sphere { spec: a, .. }, B::Sphere { spec: b, .. })
             if matches!(a.method, SphereMethod::Harmonic)
@@ -990,6 +1025,12 @@ mod tests {
             refine(&saturated, &R::TensorIntervals(vec![7, 11])),
             saturated
         );
+        let halfway = |from: [usize; 2], to: [usize; 2]| {
+            R::TensorIntervals(from.to_vec()).halfway_to(&R::TensorIntervals(to.to_vec()))
+        };
+        assert_eq!(halfway([8, 8], [16, 16]), Some(R::TensorIntervals(vec![11, 11])));
+        assert_eq!(halfway([8, 4], [8, 8]), Some(R::TensorIntervals(vec![8, 6])));
+        assert_eq!(halfway([1, 4], [2, 4]), None);
         assert!(R::TensorIntervals(vec![4, 12]).exceeds(&saturated));
         assert!(!saturated.exceeds(&R::TensorIntervals(vec![4, 12])));
         assert!(!R::TensorIntervals(vec![9]).exceeds(&saturated));

@@ -2,6 +2,7 @@
 //! offsets, latent law, extra blocks, ρ domain), and the family and block specs
 //! every solve of it is built from.
 
+use super::total_rise::events_of_an_open_rise;
 use super::*;
 use crate::bms::pilot_total_jacobian::BmsCalibratedPilot;
 use crate::bms::{
@@ -21,10 +22,9 @@ pub(super) struct FitLatentLaw {
     pub(super) calibration: SurvivalLatentScoreCalibration,
     /// `(m_j, s_j)`, the weighted location and scale of score `j` as given.
     pub(super) score_units: Vec<(f64, f64)>,
-    /// `(m_j, s_j)` of the units score `j` is fitted in; `(0, 1)` keeps its axis.
-    pub(super) fit_units: Vec<(f64, f64)>,
-    /// Score `j`'s map from the units it was recorded in to the fit's.
-    pub(super) score_maps: Vec<LatentZNormalization>,
+    /// Score `j`'s map from the units it was recorded in to those it is fitted in;
+    /// `(0, 1)` keeps its axis.
+    pub(super) score_maps: Vec<SavedLatentZNormalization>,
     pub(super) covariance: ScoreCovarianceField,
     /// The persisted joint law of `K ≥ 2` scores (gam#2929).
     pub(super) joint: Option<SurvivalJointLatentLaw>,
@@ -41,7 +41,6 @@ impl FitLatentLaw {
     fn resolve(
         data: ArrayView2<'_, f64>,
         spec: &mut SurvivalMarginalSlopeTermSpec,
-        policy_normalizations: &[LatentZNormalization],
         marginal_design: &TermCollectionDesign,
         chosen: Option<LatentLawChoice>,
     ) -> Result<Self, FitFailure> {
@@ -66,7 +65,6 @@ impl FitLatentLaw {
                     &spec.weights,
                     "survival marginal-slope",
                 )
-                .map(|units| (units.mean, units.sd))
             })
             .collect::<Result<Vec<(f64, f64)>, String>>()
             .map_err(FitFailure::input)?;
@@ -78,7 +76,7 @@ impl FitLatentLaw {
         if let Some(arms) = calibration.moving_law.as_mut() {
             arms.set_standard_units(&score_units);
         }
-        let mut fit_units = vec![(0.0, 1.0); score_count];
+        let mut score_maps = vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; score_count];
         if score_count == 1 || anchors_on_joint_law {
             for col in 0..score_count {
                 let measure = std::mem::replace(
@@ -94,28 +92,21 @@ impl FitLatentLaw {
                 calibration.per_score_measure[col] = measure;
                 let uncalibrated =
                     matches!(calibration.per_score[col], LatentMeasureCalibration::None);
-                fit_units[col] = if anchors_on_joint_law && uncalibrated {
+                let (mean, sd) = if anchors_on_joint_law && uncalibrated {
                     score_units[col]
                 } else {
                     law_units
                 };
+                score_maps[col] = SavedLatentZNormalization { mean, sd };
             }
         }
-        for (col, &(mean, sd)) in fit_units.iter().enumerate() {
+        for (col, &SavedLatentZNormalization { mean, sd }) in score_maps.iter().enumerate() {
             if (mean, sd) != (0.0, 1.0) {
                 spec.z
                     .column_mut(col)
                     .mapv_inplace(|score| (score - mean) / sd);
             }
         }
-        let score_maps: Vec<LatentZNormalization> = policy_normalizations
-            .iter()
-            .zip(&fit_units)
-            .map(|(policy, &(mean, sd))| LatentZNormalization {
-                mean: policy.mean + policy.sd * mean,
-                sd: policy.sd * sd,
-            })
-            .collect();
         // `Σ` in the family's identity is `Var(z | a)`: a score test per pair, on the
         // span the gate conditioned on, decides whether it moves with the row (gam#2766).
         let covariance = resolve_score_covariance_field(
@@ -127,7 +118,6 @@ impl FitLatentLaw {
         let mut resolved = Self {
             calibration,
             score_units,
-            fit_units,
             score_maps,
             covariance,
             joint: None,
@@ -407,6 +397,8 @@ pub(super) struct SurvivalFitProblem {
     pub(super) declared_latent_law: Option<EmpiricalZGrid>,
     pub(super) extra: ExtraBlocks,
     pub(super) setup: ExactJointHyperSetup,
+    /// See [`events_of_an_open_rise`].
+    pub(super) events_of_an_open_rise: Option<f64>,
     /// Smoothing parameters of the `[time, marginal, slope]` blocks.
     pub(super) core_rho_dim: usize,
     baseline_axis_count: usize,
@@ -443,14 +435,15 @@ impl SurvivalFitProblem {
             }
             .into());
         }
-        let (z, policy_normalizations) = standardize_latent_z_matrix_with_policy(
-            &spec.z,
-            &spec.weights,
-            "survival-marginal-slope",
-            &spec.latent_z_policy,
-        )
-        .map_err(FitFailure::input)?;
-        spec.z = z;
+        // A score without spread, or on fewer than two effective rows, has no law.
+        for score in spec.z.columns() {
+            crate::bms::weighted_location_scale(
+                &score.to_owned(),
+                &spec.weights,
+                "survival-marginal-slope",
+            )
+            .map_err(FitFailure::input)?;
+        }
         let n = spec.age_entry.len();
         let entry_at_origin = Arc::new(
             spec.age_entry
@@ -567,7 +560,6 @@ impl SurvivalFitProblem {
         let latent = FitLatentLaw::resolve(
             data,
             &mut spec,
-            &policy_normalizations,
             &marginal_design,
             chosen_law,
         )?;
@@ -668,6 +660,7 @@ impl SurvivalFitProblem {
             family_upper.push(upper);
         }
         let surfaces = [&marginal_spec, &slope_spec];
+        let events_of_an_open_rise = events_of_an_open_rise(&spec, &entry_at_origin);
         let setup = crate::location_scale_engine::build_location_scale_exact_joint_setup(
             data,
             if kappa_options.enabled { &surfaces[..] } else { &[] },
@@ -679,7 +672,8 @@ impl SurvivalFitProblem {
             Array1::from_vec(family0),
             Array1::from_vec(family_lower),
             Array1::from_vec(family_upper),
-        );
+        )
+        .with_strengths_searched(events_of_an_open_rise.is_some());
         let time_wiggle_ncols = spec
             .timewiggle_block
             .as_ref()
@@ -719,6 +713,7 @@ impl SurvivalFitProblem {
             declared_latent_law,
             extra,
             setup,
+            events_of_an_open_rise,
             baseline_axis_count,
             initial_sigma,
             time_wiggle_ncols,

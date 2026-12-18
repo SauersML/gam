@@ -282,9 +282,25 @@ mod tests {
             let x = f64::from(i) * 0.01;
             for (q, (value, mills)) in [x, -x].into_iter().zip(neg_log_cdf_and_mills(x)) {
                 let (log_cdf, ratio) = signed_probit_logcdf_and_mills_ratio(q);
-                assert!((value + log_cdf).abs() <= allowed * log_cdf.abs(), "ln Φ({q}): {value:e}, {log_cdf:e}");
+                // For `q > 0` the scalar function gives `erfc` the rounded `q/√2`, which
+                // moves the upper tail by up to `q² ε`; the exact tails below have no such
+                // error.
+                let allowed_value = allowed + q.max(0.0).powi(2) * f64::EPSILON;
+                assert!((value + log_cdf).abs() <= allowed_value * log_cdf.abs(), "ln Φ({q}): {value:e}, {log_cdf:e}");
                 assert!((mills - ratio).abs() <= allowed * ratio, "φ/Φ({q}): {mills:e}, {ratio:e}");
             }
+        }
+        // `1 − Φ(x)`, correctly rounded from 60 digits.
+        for (x, tail) in [
+            (5.0, 2.866515718791933e-7_f64),
+            (9.0, 1.1285884059538405e-19),
+            (20.0, 2.7536241186062337e-89),
+            (30.0, 4.906713927148187e-198),
+            (37.0, 5.725571222524577e-300),
+        ] {
+            let exact = -(-tail).ln_1p();
+            let [(value, _), _] = neg_log_cdf_and_mills(x);
+            assert!((value - exact).abs() <= allowed * exact, "ln Φ({x}): {value:e}, {exact:e}");
         }
     }
 

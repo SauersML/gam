@@ -488,8 +488,9 @@ impl Average {
     /// squared deviation from `m` is `(e − m)² + o²`. What the directions do `alone`
     /// ([`along_axes`]) has an even part `a` of mean zero and an odd part `b`, and the
     /// mean of `a² + b²` is the sum of its squared coefficients. So `a`, and `a² + b²`
-    /// less that sum, tell how far these very draws are off, and are taken from them as
-    /// far as the draws follow them.
+    /// less that sum, tell how far these very draws are off. The first is taken off
+    /// whole, which keeps every sum: survival and incidences add up to one in each draw
+    /// and have to on average. The second is taken off as far as the draws follow it.
     fn of(pairs: &[TablePair], alone: &[[Array2<f64>; 3]], fitted: &Array2<f64>) -> Self {
         let zero = || Array2::<f64>::zeros(fitted.dim());
         if pairs.is_empty() {
@@ -523,8 +524,8 @@ impl Average {
             })
             .unzip();
         let known = alone.iter().flatten().fold(zero(), |sum, term| sum + term * term);
-        let draws: Vec<_> = pairs.iter().map(|pair| pair.even.clone()).collect();
-        let [mean, standard_error] = average(&draws, &evens);
+        let draws: Vec<_> = pairs.iter().zip(&evens).map(|(pair, even)| &pair.even - even).collect();
+        let [mean, standard_error] = average(&draws, &vec![zero(); pairs.len()]);
         let squares: Vec<_> = pairs
             .iter()
             .map(|pair| (&pair.even - &mean).mapv(|x| x * x) + &pair.odd * &pair.odd)

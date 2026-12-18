@@ -15,13 +15,13 @@ use super::{
 };
 use crate::custom_family::{
     BlockwiseFitOptions, CustomFamilyHyperLayout, CustomFamilyWarmStart,
-    custom_family_outer_derivatives, evaluate_custom_family_joint_hyper,
+    custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper,
 };
 use crate::fit_orchestration::FitConfig;
 use crate::multinomial_reml::MultinomialFamily;
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
-use gam_problem::{Derivative, EvalMode, JointPenaltyBundle};
+use gam_problem::{EvalMode, JointPenaltyBundle};
 use ndarray::{Array1, Array2};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
@@ -147,14 +147,14 @@ fn tensor_parts() -> PenalizedMultinomialFormulaParts {
 #[test]
 fn formula_fits_declare_their_exact_outer_hessian_at_27_coordinates() {
     for parts in [smooth_by_factor_parts(), tensor_parts()] {
-        assert_eq!(parts.family.joint_smoothing_dimension(), OUTER_COORDINATES);
+        let penalties = parts.family.class_penalty_specs().expect("penalties");
+        assert_eq!(penalties.len(), OUTER_COORDINATES);
         for armed in [false, true] {
             let family = parts.family.clone().with_joint_jeffreys_term(armed);
             assert_eq!(
-                custom_family_outer_derivatives(&family, &parts.blocks, &parts.options),
-                (Derivative::Analytic, Derivative::Analytic),
-                "Jeffreys armed={armed}: the fit must declare an analytic gradient and an exact \
-                 outer Hessian"
+                custom_family_outer_hessian_absence(&family, &parts.options),
+                None,
+                "Jeffreys armed={armed}: the fit has an exact outer Hessian"
             );
         }
     }
@@ -194,7 +194,7 @@ fn check_outer_derivatives(parts: PenalizedMultinomialFormulaParts, armed: bool)
         .expect("rho-only layout");
     let joint_specs = Arc::new(
         family
-            .equivariant_class_penalty_specs()
+            .class_penalty_specs()
             .expect("class-function penalties"),
     );
     let total_p = specs.iter().map(|spec| spec.design.ncols()).sum();

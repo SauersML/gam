@@ -87,7 +87,6 @@ pub struct BernoulliMarginalSlopeFitRequest<'a> {
     pub spec: BernoulliMarginalSlopeTermSpec,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
-    pub policy: gam_runtime::resource::ResourcePolicy,
 }
 
 pub struct SurvivalMarginalSlopeFitRequest<'a> {
@@ -211,6 +210,12 @@ impl StandardFitResult {
         spatial_term_supports_hyper_optimization(&self.resolvedspec, term)
             .then(|| get_spatial_length_scale(&self.resolvedspec, term))
             .flatten()
+    }
+
+    /// [`Self::learned_length`] of every smooth, for [`FitConfig::start_lengths`].
+    pub(super) fn learned_lengths(&self) -> Vec<Option<f64>> {
+        let terms = 0..self.resolvedspec.smooth_terms.len();
+        terms.map(|term| self.learned_length(term)).collect()
     }
 }
 
@@ -407,7 +412,7 @@ pub struct FitConfig {
     pub family: Option<String>,
     /// Fixed size/overdispersion parameter for `family="negative-binomial"`.
     pub negative_binomial_theta: Option<f64>,
-    /// Link: "identity", "logit", "probit", "cloglog", "sas", "beta-logistic", or None.
+    /// Link: "identity", "logit", "probit", "cloglog", "beta-logistic", or None.
     pub link: Option<String>,
     /// Optional additive offset column for the primary linear predictor.
     pub offset_column: Option<String>,

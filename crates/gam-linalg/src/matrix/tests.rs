@@ -1,6 +1,6 @@
 //! Every design is held to one law: its products are those of the matrix it stands for.
 
-use super::gram::weighted_crossprod_dense;
+use crate::faer_ndarray::fast_xt_diag_y;
 use super::materialize::allow_dense;
 use super::operator::{certified_quadratic_form_diag, sequential_matmul_into};
 use super::*;
@@ -249,13 +249,9 @@ fn one_row_adds_what_the_row_of_its_matrix_adds() {
         let x = x.row(row);
         let first = start.row(0).to_owned();
         near(array![[left.dot_row(row, &first)]], array![[x.dot(&first)]]);
-        let added = |add: &dyn Fn(&mut ndarray::ArrayViewMut1<'_, f64>) -> Result<(), String>| {
-            let mut sum = first.clone();
-            add(&mut sum.view_mut()).expect("a row of five");
-            column(sum)
-        };
-        near(added(&|out| left.axpy_row_into(row, alpha, out)), column(&first + &(&x * alpha)));
-        near(added(&|out| left.squared_axpy_row_into(row, alpha, out)), column(&first + &(&x * &x * alpha)));
+        let mut sum = first.clone();
+        left.axpy_row_into(row, alpha, &mut sum.view_mut()).expect("a row of five");
+        near(column(sum), column(&first + &(&x * alpha)));
         let mut square = start.clone();
         left.syr_row_into_view(row, alpha, square.view_mut()).expect("five by five");
         let outer = |y: ndarray::ArrayView1<'_, f64>| {
@@ -264,10 +260,6 @@ fn one_row_adds_what_the_row_of_its_matrix_adds() {
         near(square, outer(x));
         for (right, y) in &designs {
             let y = y.row(row);
-            near(
-                added(&|out| left.crossdiag_axpy_row_into(row, right, alpha, out)),
-                column(&first + &(&x * &y * alpha)),
-            );
             let mut product = start.clone();
             left.row_outer_into_view(row, right, alpha, product.view_mut()).expect("five by five");
             near(product, outer(y));
@@ -313,7 +305,7 @@ fn sums_over_rows_do_not_depend_on_the_number_of_threads() {
     let products: [(&str, Product<'_>, Array2<f64>); 6] = [
         (
             "dense AᵀWB",
-            Box::new(|| weighted_crossprod_dense(&left, &few, &right).expect("product")),
+            Box::new(|| fast_xt_diag_y(&left, &few, &right)),
             left.t().dot(&weighted(&right, &few)),
         ),
         (
@@ -351,6 +343,27 @@ fn sums_over_rows_do_not_depend_on_the_number_of_threads() {
             assert!(words(&alone) == words(&on(threads, product)), "{name} on {threads} threads");
         }
     }
+}
+
+/// A sparse design and one that is computed row by row, over more rows than one chunk holds.
+#[test]
+fn two_designs_are_crossed_a_chunk_of_rows_at_a_time() {
+    let n = 200_000;
+    let (a, b, turn) = (matrix(n, 5, 1.0), matrix(n, 4, 2.0), matrix(4, 3, 3.0));
+    let weights = Array1::from_shape_fn(n, |i| noise(i, 0, 4.0));
+    let left = DesignMatrix::Sparse(sparse(&a));
+    let computed = ReparamOperator::new(DesignMatrix::Dense(dense(&b)), Arc::new(turn.clone()));
+    let right = DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(computed)));
+    let crossed = left.weighted_cross(&weights, &right).expect("cross product");
+    let mirrored = right.weighted_cross(&weights, &left).expect("cross product");
+    let want = a.t().dot(&(b.dot(&turn) * &weights.view().insert_axis(Axis(1))));
+    assert_eq!(crossed.dim(), want.dim());
+    for (at, &want) in want.indexed_iter() {
+        assert!((crossed[at] - want).abs() <= 1e-9 * (1.0 + want.abs()), "{at:?}");
+        assert!((mirrored[(at.1, at.0)] - want).abs() <= 1e-9 * (1.0 + want.abs()), "{at:?} mirrored");
+    }
+    let shorter = left.weighted_cross(&weights, &DesignMatrix::from(turn));
+    assert!(shorter.unwrap_err().contains("200000 rows on the left and 4 on the right"));
 }
 
 /// A timestamp-like column, whose mean is about a million times its spread, has
@@ -425,7 +438,7 @@ impl LinearOperator for Counting {
     }
 
     fn diag_xtw_x(&self, weights: &Array1<f64>) -> Result<Array2<f64>, String> {
-        weighted_crossprod_dense(&self.values, weights, &self.values)
+        Ok(fast_xt_diag_y(&self.values, weights, &self.values))
     }
 }
 

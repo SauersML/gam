@@ -839,7 +839,6 @@ impl MovingLawCandidates {
         conditioning: ArrayView2<'_, f64>,
         local_context: &estimated_latent_law::LocalLawContext<'_>,
         grid_size: usize,
-        policy: &LatentZPolicy,
         evidence: ConditionalLawEvidence,
         context: &str,
     ) -> Result<Self, MovingLawError> {
@@ -852,7 +851,7 @@ impl MovingLawCandidates {
             .map(|cal| (0..n).map(|row| location_at(cal, conditioning, row)).collect())
             .unwrap_or_default();
         let gaussian_screen =
-            latent_z_normal_adequacy(z, weights, policy).map_err(law("score adequacy screen"))?;
+            latent_z_normal_adequacy(z, weights).map_err(law("score adequacy screen"))?;
         let (residual, location_scale_screen) = match &calibration {
             Some(cal) => {
                 let zeta = FittedLatentScoreMap::conditional_only(cal)
@@ -864,7 +863,7 @@ impl MovingLawCandidates {
                             .map_err(law("location-scale residual law"))?,
                     ),
                     Some(
-                        latent_z_normal_adequacy(&zeta, weights, policy)
+                        latent_z_normal_adequacy(&zeta, weights)
                             .map_err(law("location-scale residual adequacy screen"))?,
                     ),
                 )
@@ -1364,7 +1363,7 @@ pub(super) mod tests {
             let x = quantile(k);
             if gaussian { x } else { (x * x - 1.0) / 2.0_f64.sqrt() }
         }));
-        latent_z_normal_adequacy(&z, &Array1::ones(n), &LatentZPolicy::default())
+        latent_z_normal_adequacy(&z, &Array1::ones(n))
             .expect("the screen measures a finite sample")
     }
 
@@ -1689,7 +1688,6 @@ pub(super) mod tests {
                 feature_cols: vec![0],
             },
             DEFAULT_EMPIRICAL_LATENT_GRID_SIZE,
-            &LatentZPolicy::default(),
             evidence,
             "survival anchor-time pin",
         )

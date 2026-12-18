@@ -89,6 +89,9 @@ impl PredictOptions<'_> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prediction {
     pub columns: Vec<(String, Vec<f64>)>,
+    /// `E[1 − μ]` of the rows of a posterior band, which `1 − μ̂` loses where a probability rounds to
+    /// one. Empty without a band.
+    pub mean_complement: Vec<f64>,
     /// `None` for a point that consults no covariance.
     pub point_covariance: Option<InferenceCovarianceMode>,
     pub uncertainty_covariance: Option<InferenceCovarianceMode>,
@@ -138,6 +141,7 @@ impl Prediction {
         for ((_, values), (_, more)) in self.columns.iter_mut().zip(next.columns) {
             values.extend(more);
         }
+        self.mean_complement.extend(next.mean_complement);
         Ok(())
     }
 }
@@ -504,7 +508,9 @@ impl RowPass<'_> {
                 ("probit_score_derivative".to_string(), derivative.probit),
             ]);
         }
+        let mut mean_complement = Vec::new();
         if let Some(band) = prediction.credible {
+            mean_complement = band.complement.to_vec();
             columns.extend([
                 (
                     named("linear_predictor_standard_error", "eta_std_error"),
@@ -529,6 +535,7 @@ impl RowPass<'_> {
                 .into_iter()
                 .map(|(name, values)| (name, values.to_vec()))
                 .collect(),
+            mean_complement,
             point_covariance: prediction.point_covariance,
             uncertainty_covariance,
             point_note: prediction

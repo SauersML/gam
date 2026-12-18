@@ -56,9 +56,3 @@ pub(crate) const MONOTONICITY_GUARD_SLACK_REL: f64 = 1e-12;
 /// Location-scale guard policy: a degenerate `guard == 0` (a bare
 /// non-negativity request on `q'(t)`) is admissible here.
 pub(crate) const LOCATION_SCALE_GUARD_POLICY: GuardPolicy = GuardPolicy::NonNegative;
-
-pub(crate) const DENSE_WEIGHTED_CROSSPROD_PARALLEL_FLOP_THRESHOLD: u64 = 200_000;
-
-pub(crate) const DENSE_ROW_SCALE_PARALLEL_ELEM_THRESHOLD: usize = 100_000;
-
-pub(crate) const DENSE_ROW_CHUNKS_PER_THREAD: usize = 4;

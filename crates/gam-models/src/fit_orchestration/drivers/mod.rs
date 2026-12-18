@@ -16,9 +16,8 @@ use gam_terms::basis::{
 };
 
 use gam_custom_family::{
-    BlockEffectiveJacobian, BlockGeometryDirectionalDerivative, BlockWorkingSet,
-    BlockwiseFitOptions, CustomFamily, FamilyEvaluation, FamilyLinearizationState,
-    JeffreysArming, ParameterBlockSpec, ParameterBlockState,
+    BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation,
+    FamilyLinearizationState, JeffreysArming, ParameterBlockSpec, ParameterBlockState,
     fit_custom_family_arming_on_evidence,
 };
 
@@ -168,7 +167,7 @@ include!("design_assembly_constraint_tests.rs");
 // left with the engine they tested, #2670). Same story:
 // commented out of `gam_terms::smooth::tests` by #1601 "for relocation" and
 // parked in the `tests/src_modules/` tree that compiled into no binary. Re-homed
-// here where its `build_term_collection_design` / freeze / SAS-link-state /
+// here where its `build_term_collection_design` / freeze / link-state /
 // joint-hyper FD deps resolve post-#1521 carve. Self-contained `#[cfg(test)] mod`.
 include!("adaptive_bounded_duchon_tests.rs");
 

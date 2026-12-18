@@ -18,6 +18,7 @@
 //! the mean cancels, so these are the derivatives in `ψ_a` as the optimizer has it (#1376).
 
 use super::*;
+pub use gam_problem::PsiDerivative;
 
 /// Rows that one task takes in a product.
 const PRODUCT_ROWS: usize = 1000;
@@ -26,14 +27,6 @@ const PRODUCT_ROWS: usize = 1000;
 const PARALLEL_PRODUCT_MIN_ROWS: usize = 10_000;
 
 include!("duchon_logarithmic_psi.rs");
-
-/// A derivative of the design in the logarithms of its scales.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PsiDerivative {
-    First(usize),
-    /// In two scales, or twice in one.
-    Second(usize, usize),
-}
 
 /// `q s + g φ`, or `q + g φ` where the kernel has no `q s`.
 pub(crate) fn first_kernel_value(phi: f64, q: f64, s: f64, g: f64) -> f64 {
@@ -417,102 +410,43 @@ impl ImplicitDesignPsiDerivative {
         known().insert(derivative, Arc::clone(&coordinates));
         Ok(coordinates)
     }
+}
 
-    pub fn transpose_mul(
+impl gam_problem::CustomFamilyPsiDerivativeOperator for ImplicitDesignPsiDerivative {
+    fn n_data(&self) -> usize {
+        self.rows
+    }
+
+    fn p_out(&self) -> usize {
+        ImplicitDesignPsiDerivative::p_out(self)
+    }
+
+    fn forward(
         &self,
-        axis: usize,
-        v: &ArrayView1<f64>,
+        derivative: PsiDerivative,
+        u: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError> {
-        self.transpose(PsiDerivative::First(axis), v)
+        ImplicitDesignPsiDerivative::forward(self, derivative, u)
     }
 
-    pub fn transpose_mul_second_diag(
+    fn transpose(
         &self,
-        axis: usize,
-        v: &ArrayView1<f64>,
+        derivative: PsiDerivative,
+        v: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError> {
-        self.transpose(PsiDerivative::Second(axis, axis), v)
+        ImplicitDesignPsiDerivative::transpose(self, derivative, v)
     }
 
-    pub fn transpose_mul_second_cross(
+    fn row_chunk(
         &self,
-        axis_d: usize,
-        axis_e: usize,
-        v: &ArrayView1<f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        self.transpose(PsiDerivative::Second(axis_d, axis_e), v)
-    }
-
-    pub fn forward_mul(&self, axis: usize, u: &ArrayView1<f64>) -> Result<Array1<f64>, BasisError> {
-        self.forward(PsiDerivative::First(axis), u)
-    }
-
-    pub fn forward_mul_second_diag(
-        &self,
-        axis: usize,
-        u: &ArrayView1<f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        self.forward(PsiDerivative::Second(axis, axis), u)
-    }
-
-    pub fn forward_mul_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        u: &ArrayView1<f64>,
-    ) -> Result<Array1<f64>, BasisError> {
-        self.forward(PsiDerivative::Second(axis_d, axis_e), u)
-    }
-
-    pub fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, BasisError> {
-        self.matrix(PsiDerivative::First(axis))
-    }
-
-    pub fn materialize_second_diag(&self, axis: usize) -> Result<Array2<f64>, BasisError> {
-        self.matrix(PsiDerivative::Second(axis, axis))
-    }
-
-    pub fn materialize_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-    ) -> Result<Array2<f64>, BasisError> {
-        self.matrix(PsiDerivative::Second(axis_d, axis_e))
-    }
-
-    pub fn row_chunk_first(
-        &self,
-        axis: usize,
+        derivative: PsiDerivative,
         rows: std::ops::Range<usize>,
     ) -> Result<Array2<f64>, BasisError> {
-        self.row_chunk(PsiDerivative::First(axis), rows)
+        ImplicitDesignPsiDerivative::row_chunk(self, derivative, rows)
     }
 
-    pub fn row_chunk_second_diag(
-        &self,
-        axis: usize,
-        rows: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, BasisError> {
-        self.row_chunk(PsiDerivative::Second(axis, axis), rows)
-    }
-
-    pub fn row_chunk_second_cross(
-        &self,
-        axis_d: usize,
-        axis_e: usize,
-        rows: std::ops::Range<usize>,
-    ) -> Result<Array2<f64>, BasisError> {
-        self.row_chunk(PsiDerivative::Second(axis_d, axis_e), rows)
-    }
-
-    pub fn row_vector_first_into(
-        &self,
-        axis: usize,
-        row: usize,
-        mut out: ArrayViewMut1<'_, f64>,
-    ) -> Result<(), BasisError> {
-        out.assign(&self.row_chunk_first(axis, row..row + 1)?.row(0));
-        Ok(())
+    fn matrix(&self, derivative: PsiDerivative) -> Result<Array2<f64>, BasisError> {
+        ImplicitDesignPsiDerivative::matrix(self, derivative)
     }
 }
 

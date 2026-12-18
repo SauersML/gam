@@ -309,11 +309,6 @@ impl GpuRuntime {
             }
         })
     }
-
-    #[must_use]
-    pub fn selected_device(&self) -> &GpuDeviceInfo {
-        &self.device
-    }
 }
 
 /// Classify a CUDA driver-*initialization* failure that is a fact about the

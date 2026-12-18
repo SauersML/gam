@@ -7,8 +7,9 @@
 //! a healthy solver but tight enough to catch a slow-loop regression like the
 //! CTN exact-fn rejection cycle that once cost ≥14h of CI.
 
-use gam::ResourcePolicy;
-use gam::families::bms::{BernoulliMarginalSlopeTermSpec, DeviationBlockConfig};
+use gam::families::bms::{
+    BernoulliMarginalSlopeTermSpec, DeviationBlockConfig, LatentMeasureSpec,
+};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::survival::lognormal_kernel::FrailtySpec;
 use gam::terms::basis::{
@@ -106,7 +107,7 @@ fn build_problem(n: usize, flex: bool) -> (Array2<f64>, BernoulliMarginalSlopeTe
     let spec = BernoulliMarginalSlopeTermSpec {
         y,
         weights,
-        z,
+        z: gam_test_support::synthetic::standardized(&z),
         base_link: InverseLink::Standard(StandardLink::Probit),
         marginalspec,
         slopespec,
@@ -115,7 +116,7 @@ fn build_problem(n: usize, flex: bool) -> (Array2<f64>, BernoulliMarginalSlopeTe
         frailty: FrailtySpec::None,
         score_warp,
         link_dev,
-        latent_z_policy: gam_test_support::synthetic::exploratory_fit_weighted_latent_z_policy(),
+        latent_measure: LatentMeasureSpec::default(),
         residual: None,
         outer_start_levels: None,
         declared_latent_law: None,
@@ -134,13 +135,11 @@ fn run_one(flex: bool, label: &str, budget_s: f64) {
     let (data, spec) = build_problem(2000, flex);
     let options = BlockwiseFitOptions::default();
     let kappa_options = SpatialLengthScaleOptimizationOptions::default();
-    let policy = ResourcePolicy::default_library();
     let request = FitRequest::BernoulliMarginalSlope(BernoulliMarginalSlopeFitRequest {
         data: data.view(),
         spec,
         options,
         kappa_options,
-        policy,
     });
 
     let start = Instant::now();

@@ -147,21 +147,6 @@ impl CustomFamily for CoupledQuartic {
         Ok(Some(array![[curvature, curvature], [curvature, curvature + self.ridge]]))
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        block: usize,
-        direction: &Array1<f64>,
-    ) -> Matrix {
-        assert!(block < 2);
-        let eta = states[0].beta[0] + states[1].beta[0];
-        Ok(Some(array![[6.0 * self.quartic * eta * direction[0]]]))
-    }
-
     fn exact_newton_joint_hessian_directional_derivative(
         &self,
         states: &[ParameterBlockState],
@@ -247,26 +232,13 @@ impl CustomFamily for PenalizedQuadratic {
         Ok(Some(Array2::eye(states[0].beta.len())))
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        block: usize,
-        direction: &Array1<f64>,
-    ) -> Matrix {
-        assert_eq!(states[block].beta.len(), direction.len());
-        Ok(Some(Array2::zeros((4, 4))))
-    }
-
     fn exact_newton_joint_hessian_directional_derivative(
         &self,
         states: &[ParameterBlockState],
         direction: &Array1<f64>,
     ) -> Matrix {
-        self.exact_newton_hessian_directional_derivative(states, 0, direction)
+        assert_eq!(states[0].beta.len(), direction.len());
+        Ok(Some(Array2::zeros((direction.len(), direction.len()))))
     }
 }
 
@@ -336,22 +308,13 @@ impl CustomFamily for LowerBounded {
         Ok(Some(Array2::eye(states[0].beta.len())))
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        states: &[ParameterBlockState],
-        block: usize,
-        direction: &Array1<f64>,
-    ) -> Matrix {
-        assert_eq!(states[block].beta.len(), direction.len());
-        Ok(Some(array![[0.0]]))
-    }
-
     fn exact_newton_joint_hessian_directional_derivative(
         &self,
         states: &[ParameterBlockState],
         direction: &Array1<f64>,
     ) -> Matrix {
-        self.exact_newton_hessian_directional_derivative(states, 0, direction)
+        assert_eq!(states[0].beta.len(), direction.len());
+        Ok(Some(Array2::zeros((direction.len(), direction.len()))))
     }
 
     fn block_linear_constraints(

@@ -1,34 +1,17 @@
 use crate::estimate::EstimationError;
 use crate::quadrature::{latent_cloglog_d6, latent_cloglog_jet5};
 use gam_math::{
-    jet_tower::Tower2,
+    jet_scalar::{JetField, JetScalar, Order2},
     probability::{normal_cdf, normal_pdf},
     special::{digamma, trigamma},
 };
 use gam_math::special::stable_polynomial_times_exp_neg as stable_nonnegative_poly_times_exp_neg;
 use gam_problem::{
     InverseLink, LatentCLogLogState, LikelihoodSpec, LinkComponent, MixtureLinkSpec,
-    MixtureLinkState, ResponseFamily, SasLinkSpec, SasLinkState, StandardLink,
+    MixtureLinkState, ResponseFamily, StandardLink,
 };
 use ndarray::{Array1, Array2};
 use std::sync::OnceLock;
-
-/// The half-width of the sinh-arcsinh latent's own domain: the largest `|u|`
-/// at which this link's published arithmetic exists (#2902).
-///
-/// `z = sinh(u)` and `dz/du = cosh(u)` are each bounded below by `e^{|u|}/2 − 1`,
-/// and the jet this link publishes runs to `μ⁽⁶⁾`, whose leading factors are
-/// their sixth powers (`cosh⁶` from the chain and `sinh⁶` from the probit
-/// polynomial). The composition is therefore evaluable exactly while
-/// `e^{6|u|} ≤ f64::MAX`, and not at all beyond it — this is a property of the
-/// parameterization and binary64, not a box chosen for a search. Past it
-/// `smooth_bound_jet`'s compact support makes the saturated branch exact, with
-/// every derivative identically zero, so the `0·∞` an overflowing `sinh` would
-/// inject is annihilated rather than clamped away.
-#[inline]
-pub fn sas_latent_domain_bound() -> f64 {
-    f64::MAX.ln() / 6.0
-}
 
 /// Inclusive eta domain for the solver's standard log inverse-link derivative
 /// seams. Within this conservative IEEE-754-safe interval, `exp(eta)` is finite,
@@ -38,36 +21,6 @@ pub fn sas_latent_domain_bound() -> f64 {
 pub(crate) const LOG_LINK_SOLVER_ETA_MIN: f64 = -700.0;
 /// Inclusive upper endpoint of the standard log-link solver domain.
 pub(crate) const LOG_LINK_SOLVER_ETA_MAX: f64 = 700.0;
-/// Bound B used by the bounded sinh-arcsinh log-delta parameterisation:
-/// `delta = exp(g(raw_log_delta))` with `g = smooth_bound_jet(·, B)`. Exposed
-/// so the outer optimizer can search raw log δ over the support of this map
-/// (`smooth_bound_support`).
-///
-/// `log δ` is a log-scale shape coordinate with no penalty spectrum, so its
-/// domain is the one `gam_problem::precision_box` gives every such coordinate:
-/// `ln(1/√ε)` e-folds either side of unit scale, the point past which a
-/// criterion gradient read through a scale ratio holds no digits (#2812). The
-/// standardized beta-logistic link's `[ε, log δ]` pair already takes exactly
-/// this domain. It is a bound on the chart's resolution, not a box chosen for
-/// the search: `δ = exp(g)` is representable far past it, and unresolvable far
-/// inside it.
-#[inline]
-pub fn sas_log_delta_domain_bound() -> f64 {
-    -gam_problem::log_gradient_resolution()
-}
-
-/// The raw interval on which `smooth_bound_jet(·, bound)` still depends on its
-/// argument (#2902 row 8). At `|x| = a + 2·(B − a)`, `a = SPLICE_INTERIOR_FRAC·B`,
-/// the map reaches `±B` with every derivative exactly zero and stays there, so a
-/// point outside the interval moves nothing a point on its edge does not. The
-/// edge is formed with the same operations `smooth_bound_jet` compares against,
-/// so the saturated branch holds exactly at it.
-pub(crate) fn smooth_bound_support(bound: f64) -> (f64, f64) {
-    let interior = SPLICE_INTERIOR_FRAC * bound;
-    let edge = interior + 2.0 * (bound - interior);
-    (-edge, edge)
-}
-
 #[inline]
 fn latent_cloglog_quadctx() -> &'static crate::quadrature::QuadratureContext {
     static QUADCTX: OnceLock<crate::quadrature::QuadratureContext> = OnceLock::new();
@@ -190,58 +143,6 @@ fn finite_inverse_link_eta(link: &'static str, eta: f64) -> Result<f64, Estimati
         });
     }
     Ok(eta)
-}
-
-#[derive(Clone, Copy)]
-struct AsinhJet6 {
-    value: f64,
-    d1: f64,
-    d2: f64,
-    d3: f64,
-    d4: f64,
-    d5: f64,
-    d6: f64,
-}
-
-/// Exact eta derivatives of `asinh(eta)`, factored through `hypot` so powers
-/// of a large finite eta never form `inf * 0` in the derivative tails.
-#[inline]
-fn asinh_jet6(eta: f64) -> AsinhJet6 {
-    let q = eta.hypot(1.0);
-    let inv_q = q.recip();
-    let inv_q2 = inv_q * inv_q;
-    let inv_q3 = inv_q2 * inv_q;
-    let inv_q4 = inv_q2 * inv_q2;
-    let inv_q5 = inv_q4 * inv_q;
-    let inv_q6 = inv_q3 * inv_q3;
-    let t = eta / q;
-    let t2 = t * t;
-    let t4 = t2 * t2;
-    // `f64::asinh` computes `ln(x + sqrt(x*x + 1))`, whose `x*x` overflows to
-    // `inf` near `±f64::MAX` even though `asinh(±f64::MAX) ≈ ±710.48` is finite
-    // and well inside range. An `inf` value here would poison the far-tail SAS
-    // jet with `0·∞` once the bounded map saturates (`g^(k)=0 · inf`), so fall
-    // back to the overflow-free asymptotic `sign(x)·(ln|x| + ln 2)` — exact to
-    // full f64 precision wherever `x*x` overflows — when the library result is
-    // non-finite. In the finite region this is bit-identical to `asinh`.
-    let value = {
-        let v = eta.asinh();
-        if v.is_finite() {
-            v
-        } else {
-            eta.signum() * (eta.abs().ln() + std::f64::consts::LN_2)
-        }
-    };
-    AsinhJet6 {
-        value,
-        d1: inv_q,
-        d2: -t * inv_q2,
-        d3: (2.0 * t2 - inv_q2) * inv_q3,
-        d4: t * (9.0 * inv_q2 - 6.0 * t2) * inv_q4,
-        d5: (9.0 * inv_q4 - 72.0 * t2 * inv_q2 + 24.0 * t4) * inv_q5,
-        // -15 eta (8 eta^4 - 40 eta^2 + 15) / (1 + eta^2)^(11/2).
-        d6: -15.0 * t * (8.0 * t4 - 40.0 * t2 * inv_q2 + 15.0 * inv_q4) * inv_q6,
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -815,9 +716,6 @@ pub fn bernoulli_log_jet6_for_inverse_link(
         (InverseLink::Standard(StandardLink::LogLog), BernoulliSide::Failure) => {
             reflect_log_jet6(cloglog_log_mean_jet6(-eta))
         }
-        (InverseLink::Sas(state), _) => {
-            sas_log_jet6(eta, state.epsilon, state.log_delta, side)?
-        }
         (InverseLink::BetaLogistic(state), _) => {
             beta_logistic_log_jet6(eta, state.log_delta, state.epsilon, side)
         }
@@ -847,9 +745,9 @@ pub(crate) fn bernoulli_log_jet6_from_inverse_link_jet(
 /// `log μ′(η)` and its first five derivatives: a law's log-density, for the likelihood
 /// of an observed time or value.
 ///
-/// The probability links have closed forms, which stay representable where `μ′` underflows;
-/// every other link takes the Taylor logarithm of `μ′(η+t)/μ′(η) = Σ μ^(m+1)/(m!·μ′)·t^m`.
-/// Where the density is zero the jet isn't finite.
+/// The probability links have forms of their own, which stay representable where `μ′` underflows;
+/// every other link takes the logarithm of its derivatives. Where the density is zero the jet
+/// isn't finite.
 pub fn log_density_jet_for_inverse_link(
     link: &InverseLink,
     eta: f64,
@@ -859,10 +757,7 @@ pub fn log_density_jet_for_inverse_link(
         _ => None,
     };
     Ok(match standard {
-        Some(LinkComponent::Probit) => {
-            let log_normalizer = 0.5 * (2.0 * std::f64::consts::PI).ln();
-            [-0.5 * eta * eta - log_normalizer, -eta, -1.0, 0.0, 0.0, 0.0]
-        }
+        Some(LinkComponent::Probit) => normal_log_density_jet(eta),
         Some(LinkComponent::Logit) => {
             // μ′ = μ(1−μ), so (log μ′)′ = (1−μ) − μ.
             let [d1, d2, d3, d4] = component_derivatives(LinkComponent::Logit, eta);
@@ -893,16 +788,25 @@ pub fn log_density_jet_for_inverse_link(
             }
             jet
         }
-        None => {
-            let [density, higher @ ..]: [f64; 6] = inverse_link_derivatives(link, eta)?;
-            let mut series = [0.0; 6];
-            for (m, derivative) in higher.into_iter().enumerate() {
-                series[m] = derivative / (SERIES_FACTORIALS6[m] * density);
-            }
-            let [d1, d2, d3, d4, d5, _] = log_of_normalized_series6(series);
-            [density.ln(), d1, d2, d3, d4, d5]
-        }
+        None => log_slope_jet(inverse_link_derivatives(link, eta)?),
     })
+}
+
+/// `log φ(z)` and its first five derivatives.
+fn normal_log_density_jet(z: f64) -> [f64; 6] {
+    let log_normalizer = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    [-0.5 * z * z - log_normalizer, -z, -1.0, 0.0, 0.0, 0.0]
+}
+
+/// `log h′` and its first five derivatives from `h′, …, h⁽⁶⁾`: the Taylor logarithm of
+/// `h′(x+t)/h′(x) = Σ h⁽ᵐ⁺¹⁾/(m!·h′)·tᵐ`.
+fn log_slope_jet([slope, higher @ ..]: [f64; 6]) -> [f64; 6] {
+    let mut series = [0.0; 6];
+    for (m, derivative) in higher.into_iter().enumerate() {
+        series[m] = derivative / (SERIES_FACTORIALS6[m] * slope);
+    }
+    let [d1, d2, d3, d4, d5, _] = log_of_normalized_series6(series);
+    [slope.ln(), d1, d2, d3, d4, d5]
 }
 
 /// `f(−η)`'s derivative jet from `f`'s jet evaluated at `−η`:
@@ -1040,13 +944,11 @@ pub struct MixtureJetWithRhoPartials {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SasJetWithParamPartials {
+pub struct BetaLogisticJetWithParamPartials {
     pub jet: InverseLinkJet,
     pub djet_depsilon: InverseLinkJet,
     pub djet_dlog_delta: InverseLinkJet,
-    /// Exact symmetric Hessian of `mu` in `(epsilon, raw_log_delta)` order.
-    /// For Beta-Logistic the second coordinate is its unbounded
-    /// `log_shape_center`, matching the shared optimizer state field.
+    /// Exact symmetric Hessian of `mu` in `(epsilon, log_delta)` order.
     pub d2mu_dparams2: Array2<f64>,
     /// Exact symmetric Hessian of `d1 = dmu/deta` in the same parameter order.
     pub d2d1_dparams2: Array2<f64>,
@@ -1055,7 +957,7 @@ pub struct SasJetWithParamPartials {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkParamPartials {
     Mixture(MixtureJetWithRhoPartials),
-    Sas(SasJetWithParamPartials),
+    BetaLogistic(BetaLogisticJetWithParamPartials),
 }
 
 /// Pointwise evaluation of an inverse link and, for a link with shape parameters, of
@@ -1064,177 +966,6 @@ pub trait InverseLinkKernel {
     fn jet(&self, eta: f64) -> Result<InverseLinkJet, EstimationError>;
 
     fn param_partials(&self, eta: f64) -> Result<Option<LinkParamPartials>, EstimationError>;
-}
-
-/// Construct SAS state from raw optimizer parameters using the same bounded
-/// transform used everywhere in fitting/evaluation.
-///
-/// A free function rather than an inherent `SasLinkState::new` because the
-/// bounded `delta` transform is solver-side math, so the constructor is hosted
-/// here next to the transform rather than on the type. `SasLinkState`'s fields
-/// are `pub`, so it builds directly.
-pub fn sas_link_state_from_raw(
-    raw_epsilon: f64,
-    raw_log_delta: f64,
-) -> Result<SasLinkState, String> {
-    if !raw_epsilon.is_finite() || !raw_log_delta.is_finite() {
-        return Err("SAS link parameters must be finite".to_string());
-    }
-    Ok(SasLinkState {
-        epsilon: raw_epsilon,
-        log_delta: raw_log_delta,
-        delta: sas_delta_from_raw_log_delta(raw_log_delta),
-    })
-}
-
-pub fn state_from_sasspec(spec: SasLinkSpec) -> Result<SasLinkState, String> {
-    sas_link_state_from_raw(spec.initial_epsilon, spec.initial_log_delta)
-}
-
-pub fn state_from_beta_logisticspec(spec: SasLinkSpec) -> Result<SasLinkState, String> {
-    if !spec.initial_epsilon.is_finite() || !spec.initial_log_delta.is_finite() {
-        return Err("Beta-Logistic link parameters must be finite".to_string());
-    }
-    // For Beta-Logistic, `log_delta` is the unconstrained log geometric-mean beta
-    // shape (the kernels' `log_shape_center`). Evaluation consumes `log_delta`,
-    // never `delta`, but keep the shared `SasLinkState::delta` field on the same
-    // bounded SAS parameterization used by `state_from_sasspec` so constructing a
-    // state from a large finite raw log-delta cannot overflow this derived field.
-    let log_shape_center = spec.initial_log_delta;
-    Ok(SasLinkState {
-        epsilon: spec.initial_epsilon,
-        log_delta: log_shape_center,
-        delta: sas_delta_from_raw_log_delta(log_shape_center),
-    })
-}
-
-/// Interior half-width fraction of the bounded latent map. The map is the EXACT
-/// identity on `|x| <= SPLICE_INTERIOR_FRAC * B`; the compact-support saturation
-/// splice then runs from there to `±B` at `(2 - SPLICE_INTERIOR_FRAC) * B`.
-const SPLICE_INTERIOR_FRAC: f64 = 0.8;
-
-/// Value and first six derivatives of the bounded latent map `g` at one point.
-#[derive(Clone, Copy, Debug)]
-struct SmoothBoundJet {
-    g: f64,
-    d1: f64,
-    d2: f64,
-    d3: f64,
-    d4: f64,
-    d5: f64,
-    d6: f64,
-}
-
-/// Interior-exact bounded latent map for the sinh-arcsinh link, replacing the
-/// everywhere-soft `B·tanh(x/B)`.
-///
-/// `tanh` distorts *every* interior point by a relative `(x/B)²/3` — at the mild
-/// SAS point `η=−1, ε=0, δ=1` that is a `~1e-4` perturbation of the latent, which
-/// (a) breaks the `SAS(ε=0, δ=1) ≡ probit` reduction identity by `~2e-4` in `μ`
-/// and (b) leaves a spurious optimizer-visible kink where the fast probit path
-/// (`|ε|<1e-12 ∧ |δ−1|<1e-12`) meets the full composition. This map removes both:
-/// it is the exact identity on the whole interior, so the reduction is exact and
-/// the surfaces agree bitwise across `ε=0`.
-///
-/// Three regions (odd in `x`; `B = bound`, `a = 0.8B`, `c = 1.2B`):
-///
-///   |x| ≤ a:      g(x) = x            (exact identity — every g^(k≥2) is 0)
-///   a < |x| < c:  C⁶ splice of x → ±B
-///   |x| ≥ c:      g(x) = ±B           (compact support — every g^(k≥1) is 0)
-///
-/// On the splice `g'(x) = 1 − S(w)`, `w = (|x|−a)/(c−a)`, with `S` the order-5
-/// smoothstep `462w⁶−1980w⁷+3465w⁸−3080w⁹+1386w¹⁰−252w¹¹` (its first five
-/// derivatives vanish at `w = 0, 1`), so `g` is C⁶ at both seams — the order the
-/// SAS jet tower needs: the Bernoulli observed information's third η-derivative,
-/// which the exact outer ρ-Hessian reads, is `μ⁽⁶⁾`.
-/// `S` is symmetric with `∫₀¹S = ½`, so matching `g(c)=B` fixes `c = 2B − a` with
-/// no free constant and keeps `g` non-expansive (`0 ≤ g′ ≤ 1`) and monotone.
-///
-/// Compact support (rather than an asymptotic `tanh` tail) makes the fully
-/// saturated regime *exact*: `g ≡ ±B` with every derivative identically zero, so
-/// a saturated row contributes exactly zero Fisher weight and, crucially, the
-/// `g^(k)=0` factors annihilate the `0·∞` that an overflowing `asinh(±f64::MAX)`
-/// would otherwise inject into the far-tail jet.
-#[inline]
-fn smooth_bound_jet(value: f64, bound: f64) -> SmoothBoundJet {
-    // Every caller passes a named positive bound constant.
-    let b = bound;
-    let a = SPLICE_INTERIOR_FRAC * b; // interior half-width
-    let l = 2.0 * (b - a); // splice width; c = a + l = (2 - frac) * b
-    let ax = value.abs();
-    if ax <= a {
-        // Interior: exact identity. The value carries the sign of `value`.
-        return SmoothBoundJet {
-            g: value,
-            d1: 1.0,
-            d2: 0.0,
-            d3: 0.0,
-            d4: 0.0,
-            d5: 0.0,
-            d6: 0.0,
-        };
-    }
-    let sign = if value < 0.0 { -1.0 } else { 1.0 };
-    if ax >= a + l {
-        // Compact-support saturation: g ≡ ±B, every derivative exactly zero.
-        return SmoothBoundJet {
-            g: sign * b,
-            d1: 0.0,
-            d2: 0.0,
-            d3: 0.0,
-            d4: 0.0,
-            d5: 0.0,
-            d6: 0.0,
-        };
-    }
-    // Splice seam. `w ∈ (0, 1)`; `S` is the order-5 smoothstep and `s1..s5`
-    // its w-derivatives (all vanish at the endpoints, giving C⁶ seams).
-    let w = (ax - a) / l;
-    let w2 = w * w;
-    let w3 = w2 * w;
-    let w4 = w3 * w;
-    let w5 = w4 * w;
-    let w6 = w5 * w;
-    let w7 = w6 * w;
-    let w8 = w7 * w;
-    let w9 = w8 * w;
-    let w10 = w9 * w;
-    let w11 = w10 * w;
-    let w12 = w11 * w;
-    let s = 462.0 * w6 - 1980.0 * w7 + 3465.0 * w8 - 3080.0 * w9 + 1386.0 * w10 - 252.0 * w11;
-    let s1 = 2772.0 * w5 - 13860.0 * w6 + 27720.0 * w7 - 27720.0 * w8 + 13860.0 * w9
-        - 2772.0 * w10;
-    let s2 = 13860.0 * w4 - 83160.0 * w5 + 194040.0 * w6 - 221760.0 * w7 + 124740.0 * w8
-        - 27720.0 * w9;
-    let s3 = 55440.0 * w3 - 415800.0 * w4 + 1164240.0 * w5 - 1552320.0 * w6 + 997920.0 * w7
-        - 249480.0 * w8;
-    let s4 = 166320.0 * w2 - 1663200.0 * w3 + 5821200.0 * w4 - 9313920.0 * w5
-        + 6985440.0 * w6
-        - 1995840.0 * w7;
-    let s5 = 332640.0 * w - 4989600.0 * w2 + 23284800.0 * w3 - 46569600.0 * w4
-        + 41912640.0 * w5
-        - 13970880.0 * w6;
-    // `I(w) = ∫₀ʷ (1 − S)` is the nonneg-branch value offset above `a`.
-    let iw = w - 66.0 * w7 + 247.5 * w8 - 385.0 * w9 + 308.0 * w10 - 126.0 * w11 + 21.0 * w12;
-    let g0 = a + l * iw;
-    // `g'(x) = 1 − S(w)`; higher x-orders differentiate `−S(w)` through the `1/l`
-    // chain, then odd symmetry sets the parities (value/d2/d4/d6 odd; d1/d3/d5 even).
-    let l2 = l * l;
-    let l4 = l2 * l2;
-    SmoothBoundJet {
-        g: sign * g0,
-        d1: 1.0 - s,
-        d2: sign * (-s1 / l),
-        d3: -s2 / l2,
-        d4: sign * (-s3 / (l2 * l)),
-        d5: -s4 / l4,
-        d6: sign * (-s5 / (l4 * l)),
-    }
-}
-
-#[inline]
-fn sas_delta_from_raw_log_delta(raw_log_delta: f64) -> f64 {
-    smooth_bound_jet(raw_log_delta, sas_log_delta_domain_bound()).g.exp()
 }
 
 pub(crate) fn validate_mixturespec(spec: &MixtureLinkSpec) -> Result<(), String> {
@@ -1349,7 +1080,6 @@ impl InverseLinkKernel for InverseLink {
                 )),
             },
             InverseLink::LatentCLogLog(state) => latent_cloglog_point_jet(state, eta),
-            InverseLink::Sas(state) => sas_inverse_link_jet(eta, state.epsilon, state.log_delta),
             InverseLink::BetaLogistic(state) => {
                 Ok(beta_logistic_inverse_link_jet(eta, state.log_delta, state.epsilon))
             }
@@ -1360,10 +1090,7 @@ impl InverseLinkKernel for InverseLink {
     fn param_partials(&self, eta: f64) -> Result<Option<LinkParamPartials>, EstimationError> {
         Ok(match self {
             InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => None,
-            InverseLink::Sas(state) => Some(LinkParamPartials::Sas(
-                sas_inverse_link_jetwith_param_partials(eta, state.epsilon, state.log_delta)?,
-            )),
-            InverseLink::BetaLogistic(state) => Some(LinkParamPartials::Sas(
+            InverseLink::BetaLogistic(state) => Some(LinkParamPartials::BetaLogistic(
                 beta_logistic_inverse_link_jetwith_param_partials(
                     eta,
                     state.log_delta,
@@ -1379,7 +1106,6 @@ impl InverseLinkKernel for InverseLink {
 
 /// Central family-aware inverse-link jet dispatch.
 ///
-/// For `BinomialSas` and `BinomialMixture`, required state must be provided.
 /// The standard log link is defined here only on the inclusive solver domain
 /// `LOG_LINK_SOLVER_ETA_MIN` through `LOG_LINK_SOLVER_ETA_MAX`; inputs
 /// outside it return [`EstimationError::InverseLinkDomainViolation`].
@@ -1429,9 +1155,6 @@ fn inverse_link_derivatives<const N: usize>(
             let derivatives = [jet.d1, jet.d2, jet.d3, jet.d4, jet.d5, d6];
             Ok(std::array::from_fn(|k| derivatives[k]))
         }
-        InverseLink::Sas(state) => {
-            sas_inverse_link_derivatives(eta, state.epsilon, state.log_delta)
-        }
         InverseLink::BetaLogistic(state) => {
             let derivatives =
                 beta_logistic_inverse_link_derivatives(eta, state.log_delta, state.epsilon);
@@ -1467,7 +1190,6 @@ pub fn inverse_link_complement_for_inverse_link(
         InverseLink::Standard(StandardLink::Log) => -eta.exp_m1(),
         InverseLink::Standard(link) => standard_component(*link)
             .map_or(1.0 - mu, |component| component_complement(component, eta)),
-        InverseLink::Sas(state) => sas_link_complement(eta, state.epsilon, state.log_delta, mu),
         InverseLink::BetaLogistic(state) => {
             beta_logistic_link_complement(eta, state.log_delta, state.epsilon)
         }
@@ -1506,75 +1228,6 @@ pub(crate) fn beta_logistic_link_complement(eta: f64, log_shape_center: f64, eps
     let (a, b) = beta_logistic_shapes(log_shape_center, epsilon);
     let (x, _) = beta_logistic_latent_argument(eta, a, b);
     beta_logistic_latent_probabilities(x, a, b)[1]
-}
-
-/// Cancellation-free `1 - mu` for the SAS inverse link. `mu = Phi(z)` with
-/// `z = sinh(smooth_bound(delta*asinh(eta) + epsilon, the latent domain))`, so the exact
-/// complement is `Phi(-z)`, mirroring the forward map.
-/// `Phi(-z)` keeps the tiny upper-tail mass that `1 - Phi(z)` cancels; it
-/// underflows to `0` only once the row is genuinely fully saturated (`z` at the
-/// latent domain's sinh scale), which is the correct value there. `Phi(-z)` is
-/// always in `[0, 1]`, so no clamp is needed.
-///
-/// The latent `asinh(eta)` is taken through the overflow-free [`asinh_jet6`]
-/// value, exactly as the forward map does, NOT the raw `f64::asinh`.
-/// The library `asinh` forms `x·x` internally, which overflows to `±∞` for
-/// `|eta| > 1.34e154` even though `asinh(±f64::MAX) ≈ ±710` is finite and well
-/// inside range. With a compressing `delta < 1` the true latent `delta·asinh`
-/// then stays in the map's identity interior (finite, unsaturated `mu`), so an
-/// overflowing complement would saturate to `±B` and return `Phi(∓sinh B) ∈
-/// {0,1}` — disagreeing with the forward `1 - mu` by up to ~0.15 and poisoning
-/// any `log(1 - mu)` tail term at extreme eta (#2389).
-#[inline]
-pub(crate) fn sas_link_complement(eta: f64, epsilon: f64, log_delta: f64, mu: f64) -> f64 {
-    match sas_latent_probit_argument(eta, epsilon, log_delta) {
-        Ok((z, _)) => normal_cdf(-z),
-        Err(_) => 1.0 - mu,
-    }
-}
-
-/// The SAS link's latent probit argument `z` and its first `eta` derivative.
-///
-/// `mu = Phi(z)` with `z = sinh(smooth_bound(delta·asinh(eta) + epsilon,
-/// the latent domain)`, exactly as [`sas_inverse_link_jet`] evaluates it — this
-/// returns the *pre-probit* pair instead of applying `Phi`.
-///
-/// A consumer that needs `ln mu` or `ln(1 - mu)` must have this pair, not `mu`:
-/// past `z ≈ -38` the mean underflows to exactly `0.0` and past `z ≈ +8.3` the
-/// complement does, so `mu.ln()` / `(1 - mu).ln()` are `-inf` on a row whose
-/// true log-probability is a perfectly ordinary finite number (`ln Phi(-59.45)
-/// = -1774.6`). Evaluating `ln Phi(±z)` from `z` keeps the whole saturating
-/// band representable, which is what the standard probit link already does
-/// through `signed_probit_logcdf_and_mills_ratio` and what SAS — the *same*
-/// probit CDF, reparameterized — had no route to.
-///
-/// The derivative is the chain factor `dz/deta`; a consumer converts a
-/// `d/dz` score into a `d/deta` score by multiplying by it. Inside the
-/// `smooth_bound` saturation band `dz/deta` is exactly `0`, which is the
-/// correct value: `mu` is genuinely constant in `eta` there.
-///
-/// At `epsilon = 0, delta = 1` this returns `(eta, 1.0)` bitwise, so a SAS link
-/// at its identity parameters and the standard probit link produce the *same*
-/// geometry rather than two numerically different ones.
-pub(crate) fn sas_latent_probit_argument(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-) -> Result<(f64, f64), EstimationError> {
-    let eta = finite_inverse_link_eta("SAS inverse link", eta)?;
-    let delta = sas_delta_from_raw_log_delta(log_delta);
-    // The identity parameters are exact: the bound map fixes 0 and exp(0) = 1 (#2469).
-    if epsilon == 0.0 && delta == 1.0 {
-        return Ok((eta, 1.0));
-    }
-    let asinh = asinh_jet6(eta);
-    let u_raw = delta * asinh.value + epsilon;
-    let sb = smooth_bound_jet(u_raw, sas_latent_domain_bound());
-    let u = sb.g;
-    let c = u.cosh();
-    let r1 = delta * asinh.d1;
-    let u1 = sb.d1 * r1;
-    Ok((u.sinh(), c * u1))
 }
 
 /// `Σ_j π_j·f(component_j)`: a mixture is linear in its components, and its weights
@@ -1616,7 +1269,7 @@ pub fn inverse_link_pdffourth_derivative_for_inverse_link(
 /// θ-partials of the inverse-link density's third derivative `f‴ = ∂⁴μ/∂η⁴`,
 /// the quantity [`inverse_link_pdfthird_derivative_for_inverse_link`] returns,
 /// one per free shape parameter in [`LinkParamPartials`] order: `(ε, log δ)` for
-/// SAS and Beta-Logistic, the free logits for a mixture. `None` for a link with
+/// Beta-Logistic, the free logits for a mixture. `None` for a link with
 /// no shape parameters. The jet partials stop at `f″`; a survival row program
 /// needs this one order further for the mixed information drift of a shape axis
 /// (#2904).
@@ -1626,10 +1279,6 @@ pub fn inverse_link_pdfthird_derivative_param_partials(
 ) -> Result<Option<Vec<f64>>, EstimationError> {
     match link {
         InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => Ok(None),
-        InverseLink::Sas(state) => Ok(Some(
-            sas_inverse_link_pdfthird_derivative_param_partials(eta, state.epsilon, state.log_delta)?
-                .to_vec(),
-        )),
         InverseLink::BetaLogistic(state) => {
             let [.., fourth] =
                 beta_logistic_shape_towers(eta, state.log_delta, state.epsilon);
@@ -2085,23 +1734,22 @@ pub fn beta_logistic_inverse_link_jet(
 /// `dᵏμ/dηᵏ = sᵏ·K⁽ᵏ⁾(x)`, and `K⁽ᵏ⁾` is `K′` times a polynomial in
 /// `a(1 − u) − b·u` and the derivatives of `u` (see
 /// [`beta_logistic_density_ratios`]).
-fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Tower2<2>; 5] {
-    let negated = |tower: Tower2<2>| tower.scale(-1.0);
-    let epsilon = Tower2::variable(epsilon, 0);
-    let center = Tower2::variable(log_shape_center, 1);
-    let a = (center + negated(epsilon)).exp();
+fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> [Order2<2>; 5] {
+    let epsilon = Order2::<2>::variable(epsilon, 0);
+    let center = Order2::<2>::variable(log_shape_center, 1);
+    let a = (center - epsilon).exp();
     let b = (center + epsilon).exp();
     let c = a + b;
     // Entry `k` of `[lnΓ, ψ, ψ₁, ψ₂, ψ₃]` at a shape.
-    let gamma = |shape: Tower2<2>| {
+    let gamma = |shape: Order2<2>| {
         let [psi, psi1, psi2, psi3, _] = gam_math::special::polygamma_stack(shape.v, 4);
         let stack = [statrs::function::gamma::ln_gamma(shape.v), psi, psi1, psi2, psi3];
-        move |k: usize| shape.compose_unary([stack[k], stack[k + 1], stack[k + 2]])
+        move |k: usize| shape.compose_unary([stack[k], stack[k + 1], stack[k + 2], 0.0, 0.0])
     };
     let (gamma_a, gamma_b) = (gamma(a), gamma(b));
-    let minus_log_beta = gamma(c)(0) + negated(gamma_a(0) + gamma_b(0));
+    let minus_log_beta = gamma(c)(0) - (gamma_a(0) + gamma_b(0));
     let scale = ((gamma_a(2) + gamma_b(2)) * (0.5 / trigamma(1.0))).sqrt();
-    let latent = gamma_a(1) + negated(gamma_b(1)) + scale * eta;
+    let latent = gamma_a(1) - gamma_b(1) + scale * eta;
 
     let LogisticU { u, one_minus_u, ln_u, ln_one_minus_u, du: u1 } =
         logistic_uwith_derivatives(latent.v);
@@ -2109,9 +1757,9 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let u2 = u1 * one_minus_2u;
     let u3 = u2 * one_minus_2u - 2.0 * u1 * u1;
     let u4 = u3 * one_minus_2u - 6.0 * u1 * u2;
-    let of_latent = |stack: [f64; 3]| latent.compose_unary(stack);
+    let of_latent = |[f, f1, f2]: [f64; 3]| latent.compose_unary([f, f1, f2, 0.0, 0.0]);
     let log_d1 = beta_logistic_log_d1(a.v, b.v, latent.v);
-    let exp_from = |mut log_density: Tower2<2>| {
+    let exp_from = |mut log_density: Order2<2>| {
         log_density.v = log_d1;
         log_density.exp()
     };
@@ -2120,7 +1768,7 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
             + b * of_latent([ln_one_minus_u, -u, -u1])
             + minus_log_beta,
     );
-    let slope = a * of_latent([one_minus_u, -u1, -u2]) + negated(b * of_latent([u, u1, u2]));
+    let slope = a * of_latent([one_minus_u, -u1, -u2]) - b * of_latent([u, u1, u2]);
     let slope_squared = slope * slope;
     let curvature = c * of_latent([u1, u2, u3]);
     let third = c * of_latent([u2, u3, u4]);
@@ -2129,7 +1777,7 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
     let fixed_density = exp_from(a * ln_u + b * ln_one_minus_u + minus_log_beta);
     let (upper, [mass, by_a, by_b, by_aa, by_ab, by_bb]) =
         beta_logistic_latent_tail(latent.v, a.v, b.v);
-    let mut tail = Tower2::constant(mass);
+    let mut tail = Order2::<2>::constant(mass);
     for i in 0..2 {
         tail.g[i] = by_a * a.g[i] + by_b * b.g[i];
         for j in 0..2 {
@@ -2141,7 +1789,7 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
         }
     }
     tail = fixed_density * tail;
-    let mut mean = if upper { negated(tail) + 1.0 } else { tail };
+    let mut mean = if upper { -tail + 1.0 } else { tail };
     for i in 0..2 {
         mean.g[i] += density.v * latent.g[i];
         for j in i..2 {
@@ -2156,10 +1804,10 @@ fn beta_logistic_shape_towers(eta: f64, log_shape_center: f64, epsilon: f64) -> 
         mean,
         scale * density,
         scale_squared * (density * slope),
-        scale_squared * scale * (density * (slope_squared + negated(curvature))),
+        scale_squared * scale * (density * (slope_squared - curvature)),
         scale_squared
             * scale_squared
-            * (density * (slope * (slope_squared + curvature * -3.0) + negated(third))),
+            * (density * (slope * (slope_squared + curvature * -3.0) - third)),
     ]
 }
 
@@ -2168,7 +1816,7 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
     eta: f64,
     log_shape_center: f64,
     epsilon: f64,
-) -> SasJetWithParamPartials {
+) -> BetaLogisticJetWithParamPartials {
     let [mu, d1, d2, d3, _] = beta_logistic_shape_towers(eta, log_shape_center, epsilon);
     let partial = |axis: usize| InverseLinkJet {
         mu: mu.g[axis],
@@ -2176,7 +1824,7 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
         d2: d2.g[axis],
         d3: d3.g[axis],
     };
-    SasJetWithParamPartials {
+    BetaLogisticJetWithParamPartials {
         jet: InverseLinkJet {
             mu: mu.v,
             d1: d1.v,
@@ -2190,238 +1838,15 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
     }
 }
 
-/// Derivatives `1..=N ≤ 6` of a composition `f(h(η))` from the outer derivatives
-/// `outer[k-1] = f⁽ᵏ⁾(h(η))` and the inner derivatives `inner[j-1] = h⁽ʲ⁾(η)`
-/// (Faà di Bruno): `(f∘h)⁽ⁿ⁾ = Σ_k f⁽ᵏ⁾·B_{n,k}`, with the partial Bell polynomials
-/// from `B_{n,k} = Σ_j C(n−1, j−1)·h⁽ʲ⁾·B_{n−j,k−1}`.
-fn compose_derivatives<const N: usize>(outer: [f64; N], inner: [f64; N]) -> [f64; N] {
-    const BINOMIAL: [[f64; 5]; 6] = [
-        [1.0, 0.0, 0.0, 0.0, 0.0],
-        [1.0, 1.0, 0.0, 0.0, 0.0],
-        [1.0, 2.0, 1.0, 0.0, 0.0],
-        [1.0, 3.0, 3.0, 1.0, 0.0],
-        [1.0, 4.0, 6.0, 4.0, 1.0],
-        [1.0, 5.0, 10.0, 10.0, 5.0],
-    ];
-    // `bell[n-1] = B_{n,k}`.
-    let mut bell = inner;
-    let mut out = [0.0_f64; N];
-    for k in 1..=N {
-        for n in k..=N {
-            out[n - 1] += outer[k - 1] * bell[n - 1];
-        }
-        let mut next = [0.0_f64; N];
-        for n in k + 1..=N {
-            for j in 1..=n - k {
-                next[n - 1] += BINOMIAL[n - 1][j - 1] * inner[j - 1] * bell[n - j - 1];
-            }
-        }
-        bell = next;
-    }
-    out
-}
-
-/// The sinh-arcsinh link as `μ(η) = F(r(η))`, to `N ≤ 6` orders:
-///
-/// ```text
-///   r = δ·asinh(η) + ε,   F(r) = Φ(sinh(g(r))),   δ = exp(g_δ(log_delta)),
-/// ```
-///
-/// `g` and `g_δ` the interior-exact bounded maps of [`smooth_bound_jet`]. Both
-/// parameters enter through `r` alone, and `δ·asinh(η) = r − ε`, so every
-/// parameter derivative of `μ` is again a function of `r`: it has the same
-/// η-chain as `μ` with another outer function. With `κ = g_δ'`, `A = r − ε`:
-///
-/// ```text
-///   μ_ε  = F',    μ_ρ  = κ A F',
-///   μ_εε = F'',   μ_ερ = κ A F'',   μ_ρρ = κ² A² F'' + (κ² + κ') A F'.
-/// ```
-struct SasChain<const N: usize> {
-    /// `F(r)`.
-    mu: f64,
-    /// `F', …, F⁽ᴺ⁾` at `r`.
-    outer: [f64; N],
-    /// The probit argument `z = sinh(g(r))`.
-    z: f64,
-    /// `z', …, z⁽ᴺ⁾` at `r`.
-    latent: [f64; N],
-    /// `r', …, r⁽ᴺ⁾` at `η`.
-    inner: [f64; N],
-    /// `A = δ·asinh(η)`.
-    core: f64,
-    log_delta: SmoothBoundJet,
-}
-
-impl<const N: usize> SasChain<N> {
-    /// Defined for every finite `eta`; a non-finite one returns
-    /// [`EstimationError::InverseLinkDomainViolation`].
-    fn at(eta: f64, epsilon: f64, log_delta: f64) -> Result<Self, EstimationError> {
-        let asinh = asinh_jet6(finite_inverse_link_eta("SAS inverse link", eta)?);
-        let log_delta = smooth_bound_jet(log_delta, sas_log_delta_domain_bound());
-        let delta = log_delta.g.exp();
-        let core = delta * asinh.value;
-        let g = smooth_bound_jet(core + epsilon, sas_latent_domain_bound());
-        let bounded = [g.d1, g.d2, g.d3, g.d4, g.d5, g.d6];
-        let (sinh, cosh) = (g.g.sinh(), g.g.cosh());
-        let latent = compose_derivatives(
-            std::array::from_fn(|k| if k % 2 == 0 { cosh } else { sinh }),
-            std::array::from_fn(|k| bounded[k]),
-        );
-        let slopes = [asinh.d1, asinh.d2, asinh.d3, asinh.d4, asinh.d5, asinh.d6];
-        Ok(Self {
-            mu: component_mean(LinkComponent::Probit, sinh),
-            outer: compose_derivatives(component_derivatives(LinkComponent::Probit, sinh), latent),
-            z: sinh,
-            latent,
-            inner: std::array::from_fn(|k| delta * slopes[k]),
-            core,
-            log_delta,
-        })
-    }
-
-    /// `F⁽ᵏ⁾(r)`, `k ≤ N`.
-    fn f(&self, k: usize) -> f64 {
-        if k == 0 { self.mu } else { self.outer[k - 1] }
-    }
-
-    /// `(A·F⁽ᵖ⁾)⁽ᵏ⁾` in `r`.
-    fn core_times(&self, p: usize, k: usize) -> f64 {
-        self.core * self.f(p + k) + k as f64 * self.f(p + k - 1)
-    }
-
-    /// η-derivatives `1..=M` of the function of `r` whose `k`-th derivative is
-    /// `outer(k)`.
-    fn along_eta<const M: usize>(&self, outer: impl Fn(usize) -> f64) -> [f64; M] {
-        let derivatives: [f64; M] = compose_derivatives(
-            std::array::from_fn(|k| outer(k + 1)),
-            std::array::from_fn(|k| self.inner[k]),
-        );
-        derivatives.map(canonicalzero)
-    }
-
-    fn jet(&self, outer: impl Fn(usize) -> f64) -> InverseLinkJet {
-        let [d1, d2, d3] = self.along_eta(&outer);
-        InverseLinkJet {
-            mu: outer(0),
-            d1,
-            d2,
-            d3,
-        }
-    }
-}
-
-/// SAS inverse-link jet, [`SasChain`]. At `epsilon = 0, delta = 1` it is the
-/// probit jet exactly.
-pub fn sas_inverse_link_jet(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-) -> Result<InverseLinkJet, EstimationError> {
-    // The identity parameters are exact: the bound map fixes 0 and exp(0) = 1 (#2469).
-    if epsilon == 0.0 && sas_delta_from_raw_log_delta(log_delta) == 1.0 {
-        let eta = finite_inverse_link_eta("SAS inverse link", eta)?;
-        return Ok(component_inverse_link_jet(LinkComponent::Probit, eta));
-    }
-    let chain = SasChain::<3>::at(eta, epsilon, log_delta)?;
-    Ok(chain.jet(|k| chain.f(k)))
-}
-
-/// `μ⁽¹⁾..μ⁽ᴺ⁾` of the SAS inverse link.
-fn sas_inverse_link_derivatives<const N: usize>(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-) -> Result<[f64; N], EstimationError> {
-    if epsilon == 0.0 && sas_delta_from_raw_log_delta(log_delta) == 1.0 {
-        let eta = finite_inverse_link_eta("SAS inverse link", eta)?;
-        return Ok(component_derivatives(LinkComponent::Probit, eta));
-    }
-    let chain = SasChain::<N>::at(eta, epsilon, log_delta)?;
-    Ok(chain.along_eta(|k| chain.f(k)))
-}
-
-/// The log-probability jet of the SAS link: probit's at `z`, taken along `η`.
-fn sas_log_jet6(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-    side: BernoulliSide,
-) -> Result<[f64; 6], EstimationError> {
-    let chain = SasChain::<6>::at(eta, epsilon, log_delta)?;
-    let probit = symmetric_log_jet6(SymmetricBernoulliCdf::Normal, chain.z, side);
-    let outer = compose_derivatives(probit, chain.latent);
-    Ok(chain.along_eta(|k| outer[k - 1]))
-}
-
-/// `(∂f‴/∂ε, ∂f‴/∂log δ)` of the SAS density's third derivative `f‴ = μ⁗`
-/// (#2904).
-pub(crate) fn sas_inverse_link_pdfthird_derivative_param_partials(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-) -> Result<[f64; 2], EstimationError> {
-    let chain = SasChain::<5>::at(eta, epsilon, log_delta)?;
-    let [.., epsilon_partial] = chain.along_eta::<4>(|k| chain.f(k + 1));
-    let [.., log_delta_partial] =
-        chain.along_eta::<4>(|k| chain.log_delta.d1 * chain.core_times(1, k));
-    Ok([epsilon_partial, log_delta_partial])
-}
-
-/// SAS eta jet plus its first and second derivatives in
-/// `(epsilon, raw_log_delta)`, for every finite `eta`.
-pub fn sas_inverse_link_jetwith_param_partials(
-    eta: f64,
-    epsilon: f64,
-    log_delta: f64,
-) -> Result<SasJetWithParamPartials, EstimationError> {
-    let chain = SasChain::<4>::at(eta, epsilon, log_delta)?;
-    let kappa = chain.log_delta.d1;
-    let kappa_squared = kappa * kappa;
-    // `(A²·F'')⁽ᵏ⁾ = A²F⁽ᵏ⁺²⁾ + 2kA·F⁽ᵏ⁺¹⁾ + k(k−1)F⁽ᵏ⁾`.
-    let core_squared = |k: usize| {
-        chain.core * chain.core_times(2, k) + k as f64 * chain.core_times(1, k)
-            - k as f64 * chain.f(k)
-    };
-    // The outer functions of `μ_εε`, `μ_ερ`, `μ_ρρ`.
-    let second = |pair: usize, k: usize| match pair {
-        0 => chain.f(k + 2),
-        1 => kappa * chain.core_times(2, k),
-        _ => {
-            kappa_squared * core_squared(k)
-                + (kappa_squared + chain.log_delta.d2) * chain.core_times(1, k)
-        }
-    };
-    let mut hessians: [Array2<f64>; 2] = std::array::from_fn(|_| Array2::zeros((2, 2)));
-    for (pair, (row, column)) in [(0, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-        let [d1] = chain.along_eta(|k| second(pair, k));
-        for (hessian, value) in hessians.iter_mut().zip([second(pair, 0), d1]) {
-            hessian[[row, column]] = value;
-            hessian[[column, row]] = value;
-        }
-    }
-    let [d2mu_dparams2, d2d1_dparams2] = hessians;
-    Ok(SasJetWithParamPartials {
-        jet: chain.jet(|k| chain.f(k)),
-        djet_depsilon: chain.jet(|k| chain.f(k + 1)),
-        djet_dlog_delta: chain.jet(|k| kappa * chain.core_times(1, k)),
-        d2mu_dparams2,
-        d2d1_dparams2,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_problem::{InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec, SasLinkSpec};
+    use gam_problem::{
+        BetaLogisticState, InverseLink, LikelihoodSpec, LinkComponent, MixtureLinkSpec,
+    };
 
-    fn sas(epsilon: f64, log_delta: f64) -> InverseLink {
-        let spec = SasLinkSpec { initial_epsilon: epsilon, initial_log_delta: log_delta };
-        InverseLink::Sas(state_from_sasspec(spec).expect("a SAS state"))
-    }
-
-    fn beta_logistic(epsilon: f64, log_shape: f64) -> InverseLink {
-        let spec = SasLinkSpec { initial_epsilon: epsilon, initial_log_delta: log_shape };
-        InverseLink::BetaLogistic(state_from_beta_logisticspec(spec).expect("a state"))
+    fn beta_logistic(epsilon: f64, log_delta: f64) -> InverseLink {
+        InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta })
     }
 
     fn mixture(components: &[LinkComponent], rho: &[f64]) -> InverseLink {
@@ -2449,9 +1874,6 @@ mod tests {
         let mut links = vec![
             (InverseLink::LatentCLogLog(latent), 1e-4, 6_usize),
             (mixture(&COMPONENTS, &[0.35, -0.45, 0.2, -0.1]), 1e-4, 6),
-            (sas(-0.25, 0.35), 1e-4, 6),
-            (sas(0.4, -0.3), 1e-4, 5),
-            (sas(0.0, 0.0), 1e-4, 5),
             (beta_logistic(0.18, -0.22), 1e-4, 6),
             // Far from the logit's shapes the standardized link bends within a few hundredths.
             (beta_logistic(0.8, -2.5), 1e-5, 5),
@@ -2523,11 +1945,9 @@ mod tests {
             LinkComponent::CLogLog,
             LinkComponent::Cauchit,
         ];
-        let sas_at = |theta: &[f64]| sas(theta[0], theta[1]);
         let beta_at = |theta: &[f64]| beta_logistic(theta[0], theta[1]);
         let blend_at = |theta: &[f64]| mixture(&blend, theta);
-        let cases: [(&str, Family<'_>, Vec<f64>); 6] = [
-            ("sas", &sas_at, vec![-0.12, 0.21]),
+        let cases: [(&str, Family<'_>, Vec<f64>); 5] = [
             ("beta-logistic", &beta_at, vec![-0.17, 0.23]),
             ("beta-logistic", &beta_at, vec![0.8, -2.5]),
             ("beta-logistic", &beta_at, vec![-1.0, 3.0]),
@@ -2543,7 +1963,7 @@ mod tests {
         let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 2]) {
             let (first, second) =
                 match link.param_partials(eta).expect("finite eta").expect("shape parameters") {
-                    LinkParamPartials::Sas(out) => (
+                    LinkParamPartials::BetaLogistic(out) => (
                         vec![out.djet_depsilon, out.djet_dlog_delta],
                         [out.d2mu_dparams2, out.d2d1_dparams2],
                     ),
@@ -2599,132 +2019,6 @@ mod tests {
         assert!(probit.param_partials(0.3).expect("finite eta").is_none());
         let third = inverse_link_pdfthird_derivative_param_partials(&probit, 0.3);
         assert!(third.expect("finite eta").is_none());
-    }
-
-    /// The SAS link takes every finite predictor and refuses any other.
-    #[test]
-    fn the_sas_link_takes_every_finite_predictor_and_no_other() {
-        let link = sas(0.25, -0.35);
-        for eta in [-f64::MAX, f64::MAX] {
-            let Some(LinkParamPartials::Sas(partials)) =
-                link.param_partials(eta).expect("finite eta")
-            else {
-                panic!("a SAS link has shape partials");
-            };
-            let derivatives = inverse_link_derivatives::<6>(&link, eta).expect("finite eta");
-            let finite = [partials.jet, partials.djet_depsilon, partials.djet_dlog_delta]
-                .iter()
-                .flat_map(|jet| [jet.mu, jet.d1, jet.d2, jet.d3])
-                .chain(derivatives)
-                .all(f64::is_finite);
-            assert!(finite, "at {eta}: {partials:?}, {derivatives:?}");
-        }
-        for eta in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
-            for error in [
-                link.jet(eta).err(),
-                link.param_partials(eta).err(),
-                inverse_link_mu_d1_for_inverse_link(&link, eta).err(),
-                inverse_link_derivatives::<5>(&link, eta).err(),
-            ] {
-                assert!(
-                    matches!(
-                        error,
-                        Some(EstimationError::InverseLinkDomainViolation {
-                            link: "SAS inverse link",
-                            ..
-                        })
-                    ),
-                    "at {eta}: {error:?}"
-                );
-            }
-        }
-    }
-
-    /// At `ε = 0` and `δ = 1` the SAS link is the probit link, and nothing jumps beside it: a
-    /// bounded latent map that bends everywhere put it `2e-4` away (#2389).
-    #[test]
-    fn the_sas_link_is_probit_at_its_centre_2389() {
-        for eta in [-3.0, -1.2, -0.3, 0.0, 0.4, 1.7, 3.0] {
-            let probit = component_inverse_link_jet(LinkComponent::Probit, eta);
-            let centre = sas_inverse_link_jet(eta, 0.0, 0.0).expect("finite eta");
-            assert_eq!(
-                [centre.mu, centre.d1, centre.d2, centre.d3],
-                [probit.mu, probit.d1, probit.d2, probit.d3]
-            );
-            for epsilon in [-1e-11, 1e-11] {
-                let beside = sas_inverse_link_jet(eta, epsilon, 0.0).expect("finite eta");
-                assert!((beside.mu - probit.mu).abs() < 1e-11, "mean at {eta}, epsilon {epsilon}");
-                assert!((beside.d1 - probit.d1).abs() < 1e-10, "slope at {eta}, epsilon {epsilon}");
-            }
-        }
-    }
-
-    /// The bounded map is the identity inside, `±B` with zero slopes from the end of its support
-    /// on (#2902), and in between each derivative is the slope of the one below it (#2389). The
-    /// links reach the part in between only near `η = 1e17`.
-    #[test]
-    fn the_bounded_map_joins_the_identity_and_its_bound_smoothly_2389() {
-        for bound in [sas_log_delta_domain_bound(), sas_latent_domain_bound()] {
-            let jet = |x: f64| {
-                let jet = smooth_bound_jet(x, bound);
-                [jet.g, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5, jet.d6]
-            };
-            let inner = SPLICE_INTERIOR_FRAC * bound;
-            let (lower, outer) = smooth_bound_support(bound);
-            assert_eq!(lower, -outer);
-            for x in [0.0, 0.3 * inner, inner, -inner] {
-                assert_eq!(jet(x), [x, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "bound {bound}");
-            }
-            assert!(jet(0.99 * outer)[1] > 0.0, "bound {bound}");
-            for x in [outer, 1.5 * outer, f64::MAX] {
-                assert_eq!(jet(x), [bound, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "bound {bound}");
-                assert_eq!(jet(-x)[0], -bound);
-            }
-        }
-
-        let bound = sas_latent_domain_bound();
-        let inner = SPLICE_INTERIOR_FRAC * bound;
-        let outer = (2.0 - SPLICE_INTERIOR_FRAC) * bound;
-        let h = 0.02;
-        let bands = [2e-6, 2e-5, 2e-4, 2e-3, 2e-2, 2e-1];
-        for fraction in [0.25, 0.375, 0.5, 0.625, 0.75] {
-            for sign in [-1.0, 1.0] {
-                let x = sign * (inner + fraction * (outer - inner));
-                let jet = |x: f64| {
-                    let jet = smooth_bound_jet(x, bound);
-                    [jet.g, jet.d1, jet.d2, jet.d3, jet.d4, jet.d5, jet.d6]
-                };
-                let (below, at, above) = (jet(x - h), jet(x), jet(x + h));
-                for (k, band) in bands.into_iter().enumerate() {
-                    let slope = (above[k] - below[k]) / (2.0 * h);
-                    assert!(
-                        (at[k + 1] - slope).abs() < band * (1.0 + at[k + 1].abs()),
-                        "order {} at {x}: {:e} against {slope:e}",
-                        k + 1,
-                        at[k + 1]
-                    );
-                }
-            }
-        }
-    }
-
-    /// The complement lies on the surface of the mean over the whole domain. Its own `asinh`
-    /// overflowed past `1.3e154`, and a compressed link's upper tail was 0 there (#2389).
-    #[test]
-    fn a_sas_mean_and_its_complement_sum_to_one_2389() {
-        for (epsilon, log_delta) in [(0.0, 0.0), (0.25, -0.35), (0.0, -6.0), (-0.5, -6.0), (0.3, 6.0)] {
-            for size in [0.0, 0.2, 0.4, 3.0, 1e6, 1e160, f64::MAX] {
-                for eta in [-size, size] {
-                    let mu = sas_inverse_link_jet(eta, epsilon, log_delta).expect("finite eta").mu;
-                    let complement = sas_link_complement(eta, epsilon, log_delta, mu);
-                    assert!((0.0..=1.0).contains(&complement), "{complement} at {eta}");
-                    assert!(
-                        (mu + complement - 1.0).abs() < 1e-12,
-                        "{mu} and {complement} at {eta}, ({epsilon}, {log_delta})"
-                    );
-                }
-            }
-        }
     }
 
     /// With `z = e^{−η}` the derivatives of the logit are `z·P(z)/(1 + z)^{k+1}`. They keep
@@ -2846,6 +2140,8 @@ mod tests {
         assert!(LikelihoodSpec::new(ResponseFamily::Binomial, blend.clone()).supports_firth());
         let h = 1.0e-4;
         for (link, etas) in [
+            (InverseLink::Standard(StandardLink::Logit), [-3.0, -0.7, 0.6, 3.0]),
+            (InverseLink::Standard(StandardLink::Probit), [-3.0, -0.5, 0.3, 1.5]),
             (InverseLink::Standard(StandardLink::CLogLog), [-3.0, -0.5, 0.4, 1.5]),
             (InverseLink::Standard(StandardLink::LogLog), [-1.5, -0.4, 0.5, 3.0]),
             (InverseLink::Standard(StandardLink::Cauchit), [-3.0, -0.7, 0.6, 3.0]),
@@ -2868,60 +2164,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    /// The outer search takes both shape parameters to the ends of their ranges, where one side
-    /// of the link saturates in every row.
-    #[test]
-    fn every_derivative_of_the_sas_link_is_finite_over_its_range() {
-        let mut bad = Vec::new();
-        for eta in [-764.0, -40.0, -2.5, -0.3, 0.0, 1e-9, 0.7, 2.5, 40.0, 764.0] {
-            for epsilon in [-300.0, -118.0, -60.0, -5.0, -0.4, 0.0, 0.4, 5.0, 60.0, 118.0, 300.0] {
-                for log_delta in [-40.0, -18.0, -3.0, 0.0, 3.0, 18.0, 40.0] {
-                    let at = format!("eta {eta}, epsilon {epsilon}, log delta {log_delta}");
-                    for side in [BernoulliSide::Success, BernoulliSide::Failure] {
-                        let jet = sas_log_jet6(eta, epsilon, log_delta, side).expect("a jet");
-                        if !jet.iter().all(|value| value.is_finite()) {
-                            bad.push(format!("{at}, {side:?}: {jet:?}"));
-                        }
-                    }
-                    let link = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
-                        .expect("a jet");
-                    let first = [link.jet, link.djet_depsilon, link.djet_dlog_delta];
-                    let second = [&link.d2mu_dparams2, &link.d2d1_dparams2];
-                    let third =
-                        sas_inverse_link_pdfthird_derivative_param_partials(eta, epsilon, log_delta)
-                            .expect("the partials");
-                    let finite = first
-                        .iter()
-                        .flat_map(|jet| [jet.mu, jet.d1, jet.d2, jet.d3])
-                        .chain(second.iter().flat_map(|matrix| matrix.iter().copied()))
-                        .chain(third)
-                        .all(f64::is_finite);
-                    if !finite {
-                        bad.push(format!("{at}: a partial in the parameters"));
-                    }
-                }
-            }
-        }
-        assert!(bad.is_empty(), "{} places, the first: {:#?}", bad.len(), &bad[..bad.len().min(12)]);
-    }
-
-    /// With `δ` at its largest, `(δ·cosh u)⁶` overflows inside the latent's own
-    /// domain while every density factor has underflowed to zero, and their
-    /// product was NaN. The latent powers alone stay finite there.
-    #[test]
-    fn sas_derivatives_stay_finite_at_the_largest_delta() {
-        let log_delta = 22.0;
-        let delta = sas_delta_from_raw_log_delta(log_delta);
-        for core in [90.0_f64, 100.0, 110.0, 118.0, 130.0, 145.0] {
-            let eta = (core / delta).sinh();
-            assert_eq!(
-                sas_inverse_link_derivatives::<6>(eta, 0.0, log_delta).expect("finite eta"),
-                [0.0; 6],
-                "latent {core}"
-            );
         }
     }
 

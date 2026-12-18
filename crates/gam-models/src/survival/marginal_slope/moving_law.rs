@@ -29,7 +29,7 @@ use crate::bms::estimated_latent_law::{
 use crate::bms::{
     ConditionalLawEvidence, ConditionalScoreCovariance, EmpiricalZGrid, LatentLawConsumed, LatentLawRefusal,
     LatentMeasureCalibration, LatentMeasureKind, LatentNormalAdequacy,
-    LatentZConditionalCalibration, LatentZPolicy,
+    LatentZConditionalCalibration,
     empirical_measure_sensitivity::EmpiricalZGridBuild, fit_conditional_latent_calibration,
     latent_z_normal_adequacy,
 };
@@ -203,7 +203,6 @@ impl JointMovingLawCandidates {
         span: &Arc<Array2<f64>>,
         features: ArrayView2<'_, f64>,
         grid_size: usize,
-        policy: &LatentZPolicy,
         evidence: ConditionalLawEvidence,
     ) -> Result<Self, MovingLawError> {
         let (n, k) = scores.dim();
@@ -220,7 +219,7 @@ impl JointMovingLawCandidates {
             let mut screens = scores
                 .columns()
                 .into_iter()
-                .map(|score| latent_z_normal_adequacy(&score.to_owned(), weights, policy))
+                .map(|score| latent_z_normal_adequacy(&score.to_owned(), weights))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(law("score adequacy screen"))?;
             let failing = screens.iter().position(|screen| !screen.passes()).unwrap_or(0);
@@ -345,7 +344,7 @@ impl JointMovingLawCandidates {
                 &calibrated_covariance.0,
                 calibrated_covariance.1.as_ref(),
                 Some(conditioning),
-                &vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k],
+                &vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; k],
                 &vec![LatentMeasureCalibration::None; k],
                 DEFAULT_JOINT_LATENT_NODES,
             )
@@ -580,7 +579,6 @@ mod tests {
             &span,
             features.view(),
             crate::bms::DEFAULT_EMPIRICAL_LATENT_GRID_SIZE,
-            &LatentZPolicy::frozen_transformation_normal(),
             ConditionalLawEvidence {
                 mean_p_value: Some(0.0),
                 variance_p_value: None,

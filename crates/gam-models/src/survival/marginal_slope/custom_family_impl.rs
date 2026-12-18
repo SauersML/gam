@@ -92,11 +92,6 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
         if specs.len() != states.len() {
             return Err("survival contracted trace Hessian derivative block count mismatch".into());
         }
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(states)?
-        {
-            return Ok(None);
-        }
         if self.per_z_slope_active()
             || self.effective_flex_active(states)?
             || self.flex_timewiggle_active()
@@ -130,11 +125,6 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
             return Err(
                 "survival contracted trace Hessian second derivative block count mismatch".into(),
             );
-        }
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(states)?
-        {
-            return Ok(None);
         }
         if self.per_z_slope_active()
             || self.effective_flex_active(states)?
@@ -311,10 +301,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         self.log_likelihood(block_states)
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     /// The dense joint Hessian at every coefficient width. The workspace serves
     /// this same matrix at any width in one row pass, so a width cutoff here
     /// would remove the default Jeffreys information, the joint polish and the dense
@@ -374,10 +360,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.len()
             ));
         }
-        if self.per_z_slope_active() {
-            return Ok(None);
-        }
-        if !self.composed() {
+        if !self.composed() && !self.per_z_slope_active() {
             return in_slope_frame!(self, P, Frame, {
                 let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
                     self.clone(),
@@ -466,12 +449,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
-
         if self.composed() {
             return self
                 .row_composition(block_states)?
@@ -502,11 +479,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
         d_beta_u_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
-        }
         if self.per_z_slope_active() {
             return per_score_all_axes(specs, |axis| {
                 self.per_score_joint_hessian_along::<2, Rate<Rate>>(
@@ -542,11 +514,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         directions: &[Array1<f64>],
         consume: &mut dyn FnMut(usize, Vec<Array2<f64>>) -> Result<(), String>,
     ) -> Result<bool, String> {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(false);
-        }
         // Rigid path: the batch shares one list of fourth derivatives per row (#979).
         if !self.per_z_slope_active() && !self.composed() {
             let slices = directions
@@ -628,10 +595,8 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn crate::custom_family::ContractedTraceHessianAtSnapshot>>, String>
     {
-        if !self.outer_default_trustworthy_for_joint_hessian(specs)
-            && !self.joint_hessian_is_structurally_coupled(block_states)?
-        {
-            return Ok(None);
+        if specs.len() != block_states.len() {
+            return Err("the specs and the states have different block counts".into());
         }
         if self.per_z_slope_active()
             || self.effective_flex_active(block_states)?
