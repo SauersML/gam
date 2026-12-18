@@ -1,343 +1,260 @@
-//! Closed-form and spectral zonal Wahba kernels on S².
+//! The kernels of a smooth on the sphere, and their derivatives in latitude and longitude.
 //!
-//! This module owns the scalar/SIMD kernel dispatch for intrinsic sphere
-//! smooths. Callers in `basis` handle data validation, coordinate transforms,
-//! and matrix assembly.
+//! `K(γ) = (1/4π) Σ_{ℓ≥1} (2ℓ+1)·[ℓ(ℓ+1)]^{−m}·P_ℓ(cos γ)`, with the angle `γ` between two places,
+//! reproduces the functions on the sphere whose squared norm is `‖Δ^{m/2} f‖²`.
 
-use super::BasisError;
 use super::polylog::{dilog_of_complement, dilog_unit, trilog_unit};
-use super::sphere_half_angle::HalfAngleSeparation;
-use super::sphere_spec::SphereWahbaKernel;
-use super::sphere_spectral::{legendre_series, sobolev_s2_truncated_coefficients};
+use super::*;
 
-// ============================================================================
-// Wahba/Sobolev kernel on S²
-// ============================================================================
-//
-// `K_m^{Sobolev}(gamma) = (1/4pi) * sum_{l >= 1} (2l + 1)
-// * [l(l + 1)]^{-m} * P_l(cos gamma)`.
-//
-// For `m in {1, 2, 3}` we use the closed-form expressions derived in
-// Beatson & zu Castell, "Thinplate Splines on the Sphere", SIGMA 14 (2018)
-// 083 (Section 6.2). For `m = 4`, we fall back to a truncated Legendre series.
-
-/// Sobolev `K_m^{Sobolev}` reproducing kernel on S², closed-form for
-/// `m in {1, 2, 3}` plus spectral series for `m = 4`, as a function of the
-/// half-angle separation.
+/// The kernel between the rows of `data` and the `centers`, or its partial derivatives of one
+/// `order` in the latitude and the longitude of the row, per unit of the input:
+/// `(rows, centers, 2^order)`.
 ///
-/// Every closed form here is a function of `u = sin²(γ/2)` and
-/// `v = cos²(γ/2) = 1 − u`, which is why the separation is carried as the pair:
-/// `m = 1` needs `−ln u` (singular at coincidence) and `m = 2` needs `Li₂(v)`
-/// (whose argument vanishes at the antipode). Taking `v` as `1.0 - u` instead
-/// destroys the antipodal end — at `cos γ = −1 + 1e-16`, `u` rounds to `1.0`
-/// and `1.0 - u` is `0`, reporting an exact antipode for a pair that is not one.
-#[inline]
-pub(crate) fn wahba_sphere_kernel_sobolev(sep: HalfAngleSeparation, m: usize) -> f64 {
-    let four_pi = 4.0 * std::f64::consts::PI;
-    let pi2_6 = std::f64::consts::PI * std::f64::consts::PI / 6.0;
-    // No `f64::EPSILON * 1.0e-4` floor on either half. Both polylogarithms
-    // already carry their endpoints exactly (`Li₂(0) = Li₃(0) = 0`,
-    // `Li₂(1) = π²/6`, `Li₃(1) = ζ₃`), so the only thing the floor did was to
-    // keep `u.ln()` off `-∞` — and it did that by evaluating the kernel at a
-    // separation of `1.5e-10` rad instead of at `0`, which is a choice of
-    // resolution, not a limit (#2469, #2475). The two places `ln u` appears are
-    // handled on their own terms below.
-    let u = sep.u;
-    let one_minus_u = sep.v;
-    match m {
-        // `K_1 = (−ln u − 1)/4π` is genuinely `+∞` at coincidence: the m = 1
-        // Sobolev Gram diagonal does not exist, which is exactly why
-        // `validate_spherical_wahba_gram_request` refuses to build one. Letting
-        // the infinity through is the honest report — every public entry point
-        // checks `is_finite` — where the floor returned `45.0/4π` and looked
-        // like an answer.
-        1 => (-u.ln() - 1.0) / four_pi,
-        // `Li₂(v)` is taken through the exact small half of the pair: at
-        // coincidence `u = 0` exactly but `v = 1` only up to rounding, and
-        // `dilog_unit(v)` would give every Gram diagonal entry its own last bits.
-        2 => (dilog_of_complement(u, one_minus_u) + 1.0 - pi2_6) / four_pi,
-        3 => {
-            const ZETA3: f64 = 1.2020569031595942853997381615114499907649862923404988817922;
-            let li3_u = trilog_unit(u);
-            let li2_one_minus_u = dilog_of_complement(u, one_minus_u);
-            // `ln(u)·Li₂(u)` is `−∞ · 0` at coincidence with the REMOVABLE
-            // limit `0`, since `Li₂(u) = u + u²/4 + … = O(u)` and `u ln u → 0`.
-            // Resolving it analytically is what makes `K_3(0) = (2ζ₃ − 2)/4π`
-            // exact rather than floor-dependent.
-            let cross = if u <= 0.0 {
-                0.0
-            } else {
-                u.ln() * dilog_unit(u)
-            };
-            (-2.0 * li3_u - li2_one_minus_u + cross + 2.0 * ZETA3 + pi2_6 - 2.0) / four_pi
-        }
-        _ => {
-            let coeffs = sobolev_s2_truncated_coefficients(SOBOLEV_SERIES_DEGREES, m);
-            legendre_series::<0>(sep.cos_gamma(), &coeffs)
-        }
+/// They go through `u = sin²(γ/2)`: `∂K = K'(u)·∂u` and `∂²K = K''(u)·∂u ∂uᵀ + K'(u)·∂²u`. The
+/// same product through `cos γ` is `∞ · 0` in a cusp and has no digits left close to one (#2489),
+/// and the centers are rows of the data.
+pub(crate) fn sphere_kernel_partials(
+    data: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+    order: usize,
+) -> Result<Array3<f64>, BasisError> {
+    let kernel = Kernel::new(spec)?;
+    let degree = radians_per_unit(spec.radians);
+    let unit = degree.powi(order as i32);
+    let place = |point: ArrayView1<'_, f64>| Place::new(point[0] * degree, point[1] * degree);
+    let centers: Vec<Place> = centers.outer_iter().map(place).collect();
+    let mut out = Array3::<f64>::zeros((data.nrows(), centers.len(), 1 << order));
+    out.axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .zip(data.axis_iter(Axis(0)))
+        .try_for_each(|(mut row, point)| -> Result<(), BasisError> {
+            let point = place(point);
+            for (mut partials, &center) in row.outer_iter_mut().zip(&centers) {
+                let angle = HalfAngle::between(point, center);
+                if order == 0 {
+                    partials[0] = kernel.derivative::<0>(angle);
+                    continue;
+                }
+                let ([lat, lon], [lat_lat, lat_lon, lon_lon]) =
+                    HalfAngle::partials(point, center);
+                let at_center = angle.u == 0.0;
+                if order == 1 {
+                    // At its center a kernel has a peak, where the slope is zero, or a cusp,
+                    // where zero is the one value that prefers no direction.
+                    if !at_center {
+                        let slope = kernel.derivative::<1>(angle);
+                        partials[0] = slope * lat * unit;
+                        partials[1] = slope * lon * unit;
+                    }
+                    continue;
+                }
+                if at_center && matches!(kernel, Kernel::Closed(2)) {
+                    crate::bail_invalid_basis!(
+                        "a smooth on the sphere with penalty_order=2 has no second derivative at \
+                         its centers, and one of the points is a center; take penalty_order=3 or \
+                         points beside the centers"
+                    );
+                }
+                let slope = kernel.derivative::<1>(angle);
+                // `K''` can be infinite at the center, where `∂u` is zero.
+                let bend = if at_center { 0.0 } else { kernel.derivative::<2>(angle) };
+                let mixed = bend * lat * lon + slope * lat_lon;
+                partials[0] = (bend * lat * lat + slope * lat_lat) * unit;
+                partials[1] = mixed * unit;
+                partials[2] = mixed * unit;
+                partials[3] = (bend * lon * lon + slope * lon_lon) * unit;
+            }
+            Ok(())
+        })?;
+    if !out.iter().all(|value| value.is_finite()) {
+        crate::bail_invalid_basis!("the kernel on the sphere or its derivative is not finite");
+    }
+    Ok(out)
+}
+
+/// A place on the sphere.
+#[derive(Clone, Copy)]
+struct Place {
+    sin_lat: f64,
+    cos_lat: f64,
+    sin_lon: f64,
+    cos_lon: f64,
+}
+
+impl Place {
+    fn new(lat: f64, lon: f64) -> Self {
+        let (sin_lat, cos_lat) = lat.sin_cos();
+        let (sin_lon, cos_lon) = lon.sin_cos();
+        Self { sin_lat, cos_lat, sin_lon, cos_lon }
     }
 }
 
-/// So many degrees of the sum are taken at `m = 4`, for the value and both derivatives. The rest
-/// is `2·10⁻¹²` of the kernel at its center.
-const SOBOLEV_SERIES_DEGREES: usize = 96;
-
-/// Evaluate the Wahba sphere reproducing kernel at a single half-angle
-/// separation.
-#[inline]
-pub(crate) fn wahba_sphere_kernel_kind(
-    sep: HalfAngleSeparation,
-    penalty_order: usize,
-    kernel: SphereWahbaKernel,
-) -> Result<f64, BasisError> {
-    if !(1..=4).contains(&penalty_order) {
-        crate::bail_invalid_basis!(
-            "spherical spline penalty_order must be one of 1, 2, 3, 4; got {penalty_order}"
-        );
-    }
-    let value = wahba_sphere_kernel_kind_unchecked(sep, penalty_order, kernel);
-    if !value.is_finite() {
-        crate::bail_invalid_basis!("spherical spline kernel produced a non-finite value");
-    }
-    Ok(value)
-}
-
-/// The kernel dispatch itself, with `penalty_order` and finiteness already
-/// established (or, on the SIMD path, established once for the whole vector).
+/// The angle `γ` between two places as `u = sin²(γ/2)` and `v = cos²(γ/2)`.
 ///
-/// This is the single place the two [`SphereWahbaKernel`] variants are mapped
-/// to their evaluators; the scalar and SIMD entry points differ only in how they
-/// loop over it.
-#[inline]
-fn wahba_sphere_kernel_kind_unchecked(
-    sep: HalfAngleSeparation,
-    penalty_order: usize,
-    kernel: SphereWahbaKernel,
-) -> f64 {
-    match kernel {
-        SphereWahbaKernel::Sobolev => wahba_sphere_kernel_sobolev(sep, penalty_order),
-        SphereWahbaKernel::SobolevTruncated { lmax } => {
-            let coeffs = sobolev_s2_truncated_coefficients(lmax as usize, penalty_order);
-            legendre_series::<0>(sep.cos_gamma(), &coeffs)
-        }
+/// The scalar product of two unit vectors gives `cos γ`, and close to 1 that has few digits of `γ`:
+/// for places `10⁻⁶` degrees apart, 10 cm on the earth, `u` would be off by 27 %, and `K(0)` would
+/// depend on the center (#2489). Here `u` and `v` are sums of squares, so nothing cancels. The one
+/// that is small has all its digits, and `u` is exactly 0 between a place and itself.
+#[derive(Clone, Copy)]
+struct HalfAngle {
+    u: f64,
+    v: f64,
+}
+
+impl HalfAngle {
+    /// `u = sin²(Δφ/2) + cos φ cos φ' sin²(Δψ/2)`. The opposite of the second place, at `−φ'` and
+    /// `ψ' + π`, has the angle `π − γ`, so the same formula gives `v`.
+    #[inline]
+    fn between(a: Place, b: Place) -> Self {
+        // `4 sin²(Δ/2)` is the squared distance of the angles' points on the unit circle.
+        let square = |x: f64, y: f64| x * x + y * y;
+        let across = a.cos_lat - b.cos_lat;
+        let both = a.cos_lat * b.cos_lat;
+        let u = square(a.sin_lat - b.sin_lat, across)
+            + both * square(a.sin_lon - b.sin_lon, a.cos_lon - b.cos_lon);
+        let v = square(a.sin_lat + b.sin_lat, across)
+            + both * square(a.sin_lon + b.sin_lon, a.cos_lon + b.cos_lon);
+        Self { u: (0.25 * u).clamp(0.0, 1.0), v: (0.25 * v).clamp(0.0, 1.0) }
+    }
+
+    /// The first partial derivatives of `u` in the latitude and the longitude of `a`, and the
+    /// second ones: twice in the latitude, in both, twice in the longitude.
+    #[inline]
+    fn partials(a: Place, b: Place) -> ([f64; 2], [f64; 3]) {
+        let sin_dlat = a.sin_lat * b.cos_lat - a.cos_lat * b.sin_lat;
+        let cos_dlat = a.cos_lat * b.cos_lat + a.sin_lat * b.sin_lat;
+        let sin_dlon = a.sin_lon * b.cos_lon - a.cos_lon * b.sin_lon;
+        let cos_dlon = a.cos_lon * b.cos_lon + a.sin_lon * b.sin_lon;
+        let (sin_gap, cos_gap) = (a.sin_lon - b.sin_lon, a.cos_lon - b.cos_lon);
+        let u_lon = 0.25 * (sin_gap * sin_gap + cos_gap * cos_gap);
+        (
+            [
+                0.5 * sin_dlat - a.sin_lat * b.cos_lat * u_lon,
+                0.5 * a.cos_lat * b.cos_lat * sin_dlon,
+            ],
+            [
+                0.5 * cos_dlat - a.cos_lat * b.cos_lat * u_lon,
+                -0.5 * a.sin_lat * b.cos_lat * sin_dlon,
+                0.5 * a.cos_lat * b.cos_lat * cos_dlon,
+            ],
+        )
     }
 }
 
-/// SIMD lane-wise evaluation over four half-angle separations. Both branches
-/// are scalar-per-lane because the closed forms contain non-vector elementary and polylogarithm calls; what the vector form buys is
-/// the *separation* arithmetic (see
-/// [`super::sphere_half_angle::half_angle_separation`]), which is pure `+ − ×`.
-#[inline]
-pub(crate) fn wahba_sphere_kernel_simd_kind(
-    u: wide::f64x4,
-    v: wide::f64x4,
-    penalty_order: usize,
-    kernel: SphereWahbaKernel,
-) -> wide::f64x4 {
-    use wide::f64x4;
-    if !(1..=4).contains(&penalty_order) {
-        return f64x4::from(f64::NAN);
-    }
-    let zero = f64x4::ZERO;
-    let u_lanes = u.fast_max(zero).fast_min(f64x4::ONE).to_array();
-    let v_lanes = v.fast_max(zero).fast_min(f64x4::ONE).to_array();
-    let mut out = [0.0_f64; 4];
-    for lane in 0..4 {
-        let sep = HalfAngleSeparation {
-            u: u_lanes[lane],
-            v: v_lanes[lane],
+/// The kernel of one smooth.
+enum Kernel {
+    /// The complete sum for the penalty order 2 or 3.
+    Closed(usize),
+    /// `Σ c_ℓ P_ℓ(cos γ)` with these `c_ℓ`.
+    Series(Vec<f64>),
+}
+
+/// The complete sum has no closed form at `m = 4`. After so many degrees the rest is `2·10⁻¹²` of
+/// the kernel at its center.
+const FOURTH_ORDER_DEGREES: usize = 96;
+
+impl Kernel {
+    fn new(spec: &SphericalSplineBasisSpec) -> Result<Self, BasisError> {
+        let m = spec.penalty_order;
+        let degrees = match spec.wahba_kernel {
+            SphereWahbaKernel::SobolevTruncated { lmax } => usize::from(lmax),
+            // The terms fall like `ℓ^{1−2m}`, so this sum has no value at the center (#2475).
+            SphereWahbaKernel::Sobolev if m == 1 => crate::bail_invalid_basis!(
+                "a smooth on the sphere with penalty_order=1 needs lmax=, such as lmax=50: \
+                 without a last degree its kernel is infinite where two points meet; or take \
+                 penalty_order=2 or 3"
+            ),
+            SphereWahbaKernel::Sobolev if m <= 3 => return Ok(Self::Closed(m)),
+            SphereWahbaKernel::Sobolev => FOURTH_ORDER_DEGREES,
         };
-        out[lane] = wahba_sphere_kernel_kind_unchecked(sep, penalty_order, kernel);
+        // The constant has no roughness and no part in the kernel.
+        let coefficients = (1..=degrees).map(|degree| {
+            let l = degree as f64;
+            let roughness = (l * (l + 1.0)).powi(m as i32);
+            (2.0 * l + 1.0) / (4.0 * std::f64::consts::PI * roughness)
+        });
+        Ok(Self::Series(std::iter::once(0.0).chain(coefficients).collect()))
     }
-    f64x4::from(out)
+
+    /// `dᵒK/duᵒ` for the `ORDER` 0, 1 or 2. At the center, `u = 0`, the closed forms have no
+    /// second one, and `m = 2` no first.
+    #[inline]
+    fn derivative<const ORDER: usize>(&self, angle: HalfAngle) -> f64 {
+        match self {
+            Self::Closed(m) => {
+                closed_form::<ORDER>(angle, *m) / (4.0 * std::f64::consts::PI)
+            }
+            Self::Series(coefficients) => {
+                // `cos γ = 1 − 2u`
+                let cos_gamma = (angle.v - angle.u).clamp(-1.0, 1.0);
+                (-2.0_f64).powi(ORDER as i32) * legendre_series::<ORDER>(cos_gamma, coefficients)
+            }
+        }
+    }
 }
 
-/// Spectral derivative of the Sobolev sphere kernel w.r.t. `cos gamma`.
-/// Exact closed-form derivative `dK_m^{Sobolev}/d(cos gamma)` for
-/// `m in {1, 2, 3}`, differentiating the SAME polylogarithm closed forms used
-/// by [`wahba_sphere_kernel_sobolev_closed_form`] so the design jet aligns with
-/// the forward design to full precision (the slowly-convergent spectral
-/// derivative series below was accurate enough for the kernel VALUE but lost
-/// ~1.8 relative error on its DERIVATIVE at low `m`).
-///
-/// With `u = (1 - cos gamma)/2`, `du/d(cos gamma) = -1/2`:
-///   m=1: K = (-ln u - 1)/(4π)              ⇒ dK/du = -1/(4π u)
-///   m=2: K = (Li₂(1-u) + 1 - π²/6)/(4π)    ⇒ dK/du = ln(u)/((1-u)·4π)
-///   m=3: K = (-2Li₃(u) - Li₂(1-u) + ln(u)·Li₂(u) + 2ζ₃ + π²/6 - 2)/(4π)
-///        ⇒ dK/du = [-Li₂(u)/u - ln(u)/(1-u) - ln(u)·ln(1-u)/u]/(4π)
-/// using d Li₂(z)/dz = -ln(1-z)/z and d Li₃(z)/dz = Li₂(z)/z.
+/// `4π dᵒK/duᵒ` for `m = 2` and `3`. The values are in Beatson and zu Castell, Thinplate Splines on
+/// the Sphere, SIGMA 14 (2018) 083, section 6.2, and `Li₂'(z) = −ln(1−z)/z`, `Li₃'(z) = Li₂(z)/z`
+/// give the rest.
 #[inline]
-fn wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(
-    sep: HalfAngleSeparation,
-    m: usize,
-) -> f64 {
-    let four_pi = 4.0 * std::f64::consts::PI;
-    // `1 - u` is carried as the separation's own `v = cos²(γ/2)` rather than as
-    // `1.0 - u`, because `v` is the quantity that vanishes at the ANTIPODE and
-    // only this form resolves it. Going through `u` instead destroys the
-    // antipodal end outright — at `cos γ = -1 + 1e-16`, `1 - cos γ` rounds to
-    // `2.0`, so `u` rounds to `1.0` and `1.0 - u` is `0`, reporting an exact
-    // antipode for a pair that is not one. Both halves reach here already taken
-    // from the side where they are small and exact (#2489).
-    let u = sep.u;
-    let v = sep.v;
-    // `ln u`, taken from whichever of the two exact halves is the small one.
-    // `ln_1p(-v)` keeps full relative accuracy as `v → 0` (where `ln u → 0` and
-    // is about to be divided by `v`); `u.ln()` keeps it as `u → 0`, where
-    // `ln_1p` would have to reconstitute a tiny `1 - v` and lose the digits.
+fn closed_form<const ORDER: usize>(HalfAngle { u, v }: HalfAngle, m: usize) -> f64 {
+    if ORDER == 0 {
+        let sixth = std::f64::consts::PI * std::f64::consts::PI / 6.0;
+        // At a center `v` is 1 only up to its rounding, and this takes `Li₂(v)` from `u = 0`.
+        let dilog_v = dilog_of_complement(u, v);
+        if m == 2 {
+            return dilog_v + 1.0 - sixth;
+        }
+        let product = if u == 0.0 { 0.0 } else { u.ln() * dilog_unit(u) };
+        return -2.0 * trilog_unit(u) - dilog_v + product + 2.0 * trilog_unit(1.0) + sixth - 2.0;
+    }
+    // A number close to 1 has few digits of its logarithm. The other half has them all.
     let ln_u = if v <= 0.5 { (-v).ln_1p() } else { u.ln() };
-    // `ln(1-u) = ln v`, by the same rule mirrored. Taking it as `v.ln()` near
-    // the COINCIDENT end costs relative accuracy for exactly the reason `ln u`
-    // costs it near the antipodal end: at `u = 5e-11` the true `ln v` is
-    // `-5e-11`, but `v` can only carry `1 - 5e-11` to an absolute `1.1e-16`, so
-    // the answer arrives with `2.2e-6` relative error. That error was reaching
-    // the m=3 derivative — measured 2.4e-6 against a 40-digit reference at
-    // `cos γ = 1 - 1e-10`, against `< 2e-14` everywhere else on the branch.
     let ln_v = if u <= 0.5 { (-u).ln_1p() } else { v.ln() };
-    // `ln(u)/(1-u)` is `0/0` at the antipode with the finite limit `-1`:
-    // `ln(1-v)/v = -1 - v/2 - v²/3 - …`. This is the factor that carries the
-    // antipodal limit of BOTH the m=2 and the m=3 form.
-    let ln_u_over_v = if v == 0.0 { -1.0 } else { ln_u / v };
-    let dk_du = match m {
-        1 => -1.0 / (four_pi * u),
-        2 => ln_u_over_v / four_pi,
-        // `ln u` cancels at the center.
-        3 if u == 0.0 => -1.0 / four_pi,
-        3 => {
-            let li2_u = dilog_unit(u);
-            // `ln(u)·ln(1-u)/u` is `0·(-∞)` at the antipode and vanishes there
-            // like `v·ln v`; nothing cancels in it for `v > 0`.
-            let cross = if v == 0.0 { 0.0 } else { ln_u * ln_v / u };
-            (-li2_u / u - ln_u_over_v - cross) / four_pi
-        }
-        // SAFETY: the sole caller
-        // `wahba_sphere_kernel_sobolev_derivative_dhav` dispatches to this
-        // closed form only inside `(1..=3).contains(&m)`, so
-        // any other `m` is a caller-contract violation (a programming error,
-        // not runtime data), and panicking surfaces it instead of returning a
-        // silently-wrong derivative.
-        other => {
-            panic!("closed-form Sobolev derivative only defined for m in {{1,2,3}}; got m={other}")
-        }
-    };
-    dk_du
-}
-
-/// `dK_m^{Sobolev}/du` with respect to the half-angle separation
-/// `u = sin²(γ/2)`.
-pub(crate) fn wahba_sphere_kernel_sobolev_derivative_dhav(
-    sep: HalfAngleSeparation,
-    m: usize,
-) -> f64 {
-    if (1..=3).contains(&m) {
-        return wahba_sphere_kernel_sobolev_closed_form_derivative_dhav(sep, m);
-    }
-    let coeffs = sobolev_s2_truncated_coefficients(SOBOLEV_SERIES_DEGREES, m);
-    // `d(cos γ)/du = −2`.
-    -2.0 * legendre_series::<1>(sep.cos_gamma(), &coeffs)
-}
-
-/// Unified `dK/du` for any [`SphereWahbaKernel`] kind, against the half-angle
-/// separation `u = sin²(γ/2)`.
-///
-/// This is the form the design jet wants: paired with
-/// [`super::sphere_half_angle::half_angle_partials`] it computes the `|γ|` cusp
-/// gradient as a product of two finite factors, where the `cos γ` chain has to
-/// recover it from `∞ · 0` (#2489).
-#[inline]
-pub(crate) fn wahba_sphere_kernel_derivative_dhav_kind(
-    sep: HalfAngleSeparation,
-    penalty_order: usize,
-    kernel: SphereWahbaKernel,
-) -> f64 {
-    match kernel {
-        SphereWahbaKernel::Sobolev => {
-            wahba_sphere_kernel_sobolev_derivative_dhav(sep, penalty_order)
-        }
-        SphereWahbaKernel::SobolevTruncated { lmax } => {
-            let coeffs = sobolev_s2_truncated_coefficients(lmax as usize, penalty_order);
-            -2.0 * legendre_series::<1>(sep.cos_gamma(), &coeffs)
-        }
+    // Opposite the center, at `v = 0`, these three are at their limits.
+    let ratio = if v == 0.0 { -1.0 } else { ln_u / v };
+    let product = if v == 0.0 { 0.0 } else { ln_u * ln_v };
+    let second = if v == 0.0 { 0.5 } else { (v / u + ln_u) / (v * v) };
+    match (ORDER, m) {
+        (1, 2) => ratio,
+        // `ln u` cancels.
+        (1, _) if u == 0.0 => -1.0,
+        (1, _) => -dilog_unit(u) / u - ratio - product / u,
+        (_, 2) => second,
+        _ => (dilog_unit(u) + u * ratio + product) / (u * u) - second,
     }
 }
 
-/// `d²K_m^{Sobolev}/du²`. For `m ∈ {1, 2, 3}` this differentiates the closed
-/// forms of [`wahba_sphere_kernel_sobolev_closed_form_derivative_dhav`] once more
-/// (`dv/du = −1`, `d Li₂(u)/du = −ln v / u`):
+/// `Σ_ℓ c_ℓ P_ℓ` at `cos_gamma`, differentiated `ORDER` times with respect to it.
 ///
 /// ```text
-///   m=1:  1/(4π u²)
-///   m=2:  (v/u + ln u) / (4π v²)
-///   m=3:  [ (Li₂(u) + u·ln u / v + ln u · ln v)/u² − (v/u + ln u)/v² ] / (4π)
+///   P_ℓ(x) = ((2ℓ − 1)·x·P_{ℓ−1}(x) − (ℓ − 1)·P_{ℓ−2}(x)) / ℓ
+///   P'_ℓ(x) = (2ℓ − 1)·P_{ℓ−1}(x) + P'_{ℓ−2}(x),   and the same once more for P''_ℓ
 /// ```
 ///
-/// all three divergent at coincidence, where the caller never asks for them.
-/// `m = 4` differentiates the same truncated spectral series as the first
-/// derivative, which converges there.
-fn wahba_sphere_kernel_sobolev_second_derivative_dhav(sep: HalfAngleSeparation, m: usize) -> f64 {
-    if !(1..=3).contains(&m) {
-        let coeffs = sobolev_s2_truncated_coefficients(SOBOLEV_SERIES_DEGREES, m);
-        // The sweep produces `d²K/d(cos γ)²`, and `(d(cos γ)/du)² = 4`.
-        return 4.0 * legendre_series::<2>(sep.cos_gamma(), &coeffs);
-    }
-    let four_pi = 4.0 * std::f64::consts::PI;
-    let u = sep.u;
-    let v = sep.v;
-    assert!(
-        u > 0.0,
-        "Sobolev m={m} second derivative diverges at coincidence (u = sin²(γ/2) = {u}); \
-         the caller resolves coincidence without it"
-    );
-    // `ln u` and `ln v`, each from whichever exact half is small, as in the
-    // first derivative.
-    let ln_u = if v <= 0.5 { (-v).ln_1p() } else { u.ln() };
-    let ln_v = if u <= 0.5 { (-u).ln_1p() } else { v.ln() };
-    // `(v/u + ln u)/v²` is `0/0` at the antipode with the finite limit `½`, since
-    // `v/u + ln u = v²/2 + 2v³/3 + …`. Away from it the cancellation costs
-    // `O(ε/v)` relative, and the `(∂u)² = O(v)` factor it multiplies in the
-    // Hessian brings that back to `O(ε)`.
-    let antipode = if v == 0.0 { 0.5 } else { (v / u + ln_u) / (v * v) };
-    match m {
-        1 => 1.0 / (four_pi * u * u),
-        2 => antipode / four_pi,
-        _ => {
-            let ln_u_over_v = if v == 0.0 { -1.0 } else { ln_u / v };
-            let cross = if v == 0.0 { 0.0 } else { ln_u * ln_v };
-            ((dilog_unit(u) + u * ln_u_over_v + cross) / (u * u) - antipode) / four_pi
+/// These recurrences hold on the closed interval. The usual
+/// `P'_ℓ = ℓ(P_{ℓ−1} − x·P_ℓ)/(1 − x²)` is `0/0` at the ends and loses half the digits near them.
+#[inline]
+fn legendre_series<const ORDER: usize>(x: f64, coefficients: &[f64]) -> f64 {
+    // [P, P', P''] at degrees ℓ − 2 and ℓ − 1.
+    let mut before = [1.0, 0.0, 0.0];
+    let mut last = [x, 1.0, 0.0];
+    let first = coefficients.iter().zip([before[ORDER], last[ORDER]]);
+    let mut sum: f64 = first.map(|(coefficient, p)| coefficient * p).sum();
+    for (degree, coefficient) in coefficients.iter().enumerate().skip(2) {
+        let l = degree as f64;
+        let odd = 2.0 * l - 1.0;
+        let mut next = [(odd * x * last[0] - (l - 1.0) * before[0]) / l, 0.0, 0.0];
+        for k in 1..=ORDER {
+            next[k] = odd * last[k - 1] + before[k];
         }
+        sum += coefficient * next[ORDER];
+        before = last;
+        last = next;
     }
+    sum
 }
 
-/// Unified `d²K/du²` for any [`SphereWahbaKernel`] kind, the second-order
-/// companion of [`wahba_sphere_kernel_derivative_dhav_kind`]. The Sobolev
-/// `m ≤ 3` arms are only defined for `u > 0`.
-pub(crate) fn wahba_sphere_kernel_second_derivative_dhav_kind(
-    sep: HalfAngleSeparation,
-    penalty_order: usize,
-    kernel: SphereWahbaKernel,
-) -> f64 {
-    match kernel {
-        SphereWahbaKernel::Sobolev => {
-            wahba_sphere_kernel_sobolev_second_derivative_dhav(sep, penalty_order)
-        }
-        SphereWahbaKernel::SobolevTruncated { lmax } => {
-            let coeffs = sobolev_s2_truncated_coefficients(lmax as usize, penalty_order);
-            4.0 * legendre_series::<2>(sep.cos_gamma(), &coeffs)
-        }
-    }
-}
-
-/// Whether the kernel's input-location Hessian exists where an evaluation point
-/// coincides with a center, which is exactly when `dK/du` is finite at `u = 0`:
-/// there `∂u = 0` and the Hessian is `K'(0)·∂²u`. The Sobolev spectral sum for
-/// `K'(0)` goes like `Σ ℓ^{3−2m}`, so it needs `m ≥ 3`. Every truncated kernel
-/// is a polynomial in `cos γ` and smooth.
-pub(crate) fn wahba_sphere_kernel_hessian_exists_at_coincidence(
-    penalty_order: usize,
-    kernel: SphereWahbaKernel,
-) -> bool {
-    match kernel {
-        SphereWahbaKernel::Sobolev => penalty_order >= 3,
-        SphereWahbaKernel::SobolevTruncated { .. } => true,
-    }
-}
+#[cfg(test)]
+mod tests;
