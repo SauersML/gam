@@ -411,7 +411,7 @@ fn a_correction_survives_the_json_round_trip_2601() {
 /// centre lies, and is never wider than without the walls.
 #[test]
 fn the_interval_of_a_bounded_coefficient_leaves_equal_tails() {
-    let half_line = [-8.0, -2.0, 0.0, 0.5, 1.5, 3.0].map(|center| (center, f64::INFINITY));
+    let half_line = [-8.0_f64, -2.0, 0.0, 0.5, 1.5, 3.0].map(|center| (center, f64::INFINITY));
     let boxes = [(0.6, 1.0), (-3.0, 2.0), (12.0, 2.0)];
     for (center, upper) in half_line.into_iter().chain(boxes) {
         let walls = [([1.0], 0.0), ([-1.0], -upper)];
