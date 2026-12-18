@@ -494,7 +494,7 @@ mod banded_rows_design_tests {
     /// rotated against its in-memory design.
     #[test]
     fn operator_products_are_those_of_the_dense_design() {
-        let knots = internal::generate_full_knot_vector((0.0, 1.0), 3, 3).unwrap();
+        let knots = generate_full_knot_vector((0.0, 1.0), 3, 3).unwrap();
         let bases: [Arc<dyn BandedRows>; 2] = [
             Arc::new(BsplineRows::new(knots.view(), 3, 0).unwrap().into_owned()),
             Arc::new(PeriodicBsplineRows::new(0.1, 0.8, 3, 4, 0).unwrap()),

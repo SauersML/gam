@@ -350,10 +350,8 @@ mod tests {
 
     fn bases() -> Vec<FixedBasis> {
         let open = |degree: usize| {
-            let mut knots = vec![0.0; degree + 1];
-            knots.extend([0.3, 0.6]);
-            knots.extend(vec![1.0; degree + 1]);
-            FixedBasis::bspline(Array1::from(knots), degree, 2).expect("an open spline")
+            let knots = clamped_knots((0.0, 1.0), [0.3, 0.6], degree);
+            FixedBasis::bspline(knots, degree, 2).expect("an open spline")
         };
         let closed =
             || FixedBasis::closed_bspline((-0.1, 1.4), 6, 3, 2).expect("a closed spline");

@@ -70,12 +70,8 @@ pub(crate) fn natural_cubic_chart(
         }
     }
     let ends = [knots[0], knots[k - 1]];
-    let clamped = Array1::from_iter(
-        [ends[0]; 3]
-            .into_iter()
-            .chain(knots.iter().copied())
-            .chain([ends[1]; 3]),
-    );
+    let interior = knots.slice(s![1..k - 1]);
+    let clamped = clamped_knots(ends.into(), interior.iter().copied(), 3);
     // The interpolation conditions on the B-spline coefficients: `k` values, then
     // the curvature at each end, brought to the values' scale.
     let values = BsplineRows::new(clamped.view(), 3, 0)?.dense(knots.view());
@@ -100,63 +96,6 @@ pub(crate) fn natural_cubic_chart(
     let solution = factor.solve(unit.as_ref());
     let chart = Array2::from_shape_fn((k + 2, k), |(row, column)| solution[(row, column)]);
     Ok((clamped, chart))
-}
-
-/// Place `k` cr knots at evenly-spaced quantiles of the unique sorted data,
-/// exactly as mgcv's default `cr` knot placement: the first and last knots are
-/// the min/max, and the interior knots are at the `1/(k-1) … (k-2)/(k-1)`
-/// quantiles of the *unique* observed values. Returns a strictly increasing
-/// length-`k` knot vector.
-pub(crate) fn select_cr_knots(data: ArrayView1<'_, f64>, k: usize) -> Result<Array1<f64>, BasisError> {
-    if k < 2 {
-        crate::bail_invalid_basis!("cubic regression spline requires k >= 2, got {k}");
-    }
-    if data.is_empty() {
-        crate::bail_invalid_basis!("cannot place cr knots on empty data");
-    }
-    if data.iter().any(|x| !x.is_finite()) {
-        crate::bail_invalid_basis!("cr knot placement requires finite data");
-    }
-    let mut sorted: Vec<f64> = data.iter().copied().collect();
-    sorted.sort_by(f64::total_cmp);
-    // Unique values (mgcv places cr knots on the unique data quantiles).
-    let mut unique: Vec<f64> = Vec::with_capacity(sorted.len());
-    for &v in &sorted {
-        if unique.last().map(|&p| p != v).unwrap_or(true) {
-            unique.push(v);
-        }
-    }
-    let nu = unique.len();
-    if nu < k {
-        crate::bail_invalid_basis!(
-            "cubic regression spline with k={k} requires at least {k} distinct \
-             values, got {nu}"
-        );
-    }
-    // mgcv's `place.knots`: knots at quantile type-1-ish positions over the
-    // index range [0, nu-1] evenly in (k-1) steps. Endpoints are exact min/max.
-    let mut knots = Array1::<f64>::zeros(k);
-    for j in 0..k {
-        let pos = (j as f64) * ((nu - 1) as f64) / ((k - 1) as f64);
-        let lo = pos.floor() as usize;
-        let hi = pos.ceil() as usize;
-        let frac = pos - lo as f64;
-        knots[j] = if lo == hi {
-            unique[lo]
-        } else {
-            unique[lo] * (1.0 - frac) + unique[hi] * frac
-        };
-    }
-    // Guard strict monotonicity in case of ties from interpolation rounding.
-    for i in 1..k {
-        if !(knots[i] > knots[i - 1]) {
-            crate::bail_invalid_basis!(
-                "cr knot placement produced non-increasing knots (too many knots \
-                 for the data spread); reduce k"
-            );
-        }
-    }
-    Ok(knots)
 }
 
 #[cfg(test)]
@@ -224,19 +163,6 @@ mod tests {
         let line = derivative(&knots, 0, xs.view()).dot(&array![-1.0, 3.0]);
         for (got, want) in line.iter().zip([-9.0, -1.0, 0.0, 3.0, 9.0]) {
             assert!((got - want).abs() < 1e-13, "{got} against {want}");
-        }
-    }
-
-    /// Knot placement returns endpoints = min/max and strictly increasing knots.
-    #[test]
-    fn cr_knots_span_data_and_increase() {
-        let data = Array1::from((0..50).map(|i| i as f64 / 49.0).collect::<Vec<_>>());
-        let knots = select_cr_knots(data.view(), 5).unwrap();
-        assert_eq!(knots.len(), 5);
-        assert!((knots[0] - 0.0).abs() < 1e-12);
-        assert!((knots[4] - 1.0).abs() < 1e-12);
-        for i in 1..5 {
-            assert!(knots[i] > knots[i - 1]);
         }
     }
 }

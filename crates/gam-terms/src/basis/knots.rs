@@ -1,5 +1,5 @@
-//! Clamped knot-vector generation: interior knots placed evenly, at
-//! quantiles, or one after the other in the fullest interval.
+//! Where the knots of a spline go: evenly, at quantiles of the data, one after the other in the
+//! fullest interval, or where somebody wants them.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -7,132 +7,179 @@ use std::ops::Range;
 
 use super::*;
 
-/// Generates the full knot vector with clamped boundary knots.
+/// `interior` between `degree + 1` copies of each end of the range.
 ///
-/// Standard B-spline construction: boundary values are repeated (degree + 1) times
-/// to ensure the basis functions are well-supported across the entire data domain.
-/// This prevents "ghost" basis functions with support mostly outside the data range,
-/// which would create near-zero columns in the design matrix and ill-conditioned systems.
+/// With simple knots at the ends, some functions would have most of their support outside the
+/// range. Their columns would be nearly zero and the design ill-conditioned.
+pub(crate) fn clamped_knots(
+    (low, high): (f64, f64),
+    interior: impl IntoIterator<Item = f64>,
+    degree: usize,
+) -> Array1<f64> {
+    let mut knots = vec![low; degree + 1];
+    knots.extend(interior);
+    knots.resize(knots.len() + degree + 1, high);
+    Array1::from(knots)
+}
+
+/// The clamped knots that a [`BSplineKnotSpec::Automatic`] has on `data`.
+pub(crate) fn automatic_knot_vector(
+    data: ArrayView1<'_, f64>,
+    num_internal_knots: usize,
+    placement: BSplineKnotPlacement,
+    degree: usize,
+) -> Result<Array1<f64>, BasisError> {
+    match placement {
+        BSplineKnotPlacement::Uniform => {
+            generate_full_knot_vector(finite_data_range(data)?, num_internal_knots, degree)
+        }
+        BSplineKnotPlacement::Quantile => {
+            generate_full_knot_vector_quantile(data, num_internal_knots, degree)
+        }
+        BSplineKnotPlacement::Fullest => fullest_knots(data, num_internal_knots, degree),
+    }
+}
+
+/// The smallest and the largest value.
+fn finite_data_range(data: ArrayView1<'_, f64>) -> Result<(f64, f64), BasisError> {
+    if data.is_empty() {
+        crate::bail_invalid_basis!("cannot infer knot range from empty data");
+    }
+    if data.iter().any(|v| !v.is_finite()) {
+        crate::bail_invalid_basis!("automatic knot placement requires finite data values");
+    }
+    Ok(data.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &x| {
+        (if x < low { x } else { low }, if x > high { x } else { high })
+    }))
+}
+
+fn sorted(data: ArrayView1<'_, f64>) -> Vec<f64> {
+    let mut values = data.to_vec();
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+/// Clamped knots with evenly spaced ones between the ends.
 pub fn generate_full_knot_vector(
     data_range: (f64, f64),
     num_internal_knots: usize,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
-    let (minval, maxval) = data_range;
-
-    // Double-check for degenerate range - this should be caught by the public function
-    // but we add it here as a defensive measure
-    if minval == maxval {
+    let (low, high) = data_range;
+    if low == high {
         return Err(BasisError::DegenerateRange(num_internal_knots));
     }
-
-    let h = (maxval - minval) / (num_internal_knots as f64 + 1.0);
-    let total_knots = num_internal_knots + 2 * (degree + 1);
-
-    let mut knots = Vec::with_capacity(total_knots);
-
-    // Clamped start: repeat minval (degree + 1) times
-    for _ in 0..=degree {
-        knots.push(minval);
-    }
-
-    // Internal knots: uniformly spaced
-    for i in 1..=num_internal_knots {
-        knots.push(minval + i as f64 * h);
-    }
-
-    // Clamped end: repeat maxval (degree + 1) times
-    for _ in 0..=degree {
-        knots.push(maxval);
-    }
-
-    Ok(Array::from_vec(knots))
+    let width = (high - low) / (num_internal_knots as f64 + 1.0);
+    let interior = (1..=num_internal_knots).map(|i| low + i as f64 * width);
+    Ok(clamped_knots(data_range, interior, degree))
 }
 
-/// The support quantile interior knots are placed on: the distinct values of
-/// `sorted` (ascending) that lie strictly between its first and last entries.
+/// The value at a `position` between the indices of `values`, linear between neighbours.
+fn value_at(values: &[f64], position: f64) -> f64 {
+    let (below, above) = (position.floor() as usize, position.ceil() as usize);
+    if below == above {
+        return values[below];
+    }
+    let share = position - below as f64;
+    values[below] * (1.0 - share) + values[above] * share
+}
+
+/// The distinct values of `sorted` (ascending) strictly between its first and its last.
 ///
-/// `generate_full_knot_vector_quantile` interpolates its knots on this set and never places more
-/// of them than it has values.
+/// [`generate_full_knot_vector_quantile`] has its knots at quantiles of these, and never more of
+/// them.
 pub fn quantile_knot_support(sorted: &[f64]) -> Vec<f64> {
-    let (Some(&minval), Some(&maxval)) = (sorted.first(), sorted.last()) else {
+    let (Some(&low), Some(&high)) = (sorted.first(), sorted.last()) else {
         return Vec::new();
     };
-    let mut support: Vec<f64> = Vec::with_capacity(sorted.len());
-    for &x in sorted {
-        if x <= minval || x >= maxval || support.last() == Some(&x) {
-            continue;
-        }
-        support.push(x);
-    }
+    let mut support: Vec<f64> = sorted.iter().copied().filter(|&x| low < x && x < high).collect();
+    support.dedup();
     support
 }
 
-/// `count` knots at evenly spaced quantiles of the ascending values `support`,
-/// interpolated between neighbours.
+/// `count` knots at evenly spaced quantiles of the ascending values `support`.
 pub fn quantile_knots(support: &[f64], count: usize) -> impl Iterator<Item = f64> + '_ {
     let last = support.len().saturating_sub(1) as f64;
-    (1..=count).map(move |j| {
-        let pos = j as f64 / (count + 1) as f64 * last;
-        let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
-        if lo == hi {
-            return support[lo];
-        }
-        let frac = pos - lo as f64;
-        support[lo] * (1.0 - frac) + support[hi] * frac
-    })
+    (1..=count).map(move |j| value_at(support, j as f64 / (count + 1) as f64 * last))
 }
 
-/// The clamped knot vector of [`BSplineKnotPlacement::Quantile`] on the range of `data`: as many
-/// internal knots as asked for, but at most one for each distinct value between the extremes.
+/// Clamped knots of [`BSplineKnotPlacement::Quantile`] on the range of `data`: as many between the
+/// ends as asked for, but at most one for each distinct value there.
 pub fn generate_full_knot_vector_quantile(
     data: ArrayView1<'_, f64>,
     num_internal_knots: usize,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
-    let (minval, maxval) = finite_data_range(data)?;
-    if minval == maxval {
+    let (low, high) = finite_data_range(data)?;
+    if low == high {
         return Err(BasisError::DegenerateRange(num_internal_knots));
     }
-    let mut sorted = data.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let support = quantile_knot_support(&sorted);
-    let mut knots = vec![minval; degree + 1];
-    let mut last = minval;
+    let support = quantile_knot_support(&sorted(data));
+    let mut interior = Vec::new();
+    let mut last = low;
     for knot in quantile_knots(&support, num_internal_knots.min(support.len())) {
         // Between values that differ by rounding, two knots can fall on one number.
-        if knot > last && knot < maxval {
-            knots.push(knot);
+        if knot > last && knot < high {
+            interior.push(knot);
             last = knot;
         }
     }
-    knots.resize(knots.len() + degree + 1, maxval);
-    Ok(Array::from_vec(knots))
+    Ok(clamped_knots((low, high), interior, degree))
 }
 
-/// The clamped knot vector of [`BSplineKnotPlacement::Fullest`] on `data_range`:
-/// one internal knot at a time in the interval that holds the most distinct
-/// values of `data` (ties left to right), at its coarsest separating dyadic
-/// point.
-///
-/// Intervals are half-open `[t_j, t_{j+1})` except the last, which also holds
-/// the range maximum, the same convention the basis evaluation uses.
-pub(super) fn generate_full_knot_vector_fullest(
+/// `k` knots at evenly spaced quantiles of the distinct values of `data`, the outer ones at its
+/// ends: where mgcv has those of a cubic regression spline.
+pub(crate) fn select_cr_knots(
     data: ArrayView1<'_, f64>,
-    data_range: (f64, f64),
+    k: usize,
+) -> Result<Array1<f64>, BasisError> {
+    if k < 2 {
+        crate::bail_invalid_basis!("cubic regression spline requires k >= 2, got {k}");
+    }
+    finite_data_range(data)?;
+    let mut distinct = sorted(data);
+    distinct.dedup();
+    let count = distinct.len();
+    if count < k {
+        crate::bail_invalid_basis!(
+            "cubic regression spline with k={k} requires at least {k} distinct \
+             values, got {count}"
+        );
+    }
+    let last = (count - 1) as f64;
+    let knots: Vec<f64> =
+        (0..k).map(|j| value_at(&distinct, j as f64 * last / (k - 1) as f64)).collect();
+    // Between values that differ by rounding, two knots can fall on one number.
+    if knots.windows(2).any(|pair| pair[0] >= pair[1]) {
+        crate::bail_invalid_basis!(
+            "cr knot placement produced non-increasing knots (too many knots \
+             for the data spread); reduce k"
+        );
+    }
+    Ok(Array1::from(knots))
+}
+
+/// Clamped knots of [`BSplineKnotPlacement::Fullest`] on the range of `data`: one at a time in the
+/// interval with the most distinct values, the leftmost of several, at the coarsest dyadic point
+/// that separates them.
+///
+/// A value on a knot is in the interval to its right, as where the basis is evaluated, and the
+/// largest one is in the last interval.
+fn fullest_knots(
+    data: ArrayView1<'_, f64>,
     num_internal_knots: usize,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
+    let data_range = finite_data_range(data)?;
     if data_range.0 == data_range.1 {
         return Err(BasisError::DegenerateRange(num_internal_knots));
     }
-    let mut distinct: Vec<f64> = data.iter().copied().collect();
-    distinct.sort_by(f64::total_cmp);
+    let mut distinct = sorted(data);
     distinct.dedup();
     // The intervals that a knot can split, each with that knot, and which of them holds most.
     let mut splits: Vec<(Range<usize>, [f64; 3])> = Vec::new();
     let mut fullest: BinaryHeap<(usize, Reverse<usize>, usize)> = BinaryHeap::new();
-    let mut internal: Vec<f64> = Vec::with_capacity(num_internal_knots);
+    let mut interior: Vec<f64> = Vec::with_capacity(num_internal_knots);
     let mut offered = vec![(0..distinct.len(), data_range.0, data_range.1)];
     loop {
         for (held, left, right) in offered.drain(..) {
@@ -143,37 +190,30 @@ pub(super) fn generate_full_knot_vector_fullest(
                 splits.push((held, [left, knot, right]));
             }
         }
-        if internal.len() == num_internal_knots {
+        if interior.len() == num_internal_knots {
             break;
         }
         let Some((_, _, place)) = fullest.pop() else {
             crate::bail_invalid_basis!(
                 "no knot interval of {} internal knots holds two separable distinct values; \
                  {} internal knots exceed what the {} distinct covariate values resolve",
-                internal.len(),
+                interior.len(),
                 num_internal_knots,
                 distinct.len()
             );
         };
         let (held, [left, knot, right]) = splits[place].clone();
         let middle = held.start + distinct[held.clone()].partition_point(|&value| value < knot);
-        internal.push(knot);
+        interior.push(knot);
         offered.push((held.start..middle, left, knot));
         offered.push((middle..held.end, knot, right));
     }
-    internal.sort_by(f64::total_cmp);
-    let mut knots = Vec::with_capacity(num_internal_knots + 2 * (degree + 1));
-    knots.extend(std::iter::repeat_n(data_range.0, degree + 1));
-    knots.extend(internal);
-    knots.extend(std::iter::repeat_n(data_range.1, degree + 1));
-    Ok(Array::from_vec(knots))
+    interior.sort_by(f64::total_cmp);
+    Ok(clamped_knots(data_range, interior, degree))
 }
 
-/// The coarsest dyadic point of `(left, right)` that separates the sorted
-/// distinct values `held` (at least two, all in `[left, right]`): bisect
-/// toward the half that holds them all until a midpoint has values on both
-/// sides. `None` only when no representable point strictly inside the
-/// interval separates them.
+/// The coarsest dyadic point of the interval with some of the ascending distinct values `held` (at
+/// least two) on both sides. `None` if no number strictly inside the interval separates them.
 fn separating_dyadic_point(mut left: f64, mut right: f64, held: &[f64]) -> Option<f64> {
     loop {
         let mid = left + 0.5 * (right - left);
@@ -191,19 +231,52 @@ fn separating_dyadic_point(mut left: f64, mut right: f64, held: &[f64]) -> Optio
     }
 }
 
+/// Clamped knots with those of `knots=[...]` between the ends of the data, in any order. As in
+/// mgcv, the ends are added to them, so the spline spans the data whatever knots are given.
+pub(crate) fn clamped_knot_vector_from_internal_positions(
+    data_range: (f64, f64),
+    internal_positions: &[f64],
+    degree: usize,
+) -> Result<Array1<f64>, BasisError> {
+    let (low, high) = data_range;
+    if !(low.is_finite() && high.is_finite()) {
+        crate::bail_invalid_basis!(
+            "explicit knots require a finite data range, got ({low:.6e}, {high:.6e})"
+        );
+    }
+    if low >= high {
+        return Err(BasisError::InvalidRange(low, high));
+    }
+    let tolerance = 1e-12 * (high - low).max(1.0);
+    for &knot in internal_positions {
+        if !knot.is_finite() {
+            crate::bail_invalid_basis!("explicit knot position {knot:.6e} is not finite");
+        }
+        if knot <= low + tolerance || knot >= high - tolerance {
+            crate::bail_invalid_basis!(
+                "explicit internal knot {knot:.6e} must lie strictly inside the data range \
+                 ({low:.6e}, {high:.6e}); boundary knots are added automatically"
+            );
+        }
+    }
+    let interior = sorted(ndarray::aview1(internal_positions));
+    if let Some(pair) = interior.windows(2).find(|pair| pair[1] - pair[0] <= tolerance) {
+        crate::bail_invalid_basis!(
+            "explicit internal knots must be strictly increasing; \
+             found a duplicate/near-duplicate near {:.6e}",
+            pair[0]
+        );
+    }
+    Ok(clamped_knots(data_range, interior, degree))
+}
+
 #[cfg(test)]
 mod knot_scale_invariance_tests {
     use super::*;
     use ndarray::Array1;
 
-    /// Clamped cubic knot vector with interior knots at `frac * scale` for
-    /// `frac in {0.2, 0.4, 0.6, 0.8}` on `[0, scale]`.
     fn clamped_cubic_knots(scale: f64) -> Array1<f64> {
-        let interior = [0.2, 0.4, 0.6, 0.8];
-        let mut v = vec![0.0; 4];
-        v.extend(interior.iter().map(|f| f * scale));
-        v.extend(std::iter::repeat(scale).take(4));
-        Array1::from(v)
+        clamped_knots((0.0, scale), [0.2, 0.4, 0.6, 0.8].map(|share| share * scale), 3)
     }
 
     fn row_at(x: f64, knots: ArrayView1<f64>, degree: usize) -> Vec<f64> {
@@ -327,5 +400,18 @@ mod quantile_knot_support_tests {
         assert!(quantile_knot_support(&[]).is_empty());
         assert!(quantile_knot_support(&[4.0, 4.0, 4.0]).is_empty());
         assert!(quantile_knot_support(&[1.0, 1.0, 2.0, 2.0]).is_empty());
+    }
+
+    /// Knot placement returns endpoints = min/max and strictly increasing knots.
+    #[test]
+    fn cr_knots_span_data_and_increase() {
+        let data = Array1::from((0..50).map(|i| i as f64 / 49.0).collect::<Vec<_>>());
+        let knots = select_cr_knots(data.view(), 5).unwrap();
+        assert_eq!(knots.len(), 5);
+        assert!((knots[0] - 0.0).abs() < 1e-12);
+        assert!((knots[4] - 1.0).abs() < 1e-12);
+        for i in 1..5 {
+            assert!(knots[i] > knots[i - 1]);
+        }
     }
 }

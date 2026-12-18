@@ -248,7 +248,7 @@ fn bspline_knot_vector(
         BSplineKnotSpec::Generate {
             data_range,
             num_internal_knots,
-        } => internal::generate_full_knot_vector(*data_range, *num_internal_knots, spec.degree),
+        } => generate_full_knot_vector(*data_range, *num_internal_knots, spec.degree),
         BSplineKnotSpec::Automatic {
             num_internal_knots,
             placement,
@@ -1386,52 +1386,6 @@ fn curvature_and_null_ridges(
     Ok(sum(PenaltySource::is_curvature)?.zip(sum(is_null_ridge)?))
 }
 
-/// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on
-/// `data`: the one place each [`BSplineKnotPlacement`] becomes knots.
-pub(crate) fn automatic_knot_vector(
-    data: ArrayView1<'_, f64>,
-    num_internal_knots: usize,
-    placement: BSplineKnotPlacement,
-    degree: usize,
-) -> Result<Array1<f64>, BasisError> {
-    match placement {
-        BSplineKnotPlacement::Uniform => internal::generate_full_knot_vector(
-            finite_data_range(data)?,
-            num_internal_knots,
-            degree,
-        ),
-        BSplineKnotPlacement::Quantile => {
-            internal::generate_full_knot_vector_quantile(data, num_internal_knots, degree)
-        }
-        BSplineKnotPlacement::Fullest => internal::generate_full_knot_vector_fullest(
-            data,
-            finite_data_range(data)?,
-            num_internal_knots,
-            degree,
-        ),
-    }
-}
-
-pub(crate) fn finite_data_range(data: ArrayView1<'_, f64>) -> Result<(f64, f64), BasisError> {
-    if data.is_empty() {
-        crate::bail_invalid_basis!("cannot infer knot range from empty data");
-    }
-    if data.iter().any(|v| !v.is_finite()) {
-        crate::bail_invalid_basis!("automatic knot placement requires finite data values");
-    }
-    let mut minv = f64::INFINITY;
-    let mut maxv = f64::NEG_INFINITY;
-    for &x in data {
-        if x < minv {
-            minv = x;
-        }
-        if x > maxv {
-            maxv = x;
-        }
-    }
-    Ok((minv, maxv))
-}
-
 pub fn expand_periodic_centers(
     centers: &Array2<f64>,
     periodic: Option<&[Option<f64>]>,
@@ -1829,7 +1783,7 @@ mod anchor_offset_tests {
     use super::*;
 
     fn cubic_knots() -> Array1<f64> {
-        internal::generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
+        generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
     }
 
     /// The minimum-norm particular solution reproduces the endpoint pin exactly:
