@@ -1,6 +1,6 @@
 use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::{PenalizedFit, PenalizedRoot};
-use gam_linalg::faer_ndarray::{FaerSymmetricFactor, array2_to_matmut};
+use gam_linalg::faer_ndarray::{FaerLblt, array2_to_matmut};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::roundoff::SymmetricAssembly;
 use gam_linalg::sparse_exact::{SparseExactFactor, solve_sparse_spdmulti};
@@ -23,9 +23,10 @@ pub(crate) struct StablePLSResult {
     pub root: Option<(Arc<PenalizedRoot>, PenalizedFit)>,
 }
 
-/// EDF from the factorization of a dense penalized Hessian.
+/// EDF from the factorization of a dense penalized Hessian, which may be indefinite where
+/// constraints hold the coefficients (#2901).
 pub(super) fn calculate_edf_from_factor(
-    factor: &FaerSymmetricFactor,
+    factor: &FaerLblt,
     penalty: &PirlsPenalty,
 ) -> Result<f64, EstimationError> {
     edf_from_solve(&penalty.root, |mut rhs| {

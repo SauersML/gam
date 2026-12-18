@@ -7,7 +7,7 @@ use super::{
     GlmFlatInputs, explicit_fit_hessian_for_whitening, jeffreys_log_density_and_gradient,
     resolve_hmc_likelihood, sample_glm_posterior,
 };
-use crate::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult};
+use crate::draws::{CHAINS, PosteriorSamples, SamplingConfig};
 use crate::mixing::worst_rhat_and_ess;
 use gam_math::probability::normal_logcdf;
 use gam_problem::types::{
@@ -114,7 +114,7 @@ impl Case {
         panic!("{}: Newton did not converge", self.name);
     }
 
-    fn draw(&self, mode: [f64; 2], precision: [[f64; 2]; 2], seed: u64) -> NutsResult {
+    fn draw(&self, mode: [f64; 2], precision: [[f64; 2]; 2], seed: u64) -> PosteriorSamples {
         let mode = array![mode[0], mode[1]];
         let hessian =
             Array2::from_shape_fn((2, 2), |(i, j)| self.cov_scale * precision[i][j]);
@@ -132,7 +132,7 @@ impl Case {
                 firth_bias_reduction: self.jeffreys,
                 offset: Some(self.offset.view()),
             },
-            &NutsConfig {
+            &SamplingConfig {
                 n_samples: DRAWS,
                 seed,
             },
@@ -228,7 +228,7 @@ impl Case {
                 );
             };
             for &(axis, edge, below) in &tails {
-                let values = Array3::from_shape_fn((NUTS_CHAINS, DRAWS, 1), |(c, d, _)| {
+                let values = Array3::from_shape_fn((CHAINS, DRAWS, 1), |(c, d, _)| {
                     f64::from(u8::from(draws.samples[[c * DRAWS + d, axis]] < edge))
                 });
                 let spread = (below * (1.0 - below)).sqrt();
@@ -244,7 +244,7 @@ impl Case {
                     ("mean", m1, variance.sqrt(), false),
                     ("variance", variance, (fourth - variance * variance).sqrt(), true),
                 ] {
-                    let values = Array3::from_shape_fn((NUTS_CHAINS, DRAWS, 1), |(c, d, _)| {
+                    let values = Array3::from_shape_fn((CHAINS, DRAWS, 1), |(c, d, _)| {
                         let value = functional(k, draws.samples.row(c * DRAWS + d));
                         if square { (value - m1).powi(2) } else { value }
                     });
@@ -950,7 +950,7 @@ fn a_jeffreys_prior_without_a_fisher_weight_jet_is_refused() {
     let penalty = array![[0.2, 0.0], [0.0, 0.4]];
     let mode = array![0.0, 0.0];
     let hessian = array![[1.5, 0.1], [0.1, 1.2]];
-    let cfg = NutsConfig {
+    let cfg = SamplingConfig {
         n_samples: 20,
         seed: 111,
     };
@@ -995,7 +995,7 @@ fn too_few_draws_for_the_diagnostics_are_refused() {
     let hessian = array![[1.25]];
 
     for bad_samples in [0usize, 1, 2, 3] {
-        let cfg = NutsConfig {
+        let cfg = SamplingConfig {
             n_samples: bad_samples,
             seed: 222,
         };

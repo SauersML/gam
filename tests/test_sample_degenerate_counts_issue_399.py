@@ -77,7 +77,7 @@ def test_zero_samples_raises_clean_config_error_logit() -> None:
 
 def test_minimum_samples_return_draws_from_both_chains() -> None:
     # Four draws per chain is the fewest split R-hat accepts, and every run uses
-    # two chains, on the NUTS and the Pólya-Gamma Gibbs surfaces alike.
+    # two chains.
     for rows, model in (_gaussian_model(), _logit_model()):
         draws = model.sample(rows, samples=4, seed=123)
         assert np.asarray(draws.samples).shape[0] == 8, (

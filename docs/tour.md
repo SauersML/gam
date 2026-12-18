@@ -109,15 +109,16 @@ for model in (poisson, negbin):
           f"basis check p={check['p_value']} ({check['provenance']})")
 ```
 
-The Poisson fit spends about seven degrees of freedom on
-`s(log_assets)`. The counts vary far more than a Poisson
-allows, and the smooth is soaking up that extra variance as wiggles. The
-basis check can end without a p-value on such a fit; the reason stands in
-brackets. The
-negative binomial fit estimates the overdispersion. Its smooth relaxes to
-nearly a straight line in log assets (edf about 1). `compare_models`
-refuses to rank these two fits against each other, because Poisson and
-negative binomial likelihoods are on different base measures.
+The Poisson fit spends about six degrees of freedom on `s(log_assets)`, and a
+warning says that its residuals still have a pattern: its basis check has a
+tiny p-value. The basis is not the cause. The counts vary far more than a
+Poisson law allows. The smooth follows some of that extra variance as
+wiggles, and the check takes the rest for a pattern. The negative binomial
+fit estimates the extra variance. Its smooth is nearly a straight line in log
+assets (edf about 1), and its basis check finds nothing left over.
+`compare_models` refuses to rank these two fits against each other, because
+Poisson and negative binomial likelihoods are on different base measures; the
+basis check is the evidence here.
 
 ## Binary outcomes with string labels (Mroz)
 

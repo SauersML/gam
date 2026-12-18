@@ -14,11 +14,10 @@
 //! the shape is `∝ k^D exp(k Σ w d c_exit) G(k)^{−D}`.
 
 use csv::StringRecord;
-use gam::hmc::{NutsConfig, PosteriorSampler};
 use gam::inference::data::EncodedDataset;
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
-use gam::sample::sample_saved_model;
+use gam::sample::{PosteriorSampler, SamplingConfig, sample_saved_model};
 use gam::{FitConfig, encode_recordswith_inferred_schema, init_parallelism};
 use statrs::function::gamma::digamma;
 
@@ -154,7 +153,7 @@ fn weibull_draws_match_the_posterior_integrated_by_quadrature() {
         dataset.values.view(),
         &dataset.column_map(),
         Some(&dataset.headers),
-        &NutsConfig {
+        &SamplingConfig {
             n_samples: 4000,
             seed: 11,
         },
@@ -192,7 +191,7 @@ fn royston_parmar_draws_stay_in_the_fitted_cone() {
     let fit = model.unified().expect("a saved fit").clone();
     let covariates = 2; // the intercept and x
     let time_columns = fit.beta.len() - covariates;
-    let config = NutsConfig {
+    let config = SamplingConfig {
         n_samples: 1000,
         seed: 12,
     };
@@ -246,7 +245,7 @@ fn competing_risks_draws_stay_in_the_fitted_cone() {
         dataset.values.view(),
         &dataset.column_map(),
         Some(&dataset.headers),
-        &NutsConfig {
+        &SamplingConfig {
             n_samples: 500,
             seed: 13,
         },

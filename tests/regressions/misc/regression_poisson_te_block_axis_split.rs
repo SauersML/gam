@@ -12,8 +12,8 @@
 //!
 //! The correction is `Σ_r Δ_r + Ψ`: a one-dimensional quadrature per curvature
 //! axis plus the part that couples up to three axes, from the three-point rule
-//! on their subsets. What is left is `O(n_eff⁻²)`, below the correction's own
-//! resolution target.
+//! on those of their subsets that carry more than the criterion resolves. What is
+//! left is `O(n_eff⁻²)`, below the correction's own resolution target.
 //!
 //! The fixture is a smaller instance of the same model, on the speed cell's
 //! generator, with the margins stated: a default `te()` starts at 5×5 and only
@@ -133,13 +133,16 @@ fn poisson_tensor_fit_integrates_a_multi_axis_block_axis_by_axis() {
     );
     assert_eq!(record.block_cols.len(), m);
     // One rule per axis, and the three-point rule for the part that couples up to three
-    // axes, which holds 2^k nodes on each subset of k axes: a SUM, not the product of the
-    // axis orders.
-    let coupled = 1 + 2 * m + 2 * m * (m - 1) + 4 * m * (m - 1) * (m - 2) / 3;
-    assert_eq!(
-        record.node_count,
-        record.axis_orders.iter().sum::<usize>() + coupled,
-        "a multi-axis block must be integrated one axis at a time"
+    // axes, which holds 2^k nodes on each subset of k axes that it carries: a SUM, not the
+    // product of the axis orders. Pairs and triples too small to matter are left out, so
+    // carrying all of them is the most it can take.
+    let axes: usize = record.axis_orders.iter().sum();
+    let all_coupled = 1 + 2 * m + 2 * m * (m - 1) + 4 * m * (m - 1) * (m - 2) / 3;
+    assert!(
+        (axes..=axes + all_coupled).contains(&record.node_count),
+        "a multi-axis block must be integrated one axis at a time: {} nodes, {axes} on the \
+         axes and at most {all_coupled} for the coupled part",
+        record.node_count
     );
     assert!(record.delta_b.is_finite());
     assert!(

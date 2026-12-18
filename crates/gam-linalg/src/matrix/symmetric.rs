@@ -339,16 +339,21 @@ pub fn symmetrize(matrix: &Array2<f64>) -> Array2<f64> {
 /// `‖K‖₂` is `√(λ_max(KᵀK))`; for a real skew-symmetric `K` that is the largest
 /// singular value. Computed here through the symmetric `KᵀK` rather than an
 /// SVD because these matrices are the ρ-Hessian's size (the smoothing-parameter
-/// count), where the cube is free.
+/// count), where the cube is free. `K` is measured in units of its largest entry,
+/// whose square may not be representable.
 ///
-/// Returns `0.0` for a non-square or non-finite input: an absent measurement
-/// must not become a large one.
-pub fn symmetrization_defect_2norm(matrix: &Array2<f64>) -> f64 {
-    use crate::faer_ndarray::FaerEigh;
+/// A matrix that is not square or not finite has no such norm and is refused: a
+/// zero would claim that the assembly is exact.
+pub fn symmetrization_defect_2norm(
+    matrix: &Array2<f64>,
+) -> Result<f64, crate::faer_ndarray::FaerLinalgError> {
+    use crate::faer_ndarray::{FaerEigh, FaerLinalgError};
 
     let n = matrix.nrows();
-    if n == 0 || matrix.ncols() != n || matrix.iter().any(|value| !value.is_finite()) {
-        return 0.0;
+    if matrix.ncols() != n || matrix.iter().any(|value| !value.is_finite()) {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "symmetrization defect of a matrix that is not square or not finite",
+        });
     }
     let mut skew = Array2::<f64>::zeros((n, n));
     for i in 0..n {
@@ -358,16 +363,14 @@ pub fn symmetrization_defect_2norm(matrix: &Array2<f64>) -> f64 {
             skew[[j, i]] = -half_difference;
         }
     }
-    // `KᵀK = −K²` is symmetric PSD; its largest eigenvalue is `‖K‖₂²`.
-    let gram = skew.t().dot(&skew);
-    match gram.eigh(faer::Side::Lower) {
-        Ok((eigenvalues, _)) => eigenvalues
-            .iter()
-            .fold(0.0_f64, |accumulated, value| accumulated.max(*value))
-            .max(0.0)
-            .sqrt(),
-        Err(_) => 0.0,
+    let largest = skew.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    if largest == 0.0 {
+        return Ok(0.0);
     }
+    skew.mapv_inplace(|value| value / largest);
+    // `KᵀK = −K²` is symmetric PSD; its largest eigenvalue is `‖K‖₂²`.
+    let (eigenvalues, _) = skew.t().dot(&skew).eigh(faer::Side::Lower)?;
+    Ok(largest * eigenvalues.iter().fold(0.0_f64, |norm, &value| norm.max(value)).sqrt())
 }
 
 fn xt_diag_x_symmetric(
@@ -731,7 +734,7 @@ mod tests {
     #[test]
     fn an_exactly_symmetric_matrix_has_no_symmetrization_defect() {
         let m = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]];
-        assert_eq!(symmetrization_defect_2norm(&m), 0.0);
+        assert_eq!(symmetrization_defect_2norm(&m).unwrap(), 0.0);
     }
 
     /// A single injected asymmetry `M[i,j] - M[j,i] = 2d` gives a skew part
@@ -742,7 +745,7 @@ mod tests {
         let mut m = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]];
         m[[0, 1]] += d;
         m[[1, 0]] -= d;
-        let measured = symmetrization_defect_2norm(&m);
+        let measured = symmetrization_defect_2norm(&m).unwrap();
         assert!(
             (measured - d).abs() <= 8.0 * f64::EPSILON * d.max(1.0),
             "expected {d:.17e}, measured {measured:.17e}"
@@ -759,14 +762,14 @@ mod tests {
         let mut m = array![[4.0_f64, 1.0, -0.5], [1.0, 3.0, 0.25], [-0.5, 0.25, 2.0]];
         m[[0, 2]] += d;
         m[[2, 0]] -= d;
-        let baseline = symmetrization_defect_2norm(&m);
+        let baseline = symmetrization_defect_2norm(&m).unwrap();
         let symmetric = array![
             [1.0e6_f64, -2.0e5, 3.0e5],
             [-2.0e5, 7.0e5, 1.0e5],
             [3.0e5, 1.0e5, 5.0e5]
         ];
         let perturbed = &m + &symmetric;
-        let measured = symmetrization_defect_2norm(&perturbed);
+        let measured = symmetrization_defect_2norm(&perturbed).unwrap();
         assert!(
             (measured - baseline).abs() <= 8.0 * f64::EPSILON * 1.0e6,
             "a symmetric addition moved the skew measurement from {baseline:.17e} to \
@@ -783,14 +786,14 @@ mod tests {
             [1.0, 3.0, 0.25 - 4.0e-8],
             [-0.5 + 2.0e-8, 0.25, 2.0]
         ];
-        let defect = symmetrization_defect_2norm(&m);
+        let defect = symmetrization_defect_2norm(&m).unwrap();
         let mut symmetrized = m.clone();
         symmetrize_in_place(&mut symmetrized);
         let discarded = &m - &symmetrized;
         // `discarded` IS the skew part `K` already, and for a skew `K` the
         // measurement returns `||(K - K')/2||_2 = ||K||_2` — so re-measuring the
         // discarded part must reproduce the reported defect exactly.
-        let reported = symmetrization_defect_2norm(&discarded);
+        let reported = symmetrization_defect_2norm(&discarded).unwrap();
         assert!(
             (reported - defect).abs() <= 8.0 * f64::EPSILON * defect.max(1.0),
             "the discarded part measures {reported:.17e} against the reported {defect:.17e}"
@@ -798,15 +801,20 @@ mod tests {
         assert!(defect > 0.0, "this fixture is asymmetric by construction");
     }
 
-    /// A non-square or non-finite input yields no measurement, and "no
-    /// measurement" must be zero rather than a large number a caller would
-    /// then treat as a resolution.
+    /// The defect is measured whatever its size, although the square of one of these entries
+    /// overflows and that of the other underflows. An input that has none is refused: read as
+    /// zero, it would say that the assembly is exact.
     #[test]
-    fn an_unmeasurable_input_yields_no_measurement() {
+    fn the_defect_is_measured_at_every_size_or_refused() {
+        for size in [1.0e200_f64, 1.0e-200] {
+            let skew = array![[1.0_f64, size], [-size, 1.0]];
+            let measured = symmetrization_defect_2norm(&skew).unwrap();
+            assert!((measured / size - 1.0).abs() <= 8.0 * f64::EPSILON, "{measured:e} for {size:e}");
+        }
         let rectangular = array![[1.0_f64, 2.0, 3.0], [4.0, 5.0, 6.0]];
-        assert_eq!(symmetrization_defect_2norm(&rectangular), 0.0);
+        assert!(symmetrization_defect_2norm(&rectangular).is_err());
         let non_finite = array![[1.0_f64, f64::NAN], [0.0, 1.0]];
-        assert_eq!(symmetrization_defect_2norm(&non_finite), 0.0);
+        assert!(symmetrization_defect_2norm(&non_finite).is_err());
     }
 
     #[test]

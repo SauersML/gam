@@ -225,9 +225,10 @@ fn a_firth_fit_declines_the_correction_before_its_diagnostic_784() {
 
 /// On a reciprocal-power link the likelihood ends at `η = 0`. The Gauss–Hermite rule integrates
 /// such an axis exactly to its cut; the composite rule would meet the cut as infeasible nodes.
-/// The same fit on the log link has no cut and takes the composite rule.
+/// The same fit on the log link has no cut and goes on to the composite rule, since the
+/// stand-in's correction is zero, which no order resolves.
 #[test]
-fn a_truncated_axis_keeps_the_gauss_hermite_rule_and_an_open_axis_takes_the_composite_784() {
+fn a_truncated_axis_keeps_the_gauss_hermite_rule_and_an_open_axis_goes_on_to_the_composite_784() {
     let x = two_covariates(160);
     for link in [StandardLink::Inverse, StandardLink::Log] {
         let cut = link == StandardLink::Inverse;
@@ -252,7 +253,8 @@ fn a_truncated_axis_keeps_the_gauss_hermite_rule_and_an_open_axis_takes_the_comp
         let options = options(ResponseFamily::Gamma, link, false);
         correct(&(y, x.clone(), two_ridges()), &options, &[0.0, 0.5], &rules);
         let pieces = pieces.into_inner().expect("the pieces");
-        assert_eq!(pieces, [(cut, cut)], "(truncated, Gauss–Hermite) on the {link:?} link");
+        assert_eq!(pieces.last(), Some(&(cut, cut)), "(truncated, Gauss–Hermite), {link:?} link");
+        assert!(pieces.iter().all(|&(truncated, hermite)| truncated == cut && (hermite || !cut)));
     }
 }
 

@@ -904,13 +904,6 @@ impl CustomFamilyPsiDesignAction {
         Ok(self.row_range.start + rows.start..self.row_range.start + rows.end)
     }
 
-    pub fn slice_rows(&self, rows: Range<usize>) -> Result<Self, CustomFamilyError> {
-        Ok(Self {
-            row_range: self.absolute_rows(rows)?,
-            ..self.clone()
-        })
-    }
-
     pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
         assert_eq!(u.len(), self.p);
         match self.level {

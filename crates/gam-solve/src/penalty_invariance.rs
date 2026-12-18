@@ -808,24 +808,23 @@ pub(crate) fn deflated_directions(dimension: usize, basis: &Array2<f64>) -> Opti
 /// curvature the gate refused there was `-2.010e-8`, i.e. **inside** the
 /// assembly's own demonstrated inconsistency.
 ///
-/// Returns `None` when there is nothing to measure (no directions, a shape
-/// mismatch, a gradient of the wrong length) or when the residual is not
-/// finite: an absent measurement must stay absent rather than become a zero,
-/// which would silently assert that the assembly is exact.
+/// Refused when the shapes do not fit or the residual is not finite: an absent
+/// measurement must not become a zero, which would silently assert that the
+/// assembly is exact.
 pub(crate) fn invariance_residual_2norm(
     hessian_rho: &Array2<f64>,
     outer_gradient: &Array1<f64>,
     directions: &Array2<f64>,
-) -> Option<f64> {
+) -> Result<f64, String> {
     use gam_linalg::faer_ndarray::FaerEigh;
 
-    let n = hessian_rho.nrows();
-    if n == 0 || hessian_rho.ncols() != n || directions.nrows() != n {
-        return None;
-    }
-    let d = directions.ncols();
-    if d == 0 || outer_gradient.len() != n {
-        return None;
+    let (n, d) = directions.dim();
+    if hessian_rho.dim() != (n, n) || outer_gradient.len() != n {
+        return Err(format!(
+            "flat directions of {n} coordinates for a rho Hessian {:?} and {} slopes",
+            hessian_rho.dim(),
+            outer_gradient.len()
+        ));
     }
     // `T'(H - diag(g))T`, formed as `T'HT - T'diag(g)T` so the large `H` product
     // is a single GEMM pair and the diagonal term costs `O(n·d²)`.
@@ -840,17 +839,13 @@ pub(crate) fn invariance_residual_2norm(
         }
     }
     gam_linalg::matrix::symmetrize_in_place(&mut residual);
-    if residual.iter().any(|value| !value.is_finite()) {
-        return None;
-    }
     // Spectral norm of a symmetric block: the largest eigenvalue magnitude.
     // `d` is the certified nullity of the penalty map — 1 or 2 in practice — so
     // this eigendecomposition is free.
-    let (eigenvalues, _) = residual.eigh(faer::Side::Lower).ok()?;
-    let norm = eigenvalues
-        .iter()
-        .fold(0.0_f64, |accumulated, value| accumulated.max(value.abs()));
-    norm.is_finite().then_some(norm)
+    let (eigenvalues, _) = residual
+        .eigh(faer::Side::Lower)
+        .map_err(|error| format!("the residual along the flat directions: {error}"))?;
+    Ok(eigenvalues.iter().fold(0.0_f64, |norm, value| norm.max(value.abs())))
 }
 
 /// Compress a symmetric matrix onto the judged subspace: `Z' H Z`.

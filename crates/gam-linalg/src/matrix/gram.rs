@@ -13,13 +13,16 @@ use super::sparse_design::SparseDesignMatrix;
 use super::weights::FiniteSignedWeightsView;
 use faer::Accum;
 use faer::sparse::{SparseColMat, SparseRowMat};
-use ndarray::{Array1, Array2, ArrayView1, Zip, s};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis, Zip, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 use std::ops::Range;
 
 /// Multiply-adds below which a pass over sparse rows stays on the calling thread.
 pub(super) const SPARSE_ROW_PARALLEL_MIN_FLOPS: usize = 100_000;
+
+/// Rows of a matrix that one task takes a product over sparse rows from.
+const SPARSE_PRODUCT_CHUNK_ROWS: usize = 512;
 
 /// Rows of `Xv` one task computes from a sparse design.
 const SPARSE_MATVEC_CHUNK_ROWS: usize = 16_384;
@@ -99,7 +102,11 @@ pub(super) fn sparse_xt_diag_x(
 ) -> Array2<f64> {
     let p = x.ncols();
     let row_nnz = x.val().len() / x.nrows().max(1);
-    let upper = sum_sparse_rows(x, weights, row_nnz * row_nnz, p * p, |acc, cols, vals, w| {
+    let upper = sum_sparse_rows(x, row_nnz * row_nnz, p * p, |acc, i, cols, vals| {
+        let w = weights[i];
+        if w == 0.0 {
+            return;
+        }
         for (k, (&a, &va)) in cols.iter().zip(vals).enumerate() {
             let wa = w * va;
             let row = &mut acc[a * p..(a + 1) * p];
@@ -123,23 +130,59 @@ pub(super) fn sparse_diag_gram(
     weights: ArrayView1<'_, f64>,
 ) -> Array1<f64> {
     let row_nnz = x.val().len() / x.nrows().max(1);
-    sum_sparse_rows(x, weights, row_nnz, x.ncols(), |acc, cols, vals, w| {
+    sum_sparse_rows(x, row_nnz, x.ncols(), |acc, i, cols, vals| {
         for (&j, &v) in cols.iter().zip(vals) {
-            acc[j] += w * v * v;
+            acc[j] += weights[i] * v * v;
         }
     })
     .into()
 }
 
-/// Sum `add_row(acc, columns, values, weight)` over the rows of nonzero weight
-/// into `cells` accumulators. The chunks and the tree that combines them follow
-/// from the shape alone.
-fn sum_sparse_rows(
+/// `Xᵀ·diag(weights)·B` over sparse rows.
+pub(super) fn sparse_xt_diag_y(
     x: &SparseRowMat<usize, f64>,
     weights: ArrayView1<'_, f64>,
+    b: ArrayView2<'_, f64>,
+) -> Array2<f64> {
+    let (p, m) = (x.ncols(), b.ncols());
+    let row_nnz = x.val().len() / x.nrows().max(1);
+    let cells = sum_sparse_rows(x, row_nnz * m, p * m, |acc, i, cols, vals| {
+        for (&j, &v) in cols.iter().zip(vals) {
+            ArrayViewMut1::from(&mut acc[j * m..(j + 1) * m]).scaled_add(weights[i] * v, &b.row(i));
+        }
+    });
+    Array2::from_shape_vec((p, m), cells).expect("the accumulator has p·m cells")
+}
+
+/// `target −= X·B` over sparse rows.
+pub(super) fn subtract_sparse_product(
+    target: &mut Array2<f64>,
+    x: &SparseRowMat<usize, f64>,
+    b: ArrayView2<'_, f64>,
+) {
+    let (row_ptr, col_idx, vals) = (x.symbolic().row_ptr(), x.symbolic().col_idx(), x.val());
+    target
+        .axis_chunks_iter_mut(Axis(0), SPARSE_PRODUCT_CHUNK_ROWS)
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(chunk, mut rows)| {
+            for (within, mut row) in rows.rows_mut().into_iter().enumerate() {
+                let i = chunk * SPARSE_PRODUCT_CHUNK_ROWS + within;
+                for entry in row_ptr[i]..row_ptr[i + 1] {
+                    row.scaled_add(-vals[entry], &b.row(col_idx[entry]));
+                }
+            }
+        });
+}
+
+/// Sum `add_row(acc, row, columns, values)` over the rows into `cells`
+/// accumulators. The chunks and the tree that combines them follow from the
+/// shape alone.
+fn sum_sparse_rows(
+    x: &SparseRowMat<usize, f64>,
     row_work: usize,
     cells: usize,
-    add_row: impl Fn(&mut [f64], &[usize], &[f64], f64) + Sync,
+    add_row: impl Fn(&mut [f64], usize, &[usize], &[f64]) + Sync,
 ) -> Vec<f64> {
     let n = x.nrows();
     let (row_ptr, col_idx, vals) = (x.symbolic().row_ptr(), x.symbolic().col_idx(), x.val());
@@ -147,9 +190,7 @@ fn sum_sparse_rows(
         let mut acc = vec![0.0_f64; cells];
         for i in rows {
             let entries = row_ptr[i]..row_ptr[i + 1];
-            if weights[i] != 0.0 {
-                add_row(&mut acc, &col_idx[entries.clone()], &vals[entries], weights[i]);
-            }
+            add_row(&mut acc, i, &col_idx[entries.clone()], &vals[entries]);
         }
         acc
     };

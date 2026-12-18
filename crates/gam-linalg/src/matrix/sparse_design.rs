@@ -2,6 +2,7 @@
 
 use super::MatrixError;
 use super::fingerprint::Fnv1a;
+use super::gram::{sparse_xt_diag_y, subtract_sparse_product};
 use super::sparse_hessian::GramPattern;
 use faer::sparse::{SparseColMat, SparseRowMat, SymbolicSparseColMat};
 use gam_runtime::resource::{
@@ -47,10 +48,64 @@ impl SparseDesignMatrix {
         Self::new(matrix)
     }
 
+    /// The rows `rows` of this design, in increasing order.
+    pub fn select_rows(&self, rows: &[usize]) -> Result<Self, String> {
+        let mut place = vec![None; self.nrows()];
+        for (new, &row) in rows.iter().enumerate() {
+            *place
+                .get_mut(row)
+                .ok_or_else(|| format!("no row {row} in a design with {} rows", self.nrows()))? = Some(new);
+        }
+        let (symbolic, values) = self.matrix.parts();
+        let (mut starts, mut kept_rows, mut kept) = (vec![0], Vec::new(), Vec::new());
+        for column in 0..self.ncols() {
+            for entry in symbolic.col_range(column) {
+                if let Some(row) = place[symbolic.row_idx()[entry]] {
+                    kept_rows.push(row);
+                    kept.push(values[entry]);
+                }
+            }
+            starts.push(kept.len());
+        }
+        let symbolic =
+            SymbolicSparseColMat::new_unsorted_checked(rows.len(), self.ncols(), starts, None, kept_rows);
+        Ok(Self::new(SparseColMat::new(symbolic, kept)))
+    }
+
+    /// `Xᵀ·diag(weights)·B`.
+    pub fn xt_diag_y(&self, weights: &Array1<f64>, b: &Array2<f64>) -> Result<Array2<f64>, String> {
+        if (weights.len(), b.nrows()) != (self.nrows(), self.nrows()) {
+            return Err(format!(
+                "sparse design has {} rows but {} weights and {} rows beside it",
+                self.nrows(),
+                weights.len(),
+                b.nrows()
+            ));
+        }
+        Ok(sparse_xt_diag_y(self.by_rows()?, weights.view(), b.view()))
+    }
+
+    /// `target −= X·B`.
+    pub fn subtract_product(&self, b: &Array2<f64>, target: &mut Array2<f64>) -> Result<(), String> {
+        if (self.ncols(), target.dim()) != (b.nrows(), (self.nrows(), b.ncols())) {
+            return Err(format!(
+                "a product of {}x{} and {:?} has not the shape {:?}",
+                self.nrows(),
+                self.ncols(),
+                b.dim(),
+                target.dim()
+            ));
+        }
+        subtract_sparse_product(target, self.by_rows()?, b.view());
+        Ok(())
+    }
+
+    fn by_rows(&self) -> Result<&SparseRowMat<usize, f64>, String> {
+        self.csr_ref().ok_or_else(|| "sparse design could not be converted to row storage".to_string())
+    }
+
     fn gram_parts(&self) -> Result<(&GramPattern, &SparseRowMat<usize, f64>), String> {
-        let rows = self
-            .csr_ref()
-            .ok_or("sparse design could not be converted to row storage")?;
+        let rows = self.by_rows()?;
         let pattern = self
             .gram_pattern
             .get_or_init(|| GramPattern::new(&self.matrix, rows));

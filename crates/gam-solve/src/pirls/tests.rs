@@ -3479,6 +3479,26 @@ mod root_cause_tests {
         assert!(obsolete_bound > threshold);
     }
 
+    /// On the saddle `½(β₁² − β₂²)` the slope at `(1, 1)` is one along each axis, and `gᵀH⁻¹g`
+    /// is zero. That is no decrement: there is no minimum to be near, and no Newton step to one.
+    #[test]
+    pub(crate) fn a_slope_on_a_saddle_is_not_certified_as_a_minimum() {
+        use super::reweight::{active_face_newton_direction, unconstrained_newton_direction};
+        let beta = Coefficients::new(array![1.0, 1.0]);
+        let saddle = array![[1.0, 0.0], [0.0, -1.0]];
+        let mut state = scalar_working_state(&beta, HessianCurvatureKind::Observed, 1.0, 1.0);
+        state.gradient = array![1.0, 1.0];
+        state.hessian = gam_linalg::matrix::SymmetricMatrix::Dense(saddle.clone());
+
+        let evidence = exact_newton_decrement_evidence(&state, beta.as_ref(), None, None, 1.0);
+        assert!(evidence.decrement_sq.is_none() && !evidence.certifies(), "{evidence:?}");
+        assert!(unconstrained_newton_direction(&saddle, &state.gradient).is_none());
+        // Held at its second coordinate, the same objective has a minimum along the first.
+        let along = active_face_newton_direction(&saddle, &state.gradient, &array![[0.0, 1.0]])
+            .expect("the first coordinate has positive curvature");
+        assert!((along[0] + 1.0).abs() < 1e-14 && along[1].abs() < 1e-14, "{along}");
+    }
+
     /// #2705: the exact-decrement half of the inner certificate is published as
     /// `exact_newton_decrement_evidence`, so a consumer that re-checks
     /// stationarity (the survival LAML gate) accepts exactly the modes P-IRLS
@@ -4874,6 +4894,14 @@ mod root_cause_tests {
             firth_bias_reduction: false,
             initial_lm_lambda: None,
         };
+        // The Gram belongs to a given start, and only a solve that begins there reads it.
+        let start = Coefficients::new(start_coefficients(
+            &DesignMatrix::from(x.clone()),
+            &config.likelihood.spec.response,
+            &config.link_kind,
+            y.view(),
+            w.view(),
+        ));
         let path = |log_stiffness: f64, first_gram: Option<&Array2<f64>>| {
             let rho = array![0.0, log_stiffness];
             let (result, trace) = capture_pirls_penalized_deviance(|| {
@@ -4896,7 +4924,7 @@ mod root_cause_tests {
                         linear_constraints_original: None,
                     },
                     &config,
-                    None,
+                    Some(&start),
                 )
             });
             result.expect("logistic fit");
@@ -6030,6 +6058,24 @@ fn active_face_newton_direction_stays_on_the_face_and_zeroes_the_reduced_gradien
 
     // Width mismatch is a refusal, not a guess.
     assert!(active_face_newton_direction(&curvature, &gradient, &array![[1.0, 0.0]]).is_none());
+}
+
+/// Away from the mode a Hessian may be indefinite, under constraints as well. The step then
+/// descends on the raised curvature and ends on the row in its way.
+#[test]
+fn a_constrained_step_descends_on_an_indefinite_hessian() {
+    use ndarray::array;
+    let hessian = array![[2.0, 0.0], [0.0, -1.0]];
+    let gradient = array![1.0, 1.0];
+    let beta = array![0.0, 0.0];
+    let floor = gam_problem::LinearInequalityConstraints::new(array![[0.0, 1.0]], array![-3.0])
+        .expect("one finite row");
+    let mut step = Array1::zeros(2);
+    solve_newton_directionwith_linear_constraints(
+        &hessian, &gradient, &beta, &floor, &mut step, None,
+    )
+    .expect("an indefinite Hessian has a constrained descent step");
+    assert!((step[0] + 0.5).abs() < 1e-9 && (step[1] + 3.0).abs() < 1e-7, "{step}");
 }
 
 #[test]

@@ -11,13 +11,13 @@ pub(crate) use crate::estimate::EstimationError;
 pub(crate) use crate::estimate::reml::{FirthDenseOperator, FirthDesignFactor};
 
 pub(crate) use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, FaerSymmetricFactor, array1_to_col_matmut, fast_ab, fast_av,
+    FaerCholesky, FaerCholeskyFactor, FaerEigh, fast_ab, fast_av,
     fast_av_into, householder_r,
 };
 
 pub(crate) use gam_linalg::sparse_exact::{factorize_sparse_spd, solve_sparse_spd};
 
-pub(crate) use gam_linalg::utils::{StableSolver, boundary_hit_step_fraction};
+pub(crate) use gam_linalg::utils::boundary_hit_step_fraction;
 
 pub(crate) use gam_linalg::matrix::{DesignMatrix, LinearOperator};
 

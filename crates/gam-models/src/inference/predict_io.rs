@@ -5,22 +5,18 @@ use crate::bms::{
 };
 use crate::inference::model::SavedLatentZNormalization;
 use crate::latent_anchor::{
-    AnchorGridOwned, CalibrationTail, CalibrationUnit, anchor_first_derivatives,
-    gaussian_anchor, linear_cell_tail_is_representable, smaller_tail_log_target,
-    solve_anchor_from, solve_log_tail_root, sum_calibration_tail,
-    sum_denested_cells_in_log_space,
+    AnchorGridOwned, anchor_first_derivatives, gaussian_anchor, solve_anchor_from,
 };
-use crate::marginal_slope_shared::{
-    ObservedDenestedCellPartials, eval_coeff4_at,
-    probit_frailty_scale as marginal_slope_probit_frailty_scale, scale_coeff4,
-};
+use crate::marginal_slope_shared::probit_frailty_scale as marginal_slope_probit_frailty_scale;
+use crate::probability::signed_probit_logcdf_and_mills_ratio;
 use crate::survival::lognormal_kernel::FrailtySpec;
+use crate::survival::marginal_slope::timepoint_exact::flex_index::{CalibrationLaw, FlexIndex};
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{InverseLink, LikelihoodSpec};
 use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::estimate::{EstimationError, UnifiedFitResult};
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct PredictResult {
@@ -370,9 +366,17 @@ struct BernoulliMarginalSlopeSavedAloAffineState {
 /// ([`BernoulliMarginalSlopePredictor::flexible_rows`]).
 pub(crate) struct FlexibleRows {
     score: Array1<f64>,
-    /// The score warp's basis at the scores.
-    score_basis: Option<Array2<f64>>,
-    grids: Vec<Option<EmpiricalZGrid>>,
+    laws: Vec<Option<AnchorGridOwned>>,
+}
+
+/// A row's index under a score warp or a link deviation, with its derivatives in the primaries and
+/// in the blocks' coefficients, the score warp's first. The coefficients' are empty where they were
+/// not asked for.
+struct FlexibleRow {
+    index: f64,
+    by_q: f64,
+    by_b: f64,
+    by_coefficients: Array1<f64>,
 }
 
 impl BernoulliMarginalSlopePredictor {
@@ -618,14 +622,6 @@ impl BernoulliMarginalSlopePredictor {
         }
     }
 
-    fn transform_internal_eta_to_base_scale(
-        &self,
-        internal_eta: Array1<f64>,
-        internal_grad: Option<Array2<f64>>,
-    ) -> Result<(Array1<f64>, Option<Array2<f64>>), EstimationError> {
-        Ok((internal_eta, internal_grad))
-    }
-
     /// The residual repair features of a prediction input: the trailing block of
     /// `auxiliary_matrix`, after any local-empirical conditioning columns.
     fn residual_feature_view<'a>(
@@ -800,347 +796,7 @@ impl BernoulliMarginalSlopePredictor {
             }
             start = end;
         }
-        self.transform_internal_eta_to_base_scale(eta, grad)
-    }
-
-    fn link_terms_value_d1(
-        &self,
-        eta0: &Array1<f64>,
-        beta_link_dev: Option<&Array1<f64>>,
-    ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-        if let (Some(runtime), Some(beta)) = (&self.link_deviation_runtime, beta_link_dev) {
-            let basis = runtime.design(eta0).map_err(EstimationError::InvalidInput)?;
-            let d1 = runtime
-                .first_derivative_design(eta0)
-                .map_err(EstimationError::InvalidInput)?;
-            Ok((basis.dot(beta) + eta0, d1.dot(beta) + 1.0))
-        } else {
-            Ok((eta0.clone(), Array1::ones(eta0.len())))
-        }
-    }
-
-    fn denested_partition_cells(
-        &self,
-        a: f64,
-        b: f64,
-        beta_score_warp: Option<&Array1<f64>>,
-        beta_link_dev: Option<&Array1<f64>>,
-    ) -> Result<Vec<crate::cubic_cell_kernel::DenestedPartitionCell>, EstimationError> {
-        let [score_breaks, link_breaks] =
-            [&self.score_warp_runtime, &self.link_deviation_runtime].map(|runtime| {
-                runtime.as_ref().map_or_else(Vec::new, |runtime| runtime.breakpoints().to_vec())
-            });
-        let mut cells = crate::cubic_cell_kernel::build_denested_partition_cells_with_tails(
-            a,
-            b,
-            &score_breaks,
-            &link_breaks,
-            |z| {
-                if let (Some(runtime), Some(beta)) =
-                    (self.score_warp_runtime.as_ref(), beta_score_warp)
-                {
-                    runtime.local_cubic_at(beta.view(), z)
-                } else {
-                    Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-                        left: 0.0,
-                        right: 1.0,
-                        c0: 0.0,
-                        c1: 0.0,
-                        c2: 0.0,
-                        c3: 0.0,
-                    })
-                }
-            },
-            |u| {
-                if let (Some(runtime), Some(beta)) =
-                    (self.link_deviation_runtime.as_ref(), beta_link_dev)
-                {
-                    runtime.local_cubic_at(beta.view(), u)
-                } else {
-                    Ok(crate::cubic_cell_kernel::LocalSpanCubic {
-                        left: 0.0,
-                        right: 1.0,
-                        c0: 0.0,
-                        c1: 0.0,
-                        c2: 0.0,
-                        c3: 0.0,
-                    })
-                }
-            },
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        let scale = self.probit_frailty_scale();
-        if scale != 1.0 {
-            for partition_cell in &mut cells {
-                partition_cell.cell.c0 *= scale;
-                partition_cell.cell.c1 *= scale;
-                partition_cell.cell.c2 *= scale;
-                partition_cell.cell.c3 *= scale;
-            }
-        }
-        Ok(cells)
-    }
-
-    /// The calibration `P(a) = Σ_cells ∫φ(z)Φ(η(z)) dz` under the standard
-    /// normal latent law, read on its smaller tail exactly as the fit reads it
-    /// (gam#3216, gam#3333): on the survival side each cell is evaluated with
-    /// its index negated, whose value is `∫φ(z)Φ(−η(z)) dz`, and whose moments
-    /// are the cell's own, so they contract with the cell's `∂c/∂a` into `P′`
-    /// and `P″`. Where the linear sum no longer holds its value, the same
-    /// cells are summed in log units, as the fit sums them (gam#4504).
-    fn evaluate_denested_calibration_tail(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_score_warp: Option<&Array1<f64>>,
-        beta_link_dev: Option<&Array1<f64>>,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, EstimationError> {
-        let cells = self.denested_partition_cells(
-            a,
-            slope,
-            beta_score_warp,
-            beta_link_dev,
-        )?;
-        let scale = self.probit_frailty_scale();
-        let summands = cells.len() * crate::cubic_cell_kernel::TERMINAL_GL_ORDER;
-        let mut tail = 0.0;
-        let mut tail_rounding = 0.0;
-        let mut density = 0.0;
-        let mut density_slope = 0.0;
-        let mut log_space_cells = Vec::with_capacity(cells.len());
-        for partition_cell in cells {
-            let cell = partition_cell.cell;
-            let (dc_da_raw, _) = crate::cubic_cell_kernel::denested_cell_coefficient_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let (d2c_da2_raw, _, _) = crate::cubic_cell_kernel::denested_cell_second_partials(
-                partition_cell.score_span,
-                partition_cell.link_span,
-                a,
-                slope,
-            );
-            let dc_da = scale_coeff4(dc_da_raw, scale);
-            let d2c_da2 = scale_coeff4(d2c_da2_raw, scale);
-            // Derive the moment `max_degree` from the contractions consumed
-            // below, instead of hardcoding a magic constant. The second-
-            // derivative contraction dominates the first-derivative one, so
-            // its required degree is the binding bound. Hardcoding 7 here
-            // produced 8 moments while the contraction needs 10 (#321).
-            let max_degree = crate::cubic_cell_kernel::cell_second_derivative_required_max_degree(
-                &dc_da, &dc_da, &d2c_da2,
-            );
-            let state = crate::cubic_cell_kernel::evaluate_cell_moments(
-                if survival_side {
-                    cell.negated()
-                } else {
-                    cell
-                },
-                max_degree,
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            tail += state.value;
-            tail_rounding += state.value_rounding;
-            density += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                &dc_da,
-                &state.moments,
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            density_slope += crate::cubic_cell_kernel::cell_second_derivative_from_moments(
-                cell,
-                &dc_da,
-                &dc_da,
-                &d2c_da2,
-                &state.moments,
-            )
-            .map_err(EstimationError::InvalidInput)?;
-            log_space_cells.push((cell, dc_da, d2c_da2));
-        }
-        if linear_cell_tail_is_representable(tail, tail_rounding, summands) {
-            return Ok(CalibrationTail::from_linear(
-                tail,
-                density,
-                Some(density_slope),
-                summands,
-                tail_rounding,
-            ));
-        }
-        sum_denested_cells_in_log_space(survival_side, true, log_space_cells)
-            .map_err(EstimationError::InvalidInput)
-    }
-
-    fn observed_denested_cell_partials_at_z(
-        &self,
-        z_value: f64,
-        a: f64,
-        b: f64,
-        beta_score_warp: Option<&Array1<f64>>,
-        beta_link_dev: Option<&Array1<f64>>,
-    ) -> Result<ObservedDenestedCellPartials, EstimationError> {
-        use crate::cubic_cell_kernel as exact;
-
-        let zero_span = exact::LocalSpanCubic {
-            left: 0.0,
-            right: 1.0,
-            c0: 0.0,
-            c1: 0.0,
-            c2: 0.0,
-            c3: 0.0,
-        };
-        let u_value = a + b * z_value;
-        let score_span = if let (Some(runtime), Some(beta)) =
-            (self.score_warp_runtime.as_ref(), beta_score_warp)
-        {
-            runtime
-                .local_cubic_at(beta.view(), z_value)
-                .map_err(EstimationError::InvalidInput)?
-        } else {
-            zero_span
-        };
-        let link_span = if let (Some(runtime), Some(beta)) =
-            (self.link_deviation_runtime.as_ref(), beta_link_dev)
-        {
-            runtime
-                .local_cubic_at(beta.view(), u_value)
-                .map_err(EstimationError::InvalidInput)?
-        } else {
-            zero_span
-        };
-        let scale = self.probit_frailty_scale();
-        let coeff = scale_coeff4(
-            exact::denested_cell_coefficients(score_span, link_span, a, b),
-            scale,
-        );
-        let (dc_da_raw, dc_db_raw) =
-            exact::denested_cell_coefficient_partials(score_span, link_span, a, b);
-        let (dc_daa_raw, dc_dab_raw, dc_dbb_raw) =
-            exact::denested_cell_second_partials(score_span, link_span, a, b);
-        let (dc_daaa, dc_daab, dc_dabb, dc_dbbb) = exact::denested_cell_third_partials(link_span);
-        Ok(ObservedDenestedCellPartials {
-            coeff,
-            dc_da: scale_coeff4(dc_da_raw, scale),
-            dc_db: scale_coeff4(dc_db_raw, scale),
-            dc_daa: scale_coeff4(dc_daa_raw, scale),
-            dc_dab: scale_coeff4(dc_dab_raw, scale),
-            dc_dbb: scale_coeff4(dc_dbb_raw, scale),
-            dc_daaa: scale_coeff4(dc_daaa, scale),
-            dc_daab: scale_coeff4(dc_daab, scale),
-            dc_dabb: scale_coeff4(dc_dabb, scale),
-            dc_dbbb: scale_coeff4(dc_dbbb, scale),
-        })
-    }
-
-    /// The calibration `P(a) = Σ_k w_k Φ(η(a, z_k))` over an empirical latent
-    /// grid, read on its smaller tail `Σ_k w_k Φ(∓η_k)` (gam#3216, gam#3333)
-    /// and summed by the finite-law driver the fit uses, which falls back to
-    /// log-sum-exp in the deep tail (gam#3639).
-    fn evaluate_empirical_denested_calibration_tail(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_score_warp: Option<&Array1<f64>>,
-        beta_link_dev: Option<&Array1<f64>>,
-        grid: &EmpiricalZGrid,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, EstimationError> {
-        sum_calibration_tail(survival_side, grid.nodes.len(), |sum| {
-            for (node, weight) in grid.pairs() {
-                let obs = self.observed_denested_cell_partials_at_z(
-                    node,
-                    a,
-                    slope,
-                    beta_score_warp,
-                    beta_link_dev,
-                )?;
-                sum.push(
-                    weight,
-                    eval_coeff4_at(&obs.coeff, node),
-                    eval_coeff4_at(&obs.dc_da, node),
-                    eval_coeff4_at(&obs.dc_daa, node),
-                );
-            }
-            Ok(())
-        })
-    }
-
-    fn evaluate_prediction_calibration_tail(
-        &self,
-        a: f64,
-        slope: f64,
-        beta_score_warp: Option<&Array1<f64>>,
-        beta_link_dev: Option<&Array1<f64>>,
-        empirical_grid: Option<&EmpiricalZGrid>,
-        survival_side: bool,
-    ) -> Result<CalibrationTail, EstimationError> {
-        if let Some(grid) = empirical_grid {
-            self.evaluate_empirical_denested_calibration_tail(
-                a,
-                slope,
-                beta_score_warp,
-                beta_link_dev,
-                grid,
-                survival_side,
-            )
-        } else {
-            self.evaluate_denested_calibration_tail(
-                a,
-                slope,
-                beta_score_warp,
-                beta_link_dev,
-                survival_side,
-            )
-        }
-    }
-
-    /// The calibration's intercept slope `F_a` and the marginal's `F_q` at a
-    /// solved row intercept, in the unit the row's constraint is written in,
-    /// for the implicit derivatives `a_u = −F_u/F_a` (gam#3639).
-    ///
-    /// A finite-law row divides its constraint by `N = Φ(−|q|)`
-    /// ([`CalibrationUnit`], the unit the fit's row program uses): `F_a` is
-    /// `(P′/T)·exp(log T − log N)` from the tail on the side `q` fixes, `F_q`
-    /// is `φ(q)/N`, and the returned unit gives each node's `φ(η)/N` for the
-    /// remaining `F_u`. Every implicit derivative is a ratio in that unit, so
-    /// none underflows where `P′` and `φ(q)` both would. The cells route keeps
-    /// the unit one: `F_a = P′`, `F_q = marginal_mu1`, no unit returned.
-    fn prediction_intercept_slopes(
-        &self,
-        row: usize,
-        q: f64,
-        marginal_mu1: f64,
-        intercept: f64,
-        slope: f64,
-        beta_score_warp: Option<&Array1<f64>>,
-        beta_link_dev: Option<&Array1<f64>>,
-        empirical_grid: Option<&EmpiricalZGrid>,
-    ) -> Result<(Option<CalibrationUnit>, f64, f64), EstimationError> {
-        let unit = empirical_grid.map(|_| CalibrationUnit::new(q));
-        let tail = self.evaluate_prediction_calibration_tail(
-            intercept,
-            slope,
-            beta_score_warp,
-            beta_link_dev,
-            empirical_grid,
-            unit.is_some() && q >= 0.0,
-        )?;
-        let (m_a, m_q) = match unit {
-            Some(unit) => (tail.density_in_unit(unit.log_unit()), unit.density(q)),
-            None => (tail.density_in_unit(0.0), marginal_mu1),
-        };
-        // The calibration is increasing in a, so F_a is positive unless it
-        // has stopped moving with a; the intercept then has no finite
-        // gradient and the row is refused.
-        if !(m_a > 0.0 && m_a.is_finite()) {
-            return Err(EstimationError::InvalidInput(format!(
-                "bernoulli marginal-slope prediction row {row}: the intercept \
-                 calibration derivative dF/da is {m_a:e} (in the row's calibration \
-                 unit), so the intercept has no finite gradient"
-            )));
-        }
-        Ok((unit, m_a, m_q))
+        Ok((eta, grad))
     }
 
     pub fn from_unified(
@@ -1334,68 +990,71 @@ impl BernoulliMarginalSlopePredictor {
         Ok((marginal, slope, score_warp, link_dev))
     }
 
-    /// The marginal intercept under the de-nested flexible model
-    ///   η(z) = a + b z + b Δ_h(z) + Δ_w(a + b z).
-    fn solve_intercept_scalar(
-        &self,
-        marginal_eta: f64,
-        slope: f64,
-        link_dev_beta: Option<&Array1<f64>>,
-        score_warp_beta: Option<&Array1<f64>>,
-        empirical_grid: Option<&EmpiricalZGrid>,
-    ) -> Result<f64, EstimationError> {
-        let marginal = bernoulli_marginal_link_map(&self.base_link, marginal_eta)
-            .map_err(EstimationError::InvalidInput)?;
-        let probit_scale = self.probit_frailty_scale();
-        let a_rigid = self.rigid_intercept_from_marginal(marginal.q, slope);
-        let mut intercept = a_rigid;
-        if let (Some(_), Some(beta)) = (self.link_deviation_runtime.as_ref(), link_dev_beta) {
-            let one_pt = Array1::from_elem(1, a_rigid);
-            let (l_val, l_d1) =
-                self.link_terms_value_d1(&one_pt, Some(beta))?;
-            let ell1 = l_d1[0];
-            // The affine inversion divides by ℓ₁ = 1 + w′(a), which the deviation's
-            // structural monotonicity keeps positive. Where it is not positive, or
-            // the quotient is not representable, the rigid seed stands.
-            if ell1 > 0.0 {
-                let ell0 = l_val[0] - ell1 * a_rigid;
-                let observed_slope = probit_scale * ell1 * slope;
-                let seed = (marginal.q * (1.0 + observed_slope * observed_slope).sqrt()
-                    / probit_scale
-                    - ell0)
-                    / ell1;
-                if seed.is_finite() {
-                    intercept = seed;
-                }
-            }
+    /// The index of a flexible row as a function of its intercept, at the slope `b` and the blocks'
+    /// coefficients, the score warp's first.
+    fn flex_index<'a>(
+        &'a self,
+        b: f64,
+        [score_warp, link_deviation]: [Option<&'a Array1<f64>>; 2],
+    ) -> FlexIndex<'a> {
+        FlexIndex {
+            scale: self.probit_frailty_scale(),
+            slope: b,
+            warp: self.score_warp_runtime.as_ref().zip(score_warp),
+            link: self.link_deviation_runtime.as_ref().zip(link_deviation),
         }
+    }
 
-        // The saved model solves the fit's equation, `log T(a) = log Φ(∓q)` on
-        // the smaller marginal tail, held to the same derived resolution, so
-        // the root it reads the implicit-function gradients (`a_q`, `a_b`) at
-        // is the fitted one to rounding, whatever the seed (gam#3333).
-        let survival_side = marginal.q >= 0.0;
-        let log_target = smaller_tail_log_target(marginal.q);
-        let (root, _) = solve_log_tail_root(
-            intercept,
-            survival_side,
-            |a| {
-                self.evaluate_prediction_calibration_tail(
-                    a,
-                    slope,
-                    score_warp_beta,
-                    link_dev_beta,
-                    empirical_grid,
-                    survival_side,
-                )
-                .map_err(|err| err.to_string())?
-                .log_residual(survival_side, log_target)
-            },
-            "saved bernoulli marginal-slope intercept",
-            || format!("q={}, b={slope}", marginal.q),
-        )
-        .map_err(EstimationError::InvalidInput)?;
-        Ok(root)
+    /// The intercept that calibrates `index` to `Φ(q)` on `law`. The fit solves the same equation
+    /// to the same resolution, so the root is the fitted one whatever the start.
+    fn flexible_intercept(
+        &self,
+        index: &FlexIndex<'_>,
+        law: CalibrationLaw<'_>,
+        q: f64,
+    ) -> Result<f64, String> {
+        // The start is exact for a deviation that is affine about the rigid intercept.
+        let rigid = self.rigid_intercept_from_marginal(q, index.slope);
+        let [value, stretch, _] = index.at(rigid, 0.0)?;
+        let target = q * (1.0 + (stretch * index.slope).powi(2)).sqrt();
+        let (intercept, _) = index.solve(law, q, rigid + (target - value) / stretch)?;
+        Ok(intercept)
+    }
+
+    /// The row's index at the score `z` and its derivatives, through the intercept `a` its
+    /// calibration `ln T(a, b, β) = ln Φ(±q)` determines:
+    ///
+    /// ```text
+    /// a_q = (ln Φ(±q))'/(ln T)_a,   a_b = −(ln T)_b/(ln T)_a,   a_β = −(ln T)_β/(ln T)_a.
+    /// ```
+    ///
+    /// Both sides are the smaller tail in log units, so no derivative underflows with it.
+    fn flexible_row(
+        &self,
+        index: &FlexIndex<'_>,
+        law: CalibrationLaw<'_>,
+        q: f64,
+        z: f64,
+        coefficients: bool,
+    ) -> Result<FlexibleRow, String> {
+        let intercept = self.flexible_intercept(index, law, q)?;
+        let sign = if q >= 0.0 { -1.0 } else { 1.0 };
+        let [log_tail, tail_by_a, _, tail_by_b] = index.log_tail(law, intercept, sign)?;
+        let [value, by_a, by_b] = index.at(intercept, z)?;
+        let by_tail = by_a / tail_by_a;
+        let (_, mills) = signed_probit_logcdf_and_mills_ratio(sign * q);
+        let by_coefficients = if coefficients {
+            index.by_coefficients(intercept, z)?
+                - index.log_tail_by_coefficients(law, intercept, sign, log_tail)? * by_tail
+        } else {
+            Array1::zeros(0)
+        };
+        Ok(FlexibleRow {
+            index: value,
+            by_q: by_tail * sign * mills,
+            by_b: by_b - by_tail * tail_by_b,
+            by_coefficients,
+        })
     }
 
     pub fn final_eta_and_gradient_from_theta(
@@ -1466,20 +1125,13 @@ impl BernoulliMarginalSlopePredictor {
             self.score_warp_runtime.is_some() || self.link_deviation_runtime.is_some();
         let marginal_dim = self.beta_marginal.len();
         let slope_dim = self.beta_slope.len();
-        let score_warp_dim = self.beta_score_warp.as_ref().map_or(0, Array1::len);
-        let link_dev_dim = self.beta_link_dev.as_ref().map_or(0, Array1::len);
         let slope_offset = marginal_dim;
-        let score_warp_offset = slope_offset + slope_dim;
-        let link_dev_offset = score_warp_offset + score_warp_dim;
         let chunk_size = prediction_chunk_rows(theta.len(), 1, n);
         let scale = self.probit_frailty_scale();
-        let marginal_map = marginal_eta
-            .iter()
-            .map(|&eta| {
-                bernoulli_marginal_link_map(&self.base_link, eta)
-                    .map_err(EstimationError::InvalidInput)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        for &eta in &marginal_eta {
+            bernoulli_marginal_link_map(&self.base_link, eta)
+                .map_err(EstimationError::InvalidInput)?;
+        }
 
         if !flex_active {
             let (final_eta_internal, marginal_scales, slope_scales) = match &self.latent_measure
@@ -1536,7 +1188,7 @@ impl BernoulliMarginalSlopePredictor {
             };
 
             if !need_gradient {
-                return self.transform_internal_eta_to_base_scale(final_eta_internal, None);
+                return Ok((final_eta_internal, None));
             }
 
             // Chunk Jacobian: one pass per row fills both blocks.
@@ -1567,437 +1219,70 @@ impl BernoulliMarginalSlopePredictor {
 
                 start = end;
             }
-            return self
-                .transform_internal_eta_to_base_scale(final_eta_internal, Some(grad_internal));
+            return Ok((final_eta_internal, Some(grad_internal)));
         }
 
-        // ── Flexible path: per-row intercept solve, chunked Jacobians ──
-        // A row's solve is far dearer than its Jacobian, so the chunks are also small
-        // enough to give every worker several. No row reads another, so the chunk size
-        // changes no value.
-        let chunk_size = chunk_size.min(n.div_ceil(4 * rayon::current_num_threads()).max(1));
-        let num_chunks = n.div_ceil(chunk_size);
-        let score_warp_obs_design = self
-            .score_warp_runtime
-            .as_ref()
-            .map(|runtime| runtime.design(&z))
-            .transpose()
-            .map_err(EstimationError::InvalidInput)?;
-        let score_dev_obs =
-            if let (Some(design), Some(beta)) = (score_warp_obs_design.as_ref(), beta_score_warp) {
-                design.dot(&beta.to_owned())
-            } else {
-                Array1::zeros(n)
-            };
-
-        // Solve intercepts and (when gradient needed) IFT scalars in chunk-parallel passes.
-        // Outputs are preallocated and each parallel worker writes directly into
-        // its exclusive `axis_chunks_iter_mut` slice; no per-chunk owned buffer
-        // and no serial copy pass over the result chunks.
-        let score_warp_beta_owned = beta_score_warp.as_ref().map(|v| v.to_owned());
-        let link_dev_beta_owned = beta_link_dev.as_ref().map(|v| v.to_owned());
-        let mut intercepts = Array1::<f64>::zeros(n);
-        let mut a_q_vec = need_gradient.then(|| Array1::<f64>::zeros(n));
-        let mut a_b_vec = need_gradient.then(|| Array1::<f64>::zeros(n));
-        let mut a_h_rows = if need_gradient && score_warp_dim > 0 {
-            Some(Array2::<f64>::zeros((n, score_warp_dim)))
-        } else {
-            None
+        let [score_warp, link_deviation] =
+            [beta_score_warp, beta_link_dev].map(|beta| beta.map(|beta| beta.to_owned()));
+        let coefficients = [score_warp.as_ref(), link_deviation.as_ref()];
+        let refused = |i: usize, reason: String| {
+            EstimationError::InvalidInput(format!("marginal-slope prediction row {i}: {reason}"))
         };
-        let mut a_w_rows = if need_gradient && link_dev_dim > 0 {
-            Some(Array2::<f64>::zeros((n, link_dev_dim)))
-        } else {
-            None
-        };
-        let solve_result: Result<(), EstimationError> = {
-            use ndarray::Axis;
-            use rayon::iter::IndexedParallelIterator;
-            let intercepts_chunks: Vec<ndarray::ArrayViewMut1<f64>> = intercepts
-                .axis_chunks_iter_mut(Axis(0), chunk_size)
-                .collect();
-            let a_q_chunks: Option<Vec<ndarray::ArrayViewMut1<f64>>> = a_q_vec
-                .as_mut()
-                .map(|a| a.axis_chunks_iter_mut(Axis(0), chunk_size).collect());
-            let a_b_chunks: Option<Vec<ndarray::ArrayViewMut1<f64>>> = a_b_vec
-                .as_mut()
-                .map(|a| a.axis_chunks_iter_mut(Axis(0), chunk_size).collect());
-            let a_h_chunks: Option<Vec<ndarray::ArrayViewMut2<f64>>> = a_h_rows
-                .as_mut()
-                .map(|a| a.axis_chunks_iter_mut(Axis(0), chunk_size).collect());
-            let a_w_chunks: Option<Vec<ndarray::ArrayViewMut2<f64>>> = a_w_rows
-                .as_mut()
-                .map(|a| a.axis_chunks_iter_mut(Axis(0), chunk_size).collect());
-
-            // Bundle per-chunk sinks so each parallel worker owns disjoint mutable
-            // views into the shared output arrays.
-            struct FlexSolveSink<'a> {
-                intercepts: ndarray::ArrayViewMut1<'a, f64>,
-                a_q: Option<ndarray::ArrayViewMut1<'a, f64>>,
-                a_b: Option<ndarray::ArrayViewMut1<'a, f64>>,
-                a_h: Option<ndarray::ArrayViewMut2<'a, f64>>,
-                a_w: Option<ndarray::ArrayViewMut2<'a, f64>>,
-            }
-            let mut sinks: Vec<FlexSolveSink<'_>> = Vec::with_capacity(num_chunks);
-            // Move each Option<Vec> into iterators so we can zip them.
-            let mut intercepts_iter = intercepts_chunks.into_iter();
-            let mut a_q_iter = a_q_chunks.map(|v| v.into_iter());
-            let mut a_b_iter = a_b_chunks.map(|v| v.into_iter());
-            let mut a_h_iter = a_h_chunks.map(|v| v.into_iter());
-            let mut a_w_iter = a_w_chunks.map(|v| v.into_iter());
-            for _ in 0..num_chunks {
-                sinks.push(FlexSolveSink {
-                    intercepts: intercepts_iter.next().expect("chunk count matches"),
-                    a_q: a_q_iter
-                        .as_mut()
-                        .map(|it| it.next().expect("chunk count matches")),
-                    a_b: a_b_iter
-                        .as_mut()
-                        .map(|it| it.next().expect("chunk count matches")),
-                    a_h: a_h_iter
-                        .as_mut()
-                        .map(|it| it.next().expect("chunk count matches")),
-                    a_w: a_w_iter
-                        .as_mut()
-                        .map(|it| it.next().expect("chunk count matches")),
-                });
-            }
-
-            // Precompute the score-warp basis cubic table once when the latent
-            // grid is row-constant (`GlobalEmpirical`). The per-row inner loop
-            // calls `basis_cubic_at(j, node)` with `node` taken from the grid,
-            // which is identical for every row in this code path, so the
-            // n_rows × n_nodes × score_warp_dim table can be hoisted out of
-            // the parallel chunk dispatch. Computed at the top level so no
-            // OnceLock / lazy init lives inside the par closure (per the
-            // OnceLock + nested rayon deadlock rule).
-            let global_score_basis_table: Option<
-                Vec<Vec<crate::cubic_cell_kernel::LocalSpanCubic>>,
-            > = if let (LatentMeasureKind::GlobalEmpirical { grid }, Some(runtime)) =
-                (&self.latent_measure, self.score_warp_runtime.as_ref())
-            {
-                let mut table = Vec::with_capacity(score_warp_dim);
-                for j in 0..score_warp_dim {
-                    let mut row = Vec::with_capacity(grid.nodes.len());
-                    for &node in &grid.nodes {
-                        row.push(
-                            runtime
-                                .basis_cubic_at(j, node)
-                                .map_err(EstimationError::InvalidInput)?,
-                        );
-                    }
-                    table.push(row);
-                }
-                Some(table)
-            } else {
-                None
-            };
-            let global_score_basis_table = global_score_basis_table.as_ref();
-
-            sinks
-                .into_par_iter()
-                .enumerate()
-                .try_for_each(|(chunk_idx, mut sink)| -> Result<(), EstimationError> {
-                let start = chunk_idx * chunk_size;
-                let end = (start + chunk_size).min(n);
-                let rows = end - start;
-                // Destructure the sink into independent `&mut` references so we
-                // can borrow them disjointly across iterations of the inner row
-                // loop without further reborrowing through `Option::as_mut`.
-                let intercepts_view = &mut sink.intercepts;
-                let mut a_q = sink.a_q.as_mut();
-                let mut a_b = sink.a_b.as_mut();
-                let mut a_h = sink.a_h.as_mut();
-                let mut a_w = sink.a_w.as_mut();
-                let mut f_h_row = vec![0.0; score_warp_dim];
-                let mut f_w_row = vec![0.0; link_dev_dim];
-
-                for local_row in 0..rows {
-                    let i = start + local_row;
-                    let slope = slope_eta[i];
-                    let q = marginal_eta[i];
-                    let empirical_grid = self.empirical_grid_for_prediction_row(input, i)?;
-                    intercepts_view[local_row] = self.solve_intercept_scalar(
-                        q,
-                        slope,
-                        link_dev_beta_owned.as_ref(),
-                        score_warp_beta_owned.as_ref(),
-                        empirical_grid.as_ref(),
-                    )?;
-
-                    if !need_gradient {
-                        continue;
-                    }
-
-                    let intercept = intercepts_view[local_row];
-                    let (unit, m_a, m_q) = self.prediction_intercept_slopes(
-                        i,
-                        q,
-                        marginal_map[i].mu1,
-                        intercept,
-                        slope,
-                        score_warp_beta_owned.as_ref(),
-                        link_dev_beta_owned.as_ref(),
-                        empirical_grid.as_ref(),
-                    )?;
-                    a_q.as_mut().expect("a_q allocated when need_gradient")[local_row] =
-                        m_q / m_a;
-                    let mut f_b = 0.0;
-                    f_h_row.fill(0.0);
-                    f_w_row.fill(0.0);
-                    if let (Some(grid), Some(unit)) = (empirical_grid.as_ref(), unit) {
-                        for (node_idx, (node, weight)) in grid.pairs().enumerate() {
-                            let obs = self.observed_denested_cell_partials_at_z(
-                                node,
-                                intercept,
-                                slope,
-                                score_warp_beta_owned.as_ref(),
-                                link_dev_beta_owned.as_ref(),
-                            )?;
-                            let eta = eval_coeff4_at(&obs.coeff, node);
-                            let pdf = unit.density(eta);
-                            f_b += weight * pdf * eval_coeff4_at(&obs.dc_db, node);
-
-                            if let Some(runtime) = self.score_warp_runtime.as_ref() {
-                                for j in 0..score_warp_dim {
-                                    // When the latent grid is row-constant
-                                    // (`GlobalEmpirical`), the per-(j, node)
-                                    // basis cubic is identical for every row
-                                    // and lives in `global_score_basis_table`.
-                                    // Otherwise (`LocalEmpirical`) the grid
-                                    // varies per row and we fall back to a
-                                    // direct `basis_cubic_at` call.
-                                    let basis_span = if let Some(table) =
-                                        global_score_basis_table
-                                    {
-                                        table[j][node_idx]
-                                    } else {
-                                        runtime
-                                            .basis_cubic_at(j, node)
-                                            .map_err(EstimationError::InvalidInput)?
-                                    };
-                                    let coeffs = crate::cubic_cell_kernel::score_basis_cell_coefficients(
-                                        basis_span,
-                                        slope,
-                                    );
-                                    let coeffs = scale_coeff4(coeffs, scale);
-                                    f_h_row[j] += weight * pdf * eval_coeff4_at(&coeffs, node);
-                                }
-                            }
-
-                            if let Some(runtime) = self.link_deviation_runtime.as_ref() {
-                                for j in 0..link_dev_dim {
-                                    let basis_span = runtime
-                                        .basis_cubic_at(j, intercept + slope * node)
-                                        .map_err(EstimationError::InvalidInput)?;
-                                    let coeffs = crate::cubic_cell_kernel::link_basis_cell_coefficients(
-                                        basis_span,
-                                        intercept,
-                                        slope,
-                                    );
-                                    let coeffs = scale_coeff4(coeffs, scale);
-                                    f_w_row[j] += weight * pdf * eval_coeff4_at(&coeffs, node);
-                                }
-                            }
-                        }
-                    } else {
-                        let cells = self.denested_partition_cells(
-                            intercept,
-                            slope,
-                            score_warp_beta_owned.as_ref(),
-                            link_dev_beta_owned.as_ref(),
-                        )?;
-                        for partition_cell in cells {
-                            let cell = partition_cell.cell;
-                            let state =
-                                crate::cubic_cell_kernel::evaluate_cell_moments(
-                                    cell, 9,
-                                )
-                                .map_err(EstimationError::InvalidInput)?;
-                            let (_, dc_db_raw) = crate::cubic_cell_kernel::denested_cell_coefficient_partials(
-                                partition_cell.score_span,
-                                partition_cell.link_span,
-                                intercept,
-                                slope,
-                            );
-                            // `denested_partition_cells` scales the cell itself for
-                            // Gaussian frailty, so every coefficient partial of
-                            // F(a, theta) must carry the same probit scale as F_a.
-                            let dc_db = scale_coeff4(dc_db_raw, scale);
-                            f_b += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                                &dc_db,
-                                &state.moments,
-                            )
-                            .map_err(EstimationError::InvalidInput)?;
-
-                            let mid = 0.5 * (cell.left + cell.right);
-                            if let Some(runtime) = self.score_warp_runtime.as_ref() {
-                                for j in 0..score_warp_dim {
-                                    let basis_span = runtime
-                                        .basis_cubic_at(j, mid)
-                                        .map_err(EstimationError::InvalidInput)?;
-                                    let coeffs = crate::cubic_cell_kernel::score_basis_cell_coefficients(
-                                        basis_span, slope,
-                                    );
-                                    let coeffs = scale_coeff4(coeffs, scale);
-                                    f_h_row[j] += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                                        &coeffs,
-                                        &state.moments,
-                                    )
-                                    .map_err(EstimationError::InvalidInput)?;
-                                }
-                            }
-
-                            if let Some(runtime) = self.link_deviation_runtime.as_ref() {
-                                for j in 0..link_dev_dim {
-                                    let basis_span = runtime
-                                        .basis_cubic_at(j, intercept + slope * mid)
-                                        .map_err(EstimationError::InvalidInput)?;
-                                    let coeffs = crate::cubic_cell_kernel::link_basis_cell_coefficients(
-                                        basis_span,
-                                        intercept,
-                                        slope,
-                                    );
-                                    let coeffs = scale_coeff4(coeffs, scale);
-                                    f_w_row[j] += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                                        &coeffs,
-                                        &state.moments,
-                                    )
-                                    .map_err(EstimationError::InvalidInput)?;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(a_h_view) = a_h.as_mut() {
-                        let factor = -1.0 / m_a;
-                        for j in 0..score_warp_dim {
-                            a_h_view[[local_row, j]] = factor * f_h_row[j];
-                        }
-                    }
-                    if let Some(a_w_view) = a_w.as_mut() {
-                        let factor = -1.0 / m_a;
-                        for j in 0..link_dev_dim {
-                            a_w_view[[local_row, j]] = factor * f_w_row[j];
-                        }
-                    }
-                    a_b.as_mut().expect("a_b allocated when need_gradient")[local_row] =
-                        -f_b / m_a;
-                }
-                Ok(())
-            })
-        };
-        solve_result?;
-
-        let eta_base = &intercepts + &(&slope_eta * &z);
-
-        let mut link_c_obs: Option<Array1<f64>> = None;
-        let mut link_basis_obs: Option<Array2<f64>> = None;
-        let link_dev_obs = if let (Some(runtime), Some(beta_owned)) = (
-            self.link_deviation_runtime.as_ref(),
-            link_dev_beta_owned.as_ref(),
-        ) {
-            let basis = runtime.design(&eta_base).map_err(EstimationError::InvalidInput)?;
-            let dev = basis.dot(beta_owned);
-            if need_gradient {
-                let d1 = runtime
-                    .first_derivative_design(&eta_base)
-                    .map_err(EstimationError::InvalidInput)?;
-                let mut c_obs = d1.dot(beta_owned);
-                c_obs.mapv_inplace(|v| v + 1.0);
-                link_c_obs = Some(c_obs);
-                link_basis_obs = Some(basis);
-            }
-            dev
-        } else {
-            Array1::zeros(n)
-        };
-        let final_eta_internal =
-            (&eta_base + &(&slope_eta * &score_dev_obs) + &link_dev_obs).mapv(|v| scale * v);
-
         if !need_gradient {
-            return self.transform_internal_eta_to_base_scale(final_eta_internal, None);
-        }
-
-        // Both were allocated by `need_gradient.then(..)`, and the early return
-        // above already handled the `!need_gradient` case.
-        let allocated = "need_gradient is true past the early return, so this was allocated";
-        let a_q_vec = a_q_vec.expect(allocated);
-        let a_b_vec = a_b_vec.expect(allocated);
-
-        // Emit chunk Jacobians using precomputed scalars; each worker writes
-        // directly into its exclusive `axis_chunks_iter_mut` slice of the
-        // preallocated `grad` output so no serial copy pass is needed.
-        let mut grad = Array2::<f64>::zeros((n, theta.len()));
-        {
-            use ndarray::Axis;
-            use rayon::iter::IndexedParallelIterator;
-            let grad_result: Result<(), String> = grad
-                .axis_chunks_iter_mut(Axis(0), chunk_size)
+            let eta = (0..n)
                 .into_par_iter()
-                .enumerate()
-                .try_for_each(|(chunk_idx, mut grad_chunk)| -> Result<(), String> {
-                    let start = chunk_idx * chunk_size;
-                    let end = (start + chunk_size).min(n);
-                    let mc = input
-                        .design
-                        .try_row_chunk(start..end)
-                        .map_err(|e| e.to_string())?;
-                    let lc = design_slope
-                        .try_row_chunk(start..end)
-                        .map_err(|e| e.to_string())?;
-                    let rows = end - start;
+                .map(|i| {
+                    let grid = self.prediction_row_law(input, i)?;
+                    let law = CalibrationLaw::declared(grid.as_ref().map(AnchorGridOwned::view));
+                    let index = self.flex_index(slope_eta[i], coefficients);
+                    self.flexible_intercept(&index, law, marginal_eta[i])
+                        .and_then(|intercept| index.at(intercept, z[i]))
+                        .map(|[eta, _, _]| eta)
+                        .map_err(|reason| refused(i, reason))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok((eta.into(), None));
+        }
 
-                    for li in 0..rows {
-                        let i = start + li;
-                        let mut row = grad_chunk.row_mut(li);
-
-                        let a_q = a_q_vec[i];
-                        for j in 0..marginal_dim {
-                            row[j] = a_q * mc[[li, j]];
-                        }
-
-                        let base_multiplier = link_c_obs.as_ref().map_or(1.0, |c| c[i]);
-                        let g_scale = base_multiplier * (a_b_vec[i] + z[i]) + score_dev_obs[i];
-                        for j in 0..slope_dim {
-                            row[slope_offset + j] = g_scale * lc[[li, j]];
-                        }
-
-                        if let (Some(a_h_rows), Some(obs_design)) =
-                            (a_h_rows.as_ref(), score_warp_obs_design.as_ref())
-                        {
-                            let slope = slope_eta[i];
-                            for j in 0..score_warp_dim {
-                                row[score_warp_offset + j] =
-                                    base_multiplier * a_h_rows[[i, j]] + slope * obs_design[[i, j]];
-                            }
-                        }
-
-                        if let Some(a_w_rows) = a_w_rows.as_ref() {
-                            for j in 0..link_dev_dim {
-                                row[link_dev_offset + j] = a_w_rows[[i, j]];
-                            }
-                        }
-
-                        if let (Some(link_c), Some(link_basis)) =
-                            (link_c_obs.as_ref(), link_basis_obs.as_ref())
-                        {
-                            let c = link_c[i];
-                            for j in 0..marginal_dim {
-                                row[j] *= c;
-                            }
-                            for j in 0..link_dev_dim {
-                                row[link_dev_offset + j] =
-                                    c * row[link_dev_offset + j] + link_basis[[i, j]];
-                            }
-                        }
-                    }
-                    Ok(())
+        // A row's solve is far dearer than its Jacobian, so the chunks are also small enough to
+        // give every worker several. No row reads another, so the chunk size changes no value.
+        let chunk_size = chunk_size.min(n.div_ceil(4 * rayon::current_num_threads()).max(1));
+        let mut gradient = Array2::<f64>::zeros((n, theta.len()));
+        let eta = gradient
+            .axis_chunks_iter_mut(Axis(0), chunk_size)
+            .into_par_iter()
+            .enumerate()
+            .map(|(chunk, mut gradient)| {
+                let start = chunk * chunk_size;
+                let rows = start..start + gradient.nrows();
+                let [marginal, slope] = [&input.design, design_slope].map(|design| {
+                    design
+                        .try_row_chunk(rows.clone())
+                        .map_err(|e| EstimationError::InvalidInput(e.to_string()))
                 });
-            grad_result.map_err(EstimationError::InvalidInput)?;
-        }
-        if scale != 1.0 {
-            grad.mapv_inplace(|v| scale * v);
-        }
-        self.transform_internal_eta_to_base_scale(final_eta_internal, Some(grad))
+                let (marginal, slope) = (marginal?, slope?);
+                let mut eta = Vec::with_capacity(rows.len());
+                for (local, i) in rows.enumerate() {
+                    let grid = self.prediction_row_law(input, i)?;
+                    let law = CalibrationLaw::declared(grid.as_ref().map(AnchorGridOwned::view));
+                    let index = self.flex_index(slope_eta[i], coefficients);
+                    let row = self
+                        .flexible_row(&index, law, marginal_eta[i], z[i], true)
+                        .map_err(|reason| refused(i, reason))?;
+                    let mut gradient = gradient.row_mut(local);
+                    gradient
+                        .slice_mut(s![..slope_offset])
+                        .scaled_add(row.by_q, &marginal.row(local));
+                    gradient
+                        .slice_mut(s![slope_offset..slope_offset + slope_dim])
+                        .scaled_add(row.by_b, &slope.row(local));
+                    gradient.slice_mut(s![slope_offset + slope_dim..]).assign(&row.by_coefficients);
+                    eta.push(row.index);
+                }
+                Ok(eta)
+            })
+            .collect::<Result<Vec<_>, EstimationError>>()?;
+        Ok((eta.concat().into(), Some(gradient)))
     }
 
     /// Per-row final (base-scale) linear predictor for an arbitrary
@@ -2142,41 +1427,34 @@ impl BernoulliMarginalSlopePredictor {
                     z_per_raw_score: z_per_raw_score[row],
                     probit_scale,
                     base_link: self.base_link.clone(),
-                    grid: self
-                        .empirical_grid_for_prediction_row(input, row)?
-                        .as_ref()
-                        .map(AnchorGridOwned::from_grid),
+                    grid: self.prediction_row_law(input, row)?,
                     warm_root: AtomicU64::new(f64::NAN.to_bits()),
                 })
             })
             .collect()
     }
 
-    /// What a score warp or a link deviation reads of the rows of `input`: their scores and, under
-    /// a local latent law, their conditioning.
+    /// The declared latent law of one prediction row, none on the standard normal.
+    fn prediction_row_law(
+        &self,
+        input: &PredictInput,
+        row: usize,
+    ) -> Result<Option<AnchorGridOwned>, EstimationError> {
+        let grid = self.empirical_grid_for_prediction_row(input, row)?;
+        Ok(grid.as_ref().map(AnchorGridOwned::from_grid))
+    }
+
+    /// What a score warp or a link deviation reads of the rows of `input`.
     pub(crate) fn flexible_rows(&self, input: &PredictInput) -> Result<FlexibleRows, EstimationError> {
         let score = self.prediction_latent_z(input)?;
-        let score_basis = self
-            .score_warp_runtime
-            .as_ref()
-            .map(|runtime| runtime.design(&score))
-            .transpose()
-            .map_err(EstimationError::InvalidInput)?;
-        let grids = (0..score.len())
-            .map(|row| self.empirical_grid_for_prediction_row(input, row))
+        let laws = (0..score.len())
+            .map(|row| self.prediction_row_law(input, row))
             .collect::<Result<_, _>>()?;
-        Ok(FlexibleRows { score, score_basis, grids })
+        Ok(FlexibleRows { score, laws })
     }
 
     /// `(η, η')` of every row under a score warp or a link deviation, at the primaries `[q, b]`,
-    /// their time derivatives and the blocks' coefficients, the score warp's first:
-    ///
-    /// ```text
-    /// η  = s·(a + b·z + b·Δ_h(z) + Δ_w(a + b·z)),
-    /// η' = η_q·q' + η_b·b'   with   a_q = μ'(q)/F_a,   a_b = −F_b/F_a,
-    /// ```
-    ///
-    /// the intercept `a(q, b)` solved from the row's calibration `F(a, b) = μ(q)`.
+    /// their time derivatives and the blocks' coefficients, the score warp's first.
     pub(crate) fn flexible_index_and_rate(
         &self,
         rows: &FlexibleRows,
@@ -2184,98 +1462,22 @@ impl BernoulliMarginalSlopePredictor {
         [q_rate, b_rate]: [&Array1<f64>; 2],
         [score_warp, link_deviation]: [Option<&Array1<f64>>; 2],
     ) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-        let scale = self.probit_frailty_scale();
-        let z = &rows.score;
-        let anchors = (0..z.len())
+        let rows = (0..rows.score.len())
             .into_par_iter()
             .map(|row| {
-                let (q, b, grid) = (q[row], b[row], rows.grids[row].as_ref());
-                let intercept = self.solve_intercept_scalar(
-                    q,
-                    b,
-                    link_deviation,
-                    score_warp,
-                    grid,
-                )?;
-                let marginal = bernoulli_marginal_link_map(&self.base_link, q)
-                    .map_err(EstimationError::InvalidInput)?;
-                let (unit, by_intercept, by_q) = self.prediction_intercept_slopes(
-                    row,
-                    q,
-                    marginal.mu1,
-                    intercept,
-                    b,
-                    score_warp,
-                    link_deviation,
-                    grid,
-                )?;
-                let mut by_b = 0.0;
-                if let (Some(grid), Some(unit)) = (grid, unit) {
-                    for (node, weight) in grid.pairs() {
-                        let cell = self.observed_denested_cell_partials_at_z(
-                            node,
-                            intercept,
-                            b,
-                            score_warp,
-                            link_deviation,
-                        )?;
-                        by_b += weight
-                            * unit.density(eval_coeff4_at(&cell.coeff, node))
-                            * eval_coeff4_at(&cell.dc_db, node);
-                    }
-                } else {
-                    for part in self.denested_partition_cells(
-                        intercept,
-                        b,
-                        score_warp,
-                        link_deviation,
-                    )? {
-                        let moments =
-                            crate::cubic_cell_kernel::evaluate_cell_moments(part.cell, 9)
-                                .map_err(EstimationError::InvalidInput)?
-                                .moments;
-                        let (_, slope_partial) =
-                            crate::cubic_cell_kernel::denested_cell_coefficient_partials(
-                                part.score_span,
-                                part.link_span,
-                                intercept,
-                                b,
-                            );
-                        by_b += crate::cubic_cell_kernel::cell_first_derivative_from_moments(
-                            &scale_coeff4(slope_partial, scale),
-                            &moments,
-                        )
-                        .map_err(EstimationError::InvalidInput)?;
-                    }
-                }
-                Ok([intercept, by_q / by_intercept, -by_b / by_intercept])
+                let law = rows.laws[row].as_ref().map(AnchorGridOwned::view);
+                let index = self.flex_index(b[row], [score_warp, link_deviation]);
+                let law = CalibrationLaw::declared(law);
+                self.flexible_row(&index, law, q[row], rows.score[row], false)
+                    .map(|at| (at.index, at.by_q * q_rate[row] + at.by_b * b_rate[row]))
+                    .map_err(|reason| {
+                        EstimationError::InvalidInput(format!(
+                            "marginal-slope prediction row {row}: {reason}"
+                        ))
+                    })
             })
-            .collect::<Result<Vec<_>, EstimationError>>()?;
-
-        let warp = match (&rows.score_basis, score_warp) {
-            (Some(basis), Some(coefficients)) => basis.dot(coefficients),
-            _ => Array1::zeros(z.len()),
-        };
-        let base = Array1::from_shape_fn(z.len(), |row| anchors[row][0] + b[row] * z[row]);
-        let (deviation, stretch) = match (&self.link_deviation_runtime, link_deviation) {
-            (Some(runtime), Some(coefficients)) => {
-                let basis = runtime.design(&base).map_err(EstimationError::InvalidInput)?;
-                let slope = runtime
-                    .first_derivative_design(&base)
-                    .map_err(EstimationError::InvalidInput)?;
-                (basis.dot(coefficients), slope.dot(coefficients) + 1.0)
-            }
-            _ => (Array1::zeros(z.len()), Array1::ones(z.len())),
-        };
-        let index = Array1::from_shape_fn(z.len(), |row| {
-            scale * (base[row] + b[row] * warp[row] + deviation[row])
-        });
-        let rate = Array1::from_shape_fn(z.len(), |row| {
-            let [_, by_q, by_b] = anchors[row];
-            scale
-                * (stretch[row] * (by_q * q_rate[row] + (by_b + z[row]) * b_rate[row])
-                    + warp[row] * b_rate[row])
-        });
-        Ok((index, rate))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (index, rate): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        Ok((index.into(), rate.into()))
     }
 }

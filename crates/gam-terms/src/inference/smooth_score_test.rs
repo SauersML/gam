@@ -25,17 +25,24 @@
 //! Projecting out a direction costs a degree of freedom, and a basis can have nearly as many as
 //! there are rows: 27 columns for one curve left 11 of 40, and a slope of three standard errors
 //! passed for noise. So the roughest bends of another smooth keep the prior of the fit
-//! ([`KeptPrior`]), and a larger basis costs the test nothing. Rough is told by the smooth's one
-//! penalty on shape and not by its fitted strength. Projected out are, from the smoothest on, the
-//! functions it leaves free, as many bends as an optimal fit to these rows can keep
-//! ([`crate::basis::penalized_resolution_rank`]), and every bend up to the last that the data
-//! determine more than the prior does. What is left of a real curve in the others is below their
-//! noise. A smooth with several such penalties is projected out whole.
+//! ([`KeptPrior`]), and a larger basis costs the test nothing. Rough is told by the smooth's
+//! penalties on shape and not by the ridge on what they leave free; several of them count at their
+//! fitted strengths. Projected out are, from the smoothest on, the functions they leave free, at
+//! least as many bends as [`crate::smooth::starting_bends`] says, and every bend up to the last
+//! that the data determine more than the prior does. What is left of a real curve in the others is
+//! below their noise.
 //!
 //! The other exception is a genuine random effect (`group(g)`). Its levels are
 //! draws from the fitted prior, not fixed unknowns, so `β̃_o` keeps that prior
 //! `P` on them and `C` below carries their variance. Projecting them out would
-//! leave no score for any covariate that is constant within a group.
+//! leave no score for any covariate that is constant within a group. The curves of `fs(x, g)` are
+//! such draws too, or `s(x)` beside them would have no score.
+//!
+//! Their average over the levels is not a draw around zero: the levels can share a curve that the
+//! model has no term for, and a covariate that follows `x` would take it over. So the test of a
+//! term that has no covariate of theirs projects the average out
+//! ([`crate::smooth::CurveAverage`]), and only what the levels differ by keeps the prior. A term
+//! of `x` describes that average, which stays in its test.
 //!
 //! The fit estimates that prior, and `φ`, from the data. Of the ten group means behind a
 //! covariate that is constant within ten groups, a slope leaves eight degrees of freedom for the
@@ -218,7 +225,7 @@ pub struct SmoothScoreTestInput<'a> {
 #[derive(Debug, Clone)]
 pub struct NeighbourSmooth {
     pub columns: Range<usize>,
-    /// Its one penalty on shape, at any scale.
+    /// The sum of its penalties on shape, at any scale.
     pub shape: Array2<f64>,
     /// How many of the bends are projected out in any case.
     pub projected: usize,

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Does the newest main compile, and does it keep the lints and the repository's rules?
 # With FOLLOW=true it goes on to the newest main each time main has moved, and keeps its
-# runner in between: waiting for a new one takes longer than a check. A job may take six
-# hours, so after four and a half it asks for a successor, and it ends once a younger
-# follower is at work. By hand and at night it looks at one commit. Each verdict is a
-# check run on the commit it is about, with the errors in it. The exit code is that of
-# the last commit.
+# runner in between: waiting for a new one takes longer than a check. After 20 minutes
+# without a new commit it gives the runner back. A job may take six hours, so after four
+# and a half it asks for a successor, and it ends once a younger follower is at work.
+# By hand and at night it looks at one commit. Each verdict is a check run on the commit
+# it is about, with the errors in it. The exit code is that of the last commit.
 set -uo pipefail
 
 mark() { # NAME COMMIT EXIT-CODE LOG
@@ -52,7 +52,7 @@ judged() { # does the commit have its verdict already?
 younger() { # the jobs of followers that were started after this one and have a runner
   local run
   for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/cross-check.yml/runs?status=in_progress&per_page=100" --jq \
-    ".workflow_runs[] | select(.id > $GITHUB_RUN_ID and (.event == \"push\" or .display_title == \"Follow main\")) | .id"); do
+    ".workflow_runs[] | select(.id > $GITHUB_RUN_ID and .display_title == \"Follow main\") | .id"); do
     # A run that still waits counts as in progress once a verdict was written on its
     # commit, because GitHub files check runs under it. Only a job with a runner has steps.
     gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs" --jq \
@@ -67,14 +67,16 @@ if [ "${FOLLOW:-false}" != true ]; then
   exit "$bad"
 fi
 judged || judge
-looked=$SECONDS successor='' seen=''
+looked=$SECONDS moved=$SECONDS successor='' seen=''
 while [ "$SECONDS" -lt 19800 ]; do
   newest=$(git ls-remote origin refs/heads/main | cut -f1)
   if [ -n "$newest" ] && [ "$newest" != "$sha" ] &&
     git fetch --quiet --depth=2 origin "$newest" && git checkout --quiet --force --detach "$newest"; then
     sha=$newest
     judge
+    moved=$SECONDS
   else
+    [ $((SECONDS - moved)) -lt 1200 ] || break
     sleep 30
   fi
   [ $((SECONDS - looked)) -ge 120 ] || continue

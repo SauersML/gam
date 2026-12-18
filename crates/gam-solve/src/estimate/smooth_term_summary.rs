@@ -22,18 +22,16 @@ use crate::model_types::result_types::UnifiedFitResult;
 use gam_linalg::faer_ndarray::{
     FaerArrayView, col_piv_qr_solve_lstsq, rrqr_nullspace_basis, rrqr_with_permutation,
 };
-use gam_terms::basis::{
-    ActivePenalty, BasisMetadata, PenaltySource, minimal_embedding_order, penalized_resolution_rank,
-};
+use gam_terms::basis::{ActivePenalty, BasisMetadata, PenaltySource};
 use gam_terms::inference::smooth_score_test::{
     EffectPrior, KeptPrior, NeighbourSmooth, PriorUncertainty, ScoreTestScale,
     SmoothScoreTestInput, SmoothTestResult, WorkingModel, smooth_score_test,
 };
 use gam_terms::smooth::{
-    BOUNDED_SHRINKAGE_PENALTY_SOURCE, PenaltyStructureHint, ShapeSpec, SmoothTerm,
-    TermCollectionDesign,
+    BOUNDED_SHRINKAGE_PENALTY_SOURCE, CurveAverage, PenaltyStructureHint, ShapeSpec, SmoothTerm,
+    TermCollectionDesign, starting_bends,
 };
-use ndarray::{Array1, Array2, Axis, s};
+use ndarray::{Array1, Array2, Axis, concatenate, s};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -64,38 +62,113 @@ impl SummaryBlockOffset {
         design.exchangeable_ranges.iter().map(|range| self.global(range)).collect()
     }
 
+    /// The averages of the random curves of this block, in a fit with `size` coefficients.
+    fn averages(self, design: &TermCollectionDesign, size: usize) -> Vec<FreeAverage> {
+        let place = |average: &CurveAverage| {
+            let CurveAverage { columns, levels, described_by } = average.shifted(self.coefficients);
+            let width = columns.len() / levels.max(1);
+            let mut directions = Array2::zeros((size, width));
+            for (at, row) in columns.enumerate() {
+                directions[[row, at % width]] = 1.0;
+            }
+            FreeAverage { directions, described_by }
+        };
+        design.curve_averages.iter().map(place).collect()
+    }
+
     /// The first smooth column of this block, in the fit's layout.
     fn first_smooth(self, design: &TermCollectionDesign) -> usize {
         let columns = design.design.ncols();
         self.coefficients + columns.saturating_sub(design.smooth.total_smooth_cols())
     }
 
-    /// The smooths of this block that keep a prior beside a tested term, for a fit to `rows` rows:
-    /// those with one penalty on shape and more bends than an optimal fit to these rows can keep
-    /// ([`penalized_resolution_rank`]). A curve held to a shape is projected out whole.
-    fn neighbours(self, design: &TermCollectionDesign, rows: usize) -> Vec<NeighbourSmooth> {
+    /// The first penalty of the random effects of this block, past those of its linear terms.
+    fn first_random_effect_penalty(self, design: &TermCollectionDesign) -> usize {
+        let linear = design.penaltyinfo.iter().filter(|info| {
+            matches!(
+                &info.penalty.source,
+                PenaltySource::Other(s)
+                    if s == "LinearTermRidge" || s == BOUNDED_SHRINKAGE_PENALTY_SOURCE
+            )
+        });
+        self.penalties + linear.count()
+    }
+
+    /// The smooths of this block that keep a prior beside a tested term, in `fit`, which has
+    /// `rows` rows: those with more functions than [`starting_bends`] says. A curve held to a shape
+    /// is projected out whole.
+    fn neighbours(
+        self,
+        design: &TermCollectionDesign,
+        fit: &UnifiedFitResult,
+        rows: usize,
+    ) -> Vec<NeighbourSmooth> {
         let first = self.first_smooth(design);
+        let mut penalty =
+            self.first_random_effect_penalty(design) + design.random_effect_ranges.len();
         let neighbour = |term: &SmoothTerm| {
-            let covariates = match &term.metadata {
-                BasisMetadata::BSpline1D { .. } | BasisMetadata::CubicRegression1D { .. } => 1,
-                BasisMetadata::ThinPlate { centers, .. }
-                | BasisMetadata::Duchon { centers, .. } => centers.ncols(),
-                _ => return None,
-            };
-            let order = minimal_embedding_order(covariates);
-            let projected = penalized_resolution_rank(rows, covariates, order);
-            let bends = |penalty: &&ActivePenalty| penalty.info.effective_rank > projected;
-            let mut shapes = term.active_penalties.iter().filter(bends);
-            let (Some(shape), None) = (shapes.next(), shapes.next()) else {
-                return None;
-            };
+            let penalties = &term.active_penalties;
+            let strengths = term_lambdas(fit, penalty, penalties.len());
+            penalty += penalties.len();
+            let projected = starting_bends(&term.metadata, rows)?;
             let columns = first + term.coeff_range.start..first + term.coeff_range.end;
-            let shape = shape.matrix.clone();
-            (term.shape.is_none() && shape.dim() == (columns.len(), columns.len()))
-                .then_some(NeighbourSmooth { columns, shape, projected })
+            if !term.shape.is_none()
+                || columns.len() <= projected
+                || strengths.len() != penalties.len()
+            {
+                return None;
+            }
+            let shapes: Vec<(&ActivePenalty, f64)> = penalties
+                .iter()
+                .zip(strengths)
+                .filter(|(penalty, _)| !ridges_null_functions(penalty))
+                .collect();
+            // In units of the largest, so that a single penalty enters as it is.
+            let largest = shapes.iter().map(|(_, strength)| *strength).fold(0.0_f64, f64::max);
+            let mut shape = Array2::<f64>::zeros((columns.len(), columns.len()));
+            for (penalty, strength) in shapes {
+                if penalty.matrix.dim() != shape.dim() || !(largest > 0.0 && largest.is_finite()) {
+                    return None;
+                }
+                shape.scaled_add(strength / largest, &penalty.matrix);
+            }
+            Some(NeighbourSmooth { columns, shape, projected })
         };
         design.smooth.terms.iter().filter_map(neighbour).collect()
     }
+}
+
+/// A [`CurveAverage`] among the coefficients of a fit. The test of a term that is no part of it
+/// takes it out like an unpenalized smooth; see
+/// [`gam_terms::inference::smooth_score_test`].
+#[derive(Debug, Clone)]
+struct FreeAverage {
+    /// A column for each function: what a unit of it adds to every coefficient.
+    directions: Array2<f64>,
+    described_by: Vec<Range<usize>>,
+}
+
+impl FreeAverage {
+    fn is_beside(&self, term: &Range<usize>) -> bool {
+        !self.described_by.iter().any(|range| range.start <= term.start && term.end <= range.end)
+    }
+}
+
+/// `[I U]ᵀ M [I U]` for a symmetric `M`.
+fn with_directions(form: &Array2<f64>, directions: &Array2<f64>) -> Array2<f64> {
+    let cross = form.dot(directions);
+    let corner = directions.t().dot(&cross);
+    let above = concatenate![Axis(1), form.view(), cross.view()];
+    let below = concatenate![Axis(1), cross.t(), corner.view()];
+    concatenate![Axis(0), above, below]
+}
+
+/// Whether `penalty` is a ridge on functions that the penalties on shape leave free.
+fn ridges_null_functions(penalty: &ActivePenalty) -> bool {
+    matches!(
+        penalty.info.source,
+        PenaltySource::DoublePenaltyNullspace | PenaltySource::TensorGlobalRidge
+    )
 }
 
 /// Build the smooth/random-effect rows of a model summary.
@@ -119,19 +192,7 @@ pub fn smooth_term_summary_rows(
 
     let mut rows = Vec::<SmoothTermSummary>::new();
 
-    // Past the blocks of the penalized linear terms.
-    let mut penalty_cursor = offset.penalties
-        + design
-            .penaltyinfo
-            .iter()
-            .filter(|info| {
-                matches!(
-                    &info.penalty.source,
-                    PenaltySource::Other(s)
-                        if s == "LinearTermRidge" || s == BOUNDED_SHRINKAGE_PENALTY_SOURCE
-                )
-            })
-            .count();
+    let mut penalty_cursor = offset.first_random_effect_penalty(design);
 
     for (name, local_range) in design.random_effect_ranges.iter() {
         let range = offset.global(local_range);
@@ -280,6 +341,7 @@ pub(crate) struct ScoreTestFit<'a> {
     random_effects: Vec<Range<usize>>,
     prior_uncertainty: Option<Cow<'a, PriorUncertainty>>,
     neighbours: Vec<NeighbourSmooth>,
+    averages: Vec<FreeAverage>,
     /// The saved coefficients at the mode, without `β₀`.
     mode: Array1<f64>,
     /// What an estimated scale is read from, with `Xᵀu` at the mode.
@@ -303,8 +365,9 @@ impl<'a> ScoreTestFit<'a> {
             .and_then(|working| Some((working, working.expected.as_ref()?)))
         else {
             let mut inputs = Self::of(fit, random_effects)?;
+            inputs.averages = offset.averages(design, fit.beta.len());
             if let Some(working) = &fit.artifacts.working_model {
-                inputs.neighbours = offset.neighbours(design, working.rows);
+                inputs.neighbours = offset.neighbours(design, fit, working.rows);
             }
             return Ok(inputs);
         };
@@ -331,7 +394,8 @@ impl<'a> ScoreTestFit<'a> {
             origin: None,
             random_effects,
             prior_uncertainty: working.prior_uncertainty.as_ref().map(Cow::Borrowed),
-            neighbours: offset.neighbours(design, working.rows),
+            neighbours: offset.neighbours(design, fit, working.rows),
+            averages: offset.averages(design, fit.beta.len()),
             mode: fit.beta.clone(),
             residual,
             scale,
@@ -460,6 +524,7 @@ impl<'a> ScoreTestFit<'a> {
                 .and_then(|working| working.prior_uncertainty.as_ref())
                 .map(Cow::Borrowed),
             neighbours: Vec::new(),
+            averages: Vec::new(),
             mode,
             residual,
             scale,
@@ -475,6 +540,12 @@ impl<'a> ScoreTestFit<'a> {
         if let Some(lift) = &self.lift {
             let term = 0..coeff_range.len();
             return self.in_saved_coefficients(lift, coeff_range)?.test(term, prior);
+        }
+        let beside = self.averages.iter().filter(|average| average.is_beside(&coeff_range));
+        let beside: Vec<_> = beside.map(|average| average.directions.view()).collect();
+        if !beside.is_empty() {
+            let directions = concatenate(Axis(1), &beside).map_err(|_| UNAVAILABLE)?;
+            return self.with_coefficients_along(&directions).test(coeff_range, prior);
         }
         let gram: &Array2<f64> = &self.weighted_gram;
         let kept =
@@ -501,6 +572,27 @@ impl<'a> ScoreTestFit<'a> {
         })?)
     }
 
+    /// The same inputs with a coefficient more for each of `directions`, without a prior.
+    fn with_coefficients_along(&self, directions: &Array2<f64>) -> ScoreTestFit<'a> {
+        let wide = |form: &Array2<f64>| Cow::Owned(with_directions(form, directions));
+        let along = directions.t().dot(&self.working_moment);
+        ScoreTestFit {
+            working_moment: concatenate![Axis(0), self.working_moment.view(), along.view()],
+            penalized_hessian: wide(&self.penalized_hessian),
+            weighted_gram: wide(&self.weighted_gram),
+            score_gram: self.score_gram.as_deref().map(wide),
+            lift: None,
+            origin: None,
+            random_effects: self.random_effects.clone(),
+            prior_uncertainty: self.prior_uncertainty.clone(),
+            neighbours: self.neighbours.clone(),
+            averages: Vec::new(),
+            mode: concatenate![Axis(0), self.mode.view(), Array1::zeros(along.len()).view()],
+            residual: self.residual.clone(),
+            scale: self.scale,
+        }
+    }
+
     /// The same inputs in saved coefficients: those of `term` first, and then as many others as
     /// complete a frame, so that a random effect among them is found again beside its prior.
     ///
@@ -523,6 +615,8 @@ impl<'a> ScoreTestFit<'a> {
             return Err(UNAVAILABLE);
         }
         let m = term.len();
+        let averages: Vec<_> =
+            self.averages.iter().filter(|average| average.is_beside(&term)).collect();
         let mut saved: Vec<usize> = term.collect();
         let mut others = Vec::new();
         let (free, rank) = rrqr_nullspace_basis(&lift.select(Axis(0), &saved).t())
@@ -566,6 +660,13 @@ impl<'a> ScoreTestFit<'a> {
         });
         Ok(ScoreTestFit {
             neighbours: neighbours.collect(),
+            averages: averages
+                .into_iter()
+                .map(|average| FreeAverage {
+                    directions: average.directions.select(Axis(0), &saved),
+                    described_by: Vec::new(),
+                })
+                .collect(),
             mode: self.mode.select(Axis(0), &saved),
             residual: self
                 .residual

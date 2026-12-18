@@ -4,7 +4,7 @@
 use crate::common::{config, dataset, fit_standard};
 use gam::StandardFitResult;
 use gam::data::EncodedDataset;
-use gam::hmc::NutsConfig;
+use gam::sample::SamplingConfig;
 use gam::inference::model::FittedModel;
 use gam::inference::model_payload_builders::fit_formula_to_payload;
 use gam::sample::sample_saved_model;
@@ -75,10 +75,10 @@ fn limits_truncate_the_law_of_the_free_fit_2705() {
         let ratio = fit.deviance / deviance;
         assert!((ratio - 1.0).abs() < 1e-9, "[{low}, {high}]: {ratio} times the deviance");
 
-        let nuts = NutsConfig { n_samples: 2000, seed: 1507 };
+        let config = SamplingConfig { n_samples: 2000, seed: 1507 };
         let headers = model.training_headers.as_ref();
         let columns = data.column_map();
-        let sample = sample_saved_model(&model, data.values.view(), &columns, headers, &nuts);
+        let sample = sample_saved_model(&model, data.values.view(), &columns, headers, &config);
         let sample = sample.expect("posterior draws");
         let draws = sample.samples.column(1).mapv(|slope| (slope - center) / error);
         let inside = |&draw: &f64| low - 1e-6 < draw && draw < high + 1e-6;

@@ -8,7 +8,6 @@
 use crate::covariance::point_covariance_note;
 use crate::predictor::{BandRequest, Posterior, Predictor, RowTerms, with_posterior};
 use crate::survival_table::SurvivalPass;
-use crate::transformation_normal::predict_transformation_normal;
 use crate::{
     FittedModelPredictExt, InferenceCovarianceMode, IntervalReference, PredictInput,
     joint_expectile_curves,
@@ -17,8 +16,9 @@ use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::{resolve_offset_column, resolve_weight_column};
 use gam_models::inference::model::{FittedModel, PredictModelClass};
 use gam_models::inference::predict_input::{
-    TransformationNormalMean, TransformationNormalQuantileGrid, build_predict_input_for_model,
-    build_transformation_normal_quantile_grid,
+    TransformationNormalMean, TransformationNormalPrediction, TransformationNormalQuantileGrid,
+    build_predict_input_for_model, build_transformation_normal_quantile_grid,
+    predict_transformation_normal,
 };
 use gam_models::survival::construction::SurvivalLikelihoodMode;
 use gam_models::survival::predict::{
@@ -206,7 +206,7 @@ pub fn predict_table(
     let inputs = RowInputs::new(model, table, &col_map, options)?;
     if model.predict_model_class() == PredictModelClass::TransformationNormal {
         return in_row_chunks(rows, chunk, |rows| {
-            transformation_normal_rows(model, &inputs.of(rows)?, options)
+            transformation_normal_rows(&inputs, rows, options)
         });
     }
     let predictor = model.predictor().map_err(|reason| {
@@ -237,9 +237,10 @@ pub fn predict_table(
     .map(|prediction| prediction.with_missing_means_noted(model.prediction_point_column()))
 }
 
+/// The model has no credible band: the posterior of `E[Y | x]` needs `∂h⁻¹/∂β`.
 fn transformation_normal_rows(
-    model: &FittedModel,
-    input: &PredictInput,
+    inputs: &RowInputs<'_>,
+    rows: Range<usize>,
     options: &PredictOptions<'_>,
 ) -> Result<Prediction, String> {
     if options.level.is_some() && !options.observation_interval {
@@ -259,16 +260,39 @@ fn transformation_normal_rows(
                 .to_string(),
         );
     }
-    let prediction = predict_transformation_normal(input, options.level)
+    // `h(Y)` is standard normal, not Student-t.
+    let levels = match options.level {
+        Some(level) => {
+            let z = IntervalReference::Normal
+                .central_multiplier(level)
+                .map_err(|error| error.to_string())?;
+            vec![-z, z]
+        }
+        None => Vec::new(),
+    };
+    let prediction = inputs
+        .transformation_normal(rows.clone(), &levels)
         .map_err(|error| format!("prediction failed: {error}"))?;
-    let class = model.predict_model_class();
+    if let Some(row) =
+        prediction.quantiles.outer_iter().position(|limits| limits.iter().any(|v| v.is_nan()))
+    {
+        return Err(format!(
+            "the observation band is undefined at row {}: the coefficients are so uncertain there \
+             that a limit does not move outwards with the level",
+            rows.start + row
+        ));
+    }
+    let class = PredictModelClass::TransformationNormal;
+    let mean = &prediction.mean_plugin + &prediction.correction;
     let mut columns = vec![
         (plugin_predictor_column(class), prediction.mean_plugin.clone()),
         ("mean_plugin", prediction.mean_plugin),
-        (class.point_column(), prediction.mean),
+        (class.point_column(), mean),
     ];
-    if let Some(band) = prediction.observation {
-        columns.extend([("observation_lower", band.lower), ("observation_upper", band.upper)]);
+    for (name, limit) in
+        ["observation_lower", "observation_upper"].into_iter().zip(prediction.quantiles.columns())
+    {
+        columns.push((name, limit.to_owned()));
     }
     Ok(Prediction {
         columns: columns
@@ -368,6 +392,23 @@ impl<'a> RowInputs<'a> {
             &self.offset.slice(s![rows.clone()]).to_owned(),
             &self.noise_offset.slice(s![rows]).to_owned(),
             self.noise_offset_supplied,
+        )
+    }
+
+    /// The prediction of a transformation-normal model at `rows`, with the quantiles of a fresh
+    /// response at the latent `levels`.
+    fn transformation_normal(
+        &self,
+        rows: Range<usize>,
+        levels: &[f64],
+    ) -> Result<TransformationNormalPrediction, String> {
+        predict_transformation_normal(
+            self.model,
+            self.table.values.slice(s![rows.clone(), ..]),
+            self.col_map,
+            self.model.training_headers.as_ref(),
+            &self.offset.slice(s![rows]).to_owned(),
+            levels,
         )
     }
 

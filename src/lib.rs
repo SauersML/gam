@@ -166,7 +166,6 @@ pub use geometry::{
     CircleManifold, EuclideanManifold, GeometryError, GeometryResult, ProductManifold,
     RiemannianManifold, SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
 };
-pub use inference::hmc_io as hmc;
 pub use inference::{generative, model_comparison, probability, quadrature, sample};
 pub use solver::{
     estimate, gaussian_reml, mixture_link, pirls, progress_log,

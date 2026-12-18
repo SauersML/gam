@@ -164,7 +164,9 @@ fn assert_same_table(what: &str, fits: [&StandardFitResult; 2], tolerance: f64) 
             let (Some(statistic), Some(p)) = (row.chi_sq, row.pvalue) else {
                 panic!("{what}, {}: no test, {:?}", row.name, row.pvalue_unavailable);
             };
-            [row.edf, row.ref_df, statistic, p]
+            // The size of a small p-value is that of its logarithm: its relative error grows with
+            // the statistic.
+            [row.edf, row.ref_df, statistic, p.max(f64::MIN_POSITIVE).ln()]
         });
         for (a, b) in a.into_iter().zip(b) {
             let gap = (a - b).abs();
@@ -215,7 +217,12 @@ fn a_weight_and_equal_rows_give_the_same_table() {
             (columns(["x1", "x2", "y"], &single), config(family)),
         ]
         .map(|(data, config)| fit_standard("y ~ s(x1) + s(x2)", &data, &config));
-        assert_same_table(family, [&one, &other], 1e-5);
+        // The test of one smooth reads the strengths of the other, and each search ends within its
+        // own accuracy of the same optimum. No number may differ by more than the strengths do.
+        let strengths = one.fit.lambdas.iter().zip(&other.fit.lambdas);
+        let apart = strengths.map(|(a, b)| (a / b).ln().abs()).fold(0.0, f64::max);
+        assert!(apart < 5e-3, "{family}: the strengths are {apart:.1e} apart");
+        assert_same_table(family, [&one, &other], apart.max(1e-5));
     }
 }
 
@@ -500,6 +507,52 @@ fn a_real_ridged_linear_slope_is_detected() {
     for case in &LINEAR_CASES {
         assert_power(case.family, |rep| case.p_value(rep, 0.3));
     }
+}
+
+/// `w` follows `z`, `y` is a wave of `z` that all groups share, plus `slope·w`, and no term says so.
+fn beside_random_curves(formula: &str, rep: u64, slope: f64) -> StandardFitResult {
+    let mut rng = StdRng::seed_from_u64(0xF5_0000 + rep);
+    let rows = (0..100).map(|i| {
+        let (a, b) = (normal(1.0, &mut rng), normal(1.0, &mut rng));
+        let (z, w, group) = (logistic(1.7 * a), 0.95 * a + 0.3 * b, i % 5);
+        let y = (3.0 * TAU * z).sin() + slope * w + normal(0.3, &mut rng);
+        let [z, w, arm, y] = [z, w, (group % 2) as f64, y].map(|value| value.to_string());
+        StringRecord::from(vec![z, w, format!("g{group}"), arm, y])
+    });
+    let headers = ["z", "w", "g", "arm", "y"].map(String::from).to_vec();
+    let data = encode_recordswith_inferred_schema(headers, rows.collect()).expect("encode");
+    fit_standard(formula, &data, &config("gaussian"))
+}
+
+fn slope_row(fit: &StandardFitResult, name: &str) -> f64 {
+    let offset = SummaryBlockOffset::default();
+    let rows = parametric_term_summary_rows(&fit.design, &fit.resolvedspec, &fit.fit, offset);
+    let row = rows.iter().find(|row| row.name == name).expect("row of the slope");
+    let reason = row.pvalue_unavailable.map(|reason| reason.label());
+    row.pvalue.unwrap_or_else(|| panic!("{name}: no p-value, {reason:?}"))
+}
+
+/// Random curves are draws around zero, and a curve that all of them share is none. It went into
+/// `w`, and about half of such tables had p < 0.05.
+#[test]
+fn a_curve_that_the_groups_share_is_no_effect_of_another_covariate() {
+    let formula = "y ~ w + s(z, g, bs=fs)";
+    let p_values = replicate(200, |rep| slope_row(&beside_random_curves(formula, rep, 0.0), "w"));
+    let rate = rejection_rate(&p_values, 0.05);
+    println!("without an effect: {rate} of 200");
+    assert!(rate <= 0.05 + 3.0 * standard_error(0.05, 200), "p < 0.05 in {rate} of the tables");
+    assert_power("w", |rep| slope_row(&beside_random_curves(formula, rep, 0.5), "w"));
+}
+
+/// A term of the curves' own covariates describes their average, and that stays in its test.
+#[test]
+fn a_term_of_the_curves_own_covariate_keeps_their_average() {
+    let fit = beside_random_curves("y ~ s(z) + s(z, g, bs=fs)", 0, 0.0);
+    let rows = smooth_term_summary_rows(&fit.design, &fit.fit, SummaryBlockOffset::default());
+    let shared = rows.iter().find(|row| row.name == "s(z)").expect("row of s(z)");
+    assert!(shared.pvalue.expect("p-value") < 1e-4, "{:?}", shared.pvalue);
+    let fit = beside_random_curves("y ~ arm + s(z, g, bs=fs, by=arm)", 0, 0.0);
+    assert_probability("arm", slope_row(&fit, "arm"));
 }
 
 /// What `basis`, which is orthonormal, leaves of `column`. The second pass keeps

@@ -1,63 +1,13 @@
 use super::*;
 
-/// Raise a requested center count to the canonical-TPS feasibility floor.
-///
-/// Canonical thin-plate needs `num_centers >= M(d) = poly_cols`: the
-/// polynomial-nullspace constraint `T_c^T α = 0` (with `T_c` the `k×M`
-/// polynomial evaluated at the `k` centers) leaves a well-posed RKHS solution
-/// space only when there are at least `M` centers. That is a FLOOR, so the
-/// correct guarantee is `max(k, M)` — NOT `k + M`. Adding `M` unconditionally
-/// inflated every request past what the user asked for (violating the
-/// documented "num_centers is the exact number of centers" contract on
-/// [`CenterStrategy`]) and, in high dimension where `M(d)` explodes (M(16) =
-/// 735_471), ballooned the request far past the sample size. A request that
-/// already meets the floor (`k >= M`) is returned unchanged, so the selected
-/// center set is exactly the `k` the caller asked for.
-fn thin_plate_augmented_center_strategy(
-    strategy: &CenterStrategy,
-    poly_cols: usize,
-) -> CenterStrategy {
-    match strategy {
-        CenterStrategy::Auto(inner) => CenterStrategy::Auto(Box::new(
-            thin_plate_augmented_center_strategy(inner.as_ref(), poly_cols),
-        )),
-        CenterStrategy::DuchonSpectral { knots, basis } => CenterStrategy::DuchonSpectral {
-            knots: Box::new(thin_plate_augmented_center_strategy(knots, poly_cols)),
-            basis: basis.clone(),
-        },
-        CenterStrategy::EqualMass { num_centers } => CenterStrategy::EqualMass {
-            num_centers: (*num_centers).max(poly_cols),
-        },
-        CenterStrategy::EqualMassCovarRepresentative { num_centers } => {
-            CenterStrategy::EqualMassCovarRepresentative {
-                num_centers: (*num_centers).max(poly_cols),
-            }
-        }
-        CenterStrategy::FarthestPoint { num_centers } => CenterStrategy::FarthestPoint {
-            num_centers: (*num_centers).max(poly_cols),
-        },
-        CenterStrategy::KMeans {
-            num_centers,
-            max_iter,
-        } => CenterStrategy::KMeans {
-            num_centers: (*num_centers).max(poly_cols),
-            max_iter: *max_iter,
-        },
-        CenterStrategy::UniformGrid { points_per_dim } => CenterStrategy::UniformGrid {
-            points_per_dim: *points_per_dim,
-        },
-        CenterStrategy::UserProvided(centers) => CenterStrategy::UserProvided(centers.clone()),
-    }
-}
-
 /// Refuse a cold thin-plate basis that cannot bend across the bulk of its data.
 ///
-/// The polyharmonic kernel `r^(2m−d)` is global: its realized columns carry
+/// The polyharmonic kernel is global: its realized columns carry
 /// the whole covariate span `D`, while structure inside the bulk of the rows
 /// varies at the bulk's own width `w`. The reparameterization keeps a bending
 /// direction only above the numerical-rank floor `K·ε` of the metric it
 /// diagonalizes, so a direction varying at scale `h` survives only when
-/// `(h/D)^p > K·ε`, with `p = 2m−d` for the knot-Gram metric and `p = 2(2m−d)`
+/// `(h/D)^p > K·ε`, with `p` the kernel's exponent for the knot-Gram metric and twice it
 /// for the realized data metric `(KZ)ᵀ(KZ)`, which squares it. Losing the finest
 /// directions of a dense basis is ordinary; losing directions while an axis's
 /// interquartile width is itself at or below that resolvable scale means no
@@ -69,7 +19,7 @@ fn ensure_thin_plate_bulk_resolvable(
     data: ArrayView2<'_, f64>,
     available: usize,
     retained: usize,
-    metric_power: usize,
+    metric_power: f64,
 ) -> Result<(), BasisError> {
     if retained >= available || data.nrows() < 2 {
         return Ok(());
@@ -86,7 +36,7 @@ fn ensure_thin_plate_bulk_resolvable(
         })
         .sum::<f64>()
         .sqrt();
-    let resolvable = diameter * ((available as f64) * f64::EPSILON).powf(1.0 / metric_power as f64);
+    let resolvable = diameter * ((available as f64) * f64::EPSILON).powf(1.0 / metric_power);
     for (axis, column) in data.axis_iter(Axis(1)).enumerate() {
         let mut values = column.to_vec();
         values.sort_by(f64::total_cmp);
@@ -125,121 +75,12 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
     spec: &ThinPlateBasisSpec,
     workspace: &mut BasisWorkspace,
 ) -> Result<BasisBuildResult, BasisError> {
-    let poly_cols = thin_plate_polynomial_basis_dimension(data.ncols());
-    // Canonical TPS needs at least `poly_cols = M(d)` centers for the
-    // polynomial-nullspace constraint to stay well-posed. `thin_plate_augmented_
-    // center_strategy` raises the request to that FLOOR (`max(k, M(d))`), so a
-    // caller who already asked for `k >= M(d)` centers gets exactly `k` — the
-    // count the metadata is contracted to report. In high dimension M(d)
-    // explodes (M(16) = 735_471) and the floor alone dwarfs the sample size, so
-    // asking `select_centers_by_strategy` for that many centers hard-errors
-    // ("requested N centers but data has n rows") and would fail the whole fit
-    // before the hybrid-Duchon fallback below could engage. Decide up front
-    // whether the floored canonical request even fits in the data: if it does,
-    // build canonical TPS at that resolution; if not, canonical TPS is
-    // infeasible here, so select the UN-floored knots (the fit stays at the
-    // user's requested resolution rather than ballooning to `n` centers) and let
-    // the infeasibility gate below delegate to the hybrid Duchon generalization.
-    let augmented_strategy = thin_plate_augmented_center_strategy(&spec.center_strategy, poly_cols);
-    let augmented_fits_in_data = center_strategy_num_centers(&augmented_strategy)
-        .map(|augmented_count| augmented_count <= data.nrows())
-        .unwrap_or(true);
-    // When the caller EXPLICITLY asks for fewer centers than the canonical-TPS
-    // polynomial floor `M(d)` but at least enough for the Duchon generalization
-    // (`duchon_thin_plate_fallback_params` admissible at that count), honor the
-    // exact request and let the count-short infeasibility gate below promote to
-    // Duchon at that resolution. Augmenting to `M(d)` in this case is exactly
-    // wrong: it inflates past the request AND lands on `k ≥ M(d)` centers that
-    // are generically full-rank, so `thin_plate_canonical_infeasible_at_centers`
-    // reports feasible and the promotion never fires — the requested-low-k fit
-    // silently becomes a canonical TPS at `M(d)` centers instead of the intended
-    // Duchon spline (gam#1813 freeze-promotion arm: e.g. d=5, k=10 < M(5)=21
-    // must promote to a 10-center Duchon, not inflate to 21-center canonical TPS).
-    let requested_below_canonical_but_duchon_feasible =
-        center_strategy_num_centers(&spec.center_strategy)
-            .map(|requested| {
-                requested < poly_cols
-                    && duchon_thin_plate_fallback_params(data.ncols(), requested).is_some()
-            })
-            .unwrap_or(false);
-    let center_strategy = if requested_below_canonical_but_duchon_feasible {
-        spec.center_strategy.clone()
-    } else if augmented_fits_in_data {
-        augmented_strategy
-    } else {
-        spec.center_strategy.clone()
-    };
-    let original_centers = select_centers_by_strategy(data, &center_strategy)?;
+    let original_centers = select_centers_by_strategy(data, &spec.center_strategy)?;
     let centers = expand_periodic_centers(&original_centers, spec.periodic.as_deref())?;
-    // Canonical TPS in dimension d uses penalty order m = ⌊d/2⌋+1 and a
-    // polynomial nullspace of size M(d) = C(d+m-1, d). For d=16 this is
-    // 735_471, well above any practical knot count. When the requested
-    // knot count is below M(d), canonical TPS is mathematically infeasible
-    // (the constraint P(C)^T α = 0 is overdetermined). Rather than reject,
-    // delegate to a hybrid Matern-Duchon spline — TPS's proper generalization
-    // with an additional Riesz fractional smoothness s and a Matern-blended
-    // spectrum — using parameters that satisfy Duchon's collocation gates:
-    //   2(p + s) > d + max_op   pointwise kernel + collocation existence
-    // We pick p = 2 (Linear nullspace, M' = d+1, well below typical k) and
-    // the smallest s satisfying the gate. Hybrid (length_scale=Some) is used
-    // rather than pure Duchon so the spatial-scale optimizer's log-κ
-    // derivatives have a tunable kernel parameter (pure Duchon has none).
-    // Rank — not just count — is the feasibility test: `k ≥ M(d)` centers that
-    // are geometrically DEGENERATE (affinely dependent → `rank P(C) < M(d)`,
-    // e.g. coplanar points in 3-D) also make canonical TPS infeasible, and must
-    // promote to Duchon rather than hard-error downstream in
-    // `thin_plate_kernel_constraint_nullspace`.
-    if thin_plate_canonical_infeasible_at_centers(centers.view())
-        && let Some((nullspace_order, s)) =
-            duchon_thin_plate_fallback_params(data.ncols(), centers.nrows())
-    {
-        let d = data.ncols();
-        // The hybrid-Duchon partial-fraction kernel coefficients scale as
-        // `kappa^(-2(p+s-n)) = length_scale^(2(p+s-n))` (see
-        // `duchon_partial_fraction_coeffs`). With the high spectral order `s`
-        // this auto-promotion selects (s ≥ 3 for d ≥ 6) and the Matern-style
-        // auto-init length_scale (`max_range / sqrt(n)`, which is far below the
-        // center spacing for moderate n), kappa·r runs large at every center
-        // pair, every kernel block underflows toward machine epsilon, and the
-        // constrained radial Gram collapses to floating-point noise
-        // (`positive_spectral_frame_from_gram` then rejects a rank-0 smooth —
-        // gam#1091). The natural operating scale of a radial kernel is the
-        // typical center separation, where kappa·r ≈ O(1) keeps every block
-        // O(1); promote at that scale rather than inheriting the (possibly
-        // tiny) Matern init. The outer optimizer still tunes psi = log kappa
-        // from here, but it now starts from a non-degenerate basis.
-        let promotion_length_scale =
-            hybrid_duchon_promotion_length_scale(centers.view(), spec.length_scale);
-        let duchon_spec = DuchonBasisSpec {
-            center_strategy: CenterStrategy::UserProvided(original_centers.clone()),
-            periodic: spec.periodic.clone(),
-            // Engine-derived (center-spacing) scale, never the user's.
-            length_scale: Some(MaternLengthScale::auto_resolved(promotion_length_scale)),
-            power: s as f64,
-            nullspace_order,
-            identifiability: spec.identifiability.clone(),
-            aniso_log_scales: None,
-            operator_penalties: DuchonOperatorPenaltySpec::default(),
-            boundary: OneDimensionalBoundary::Open,
-            radial_reparam: None,
-        };
-        log::debug!(
-            "thin-plate basis auto-promoted to hybrid Duchon ({:?}, s={}) in d={}: \
-             canonical TPS would need {} centers but got {} — using Duchon's \
-             Riesz-fractional generalization with finite kernel at r=0 \
-             (length_scale={:.4e} from center spacing, was {:.4e})",
-            nullspace_order,
-            s,
-            d,
-            thin_plate_polynomial_basis_dimension(d),
-            centers.nrows(),
-            promotion_length_scale,
-            spec.length_scale,
-        );
-        return build_duchon_basiswithworkspace(data, &duchon_spec, workspace);
-    }
-    let internal_kernel_transform =
-        thin_plate_kernel_constraint_nullspace(centers.view(), &mut workspace.cache)?;
+    let (order, internal_kernel_transform) =
+        thin_plate_side_conditions(centers.view(), &mut workspace.cache)?;
+    let kernel = order.kernel();
+    let poly_cols = order.polynomials();
     let radial_reparam = if let Some(v) = spec.radial_reparam.as_ref() {
         if v.nrows() != internal_kernel_transform.ncols() {
             crate::bail_dim_basis!(
@@ -253,6 +94,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         thin_plate_radial_reparam_from_centers(
             centers.view(),
             spec.length_scale,
+            kernel,
             &internal_kernel_transform,
         )?
         .0
@@ -270,7 +112,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
             dense_bytes as f64 / (1024.0 * 1024.0),
         );
     }
-    let bending_order = 2 * thin_plate_penalty_order(data.ncols()) - data.ncols();
+    let bending_order = kernel.exponent_and_log().0;
     let (design, identifiability_transform, mut candidates, radial_reparam_meta) = if use_lazy {
         if spec.radial_reparam.is_none() {
             // Knot-Gram metric `Zᵀ K_CC Z`.
@@ -292,11 +134,10 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 let mu = centers.column(axis).sum() / k_centers;
                 data_centered.column_mut(axis).mapv_inplace(|v| v - mu);
             }
-            thin_plate_polynomial_block(data_centered.view())
+            order.polynomial_block(data_centered.view())
         };
         let d = data.ncols();
         let length_scale_sq = spec.length_scale * spec.length_scale;
-        let kernel = ThinPlateKernel::new(d);
         let shared_data = shared_owned_data_matrix(data, &workspace.cache);
         let kernel_fn = move |data_row: &[f64], center_row: &[f64]| -> f64 {
             let mut dist2 = 0.0;
@@ -336,6 +177,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
         let (penalty_bending, penalty_ridge) = build_thin_plate_penalty_matrices(
             centers.view(),
             spec.length_scale,
+            order,
             &reduced_kernel_transform,
             spec.double_penalty,
         )?;
@@ -379,7 +221,7 @@ pub(crate) fn build_thin_plate_basiswithworkspace(
                 data,
                 internal_kernel_transform.ncols(),
                 tps.num_kernel_basis,
-                2 * bending_order,
+                2.0 * bending_order,
             )?;
         }
         let identifiability_transform = thin_plate_identifiability_transform_from_design(
@@ -2118,15 +1960,16 @@ pub(crate) fn spatial_parametric_constraint_block(data: ArrayView2<'_, f64>) -> 
 pub(crate) fn build_thin_plate_penalty_matrices(
     centers: ArrayView2<'_, f64>,
     length_scale: f64,
+    order: ThinPlateOrder,
     kernel_transform: &Array2<f64>,
     double_penalty: bool,
 ) -> Result<(Array2<f64>, Option<Array2<f64>>), BasisError> {
     let k = centers.nrows();
     let d = centers.ncols();
     let kernel_cols = kernel_transform.ncols();
-    let poly_cols = thin_plate_polynomial_basis_dimension(d);
+    let poly_cols = order.polynomials();
     let total_cols = kernel_cols + poly_cols;
-    let omega = ThinPlateKernel::new(d).center_matrix(centers, length_scale)?;
+    let omega = order.kernel().center_matrix(centers, length_scale)?;
     let omega_constrained = {
         let kernel_gauge = gam_problem::Gauge::from_block_transforms(&[kernel_transform.clone()]);
         // `kernel_transform` spans the side-constraint nullspace, so the
@@ -2154,7 +1997,7 @@ pub(crate) fn build_thin_plate_penalty_matrices(
             let mean = center_mean[axis];
             centered.column_mut(axis).mapv_inplace(|value| value - mean);
         }
-        let center_poly = thin_plate_polynomial_block(centered.view());
+        let center_poly = order.polynomial_block(centered.view());
         let mut center_design = Array2::<f64>::zeros((k, total_cols));
         center_design
             .slice_mut(s![.., 0..kernel_cols])
@@ -2186,18 +2029,19 @@ mod thin_plate_function_metric_tests {
             [0.8, 0.25],
         ];
         let mut workspace = BasisWorkspace::default();
-        let kernel_transform =
-            thin_plate_kernel_constraint_nullspace(centers.view(), &mut workspace.cache)
+        let (order, kernel_transform) =
+            thin_plate_side_conditions(centers.view(), &mut workspace.cache)
                 .expect("thin-plate constraint frame");
+        assert_eq!(order, ThinPlateOrder::full(2));
         let (_primary, ridge) =
-            build_thin_plate_penalty_matrices(centers.view(), 1.0, &kernel_transform, true)
+            build_thin_plate_penalty_matrices(centers.view(), 1.0, order, &kernel_transform, true)
                 .expect("thin-plate penalties");
         let ridge = ridge.expect("canonical thin plate has a polynomial null space");
 
         let k = centers.nrows();
         let d = centers.ncols();
         let kernel_cols = kernel_transform.ncols();
-        let poly_cols = thin_plate_polynomial_basis_dimension(d);
+        let poly_cols = order.polynomials();
         let mut omega = Array2::<f64>::zeros((k, k));
         fill_symmetric_from_row_kernel(&mut omega, |i, j| {
             let dist2 = (0..d)
@@ -2206,7 +2050,7 @@ mod thin_plate_function_metric_tests {
                     delta * delta
                 })
                 .sum();
-            ThinPlateKernel::new(d).eval(dist2)
+            order.kernel().eval(dist2)
         })
         .expect("thin-plate center kernel");
         let center_kernel = fast_ab(&omega, &kernel_transform);
@@ -2218,7 +2062,7 @@ mod thin_plate_function_metric_tests {
             let mean = center_mean[axis];
             centered.column_mut(axis).mapv_inplace(|value| value - mean);
         }
-        let poly = thin_plate_polynomial_block(centered.view());
+        let poly = order.polynomial_block(centered.view());
         let mut center_design = Array2::<f64>::zeros((k, kernel_cols + poly_cols));
         center_design
             .slice_mut(s![.., 0..kernel_cols])

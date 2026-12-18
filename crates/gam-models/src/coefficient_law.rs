@@ -476,14 +476,14 @@ impl CoefficientLaw {
                 .enumerate()
                 .filter(|(_, state)| !state.finished())
                 .try_for_each(|(row, state)| {
-                    let (functional, error) = state
+                    let (functional, result, error) = state
                         .certify(functionals, banded, replicates, node_weights.as_ref(), rounding)
                         .map_err(|reason| format!("coefficient law: row {row}: {reason}"))?;
                     if last_pass && !state.finished() {
                         return Err(format!(
-                            "coefficient law: functional {functional} of row {row} did not \
-                             certify: after {} nodes its replicate standard error is {error:.3e} \
-                             of its posterior standard deviation, above {RELATIVE_ACCURACY:.1e}",
+                            "coefficient law: the {result} of functional {functional} of row \
+                             {row} did not certify: after {} nodes its relative replicate standard \
+                             error is {error:.3e}, above {RELATIVE_ACCURACY:.1e}",
                             replicates * self.nodes_after(pass),
                         ));
                     }
@@ -694,8 +694,9 @@ impl RowState {
         self.pending_moments.is_empty() && self.pending_bands.is_empty()
     }
 
-    /// Record what this pass certifies, and return the functional with the largest error left and
-    /// that error. A functional that is not finite over the nodes so far stays so, and is refused.
+    /// Record what this pass certifies, and return the functional with the largest error left, which
+    /// of its results has it, and that error. A functional that is not finite over the nodes so far
+    /// stays so, and is refused.
     fn certify(
         &mut self,
         functionals: &Functionals,
@@ -703,17 +704,17 @@ impl RowState {
         replicates: usize,
         weights: Option<&NormalizedWeights>,
         rounding: f64,
-    ) -> Result<(usize, f64), String> {
-        let mut worst = (0usize, 0.0_f64);
-        let mut certified = |functional: usize, error: f64| {
-            if error > worst.1 {
-                worst = (functional, error);
+    ) -> Result<(usize, &'static str, f64), String> {
+        let mut worst = (0usize, "mean", 0.0_f64);
+        let mut certified = |functional: usize, result: &'static str, error: f64| {
+            if error > worst.2 {
+                worst = (functional, result, error);
             }
             error <= RELATIVE_ACCURACY
         };
         let (mut pending, mut settled) = (Vec::new(), Vec::new());
         for functional in std::mem::take(&mut self.pending_moments) {
-            let (moment, error) =
+            let (moment, [of_mean, of_deviation]) =
                 self.pooled(functional, functionals.scales[functional], replicates, rounding);
             if !(moment.mean().is_finite() && moment.variance().is_finite()) {
                 return Err(format!(
@@ -722,7 +723,12 @@ impl RowState {
                     moment.variance()
                 ));
             }
-            if certified(functional, error) {
+            let (result, error) = if of_deviation > of_mean {
+                ("standard deviation", of_deviation)
+            } else {
+                ("mean", of_mean)
+            };
+            if certified(functional, result, error) {
                 settled.push((functional, moment));
             } else {
                 pending.push(functional);
@@ -748,7 +754,7 @@ impl RowState {
                     replicates,
                     functionals.level,
                 );
-                if certified(banded[band], error) {
+                if certified(banded[band], "interval end", error) {
                     self.out.bands[band] = ends;
                     self.values[band] = Vec::new();
                 } else {
@@ -760,15 +766,16 @@ impl RowState {
         Ok(worst)
     }
 
-    /// One functional's moments over all replicates, and the error of them that the spread between
-    /// the replicates shows.
+    /// One functional's moments over all replicates, and the errors of its mean and of its standard
+    /// deviation that the spread between the replicates shows. The second is zero where only the mean
+    /// is certified.
     fn pooled(
         &self,
         functional: usize,
         scale: FunctionalScale,
         replicates: usize,
         rounding: f64,
-    ) -> (PosteriorMoment, f64) {
+    ) -> (PosteriorMoment, [f64; 2]) {
         let width = self.out.moments.len();
         let mut pooled = PosteriorMoment::EMPTY;
         let mut means = Vec::with_capacity(replicates);
@@ -787,13 +794,13 @@ impl RowState {
             let excess = replicate_standard_error(estimates) - rounding;
             if excess <= 0.0 { 0.0 } else { excess / of }
         };
-        let mut error = share(&means, deviation);
+        let mut of_deviation = 0.0;
         if scale == FunctionalScale::Bounded {
             let in_tail = deviation > mean.min(1.0 - mean);
             let largest = if in_tail { (mean * (1.0 - mean)).max(0.0).sqrt() } else { 0.0 };
-            error = error.max(share(&deviations, deviation.max(largest)));
+            of_deviation = share(&deviations, deviation.max(largest));
         }
-        (pooled, error)
+        (pooled, [share(&means, deviation), of_deviation])
     }
 }
 

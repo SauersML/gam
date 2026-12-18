@@ -26,7 +26,6 @@ pub mod survival_table;
 pub mod table;
 pub mod term_diagnostics;
 pub mod topology_selection;
-mod transformation_normal;
 
 pub use affine_design::*;
 pub use alo::*;
@@ -49,7 +48,6 @@ pub use predictor::{
 };
 pub use survival_table::{SurvivalSurfaces, predict_survival_surfaces};
 pub use table::*;
-pub use transformation_normal::{TransformationNormalPrediction, predict_transformation_normal};
 
 #[cfg(test)]
 mod anchored_posterior_predictive_tests;

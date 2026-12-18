@@ -3,7 +3,7 @@
 //! The CLI's `gam sample` subcommand and the Python `Model.sample(...)` API
 //! both call into [`sample_saved_model`], which dispatches on the saved
 //! model's class (standard GLM, standard with link-wiggle, or survival) and
-//! returns a fully-converged [`NutsResult`] over the original coefficient
+//! returns a fully-converged [`PosteriorSamples`] over the original coefficient
 //! space. Gaussian identity standard models are sampled from the saved
 //! closed-form posterior, conditioning on the training fit rather than any
 //! prediction rows supplied by the caller.
@@ -15,7 +15,7 @@ use faer::Side;
 use ndarray::{Array1, Array2, ArrayView2, Axis, concatenate};
 use rand::SeedableRng;
 
-use super::hmc_io::{chain_stream_seed, validate_nuts_config};
+use crate::draws::chain_stream_seed;
 use crate::glm_posterior::{
     GlmFlatInputs, explicit_fit_hessian_for_whitening, sample_glm_posterior,
 };
@@ -23,7 +23,7 @@ use crate::truncated_gaussian::{
     GaussianReference, LogDensity, sample_reflective_hmc, sample_truncated_gaussian_posterior,
     standard_normal,
 };
-pub use super::hmc_io::{NUTS_CHAINS, NutsConfig, NutsResult, PosteriorSampler};
+pub use crate::draws::{CHAINS, PosteriorSampler, PosteriorSamples, SamplingConfig};
 use gam_solve::model_types::InferenceCovarianceMode;
 use crate::formula_dsl::parse_formula;
 use crate::model::{
@@ -159,10 +159,10 @@ pub fn sample_saved_model(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-    cfg: &NutsConfig,
-) -> Result<NutsResult, String> {
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
     // Every model class refuses the same draw counts, before any sampler runs (#399).
-    validate_nuts_config(cfg).map_err(String::from)?;
+    cfg.validate()?;
     match model.predict_model_class() {
         PredictModelClass::Survival => {
             sample_survival(model, data, col_map, training_headers, cfg)
@@ -235,10 +235,9 @@ fn refuse_withheld_covariance(
 /// and `ess = n_total` because the draws are iid by construction.
 pub(crate) fn laplace_gaussian_fallback(
     model: &SavedModel,
-    cfg: &NutsConfig,
+    cfg: &SamplingConfig,
     rationale: &'static str,
-) -> Result<NutsResult, String> {
-    validate_nuts_config(cfg).map_err(String::from)?;
+) -> Result<PosteriorSamples, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     refuse_withheld_covariance(&fit, rationale)?;
     let mut mode = fit.beta.clone();
@@ -347,7 +346,7 @@ pub(crate) fn laplace_gaussian_fallback(
         }
     };
 
-    let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
+    let n_total = cfg.n_samples.saturating_mul(CHAINS);
     let mut normals = Array2::<f64>::zeros((n_total, p));
     for (chain, mut rows) in normals
         .axis_chunks_iter_mut(Axis(0), cfg.n_samples)
@@ -362,22 +361,7 @@ pub(crate) fn laplace_gaussian_fallback(
     }
     let samples = normals.dot(&coloring.t()) + &mode;
 
-    let posterior_mean = samples
-        .mean_axis(ndarray::Axis(0))
-        .unwrap_or_else(|| Array1::<f64>::zeros(p));
-    let posterior_std = samples.std_axis(ndarray::Axis(0), 1.0);
-
-    Ok(NutsResult {
-        samples,
-        posterior_mean,
-        posterior_std,
-        rhat: 1.0,
-        ess: n_total as f64,
-        converged: true,
-        warmup_transitions: 0,
-        sampler: PosteriorSampler::Laplace,
-        covariance,
-    })
+    Ok(PosteriorSamples::independent(samples, covariance))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,10 +452,9 @@ fn laplace_fallback_route(
 /// second implementation of the same law.
 fn constrained_laplace_fallback(
     model: &SavedModel,
-    cfg: &NutsConfig,
+    cfg: &SamplingConfig,
     rationale: &'static str,
-) -> Result<NutsResult, String> {
-    validate_nuts_config(cfg).map_err(String::from)?;
+) -> Result<PosteriorSamples, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     // A saved artifact with no resolved term specification cannot be asked what
     // it declares. `has_link_wiggle` is read from the model itself and still
@@ -516,8 +499,8 @@ fn sample_standard(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-    cfg: &NutsConfig,
-) -> Result<NutsResult, String> {
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     let saved_spec = model.resolved_termspec.as_ref().ok_or_else(|| {
         "standard posterior sampling requires a frozen fitted term specification; refit".to_string()
@@ -703,7 +686,7 @@ fn sample_standard(
 /// smoothing coordinate publishes `V_c = Vb`, so its draws are already the
 /// corrected posterior.
 fn recolor_to_smoothing_corrected_covariance(
-    result: &mut NutsResult,
+    result: &mut PosteriorSamples,
     conditional: Option<&Array2<f64>>,
     corrected: Option<&Array2<f64>>,
 ) -> Result<(), String> {
@@ -796,10 +779,9 @@ fn symmetric_function(
 /// preserved (the latent precision is the full `H_latent = J H_user J`).
 fn sample_standard_bounded(
     model: &SavedModel,
-    cfg: &NutsConfig,
+    cfg: &SamplingConfig,
     bounded_columns: &[gam_models::fit_orchestration::drivers::BoundedSampleColumn],
-) -> Result<NutsResult, String> {
-    validate_nuts_config(cfg).map_err(String::from)?;
+) -> Result<PosteriorSamples, String> {
     let fit = fit_result_from_saved_model_for_prediction(model)?;
     let mode = fit.beta.clone();
     let p = mode.len();
@@ -823,7 +805,7 @@ fn sample_standard_bounded(
     // (gam#1514); the truncated-constraint path does the analogous √φ lift.
     let sqrt_cov_scale =
         sampling_sqrt_covariance_scale(&fit, "standard bounded-coefficient posterior")?;
-    let n_total = cfg.n_samples.saturating_mul(NUTS_CHAINS);
+    let n_total = cfg.n_samples.saturating_mul(CHAINS);
     let samples = gam_models::fit_orchestration::drivers::sample_bounded_latent_posterior_internal(
         &mode,
         user_hessian,
@@ -834,22 +816,7 @@ fn sample_standard_bounded(
     )
     .map_err(|e| format!("standard bounded-coefficient posterior sampling failed: {e}"))?;
 
-    let posterior_mean = samples
-        .mean_axis(ndarray::Axis(0))
-        .unwrap_or_else(|| Array1::<f64>::zeros(p));
-    let posterior_std = samples.std_axis(ndarray::Axis(0), 1.0);
-
-    Ok(NutsResult {
-        samples,
-        posterior_mean,
-        posterior_std,
-        rhat: 1.0,
-        ess: n_total as f64,
-        converged: true,
-        warmup_transitions: 0,
-        sampler: PosteriorSampler::Laplace,
-        covariance: InferenceCovarianceMode::Conditional,
-    })
+    Ok(PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional))
 }
 
 /// Exact posterior draws for a standard GLM whose coefficients carry linear
@@ -870,9 +837,8 @@ fn sample_standard_bounded(
 /// split-chain Gelman–Rubin diagnostic rather than asserted.
 fn sample_standard_truncated(
     fit: &gam_solve::estimate::UnifiedFitResult,
-    cfg: &NutsConfig,
-) -> Result<NutsResult, String> {
-    validate_nuts_config(cfg).map_err(String::from)?;
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
     refuse_withheld_covariance(fit, "standard constrained-coefficient posterior")?;
     // Consume the persisted inequality-truncated posterior identity (#2417 /
     // #2419) rather than re-deriving it from the rebuilt design: the reported
@@ -991,8 +957,8 @@ fn sample_survival(
     data: ArrayView2<'_, f64>,
     col_map: &HashMap<String, usize>,
     training_headers: Option<&Vec<String>>,
-    cfg: &NutsConfig,
-) -> Result<NutsResult, String> {
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
     let likelihood_mode = require_saved_survival_likelihood_mode(model)?;
     let weibull = match likelihood_mode {
         SurvivalLikelihoodMode::Transformation => false,
@@ -1234,7 +1200,7 @@ fn sample_survival(
     )?;
     let sampler = PosteriorSampler::ReflectiveHmc {
         accepted: draws.accepted,
-        proposals: cfg.n_samples * NUTS_CHAINS,
+        proposals: cfg.n_samples * CHAINS,
     };
     let mut result = draws.into_result(sampler);
     // A linear map of the draws would carry them across the cone's walls, so only
@@ -1298,7 +1264,7 @@ mod tests {
         covariance: &Array2<f64>,
         n_draws: usize,
         seed: u64,
-    ) -> NutsResult {
+    ) -> PosteriorSamples {
         let p = mean.len();
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let raw = Array2::from_shape_fn((n_draws, p), |_| standard_normal(&mut rng));
@@ -1310,17 +1276,7 @@ mod tests {
         let (values, vectors) = symmetric_eigh(covariance, "test", "target").expect("eigh");
         let colour = symmetric_function(&values, &vectors, f64::sqrt);
         let samples = centred.dot(&whiten).dot(&colour) + mean;
-        NutsResult {
-            posterior_mean: samples.mean_axis(ndarray::Axis(0)).expect("draws"),
-            posterior_std: samples.std_axis(ndarray::Axis(0), 1.0),
-            samples,
-            rhat: 1.0,
-            ess: n_draws as f64,
-            converged: true,
-            warmup_transitions: 0,
-            sampler: PosteriorSampler::Laplace,
-            covariance: InferenceCovarianceMode::Conditional,
-        }
+        PosteriorSamples::independent(samples, InferenceCovarianceMode::Conditional)
     }
 
     fn sample_covariance(samples: &Array2<f64>) -> Array2<f64> {
@@ -1496,7 +1452,7 @@ mod tests {
     fn a_withheld_covariance_refuses_draws_with_its_reason_2985() {
         for wiggle in [false, true] {
             let mut payload = location_scale_payload(wiggle);
-            let config = NutsConfig { n_samples: 50, seed: 2985 };
+            let config = SamplingConfig { n_samples: 50, seed: 2985 };
             let draw = |payload| {
                 constrained_laplace_fallback(&SavedModel::from_payload(payload), &config, "draws")
             };
@@ -1526,7 +1482,7 @@ mod tests {
         let saved = fit_result_from_saved_model_for_prediction(&model).expect("saved fit").beta;
         let draws = constrained_laplace_fallback(
             &model,
-            &NutsConfig { n_samples: 2000, seed: 78 },
+            &SamplingConfig { n_samples: 2000, seed: 78 },
             "link-wiggle location-scale draws",
         )
         .expect("truncated draws");

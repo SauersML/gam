@@ -18,7 +18,7 @@ use super::{
     constrained_stationarity_norm,
     linear_constraints_from_lower_bounds, pirls_soft_acceptance,
     project_coefficients_to_lower_bounds,
-    objective_curvature_for_direction, solve_direction_with_dense_factor,
+    objective_curvature_for_direction,
     newton_solve::gershgorin_min_eigenvalue_lower_bound,
     solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
 };
@@ -32,9 +32,9 @@ use gam_linalg::LinalgError;
 use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_linalg::sparse_exact::{
-    factorize_sparse_spd, solve_sparse_spd_into,
+    factorize_sparse_spd, solve_sparse_spd, solve_sparse_spd_into,
 };
-use gam_linalg::utils::{StableSolver, array_is_finite, inf_norm};
+use gam_linalg::utils::{array_is_finite, inf_norm};
 use gam_problem::Coefficients;
 use ndarray::{Array1, Array2};
 
@@ -120,7 +120,8 @@ fn exact_newton_decrement_threshold(state: &WorkingState, dev_scale: f64) -> f64
 /// the generic stabilization floor as a lower eigenvalue bound can inflate a
 /// machine-small decrement by many orders of magnitude. At a numerical
 /// objective plateau we pay for one bare factorization and certify the actual
-/// local quadratic geometry instead. Failure to factorize is not a
+/// local quadratic geometry instead. An indefinite Hessian has no decrement:
+/// its `gᵀH⁻¹g` can be zero on a slope. Failure to factorize is not a
 /// certificate; callers simply continue the iteration.
 pub(super) fn exact_newton_decrement_sq(
     state: &WorkingState,
@@ -129,16 +130,14 @@ pub(super) fn exact_newton_decrement_sq(
     if !state.gradient.iter().all(|value| value.is_finite()) {
         return None;
     }
-    let mut solution = Array1::<f64>::zeros(state.gradient.len());
+    let solution;
     match &state.hessian {
         SymmetricMatrix::Dense(hessian) => {
             if !hessian.iter().all(|value| value.is_finite()) {
                 return None;
             }
             let curvature = objective_curvature_for_direction(hessian, correction).ok()?;
-            let factor = StableSolver::new().factorize(curvature.as_ref()).ok()?;
-            solve_direction_with_dense_factor(&factor, &state.gradient, &mut solution);
-            solution.mapv_inplace(|value| -value);
+            solution = curvature.cholesky(Side::Lower).ok()?.solvevec(&state.gradient);
         }
         SymmetricMatrix::Sparse(hessian) => {
             // A curvature correction is dense, and `update_with_curvature`
@@ -147,7 +146,7 @@ pub(super) fn exact_newton_decrement_sq(
             // decrement in the wrong metric if that ever changes.
             correction.is_none().then_some(())?;
             let factor = factorize_sparse_spd(hessian).ok()?;
-            solve_sparse_spd_into(&factor, &state.gradient, &mut solution).ok()?;
+            solution = solve_sparse_spd(&factor, &state.gradient).ok()?;
         }
     }
     let decrement_sq = state.gradient.dot(&solution);
@@ -415,10 +414,7 @@ pub(crate) fn unconstrained_newton_direction(
     curvature: &Array2<f64>,
     gradient: &Array1<f64>,
 ) -> Option<Array1<f64>> {
-    let factor = StableSolver::new().factorize(curvature).ok()?;
-    let mut direction = Array1::<f64>::zeros(gradient.len());
-    solve_direction_with_dense_factor(&factor, gradient, &mut direction);
-    Some(direction)
+    Some(-curvature.cholesky(Side::Lower).ok()?.solvevec(gradient))
 }
 
 /// Exact Newton direction of the objective RESTRICTED to the active face
@@ -747,6 +743,13 @@ where
 
     if let Some(lb) = options.coefficient_lower_bounds.as_ref() {
         project_coefficients_to_lower_bounds(&mut beta.0, lb);
+    }
+    // Every step ends at a feasible point, so all iterates are feasible once the start is.
+    if let Some(constraints) = options.linear_constraints.as_ref() {
+        beta = Coefficients::new(crate::active_set::nearest_feasible_point(
+            beta.as_ref(),
+            constraints,
+        )?);
     }
     let mut lastgradient_norm = f64::INFINITY;
     let mut last_deviance_change = f64::INFINITY;
@@ -1142,64 +1145,16 @@ where
                 }
             } {
                 Ok(()) => &newton_direction,
-                Err(e) => {
-                    // The constrained active-set Newton inner solve can fail to
-                    // reach a feasible constrained stationary point when the
-                    // working-weight Hessian is near-singular — the #1786 low-count
-                    // log-link regime, where `W ≈ μ → 0` leaves the KKT system
-                    // ill-conditioned (KKT primal feasible but stationarity/dual
-                    // blown up). The FIRST recourse is exactly the recourse an
-                    // unconstrained singular solve takes: escalate the LM damping
-                    // `λ` and retry. `H + λD²` grows better-conditioned as `λ`
-                    // increases, so the same active-set solve on the damped system
-                    // converges — this is resolution #1 (regularize the
-                    // near-singular Hessian) applied through the existing trust
-                    // machinery, and it keeps the constrained and unconstrained
-                    // singular-solve paths in lockstep.
+                Err(error) => {
+                    // More damping conditions the system better and shortens the step. A solve
+                    // that fails at the largest damping has no step to offer, and the fit ends
+                    // with its reason.
                     if lm_can_retry(loop_lambda) {
                         lm_solve_total += attempt_solve_start.elapsed();
                         madsen_escalator.escalate(&mut loop_lambda);
                         continue;
                     }
-                    if has_constraints {
-                        // Damping is exhausted and the constrained solve still can
-                        // not produce a step. Rather than hard-error here (which
-                        // bubbles to a NON-CONVERGED outer REML whose keep-best then
-                        // silently ships the last, possibly INFEASIBLE β — the exact
-                        // #1786 defect), fall back to a FEASIBILITY-RESTORING step:
-                        // project the current β strictly into the feasible cone and
-                        // move toward the projection. This never leaves the feasible
-                        // region and lets the PIRLS loop reach the post-loop
-                        // feasibility guard, which certifies (and, if needed,
-                        // re-projects) the returned coefficients so the shipped model
-                        // honors `A·β ≥ 0`. If even the projection is unavailable we
-                        // surface the failure honestly instead of shipping garbage.
-                        let restored = options.linear_constraints.as_ref().and_then(|lin| {
-                            crate::active_set::project_point_strictly_into_feasible_cone(
-                                beta.as_ref(),
-                                lin,
-                            )
-                        });
-                        match restored {
-                            Some(feasible_beta) => {
-                                newton_direction.assign(&feasible_beta);
-                                newton_direction -= beta.as_ref();
-                                &newton_direction
-                            }
-                            None => {
-                                return Err(EstimationError::ParameterConstraintViolation(
-                                    format!(
-                                        "constrained PIRLS step solve failed at iteration {iter} with damping λ={loop_lambda:.3e} and no feasible projection onto the constraint cone was available: {e}"
-                                    ),
-                                ));
-                            }
-                        }
-                    } else {
-                        // Fallback to gradient descent
-                        newton_direction.assign(&state.gradient);
-                        newton_direction.mapv_inplace(|g| -g);
-                        &newton_direction
-                    }
+                    return Err(error);
                 }
             };
             lm_solve_total += attempt_solve_start.elapsed();
@@ -2061,9 +2016,8 @@ where
                 );
                 break;
             }
-            // `solve_direction_with_dense_factor` returns the Newton DIRECTION
-            // d = −H⁻¹g (sign already applied), so the polished iterate is
-            // β̂ + d. Factorize the BARE (undamped) penalized Hessian —
+            // The polished iterate is β̂ + d with the Newton direction
+            // d = −H⁻¹g. Factorize the BARE (undamped) penalized Hessian —
             // `state.hessian` carries no LM ridge (the damping lived only on the
             // throwaway `regularized` clone in the loop).
             //
@@ -2365,65 +2319,16 @@ where
         }
     }
 
-    // Post-loop constraint-feasibility guard (#1786).
-    //
-    // A shape-constrained smooth (`monotone_increasing`, `convex`, `concave`)
-    // under a NON-canonical log-link family (Poisson / Gamma) in the low-count
-    // regime has IRLS working weights `W ≈ μ` that collapse toward zero, so the
-    // constrained active-set Newton inner solve can be too ill-conditioned to
-    // reach a feasible constrained stationary point. When that happens the inner
-    // solve either failed (bubbling up as `ParameterConstraintViolation`) or the
-    // outer keep-best/best-iterate substitution shipped the LAST iterate — whose
-    // β may VIOLATE the constraints `A·β ≥ 0`, producing point predictions that
-    // are NOT monotone. The contract is family/link independent: a returned
-    // `monotone_increasing` model MUST have non-decreasing point predictions.
-    //
-    // So before finalizing, if this fit carries explicit linear-inequality
-    // constraints and the converged β is primal-INFEASIBLE beyond the published
-    // active-set tolerance, PROJECT β onto the feasible cone (the minimal-L2 move
-    // into `A·β ≥ 0`). The projection is exact and always monotone-feasible when
-    // it succeeds, so the shipped β honors the constraint. If no feasible repair
-    // can be reached we surface the violation to the caller as an error rather
-    // than silently shipping an infeasible model. Because the projected β differs
-    // from the pre-projection β, the working `state` (gradient / Hessian) is
-    // re-evaluated at the projected β below so the exported curvature and the
-    // shipped coefficients stay consistent; feasible fits (the common case) never
-    // enter this branch and pay only one cheap feasibility check.
-    if let Some(lin) = options.linear_constraints.as_ref() {
-        let primal_feasibility =
-            crate::active_set::constraint_primal_feasibility(beta.as_ref(), lin);
-        if primal_feasibility > crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL {
-            let projected =
-                crate::active_set::project_point_strictly_into_feasible_cone(beta.as_ref(), lin)
-                    .filter(|candidate| {
-                        crate::active_set::constraint_primal_feasibility(candidate, lin)
-                            <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
-                    });
-            match projected {
-                Some(feasible_beta) => {
-                    log::debug!(
-                        "[PIRLS] constrained fit converged to an INFEASIBLE β \
-                         (primal={primal_feasibility:.3e} > \
-                         {tol:.3e}); projecting onto the feasible cone so the \
-                         returned model honors A·β ≥ 0 (#1786)",
-                        tol = crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-                    );
-                    beta = Coefficients::new(feasible_beta);
-                    // Re-evaluate the working state at the projected β so the
-                    // exported gradient / Hessian match the shipped coefficients.
-                    state = model.update_with_curvature(&beta, state.hessian_curvature)?;
-                }
-                None => {
-                    return Err(EstimationError::ParameterConstraintViolation(format!(
-                        "constrained PIRLS converged to an infeasible coefficient vector \
-                         (primal feasibility {primal_feasibility:.3e} exceeds tolerance \
-                         {tol:.3e}) and no feasible projection onto the constraint cone \
-                         could be found; refusing to return a model whose point predictions \
-                         violate the requested shape constraint (#1786)",
-                        tol = crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL,
-                    )));
-                }
-            }
+    // A model with a shape predicts that shape (#1786). The start is feasible and every step
+    // ends at a feasible point, so a violation here is an error of the solve and is not repaired.
+    if let Some(constraints) = options.linear_constraints.as_ref() {
+        let violation = crate::active_set::constraint_primal_feasibility(beta.as_ref(), constraints);
+        let allowed = crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL;
+        if !(violation <= allowed) {
+            return Err(EstimationError::ParameterConstraintViolation(format!(
+                "the constrained solve ended {violation:.3e} outside its constraints, where \
+                 {allowed:.3e} is rounding (#1786)"
+            )));
         }
     }
 

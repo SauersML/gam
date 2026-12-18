@@ -6,6 +6,9 @@ name: gha-run
 # directory uploaded as artifact NAME (7 days). A command is stopped after 30 minutes unless MINUTES says
 # otherwise: the runners are shared, and a check of main or a release waits for every hour spent here.
 #
+# Not for the question whether a commit compiles: cross-check.yml compiles the newest main anyway. Put
+# several questions into one command, and start it only when it needn't be cancelled for a better one.
+#
 # The repository is public, and so are this workflow's logs and artifacts: commands and inputs come
 # only from public sources (the commit and its diff), never keys, credentials or private data.
 # Inputs reach the shell through the environment, never spliced into the script.

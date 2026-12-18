@@ -198,9 +198,9 @@ mod spatial_length_scale_monotone_tests {
     fn smooth_nu_five_halves_selects_certified_long_range_basin() {
         let (short, long, selected, _, _) = profiled_matern_basin_for_frequency(1.0);
         assert!(long > short, "fixture must expose distinct range basins");
-        assert!(
-            selected >= long,
-            "a smooth ν=5/2 signal starts at {selected}, below the spacing {long} of the centers"
+        assert_eq!(
+            selected, long,
+            "smooth ν=5/2 signal should enter the certified long-range basin"
         );
     }
 

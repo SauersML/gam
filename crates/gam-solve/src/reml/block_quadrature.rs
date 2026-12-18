@@ -2,9 +2,9 @@
 //!
 //! A directional cubic diagnostic along the penalized Hessian's eigenpairs finds the
 //! directions whose posterior is too skewed for its Laplace summary. The block they span is
-//! integrated by a product Gauss–Hermite rule, or, axis by axis, by an adaptive composite
-//! Gauss–Kronrod rule. Nothing here samples: value, gradient channels and error certificate
-//! come from the same nodes.
+//! integrated by a product Gauss–Hermite rule, or, axis by axis, by a short Gauss–Hermite rule
+//! or an adaptive composite Gauss–Kronrod rule. Nothing here samples: value, gradient channels
+//! and error certificate come from the same nodes.
 
 use gam_linalg::faer_ndarray::fast_ab;
 use gam_linalg::matrix::DesignMatrix;
@@ -1419,6 +1419,52 @@ fn reserve_composite_chunk(
             Err(_) => chunk -= 1,
         }
     }
+}
+
+/// The Gauss–Hermite rule of a one-axis target that resolves `min(|Δ|, resolution)` with
+/// fewer nodes than one cell of the composite rule, or `None` where no order does.
+///
+/// An order's error is its distance from the two orders below it, or the standard normal's
+/// mass beyond its outermost nodes where that is more. A wall out there moves `Δ` by about
+/// as much, and orders that all miss it agree. So the first order that can resolve is the
+/// first to see far enough, and each order from two below it is integrated once.
+pub(super) fn hermite_axis_marginal_correction(
+    corrector: &dyn LaplaceMarginalCorrector,
+    target: &dyn BlockExcessTarget,
+    resolution: f64,
+) -> Result<Option<BlockQuadratureMarginal>, BlockQuadratureRefusal> {
+    let mut unseen = Vec::new();
+    for order in 2..=2 * COMPOSITE_GAUSS_NODES {
+        let rule = gam_math::quadrature::standard_normal_gauss_hermite_rule(order).map_err(|error| {
+            BlockQuadratureRefusal::Integration(format!(
+                "standard-normal Gauss–Hermite rule of order {order}: {error}"
+            ))
+        })?;
+        let outermost = rule.iter().fold(0.0_f64, |most, (node, _)| most.max(node.abs()));
+        unseen.push((order, 2.0 * gam_math::probability::normal_cdf(-outermost)));
+    }
+    let Some(first) = unseen.iter().position(|&(_, mass)| mass < resolution) else {
+        return Ok(None);
+    };
+    let mut below: Vec<f64> = Vec::new();
+    for &(order, mass) in &unseen[first.saturating_sub(2)..] {
+        let mut marginal = corrector.block_quadrature_marginal_correction_at_certified_orders(
+            target,
+            &[order],
+            &[f64::INFINITY],
+        )?;
+        let value = marginal.value;
+        if let [.., second, next] = below[..] {
+            let error = mass.max(f64::abs(value - next)).max(f64::abs(value - second));
+            if error < value.abs().min(resolution) {
+                marginal.axis_quadrature_errors = vec![error];
+                marginal.quadrature_error = error;
+                return Ok(Some(marginal));
+            }
+        }
+        below.push(value);
+    }
+    Ok(None)
 }
 
 /// Integrate `Δ = ln E_z[e^{−ΔF(z/√λ)}]` on a one-axis target by an adaptive
@@ -2973,6 +3019,40 @@ mod tests {
                 std::mem::size_of::<(f64, Option<Array1<f64>>)>() + std::mem::size_of::<f64>(),
             )
         }
+    }
+
+    #[test]
+    fn a_smooth_axis_takes_a_short_hermite_rule_and_a_wall_takes_none_784() {
+        let resolution = 1e-6;
+        let smooth = AnharmonicBlock {
+            lambdas: array![1.0],
+            a: 1e-3,
+        };
+        let short = hermite_axis_marginal_correction(&BlockQuadrature, &smooth, resolution)
+            .expect("a quartic axis integrates")
+            .expect("a quartic axis resolves at a low order");
+        let cells = composite_axis_marginal_correction(&smooth, 1e-9)
+            .expect("a quartic axis resolves in cells")
+            .marginal;
+        assert!(short.node_count < 15 && cells.node_count > 15);
+        assert!(short.quadrature_error < resolution);
+        let gap = (short.value - cells.value).abs();
+        assert!(gap < short.quadrature_error + cells.quadrature_error, "{gap:e} apart");
+
+        // Orders four to six end within 3.4 deviations and agree on zero. The wall at four
+        // moves the value by -3.4e-5.
+        let wall = WallAxis {
+            lambdas: array![1.0],
+            b: 40.0,
+            z0: 4.0,
+            z_step: None,
+        };
+        for order in 4..=6 {
+            let blind = block_quadrature_marginal_correction(&wall, &[order]).expect("a wall");
+            assert!(blind.value.abs() < 1e-12, "order {order}: {:e}", blind.value);
+        }
+        let seen = hermite_axis_marginal_correction(&BlockQuadrature, &wall, resolution);
+        assert!(seen.expect("a wall integrates").is_none());
     }
 
     #[test]

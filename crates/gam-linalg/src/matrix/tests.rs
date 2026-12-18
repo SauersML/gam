@@ -1972,3 +1972,31 @@ fn quadratic_form_diag_is_exact_for_finite_middle() {
         array![2.0, 0.0, 1.0]
     );
 }
+
+/// The products of a sparse design over some of its rows are those of the same rows stored
+/// densely. The table has more rows than one task takes.
+#[test]
+fn the_products_over_sparse_rows_are_the_dense_ones() {
+    let (n, p, m) = (1300, 9, 4);
+    let value = |i: usize, j: usize| ((3 * i + 7 * j) as f64).sin();
+    let dense = Array2::from_shape_fn((n, p), |(i, j)| if (i + j) % 3 == 0 { value(i, j) } else { 0.0 });
+    let entries: Vec<_> = dense
+        .indexed_iter()
+        .filter(|&(_, &value)| value != 0.0)
+        .map(|((row, col), &val)| Triplet::new(row, col, val))
+        .collect();
+    let sparse = SparseColMat::try_new_from_triplets(n, p, &entries).expect("entries inside the matrix");
+    let rows: Vec<usize> = (0..n).filter(|row| row % 5 != 2).collect();
+    let sparse = SparseDesignMatrix::new(sparse).select_rows(&rows).expect("rows of the design");
+    let dense = dense.select(Axis(0), &rows);
+    let weights = Array1::from_shape_fn(rows.len(), |i| value(i, 1));
+    let beside = Array2::from_shape_fn((rows.len(), m), |(i, j)| value(j, i));
+    let product = sparse.xt_diag_y(&weights, &beside).expect("matching shapes");
+    let expected = dense.t().dot(&(&beside * &weights.view().insert_axis(Axis(1))));
+    assert!((&product - &expected).iter().all(|gap| gap.abs() <= 1e-11), "{product} against {expected}");
+    let mut left = beside.clone();
+    sparse.subtract_product(&expected, &mut left).expect("matching shapes");
+    let gap = left - (&beside - &dense.dot(&expected));
+    assert!(gap.iter().all(|gap| gap.abs() <= 1e-10), "{gap}");
+    assert!(sparse.select_rows(&[0, rows.len()]).is_err());
+}

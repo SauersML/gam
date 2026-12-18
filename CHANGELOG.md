@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **A marginal-slope model with a score warp or link deviation predicts every row.** Under a normal
+  latent score, a row whose marginal index lies beyond about 38 had no gradient, so a prediction with
+  its uncertainty was refused. Such rows are now computed like all others.
+
+- **Yes/no, count and other non-normal models with many groups or curves need fewer passes over the
+  rows.** Where the likelihood is skewed along several directions, the criterion is corrected for
+  every pair and every triple of them, with eight passes over all rows for each triple. With 50
+  directions that made 162,000 passes for one value. Pairs and triples that together change the
+  criterion by less than it resolves are now left out, and what they add up to counts as its error.
 - **A default `s(x)` starts with at most 11 functions, however many rows there are.** Its first size
   grew with the cube root of the rows, to 61 functions at 200,000, and a model with 20 smooths was
   fitted with 1,201 columns although most curves need far fewer. Every larger size is still compared
@@ -8,7 +17,8 @@
   test removed every column of the other smooths from the data. A smooth that had grown to 27 columns
   on 40 rows left almost nothing to test with, and a slope of three standard errors came out at
   p = 0.55 instead of 0.004. The roughest bends of the other smooths now keep their fitted penalty in
-  the test. Beside smooths of the starting size nothing changes. The fits themselves were right.
+  the test, in smooths of one and more covariates and in tensors. Beside smooths of the starting
+  size nothing changes. The fits themselves were right.
 - **A search for the smoothing no longer gives up while its steps still earn something.** Each step was
   compared with the rounding of the criterion, and two steps below it in a row ended the search.
   Steps that are kept short can stay below it although the way ahead is still long. `y ~ matern(x,
@@ -189,7 +199,6 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 - `period=` was ignored on `duchon(x, periodic=true)`, and `te(x, z, bs="cyclic")` did not wrap.
 - Periodic one-dimensional `duchon` smooths predicted with another kernel than they were fitted with.
 - `duchon` smooths with a half-integer power in an odd number of dimensions were rounding error.
-- The length scale that `matern()` learns could stop far too short: near 3.5 on smooth surfaces with 400 rows, where 8 to 32 is better. It can now grow as long as the data want it ([#2668](https://github.com/SauersML/gam/issues/2668)).
 - `s(x) + x:z` lost the straight line in `x`.
 - An array was read in the wrong column order when the training columns were named `x0`, `x1` and so on.
 - `curvature` and `debiased_functional` read columns by position, and the standard error of `debiased_functional` was too small.
@@ -244,6 +253,7 @@ posterior diagnostic, and in `gamfit.reml` `gaussian_reml_fit_formula`, `init_la
 
 Wrong or misleading, without a warning:
 
+- The length scale that `matern()` learns can stop far too short: near 3.5 on smooth surfaces with 400 rows, where 8 to 32 is better. `length_scale=` sets it by hand ([#2668](https://github.com/SauersML/gam/issues/2668)).
 - Where the true curve of a monotone smooth has a corner, the intervals are too narrow: they held the truth there in 42 and 74% of cases, against 91 and 92% with a plain `s(z)`. The 42% was measured before a repair that widens intervals beside a straight line ([#4643](https://github.com/SauersML/gam/issues/4643)).
 - A transformation-normal model with `duchon(..., length_scale=auto, scale_dims=true)` can stop away from its optimum, as in 0.1.277. On our test table a fixed length scale gave a sound fit ([#4567](https://github.com/SauersML/gam/issues/4567)).
 - Where a gamma response rises and falls again but is fitted as increasing, the intervals are far too narrow. The 95% intervals hold the closest increasing curve in 63% of cases, and in 0.1.277 in 69%. If the response may fall, leave out the `shape=` ([#4642](https://github.com/SauersML/gam/issues/4642)).

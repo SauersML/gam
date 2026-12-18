@@ -87,46 +87,6 @@ fn joint_rho_domain_around(
     Ok((lower, upper))
 }
 
-/// `(lower, upper)`, a strengths' domain at one set of length scales, widened by the domains at
-/// both `ends` of the window that these length scales are searched in.
-///
-/// The edges move with the length scale: a longer one makes the columns of a kernel more alike and
-/// lowers them, a shorter one raises them. The ones of the length the search starts at hold the
-/// strengths back at another length, and the certificate leaves out a slope that points out of the
-/// domain, so the search ended there as at an optimum (#2668). Where the model cannot be realized at
-/// an end, the search cannot get there either.
-fn widened_to_the_length_window(
-    (mut lower, mut upper): (Array1<f64>, Array1<f64>),
-    data: ArrayView2<'_, f64>,
-    spec: &TermCollectionSpec,
-    design: &TermCollectionDesign,
-    spatial_terms: &[usize],
-    ends: [&SpatialLogKappaCoords; 2],
-) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
-    let mut realizer =
-        FrozenTermCollectionIncrementalRealizer::new(data, spec.clone(), design.clone())
-            .map_err(EstimationError::InvalidInput)?;
-    for end in ends {
-        match realizer.apply_log_kappa(end, spatial_terms) {
-            Ok(()) => {}
-            Err(EstimationError::TrialPointRefused { reason }) => {
-                log::debug!(
-                    "[spatial-kappa] no room is made for the strengths at {:?}: {reason}",
-                    end.as_array().to_vec()
-                );
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        let there = realizer.design();
-        let (low, high) =
-            joint_rho_resolvability_domain(&there.design, &there.penalties, lower.len());
-        lower.zip_mut_with(&low, |edge, &other| *edge = edge.min(other));
-        upper.zip_mut_with(&high, |edge, &other| *edge = edge.max(other));
-    }
-    Ok((lower, upper))
-}
-
 /// The ρ domain of an exact-joint search over a custom family's blocks realized
 /// at the seed: the #2812 law `fit_custom_family` applies to those same blocks
 /// ([`per_block_resolvability_rho_domain`](crate::custom_family::per_block_resolvability_rho_domain)),
@@ -621,14 +581,8 @@ fn exact_joint_spatial_seed(
     // A coordinate the incumbent's certificate carried onto a face seeds from
     // where its search stopped (#2954).
     let rho_seed = best.fit.search_seed_log_lambdas();
-    let (rho_lower, rho_upper) = widened_to_the_length_window(
-        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim)?,
-        data,
-        resolvedspec,
-        &best.design,
-        spatial_terms,
-        [&log_kappa_lower, &log_kappa_upper],
-    )?;
+    let (rho_lower, rho_upper) =
+        joint_rho_domain_around(&best.fit, &best.design.design, &best.design.penalties, rho_dim)?;
     let setup = ExactJointHyperSetup::new(
         rho_seed,
         rho_lower,
@@ -1467,9 +1421,7 @@ pub(crate) fn constant_curvature_term_indices(spec: &TermCollectionSpec) -> Vec<
 /// will short-circuit `select_centers_by_strategy` (KMeans / FarthestPoint /
 /// EqualMass cluster searches over n×d data) and isotropic scale estimation,
 /// leaving only the κ-dependent kernel
-/// values and basis assembly. Returns `None` for non-spatial families or when
-/// the metadata does not yet expose the required pieces (for instance when a
-/// ThinPlate request was auto-promoted to Duchon during the build).
+/// values and basis assembly. Returns `None` for non-spatial families.
 fn freeze_geometry_from_metadata(
     termspec: &SmoothTermSpec,
     metadata: &BasisMetadata,
@@ -1541,8 +1493,6 @@ fn freeze_geometry_from_metadata(
             *spec_scale = Some(*metadata_scale);
             Some(frozen)
         }
-        // Family mismatch (e.g. ThinPlate auto-promotion to Duchon) leaves the
-        // cache empty; we'll retry materialization on the next κ apply.
         _ => None,
     }
 }
@@ -1945,9 +1895,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         })?;
 
         // Populate the geometry cache from the realized metadata on first use.
-        // Family auto-promotion (ThinPlate -> Duchon) is detected as a basis /
-        // metadata mismatch in `freeze_geometry_from_metadata` and leaves the
-        // cache empty so the next call re-tries with the (now stable) family.
         if self.spatial_realization_geometry[term_idx].is_none()
             && let Some(frozen) = freeze_geometry_from_metadata(&build_spec, &local.metadata)
         {
@@ -3598,27 +3545,22 @@ where
     })
 }
 
-/// `ψ = −ln ℓ` of the longest length scale at which two neighboring centers of a Matérn kernel are
-/// told apart by half of a double's digits, from the short end `1/(√ε·r_min)` of its window.
+/// Resolve the two physically distinct isotropic Matérn range basins before the
+/// local joint `[rho, psi]` solve.
 ///
-/// The kernel is `1`, even powers of `κr`, and from `(κr)^{2ν}` on what makes it a spline. Relative
-/// to the rounding of the `1`, that leaves half the digits where `(κ·r_min)^{2ν} = √ε`. Longer
-/// kernels are close to their limit, the polyharmonic spline.
-fn psi_of_half_the_digits(psi_short_bound: f64, nu: gam_terms::basis::MaternNu) -> f64 {
-    psi_short_bound + f64::EPSILON.ln() * (0.5 + 0.25 / nu.half_integer_value())
-}
-
-/// Choose where the joint `[rho, psi]` search of an isotropic Matérn range starts.
+/// The short/rich basin is represented by the ordinary cold fit at the
+/// observation-density seed. The competing long-range basin has one canonical,
+/// data-derived representative: the rotation-invariant fill distance of the
+/// reduced-rank center set, `extent_rot / sqrt(k)`. Profile all smoothing
+/// parameters at that endpoint once, and retain it only when its certified REML
+/// objective is strictly lower. The subsequent joint optimizer therefore runs
+/// exactly once, from the winning basin.
 ///
-/// The criterion can have a valley at lengths below the spacing of the features and another one
-/// that runs out to the limit of a long kernel, and a local search does not leave the one it starts
-/// in. Each has a representative that the data's geometry gives: the incumbent, fitted at the
-/// spacing of the rows, the spacing `extent_rot / sqrt(k)` of the centers, and the longest kernel
-/// with half its digits ([`psi_of_half_the_digits`]). All smoothing parameters are profiled once at
-/// each, and the lowest criterion is where the one joint search starts.
-///
-/// A profile is a certified fit or the error is surfaced. Distances and the incumbent's seed are
-/// Euclidean invariants, so the choice is unchanged by rigid rotations.
+/// This is a closed endpoint comparison, not a lattice, sweep, or collection of
+/// joint restarts. Both profiles pass through `fit_term_collection_forspec`, so
+/// either produces a fully certified fit or the error is surfaced; there is no
+/// best-effort fallback. Pairwise-distance bounds and the incumbent Matérn seed
+/// are Euclidean invariants, so the decision is unchanged by rigid rotations.
 fn select_isotropic_matern_range_basin(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -3632,7 +3574,7 @@ fn select_isotropic_matern_range_basin(
 ) -> Result<(TermCollectionSpec, FittedTermCollection), EstimationError> {
     // Per-axis anisotropy and signed curvature have dedicated geometry
     // estimators. Their outer coordinates are not a scalar Matérn range and
-    // therefore do not participate in this decision.
+    // therefore do not participate in this two-basin decision.
     if has_aniso_terms(&resolvedspec, spatial_terms)
         || !constant_curvature_term_indices(&resolvedspec).is_empty()
     {
@@ -3676,54 +3618,62 @@ fn select_isotropic_matern_range_basin(
         })?;
         let (psi_long_bound, psi_short_bound) = spatial_term_psi_bounds(data, &resolvedspec, term_idx)
             .map_err(EstimationError::BasisError)?;
-        let psi_of_centers = -companion_length_scale.ln();
-        let psi_of_digits = psi_of_half_the_digits(psi_short_bound, matern.nu);
-        // The strengths of the incumbent start the profile at the spacing of the centers, which is
-        // near. The ones of a kernel as long as its digits allow are tens of e-folds away, so that
-        // profile starts from its own design like any other fit.
-        let representatives = [
-            Some((psi_of_centers, true)),
-            (psi_of_digits < psi_of_centers).then_some((psi_of_digits, false)),
-        ];
-        for (psi, from_incumbent) in representatives.into_iter().flatten() {
-            let length_scale = (-psi.clamp(psi_long_bound, psi_short_bound)).exp();
-            if !(length_scale.is_finite() && length_scale > 0.0) {
-                crate::bail_invalid_estim!(
-                    "isotropic Matérn term {term_idx} has no length scale at psi={psi}"
-                );
-            }
-            if get_spatial_length_scale(&resolvedspec, term_idx) == Some(length_scale) {
-                continue;
-            }
-            let mut spec = resolvedspec.clone();
-            set_spatial_length_scale(&mut spec, term_idx, length_scale)?;
-            let strengths = from_incumbent.then(|| best.fit.log_lambdas.as_slice()).flatten();
-            let profile = fit_term_collection_forspecwith_heuristic_log_lambdas(
-                data,
-                y,
-                weights,
-                offset,
-                &spec,
-                strengths,
-                family.clone(),
-                options,
-            )?;
-            let score = fit_score(&profile.fit);
-            if !score.is_finite() {
-                crate::bail_invalid_estim!(
-                    "isotropic Matérn term {term_idx} has no finite criterion at length scale \
-                     {length_scale}"
-                );
-            }
-            log::debug!(
-                "[spatial-kappa] term {term_idx}: criterion {score:.6} at length scale \
-                 {length_scale:.6}, {best_score:.6} at the best start so far"
+        let psi_long = (-companion_length_scale.ln()).clamp(psi_long_bound, psi_short_bound);
+        let long_length_scale = (-psi_long).exp();
+        if !(long_length_scale.is_finite() && long_length_scale > 0.0) {
+            crate::bail_invalid_estim!(
+                "isotropic Matérn term {term_idx} produced an invalid long-range endpoint from psi={psi_long}"
             );
-            if score < best_score {
-                resolvedspec = freeze_term_collection_from_design(&spec, &profile.design)?;
-                best = profile;
-                best_score = score;
-            }
+        }
+        if get_spatial_length_scale(&resolvedspec, term_idx)
+            .is_some_and(|current| current == long_length_scale)
+        {
+            continue;
+        }
+
+        let mut endpoint_spec = resolvedspec.clone();
+        set_spatial_length_scale(&mut endpoint_spec, term_idx, long_length_scale)?;
+        // Profile rho at the competing geometry by starting the ordinary outer
+        // optimizer literally at the already certified incumbent rho. This is
+        // still a full standard REML
+        // solve (including its ordinary seed certification), but it avoids
+        // throwing away the exact smoothing optimum immediately before a
+        // deliberately coarser center-resolution geometry move. The incumbent
+        // lambdas provide the well-scaled starting chart needed for that profile
+        // to reach its KKT certificate rather than exhausting its startup plans
+        // a few ulps above stationarity.
+        let endpoint = refit_term_collection_at_fitted_strengths(
+            data,
+            y,
+            weights,
+            offset,
+            &endpoint_spec,
+            &best.fit,
+            family.clone(),
+            options,
+        )?;
+        let endpoint_score = fit_score(&endpoint.fit);
+        if !endpoint_score.is_finite() {
+            crate::bail_invalid_estim!(
+                "isotropic Matérn term {term_idx} long-range endpoint returned a non-finite profiled REML score"
+            );
+        }
+
+        if endpoint_score < best_score {
+            log::debug!(
+                "[spatial-kappa] term {term_idx} selected certified long-range basin: \
+                 length_scale={long_length_scale:.6}, profiled REML {endpoint_score:.6} \
+                 < short-basin {best_score:.6}"
+            );
+            resolvedspec = endpoint.resolvedspec;
+            best = FittedTermCollection { fit: endpoint.fit, design: endpoint.design };
+            best_score = endpoint_score;
+        } else {
+            log::debug!(
+                "[spatial-kappa] term {term_idx} retained certified short-range basin: \
+                 profiled REML {best_score:.6} <= long-endpoint {endpoint_score:.6} \
+                 at length_scale={long_length_scale:.6}"
+            );
         }
     }
 
@@ -4018,15 +3968,6 @@ fn spatial_kappa_incumbent(
         &preliminary,
     )?;
     resolvedspec = freeze_term_collection_from_design(&resolvedspec, &best.design)?;
-    // The freeze step can rewrite a term's basis variant — most notably when
-    // `build_thin_plate_basis_with_workspace` auto-promotes an infeasible
-    // canonical-TPS request to a pure Duchon spline (length_scale = None,
-    // no anisotropy). The pre-fit eligibility list was computed against the
-    // ThinPlate spec, which has length_scale set, so it included that term.
-    // After the rewrite the same term is a *pure* Duchon basis with no free
-    // length-scale parameter to optimize, and the downstream kappa solver
-    // (which assumes hybrid Duchon for log-κ derivatives) errors out. Refresh
-    // the index list so it reflects the post-freeze spec.
     // Constant curvature is no longer a joint-REML coordinate at this point.
     // A free κ was just certified by the curvature profile; a user-pinned
     // κ is fixed geometry. In both cases `best` has already profiled rho at that

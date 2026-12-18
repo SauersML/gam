@@ -564,33 +564,33 @@ fn test_knot_generation_uniform() {
 #[test]
 fn test_thin_plate_kernel_matches_dimensionspecific_forms() {
     let dist2 = 4.0;
-    assert_abs_diff_eq!(ThinPlateKernel::new(1).eval(dist2).unwrap(), 8.0);
+    assert_abs_diff_eq!(ThinPlateOrder::full(1).kernel().eval(dist2).unwrap(), 8.0);
     assert_abs_diff_eq!(
-        ThinPlateKernel::new(2).eval(dist2).unwrap(),
+        ThinPlateOrder::full(2).kernel().eval(dist2).unwrap(),
         0.5 * dist2 * dist2.ln(),
         epsilon = 1e-12
     );
-    assert_abs_diff_eq!(ThinPlateKernel::new(3).eval(dist2).unwrap(), -2.0);
-    assert_abs_diff_eq!(ThinPlateKernel::new(3).eval(0.0).unwrap(), 0.0);
+    assert_abs_diff_eq!(ThinPlateOrder::full(3).kernel().eval(dist2).unwrap(), -2.0);
+    assert_abs_diff_eq!(ThinPlateOrder::full(3).kernel().eval(0.0).unwrap(), 0.0);
 
     // d=4: general kernel with m=3, power = 2*3-4 = 2, d even & m>=d/2
-    let val4 = ThinPlateKernel::new(4).eval(dist2).unwrap();
+    let val4 = ThinPlateOrder::full(4).kernel().eval(dist2).unwrap();
     assert!(val4.is_finite(), "d=4 kernel should be finite, got {val4}");
     assert_ne!(val4, 0.0, "d=4 kernel at dist2=4 should be nonzero");
 
     // d=5: m=3, power = 2*3-5 = 1 (odd) → c * r^1
-    let val5 = ThinPlateKernel::new(5).eval(dist2).unwrap();
+    let val5 = ThinPlateOrder::full(5).kernel().eval(dist2).unwrap();
     assert!(val5.is_finite(), "d=5 kernel should be finite, got {val5}");
 
     // d=19: m=10, power = 1 → c * r
-    let val19 = ThinPlateKernel::new(19).eval(dist2).unwrap();
+    let val19 = ThinPlateOrder::full(19).kernel().eval(dist2).unwrap();
     assert!(
         val19.is_finite(),
         "d=19 kernel should be finite, got {val19}"
     );
 
     // Zero distance always returns zero
-    assert_abs_diff_eq!(ThinPlateKernel::new(7).eval(0.0).unwrap(), 0.0);
+    assert_abs_diff_eq!(ThinPlateOrder::full(7).kernel().eval(0.0).unwrap(), 0.0);
 }
 
 #[test]
@@ -758,7 +758,7 @@ fn test_build_thin_plate_basis_switches_to_lazy_design_for_large_blocks() {
     //
     // Drive that threshold with *many rows and few centers* rather than many
     // centers. The build's only non-trivial compute is the O(k^3)
-    // `thin_plate_kernel_constraint_nullspace` RRQR plus the k×k penalty
+    // `thin_plate_side_conditions` RRQR plus the k×k penalty
     // factorizations (and, here, the `radial_reparam` matrix); everything that
     // scales with `n` is O(n) streaming setup that never materializes the n×k
     // block on the lazy path. Previous pins grew `k` instead — 2_000 then
@@ -4888,8 +4888,8 @@ fn test_duchon_collision_operator_limits_matchphi_rr_identities() {
 
 #[test]
 fn test_duchon_collision_phi_rr_log_kappa_derivatives_even_log_branch_matchfd() {
-    // Regression for the q=2 operator-penalty derivative path when a
-    // requested linear nullspace degrades to p=1 in d=2.  The old collision
+    // Regression for the q=2 operator-penalty derivative path with p=1 in
+    // d=2.  The old collision
     // shortcut used (delta+2) scaling for phi''(0); that misses the
     // kappa-dependent finite-part constants of even-dimensional log-Riesz
     // blocks and corrupts the stiffness derivative.
