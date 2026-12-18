@@ -1701,9 +1701,35 @@ pub struct TermCollectionDesign {
     /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
     /// the curves of `fs` and the slopes of `re`, but not a fixed factor.
     pub exchangeable_ranges: Vec<Range<usize>>,
+    /// The averages over the levels of the curves and slopes among them.
+    pub curve_averages: Vec<CurveAverage>,
     /// The cells of each random effect, in the order of `random_effect_ranges`.
     pub random_effect_cells: Vec<FrozenCells>,
     pub smooth: SmoothDesign,
+}
+
+/// The average over the levels of random curves of a covariate. The prior draws the levels around
+/// it, and where no term describes it, the data can still hold a curve that all levels share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurveAverage {
+    /// The coefficients of the curves, one level after the other.
+    pub columns: Range<usize>,
+    pub levels: usize,
+    /// The terms with a covariate of the curves, themselves included. Their effects are a part of
+    /// this average, and those of the other terms are not.
+    pub described_by: Vec<Range<usize>>,
+}
+
+impl CurveAverage {
+    /// The same average in a layout that puts `before` coefficients in front.
+    pub fn shifted(&self, before: usize) -> Self {
+        let shift = |range: &Range<usize>| before + range.start..before + range.end;
+        Self {
+            columns: shift(&self.columns),
+            levels: self.levels,
+            described_by: self.described_by.iter().map(shift).collect(),
+        }
+    }
 }
 
 impl TermCollectionDesign {

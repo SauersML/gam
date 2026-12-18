@@ -146,6 +146,8 @@ fn build_planned_term_collection(
     let mut random_effect_ranges =
         Vec::<(String, Range<usize>)>::with_capacity(random_blocks.len());
     let mut exchangeable_ranges = Vec::new();
+    // The random curves: their columns, levels and covariates.
+    let mut curves = Vec::new();
     let mut col_cursor = p_intercept + p_lin;
     for (block, term) in random_blocks.iter().zip(&spec.random_effect_terms) {
         let end = col_cursor + block.width;
@@ -153,16 +155,46 @@ fn build_planned_term_collection(
         // levels are draws from that prior. A fixed factor's are not.
         if term.lenient_unseen {
             exchangeable_ranges.push(col_cursor..end);
+            if !term.numeric_cols.is_empty() {
+                curves.push((col_cursor..end, block.width, term.numeric_cols.clone()));
+            }
         }
         random_effect_ranges.push((term.name.clone(), col_cursor..end));
         col_cursor = end;
     }
     for (term, spec) in smooth.terms.iter().zip(&spec.smooth_terms) {
         if spec.basis.is_random_curve() {
-            let range = &term.coeff_range;
-            exchangeable_ranges.push(col_cursor + range.start..col_cursor + range.end);
+            let range = col_cursor + term.coeff_range.start..col_cursor + term.coeff_range.end;
+            exchangeable_ranges.push(range.clone());
+            if let BasisMetadata::FactorSmooth { group_col, group_levels, .. } = &term.metadata {
+                let mut covariates = smooth_term_feature_cols(spec);
+                covariates.retain(|column| column != group_col);
+                curves.push((range, group_levels.len(), covariates));
+            }
         }
     }
+    let curve_averages = curves.into_iter().map(|(columns, levels, covariates)| {
+        let shares = |columns: &[usize]| columns.iter().any(|column| covariates.contains(column));
+        let linear = spec.linear_terms.iter().zip(&linear_ranges);
+        let linear = linear.filter(|(term, _)| shares(&term.feature_cols));
+        let random = spec.random_effect_terms.iter().zip(&random_effect_ranges);
+        let random =
+            random.filter(|(term, _)| shares(&term.factor_cols) || shares(&term.numeric_cols));
+        let smooths = spec.smooth_terms.iter().zip(&smooth.terms);
+        let smooths = smooths.filter(|(term, _)| shares(&smooth_term_feature_cols(term)));
+        CurveAverage {
+            columns,
+            levels,
+            described_by: linear
+                .map(|(_, (_, range))| range.clone())
+                .chain(random.map(|(_, (_, range))| range.clone()))
+                .chain(smooths.map(|(_, term)| {
+                    col_cursor + term.coeff_range.start..col_cursor + term.coeff_range.end
+                }))
+                .collect(),
+        }
+    });
+    let curve_averages = curve_averages.collect();
 
     // One block per term: the n×p matrix is never formed, and the cross products between
     // blocks stay small.
@@ -256,6 +288,7 @@ fn build_planned_term_collection(
         linear_function_masses,
         random_effect_ranges,
         exchangeable_ranges,
+        curve_averages,
         random_effect_cells: random_blocks.into_iter().map(|block| block.frozen).collect(),
         smooth,
     })

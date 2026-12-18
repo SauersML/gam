@@ -19,6 +19,11 @@
   p = 0.55 instead of 0.004. The roughest bends of the other smooths now keep their fitted penalty in
   the test, in smooths of one and more covariates and in tensors. Beside smooths of the starting
   size nothing changes. The fits themselves were right.
+- **A curve that all groups share no longer counts as an effect of another covariate.** Beside
+  `fs(z, g)` or `s(z, g, bs="re")` without an `s(z)`, the test of `w` in `y ~ w + fs(z, g)` took the
+  groups' curves for draws around zero. When they had a wave in common and `w` followed `z`, most
+  tables without an effect gave p < 0.05. The average of the curves is now taken out of the test like
+  any other smooth. Terms of `z` itself are tested as before.
 - **A search for the smoothing no longer gives up while its steps still earn something.** Each step was
   compared with the rounding of the criterion, and two steps below it in a row ended the search.
   Steps that are kept short can stay below it although the way ahead is still long. `y ~ matern(x,

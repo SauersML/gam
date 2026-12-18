@@ -35,9 +35,10 @@ for row in model.summary().basis_checks:
   those with a `shape=`, are taken out whole: beside a large one, a real effect needs more
   rows.
 - **Beside `fs(x, site)`, write `s(x)` too** when the sites may share a curve. `fs` takes its
-  curves for random draws around zero, and a shared curve is not one. Without `s(x)`, a
-  covariate that follows `x` takes the shared curve over and can get a very small p-value
-  without having an effect.
+  curves for random draws around zero, and a shared curve is not one. The tests of the other
+  terms allow for it, but the estimates do not: without `s(x)`, the slope of a covariate that
+  follows `x` takes a part of the shared curve over, with its standard error and, for an
+  unpenalized slope, its t test.
 - **A covariate that is constant within groups** is judged against the variation
   between the groups. With few groups its p-value can be too small. In 3,000 simulated
   datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were
