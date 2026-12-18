@@ -187,8 +187,7 @@ impl FixedDuchonBasis {
                     Ok(axes.value(self.centers.row(i), self.centers.row(j)))
                 })?;
                 if let Some(length) = axes.circle() {
-                    let degree = 2 * self.order;
-                    kernel *= factorial_f64(degree) / length.powi(degree as i32 - 1);
+                    kernel /= length.powi(2 * self.order as i32 - 1);
                 }
                 symmetrize_penalty(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
             }

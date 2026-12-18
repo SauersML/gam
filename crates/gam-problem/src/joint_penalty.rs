@@ -716,40 +716,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cross_block_dense_validates() {
-        let result = cross_block_spec().validate();
-        assert!(
-            result.is_ok(),
-            "valid cross-block spec rejected: {result:?}"
-        );
-    }
-
-    #[test]
-    fn trace_matches_diagonal_sum() {
-        let spec = cross_block_spec();
-        // diag(S) = [v0^2+w0^2, v1^2+w1^2, v2^2+w2^2, v3^2+w3^2] = [1,1,1,1]
-        assert!((spec.trace() - 4.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn pseudo_rank_uses_declared_nullspace() {
-        let spec = cross_block_spec();
-        assert_eq!(spec.dim(), 4);
-        assert_eq!(spec.pseudo_rank(), 2);
-    }
-
-    #[test]
-    fn quadratic_form_matches_explicit_mat_vec() {
-        let spec = cross_block_spec();
-        // Pick a beta that has support in both 2-blocks.
-        let beta: Array1<f64> = array![0.5, -0.25, 1.0, 0.75];
-        // v·β = 0.5 - 1.0 = -0.5; w·β = -0.25 - 0.75 = -1.0
-        // βᵀSβ = (v·β)^2 + (w·β)^2 = 0.25 + 1.0 = 1.25
-        let q = spec.quadratic_form(beta.view());
-        assert!((q - 1.25).abs() < 1e-12, "got {q}");
-    }
-
     /// #2954: the bundle's quadratic is formed on each component's structural
     /// root, so it matches the structural value `½λ(0.25 + 1.0)` of
     /// [`cross_block_spec`] within the root form's own forward error, and its
@@ -881,98 +847,39 @@ mod tests {
     }
 
     #[test]
-    fn determinant_zero_for_rank_deficient_matches_nullspace() {
-        use gam_linalg::faer_ndarray::FaerEigh;
-        let spec = cross_block_spec();
-        // Symmetric eigendecomposition; expect exactly nullspace_dim
-        // zeros (up to floating-point), matching the declared rank.
-        let (eigvals, _) =
-            FaerEigh::eigh(&spec.matrix, faer::Side::Lower).expect("symmetric eigh succeeds");
-        let mut sorted: Vec<f64> = eigvals.iter().copied().collect();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let zeros = sorted.iter().take_while(|&&v| v.abs() < 1e-10).count();
-        assert_eq!(
-            zeros, spec.nullspace_dim,
-            "spectrum {sorted:?} should have {} near-zeros",
-            spec.nullspace_dim
-        );
-        // Determinant = product of eigenvalues; with a real nullspace
-        // it is exactly zero modulo roundoff.
-        let det: f64 = sorted.iter().product();
-        assert!(det.abs() < 1e-10, "expected ~0 determinant, got {det}");
-    }
-
-    #[test]
-    fn validate_rejects_non_square() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::zeros((3, 4)),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
+    fn validate_refuses_each_malformed_penalty_by_name() {
+        let refusal = |matrix: Array2<f64>, initial_log_lambda: f64, nullspace_dim: usize| {
+            JointPenaltySpec {
+                label: None,
+                matrix,
+                initial_log_lambda,
+                nullspace_dim,
+                group: None,
+            }
+            .validate()
+            .expect_err("a malformed penalty")
         };
         assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::NotSquare { nrows: 3, ncols: 4 })
+            refusal(Array2::zeros((3, 4)), 0.0, 0),
+            JointPenaltyError::NotSquare { nrows: 3, ncols: 4 }
         ));
-    }
-
-    #[test]
-    fn validate_rejects_non_symmetric() {
-        let mut matrix = Array2::<f64>::zeros((3, 3));
-        matrix[[0, 1]] = 1.0;
-        matrix[[1, 0]] = -1.0;
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix,
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
-        };
         assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::NotSymmetric { .. })
+            refusal(array![[0.0, 1.0], [-1.0, 0.0]], 0.0, 0),
+            JointPenaltyError::NotSymmetric { .. }
         ));
-    }
-
-    #[test]
-    fn validate_rejects_oversized_nullspace() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::zeros((3, 3)),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 4,
-            group: None,
-        };
         assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::NullspaceTooLarge {
+            refusal(Array2::zeros((3, 3)), 0.0, 4),
+            JointPenaltyError::NullspaceTooLarge {
                 total: 3,
                 nullspace_dim: 4
-            })
+            }
         ));
-    }
-
-    #[test]
-    fn validate_rejects_initial_log_strength_outside_exact_domain() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::zeros((2, 2)),
-            initial_log_lambda: f64::NAN,
-            nullspace_dim: 0,
-            group: None,
-        };
-        assert!(matches!(
-            spec.validate(),
-            Err(JointPenaltyError::InitialLogStrengthOutOfDomain { .. })
-        ));
-
-        let mut finite_but_too_large = cross_block_spec();
-        finite_but_too_large.initial_log_lambda = crate::LOG_STRENGTH_MAX + 1.0;
-        assert!(matches!(
-            finite_but_too_large.validate(),
-            Err(JointPenaltyError::InitialLogStrengthOutOfDomain { .. })
-        ));
+        for log_lambda in [f64::NAN, crate::LOG_STRENGTH_MAX + 1.0] {
+            assert!(matches!(
+                refusal(cross_block_spec().matrix, log_lambda, 2),
+                JointPenaltyError::InitialLogStrengthOutOfDomain { .. }
+            ));
+        }
     }
 
     #[test]
@@ -1000,30 +907,13 @@ mod tests {
     }
 
     #[test]
-    fn bundle_rejects_dim_mismatch() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::<f64>::eye(3),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
-        };
-        let err = JointPenaltyBundle::new(std::sync::Arc::new(vec![spec]), vec![0.0], 4)
+    fn a_bundle_refuses_a_penalty_of_another_width_and_a_missing_strength() {
+        let specs = std::sync::Arc::new(vec![cross_block_spec()]);
+        let err = JointPenaltyBundle::new(specs.clone(), vec![0.0], 5)
             .expect_err("dim mismatch must reject");
-        assert!(err.contains("total_compiled"));
-    }
-
-    #[test]
-    fn bundle_rejects_lambda_count_mismatch() {
-        let spec = JointPenaltySpec {
-            label: None,
-            matrix: Array2::<f64>::eye(2),
-            initial_log_lambda: 0.0,
-            nullspace_dim: 0,
-            group: None,
-        };
-        let err = JointPenaltyBundle::new(std::sync::Arc::new(vec![spec]), vec![], 2)
+        assert!(err.contains("total_compiled"), "{err}");
+        let err = JointPenaltyBundle::new(specs, vec![], 4)
             .expect_err("count mismatch must reject");
-        assert!(err.contains("specs vs"));
+        assert!(err.contains("specs vs"), "{err}");
     }
 }

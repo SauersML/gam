@@ -448,16 +448,6 @@ pub fn read_saved_model_file(path: &Path) -> Result<String, SavedModelError> {
 mod tests {
     use super::*;
 
-    /// A scratch file removed when dropped, so a failing assertion leaves
-    /// nothing behind.
-    struct Scratch(std::path::PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            drop(std::fs::remove_file(&self.0));
-        }
-    }
-
     fn bits(values: &[f64]) -> Vec<u64> {
         values.iter().map(|v| v.to_bits()).collect()
     }
@@ -520,55 +510,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn documents_refuse_other_kinds_versions_and_non_finite_floats() {
-        let values = vec![0.1_f64, 2.5e300];
-        let text = saved_model_text("test", 3, &values).unwrap();
-        assert!(matches!(
-            read_saved_model_text::<Vec<f64>>(&text, "test", 4),
-            Err(SavedModelError::Version {
-                found: Some(3),
-                expected: 4,
-                ..
-            })
-        ));
-        assert!(text.starts_with("{\"kind\":\"test\",\"version\":3,"));
-        assert!(matches!(
-            read_saved_model_text::<Vec<f64>>(
-                &text.replace("\"kind\":\"test\"", "\"kind\":\"other\""),
-                "test",
-                3
-            ),
-            Err(SavedModelError::Kind { .. })
-        ));
-        assert!(matches!(
-            read_saved_model_text::<Vec<f64>>("{", "test", 3),
-            Err(SavedModelError::Malformed { .. })
-        ));
-        assert!(matches!(
-            saved_model_text("test", 3, &vec![f64::NAN]),
-            Err(SavedModelError::Inconsistent { .. })
-        ));
-        let scratch = Scratch(std::env::temp_dir().join(format!(
-            "gam-saved-model-{}-{}.json",
-            std::process::id(),
-            TEMPORARY_FILES.fetch_add(1, Ordering::Relaxed)
-        )));
-        write_saved_model(&scratch.0, text.as_bytes()).unwrap();
-        assert_eq!(read_saved_model_file(&scratch.0).unwrap(), text);
-        std::fs::remove_file(&scratch.0).unwrap();
-        assert!(matches!(
-            read_saved_model_file(&scratch.0),
-            Err(SavedModelError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound
-        ));
-    }
-
     /// Every refused document is a data refusal and an unreadable path is the
     /// caller's, whichever front end reports it.
     #[test]
     fn refusals_name_the_category_every_front_end_reports() {
         use crate::ErrorCategory;
         let text = saved_model_text("test", 3, &vec![0.5_f64]).unwrap();
+        assert!(text.starts_with("{\"kind\":\"test\",\"version\":3,"), "{text}");
         let refusals = [
             read_saved_model_text::<Vec<f64>>(&text, "other", 3).unwrap_err(),
             read_saved_model_text::<Vec<f64>>(&text, "test", 4).unwrap_err(),
@@ -576,7 +524,14 @@ mod tests {
             saved_model_text("test", 3, &vec![f64::NAN]).unwrap_err(),
         ];
         assert!(matches!(refusals[0], SavedModelError::Kind { .. }));
-        assert!(matches!(refusals[1], SavedModelError::Version { .. }));
+        assert!(matches!(
+            refusals[1],
+            SavedModelError::Version {
+                found: Some(3),
+                expected: 4,
+                ..
+            }
+        ));
         assert!(matches!(refusals[2], SavedModelError::Malformed { .. }));
         assert!(matches!(refusals[3], SavedModelError::Inconsistent { .. }));
         for refusal in &refusals {
@@ -584,7 +539,10 @@ mod tests {
         }
         let directory = ScratchDirectory::new();
         let missing = read_saved_model_file(&directory.0.join("missing.json")).unwrap_err();
-        assert!(matches!(missing, SavedModelError::Io { .. }), "{missing}");
+        assert!(matches!(
+            &missing,
+            SavedModelError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+        ));
         assert_eq!(missing.error_category(), ErrorCategory::Formula);
     }
 

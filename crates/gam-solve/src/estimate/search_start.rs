@@ -14,7 +14,7 @@ impl RemlState<'_> {
     /// exist at every ρ, including where the solve refuses; they refuse only when
     /// the start itself is outside the family's domain (a non-positive mean
     /// under a reciprocal link), where no fit exists either.
-    fn start_curvature_weights(&self) -> Result<Array1<f64>, EstimationError> {
+    pub(crate) fn start_curvature_weights(&self) -> Result<Array1<f64>, EstimationError> {
         let mut pirls_config = self.config.as_pirls_config();
         pirls_config.link_kind = self.runtime_inverse_link();
         self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;

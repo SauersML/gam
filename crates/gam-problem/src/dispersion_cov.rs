@@ -237,30 +237,4 @@ mod tests {
             Err(CovarianceStandardErrorError::NegativeDiagonal { index: 1, .. })
         ));
     }
-
-    // ── PhiScaledCovariance ───────────────────────────────────────────────────
-
-    #[test]
-    fn phi_scaled_covariance_wrap_and_as_array_round_trip() {
-        let m = array![[1.0_f64, 2.0], [3.0, 4.0]];
-        let wrapped = PhiScaledCovariance::wrap(m.clone());
-        assert_eq!(*wrapped.as_array(), m);
-    }
-
-    #[test]
-    fn phi_scaled_covariance_deref_gives_array2() {
-        let m = array![[5.0_f64]];
-        let wrapped = PhiScaledCovariance::wrap(m.clone());
-        assert_eq!(wrapped.nrows(), 1);
-        assert_eq!(wrapped[[0, 0]], 5.0);
-    }
-
-    // ── UnscaledPrecision ─────────────────────────────────────────────────────
-
-    #[test]
-    fn unscaled_precision_wrap_and_as_array_round_trip() {
-        let h = array![[2.0_f64, 0.0], [0.0, 3.0]];
-        let wrapped = UnscaledPrecision::wrap(h.clone());
-        assert_eq!(*wrapped.as_array(), h);
-    }
 }

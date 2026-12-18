@@ -311,7 +311,6 @@ impl RandomEffects {
         let problem = OuterProblem::new(count)
             .with_gradient(Derivative::Analytic)
             .with_hessian(Derivative::Analytic)
-            .with_disable_fixed_point(true)
             .with_fallback_policy(FallbackPolicy::Disabled)
             .with_problem_size(self.rows, self.columns.len())
             .with_bounds(lower, upper)
@@ -323,7 +322,6 @@ impl RandomEffects {
             },
             |own: &mut Self, rho: &Array1<f64>| Ok(own.outer(rho)?.0),
             None::<fn(&mut Self)>,
-            None::<fn(&mut Self, &Array1<f64>) -> Result<gam_problem::EfsEval, EstimationError>>,
         );
         let optimum = problem.run_certified(&mut objective, "strengths beside a free average")?;
         let rho = optimum.rho();

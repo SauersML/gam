@@ -1,16 +1,5 @@
-//! #2627: an evaluation at a θ the outer walk accepted is solved from that
-//! iterate's certified inner mode, including after the reset that precedes each
-//! terminal installation.
-//!
-//! After the search converges, the runner installs the winner's θ six times:
-//! the Screening certificate's value and analytic lanes, two
-//! `finalize_outer_result` calls, and the Mint certificate's two lanes. Four
-//! resets separate them. Each reset used to leave only the caller's seed, and it
-//! also dropped the final accepted step, which is still pending when the
-//! optimizer stops. So all six re-solved the inner problem cold at a θ whose mode
-//! the walk had already certified. On the event-history prior-centred fit that
-//! was six identical 26-cycle solves, about 61 s. This replays that
-//! sequence against `CustomOuterState` and counts the family evaluations.
+//! A certified inner mode is solved once: an evaluation at a θ the search has accepted, or has just
+//! priced, starts from the mode found there (#2627, #979).
 use super::*;
 use crate::test_support::outerobjectivegradienthessian_labeled;
 use gam_solve::estimate::outer_eval_capture::{
@@ -18,8 +7,7 @@ use gam_solve::estimate::outer_eval_capture::{
 };
 use gam_solve::rho_optimizer::OuterEvalOrder;
 
-/// The Gaussian fixture, counting every family evaluation. The inner solve's
-/// share of the count is the work a cold re-solve repeats.
+/// A Gaussian line that counts its evaluations.
 #[derive(Clone)]
 struct CountingGaussianFamily {
     gaussian: OneBlockGaussianFamily,
@@ -50,21 +38,28 @@ impl CustomFamily for CountingGaussianFamily {
     }
 }
 
+fn counting_family(weights_move: bool) -> (CountingGaussianFamily, Arc<AtomicUsize>) {
+    let evaluations = Arc::new(AtomicUsize::new(0));
+    let gaussian = OneBlockGaussianFamily { y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5] };
+    let family =
+        CountingGaussianFamily { gaussian, evaluations: Arc::clone(&evaluations), weights_move };
+    (family, evaluations)
+}
+
+fn bits(values: &Array1<f64>) -> Vec<u64> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+/// After a search the winner's θ is evaluated six times more, for its certificates and the fit, with
+/// four resets in between. Each of the six starts from the mode the walk certified there, which is
+/// still that of a pending step when the optimizer stops, and gives its numbers bit for bit (#2627).
 #[test]
 fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
-    let evaluations = Arc::new(AtomicUsize::new(0));
-    let family = CountingGaussianFamily {
-        gaussian: OneBlockGaussianFamily {
-            y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5],
-        },
-        evaluations: Arc::clone(&evaluations),
-        weights_move: false,
-    };
+    let (family, evaluations) = counting_family(false);
     let specs = vec![penalized_line("walk_endpoint")];
     let options = BlockwiseFitOptions::default();
     let layout = label_layout(&specs);
-    // One outer evaluation from `seed`, with the number of family evaluations
-    // it made.
+    // An outer evaluation from `seed`, and how often it evaluated the family.
     let evaluate = |seed: Option<&ConstrainedWarmStart>, theta: &Array1<f64>, mode: EvalMode| {
         evaluations.store(0, Ordering::Relaxed);
         let eval = outerobjectivegradienthessian_labeled(
@@ -77,7 +72,7 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
             &gam_problem::RhoPrior::Flat,
             mode,
         )
-        .expect("walk-endpoint outer evaluation");
+        .expect("an outer evaluation");
         assert!(eval.inner_converged, "the Gaussian inner solve converges at {theta:?}");
         (eval, evaluations.load(Ordering::Relaxed))
     };
@@ -85,9 +80,8 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
     let accepted_steps = Arc::new(AtomicUsize::new(0));
     let mut state = CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted_steps));
 
-    // The walk. Its starting iterate is accepted as soon as it is evaluated. A
-    // trial at 3.0 is rejected; the trial at 1.5 is accepted, and the optimizer
-    // stops there without evaluating again, so that step is still pending.
+    // The walk accepts its first iterate as soon as it is evaluated, rejects the trial at 3.0,
+    // accepts the one at 1.5 and stops there.
     let start_theta = array![0.5];
     let rejected_theta = array![3.0];
     let final_theta = array![1.5];
@@ -103,25 +97,14 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
         .expect("the accepted final step is still pending when the walk stops");
     assert_eq!(certified_mode.rho, final_theta);
 
-    // Controls at the final θ. The positive control solves from the walk's own
-    // certified mode, which is a same-ρ reuse. The negative control solves cold
-    // from the caller's seed, which is what every terminal installation did.
-    let (reuse_gradient, reuse_count) = evaluate(
-        Some(&certified_mode),
-        &final_theta,
-        EvalMode::ValueAndGradient,
-    );
+    let (reuse_gradient, reuse_count) =
+        evaluate(Some(&certified_mode), &final_theta, EvalMode::ValueAndGradient);
     let (reuse_value, reuse_value_count) =
         evaluate(Some(&certified_mode), &final_theta, EvalMode::ValueOnly);
     let cold_count = evaluate(None, &final_theta, EvalMode::ValueAndGradient).1;
-    assert!(
-        cold_count > reuse_count,
-        "the evaluation count must tell a cold solve ({cold_count}) from a reuse \
-         ({reuse_count}), or this test cannot see the defect",
-    );
+    assert!(cold_count > reuse_count, "a cold solve costs {cold_count}, a reuse {reuse_count}");
 
-    // The runner's terminal sequence at the final θ. Each installation must cost
-    // exactly a reuse and reproduce the certified mode's evaluation bit for bit.
+    // Whether a reset comes first, and what is asked for.
     let terminal_sequence = [
         (true, EvalMode::ValueOnly),
         (false, EvalMode::ValueAndGradient),
@@ -141,31 +124,17 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
         } else {
             (&reuse_gradient, reuse_count)
         };
-        assert_eq!(
-            count, control_count,
-            "terminal installation {installation} ({mode:?}) made {count} family evaluations; \
-             a reuse of the certified mode makes {control_count} and a cold solve {cold_count}",
-        );
-        assert_eq!(
-            eval.objective.to_bits(),
-            control.objective.to_bits(),
-            "terminal installation {installation} priced {:.17e}, the certified mode {:.17e}",
-            eval.objective,
-            control.objective,
-        );
-        let gradient_bits = |g: &Array1<f64>| g.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        assert_eq!(gradient_bits(&eval.gradient), gradient_bits(&control.gradient));
-        let beta_bits = |e: &OuterObjectiveEvalResult| {
-            e.inner.block_states[0].beta.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        };
-        assert_eq!(beta_bits(&eval), beta_bits(control));
+        assert_eq!(count, control_count, "evaluations of installation {installation} ({mode:?})");
+        assert_eq!(eval.objective.to_bits(), control.objective.to_bits(), "{installation}");
+        assert_eq!(bits(&eval.gradient), bits(&control.gradient), "{installation}");
+        let beta = |eval: &OuterObjectiveEvalResult| bits(&eval.inner.block_states[0].beta);
+        assert_eq!(beta(&eval), beta(control), "{installation}");
         if mode != EvalMode::ValueOnly {
             state.record_first_order_mode(eval.warm_start.clone());
         }
     }
 
-    // Only the accepted final iterate was filed. The rejected trial and the
-    // superseded starting iterate still solve from the caller's seed.
+    // The rejected trial and the iterate left behind still start from the caller's seed.
     state.reset();
     assert!(state.seed_for(&rejected_theta).is_none());
     assert!(state.seed_for(&start_theta).is_none());
@@ -175,20 +144,12 @@ fn terminal_installations_reuse_the_walks_certified_mode_after_reset_2627() {
     );
 }
 
-/// #979: a line search prices a trial θ by value and then asks for its gradient at the same θ.
-/// The gradient prices the mode the value published and solves nothing. It reads the numbers of
-/// a gradient from the same seed, bit for bit. Asked again, the finished evaluation is handed
-/// back.
+/// A line search prices a trial θ by value and then asks for its gradient there. The gradient
+/// prices the mode the value published, solves nothing and gives the numbers of a gradient from the
+/// same seed bit for bit. Asked again, the finished evaluation is handed back (#979).
 #[test]
 fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
-    let evaluations = Arc::new(AtomicUsize::new(0));
-    let family = CountingGaussianFamily {
-        gaussian: OneBlockGaussianFamily {
-            y: array![0.3, -1.1, 0.8, 2.0, -0.4, 1.5],
-        },
-        evaluations: Arc::clone(&evaluations),
-        weights_move: true,
-    };
+    let (family, evaluations) = counting_family(true);
     let specs = vec![penalized_line("published_mode")];
     let options = BlockwiseFitOptions::default();
     let layout = label_layout(&specs);
@@ -206,7 +167,6 @@ fn the_gradient_after_a_value_at_one_theta_solves_nothing_979() {
             .expect("the Gaussian criterion is priced everywhere");
         (eval, evaluations.load(Ordering::Relaxed))
     };
-    let bits = |values: &Array1<f64>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     let accepted_steps = Arc::new(AtomicUsize::new(0));
     let walk = || CustomOuterState::with_accepted_steps(None, Arc::clone(&accepted_steps));
     let (start_theta, trial_theta) = (array![0.5], array![1.5]);

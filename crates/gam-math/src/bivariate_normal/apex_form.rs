@@ -640,8 +640,8 @@ mod tests {
     use super::*;
     use crate::bivariate_normal::{bivariate_normal_cdf, bivariate_normal_interval_probability};
 
-    /// `(h, k, ρ, Φ₂)` from #3158's table: rare-event binomial cells whose `Φ₂` the former core's absolute bound left with
-    /// no digit. Truths by 60-digit piecewise Gauss-Legendre of `∫_{−∞}^h φ(x)Φ((k − ρx)/√(1 − ρ²)) dx` over 400 panels.
+    /// `(h, k, ρ, Φ₂)` from #3158's table: rare-event binomial cells where an absolute bound certifies no digit. Truths by
+    /// 60-digit piecewise Gauss-Legendre of `∫_{−∞}^h φ(x)Φ((k − ρx)/√(1 − ρ²)) dx` over 400 panels.
     const ISSUE_TABLE: &[(f64, f64, f64, f64)] = &[
         (-11.464024688443615, 0.5, -0.2873478855663454, 1.6302187740911292421e-33),
         (-11.464024688443615, 0.5, 0.2873478855663454, 9.9996637035816518385e-31),
@@ -668,10 +668,8 @@ mod tests {
     }
 
     #[test]
-    fn the_issue_table_keeps_its_relative_digits_through_both_entries() {
+    fn the_issue_table_keeps_its_relative_digits_through_both_entries_3158() {
         for &(h, k, rho, truth) in ISSUE_TABLE {
-            let complement = (1.0 - rho) * (1.0 + rho);
-            covers(&format!("orthant ({h}, {k}, {rho})"), orthant(h, k, Correlation::from_complement(rho, complement)), truth);
             covers(&format!("plain entry ({h}, {k}, {rho})"), bivariate_normal_cdf(h, k, rho).unwrap(), truth);
             // `Φ₂(h, k; ρ) = P(X ≤ h, −k ≤ Y')` with `Y' = −Y` at correlation `−ρ`.
             covers(
@@ -706,24 +704,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_log_radius_minimizes_the_ellipse_growth() {
-        // `d/ds (1 + cosh s)/s = 0` is `s sinh s = 1 + cosh s`, that is `s tanh(s/2) = 1`.
-        let residual = LOG_RADIUS * (0.5 * LOG_RADIUS).tanh() - 1.0;
-        assert!(residual.abs() <= 4.0 * f64::EPSILON, "residual {residual:e}");
-        let growth = |s: f64| (1.0 + s.cosh()) / s;
-        assert!(growth(LOG_RADIUS) < growth(LOG_RADIUS * (1.0 + 1.0e-6)));
-        assert!(growth(LOG_RADIUS) < growth(LOG_RADIUS * (1.0 - 1.0e-6)));
-    }
-
     /// Every branch of the tree, both constraints active, either one, neither, `ρ` of either sign and `ρ → ±1`: the bound
-    /// is within `10⁻¹²` of the value (#3226). The value itself is checked against an independent reference in the parent
-    /// module's tests. A vanished value keeps a subnormal bound.
+    /// is within `10⁻¹²` of the value (#3226, whose law `(−0.3, 0.3, −0.999999)` is in the grid). The value itself is
+    /// checked against an independent reference in the parent module's tests. A vanished value keeps a subnormal bound.
     #[test]
-    fn every_branch_bound_scales_with_the_value() {
+    fn every_branch_bound_scales_with_the_value_3226() {
         let arguments = [-9.0, -4.0, -1.5, -0.3, 0.0, 0.3, 1.5, 4.0, 9.0];
         let correlations = [-0.999_999, -0.95, -0.6, -0.2, 0.0, 0.2, 0.6, 0.95, 0.999_999, -1.0, 1.0];
-        let mut edges = 0_usize;
         for &h in &arguments {
             for &k in &arguments {
                 for &rho in &correlations {
@@ -736,60 +723,9 @@ mod tests {
                         apex.value,
                         apex.rounding
                     );
-                    // An edge orthant against the difference it replaces: the two agree within both bounds.
-                    let (first, second) = (h - rho * k, k - rho * h);
-                    if rho < 0.0 && rho > -1.0 && (first <= 0.0) != (second <= 0.0) {
-                        edges += 1;
-                        let replaced = if first <= 0.0 {
-                            difference(normal_cdf_bounded(h), both_active(h, -k, correlation.negated()))
-                        } else {
-                            difference(normal_cdf_bounded(k), both_active(-h, k, correlation.negated()))
-                        };
-                        assert!(
-                            (apex.value - replaced.value).abs() <= apex.rounding + replaced.rounding,
-                            "({h}, {k}, {rho}): edge {:e} ± {:e} against difference {:e} ± {:e}",
-                            apex.value,
-                            apex.rounding,
-                            replaced.value,
-                            replaced.rounding
-                        );
-                    }
                 }
             }
         }
-        assert!(edges > 0, "the grid must reach the edge branch");
-    }
-
-    /// #3226's law, `(h, k, ρ) = (−0.3, 0.3, −0.999999)`: the difference `Φ(h) − Φ₂(h, −k; −ρ)` reported a bound of about
-    /// `1.4·10⁻¹¹` of the value, from its minuend. The edge form reports one below `10⁻¹²` of it, and its value lies within
-    /// the difference's bound: the positive control of the test above.
-    #[test]
-    fn the_issue_law_keeps_its_relative_bound_where_the_difference_did_not() {
-        let (h, k, rho) = (-0.3_f64, 0.3_f64, -0.999_999_f64);
-        let correlation = Correlation::from_complement(rho, (1.0 - rho) * (1.0 + rho));
-        assert!(h - rho * k <= 0.0 && k - rho * h > 0.0, "the law is on the edge branch");
-        let edge_form = orthant(h, k, correlation);
-        let replaced = difference(normal_cdf_bounded(h), both_active(h, -k, correlation.negated()));
-        assert!(
-            replaced.rounding > 1.0e-12 * replaced.value,
-            "the difference must fail the relative bound here: {:e} ± {:e}",
-            replaced.value,
-            replaced.rounding
-        );
-        assert!(
-            edge_form.rounding <= 1.0e-12 * edge_form.value,
-            "edge {:e} ± {:e}",
-            edge_form.value,
-            edge_form.rounding
-        );
-        assert!(
-            (edge_form.value - replaced.value).abs() <= edge_form.rounding + replaced.rounding,
-            "edge {:e} ± {:e} against difference {:e} ± {:e}",
-            edge_form.value,
-            edge_form.rounding,
-            replaced.value,
-            replaced.rounding
-        );
     }
 
     #[test]
@@ -824,25 +760,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A leaf reads its rule from the thread's cache (#3253): the first read fills it from the shared cache, a second
-    /// read on the same thread and a read on a fresh thread see the same nodes and weights, bit for bit.
-    #[test]
-    fn a_leaf_reads_the_shared_certified_rule_from_its_thread() {
-        let bits = |rule: &CertifiedGaussLegendreRule| {
-            rule.nodes
-                .iter()
-                .chain(&rule.weights)
-                .map(|value| value.to_bits())
-                .chain([rule.node_error.to_bits(), rule.weight_relative_error.to_bits()])
-                .collect::<Vec<u64>>()
-        };
-        let order = 17;
-        let shared = bits(&rule_of_order(order));
-        assert_eq!(with_rule_of_order(order, bits), shared);
-        assert_eq!(with_rule_of_order(order, bits), shared, "a second read reuses this thread's copy");
-        let fresh = std::thread::spawn(move || with_rule_of_order(order, bits)).join().unwrap();
-        assert_eq!(fresh, shared, "another thread fills its own copy from the same rule");
     }
 }

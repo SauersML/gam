@@ -46,7 +46,6 @@ fn run_valley(start: &Array1<f64>) -> Result<OuterResult, EstimationError> {
         |_: &mut (), rho: &Array1<f64>| Ok(valley_eval(rho).cost),
         |_: &mut (), rho: &Array1<f64>| Ok(valley_eval(rho)),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     problem.run(&mut obj, "curved valley claim pin #2817")
 }

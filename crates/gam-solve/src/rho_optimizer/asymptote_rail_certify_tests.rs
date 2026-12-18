@@ -88,7 +88,6 @@ fn proven_face_certifies_a_shallow_rail_without_a_value_probe() {
                 })
             },
             None::<fn(&mut Vec<f64>)>,
-            None::<fn(&mut Vec<f64>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         )
         .with_rail_face_limit(move |_: &mut Vec<f64>, _: &Array1<f64>, face: &[usize]| {
             assert_eq!(face, &[0]);
@@ -167,7 +166,6 @@ fn zero_smoothing_objective(
             })
         },
         None::<fn(&mut Vec<f64>)>,
-        None::<fn(&mut Vec<f64>, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     match law {
         Some(law) => obj.with_zero_smoothing_face(
@@ -184,8 +182,8 @@ trait HasEvaluationLog {
     fn evaluations(&self) -> &[f64];
 }
 
-impl<Fc, Fe, Fr, Fefs, Feo, Fseed> HasEvaluationLog
-    for ClosureObjective<Vec<f64>, Fc, Fe, Fr, Fefs, Feo, Fseed>
+impl<Fc, Fe, Fr, Feo, Fseed> HasEvaluationLog
+    for ClosureObjective<Vec<f64>, Fc, Fe, Fr, Feo, Fseed>
 {
     fn evaluations(&self) -> &[f64] {
         &self.state
@@ -345,7 +343,6 @@ fn upper_tail_objective(
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     )
 }
 
@@ -475,7 +472,6 @@ fn tail_probe_resolves_narrow_regular_band_before_finite_box_2358() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rho = array![10.0];
     let rail = build_and_assess_rail_coordinate(
@@ -641,7 +637,6 @@ fn tail_probe_ladder_never_leaves_the_coordinate_box_2388() {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let rho = array![29.9];
     let rail = build_and_assess_rail_coordinate(
@@ -770,7 +765,6 @@ fn upper_tail_with_interior(c: f64, a: f64) -> impl OuterObjective {
             })
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     )
 }
 

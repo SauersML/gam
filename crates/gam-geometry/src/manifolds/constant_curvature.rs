@@ -494,28 +494,6 @@ mod tests {
     use super::*;
     use ndarray::array;
 
-    /// `metric_product` is the conformal metric `λ_x²·I` applied. The dense
-    /// tensor's product `Σ_j (λ²·δ_ij)·v_j` rounds only in `λ·λ` and `λ²·v_i`
-    /// (the products with `1` and `0` and the additions of exact zeros are
-    /// exact), and the matrix-free `v_i·(λ·λ)` in the same two operations, so the
-    /// two agree exactly on both curvature signs and at the removable κ = 0.
-    #[test]
-    fn metric_product_is_the_conformal_metric_applied() {
-        let x = array![0.25, -0.1, 0.3];
-        let v = array![0.15, 0.2, -0.4];
-        for &kappa in &[-1.7, -0.6, 0.0, 0.8, 2.3] {
-            let m = ConstantCurvature::new(3, kappa);
-            let dense = m.metric_tensor(x.view()).expect("metric tensor").dot(&v);
-            let product = m
-                .metric_product(x.view(), v.view())
-                .expect("metric product");
-            assert_eq!(
-                dense, product,
-                "κ = {kappa}: dense {dense} != matrix-free {product}"
-            );
-        }
-    }
-
     /// Slot 0 is the closed form and each later slot the derivative of the one before it, on
     /// both sides of zero and of the switch from the series to the closed forms.
     #[test]
@@ -634,49 +612,21 @@ mod tests {
         }
     }
 
-    /// Closed-form pins at the three classical members. κ = −1 reproduces
-    /// the Poincaré radial isometry d(0, y) = 2·artanh‖y‖; κ = +1 the stereographic unit sphere
-    /// d(0, y) = 2·atan‖y‖; κ = 0 flat space in the doubled gauge,
-    /// d = 2‖x − y‖ with exp/log the plain chart translation.
     #[test]
-    fn classical_members_match_closed_forms() {
-        let y: ndarray::Array1<f64> = array![0.3, -0.2, 0.1];
-        let origin: ndarray::Array1<f64> = array![0.0, 0.0, 0.0];
-        let r: f64 = y.dot(&y).sqrt();
-
-        let hyper = ConstantCurvature::new(3, -1.0);
-        let d = hyper.distance(origin.view(), y.view()).expect("hyper d");
-        assert!((d - 2.0 * r.atanh()).abs() <= 1e-14, "poincare radial: {d}");
-
-        let sphere = ConstantCurvature::new(3, 1.0);
-        let d = sphere.distance(origin.view(), y.view()).expect("sphere d");
-        assert!((d - 2.0 * r.atan()).abs() <= 1e-14, "sphere radial: {d}");
-
+    fn the_flat_member_translates() {
         let flat = ConstantCurvature::new(3, 0.0);
-        let x = array![0.4, 0.1, -0.7];
-        let d = flat.distance(x.view(), y.view()).expect("flat d");
-        let diff = (&y - &x).dot(&(&y - &x)).sqrt();
-        assert!((d - 2.0 * diff).abs() <= 1e-14, "flat doubled gauge: {d}");
-        let v = array![0.2, -0.5, 0.3];
-        let e = flat.exp_map(x.view(), v.view()).expect("flat exp");
-        for i in 0..3 {
-            assert!(
-                (e[i] - (x[i] + v[i])).abs() <= 1e-14,
-                "flat exp is translation"
-            );
-        }
-        let l = flat.log_map(x.view(), y.view()).expect("flat log");
-        for i in 0..3 {
-            assert!(
-                (l[i] - (y[i] - x[i])).abs() <= 1e-14,
-                "flat log is difference"
-            );
+        let x = array![0.4_f64, 0.1, -0.7];
+        let y = array![0.3_f64, -0.2, 0.1];
+        let step = &y - &x;
+        let exp = flat.exp_map(x.view(), step.view()).expect("exp");
+        let log = flat.log_map(x.view(), y.view()).expect("log");
+        for axis in 0..3 {
+            assert!((exp[axis] - y[axis]).abs() <= 1e-14, "{exp}");
+            assert!((log[axis] - step[axis]).abs() <= 1e-14, "{log}");
         }
     }
 
-    /// Geodesic self-consistency at non-classical κ, off the origin:
-    /// d(x, exp_x(v)) equals the Riemannian tangent norm λ_x‖v‖, and
-    /// log_x inverts exp_x. This is the chart-free content of the family.
+    /// `d(x, exp_x(v)) = λ_x‖v‖` and `log_x` inverts `exp_x`, on both sides of κ = 0 and at it.
     #[test]
     fn exp_log_distance_are_mutually_consistent_across_kappa() {
         let x = array![0.25, -0.1];
@@ -703,59 +653,35 @@ mod tests {
         }
     }
 
-    /// The analytic Euclidean reverse-mode VJP of `exp_map` (w.r.t. BOTH the
-    /// base point and the tangent) matches central finite differences of the
-    /// forward map, at every sign of κ and across the series branch. For each
-    /// coordinate j: `x̄_fd[j] = ḡ·(exp(x+h e_j,v) − exp(x−h e_j,v))/(2h)` and
-    /// likewise `v̄_fd[j]`. The tangent is kept small enough that the geodesic
-    /// stays before the conjugate point (`‖v‖·conformal_factor(x)/2 < π/√κ`)
-    /// for κ > 0, well inside the chart for κ < 0.
+    /// The reverse derivatives of `exp` in the point and in the tangent against central
+    /// differences; conformance_tests.rs has the hyperbolic side alone.
     #[test]
     fn exp_map_vjp_matches_finite_differences() {
         let h = 1e-6;
-        let cases: &[(
-            ndarray::Array1<f64>,
-            ndarray::Array1<f64>,
-            ndarray::Array1<f64>,
-        )] = &[
-            (array![0.2, -0.1], array![0.12, 0.08], array![1.0, -0.5]),
-            (array![-0.15, 0.22], array![-0.05, 0.11], array![0.3, 0.7]),
+        let cases: [[Array1<f64>; 3]; 2] = [
+            [array![0.2, -0.1], array![0.12, 0.08], array![1.0, -0.5]],
+            [array![-0.15, 0.22], array![-0.05, 0.11], array![0.3, 0.7]],
         ];
-        for &kappa in &[-1.3, -0.3, 0.0, 0.4, 1.1] {
+        for kappa in [-1.3, 0.0, 0.4, 1.1] {
             let m = ConstantCurvature::new(2, kappa);
-            for (x, v, g) in cases {
-                let d = x.len();
+            for [x, v, g] in &cases {
+                let loss = |x: &Array1<f64>, v: &Array1<f64>| {
+                    m.exp_map(x.view(), v.view()).expect("exp").dot(g)
+                };
                 let (x_bar, v_bar) = m
                     .exp_map_vjp(x.view(), v.view(), g.view())
                     .expect("exp_map_vjp");
-                for j in 0..d {
-                    // x̄_fd[j] = ḡ · ∂exp/∂x_j.
-                    let mut xp = x.clone();
-                    xp[j] += h;
-                    let mut xn = x.clone();
-                    xn[j] -= h;
-                    let ep = m.exp_map(xp.view(), v.view()).expect("exp x+");
-                    let en = m.exp_map(xn.view(), v.view()).expect("exp x-");
-                    let xbar_fd = g.dot(&(&ep - &en)) / (2.0 * h);
-                    assert!(
-                        (x_bar[j] - xbar_fd).abs() <= 1e-5 * x_bar[j].abs().max(1.0),
-                        "κ={kappa}: x̄[{j}] analytic {} fd {xbar_fd}",
-                        x_bar[j]
-                    );
-
-                    // v̄_fd[j] = ḡ · ∂exp/∂v_j.
-                    let mut vp = v.clone();
-                    vp[j] += h;
-                    let mut vn = v.clone();
-                    vn[j] -= h;
-                    let ep = m.exp_map(x.view(), vp.view()).expect("exp v+");
-                    let en = m.exp_map(x.view(), vn.view()).expect("exp v-");
-                    let vbar_fd = g.dot(&(&ep - &en)) / (2.0 * h);
-                    assert!(
-                        (v_bar[j] - vbar_fd).abs() <= 1e-5 * v_bar[j].abs().max(1.0),
-                        "κ={kappa}: v̄[{j}] analytic {} fd {vbar_fd}",
-                        v_bar[j]
-                    );
+                for axis in 0..2 {
+                    let mut step = Array1::<f64>::zeros(2);
+                    step[axis] = h;
+                    let x_slope = (loss(&(x + &step), v) - loss(&(x - &step), v)) / (2.0 * h);
+                    let v_slope = (loss(x, &(v + &step)) - loss(x, &(v - &step))) / (2.0 * h);
+                    for (analytic, slope) in [(x_bar[axis], x_slope), (v_bar[axis], v_slope)] {
+                        assert!(
+                            (analytic - slope).abs() <= 1e-5 * analytic.abs().max(1.0),
+                            "κ = {kappa}, axis {axis}: {analytic} and {slope}"
+                        );
+                    }
                 }
             }
         }

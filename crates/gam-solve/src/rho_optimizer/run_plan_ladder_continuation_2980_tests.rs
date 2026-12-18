@@ -85,7 +85,6 @@ fn run_well(
             Ok(eval(rho, order))
         },
         None::<fn(&mut EvaluationLog)>,
-        None::<fn(&mut EvaluationLog, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let outcome = problem.run(&mut objective, label);
     let evaluations = log.lock().expect(POISONED).clone();

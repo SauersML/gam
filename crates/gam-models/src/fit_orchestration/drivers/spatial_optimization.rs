@@ -1067,12 +1067,6 @@ fn run_exact_joint_spatial_optimization(
         Some(|ctx: &mut &mut SpatialJointContext<'_>| {
             ctx.reset();
         }),
-        None::<
-            fn(
-                &mut &mut SpatialJointContext<'_>,
-                &Array1<f64>,
-            ) -> Result<gam_problem::EfsEval, EstimationError>,
-        >,
     );
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
@@ -2956,7 +2950,7 @@ pub(crate) fn exact_joint_outer_problem(
 #[cfg(test)]
 mod exact_joint_outer_step_budget_tests {
     use super::*;
-    use gam_problem::{Derivative, EfsEval, OuterEval};
+    use gam_problem::{Derivative, OuterEval};
 
     #[test]
     fn a_distant_kernel_scale_is_reached_without_a_per_iteration_step_budget() {
@@ -2993,7 +2987,6 @@ mod exact_joint_outer_step_budget_tests {
                 })
             },
             None::<fn(&mut ())>,
-            None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
         );
         let result = problem
             .run(&mut objective, "exact-joint step budget")
@@ -3370,12 +3363,6 @@ where
                     ctx.terminal_mode = None;
                 })
             }),
-            None::<
-                fn(
-                    &mut &mut NBlockExactJointState<'_, Mode>,
-                    &Array1<f64>,
-                ) -> Result<gam_problem::EfsEval, EstimationError>,
-            >,
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this
@@ -3685,6 +3672,63 @@ pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_desig
     )
 }
 
+/// Rows that the start of a length search is learned on, where there are at least twice as many.
+///
+/// Each value of the criterion at a new length needs the kernel at every row. A length is one
+/// number for a whole surface, so these rows know it nearly as well as all of them do, and the
+/// search on all rows only has its last steps left.
+const START_ROWS: usize = 20_000;
+
+/// `spec` with the lengths that the smooths `spatial_terms` have on `count` evenly drawn rows, and
+/// the log strengths there. `None` where there are less than twice as many rows, where a smooth has
+/// a length per axis or a curvature, and where the drawn rows alone have no fit: the search then
+/// starts as it does with few rows.
+fn start_from_fewer_rows(
+    data: ArrayView2<'_, f64>,
+    y: ArrayView1<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+    offset: ArrayView1<'_, f64>,
+    spec: &TermCollectionSpec,
+    family: &LikelihoodSpec,
+    options: &FitOptions,
+    kappa_options: &SpatialLengthScaleOptimizationOptions,
+    spatial_terms: &[usize],
+    count: usize,
+) -> Result<Option<(TermCollectionSpec, Vec<f64>)>, EstimationError> {
+    let n = data.nrows();
+    let one_length_each = !has_aniso_terms(spec, spatial_terms)
+        && constant_curvature_term_indices(spec).is_empty();
+    if n < 2 * count || !one_length_each {
+        return Ok(None);
+    }
+    let rows = evenly_drawn_rows(n, count);
+    let fitted = fit_term_collectionwith_spatial_length_scale_optimization(
+        data.select(ndarray::Axis(0), &rows).view(),
+        y.select(ndarray::Axis(0), &rows),
+        weights.select(ndarray::Axis(0), &rows),
+        offset.select(ndarray::Axis(0), &rows),
+        spec,
+        family.clone(),
+        options,
+        kappa_options,
+    );
+    let fitted = match fitted {
+        Ok(fitted) => fitted,
+        Err(error) => {
+            log::debug!("[spatial-kappa] no start from {} of {n} rows: {error}", rows.len());
+            return Ok(None);
+        }
+    };
+    let mut spec = spec.clone();
+    for &term in spatial_terms {
+        if let Some(length) = get_spatial_length_scale(&fitted.resolvedspec, term) {
+            log::debug!("[spatial-kappa] length {length:.4} on {} of {n} rows", rows.len());
+            set_spatial_length_scale(&mut spec, term, length)?;
+        }
+    }
+    Ok(Some((spec, fitted.fit.log_lambdas.to_vec())))
+}
+
 /// What the spatial length-scale pipeline hands the joint κ route: a fit that
 /// needs no joint route, or the scalar-ρ incumbent the route refines.
 enum SpatialKappaIncumbent {
@@ -3866,12 +3910,29 @@ fn spatial_kappa_incumbent(
     // The fits up to the joint route only choose where it starts. Each of them that is
     // published after all is refitted with the caller's own options.
     let preliminary = FitOptions { preliminary: true, ..options.clone() };
-    let best = fit_term_collection_forspec(
+    let learned = start_from_fewer_rows(
+        data,
+        y,
+        weights,
+        offset,
+        &resolvedspec,
+        family,
+        &preliminary,
+        kappa_options,
+        &spatial_terms,
+        START_ROWS,
+    )?;
+    let start_strengths = learned.map(|(spec, strengths)| {
+        resolvedspec = spec;
+        strengths
+    });
+    let best = fit_term_collection_forspecwith_heuristic_log_lambdas(
         data,
         y.view(),
         weights.view(),
         offset.view(),
         &resolvedspec,
+        start_strengths.as_deref(),
         family.clone(),
         &preliminary,
     )?;
@@ -3888,18 +3949,24 @@ fn spatial_kappa_incumbent(
         .into_iter()
         .filter(|&term_idx| constant_curvature_term_spec(&resolvedspec, term_idx).is_none())
         .collect();
-    let (next_spec, best) = select_isotropic_matern_range_basin(
-        data,
-        y.view(),
-        weights.view(),
-        offset.view(),
-        resolvedspec,
-        best,
-        &family,
-        &preliminary,
-        &spatial_terms,
-    )?;
-    resolvedspec = next_spec;
+    // A length learned on fewer rows has won this comparison there.
+    let best = if start_strengths.is_some() {
+        best
+    } else {
+        let (next_spec, best) = select_isotropic_matern_range_basin(
+            data,
+            y.view(),
+            weights.view(),
+            offset.view(),
+            resolvedspec,
+            best,
+            &family,
+            &preliminary,
+            &spatial_terms,
+        )?;
+        resolvedspec = next_spec;
+        best
+    };
     // Sync knot-cloud-derived aniso contrasts from the basis metadata back
     // into the spec so the optimizer starts from the geometry-informed η values
     // rather than the zero sentinel from --scale-dimensions.

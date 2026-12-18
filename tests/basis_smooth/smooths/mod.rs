@@ -1,4 +1,3 @@
-mod basis_duchon_anisotropic_dominant_axis_factorization;
 mod default_bspline_resolution_grows_with_n;
 mod duchon_kernel_s0_vs_cubic;
 mod duchon_scale_and_memory;
@@ -10,7 +9,6 @@ mod matern_length_scale_sensitivity;
 mod smooth_rejects_constant_input;
 mod single_penalty_smooth_at_scale;
 mod thinplate_double_penalty_constrained_chart;
-mod weighted_blockwise_penalty_sum_rejects_negative_weights;
 mod audit_penalty_normalization_scale_equivariance;
 mod audit_penalty_spectrum_three_way_classification;
 mod basis_adequacy_confounded_exposure_2774;

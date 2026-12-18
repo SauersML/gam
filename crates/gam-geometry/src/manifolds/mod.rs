@@ -15,8 +15,7 @@ pub mod circle;
 #[cfg(test)]
 mod conformance_tests;
 pub mod constant_curvature;
-/// gam#2687: what the κ box's half-margin to the antipodal fold buys, measured
-/// against a cancellation-free closed form rather than asserted.
+/// How near the antipodal fold the box for κ may end (#2687).
 #[cfg(test)]
 mod constant_curvature_antipodal_resolution_tests;
 /// Independent-oracle checks for the κ-stereographic family.

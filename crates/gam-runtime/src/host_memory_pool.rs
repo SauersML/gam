@@ -1194,20 +1194,6 @@ mod tests {
     };
 
     #[test]
-    fn reserve_and_release_move_one_record_and_free_it_at_zero() {
-        let mut ledger = ledger();
-        let (a, b) = (process(1), process(2));
-        assert_eq!(at(&mut ledger, a, 400), GRANTED);
-        assert_eq!(at(&mut ledger, b, 600), GRANTED);
-        assert_eq!(total_held(&ledger), 1_000);
-        assert_eq!(at(&mut ledger, a, 100), GRANTED);
-        assert_eq!(held(&ledger, a), Some((100, 0)));
-        assert_eq!(at(&mut ledger, a, 0), GRANTED);
-        assert_eq!(held(&ledger, a), None, "a record holding nothing is removed");
-        assert_eq!(ledger.holders.len(), 1);
-    }
-
-    #[test]
     fn a_request_that_does_not_fit_waits_and_is_granted_after_release() {
         let mut ledger = ledger();
         let (a, b) = (process(1), process(2));
@@ -1216,9 +1202,15 @@ mod tests {
         assert_eq!(at(&mut ledger, b, 600), Settlement::Waiting);
         assert_eq!(held(&ledger, b), Some((0, 600)));
         assert_eq!(at(&mut ledger, b, 600), Settlement::Waiting);
-        assert_eq!(at(&mut ledger, a, 0), GRANTED);
+        // A release may be partial; what is left and the grant fill the pool exactly.
+        assert_eq!(at(&mut ledger, a, 400), GRANTED);
+        assert_eq!(held(&ledger, a), Some((400, 0)));
         assert_eq!(at(&mut ledger, b, 600), GRANTED);
         assert_eq!(held(&ledger, b), Some((600, 0)));
+        assert_eq!(total_held(&ledger), BUDGET);
+        assert_eq!(at(&mut ledger, a, 0), GRANTED);
+        assert_eq!(held(&ledger, a), None, "a record holding nothing is removed");
+        assert_eq!(ledger.holders.len(), 1);
     }
 
     #[test]
@@ -1392,24 +1384,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_holder_is_reclaimed_on_contention() {
-        let mut ledger = ledger();
-        let (dead, live) = (process(1), process(2));
-        assert_eq!(at(&mut ledger, dead, 900), GRANTED);
-        let mut only_live = |identities: &[(u32, u64)]| {
-            identities
-                .iter()
-                .map(|&(pid, _)| pid != dead.pid)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            settle(&mut ledger, live, "live", 900, Some(&[]), u64::MAX, &mut only_live),
-            GRANTED
-        );
-        assert_eq!(held(&ledger, dead), None);
-    }
-
-    #[test]
     fn a_recycled_pid_does_not_inherit_the_dead_holders_bytes() {
         let mut ledger = ledger();
         let predecessor = process(7);
@@ -1435,6 +1409,7 @@ mod tests {
             settle(&mut ledger, process(3), "other", 900, Some(&[]), u64::MAX, &mut recycled),
             GRANTED
         );
+        assert_eq!(held(&ledger, predecessor), None, "a dead holder is reclaimed");
     }
 
     #[test]

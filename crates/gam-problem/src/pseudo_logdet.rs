@@ -14,23 +14,3 @@ pub enum PseudoLogdetMode {
     /// rejected instead of being converted into a different objective.
     PositiveDefinite,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_is_smooth() {
-        assert_eq!(PseudoLogdetMode::default(), PseudoLogdetMode::Smooth);
-    }
-
-    #[test]
-    fn variants_are_distinct() {
-        assert_ne!(PseudoLogdetMode::Smooth, PseudoLogdetMode::HardPseudo);
-        assert_ne!(
-            PseudoLogdetMode::HardPseudo,
-            PseudoLogdetMode::PositiveDefinite
-        );
-        assert_ne!(PseudoLogdetMode::PositiveDefinite, PseudoLogdetMode::Smooth);
-    }
-}

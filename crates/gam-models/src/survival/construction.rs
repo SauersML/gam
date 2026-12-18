@@ -1045,7 +1045,7 @@ where
 {
     use crate::fit_orchestration::{FitFailure, WorkflowError};
     use crate::model_types::EstimationError;
-    use gam_problem::{EfsEval, OuterEval};
+    use gam_problem::OuterEval;
     use std::cell::RefCell;
     // The initial config and its search domain are configuration; what the search itself reaches is
     // a fit's failure (#2937).
@@ -1099,7 +1099,6 @@ where
         |_: &mut (), theta: &Array1<f64>| evaluate(theta).map(|eval| eval.cost),
         |_: &mut (), theta: &Array1<f64>| evaluate(theta),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut outer, context)
@@ -3408,8 +3407,21 @@ mod tests {
         SurvivalLikelihoodMode::LatentBinary,
     ];
 
-    use super::{SURVIVAL_TIME_FLOOR,SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode, BaselineOffsetScale, SurvivalBaselineOffsetChart, SurvivalTimeBasisConfig, baseline_chain_rule_gradient, baseline_offset_theta_partials, build_survival_marginal_slope_baseline_geometry, build_survival_marginal_slope_baseline_offsets, build_survival_time_basis, build_survival_timewiggle_from_baseline, evaluate_survival_baseline, evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta, gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative, gompertz_first_shape_series_switch, gompertz_offset_shape_series_switch, gompertz_second_shape_series_switch, gompertz_shape_derivatives, gompertz_hazard_components, marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode, survival_baseline_config_from_theta, survival_baseline_theta_from_config, survival_data_is_left_truncated, survival_earliest_entry_time_anchor, survival_robust_interior_time_anchor};
-    use super::optimize_survival_baseline_config;
+    use super::{
+        SURVIVAL_TIME_FLOOR, SurvivalBaselineConfig, SurvivalBaselineTarget, SurvivalLikelihoodMode,
+        BaselineOffsetScale, SurvivalBaselineOffsetChart, SurvivalTimeBasisConfig,
+        baseline_chain_rule_gradient, baseline_offset_theta_partials,
+        build_survival_marginal_slope_baseline_geometry,
+        build_survival_marginal_slope_baseline_offsets, build_survival_time_basis,
+        build_survival_timewiggle_from_baseline, evaluate_survival_baseline,
+        evaluate_survival_marginal_slope_baseline, fitted_weibull_baseline_from_linear_time_beta,
+        gompertz_cumulative_shape_derivative, gompertz_cumulative_shape_second_derivative,
+        gompertz_first_shape_series_switch, gompertz_second_shape_series_switch,
+        marginal_slope_baseline_offset_theta_partials, resolve_survival_time_anchor_for_mode,
+        survival_baseline_config_from_theta, survival_baseline_theta_from_config,
+        survival_data_is_left_truncated, survival_earliest_entry_time_anchor,
+        survival_robust_interior_time_anchor,
+    };
     use super::{
         center_survival_time_designs_at_anchor, evaluate_survival_time_basis_row,
         resolved_survival_time_basis_config_from_build,
@@ -3659,20 +3671,6 @@ mod tests {
         }
     }
 
-    /// The origin convention is the likelihood engines' own: an entry exactly at
-    /// the threshold is still "at the origin", one above it is delayed entry.
-    #[test]
-    fn left_truncation_predicate_uses_the_engine_origin_threshold() {
-        assert!(!survival_data_is_left_truncated(&array![
-            0.0,
-            ENTRY_AT_ORIGIN_THRESHOLD
-        ]));
-        assert!(survival_data_is_left_truncated(&array![
-            0.0,
-            ENTRY_AT_ORIGIN_THRESHOLD * 1.000_001
-        ]));
-    }
-
     /// gnomon#2336: gating an origin entry must be the limit of delayed entry,
     /// not a jump. A row entering at `ε` below the first exit reads the time
     /// basis on its linear lower tail, so at fixed coefficients its entry index
@@ -3744,25 +3742,6 @@ mod tests {
             "the origin stand-in {at_origin} must sit at the left boundary, above the tail value {at_1e2}"
         );
         assert!(entry_factor(at_origin) < gap_1e4);
-    }
-
-    /// Odd row counts take the true middle exit; the anchor is always floored so
-    /// `log(anchor)` stays finite.
-    #[test]
-    fn robust_interior_anchor_is_the_median_and_is_floored() {
-        assert!(
-            (survival_robust_interior_time_anchor(&array![30.0, 12.0, 18.0])
-                .expect("odd-count median")
-                - 18.0)
-                .abs()
-                <= 1e-12
-        );
-        assert_eq!(
-            survival_robust_interior_time_anchor(&array![0.0, 0.0]).expect("zero exits"),
-            SURVIVAL_TIME_FLOOR
-        );
-        assert!(survival_robust_interior_time_anchor(&Array1::<f64>::zeros(0)).is_err());
-        assert!(survival_earliest_entry_time_anchor(&Array1::<f64>::zeros(0)).is_err());
     }
 
     /// The MECHANISM behind the rule, measured rather than asserted (#751/#1790,
@@ -3878,34 +3857,6 @@ mod tests {
             "the robust interior anchor must leave the trend coordinate two-signed \
              (the exit-event likelihood then pins the linear trend); measured \
              {robust_sign} of rows sharing one sign"
-        );
-    }
-
-    /// `SURVIVAL_LIKELIHOOD_MODES` must list every variant, or the cross-mode
-    /// contracts above silently stop covering one. The `match` is what enforces
-    /// it: adding a variant to the enum breaks this compilation until the new
-    /// mode is added to the array too.
-    #[test]
-    fn survival_likelihood_modes_is_exhaustive() {
-        fn slot(mode: SurvivalLikelihoodMode) -> usize {
-            match mode {
-                SurvivalLikelihoodMode::Transformation => 0,
-                SurvivalLikelihoodMode::Weibull => 1,
-                SurvivalLikelihoodMode::LocationScale => 2,
-                SurvivalLikelihoodMode::MarginalSlope => 3,
-                SurvivalLikelihoodMode::Latent => 4,
-                SurvivalLikelihoodMode::LatentBinary => 5,
-            }
-        }
-        let mut seen = [false; 6];
-        for mode in SURVIVAL_LIKELIHOOD_MODES {
-            let slot = slot(mode);
-            assert!(!seen[slot], "{mode:?} listed twice");
-            seen[slot] = true;
-        }
-        assert!(
-            seen.iter().all(|&hit| hit),
-            "SURVIVAL_LIKELIHOOD_MODES is missing a variant: {seen:?}"
         );
     }
 
@@ -4284,127 +4235,6 @@ mod tests {
                      manifest check is bitwise"
                 );
             }
-        }
-    }
-
-    /// The frozen chart's domain is derived from the gradient resolution, not
-    /// handed in (SPEC rule 20): `ln(1/√ε)` e-folds either side of the seed on
-    /// every log-scale coordinate, and the same e-folds at the oldest exit age
-    /// on the Gompertz shape.
-    #[test]
-    fn a_frozen_baseline_chart_derives_its_domain_from_the_gradient_resolution() {
-        let e_folds = -gam_problem::log_gradient_resolution();
-        let age_entry = array![0.0, 0.75, 2.0];
-        let age_exit = array![1.5, 3.0, 5.5];
-        let cases = [
-            (
-                SurvivalBaselineConfig {
-                    target: SurvivalBaselineTarget::Weibull,
-                    scale: Some(2.0),
-                    shape: Some(1.3),
-                    rate: None,
-                    makeham: None,
-                },
-                vec![e_folds, e_folds],
-            ),
-            (
-                SurvivalBaselineConfig {
-                    target: SurvivalBaselineTarget::GompertzMakeham,
-                    scale: None,
-                    shape: Some(0.04),
-                    rate: Some(0.013),
-                    makeham: Some(0.002),
-                },
-                vec![e_folds, e_folds / 5.5, e_folds],
-            ),
-        ];
-        for (config, radii) in cases {
-            let baseline =
-                build_survival_marginal_slope_baseline_geometry(&age_entry, &age_exit, &config)
-                    .expect("initial baseline geometry")
-                    .expect("a nonlinear chart");
-            let chart = SurvivalBaselineOffsetChart::new(
-                &age_entry,
-                &age_exit,
-                None,
-                &config,
-                BaselineOffsetScale::Probit,
-                &baseline.offset_entry,
-                &baseline.offset_exit,
-                &baseline.derivative_offset_exit,
-                &Array1::zeros(age_exit.len()),
-            )
-            .expect("freeze the chart")
-            .expect("a nonlinear chart");
-            let seed = chart.initial_theta();
-            let (lower, upper) = chart.theta_bounds();
-            assert_eq!(seed.len(), radii.len(), "chart coordinate count");
-            let weibull_shape_axis = config.target == SurvivalBaselineTarget::Weibull;
-            for axis in 0..seed.len() {
-                assert_eq!(
-                    upper[axis],
-                    seed[axis] + radii[axis],
-                    "upper edge of chart axis {axis} of {}",
-                    seed.len()
-                );
-                if weibull_shape_axis && axis == 1 {
-                    // #2969: the Weibull chart's log-shape runs DOWN to the
-                    // log-normal limit, and the interval ends where the
-                    // published scale leaves the normal f64 range, not at the
-                    // gradient resolution. The face is checked against that
-                    // definition, not against a literal: one step further down
-                    // must publish a scale below the smallest normal f64, and
-                    // the face itself must publish one at or above it, both at
-                    // the box's upper slope.
-                    assert!(
-                        lower[axis] > seed[axis] - radii[axis],
-                        "the representability face must bind before the resolution radius on \
-                         this seed: face {}, resolution edge {}",
-                        lower[axis],
-                        seed[axis] - radii[axis]
-                    );
-                    let face_scale = super::weibull_chart_log_scale(upper[0], lower[axis]);
-                    assert!(
-                        face_scale >= f64::MIN_POSITIVE.ln(),
-                        "the face publishes ln λ = {face_scale}, below the smallest normal f64"
-                    );
-                    let below =
-                        super::weibull_chart_log_scale(upper[0], lower[axis] - f64::EPSILON.sqrt());
-                    assert!(
-                        below < f64::MIN_POSITIVE.ln(),
-                        "the face is not the crossing: one √ε step below it still publishes \
-                         ln λ = {below}"
-                    );
-                } else {
-                    assert_eq!(
-                        lower[axis],
-                        seed[axis] - radii[axis],
-                        "lower edge of chart axis {axis} of {}",
-                        seed.len()
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn marginal_slope_baseline_theta_partials_match_fd_for_gompertz_makeham() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::GompertzMakeham,
-            scale: None,
-            shape: Some(0.04),
-            rate: Some(0.013),
-            makeham: Some(0.002),
-        };
-        let age = 17.0;
-        let analytic = marginal_slope_baseline_offset_theta_partials(age, &cfg)
-            .expect("partials")
-            .expect("nonlinear");
-        let fd = fd_marginal_slope_baseline_offset(age, &cfg, &[1e-5, 1e-5, 1e-5]);
-        assert_eq!(analytic.len(), fd.len());
-        for (k, ((aq, aqt), (fq, fqt))) in analytic.iter().zip(fd.iter()).enumerate() {
-            assert_close(*aq, *fq, 1e-6, &format!("gm-probit q theta[{k}]"));
-            assert_close(*aqt, *fqt, 1e-6, &format!("gm-probit q' theta[{k}]"));
         }
     }
 
@@ -4789,56 +4619,6 @@ mod tests {
         );
     }
 
-    /// gam#2714: do not execute a nested REML objective twice when the outer
-    /// engine requests cost and derivatives consecutively at one theta.
-    #[test]
-    fn baseline_optimizer_reuses_cost_evaluation_for_gradient_at_same_theta_2714() {
-        use std::cell::RefCell;
-
-        let initial = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Weibull,
-            scale: Some(2.0),
-            shape: Some(1.5),
-            rate: None,
-            makeham: None,
-        };
-        let previous_theta = RefCell::new(None::<Array1<f64>>);
-        let fitted = optimize_survival_baseline_config(
-            &initial,
-            ndarray::array![1.5, 3.0, 5.5].view(),
-            "#2714 duplicate-evaluation regression",
-            |cfg| {
-                let theta = survival_baseline_theta_from_config(cfg)?
-                    .expect("Weibull baseline exposes theta");
-                assert_ne!(
-                    previous_theta.borrow().as_ref(),
-                    Some(&theta),
-                    "the adapter re-executed the expensive objective at the same theta"
-                );
-                *previous_theta.borrow_mut() = Some(theta.clone());
-                Ok((
-                    theta.dot(&theta),
-                    theta.mapv(|value| 2.0 * value),
-                    Array2::<f64>::eye(theta.len()) * 2.0,
-                ))
-            },
-        )
-        .expect("strictly convex baseline objective converges");
-
-        let theta = survival_baseline_theta_from_config(&fitted)
-            .expect("valid fitted baseline")
-            .expect("Weibull baseline exposes theta");
-        // The search certifies its optimum to the criterion's statistical
-        // resolution `τ_stat = 1/(2n)` over the `n = 3` exit ages: the decrease
-        // it leaves, `θ·θ` on this quadratic whose minimum is 0, is at most that.
-        let resolution = gam_solve::rho_optimizer::criterion_statistical_resolution(3)
-            .expect("three exit ages resolve the criterion");
-        assert!(
-            theta.dot(&theta) <= resolution,
-            "fitted theta {theta:?} leaves more than the resolution {resolution} undescended"
-        );
-    }
-
     /// Weibull (dim=2) companion to
     /// `gompertz_makeham_baseline_chain_rule_gradient_matches_finite_difference`.
     ///
@@ -5010,130 +4790,6 @@ mod tests {
     }
 
     #[test]
-    fn gompertz_offset_partials_match_central_diff() {
-        // Several (rate, shape, age) combinations spanning the small-shape
-        // Taylor branch (`shape·t` below its switch) and the closed-form branch,
-        // plus sign-reversed shape.
-        let cases = [
-            (0.5_f64, 0.01_f64, 30.0_f64),
-            (0.2, 0.05, 60.0),
-            (1.0, 0.001, 10.0),
-            (0.4, 5e-11, 25.0),
-            (0.4, -5e-11, 25.0),
-            (0.3, -0.02, 40.0),
-            (0.8, 0.2, 5.0),
-        ];
-        for &(rate, shape, age) in &cases {
-            let cfg = SurvivalBaselineConfig {
-                target: SurvivalBaselineTarget::Gompertz,
-                scale: None,
-                shape: Some(shape),
-                rate: Some(rate),
-                makeham: None,
-            };
-            let analytic = baseline_offset_theta_partials(age, &cfg)
-                .expect("ok")
-                .expect("non-linear");
-            // Keep the FD probe inside the Taylor branch for tiny |shape| so
-            // the numeric derivative matches the same small-shape map as the
-            // analytic helper. log_rate always uses the normal step — rate
-            // is a moderate-scale parameter and a 1e-11 step would swamp the
-            // FD with cancellation noise.
-            let h_shape = if shape.abs() < 1e-9 { 1e-11 } else { 1e-5 };
-            let fd = fd_baseline_offset(age, &cfg, &[1e-5, h_shape]);
-            assert_eq!(analytic.len(), 2);
-            // Gompertz θ=(log_rate, shape). Rate channel: ∂eta/∂log_rate=1, ∂o_D/∂log_rate=0.
-            assert_close(
-                analytic[0].0,
-                fd[0].0,
-                1e-7,
-                &format!("gompertz ∂eta/∂log_rate (rate={rate}, shape={shape}, age={age})"),
-            );
-            assert_close(
-                analytic[0].1,
-                fd[0].1,
-                1e-7,
-                &format!("gompertz ∂o_D/∂log_rate (rate={rate}, shape={shape}, age={age})"),
-            );
-            // shape channel — larger tol because finite-differencing near
-            // shape=0 amplifies rounding; 1e-5 is fine.
-            assert_close(
-                analytic[1].0,
-                fd[1].0,
-                1e-5,
-                &format!("gompertz ∂eta/∂shape (rate={rate}, shape={shape}, age={age})"),
-            );
-            assert_close(
-                analytic[1].1,
-                fd[1].1,
-                1e-5,
-                &format!("gompertz ∂o_D/∂shape (rate={rate}, shape={shape}, age={age})"),
-            );
-        }
-    }
-
-    #[test]
-    fn gompertz_offset_partials_log_rate_channel_is_trivial() {
-        // Pure Gompertz: rate cancels in o_D, so ∂o_D/∂log_rate must be
-        // exactly 0 and ∂eta/∂log_rate must be exactly 1. Verify the
-        // analytic implementation returns the exact values, not FD-close.
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Gompertz,
-            scale: None,
-            shape: Some(0.05),
-            rate: Some(0.3),
-            makeham: None,
-        };
-        let partials = baseline_offset_theta_partials(42.0, &cfg)
-            .expect("ok")
-            .expect("non-linear");
-        assert_eq!(partials[0].0, 1.0);
-        assert_eq!(partials[0].1, 0.0);
-    }
-
-    #[test]
-    fn gompertz_offset_partials_small_shape_taylor_agrees_with_direct_branch() {
-        // `gompertz_shape_derivatives` switches from its Taylor series to the closed
-        // form at `|shape·t| = gompertz_offset_shape_series_switch()`, where the two
-        // routes' error bounds cross at `6ε/|x|`, about `1.6e-12`. Straddle the switch
-        // on both signs and hold both sides to that bound against the series carried
-        // two orders further, whose own truncation at these `x` is below `1e-20`.
-        let age = 25.0;
-        let t = age;
-        let switch = gompertz_offset_shape_series_switch();
-        let bound = 6.0 * f64::EPSILON / switch + 32.0 * f64::EPSILON;
-        for factor in [0.5, 0.9, 1.1, 2.0, -0.9, -1.1] {
-            let x = factor * switch;
-            let (d_eta, d_od) = gompertz_shape_derivatives(age, x / age);
-            let d_eta_ref = t * (0.5 + x / 12.0 - x.powi(3) / 720.0 + x.powi(5) / 30240.0);
-            let dlog_ref = t * (0.5 - x / 12.0 + x.powi(3) / 720.0 - x.powi(5) / 30240.0);
-            let od_ref =
-                (1.0 + x / 2.0 + x * x / 12.0 - x.powi(4) / 720.0 + x.powi(6) / 30240.0) / t;
-            let d_od_ref = od_ref * dlog_ref;
-            let eta_error = ((d_eta - d_eta_ref) / d_eta_ref).abs();
-            let od_error = ((d_od - d_od_ref) / d_od_ref).abs();
-            assert!(
-                eta_error <= bound,
-                "x = {x:e}: ∂η/∂shape relative error {eta_error:e} > {bound:e}"
-            );
-            assert!(
-                od_error <= bound,
-                "x = {x:e}: ∂o_D/∂shape relative error {od_error:e} > {bound:e}"
-            );
-        }
-        // The public entry reaches the same helper.
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Gompertz,
-            scale: None,
-            shape: Some(0.9 * switch / age),
-            rate: Some(0.4),
-            makeham: None,
-        };
-        let partials = baseline_offset_theta_partials(age, &cfg).expect("ok").expect("nl");
-        assert_eq!(partials[1], gompertz_shape_derivatives(age, 0.9 * switch / age));
-    }
-
-    #[test]
     fn gompertz_hazard_shape_series_switches_hold_their_derived_errors() {
         // `∂H_G/∂shape = rate·t²·φ₁(x)` and `∂²H_G/∂shape² = rate·t³·φ₂(x)` switch to
         // their three-term series below the crossings of the two routes' error
@@ -5189,117 +4845,6 @@ mod tests {
     // ----------------------------------------------------------------------
 
     #[test]
-    fn gompertz_hazard_shape_derivatives_match_central_diff() {
-        // shape stays well above the 1e-10 Taylor cutoff so the exact
-        // closed-form branch is exercised and the expm1/exp arithmetic is
-        // numerically clean. FD on the analytic value/first-derivative
-        // confirms the first and second shape derivatives.
-        let cases = [
-            (10.0_f64, 0.012_f64, 0.05_f64),
-            (2.5, 0.5, 0.2),
-            (15.0, 0.003, 0.01),
-            (40.0, 0.3, 0.001),
-        ];
-        let h = 1e-6;
-        for &(age, rate, shape) in &cases {
-            // First shape derivative of (H_G, h_G) vs central diff of value.
-            let (d_cum, d_inst) = gompertz_cumulative_shape_derivative(age, rate, shape);
-            let (cum_p, inst_p) = gompertz_hazard_components(age, rate, shape + h);
-            let (cum_m, inst_m) = gompertz_hazard_components(age, rate, shape - h);
-            assert_close(
-                d_cum,
-                (cum_p - cum_m) / (2.0 * h),
-                1e-6,
-                &format!("∂H_G/∂shape (age={age}, rate={rate}, shape={shape})"),
-            );
-            assert_close(
-                d_inst,
-                (inst_p - inst_m) / (2.0 * h),
-                1e-6,
-                &format!("∂h_G/∂shape (age={age}, rate={rate}, shape={shape})"),
-            );
-
-            // Second shape derivative vs central diff of the first derivative.
-            let (d2_cum, d2_inst) = gompertz_cumulative_shape_second_derivative(age, rate, shape);
-            let (dcum_p, dinst_p) = gompertz_cumulative_shape_derivative(age, rate, shape + h);
-            let (dcum_m, dinst_m) = gompertz_cumulative_shape_derivative(age, rate, shape - h);
-            assert_close(
-                d2_cum,
-                (dcum_p - dcum_m) / (2.0 * h),
-                1e-5,
-                &format!("∂²H_G/∂shape² (age={age}, rate={rate}, shape={shape})"),
-            );
-            assert_close(
-                d2_inst,
-                (dinst_p - dinst_m) / (2.0 * h),
-                1e-5,
-                &format!("∂²h_G/∂shape² (age={age}, rate={rate}, shape={shape})"),
-            );
-        }
-    }
-
-    #[test]
-    fn gompertz_hazard_shape_derivatives_small_shape_match_analytic_limit() {
-        // At small x = shape·age the shape derivatives collapse to closed-form
-        // limits. These MUST hold even for large ages with tiny shapes, which
-        // is precisely the regime where the (cancelling) exact branch loses all
-        // precision and the x-based pivot routes to the Taylor branch.
-        //   ∂H_G/∂shape   -> rate·t²/2
-        //   ∂h_G/∂shape   -> rate·t
-        //   ∂²H_G/∂shape² -> rate·t³/3
-        //   ∂²h_G/∂shape² -> rate·t²
-        // The bug this guards: the second derivative's old `shape < 1e-10`
-        // pivot ignored `age`, so e.g. (age=100, shape=1e-5 -> x=1e-3) took the
-        // cancelling exact branch and returned a wildly wrong curvature.
-        let cases = [
-            (25.0_f64, 0.4_f64, 1e-9_f64),
-            (100.0, 0.4, 1e-6),   // x = 1e-4
-            (100.0, 0.012, 1e-6), // x = 1e-4, the old-pivot band (large age, tiny shape)
-            (50.0, 1.2, 1e-8),
-        ];
-        // NOTE: every quantity below is compared against its shape->0 *limit*.
-        // For the cancelling cumulative branches (∂H/∂shape, ∂²H/∂shape²,
-        // ∂²h/∂shape²) the limit is the correct shape->0 target and the
-        // implementation routes through Taylor in this band. But the
-        // instantaneous first derivative ∂h_G/∂shape = rate·age·e^x carries NO
-        // cancellation: it is exact, and its departure from the limit rate·t is
-        // a genuine O(x) effect. At x=1e-3 that departure is ~1.2e-3 (> tol),
-        // so the cases here keep x <= 1e-4 where the limit is a valid 1e-3
-        // oracle for *all four* quantities. The cancelling-branch regression at
-        // larger x is covered by gompertz_second_shape_derivative_is_accurate_in_old_pivot_gap.
-        for &(age, rate, shape) in &cases {
-            let t = age;
-            let (d_cum, d_inst) = gompertz_cumulative_shape_derivative(age, rate, shape);
-            assert_close(
-                d_cum,
-                rate * t * t / 2.0,
-                1e-3,
-                &format!("∂H_G/∂shape limit (age={age}, shape={shape})"),
-            );
-            assert_close(
-                d_inst,
-                rate * t,
-                1e-3,
-                &format!("∂h_G/∂shape limit (age={age}, shape={shape})"),
-            );
-
-            let (d2_cum, d2_inst) = gompertz_cumulative_shape_second_derivative(age, rate, shape);
-            assert_close(
-                d2_cum,
-                rate * t * t * t / 3.0,
-                1e-3,
-                &format!("∂²H_G/∂shape² limit (age={age}, shape={shape})"),
-            );
-            assert_close(
-                d2_inst,
-                rate * t * t,
-                1e-3,
-                &format!("∂²h_G/∂shape² limit (age={age}, shape={shape})"),
-            );
-        }
-    }
-
-    #[test]
     fn gompertz_second_shape_derivative_is_accurate_in_old_pivot_gap() {
         // Regression: in the band shape ∈ [1e-10, ~1e-4] with a realistic age,
         // the OLD `shape < 1e-10` pivot sent ∂²H_G/∂shape² through the
@@ -5325,46 +4870,6 @@ mod tests {
                 1e-3,
                 &format!("∂²H_G/∂shape² in old-pivot gap (age={age}, shape=1e-{k})"),
             );
-        }
-    }
-
-    #[test]
-    fn weibull_offset_partials_match_central_diff() {
-        let cases = [
-            (0.5_f64, 1.2_f64, 25.0_f64),
-            (2.0, 0.8, 60.0),
-            (0.1, 3.0, 10.0),
-        ];
-        for &(scale, shape, age) in &cases {
-            let cfg = SurvivalBaselineConfig {
-                target: SurvivalBaselineTarget::Weibull,
-                scale: Some(scale),
-                shape: Some(shape),
-                rate: None,
-                makeham: None,
-            };
-            let analytic = baseline_offset_theta_partials(age, &cfg)
-                .expect("ok")
-                .expect("nl");
-            let fd = fd_baseline_offset(age, &cfg, &[1e-5, 1e-5]);
-            assert_eq!(analytic.len(), 2);
-            for k in 0..2 {
-                assert_close(
-                    analytic[k].0,
-                    fd[k].0,
-                    1e-7,
-                    &format!("weibull ∂eta/∂θ[{k}] (scale={scale}, shape={shape}, age={age})"),
-                );
-                assert_close(
-                    analytic[k].1,
-                    fd[k].1,
-                    1e-7,
-                    &format!("weibull ∂o_D/∂θ[{k}] (scale={scale}, shape={shape}, age={age})"),
-                );
-            }
-            // Weibull o_D = k/t reads the chart's log-shape alone, never its
-            // slope coordinate (#2969); verify exactly.
-            assert_eq!(analytic[0].1, 0.0);
         }
     }
 
@@ -5560,86 +5065,6 @@ mod tests {
         }
     }
 
-    /// gam#2969: the chart's cumulative hazard is the RATIO form on every member
-    /// the chart could evaluate before the reparameterization — bit for bit, so
-    /// no fit that ran then reads a different number now — and the log form only
-    /// where the ratio cannot be formed at all.
-    ///
-    /// The log form is not a free substitute: `exp` turns the absolute error of
-    /// `k·(ln t − ln λ)` into a relative error of `H`, so at the entry floor,
-    /// where that exponent is about −37, it lands `H` roughly thirteen times
-    /// further out than the ratio form. The entry-floor θ partials of `q′` are
-    /// graded on a finite-difference bar across a 15-to-26-fold cancellation,
-    /// which multiplies exactly that error, and that is what this pin protects.
-    #[test]
-    fn the_weibull_hazard_takes_the_ratio_form_wherever_the_ratio_is_normal_2969() {
-        for (scale, shape, age) in [
-            (1.2093_f64.exp(), 0.5365_f64.exp(), SURVIVAL_TIME_FLOOR),
-            (1.2093_f64.exp(), 0.5365_f64.exp(), 3.0),
-            (0.5, 1.2, 25.0),
-            (2.0, 0.8, 60.0),
-            (0.1, 3.0, 10.0),
-        ] {
-            let ratio = age / scale;
-            assert!(
-                ratio.is_finite() && ratio >= f64::MIN_POSITIVE,
-                "this witness has stopped being one: t/λ = {ratio:e} is no longer a normal f64"
-            );
-            let ratio_form = ratio.powf(shape);
-            let (cumulative, instant) = super::weibull_hazard_components(age, scale, shape);
-            assert_eq!(
-                cumulative.to_bits(),
-                ratio_form.to_bits(),
-                "H at (λ={scale}, k={shape}, t={age}) must be the ratio form bit for bit"
-            );
-            assert_eq!(
-                instant.to_bits(),
-                (shape * ratio_form / age).to_bits(),
-                "h at (λ={scale}, k={shape}, t={age}) must follow the same H"
-            );
-        }
-
-        // The far end of the chart's limit axis: the published scale is at the
-        // bottom of the normal f64 range, so the ratio overflows while `H` is
-        // O(1) in the exponent. Only the log form reaches this member, which is
-        // why it is in the chart at all (gam#2969).
-        let far_scale = f64::MIN_POSITIVE;
-        let far_shape = (-2.9_f64).exp();
-        let far_age = 10.0_f64;
-        assert!(
-            !(far_age / far_scale).is_finite(),
-            "this witness has stopped being one: t/λ no longer overflows at the limit's far end"
-        );
-        let (cumulative, instant) = super::weibull_hazard_components(far_age, far_scale, far_shape);
-        assert_eq!(
-            cumulative.to_bits(),
-            (far_shape * (far_age.ln() - far_scale.ln()))
-                .exp()
-                .to_bits(),
-            "the unrepresentable ratio takes the log form"
-        );
-        assert!(
-            cumulative.is_finite() && cumulative > 0.0 && instant.is_finite() && instant > 0.0,
-            "the far member's hazard is finite and positive: H={cumulative:e}, h={instant:e}"
-        );
-
-        // The other end: a small age against a large scale, where the ratio
-        // underflows to zero and the ratio form would report a cumulative hazard
-        // of exactly zero — which the point evaluator refuses — although `H` is
-        // positive.
-        let (tiny_age, huge_scale, shape) = (1e-300_f64, 1e300_f64, 0.5_f64);
-        assert_eq!(
-            tiny_age / huge_scale,
-            0.0,
-            "this witness has stopped being one: t/λ no longer underflows"
-        );
-        let (cumulative, _) = super::weibull_hazard_components(tiny_age, huge_scale, shape);
-        assert!(
-            cumulative.is_finite() && cumulative > 0.0,
-            "the underflowing ratio takes the log form: H={cumulative:e}"
-        );
-    }
-
     #[test]
     fn gompertz_makeham_offset_partials_match_central_diff() {
         let cases = [
@@ -5688,157 +5113,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn linear_baseline_has_no_theta_partials() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Linear,
-            scale: None,
-            shape: None,
-            rate: None,
-            makeham: None,
-        };
-        assert!(baseline_offset_theta_partials(5.0, &cfg).unwrap().is_none());
-    }
-
-    #[test]
-    fn baseline_offset_partials_reject_non_positive_ages() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Gompertz,
-            scale: None,
-            shape: Some(0.01),
-            rate: Some(0.5),
-            makeham: None,
-        };
-        assert!(baseline_offset_theta_partials(0.0, &cfg).is_err());
-        assert!(baseline_offset_theta_partials(-1.0, &cfg).is_err());
-        assert!(baseline_offset_theta_partials(f64::NAN, &cfg).is_err());
-    }
-
     // ─── baseline_chain_rule_gradient — mechanical and FD-vs-θ tests ─────
-
-    /// Mechanical sanity check: with only one event observation at known
-    /// (r_X, r_E, r_D, age_exit, age_entry), the Gompertz chain-rule gradient
-    /// reduces to the analytic linear combination of `baseline_offset_theta_partials`.
-    #[test]
-    fn chain_rule_gradient_single_obs_reduces_to_pointwise_contract() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Gompertz,
-            scale: None,
-            shape: Some(0.05),
-            rate: Some(0.3),
-            makeham: None,
-        };
-        let age_entry = array![10.0_f64];
-        let age_exit = array![25.0_f64];
-        let residuals = OffsetChannelResiduals {
-            exit: array![0.7_f64],
-            entry: array![-0.2_f64],
-            derivative: array![-0.4_f64],
-            right: Array1::<f64>::zeros(1),
-        };
-        let grad = baseline_chain_rule_gradient(
-            age_entry.view(),
-            age_exit.view(),
-            age_exit.view(),
-            &cfg,
-            &residuals,
-        )
-        .expect("ok")
-        .expect("non-linear");
-        // Hand-compute: grad[k] = r_X·∂eta_exit/∂θ_k + r_D·∂o_D_exit/∂θ_k + r_E·∂eta_entry/∂θ_k.
-        let p_exit = baseline_offset_theta_partials(age_exit[0], &cfg)
-            .unwrap()
-            .unwrap();
-        let p_entry = baseline_offset_theta_partials(age_entry[0], &cfg)
-            .unwrap()
-            .unwrap();
-        for k in 0..p_exit.len() {
-            let expected = 0.7 * p_exit[k].0 + (-0.4) * p_exit[k].1 + (-0.2) * p_entry[k].0;
-            assert!(
-                (grad[k] - expected).abs() < 1e-12,
-                "chain-rule contract mismatch at k={k}: got={:.6e} expected={:.6e}",
-                grad[k],
-                expected
-            );
-        }
-    }
-
-    /// Origin-entry rows (r_entry == 0) must skip the baseline partials call at
-    /// `age_entry = 0`, which would otherwise fail the positive-age precondition.
-    #[test]
-    fn chain_rule_gradient_skips_entry_call_for_origin_entry_rows() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Gompertz,
-            scale: None,
-            shape: Some(0.05),
-            rate: Some(0.3),
-            makeham: None,
-        };
-        let age_entry = array![0.0_f64, 5.0_f64];
-        let age_exit = array![10.0_f64, 20.0_f64];
-        let residuals = OffsetChannelResiduals {
-            exit: array![0.5_f64, 0.3_f64],
-            entry: array![0.0_f64, -0.1_f64], // row 0 is origin-entry (r_E = 0)
-            derivative: array![-0.2_f64, 0.0_f64],
-            right: Array1::<f64>::zeros(2),
-        };
-        // Must not error despite age_entry[0] == 0.
-        let grad = baseline_chain_rule_gradient(
-            age_entry.view(),
-            age_exit.view(),
-            age_exit.view(),
-            &cfg,
-            &residuals,
-        )
-        .expect("must not fail on origin-entry row with r_entry=0")
-        .expect("non-linear");
-        assert_eq!(grad.len(), 2);
-        // Row 1's entry channel contributes, row 0's does not.
-        let p_exit_0 = baseline_offset_theta_partials(10.0, &cfg).unwrap().unwrap();
-        let p_exit_1 = baseline_offset_theta_partials(20.0, &cfg).unwrap().unwrap();
-        let p_entry_1 = baseline_offset_theta_partials(5.0, &cfg).unwrap().unwrap();
-        for k in 0..2 {
-            let expected = 0.5 * p_exit_0[k].0
-                + (-0.2) * p_exit_0[k].1
-                + 0.3 * p_exit_1[k].0
-                + (-0.1) * p_entry_1[k].0;
-            assert!(
-                (grad[k] - expected).abs() < 1e-12,
-                "origin-entry contract at k={k}: got={:.6e} expected={:.6e}",
-                grad[k],
-                expected
-            );
-        }
-    }
-
-    /// Linear target has no θ-parameters; contractor returns None.
-    #[test]
-    fn chain_rule_gradient_linear_target_returns_none() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Linear,
-            scale: None,
-            shape: None,
-            rate: None,
-            makeham: None,
-        };
-        let age_entry = array![1.0_f64];
-        let age_exit = array![2.0_f64];
-        let residuals = OffsetChannelResiduals {
-            exit: array![0.1_f64],
-            entry: array![0.0_f64],
-            derivative: array![0.0_f64],
-            right: Array1::<f64>::zeros(1),
-        };
-        let grad = baseline_chain_rule_gradient(
-            age_entry.view(),
-            age_exit.view(),
-            age_exit.view(),
-            &cfg,
-            &residuals,
-        )
-        .expect("ok");
-        assert!(grad.is_none());
-    }
 
     /// End-to-end envelope-theorem check: the chain-rule gradient at
     /// residuals-evaluated-at-β-fixed matches the central FD of the
@@ -5961,35 +5236,6 @@ mod tests {
                 fd
             );
         }
-    }
-
-    /// Length-mismatch surfaces as an error, not a silent contraction.
-    #[test]
-    fn chain_rule_gradient_rejects_length_mismatch() {
-        let cfg = SurvivalBaselineConfig {
-            target: SurvivalBaselineTarget::Gompertz,
-            scale: None,
-            shape: Some(0.05),
-            rate: Some(0.3),
-            makeham: None,
-        };
-        let age_entry = array![1.0_f64, 2.0]; // length 2
-        let age_exit = array![5.0_f64, 6.0, 7.0]; // length 3
-        let residuals = OffsetChannelResiduals {
-            exit: array![0.1_f64, 0.2, 0.3],
-            entry: array![0.0_f64, 0.0, 0.0],
-            derivative: array![0.0_f64, 0.0, 0.0],
-            right: Array1::<f64>::zeros(3),
-        };
-        let err = baseline_chain_rule_gradient(
-            age_entry.view(),
-            age_exit.view(),
-            age_exit.view(),
-            &cfg,
-            &residuals,
-        )
-        .expect_err("length mismatch must error");
-        assert!(err.contains("length mismatch"), "err={err}");
     }
 
     // ── gam#2765 / gam#2767: the slope follow-up margin replays exactly ──

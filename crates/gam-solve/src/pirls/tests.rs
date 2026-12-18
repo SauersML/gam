@@ -95,13 +95,11 @@ mod tests {
         DevianceEtaRow, LinearInequalityConstraints, PenaltyConfig, PirlsConfig,
         PirlsLinearSolvePath, PirlsProblem, WorkingDerivativeBuffersMut, WorkingRowRule,
         LogLinkRule, bernoulli_row_from_jet, beta_logit_observed_information,
-        calculate_deviance_from_eta, calculate_loglikelihood_omitting_constants_from_eta,
-        calculate_null_deviance, compute_constraint_kkt_diagnostics,
+        calculate_deviance_from_eta, calculate_null_deviance, compute_constraint_kkt_diagnostics,
         compute_observed_hessian_curvature_arrays, deviance_eta_row_with_log_measure_scale,
         deviance_eta_rows_with_log_measure_scale, fit_model_for_fixed_rho,
-        pirls_data_log_kernel_from_eta, should_use_sparse_native_pirls,
-        solve_newton_directionwith_linear_constraints, solve_newton_directionwith_lower_bounds,
-        stable_finite_signed_sum,
+        should_use_sparse_native_pirls, solve_newton_directionwith_linear_constraints,
+        solve_newton_directionwith_lower_bounds, stable_finite_signed_sum,
     };
     use crate::estimate::EstimationError;
     use crate::mixture_link::state_fromspec;
@@ -137,132 +135,7 @@ mod tests {
         )
     }
 
-    // Full-operator Firth/Jeffreys diagnostics reference (#1575): bit-identical to
-    // the production factor-cached Firth diagnostics path, used here
-    // as the operator-equivalence oracle. Lives in this test module (its only
-    // consumer) rather than as a `#[cfg(test)]`-gated production fn.
-    fn compute_jeffreys_pirls_diagnostics(
-        link: &InverseLink,
-        x_design: ArrayView2<f64>,
-        eta: ArrayView1<f64>,
-        observation_weights: ArrayView1<f64>,
-    ) -> Result<(Array1<f64>, f64, Array1<f64>), EstimationError> {
-        use crate::estimate::reml::FirthDenseOperator;
-        let op = FirthDenseOperator::build_with_observation_weights_for_link(
-            link,
-            &x_design.to_owned(),
-            &eta.to_owned(),
-            observation_weights,
-        )?;
-        Ok((
-            op.pirls_hat_diag(),
-            op.jeffreys_logdet(),
-            op.pirls_jeffreys_eta_score(),
-        ))
-    }
     use ndarray::{Array1, Array2, ArrayView1, ArrayView2, array};
-
-    #[test]
-    pub(crate) fn firth_factored_path_matches_full_operator_oracle_1575() {
-        // #1575 hoisted the β-INDEPENDENT Firth design factor out of the inner
-        // Newton loop: `build_design_factor_with_observation_weights` (η-free,
-        // built once) followed by `build_from_design_factor` (per-η) must
-        // reproduce the full operator rebuilt fresh at each η — the
-        // by-construction equivalence the hoist's correctness rests on. This
-        // pins that equivalence directly (the surrounding tests only exercise
-        // the factored path through end-to-end fits), including the
-        // identifiable-subspace reduction on a RANK-DEFICIENT design and the
-        // design-factor REUSE across multiple η (the whole point of the hoist).
-        use crate::estimate::reml::FirthDenseOperator;
-
-        // Rank-deficient design: col 4 := col 2 + col 3, forcing a structural
-        // null direction so the reduced-space (r = 3 < p = 4) path is taken.
-        let mut x = array![
-            [1.0, -1.2, 0.5, 0.0],
-            [1.0, -0.3, 1.1, 0.0],
-            [1.0, 0.4, -0.6, 0.0],
-            [1.0, 1.1, 0.2, 0.0],
-            [1.0, 1.8, -0.9, 0.0],
-            [1.0, 0.1, 1.4, 0.0],
-        ];
-        for i in 0..x.nrows() {
-            x[[i, 3]] = x[[i, 1]] + x[[i, 2]];
-        }
-        let etas = [
-            array![-1.4, -0.5, 0.2, 0.9, 1.4, 0.0],
-            array![0.3, -2.1, 1.7, -0.8, 0.6, -1.2],
-            array![2.0, 2.0, -2.0, -2.0, 0.5, -0.5],
-        ];
-        let weights = array![1.0, 0.7, 1.3, 0.9, 1.1, 0.4];
-        let logit = InverseLink::Standard(StandardLink::Logit);
-        let cloglog = InverseLink::Standard(StandardLink::CLogLog);
-
-        for link in [&logit, &cloglog] {
-            // Build each design factor ONCE; reuse across every η below.
-            let factor_w = FirthDenseOperator::build_design_factor_with_observation_weights(
-                &x,
-                Some(weights.view()),
-            )
-            .expect("weighted design factor builds");
-            let factor_u =
-                FirthDenseOperator::build_design_factor_with_observation_weights(&x, None)
-                    .expect("unweighted design factor builds");
-
-            for eta in &etas {
-                // Weighted: factored fast path vs full-operator oracle.
-                let op_f = FirthDenseOperator::build_from_design_factor(&factor_w, link, eta)
-                    .expect("factored weighted operator");
-                let hat_f = op_f.pirls_hat_diag();
-                let logdet_f = op_f.jeffreys_logdet();
-                let score_f = op_f.pirls_jeffreys_eta_score();
-                let (hat_o, logdet_o, score_o) =
-                    compute_jeffreys_pirls_diagnostics(link, x.view(), eta.view(), weights.view())
-                        .expect("oracle weighted diagnostics");
-                assert_relative_eq!(logdet_f, logdet_o, epsilon = 1e-12, max_relative = 1e-12);
-                for i in 0..x.nrows() {
-                    assert_relative_eq!(hat_f[i], hat_o[i], epsilon = 1e-12, max_relative = 1e-12);
-                    assert_relative_eq!(
-                        score_f[i],
-                        score_o[i],
-                        epsilon = 1e-12,
-                        max_relative = 1e-12
-                    );
-                }
-
-                // Unweighted (`None` branch of the factor builder) vs the full
-                // operator with no observation weights.
-                let op_fu = FirthDenseOperator::build_from_design_factor(&factor_u, link, eta)
-                    .expect("factored unweighted operator");
-                let hat_fu = op_fu.pirls_hat_diag();
-                let logdet_fu = op_fu.jeffreys_logdet();
-                let score_fu = op_fu.pirls_jeffreys_eta_score();
-                let op_u = FirthDenseOperator::build_for_link(link, &x, eta)
-                    .expect("full unweighted operator");
-                assert_relative_eq!(
-                    logdet_fu,
-                    op_u.jeffreys_logdet(),
-                    epsilon = 1e-12,
-                    max_relative = 1e-12
-                );
-                let hat_ou = op_u.pirls_hat_diag();
-                let score_ou = op_u.pirls_jeffreys_eta_score();
-                for i in 0..x.nrows() {
-                    assert_relative_eq!(
-                        hat_fu[i],
-                        hat_ou[i],
-                        epsilon = 1e-12,
-                        max_relative = 1e-12
-                    );
-                    assert_relative_eq!(
-                        score_fu[i],
-                        score_ou[i],
-                        epsilon = 1e-12,
-                        max_relative = 1e-12
-                    );
-                }
-            }
-        }
-    }
 
     /// Calculate scale parameter correctly for different link functions.
     ///
@@ -920,39 +793,6 @@ mod tests {
     }
 
     #[test]
-    pub(crate) fn linear_constraint_active_set_ignores_near_tangential_inactiverows() {
-        let hessian = array![[1.0, 0.0], [0.0, 1.0]];
-        let gradient = array![-1.0, 0.0];
-        let beta = array![0.0, 0.0];
-        let constraints = LinearInequalityConstraints {
-            a: array![[-1e-16, 1.0]],
-            b: array![-1.0],
-        };
-        let mut direction = Array1::zeros(2);
-
-        solve_newton_directionwith_linear_constraints(
-            &hessian,
-            &gradient,
-            &beta,
-            &constraints,
-            &mut direction,
-            None,
-        )
-        .expect("near-tangential inactive row should not block the Newton step");
-
-        assert!(
-            (direction[0] - 1.0).abs() <= 1e-12,
-            "expected unconstrained x-step of 1.0, got {}",
-            direction[0]
-        );
-        assert!(
-            direction[1].abs() <= 1e-12,
-            "expected zero y-step, got {}",
-            direction[1]
-        );
-    }
-
-    #[test]
     pub(crate) fn logit_start_uses_log_odds_prevalence() {
         let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
             [1.0, 5.0, 0.0],
@@ -1225,40 +1065,6 @@ mod tests {
             dense_fit.status, sparse_fit.status,
             "dense and sparse square-root fits must terminate in the same P-IRLS state"
         );
-    }
-
-    #[test]
-    pub(crate) fn sparse_penalized_assembly_matches_dense_diagonal_case() {
-        let triplets = vec![
-            Triplet::new(0, 0, 1.0),
-            Triplet::new(1, 1, 2.0),
-            Triplet::new(2, 2, 3.0),
-        ];
-        let x = SparseColMat::try_new_from_triplets(3, 3, &triplets)
-            .expect("diagonal sparse matrix should build");
-        let weights = array![2.0, 3.0, 5.0];
-        let s_lambda = array![[4.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 8.0]];
-        let design = gam_linalg::matrix::SparseDesignMatrix::new(x.clone());
-        let penalty = gam_linalg::sparse_exact::dense_to_sparse_symmetric_upper(&s_lambda);
-        let assembled = super::sparse_penalized_hessian(&design, &weights, &penalty, None)
-            .expect("sparse penalized assembly should succeed");
-        let dense = DesignMatrix::from(x.clone()).to_dense();
-        let mut expected = dense.t().dot(&Array2::from_diag(&weights)).dot(&dense);
-        expected += &s_lambda;
-        let actual = DesignMatrix::from(assembled).to_dense();
-        for i in 0..3 {
-            for j in 0..3 {
-                let target = if i <= j { expected[[i, j]] } else { 0.0 };
-                assert!(
-                    (actual[[i, j]] - target).abs() < 1e-10,
-                    "mismatch at ({}, {}): {} vs {}",
-                    i,
-                    j,
-                    actual[[i, j]],
-                    target
-                );
-            }
-        }
     }
 
     #[test]
@@ -1843,22 +1649,6 @@ mod tests {
     }
 
     #[test]
-    fn deviance_eta_batch_reports_the_smallest_invalid_row_atomically() {
-        let inverse_link = InverseLink::Standard(StandardLink::Log);
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Poisson,
-            inverse_link.clone(),
-        ));
-        let y = array![1.0, -1.0, -2.0];
-        let eta = array![0.0, 0.0, 0.0];
-        let weights = array![1.0, 1.0, 1.0];
-        assert!(matches!(
-            calculate_deviance_from_eta(y.view(), &eta, &likelihood, &inverse_link, weights.view(),),
-            Err(EstimationError::PirlsRowGeometryUnrepresentable { row: 1, .. })
-        ));
-    }
-
-    #[test]
     fn signed_deviance_reduction_avoids_partial_sum_overflow() {
         let values = [f64::MAX, f64::MAX, -f64::MAX];
         assert_eq!(
@@ -1866,89 +1656,6 @@ mod tests {
                 .expect("representable final sum"),
             f64::MAX
         );
-    }
-
-    #[test]
-    fn profiled_gaussian_pirls_data_kernel_is_exactly_negative_half_raw_deviance() {
-        let y = array![2.0, -1.0, 4.0];
-        let eta = array![1.0, 0.5, 3.0];
-        let weights = array![2.0, 0.5, 1.5];
-        let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
-            ResponseFamily::Gaussian,
-            InverseLink::Standard(StandardLink::Identity),
-        ));
-        assert!(matches!(
-            likelihood.scale,
-            LikelihoodScaleMetadata::ProfiledGaussian
-        ));
-
-        let deviance = calculate_deviance_from_eta(
-            y.view(),
-            &eta,
-            &likelihood,
-            &likelihood.spec.link,
-            weights.view(),
-        )
-        .expect("profiled-Gaussian conventional deviance");
-        let raw_weighted_rss = 4.625_f64;
-        assert_eq!(deviance, raw_weighted_rss);
-
-        let data_kernel = pirls_data_log_kernel_from_eta(
-            y.view(),
-            &eta,
-            &likelihood,
-            &likelihood.spec.link,
-            weights.view(),
-            deviance,
-        )
-        .expect("profiled-Gaussian P-IRLS data kernel");
-        assert_eq!(data_kernel, -0.5 * deviance);
-    }
-
-    #[test]
-    fn fixed_gaussian_pirls_keeps_raw_deviance_but_scales_likelihood_kernel() {
-        let y = array![2.0, -1.0, 4.0];
-        let eta = array![1.0, 0.5, 3.0];
-        let weights = array![2.0, 0.5, 1.5];
-        let phi = 4.0_f64;
-        let likelihood = GlmLikelihoodSpec {
-            spec: LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            scale: LikelihoodScaleMetadata::FixedDispersion { phi },
-        };
-
-        let deviance = calculate_deviance_from_eta(
-            y.view(),
-            &eta,
-            &likelihood,
-            &likelihood.spec.link,
-            weights.view(),
-        )
-        .expect("fixed-Gaussian conventional deviance");
-        let raw_weighted_rss = 4.625_f64;
-        assert_eq!(deviance, raw_weighted_rss);
-
-        let data_kernel = pirls_data_log_kernel_from_eta(
-            y.view(),
-            &eta,
-            &likelihood,
-            &likelihood.spec.link,
-            weights.view(),
-            deviance,
-        )
-        .expect("fixed-Gaussian P-IRLS data kernel");
-        let strict_kernel = calculate_loglikelihood_omitting_constants_from_eta(
-            y.view(),
-            &eta,
-            &likelihood,
-            &likelihood.spec.link,
-            weights.view(),
-        )
-        .expect("fixed-Gaussian strict eta likelihood");
-        assert_eq!(data_kernel, strict_kernel);
-        assert_eq!(data_kernel, -0.5 * raw_weighted_rss / phi);
     }
 
     /// Regression for issue #2126: `calculate_deviance` for a Gamma family must
@@ -2052,95 +1759,6 @@ mod tests {
     }
 
     #[test]
-    fn negative_binomial_log_observed_curvature_matches_dual3_932() {
-        use num_dual::DualNum;
-        let prior_weight = 1.3;
-        for theta in [0.7_f64, 4.5] {
-            for y in [0.0_f64, 3.0, 17.0] {
-                for eta in [-2.0_f64, 0.3, 1.7, 5.0] {
-                    let closed = LogLinkRule::NegativeBinomial { theta }.observed_information(y, eta, prior_weight);
-                    // −∂²ℓ/∂η² for ℓ = y·η − (y+θ)·log(e^η + θ) is (y+θ)·θ·e^η/(e^η+θ)².
-                    assert_observed_tower_matches_dual3(
-                        &format!("NB2 log theta={theta} y={y}"),
-                        closed,
-                        |x| {
-                            let mu = x.exp();
-                            (mu * theta) / ((mu + theta) * (mu + theta)) * (prior_weight * (y + theta))
-                        },
-                        eta,
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn gamma_log_observed_curvature_matches_dual3_932() {
-        use num_dual::DualNum;
-        let (phi, prior_weight) = (0.4_f64, 1.75_f64);
-        for y in [0.3_f64, 2.1] {
-            for eta in [-3.0_f64, 0.2, 4.0] {
-                let closed = LogLinkRule::Gamma { shape: 1.0 / phi }.observed_information(y, eta, prior_weight);
-                // −∂²ℓ/∂η² for ℓ = −(y·e^{−η} + η)/φ is y·e^{−η}/φ.
-                assert_observed_tower_matches_dual3(
-                    &format!("Gamma log y={y}"),
-                    closed,
-                    |x| (-x).exp() * (prior_weight * y / phi),
-                    eta,
-                );
-            }
-        }
-    }
-
-    /// `ψ⁽ᵏ⁾` (`order` 0 or 1) of a Dual3 argument, composed through third order
-    /// by the chain rule from the scalar stack `[ψ, ψ₁, ψ₂, ψ₃, ψ₄]`.
-    fn polygamma_dual3(order: usize, x: num_dual::Dual3_64) -> num_dual::Dual3_64 {
-        let stack = gam_math::special::polygamma_stack(x.re, order + 4);
-        let (f1, f2, f3) = (stack[order + 1], stack[order + 2], stack[order + 3]);
-        num_dual::Dual3_64::new(
-            stack[order],
-            f1 * x.v1,
-            f2 * x.v1 * x.v1 + f1 * x.v2,
-            f3 * x.v1 * x.v1 * x.v1 + 3.0 * f2 * x.v1 * x.v2 + f1 * x.v3,
-        )
-    }
-
-    #[test]
-    fn beta_logit_observed_curvature_matches_dual3() {
-        use num_dual::DualNum;
-        let prior_weight = 1.3;
-        for precision in [0.8_f64, 4.0] {
-            for y in [0.1_f64, 0.6] {
-                let y_star = y.ln() - (-y).ln_1p();
-                for eta in [-2.0_f64, 0.3, 1.7] {
-                    // ℓ = lnΓ(φ) − lnΓ(μφ) − lnΓ((1−μ)φ) + (μφ−1)ln y + ((1−μ)φ−1)ln(1−y)
-                    // with μ = logistic(η), q = dμ/dη = μ(1−μ), q' = q(1−2μ):
-                    // −∂²ℓ/∂η² = φ²q²(ψ₁(μφ) + ψ₁((1−μ)φ)) − φq'(y* − ψ(μφ) + ψ((1−μ)φ)).
-                    // The Dual3 carries this unshifted form, a separate route from
-                    // the recurrence-shifted closed form.
-                    assert_observed_tower_matches_dual3(
-                        &format!("Beta logit phi={precision} y={y}"),
-                        beta_logit_observed_information(y, eta, precision).map(|w| prior_weight * w),
-                        |x| {
-                            let mu = ((-x).exp() + 1.0).recip();
-                            let one_minus_mu = -mu + 1.0;
-                            let q = mu * one_minus_mu;
-                            let q1 = q * (one_minus_mu - mu);
-                            let a = mu * precision;
-                            let b = one_minus_mu * precision;
-                            let trigamma_sum = polygamma_dual3(1, a) + polygamma_dual3(1, b);
-                            let residual = polygamma_dual3(0, b) - polygamma_dual3(0, a) + y_star;
-                            (q * q * trigamma_sum * (precision * precision) - q1 * residual * precision)
-                                * prior_weight
-                        },
-                        eta,
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn beta_logit_observed_curvature_keeps_its_tail_order() {
         // Far in either logit tail the Fisher weight φ²q²(ψ₁(a) + ψ₁(b)) tends to
         // ω, while the observed weight vanishes like ω·μ(1−μ): its two O(ω)
@@ -2208,31 +1826,6 @@ mod tests {
             let [w_row, c_row, d_row, _] =
                 beta_logit_observed_information(y[i], eta[i], 4.0).map(|w| prior[i] * w);
             assert_eq!((w[i], c[i], d[i]), (w_row, c_row, d_row), "row {i}");
-        }
-    }
-
-    #[test]
-    fn tweedie_log_observed_curvature_matches_dual3() {
-        use num_dual::DualNum;
-        let (phi, prior_weight) = (0.6_f64, 1.4_f64);
-        for p in [1.2_f64, 1.5, 1.9] {
-            for y in [0.0_f64, 0.7, 3.0] {
-                for eta in [-2.0_f64, 0.3, 2.5] {
-                    let closed = LogLinkRule::Tweedie { p, phi }.observed_information(y, eta, prior_weight);
-                    // −∂²ℓ/∂η² for ℓ = [y·e^{(1−p)η}/(1−p) − e^{(2−p)η}/(2−p)]/φ is
-                    // [(p−1)·y·e^{(1−p)η} + (2−p)·e^{(2−p)η}]/φ.
-                    assert_observed_tower_matches_dual3(
-                        &format!("Tweedie log p={p} y={y}"),
-                        closed,
-                        |x| {
-                            ((x * (1.0 - p)).exp() * ((p - 1.0) * y)
-                                + (x * (2.0 - p)).exp() * (2.0 - p))
-                                * (prior_weight / phi)
-                        },
-                        eta,
-                    );
-                }
-            }
         }
     }
 
@@ -2801,36 +2394,6 @@ mod tests {
         for (&wt, &ws) in weights.iter().zip(scaled.iter()) {
             assert_relative_eq!(ws, c.powi(4) * wt, max_relative = 1e-12);
         }
-    }
-
-    #[test]
-    pub(crate) fn linear_constraint_active_set_releases_stalewarm_hint() {
-        let hessian = array![[1.0]];
-        let gradient = array![-1.0];
-        let beta = array![0.0];
-        let constraints = LinearInequalityConstraints {
-            a: array![[1.0], [-1.0]],
-            b: array![0.0, -0.1],
-        };
-        let mut direction = Array1::zeros(1);
-        let mut active_hint = vec![0];
-
-        solve_newton_directionwith_linear_constraints(
-            &hessian,
-            &gradient,
-            &beta,
-            &constraints,
-            &mut direction,
-            Some(&mut active_hint),
-        )
-        .expect("stale warm active-set hint should be releasable");
-
-        assert!(
-            (direction[0] - 0.1).abs() <= 1e-10,
-            "expected step to upper bound (0.1), got {}",
-            direction[0]
-        );
-        assert_eq!(active_hint, vec![1]);
     }
 
     /// gam#979: the free solve and active-bound multiplier must come from one

@@ -20,6 +20,3 @@ pub(crate) use cone::*;
 pub(crate) use face::*;
 pub(crate) use gradient::*;
 pub(crate) use kkt::*;
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  Extended Fellner–Schall (EFS) update for all hyperparameters
