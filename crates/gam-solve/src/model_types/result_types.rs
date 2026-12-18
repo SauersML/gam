@@ -1891,8 +1891,8 @@ pub(crate) fn validate_fitted_link_estimation(
             finite("mixture_link_param_covariance", covariance.iter().flatten())
         }
         FittedLinkState::BetaLogistic { state, covariance } => {
-            finite("beta_logistic_epsilon", [&state.epsilon])?;
-            finite("beta_logistic_log_delta", [&state.log_delta])?;
+            finite("beta_logistic_epsilon", [&state.epsilon()])?;
+            finite("beta_logistic_log_delta", [&state.log_delta()])?;
             finite("beta_logistic_param_covariance", covariance.iter().flatten())
         }
     }

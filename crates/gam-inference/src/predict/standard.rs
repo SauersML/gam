@@ -79,11 +79,7 @@ impl StandardPredictor {
 fn link_parameter_gradient(link: &InverseLink, eta: f64) -> Result<Array1<f64>, EstimationError> {
     Ok(match link {
         InverseLink::BetaLogistic(state) => {
-            let jets = beta_logistic_inverse_link_jetwith_param_partials(
-                eta,
-                state.log_delta,
-                state.epsilon,
-            );
+            let jets = beta_logistic_inverse_link_jetwith_param_partials(eta, state);
             array![jets.djet_depsilon.mu, jets.djet_dlog_delta.mu]
         }
         InverseLink::Mixture(state) => {
@@ -181,7 +177,7 @@ mod tests {
     #[test]
     fn the_fitted_parameters_of_an_adaptive_link_reach_the_mean() {
         let (raw, covariance) = ([0.3, -0.2], array![[0.02, 0.005], [0.005, 0.03]]);
-        let state = |[epsilon, log_delta]: [f64; 2]| BetaLogisticState { epsilon, log_delta };
+        let state = |[epsilon, log_delta]: [f64; 2]| BetaLogisticState::at(epsilon, log_delta);
         let family = |raw: [f64; 2]| {
             LikelihoodSpec::new(ResponseFamily::Binomial, InverseLink::BetaLogistic(state(raw)))
         };

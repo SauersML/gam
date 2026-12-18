@@ -1046,7 +1046,7 @@ fn survival_location_scale_wiggle_rejects_unsupported_inverse_link() {
         panic!("expected survival location-scale request");
     };
     request.spec.inverse_link =
-        InverseLink::BetaLogistic(BetaLogisticState { epsilon: 0.1, log_delta: 0.0 });
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.1, 0.0));
 
     // Through the fit boundary: the refusal keeps its category (#2937).
     let err = match fit_model(FitRequest::SurvivalLocationScale(request)) {

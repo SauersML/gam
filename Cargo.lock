@@ -1207,6 +1207,7 @@ version = "0.3.157"
 dependencies = [
  "faer",
  "gam-linalg",
+ "gam-math",
  "gam-runtime",
  "gam-workspace-hack",
  "ndarray",

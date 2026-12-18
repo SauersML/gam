@@ -2287,7 +2287,7 @@ impl FittedModel {
         let saved = saved.ok_or_else(|| {
             FittedModelError::missing("a beta-logistic model is missing its link state; refit")
         })?;
-        BetaLogisticState::new(saved.epsilon, saved.log_delta)
+        BetaLogisticState::new(saved.epsilon(), saved.log_delta())
             .map(Some)
             .map_err(FittedModelError::corrupt)
     }
@@ -4331,7 +4331,7 @@ mod tests {
     /// through the same standardized link it was fitted with.
     #[test]
     fn a_beta_logistic_model_round_trips_its_standardized_link_2902() {
-        let state = BetaLogisticState { epsilon: 0.1, log_delta: -0.2 };
+        let state = BetaLogisticState::at(0.1, -0.2);
         let fit = saved_fit(vec![FittedBlock {
             beta: array![0.25],
             role: BlockRole::Mean,
@@ -4365,8 +4365,7 @@ mod tests {
             .saved_beta_logistic_state()
             .expect("restored link state")
             .expect("the restored model carries a beta-logistic state");
-        assert_eq!(restored_state.epsilon.to_bits(), original_state.epsilon.to_bits());
-        assert_eq!(restored_state.log_delta.to_bits(), original_state.log_delta.to_bits());
+        assert_eq!(restored_state, original_state);
         let coefficients = |m: &FittedModel| -> Vec<u64> {
             m.payload()
                 .fit_result
@@ -4379,16 +4378,10 @@ mod tests {
         };
         assert_eq!(coefficients(&restored), coefficients(&model));
         for eta in [-40.0_f64, -3.0, 0.0, 2.5, 40.0] {
-            let original = gam_solve::mixture_link::beta_logistic_inverse_link_jet(
-                eta,
-                original_state.log_delta,
-                original_state.epsilon,
-            );
-            let restored = gam_solve::mixture_link::beta_logistic_inverse_link_jet(
-                eta,
-                restored_state.log_delta,
-                restored_state.epsilon,
-            );
+            let original =
+                gam_solve::mixture_link::beta_logistic_inverse_link_jet(eta, &original_state);
+            let restored =
+                gam_solve::mixture_link::beta_logistic_inverse_link_jet(eta, &restored_state);
             assert_eq!(original.mu.to_bits(), restored.mu.to_bits(), "eta={eta}");
             assert_eq!(original.d1.to_bits(), restored.d1.to_bits(), "eta={eta}");
         }

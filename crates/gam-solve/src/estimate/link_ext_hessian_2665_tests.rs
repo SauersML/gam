@@ -55,7 +55,7 @@ fn config_at(epsilon: f64, log_delta: f64) -> RemlConfig {
     RemlConfig::external(
         gam_problem::GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
             ResponseFamily::Binomial,
-            InverseLink::BetaLogistic(BetaLogisticState { epsilon, log_delta }),
+            InverseLink::BetaLogistic(BetaLogisticState::at(epsilon, log_delta)),
         )),
         1e-10,
         false,

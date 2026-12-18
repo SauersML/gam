@@ -291,7 +291,7 @@ fn the_shape_of_a_link_reaches_the_criterion() {
         let data = uniform_columns(21, (120, 6), -0.15, coin);
         let (response, link) = (ResponseFamily::Binomial, StandardLink::Logit);
         let mut problem = Problem::new(data, vec![ridge(6, 1..6)], &[1], response, link);
-        let shape = BetaLogisticState { epsilon, log_delta };
+        let shape = BetaLogisticState::at(epsilon, log_delta);
         let link = InverseLink::BetaLogistic(shape);
         problem.options.family = LikelihoodSpec::new(ResponseFamily::Binomial, link);
         problem.options.fit.beta_logistic = Some(shape);

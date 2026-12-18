@@ -326,8 +326,9 @@ mod tests {
         y: f64,
         [epsilon, log_delta, eta]: [f64; 3],
     ) -> Result<(Option<BinomialLinkRow>, f64), EstimationError> {
-        let jets = beta_logistic_inverse_link_jetwith_param_partials(eta, log_delta, epsilon);
-        let [_, complement] = beta_logistic_probabilities(eta, log_delta, epsilon);
+        let state = gam_problem::BetaLogisticState::at(epsilon, log_delta);
+        let jets = beta_logistic_inverse_link_jetwith_param_partials(eta, &state);
+        let [_, complement] = beta_logistic_probabilities(eta, &state);
         let part = |share: f64, p: f64| if share > 0.0 { share * p.ln() } else { 0.0 };
         let row = BinomialLinkRow::at(
             0,
@@ -365,7 +366,7 @@ mod tests {
                         moved[axis] += step;
                         let [epsilon, log_delta, eta] = moved;
                         let link = gam_problem::InverseLink::BetaLogistic(
-                            gam_problem::BetaLogisticState { epsilon, log_delta },
+                            gam_problem::BetaLogisticState::at(epsilon, log_delta),
                         );
                         crate::mixture_link::fisher_weight_jet5_for_inverse_link(&link, eta)
                             .expect("a weight")

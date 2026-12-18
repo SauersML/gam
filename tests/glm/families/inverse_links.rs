@@ -205,7 +205,7 @@ fn averages_over_a_normal_predictor_are_those_of_the_integral() {
 
 #[test]
 fn links_with_a_parameter_are_distribution_functions() {
-    let shape = BetaLogisticState { epsilon: 0.7, log_delta: 2.0 };
+    let shape = BetaLogisticState::at(0.7, 2.0);
     let latent = LatentCLogLogState::new(1.0).expect("a link");
     for link in [InverseLink::BetaLogistic(shape), InverseLink::LatentCLogLog(latent)] {
         let mean = |eta: f64| inverse_link_mu_d1_for_inverse_link(&link, eta).expect("a mean").0;

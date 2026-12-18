@@ -121,6 +121,57 @@ impl From<QuadratureError> for String {
 /// widen.
 const QL_SWEEPS_PER_DIMENSION: usize = 30;
 
+/// First interval count of [`settled_trapezoid`].
+const TRAPEZOID_FIRST_INTERVALS: usize = 32;
+/// Interval count that ends the halving. Analytic integrands agree within a few
+/// hundred intervals; this bounds the work on one with a kink, whose error only
+/// falls with the square of the step.
+const TRAPEZOID_MAX_INTERVALS: usize = 1 << 13;
+/// Relative agreement of two successive trapezoid sums that ends the halving.
+/// Halving the step squares the error on an analytic integrand, so the finer of
+/// two sums this close is exact to rounding.
+const TRAPEZOID_AGREEMENT: f64 = 1e-8;
+
+/// `∫ f` over `[low, high]`, componentwise, for an analytic `f` that is negligible at
+/// both ends. The trapezoid step is halved, reusing every node, until each component
+/// agrees with its previous value relative to `∫|f|`.
+pub fn settled_trapezoid<const N: usize>(
+    low: f64,
+    high: f64,
+    f: impl Fn(f64) -> [f64; N],
+) -> [f64; N] {
+    let mut magnitude = [0.0; N];
+    let mut nodes = |first: f64, step: f64, count: usize| {
+        let mut nodes_sum = [0.0; N];
+        for j in 0..count {
+            let value = f(first + j as f64 * step);
+            for k in 0..N {
+                nodes_sum[k] += value[k];
+                magnitude[k] += value[k].abs();
+            }
+        }
+        (nodes_sum, magnitude)
+    };
+    let mut intervals = TRAPEZOID_FIRST_INTERVALS;
+    let mut step = (high - low) / intervals as f64;
+    let (mut sum, _) = nodes(low, step, intervals + 1);
+    loop {
+        let (midpoints, magnitude) = nodes(low + 0.5 * step, step, intervals);
+        // `midpoints − sum` is the change of the doubled sum. A NaN compares
+        // false, which ends the halving too.
+        let unsettled = (0..N)
+            .any(|k| (midpoints[k] - sum[k]).abs() > TRAPEZOID_AGREEMENT * magnitude[k]);
+        for k in 0..N {
+            sum[k] += midpoints[k];
+        }
+        intervals *= 2;
+        step *= 0.5;
+        if !unsettled || intervals >= TRAPEZOID_MAX_INTERVALS {
+            return sum.map(|total| total * step);
+        }
+    }
+}
+
 /// Eigenvalues and first eigenvector components of a symmetric tridiagonal
 /// `T = Q diag(lambda) Q'`: `lambda_i` and `Q[0, i]` in matching, not necessarily sorted, order.
 /// It is [`symmetric_tridiagonal_eigen_with_probe`] with the probe `e₁`.
