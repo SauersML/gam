@@ -880,67 +880,10 @@ fn build_duchon_basis_uncached(
     })
 }
 
-/// Rebuild the Duchon penalty list at a NEW `length_scale` purely from FROZEN
-/// basis geometry — no data rows touched (#1033, n-free per-ψ penalty re-key).
-///
-/// The κ-loop fast path skips the n-row `reset_surface`, so it needs `S(ψ_new)`
-/// reconstructed exactly and `n`-free at each trial length-scale. This mirrors
-/// the cold penalty assembly (`build_duchon_basis_uncached` lines ~345-396)
-/// EXACTLY, but every input is taken from the already-frozen
-/// `BasisMetadata::Duchon` (centers, identifiability transform, operator
-/// collocation points) plus the spec's `(power, nullspace_order,
-/// aniso_log_scales, operator_penalties)`. The only thing that moves is
-/// `length_scale`.
-///
-/// The polynomial-column count is `C(d + r, r)` — a pure function of `(d, r)` —
-/// so it is recomputed from the centers (`polynomial_block_from_order(centers,
-/// order).ncols()`), which equals the cold build's `polynomial_block_from_order(
-/// data, order).ncols()` because `.ncols()` does not depend on the row count.
-///
-/// Returns the per-block penalty matrices (term-local frame, same order/count
-/// the cold build emits) and the active per-block nullspace dims — exactly the
-/// objects the cold build feeds into `filter_penalty_candidates`.
-pub fn duchon_penalties_at_length_scale(
-    centers: ArrayView2<'_, f64>,
-    identifiability_transform: Option<&Array2<f64>>,
-    operator_collocation_points: Option<ArrayView2<'_, f64>>,
-    operator_penalties: &DuchonOperatorPenaltySpec,
-    power: f64,
-    nullspace_order: DuchonNullspaceOrder,
-    aniso_log_scales: Option<&[f64]>,
-    radial_reparam: Option<&Array2<f64>>,
-    length_scale: Option<f64>,
-    workspace: &mut BasisWorkspace,
-) -> Result<(Vec<Array2<f64>>, Vec<usize>), BasisError> {
-    let filtered = duchon_penalty_set_at_length_scale(
-        centers,
-        identifiability_transform,
-        operator_collocation_points,
-        operator_penalties,
-        power,
-        nullspace_order,
-        aniso_log_scales,
-        radial_reparam,
-        length_scale,
-        workspace,
-    )?;
-    Ok((
-        filtered
-            .active
-            .iter()
-            .map(|penalty| penalty.matrix.clone())
-            .collect(),
-        filtered
-            .active
-            .iter()
-            .map(|penalty| penalty.nullity)
-            .collect(),
-    ))
-}
-
-/// The filtered Duchon penalty set [`duchon_penalties_at_length_scale`] reads its
-/// blocks from: the cold build's candidates and filter, from frozen geometry, in
-/// the chart `identifiability_transform` names.
+/// The penalties of the cold build at another `length_scale`, in the chart
+/// `identifiability_transform` names, from the frozen geometry alone. It reads no
+/// data rows: the κ-loop skips the n-row `reset_surface` and needs `S(ψ)` at each
+/// trial length scale (#1033).
 pub(crate) fn duchon_penalty_set_at_length_scale(
     centers: ArrayView2<'_, f64>,
     identifiability_transform: Option<&Array2<f64>>,
