@@ -102,6 +102,19 @@ impl DispersionFamilyKind {
         }
     }
 
+    /// The member of this response family, or `None` for one without a dispersion of its own to
+    /// model (#913).
+    pub fn of_response(response: &gam_problem::ResponseFamily) -> Option<Self> {
+        use gam_problem::ResponseFamily;
+        match response {
+            ResponseFamily::NegativeBinomial { .. } => Some(Self::NegativeBinomial),
+            ResponseFamily::Gamma => Some(Self::Gamma),
+            ResponseFamily::Beta { .. } => Some(Self::Beta),
+            ResponseFamily::Tweedie { p } => Some(Self::Tweedie { p: *p }),
+            _ => None,
+        }
+    }
+
     /// The mean link is logit for Beta (a probability mean) and log otherwise.
     pub(crate) const fn mean_is_logit(self) -> bool {
         matches!(self, DispersionFamilyKind::Beta)
