@@ -14,10 +14,10 @@
 //! the averaged means then add up to the response exactly. A separated fit has the Jeffreys prior beside
 //! its likelihood, whose averaged gradient and curvature enter both ([`JeffreysPrior`]).
 
-use super::inference::{AcceptedFit, CoefficientCovariance, ModeFactors};
+use super::inference::{AcceptedFit, CoefficientCovariance};
+use super::inference_factor::InverseHessian;
 use super::jeffreys_average::{JeffreysPrior, PriorLaw};
 use super::*;
-use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::model_types::{CovarianceRoots, PosteriorCenter};
 use crate::strength_average::{narrowed_root, root_of_the_sum};
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, fast_ab, fast_abt, fast_atb};
@@ -50,18 +50,14 @@ const NORMAL_WORKSPACES: usize = 9;
 /// the fit formed at the mode.
 pub(super) fn posterior_center(
     fit: &AcceptedFit<'_, '_>,
-    factors: &ModeFactors,
+    inverse: InverseHessian<'_>,
     covariance: &CoefficientCovariance,
     covariance_scale: f64,
 ) -> PosteriorCenter {
     let state = fit.state;
-    let factor = &factors.transformed;
-    let found = row_spreads(fit, factor, covariance.conditional.as_ref(), covariance_scale)
+    let found = row_spreads(fit, inverse, covariance.conditional.as_ref(), covariance_scale)
         .map_err(|error| error.to_string())
-        .and_then(|spreads| {
-            let root = covariance.roots.conditional.as_ref();
-            nearest_law(fit, factor, spreads, root, covariance_scale)
-        })
+        .and_then(|spreads| nearest_law(fit, inverse, spreads, covariance_scale))
         .and_then(|law| {
             let roots = roots_beside(fit, covariance, &law, covariance_scale)?;
             Ok((law.shift, roots))
@@ -160,7 +156,7 @@ fn evidence(response: &ResponseFamily, y: ArrayView1<'_, f64>, w: ArrayView1<'_,
 /// without weight.
 pub(super) fn row_spreads(
     fit: &AcceptedFit<'_, '_>,
-    factor: &InferenceHessianFactor,
+    inverse: InverseHessian<'_>,
     conditional: Option<&Array2<f64>>,
     covariance_scale: f64,
 ) -> Result<Array1<f64>, EstimationError> {
@@ -176,16 +172,9 @@ pub(super) fn row_spreads(
                 let end = (start + chunk).min(rows);
                 let block = x
                     .try_row_chunk(start..end)
-                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
-                    .dot(&fit.pirls.reparam_result.qs);
-                let solved = factor.certified_solve(
-                    &fit.pirls.stabilizedhessian_transformed,
-                    &block.t().to_owned(),
-                    "posterior spread of the training rows",
-                )?;
-                variance
-                    .slice_mut(s![start..end])
-                    .assign(&((block * solved.t()).sum_axis(Axis(1)) * covariance_scale));
+                    .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
+                let spread = inverse.variances(&block, "posterior spread of the training rows")?;
+                variance.slice_mut(s![start..end]).assign(&(spread * covariance_scale));
             }
             variance
         }
@@ -196,13 +185,11 @@ pub(super) fn row_spreads(
     Ok(variance)
 }
 
-/// The normal nearest to the posterior of `fit`, from the spreads of the rows `at_the_mode` and, where
-/// there is one, a `root` of the covariance there.
+/// The normal nearest to the posterior of `fit`, from the spreads of the rows `at_the_mode`.
 pub(super) fn nearest_law<'f>(
     fit: &AcceptedFit<'f, '_>,
-    factor: &InferenceHessianFactor,
+    inverse: InverseHessian<'_>,
     at_the_mode: Array1<f64>,
-    root: Option<&Array2<f64>>,
     covariance_scale: f64,
 ) -> Result<NearestLaw<'f>, String> {
     let (state, pirls) = (fit.state, fit.pirls);
@@ -269,13 +256,6 @@ pub(super) fn nearest_law<'f>(
             covariance,
         )
     };
-    let solved = |rhs: &Array2<f64>| {
-        let label = "the posterior's nearest normal";
-        let solved =
-            factor.certified_solve(&pirls.stabilizedhessian_transformed, rhs, label)?;
-        Ok::<_, EstimationError>(solved * covariance_scale)
-    };
-
     let size = qs.ncols();
     let too_wide = |spread: f64| steeply && spread > WIDEST_AT_START;
     let narrowed = at_the_mode.iter().any(|&spread| too_wide(spread));
@@ -294,7 +274,9 @@ pub(super) fn nearest_law<'f>(
                  data say little: {refused}"
             );
             let by_solve = |gradient: &Array1<f64>| {
-                Ok(solved(&gradient.clone().insert_axis(Axis(1)))?.column(0).to_owned())
+                let gradient = qs.dot(gradient).insert_axis(Axis(1));
+                let solved = inverse.times(&gradient, "the posterior's nearest normal")?;
+                Ok(qs.t().dot(&solved.column(0)) * covariance_scale)
             };
             let (shift, _) = centre(at_the_mode, Array1::zeros(size), None, &by_solve)?;
             return Ok(NearestLaw { qs, shift: qs.dot(&shift), roots: None });
@@ -326,14 +308,7 @@ pub(super) fn nearest_law<'f>(
         }
         Normal::new(root, shift, ratio / covariance_scale)
     };
-    let at_mode = match root {
-        Some(root) => fast_atb(qs, root),
-        None => root_at_mode(
-            &pirls.dense_stabilizedhessian_transformed("the posterior's nearest normal").map_err(said)?,
-            matches!(factor, InferenceHessianFactor::Identified(_)),
-            covariance_scale,
-        )?,
-    };
+    let at_mode = fast_atb(qs, &*inverse.root(fit).map_err(said)?) * covariance_scale.sqrt();
     let mut start = at_mode.clone();
     if narrowed {
         // As if each row that is too wide had been observed once, with the width it may start at.
@@ -372,19 +347,6 @@ pub(super) fn pseudo_inverse(root: &Array2<f64>) -> Result<Array2<f64>, String> 
     let floor = accumulation_growth(root.nrows()) * widest;
     let flat = widths.mapv(|width| if width > floor { width.recip() } else { 0.0 });
     Ok(fast_atb(&(right * &flat.insert_axis(Axis(1))), &left.t()))
-}
-
-/// `R` with `R·Rᵀ = scale·H⁻¹`, on the directions that `H` identifies.
-fn root_at_mode(hessian: &Array2<f64>, partly: bool, scale: f64) -> Result<Array2<f64>, String> {
-    let (curvatures, directions) =
-        hessian.eigh(faer::Side::Lower).map_err(|error| format!("{error:?}"))?;
-    let floor = if partly { positive_eigenvalue_threshold(&curvatures.to_vec()) } else { 0.0 };
-    let known: Vec<usize> = (0..curvatures.len()).filter(|&at| curvatures[at] > floor).collect();
-    if known.is_empty() {
-        return Err("the fit has no curvature at its mode".to_string());
-    }
-    let widths: Array1<f64> = known.iter().map(|&at| (scale / curvatures[at]).sqrt()).collect();
-    Ok(directions.select(Axis(1), &known) * &widths)
 }
 
 /// A normal law with its own centre, and how far its covariance is from settled.

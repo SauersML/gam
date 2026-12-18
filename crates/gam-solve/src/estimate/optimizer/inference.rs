@@ -3,7 +3,7 @@
 //! correction.
 
 use super::averaged_law::{AveragedLaw, averaged_law};
-use super::inference_factor::degrees_of_freedom_by_solves;
+use super::inference_factor::{InverseHessian, SparseFactor, degrees_of_freedom_by_solves};
 use super::mode_inverse::ModeInverse;
 use super::*;
 use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
@@ -19,12 +19,13 @@ use crate::model_types::{
     SmoothingCorrectionAbsence, SmoothingCorrectionMethod, SmoothingFactors,
 };
 use crate::rho_optimizer::OuterResult;
-use crate::strength_average::{AveragedCorrection, Walls, root_of_the_sum};
+use crate::strength_average::{AveragedCorrection, Walls, narrowed_root, root_of_the_sum};
 use gam_linalg::curvature_resolution::MeasuredHessianError;
 use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_runtime::resource::{MemoryGovernor, MemoryReservation};
+use std::borrow::Cow;
 
 fn failed(reason: String) -> EstimationError {
     EstimationError::RemlOptimizationFailed(reason)
@@ -39,8 +40,8 @@ const SMOOTHING_WORKSPACES: usize = 8;
 /// with its solutions and `B`, and for one strength its directions.
 const AVERAGE_WORKSPACES: usize = 13;
 
-/// `H + M·Mᵀ`, its factor and the product it is assembled from. The averaged
-/// standard errors are solved with them.
+/// The roots of `H⁻¹` and of `(H + M·Mᵀ)⁻¹`, and what takes one to the other. The averaged standard
+/// errors are read off them.
 const NARROWED_HESSIAN: usize = 3;
 
 /// Whether every square matrix of the dense covariance bundle fits, and the
@@ -147,44 +148,45 @@ fn coefficient_units(fit: &PirlsResult, hessian: &Array2<f64>) -> Array1<f64> {
     })
 }
 
-/// The factors of the accepted Hessian and the degrees of freedom read off them.
-pub(super) struct ModeFactors {
-    pub(super) transformed: InferenceHessianFactor,
-    /// `None` for a sparse fit whose square matrices don't fit.
-    inverse: Option<ModeInverse>,
+/// What the accepted Hessian is factored to, and the degrees of freedom read off it.
+pub(super) struct ModeFactors<'f> {
+    factored: Factored<'f>,
     /// Whether the covariances are formed.
     dense: bool,
     pub(super) edf: EdfBundle,
 }
 
-impl ModeFactors {
-    pub(super) fn at(
-        fit: &AcceptedFit<'_, '_>,
-        observations: usize,
-        dense: bool,
-    ) -> Result<Self, EstimationError> {
-        let h = &fit.pirls.stabilizedhessian_transformed;
-        let penalized = fit.pirls.reparam_result.e_transformed.nrows();
-        let transformed = InferenceHessianFactor::new(h, observations, penalized)?;
-        let bound = fit.nearest.is_some_and(|nearest| nearest.active.nrows() > 0);
-        let (inverse, edf) = match h {
-            SymmetricMatrix::Sparse(sparse) if !(dense || bound) => {
-                (None, degrees_of_freedom_by_solves(fit, &transformed, sparse)?)
-            }
-            _ => {
-                let inverse = ModeInverse::at(fit, &transformed)?;
-                let edf = inverse.degrees_of_freedom(fit)?;
-                (Some(inverse), edf)
-            }
-        };
-        Ok(Self { transformed, inverse, dense, edf })
-    }
+enum Factored<'f> {
+    Root(ModeInverse),
+    /// A sparse fit whose square matrices don't fit.
+    Sparse(SparseFactor<'f>),
 }
 
-pub(super) fn uncertified(error: gam_linalg::utils::CertifiedSymmetricSolveError) -> EstimationError {
-    failed(format!(
-        "posterior covariance requires an exact SPD Hessian factorization: {error}"
-    ))
+impl<'f> ModeFactors<'f> {
+    pub(super) fn at(fit: &AcceptedFit<'f, '_>, dense: bool) -> Result<Self, EstimationError> {
+        let bound = fit.nearest.is_some_and(|nearest| nearest.active.nrows() > 0);
+        let (factored, edf) = match &fit.pirls.stabilizedhessian_transformed {
+            SymmetricMatrix::Sparse(sparse) if !(dense || bound) => {
+                let factor = SparseFactor::of(fit)?;
+                let edf = degrees_of_freedom_by_solves(fit, &factor, sparse)?;
+                (Factored::Sparse(factor), edf)
+            }
+            _ => {
+                let inverse = ModeInverse::at(fit)?;
+                let edf = inverse.degrees_of_freedom(fit)?;
+                (Factored::Root(inverse), edf)
+            }
+        };
+        Ok(Self { factored, dense, edf })
+    }
+
+    /// `H⁻¹`, whether a constraint is active or not.
+    pub(super) fn inverse(&self) -> InverseHessian<'_> {
+        match &self.factored {
+            Factored::Root(inverse) => InverseHessian::Root(inverse.root()),
+            Factored::Sparse(factor) => InverseHessian::Factor(factor),
+        }
+    }
 }
 
 /// The penalties `H` carries, `S̃_k = Π S_k Π` (#2454, #2901). The raw rotated
@@ -261,44 +263,27 @@ impl FittedDispersion {
 pub(super) fn constrained_posterior(
     pirls: &PirlsResult,
     nearest: &NearestFeasible,
-    factor: &InferenceHessianFactor,
+    inverse: InverseHessian<'_>,
     dispersion: &FittedDispersion,
     constraints: &pirls::LinearInequalityConstraints,
 ) -> Result<ConstrainedPosteriorGeometry, EstimationError> {
     let qs = &pirls.reparam_result.qs;
     let mode = nearest.mode.clone();
-    let normals = constraint_normals(pirls, factor, dispersion, constraints)?;
+    // `Vb·Aᵀ`.
+    let normals = inverse
+        .times(&constraints.a.t().to_owned(), "constrained posterior normal geometry")?
+        * dispersion.covariance_scale;
     let center = if dispersion.is_zero {
         mode.clone()
     } else {
         // The score and `H` share the solver's scale, so `H⁻¹g` carries no `φ`.
-        let gradient = pirls.penalized_gradient_transformed.view().insert_axis(Axis(1));
-        let step = factor.certified_solve(
-            &pirls.stabilizedhessian_transformed,
-            &gradient.to_owned(),
-            "constrained posterior unconstrained centre",
-        )?;
-        qs.dot(&(pirls.beta_transformed.as_ref() - &step.column(0)))
+        let gradient = qs.dot(&pirls.penalized_gradient_transformed).insert_axis(Axis(1));
+        let step = inverse.times(&gradient, "constrained posterior unconstrained centre")?;
+        qs.dot(pirls.beta_transformed.as_ref()) - step.column(0)
     };
     let correction = constrained_posterior_correction(normals.view(), &center, constraints)
         .map_err(|reason| failed(format!("constrained posterior moments failed: {reason}")))?;
     Ok(ConstrainedPosteriorGeometry::with_moments(constraints.clone(), mode, center, correction))
-}
-
-/// `Vb·Aᵀ` in the original basis.
-fn constraint_normals(
-    pirls: &PirlsResult,
-    factor: &InferenceHessianFactor,
-    dispersion: &FittedDispersion,
-    constraints: &pirls::LinearInequalityConstraints,
-) -> Result<Array2<f64>, EstimationError> {
-    let qs = &pirls.reparam_result.qs;
-    let solved = factor.certified_solve(
-        &pirls.stabilizedhessian_transformed,
-        &qs.t().dot(&constraints.a.t()),
-        "constrained posterior normal geometry",
-    )?;
-    Ok(qs.dot(&solved) * dispersion.covariance_scale)
 }
 
 /// The coefficient covariances and the smoothing correction of one fit.
@@ -330,19 +315,19 @@ pub(super) struct CoefficientCovariance {
 impl CoefficientCovariance {
     pub(super) fn of(
         fit: &AcceptedFit<'_, '_>,
-        factors: &ModeFactors,
+        factors: &ModeFactors<'_>,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Self, EstimationError> {
         let mut covariance = Self::default();
-        if let Some(inverse) = factors.inverse.as_ref().filter(|_| factors.dense) {
+        if let (Factored::Root(inverse), true) = (&factors.factored, factors.dense) {
             let untruncated = covariance.form_conditional(fit, inverse, dispersion, posterior)?;
-            let correction = covariance.smoothing_correction(fit)?;
+            let correction = covariance.smoothing_correction(fit, inverse)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
             let averaged = covariance.average_over_strengths(
                 fit,
                 dispersion,
-                inverse.root(),
+                inverse,
                 posterior.zip(untruncated.as_ref()),
             )?;
             if posterior.is_none() {
@@ -359,7 +344,7 @@ impl CoefficientCovariance {
             covariance.form_corrected(posterior.zip(untruncated.as_ref()).zip(slope))?;
             return Ok(covariance);
         }
-        let diagonal = covariance.solve_standard_errors(fit, factors, dispersion, posterior)?;
+        covariance.solve_standard_errors(fit, factors.inverse(), dispersion, posterior)?;
         if fit.rho.is_empty() {
             return Ok(covariance);
         }
@@ -372,10 +357,18 @@ impl CoefficientCovariance {
             .and_then(|narrowed| Ok((narrowed, reserve(AVERAGE_WORKSPACES)?)));
         match workspaces {
             Ok((narrowed, average)) => {
-                let law = covariance.corrected_law(fit, factors, dispersion, posterior)?;
+                let of_a_sparse_fit;
+                let inverse = match &factors.factored {
+                    Factored::Root(inverse) => inverse,
+                    Factored::Sparse(_) => {
+                        of_a_sparse_fit = ModeInverse::at(fit)?;
+                        &of_a_sparse_fit
+                    }
+                };
+                let law = covariance.corrected_law(fit, inverse, dispersion, posterior)?;
                 drop(average);
                 if let Some(law) = law {
-                    covariance.solve_corrected_errors(fit, law, posterior, diagonal)?;
+                    covariance.solve_corrected_errors(fit, law, posterior)?;
                 }
                 drop(narrowed);
             }
@@ -429,19 +422,21 @@ impl CoefficientCovariance {
         }
         self.conditional = Some(conditional);
 
-        let mut gram = data_curvature(fit.state, fit.pirls, fit.lambdas, fit.hessian)?;
+        let mut gram = data_curvature(fit.state, fit.pirls)?;
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
-        let [influence, frequentist] = inverse.influence(&gram, fit.lambdas);
+        let [influence, frequentist] = inverse.influence(&gram);
         self.weighted_gram = Some(gram);
         self.influence = Some(influence);
         self.frequentist = Some(frequentist * scale);
         Ok(untruncated)
     }
 
-    /// The square root `B` (`p × r`) of `J·V_ρ·Jᵀ` (Wood, Pya and Säfken 2016).
+    /// The square root `B` (`p × r`) of `J·V_ρ·Jᵀ` (Wood, Pya and Säfken 2016). `inverse` is that of the
+    /// accepted fit.
     fn smoothing_correction(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
+        inverse: &ModeInverse,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
         if fit.rho.is_empty() {
             return Ok(None);
@@ -474,11 +469,18 @@ impl CoefficientCovariance {
         .filter_map(|(source, value)| Some(MeasuredHessianError::new(source, value?)))
         .collect();
         let no_gradient = Array1::<f64>::zeros(0);
+        let of_the_free;
+        let free = if std::ptr::eq(fit.pirls, fit.free) {
+            inverse
+        } else {
+            of_the_free = ModeInverse::of(fit.state, fit.free, fit.lambdas)?;
+            &of_the_free
+        };
         let correction = first_order_correction(
             fit.state,
             fit.rho,
-            fit.lambdas,
             fit.free,
+            free,
             outer.final_gradient().unwrap_or(&no_gradient),
             outer.final_hessian.as_ref(),
             &measured_error,
@@ -501,7 +503,7 @@ impl CoefficientCovariance {
 
     /// Exchanges each smoothing parameter's own part of the correction for the average over it
     /// ([`crate::strength_average`]). A fit without noise has no density to average with and keeps
-    /// the first-order correction. `inverse_root` is a `Z` with `Z·Zᵀ = H⁻¹`.
+    /// the first-order correction.
     ///
     /// `constrained` is the conditional posterior and the `s·H⁻¹` it truncates. Where its draws meet
     /// a constraint, the parameters of the constrained coefficients keep their part
@@ -512,7 +514,7 @@ impl CoefficientCovariance {
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
-        inverse_root: &Array2<f64>,
+        inverse: &ModeInverse,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
         let (Some(rho_covariance), Some(slopes), false) =
@@ -525,17 +527,17 @@ impl CoefficientCovariance {
         let (correction, method, root) = match (constrained, &self.conditional) {
             (None, Some(conditional)) if curved => {
                 let scale = dispersion.covariance_scale;
-                let law = averaged_law(fit, scale, inverse_root, rho_covariance, slopes)?;
+                let law = averaged_law(fit, scale, inverse.root(), rho_covariance, slopes)?;
                 let root = law.root_about_the_mode(fit);
                 let correction = fast_ata(&root.t()) - conditional;
                 (correction, self.averaged.insert(law).method, Some(root))
             }
             _ => {
-                let averaged = self.average_at_fit(fit, dispersion, inverse_root, constrained)?;
+                let averaged = self.average_at_fit(fit, dispersion, inverse, constrained)?;
                 let Some(averaged) = averaged else {
                     return Ok(None);
                 };
-                let root = constrained.is_none().then(|| averaged.covariance_root(inverse_root));
+                let root = constrained.is_none().then(|| averaged.covariance_root(inverse.root()));
                 (averaged.matrix, averaged.method, root)
             }
         };
@@ -550,15 +552,13 @@ impl CoefficientCovariance {
         &self,
         fit: &AcceptedFit<'_, '_>,
         dispersion: &FittedDispersion,
-        inverse_root: &Array2<f64>,
+        inverse: &ModeInverse,
         constrained: Option<(&ConstrainedPosteriorGeometry, &Array2<f64>)>,
     ) -> Result<Option<AveragedCorrection>, EstimationError> {
         let (Some(rho_covariance), Some(slopes)) = (&self.rho_covariance, &self.slopes) else {
             return Ok(None);
         };
-        let qs = &fit.pirls.reparam_result.qs;
-        let gradient = qs.dot(&fit.pirls.penalized_gradient_transformed);
-        let step = inverse_root.dot(&inverse_root.t().dot(&gradient));
+        let step = inverse.step(fit.pirls);
         let average = |walls: Option<&Walls>| {
             with_parabola(
                 fit.state,
@@ -569,7 +569,7 @@ impl CoefficientCovariance {
                 &step,
                 walls,
                 |quadratic| {
-                    quadratic.averaged_correction(inverse_root, rho_covariance, slopes, walls)
+                    quadratic.averaged_correction(inverse.root(), rho_covariance, slopes, walls)
                 },
             )
             .map_err(|error| error.to_string())
@@ -629,35 +629,21 @@ impl CoefficientCovariance {
     fn corrected_law<'f>(
         &mut self,
         fit: &AcceptedFit<'f, '_>,
-        factors: &'f ModeFactors,
+        inverse: &'f ModeInverse,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Option<CorrectedLaw<'f>>, EstimationError> {
-        let Some(first_order) = self.smoothing_correction(fit)? else {
+        let Some(first_order) = self.smoothing_correction(fit, inverse)? else {
             return Ok(None);
         };
         let scale = dispersion.covariance_scale;
-        let law = |smoothing| CorrectedLaw::of(fit, factors, scale, smoothing);
+        let law = |smoothing| CorrectedLaw::of(inverse.root(), scale, smoothing);
         let (Some(rho_covariance), Some(slopes), false) =
             (&self.rho_covariance, &self.slopes, dispersion.is_zero)
         else {
-            return law(SmoothingFactors::first_order(first_order)).map(Some);
+            return Ok(Some(law(SmoothingFactors::first_order(first_order))));
         };
-        let gradient = fit.pirls.penalized_gradient_transformed.view().insert_axis(Axis(1));
-        let step = factors.transformed.certified_solve(
-            &fit.pirls.stabilizedhessian_transformed,
-            &gradient.to_owned(),
-            "the step to the minimum of the penalized deviance",
-        )?;
-        let step = fit.pirls.reparam_result.qs.dot(&step.column(0));
-        let of_a_sparse_fit;
-        let inverse = match &factors.inverse {
-            Some(inverse) => inverse,
-            None => {
-                of_a_sparse_fit = ModeInverse::at(fit, &factors.transformed)?;
-                &of_a_sparse_fit
-            }
-        };
+        let step = inverse.step(fit.pirls);
         let average = |walls: Option<&Walls>| {
             let averaged = with_parabola(
                 fit.state,
@@ -673,41 +659,32 @@ impl CoefficientCovariance {
                 return Ok(None);
             };
             let method = averaged.method;
-            law(averaged.factors(fit.hessian, walls))
-                .map(|law| Some((method, law)))
-                .map_err(|error| error.to_string())
+            Ok(Some((method, law(averaged.factors(fit.hessian, walls)))))
         };
         let averaged = match posterior {
             Some(posterior) => posterior.averaged(average, |(_, law)| {
-                law.applied(&posterior.constraints.a.t().to_owned())
-                    .map_err(|error| error.to_string())
+                Ok(law.applied(&posterior.constraints.a.t().to_owned()))
             }),
             None => average(None),
         }
         .map_err(failed)?;
         let Some((method, averaged)) = averaged else {
-            return law(SmoothingFactors::first_order(first_order)).map(Some);
+            return Ok(Some(law(SmoothingFactors::first_order(first_order))));
         };
         self.correction_method = Some(method);
         Ok(Some(averaged))
     }
 
-    /// The conditional standard errors where no covariance is formed, from the diagonal
-    /// of `M·Qs·H_t⁻¹·Qsᵀ·Mᵀ`, one solve a published coefficient (#2960). Returns that diagonal.
+    /// The conditional standard errors where no covariance is formed, from the diagonal of the
+    /// published `H⁻¹` (#2960).
     fn solve_standard_errors(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
-        factors: &ModeFactors,
+        inverse: InverseHessian<'_>,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        let diagonal = published_inverse_diagonal(fit, |rhs, label| {
-            factors.transformed.certified_solve(
-                &fit.pirls.stabilizedhessian_transformed,
-                rhs,
-                label,
-            )
-        })?;
+    ) -> Result<(), EstimationError> {
+        let diagonal = published_inverse_diagonal(fit, inverse)?;
         let truncation = posterior
             .map(ConstrainedPosteriorGeometry::correction)
             .transpose()
@@ -721,25 +698,23 @@ impl CoefficientCovariance {
             truncation,
             dispersion.is_zero,
         )?);
-        Ok(diagonal)
+        Ok(())
     }
 
-    /// The standard errors of `law` beside the conditional ones (#3283). `diagonal` is that of
-    /// [`Self::solve_standard_errors`].
+    /// The standard errors of `law` beside the conditional ones (#3283).
     fn solve_corrected_errors(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
         law: CorrectedLaw<'_>,
         posterior: Option<&ConstrainedPosteriorGeometry>,
-        diagonal: Array1<f64>,
     ) -> Result<(), EstimationError> {
         let truncated = posterior
             .map(|posterior| -> Result<_, EstimationError> {
-                let normals = law.applied(&posterior.constraints.a.t().to_owned())?;
+                let normals = law.applied(&posterior.constraints.a.t().to_owned());
                 let slope = posterior.slope_at_mode(fit.hessian, law.scale).map_err(failed)?;
                 let moved = posterior.unconstrained_center().map_err(failed)? - &posterior.mode;
-                let shift =
-                    law.smoothing.along(&slope, &moved, law.scale, |rhs| law.narrowed(rhs))?;
+                let narrowed = |rhs: &Array2<f64>| Ok::<_, EstimationError>(law.narrowed(rhs));
+                let shift = law.smoothing.along(&slope, &moved, law.scale, narrowed)?;
                 Ok(posterior.under(normals.view(), &shift))
             })
             .transpose()?
@@ -757,10 +732,7 @@ impl CoefficientCovariance {
                 return Ok(());
             }
         };
-        let diagonal = match &law.grown {
-            Some(_) => published_inverse_diagonal(fit, |rhs, label| law.solve(rhs, label))?,
-            None => diagonal,
-        };
+        let diagonal = published_inverse_diagonal(fit, InverseHessian::Root(&law.root))?;
         let standard_errors = factorized_standard_errors(
             fit.conditioning,
             &diagonal,
@@ -778,64 +750,40 @@ impl CoefficientCovariance {
 /// The Gaussian of covariance `s·noise·(H + M·Mᵀ)⁻¹ + B·Bᵀ`, by its products. The coefficients are
 /// those of the conditioned original basis.
 struct CorrectedLaw<'f> {
-    pirls: &'f PirlsResult,
-    conditional: &'f InferenceHessianFactor,
+    /// `R` with `R·Rᵀ = (H + M·Mᵀ)⁻¹`.
+    root: Cow<'f, Array2<f64>>,
     scale: f64,
     smoothing: SmoothingFactors,
-    /// `H + M·Mᵀ` in the transformed basis, where any direction is narrowed.
-    grown: Option<(SymmetricMatrix, InferenceHessianFactor)>,
 }
 
 impl<'f> CorrectedLaw<'f> {
-    fn of(
-        fit: &AcceptedFit<'f, '_>,
-        factors: &'f ModeFactors,
-        scale: f64,
-        smoothing: SmoothingFactors,
-    ) -> Result<Self, EstimationError> {
-        let pirls = fit.pirls;
-        let grown = if smoothing.narrowing.is_empty() {
-            None
+    /// `root` is a `Z` with `Z·Zᵀ = H⁻¹`.
+    fn of(root: &'f Array2<f64>, scale: f64, smoothing: SmoothingFactors) -> Self {
+        let root = if smoothing.narrowing.is_empty() {
+            Cow::Borrowed(root)
         } else {
-            let turned = fast_atb(&pirls.reparam_result.qs, &smoothing.narrowing);
-            let mut grown = pirls.dense_stabilizedhessian_transformed("the averaged covariance")?;
-            grown += &fast_ata(&turned.t());
-            let grown = SymmetricMatrix::Dense(grown);
-            let penalized = pirls.reparam_result.e_transformed.nrows();
-            let factor = InferenceHessianFactor::new(&grown, fit.state.x().nrows(), penalized)?;
-            Some((grown, factor))
+            Cow::Owned(narrowed_root(root, &fast_atb(&smoothing.narrowing, root)))
         };
-        Ok(Self { pirls, conditional: &factors.transformed, scale, smoothing, grown })
-    }
-
-    /// `(H + M·Mᵀ)⁻¹·rhs` in the transformed basis.
-    fn solve(&self, rhs: &Array2<f64>, label: &str) -> Result<Array2<f64>, EstimationError> {
-        match &self.grown {
-            Some((hessian, factor)) => factor.certified_solve(hessian, rhs, label),
-            None => {
-                self.conditional.certified_solve(&self.pirls.stabilizedhessian_transformed, rhs, label)
-            }
-        }
+        Self { root, scale, smoothing }
     }
 
     /// The covariance without `B·Bᵀ`, times `rhs`.
-    fn narrowed(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
-        let qs = &self.pirls.reparam_result.qs;
-        let solved = self.solve(&qs.t().dot(rhs), "smoothing-corrected posterior geometry")?;
-        Ok(qs.dot(&solved) * (self.scale * self.smoothing.noise))
+    fn narrowed(&self, rhs: &Array2<f64>) -> Array2<f64> {
+        fast_ab(&*self.root, &fast_atb(&*self.root, rhs)) * (self.scale * self.smoothing.noise)
     }
 
     /// The covariance times `rhs`.
-    fn applied(&self, rhs: &Array2<f64>) -> Result<Array2<f64>, EstimationError> {
+    fn applied(&self, rhs: &Array2<f64>) -> Array2<f64> {
         let spread = &self.smoothing.spread;
-        Ok(self.narrowed(rhs)? + spread.dot(&spread.t().dot(rhs)))
+        self.narrowed(rhs) + spread.dot(&spread.t().dot(rhs))
     }
 }
 
-/// [`factorized_published_inverse_diagonal`] in chunks that fit into what is left of the memory.
+/// The diagonal of `M·H⁻¹·Mᵀ`, with `M` the map to the published coefficients, in chunks that fit into
+/// what is left of the memory.
 fn published_inverse_diagonal(
     fit: &AcceptedFit<'_, '_>,
-    solve: impl Fn(&Array2<f64>, &str) -> Result<Array2<f64>, EstimationError>,
+    inverse: InverseHessian<'_>,
 ) -> Result<Array1<f64>, EstimationError> {
     let qs = &fit.pirls.reparam_result.qs;
     // A chunk holds its right-hand side and its solution at once.
@@ -844,11 +792,23 @@ fn published_inverse_diagonal(
             .min(MemoryGovernor::global().remaining_bytes()),
         qs.ncols().saturating_mul(2),
     );
-    factorized_published_inverse_diagonal(fit.conditioning, qs, chunk, |rhs, rows| {
-        let label =
-            format!("factorized coefficient standard errors at rows {}..{}", rows.start, rows.end);
-        solve(rhs, &label)
-    })
+    match inverse {
+        // With `Z` for a basis, `H⁻¹` is the identity.
+        InverseHessian::Root(root) => {
+            factorized_published_inverse_diagonal(fit.conditioning, root, chunk, |rows, _| {
+                Ok(rows.clone())
+            })
+        }
+        InverseHessian::Factor(factor) => {
+            factorized_published_inverse_diagonal(fit.conditioning, qs, chunk, |rhs, rows| {
+                let (start, end) = (rows.start, rows.end);
+                factor.times(
+                    rhs,
+                    &format!("factorized coefficient standard errors at rows {start}..{end}"),
+                )
+            })
+        }
+    }
 }
 
 /// The resolution at which the outer certificate judged the curvature, where it admitted the point

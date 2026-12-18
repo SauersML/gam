@@ -1,124 +1,109 @@
-//! The certified factors of the accepted Hessian that every reported solve reads.
+//! Products with the inverse of the accepted Hessian `H`, in the basis of the conditioned design.
 
 use super::inference::{AcceptedFit, applied_penalties};
+use super::mode_inverse::ModeInverse;
 use super::*;
-use gam_linalg::matrix::FactorizedSystem;
-use gam_linalg::roundoff::SymmetricAssembly;
+use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
+use gam_linalg::matrix::{FactorizedSystem, SymmetricMatrix};
+use gam_linalg::roundoff::{SymmetricAssembly, cholesky_solve_backward_band};
+use gam_linalg::utils::certify_linear_system_residual;
+use std::borrow::Cow;
 
-/// The η band of a strict SPD solve of `hessian` (#4038): the unpivoted
-/// Cholesky band of [`gam_linalg::roundoff::cholesky_solve_backward_band`],
-/// plus, for a dense `hessian`, the asymmetry the factor never read (the dense
-/// factorization reads one triangle while the residual is formed with the
-/// stored matrix).
-fn strict_cholesky_solve_band(hessian: &gam_linalg::matrix::SymmetricMatrix) -> f64 {
-    let cholesky = gam_linalg::roundoff::cholesky_solve_backward_band(hessian.nrows());
-    match hessian {
-        gam_linalg::matrix::SymmetricMatrix::Dense(dense) => {
-            cholesky
-                + gam_linalg::utils::symmetric_part_defect_band(dense, hessian.max_abs_entry())
-        }
-        gam_linalg::matrix::SymmetricMatrix::Sparse(_) => cholesky,
-    }
+/// The factor of the sparse `H` of a fit whose square matrices don't fit. A sparse fit is solved in the
+/// basis of its design.
+pub(super) struct SparseFactor<'f> {
+    hessian: &'f SymmetricMatrix,
+    factor: Box<dyn FactorizedSystem>,
 }
 
-pub(super) fn certify_factorized_inference_solve(
-    hessian: &gam_linalg::matrix::SymmetricMatrix,
-    rhs: &Array2<f64>,
-    solution: &Array2<f64>,
-    label: &str,
-) -> Result<(), EstimationError> {
-    let residual = hessian.dot_matrix(solution) - rhs;
-    gam_linalg::utils::certify_linear_system_residual(
-        hessian.nrows(),
-        hessian.max_abs_entry(),
-        rhs,
-        solution,
-        &residual,
-        strict_cholesky_solve_band(hessian),
-        label,
-    )
-    .map_err(|error| {
-        EstimationError::RemlOptimizationFailed(format!(
-            "exact factorized inference solve did not certify: {error}"
-        ))
-    })
-}
-
-/// The accepted inference factor of the transformed penalized Hessian: its
-/// strict Cholesky, or, when that refuses, its inverse on the identified
-/// subspace PIRLS solved it on and the criterion scored (#2901 V22).
-pub(in crate::estimate) enum InferenceHessianFactor {
-    Strict(Box<dyn FactorizedSystem>),
-    Identified(crate::estimate::identified_hessian::IdentifiedHessianInverse),
-}
-
-impl InferenceHessianFactor {
-    /// Factor the exact Hessian PIRLS minted, with no diagonal added. When the strict
-    /// factor refuses, a dense `H` is taken on its identified subspace.
-    pub(in crate::estimate) fn new(
-        hessian: &gam_linalg::matrix::SymmetricMatrix,
-        observations: usize,
-        penalty_rank: usize,
-    ) -> Result<Self, EstimationError> {
-        let reason = match hessian.factorize(SymmetricAssembly::penalized_gram(
-            observations,
-            penalty_rank,
-        )) {
-            Ok(factor) => return Ok(Self::Strict(factor)),
-            Err(reason) => reason,
-        };
-        let gam_linalg::matrix::SymmetricMatrix::Dense(dense) = hessian else {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
+impl<'f> SparseFactor<'f> {
+    /// No diagonal is added to `H`.
+    pub(super) fn of(fit: &AcceptedFit<'f, '_>) -> Result<Self, EstimationError> {
+        let hessian = &fit.pirls.stabilizedhessian_transformed;
+        let penalized = fit.pirls.reparam_result.e_transformed.nrows();
+        let assembly = SymmetricAssembly::penalized_gram(fit.state.y.len(), penalized);
+        let factor = hessian.factorize(assembly).map_err(|reason| {
+            EstimationError::RemlOptimizationFailed(format!(
                 "exact inference Hessian factorization failed: {reason}"
-            )));
-        };
-        let inverse =
-            crate::estimate::identified_hessian::IdentifiedHessianInverse::from_dense(dense, penalty_rank)?;
-        log::debug!(
-            "[#2901 V22] the penalized Hessian is singular on {} of {} coefficient directions \
-             (strict factorization: {reason}); inference is taken on its identified subspace",
-            dense.nrows().saturating_sub(inverse.rank()),
-            dense.nrows(),
-        );
-        Ok(Self::Identified(inverse))
+            ))
+        })?;
+        Ok(Self { hessian, factor })
     }
 
-    /// Solve `H·X = B` and certify it: against `B` for the strict factor, and
-    /// against its identified part `U·Uᵀ·B` for the identified inverse, whose
-    /// solution is the min-norm one.
-    pub(in crate::estimate) fn certified_solve(
+    /// `H⁻¹·B`, certified against `B`.
+    pub(super) fn times(
         &self,
-        hessian: &gam_linalg::matrix::SymmetricMatrix,
         rhs: &Array2<f64>,
         label: &str,
     ) -> Result<Array2<f64>, EstimationError> {
+        let solution = self.factor.solvemulti(rhs).map_err(|reason| {
+            EstimationError::RemlOptimizationFailed(format!(
+                "{label}: exact factorized solve failed: {reason}"
+            ))
+        })?;
+        let size = self.hessian.nrows();
+        let residual = self.hessian.dot_matrix(&solution) - rhs;
+        certify_linear_system_residual(
+            size,
+            self.hessian.max_abs_entry(),
+            rhs,
+            &solution,
+            &residual,
+            cholesky_solve_backward_band(size),
+            label,
+        )
+        .map_err(|error| {
+            EstimationError::RemlOptimizationFailed(format!(
+                "exact factorized inference solve did not certify: {error}"
+            ))
+        })?;
+        Ok(solution)
+    }
+}
+
+/// `H⁻¹` by its products.
+#[derive(Clone, Copy)]
+pub(super) enum InverseHessian<'a> {
+    /// `Z` with `Z·Zᵀ = H⁻¹`.
+    Root(&'a Array2<f64>),
+    Factor(&'a SparseFactor<'a>),
+}
+
+impl<'a> InverseHessian<'a> {
+    /// `H⁻¹·B`.
+    pub(super) fn times(self, rhs: &Array2<f64>, label: &str) -> Result<Array2<f64>, EstimationError> {
         match self {
-            Self::Strict(factor) => {
-                let solution = factor.solvemulti(rhs).map_err(|reason| {
-                    EstimationError::RemlOptimizationFailed(format!(
-                        "{label}: exact factorized solve failed: {reason}"
-                    ))
-                })?;
-                certify_factorized_inference_solve(hessian, rhs, &solution, label)?;
-                Ok(solution)
-            }
-            // The identified inverse exists only for a dense Hessian.
-            Self::Identified(inverse) => match hessian {
-                gam_linalg::matrix::SymmetricMatrix::Dense(dense) => inverse
-                    .certified_solve(dense, rhs, label)
-                    .map_err(|error| {
-                        EstimationError::RemlOptimizationFailed(format!(
-                            "exact factorized inference solve did not certify: {error}"
-                        ))
-                    }),
-                gam_linalg::matrix::SymmetricMatrix::Sparse(_) => {
-                    Err(EstimationError::RemlOptimizationFailed(format!(
-                        "{label}: an identified-subspace inverse is certified only against the \
-                         dense Hessian it was taken on"
-                    )))
-                }
-            },
+            Self::Root(root) => Ok(fast_ab(root, &fast_atb(root, rhs))),
+            Self::Factor(factor) => factor.times(rhs, label),
         }
+    }
+
+    /// `bᵀH⁻¹b` of every row `b`.
+    pub(super) fn variances(
+        self,
+        rows: &Array2<f64>,
+        label: &str,
+    ) -> Result<Array1<f64>, EstimationError> {
+        Ok(match self {
+            Self::Root(root) => fast_ab(rows, root).mapv(|value| value * value).sum_axis(Axis(1)),
+            Self::Factor(factor) => {
+                let solved = factor.times(&rows.t().to_owned(), label)?;
+                (rows * &solved.t()).sum_axis(Axis(1))
+            }
+        })
+    }
+
+    /// `Z`, which is formed for the sparse `fit` that has only a factor.
+    pub(super) fn root(
+        self,
+        fit: &AcceptedFit<'_, '_>,
+    ) -> Result<Cow<'a, Array2<f64>>, EstimationError> {
+        Ok(match self {
+            Self::Root(root) => Cow::Borrowed(root),
+            Self::Factor(_) => {
+                Cow::Owned(ModeInverse::of(fit.state, fit.pirls, fit.lambdas)?.into_root())
+            }
+        })
     }
 }
 
@@ -126,15 +111,14 @@ impl InferenceHessianFactor {
 /// penalty. `tr_k ≤ rank_k` holds by the inertia of `H − λ_k S̃_k` where a weight is negative (#2901).
 pub(super) fn degrees_of_freedom_by_solves(
     fit: &AcceptedFit<'_, '_>,
-    factor: &InferenceHessianFactor,
+    factor: &SparseFactor<'_>,
     hessian: &faer::sparse::SparseColMat<usize, f64>,
 ) -> Result<EdfBundle, EstimationError> {
     let pirls = fit.pirls;
     let formed = &pirls.stabilizedhessian_transformed;
     let p = formed.nrows();
-    let structural = !fit.state.config.firth_bias_reduction
-        && pirls.finalweights.iter().all(|weight| weight.is_finite() && *weight >= 0.0);
-    let solve = |rhs: &Array2<f64>| factor.certified_solve(formed, rhs, "penalty-block EDF trace");
+    let structural = pirls.finalweights.iter().all(|weight| weight.is_finite() && *weight >= 0.0);
+    let solve = |rhs: &Array2<f64>| factor.times(rhs, "penalty-block EDF trace");
     let inverse_one_norm = inverse_one_norm_estimate(p, solve)?;
     let (mut traces, mut bands) = (Vec::new(), Vec::new());
     let (mut bounds, mut ranks) = (Vec::new(), Vec::new());
