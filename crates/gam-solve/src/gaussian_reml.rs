@@ -1167,7 +1167,6 @@ pub fn gaussian_reml_multi_closed_form(
 pub fn gaussian_reml_multi_closed_form_backward(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
     weights: Option<ArrayView1<'_, f64>>,
     fit: &GaussianRemlMultiResult,
     upstream_lambda: f64,
@@ -2998,7 +2997,6 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
         let backward = gaussian_reml_multi_closed_form_backward(
             profile.design.view(),
             y,
-            penalties[0].view(),
             Some(weights),
             &fit,
             upstream_lambda,
@@ -3141,7 +3139,6 @@ mod tests {
             gaussian_reml_multi_closed_form_backward(
                 self.x.view(),
                 self.y.view(),
-                self.penalty.view(),
                 Some(self.weights.view()),
                 &self.fit(),
                 lambda,
@@ -3974,7 +3971,6 @@ mod tests {
         let adjoint = gaussian_reml_multi_closed_form_backward(
             table.x.view(),
             table.y.view(),
-            table.penalty.view(),
             Some(table.weights.view()),
             &fit,
             1.0,

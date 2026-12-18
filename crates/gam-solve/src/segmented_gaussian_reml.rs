@@ -250,7 +250,6 @@ impl SegmentedGaussianReml {
         gaussian_reml_multi_closed_form_backward(
             self.design.slice(s![rows.clone(), ..]),
             self.response.slice(s![rows.clone(), ..]),
-            self.penalty.view(),
             self.weights
                 .as_ref()
                 .map(|weights| weights.slice(s![rows.clone()])),

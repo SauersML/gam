@@ -124,7 +124,6 @@ fn excluded_observations_match_row_deletion_and_have_no_support_tangent() {
     let backward = gaussian_reml_multi_closed_form_backward(
         x.view(),
         y.view(),
-        penalty.view(),
         Some(weights.view()),
         &fit,
         0.0,
@@ -152,7 +151,6 @@ fn multi_output_weight_score_vjp_matches_observed_likelihood() {
     let backward = gaussian_reml_multi_closed_form_backward(
         x.view(),
         y.view(),
-        penalty.view(),
         Some(weights.view()),
         &fit,
         0.0,

@@ -321,7 +321,6 @@ mod constant_curvature_kappa_jet_fd_tests {
                     gam_solve::gaussian_reml::gaussian_reml_multi_closed_form_backward(
                         design.view(),
                         response_2d.view(),
-                        penalty.view(),
                         None,
                         &fit,
                         0.0,

@@ -342,7 +342,6 @@ pub fn constrained_gaussian_reml_backward(
         return gaussian_reml_multi_closed_form_backward(
             x,
             y,
-            penalty,
             weights,
             &gaussian_reml_multi_closed_form(x, y, penalty, weights, start)?,
             grad_lambda,
