@@ -1588,8 +1588,7 @@ mod expectile_front_end_tests {
 
     /// A one-level expectile fit is a standard fit, so the library and the
     /// saved payload must reach it through the same adaptive-resolution loop
-    /// and land on the same basis and coefficients (#4062). The payload route
-    /// used to fit the fully provisioned radial basis instead.
+    /// and land on the same basis and coefficients (#4062).
     #[test]
     fn single_level_expectile_payload_matches_the_library_fit() {
         let data = scattered_surface_dataset(200);

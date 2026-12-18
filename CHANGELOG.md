@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **The errors of a yes/no marginal slope belong to the length scale it ended on.** When the score depends on the
+  covariates, the errors carry what its standardisation adds. That part was computed on the columns the search
+  for a length scale had started from. It now uses those of the finished fit. Fits without such a search are
+  unchanged.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.

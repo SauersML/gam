@@ -130,13 +130,6 @@ impl Problem {
         .expect("the criterion of the problem")
     }
 
-    #[track_caller]
-    pub(crate) fn gradient(&self, rho: &[f64]) -> Array1<f64> {
-        self.on_one_criterion(rho, |criterion| {
-            criterion.gradient(&Array1::from(rho.to_vec())).expect("outer gradient")
-        })
-    }
-
     /// The gradient against a central difference of the criterion. Every entry must
     /// agree within `tolerance`, relative to its size or to 1e-3 if it is smaller. A
     /// lost term or a wrong sign is an error of order one.

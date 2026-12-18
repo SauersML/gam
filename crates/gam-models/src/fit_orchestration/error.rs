@@ -159,10 +159,7 @@ impl std::fmt::Display for WorkflowError {
             ),
             WorkflowError::FormulaDsl(error) => std::fmt::Display::fmt(error, f),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
-            // Reconstruct the display text from the structured payload so
-            // CLI / `to_string()` consumers see the same prose the legacy
-            // `missing_column_message` produced. The text is a function of
-            // the typed fields — not parsed back out anywhere.
+            // The text is a function of the typed fields, never parsed back.
             WorkflowError::ColumnNotFound {
                 name,
                 role,
@@ -389,7 +386,7 @@ pub enum FitFailure {
         reason: String,
     },
     /// Context a layer put in front of a failure it did not produce. Renders
-    /// `"{context}: {source}"`, the text those layers used to `format!`.
+    /// `"{context}: {source}"`.
     Context {
         context: String,
         source: Box<FitFailure>,
@@ -971,9 +968,8 @@ mod fit_failure_tests {
     }
 
     /// A CTN prefit whose outer search declined a certified optimum and certified nothing
-    /// in its place used to reach its caller as `IntegrationFailed` text (#2953, at
-    /// 598f3da691). The transformation fit wraps the custom-family refusal under its
-    /// context, and the variant must survive that and the fit-model boundary by type.
+    /// in its place keeps its variant through the context the transformation fit wraps it
+    /// in and through the fit-model boundary (#2953).
     #[test]
     fn a_ctn_prefit_dominated_plateau_refusal_keeps_its_variant_by_type_2953() {
         let refusal = EstimationError::DominatedCertifiedPlateau {
@@ -1231,13 +1227,9 @@ mod fit_failure_tests {
     }
 }
 
-/// Catchall lift for legacy `Result<_, String>` chains that flow into a
-/// `WorkflowError`-returning function via `?`. Maps to `InvalidConfig` since
-/// the upstream call sites that still hand out bare strings are
-/// configuration / setup helpers (FitConfig parsing, payload assembly, etc.)
-/// that pre-date the typed-error migration. Specific leaves that carry
-/// structured payload (`DataError`, `FormulaDslError`, `EstimationError`,
-/// …) have their own dedicated `From` impls and bypass this fallback.
+/// A bare string that reaches a `WorkflowError` through `?` comes from configuration
+/// and setup helpers (request parsing, payload assembly). Leaves with a structured
+/// payload (`DataError`, `FormulaDslError`, `EstimationError`, …) have their own `From`.
 impl From<String> for WorkflowError {
     fn from(reason: String) -> Self {
         Self::InvalidConfig { reason }

@@ -5,14 +5,12 @@ Its prediction once dropped the interval for an observation (#1047) and had no r
 
 from __future__ import annotations
 
-import importlib
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-pytest: Any = importlib.import_module("pytest")
-pytest.importorskip("gamfit._rust")
+import pytest
 
 import gamfit
 

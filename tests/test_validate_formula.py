@@ -7,8 +7,6 @@ from typing import Any
 import numpy as np
 import pytest
 
-pytest.importorskip("gamfit._rust")
-
 import gamfit
 from gamfit.errors import GamfitError
 
