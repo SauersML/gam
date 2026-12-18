@@ -356,7 +356,7 @@ impl ChannelRowFamily<6> for BinomialLocationScaleWiggleFamily {
         directions: usize,
     ) -> Result<Box<dyn JeffreysInformation>, String> {
         let designs = likelihood_rows::predictor_designs(self, specs)?;
-        self.information_rows(block_states, directions)?.information::<6>(&designs)
+        self.information_rows(block_states, directions)?.information::<5>(&designs)
     }
 }
 

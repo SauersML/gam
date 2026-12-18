@@ -63,10 +63,6 @@ impl CustomFamily for ArmableQuarticFamily {
         true
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         let beta = block_states[0].beta[0];
         Ok(FamilyEvaluation {
@@ -292,10 +288,6 @@ impl CustomFamily for CoupledQuarticPairFamily {
     }
 
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
-        true
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
         true
     }
 

@@ -147,10 +147,6 @@ impl CustomFamily for CoupledQuartic {
         Ok(Some(array![[curvature, curvature], [curvature, curvature + self.ridge]]))
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn exact_newton_hessian_directional_derivative(
         &self,
         states: &[ParameterBlockState],
@@ -245,10 +241,6 @@ impl CustomFamily for PenalizedQuadratic {
 
     fn exact_newton_joint_hessian(&self, states: &[ParameterBlockState]) -> Matrix {
         Ok(Some(Array2::eye(states[0].beta.len())))
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
     }
 
     fn exact_newton_hessian_directional_derivative(

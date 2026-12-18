@@ -38,19 +38,14 @@ pub(crate) fn evaluate_custom_family_hyper_internal<
 ///
 /// A corrector whose mode the criterion will price solves to these options too, so the mode is
 /// not solved again (gam#2973).
-pub(crate) fn criterion_inner_solve_options<F: CustomFamily + ?Sized>(
-    family: &F,
+pub(crate) fn criterion_inner_solve_options(
     options: &BlockwiseFitOptions,
     psi_dim: usize,
 ) -> Option<BlockwiseFitOptions> {
-    const JOINT_LAML_INNER_TOL_FLOOR: f64 = 1e-11;
-    let tighten_inner_for_laml = psi_dim == 0
-        && family.has_explicit_joint_hessian()
-        && options.inner_tol > JOINT_LAML_INNER_TOL_FLOOR;
-    tighten_inner_for_laml.then(|| {
-        let mut tightened = options.clone();
-        tightened.inner_tol = JOINT_LAML_INNER_TOL_FLOOR;
-        tightened
+    const CRITERION_INNER_TOL: f64 = 1e-11;
+    (psi_dim == 0 && options.inner_tol > CRITERION_INNER_TOL).then(|| BlockwiseFitOptions {
+        inner_tol: CRITERION_INNER_TOL,
+        ..options.clone()
     })
 }
 
@@ -142,7 +137,7 @@ fn evaluate_custom_family_hyper_internal_shared<F: CustomFamily + Clone + Send +
 
     let per_block = split_log_lambdas(rho_current, penalty_counts)?;
 
-    let tightened_options = criterion_inner_solve_options(family, options, psi_dim);
+    let tightened_options = criterion_inner_solve_options(options, psi_dim);
     let inner_solve_options = tightened_options.as_ref().unwrap_or(options);
     let mut inner = match precomputed_inner {
         Some(inner) if inner.solved_inner_tol <= inner_solve_options.inner_tol => inner,
@@ -362,7 +357,7 @@ pub fn evaluate_custom_family_joint_hyper_best_mode_shared<
     let has_psi_derivatives = !hyper_layout.is_empty();
     let psi_dim = hyper_layout.len();
     let eval_options = derivative_quality_options(options, has_psi_derivatives);
-    let criterion_options = criterion_inner_solve_options(family, &eval_options, psi_dim);
+    let criterion_options = criterion_inner_solve_options(&eval_options, psi_dim);
     let solve_options = criterion_options.as_ref().unwrap_or(&eval_options);
     let certify = |start: Option<&ConstrainedWarmStart>| {
         let inner = inner_blockwise_fit(

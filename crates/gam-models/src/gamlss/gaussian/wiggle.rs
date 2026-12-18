@@ -398,10 +398,6 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         Ok(ll)
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     // The joint gradient comes off the rows of the Hessian. The working sets of
     // `evaluate` carry Gauss–Seidel responses, `z_mu = response − etaw` and
     // `z_wiggle = response − eta_mu`: each absorbs the other block of the same

@@ -102,10 +102,6 @@ fn a_residual_that_never_moves_ends_the_solve_979() {
             })
         }
 
-        fn has_explicit_joint_hessian(&self) -> bool {
-            true
-        }
-
         fn exact_newton_joint_hessian(
             &self,
             states: &[ParameterBlockState],

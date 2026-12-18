@@ -468,7 +468,7 @@ fn criterion_at_given_strengths<F: CustomFamily + Clone + Send + Sync + 'static>
     penalty_counts: &[usize],
     log_lambdas: &Array1<f64>,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
-    let tightened = criterion_inner_solve_options(family, options, 0);
+    let tightened = criterion_inner_solve_options(options, 0);
     let inner = inner_blockwise_fit(
         family,
         specs,

@@ -234,14 +234,8 @@ impl<'a> SurvivalFitSearch<'a> {
             .into());
         }
         let walk_signals = OuterWalkSignals::default();
-        let total_rise = problem.events_of_an_open_rise.and_then(|events| {
-            let columns = problem.spec.time_block.design_exit.ncols() - problem.time_wiggle_ncols;
-            let hints = self.hints.borrow();
-            let start = hints.time_beta.as_ref().map(|beta| beta.slice(s![..columns]).sum());
-            TotalRise::new(events, self.data.nrows(), columns, start, walk_signals.clone())
-        });
         // Without a hold the pilot has no mode to find where the total rise is open.
-        if !self.pilot_is_moot.get() && total_rise.is_none() {
+        if !self.pilot_is_moot.get() && problem.events_of_an_open_rise.is_none() {
             self.run_pilot(armed)?;
         }
         let (seed_blocks, seed_family) = self
@@ -257,6 +251,15 @@ impl<'a> SurvivalFitSearch<'a> {
                 "[survival-marginal-slope] assembled block specs invalid: {reason}"
             ))
         })?;
+        let total_rise = problem
+            .events_of_an_open_rise
+            .map(|events| {
+                let columns = seed_blocks[0].design.ncols() - problem.time_wiggle_ncols;
+                let hints = self.hints.borrow();
+                let start = hints.time_beta.as_ref().map(|beta| beta.slice(s![..columns]).sum());
+                TotalRise::new(events, columns, &seed_blocks[..3], start, walk_signals.clone())
+            })
+            .transpose()?;
         let derivatives = self.outer_derivatives(&seed_family, &seed_blocks)?;
         log::debug!(
             "[survival-marginal-slope/outer] solve start armed={armed} rho_dim={} log_kappa_dim={} aux_dim={} exact gradient={} hessian={}",

@@ -217,10 +217,6 @@ impl CustomFamily for Quadratic {
         Ok(FamilyEvaluation { log_likelihood: -0.5 * gap.dot(&score), blockworking_sets })
     }
 
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         states: &[ParameterBlockState],
@@ -292,10 +288,6 @@ impl CustomFamily for SaddleOnTheWay {
                 ),
             ],
         })
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
     }
 
     fn exact_newton_joint_hessian(
@@ -716,10 +708,6 @@ impl CustomFamily for NonFiniteWorkspaceFamily {
 
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         OneBlockQuarticExactFamily { second_scale: 1.0 }.evaluate(block_states)
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
     }
 
     fn exact_newton_joint_hessian(
