@@ -22,8 +22,6 @@ pub enum SurvivalError {
     DimensionMismatch,
     #[error("inputs contain non-finite values")]
     NonFiniteInput,
-    #[error("survival spec '{0}' is not supported by the one-hazard survival engine")]
-    UnsupportedSpec(&'static str),
     #[error("survival time grid must be finite, non-negative, and strictly increasing")]
     InvalidTimeGrid,
     #[error("cumulative hazard must be nondecreasing")]
@@ -60,7 +58,6 @@ impl SurvivalError {
             // The one-hazard engine's contract on the arrays it is handed.
             Self::DimensionMismatch
             | Self::NonFiniteInput
-            | Self::UnsupportedSpec(_)
             | Self::InvalidTimeGrid
             | Self::InvalidInput { .. }
             | Self::EventCodeInvalid { .. } => FailureCategory::Input,
@@ -3388,7 +3385,6 @@ mod tests {
         let cases = [
             (SurvivalError::DimensionMismatch, FailureCategory::Input),
             (SurvivalError::NonFiniteInput, FailureCategory::Input),
-            (SurvivalError::UnsupportedSpec("crude"), FailureCategory::Input),
             (SurvivalError::InvalidTimeGrid, FailureCategory::Input),
             (
                 SurvivalError::InvalidInput {
