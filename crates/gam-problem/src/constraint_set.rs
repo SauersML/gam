@@ -1,109 +1,55 @@
-//! Typed structured constraint carriers for large factored coefficient blocks.
+//! The inequality constraints `Aβ ≥ b` a solver works with, dense or factored, and the one metric
+//! in which feasibility is measured.
 //!
-//! The dense [`LinearInequalityConstraints`] system stores every row
-//! explicitly, which is exact and fine for the small monotone blocks (a
-//! `p × p` identity cone). A Khatri-Rao tensor block is different: the
-//! monotonicity cone of a conditional transformation `h(y|x) = Σ_k α_k(x)
-//! v_k(y)` is `α_k(x_i) ≥ 0` for every observation row `i` and every shape
-//! column `k` — `n · p_shape` rows over `p_resp · p_cov` coefficients whose
-//! dense materialization is gigabytes (gam#2306), while every operation an
-//! active-set method actually performs factors through the covariate design
-//! `Ψ` (`n × p_cov`):
+//! [`LinearInequalityConstraints`] stores every row, which is fine for the small monotone blocks (a
+//! `p × p` identity cone). A Khatri-Rao tensor block is different. The conditional transformation
+//! `h(y|x) = Σ_k α_k(x) v_k(y)` is monotone when `α_k(x_i) ≥ 0` for every observation `i` and every
+//! shape column `k`: `n · p_shape` rows over `p_resp · p_cov` coefficients, gigabytes when dense
+//! (#2306). Every operation of an active-set method factors through the covariate design `Ψ`
+//! (`n × p_cov`):
 //!
-//! * constraint values are the columns of `Γ = Ψ Aᵀ` (one `n × p_cov` GEMM
-//!   per shape column),
-//! * a single row is `(e_k ⊗ ψ_i)ᵀ` — gathered densely only for the (small)
-//!   active set,
-//! * row norms are `‖ψ_i‖`, shared by every shape column.
+//! * the constraint values are the columns of `Γ = Ψ Aᵀ`;
+//! * a single row is `(e_k ⊗ ψ_i)ᵀ`, formed densely only for the small active set;
+//! * the row norms are `‖ψ_i‖`, shared by every shape column.
 //!
-//! [`ConstraintSet`] is the closed union the solver plumbing carries: the
-//! dense system verbatim, or the factored cone. Semantics are IDENTICAL to
-//! canonicalizing the equivalent dense system: every slack / violation is
-//! measured on unit-normalized rows, so tolerances stay geometric.
+//! Every slack and violation is measured on rows scaled to unit norm, whatever the carrier, so
+//! tolerances are distances in coefficient space.
 
 use crate::linear_constraints::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use std::sync::Arc;
 
-/// Primal-feasibility tolerance of the inequality-constrained active-set Newton
-/// solver, measured in the unit-normalized row metric this module defines:
-/// a point `β` is feasible for a [`ConstraintSet`] exactly when
+/// How far outside a constraint a coefficient vector may lie and still count as feasible, as a
+/// distance in the unit-row metric: `β` is feasible for a [`ConstraintSet`] exactly when
 ///
 /// ```text
 /// max_r  (b_r − a_r·β) / ‖a_r‖  ≤  PRIMAL_FEASIBILITY_TOL
 /// ```
 ///
-/// over the non-vacuous rows — the quantity [`ConstraintSet::max_scaled_violation`]
-/// returns. This is the ONE definition of "feasible" in the codebase; the solver
-/// certifies its returned iterate against it, every entry gate admits against it,
-/// and `ConstraintSet::max_contract_feasible_step` sizes steps against it.
+/// over the non-vacuous rows, the quantity [`ConstraintSet::max_scaled_violation`] returns. The
+/// active-set solver certifies its iterate against it, entry gates admit against it, and
+/// [`LinearInequalityConstraints::max_contract_feasible_step`] sizes steps against it.
 ///
-/// It lives beside the metric rather than in the solver because the two are the
-/// same statement: the metric says what is measured, this says at what resolution.
-/// `gam_solve::active_set` re-exports it as `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`.
-///
-/// Any consumer that re-derives a RAW (un-scaled) feasibility tolerance from a
-/// returned iterate must scale this value by the per-row normalization the
-/// constraint builder applied; demanding tighter feasibility than this is
-/// inconsistent with the solver contract and will spuriously reject valid
-/// boundary solutions (gam#2719: a step rule that demanded exact feasibility
-/// refused 314 steps that violated nothing at this tolerance).
+/// A check on the raw rows must scale this value by the row norm. Demanding more than this rejects
+/// valid boundary solutions (#2719: a step rule that asked for exact feasibility refused 314 steps
+/// that violated nothing at this tolerance).
 pub const PRIMAL_FEASIBILITY_TOL: f64 = 1e-8;
 
-/// Can this row's feasibility be DECIDED by comparison at all?
+/// Where one sweep reads a row's norm and right-hand side.
 ///
-/// EVERY feasibility rule in this module decides with an ordering predicate on
-/// per-row quantities — `slack < −tol`, `drift ≥ 0`, `t < step`,
-/// `violation > worst` — and EVERY one of those is `false` for `NaN`. A row
-/// carrying a `NaN` therefore contributes NOTHING to any of those minima and
-/// maxima, and the rule answers with its neutral element: "take the whole
-/// step", "nothing is violated". That is the exact opposite of the truth, and
-/// it is gam#2721: a step with a `NaN` component was certified at `α = 1.0`,
-/// and its caller rejects only `!α.is_finite() || α ≤ 0.0`, neither of which
-/// `1.0` is.
-///
-/// The quantities are therefore tested BEFORE they are compared, and a row that
-/// cannot be decided is refused by name rather than skipped. The predicate is
-/// exported — rather than re-written at each site — because the defect WAS the
-/// rule existing in several copies and being repaired in one of them: the two
-/// fraction-to-boundary rules here, the violation sweep here, the saddle-escape
-/// chord truncation in `gam-custom-family`, and the Bernoulli marginal-slope
-/// segment cap in `gam-models` all decide with the same comparisons.
-///
-/// `NaN` is the value that cannot be compared, but it is not the only value
-/// that must be refused. An infinite drift passes `drift ≥ 0` and an infinite
-/// iterate value drives the violation to `−∞`, both of which read as "this row
-/// does not object" for an argument that is not a point. And the carrier's own
-/// constructor already holds the same line —
-/// `LinearInequalityConstraints::new` rejects a non-finite `A` or `b` with the
-/// identical reason — so requiring finiteness here keeps the row descriptors
-/// and the per-iterate quantities under ONE rule rather than two.
-///
-/// A `NaN` `row_norm` additionally defeats the `norm <= 0.0` vacuity test that
-/// would otherwise be the branch to catch it, which is why the norm is checked
-/// here and not left to that branch.
-///
-/// This does NOT collide with the legitimately-vacuous row: `‖a‖ = 0` with a
-/// bound at or below zero is finite, passes here, and keeps its own
-/// disposition in each rule.
-/// Where one sweep reads a row's scaling denominator and right-hand side.
-///
-/// `row_norm(row)?` and `bound(row)?` are `Result`-returning methods that
-/// re-derive the row's carrier, slot and index on every call. The sweep calls
-/// them once per row, and on the large-scale CTN cone (1.6 M rows) they were
-/// 34 % of the profile — more than the products they scale. The factored cone
-/// answers both from slices instead; every other carrier keeps its accessors,
-/// so there is still exactly one scan and one decidability contract (gam#979).
+/// [`ConstraintSet::row_norm`] and [`ConstraintSet::bound`] find the carrier, slot and index again
+/// on every call and return a `Result`. Over the 1.6 M rows of a large CTN cone that costs more
+/// than the products being scaled (#979), so the factored cone is read from slices.
 enum RowMetrics<'a> {
-    /// The factored cone: `norms[row % tile]` with `bounds` indexed by row,
-    /// `0` when the cone is homogeneous.
+    /// The factored cone: `norms[row % tile]`, and `bounds[row]`, or `0` when the cone is
+    /// homogeneous.
     Tiled {
         norms: &'a [f64],
         tile: usize,
         bounds: Option<&'a [f64]>,
     },
-    /// Anything else: through the carrier's own accessors.
+    /// Any other carrier, through its accessors.
     Carrier(&'a ConstraintSet),
 }
 
@@ -125,26 +71,20 @@ impl RowMetrics<'_> {
     }
 }
 
-/// Why a [`ConstraintSet::max_scaled_violation`] sweep stops at a row.
-///
-/// The serial loop this replaces returned at the first such row in index
-/// order; the parallel sweep carries the smallest index instead, so the
-/// verdict does not depend on the row split.
+/// Why a [`ConstraintSet::max_scaled_violation`] sweep stops at a row. The parallel sweep keeps the
+/// smallest such row index, so the verdict does not depend on how the rows are split.
 #[derive(Clone, Debug)]
 enum SweepTerminal {
-    /// The row's own norm or bound could not be read; carries the carrier's
-    /// own refusal so the sweep does not swallow it.
+    /// The carrier refused to give the row's norm or bound; carries its reason.
     RowUnavailable(String),
-    /// `gam#2721`: a non-finite norm, bound or value. Feasibility of an
-    /// iterate that is not a number is undefined, and every comparison in the
-    /// sweep is false for `NaN`, so the row cannot be skipped.
+    /// A non-finite norm, bound or value ([`feasibility_quantities_are_finite`]).
     Undecidable { norm: f64, bound: f64, value: f64 },
     /// `0ᵀβ ≥ b` with `b > 0`: unsatisfiable by any `β`.
     VacuousRowWithPositiveBound,
 }
 
-/// Running state of the row sweep: the first terminal row in index order, and
-/// the largest scaled violation with the smallest row that attains it.
+/// Running state of the sweep: the first terminal row in index order, and the largest scaled
+/// violation with the smallest row that attains it.
 struct ScaledViolationSweep {
     terminal: Option<(usize, SweepTerminal)>,
     worst: f64,
@@ -171,9 +111,7 @@ impl ScaledViolationSweep {
     }
 
     fn record_violation(&mut self, row: usize, violation: f64) {
-        // `>` alone reproduces the serial loop's smallest-index tie-break only
-        // while the rows arrive in order; the merge below restores it across
-        // chunks.
+        // `>` keeps the smallest row on a tie within a chunk; `merge` does so across chunks.
         if violation > self.worst {
             self.worst = violation;
             self.worst_row = Some(row);
@@ -228,18 +166,23 @@ impl ScaledViolationSweep {
     }
 }
 
+/// Whether a row can be decided by comparison at all: every quantity is finite. Test this before
+/// every feasibility comparison, and refuse the row by name when it is false (#2721).
+///
+/// Every feasibility rule compares per-row quantities (`slack < −tol`, `drift ≥ 0`,
+/// `violation > worst`), and every such comparison is false for `NaN`. A skipped `NaN` row would
+/// leave the neutral answer: "nothing is violated", "take the whole step". An infinite drift or
+/// value reads as "no objection" in the same way. The row norm belongs to the test, because the
+/// `norm <= 0.0` check for vacuous rows does not catch a `NaN` norm. A vacuous row (`‖a‖ = 0`) is
+/// finite and keeps its own treatment in each rule.
 pub fn feasibility_quantities_are_finite(quantities: &[f64]) -> bool {
     quantities.iter().all(|q| q.is_finite())
 }
 
-/// The contract-feasible ratio test itself, over already-evaluated constraint
-/// values, so every carrier — the dense system, the factored cone, the
-/// block-diagonal composition — runs the SAME arithmetic without any of them
-/// having to be materialized as another.
+/// The ratio test of [`LinearInequalityConstraints::max_contract_feasible_step`], which documents
+/// the rule, over constraint values already evaluated, so that it needs no dense matrix.
 ///
-/// `values[r]` is `a_r·β`, `directional[r]` is `a_r·δ` (the constraint
-/// functional is linear, so its value at `δ` IS the directional derivative).
-/// The rule is documented on [`ConstraintSet::max_contract_feasible_step`].
+/// `values[r]` is `a_r·β` and `directional[r]` is `a_r·δ`.
 pub(crate) fn contract_feasible_step_over_rows<B, N>(
     values: &Array1<f64>,
     directional: &Array1<f64>,
@@ -255,12 +198,8 @@ where
     for row in 0..values.len() {
         let norm = row_norm(row).map_err(ContractFeasibleStepError::Carrier)?;
         let bound = bound(row).map_err(ContractFeasibleStepError::Carrier)?;
-        // A ROW THAT CANNOT BE COMPARED IS NOT A FEASIBLE ROW (gam#2721) — see
-        // [`feasibility_quantities_are_finite`] for why skipping it certifies
-        // the whole step. Refuse instead, and name the condition: "this row is
-        // not a number" is a different condition from "the current iterate
-        // violates this row", so it gets its own variant rather than being
-        // reported through `InfeasibleIterate`.
+        // Skipping an undecidable row would certify the whole step (#2721). It isn't an infeasible
+        // iterate either, so it has its own variant.
         if !feasibility_quantities_are_finite(&[norm, bound, values[row], directional[row]]) {
             return Err(ContractFeasibleStepError::NonFinite {
                 row,
@@ -269,9 +208,8 @@ where
             });
         }
         if !(norm.is_finite() && norm > 0.0) {
-            // A vacuous row constrains nothing unless its bound is positive,
-            // in which case the feasible set is empty and no step fraction
-            // exists. Same disposition as the solver's own violation scan.
+            // A vacuous row constrains nothing, unless its bound is positive: then the feasible set
+            // is empty and no step fraction exists.
             if bound > 0.0 {
                 return Err(ContractFeasibleStepError::InfeasibleIterate {
                     row,
@@ -292,8 +230,7 @@ where
             continue;
         }
         if slack + drift >= -tol {
-            // The endpoint of the FULL step is feasible on this row to the
-            // contract. Nothing to limit.
+            // The full step is feasible on this row.
             continue;
         }
         // `slack ≥ −tol` and `slack + drift < −tol` give `slack < −drift`, so
@@ -309,26 +246,23 @@ where
     Ok(limit)
 }
 
-/// Result of the contract-feasible ratio test
-/// (`ConstraintSet::max_contract_feasible_step`).
+/// The answer of [`LinearInequalityConstraints::max_contract_feasible_step`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContractFeasibleStep {
     /// Largest fraction in `[0, 1]` such that `β + fraction·δ` is feasible at
     /// [`PRIMAL_FEASIBILITY_TOL`]. `1.0` means no row limits the step.
     ///
-    /// `0.0` is a legitimate, non-exceptional answer: it says a row is active
-    /// at `β` and `δ` points strictly out of it by more than round-off, so no
-    /// positive multiple of `δ` is admissible. The remedy is a projection onto
-    /// the active face, not a smaller `δ` — the ratio test is invariant under
-    /// `δ ↦ cδ` once the numerator is zero, so shrinking a trust radius against
-    /// it cannot converge (gam#2719).
+    /// `0.0` is an ordinary answer: a row is active at `β` and `δ` points out of it by more than
+    /// round-off, so no positive multiple of `δ` is admissible. The remedy is a projection onto the
+    /// active face. Shrinking `δ` cannot help, because the ratio is invariant under `δ ↦ cδ` once
+    /// its numerator is zero (#2719).
     pub fraction: f64,
-    /// Row that limited `fraction`, if any.
+    /// The row that limits `fraction`, if any.
     pub blocking_row: Option<usize>,
 }
 
 impl ContractFeasibleStep {
-    /// The unlimited answer: the whole direction is admissible.
+    /// The whole direction is admissible.
     pub(crate) const UNLIMITED: Self = Self {
         fraction: 1.0,
         blocking_row: None,
@@ -336,36 +270,28 @@ impl ContractFeasibleStep {
 
 }
 
-/// Why the contract-feasible ratio test could not answer.
-///
-/// Every variant is a violated PRECONDITION of the ratio test, never a small
-/// step: "no admissible step exists" is reported as
-/// [`ContractFeasibleStep::fraction`] `== 0.0`, not as an error.
+/// A violated precondition of the ratio test. "No admissible step" is not an error; it is
+/// [`ContractFeasibleStep::fraction`] `== 0.0`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContractFeasibleStepError {
-    /// `beta` / `direction` widths disagree with the constraint carrier.
+    /// The width of `beta` or `direction` differs from the constraints'.
     Dimension {
         beta: usize,
         direction: usize,
         expected: usize,
     },
-    /// The CURRENT iterate violates a row by more than
-    /// [`PRIMAL_FEASIBILITY_TOL`], so the ratio test has no feasible origin to
-    /// step from. This is the genuine "infeasible iterate" condition and stays
-    /// loud.
+    /// The current iterate violates a row by more than [`PRIMAL_FEASIBILITY_TOL`], so there is no
+    /// feasible point to step from.
     InfeasibleIterate { row: usize, scaled_slack: f64 },
-    /// A row cannot be DECIDED by comparison: a non-finite row norm, bound,
-    /// `a·β` or `a·δ`. Reported rather than skipped: every comparison in the
-    /// rule is false for NaN, so a skipped row would silently certify a step
-    /// that is not a number as fully feasible (gam#2721). The reported slack
-    /// and drift are the scaled quantities as computed, so the offending one is
-    /// visible.
+    /// A row norm, bound, `a·β` or `a·δ` is not finite, so the row cannot be decided
+    /// ([`feasibility_quantities_are_finite`]). The slack and drift are as computed, so the
+    /// offending one is visible.
     NonFinite {
         row: usize,
         scaled_slack: f64,
         scaled_drift: f64,
     },
-    /// The carrier could not evaluate `Aβ` / `Aδ` or a row descriptor.
+    /// The carrier could not evaluate `Aβ`, `Aδ`, a norm or a bound.
     Carrier(String),
 }
 
@@ -399,30 +325,26 @@ impl std::fmt::Display for ContractFeasibleStepError {
     }
 }
 
-/// Nonnegativity cone `(e_k ⊗ ψ_i)ᵀ β ≥ 0` for a row-major Khatri-Rao block.
+/// The cone `(e_k ⊗ ψ_i)ᵀ β ≥ 0` of a row-major Khatri-Rao block.
 ///
-/// The coefficient block is `β = vec(A)` with `A` reshaped row-major as
-/// `p_left × p_cov` (coefficient `A[k, j] = β[k · p_cov + j]`). The cone
-/// constrains the factored linear functionals `α_k(x_i) = ψ_iᵀ A_{k,:}` to be
-/// non-negative for every observation row `i` of `factor` and every
+/// `β = vec(A)` with `A` row-major, `p_left × p_cov`, so `A[k, j] = β[k · p_cov + j]`. The cone
+/// keeps `α_k(x_i) = ψ_iᵀ A_{k,:}` non-negative for every row `i` of `factor` and every
 /// `k ∈ coupled_rows`.
 ///
-/// Row identifiers are stable and dense: row `r = s · n + i` where `s` indexes
-/// into `coupled_rows` and `i` is the observation row. Active-set warm starts
-/// therefore survive across iterations exactly as with the dense system.
+/// Row `r = s · n + i` belongs to `coupled_rows[s]` and observation `i`. The ids are stable, so an
+/// active set can warm-start the next iteration.
 #[derive(Clone, Debug)]
 pub struct KhatriRaoConeConstraints {
     /// Covariate factor `Ψ` (`n × p_cov`).
     factor: Arc<Array2<f64>>,
-    /// Euclidean norm of each `Ψ` row (unit-normalization denominators).
+    /// `‖ψ_i‖`.
     factor_row_norms: Array1<f64>,
-    /// Coefficient rows of `A` (indices into `0..p_left`) that carry the cone.
+    /// Rows of `A` that carry the cone.
     coupled_rows: Vec<usize>,
-    /// Total number of coefficient rows in the block reshape.
+    /// Number of rows of `A`.
     p_left: usize,
-    /// Per-row right-hand sides. The homogeneous cone has `b ≡ 0`; a
-    /// delta-coordinate solve (`β = β₀ + δ`) shifts them to `−(rowᵀβ₀)`.
-    /// Bounds are `O(nrows)` — cheap even when the matrix is not.
+    /// Right-hand sides; `None` means zero. A solve in `δ` with `β = β₀ + δ` shifts them to
+    /// `−(rowᵀβ₀)`.
     bounds: Option<Array1<f64>>,
 }
 
@@ -481,11 +403,9 @@ impl KhatriRaoConeConstraints {
         self.p_left
     }
 
-    /// One coupled response-row slot as a standalone cone over a single
-    /// `p_cov` coefficient block. The covariate factor remains shared by
-    /// [`Arc`]; only the small row-norm vector and this slot's optional bounds
-    /// are copied. This is the exact block decomposition of an identity-Hessian
-    /// projection, not a reduced-data approximation.
+    /// The cone of one coupled row alone, over its own `p_cov` coefficients. A projection with an
+    /// identity Hessian splits exactly into these. The factor stays shared; the row norms and this
+    /// slot's bounds are copied.
     pub fn single_coupled_slot(&self, slot: usize) -> Result<Self, String> {
         if slot >= self.coupled_rows.len() {
             return Err(format!(
@@ -515,7 +435,6 @@ impl KhatriRaoConeConstraints {
         self.p_left * self.factor.ncols()
     }
 
-    /// Decompose a row id into `(coupled-row slot, observation row)`.
     #[inline]
     fn split_row_id(&self, row: usize) -> Result<(usize, usize), String> {
         let n = self.factor.nrows();
@@ -529,11 +448,8 @@ impl KhatriRaoConeConstraints {
         Ok((slot, row % n))
     }
 
-    /// Raw (un-normalized) constraint values `A β` for the full row set,
-    /// laid out slot-major (`r = s·n + i`).
-    ///
-    /// Cost: one `n × p_cov · p_cov` product per coupled row — never the
-    /// `nrows × ncols` dense system.
+    /// The constraint values `A β` of every row, not scaled by the row norms, in row-id order. It
+    /// costs one product of `Ψ` with a `p_cov × slots` matrix.
     pub fn values(&self, beta: ArrayView1<'_, f64>) -> Result<Array1<f64>, String> {
         let p_cov = self.factor.ncols();
         if beta.len() != self.ncols() {
@@ -545,10 +461,8 @@ impl KhatriRaoConeConstraints {
         }
         let n = self.factor.nrows();
         let slots = self.coupled_rows.len();
-        // One `Ψ · B` for every slot at once. `Array2::dot(&Array1)` is
-        // ndarray's per-row `unrolled_dot`; `Array2::dot(&Array2)` is a real
-        // matrix product, and this runs on every feasibility sweep of every
-        // trial point at `n = 320000` (gam#979).
+        // One `Ψ · B` for all slots: a matrix product, where a product per slot would be ndarray's
+        // row-by-row `unrolled_dot`. This runs at every trial point, at `n = 320000` (#979).
         let mut blocks = Array2::<f64>::zeros((p_cov, slots));
         for (slot, &k) in self.coupled_rows.iter().enumerate() {
             blocks
@@ -564,45 +478,39 @@ impl KhatriRaoConeConstraints {
         Ok(out)
     }
 
-    /// Unit-normalization denominator of one row (`‖ψ_i‖`, shared across
-    /// coupled slots). Zero rows are vacuous (`0ᵀβ ≥ 0` always holds) exactly
-    /// like the canonicalized dense system keeps them inert.
+    /// `‖ψ_i‖`, the scale of row `row`. A row of norm zero is vacuous: `0ᵀβ ≥ 0` always holds.
     pub fn row_norm(&self, row: usize) -> Result<f64, String> {
         let (_, i) = self.split_row_id(row)?;
         Ok(self.factor_row_norms[i])
     }
 
-    /// Per-row right-hand side (`0` for the homogeneous cone, shifted values
-    /// after [`ConstraintSet::shifted_to_delta`]).
+    /// Right-hand side of row `row`: `0`, or the shifted value after
+    /// [`ConstraintSet::shifted_to_delta`].
     pub fn bound(&self, row: usize) -> Result<f64, String> {
         self.split_row_id(row)?;
         Ok(self.bounds.as_ref().map_or(0.0, |bounds| bounds[row]))
     }
 
-    /// The `Ψ`-row norms, one per `i`, shared across every coupled slot.
-    ///
-    /// Read directly by [`RowMetrics::Tiled`]: `row_norm(row)?` is the same
-    /// lookup behind a slot split, a range check and a `Result`, and the
-    /// feasibility sweep does it once per row (gam#979).
+    /// `‖ψ_i‖` for every `i`, shared by every coupled slot; [`RowMetrics::Tiled`] reads it.
     pub(crate) fn row_norms_slice(&self) -> &[f64] {
         self.factor_row_norms
             .as_slice()
             .expect("factor row norms are contiguous")
     }
 
-    /// Rows per coupled slot, so `row % tile_rows()` is the `Ψ` row index.
+    /// Rows per coupled slot, so `row % tile_rows()` is the row of `Ψ`.
     pub(crate) fn tile_rows(&self) -> usize {
         self.factor.nrows()
     }
 
-    /// The per-row right-hand sides, `None` for the homogeneous cone.
+    /// The right-hand sides, `None` for the homogeneous cone.
     pub(crate) fn bounds_slice(&self) -> Option<&[f64]> {
         self.bounds
             .as_ref()
             .map(|bounds| bounds.as_slice().expect("bounds are contiguous"))
     }
 
-    /// Every row's [`Self::row_norm`], slot-major like [`Self::values`].
+    /// Every row's [`Self::row_norm`], in row-id order.
     pub fn all_row_norms(&self) -> Array1<f64> {
         let n = self.factor.nrows();
         let mut out = Array1::<f64>::zeros(self.nrows());
@@ -613,17 +521,14 @@ impl KhatriRaoConeConstraints {
         out
     }
 
-    /// Every row's [`Self::bound`]: `0` for the homogeneous cone.
+    /// Every row's [`Self::bound`].
     pub fn all_bounds(&self) -> Array1<f64> {
         self.bounds
             .clone()
             .unwrap_or_else(|| Array1::<f64>::zeros(self.nrows()))
     }
 
-    /// Materialize the requested rows as a dense system (active-set KKT use;
-    /// the id order of `rows` is preserved). Rows come out RAW (un-normalized),
-    /// matching the raw dense construction path; callers that need geometric
-    /// tolerances canonicalize the gathered system.
+    /// The requested rows as a dense system, in the order of `rows` and not scaled to unit norm.
     pub fn gather_rows(&self, rows: &[usize]) -> Result<LinearInequalityConstraints, String> {
         let p_cov = self.factor.ncols();
         let mut a = Array2::<f64>::zeros((rows.len(), self.ncols()));
@@ -639,33 +544,29 @@ impl KhatriRaoConeConstraints {
         LinearInequalityConstraints::new(a, b)
     }
 
-    /// Exact dense equivalent of the ENTIRE cone. Test/oracle use only — this
-    /// is the materialization the carrier exists to avoid.
+    /// The whole cone as a dense system. For tests: this is what the type exists to avoid.
     pub fn to_dense(&self) -> Result<LinearInequalityConstraints, String> {
         let all: Vec<usize> = (0..self.nrows()).collect();
         self.gather_rows(&all)
     }
 }
 
-/// One block of a [`ConstraintSet::BlockDiagonal`] composition: an inner set
-/// acting on the coefficient columns `[col_start, col_start + set.ncols())` of
-/// the joint vector.
+/// One block of a [`ConstraintSet::BlockDiagonal`]: `set` acts on the columns
+/// `[col_start, col_start + set.ncols())` of the joint vector.
 #[derive(Clone, Debug)]
 pub struct PlacedConstraintBlock {
     pub col_start: usize,
     pub set: ConstraintSet,
 }
 
-/// Closed union of the constraint carriers the blockwise solvers accept.
+/// The constraints `Aβ ≥ b` of a block or of a joint coefficient vector.
 #[derive(Clone, Debug)]
 pub enum ConstraintSet {
-    /// Explicit rows, exactly as today.
+    /// Every row stored.
     Dense(LinearInequalityConstraints),
-    /// Factored Khatri-Rao nonnegativity cone.
     KhatriRaoCone(KhatriRaoConeConstraints),
-    /// Block-diagonal composition over disjoint column ranges of a joint
-    /// coefficient vector (the multi-block joint-Newton assembly). Row ids
-    /// are the concatenation of the member row ids in order.
+    /// Blocks over disjoint column ranges of a joint coefficient vector. Row ids run through the
+    /// blocks in order.
     BlockDiagonal {
         blocks: Vec<PlacedConstraintBlock>,
         total_cols: usize,
@@ -673,8 +574,11 @@ pub enum ConstraintSet {
 }
 
 impl ConstraintSet {
-    /// Validated block-diagonal composition: member column ranges must lie
-    /// inside the joint width and must not overlap.
+    /// The composition of `blocks` over `total_cols` joint coefficients.
+    ///
+    /// # Errors
+    ///
+    /// When a block's columns leave the joint width or two blocks overlap.
     pub fn block_diagonal(
         blocks: Vec<PlacedConstraintBlock>,
         total_cols: usize,
@@ -702,7 +606,7 @@ impl ConstraintSet {
         Ok(ConstraintSet::BlockDiagonal { blocks, total_cols })
     }
 
-    /// Locate the member block owning a joint row id.
+    /// The block that owns a joint row id, and the row's id within it.
     fn block_for_row<'a>(
         blocks: &'a [PlacedConstraintBlock],
         row: usize,
@@ -738,7 +642,7 @@ impl ConstraintSet {
         }
     }
 
-    /// Raw constraint values `Aβ` (dense) / factored functional values (cone).
+    /// The constraint values `Aβ`, not scaled by the row norms.
     pub fn values(&self, beta: ArrayView1<'_, f64>) -> Result<Array1<f64>, String> {
         match self {
             ConstraintSet::Dense(dense) => {
@@ -776,7 +680,7 @@ impl ConstraintSet {
         }
     }
 
-    /// Right-hand sides (`b` dense; cone bounds are zero unless delta-shifted).
+    /// Right-hand side `b` of one row.
     pub fn bound(&self, row: usize) -> Result<f64, String> {
         match self {
             ConstraintSet::Dense(dense) => dense.b.get(row).copied().ok_or_else(|| {
@@ -813,11 +717,8 @@ impl ConstraintSet {
         }
     }
 
-    /// Every row's [`Self::row_norm`], in row order, from one pass over the
-    /// carrier. A full-row sweep that asks [`Self::row_norm`] per row
-    /// re-derives the carrier, slot and index and builds a `Result` for every
-    /// row; on the large-scale CTN cone those accessors were ~22% of an inner
-    /// solve's samples (#2896).
+    /// Every row's [`Self::row_norm`], in row order. A sweep over all rows should use this: asking
+    /// per row finds the carrier, slot and index again each time (#2896).
     pub fn all_row_norms(&self) -> Array1<f64> {
         match self {
             ConstraintSet::Dense(dense) => Array1::from_iter((0..dense.a.nrows()).map(|row| {
@@ -835,8 +736,7 @@ impl ConstraintSet {
         }
     }
 
-    /// Every row's [`Self::bound`], in row order, from one pass over the
-    /// carrier.
+    /// Every row's [`Self::bound`], in row order.
     pub fn all_bounds(&self) -> Array1<f64> {
         match self {
             ConstraintSet::Dense(dense) => dense.b.clone(),
@@ -851,9 +751,8 @@ impl ConstraintSet {
         }
     }
 
-    /// The same constraint system expressed in delta coordinates around
-    /// `beta`: `A(β + δ) ≥ b  ⇔  Aδ ≥ b − Aβ`. The matrix carrier is shared;
-    /// only the `O(nrows)` bounds change.
+    /// The same constraints in the coordinate `δ` around `beta`: `A(β + δ) ≥ b  ⇔  Aδ ≥ b − Aβ`. A
+    /// factored cone keeps its shared factor; only the `O(nrows)` bounds change.
     pub fn shifted_to_delta(&self, beta: ArrayView1<'_, f64>) -> Result<Self, String> {
         let values = self.values(beta)?;
         match self {
@@ -887,44 +786,26 @@ impl ConstraintSet {
         }
     }
 
-    /// Scaled violation sweep: `max_r (b_r − (Aβ)_r) / ‖a_r‖` restricted to
-    /// non-vacuous rows, plus the arg-max row. Matches the canonicalized dense
-    /// geometry (unit rows) without materializing it.
+    /// The largest scaled violation `max_r (b_r − a_r·β) / ‖a_r‖`, and the row that attains it. `β`
+    /// is feasible exactly when this is at most [`PRIMAL_FEASIBILITY_TOL`].
     ///
-    /// This is THE feasibility metric: `β` is feasible exactly when the value
-    /// returned here is at or below [`PRIMAL_FEASIBILITY_TOL`].
+    /// A result of `0.0` with no row means nothing is violated. A vacuous row (`‖a‖ = 0`) says
+    /// `0 ≥ b`: with `b ≤ 0` it holds for every `β` and is skipped; with `b > 0` no `β` satisfies
+    /// it and the violation is `+∞`, as `ConstraintSetOps::scaled_slack` answers `−∞` for it.
     ///
-    /// A vacuous row (`‖a‖ = 0`) with a bound at or below zero is `0 ≥ b`, true
-    /// for every `β`, and contributes nothing. A vacuous row with a POSITIVE
-    /// bound is `0 ≥ b > 0`: no `β` satisfies it, so its violation is infinite
-    /// and the feasible set is empty. Reporting that as `+∞` — rather than
-    /// skipping the row — is what makes this metric agree with
-    /// `ConstraintSetOps::scaled_slack`, which already answers `−∞` for exactly
-    /// this row, and keeps a gate built on this metric from silently admitting
-    /// an unsatisfiable system.
+    /// # Errors
     ///
-    /// A row that cannot be decided by comparison — a non-finite row norm,
-    /// bound or `a·β` — is refused rather than skipped (gam#2721): feasibility
-    /// of an iterate that is not a number is undefined, and `violation > worst`
-    /// being false for `NaN` would report the neutral `0.0` — "nothing is
-    /// violated" — for exactly the iterate this metric exists to catch.
+    /// When `beta` has the wrong length, or a row's norm, bound or value is not finite and so
+    /// cannot be compared (#2721).
     pub fn max_scaled_violation(
         &self,
         beta: ArrayView1<'_, f64>,
     ) -> Result<(f64, Option<usize>), String> {
         let values = self.values(beta)?;
-        // The sweep is a max over independent rows, and it is THE feasibility
-        // verdict of every active-set solve, so it runs on every trial point.
-        // On the large-scale CTN cone it is 1.6 M rows, and profiling the
-        // preprocessor's reduced-face solve put 92 % of the process inside this
-        // one function on ONE core (gam#979). Rows fan across the pool.
-        //
-        // The serial loop it replaces returned at the FIRST row that ended the
-        // scan — an undecidable row, or a vacuous row with a positive bound —
-        // so the reduction below carries the smallest such row index rather
-        // than whichever thread found one first, and the running maximum breaks
-        // exact ties toward the smaller index. Both make the verdict, the named
-        // row, and the refusal text independent of how the rows were split.
+        // The rows are spread over the thread pool because this sweep runs at every trial point of
+        // every active-set solve; on one core the 1.6 M rows of a large CTN cone took 92 % of a
+        // reduced-face solve (#979). The smallest terminal row and the smallest row of a tie win,
+        // so the verdict and the refusal's text do not depend on the split.
         let metrics = match self {
             ConstraintSet::KhatriRaoCone(cone) => RowMetrics::Tiled {
                 norms: cone.row_norms_slice(),
@@ -944,13 +825,7 @@ impl ConstraintSet {
                         return sweep;
                     }
                 };
-                // Decidability before comparison (gam#2721): `violation > worst`
-                // is FALSE for `NaN`, so an undecidable row would leave `worst`
-                // at `0.0` and this metric — THE feasibility verdict — would
-                // call an iterate that is not a number feasible. `norm <= 0.0`
-                // is false for a `NaN` norm too, so the vacuous-row branch below
-                // cannot be the one that catches it. Refuse, naming the row and
-                // the quantities.
+                // Before any comparison: see `feasibility_quantities_are_finite` (#2721).
                 if !feasibility_quantities_are_finite(&[norm, bound, value]) {
                     sweep.record_terminal(
                         row,
@@ -975,7 +850,7 @@ impl ConstraintSet {
         sweep.verdict()
     }
 
-    /// Materialize the requested rows densely (KKT systems on the active set).
+    /// The requested rows as a dense system, in the order of `rows` and not scaled to unit norm.
     pub fn gather_rows(&self, rows: &[usize]) -> Result<LinearInequalityConstraints, String> {
         match self {
             ConstraintSet::Dense(dense) => {
@@ -1012,7 +887,7 @@ impl ConstraintSet {
         }
     }
 
-    /// Exact dense equivalent of the whole set (tests / small systems only).
+    /// The whole set as a dense system, for tests and small systems.
     pub fn to_dense(&self) -> Result<LinearInequalityConstraints, String> {
         match self {
             ConstraintSet::Dense(dense) => Ok(dense.clone()),

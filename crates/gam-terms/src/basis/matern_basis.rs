@@ -182,6 +182,21 @@ pub(crate) fn build_matern_basis_seeded(
         gam_linalg::matrix::DenseDesignMatrix::from(operator.to_dense())
     };
     let design = DesignMatrix::Dense(design);
+    // At another length than the design's the penalties would charge functions the design does not
+    // hold (#706).
+    let penalties = if realize_penalties {
+        matern_operator_penalty_triplet_at_length_scale(
+            base_centers.view(),
+            spec.periodic.as_deref(),
+            identifiability_transform.as_ref(),
+            spec.nu,
+            spec.include_intercept,
+            aniso.as_deref(),
+            length_scale,
+        )?
+    } else {
+        FilteredPenalties { active: Vec::new(), dropped: Vec::new() }
+    };
     let metadata = BasisMetadata::Matern {
         centers: base_centers,
         // `input_scale: ONE` below; see the Duchon builder in
@@ -193,11 +208,6 @@ pub(crate) fn build_matern_basis_seeded(
         identifiability_transform,
         input_scale: crate::IsotropicScale::ONE,
         aniso_log_scales: aniso,
-    };
-    let penalties = if realize_penalties {
-        matern_operator_penalty_triplet_from_metadata(&metadata)?
-    } else {
-        FilteredPenalties { active: Vec::new(), dropped: Vec::new() }
     };
     Ok(BasisBuildResult {
         design,

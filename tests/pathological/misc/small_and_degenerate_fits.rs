@@ -171,6 +171,24 @@ fn a_basis_larger_than_the_data_recovers_the_truth() {
     }
 }
 
+/// A P-spline of four functions on two values of `x`. The bend it penalizes has no data, and the
+/// first table was refused for a singular Hessian, the second for a variance of -7e52.
+#[test]
+fn a_p_spline_on_two_values_gives_the_two_means() {
+    let x: Vec<f64> = (0..8).map(|i| f64::from(i % 2)).collect();
+    for seed in [240, 241] {
+        let mut rng = TestRng::new(seed);
+        let y: Vec<f64> = x.iter().map(|x| 0.4 * x + 0.1 * rng.normal()).collect();
+        let data = dataset(&[("x", &x), ("y", &y)]);
+        let fit = fit_standard("y ~ s(x, bs='ps', k=5)", &data, &config("gaussian"));
+        let fitted = fit.design.design.dot(&fit.fit.beta);
+        for (value, truth) in [0.0, 0.4].into_iter().enumerate() {
+            let miss = (fitted[value] - truth).abs();
+            assert!(miss < 0.15, "seed {seed}: the mean at {value} is off by {miss}");
+        }
+    }
+}
+
 /// A cubic regression spline has one function per value, and was refused if it was asked for
 /// more functions than there are values (#1541, #1542). The default basis was once larger. On two
 /// values it is a line, which has no roughness and, without the double penalty, no penalty at all.

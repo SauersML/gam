@@ -15,8 +15,8 @@ impl ProductManifold {
         &self.components
     }
 
-    /// Apply `f` to each factor with that factor's slices of `parts` (all ambient-length),
-    /// writing its result into the factor's slice of the output.
+    /// Apply `f` to each factor's slices of `parts` (all ambient-length) and write its result into
+    /// the factor's slice of the output.
     fn blockwise<F>(&self, context: &'static str, parts: &[ArrayView1<'_, f64>], mut f: F) -> GeometryResult<Array1<f64>>
     where
         F: FnMut(&dyn RiemannianManifold, &[ArrayView1<'_, f64>]) -> GeometryResult<Array1<f64>>,
@@ -86,10 +86,8 @@ impl RiemannianManifold for ProductManifold {
         check_len("Product exp_map_vjp point", point.len(), ambient)?;
         check_len("Product exp_map_vjp tangent", tangent_vec.len(), ambient)?;
         check_len("Product exp_map_vjp grad", grad_output.len(), ambient)?;
-        // exp on a product acts block-wise, so its Jacobian is block-diagonal:
-        // dispatch each component's analytic VJP on its own slice. A Sphere
-        // (or any curved factor) thus uses its real backward, never the flat
-        // identity; a factor with no closed form propagates its error.
+        // exp acts block by block, so its Jacobian is block-diagonal and each factor's own VJP
+        // applies to its slice.
         let mut grad_point = Array1::<f64>::zeros(ambient);
         let mut grad_tangent = Array1::<f64>::zeros(ambient);
         let mut off = 0usize;
@@ -147,8 +145,7 @@ impl RiemannianManifold for ProductManifold {
         Ok(out)
     }
 
-    /// The product metric is block-diagonal, so each factor applies its own
-    /// metric to its own block.
+    /// Block-diagonal: each factor applies its own metric to its block.
     fn metric_product(
         &self,
         point: ArrayView1<'_, f64>,

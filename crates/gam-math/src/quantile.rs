@@ -1,4 +1,5 @@
-/// Linear-interpolation quantile matching numpy.quantile default (method='linear').
+/// Linear-interpolation quantile, as numpy.quantile's default (method='linear'). `sorted` must be
+/// ascending; an empty slice or a `NaN` `q` gives `NaN`.
 pub fn quantile_from_sorted(sorted: &[f64], q: f64) -> f64 {
     let n = sorted.len();
     if n == 0 || q.is_nan() {
@@ -17,9 +18,8 @@ pub fn quantile_from_sorted(sorted: &[f64], q: f64) -> f64 {
         return lower;
     }
     if lower.is_finite() && upper.is_finite() && lower.is_sign_positive() == upper.is_sign_positive() {
-        // Same-sign subtraction cannot overflow, and interpolation in the
-        // difference preserves subnormal observations without rounding both
-        // weighted endpoints separately to zero.
+        // Same-sign subtraction cannot overflow, and interpolating the difference keeps subnormal
+        // observations that two weighted endpoints would round to zero.
         if frac <= 0.5 {
             (upper - lower).mul_add(frac, lower)
         } else {
@@ -30,12 +30,11 @@ pub fn quantile_from_sorted(sorted: &[f64], q: f64) -> f64 {
     }
 }
 
-/// Exact 1-based order statistic from an already sorted slice.
+/// The `rank`-th smallest value (from 1) of an ascending slice; `NaN` when `rank` is zero or
+/// exceeds the number of observations.
 ///
-/// Returns `NaN` when the slice is empty, `rank` is zero, or `rank` exceeds
-/// the number of observations. This is intentionally not an interpolating
-/// quantile: split-conformal calibration needs the observed `k`-th value to
-/// preserve the finite-sample coverage proof.
+/// It does not interpolate: split-conformal calibration needs the observed `k`-th value for its
+/// finite-sample coverage proof.
 pub(crate) fn order_statistic_from_sorted(sorted: &[f64], rank: usize) -> f64 {
     if sorted.is_empty() || rank == 0 || rank > sorted.len() {
         return f64::NAN;
@@ -43,10 +42,7 @@ pub(crate) fn order_statistic_from_sorted(sorted: &[f64], rank: usize) -> f64 {
     sorted[rank - 1]
 }
 
-/// Exact 1-based order statistic from an unsorted slice.
-///
-/// This centralizes the sort+select path for code that needs an observed
-/// sample value rather than `quantile_from_sorted`'s linear interpolation.
+/// The `rank`-th smallest value (from 1) of an unsorted slice, as [`order_statistic_from_sorted`].
 pub fn order_statistic(values: &[f64], rank: usize) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);

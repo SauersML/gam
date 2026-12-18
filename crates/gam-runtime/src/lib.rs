@@ -8,9 +8,8 @@ pub mod resource;
 pub mod span;
 pub mod test_support;
 
-/// The message carried by a panic payload, for the two payload shapes
-/// `std::panic!` / `unwrap` / `expect` actually produce (`&'static str` and
-/// `String`); anything else is reported as a non-string payload.
+/// The message of a panic payload: `&'static str` and `String` are what `panic!`, `unwrap` and
+/// `expect` produce; anything else is reported as a non-string payload.
 pub fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(message) = payload.downcast_ref::<&'static str>() {
         (*message).to_string()

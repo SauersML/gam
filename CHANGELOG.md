@@ -19,6 +19,9 @@
   the strength they share, and up to 40,320 times less for higher orders. Such a smooth now changes.
 - **The length of a `matern()` on many rows is first learned on 20,000 of them.** With at least 40,000
   rows, the search on all rows starts at the length and the smoothing found there. It is the same model.
+- **A Parquet column of whole numbers used as a factor keeps all of them apart.** IDs above 2^53 that
+  differ in their last digit became one group, where the same table as CSV had two. `-0.0` and `0.0` are now
+  one level.
 - **`mjs()` is gone.** Instead of this measure-jet smooth write `matern()` for points near a curve, a branching
   web or a rolled sheet in a larger space, `te()` for points that fill a plane, and `s()` for one covariate.
   In a comparison on seven such data sets each of these came closer to the truth than `mjs()` at its best
@@ -52,6 +55,11 @@
   residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
   bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
   bounds leave free, as in all other fits.
+- **A smooth with more functions than `x` has values is no longer refused by chance.** What rounding
+  leaves of a bend that no row sees was read as data, about 1e-17 of it, and the smoothing was then also
+  tried at a strength of 1e-50. `s(x, bs="ps", k=5)` on two values of `x` could end in "positive-definite
+  Hessian required" or in a variance of -7e52. A search that also chooses a length scale, and that of the
+  survival marginal-slope model, now reads penalties on the same columns together, as all others do.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two

@@ -6,45 +6,35 @@ use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use crate::special::{logaddexp, softplus};
 
 /// One term `λ_j·χ²_{h_j}` of a weighted sum of independent central chi-squares, with the
-/// weight's SIGN and the term's degrees of freedom both carried explicitly.
+/// weight's SIGN and the degrees of freedom both explicit.
 ///
-/// Two things separate this from a plain list of non-negative one-degree-of-freedom
-/// weights, and each of them is a distribution that form cannot express:
-///
-/// * **A negative weight makes a RATIO a tail.** `P(A/B > t)` for independent
-///   non-negative `A`, `B` is `P(A − tB > 0)`, so every F-shaped reference —
-///   any statistic whose scale was estimated from the same data — is a
-///   *signed* combination evaluated at zero. The classical `F_{a,b}` is the
-///   two-term case `λ = (1, −t·a/b)`, `h = (a, b)`.
-/// * **A multiplicity is not `h` copies of a weight.** It is, mathematically,
-///   but the integrand costs one complex logarithm per TERM, and a residual sum
-///   of squares carries `n − p` unit weights. Folding them into one term with
-///   `h = n − p` is what makes an `n`-sized reference cost the same as a
-///   `p`-sized one.
+/// * **A negative weight makes a RATIO a tail.** `P(A/B > t)` for independent non-negative
+///   `A`, `B` is `P(A − tB > 0)`, so every statistic whose scale was estimated from the same
+///   data is a *signed* combination evaluated at zero. `F_{a,b}` is the two-term case
+///   `λ = (1, −t·a/b)`, `h = (a, b)`.
+/// * **A multiplicity costs one term, not `h` copies.** The integrand takes one complex
+///   logarithm per TERM, and a residual sum of squares carries `n − p` unit weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeightedChiSquareTerm {
-    /// `λ_j`, of either sign. A zero weight contributes nothing and is dropped.
+    /// `λ_j`, of either sign. A zero weight is dropped.
     pub weight: f64,
-    /// `h_j > 0`. Real rather than integral: a two-moment summary of a spectrum
-    /// is a chi-square with a fractional shape, and this type is what carries it.
+    /// `h_j > 0`, real: a two-moment summary of a spectrum has a fractional shape.
     pub degrees_of_freedom: f64,
 }
 
-/// A probability together with a bound on its RELATIVE error: `|probability − P| ≤
-/// relative_error·P` for the exact `P`.
+/// A probability with a bound on its RELATIVE error: `|probability − P| ≤ relative_error·P`
+/// for the exact `P`.
 ///
-/// Relative rather than absolute because the values this carries reach `1e-300`, where an
-/// absolute bound says nothing. A `relative_error` of `1` or more is a bound that carries no
-/// information about the value beyond `0 ≤ P ≤ 1` — the typed form of "not resolved", which a
-/// caller reads instead of a number that looks exact. `NaN` in both fields marks invalid input.
+/// Relative because the values reach `1e-300`, where an absolute bound says nothing. A
+/// `relative_error` of `1` or more means "not resolved": it says no more than `0 ≤ P ≤ 1`.
+/// `NaN` in both fields marks invalid input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TailProbability {
     pub probability: f64,
     pub relative_error: f64,
     /// An upper bound on the exact `P` that holds whatever `relative_error` says: `1` where
-    /// nothing sharper is known, and the smallest subnormal where `P` is certified below the
-    /// double range (a Chernoff bound or the tail's own exponent put it under half the smallest
-    /// subnormal, so `0` is its correctly rounded value).
+    /// nothing sharper is known, the smallest subnormal where `P` is certified below half of it
+    /// (`0` is then its correctly rounded value).
     pub ceiling: f64,
 }
 
@@ -59,7 +49,7 @@ impl TailProbability {
     }
 
     /// A tail certified below half the smallest subnormal: `0` is its correctly rounded value,
-    /// and no relative statement about it is available, only the ceiling.
+    /// and only the ceiling bounds it.
     const fn below_double_range() -> Self {
         Self { probability: 0.0, relative_error: 1.0, ceiling: SMALLEST_SUBNORMAL }
     }
@@ -69,10 +59,10 @@ impl TailProbability {
         Self { probability, relative_error, ceiling: 1.0 }
     }
 
-    /// The same bound stated absolutely: `|probability − P| ≤ absolute_error()`. From
-    /// `P ≥ probability/(1 + relative_error)` and `P ≤ probability/(1 − relative_error)`, the
-    /// second being the binding one. A relative error of `1` or more leaves only
-    /// `P ∈ [0, ceiling]`, and `probability` lies in that interval, so the ceiling bounds it.
+    /// The bound stated absolutely: `|probability − P| ≤ absolute_error()`. Of
+    /// `P ≥ probability/(1 + relative_error)` and `P ≤ probability/(1 − relative_error)` the
+    /// second is the binding one. A relative error of `1` or more leaves only
+    /// `P ∈ [0, ceiling]`, which also holds `probability`, so the ceiling bounds it.
     pub fn absolute_error(&self) -> f64 {
         if self.probability.is_nan() || self.relative_error.is_nan() {
             return f64::NAN;
@@ -85,8 +75,7 @@ impl TailProbability {
 }
 
 /// Survival probability `P(Σ_j λ_j χ²_{h_j} > statistic)` for independent central chi-squares,
-/// with weights of EITHER SIGN, with a relative error bound on the value returned. See
-/// [`WeightedChiSquareTerm`] for why the sign and the multiplicity are worth carrying.
+/// with weights of EITHER SIGN ([`WeightedChiSquareTerm`]), with a relative error bound.
 ///
 /// # Method
 ///
@@ -97,36 +86,30 @@ impl TailProbability {
 /// K(s) = −½ Σ_j h_j ln(1 − 2λ_j s),
 /// ```
 ///
-/// valid for any `c` in `(0, s₊)`, `s₊ = 1/(2·max λ_j⁺)`. It is the tail itself rather than
-/// `1/2` plus a signed correction, which is where Imhof's form stops: the two halves of
-/// `½ + (1/π)∫…` cancel, and no quadrature recovers a tail below about `1e-16` from their
-/// difference. Here `exp(K(c) − c·x)` is factored out exactly, and the integral that remains
-/// is of order one at every `x`.
+/// valid for any `c` in `(0, s₊)`, `s₊ = 1/(2·max λ_j⁺)`. It is the tail itself. Imhof's form
+/// `½ + (1/π)∫…` cancels, and no quadrature recovers a tail below about `1e-16` from it. Here
+/// `exp(K(c) − c·x)` is factored out exactly, and the remaining integral is of order one at
+/// every `x`.
 ///
 /// `c` is the saddle point of `K(s) − s·x − ln s`, found by bisection on the sign of its
-/// derivative. Any `c` in the strip gives the same integral, so the saddle is a choice that
-/// makes the integrand concentrated, not a quantity whose error enters the answer, and the
-/// bisection stops once it is inside the saddle's own width. The contour through `c` is bent
-/// into a hyperbola with 45° asymptotes, opening toward the side where `exp(−s·x)` decays and
-/// away from the nearest singularity, so the integrand decays exponentially in `|Im s|`
-/// wherever `x ≠ 0` and algebraically at `x = 0`. The trapezoidal rule on `t = sinh v` is
-/// refined by halving until successive levels agree to their own rounding.
+/// derivative. Any `c` in the strip gives the same integral: the saddle only concentrates the
+/// integrand, so the bisection stops inside the saddle's own width. The contour through `c` is
+/// bent into a hyperbola with 45° asymptotes, opening toward the side where `exp(−s·x)` decays
+/// and away from the nearest singularity. The integrand then decays exponentially in `|Im s|`
+/// where `x ≠ 0` and algebraically at `x = 0`. The trapezoidal rule on `t = sinh v` is halved
+/// until successive levels agree to their own rounding.
 ///
 /// # The bound
 ///
-/// `relative_error` adds four derived pieces, none a tolerance: the difference between the
-/// last two trapezoid levels, a truncation bound on the integrand beyond the last node (from
+/// `relative_error` adds four derived pieces: the difference between the last two trapezoid
+/// levels, a truncation bound on the integrand beyond the last node (from
 /// `|1 + w·d| ≥ max(b, |w|·|Im d|)` on the hyperbola), the rounding of every node from the
 /// condition of its complex logarithms, and the rounding of the exponent `K(c) − c·x`. A
-/// probability below the subnormal range is `0` with relative error `1`, found either from the
+/// probability below the subnormal range is `0` with relative error `1`, found from the
 /// Chernoff bound `P ≤ exp(K(c) − c·x)` before any quadrature or from the exponent after it.
 ///
-/// # Exact special cases
-///
-/// * no nonzero weight — `Q ≡ 0`;
-/// * all weights positive and `x ≤ 0`, or all negative and `x ≥ 0` — the inequality is
-///   decided by the support;
-/// * `x = ±∞`.
+/// Without a nonzero weight, with weights of one sign and `x` on the other side of the support,
+/// and at `x = ±∞` the answer is exact.
 ///
 /// Returns `NaN` in both fields if any weight is non-finite, if any degrees-of-freedom is not
 /// finite and positive, or if `statistic` is `NaN`.
@@ -145,8 +128,7 @@ pub fn signed_weighted_chi_square_sf(terms: &[WeightedChiSquareTerm], statistic:
         }
     }
     if active.is_empty() {
-        // `Q` is identically zero: it exceeds a negative threshold with certainty and a
-        // non-negative one never.
+        // `Q` is identically zero.
         return TailProbability::exact(if statistic < 0.0 { 1.0 } else { 0.0 });
     }
     let any_positive = active.iter().any(|term| term.weight > 0.0);
@@ -171,10 +153,9 @@ pub fn signed_weighted_chi_square_sf(terms: &[WeightedChiSquareTerm], statistic:
 }
 
 /// `ln(η/2)`, `η = 2⁻¹⁰⁷⁴` the smallest subnormal: a tail below `η/2` rounds to `0`, so `0` is
-/// then `P` correctly rounded. `η/2 = 2⁻¹⁰⁷⁵` is not a double: `0.5·η` rounds (to even) to `0`,
-/// whose logarithm `−∞` no exponent is below, which left every underflow uncertified (gam#4563).
-/// So the threshold is `−1075·ln 2`, taken one relative `ε` low so that its own two roundings
-/// cannot lift it above the true value.
+/// then `P` correctly rounded. `η/2 = 2⁻¹⁰⁷⁵` is not a double (`0.5·η` rounds to `0`, whose
+/// logarithm `−∞` no exponent is below, gam#4563). So the threshold is `−1075·ln 2`, taken one
+/// relative `ε` low so that its own two roundings cannot lift it above the true value.
 const LN_HALF_SMALLEST_SUBNORMAL: f64 = -1075.0 * std::f64::consts::LN_2 * (1.0 + f64::EPSILON);
 
 /// Roundings between the saddle parameter `y` and one factor's coefficient `w_k`, apart from the
@@ -189,17 +170,17 @@ const COEFFICIENT_OPS: usize = 16;
 /// hypot and a log, and an atan2), the exp, cos and sin of `Φ`, and the final product and sum.
 const NODE_OPS: usize = 20;
 
-/// Roundings in the exponent `−Σ e_k ln m_k − θξ + ln τ − ln π + ln J` beyond its terms'
-/// own errors and the sum over `k` (the sum of its five parts and `ln π`), and the final exp.
+/// Roundings in the exponent `−Σ e_k ln m_k − θξ + ln τ − ln π + ln J` beyond its terms' own
+/// errors and the sum over `k` (the sum of its five parts and `ln π`), and the final exp.
 const PREFIX_OPS: usize = 8;
 
 /// `Σ_{i ∈ range} term(i)` by recursive halving.
 ///
-/// Every summand then passes through at most [`pairwise_depth`]`(n)` additions, so the sum errs
-/// by at most `γ_{⌈log₂ n⌉}·Σ|term(i)|` (Higham, *Accuracy and Stability of Numerical
-/// Algorithms*, 2nd ed., §4.2) where a running sum errs by `γ_{n−1}·Σ|term(i)|`. The sums over
-/// terms are the only place `n` enters the rounding, and at a thousand components the running
-/// sum's `γ_{n−1}` alone was `1e-13` times an exponent of order `n`.
+/// Every summand passes through at most [`pairwise_depth`]`(n)` additions, so the sum errs by at
+/// most `γ_{⌈log₂ n⌉}·Σ|term(i)|` (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd
+/// ed., §4.2), where a running sum errs by `γ_{n−1}·Σ|term(i)|`. These sums are the only place
+/// `n` enters the rounding: at a thousand components `γ_{n−1}` is `1e-13` times an exponent of
+/// order `n`.
 fn pairwise<T: Copy + std::ops::Add<Output = T>>(range: std::ops::Range<usize>, term: &impl Fn(usize) -> T) -> T {
     if range.len() == 1 {
         return term(range.start);
@@ -261,9 +242,9 @@ enum Kind {
 /// How the saddle `c ∈ (0, s₊)` is parameterized. `θ = 2·λ_ref·c`.
 #[derive(Clone, Copy, PartialEq)]
 enum Chart {
-    /// Some weight is positive, so `θ ∈ (0, 1)`: `y = logit θ`, which resolves both ends —
-    /// `θ` near `0` (a saddle near the pole, as in a lower tail) and `η = 1 − θ` near `0` (the
-    /// saddle pressed against `s₊`, as in a deep upper tail).
+    /// Some weight is positive, so `θ ∈ (0, 1)`: `y = logit θ`, which resolves both ends: `θ`
+    /// near `0` (a saddle near the pole, as in a lower tail) and `η = 1 − θ` near `0` (the saddle
+    /// pressed against `s₊`, as in a deep upper tail).
     Logit,
     /// No weight is positive (hence `x < 0`) and `c` is unbounded above: `y = ln θ`.
     Log,
@@ -308,8 +289,8 @@ struct Problem {
     /// `ln(exp(K(c) − c·x)·τ/π)` less `ln J`, and the bound on its rounding before `ln J`.
     ln_prefix: f64,
     prefix_error_scale: f64,
-    /// [`pairwise_depth`] of the sum over terms in the exponent, and of the sum over factors at
-    /// a node.
+    /// [`pairwise_depth`] of the sum over terms in the exponent, and of the sum over factors at a
+    /// node.
     prefix_depth: usize,
     node_depth: usize,
     /// `Σ e_k` over all factors, which scales the rounding of `Φ`.
@@ -328,8 +309,8 @@ impl Problem {
         // `f64::MAX` does not overflow `2λ_ref`.
         let xi = statistic / reference / 2.0;
         if !xi.is_finite() {
-            // The statistic is beyond every weight's scale by more than `f64` spans: above them it
-            // is an upper tail that underflows, below them nothing is resolved.
+            // The statistic exceeds every weight's scale by more than `f64` spans: a positive one
+            // is an upper tail that underflows, a negative one is not resolved.
             return Err(if statistic > 0.0 {
                 TailProbability::below_double_range()
             } else {
@@ -399,10 +380,9 @@ impl Problem {
         } else {
             log_error(point.y.abs() + point.ln_theta.abs() + point.theta_xi.abs().ln().abs() + ln_tau.abs())
         };
-        // The contour opens toward the side where `exp(−s·x)` decays, and its vertex curvature is
-        // set by the nearest singularity on that side, which is the reference branch point for
-        // `x ≥ 0` and the pole `s = 0` for `x < 0`; see `truncation` for why that is the one
-        // whose distance fixes the bound.
+        // The contour opens toward the side where `exp(−s·x)` decays. Its vertex curvature is set
+        // by the nearest singularity on that side: the reference branch point for `x ≥ 0`, the
+        // pole `s = 0` for `x < 0` (see `truncation`).
         let side = if statistic >= 0.0 { 1.0 } else { -1.0 };
         let alpha = 0.5
             * factors
@@ -478,8 +458,8 @@ impl Problem {
     /// a singularity behind the vertex (`σw > 0`, where `Re(1 + w·d) ≥ 1`) and for the nearest one
     /// in front (`|w| = 2α`: the squared distance from the hyperbola to it is `1 + 2(X − 1)²` in
     /// units of its own distance), and `b = 1/√2` for any farther one in front (the same distance
-    /// at `β = 2α/|w| ≥ 1` is at least `½ + 1/β − 1/(2β²) ≥ ½`). With `|d′| ≤ √2`, `|e^{−a·d}| =
-    /// e^{−γ·g}` and every factor past `T` on whichever bound is larger at `T`,
+    /// at `β = 2α/|w| ≥ 1` is at least `½ + 1/β − 1/(2β²) ≥ ½`). With `|d′| ≤ √2`,
+    /// `|e^{−a·d}| = e^{−γ·g}` and every factor past `T` on whichever bound is larger at `T`,
     /// `|f| ≤ A·t^{−E}·e^{−γg(t)}`, which integrates to `A·T^{1−E}/(E − 1)` and, since `g` is
     /// convex, to at most `A·T^{−E}·e^{−γg(T)}/(γ·g′(T))`. The bound times `cosh v` decreases in
     /// `v` once `E ≥ 1` or `γ·g′(T)·cosh V ≥ 1`, which is what lets it stand for the sum.
@@ -524,8 +504,8 @@ impl Problem {
         let t_max = f64::MAX / (4.0 * reach.max(self.alpha).max(self.linear.abs()));
         let v_max = t_max.asinh();
 
-        // Level 0: step `1/2` in `v` — a starting point, since the halving below decides the
-        // accuracy — extended until the tail beyond the last node is below the rounding of the sum.
+        // Level 0: step `1/2` in `v`, a starting point that the halving below refines, extended
+        // until the tail beyond the last node is below the rounding of the sum.
         let mut step = 0.5;
         let (origin, origin_bound, origin_error) = self.node(0.0);
         let mut sum = 0.5 * origin;
@@ -608,8 +588,7 @@ impl Problem {
         };
         let probability = (self.ln_prefix + ln_integral).exp().min(1.0);
         if probability == 0.0 {
-            // The tail's own exponent, widened by its error, is what certifies it: under half the
-            // smallest subnormal, `0` is `P` correctly rounded.
+            // The tail's own exponent, widened by its error, certifies it.
             return if self.ln_prefix + ln_integral + log_error < LN_HALF_SMALLEST_SUBNORMAL {
                 TailProbability::below_double_range()
             } else {
@@ -618,10 +597,9 @@ impl Problem {
         }
         let mut relative_error = log_error.exp_m1();
         if probability < f64::MIN_POSITIVE {
-            // A subnormal result is rounded to an absolute half-spacing `η/2`, not a relative
-            // one. `η/2` itself is not a double (it rounds to zero), so the ratio
-            // `(η/2)/(p − η/2)` is taken in units of `η`: `p = k·η` with `k` an integer, and
-            // `1/(2k − 1)` is exact in its operands.
+            // A subnormal result is rounded to an absolute half-spacing `η/2`, which is not a
+            // double, so `(η/2)/(p − η/2)` is taken in units of `η`: `p = k·η` with `k` an integer,
+            // and `1/(2k − 1)` is exact in its operands.
             relative_error += log_error.exp() / (2.0 * (probability / SMALLEST_SUBNORMAL) - 1.0);
         }
         TailProbability::with_relative_error(probability, relative_error)
@@ -639,8 +617,8 @@ fn complex_log1p(re: f64, im: f64) -> (f64, f64, f64) {
 }
 
 /// Bisection for the saddle in the chart's parameter, stopped once the bracket is inside the
-/// saddle's own width `τ` (in relative units of `c`), where moving `c` further changes only how
-/// concentrated the integrand is, not its integral.
+/// saddle's own width `τ` (in relative units of `c`): moving `c` within it changes only how
+/// concentrated the integrand is.
 fn saddle(chart: Chart, scaled: &[Scaled], xi: f64, total: f64) -> Point {
     let (mut low, mut high) = match chart {
         Chart::Logit => {
@@ -655,7 +633,7 @@ fn saddle(chart: Chart, scaled: &[Scaled], xi: f64, total: f64) -> Point {
                     Kind::Negative => negative += term.exponent,
                 }
             }
-            // At `low` every positive `ρ ≤ e^y` and `−θξ ≤ θ·max(0, −ξ)`, so the slope is `≤ 0`; at
+            // At `low` every positive `ρ ≤ e^y` and `−θξ ≤ θ·max(0, −ξ)`, so the slope is `≤ 0`. At
             // `high` the reference terms alone give `1 + H₋/2 + max(ξ, 0)`, which outweighs every
             // negative `ρ > −1` and `θξ < max(ξ, 0)`, so it is `≥ 0`.
             let low = -if xi < 0.0 { logaddexp(positive.ln(), (-xi).ln()) } else { positive.ln() };
@@ -664,7 +642,7 @@ fn saddle(chart: Chart, scaled: &[Scaled], xi: f64, total: f64) -> Point {
             (low, high)
         }
         Chart::Log => {
-            // `θ|ξ| = 1` leaves the negative `Σ e ρ` to make the slope negative, and `θ|ξ| = 1 + H/2`
+            // `θ|ξ| = 1` leaves the negative `Σ e ρ` to make the slope negative; `θ|ξ| = 1 + H/2`
             // outweighs it since every `ρ > −1`.
             let ln_xi = (-xi).ln();
             (-ln_xi, (1.0 + total).ln() - ln_xi)

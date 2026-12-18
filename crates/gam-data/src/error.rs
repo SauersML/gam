@@ -8,66 +8,48 @@ use std::path::Path;
 /// Why a table could not be read or encoded.
 #[derive(Debug, Clone)]
 pub enum DataError {
-    /// Schema/column shape disagrees with the file: row width mismatch,
-    /// requested column missing from headers, schema-declared kind violated by
-    /// a row, or an unseen categorical level encountered under
-    /// `UnseenCategoryPolicy::Error`.
+    /// The columns disagree with the schema: a record of another width, a kind the cells of a
+    /// column violate, or parts of a table that do not fit together.
     SchemaMismatch { reason: String },
-    /// Failed to open, decode, or read structural bytes of the source
-    /// (CSV/TSV row read, parquet metadata, file extension detection, Arrow
-    /// record-batch reads, or dictionary decoding).
+    /// The source could not be opened, decoded or read (delimited rows, their widths included,
+    /// Parquet, Arrow batches and dictionaries, an unknown file extension).
     ParseError { reason: String },
-    /// Internal encoding bookkeeping failed: a categorical map expected by the
-    /// schema path was missing, or a level expected to be present in the
-    /// per-column inference state was not found during fix-up.
+    /// Internal bookkeeping failed: a categorical code outside its levels, or cells that do not
+    /// fill the table.
     EncodingFailure { reason: String },
-    /// The source has no headers, no rows, or contains an empty / missing
-    /// field at a row that requires a value.
+    /// The source has no columns or no rows, or an empty field where a value is required.
     EmptyInput { reason: String },
-    /// A cell value cannot be used as a feature: an Arrow null or an
-    /// unsupported Arrow data type for the column. A missing, non-finite or
-    /// unseen cell of a column the model reads is [`DataError::InvalidCell`].
+    /// A value or type no encoder reads, such as an unsupported Arrow type or a categorical code
+    /// outside the declared levels. A missing, non-finite or unseen cell of a column the model
+    /// reads is [`DataError::InvalidCell`].
     InvalidValue { reason: String },
-    /// One cell of a column the model reads cannot be encoded: a missing or
-    /// non-finite numeric value, a missing categorical label, or a label the
-    /// training data never had. Structured so every front end routes it by
-    /// variant rather than by message: at predict time Python raises
-    /// `DataError` and the CLI prints the same text and advice.
+    /// One cell of a column the model reads cannot be encoded. It has fields so that front ends
+    /// route it by variant, not by message.
     InvalidCell {
         /// The column holding the cell.
         column: String,
-        /// The 1-based data row, as the message prints it.
+        /// The 1-based data row.
         row: usize,
         problem: CellProblem,
-        /// The data file the row came from, when the table was read from one.
+        /// The data file, when the table was read from one.
         source: Option<String>,
     },
-    /// A complete table reached the fitting boundary but one of its columns
-    /// cannot identify a model effect. Unlike `InvalidValue`, this retains
-    /// both pieces of machine-readable context for front ends.
+    /// A column of a complete table cannot identify a model effect, or has a duplicate name.
     DegenerateColumn { column: String, problem: String },
-    /// A formula or call site references a column name that is not present in
-    /// the input data. Structured so the FFI boundary can raise a typed
-    /// Python exception (`gamfit.errors.ColumnNotFoundError`) carrying the missing
-    /// name, available columns, and similarity suggestions as attributes —
-    /// not as a parsed-back-out substring of the human display text.
-    ///
+    /// A formula or a call names a column the data do not have. It has fields so that the Python
+    /// boundary can raise `gamfit.errors.ColumnNotFoundError` with them as attributes.
     ColumnNotFound {
-        /// The missing column name, exactly as the user wrote it.
+        /// As the user wrote it.
         name: String,
-        /// Optional role label (`"response"`, `"entry"`, `"exit"`, etc.)
-        /// supplied at the resolution site to disambiguate which slot in the
-        /// formula referenced the bad name. `None` for bare term references.
+        /// Which slot named it (`"response"`, `"entry"`, `"exit"`); `None` for a bare term.
         role: Option<String>,
         /// The headers of the input table, in its order.
         available: Vec<String>,
-        /// Cheap similarity suggestions (case-insensitive substring or
-        /// shared-prefix length ≥ 3), sorted; empty when no header is close.
+        /// Headers that contain the name or are contained in it, or share a prefix of three or
+        /// more characters, whatever their case; sorted.
         similar: Vec<String>,
-        /// True iff the available set has exactly one entry and that entry
-        /// contains a literal tab — i.e. the user almost certainly handed gam
-        /// a TSV file under a `.csv` filename. Surfaced as a structured
-        /// boolean rather than re-parsed from prose at the boundary.
+        /// The only header contains a tab or a semicolon: the file probably has another separator
+        /// than its extension says.
         tsv_hint: bool,
     },
 }
@@ -77,10 +59,9 @@ pub enum DataError {
 pub enum CellProblem {
     /// A missing, NaN or infinite value in a numeric column.
     NonFinite,
-    /// A missing label in a categorical column: a missing label is not a level.
+    /// A missing label in a categorical column; it is not a level.
     MissingLevel,
-    /// A label the training data never had, in a column whose levels were
-    /// fixed at fit time.
+    /// A label the training data never had.
     UnseenLevel {
         level: String,
         /// The column's training levels, in schema order.
@@ -132,13 +113,9 @@ impl DataError {
         }
     }
 
-    /// Attach the source file to errors produced while loading a table.
-    ///
-    /// Column lookup and degenerate-column errors already identify the
-    /// offending column and expose structured fields to the Python boundary,
-    /// so they deliberately remain unchanged. An invalid cell keeps its
-    /// structured column and row and records the file beside them; all other
-    /// ingest failures need the file identity in their reason.
+    /// Attach the source file to an error of loading a table: beside the fields of an invalid
+    /// cell, inside the reason of the others. Column errors name their column and stay as they
+    /// are.
     #[must_use]
     pub(crate) fn with_source_path(self, path: &Path) -> Self {
         let qualify = |reason: String| {
@@ -170,8 +147,8 @@ impl DataError {
         }
     }
 
-    /// The remediation a user can act on, when the failure has one; the single
-    /// source of the advice every front end prints beside the error.
+    /// What the user can do about the failure, when there is something. Every front end prints
+    /// it beside the error.
     #[must_use]
     pub fn advice(&self) -> Option<String> {
         match self {
@@ -219,11 +196,8 @@ impl DataError {
         }
     }
 
-    /// The user-facing category every front end classifies this failure by.
-    ///
-    /// A missing column is a defect of the request (the formula names a
-    /// column the table does not have); encoding bookkeeping is an engine
-    /// invariant; every other ingest failure is a property of the data.
+    /// The category front ends classify the failure by. A missing column is a defect of the
+    /// request, an encoding failure one of the engine, and every other a property of the data.
     #[must_use]
     pub fn error_category(&self) -> ErrorCategory {
         match self {
@@ -238,11 +212,8 @@ impl DataError {
         }
     }
 
-    /// Build a typed `ColumnNotFound` from the column map of the resolved
-    /// dataset. Centralises the similarity / TSV-hint heuristics that the
-    /// legacy `missing_column_message` helper used to perform inline so all
-    /// callers — leaf `resolve_col*` shims and the requested-columns
-    /// projection — produce identical payloads.
+    /// `ColumnNotFound` for `name`, with the similar headers and the separator hint, from the
+    /// table's column map.
     pub fn column_not_found(
         col_map: &HashMap<String, usize>,
         name: &str,

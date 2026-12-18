@@ -17,19 +17,13 @@ impl SphereManifold {
         Self { intrinsic_dim }
     }
 
-    /// Reject points that are not on the unit sphere. This guards the maps
-    /// that are only meaningful at a genuine manifold point — `log_map`,
-    /// `metric_tensor`, `tangent_basis`, `project_tangent` — where a non-unit `p` makes `v − p(pᵀv)` not even tangent. It is
-    /// deliberately *not* applied to `exp_map` / `exp_map_vjp`, the forward and
-    /// adjoint pair used by reverse-mode autodiff: they accept any nonzero
-    /// ambient `point`, so finite-difference probes can step off the sphere
-    /// (see `exp_map`).
+    /// Refuse a point that is not on the unit sphere, where `v − p(pᵀv)` is not even tangent.
+    /// `exp_map` and `exp_map_vjp` do without this check: they accept any nonzero ambient `point`,
+    /// so that finite differences can step off the sphere.
     ///
     /// The band is the widest `|‖p‖² − 1|` an f64 normalization leaves
-    /// ([`unit_normalization_band`](gam_math::roundoff::unit_normalization_band)).
-    /// Iterates meet it by construction, because `exp_map` normalizes its
-    /// output, so a larger defect names an input that was not normalized in
-    /// f64. It is refused with the measured defect, never normalized silently.
+    /// ([`unit_normalization_band`](gam_math::roundoff::unit_normalization_band)); see
+    /// [`GeometryError::PointOffUnitSphere`].
     fn require_unit(&self, point: ArrayView1<'_, f64>) -> GeometryResult<()> {
         let n2 = dot(point, point);
         let squared_norm_defect = (n2 - 1.0).abs();
@@ -51,20 +45,15 @@ impl SphereManifold {
         let xi = &tangent_vec.to_owned() - &(point.to_owned() * c);
         let theta = norm(xi.view());
         if Self::geodesic_is_small_angle(theta) {
-            // Numerically-stable evaluation of the geodesic below as θ→0: once
-            // θ² ≤ ε, cos(θ) and sin(θ)/θ both round to within u of 1 (see
-            // `geodesic_is_small_angle`), so the map degenerates to `p + ξ`. This keeps
-            // the geodesic a SINGLE map, bit-identical and C¹ across the branch
-            // boundary, with a matching adjoint in `exp_map_vjp`.
+            // The small-angle form of the geodesic below, see `geodesic_is_small_angle`.
             return &point + &xi;
         }
         point.to_owned() * theta.cos() + xi * (theta.sin() / theta)
     }
 
-    /// Whether the geodesic `cos θ·p + (sin θ/θ)·ξ` equals its small-angle form
-    /// `p + ξ` to rounding. The corrections are `θ²/2` in `cos θ` and `θ²/6` in
-    /// `sin θ/θ`, so both round to within `u = ε/2` of 1 once `θ² ≤ ε`.
-    /// `exp_map` and `exp_map_vjp` branch on this one predicate, so the value and
+    /// Whether the geodesic `cos θ·p + (sin θ/θ)·ξ` equals `p + ξ` to rounding. The corrections are
+    /// `θ²/2` in `cos θ` and `θ²/6` in `sin θ/θ`, so both factors round to within `u = ε/2` of 1
+    /// once `θ² ≤ ε`. `exp_map` and `exp_map_vjp` branch on this one predicate, so the value and
     /// its adjoint switch at the same θ.
     fn geodesic_is_small_angle(theta: f64) -> bool {
         theta * theta <= f64::EPSILON
@@ -134,19 +123,13 @@ impl RiemannianManifold for SphereManifold {
         let m = self.ambient_dim();
         check_len("Sphere point", point.len(), m)?;
         check_len("Sphere tangent", tangent_vec.len(), m)?;
-        // `point` need not satisfy ‖p‖ = 1: this is the forward whose reverse
-        // mode [`exp_map_vjp`](Self::exp_map_vjp) differentiates, and the
-        // finite-difference pins (`tests/manifolds/geometry.rs`)
-        // step `point` off the unit sphere on purpose, so the map must stay
-        // smooth in the raw ambient coordinates rather than reject them. With
-        // `c = p·v` the tangent component is `ξ = v − c·p` (the orthogonal
-        // projection only when ‖p‖ = 1).
+        // `point` need not satisfy ‖p‖ = 1: `exp_map_vjp` differentiates this map in raw ambient
+        // coordinates, so it must stay smooth off the sphere. With `c = p·v` the tangent component
+        // is `ξ = v − c·p`, the orthogonal projection only when ‖p‖ = 1.
         //
-        // The ambient geodesic is then normalized. At a unit `p` it already has
-        // norm 1 in exact arithmetic, so normalizing changes nothing but the
-        // rounding, and it keeps every output inside the f64 normalization band
-        // that `require_unit` enforces: iterates of any length cannot drift off
-        // the sphere one rounding per step.
+        // At a unit `p` the geodesic has norm 1 in exact arithmetic. Normalizing it keeps every
+        // output inside the band of `require_unit`, so long iterations cannot drift off the sphere
+        // one rounding per step.
         let geodesic = Self::ambient_geodesic(point, tangent_vec);
         let length = norm(geodesic.view());
         if !(length > 0.0 && length.is_finite()) {
@@ -168,14 +151,9 @@ impl RiemannianManifold for SphereManifold {
         self.require_unit(p_from)?;
         self.require_unit(p_to)?;
         let c = dot(p_from, p_to).clamp(-1.0, 1.0);
-        // Geodesic length via the chord/haversine form theta = 2·arcsin(|p-q|/2)
-        // rather than acos(p·q). For nearby unit vectors p·q = 1 − |p-q|²/2
-        // saturates to ~1, so `1 − c` carries only ~eps/(theta²/2) relative
-        // accuracy and acos(1−x) ≈ √(2x) amplifies it to ~eps/theta² error in
-        // theta. The chord |p-q| is formed straight from the coordinates (no
-        // near-1 subtraction) and stays accurate to ~1e-12 across the range.
-        // Identical points give chord 0 → theta 0 (preserving the short-circuit
-        // below); the dot product c is still used for the tangent direction.
+        // The length is θ = 2·arcsin(‖p − q‖/2), not acos(p·q). For near points the product,
+        // 1 − ‖p − q‖²/2, saturates at 1, and acos turns its rounding into a relative error of
+        // about ε/θ² in θ. The chord comes straight from the coordinates, accurate to about 1e-12.
         let mut chord_sq = 0.0_f64;
         for i in 0..m {
             let d = p_to[i] - p_from[i];
@@ -196,16 +174,11 @@ impl RiemannianManifold for SphereManifold {
             * (p_to_l1 + c.abs() * p_from_l1);
         if !(u_nrm > resolution) {
             if c > 0.0 {
-                // p_to coincides with p_from to rounding, so the logarithm is
-                // zero within that band.
+                // p_to coincides with p_from to rounding.
                 return Ok(Array1::<f64>::zeros(m));
             }
-            // An unresolvable tangent direction opposite p_from means p_to is
-            // its antipode. The logarithm there is multivalued — every unit
-            // u ⟂ p_from satisfies Exp_{p_from}(πu) = −p_from — so there is no
-            // single correct answer to return. Surface it rather than
-            // fabricating an arbitrary basis direction (which was also
-            // discontinuous across the cut locus).
+            // p_to is the antipode of p_from, where the logarithm is multivalued: every unit
+            // u ⟂ p_from satisfies Exp_{p_from}(πu) = −p_from. There is no single answer.
             return Err(GeometryError::Singular(
                 "sphere log map is undefined at the antipode (cut locus)",
             ));
@@ -253,16 +226,12 @@ impl RiemannianManifold for SphereManifold {
         check_len("Sphere exp_map_vjp point", point.len(), m)?;
         check_len("Sphere exp_map_vjp tangent", tangent_vec.len(), m)?;
         check_len("Sphere exp_map_vjp grad", grad_output.len(), m)?;
-        // No `require_unit` here: this is the exact adjoint of
-        // [`exp_map`](Self::exp_map), which accepts any nonzero ambient `point`.
-        // The general branch below carries the `c(1 − |p|²)` terms, so it is
-        // correct for any ambient `p`; gating on ‖p‖ = 1 would make that branch
-        // unreachable and break the off-sphere finite-difference contract the VJP
-        // exists for.
+        // No `require_unit`: this is the adjoint of [`exp_map`](Self::exp_map), which accepts any
+        // nonzero ambient `point`, and the `c(1 − ‖p‖²)` terms below keep it exact there.
         //
-        // `exp_map` returns `y = ỹ/‖ỹ‖` with `ỹ` the ambient geodesic. The
-        // normalization pulls a cotangent back to `(g − y(y·g))/‖ỹ‖` on `ỹ`, and
-        // the closed form below pulls that back through the geodesic.
+        // `exp_map` returns `y = ỹ/‖ỹ‖` with `ỹ` the ambient geodesic. The normalization pulls a
+        // cotangent back to `(g − y(y·g))/‖ỹ‖` on `ỹ`, and the closed form below pulls that back
+        // through the geodesic.
         let geodesic = Self::ambient_geodesic(point, tangent_vec);
         let length = norm(geodesic.view());
         if !(length > 0.0 && length.is_finite()) {
@@ -274,11 +243,6 @@ impl RiemannianManifold for SphereManifold {
         let radial = dot(unit.view(), grad_output);
         let geodesic_cotangent = (&grad_output.to_owned() - &(&unit * radial)) / length;
 
-        // Forward geodesic: with `xi = (I - p p^T) v`, `theta = |xi|`,
-        //   ỹ = cos(theta) p + (sin(theta)/theta) xi.
-        // We differentiate this closed form and return the transpose-applied
-        // (vector–Jacobian) products w.r.t. the base point `p` and the raw
-        // (unprojected) tangent input `v`.
         let c = dot(point, tangent_vec); // p · v
         let xi = &tangent_vec.to_owned() - &(point.to_owned() * c);
         let theta = norm(xi.view());
@@ -286,17 +250,10 @@ impl RiemannianManifold for SphereManifold {
         let p = point;
         let v = tangent_vec;
 
-        // Small-theta branch of the FORWARD is the geodesic limit `y = p + xi`
-        // (see `exp_map`), with `xi = v - c p`, `c = p·v`. Its exact Jacobians
-        // are
-        //   dy/dv = I - p p^T,     dy/dp = (1 - c) I - p v^T,
-        // so the transpose-applied pullbacks of cotangent `g` are
-        //   grad_v = (I - p p^T) g = g - p (p·g),
-        //   grad_p = (1 - c) g - v (p·g).
-        // These are exactly the theta -> 0 limit of the general branch below, so
-        // the VJP is continuous at the switch. At p = g = e1, xi = 0 they give
-        // grad_v = (I - p p^T) g = 0 — the correct radial derivative. The switch
-        // is `exp_map`'s own, `geodesic_is_small_angle`.
+        // The small-angle form is `y = p + xi` with `xi = v − c p`, so
+        //   dy/dv = I − p pᵀ,             dy/dp = (1 − c) I − p vᵀ,
+        //   grad_v = g − p (p·g),         grad_p = (1 − c) g − v (p·g),
+        // the theta → 0 limit of the general branch: the VJP is continuous at the switch.
         if Self::geodesic_is_small_angle(theta) {
             let p_dot_g = dot(p, g);
             let grad_v = &g.to_owned() - &(p.to_owned() * p_dot_g);
@@ -307,35 +264,30 @@ impl RiemannianManifold for SphereManifold {
         let sin_t = theta.sin();
         let cos_t = theta.cos();
         let g_fn = sin_t / theta; // g(theta) = sin(theta)/theta
-        // g'(theta) = (theta cos(theta) - sin(theta)) / theta^2.
+        // g'(theta)
         let g_prime = (theta * cos_t - sin_t) / (theta * theta);
 
-        // We do NOT assume |p| == 1: the forward `exp_map` uses `point`
-        // verbatim, so the honest VJP must be exact for any ambient `p`. With
-        //   c = p·v,  n2 = |p|^2,  xi = v - c p,  theta = |xi|,
+        // For any ambient `p`, with
+        //   c = p·v,  n2 = ‖p‖²,  xi = v − c p,  theta = ‖xi‖,
         //   y = cos(theta) p + g(theta) xi,
-        // and using xi·p = c(1 - n2), the differentials give (see module
-        // notes / derivation below) for any cotangent `g`:
-        //   grad_v = alpha * w_v + g_fn (g - p (p·g)),
-        //   grad_p = cos(theta) g + alpha * w_p - g_fn (c g + v (p·g)),
+        // and xi·p = c(1 − n2), the pullbacks of a cotangent `g` are
+        //   grad_v = alpha * w_v + g_fn (g − p (p·g)),
+        //   grad_p = cos(theta) g + alpha * w_p − g_fn (c g + v (p·g)),
         // where
-        //   alpha = -sin(theta)(p·g) + g'(theta)(xi·g),
-        //   w_v   = (xi - c(1 - n2) p) / theta,
-        //   w_p   = -(c xi + c(1 - n2) v) / theta.
-        // For unit p (n2 == 1) the `c(1 - n2)` terms vanish and this reduces
-        // to the textbook on-sphere Jacobi-field VJP.
+        //   alpha = −sin(theta)(p·g) + g'(theta)(xi·g),
+        //   w_v   = (xi − c(1 − n2) p) / theta,
+        //   w_p   = −(c xi + c(1 − n2) v) / theta.
+        // At a unit p the `c(1 − n2)` terms vanish.
         let n2 = dot(p, p);
         let p_dot_g = dot(p, g);
         let xi_dot_g = dot(xi.view(), g);
         let alpha = -sin_t * p_dot_g + g_prime * xi_dot_g;
         let cn = c * (1.0 - n2);
 
-        // w_v = (xi - c(1-n2) p) / theta.
         let w_v = (&xi - &(p.to_owned() * cn)) / theta;
         let g_perp = &g.to_owned() - &(p.to_owned() * p_dot_g);
         let grad_v = &(&w_v * alpha) + &(&g_perp * g_fn);
 
-        // w_p = -(c xi + c(1-n2) v) / theta.
         let w_p = (&(&xi * c) + &(v.to_owned() * cn)) / (-theta);
         let p_term = &(g.to_owned() * c) + &(v.to_owned() * p_dot_g);
         let grad_p = &(&(&w_p * alpha) + &(g.to_owned() * cos_t)) - &(&p_term * g_fn);
@@ -359,12 +311,9 @@ pub(crate) fn validate_sphere_matrix(values: ArrayView2<'_, f64>) -> Result<(), 
     Ok(())
 }
 
-/// The rows of `values` as points on the unit sphere. Each row must already be
-/// unit-norm within the band an f64 normalization leaves
-/// ([`unit_normalization_band`](gam_math::roundoff::unit_normalization_band)).
-/// That is the entry rule `SphereManifold` applies to its points, so `"sphere"`
-/// and `stiefel(k=1)` accept the same data. A row off the sphere is refused
-/// with its measured defect, never normalized silently.
+/// The rows of `values` as points on the unit sphere, each unit-norm within the band an f64
+/// normalization leaves. That is the entry rule of `SphereManifold`, so `"sphere"` and
+/// `stiefel(k=1)` accept the same data. A row off the sphere is refused with its defect.
 pub(crate) fn require_unit_sphere_rows(values: ArrayView2<'_, f64>) -> Result<Array2<f64>, String> {
     validate_sphere_matrix(values)?;
     let band = gam_math::roundoff::unit_normalization_band(values.ncols());
@@ -381,12 +330,12 @@ pub(crate) fn require_unit_sphere_rows(values: ArrayView2<'_, f64>) -> Result<Ar
     Ok(values.to_owned())
 }
 
-/// Batched Riemannian log map of each row of `values` at a single `base`, in
-/// ambient tangent coordinates. Rows and base must be unit-norm under the same
-/// entry rule as the [`SphereManifold::log_map`] trait method
-/// (`require_unit_sphere_rows`); the geodesic angle uses the numerically stable
-/// `atan2(|u|, p·q)` form. Errors at antipodal points. This is the
-/// response-geometry companion to the trait method.
+/// Logarithm of each row of `values` at one `base`, in ambient tangent coordinates.
+///
+/// # Errors
+///
+/// When a row or the base is not unit-norm (`require_unit_sphere_rows`), or a row is antipodal to
+/// the base.
 pub fn response_sphere_log_map(
     values: ArrayView2<'_, f64>,
     base: ArrayView1<'_, f64>,
@@ -398,7 +347,6 @@ pub fn response_sphere_log_map(
     if d != b_mat.ncols() {
         return Err("spherical values and base point have different dimensions".to_string());
     }
-    // The angle of every row reads its inner product with the base point.
     let dots = fast_av(&y, &b_mat.row(0));
     let mut out = Array2::<f64>::zeros((n, d));
     let base_l1: f64 = b_mat.row(0).iter().map(|v| v.abs()).sum();
@@ -409,12 +357,9 @@ pub fn response_sphere_log_map(
     for row in 0..n {
         let mut dot = dots[row];
         dot = dot.clamp(-1.0, 1.0);
-        // Geodesic angle via theta = atan2(|u|, p·q) with u = q − (p·q)p, the
-        // component of q orthogonal to p (|u| = sin theta). For nearby points
-        // p·q rounds to exactly 1.0 in f64 and acos(p·q) collapses a genuine
-        // ~1e-9 distance to 0; |u| is formed straight from the coordinates with
-        // no near-1 subtraction, so atan2(|u|, p·q) ≈ |u| stays accurate and
-        // the tangent norm equals the geodesic distance as documented.
+        // θ = atan2(‖u‖, p·q) with u = q − (p·q)p and ‖u‖ = sin θ. For near points p·q rounds to
+        // 1.0 and acos would turn a distance of about 1e-9 into 0, while ‖u‖ comes straight from
+        // the coordinates.
         let mut s_sq = 0.0_f64;
         let mut row_l1 = 0.0_f64;
         for col in 0..d {
@@ -424,9 +369,8 @@ pub fn response_sphere_log_map(
         }
         let s = s_sq.sqrt();
         if !(s > growth * (row_l1 + dot.abs() * base_l1)) {
-            // The tangent direction is inside its own rounding band. Opposite
-            // `base` that is the antipode, where the log map has no direction;
-            // beside `base` the row coincides with it and its log is zero.
+            // The direction is inside its rounding band. Opposite `base` that is the antipode;
+            // beside `base` the row coincides with it and its logarithm is zero.
             if dot < 0.0 {
                 return Err("spherical log map is undefined at antipodal points".to_string());
             }
@@ -443,11 +387,8 @@ pub fn response_sphere_log_map(
     Ok(out)
 }
 
-/// Batched Riemannian exp map of each tangent row at a single `base`, returning
-/// points on the unit sphere. The base must be unit-norm
-/// (`require_unit_sphere_rows`); the orthogonal
-/// component of the tangent drives the geodesic step `cos(r)·p + (sin r / r)·z`.
-/// This is the response-geometry companion to [`SphereManifold::exp_map`].
+/// Exponential of each tangent row at one unit-norm `base`: `cos(r)·p + (sin r / r)·z`, with `z`
+/// the component of the tangent orthogonal to `p` and `r = ‖z‖`, normalized.
 pub fn response_sphere_exp_map(
     tangent: ArrayView2<'_, f64>,
     base: ArrayView1<'_, f64>,
@@ -461,7 +402,6 @@ pub fn response_sphere_exp_map(
     if !tangent.iter().all(|v| v.is_finite()) {
         return Err("spherical tangent must contain only finite values".to_string());
     }
-    // The component of every row along the base point.
     let radials = fast_av(&tangent, &b_mat.row(0));
     let mut out = Array2::<f64>::zeros((n, d));
     for row in 0..n {
@@ -540,15 +480,11 @@ fn sphere_mean_candidates(
         candidates.push(unit.clone());
         candidates.push(unit.mapv(|x| -x));
     }
-    // The dominant eigenvector of `M` always lies IN the subspace where the data
-    // is spread. When the points are balanced around a great circle (e.g. an
-    // equilateral triangle on the equator, `M = diag(1.5, 1.5, 0)`), the extrinsic
-    // mean is the zero vector (dropped above) and every dominant-eigenvector seed
-    // sits on the equator, so descent converges to an equatorial data point. The
-    // TRUE Fréchet mean is on the axis ORTHOGONAL to the spread — the SMALLEST
-    // eigenvalue eigenvector. Seed the descent from the full orthonormal eigenbasis
-    // of `M` (both signs); the caller keeps the lowest-objective converged result,
-    // so non-degenerate inputs are unaffected.
+    // The dominant eigenvector of `M` lies where the data are spread. For points balanced around
+    // a great circle (an equilateral triangle on the equator) the extrinsic mean is zero and the
+    // descent from a dominant axis ends at a data point, while the Fréchet mean is on the axis
+    // ORTHOGONAL to the spread, the eigenvector of the smallest eigenvalue. So every eigenvector
+    // is a seed, with both signs; the caller keeps the lowest objective.
     for axis in sphere_eigenbasis(moment.view()) {
         let nrm = norm(axis.view());
         if nrm > 0.0 {
@@ -560,14 +496,8 @@ fn sphere_mean_candidates(
     Ok(candidates)
 }
 
-/// Orthonormal eigenbasis of a symmetric PSD matrix, from one symmetric
-/// eigendecomposition.
-///
-/// The returned set spans the full `d`-dimensional space, covering the
-/// least-dominant (orthogonal) axes that the dominant-only seed never reaches,
-/// including the null space of `M` (the pole for an equatorial great-circle
-/// spread), which is where the true Fréchet mean lives. A decomposition that
-/// fails contributes no seeds; the extrinsic and dominant-axis seeds remain.
+/// Orthonormal eigenbasis of a symmetric PSD matrix, its null space included. A decomposition that
+/// fails contributes no seeds; the extrinsic mean remains one.
 fn sphere_eigenbasis(moment: ArrayView2<'_, f64>) -> Vec<Array1<f64>> {
     sphere_moment_eigensystem(moment)
         .map(|system| {
@@ -581,8 +511,7 @@ fn sphere_eigenbasis(moment: ArrayView2<'_, f64>) -> Vec<Array1<f64>> {
         .unwrap_or_default()
 }
 
-/// The symmetric eigendecomposition `(values, vectors)` of a moment matrix, or
-/// `None` for a decomposition that fails.
+/// Eigenvalues and eigenvectors of a moment matrix, or `None` if the decomposition fails.
 fn sphere_moment_eigensystem(moment: ArrayView2<'_, f64>) -> Option<(Array1<f64>, Array2<f64>)> {
     moment.eigh(Side::Lower).ok()
 }
@@ -592,9 +521,8 @@ fn sphere_second_moment(values: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64
     fast_xt_diag_x(&values, &weights)
 }
 
-/// Dominant eigenvector of a symmetric PSD matrix: the eigenvector of its
-/// largest eigenvalue from one symmetric eigendecomposition, or `None` when that
-/// eigenvalue is not positive (a zero matrix has no dominant direction).
+/// Eigenvector of the largest eigenvalue of a symmetric PSD matrix, or `None` when that eigenvalue
+/// is not positive.
 fn sphere_dominant_axis(moment: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
     let (values, vectors) = sphere_moment_eigensystem(moment)?;
     if values.is_empty() {
@@ -612,27 +540,15 @@ fn sphere_dominant_axis(moment: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
     Some(vectors.column(top).to_owned())
 }
 
-/// Deterministic equatorial minimizer for a non-identifiable (antipodal /
-/// degenerate) Fréchet problem.
+/// One minimizer of a Fréchet problem that has many.
 ///
-/// When the data's second-moment matrix has its mass concentrated along a single
-/// axis `a` (e.g. equal-weight `{e1, −e1}` gives `M = diag(1,0,…)`), the Fréchet
-/// objective `½ Σ wᵢ d(μ, pᵢ)²` is minimized by the ENTIRE great subsphere
-/// orthogonal to `a` — every point of that equator is an exact minimizer, so no
-/// log-map iteration can converge to a unique point. Rather than reporting the
-/// problem as unsolvable (which would contradict the documented contract), pick
-/// one minimizer that is fully determined by the inputs:
+/// When the second-moment matrix `M = Σ wᵢ pᵢ pᵢᵀ` has its mass along one axis `a` (equal weights
+/// on `{e1, −e1}`), every point of the great subsphere orthogonal to `a` minimizes
+/// `Σ wᵢ d(μ, pᵢ)²`, and no iteration can converge to a unique one. This picks one that the inputs
+/// determine: of the coordinate axes the one LEAST aligned with the data (smallest `M[k,k]`, then
+/// lowest `k`), projected on the complement of `a` and normalized.
 ///
-///   1. `a` = dominant eigenvector of `M = Σ wᵢ pᵢ pᵢᵀ` (the antipodal axis).
-///   2. Among the coordinate axes `e_k`, pick the one LEAST aligned with the
-///      data, i.e. the smallest diagonal moment `M[k,k]`, tie-broken by the
-///      lowest coordinate index `k`.
-///   3. Project `e_k` onto the orthogonal complement of `a` and normalize; the
-///      result lies on the equator (hence is a true minimizer) and is uniquely
-///      determined by the inputs.
-///
-/// Returns `None` only when no equatorial direction can be formed (degenerate
-/// dimension), in which case the caller surfaces the genuine error.
+/// `None` only when no such direction exists.
 fn sphere_equatorial_minimizer(
     values: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -643,8 +559,6 @@ fn sphere_equatorial_minimizer(
     }
     let moment = sphere_second_moment(values, weights);
     let axis = sphere_dominant_axis(moment.view())?;
-    // Choose the coordinate axis least aligned with the data (smallest diagonal
-    // second moment), tie-broken by lowest index.
     let mut best_k = 0usize;
     let mut best_diag = moment[[0, 0]];
     for k in 1..d {
@@ -654,9 +568,6 @@ fn sphere_equatorial_minimizer(
             best_k = k;
         }
     }
-    // Project e_{best_k} onto the orthogonal complement of `axis`, then onto the
-    // complements of any further degenerate directions by simply normalizing the
-    // residual; for a rank-1 concentration this single projection suffices.
     let mut cand = Array1::<f64>::zeros(d);
     cand[best_k] = 1.0;
     let proj = dot(cand.view(), axis.view());
@@ -667,8 +578,7 @@ fn sphere_equatorial_minimizer(
     if nrm > 0.0 {
         return Some(cand.mapv(|x| x / nrm));
     }
-    // `e_{best_k}` was parallel to `axis`; fall back to the first coordinate axis
-    // whose residual after projection is non-degenerate (lowest index wins).
+    // `e_{best_k}` is parallel to `axis`: take the first coordinate axis that is not.
     for k in 0..d {
         let mut c = Array1::<f64>::zeros(d);
         c[k] = 1.0;
@@ -684,14 +594,12 @@ fn sphere_equatorial_minimizer(
     None
 }
 
-/// The weighted spherical log step `Σ w·θ·u/‖u‖` at `base`, together with its
-/// rounding band: an ℓ1 bound, hence an ℓ2 bound, on how far the computed step
-/// can sit from the exact one.
+/// The weighted spherical log step `Σ w·θ·u/‖u‖` at `base`, with its rounding band: an ℓ1 bound,
+/// hence an ℓ2 bound, on how far the computed step can sit from the exact one.
 ///
-/// A contributing row adds its direction's rounding `resolution/‖u‖` scaled by
-/// `w·θ`, plus `γ_{n+2d+8}·√d·w·θ` for forming `θ`, `‖u‖`, the scale and the row
-/// sum (`‖û‖₁ ≤ √d`). A row skipped because it coincides with `base` adds `w·θ`,
-/// which bounds the contribution it leaves out.
+/// A row adds its direction's rounding `resolution/‖u‖` times `w·θ`, plus `γ_{n+2d+8}·√d·w·θ` for
+/// forming `θ`, `‖u‖`, the scale and the row sum (`‖û‖₁ ≤ √d`). A row skipped because it coincides
+/// with `base` adds the `w·θ` it leaves out.
 fn sphere_weighted_log_step(
     values: ArrayView2<'_, f64>,
     weights: ArrayView1<'_, f64>,
@@ -700,9 +608,7 @@ fn sphere_weighted_log_step(
     let d = base.len();
     let n = values.nrows();
     let base_l1: f64 = base.iter().map(|b| b.abs()).sum();
-    // The tangent component `v − (v·base)·base` is formed by a d-term inner
-    // product and one subtraction per coordinate, so its rounding is at most
-    // `γ_{d+2}·(‖v‖₁ + |v·base|·‖base‖₁)` in ℓ1, which bounds it in ℓ2 too.
+    // The rounding of the tangent component, as in `SphereManifold::log_map`.
     let growth = gam_linalg::roundoff::accumulation_growth(d + 2);
     let formation =
         gam_linalg::roundoff::accumulation_growth(n + 2 * d + 8) * (d as f64).sqrt();
@@ -720,8 +626,7 @@ fn sphere_weighted_log_step(
             row_l1 += values[[row, col]].abs();
         }
         let dot_value = dot_value.clamp(-1.0, 1.0);
-        // Chord form theta = 2·arcsin(|v-base|/2) avoids the acos(p·q)
-        // cancellation for nearby points (see SphereManifold::log_map).
+        // Chord form, as in `SphereManifold::log_map`.
         let theta = 2.0 * (0.5 * chord_sq.sqrt()).min(1.0).asin();
         if theta == 0.0 {
             continue;
@@ -732,10 +637,7 @@ fn sphere_weighted_log_step(
         let tangent_norm = norm(tangent.view());
         let resolution = growth * (row_l1 + dot_value.abs() * base_l1);
         if !(tangent_norm > resolution) {
-            // The tangent direction is inside its own rounding band. Opposite
-            // `base` that is the antipode, where the log map has no direction;
-            // beside `base` the row coincides with it and its log is zero within
-            // that band.
+            // The antipode, or a row that coincides with `base` to rounding.
             if dot_value < 0.0 {
                 return Err("spherical log map is undefined at antipodal points".to_string());
             }
@@ -791,9 +693,7 @@ fn sphere_frechet_objective(
 ) -> f64 {
     let mut obj = 0.0_f64;
     for row in 0..values.nrows() {
-        // Chord form theta = 2·arcsin(|v-base|/2) avoids the acos(p·q)
-        // cancellation for nearby points, so the Fréchet objective stays
-        // accurate as the mean iteration converges (rows collapse onto base).
+        // Chord form, as in `SphereManifold::log_map`: rows collapse onto the base here.
         let mut chord_sq = 0.0_f64;
         for col in 0..base.len() {
             let d = values[[row, col]] - base[col];
@@ -820,10 +720,8 @@ pub fn sphere_frechet_mean(
     let mut antipodal_refusal = false;
     for candidate in candidates {
         let mut mu = candidate;
-        // From each seed, step until the step is inside its own rounding band,
-        // which certifies that `mu` is stationary. A step that stops shrinking
-        // above that band means rounding ended the iteration before
-        // stationarity, and the seed is refused.
+        // Step until the step is inside its rounding band, which certifies that `mu` is
+        // stationary. A step that stops shrinking above the band refuses the seed.
         let mut previous_norm = f64::INFINITY;
         let certified = loop {
             let (step, band) = match sphere_weighted_log_step(y.view(), w.view(), mu.view()) {
@@ -861,16 +759,11 @@ pub fn sphere_frechet_mean(
                 .to_string(),
         );
     }
-    // Every certified route was blocked by an antipode: the problem is
-    // non-identifiable because the data has a degenerate/antipodal structure
-    // (e.g. equal-weight {e1, −e1}, whose minimizer set is the entire
-    // orthogonal equator). Honor the documented contract by returning ONE
-    // deterministic equatorial minimizer rather than an endpoint surrogate or a
-    // "not identifiable" error.
+    // No seed was certified, and an antipode blocked one: the data are degenerate (equal weights
+    // on {e1, −e1}, whose minimizers are the whole orthogonal equator). Return one minimizer.
     if let Some(mu) = sphere_equatorial_minimizer(y.view(), w.view()) {
         return Ok(mu.to_vec());
     }
-    // Truly no minimizer can be formed (degenerate dimension); surface the error.
     Err("spherical Fréchet mean is not identifiable for these points".to_string())
 }
 

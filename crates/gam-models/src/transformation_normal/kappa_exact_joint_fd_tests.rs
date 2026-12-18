@@ -498,10 +498,10 @@ fn ctn_exact_joint_gradient_matches_fd_duchon_linear_power2() {
 /// the production path, and every extra row is a pure ladder cost.
 const CTN_16D_ROWS: usize = 700;
 
-/// The benchmark's own shape: sixteen PC axes, 24 farthest-point centers, and
+/// The shape of a large cohort: sixteen PC axes, 24 farthest-point centers, and
 /// enough rows that the row-center sweeps take the certified radial-profile
-/// path. This is the chart `gam fit --family transformation-normal` runs in
-/// `bench/large_scale`, where the shipped binary's line searches fail.
+/// path. This is the chart on which the line searches of `gam fit --family
+/// transformation-normal` failed on such a cohort.
 #[test]
 fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9_16d() {
     let fixture = build_fixture(DuchonNullspaceOrder::Zero, 9.0, 16, CTN_16D_ROWS, 24);

@@ -1,13 +1,6 @@
-//! The neutral ψ (hyperparameter) design-derivative contract carriers and
-//! operator traits shared by the `CustomFamily` trait layer
-//! and the solver: the per-block ψ-derivative carrier, the matrix-free
-//! `CustomFamilyPsiDerivativeOperator` trait (+ its dense-materialization
-//! extension), and the joint-Hessian source-preference / materialization-intent
-//! enums.
-//!
-//! These carry no dependency on the `CustomFamily` trait itself, so they live
-//! in the neutral `gam-problem` crate and are re-exported upward, keeping a
-//! single definition shared across crates.
+//! How a family's designs and penalties move with the hyperparameters `ψ`: the derivatives of one
+//! block, the order of all outer coordinates that are not `ρ`, and the operator that gives a design
+//! derivative without forming it.
 
 use crate::{BasisError, PenaltyMatrix, PenaltyPsiDerivative};
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
@@ -31,18 +24,12 @@ pub struct CustomFamilyBlockPsiDerivative {
     pub implicit_group_id: Option<usize>,
 }
 
-/// Identity of one coordinate in the custom-family hyperparameter surface.
+/// What one hyperparameter coordinate is.
 ///
-/// The global coordinate order is deliberately structural rather than inferred
-/// from empty derivative matrices:
-///
-/// 1. design/penalty coordinates, grouped in block order; then
-/// 2. family-owned coordinates, in family-local axis order.
-///
-/// `derivative_index` addresses the derivative within `block` in the layout's
-/// [`CustomFamilyHyperLayout::design_derivative_blocks`] storage.  A family
-/// coordinate has no fictitious block owner and therefore cannot accidentally
-/// participate in generic `X_psi`/`S_psi` assembly.
+/// The global order is: first the design and penalty coordinates, grouped by block; then the
+/// family's own, in its local order. `derivative_index` counts within `block` in
+/// [`CustomFamilyHyperLayout::design_derivative_blocks`]. A family coordinate has no block, so it
+/// never enters the assembly of `X_psi` and `S_psi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CustomFamilyHyperAxis {
     DesignPenalty {
@@ -54,15 +41,13 @@ pub enum CustomFamilyHyperAxis {
     },
 }
 
-/// Validated global layout for exact custom-family hyperparameter calculus.
+/// The order and the values of all hyperparameter coordinates, checked at construction.
 ///
-/// Family-owned axes are represented explicitly.  In particular, an empty
-/// `X_psi`/`S_psi` pair is still a design/penalty axis; it is never interpreted
-/// as an auxiliary family parameter.  This makes first-order, pairwise, and
-/// mixed-beta dispatch use the same coordinate identity.
+/// The kind of a coordinate is stated, never inferred: one with empty `X_psi` and `S_psi` is still
+/// a design/penalty coordinate.
 #[derive(Clone)]
 pub struct CustomFamilyHyperLayout {
-    /// Shared by the clones of a layout, which a ψ workspace keeps.
+    /// Shared between the clones of a layout, which a ψ workspace keeps.
     design_derivative_blocks: Arc<[Vec<CustomFamilyBlockPsiDerivative>]>,
     family_axes: Vec<usize>,
     values: Array1<f64>,
@@ -71,12 +56,9 @@ pub struct CustomFamilyHyperLayout {
 }
 
 impl CustomFamilyHyperLayout {
-    /// Construct a layout with an explicit list of family-local axes.
-    ///
-    /// `family_axes` must be exactly `0..family_axes.len()`.  Requiring the
-    /// caller to provide that list makes adding a family parameter an explicit
-    /// breaking change at the evaluation site, while the validation prevents
-    /// duplicate, missing, or reordered family identities.
+    /// `family_axes` must be exactly `0..family_axes.len()`. The caller writes the list out, so
+    /// that a new family parameter must be added at every call site and cannot be missing, doubled
+    /// or out of order.
     pub fn new(
         design_derivative_blocks: Vec<Vec<CustomFamilyBlockPsiDerivative>>,
         family_axes: Vec<usize>,
@@ -150,15 +132,12 @@ impl CustomFamilyHyperLayout {
         &self.design_derivative_blocks
     }
 
-    /// Exact non-rho coordinate values used to realize this manifest.
-    ///
-    /// The vector is aligned one-to-one with [`Self::axis`] and is part of the
-    /// immutable evaluation identity carried into the owned coefficient mode.
+    /// The value of each coordinate, in the order of [`Self::axis`].
     pub fn values(&self) -> &Array1<f64> {
         &self.values
     }
 
-    /// Resolve a global hyperparameter coordinate to its typed identity.
+    /// What the coordinate at `global_index` is; `None` past the last one.
     pub fn axis(&self, global_index: usize) -> Option<CustomFamilyHyperAxis> {
         if global_index < self.design_axis_count {
             let mut remaining = global_index;
@@ -211,8 +190,7 @@ impl CustomFamilyHyperLayout {
 pub type SharedCustomFamilyHyperLayout = Arc<CustomFamilyHyperLayout>;
 
 impl CustomFamilyBlockPsiDerivative {
-    /// Public constructor for use in tests and external consumers.
-    /// Sets `implicit_operator` to `None`.
+    /// A derivative given by dense matrices, without an implicit operator.
     pub fn new(
         penalty_index: Option<usize>,
         x_psi: Array2<f64>,
@@ -276,10 +254,8 @@ pub trait CustomFamilyPsiDerivativeOperator: Send + Sync + Any {
         u: &ArrayView1<'_, f64>,
     ) -> Result<Array1<f64>, BasisError>;
     fn row_chunk_first(&self, axis: usize, rows: Range<usize>) -> Result<Array2<f64>, BasisError>;
-    /// Single-row specialization of `row_chunk_first`. Default implementation
-    /// delegates to `row_chunk_first(axis, row..row+1)` and copies the
-    /// resulting row into the output buffer; implementations that can avoid
-    /// the temporary matrix allocation should override this method.
+    /// Row `row` of [`Self::row_chunk_first`]. Override it to avoid the one-row matrix of the
+    /// default.
     fn row_vector_first_into(
         &self,
         axis: usize,
@@ -302,20 +278,16 @@ pub trait CustomFamilyPsiDerivativeOperator: Send + Sync + Any {
         rows: Range<usize>,
     ) -> Result<Array2<f64>, BasisError>;
 
-    /// Optional upcast to the dense materialization surface. Production exact
-    /// paths should prefer the analytic matvec / row-chunk methods above and
-    /// avoid forming the full derivative matrix; implementations that *do*
-    /// support dense materialization (used by diagnostics, tests, and
-    /// small-data fallbacks) should override this to return `Some(self)`.
+    /// This operator as one that can form the dense derivative, if it can. It is for diagnostics,
+    /// tests and small data; fits use the products and row chunks above.
     fn as_materializable(&self) -> Option<&dyn MaterializablePsiDerivativeOperator> {
         None
     }
 }
 
-/// Diagnostic / small-data extension that exposes dense materialization of
-/// `\partial X / \partial \psi`. Production exact-Hessian code MUST NOT depend
-/// on dense second-derivative materialization; second-order paths use the
-/// row-chunk and matvec methods on [`CustomFamilyPsiDerivativeOperator`].
+/// Forms `∂X/∂ψ` as a dense matrix, for diagnostics and small data. There is no dense second
+/// derivative: second-order code must use the row chunks and products of
+/// [`CustomFamilyPsiDerivativeOperator`].
 pub trait MaterializablePsiDerivativeOperator: CustomFamilyPsiDerivativeOperator {
     fn materialize_first(&self, axis: usize) -> Result<Array2<f64>, BasisError>;
 }

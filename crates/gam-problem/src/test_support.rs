@@ -1,12 +1,6 @@
-//! Parameter-block test fixtures shared across the workspace.
-//!
-//! These fixtures build [`ParameterBlockSpec`] values, so they live in the crate
-//! that owns that type rather than in a downstream test-support crate. Following
-//! the workspace convention for `test_support` modules, this is a plain
-//! always-compiled `pub mod`: feature gates and `#[cfg(test)]` module gates are
-//! banned here, and a `cfg(test)` module would be invisible to downstream
-//! crates' test builds anyway. The contents are `pub`, so they are reachable
-//! (no dead-code lint) yet only ever called from `#[cfg(test)]` code.
+//! Parameter blocks for tests of this and other crates. They live beside [`ParameterBlockSpec`], so
+//! that a crate can use them without the model-layer `gam-test-support`. The module is always
+//! compiled: a `#[cfg(test)]` module would be invisible to the test builds of downstream crates.
 
 use crate::PenaltyMatrix;
 use crate::block_spec::ParameterBlockSpec;
@@ -63,8 +57,7 @@ pub fn binomial_location_scale_base_fixture() -> BinomialLocationScaleBaseFixtur
     }
 }
 
-/// An unpenalized block wrapping a dense design under the default gauge
-/// priority.
+/// An unpenalized block with a dense design and the default gauge priority.
 pub fn spec_from_dense(name: &str, design: Array2<f64>) -> ParameterBlockSpec {
     let n = design.nrows();
     ParameterBlockSpec {
@@ -75,8 +68,7 @@ pub fn spec_from_dense(name: &str, design: Array2<f64>) -> ParameterBlockSpec {
     }
 }
 
-/// [`spec_from_dense`] with an explicit gauge priority, for fixtures that pin
-/// which block wins a shared-affine gauge contest.
+/// [`spec_from_dense`] with a gauge priority, for tests of which block keeps a shared direction.
 pub fn spec_from_dense_with_priority(
     name: &str,
     design: Array2<f64>,

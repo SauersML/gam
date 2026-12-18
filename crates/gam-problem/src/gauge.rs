@@ -1,30 +1,19 @@
-// One Gauge object (#933).
-//
-// Every identifiability mechanism in the engine performs the same
-// mathematical act: quotient the coefficient space by directions in
-// ker(J) ∩ ker(S), pick a section, fit in the reduced coordinates θ,
-// and lift estimates / covariance back to the raw
-// coordinates β. This module owns that act once.
-//
-// A `Gauge` is the affine section itself: the lift matrix
-// `T : reduced → raw` plus an affine shift `a`
-// (`β_raw = T · θ + a`) together with the per-block partitions
-// of both coordinate systems. Block-diagonal `T`
-// (independent per-block reductions, the canonical-audit case) and
-// block-upper-triangular `T` (cross-block residualisation, the
-// survival V+M-exact compile) are the same object — the partitions
-// record where each block's rows/columns live.
-//
-// Lift conventions (the whole point — there is exactly one):
-//   - point estimate:   β_raw = T · θ + a
-//   - covariance:       Σ_raw = T · Σ_θ · Tᵀ
-//   - Hessian/penalty:  H_θ = Tᵀ · H_raw · T
-//   - η is invariant:   X_raw · (T · θ + a) = X_reduced · θ + offset_reduced
-//
-// Raw directions the active fit cannot move (zero rows of `T`) receive their
-// fixed affine-shift value, zero variance, and zero covariance with every
-// other coordinate: a coordinate the reduced fit cannot move carries no
-// posterior uncertainty in raw space.
+//! Which coefficient directions a fit identifies, and the way back to the raw coefficients (#933).
+//!
+//! Directions in `ker(J) ∩ ker(S)` change neither the predictor nor the penalty. An identifiability
+//! mechanism picks a section across them, fits in the reduced coordinates `θ` and lifts the answer.
+//! [`Gauge`] is that section: `β_raw = T · θ + a`, with the block partition of both sides. `T` is
+//! block-diagonal when each block is reduced alone (the audit) and block-upper-triangular when a
+//! block is residualised against earlier ones (the survival compile).
+//!
+//! What moves how:
+//!   - point estimate:   `β_raw = T · θ + a`
+//!   - covariance:       `Σ_raw = T · Σ_θ · Tᵀ`
+//!   - Hessian, penalty: `H_θ = Tᵀ · H_raw · T`
+//!   - predictor:        `X_raw · (T · θ + a) = X_reduced · θ + offset_reduced`
+//!
+//! A raw coordinate the reduced fit cannot move (a zero row of `T`) keeps its value in `a`, with
+//! zero variance and zero covariance to every other coordinate.
 
 use ndarray::{Array1, Array2, ArrayBase, Data, Ix2};
 use serde::{Deserialize, Serialize};
@@ -33,18 +22,18 @@ use gam_linalg::faer_ndarray::{
     FaerArrayView, col_piv_qr_solve_lstsq, fast_ab, fast_abt, fast_atb,
 };
 
-/// The lift `T : reduced → raw` plus the per-block partitions of both
-/// coordinate systems. See the module docs for the lift conventions.
+/// The affine section `β_raw = T · θ + a` and the block partitions of `β_raw` and `θ`; the module
+/// docs give the lift rules.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Gauge {
-    /// Global lift matrix, shape `(Σ p_b_raw) × (Σ r_b_reduced)`.
+    /// `T`, shape `(Σ p_b_raw) × (Σ r_b_reduced)`.
     pub t_full: Array2<f64>,
-    /// Global affine shift in raw coordinates, length `Σ p_b_raw`.
+    /// `a`, in raw coordinates, length `Σ p_b_raw`.
     pub affine_shift: Array1<f64>,
-    /// Raw-coordinate block partition: `block_starts_raw[b]..block_starts_raw[b+1]`
-    /// is block `b`'s raw row range in `t_full`. Length `n_blocks + 1`, starts at 0.
+    /// Block `b` owns the raw coordinates `block_starts_raw[b]..block_starts_raw[b+1]`, rows of
+    /// `t_full`. Length `n_blocks + 1`, starts at 0.
     pub block_starts_raw: Vec<usize>,
-    /// Reduced-coordinate block partition (columns of `t_full`), same layout.
+    /// The same for the reduced coordinates, columns of `t_full`.
     pub block_starts_reduced: Vec<usize>,
 }
 
@@ -59,15 +48,12 @@ fn starts_from_widths(widths: &[usize]) -> Vec<usize> {
     starts
 }
 
-/// Assemble a block-upper-triangular lift `T` from per-block diagonal
-/// `V_b` matrices and strictly-upper residualisation blocks `R_{a→b}`.
+/// The block-upper-triangular lift `T` with `V_b` on the diagonal and `−R_{a→b}` at `(a, b)`,
+/// `a < b`.
 ///
-/// `r_per_term[b]` (when `Some`) packs ALL strictly-upper off-diagonal
-/// columns for block `b` stacked row-wise across all earlier-priority
-/// blocks `a < b`: `nrows = Σ_{a<b} v_per_term[a].nrows()`,
-/// `ncols = v_per_term[b].ncols()`. The assembled `T` carries `V_b` on
-/// the diagonal and `−R_{a→b}` at `(a, b)`. `r_per_term[0]` must be
-/// `None` (no earlier block to residualise against).
+/// `r_per_term[b]` stacks the `R_{a→b}` of all earlier blocks row-wise:
+/// `Σ_{a<b} v_per_term[a].nrows()` rows, `v_per_term[b].ncols()` columns. `r_per_term[0]` must be
+/// `None`, since no block comes before the first.
 pub fn assemble_block_triangular_t(
     v_per_term: &[Array2<f64>],
     r_per_term: &[Option<Array2<f64>>],
@@ -86,7 +72,6 @@ pub fn assemble_block_triangular_t(
     let total_rows = row_offsets.last().copied().unwrap_or(0);
     let total_cols = col_offsets.last().copied().unwrap_or(0);
     let mut t = Array2::<f64>::zeros((total_rows, total_cols));
-    // Diagonal: place V_b at (b, b).
     for (b, v) in v_per_term.iter().enumerate() {
         let r = v.nrows();
         let c = v.ncols();
@@ -98,8 +83,6 @@ pub fn assemble_block_triangular_t(
             .assign(v);
         }
     }
-    // Strict upper triangle: for each b ≥ 1, place −R_{a→b} at (a, b),
-    // a < b, slicing the row-stacked `r_per_term[b]` in earlier-block order.
     for b in 1..v_per_term.len() {
         let Some(r_stack) = r_per_term[b].as_ref() else {
             continue;
@@ -146,12 +129,10 @@ pub fn assemble_block_triangular_t(
 }
 
 impl Gauge {
-    /// Validate the serialized affine section and its block topology.
+    /// Check dimensions, partitions and finiteness.
     ///
-    /// A `Gauge` is persisted inside fitted models and its fields remain public
-    /// for matrix-oriented consumers. Consumers of decoded or manually
-    /// assembled state must therefore reject malformed dimensions, partitions,
-    /// and non-finite affine maps before coefficient or curvature transforms.
+    /// The fields are public and a `Gauge` is saved inside fitted models, so code that receives a
+    /// decoded or hand-built one must call this before it transforms anything.
     pub fn validate(&self) -> Result<(), String> {
         if self.block_starts_raw.len() != self.block_starts_reduced.len() {
             return Err(format!(
@@ -215,23 +196,21 @@ impl Gauge {
         Ok(())
     }
 
-    /// The trivial section: raw == reduced for every block.
+    /// The section with raw = reduced for every block.
     pub fn identity(raw_widths: &[usize]) -> Self {
         let transforms: Vec<Array2<f64>> =
             raw_widths.iter().map(|&w| Array2::<f64>::eye(w)).collect();
         Self::from_block_transforms(&transforms)
     }
 
-    /// Block-diagonal section from independent per-block lifts
-    /// `T_b : reduced_b → raw_b` (selection matrices from the canonical
-    /// audit, orthogonalisation `V_b`s, or their compositions).
+    /// The block-diagonal section of independent lifts `T_b : reduced_b → raw_b` (the audit's
+    /// selection matrices, orthogonalisations `V_b`, or products of these), without a shift.
     pub fn from_block_transforms(transforms: &[Array2<f64>]) -> Self {
         let raw_total: usize = transforms.iter().map(|t| t.nrows()).sum();
         Self::from_block_transforms_with_shift(transforms, Array1::zeros(raw_total))
     }
 
-    /// Block-diagonal affine section from independent per-block lifts
-    /// plus one concatenated raw-coordinate shift.
+    /// [`Self::from_block_transforms`] with a shift for all raw coordinates together.
     pub fn from_block_transforms_with_shift(
         transforms: &[Array2<f64>],
         affine_shift: Array1<f64>,
@@ -249,7 +228,7 @@ impl Gauge {
         gauge
     }
 
-    /// Single-block affine section.
+    /// The section of a single block.
     pub fn from_block_transform_with_shift(
         transform: Array2<f64>,
         affine_shift: Array1<f64>,
@@ -257,9 +236,7 @@ impl Gauge {
         Self::from_block_transforms_with_shift(&[transform], affine_shift)
     }
 
-    /// Block-upper-triangular section from per-block `V_b` plus
-    /// cross-block residualisation stacks `R_{a→b}` — see
-    /// [`assemble_block_triangular_t`] for the packing convention.
+    /// The block-upper-triangular section of [`assemble_block_triangular_t`], without a shift.
     pub(crate) fn from_v_and_r(v_per_term: &[Array2<f64>], r_per_term: &[Option<Array2<f64>>]) -> Self {
         let raw_widths: Vec<usize> = v_per_term.iter().map(|v| v.nrows()).collect();
         let reduced_widths: Vec<usize> = v_per_term.iter().map(|v| v.ncols()).collect();
@@ -271,15 +248,13 @@ impl Gauge {
         }
     }
 
-    /// Wrap an already-assembled global `T` given the per-block raw and
-    /// reduced width partitions.
+    /// The section of a given global `T` and the widths of its blocks, without a shift.
     pub fn from_t(t_full: Array2<f64>, raw_widths: &[usize], reduced_widths: &[usize]) -> Self {
         let total_raw: usize = raw_widths.iter().sum();
         Self::from_t_with_shift(t_full, raw_widths, reduced_widths, Array1::zeros(total_raw))
     }
 
-    /// Wrap an already-assembled global affine section `β = Tθ + a` given the
-    /// per-block raw and reduced width partitions.
+    /// [`Self::from_t`] with a shift.
     pub(crate) fn from_t_with_shift(
         t_full: Array2<f64>,
         raw_widths: &[usize],
@@ -315,20 +290,16 @@ impl Gauge {
         }
     }
 
-    /// Compose this affine section on the left with `outer`.
-    ///
-    /// `self` maps active geometry coordinates into a current raw coefficient
-    /// frame, while `outer` maps that current frame into a new raw frame:
+    /// The section that applies `self` first and `outer` after it:
     ///
     /// ```text
     /// current = T_self · active + a_self
     /// new     = T_outer · current + a_outer
     /// ```
     ///
-    /// Therefore the returned section has lift `T_outer · T_self` and
-    /// shift `T_outer · a_self + a_outer`. The complete intermediate block
-    /// partition must agree exactly; matching only the total dimension would
-    /// lose the coefficient-block lineage persisted with a fit.
+    /// Its lift is `T_outer · T_self`, its shift `T_outer · a_self + a_outer`. The block partitions
+    /// of `current` must agree, not only its length: a saved fit records which block each
+    /// coefficient belongs to.
     pub fn left_compose(&self, outer: &Gauge) -> Result<Gauge, String> {
         self.validate()
             .map_err(|reason| format!("inner gauge is invalid: {reason}"))?;
@@ -354,22 +325,18 @@ impl Gauge {
         Ok(composed)
     }
 
-    /// Number of blocks in the partition.
     pub fn n_blocks(&self) -> usize {
         self.block_starts_raw.len().saturating_sub(1)
     }
 
-    /// Total raw width `Σ p_b`.
     pub fn raw_total(&self) -> usize {
         self.block_starts_raw.last().copied().unwrap_or(0)
     }
 
-    /// Total reduced width `Σ r_b`.
     pub fn reduced_total(&self) -> usize {
         self.block_starts_reduced.last().copied().unwrap_or(0)
     }
 
-    /// Per-block raw widths.
     pub fn raw_widths(&self) -> Vec<usize> {
         self.block_starts_raw
             .windows(2)
@@ -377,9 +344,8 @@ impl Gauge {
             .collect()
     }
 
-    /// The diagonal slab `T_b = T[raw_b, reduced_b]` of block `b`.
-    /// For a block-diagonal gauge this is the whole story for the
-    /// block; for a triangular gauge it omits the cross-block `−R`.
+    /// The diagonal part `T_b = T[raw_b, reduced_b]` of block `b`. In a triangular gauge the block
+    /// also has the `−R` parts above it, which this omits.
     pub fn block_transform(&self, b: usize) -> Array2<f64> {
         assert!(
             b < self.n_blocks(),
@@ -394,7 +360,7 @@ impl Gauge {
             .to_owned()
     }
 
-    /// Compose a raw design with the section: `X_reduced = X_raw · T`.
+    /// The design in reduced coordinates, `X_reduced = X_raw · T`.
     pub fn restrict_design<S: Data<Elem = f64>>(
         &self,
         raw_design: &ArrayBase<S, Ix2>,
@@ -406,36 +372,19 @@ impl Gauge {
             "Gauge::restrict_design: design has {} columns, expected raw width {raw_total}",
             raw_design.ncols(),
         );
-        // A trivial section (`T = I`) leaves the design untouched: `X·I = X`
-        // bit-for-bit (every off-diagonal `T` entry is an exact zero, the
-        // diagonal an exact one, so the reduction is the identity map). The
-        // unconstrained Wahba sphere chart hits this on every build, and the
-        // skipped GEMM is an `(n × w)·(w × w)` product — ~0.8 s of host
-        // matrixmultiply at production shapes (n ≳ 1e5, w ~ 200). Detecting
-        // identity costs O(w²), negligible beside the O(n·w²) it elides.
+        // `X·I = X` bit for bit. The unconstrained Wahba sphere chart comes here on every build
+        // with n ≳ 1e5 and w ~ 200; the O(w²) test saves an O(n·w²) product.
         if self.t_full_is_identity() {
             return raw_design.to_owned();
         }
         fast_ab(raw_design, &self.t_full)
     }
 
-    /// [`restrict_design`](Self::restrict_design) for a caller that owns the raw
-    /// design and does not need it afterwards.
+    /// [`restrict_design`](Self::restrict_design) for a caller that no longer needs the raw design.
     ///
-    /// The borrowed form cannot express the trivial section's real cost: `X·I = X`
-    /// elides the GEMM, but it still has to hand back an `Array2`, so it copies
-    /// `n·w` doubles it did not need to touch. At production sphere shapes
-    /// (`n ≳ 1e5`, `w ~ 200`) that copy is ~320 MB of pure memory traffic —
-    /// measured at 0.167 s of an 8.2 s host Wahba build, and ~17% of the same
-    /// build once the kernel matrix moves to a device (#2420). It also doubles
-    /// peak residency, since the raw and reduced designs are live at once.
-    ///
-    /// Taking the buffer by value lets the identity case return it untouched: no
-    /// allocation, no copy, and the caller's own bytes. The result is
-    /// bit-identical to the borrowed form in both branches, and is in standard
-    /// layout either way — a non-standard input is normalised rather than passed
-    /// through, so downstream consumers see exactly what `to_owned` would have
-    /// given them.
+    /// With `T = I` it returns the caller's own buffer. The borrowed form must copy it: about 320
+    /// MB for a sphere design of n ~ 2e5, w ~ 200, with both designs alive at once (#2420). The
+    /// result is bit-identical to the borrowed form and in standard layout.
     pub fn restrict_design_owned(&self, raw_design: Array2<f64>) -> Array2<f64> {
         let raw_total = self.raw_total();
         assert_eq!(
@@ -454,11 +403,8 @@ impl Gauge {
         fast_ab(&raw_design, &self.t_full)
     }
 
-    /// Whether the lift `T` is the exact identity (square with unit diagonal
-    /// and zero off-diagonal). When true, `restrict_design`/`restrict_penalty`
-    /// are no-ops and skip their GEMMs. The comparison is exact equality, not
-    /// a tolerance — only a literal identity short-circuits, so the fast path
-    /// is always bit-identical to the full product.
+    /// Whether `T` is exactly the identity. There is no tolerance, so skipping a product with `T`
+    /// never changes a bit.
     fn t_full_is_identity(&self) -> bool {
         let (r, c) = self.t_full.dim();
         if r != c {
@@ -469,13 +415,8 @@ impl Gauge {
             .all(|((i, j), &v)| v == if i == j { 1.0 } else { 0.0 })
     }
 
-    /// Whether this is the exact affine identity on every persisted block.
-    ///
-    /// This is stricter than the internal linear fast-path predicate: the lift
-    /// must be a literal identity, the affine shift must be exactly zero, and
-    /// raw/reduced block boundaries must coincide. No tolerance is used, so a
-    /// `true` result is a proof that active and saved coordinates are identical
-    /// rather than merely numerically close.
+    /// Whether active and saved coordinates are the same: `T` is exactly the identity, the shift
+    /// exactly zero, and the block boundaries coincide.
     pub fn is_identity(&self) -> bool {
         self.validate().is_ok()
             && self.block_starts_raw == self.block_starts_reduced
@@ -483,8 +424,8 @@ impl Gauge {
             && self.t_full_is_identity()
     }
 
-    /// Pull a raw-coordinate quadratic form (including a penalty or Hessian)
-    /// back to reduced coordinates: `S_reduced = Tᵀ · S_raw · T`.
+    /// A raw quadratic form (penalty or Hessian) in reduced coordinates:
+    /// `S_reduced = Tᵀ · S_raw · T`.
     pub fn restrict_penalty<S: Data<Elem = f64>>(
         &self,
         raw_penalty: &ArrayBase<S, Ix2>,
@@ -496,8 +437,6 @@ impl Gauge {
             "Gauge::restrict_penalty: matrix has shape {:?}, expected ({raw_total}, {raw_total})",
             raw_penalty.dim(),
         );
-        // `Tᵀ S T = S` exactly when `T = I` (see `restrict_design`). Skip the
-        // two `(w × w)·(w × w)` products on the unconstrained chart.
         if self.t_full_is_identity() {
             return raw_penalty.to_owned();
         }
@@ -505,20 +444,17 @@ impl Gauge {
         fast_ab(&t_s, &self.t_full)
     }
 
-    /// Push a reduced-coordinate quadratic form (a Hessian, a weighted Gram)
-    /// forward to raw coordinates: the inverse of [`Gauge::restrict_penalty`].
+    /// A reduced quadratic form (a Hessian, a weighted Gram) in raw coordinates: the inverse of
+    /// [`Gauge::restrict_penalty`], `A_raw = T⁻ᵀ · A_θ · T⁻¹`.
     ///
-    /// A quadratic form is covariant, `A_θ = Tᵀ · A_raw · T`, so the raw form
-    /// it came from is `A_raw = T⁻ᵀ · A_θ · T⁻¹`, which exists and is unique
-    /// exactly when `T` is square and invertible. The affine shift does not
-    /// enter: it moves the expansion point, not the curvature. Under a
-    /// rectangular section the reduced form only determines `A_raw` on the
-    /// range of `T`, so there is no unique raw form and this refuses.
+    /// The shift does not enter; it moves the expansion point, not the curvature. `T⁻ᵀ` is applied
+    /// by two column-pivoted QR solves against `Tᵀ`, without forming an inverse. The result is
+    /// symmetrised as in [`Gauge::lift_covariance`].
     ///
-    /// `T⁻ᵀ` is applied by two column-pivoted QR solves against `Tᵀ` rather
-    /// than by forming the inverse, and the result is symmetrised for the
-    /// same reason as [`Gauge::lift_covariance`]. A singular `T` (not a
-    /// section) surfaces as a non-finite solve and is refused.
+    /// # Errors
+    ///
+    /// When `T` is rectangular, because the reduced form then determines `A_raw` only on the range
+    /// of `T`; and when `T` is singular, which shows as a non-finite solve.
     pub fn push_forward_quadratic_form(
         &self,
         reduced_form: &Array2<f64>,
@@ -567,23 +503,13 @@ impl Gauge {
         Ok(raw)
     }
 
-    /// Pull a constructive quadratic factor into reduced coordinates.
+    /// The factor of a penalty in reduced coordinates: `A_reduced = A_raw · T`, where
+    /// `S_raw = A_rawᵀ A_raw`.
     ///
-    /// A positive-semidefinite quadratic represented as
-    /// `S_raw = A_rawᵀ A_raw` has energy `‖A_raw · β_raw‖²`.  Under this
-    /// gauge's section `β_raw = T · θ + a`, the quadratic part is therefore
-    /// represented *constructively* by
-    ///
-    /// ```text
-    /// A_reduced = A_raw · T,
-    /// S_reduced = A_reducedᵀ A_reduced.
-    /// ```
-    ///
-    /// Keeping the rectangular factor across the congruence is stronger than
-    /// materializing `Tᵀ S_raw T`: it preserves the proof that the restricted
-    /// form is PSD and its null space is `null(A_raw T)`, even when two dense
-    /// matrix products would leave a signed roundoff residue in an exact null
-    /// direction (#2318).
+    /// Prefer this to [`Self::restrict_penalty`] when a factor is at hand.
+    /// `S_reduced = A_reducedᵀ A_reduced` is then positive semidefinite with null space
+    /// `null(A_raw T)` by construction, while the two products of `Tᵀ S_raw T` can leave a signed
+    /// rounding residue in an exact null direction (#2318).
     pub fn restrict_quadratic_factor<S: Data<Elem = f64>>(
         &self,
         raw_factor: &ArrayBase<S, Ix2>,
@@ -601,24 +527,13 @@ impl Gauge {
         fast_ab(raw_factor, &self.t_full)
     }
 
-    /// Grow an EXISTING block by one free coordinate, appended at the end of
-    /// that block in both coordinate systems.
+    /// Add one free coefficient at the end of an existing block, in both coordinate systems, and
+    /// return the new gauge with the reduced index of the new coordinate.
     ///
-    /// The deployment paths need this shape: a block whose raw width grows
-    /// while every other block, and the whole lift `T`, is untouched. It is
-    /// what `extend_with_group`'s no-refit random-effect level is: one raw
-    /// coefficient the active fit *can* move (so an identity row of `T`, not a
-    /// zero one), carrying its own reduced coordinate, inside the block that
-    /// already owns that term.
-    ///
-    /// The new raw row is zero except for a `1` against the new reduced
-    /// column, and its affine shift is `0`, so `β_raw = T · θ + a` reproduces
-    /// the new coefficient exactly from its own reduced coordinate and leaves
-    /// every pre-existing coordinate's lift bit-identical.
-    ///
-    /// Returns the reduced index the new coordinate occupies, which is where a
-    /// caller inserting into a reduced-coordinate object (an active-coordinate
-    /// Hessian, say) must insert.
+    /// `extend_with_group` uses it to add a random-effect level without a refit. The new raw row is
+    /// zero but for a `1` in the new reduced column, with shift `0`: the coefficient equals its own
+    /// reduced coordinate, and every other coordinate's lift stays bit-identical. A caller that
+    /// extends a reduced-coordinate object, such as a Hessian, inserts at the returned index.
     pub fn append_free_coordinate_to_block(
         &self,
         block_index: usize,
@@ -671,9 +586,7 @@ impl Gauge {
         ))
     }
 
-    /// Lift per-block reduced coefficients to per-block raw
-    /// coefficients: concatenate into θ, apply `β = T · θ + a`, split at
-    /// the raw partition.
+    /// Raw coefficients per block, `β = T · θ + a`, from the reduced coefficients per block.
     pub fn lift_block_betas(&self, reduced_block_betas: &[Array1<f64>]) -> Vec<Array1<f64>> {
         let n_blocks = self.n_blocks();
         assert_eq!(
@@ -709,17 +622,11 @@ impl Gauge {
         out
     }
 
-    /// Push a reduced-coordinate posterior covariance forward to raw
-    /// coordinates via the exact sandwich `Σ_raw = T · Σ_θ · Tᵀ`.
+    /// The posterior covariance in raw coordinates, `Σ_raw = T · Σ_θ · Tᵀ`.
     ///
-    /// This is deliberately covariance-specific. Hessians and penalties are
-    /// covariant quadratic forms and transform in the opposite direction via
-    /// [`Gauge::restrict_penalty`]; `T H Tᵀ` is not a Hessian pushforward.
-    ///
-    /// The result is explicitly symmetrised: `T · M · Tᵀ` is symmetric
-    /// for symmetric `M`, but the two matmuls accumulate independent
-    /// rounding, so the transpose pair is averaged to land an exactly
-    /// symmetric matrix for downstream Cholesky / eigensolves.
+    /// Only a covariance moves this way; a Hessian or a penalty is a quadratic form and moves by
+    /// [`Gauge::restrict_penalty`]. The two products round independently, so each transpose pair is
+    /// averaged to give later Cholesky and eigen solves an exactly symmetric matrix.
     pub fn lift_covariance(&self, covariance_reduced: &Array2<f64>) -> Array2<f64> {
         let total_reduced = self.reduced_total();
         assert_eq!(
