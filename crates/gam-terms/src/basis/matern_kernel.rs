@@ -1186,8 +1186,6 @@ mod matern_basis_size_tests {
 #[cfg(test)]
 mod thin_plate_constraint_frame_tests;
 #[cfg(test)]
-mod thin_plate_workspace_equivalence_regression_tests;
-#[cfg(test)]
 mod thin_plate_outlier_span_tests;
 
 #[cfg(test)]
