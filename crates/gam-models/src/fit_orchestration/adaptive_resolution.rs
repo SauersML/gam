@@ -844,8 +844,9 @@ fn widest_dense_hessian() -> usize {
 /// The most centers that a smooth without a size of its own grows to. Every center is a dense
 /// column: a size costs `n·k²` operations to score and `k³` at each strength of its fit, so from
 /// here one more doubling takes three to seven times as long as all smaller sizes together. A
-/// smooth that starts with more keeps them, and `k=` sets any number.
-const MOST_GROWN_CENTERS: usize = 500;
+/// smooth that starts with more keeps them, and `k=` sets any number. A wave with twelve periods
+/// around a sphere needs 512 in 3,000 rows: 256 show nothing of it.
+const MOST_GROWN_CENTERS: usize = 512;
 
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
