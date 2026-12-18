@@ -247,7 +247,7 @@ pub(crate) fn clamped_knot_vector_from_internal_positions(
     if low >= high {
         return Err(BasisError::InvalidRange(low, high));
     }
-    let tolerance = 1e-12 * (high - low).max(1.0);
+    let tolerance = 1e-12 * (high - low);
     for &knot in internal_positions {
         if !knot.is_finite() {
             crate::bail_invalid_basis!("explicit knot position {knot:.6e} is not finite");
@@ -329,6 +329,22 @@ mod knot_scale_invariance_tests {
             let (last, others) = row.split_last().expect("nonempty row");
             assert!((last - 1.0).abs() < 1e-12, "B_last(t_max) = {last} at scale {scale}");
             assert!(others.iter().all(|&v| v == 0.0), "{others:?} at scale {scale}");
+        }
+    }
+
+    /// Two knots are one, or a knot lies on an end, by the share of the range between them. An
+    /// absolute floor of `1e-12` refused every knot of a covariate with a range below it.
+    #[test]
+    fn explicit_knots_are_accepted_and_refused_alike_at_every_scale() {
+        for scale in [1e-13_f64, 1.0, 1e13] {
+            let place = |shares: [f64; 2]| {
+                let positions = shares.map(|share| share * scale);
+                clamped_knot_vector_from_internal_positions((0.0, scale), &positions, 3)
+            };
+            let expected = clamped_knots((0.0, scale), [0.25 * scale, 0.5 * scale], 3);
+            assert_eq!(place([0.5, 0.25]).expect("two knots inside the range"), expected);
+            assert!(place([0.5, 0.5 + 1e-14]).is_err(), "one knot twice at scale {scale}");
+            assert!(place([0.5, 1.0]).is_err(), "a knot on the end at scale {scale}");
         }
     }
 
