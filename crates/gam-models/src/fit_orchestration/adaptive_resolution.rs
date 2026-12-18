@@ -432,6 +432,11 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
 /// more is enough: that one gets a refit, and the scores start again from there.
 const SIZES_LOOKED_AHEAD: usize = 2;
 
+/// The most work, rows times the square of the columns, up to which every size is looked at. It is
+/// under a tenth of a second. A periodic smooth starts with 11 columns in 1,000 rows, and a wave
+/// with 40 periods shows nothing of itself in 22 or 44.
+const WORK_OF_ANY_LOOK: f64 = 1e8;
+
 /// The most work, rows times the square of the columns, that a second look ahead may take. It is
 /// under a second on four cores. Larger tables look one size ahead: 50,000 rows with 432 centers
 /// take five times as long, and most smooths need no larger size at all.
@@ -440,7 +445,11 @@ const WORK_OF_A_SECOND_LOOK: f64 = 2e9;
 /// How many sizes in a row a table with `rows` may score without a gain, `next` being the last.
 fn sizes_looked_ahead(rows: usize, next: &AdaptiveResolution) -> usize {
     let columns = next.scalar().map_or(f64::INFINITY, |columns| columns as f64);
-    if rows as f64 * columns * columns <= WORK_OF_A_SECOND_LOOK { SIZES_LOOKED_AHEAD } else { 1 }
+    match rows as f64 * columns * columns {
+        work if work <= WORK_OF_ANY_LOOK => usize::MAX,
+        work if work <= WORK_OF_A_SECOND_LOOK => SIZES_LOOKED_AHEAD,
+        _ => 1,
+    }
 }
 
 /// Whether the `scores` of a smooth's sizes so far, from its first one up, leave a reason to score
@@ -1232,6 +1241,7 @@ mod adaptive_spatial_resolution_tests {
         // A second look is for tables where it is cheap.
         let ahead = |rows, centers| sizes_looked_ahead(rows, &AdaptiveResolution::Centers(centers));
         assert_eq!([ahead(3_000, 512), ahead(50_000, 216), ahead(50_000, 432)], [2, 1, 1]);
+        assert_eq!([ahead(1_000, 176), ahead(3_000, 128)], [usize::MAX; 2]);
     }
 
     /// A small table follows a fine wave on a sphere, which needs 512 centers. A large one stops
@@ -1625,6 +1635,11 @@ mod adaptive_spatial_resolution_tests {
             let size = wanted(formula, None, noise, fast).first().and_then(|size| size.scalar());
             assert!(size.is_some_and(|size| (36..=130).contains(&size)), "{formula}: {size:?}");
         }
+        // Two sizes in a row show nothing of this one.
+        let faster = |x: f64, _: f64| (std::f64::consts::TAU * 40.0 * x).sin();
+        let sizes = wanted("y ~ cyclic(x, period=1, origin=0)", None, noise, faster);
+        let size = sizes.first().and_then(|size| size.scalar());
+        assert!(size.is_some_and(|size| (80..=400).contains(&size)), "{size:?}");
     }
 
     /// A refit takes longer than the fit in hand, so a curve that its basis follows must not ask
