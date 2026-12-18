@@ -113,7 +113,8 @@ pub(crate) fn assert_posterior_of_fit(
     let slopes = |active: &Array1<f64>| {
         let beta = gauge.t_full.dot(active) + &gauge.affine_shift;
         let mut gradient = Array1::zeros(beta.len());
-        log_density(&beta, &mut gradient).expect("a density near the mode");
+        let density = log_density(&beta, &mut gradient);
+        assert!(density.is_some(), "{name}: no density near the mode, at {beta}");
         gauge.t_full.t().dot(&gradient)
     };
     let slope_error = (slopes(&mode) - hessian.dot(&(&center - &mode))) * &spread;

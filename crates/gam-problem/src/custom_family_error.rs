@@ -557,6 +557,14 @@ pub enum CustomFamilyError {
     /// the data (#3209, #4577).
     #[error("the fitted point is not the optimum: {reason}")]
     ModeNotIdentified { reason: String },
+    /// The posterior at the mode has no covariance, and `evidence` says why: along a direction that
+    /// no penalty reaches the likelihood has no information. A family that can take the Jeffreys
+    /// prior is fitted again under it.
+    #[error("the posterior is improper along a direction no penalty reaches: {reason}")]
+    ImproperPosterior {
+        evidence: crate::jeffreys_arming::JeffreysArmingEvidence,
+        reason: String,
+    },
     /// The outer smoothing search ended without a certified optimum, so no fit was assembled.
     ///
     /// `last_refusal` is the refusal of the search's last evaluation, or `None` if that one did
@@ -958,7 +966,9 @@ impl CustomFamilyError {
         match self {
             Self::InnerSolveNotConverged { .. } => true,
             // The refusal becomes true or false by moving theta (#2590).
-            Self::TrialPointRefused { .. } | Self::ModeNotIdentified { .. } => true,
+            Self::TrialPointRefused { .. }
+            | Self::ModeNotIdentified { .. }
+            | Self::ImproperPosterior { .. } => true,
             // Facts about the configuration, the data or the numerics at every theta.
             Self::InvalidInput { .. }
             | Self::Optimization { .. }
@@ -988,7 +998,8 @@ impl CustomFamilyError {
             // At this boundary a refused trial point means that the search never found one
             // it could evaluate.
             | Self::TrialPointRefused { .. }
-            | Self::ModeNotIdentified { .. } => FailureCategory::Convergence,
+            | Self::ModeNotIdentified { .. }
+            | Self::ImproperPosterior { .. } => FailureCategory::Convergence,
             Self::OuterSmoothingFailed { outer_error, .. } => outer_error.failure_category(),
             Self::InvalidInput { .. }
             | Self::UnsupportedConfiguration { .. }
@@ -1029,6 +1040,7 @@ impl CustomFamilyError {
             Self::IdentifiabilityFailure { .. } => "CustomFamilyError::IdentifiabilityFailure",
             Self::TrialPointRefused { .. } => "CustomFamilyError::TrialPointRefused",
             Self::ModeNotIdentified { .. } => "CustomFamilyError::ModeNotIdentified",
+            Self::ImproperPosterior { .. } => "CustomFamilyError::ImproperPosterior",
             Self::OuterSmoothingFailed { outer_error, .. } => outer_error.variant_name(),
             Self::FitEndedWithoutCertifiedInnerMode { .. } => {
                 "CustomFamilyError::FitEndedWithoutCertifiedInnerMode"
