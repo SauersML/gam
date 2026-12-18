@@ -4,8 +4,7 @@ use crate::bms::{
 };
 use crate::inference::model::{FittedModel, PredictModelClass, SavedLatentZNormalization};
 use crate::latent_anchor::{
-    AnchorGrid, AnchorGridOwned, AnchorRootCache, AnchorRowContext, anchor_derivatives_in_slot,
-    anchor_first_derivatives, gaussian_anchor, solve_anchor_from, solve_anchor_in_slot,
+    AnchorGrid, AnchorGridOwned, anchor_first_derivatives, gaussian_anchor, solve_anchor_from,
 };
 use crate::marginal_slope_shared::probit_frailty_scale as marginal_slope_probit_frailty_scale;
 use crate::probability::signed_probit_logcdf_and_mills_ratio;
@@ -14,11 +13,10 @@ use crate::bms::flex_index::{CalibrationLaw, Deviations, FlexIndex};
 use crate::survival::marginal_slope::timepoint_exact::flex_row::TERMS;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{InverseLink, LikelihoodSpec};
-use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
+use gam_runtime::resource::prediction_chunk_rows;
 use gam_solve::estimate::{EstimationError, UnifiedFitResult};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct PredictResult {
@@ -150,60 +148,29 @@ impl FittedLatentScoreMap<'_> {
     }
 }
 
-/// The finite law every row of a prediction shares, with the charts its anchors are read from.
-struct SharedLaw {
-    grid: AnchorGridOwned,
-    /// No slots: hardly two nodes of a posterior average ask the same equation.
-    roots: AnchorRootCache,
-}
-
-impl SharedLaw {
-    fn context(&self) -> AnchorRowContext<'_> {
-        AnchorRowContext { grid: self.grid.view(), roots: Some(&self.roots) }
-    }
-}
-
-/// The law a predictor's rows share, prepared by the first row that asks for it.
-#[derive(Default)]
-pub struct PreparedLaw(RayonSafeOnce<Arc<SharedLaw>>);
-
 /// The declared finite law of one prediction row.
-enum RowLaw {
-    Shared(Arc<SharedLaw>),
-    /// The row's own mixture of the local laws.
-    Own {
-        grid: AnchorGridOwned,
-        /// The last root solved on it, as `f64` bits (`NaN` before the first), where the next
-        /// solve starts: the nodes of a posterior average lie a few standard deviations apart. A
-        /// root is a function of its equation alone, whatever the start
-        /// ([`crate::latent_anchor::solve_log_tail_root`]), so a stale one costs iterations and
-        /// changes no value.
-        last_root: AtomicU64,
-    },
+struct RowLaw {
+    grid: AnchorGridOwned,
+    /// The last root solved on it, as `f64` bits (`NaN` before the first), where the next solve
+    /// starts: the nodes of a posterior average lie a few standard deviations apart. A root is a
+    /// function of its equation alone, whatever the start
+    /// ([`crate::latent_anchor::solve_log_tail_root`]), so a stale one costs iterations and changes
+    /// no value.
+    last_root: AtomicU64,
 }
 
 impl RowLaw {
     fn grid(&self) -> AnchorGrid<'_> {
-        match self {
-            Self::Shared(law) => law.grid.view(),
-            Self::Own { grid, .. } => grid.view(),
-        }
+        self.grid.view()
     }
 
     /// The anchor `a(q, b)` at the probit marginal `q` and the observed slope `s·b`.
     fn anchor(&self, q: f64, observed_slope: f64) -> Result<f64, EstimationError> {
-        match self {
-            Self::Shared(law) => {
-                solve_anchor_in_slot(q, observed_slope, law.context(), 0, 0).map(|root| root.alpha)
-            }
-            Self::Own { grid, last_root } => {
-                let last = f64::from_bits(last_root.load(Ordering::Relaxed));
-                let start = if last.is_finite() { last } else { gaussian_anchor(q, observed_slope) };
-                solve_anchor_from(q, observed_slope, grid.view(), start)
-                    .inspect(|root| last_root.store(root.to_bits(), Ordering::Relaxed))
-            }
-        }
-        .map_err(EstimationError::InvalidInput)
+        let last = f64::from_bits(self.last_root.load(Ordering::Relaxed));
+        let start = if last.is_finite() { last } else { gaussian_anchor(q, observed_slope) };
+        solve_anchor_from(q, observed_slope, self.grid(), start)
+            .inspect(|root| self.last_root.store(root.to_bits(), Ordering::Relaxed))
+            .map_err(EstimationError::InvalidInput)
     }
 
     /// [`Self::anchor`] with its partials in `q` and in the observed slope.
@@ -212,11 +179,6 @@ impl RowLaw {
         q: f64,
         observed_slope: f64,
     ) -> Result<(f64, f64, f64), EstimationError> {
-        if let Self::Shared(law) = self {
-            return anchor_derivatives_in_slot(q, observed_slope, law.context(), 0, 0)
-                .map(|anchor| (anchor.alpha, anchor.a_q, anchor.a_b))
-                .map_err(EstimationError::InvalidInput);
-        }
         let alpha = self.anchor(q, observed_slope)?;
         anchor_first_derivatives(alpha, q, observed_slope, self.grid())
             .map(|(by_q, by_slope)| (alpha, by_q, by_slope))
@@ -309,8 +271,6 @@ pub struct BernoulliMarginalSlopePredictor {
     pub z_column: String,
     pub latent_z_normalization: SavedLatentZNormalization,
     pub latent_measure: LatentMeasureKind,
-    /// `latent_measure`, where all rows share it.
-    pub prepared_law: PreparedLaw,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
     pub score_warp_runtime: Option<DeviationRuntime>,
@@ -773,7 +733,6 @@ impl BernoulliMarginalSlopePredictor {
             z_column,
             latent_z_normalization,
             latent_measure,
-            prepared_law: PreparedLaw::default(),
             baseline_marginal,
             baseline_slope,
             score_warp_runtime,
@@ -1223,17 +1182,8 @@ impl BernoulliMarginalSlopePredictor {
         input: &PredictInput,
         row: usize,
     ) -> Result<Option<RowLaw>, EstimationError> {
-        if let LatentMeasureKind::GlobalEmpirical { grid } = &self.latent_measure {
-            let law = self.prepared_law.0.get_or_compute(|| {
-                Arc::new(SharedLaw {
-                    grid: AnchorGridOwned::from_grid(grid),
-                    roots: AnchorRootCache::new(0, 0, true),
-                })
-            });
-            return Ok(Some(RowLaw::Shared(Arc::clone(law))));
-        }
         let own = self.empirical_grid_for_prediction_row(input, row)?;
-        Ok(own.map(|grid| RowLaw::Own {
+        Ok(own.map(|grid| RowLaw {
             grid: AnchorGridOwned::new(grid.nodes, grid.weights),
             last_root: AtomicU64::new(f64::NAN.to_bits()),
         }))

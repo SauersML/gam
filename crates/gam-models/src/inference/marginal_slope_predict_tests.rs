@@ -316,11 +316,10 @@ fn empirical_law_prediction_accepts_deep_tail_intercept_roots() {
 }
 
 /// A law that all rows share answers with the root of the calibration equation and its partials,
-/// inside the charts of its anchor and outside them, and a row gets the same bits alone as beside
-/// others.
+/// and a row gets the same bits alone as beside others.
 #[test]
 fn a_shared_law_answers_with_the_solved_root_whatever_the_other_rows() {
-    // Skewed, so that some of the charts leave the root to a solve.
+    // Skewed, so that the root lies away from the normal law's, where the solve starts.
     let raw: Vec<f64> = (0..65).map(|k| -(1.0 - (f64::from(k) + 0.5) / 65.0).ln()).collect();
     let mean = raw.iter().sum::<f64>() / 65.0;
     let sd = (raw.iter().map(|z| (z - mean).powi(2)).sum::<f64>() / 65.0).sqrt();
@@ -344,7 +343,6 @@ fn a_shared_law_answers_with_the_solved_root_whatever_the_other_rows() {
         auxiliary_scalar: Some(Array1::zeros(points.len())),
         auxiliary_matrix: None,
     };
-    // The charts end at a slope of 4.
     let points: Vec<(f64, f64)> = (0..13)
         .flat_map(|i| (0..12).map(move |j| (-5.3 + 0.88 * f64::from(i), -4.7 + 0.85 * f64::from(j))))
         .collect();
