@@ -781,7 +781,10 @@ pub(crate) fn fit_location_scale_terms<L: LocationScaleLikelihood>(
         // The final coefficient fit: the solver's error is carried whole (#2937). Its blocks are
         // built from designs the engine built from a validated spec, so failing to build them is an
         // engine defect.
-        |theta, _: &[TermCollectionSpec], designs: &[TermCollectionDesign], provenance| {
+        |theta,
+         _: &[TermCollectionSpec],
+         designs: &[TermCollectionDesign],
+         provenance: SpatialFitProvenance<'_, CustomFamilyJointHyperModeSelection>| {
             let rho = theta.slice(s![..joint_setup.rho_dim()]).to_owned();
             let blocks = blocks_at(&rho, designs).map_err(assembly_failure)?;
             let family = family_at(designs);
