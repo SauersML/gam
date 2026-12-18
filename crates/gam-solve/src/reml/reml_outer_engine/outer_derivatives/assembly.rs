@@ -11,7 +11,8 @@
 //! with `vᵢ = K gᵢ = −β̇ᵢ` and `β̈ᵢⱼ = K(Ḣⱼvᵢ + (∂ᵢH)vⱼ − gᵢⱼ)`, where `K` inverts the inner
 //! stationarity system and `G` is the derivative of the log-determinant the criterion prices, on
 //! the penalty subspace when the solution carries one. Active constraint rows that move with `θ`
-//! add to `∂²F`, `v` and `β̈` ([`FaceMotion`]).
+//! add to `∂²F`, `v` and `β̈` ([`FaceMotion`]). Where the criterion takes the free coefficients'
+//! determinant away ([`FreeCurvature`]), the same formula is read for it too, and subtracted.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -105,10 +106,14 @@ pub(crate) fn compute_outer_hessian(
         Some((factor, cache)) => Some((factor, cache)),
         None => hop.trace_factor(),
     };
-    let trace = |drift: &DriftDerivResult| match factor {
-        _ if !incl_logdet_h => 0.0,
-        Some((factor, cache)) => trace_drift_through_factor(drift, factor, cache),
-        None => drift.trace_logdet(hop),
+    let free = solution.free_curvature.as_deref();
+    let trace = |drift: &DriftDerivResult| {
+        let whole = match factor {
+            _ if !incl_logdet_h => return 0.0,
+            Some((factor, cache)) => trace_drift_through_factor(drift, factor, cache),
+            None => drift.trace_logdet(hop),
+        };
+        whole - free.map_or(0.0, |free| free.trace(drift))
     };
     let rho_pair = |i: usize, j: usize| OuterPair {
         a: if i == j { first.cost_rates[i] } else { 0.0 },
@@ -119,7 +124,17 @@ pub(crate) fn compute_outer_hessian(
     let pairs = outer_pairs(first, &coords, &indices, rho_pair, &trace)?;
 
     let logdet_h = if incl_logdet_h {
-        let cross = logdet_cross_traces(first, &coords, &indices, spectral, factor)?;
+        let mut cross = logdet_cross_traces(first, &coords, &indices, spectral, factor)?;
+        if let Some(free) = free {
+            let moved: Vec<Option<Array2<f64>>> = (0..total)
+                .map(|idx| first.free_drift(idx).map(|drift| free.projected(drift)))
+                .collect();
+            for (cross, &(i, j)) in cross.iter_mut().zip(&indices) {
+                if let (Some(left), Some(right)) = (&moved[i], &moved[j]) {
+                    *cross += dense::trace_product(left, right);
+                }
+            }
+        }
         let slope = remainder.map(|(_, slope)| slope);
         let second =
             second_response_traces(first, &coords, &indices, &pairs, factor, slope, &trace)?;
@@ -612,10 +627,13 @@ fn second_response_traces(
     // against `Xᵀ(c⊙h)` serves every `β̈`.
     if let Some(ingredients) = ingredients {
         let mode_kernel = solution.mode_response_operator();
-        let leverage = match subspace {
+        let mut leverage = match subspace {
             Some(kernel) => kernel.xt_projected_kernel_x_diagonal(ingredients.x),
             None => solution.hessian_op.xt_logdet_kernel_x_diagonal(ingredients.x),
         };
+        if let Some(free) = &solution.free_curvature {
+            leverage -= &free.leverage(ingredients.x);
+        }
         let mut adjoint = compute_adjoint_z_c(&ingredients, mode_kernel, &leverage)?;
         if let Some(slope) = slope {
             adjoint.scaled_add(2.0, &mode_kernel.solve(slope));
@@ -636,7 +654,7 @@ fn second_response_traces(
         .collect();
     // A row kernel that contracts `F` itself answers every pair in one pass, without forming the
     // drifts (gam#2922, #3322).
-    if let Some((factor, _)) = factor
+    if let Some((factor, _)) = factor.filter(|_| solution.free_curvature.is_none())
         && deriv.has_hessian_second_derivative_correction_traces()
         && let Some(traces) = deriv.hessian_second_derivative_correction_traces(factor, &triples)?
     {

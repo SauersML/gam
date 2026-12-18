@@ -955,11 +955,6 @@ pub struct MixtureJetWithRhoPartials {
     pub d2mu_drho2: Array2<f64>,
     /// Exact symmetric Hessian of `d1 = dmu/deta` in the free-logit coordinates.
     pub d2d1_drho2: Array2<f64>,
-    /// Exact symmetric Hessian of `d2 = d2mu/deta2` in the free-logit
-    /// coordinates. Required by the outer link-parameter Hessian: the observed
-    /// working weight `W_obs` depends on `d2`, so its second parameter
-    /// derivative cannot be formed without this block (#2665).
-    pub d2d2_drho2: Array2<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -973,11 +968,6 @@ pub struct SasJetWithParamPartials {
     pub d2mu_dparams2: Array2<f64>,
     /// Exact symmetric Hessian of `d1 = dmu/deta` in the same parameter order.
     pub d2d1_dparams2: Array2<f64>,
-    /// Exact symmetric Hessian of `d2 = d2mu/deta2` in the same parameter
-    /// order. Required by the outer link-parameter Hessian: the observed
-    /// working weight `W_obs` depends on `d2`, so its second parameter
-    /// derivative cannot be formed without this block (#2665).
-    pub d2d2_dparams2: Array2<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1682,7 +1672,6 @@ pub(crate) fn mixture_inverse_link_jetwith_rho_partials(
     // certification receives an exactly symmetric matrix.
     let mut d2mu_drho2 = Array2::<f64>::zeros((m, m));
     let mut d2d1_drho2 = Array2::<f64>::zeros((m, m));
-    let mut d2d2_drho2 = Array2::<f64>::zeros((m, m));
     for j in 0..m {
         for k in j..m {
             let diagonal = if j == k { 1.0 } else { 0.0 };
@@ -1690,14 +1679,10 @@ pub(crate) fn mixture_inverse_link_jetwith_rho_partials(
                 - state.pi[j] * djet_drho[k].mu;
             let d1 = (diagonal - state.pi[k]) * djet_drho[j].d1
                 - state.pi[j] * djet_drho[k].d1;
-            let d2 = (diagonal - state.pi[k]) * djet_drho[j].d2
-                - state.pi[j] * djet_drho[k].d2;
             d2mu_drho2[[j, k]] = mu;
             d2mu_drho2[[k, j]] = mu;
             d2d1_drho2[[j, k]] = d1;
             d2d1_drho2[[k, j]] = d1;
-            d2d2_drho2[[j, k]] = d2;
-            d2d2_drho2[[k, j]] = d2;
         }
     }
     MixtureJetWithRhoPartials {
@@ -1705,7 +1690,6 @@ pub(crate) fn mixture_inverse_link_jetwith_rho_partials(
         djet_drho,
         d2mu_drho2,
         d2d1_drho2,
-        d2d2_drho2,
     }
 }
 
@@ -2121,7 +2105,6 @@ pub fn beta_logistic_inverse_link_jetwith_param_partials(
         djet_dlog_delta: partial(1),
         d2mu_dparams2: ndarray::arr2(&mu.h),
         d2d1_dparams2: ndarray::arr2(&d1.h),
-        d2d2_dparams2: ndarray::arr2(&d2.h),
     }
 }
 
@@ -2326,22 +2309,21 @@ pub fn sas_inverse_link_jetwith_param_partials(
                 + (kappa_squared + chain.log_delta.d2) * chain.core_times(1, k)
         }
     };
-    let mut hessians: [Array2<f64>; 3] = std::array::from_fn(|_| Array2::zeros((2, 2)));
+    let mut hessians: [Array2<f64>; 2] = std::array::from_fn(|_| Array2::zeros((2, 2)));
     for (pair, (row, column)) in [(0, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-        let [d1, d2] = chain.along_eta(|k| second(pair, k));
-        for (hessian, value) in hessians.iter_mut().zip([second(pair, 0), d1, d2]) {
+        let [d1] = chain.along_eta(|k| second(pair, k));
+        for (hessian, value) in hessians.iter_mut().zip([second(pair, 0), d1]) {
             hessian[[row, column]] = value;
             hessian[[column, row]] = value;
         }
     }
-    let [d2mu_dparams2, d2d1_dparams2, d2d2_dparams2] = hessians;
+    let [d2mu_dparams2, d2d1_dparams2] = hessians;
     Ok(SasJetWithParamPartials {
         jet: chain.jet(|k| chain.f(k)),
         djet_depsilon: chain.jet(|k| chain.f(k + 1)),
         djet_dlog_delta: chain.jet(|k| kappa * chain.core_times(1, k)),
         d2mu_dparams2,
         d2d1_dparams2,
-        d2d2_dparams2,
     })
 }
 
@@ -2430,7 +2412,7 @@ mod tests {
     }
 
     /// The first partials in the shape parameters, of the jet and of the density's third
-    /// derivative (#2904), and the second ones of `μ`, `d1` and `d2` (#2665), are the slopes of
+    /// derivative (#2904), and the second ones of `μ` and `d1` (#2665), are the slopes of
     /// what they are partials of. A link without shape parameters has none.
     #[test]
     fn the_shape_partials_of_a_link_are_slopes_2665() {
@@ -2458,15 +2440,15 @@ mod tests {
                 inverse_link_pdfthird_derivative_for_inverse_link(link, eta).expect("finite eta");
             [jet.mu, jet.d1, jet.d2, jet.d3, fourth]
         };
-        let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 3]) {
+        let partials = |link: &InverseLink, eta: f64| -> (Vec<[f64; 5]>, [Array2<f64>; 2]) {
             let (first, second) =
                 match link.param_partials(eta).expect("finite eta").expect("shape parameters") {
                     LinkParamPartials::Sas(out) => (
                         vec![out.djet_depsilon, out.djet_dlog_delta],
-                        [out.d2mu_dparams2, out.d2d1_dparams2, out.d2d2_dparams2],
+                        [out.d2mu_dparams2, out.d2d1_dparams2],
                     ),
                     LinkParamPartials::Mixture(out) => {
-                        (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2, out.d2d2_drho2])
+                        (out.djet_drho, [out.d2mu_drho2, out.d2d1_drho2])
                     }
                 };
             let fourth = inverse_link_pdfthird_derivative_param_partials(link, eta)
@@ -2807,7 +2789,7 @@ mod tests {
                     let link = sas_inverse_link_jetwith_param_partials(eta, epsilon, log_delta)
                         .expect("a jet");
                     let first = [link.jet, link.djet_depsilon, link.djet_dlog_delta];
-                    let second = [&link.d2mu_dparams2, &link.d2d1_dparams2, &link.d2d2_dparams2];
+                    let second = [&link.d2mu_dparams2, &link.d2d1_dparams2];
                     let third =
                         sas_inverse_link_pdfthird_derivative_param_partials(eta, epsilon, log_delta)
                             .expect("the partials");

@@ -6,6 +6,12 @@
   size. The default `mjs()` missed the spiral, the rolled sheet and the plane by at least twice as much as
   the default `duchon()`, which is the name the refusal of a formula with `mjs` gives.
   `gamfit.smooth.MeasureJet` no longer exists, and a saved model with such a term has to be refitted.
+- **The shape of a `sas`, `beta-logistic` or `blended(...)` link is chosen by a criterion with a lower
+  limit.** The old one kept falling along shapes that only stretch the linear predictor, and along shapes
+  that bend the link until the curvature of the likelihood cancels. The search followed them away from the
+  data, and many fits with `sas` ended in an error. The criterion now reads the expected curvature, and
+  the scale of the coefficients without a penalty no longer counts. The chosen shape, the smoothing and
+  `reml_score` of these fits change.
 - **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
   survival models did so with one event type and drew from a normal approximation with several. The
   types are independent given the smoothing, so each now has its own run of the same sampler, and

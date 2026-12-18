@@ -251,6 +251,10 @@ impl<'a> RemlState<'a> {
                  the plain penalized likelihood, not the Jeffreys-penalized one",
             );
         }
+        // The correction completes a Laplace value on the observed curvature.
+        if self.link_has_shape() {
+            return Some("the criterion of a learned link is priced on the expected curvature");
+        }
         None
     }
 

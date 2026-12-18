@@ -326,7 +326,8 @@ impl<'a> RemlState<'a> {
     ///
     /// For a non-canonical link this is the observed information, residual terms included. The
     /// outer gradient and Hessian differentiate that surface, so Fisher weights here would price
-    /// a PQL surrogate instead of the Laplace approximation.
+    /// a PQL surrogate instead of the Laplace approximation. The criterion of a link with a shape
+    /// prices the expected weight ([`super::expected_curvature`]).
     pub(crate) fn hessian_surface_arrays(
         &self,
         pirls_result: &PirlsResult,
@@ -1979,6 +1980,12 @@ impl<'a> RemlState<'a> {
             };
         }
 
+        // A Firth fit prices the Jeffreys-completed observed curvature.
+        let expected_curvature = match &firth_dense_operator {
+            Some(_) => None,
+            None => self.expected_curvature_at_mode(pirls_result.as_ref())?,
+        };
+
         Ok(EvalShared {
             key,
             pirls_result,
@@ -1987,6 +1994,7 @@ impl<'a> RemlState<'a> {
             h_total: Arc::new(h_total),
             sparse_exact: None,
             firth_dense_operator,
+            expected_curvature,
             penalty_pseudologdet: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
@@ -2105,6 +2113,8 @@ impl<'a> RemlState<'a> {
                 }
             })),
             firth_dense_operator,
+            // A link with a shape takes the dense builder.
+            expected_curvature: None,
             penalty_pseudologdet: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             // Seeded, not left empty: this bundle's sparse system and its

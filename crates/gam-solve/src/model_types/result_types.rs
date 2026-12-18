@@ -2642,7 +2642,8 @@ pub enum RankConstancyNotEvaluated {
     /// The fit has no smoothing parameters, so there is no step to certify over.
     NoSmoothingParameters,
     /// The outer search also moved link or likelihood parameters, whose Hessian
-    /// drift the bound does not model.
+    /// drift the bound does not model, or the link has a shape, whose criterion is
+    /// priced on another weight than the bound reads.
     LinkCoordinates,
     /// The criterion priced the Hessian on an active linear-constraint face.
     ActiveConstraintFace,
