@@ -442,485 +442,200 @@ pub fn curvature_inference_forspec(
     })
 }
 
+/// The interval of a curvature on profiles whose crossings are known.
 #[cfg(test)]
 mod curvature_profile_score_tests {
     use super::*;
+    use gam_geometry::curvature_estimand::{
+        CurvatureVerdict, KappaEstimateSupport, KappaProfileCi, chi2_1_quantile,
+    };
 
-    /// The criterion resolution of a 1000-row fit.
-    const TEST_RESOLUTION: f64 = 0.5 / 1000.0;
+    /// The criterion resolution of a fit of 1000 rows.
+    const RESOLUTION: f64 = 0.5 / 1000.0;
+    const LEVEL: f64 = 0.95;
 
-    #[test]
-    fn analytic_profile_score_finds_exact_quadratic_lr_crossings() {
-        let kappa_hat = -0.37;
-        let curvature = 16.0;
-        let level = 0.95;
-        let resolution = TEST_RESOLUTION;
-        let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            let displacement = kappa - kappa_hat;
-            Ok((
-                7.0 + 0.5 * curvature * displacement * displacement,
-                curvature * displacement,
-                curvature,
-            ))
-        };
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut profile,
-            kappa_hat,
-            -3.0,
-            3.0,
-            level,
-            resolution,
-            f64::INFINITY,
-        )
-        .expect("analytic quadratic profile CI");
-        let expected_half_width =
-            (gam_geometry::curvature_estimand::chi2_1_quantile(level) / curvature).sqrt();
-        // The bracket stops once the residual is within the resolution, i.e.
-        // within `resolution / slope` of the crossing, with the slope there
-        // `curvature · half_width`; the closing Newton step only tightens it.
-        let endpoint_bound = resolution / (curvature * expected_half_width);
-        assert!((ci.ci_lo - (kappa_hat - expected_half_width)).abs() <= endpoint_bound);
-        assert!((ci.ci_hi - (kappa_hat + expected_half_width)).abs() <= endpoint_bound);
-        assert!(!ci.lo_at_bound && !ci.hi_at_bound);
+    /// `level + slope·t + ½·curvature·t² + quartic·t⁴` at the distance `t = κ − origin`.
+    #[derive(Clone, Copy, Default)]
+    struct Profile {
+        origin: f64,
+        level: f64,
+        slope: f64,
+        curvature: f64,
+        quartic: f64,
     }
 
-    #[test]
-    fn analytic_profile_marks_chart_bound_when_wilks_set_never_crosses() {
-        let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            Ok((0.5 * kappa * kappa, kappa, 1.0))
-        };
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut profile,
-            0.0,
-            -0.1,
-            0.1,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect("open bounded profile CI");
-        assert_eq!(ci.ci_lo, -0.1);
-        assert_eq!(ci.ci_hi, 0.1);
-        assert!(ci.lo_at_bound && ci.hi_at_bound);
-        // κ̂ = 0 is interior to [−0.1, 0.1]: an open CI at both bounds is a
-        // statement about the interval, not about the estimate.
-        assert_eq!(
-            ci.kappa_hat_support,
-            gam_geometry::curvature_estimand::KappaEstimateSupport::Interior
-        );
-    }
-
-    /// gam#2687: the analytic-score route already had to KNOW κ̂ was railed —
-    /// its stationarity check relaxes to "the score points out of the box" at a
-    /// bound, which is only sound for a boundary optimum — and then reported κ̂
-    /// as an estimate anyway. Both halves are pinned here: the relaxed check
-    /// still accepts, and the report now carries the rail.
-    #[test]
-    fn a_railed_point_estimate_is_accepted_and_declared_by_the_analytic_route_2687() {
-        // V_p(κ) = −κ, score = −1: strictly decreasing, never stationary in the
-        // interior. κ̂ can only be the upper bound.
-        let kappa_max = 1.388_888_888_888_888_9_f64;
-        let mut monotone =
-            |kappa: f64| -> Result<(f64, f64, f64), String> { Ok((-kappa, -1.0, 0.0)) };
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut monotone,
-            kappa_max,
-            -kappa_max,
-            kappa_max,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect("a boundary optimum with the score pointing out of the box is stationary");
-        assert_eq!(
-            ci.kappa_hat_support,
-            gam_geometry::curvature_estimand::KappaEstimateSupport::RailedAtUpperBound,
-            "κ̂ = {kappa_max} is the box's own upper end"
-        );
-        // The mirrored sign, so the relaxation and the declaration agree on both
-        // sides rather than one of them being written for a single branch.
-        let mut increasing =
-            |kappa: f64| -> Result<(f64, f64, f64), String> { Ok((kappa, 1.0, 0.0)) };
-        let ci_lo = curvature_profile_ci_from_analytic_score(
-            &mut increasing,
-            -kappa_max,
-            -kappa_max,
-            kappa_max,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect("the mirrored boundary optimum");
-        assert_eq!(
-            ci_lo.kappa_hat_support,
-            gam_geometry::curvature_estimand::KappaEstimateSupport::RailedAtLowerBound
-        );
-        // An interior non-stationary point is still refused: the relaxation is
-        // tied to the rail, not a blanket loosening.
-        let mut interior_slope =
-            |kappa: f64| -> Result<(f64, f64, f64), String> { Ok((-kappa, -1.0, 0.0)) };
-        assert!(
-            curvature_profile_ci_from_analytic_score(
-                &mut interior_slope,
-                0.0,
-                -kappa_max,
-                kappa_max,
-                0.95,
-                TEST_RESOLUTION,
-                f64::INFINITY,
+    impl Profile {
+        /// The value and its two derivatives.
+        fn jet(self, kappa: f64) -> (f64, f64, f64) {
+            let t = kappa - self.origin;
+            let bend = self.quartic * t * t;
+            (
+                self.level + t * (self.slope + t * (0.5 * self.curvature + bend)),
+                self.slope + t * (self.curvature + 4.0 * bend),
+                self.curvature + 12.0 * bend,
             )
-            .is_err(),
-            "a non-stationary INTERIOR point is not an optimum and must still be refused"
-        );
-    }
+        }
 
-    /// gam#1464: at a rail on a derived wall, stationarity is local box-KKT. A
-    /// concave profile railed at the upper wall with the score pointing out of the
-    /// box and a resolvable inward rise is accepted, although the whole-box
-    /// quadratic model predicts a descent at the far wall. The same shape with the
-    /// score pointing INTO the box, and the same shape with a rise below the
-    /// resolution, are still refused.
-    #[test]
-    fn a_rail_is_judged_by_local_box_kkt_not_the_whole_box_model_1464() {
-        // `V = s·t − 2t² + t⁴` in the displacement `t = κ − 1` from the upper
-        // wall. At the wall its jet is the concave quadratic `m(t) = s·t − 2t²`
-        // (the quartic has no value, slope or curvature there). At s = −3 the
-        // score points out of the box and `m` rises to 9/8 at t = −3/4 and falls
-        // to −2 at the lower wall t = −2, so the whole-box model predicts a
-        // descent. The profile itself does not descend: `V > 0` on all of
-        // `[−2, 0)`, so the rail is its minimum over the box, as it is on a
-        // profile the κ search has already compared across faces.
-        let concave_at = |score: f64| {
-            move |kappa: f64| -> Result<(f64, f64, f64), String> {
-                let t = kappa - 1.0;
-                Ok((
-                    score * t - 2.0 * t * t + t.powi(4),
-                    score - 4.0 * t + 4.0 * t.powi(3),
-                    -4.0 + 12.0 * t * t,
-                ))
-            }
-        };
-        assert!(
-            super::profile_model_decrease(-3.0, -4.0, -2.0, 0.0) > TEST_RESOLUTION,
-            "the fixture must be one the whole-box model refuses"
-        );
-        let mut railed = concave_at(-3.0);
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut railed,
-            1.0,
-            -1.0,
-            1.0,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect("a rail with the score pointing out and a resolvable rise is a box-KKT minimum");
-        assert_eq!(
-            ci.kappa_hat_support,
-            gam_geometry::curvature_estimand::KappaEstimateSupport::RailedAtUpperBound
-        );
+        /// How far from its origin, a minimum, the profile first reaches the threshold.
+        fn crossing(self) -> f64 {
+            let (a, threshold) = (0.5 * self.curvature, half_threshold());
+            let root = (a * a + 4.0 * self.quartic * threshold).sqrt();
+            (2.0 * threshold / (a + root)).sqrt()
+        }
 
-        let mut inward = concave_at(3.0);
-        let error = curvature_profile_ci_from_analytic_score(
-            &mut inward,
-            1.0,
-            -1.0,
-            1.0,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect_err("a rail whose score points into the box is not stationary");
-        assert!(error.contains("non-stationary"), "{error}");
-
-        // Out of the box, but the rise `s²/(2|c|)` is half the resolution: not
-        // separated from a maximum along κ, so the whole-box model decides.
-        let unresolved_score = -(TEST_RESOLUTION * 4.0).sqrt();
-        assert!(unresolved_score * unresolved_score / 8.0 < TEST_RESOLUTION);
-        let mut unresolved = concave_at(unresolved_score);
-        let error = curvature_profile_ci_from_analytic_score(
-            &mut unresolved,
-            1.0,
-            -1.0,
-            1.0,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect_err("an unresolvable rise leaves the whole-box model in charge");
-        assert!(error.contains("non-stationary"), "{error}");
-
-        // Off the rail the interior test decides: at the same profile's interior
-        // point κ = 1/4 (t = −3/4) the score is −27/16 and the curvature 11/4,
-        // a Newton decrease of about 0.52, far above the resolution, so it is
-        // refused although no wall is involved.
-        let mut interior = concave_at(-3.0);
-        let error = curvature_profile_ci_from_analytic_score(
-            &mut interior,
-            0.25,
-            -1.0,
-            1.0,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect_err("an interior maximum along κ is not an optimum");
-        assert!(error.contains("non-stationary"), "{error}");
-    }
-
-    /// gam#3453: every check of κ̂ is a predicted decrease in the criterion, judged
-    /// against the criterion's own resolution. A bar in raw gradient units that scales
-    /// with the additive level of `V_p` refuses values the outer κ solve certified, and
-    /// changes its verdict when a constant is added. The reproducer's point is pinned at
-    /// three levels spanning seven orders, together with the two shapes that must still
-    /// be refused at every level.
-    #[test]
-    fn an_outer_certified_kappa_hat_is_accepted_at_the_decrement_resolution_3453() {
-        let kappa_hat = -1.1759;
-        let curvature = 59.0;
-        let quadratic = |level: f64, gradient: f64| {
-            move |kappa: f64| -> Result<(f64, f64, f64), String> {
-                let d = kappa - kappa_hat;
-                Ok((
-                    level + gradient * d + 0.5 * curvature * d * d,
-                    gradient + curvature * d,
-                    curvature,
-                ))
-            }
-        };
-        // The issue's certified point: its predicted decrease `g²/(2H)` is five
-        // orders below the resolution, so it is stationary at the bar the outer
-        // solve certified it against.
-        let certified_gradient = -4.04e-3;
-        assert!(
-            certified_gradient * certified_gradient / (2.0 * curvature) < TEST_RESOLUTION,
-            "the reproducer's point must be stationary at the criterion resolution"
-        );
-        for level in [0.0, 5.8e2, 1.0e7] {
-            let mut profile = quadratic(level, certified_gradient);
-            let ci = curvature_profile_ci_from_analytic_score(
+        /// The interval around `kappa_hat` in a chart, for a profile that is nowhere in it above
+        /// `ceiling`, and how often the profile was evaluated.
+        fn interval_under(
+            self,
+            ceiling: f64,
+            kappa_hat: f64,
+            [low, high]: [f64; 2],
+        ) -> (Result<KappaProfileCi, String>, usize) {
+            let mut evaluations = 0;
+            let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
+                evaluations += 1;
+                Ok(self.jet(kappa))
+            };
+            let interval = curvature_profile_ci_from_analytic_score(
                 &mut profile,
                 kappa_hat,
-                -3.0,
-                3.0,
-                0.95,
-                TEST_RESOLUTION,
-                f64::INFINITY,
-            )
-            .unwrap_or_else(|e| panic!("certified kappa_hat refused at V level {level}: {e}"));
-            assert_eq!(
-                ci.kappa_hat_support,
-                gam_geometry::curvature_estimand::KappaEstimateSupport::Interior
+                low,
+                high,
+                LEVEL,
+                RESOLUTION,
+                ceiling,
             );
-            assert!(ci.ci_lo < kappa_hat && kappa_hat < ci.ci_hi && ci.ci_hi < 0.0);
+            (interval, evaluations)
         }
 
-        // A gradient whose predicted decrease exceeds the resolution is a real
-        // missed descent, and is still refused at every level.
-        let resolvable_gradient = 1.1 * (2.0 * TEST_RESOLUTION * curvature).sqrt();
-        assert!(
-            resolvable_gradient * resolvable_gradient / (2.0 * curvature) > TEST_RESOLUTION,
-            "the refused arm must actually exceed the resolution"
-        );
-        for level in [0.0, 1.0e7] {
-            let mut profile = quadratic(level, resolvable_gradient);
-            let error = curvature_profile_ci_from_analytic_score(
-                &mut profile,
-                kappa_hat,
-                -3.0,
-                3.0,
-                0.95,
-                TEST_RESOLUTION,
-                f64::INFINITY,
-            )
-            .expect_err("a resolvable decrease is not a stationary point");
-            assert!(error.contains("non-stationary"), "{error}");
+        fn interval(self, kappa_hat: f64, chart: [f64; 2]) -> KappaProfileCi {
+            let interval = self.interval_under(f64::INFINITY, kappa_hat, chart).0;
+            interval.unwrap_or_else(|refusal| panic!("κ̂ = {kappa_hat} in {chart:?}: {refusal}"))
         }
 
-        // Concave with a gradient far below the resolution: dropping the
-        // negative curvature would report a decrease of 4e-9 and certify this
-        // local MAXIMUM. The exact model reports 8.7 over the same box.
-        let mut concave = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            let d = kappa - kappa_hat;
-            Ok((-1.0e-9 * d - 0.5 * d * d, -1.0e-9 - d, -1.0))
-        };
-        let error = curvature_profile_ci_from_analytic_score(
-            &mut concave,
-            kappa_hat,
-            -3.0,
-            3.0,
-            0.95,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect_err("a concave point is a maximum along kappa, not an optimum");
-        assert!(error.contains("non-stationary"), "{error}");
+        /// `kappa_hat` is refused, because the profile descends from it.
+        fn assert_descends(self, kappa_hat: f64, chart: [f64; 2]) {
+            let refusal = self
+                .interval_under(f64::INFINITY, kappa_hat, chart)
+                .0
+                .expect_err("a point the profile descends from");
+            assert!(refusal.contains("non-stationary"), "κ̂ = {kappa_hat} in {chart:?}: {refusal}");
+        }
     }
 
-    /// gam#3509: a chart bound ABOVE the Wilks level brackets the endpoint, so
-    /// the profile's slope there says nothing about the interval. On
-    /// `V = aκ² − bκ⁴` the profile peaks at `κ² = a/2b` and is falling again at
-    /// the bounds `±1`, but `V(±1) = a − b` is still above `½z²`; the interval
-    /// is the first crossing of `aκ² − bκ⁴ = ½z²`, found THROUGH the falling
-    /// bound rather than refused because of it.
-    #[test]
-    fn a_bound_above_the_wilks_level_brackets_the_crossing_whatever_its_slope_3509() {
-        let (a, b) = (8.0_f64, 5.0_f64);
-        let level = 0.95;
-        let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
-        // The fixture must actually be the awkward case: the bound is above the
-        // level AND the profile is falling there.
-        assert!(a - b > half_threshold && 2.0 * a - 4.0 * b < 0.0);
-        let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            let k2 = kappa * kappa;
-            Ok((
-                a * k2 - b * k2 * k2,
-                2.0 * a * kappa - 4.0 * b * k2 * kappa,
-                2.0 * a - 12.0 * b * k2,
-            ))
-        };
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut profile,
-            0.0,
-            -1.0,
-            1.0,
-            level,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect("a bound above the level is a bracket, not a refusal");
-        let first_crossing = ((a - (a * a - 4.0 * b * half_threshold).sqrt()) / (2.0 * b)).sqrt();
-        // Same endpoint accounting as the quadratic case: the bracket closes
-        // once the residual is within the resolution, i.e. within
-        // `resolution / slope` of the crossing.
-        let slope =
-            2.0 * a * first_crossing - 4.0 * b * first_crossing * first_crossing * first_crossing;
-        let endpoint_bound = TEST_RESOLUTION / slope;
-        assert!(
-            (ci.ci_hi - first_crossing).abs() <= endpoint_bound,
-            "{ci:?}"
-        );
-        assert!(
-            (ci.ci_lo + first_crossing).abs() <= endpoint_bound,
-            "{ci:?}"
-        );
-        assert!(!ci.lo_at_bound && !ci.hi_at_bound);
+    fn half_threshold() -> f64 {
+        0.5 * chi2_1_quantile(LEVEL)
     }
 
-    /// gam#3509 / #1464: a bracketing probe OUTSIDE the likelihood set closes the
-    /// bracket whatever the profile does beyond it. `V = aκ² − bκ⁴` on
-    /// `[−1.2, 1.2]` with `a = 6`, `b = 3` rises through the level at `κ ≈ 0.633`
-    /// and turns over at `κ = 1`, so the probe the walk takes at `κ = 0.9` is
-    /// outside the set, on a concave stretch whose quadratic model predicts a
-    /// fall over the rest of the bracket. That fall is past the crossing and is
-    /// not a reason to refuse; the #3245 resolution rewrite had moved the
-    /// direction-change refusal ahead of the inside/outside test and refused it.
+    /// An end is the first crossing, whatever the profile does past it: it may fall again at the
+    /// bound of the chart (#3509) or at a point the search visits before (#1464).
     #[test]
-    fn a_probe_outside_the_level_closes_the_bracket_whatever_follows_it_1464() {
-        let (a, b) = (6.0_f64, 3.0_f64);
-        let level = 0.95;
-        let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
-        let value = |kappa: f64| a * kappa * kappa - b * kappa.powi(4);
-        // The fixture must be the awkward case: the chart bound is above the
-        // level, and at the probe κ = 0.9 the profile is outside the set with an
-        // outward model that falls by more than the resolution before the bound.
-        assert!(value(1.2) > half_threshold && value(0.9) > half_threshold);
-        let score = 2.0 * a * 0.9 - 4.0 * b * 0.9_f64.powi(3);
-        let curvature = 2.0 * a - 12.0 * b * 0.81;
-        assert!(super::profile_model_decrease(score, curvature, 0.0, 0.3) > TEST_RESOLUTION);
-        let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            Ok((
-                value(kappa),
-                2.0 * a * kappa - 4.0 * b * kappa.powi(3),
-                2.0 * a - 12.0 * b * kappa * kappa,
-            ))
-        };
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut profile,
-            0.0,
-            -1.2,
-            1.2,
-            level,
-            TEST_RESOLUTION,
-            f64::INFINITY,
-        )
-        .expect("an outside probe closes the bracket");
-        let first_crossing = ((a - (a * a - 4.0 * b * half_threshold).sqrt()) / (2.0 * b)).sqrt();
-        let slope = 2.0 * a * first_crossing - 4.0 * b * first_crossing.powi(3);
-        let endpoint_bound = TEST_RESOLUTION / slope;
-        assert!((ci.ci_hi - first_crossing).abs() <= endpoint_bound, "{ci:?}");
-        assert!((ci.ci_lo + first_crossing).abs() <= endpoint_bound, "{ci:?}");
-        assert!(!ci.lo_at_bound && !ci.hi_at_bound);
+    fn an_end_is_the_first_crossing_of_the_threshold_1464_3509() {
+        let parabola = Profile { origin: -0.37, level: 7.0, curvature: 16.0, ..Profile::default() };
+        let falls_at_the_bound = Profile { curvature: 16.0, quartic: -5.0, ..Profile::default() };
+        let falls_before = Profile { curvature: 12.0, quartic: -3.0, ..Profile::default() };
+        let (at_bound, slope, _) = falls_at_the_bound.jet(1.0);
+        assert!(at_bound > half_threshold() && slope < 0.0);
+        // The search halves [0, 1.2] twice and so visits 0.9.
+        let (visited, slope, curvature) = falls_before.jet(0.9);
+        assert!(visited > half_threshold() && falls_before.jet(1.2).0 > half_threshold());
+        assert!(profile_model_decrease(slope, curvature, 0.0, 0.3) > RESOLUTION);
+
+        for (profile, half_width) in
+            [(parabola, 3.0 - 0.37), (falls_at_the_bound, 1.0), (falls_before, 1.2)]
+        {
+            let (origin, crossing) = (profile.origin, profile.crossing());
+            let ci = profile.interval(origin, [origin - half_width, origin + half_width]);
+            // The search ends once its value is within the resolution of the threshold.
+            let allowed = RESOLUTION / profile.jet(origin + crossing).1;
+            for (end, exact) in [(ci.ci_lo, origin - crossing), (ci.ci_hi, origin + crossing)] {
+                assert!((end - exact).abs() <= allowed, "{end} instead of {exact} ± {allowed:e}");
+            }
+            assert!(!ci.lo_at_bound && !ci.hi_at_bound, "{ci:?}");
+        }
     }
 
-    /// gam#3509, the other half: a profile whose supremum over the chart is
-    /// already inside the Wilks level. `V = aκ² − bκ⁴` with peak `a²/4b` below
-    /// `½z²` keeps every κ in the set. The κ-free ceiling certifies that
-    /// directly — the interval is the chart, open at both walls, decided
-    /// WITHOUT evaluating the profile anywhere but κ̂.
+    /// A chart can end before the profile reaches the threshold. That is a statement about the
+    /// interval and not about the estimate.
     #[test]
-    fn a_ceiling_within_the_wilks_level_certifies_the_whole_chart_3509() {
-        let (a, b) = (0.5_f64, 0.3_f64);
-        let level = 0.95;
-        let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
-        let supremum = a * a / (4.0 * b);
-        assert!(supremum < half_threshold && 2.0 * a - 4.0 * b < 0.0);
-        let evaluations = std::cell::Cell::new(0_usize);
-        let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            evaluations.set(evaluations.get() + 1);
-            let k2 = kappa * kappa;
-            Ok((
-                a * k2 - b * k2 * k2,
-                2.0 * a * kappa - 4.0 * b * k2 * kappa,
-                2.0 * a - 12.0 * b * k2,
-            ))
-        };
-        let ci = curvature_profile_ci_from_analytic_score(
-            &mut profile,
-            0.0,
-            -1.0,
-            1.0,
-            level,
-            TEST_RESOLUTION,
-            supremum,
-        )
-        .expect("the ceiling certifies the whole chart");
-        assert_eq!((ci.ci_lo, ci.ci_hi), (-1.0, 1.0));
+    fn an_end_without_a_crossing_is_the_bound_of_the_chart() {
+        let ci = Profile { curvature: 1.0, ..Profile::default() }.interval(0.0, [-0.1, 0.1]);
+        assert_eq!((ci.ci_lo, ci.ci_hi), (-0.1, 0.1));
         assert!(ci.lo_at_bound && ci.hi_at_bound);
-        assert_eq!(
-            ci.verdict,
-            gam_geometry::curvature_estimand::CurvatureVerdict::Undetermined
-        );
-        // κ̂ only. A single evaluation is what distinguishes the certificate
-        // from an endpoint search that happened to walk out to the same walls.
-        assert_eq!(
-            evaluations.get(),
-            1,
-            "the ceiling must settle the interval without an endpoint search"
-        );
+        assert_eq!(ci.kappa_hat_support, KappaEstimateSupport::Interior);
+    }
 
-        // A ceiling below V_p(κ̂) contradicts the profile it claims to bound,
-        // so the fit is refused rather than reported.
-        let mut shifted = |kappa: f64| -> Result<(f64, f64, f64), String> {
-            let k2 = kappa * kappa;
-            Ok((
-                1.0 + a * k2 - b * k2 * k2,
-                2.0 * a * kappa - 4.0 * b * k2 * kappa,
-                2.0 * a - 12.0 * b * k2,
-            ))
-        };
-        assert!(
-            curvature_profile_ci_from_analytic_score(
-                &mut shifted,
-                0.0,
-                -1.0,
-                1.0,
-                level,
-                TEST_RESOLUTION,
-                supremum,
-            )
-            .is_err(),
-            "a ceiling below V(kappa_hat) is a violated premise, not a usable bound"
-        );
+    /// Where the profile still falls at a bound, κ̂ is that bound and no estimate, and the report
+    /// says so (#2687). What makes such a point a minimum is local: the slope points out of the
+    /// chart, and the profile rises by more than the resolution before it can fall again (#1464).
+    #[test]
+    fn a_minimum_at_a_bound_is_accepted_and_reported_as_one_1464_2687() {
+        let end = 1.388_888_888_888_888_9_f64;
+        let chart = [-end, end];
+        let falling = Profile { slope: -1.0, ..Profile::default() };
+        let rising = Profile { slope: 1.0, ..Profile::default() };
+        let [upper, lower] = [(falling, end), (rising, -end)]
+            .map(|(profile, bound)| profile.interval(bound, chart).kappa_hat_support);
+        assert_eq!(upper, KappaEstimateSupport::RailedAtUpperBound);
+        assert_eq!(lower, KappaEstimateSupport::RailedAtLowerBound);
+        falling.assert_descends(0.0, chart);
+
+        // Concave at the upper bound, where the quartic term vanishes with its first three
+        // derivatives. With the slope −3 the quadratic model of the point rises to 9/8 and falls to
+        // −2 at the other bound; the profile itself stays above its value at the point.
+        let chart = [-1.0, 1.0];
+        let concave =
+            |slope| Profile { origin: 1.0, level: 0.0, slope, curvature: -4.0, quartic: 1.0 };
+        assert!(profile_model_decrease(-3.0, -4.0, -2.0, 0.0) > RESOLUTION);
+        let ci = concave(-3.0).interval(1.0, chart);
+        assert_eq!(ci.kappa_hat_support, KappaEstimateSupport::RailedAtUpperBound);
+        // The slope points into the chart.
+        concave(3.0).assert_descends(1.0, chart);
+        // A rise of half the resolution, `slope²/8`, does not tell the point from a maximum.
+        concave(-(4.0 * RESOLUTION).sqrt()).assert_descends(1.0, chart);
+        // Away from the bound the decrease counts, here 0.52.
+        concave(-3.0).assert_descends(0.25, chart);
+    }
+
+    /// κ̂ is judged by the decrease the criterion could still have, against the criterion's own
+    /// resolution. A bar on the slope that grew with the level of the criterion refused points that
+    /// the fit had certified, and answered otherwise when a constant was added.
+    #[test]
+    fn a_certified_estimate_is_accepted_at_every_level_of_the_criterion_3453() {
+        let (origin, curvature, chart) = (-1.1759, 59.0, [-3.0, 3.0]);
+        let decrease = |slope: f64| slope * slope / (2.0 * curvature);
+        // The slope of the reported fit, and one a tenth above what the resolution allows.
+        let certified = -4.04e-3;
+        let resolvable = 1.1 * (2.0 * RESOLUTION * curvature).sqrt();
+        assert!(decrease(certified) < RESOLUTION && decrease(resolvable) > RESOLUTION);
+        for level in [0.0, 5.8e2, 1.0e7] {
+            let at = |slope| Profile { origin, level, slope, curvature, quartic: 0.0 };
+            let ci = at(certified).interval(origin, chart);
+            assert_eq!(ci.kappa_hat_support, KappaEstimateSupport::Interior, "level {level}");
+            assert!(ci.ci_lo < origin && origin < ci.ci_hi && ci.ci_hi < 0.0, "{level}: {ci:?}");
+            at(resolvable).assert_descends(origin, chart);
+        }
+        // A maximum with almost no slope. Without its negative curvature the decrease would be
+        // 4e-9; it is 8.7.
+        let maximum = Profile { origin, slope: -1.0e-9, curvature: -1.0, ..Profile::default() };
+        maximum.assert_descends(origin, chart);
+    }
+
+    /// Where not even the ceiling of the profile reaches the threshold, the interval is the whole
+    /// chart. This needs no search for its ends, which could miss a maximum between two points.
+    #[test]
+    fn a_ceiling_below_the_threshold_settles_the_interval_3509() {
+        let bump = Profile { curvature: 1.0, quartic: -0.3, ..Profile::default() };
+        let (ceiling, chart) = (0.5 * 0.5 / (4.0 * 0.3), [-1.0, 1.0]);
+        assert!(ceiling < half_threshold() && bump.jet(1.0).1 < 0.0);
+        let (ci, evaluations) = bump.interval_under(ceiling, 0.0, chart);
+        let ci = ci.expect("the whole chart");
+        assert_eq!((ci.ci_lo, ci.ci_hi, evaluations), (-1.0, 1.0, 1));
+        assert!(ci.lo_at_bound && ci.hi_at_bound);
+        assert_eq!(ci.verdict, CurvatureVerdict::Undetermined);
+        // A profile above its ceiling at κ̂ contradicts it.
+        let raised = Profile { level: 1.0, ..bump };
+        let refusal = raised.interval_under(ceiling, 0.0, chart).0.expect_err("no ceiling");
+        assert!(refusal.contains("ceiling"), "{refusal}");
     }
 }
