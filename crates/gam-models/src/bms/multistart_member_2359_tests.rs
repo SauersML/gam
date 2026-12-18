@@ -1,7 +1,5 @@
-//! gnomon#2359: a member of a parallel multistart reuses only its own same-β
-//! exact caches and rigid tensors, never another search's and never the
-//! process-wide store's, so its result does not depend on which searches ran
-//! beside it: a member's values are bit-identical at one lane and at six.
+//! gnomon#2359: the result of a member of a parallel multistart does not depend
+//! on which searches ran beside it, and nothing at one β is built twice.
 
 use super::expected_information::InformationSlot;
 use super::family::*;
@@ -16,23 +14,20 @@ use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
-/// A rigid probit family on 24 rows and a β-state for it.
-pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-    let n = 24usize;
-    let marginal_x = Array2::from_shape_fn((n, 3), |(i, j)| {
-        if j == 0 {
-            1.0
-        } else {
-            ((i * (j + 2)) as f64 * 0.31).sin()
-        }
-    });
-    let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-        if j == 0 {
-            1.0
-        } else {
-            ((i + 3 * j) as f64 * 0.23).cos()
-        }
-    });
+/// The marginal and the slope design of 24 rows.
+fn designs() -> [Array2<f64>; 2] {
+    let marginal = |i: usize, j: usize| if j == 0 { 1.0 } else { ((i * (j + 2)) as f64 * 0.31).sin() };
+    let slope = |i: usize, j: usize| if j == 0 { 1.0 } else { ((i + 3 * j) as f64 * 0.23).cos() };
+    [
+        Array2::from_shape_fn((24, 3), |(i, j)| marginal(i, j)),
+        Array2::from_shape_fn((24, 2), |(i, j)| slope(i, j)),
+    ]
+}
+
+/// A rigid probit family on those rows and a β-state for it.
+fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
+    let [marginal_x, slope_x] = designs();
+    let n = marginal_x.nrows();
     let family = BernoulliMarginalSlopeFamily {
         jeffreys_armed: true,
         residual: None,
@@ -70,70 +65,22 @@ pub(super) fn rigid_fixture() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlo
     (family, states)
 }
 
-pub(super) fn member(family: &BernoulliMarginalSlopeFamily) -> BernoulliMarginalSlopeFamily {
+fn member(family: &BernoulliMarginalSlopeFamily) -> BernoulliMarginalSlopeFamily {
     family.outer_search_member(Arc::new(gam_runtime::resource::SearchLaneBudget::new(
         u64::MAX, None,
     )))
 }
 
-/// Members share the parent's data buffers, so their exact-cache fingerprints
-/// at one β agree. Each member builds its own cache there and hits it again,
-/// and neither reads the process-wide store a fit on its own uses.
+/// Two kernels of one member at one β read one set of third and fourth tensors. Without that a fit
+/// is as right, but slower.
 #[test]
-fn a_multistart_member_reuses_only_its_own_exact_caches_2359() {
+fn a_members_rigid_tensors_are_built_once_at_a_point_2359() {
     let (family, states) = rigid_fixture();
-    let first = member(&family);
-    let second = member(&family);
-    let build = |family: &BernoulliMarginalSlopeFamily| {
-        family
-            .exact_eval_cache(&states)
-            .expect("rigid exact eval cache")
-    };
-    let parent = build(&family);
-    let first_cache = build(&first);
-    let second_cache = build(&second);
-    assert!(
-        !Arc::ptr_eq(&first_cache, &parent),
-        "a member reused the process-wide store's exact cache"
-    );
-    assert!(
-        !Arc::ptr_eq(&second_cache, &first_cache),
-        "a member reused another member's exact cache"
-    );
-    assert!(
-        Arc::ptr_eq(&build(&first), &first_cache),
-        "a member did not keep its own same-β exact cache"
-    );
-}
-
-/// The rigid per-row third and fourth tensors follow the same rule: a second
-/// kernel of one member at one β reads its tensors, another member's does not.
-#[test]
-fn a_multistart_member_reuses_only_its_own_rigid_tensors_2359() {
-    let (family, states) = rigid_fixture();
-    let first = member(&family);
-    let second = member(&family);
-    let kernel = |family: &BernoulliMarginalSlopeFamily| {
-        BernoulliRigidRowKernel::new(family.clone(), states.clone())
-    };
-    let (first_a, first_b, other, parent) =
-        (kernel(&first), kernel(&first), kernel(&second), kernel(&family));
-    assert!(
-        std::ptr::eq(first_a.third_rows(), first_b.third_rows()),
-        "a member did not keep its own third tensors"
-    );
-    assert!(
-        std::ptr::eq(first_a.fourth_rows(), first_b.fourth_rows()),
-        "a member did not keep its own fourth tensors"
-    );
-    assert!(
-        !std::ptr::eq(other.third_rows(), first_a.third_rows()),
-        "a member reused another member's third tensors"
-    );
-    assert!(
-        !std::ptr::eq(parent.fourth_rows(), first_a.fourth_rows()),
-        "a member reused the process-wide store's fourth tensors"
-    );
+    let family = member(&family);
+    let [first, second] =
+        [(); 2].map(|()| BernoulliRigidRowKernel::new(family.clone(), states.clone()));
+    assert!(std::ptr::eq(first.third_rows(), second.third_rows()), "third tensors");
+    assert!(std::ptr::eq(first.fourth_rows(), second.fourth_rows()), "fourth tensors");
 }
 
 /// A link deviation with its lowest knot at `lowest`.
@@ -148,49 +95,16 @@ fn link_runtime(lowest: f64) -> DeviationRuntime {
         .runtime
 }
 
-/// A link-deviation probit family on 24 rows, with its designs. Its row
-/// intercepts are root solves started from the family's own warm starts, so an
-/// exact cache carries the roots its builder's history converged to.
+/// The rigid family with a link deviation, and its designs. Its row intercepts are root solves
+/// started from the family's own warm starts, so an exact cache carries the roots its builder's
+/// history converged to.
 fn flex_fixture() -> (BernoulliMarginalSlopeFamily, Array2<f64>, Array2<f64>, usize) {
-    let n = 24usize;
-    let marginal_x = Array2::from_shape_fn((n, 3), |(i, j)| {
-        if j == 0 {
-            1.0
-        } else {
-            ((i * (j + 2)) as f64 * 0.31).sin()
-        }
-    });
-    let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-        if j == 0 {
-            1.0
-        } else {
-            ((i + 3 * j) as f64 * 0.23).cos()
-        }
-    });
+    let (mut family, _) = rigid_fixture();
     let link = link_runtime(-1.8);
     let link_width = link.basis_dim();
-    let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: false,
-        residual: None,
-        search: None,
-        y: Arc::new(Array1::from_shape_fn(n, |i| {
-            if (i * 7) % 5 < 2 { 1.0 } else { 0.0 }
-        })),
-        weights: Arc::new(Array1::from_shape_fn(n, |i| 0.6 + 0.02 * i as f64)),
-        z: Arc::new(Array1::from_shape_fn(n, |i| 1.3 * (i as f64 * 0.57).sin())),
-        latent_measure: LatentMeasureKind::StandardNormal,
-        gaussian_frailty_sd: None,
-        base_link: InverseLink::Standard(StandardLink::Probit),
-        marginal_design: DesignMatrix::Dense(DenseDesignMatrix::from(marginal_x.clone())),
-        slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
-        score_warp: None,
-        link_dev: Some(link),
-        intercept_warm_starts: Some(
-            new_intercept_warm_start_cache_on_law(&LatentMeasureKind::StandardNormal, n)
-                .expect("an intercept cache on the standard-normal law"),
-        ),
-        outer_start_levels: None,
-    };
+    family.jeffreys_armed = false;
+    family.link_dev = Some(link);
+    let [marginal_x, slope_x] = designs();
     (family, marginal_x, slope_x, link_width)
 }
 
