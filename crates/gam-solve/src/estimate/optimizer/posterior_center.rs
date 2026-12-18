@@ -52,15 +52,75 @@ pub(super) fn posterior_center(
     covariance_scale: f64,
 ) -> PosteriorCenter {
     let state = fit.state;
-    let found = row_spreads(fit, factors, covariance.conditional.as_ref(), covariance_scale)
+    let factor = &factors.transformed;
+    let found = row_spreads(fit, factor, covariance.conditional.as_ref(), covariance_scale)
         .map_err(|error| error.to_string())
-        .and_then(|spread| move_from_mode(fit, factors, covariance, spread, covariance_scale));
+        .and_then(|spreads| nearest_law(fit, factor, spreads, covariance_scale))
+        .and_then(|law| {
+            let roots = roots_beside(fit, covariance, &law, covariance_scale)?;
+            Ok((law.shift, roots))
+        });
     match found {
         Ok((shift, roots)) => PosteriorCenter::Shifted { shift, roots },
         Err(reason) => PosteriorCenter::NotFound(format!(
             "no posterior mean can be computed from {}: {reason}",
             evidence(&fit.pirls.likelihood.spec.response, state.y, state.weights)
         )),
+    }
+}
+
+/// Roots of the covariances of `law` and of its average over the strengths, `None` where those at the
+/// mode are near enough.
+fn roots_beside(
+    fit: &AcceptedFit<'_, '_>,
+    published: &CoefficientCovariance,
+    law: &NearestLaw<'_>,
+    covariance_scale: f64,
+) -> Result<Option<CovarianceRoots>, String> {
+    let Some([_, root]) = &law.roots else {
+        return Ok(None);
+    };
+    let root = fast_ab(law.qs, root);
+    let corrected =
+        match (&published.averaged, &published.corrected, &published.factorized_correction) {
+            (Some(averaged), ..) => {
+                Some(averaged.root_about_centre(fit, law, covariance_scale)?)
+            }
+            (None, Some(corrected), _) => Some(law.carry(&root_of(corrected)?)?),
+            (None, None, Some(correction)) => {
+                Some(ndarray::concatenate![Axis(1), root, law.carry(&correction.factor)?])
+            }
+            // Nothing was smoothed.
+            (None, None, None) if fit.rho.is_empty() => Some(root.clone()),
+            (None, None, None) => None,
+        };
+    Ok(Some(CovarianceRoots { conditional: Some(root), corrected }))
+}
+
+/// The normal nearest to a fit's posterior, beside the one at its mode.
+pub(super) struct NearestLaw<'f> {
+    qs: &'f Array2<f64>,
+    /// The centre less the mode, in the basis of the fit's design.
+    pub(super) shift: Array1<f64>,
+    /// Roots of the covariances at the mode and here in the transformed basis. `None` where the one at
+    /// the mode is near enough, or where there is no memory for the search.
+    roots: Option<[Array2<f64>; 2]>,
+}
+
+impl<'f> NearestLaw<'f> {
+    pub(super) fn at_the_mode(fit: &AcceptedFit<'f, '_>) -> Self {
+        let qs = &fit.pirls.reparam_result.qs;
+        Self { qs, shift: Array1::zeros(qs.nrows()), roots: None }
+    }
+
+    /// [`carried`] from the mode to this law, in the basis of the fit's design.
+    pub(super) fn carry(&self, part: &Array2<f64>) -> Result<Array2<f64>, String> {
+        match &self.roots {
+            Some([mode, here]) => {
+                carried(mode, here, &fast_atb(self.qs, part)).map(|part| fast_ab(self.qs, &part))
+            }
+            None => Ok(part.clone()),
+        }
     }
 }
 
@@ -90,9 +150,9 @@ fn evidence(response: &ResponseFamily, y: ArrayView1<'_, f64>, w: ArrayView1<'_,
 
 /// The posterior standard deviation of every training row's linear predictor, zero for a row
 /// without weight.
-fn row_spreads(
+pub(super) fn row_spreads(
     fit: &AcceptedFit<'_, '_>,
-    factors: &ModeFactors<'_>,
+    factor: &InferenceHessianFactor,
     conditional: Option<&Array2<f64>>,
     covariance_scale: f64,
 ) -> Result<Array1<f64>, EstimationError> {
@@ -110,7 +170,7 @@ fn row_spreads(
                     .try_row_chunk(start..end)
                     .map_err(|error| EstimationError::InvalidInput(error.to_string()))?
                     .dot(&fit.pirls.reparam_result.qs);
-                let solved = factors.transformed.certified_solve(
+                let solved = factor.certified_solve(
                     &fit.pirls.stabilizedhessian_transformed,
                     &block.t().to_owned(),
                     "posterior spread of the training rows",
@@ -128,15 +188,13 @@ fn row_spreads(
     Ok(variance)
 }
 
-/// The centre less the mode and roots of the covariances, in the basis of the fit's design. Without
-/// roots the covariances at the mode are near enough, or there is no memory for the search.
-fn move_from_mode(
-    fit: &AcceptedFit<'_, '_>,
-    factors: &ModeFactors<'_>,
-    published: &CoefficientCovariance,
+/// The normal nearest to the posterior of `fit`, from the spreads of the rows `at_the_mode`.
+pub(super) fn nearest_law<'f>(
+    fit: &AcceptedFit<'f, '_>,
+    factor: &InferenceHessianFactor,
     at_the_mode: Array1<f64>,
     covariance_scale: f64,
-) -> Result<(Array1<f64>, Option<CovarianceRoots>), String> {
+) -> Result<NearestLaw<'f>, String> {
     let (state, pirls) = (fit.state, fit.pirls);
     let (x, qs) = (state.x(), &pirls.reparam_result.qs);
     let penalty = &pirls.reparam_result.e_transformed;
@@ -187,7 +245,7 @@ fn move_from_mode(
     let solved = |rhs: &Array2<f64>| {
         let label = "the posterior's nearest normal";
         let solved =
-            factors.transformed.certified_solve(&pirls.stabilizedhessian_transformed, rhs, label)?;
+            factor.certified_solve(&pirls.stabilizedhessian_transformed, rhs, label)?;
         Ok::<_, EstimationError>(solved * covariance_scale)
     };
 
@@ -212,7 +270,7 @@ fn move_from_mode(
                 Ok(solved(&gradient.clone().insert_axis(Axis(1)))?.column(0).to_owned())
             };
             let (shift, _) = centre(at_the_mode, Array1::zeros(size), &by_solve)?;
-            return Ok((qs.dot(&shift), None));
+            return Ok(NearestLaw { qs, shift: qs.dot(&shift), roots: None });
         }
     };
     // `Rᵀ Xᵀ W X R` of a root `R` in the basis of the design.
@@ -235,7 +293,7 @@ fn move_from_mode(
     };
     let at_mode = root_at_mode(
         &pirls.dense_stabilizedhessian_transformed("the posterior's nearest normal").map_err(said)?,
-        matches!(factors.transformed, InferenceHessianFactor::Identified(_)),
+        matches!(factor, InferenceHessianFactor::Identified(_)),
         covariance_scale,
     )?;
     let mut start = at_mode.clone();
@@ -247,26 +305,12 @@ fn move_from_mode(
         start = Normal::new(start, Array1::zeros(size), ratio)?.stepped(1.0);
     }
     let (normal, moved) = nearest_normal(start, look)?;
-    let roots = if moved || narrowed {
-        let root = fast_ab(qs, &normal.root);
-        let moved = |part: &Array2<f64>| {
-            carried(&at_mode, &normal.root, &fast_atb(qs, part)).map(|part| fast_ab(qs, &part))
-        };
-        let corrected = match (&published.corrected, &published.factorized_correction) {
-            (Some(corrected), _) => Some(moved(&root_of(corrected)?)?),
-            (None, Some(correction)) => {
-                Some(ndarray::concatenate![Axis(1), root, moved(&correction.factor)?])
-            }
-            // Nothing was smoothed.
-            (None, None) if fit.rho.is_empty() => Some(root.clone()),
-            (None, None) => None,
-        };
-        Some(CovarianceRoots { conditional: Some(root), corrected })
-    } else {
-        None
-    };
     drop(held);
-    Ok((qs.dot(&normal.shift), roots))
+    Ok(NearestLaw {
+        qs,
+        shift: qs.dot(&normal.shift),
+        roots: (moved || narrowed).then_some([at_mode, normal.root]),
+    })
 }
 
 /// `J·B` with `J` the map that takes the law of the root `from` to that of `to`, `J·from = to`.
@@ -289,7 +333,7 @@ fn carried(from: &Array2<f64>, to: &Array2<f64>, part: &Array2<f64>) -> Result<A
 }
 
 /// `R` with `R·Rᵀ` the `covariance`, without the variances that are only its rounding.
-fn root_of(covariance: &Array2<f64>) -> Result<Array2<f64>, String> {
+pub(super) fn root_of(covariance: &Array2<f64>) -> Result<Array2<f64>, String> {
     let (variances, directions) =
         covariance.eigh(faer::Side::Lower).map_err(|error| format!("{error:?}"))?;
     let widest = variances.fold(0.0_f64, |widest, &variance| widest.max(variance));

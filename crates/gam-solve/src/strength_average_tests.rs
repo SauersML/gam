@@ -113,7 +113,7 @@ impl Example {
             strengths,
             noise,
         }
-        .averaged_over(index, None)
+        .averaged_over(index, None, None)
         .expect("the line has an average")
         .expect("the data see the penalized directions")
     }
@@ -228,7 +228,7 @@ fn a_steep_slope_keeps_its_strength_far_below_the_data() {
             floor: rows * slope * slope,
         },
     }
-    .averaged_over(0, None)
+    .averaged_over(0, None, None)
     .expect("the line has an average")
     .expect("the data see the slope");
     let direction = average.directions[[0, 0]];
@@ -333,7 +333,7 @@ fn many_strengths_on_the_same_directions_leave_a_positive_variance() {
     let inverse = Array2::<f64>::eye(2) * (3.0 / 16.0);
     let mut added = inverse.clone();
     for index in 0..6 {
-        let average = fit.averaged_over(index, None).expect("no failure").expect("an average");
+        let average = fit.averaged_over(index, None, None).expect("no failure").expect("an average");
         let spread = &average.between + &Array2::from_diag(&average.change());
         added += &average.directions.dot(&spread).dot(&average.directions.t());
     }
@@ -440,7 +440,7 @@ fn a_penalty_without_data_has_no_average() {
         strengths: &array![1.0],
         noise: NoiseVariance::Known(1.0),
     }
-    .averaged_over(0, None)
+    .averaged_over(0, None, None)
     .expect("no failure");
     assert!(averaged.is_none());
 }
@@ -458,7 +458,7 @@ fn a_likelihood_without_a_mode_of_its_own_keeps_the_first_order_part() {
         strengths: &array![2.0],
         noise: NoiseVariance::Known(1.0),
     };
-    assert!(fit.averaged_over(0, None).expect("no failure").is_none());
+    assert!(fit.averaged_over(0, None, None).expect("no failure").is_none());
     let inverse = Array2::from_diag(&array![1.0 / 3.0, 1.0 / 7.0, 1.0 / 1.8]);
     let slopes = array![[0.0], [-0.4], [-0.6]];
     let correction = fit
@@ -534,7 +534,7 @@ fn a_held_coefficient_is_an_offset_of_the_others() {
             free: array![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]],
         };
         let [held, expected] = [(&whole, Some(&walls)), (&without, None)].map(|(fit, walls)| {
-            let average = fit.averaged_over(0, walls).expect("no failure").expect("an average");
+            let average = fit.averaged_over(0, walls, None).expect("no failure").expect("an average");
             let spread = &average.between + &Array2::from_diag(&average.change());
             let added = average.directions.dot(&spread).dot(&average.directions.t());
             (average.shift, added)
@@ -624,7 +624,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
             .expect("an average");
         assert!(correction.iter().all(|entry| entry.is_finite()), "{correction}");
         let narrowed = |index: usize| {
-            let average = fit.averaged_over(index, None).expect("no failure").expect("an average");
+            let average = fit.averaged_over(index, None, None).expect("no failure").expect("an average");
             average.change().iter().filter(|&&change| change < 0.0).count()
         };
         assert!(narrowed(0) + narrowed(1) > powers, "too few directions lose variance");
