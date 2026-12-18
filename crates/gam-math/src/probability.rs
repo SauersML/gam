@@ -5,7 +5,9 @@ use libm::erfc;
 
 mod normal_table;
 mod weighted_chi_square;
-pub use normal_table::{NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_cdf_and_pdf};
+pub use normal_table::{
+    NORMAL_CDF_RELATIVE_ERROR, NORMAL_CDF_UNDERFLOW_FLOOR, normal_cdf_and_pdf, normal_cdfs_and_pdfs,
+};
 use statrs::function::beta::{beta_reg, inv_beta_reg, ln_beta};
 pub use weighted_chi_square::{
     TailProbability, WeightedChiSquareTerm, signed_weighted_chi_square_sf,
