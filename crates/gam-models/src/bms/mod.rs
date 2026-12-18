@@ -2416,18 +2416,20 @@ fn conditional_calibration_ridge_system(
     (penalty, normal)
 }
 
-/// Weighted mean of a slice of values.
-pub(crate) fn weighted_mean(
-    values: &[f64],
+/// The weighted mean `Σ w·v / W` and variance `Σ w·(v − mean)² / W` at the total weight `W`.
+pub(crate) fn weighted_mean_and_variance(
+    values: ArrayView1<'_, f64>,
     weights: ArrayView1<'_, f64>,
     total_weight: f64,
-) -> f64 {
-    values
+) -> (f64, f64) {
+    let mean = values.iter().zip(weights.iter()).map(|(&v, &w)| w * v).sum::<f64>() / total_weight;
+    let variance = values
         .iter()
         .zip(weights.iter())
-        .map(|(&v, &w)| w * v)
+        .map(|(&v, &w)| w * (v - mean) * (v - mean))
         .sum::<f64>()
-        / total_weight
+        / total_weight;
+    (mean, variance)
 }
 
 /// What the statistic `D` of a robust score test is read against. `D` cannot exceed the
@@ -2757,18 +2759,7 @@ pub(crate) fn fit_conditional_latent_calibration(
     if z.iter().any(|v| !v.is_finite()) || a_block.iter().any(|v| !v.is_finite()) {
         return Err("conditional latent calibration needs a finite score and span".to_string());
     }
-    let z_mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / total_weight;
-    let global_var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - z_mean) * (zi - z_mean))
-        .sum::<f64>()
-        / total_weight;
+    let (z_mean, global_var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     if !(global_var.is_finite() && global_var > 0.0) {
         return Err(format!(
             "conditional latent calibration needs a score with positive variance, got {global_var}"
@@ -2833,19 +2824,8 @@ pub(crate) fn fit_conditional_latent_calibration(
     // calibrated score is the fitted score map's (gam#3016).
     let calibrated = FittedLatentScoreMap::conditional_only(&calibration)
         .calibrate(z.view(), Some(a_block))?;
-    let post_mean = weighted_mean(
-        calibrated
-            .as_slice()
-            .expect("the fitted score map returns an owned standard-layout 1-D array"),
-        weights.view(),
-        total_weight,
-    );
-    let post_var = calibrated
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - post_mean) * (zi - post_mean))
-        .sum::<f64>()
-        / total_weight;
+    let (post_mean, post_var) =
+        weighted_mean_and_variance(calibrated.view(), weights.view(), total_weight);
     calibration.post_mean = post_mean;
     calibration.post_sd = post_var.max(0.0).sqrt();
 
@@ -3480,18 +3460,7 @@ pub(crate) fn latent_z_normal_adequacy(
                 .to_string(),
         );
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / weight_sum;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
     let sd = var.sqrt();
     // Every bound depends only on the effective sample size, so they are formed
     // before the degeneracy check and stated once for both exits.

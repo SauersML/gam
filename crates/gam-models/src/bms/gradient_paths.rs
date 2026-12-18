@@ -34,18 +34,7 @@ pub(crate) fn weighted_location_scale(
             "{context} requires at least two effective observations for latent-score normalization"
         ));
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / weight_sum;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), weight_sum);
     let sd = var.sqrt();
     // A spread inside the weighted mean's rounding band `γ_{n+1}·max|z|` is arithmetic,
     // not variation.
