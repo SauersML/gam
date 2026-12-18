@@ -157,7 +157,7 @@ fn range_gammas(
         // What the free directions take up of the data.
         let taken = over_root(&through.dot(&all.null).dot(&free.range), &free.eigenvalues);
         let left = symmetric(through.dot(&scaled) - taken.dot(&taken.t()));
-        let (values, _) = left.eigh(Side::Lower).ok()?;
+        let values = left.eigenvalues(Side::Lower).ok()?;
         let unseen = largest_unseen_gamma(gram, penalty, free);
         gammas.extend(values.iter().map(|&gamma| if gamma > unseen { gamma } else { 0.0 }));
     }

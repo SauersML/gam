@@ -2498,6 +2498,27 @@ fn a_frozen_spec_rebuilds_the_design_it_was_fitted_with() {
     assert!(moved.is_empty(), "{moved:#?}");
 }
 
+/// The columns of a sphere are turned onto the axes of its roughness when it is placed beside the
+/// intercept. Its ridge is diagonal there too, and the solver reads both off. Every direction is
+/// charged by one of the two. The saved model builds them the same way.
+#[test]
+fn a_placed_sphere_has_diagonal_penalties() {
+    let train = prediction_design_dataset(160);
+    let (fitted, frozen) = fitted_and_frozen("y ~ sphere(x, z, radians=true)", &train);
+    let replayed = crate::smooth::build_term_collection_design(train.values.view(), &frozen)
+        .expect("the saved model");
+    for built in [fitted, replayed] {
+        let [sphere] = built.smooth.terms.as_slice() else {
+            panic!("{} smooths", built.smooth.terms.len());
+        };
+        let penalties = &sphere.active_penalties;
+        assert_eq!(penalties.len(), 2);
+        assert!(penalties.iter().all(|own| crate::construction::is_diagonal(own.matrix.view())));
+        let charged: usize = penalties.iter().map(|own| own.info.effective_rank).sum();
+        assert_eq!(charged, sphere.coeff_range.len());
+    }
+}
+
 /// A prediction reads the design and its offset. They have to be those of the full build, and a
 /// frozen smooth must not build its penalties for them.
 #[test]
