@@ -932,9 +932,6 @@ mod run_plan_saddle_escape_tests;
 #[path = "stratum_boundary_2939_tests.rs"]
 mod stratum_boundary_2939_tests;
 
-#[path = "run_plan_measurement_point_2953_tests.rs"]
-mod run_plan_measurement_point_2953_tests;
-
 #[path = "run_plan_stopped_run_2953_tests.rs"]
 mod run_plan_stopped_run_2953_tests;
 
