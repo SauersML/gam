@@ -870,7 +870,12 @@ pub(super) fn constrained_stationarity_norm(
         // gradient scale. No scale is known at this call, so none is claimed:
         // a NaN scale makes any gradient-unit verdict drawn from these
         // diagnostics refuse rather than pass.
-        let kkt = compute_constraint_kkt_diagnostics(beta, gradient, f64::NAN, constraints);
+        let kkt = active_set::compute_constraint_kkt_diagnostics(
+            beta,
+            gradient,
+            f64::NAN,
+            constraints,
+        );
         return kkt.dual_feasibility.max(kkt.stationarity);
     }
     projected_gradient_norm(gradient, beta, lower_bounds)
@@ -896,7 +901,12 @@ pub(super) fn constraint_geometry_is_certified(
     let Some(constraints) = linear_constraints else {
         return true;
     };
-    let kkt = compute_constraint_kkt_diagnostics(beta, gradient, gradient_scale, constraints);
+    let kkt = active_set::compute_constraint_kkt_diagnostics(
+        beta,
+        gradient,
+        gradient_scale,
+        constraints,
+    );
     kkt.primal_feasibility <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL
         && !crate::active_set::exceeds_at_gradient_scale(
             kkt.complementarity,
@@ -1028,21 +1038,6 @@ pub(crate) fn solve_subsystem_direction(
             "PIRLS constrained subsystem solve produced a non-finite direction".to_string(),
         ))
     }
-}
-
-pub(super) fn linear_constraints_from_lower_bounds(
-    lower_bounds: &Array1<f64>,
-) -> Option<LinearInequalityConstraints> {
-    LinearInequalityConstraints::from_per_coordinate_lower_bounds(lower_bounds)
-}
-
-pub(super) fn compute_constraint_kkt_diagnostics(
-    beta: &Array1<f64>,
-    gradient: &Array1<f64>,
-    gradient_scale: f64,
-    constraints: &LinearInequalityConstraints,
-) -> ConstraintKktDiagnostics {
-    active_set::compute_constraint_kkt_diagnostics(beta, gradient, gradient_scale, constraints)
 }
 
 /// Which active bound to release, or `None` when no multiplier is negative.

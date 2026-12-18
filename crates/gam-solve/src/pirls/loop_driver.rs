@@ -28,7 +28,6 @@ use super::{
     // edf helpers
     calculate_edf,
     calculate_edf_from_factor,
-    compute_constraint_kkt_diagnostics,
     computeworkingweight_derivatives_from_eta,
     constrained_stationarity_norm,
     inf_norm,
@@ -151,7 +150,7 @@ fn install_certified_refresh(
     residual: f64,
 ) {
     summary.constraint_kkt = options.linear_constraints.as_ref().map(|constraints| {
-        compute_constraint_kkt_diagnostics(
+        crate::active_set::compute_constraint_kkt_diagnostics(
             summary.beta.as_ref(),
             &state.gradient,
             state.gradient_natural_scale,
