@@ -922,12 +922,9 @@ fn generated_sls_vgh_matches_and_beats_inlined_strongest_hand_932() {
         hand(&nonfinite, &inactive),
     );
 
-    // Parity above runs in every build; the gate opens only in the release
-    // profile. The arms are timed adjacent in time with a randomised order per
-    // repetition, so drift slower than one repetition divides out of the ratio
-    // instead of landing in it. `median_ratio` is hand / generated, so above 1
-    // means generated is the faster arm. The bar is `median_ratio` alone:
-    // `wins_fraction` is reported as evidence, not gated on (see the harness).
+    // Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows: generated 1789, by hand 1911. This
+    // row subtracts the scaled threshold, `h - eta_t * exp(-eta_ls)`. The shipped one scales the
+    // difference, and there the generated code is slower (`SLS-ROW-VGH-932` in gam-models).
     if cfg!(debug_assertions) {
         return;
     }
@@ -973,15 +970,11 @@ fn release_measure_generated_sls_contractions_vs_strongest_hand_932() {
     let (p, kernel) = fixture();
     let direction_u = [0.7, -1.3, 0.4, 0.6, -0.5, 0.9, -0.2, 0.3, -0.8];
     let direction_v = [-0.4, 0.6, 1.1, -0.2, 0.8, -0.7, 0.5, -0.9, 0.1];
-    // #932: the previous form compared a min-of-7 `generated` against
-    // `min(hand_analytic, specialized_jet)` -- a minimum taken over TWO
-    // independently minimised opponents. A minimum biases every arm downward,
-    // but the opponent side took that minimum twice, so the bar was biased
-    // against `generated` by construction and the size of the bias depended on
-    // how dispersed the two opponents happened to be. Contesting each opponent
-    // separately removes the second minimum, and each pairing reports its own
-    // `wins_fraction` and `ratio_resolution` rather than collapsing into one
-    // aggregate that cannot say whether it resolved anything.
+    // Each opponent has its own race. The smaller of two opponents' times would be a minimum the
+    // generated arm doesn't get.
+    //
+    // Last timed 2026-12-18 on a Xeon 6975P-C, µs per 64 rows, generated / by hand / jet: third 2.2
+    // / 33 / 86, fourth 4.3 / 156 / 246.
     if cfg!(debug_assertions) {
         return;
     }

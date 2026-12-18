@@ -245,20 +245,43 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             self.0.exact_newton_joint_hessian_directional_derivative(states, direction)
         }
 
-        fn exact_newton_joint_psi_terms(
+        fn exact_newton_joint_psi_workspace(
             &self,
             states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
             layout: &CustomFamilyHyperLayout,
-            psi_index: usize,
+        ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+            assert_eq!((states.len(), specs.len(), layout.len()), (1, 1, 1));
+            Ok(Some(Arc::new(Slope)))
+        }
+    }
+    struct Slope;
+    impl ExactNewtonJointPsiWorkspace for Slope {
+        fn first_order_terms(
+            &self,
+            psi: usize,
         ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-            assert_eq!((states.len(), specs.len(), layout.len(), psi_index), (1, 1, 1, 0));
+            assert_eq!(psi, 0);
             Ok(Some(ExactNewtonJointPsiTerms {
                 objective_psi: 3.5,
-                score_psi: array![0.0],
-                hessian_psi: array![[0.0]],
-                hessian_psi_operator: None,
+                ..ExactNewtonJointPsiTerms::zeros(1)
             }))
+        }
+
+        fn second_order_terms(
+            &self,
+            psi_i: usize,
+            psi_j: usize,
+        ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
+            Err(format!("the gradient asked for the pair ({psi_i}, {psi_j})"))
+        }
+
+        fn hessian_directional_derivative(
+            &self,
+            psi: usize,
+            direction: &Array1<f64>,
+        ) -> Result<Option<DriftDerivResult>, String> {
+            Err(format!("the gradient asked for the drift of {psi} along {direction}"))
         }
     }
     let parameter = CustomFamilyBlockPsiDerivative::default();

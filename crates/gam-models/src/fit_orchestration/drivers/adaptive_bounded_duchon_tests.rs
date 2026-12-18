@@ -963,38 +963,36 @@ mod adaptive_bounded_duchon_tests {
             array![centre],
         )
         .expect("one family axis");
-        let first = here
-            .exact_newton_joint_psi_terms(&states, &specs, &layout, 0)
+        let motion = here
+            .exact_newton_joint_psi_workspace(&states, &specs, &layout)
+            .expect("psi workspace")
+            .expect("the dispersion moves the rows");
+        let first = motion
+            .first_order_terms(0)
             .expect("first-order terms")
             .expect("first-order terms");
         let mut analytic = vec![first.objective_psi];
         analytic.extend(first.score_psi.iter());
         analytic.extend(first.hessian_psi.iter());
         for axis in &axes {
-            let drift = here.exact_newton_joint_psihessian_directional_derivative(
-                &states, &specs, &layout, 0, axis,
-            );
-            analytic.extend(drift.expect("drift").expect("drift").iter());
+            let drift = motion.hessian_directional_derivative(0, axis);
+            analytic.extend(drift.expect("drift").expect("drift").into_dense().iter());
         }
-        let seconds = here
-            .exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
-                &states, &specs, &layout, 0, &direction,
-            )
+        let seconds = motion
+            .hessian_second_directional_derivative_all_beta_axes(0, &direction)
             .expect("second drifts")
             .expect("second drifts");
         analytic.extend(seconds.iter().flat_map(|matrix| matrix.iter()));
 
-        let pair = here
-            .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, 0, 0)
+        let pair = motion
+            .second_order_terms(0, 0)
             .expect("second-order terms")
             .expect("second-order terms");
         let mut analytic_pair = vec![pair.objective_psi_psi];
         analytic_pair.extend(pair.score_psi_psi.iter());
         analytic_pair.extend(pair.hessian_psi_psi.iter());
-        let drifts = here
-            .exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
-                &states, &specs, &layout, 0, 0,
-            )
+        let drifts = motion
+            .second_order_hessian_directional_derivative_all_beta_axes(0, 0)
             .expect("pair drifts")
             .expect("pair drifts");
         analytic_pair.extend(drifts.iter().flat_map(|matrix| matrix.iter()));

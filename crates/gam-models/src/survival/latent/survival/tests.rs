@@ -3,6 +3,7 @@
         latent_survival_row_primary_gradient_hessian_multidir_reference,
         latent_survival_row_primary_third_contracted_multidir_reference,
     };
+    use super::baseline_chart_pairs::LatentChartPasses;
     use super::row_likelihood::{LatentJet, latent_log_difference};
     use super::*;
     use crate::survival::lognormal_kernel::log_kernel_bundle;

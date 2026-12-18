@@ -306,7 +306,7 @@ impl HyperOperator for CompositeHyperOperator {
     }
 }
 
-pub(crate) use gam_runtime::resource::byte_balanced_row_chunk;
+use gam_runtime::resource::byte_balanced_row_chunk;
 
 /// `n` rows in byte-balanced chunks, for matrices that have `width` columns together.
 fn row_chunks(n: usize, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
@@ -319,25 +319,35 @@ fn row_dots(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Array1<f64> {
     ndarray::Zip::from(a.rows()).and(b.rows()).map_collect(|a, b| a.dot(&b))
 }
 
-/// Stream `(X · F)[rows, ·]` in byte-balanced row chunks, handing each chunk's design
-/// rows, `X_c F` and first row index to `visit`.
-fn for_each_projected_row_chunk(
+/// Hand the rows of `x` to `visit` a chunk at a time, each with the index of its first row, so that
+/// an operator-backed design is never written out whole. `width` is the number of columns the
+/// matrices of one chunk have together.
+pub(crate) fn for_each_row_chunk(
+    x: &DesignMatrix,
+    width: usize,
+    mut visit: impl FnMut(Array2<f64>, usize),
+) {
+    for chunk in row_chunks(x.nrows(), width) {
+        let start = chunk.start;
+        // SAFETY: the chunk is a sub-range of `0..x.nrows()`; a failure means the design broke its
+        // row-chunk contract.
+        let rows = x.try_row_chunk(chunk).unwrap_or_else(|err| {
+            reml_contract_panic(format!("a design did not give its rows from {start} on: {err}"))
+        });
+        visit(rows, start);
+    }
+}
+
+/// [`for_each_row_chunk`] with the product `X_c F` of each chunk's rows beside them.
+pub(crate) fn for_each_projected_row_chunk(
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
     mut visit: impl FnMut(Array2<f64>, Array2<f64>, usize),
 ) {
-    for chunk in row_chunks(x_design.nrows(), factor.nrows() + factor.ncols()) {
-        let start = chunk.start;
-        let rows = x_design
-            .try_row_chunk(chunk)
-            // SAFETY: the chunk is a sub-range of `0..x_design.nrows()`;
-            // a failure means the design broke its row-chunk contract.
-            .unwrap_or_else(|err| {
-                reml_contract_panic(format!("Hessian-drift row chunk failed: {err}"))
-            });
+    for_each_row_chunk(x_design, factor.nrows() + factor.ncols(), |rows, start| {
         let xf = gam_linalg::faer_ndarray::fast_ab(&rows, factor);
         visit(rows, xf, start);
-    }
+    });
 }
 
 /// `X · F`, which every coordinate of a design needs, from `cache`. `None` when it is over the

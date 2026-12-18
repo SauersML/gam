@@ -169,10 +169,8 @@ pub(crate) fn materialize_standard<'a>(
             let link_kind = match link_choice.as_ref() {
                 Some(c) => match StandardLink::try_from(c.link) {
                     Ok(std_link) => InverseLink::Standard(std_link),
-                    // The parse gate `linkname_supports_joint_wiggle` covers only a
-                    // flexible link. An explicit `linkwiggle(...)` term beside a
-                    // strict beta-logistic link has no joint solve, so it is
-                    // refused rather than dropped from the fit.
+                    // The parser refuses `flexible(beta-logistic)`. A `linkwiggle(...)` beside
+                    // that link has no joint solve either, and is refused and not dropped.
                     Err(_) => {
                         return Err(WorkflowError::InvalidConfig {
                             reason: format!(

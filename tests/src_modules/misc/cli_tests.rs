@@ -2157,7 +2157,7 @@ fn survival_location_scale_rejects_linkwiggle_for_mixture_inverse_link() {
         .map(|_| ())
         .expect_err("mixture-backed survival linkwiggle should be rejected before fitting");
     assert!(
-        err.contains("does not support latent-cloglog, BetaLogistic, or Mixture links"),
+        err.contains("a survival loglog link is a single-component mixture"),
         "unexpected error: {err}",
     );
 }

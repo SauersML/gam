@@ -1957,9 +1957,9 @@ pub fn inverse_link_to_binomial_spec(
 /// What a fit does with the scale of its likelihood, and the scale's current value.
 ///
 /// An estimated scale is held fixed while the smoothing parameters are searched (see
-/// [`GlmLikelihoodSpec::with_dispersion_phi_frozen_for_search`]). In every variant with a value,
-/// the IRLS weight already carries it, so the coefficient covariance is `H⁻¹` with no further
-/// factor ([`GlmLikelihoodSpec::coefficient_covariance_scale`]).
+/// [`GlmLikelihoodSpec::with_scale_held`]). In every variant with a value, the IRLS weight already
+/// carries it, so the coefficient covariance is `H⁻¹` with no further factor
+/// ([`GlmLikelihoodSpec::coefficient_covariance_scale`]).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum LikelihoodScaleMetadata {
     /// Gaussian with identity link: `σ²` is profiled out of the criterion.
@@ -1976,9 +1976,8 @@ pub enum LikelihoodScaleMetadata {
     /// `Var(y) = mu(1-mu)/(1+phi)`: a larger `phi` means less noise.
     EstimatedBetaPhi { phi: f64 },
     /// Beta precision `phi`, held fixed while λ is searched (#2369). It enters every expression as
-    /// `EstimatedBetaPhi` does, but the inner solver does not refresh it
-    /// (`beta_phi_is_estimated()` is false). Only `with_beta_phi_frozen_for_search` makes it; the
-    /// reported fit refreshes `phi` and records `EstimatedBetaPhi`.
+    /// `EstimatedBetaPhi` does, but the inner solver does not refresh it. Only `with_scale_held`
+    /// makes it; the reported fit refreshes `phi` and records `EstimatedBetaPhi`.
     FixedBetaPhi { phi: f64 },
     /// Tweedie dispersion `phi`, estimated (#771). `Var(yᵢ) = phi · μᵢ^p / wᵢ`, since prior weights
     /// are precisions. The estimator is the Pearson moment
@@ -2041,35 +2040,12 @@ impl LikelihoodScaleMetadata {
         }
     }
 
-    /// Whether the Beta precision is estimated.
-    #[inline]
-    pub(crate) const fn beta_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedBetaPhi { .. })
-    }
-
-    /// Whether the Tweedie dispersion is estimated.
-    #[inline]
-    pub(crate) const fn tweedie_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedTweediePhi { .. })
-    }
-
-    /// Whether the generic dispersion ([`Self::EstimatedDispersion`]) is estimated.
-    #[inline]
-    pub const fn dispersion_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedDispersion { .. })
-    }
-
     #[inline]
     pub const fn gamma_shape(self) -> Option<f64> {
         match self {
             Self::FixedGammaShape { shape } | Self::EstimatedGammaShape { shape } => Some(shape),
             _ => None,
         }
-    }
-
-    #[inline]
-    pub(crate) const fn gamma_shape_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedGammaShape { .. })
     }
 
     /// Whether the dispersion `φ` in the coefficient covariance was estimated from this fit's own
@@ -2505,8 +2481,8 @@ impl GlmLikelihoodSpec {
                     estimated: true,
                 })
             }
-            // Frozen for the λ search (#2369): `with_beta_phi_frozen_for_search` writes `phi` to
-            // both places, and `estimated: false` keeps the inner solver from refreshing it.
+            // Held for the λ search (#2369): `with_scale_held` writes `phi` to both places, and
+            // `estimated: false` keeps the inner solver from refreshing it.
             (ResponseFamily::Beta { phi }, Metadata::FixedBetaPhi { phi: metadata_phi }) => {
                 if phi.to_bits() != metadata_phi.to_bits() {
                     return Err(InvalidLikelihoodScale::new(format!(
@@ -2721,99 +2697,51 @@ impl GlmLikelihoodSpec {
         }
     }
 
-    /// Hold the estimated dispersion at `phi` while the smoothing parameters are searched.
+    /// Hold an estimated scale at `value` while the smoothing parameters are searched. A scale that
+    /// is already fixed, profiled or absent stays.
     ///
-    /// The five `with_*_frozen_for_search` functions do this for one family each, and leave every
-    /// other family as it is. All but the negative-binomial one also leave a scale that is
-    /// already fixed. An estimated scale becomes its fixed variant, which enters every weight,
-    /// deviance and covariance the same way but which `GamWorkingModel::update_with_curvature`
-    /// does not refresh in each inner solve. A refresh would take the scale from the warm-start η
-    /// of that solve and make it move with ρ, while the analytic outer gradient holds it fixed:
-    /// the projected gradient could not reach its tolerance. With the scale frozen,
-    /// `F(ρ) = REML(ρ, scale)` is one function of ρ; mgcv holds the scale of a Tweedie or Gamma
-    /// model in the same way. Except for the negative-binomial `theta`, the reported fit
-    /// estimates the scale again at the converged η (`refine_dispersion_at_converged_eta`).
-    #[inline]
-    #[must_use]
-    pub fn with_dispersion_phi_frozen_for_search(mut self, phi: f64) -> Self {
-        if self.scale.dispersion_phi_is_estimated() {
-            self.scale = LikelihoodScaleMetadata::FixedDispersion { phi };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the Tweedie dispersion (#1477), which
-    /// becomes `FixedDispersion`.
+    /// The estimated variant becomes its fixed one, which enters every weight, deviance and
+    /// covariance the same way but which the inner solver does not refresh. A refresh would take
+    /// the scale from the start of that solve and make it move with ρ, while the analytic outer
+    /// gradient holds it fixed: the projected gradient could not reach its tolerance. With the
+    /// scale held, `F(ρ) = REML(ρ, scale)` is one function of ρ; mgcv does the same for a Tweedie
+    /// or Gamma model. Except for the negative-binomial `theta`, the reported fit estimates the
+    /// scale again at the converged η.
     ///
-    /// Here a moving `phi` would also reward over-smoothing. The Tweedie LAML omits the saddlepoint
-    /// normalizer `a(y,φ)` from `−ℓ(β̂)`, which is valid only for a fixed `phi`. A larger
-    /// null-space `λ` that removes a real linear trend raises the residuals and so `phî`; the
-    /// deviance term `[yθ−κ]/φ` shrinks with no normalizer to charge for it, and `λ` runs to its
-    /// bound. The Gaussian profiled scale keeps its normalizer `(n−Mp)/2·log(2πφ̂)` and is safe.
-    #[inline]
+    /// What a moving scale did, by family:
+    /// - Tweedie `phi` (#1477): the LAML omits the saddlepoint normalizer `a(y,φ)`, which is valid
+    ///   only for a fixed `phi`. A larger null-space `λ` that removes a real linear trend raises
+    ///   the residuals and so `phî`; the term `[yθ−κ]/φ` shrinks with nothing to charge for it, and
+    ///   `λ` ran to its bound. The profiled Gaussian scale keeps its normalizer and is safe.
+    /// - Gamma shape `k` (#1074): the working weight is `prior·k` and the data fit `k·½·D(ρ)`, with
+    ///   the normalizer that depends on `k` dropped (#359). `H = k·XᵀX + λS` and the data fit
+    ///   jumped with ρ while β̂ hardly moved, and `V(ρ)` had spikes between its smooth basins.
+    /// - Beta precision (#2369): it does not factor out of the score
+    ///   `phi·Σ xᵢ(y*ᵢ − μ*ᵢ)`, `μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ)`, so β̂(ρ) itself moved.
+    /// - Negative-binomial `theta` (#1082): the working response, the deviance and the
+    ///   log-determinant all read it.
     #[must_use]
-    pub fn with_tweedie_phi_frozen_for_search(mut self, phi: f64) -> Self {
-        if matches!(self.spec.response, ResponseFamily::Tweedie { .. })
-            && self.scale.tweedie_phi_is_estimated()
-        {
-            self.scale = LikelihoodScaleMetadata::FixedDispersion { phi };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the negative-binomial `theta` (#1082),
-    /// which becomes `FixedNegBinTheta` with `theta_fixed = true`. The working response, the
-    /// deviance and the penalty log-determinant all read it. The reported fit keeps this `theta`.
-    /// A `theta` the user fixed is overwritten too, so call this only for an estimated one.
-    #[inline]
-    #[must_use]
-    pub fn with_negbin_theta_frozen_for_search(mut self, theta: f64) -> Self {
-        if let ResponseFamily::NegativeBinomial {
-            theta: family_theta,
-            theta_fixed,
-        } = &mut self.spec.response
-        {
-            *family_theta = theta;
-            *theta_fixed = true;
-            self.scale = LikelihoodScaleMetadata::FixedNegBinTheta { theta };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the Gamma shape `k = 1/φ` (#1074), which
-    /// becomes `FixedGammaShape`.
-    ///
-    /// The working weight is `W = prior·k` and the log-likelihood without its constants
-    /// `ℓ(β̂) = −k·½·D(ρ)`, since the saturated normalizer that depends on `k` is dropped (#359). A
-    /// `k` that follows the warm-start η would make `H = k·XᵀX + λS` and the data fit `k·½D` jump
-    /// with ρ while β̂ hardly moves, and `V(ρ)` would have spikes between its smooth basins.
-    #[inline]
-    #[must_use]
-    pub fn with_gamma_shape_frozen_for_search(mut self, shape: f64) -> Self {
-        if matches!(self.spec.response, ResponseFamily::Gamma)
-            && self.scale.gamma_shape_is_estimated()
-        {
-            self.scale = LikelihoodScaleMetadata::FixedGammaShape { shape };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the Beta precision (#2369), which
-    /// becomes `FixedBetaPhi`. `phi` is set on the family variant and in the metadata, which
-    /// `resolved_scale` needs to agree.
-    ///
-    /// The Beta precision does not factor out of the mean: the score is
-    /// `∂ℓ/∂β = phi·Σ xᵢ(y*ᵢ − μ*ᵢ)` with `μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ)`. A `phi` that follows the
-    /// warm-start η would move β̂(ρ) itself, not only the data fit and the log-determinant.
-    #[inline]
-    #[must_use]
-    pub fn with_beta_phi_frozen_for_search(mut self, phi: f64) -> Self {
-        if let ResponseFamily::Beta { phi: family_phi } = &mut self.spec.response
-            && self.scale.beta_phi_is_estimated()
-        {
-            *family_phi = phi;
-            self.scale = LikelihoodScaleMetadata::FixedBetaPhi { phi };
-        }
+    pub fn with_scale_held(mut self, value: f64) -> Self {
+        use LikelihoodScaleMetadata as Scale;
+        self.scale = match (self.scale, &mut self.spec.response) {
+            (Scale::EstimatedGammaShape { .. }, _) => Scale::FixedGammaShape { shape: value },
+            (Scale::EstimatedTweediePhi { .. } | Scale::EstimatedDispersion { .. }, _) => {
+                Scale::FixedDispersion { phi: value }
+            }
+            (Scale::EstimatedBetaPhi { .. }, ResponseFamily::Beta { phi }) => {
+                *phi = value;
+                Scale::FixedBetaPhi { phi: value }
+            }
+            (
+                Scale::EstimatedNegBinTheta { .. },
+                ResponseFamily::NegativeBinomial { theta, theta_fixed },
+            ) => {
+                *theta = value;
+                *theta_fixed = true;
+                Scale::FixedNegBinTheta { theta: value }
+            }
+            (other, _) => other,
+        };
         self
     }
 }

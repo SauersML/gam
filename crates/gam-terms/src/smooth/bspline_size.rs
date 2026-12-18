@@ -83,7 +83,7 @@ pub struct NeededSizes {
 
 /// Whether [`needed_internal_knots`] can score the sizes of an open B-spline with this `spec`
 /// from `internal_knots` on.
-pub(super) fn scores_sizes_of(spec: &BSplineBasisSpec, internal_knots: usize) -> bool {
+fn scores_sizes_of(spec: &BSplineBasisSpec, internal_knots: usize) -> bool {
     let lost = Ends::new(spec.boundary_conditions).lost;
     spec.penalty_order == 2
         && spec.degree >= 2
