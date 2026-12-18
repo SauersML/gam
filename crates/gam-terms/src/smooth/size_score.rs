@@ -13,9 +13,12 @@
 use super::{TermCollectionDesign, WorkingData};
 use crate::basis::{BasisError, PenaltySource};
 use faer::Side;
-use gam_linalg::faer_ndarray::{FaerCholesky, FaerEigh};
+use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+use gam_linalg::faer_ndarray::{
+    FaerArrayView, FaerCholesky, FaerEigh, array2_to_matmut, decomposition_parallelism,
+};
 use gam_linalg::matrix::LinearOperator;
-use gam_linalg::triangular::{forward_substitution_lower_matrix, forward_substitution_lower_vector};
+use gam_linalg::triangular::forward_substitution_lower_vector;
 use gam_problem::log_gradient_resolution;
 use ndarray::{Array2, s};
 use rayon::prelude::*;
@@ -243,8 +246,14 @@ impl SpectralModel {
             return Ok(None);
         };
         let lower = factor.lower_triangular();
-        let half = forward_substitution_lower_matrix(&lower, &bending);
-        let whole = forward_substitution_lower_matrix(&lower, half.t());
+        let solved = |mut right: Array2<f64>| {
+            let factor = FaerArrayView::new(&lower);
+            let columns = array2_to_matmut(&mut right);
+            solve_lower_triangular_in_place(factor.as_ref(), columns, decomposition_parallelism());
+            right
+        };
+        let half = solved(bending);
+        let whole = solved(half.t().to_owned());
         let (shares, axes) = whole
             .eigh(Side::Lower)
             .map_err(|error| BasisError::InvalidInput(error.to_string()))?;

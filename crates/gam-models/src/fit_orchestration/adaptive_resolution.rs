@@ -71,15 +71,25 @@ pub(super) fn fit_at_certified_resolution(
     });
     let mut notes = FitNotes::default();
     let mut smaller: Vec<(FitConfig, FormulaFitResult)> = Vec::new();
-    while let Some(larger) =
-        certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?
-    {
+    loop {
+        if standard_result(&current).is_some_and(grows_by_degree) {
+            current.check_bases(data);
+        }
+        let larger = certified_refinement(formula, data, &config, &current, &mut open, &mut notes)?;
+        let Some(larger) = larger else {
+            break;
+        };
         smaller.push((config, current));
         (config, current) = larger;
     }
     loop {
         match complete_fit(formula, data, &config, current) {
             Ok(mut fitted) => {
+                fitted.check_bases(data);
+                let coarse = standard_result(&fitted).map_or_else(Vec::new, |standard| {
+                    crate::fit_orchestration::drivers::basis_adequacy_notes(&standard.basis_adequacy)
+                });
+                fitted.inference_notes.advisories.extend(coarse);
                 // Advisories, because the basis returned is smaller than the
                 // one the loop proposed.
                 fitted.inference_notes.advisories.append(&mut notes.advisories);
@@ -98,6 +108,14 @@ pub(super) fn fit_at_certified_resolution(
             }
         }
     }
+}
+
+/// Whether a smooth of `fit` is sized by its harmonic degree. It grows by as many directions as
+/// the basis check finds in its residuals.
+fn grows_by_degree(fit: &StandardFitResult) -> bool {
+    let sizes = fit.adaptive_bases.iter().flatten();
+    let mut sizes = sizes.filter_map(gam_terms::smooth::adaptive_resolution_of);
+    sizes.any(|size| matches!(size, AdaptiveResolution::HarmonicDegree(_)))
 }
 
 /// The complete fit at the size and strengths `evidence` settled on, which is
@@ -396,16 +414,31 @@ fn sizes_within(choices: &[Vec<ScoredSize>], allowance: f64) -> Vec<usize> {
     }
 }
 
-/// How many sizes in a row may be no better before a smooth's scores end. A wave can need a
-/// basis two steps up while the one between carries none of it.
+/// How many sizes may be no better than a smooth's first one before its scores end. A wave can
+/// need a basis two steps up while the one between carries none of it. Beyond a better size one
+/// more is enough: that one gets a refit, and the scores start again from there.
 const SIZES_LOOKED_AHEAD: usize = 2;
+
+/// Whether the `scores` of a smooth's sizes so far, from its first one up, leave a reason to score
+/// the next. A gain that the fit may give up ([`LOSS_PER_DEGREE_OF_FREEDOM`]) is none, because a
+/// score takes up to eight times as long as that of the size before it.
+fn asks_for_a_larger_size(scores: &[gam_terms::smooth::SmoothScore]) -> bool {
+    let mut better = 0;
+    for (size, score) in scores.iter().enumerate() {
+        let last = &scores[better];
+        if score.value < last.value - LOSS_PER_DEGREE_OF_FREEDOM * last.edf {
+            better = size;
+        }
+    }
+    scores.len() <= better + if better == 0 { SIZES_LOOKED_AHEAD } else { 1 }
+}
 
 /// The sizes of a smooth with this `basis` up to the one it needs by the evidence of its working
 /// model. An open B-spline has every size up to `limit` scored
 /// ([`gam_terms::smooth::needed_internal_knots`]). For any other smooth with one shape penalty
-/// `larger` gives the next size, until [`SIZES_LOOKED_AHEAD`] in a row are no better than the best
-/// one before them. Only sizes better than all smaller ones are choices. `None` for a smooth that
-/// has no score.
+/// `larger` gives the next size for as long as the scores ask for one
+/// ([`asks_for_a_larger_size`]). Only sizes better than all smaller ones are choices. `None` for a
+/// smooth that has no score.
 fn needed_sizes(
     basis: &gam_terms::smooth::SmoothBasisSpec,
     data: &Dataset,
@@ -426,26 +459,24 @@ fn needed_sizes(
     };
     let mut scored: Vec<(AdaptiveResolution, gam_terms::smooth::SmoothScore)> = Vec::new();
     let mut next = Some(current).filter(|size| size.scalar().is_some());
-    let mut no_better = 0;
-    while let Some(size) = next.filter(|_| no_better < SIZES_LOOKED_AHEAD) {
+    let mut scores = Vec::new();
+    while let Some(size) = next.filter(|_| asks_for_a_larger_size(&scores)) {
         let score = match alone(&size) {
             Some(design) => gam_terms::smooth::smooth_score(&design, working)?,
             None => None,
         };
         let Some(score) = score else {
             // Nothing is known of the next size yet, so a refit has to say.
-            if scored.len() == 1 && no_better == 0 {
+            if scores.len() == 1 {
                 scored.clear();
             }
             break;
         };
+        scores.push(score);
         next = if score.met { None } else { larger(&size) };
         let best = scored.last().map(|(_, best)| best.value - score.resolution);
         if best.is_none_or(|best| score.value < best) {
             scored.push((size, score));
-            no_better = 0;
-        } else {
-            no_better += 1;
         }
     }
     let Some((needed, edf)) = scored.last().map(|(_, last)| (last.value, scored[0].1.edf)) else {
@@ -810,6 +841,12 @@ fn widest_dense_hessian() -> usize {
     (bytes / size_of::<f64>()).isqrt()
 }
 
+/// The most centers that a smooth without a size of its own grows to. Every center is a dense
+/// column: a size costs `n·k²` operations to score and `k³` at each strength of its fit, so from
+/// here one more doubling takes three to seven times as long as all smaller sizes together. A
+/// smooth that starts with more keeps them, and `k=` sets any number.
+const MOST_GROWN_CENTERS: usize = 500;
+
 /// The next nested chain level of every `open` adaptive term of the converged
 /// `result`, in formula order, in each of its [`growth_directions`] that the fit
 /// gives a reason for. A term with no identifiable next level is closed; one that
@@ -868,7 +905,23 @@ fn adaptive_refinements(
             .ok_or_else(|| invariant("lost its adaptive provenance"))?;
         let support = gam_terms::smooth::adaptive_resolution_support(basis, values)
             .ok_or_else(|| invariant("references covariates the data does not carry"))?;
-        let support = support.at_most(open[term_index] - 1);
+        let mut support = support.at_most(open[term_index] - 1);
+        if let AdaptiveResolution::Centers(centers) = current {
+            let grown = |support: &AdaptiveResolution| {
+                gam_terms::smooth::refined_adaptive_resolution(&current, support).exceeds(&current)
+            };
+            let within_reach = support.clone().at_most(MOST_GROWN_CENTERS.max(centers));
+            if grown(&support) && !grown(&within_reach) {
+                let note = format!(
+                    "Adaptive resolution: '{term_name}' has {current}, and a smooth without a size \
+                     of its own grows no further. Larger sizes were not compared; k= sets one."
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            support = within_reach;
+        }
         let directions = match current {
             AdaptiveResolution::HarmonicDegree(_) => result
                 .basis_adequacy
@@ -1083,6 +1136,44 @@ mod adaptive_spatial_resolution_tests {
         assert_eq!(grown(&vec![sizes(&[0.24, 0.0]); 20]), 16);
         let one_signal = [sizes(&[0.3, 0.0]), sizes(&[9.0, 0.5, 0.0]), sizes(&[0.0])];
         assert_eq!(sizes_within(&one_signal, 1.0), [0, 1, 0]);
+    }
+
+    /// The scores that two smooths on a sphere had for 16, 32, 64, … functions, with their degrees
+    /// of freedom. The first gains less at each size than its fit may give up, and used to be
+    /// scored up to 2,048 functions. The second hides its wave from 32 functions.
+    #[test]
+    fn gains_that_a_fit_may_give_up_end_the_scores() {
+        let looked_at = |scores: &[(f64, f64)]| {
+            let score = |&(value, edf): &(f64, f64)| gam_terms::smooth::SmoothScore {
+                value,
+                edf,
+                resolution: 0.5 / 3000.0,
+                log_strength: 0.0,
+                met: false,
+            };
+            let scores: Vec<_> = scores.iter().map(score).collect();
+            (0..scores.len()).take_while(|&size| asks_for_a_larger_size(&scores[..size])).count()
+        };
+        let slow = [
+            (-558.3813, 4.0),
+            (-558.4908, 7.08),
+            (-558.5218, 7.72),
+            (-558.5454, 8.11),
+            (-558.5480, 8.28),
+            (-558.5512, 8.42),
+        ];
+        assert_eq!(looked_at(&slow), 3);
+        let hidden = [
+            (203.4738, 4.0),
+            (203.4738, 4.0),
+            (-311.0815, 62.9),
+            (-397.7944, 107.26),
+            (-398.9853, 156.38),
+            (-396.6418, 196.43),
+            (-395.7342, 226.73),
+            (-395.0, 240.0),
+        ];
+        assert_eq!(looked_at(&hidden), 6);
     }
 
     /// A trial size under constraints is judged by its evidence and forms no moments, whatever
