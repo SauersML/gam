@@ -542,3 +542,34 @@ mod matern_basis_size_tests {
         assert!(long < own[4], "{long} are left at a long scale, {} at their own", own[4]);
     }
 }
+
+/// The mass, tension, stiffness and, from ν = 5/2 on, third-order energies of a Matérn smooth
+/// at its centers, each normalized and with a strength of its own.
+///
+/// They stand in place of the kernel norm `β'K_CCβ` of mgcv's `bs="gp"`. With the kernel norm
+/// the error for ν = 3/2 was the same (0.0554), and `matern(x, nu=5/2)` on sin(2π·8·x) was
+/// flattened (error 0.70), because one strength cannot let a high frequency through (#1074).
+///
+/// `effective_length_scale` is in the frame of the centers. The builder and the search over
+/// the length scale both come here. Which energies there are follows from the smoothness of
+/// the kernel and not from its length scale, and `operator_chart_scale` keeps that true in f64.
+pub fn matern_operator_penalty_triplet_at_length_scale(
+    centers: ArrayView2<'_, f64>,
+    periodic: Option<&[Option<f64>]>,
+    identifiability_transform: Option<&Array2<f64>>,
+    nu: MaternNu,
+    include_intercept: bool,
+    aniso_log_scales: Option<&[f64]>,
+    effective_length_scale: f64,
+) -> Result<FilteredPenalties, BasisError> {
+    let centers = expand_periodic_centers(&centers.to_owned(), periodic)?;
+    let operators = MaternOperators::new(
+        centers.view(),
+        effective_length_scale,
+        nu,
+        include_intercept,
+        identifiability_transform,
+        aniso_log_scales,
+    )?;
+    filter_penalty_candidates(operators.candidates()?)
+}
