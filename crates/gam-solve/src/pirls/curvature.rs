@@ -190,24 +190,50 @@ pub(crate) fn compute_observed_hessian_curvature_arrays_into(
     Ok(())
 }
 
-/// Each row's negative log-likelihood at the linear predictor `eta`, up to the scale the penalized
-/// Hessian leaves out: its derivative, the curvature that Hessian is assembled from, and the
-/// expected curvature.
-pub fn row_likelihood_derivatives(
+/// The rows of a likelihood: each one's log-likelihood `ℓ_i` as a function of its own linear
+/// predictor `η_i`, at the scale the penalized Hessian is assembled in. A Gaussian whose variance
+/// is profiled counts as one of unit variance.
+pub struct LikelihoodRows {
+    /// `Σ ℓ_i` without the terms that `η` does not enter.
+    pub log_likelihood: f64,
+    /// `ℓ_i′`.
+    pub score: Array1<f64>,
+    /// The expected curvature `−E ℓ_i″`.
+    pub expected: Array1<f64>,
+    /// The working response, `η_i + ℓ_i′ / (−E ℓ_i″)`.
+    pub response: Array1<f64>,
+    /// The observed curvature `−ℓ_i″` and its first three derivatives.
+    pub observed: [Array1<f64>; 4],
+}
+
+/// The [`LikelihoodRows`] of `likelihood` at `eta`.
+pub fn likelihood_rows(
     y: ArrayView1<'_, f64>,
     eta: &Array1<f64>,
     priorweights: ArrayView1<'_, f64>,
     likelihood: &GlmLikelihoodSpec,
-) -> Result<[Array1<f64>; 3], EstimationError> {
+) -> Result<LikelihoodRows, EstimationError> {
     let link = &likelihood.spec.link;
     let (expected, response) = super::working_rows(y, eta, priorweights, likelihood, link)?;
-    let score = &expected * &(eta - &response);
-    let curvature = if supports_observed_hessian_curvature_for_likelihood(likelihood, link) {
-        compute_observed_hessian_curvature_arrays(likelihood, link, eta, y, priorweights)?.0
-    } else {
-        expected.clone()
+    let rule = WorkingRowRule::new(likelihood, link)?;
+    let curvature = super::par_certified_rows(eta.len(), |i| {
+        let row = rule.observed_row(i, y[i], eta[i], priorweights[i])?;
+        finite_row_value(i, "observed Hessian d3W/deta3", eta[i], row[3])?;
+        Ok(row)
+    })?;
+    let log_measure_scale = match likelihood.resolved_scale() {
+        Ok(gam_problem::ResolvedLikelihoodScale::ProfiledGaussian) => 0.0,
+        _ => eta_log_measure_scale(likelihood)?,
     };
-    Ok([score, curvature, expected])
+    let (rows, values) =
+        log_likelihood_rows(y, eta, likelihood, link, priorweights, log_measure_scale)?;
+    Ok(LikelihoodRows {
+        log_likelihood: stable_finite_signed_sum(&values, "log-likelihood reduction")?,
+        score: rows.iter().map(|row| -row.eta_score).collect(),
+        expected,
+        response,
+        observed: std::array::from_fn(|order| curvature.iter().map(|row| row[order]).collect()),
+    })
 }
 
 pub(crate) fn compute_observed_hessian_curvature_arrays(

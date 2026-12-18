@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
+  parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
+  all.
+- **`gamfit.reml.gaussian_reml_fit_blocks_orthogonal` is gone; use `gaussian_reml_fit_blocks`.** It gives the
+  same fit for blocks that are orthogonal, with one array of coefficients, block after block, and a `state`
+  for gradients. With hundreds of blocks it is slower.
 - **A default `matern(x, z)` has as many centers as its surface needs.** It kept its first size, 14 for
   300 rows, where `duchon(x, z)` and `s(x, z)` grow. On one period of a sine wave across a cosine, with a
   noise of 0.15, its error was 0.14, three times that of `duchon(x, z)`. It now doubles its centers while its

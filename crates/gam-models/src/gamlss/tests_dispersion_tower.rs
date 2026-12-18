@@ -4,9 +4,89 @@
 // are imported at fn scope so a non-test `--lib` build never sees them.
 
 use super::*;
+use super::tests::assert_rel_close;
 // `Order2::value()` resolves through the shared `JetField` supertrait.
 use gam_math::nested_dual::JetField as _;
 use ndarray::{Array1, Array2};
+
+/// #1561 order-3 dispersion tower, part 1: the third-order tower's value,
+/// gradient, and Hessian channels must reproduce the `Order2<2>` tower (same
+/// expression structure, one order deeper) on every family arm.
+#[test]
+fn dispersion_order3_tower_matches_order2_through_second_order() {
+    use super::test_support::{dispersion_eta_nll_order2, dispersion_eta_nll_order3};
+    let cases = [
+        (DispersionFamilyKind::NegativeBinomial, 6.0, 2.0, 3.0, 1.3),
+        (DispersionFamilyKind::NegativeBinomial, 0.0, -1.5, 0.4, 0.7),
+        (DispersionFamilyKind::Gamma, 0.2, -2.0, 0.8, 0.9),
+        (DispersionFamilyKind::Gamma, 9.0, 1.7, 2.0, 1.1),
+        (DispersionFamilyKind::Beta, 0.02, -3.0, 1.6, 0.8),
+        (DispersionFamilyKind::Beta, 0.98, 3.0, -0.5, 1.4),
+        (DispersionFamilyKind::Tweedie { p: 1.5 }, 4.2, 0.9, -0.6, 1.0),
+        (DispersionFamilyKind::Tweedie { p: 1.5 }, 0.0, 0.3, 0.2, 1.2),
+    ];
+    for (kind, y, em, ed, w) in cases {
+        let t2 = dispersion_eta_nll_order2(kind, y, em, ed, w);
+        let t3 = dispersion_eta_nll_order3(kind, y, em, ed, w);
+        let label = format!("{kind:?} y={y} em={em} ed={ed}");
+        assert_rel_close(&format!("{label} value"), t3.v, t2.value(), 1e-12);
+        let g2 = t2.g();
+        let h2 = t2.h();
+        for a in 0..2 {
+            assert_rel_close(&format!("{label} grad[{a}]"), t3.g[a], g2[a], 1e-11);
+            for b in 0..2 {
+                assert_rel_close(
+                    &format!("{label} hess[{a}][{b}]"),
+                    t3.h[a][b],
+                    h2[a][b],
+                    1e-11,
+                );
+            }
+        }
+    }
+}
+
+/// #1561 order-3 dispersion tower, part 2: every `t3` channel must equal the
+/// centered finite difference of the observed Hessian channels in both
+/// predictor directions, on every family arm.
+#[test]
+fn dispersion_order3_third_channels_match_finite_difference() {
+    use super::test_support::{dispersion_eta_nll_order3, dispersion_row_observed_hessian_weights};
+    let cases = [
+        (DispersionFamilyKind::NegativeBinomial, 6.0, 2.0, 3.0, 1.3),
+        (DispersionFamilyKind::Gamma, 9.0, 1.7, 2.0, 1.1),
+        (DispersionFamilyKind::Beta, 0.3, -0.7, 1.6, 0.8),
+        (DispersionFamilyKind::Beta, 0.92, 1.4, 0.9, 1.4),
+        (DispersionFamilyKind::Tweedie { p: 1.5 }, 4.2, 0.9, -0.6, 1.0),
+    ];
+    let h = 1e-5;
+    for (kind, y, em, ed, w) in cases {
+        let tower = dispersion_eta_nll_order3(kind, y, em, ed, w);
+        for (axis, name) in [(0usize, "d/d_eta_mu"), (1usize, "d/d_eta_d")] {
+            let (emp, edp) = if axis == 0 { (em + h, ed) } else { (em, ed + h) };
+            let (emm, edm) = if axis == 0 { (em - h, ed) } else { (em, ed - h) };
+            let plus = dispersion_row_observed_hessian_weights(kind, y, emp, edp, w);
+            let minus = dispersion_row_observed_hessian_weights(kind, y, emm, edm, w);
+            let fd = [
+                (plus.0 - minus.0) / (2.0 * h),
+                (plus.1 - minus.1) / (2.0 * h),
+                (plus.2 - minus.2) / (2.0 * h),
+            ];
+            let analytic = [
+                tower.t3[0][0][axis],
+                tower.t3[0][1][axis],
+                tower.t3[1][1][axis],
+            ];
+            for (channel, (a, f)) in analytic.iter().zip(fd.iter()).enumerate() {
+                let scale = a.abs().max(f.abs()).max(1e-6);
+                assert!(
+                    (a - f).abs() / scale < 5e-5,
+                    "{kind:?} y={y} {name} t3 channel {channel}: analytic {a:.9e} vs FD {f:.9e}"
+                );
+            }
+        }
+    }
+}
 
 /// #1561 order-3 dispersion tower, part 3: the assembled joint-Hessian
 /// directional derivative `D_beta H_L[u]` must equal the centered finite
@@ -150,6 +230,67 @@ fn richardson_difference(samples: [f64; 4], h: f64) -> (f64, f64) {
     let magnitude = samples.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let rounding = f64::EPSILON * magnitude * (1.0 / h + 2.0 / h);
     ((4.0 * fine - coarse) / 3.0, (fine - coarse).abs() + rounding)
+}
+
+/// The contracted fourth row surface is the second directional derivative of
+/// the observed Hessian channels: on every member (Tweedie on both of its row
+/// programs), `D²W[u, v]` equals the Richardson difference of the contracted
+/// third surface `DW[u]` along `v`, within the difference's own error bar.
+#[test]
+fn dispersion_fourth_surface_matches_the_difference_of_the_third() {
+    use super::test_support::{
+        dispersion_row_observed_hessian_directional,
+        dispersion_row_observed_hessian_second_directional,
+    };
+    let cases = [
+        (DispersionFamilyKind::NegativeBinomial, 6.0, 2.0, 3.0, 1.3),
+        (DispersionFamilyKind::NegativeBinomial, 0.0, -1.5, 0.4, 0.7),
+        (DispersionFamilyKind::Gamma, 0.2, -2.0, 0.8, 0.9),
+        (DispersionFamilyKind::Gamma, 9.0, 1.7, 2.0, 1.1),
+        (DispersionFamilyKind::Beta, 0.3, -0.7, 1.6, 0.8),
+        (DispersionFamilyKind::Beta, 0.92, 1.4, 0.9, 1.4),
+        (DispersionFamilyKind::Tweedie { p: 1.5 }, 4.2, 0.9, -0.6, 1.0),
+        (DispersionFamilyKind::Tweedie { p: 1.5 }, 0.0, 0.3, 0.2, 1.2),
+    ];
+    let directions = [([0.7, -1.1], [0.4, 0.9]), ([1.0, 0.0], [0.0, 1.0]), ([-0.3, 0.8], [-0.3, 0.8])];
+    let h = 1e-3;
+    for (kind, y, em, ed, w) in cases {
+        for (u, v) in directions {
+            let analytic = dispersion_row_observed_hessian_second_directional(kind, y, em, ed, w, u, v);
+            let analytic = [analytic.0, analytic.1, analytic.2];
+            let stencil = richardson_stencil(
+                |t: f64| {
+                    let drift = dispersion_row_observed_hessian_directional(
+                        kind,
+                        y,
+                        em + t * v[0],
+                        ed + t * v[1],
+                        w,
+                        u[0],
+                        u[1],
+                    );
+                    [drift.0, drift.1, drift.2]
+                },
+                h,
+            );
+            for (channel, value) in analytic.iter().enumerate() {
+                let samples = [
+                    stencil[0][channel],
+                    stencil[1][channel],
+                    stencil[2][channel],
+                    stencil[3][channel],
+                ];
+                let (difference, bar) = richardson_difference(samples, h);
+                assert!(
+                    (value - difference).abs() <= bar,
+                    "{kind:?} y={y} em={em} ed={ed} u={u:?} v={v:?} channel {channel}: fourth \
+                     surface {value:.12e} vs difference of the third {difference:.12e} \
+                     (gap {:.3e} > bar {bar:.3e})",
+                    (value - difference).abs()
+                );
+            }
+        }
+    }
 }
 
 /// The assembled `D²_β H_L[u, v]` equals the Richardson difference of the

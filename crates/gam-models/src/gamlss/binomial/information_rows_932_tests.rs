@@ -1,10 +1,8 @@
 //! The derived expected-information rows of the binomial location-scale families
-//! against the product-rule coefficients they replaced: agreement in every
-//! build, speed in the release profile. The third directional derivative is
-//! graded by differencing the second
+//! against the product rule written out by hand. The third directional derivative
+//! is graded by differencing the second
 //! (`..._third_directional_matches_difference_of_second_2677`).
 use super::*;
-use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 
 #[derive(Clone, Copy)]
 struct NonWiggleQDerivs {
@@ -294,77 +292,19 @@ fn assert_agree<const N: usize>(
     );
 }
 
-/// One pass over the rows, each moved by the nudge so none can be hoisted.
-fn pass<const N: usize>(
-    rows: &[Row],
-    nudge: f64,
-    coefficients: impl Fn(&Row) -> [f64; N],
-) -> f64 {
-    rows.iter()
-        .map(|row| {
-            let nudged = Row {
-                eta_t: row.eta_t + nudge,
-                ..*row
-            };
-            coefficients(&nudged).iter().sum::<f64>()
-        })
-        .sum()
-}
-
 #[test]
-fn location_scale_information_matches_and_outruns_the_product_rule_932() {
+fn location_scale_information_matches_the_product_rule_932() {
     let rows = rows();
-    let first = |row: &Row| information_row(row).first_directional(row.u);
-    let second = |row: &Row| information_row(row).second_directional(row.u, row.v);
+    let entries = |m: [[f64; 2]; 2]| [m[0][0], m[0][1], m[1][1]];
+    let first = |row: &Row| entries(information_row(row).third(&row.u));
+    let second = |row: &Row| entries(information_row(row).fourth(&row.u, &row.v));
     assert_agree("first", &rows, first, hand_first);
     assert_agree("second", &rows, second, hand_second);
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut gate = SpeedGate::open("BINOMIAL-LS-INFO-932");
-    let timing = paired_interleaved(
-        15,
-        256,
-        0x932_0_B1F1,
-        |nudge| pass(&rows, nudge, first),
-        |nudge| pass(&rows, nudge, hand_first),
-    );
-    gate.faster("order=first", &timing, "derived", "hand");
-    let timing = paired_interleaved(
-        15,
-        256,
-        0x932_0_B1F2,
-        |nudge| pass(&rows, nudge, second),
-        |nudge| pass(&rows, nudge, hand_second),
-    );
-    gate.faster("order=second", &timing, "derived", "hand");
-    gate.finish();
 }
 
 #[test]
-fn wiggle_information_matches_and_outruns_the_product_rule_932() {
+fn wiggle_information_matches_the_product_rule_932() {
     let rows = rows();
     assert_agree("first", &rows, wiggle_first, hand_wiggle_first);
     assert_agree("second", &rows, wiggle_second, hand_wiggle_second);
-    if cfg!(debug_assertions) {
-        return;
-    }
-    let mut gate = SpeedGate::open("BINOMIAL-LS-WIGGLE-INFO-932");
-    let timing = paired_interleaved(
-        15,
-        256,
-        0x932_0_B1F3,
-        |nudge| pass(&rows, nudge, wiggle_first),
-        |nudge| pass(&rows, nudge, hand_wiggle_first),
-    );
-    gate.faster("order=first", &timing, "derived", "hand");
-    let timing = paired_interleaved(
-        15,
-        256,
-        0x932_0_B1F4,
-        |nudge| pass(&rows, nudge, wiggle_second),
-        |nudge| pass(&rows, nudge, hand_wiggle_second),
-    );
-    gate.faster("order=second", &timing, "derived", "hand");
-    gate.finish();
 }

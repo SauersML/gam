@@ -840,17 +840,17 @@ pub(crate) struct LogTailResidual {
 ///
 /// `T = E[Φ(∓η)]` is `1 − P` on the survival side (`q ≥ 0`) and `P` on the
 /// complement side, summed from positive terms and never formed as `1 − P`.
-/// It is kept as `log T`, and the slopes as ratios to it: `P′/T` and, where
-/// evaluated, `P″/T`. Every consumer reads a ratio — the log residual's
-/// `F′ = ∓P′/T`, and the implicit derivatives `a_u = −P_u/P′` in whatever unit
-/// the calibration is divided by ([`Self::density_in_unit`]) — so nothing
-/// needs `T` or `P′` themselves, which both underflow past `|q| ≈ 37.5` while
-/// their ratio stays of order `|q|`.
+/// It is kept as `log T`, and the slopes as ratios to it: `P′/T` and `P″/T`.
+/// Every consumer reads a ratio — the log residual's `F′ = ∓P′/T`, and the
+/// implicit derivatives `a_u = −P_u/P′` in whatever unit the calibration is
+/// divided by ([`Self::density_in_unit`]) — so nothing needs `T` or `P′`
+/// themselves, which both underflow past `|q| ≈ 37.5` while their ratio stays
+/// of order `|q|`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CalibrationTail {
     pub(crate) log_tail: f64,
     pub(crate) density_ratio: f64,
-    pub(crate) density_slope_ratio: Option<f64>,
+    pub(crate) density_slope_ratio: f64,
     /// The terms summed into `T`, for its rounding.
     pub(crate) summands: usize,
     /// A bound on `T`'s error beyond the correctly rounded sum of its terms
@@ -873,22 +873,21 @@ impl CalibrationTail {
     pub(crate) fn from_linear(
         tail: f64,
         density: f64,
-        density_slope: Option<f64>,
+        density_slope: f64,
         summands: usize,
         tail_rounding: f64,
     ) -> Self {
         Self {
             log_tail: tail.ln(),
             density_ratio: density / tail,
-            density_slope_ratio: density_slope.map(|slope| slope / tail),
+            density_slope_ratio: density_slope / tail,
             summands,
             tail_rounding_ratio: tail_rounding / tail,
         }
     }
 
     /// The residual `log T − log Φ(∓q)` with its slopes: `T′ = ∓P′`,
-    /// `F′ = T′/T`, and `F″ = T″/T − F′²` where `P″` was evaluated, else zero
-    /// so the solve takes Newton's step. Its rounding is the tail's own bound
+    /// `F′ = T′/T` and `F″ = T″/T − F′²`. Its rounding is the tail's own bound
     /// relative to it plus the logarithms' ([`anchor_residual_rounding`]).
     ///
     /// A tail that underflowed to zero is `log T = −∞` (gam#3216, from PR
@@ -914,27 +913,24 @@ impl CalibrationTail {
         if !(self.log_tail.is_finite()
             && self.tail_rounding_ratio.is_finite()
             && self.tail_rounding_ratio >= 0.0
-            && self.density_ratio.is_finite())
+            && self.density_ratio.is_finite()
+            && self.density_slope_ratio.is_finite())
         {
             return Err(format!(
                 "calibration tail has no resolvable log residual: log T={:e}, P'/T={:e}, \
-                 tail_rounding/T={:e}",
-                self.log_tail, self.density_ratio, self.tail_rounding_ratio
+                 P''/T={:e}, tail_rounding/T={:e}",
+                self.log_tail,
+                self.density_ratio,
+                self.density_slope_ratio,
+                self.tail_rounding_ratio
             ));
         }
         let sign = if survival_side { -1.0 } else { 1.0 };
         let first = sign * self.density_ratio;
-        let second = match self.density_slope_ratio {
-            Some(slope) if slope.is_finite() => sign * slope - first * first,
-            Some(slope) => {
-                return Err(format!("calibration tail has a non-finite P''/T={slope:e}"));
-            }
-            None => 0.0,
-        };
         Ok(LogTailResidual {
             value: self.log_tail - log_target,
             first,
-            second,
+            second: sign * self.density_slope_ratio - first * first,
             rounding: self.tail_rounding_ratio
                 + anchor_residual_rounding(log_target, self.summands),
         })
@@ -1048,7 +1044,7 @@ impl CalibrationTailSum {
             return CalibrationTail::from_linear(
                 self.tail,
                 self.density,
-                Some(self.density_slope),
+                self.density_slope,
                 summands,
                 0.0,
             );
@@ -1056,7 +1052,7 @@ impl CalibrationTailSum {
         CalibrationTail {
             log_tail: self.log_max + self.tail.ln(),
             density_ratio: self.density / self.tail,
-            density_slope_ratio: Some(self.density_slope / self.tail),
+            density_slope_ratio: self.density_slope / self.tail,
             summands,
             tail_rounding_ratio: 0.0,
         }
@@ -2532,7 +2528,8 @@ mod anchor_tests {
         let exact = normal_cdf(-alpha);
         let above_target = exact.ln() > smaller_tail_log_target(q);
         let factor = if above_target { r.exp() } else { (-r).exp() };
-        CalibrationTail::from_linear(exact * factor, normal_pdf(alpha), None, 1, bound * exact)
+        let density = normal_pdf(alpha);
+        CalibrationTail::from_linear(exact * factor, density, -alpha * density, 1, bound * exact)
     }
 
     /// gam#3216 (a), from PR #3374: the tail's own rounding bound enters the

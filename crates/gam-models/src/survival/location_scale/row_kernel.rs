@@ -4298,16 +4298,15 @@ impl SurvivalLocationScaleFamily {
                 (fifth(u0), fifth(u1), 0.0)
             }
             InverseLink::Standard(link @ (StandardLink::LogLog | StandardLink::Cauchit)) => {
-                // `(−log S)⁽⁵⁾ = −(log(1 − F))⁽⁵⁾`: the survival tower of the
-                // Bernoulli tail kernel, continued one step.
+                // `(−log S)⁽⁵⁾ = −(log(1 − F))⁽⁵⁾`, the fifth derivative of a Bernoulli
+                // failure's log-probability.
                 let neglog_survival_fifth = |eta: f64| {
-                    match crate::bernoulli_link::bernoulli_natural_log_fifth_derivatives(
-                        eta,
-                        inverse_link,
-                    ) {
-                        Ok(Some([_, log_one_minus_mu])) => Some(-log_one_minus_mu),
-                        _ => None,
-                    }
+                    use gam_solve::mixture_link::{
+                        BernoulliSide, bernoulli_log_jet6_for_inverse_link,
+                    };
+                    bernoulli_log_jet6_for_inverse_link(inverse_link, eta, BernoulliSide::Failure)
+                        .ok()
+                        .map(|log_survival| -log_survival[4])
                 };
                 let d5logphi1 = if matches!(link, StandardLink::LogLog) {
                     // log f = −u − e^{−u}.

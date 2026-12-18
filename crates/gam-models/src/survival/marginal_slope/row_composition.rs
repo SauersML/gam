@@ -27,7 +27,8 @@
 use super::*;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
 use crate::survival::construction::SurvivalBaselineOffsetGeometry;
-use super::timepoint_exact::flex_row::trace::{LANES, Pairs, TraceFrame, TracedMarginal};
+use super::timepoint_exact::flex_row::LANES;
+use super::timepoint_exact::flex_row::trace::{Pairs, TraceFrame, TracedMarginal};
 
 /// z-block positions of the entry index, the exit index and the raw derivative index; the
 /// wiggle coefficients follow.
@@ -634,11 +635,11 @@ struct Pair {
 }
 
 impl RowCalculus<'_> {
-    /// `∇³ℓ[direction]`.
-    fn third(&self, direction: &Array1<f64>) -> Result<Array2<f64>, String> {
+    /// `∇³ℓ[direction]` for each of `directions`, from one pass over a flexible row's nodes.
+    fn thirds(&self, directions: &[&Array1<f64>]) -> Vec<Array2<f64>> {
         match &self.program {
-            RowProgram::Flex(row) if self.third.is_empty() => Ok(row.third(direction)),
-            _ => Ok(combine_axes(&self.third, direction)),
+            RowProgram::Flex(row) if self.third.is_empty() => row.thirds(directions),
+            _ => directions.iter().map(|direction| combine_axes(&self.third, direction)).collect(),
         }
     }
 
@@ -685,28 +686,35 @@ impl RowCalculus<'_> {
         }
     }
 
-    fn along(&self, x: &Array1<f64>) -> Result<Along, String> {
-        let j = self.zeta.layout.primary_image(&self.zeta.jq, x);
-        Ok(self.zeta.along(x, self.hessian.dot(&j), self.third(&j)?, j))
+    /// Every direction of `xs` with what the orders along it read.
+    fn along(&self, xs: &[&Array1<f64>]) -> Vec<Along> {
+        let ZetaRow { layout, jq, .. } = &self.zeta;
+        let images: Vec<_> = xs.iter().map(|x| layout.primary_image(jq, x)).collect();
+        let thirds = self.thirds(&images.iter().collect::<Vec<_>>());
+        xs.iter()
+            .zip(images)
+            .zip(thirds)
+            .map(|((x, j), t)| self.zeta.along(x, self.hessian.dot(&j), t, j))
+            .collect()
     }
 
     /// The pair of `u` and `v`, whose `∇⁴ℓ[Ĵu, Ĵv]` is `fourth`.
-    fn pair(&self, u: &Along, v: &Along, fourth: Array2<f64>) -> Result<Pair, String> {
+    fn pair(&self, u: &Along, v: &Along, fourth: Array2<f64>) -> Pair {
         let ZetaRow { layout, geometry, .. } = &self.zeta;
         let directions = [&u.direction, &v.direction];
         let g = layout.on_primaries(geometry.q_derivative(&directions));
         let (mut c, mut m) = (u.t.dot(&v.j), fourth);
         if g.iter().any(|value| *value != 0.0) {
             c += &self.hessian.dot(&g);
-            m += &self.third(&g)?;
+            m += &self.thirds(&[&g])[0];
         }
-        Ok(Pair {
+        Pair {
             rows: geometry.q_rows(&directions),
             curvature: geometry.q_matrices(&directions),
             g,
             c,
             m,
-        })
+        }
     }
 
     /// `∇³_ζ(ℓ∘G)[x]`.
@@ -778,26 +786,23 @@ struct SweptAlong {
 }
 
 impl<'f> RowSweep<'f> {
-    fn new(mut calculus: RowCalculus<'f>) -> Result<Self, String> {
-        if calculus.third.is_empty() {
-            calculus.third = unit_vectors(calculus.zeta.layout.primaries)
-                .map(|axis| calculus.third(&axis))
-                .collect::<Result<_, _>>()?;
+    fn new(mut calculus: RowCalculus<'f>) -> Self {
+        if let RowProgram::Flex(row) = &calculus.program {
+            calculus.third = row.third_axes();
         }
-        let axes = unit_vectors(calculus.zeta.layout.width)
-            .map(|axis| calculus.along(&axis))
-            .collect::<Result<_, _>>()?;
-        Ok(Self { calculus, axes })
+        let axes: Vec<_> = unit_vectors(calculus.zeta.layout.width).collect();
+        let axes = calculus.along(&axes.iter().collect::<Vec<_>>());
+        Self { calculus, axes }
     }
 
     fn along(&self, x: &Array1<f64>) -> Result<SweptAlong, String> {
-        let along = self.calculus.along(x)?;
+        let along = self.calculus.along(&[x]).remove(0);
         let fourth = self.calculus.fourth_axes(&along.j)?;
         let pairs = self
             .axes
             .iter()
             .map(|axis| self.calculus.pair(&along, axis, combine_axes(&fourth, &axis.j)))
-            .collect::<Result<_, _>>()?;
+            .collect();
         Ok(SweptAlong { along, fourth, pairs })
     }
 
@@ -818,7 +823,7 @@ impl<'f> RowSweep<'f> {
     /// `∇⁵_ζ(ℓ∘G)[u, v, e_ζ]` for every ζ axis.
     fn order_five_axes(&self, u: &SweptAlong, v: &SweptAlong) -> Result<Vec<Array2<f64>>, String> {
         let calculus = &self.calculus;
-        let uv = calculus.pair(&u.along, &v.along, combine_axes(&u.fourth, &v.along.j))?;
+        let uv = calculus.pair(&u.along, &v.along, combine_axes(&u.fourth, &v.along.j));
         let mut fifth = calculus.fifth_axes(&u.along.j, &v.along.j)?;
         if uv.g.iter().any(|value| *value != 0.0) {
             for (axis, fourth) in fifth.iter_mut().zip(calculus.fourth_axes(&uv.g)?) {
@@ -1365,9 +1370,13 @@ impl<'f> RowComposition<'f> {
             let images = &calculus.zeta.images;
             let first = calculus.zeta.order_one(&calculus.gradient);
             let second = calculus.zeta.order_two(&calculus.gradient, &calculus.hessian);
-            for (mover, sum) in movers.iter().zip(sums) {
-                let motion = self.motion(mover, row, images)?;
-                let third = calculus.order_three(&calculus.along(&motion.w)?);
+            let motions = movers
+                .iter()
+                .map(|mover| self.motion(mover, row, images))
+                .collect::<Result<Vec<_>, _>>()?;
+            let along = calculus.along(&motions.iter().map(|motion| &motion.w).collect::<Vec<_>>());
+            for ((motion, along), sum) in motions.iter().zip(&along).zip(sums) {
+                let third = calculus.order_three(along);
                 sum.0 += first.dot(&motion.w);
                 add_pulled_back(&motion.images, &first, &mut sum.1);
                 add_pulled_back(images, &second.dot(&motion.w), &mut sum.1);
@@ -1430,13 +1439,13 @@ impl<'f> RowComposition<'f> {
                 }
                 RowProgram::Rigid { .. } => {
                     let along = |columns: &Array2<f64>| {
-                        let columns = columns.columns().into_iter();
-                        columns.map(|x| calculus.along(&x.to_owned())).collect::<Result<Vec<_>, _>>()
+                        let columns: Vec<_> = columns.columns().into_iter().map(|x| x.to_owned()).collect();
+                        calculus.along(&columns.iter().collect::<Vec<_>>())
                     };
-                    let (modes, moves) = (along(&modes)?, along(&moves)?);
+                    let (modes, moves) = (along(&modes), along(&moves));
                     for ((sum, mode), &(a, b)) in sums.iter_mut().zip(&modes).zip(pairs) {
                         let (x, y) = (&moves[a], &moves[b]);
-                        let pair = calculus.pair(x, y, calculus.fourth(&x.j, &y.j)?)?;
+                        let pair = calculus.pair(x, y, calculus.fourth(&x.j, &y.j)?);
                         let phi = calculus.order_four(x, y, &pair) + calculus.order_three(mode);
                         *sum += (&phi * &against).sum();
                     }
@@ -1464,19 +1473,21 @@ impl<'f> RowComposition<'f> {
             let images = &zeta.images;
             let (motions, both) = self.motions(&movers, row, images)?;
             let [x, y] = [&motions[0], &motions[1]];
-            let (along_x, along_y) = (calculus.along(&x.w)?, calculus.along(&y.w)?);
+            let moves: Vec<_> = motions.iter().chain(&both).map(|motion| &motion.w).collect();
+            let along = calculus.along(&moves);
+            let [along_x, along_y] = [&along[0], &along[1]];
             let fourth = calculus.fourth(&along_x.j, &along_y.j)?;
-            let pair = calculus.pair(&along_x, &along_y, fourth)?;
+            let pair = calculus.pair(along_x, along_y, fourth);
             let first = zeta.order_one(&calculus.gradient);
             let second = zeta.order_two(&calculus.gradient, &calculus.hessian);
-            let (third_x, third_y) = (calculus.order_three(&along_x), calculus.order_three(&along_y));
-            let mut inner = calculus.order_four(&along_x, &along_y, &pair);
+            let (third_x, third_y) = (calculus.order_three(along_x), calculus.order_three(along_y));
+            let mut inner = calculus.order_four(along_x, along_y, &pair);
             let mut score = third_x.dot(&y.w);
             sum.0 += x.w.dot(&second.dot(&y.w));
-            if let Some(both) = &both {
+            if let Some((both, along)) = both.as_ref().zip(along.get(2)) {
                 sum.0 += first.dot(&both.w);
                 score += &second.dot(&both.w);
-                inner += &calculus.order_three(&calculus.along(&both.w)?);
+                inner += &calculus.order_three(along);
                 add_pulled_back(&both.images, &first, &mut sum.1);
                 add_symmetrized(&second, &both.images, images, scratch, &mut sum.2);
             }
@@ -1507,7 +1518,7 @@ impl<'f> RowComposition<'f> {
         let width = self.layout.width;
         let zeros = || vec![Array2::<f64>::zeros((p, p)); p];
         self.sum_rows(zeros, |row, scratch, sum| {
-            let sweep = RowSweep::new(self.calculus(row, 3 + axes.len())?)?;
+            let sweep = RowSweep::new(self.calculus(row, 3 + axes.len())?);
             let images = sweep.calculus.zeta.images.as_slice();
             let (motions, both) = self.motions(&movers, row, images)?;
             let along = motions

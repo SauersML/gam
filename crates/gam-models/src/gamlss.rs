@@ -17,27 +17,24 @@
 //!                   orchestration).
 //! - `channel_rows`, `likelihood_rows`, `design_motion` — every derivative of a
 //!                   family's joint criterion from its likelihood row: the chain
-//!                   rule, the rows with the wiggle Hessians, and the ψ terms.
+//!                   rule, the joint Hessian with its hooks, and the ψ terms.
 //! - `gaussian`  — the Gaussian location-scale family (+ its wiggle variant),
-//!                   the binomial mean wiggle, the Gaussian joint-Hessian
-//!                   assembly and the matrix-free `RowCoeffOperator`.
-//! - `binomial`  — the binomial location-scale numeric kernel (q-algebra,
-//!                   towers, directional coefficients) and the binomial
-//!                   location-scale / wiggle families plus the non-wiggle
-//!                   Hessian workspace.
+//!                   the binomial mean wiggle and the matrix-free
+//!                   `RowCoeffOperator` every joint Hessian is.
+//! - `binomial`  — the binomial location-scale rows and their numeric kernel,
+//!                   and the binomial location-scale / wiggle families.
 //!
 //! Pre-existing leaf concerns keep their own modules: `dispersion_family`,
-//! `binomial_q_derivs`, `validation`,
-//! `weighted_design_products`, and `joint_packing`.
+//! `binomial_q_derivs`, `validation` and `weighted_design_products`.
 
 use gam_terms::basis::BasisOptions;
 
-use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map, shared_dense_arc};
+use crate::custom_family::{AdditiveBlockJacobian, BlockWorkingSet, BlockwiseFitOptions, ConstraintSet, CustomFamily, CustomFamilyBlockPsiDerivative, CustomFamilyJointDesignChannel, CustomFamilyJointDesignPairContribution, CustomFamilyJointPsiOperator, ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix, PsiDesignMap, evaluate_custom_family_joint_hyper, evaluate_custom_family_joint_hyper_owned, fit_custom_family, fit_custom_family_fixed_log_lambdas_from_owned_mode, resolve_custom_family_x_psi_map, resolve_custom_family_x_psi_psi_map};
 use gam_problem::{ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiWorkspace};
 
 use crate::model_types::UnifiedFitResult;
 
-use gam_linalg::faer_ndarray::{fast_ab, fast_atv, fast_av, fast_joint_hessian_2x2};
+use gam_linalg::faer_ndarray::{fast_ab, fast_atv};
 
 use crate::block_layout::block_count::validate_block_count;
 
@@ -47,7 +44,7 @@ use crate::parameter_block::ParameterBlockInput;
 
 use crate::sigma_link::{
     SigmaJet1, exp_sigma_from_eta_scalar, exp_sigma_jet1_scalar,
-    gaussian_resolution_sigma_floor, logb_sigma_from_eta_scalar, logb_sigma_jet1_scalar,
+    gaussian_resolution_sigma_floor, logb_sigma_jet1_scalar,
     safe_exp,
 };
 
@@ -65,7 +62,7 @@ use crate::wiggle::{CentredWarp, SelectedWiggleBasis, WiggleBlockConfig, WiggleP
 
 use gam_linalg::matrix::SymmetricMatrix;
 
-use gam_linalg::matrix::{DenseDesignOperator, DesignMatrix};
+use gam_linalg::matrix::DesignMatrix;
 
 use gam_solve::mixture_link::inverse_link_jet_for_inverse_link;
 
@@ -92,14 +89,12 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
 use rayon::prelude::*;
 
-use std::borrow::Cow;
-
-use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::collections::hash_map::DefaultHasher;
 
 use std::hash::{Hash, Hasher};
 
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Leaf concern modules (pre-existing real modules; their public surface is
@@ -134,21 +129,13 @@ pub(crate) mod channel_rows;
 use channel_rows::ChannelRow;
 
 pub(crate) mod likelihood_rows;
-use likelihood_rows::{
-    ChannelDesign, ChannelRowFamily, LikelihoodRows, WiggleHessianWorkspace,
-};
+use likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows, joint_hessian_hooks};
 
 pub(crate) mod design_motion;
 use design_motion::design_motion_hooks;
 
 mod weighted_design_products;
-use weighted_design_products::{
-    mirror_upper_to_lower, xt_diag_x_dense, xt_diag_x_design, xt_diag_y_dense,
-    xt_diag_y_design,
-};
-
-mod joint_packing;
-use joint_packing::gaussian_pack_joint_score;
+use weighted_design_products::{xt_diag_x_dense, xt_diag_x_design, xt_diag_y_design};
 
 // ---------------------------------------------------------------------------
 // Concern modules of the family stack itself. Each opens with `use super::*;`

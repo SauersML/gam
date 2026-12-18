@@ -38,8 +38,8 @@ pub(crate) trait MonotoneWiggleFamily {
         q0: ArrayView1<'_, f64>,
         beta_link_wiggle: ArrayView1<'_, f64>,
         channels: usize,
-    ) -> Result<(Vec<Array2<f64>>, Vec<[f64; 4]>), String> {
-        let mut basis = vec![self.wiggle_design(q0)?];
+    ) -> Result<(Vec<Arc<Array2<f64>>>, Vec<[f64; 4]>), String> {
+        let mut basis = vec![Arc::new(self.wiggle_design(q0)?)];
         let mut warp = vec![[1.0, 0.0, 0.0, 0.0]; q0.len()];
         for order in 1..=channels {
             let options = BasisOptions {
@@ -52,7 +52,7 @@ pub(crate) trait MonotoneWiggleFamily {
                 warp[order - 1] += along;
             }
             if order < channels {
-                basis.push(derivative);
+                basis.push(Arc::new(derivative));
             }
         }
         Ok((basis, warp))

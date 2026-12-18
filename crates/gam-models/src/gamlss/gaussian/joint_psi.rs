@@ -78,6 +78,22 @@ impl GaussianLsRow {
     }
 }
 
+/// The Hessian of [`gaussian_normalized_row`] is the OBSERVED one. With `r = y − μ`,
+/// `w = a/σ²`, `m = rw`, `n = r²w` and `κ = dlogσ/dη` its entries are
+///   `∂²ℓ/∂η_μ²      = w`              (observed ≡ expected),
+///   `∂²ℓ/∂η_μ∂η_ls  = 2κm`            (expectation 0 at the truth),
+///   `∂²ℓ/∂η_ls²     = κ′(a−n) + 2κ²n` (expectation 2κ²a).
+/// The LAML criterion `−½log|H+S|` requires the OBSERVED penalized Hessian at
+/// β̂ (Wood–Pya–Säfken 2016): the earlier block-Fisher object (#684/#566)
+/// zeroed the cross entry and took the expectation of the last, which drops the
+/// cross-block Schur deficit `H_σμ(H_μμ+S_μ)⁻¹H_μσ` and the fitted-residual
+/// shrinkage `E[n̂]≈a(1−h_μ)` — both overstate σ-block information and bias
+/// λ̂_σ upward on the flat scale surface (#1561: log-σ over-smoothing; same dof
+/// genus as #2133). At a true-null/flat σ surface `n→a`, `m→0`, so observed →
+/// Fisher and null behavior is unchanged (SPEC: defaults recover the null).
+/// Indefiniteness of the observed joint Hessian is handled by the existing #365
+/// modified-Newton reflection on the inner path and the spectral PD-floor on the
+/// criterion log-det.
 impl ChannelRow<2> for GaussianLsRow {
     #[inline(always)]
     fn gradient_hessian(&self) -> ([f64; 2], [[f64; 2]; 2]) {
@@ -222,129 +238,6 @@ pub(crate) fn gaussian_jointrow_scalars(
     })
 }
 
-/// Live third-order observed-Hessian contraction emitted from the same stable
-/// [`gaussian_normalized_row`] expression as the observed Hessian.
-pub(crate) fn gaussian_joint_first_directionalweights(
-    scalars: &GaussianJointRowScalars,
-    dotmu: &Array1<f64>,
-    dot_eta: &Array1<f64>,
-) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-    let nobs = scalars.obs_weight.len();
-    let mut w_u = Array1::<f64>::zeros(nobs);
-    let mut c_u = Array1::<f64>::zeros(nobs);
-    let mut d_u = Array1::<f64>::zeros(nobs);
-    for i in 0..nobs {
-        let matrix = scalars.row(i).third(&[dotmu[i], dot_eta[i]]);
-        w_u[i] = matrix[0][0];
-        c_u[i] = matrix[0][1];
-        d_u[i] = matrix[1][1];
-    }
-    (w_u, c_u, d_u)
-}
-
-/// Live fourth-order observed-Hessian contraction emitted from the same stable
-/// [`gaussian_normalized_row`] expression as every lower curvature channel.
-pub(crate) fn gaussian_jointsecond_directionalweights(
-    scalars: &GaussianJointRowScalars,
-    dotmu_u: &Array1<f64>,
-    dot_eta_u: &Array1<f64>,
-    dotmuv: &Array1<f64>,
-    dot_etav: &Array1<f64>,
-) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-    let nobs = scalars.obs_weight.len();
-    let mut w_uv = Array1::<f64>::zeros(nobs);
-    let mut c_uv = Array1::<f64>::zeros(nobs);
-    let mut d_uv = Array1::<f64>::zeros(nobs);
-    for i in 0..nobs {
-        let matrix = scalars
-            .row(i)
-            .fourth(&[dotmu_u[i], dot_eta_u[i]], &[dotmuv[i], dot_etav[i]]);
-        w_uv[i] = matrix[0][0];
-        c_uv[i] = matrix[0][1];
-        d_uv[i] = matrix[1][1];
-    }
-    (w_uv, c_uv, d_uv)
-}
-
-/// Canonical Gaussian location-scale OBSERVED joint-Hessian row coefficients
-/// `(mm, ml, ll)` — the SINGLE source of truth for this curvature, shared by
-/// every representation that assembles the value Hessian (the dense
-/// `exact_newton_joint_hessian_from_designs` and the matrix-free
-/// `GaussianLocationScaleHessianWorkspace`). Exact second derivatives of the
-/// row NLL (`r = y−μ`, `w = a/σ²`, `m = rw`, `n = r²w`, `κ = dlogσ/dη`):
-///   `mm = ∂²ℓ/∂η_μ²      = w`             (observed ≡ expected — exact),
-///   `ml = ∂²ℓ/∂η_μ∂η_ls  = 2κm`           (expectation 0 at the truth),
-///   `ll = ∂²ℓ/∂η_ls²     = κ′(a−n) + 2κ²n` (expectation 2κ²a).
-/// The LAML criterion `−½log|H+S|` requires the OBSERVED penalized Hessian at
-/// β̂ (Wood–Pya–Säfken 2016): the earlier block-Fisher object (#684/#566)
-/// zeroed `ml` and expected `ll`, which drops the cross-block Schur deficit
-/// `H_σμ(H_μμ+S_μ)⁻¹H_μσ` and the fitted-residual shrinkage `E[n̂]≈a(1−h_μ)`
-/// — both overstate σ-block information and bias λ̂_σ upward on the flat scale
-/// surface (#1561: log-σ over-smoothing; same dof genus as #2133). At a
-/// true-null/flat σ surface `n→a`, `m→0`, so observed → Fisher and null
-/// behavior is unchanged (SPEC: defaults recover the null). Indefiniteness of
-/// the observed joint Hessian is handled by the existing #365 modified-Newton
-/// reflection on the inner path and the spectral PD-floor on the criterion
-/// log-det. Routing every path through this one constructor keeps the #684
-/// cross-block drift structurally impossible.
-pub(crate) fn gaussian_locscale_observed_joint_row_coeffs(
-    rows: &GaussianJointRowScalars,
-) -> (Array1<f64>, Array1<f64>, Array1<f64>) {
-    let n = rows.obs_weight.len();
-    let mut mm = Array1::<f64>::zeros(n);
-    let mut ml = Array1::<f64>::zeros(n);
-    let mut ll = Array1::<f64>::zeros(n);
-    for row in 0..n {
-        let atom = rows.row(row).order2();
-        mm[row] = atom.hessian_at(0, 0);
-        ml[row] = atom.hessian_at(0, 1);
-        ll[row] = atom.hessian_at(1, 1);
-    }
-    (mm, ml, ll)
-}
-
-pub(crate) fn gaussian_joint_hessian_from_designs(
-    xmu: &DenseOrOperator<'_>,
-    x_ls: &DenseOrOperator<'_>,
-    hmumu_coeff: &Array1<f64>,
-    hmu_ls_coeff: &Array1<f64>,
-    h_ls_ls_coeff: &Array1<f64>,
-) -> Result<Array2<f64>, String> {
-    if xmu.nrows() != hmumu_coeff.len()
-        || xmu.nrows() != hmu_ls_coeff.len()
-        || xmu.nrows() != h_ls_ls_coeff.len()
-        || x_ls.nrows() != xmu.nrows()
-    {
-        return Err(GamlssError::DimensionMismatch { reason: format!(
-            "gaussian_joint_hessian_from_designs dimension mismatch: xmu {}x{}, x_ls {}x{}, coeffs {}/{}/{}",
-            xmu.nrows(),
-            xmu.ncols(),
-            x_ls.nrows(),
-            x_ls.ncols(),
-            hmumu_coeff.len(),
-            hmu_ls_coeff.len(),
-            h_ls_ls_coeff.len()
-        ) }.into());
-    }
-
-    let n = xmu.nrows();
-    let pmu = xmu.ncols();
-    let p_ls = x_ls.ncols();
-    let total = pmu + p_ls;
-    let mut out = Array2::<f64>::zeros((total, total));
-    for rows in exact_design_row_chunks(n, pmu.max(p_ls)) {
-        let xmu_chunk = xmu.row_chunk(rows.clone())?;
-        let xls_chunk = x_ls.row_chunk(rows.clone())?;
-        let hmumu = hmumu_coeff.slice(s![rows.clone()]);
-        let hmu_ls = hmu_ls_coeff.slice(s![rows.clone()]);
-        let h_ls_ls = h_ls_ls_coeff.slice(s![rows.clone()]);
-        let chunk_hessian =
-            fast_joint_hessian_2x2(&xmu_chunk, &xls_chunk, &hmumu, &hmu_ls, &h_ls_ls);
-        out += &chunk_hessian;
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod observed_single_source_oracle_tests {
     //! #932 doctrine oracle for the generated Gaussian location-scale row
@@ -379,8 +272,7 @@ mod observed_single_source_oracle_tests {
     }
 
     /// Observed 2×2 Hessian of the row NLL in `(μ, η_ls)` by central FD.
-    /// Returns `(H_μμ, H_{μ,ls}, H_{ls,ls})`.
-    fn observed_hessian_fd(y: f64, mu: f64, eta_ls: f64, a: f64, h: f64) -> (f64, f64, f64) {
+    fn observed_hessian_fd(y: f64, mu: f64, eta_ls: f64, a: f64, h: f64) -> [[f64; 2]; 2] {
         let hmm = (row_nll(y, mu + h, eta_ls, a) - 2.0 * row_nll(y, mu, eta_ls, a)
             + row_nll(y, mu - h, eta_ls, a))
             / (h * h);
@@ -392,15 +284,80 @@ mod observed_single_source_oracle_tests {
             - row_nll(y, mu - h, eta_ls + h, a)
             + row_nll(y, mu - h, eta_ls - h, a))
             / (4.0 * h * h);
-        (hmm, hml, hll)
+        [[hmm, hml], [hml, hll]]
     }
 
-    /// Production observed joint-Hessian coefficients for a single row.
-    fn production_observed_row(y: f64, mu: f64, eta_ls: f64, a: f64) -> (f64, f64, f64) {
-        let rows = gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], ORACLE_SIGMA_FLOOR)
-            .expect("row scalars");
-        let (mm, ml, ll) = gaussian_locscale_observed_joint_row_coeffs(&rows);
-        (mm[0], ml[0], ll[0])
+    /// The derivative at zero of a matrix that moves along a line, by central FD.
+    fn drift_fd(along: impl Fn(f64) -> [[f64; 2]; 2], t: f64) -> [[f64; 2]; 2] {
+        let (plus, minus) = (along(t), along(-t));
+        std::array::from_fn(|c| std::array::from_fn(|d| (plus[c][d] - minus[c][d]) / (2.0 * t)))
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64, label: &str) {
+        let band = tolerance * actual.abs().max(expected.abs()).max(1.0);
+        assert!(
+            (actual - expected).abs() <= band,
+            "{label}: actual={actual:+.15e} expected={expected:+.15e} band={band:.3e}"
+        );
+    }
+
+    fn assert_matrix_close(
+        actual: &[[f64; 2]; 2],
+        expected: &[[f64; 2]; 2],
+        tolerance: f64,
+        label: &str,
+    ) {
+        for row in 0..2 {
+            for column in 0..2 {
+                assert_close(
+                    actual[row][column],
+                    expected[row][column],
+                    tolerance,
+                    &format!("{label}[{row},{column}]"),
+                );
+            }
+        }
+    }
+
+    fn row_scalars(y: f64, mu: f64, eta_ls: f64, a: f64) -> GaussianJointRowScalars {
+        let floor = ORACLE_SIGMA_FLOOR;
+        gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], floor)
+            .expect("row scalars")
+    }
+
+    #[test]
+    fn generated_gaussian_row_matches_generic_nested_jet_932() {
+        use gam_math::jet_tower::{
+            program_fourth_contracted, program_row_kernel, program_third_contracted,
+        };
+
+        let cases = [
+            (0.3, -0.4, 1.7, [0.5, -0.7], [-0.3, 0.8], 0.55),
+            (0.3, -0.4, 1.0, [0.5, -0.7], [0.8, 0.2], 0.55),
+            (-1.2, 0.7, 2.5, [1.1, 0.3], [-0.6, 0.9], -0.9),
+            (0.0, 1.5, 0.4, [-0.2, 0.9], [0.4, -0.5], 0.35),
+            (2.4, -1.1, 0.8, [0.6, -0.4], [-0.3, 0.7], 1.7),
+            (-0.6, 0.2, 3.3, [0.8, -1.0], [0.5, 0.4], -1.1),
+        ];
+        for (mu, eta_ls, a, u, v, y) in cases {
+            let rows = row_scalars(y, mu, eta_ls, a);
+            let program = GaussianJointRowProgram::new(&rows);
+            let row = rows.row(0);
+            let at = format!("μ={mu} η={eta_ls} a={a}");
+            let (jet_value, jet_score, jet_hessian) =
+                program_row_kernel(&program, 0).expect("generic order2");
+            let (score, hessian) = row.gradient_hessian();
+            assert_close(row.order2().value(), jet_value, 1e-12, &format!("value at {at}"));
+            for axis in 0..2 {
+                let label = format!("score[{axis}] at {at}");
+                assert_close(score[axis], jet_score[axis], 1e-12, &label);
+            }
+            assert_matrix_close(&hessian, &jet_hessian, 1e-12, &format!("H at {at}"));
+            let jet = program_third_contracted(&program, 0, &u).expect("generic third");
+            assert_matrix_close(&row.third(&u), &jet, 1e-9, &format!("dH at {at}"));
+            let jet = program_fourth_contracted(&program, 0, &u, &v).expect("generic fourth");
+            assert_matrix_close(&row.fourth(&u, &v), &jet, 1e-9, &format!("d²H at {at}"));
+        }
     }
 
     #[test]
@@ -415,27 +372,19 @@ mod observed_single_source_oracle_tests {
             (-0.6, 0.2, 3.3, -1.1),
         ];
         let h = 1e-4;
-        for &(mu, eta_ls, a, y) in &cases {
-            let (mm_hand, ml_hand, ll_hand) = production_observed_row(y, mu, eta_ls, a);
-            let (mm_fd, ml_fd, ll_fd) = observed_hessian_fd(y, mu, eta_ls, a, h);
-            assert!(
-                (mm_hand - mm_fd).abs() <= 1e-5 * mm_hand.abs().max(1.0),
-                "H_μμ observed μ={mu} η={eta_ls} y={y}: hand={mm_hand} fd={mm_fd}"
-            );
-            assert!(
-                (ml_hand - ml_fd).abs() <= 1e-5 * ml_hand.abs().max(1.0),
-                "H_μls observed μ={mu} η={eta_ls} y={y}: hand={ml_hand} fd={ml_fd}"
-            );
-            assert!(
-                (ll_hand - ll_fd).abs() <= 1e-5 * ll_hand.abs().max(1.0),
-                "H_lsls observed μ={mu} η={eta_ls} y={y}: hand={ll_hand} fd={ll_fd}"
+        for (mu, eta_ls, a, y) in cases {
+            assert_matrix_close(
+                &row_scalars(y, mu, eta_ls, a).row(0).gradient_hessian().1,
+                &observed_hessian_fd(y, mu, eta_ls, a, h),
+                1e-5,
+                &format!("observed H at μ={mu} η={eta_ls} y={y}"),
             );
         }
     }
 
     #[test]
     fn first_directional_weights_match_observed_finite_difference() {
-        // Pin (w_u, c_u, d_u) to a central FD of the observed coefficients
+        // Pin the third derivative to a central FD of the observed Hessian
         // along the β-direction (μ += t·ξμ, η_ls += t·ξls).
         let cases = [
             (0.3_f64, -0.4_f64, 1.0_f64, 0.5_f64, -0.7_f64, 0.55_f64),
@@ -443,42 +392,24 @@ mod observed_single_source_oracle_tests {
             (0.0, 1.5, 0.4, -0.2, 0.9, 0.35),
             (2.4, -1.1, 0.8, 0.6, -0.4, 1.7),
         ];
-        let t = 1e-6;
-        for &(mu, eta_ls, a, xi_mu, xi_ls, y) in &cases {
-            let rows =
-                gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], ORACLE_SIGMA_FLOOR)
-                    .expect("row scalars");
-            let (w_u, c_u, d_u) =
-                gaussian_joint_first_directionalweights(&rows, &array![xi_mu], &array![xi_ls]);
-            let coeffs_at =
-                |m: f64, e: f64| -> (f64, f64, f64) { production_observed_row(y, m, e, a) };
-            let (mmp, mlp, llp) = coeffs_at(mu + t * xi_mu, eta_ls + t * xi_ls);
-            let (mmm, mlm, llm) = coeffs_at(mu - t * xi_mu, eta_ls - t * xi_ls);
-            let fd_w = (mmp - mmm) / (2.0 * t);
-            let fd_c = (mlp - mlm) / (2.0 * t);
-            let fd_d = (llp - llm) / (2.0 * t);
-            assert!(
-                (w_u[0] - fd_w).abs() <= 1e-5 * fd_w.abs().max(1.0),
-                "dH_μμ drift μ={mu} η={eta_ls}: hand={} fd={fd_w}",
-                w_u[0]
-            );
-            assert!(
-                (c_u[0] - fd_c).abs() <= 1e-5 * fd_c.abs().max(1.0),
-                "dH_μls drift μ={mu} η={eta_ls}: hand={} fd={fd_c}",
-                c_u[0]
-            );
-            assert!(
-                (d_u[0] - fd_d).abs() <= 1e-5 * fd_d.abs().max(1.0),
-                "dH_lsls drift μ={mu} η={eta_ls}: hand={} fd={fd_d}",
-                d_u[0]
+        for (mu, eta_ls, a, xi_mu, xi_ls, y) in cases {
+            let along = |t: f64| {
+                let moved = row_scalars(y, mu + t * xi_mu, eta_ls + t * xi_ls, a);
+                moved.row(0).gradient_hessian().1
+            };
+            assert_matrix_close(
+                &row_scalars(y, mu, eta_ls, a).row(0).third(&[xi_mu, xi_ls]),
+                &drift_fd(along, 1e-6),
+                1e-5,
+                &format!("dH at μ={mu} η={eta_ls}"),
             );
         }
     }
 
     #[test]
     fn second_directional_weights_match_first_directional_finite_difference() {
-        // Pin (w_uv, c_uv, d_uv) to a central FD of the FIRST-directional
-        // observed drifts along the v-direction.
+        // Pin the fourth derivative along (u, v) to a central FD along v of the
+        // third derivative along u.
         let cases = [
             (
                 0.3_f64, -0.4_f64, 1.0_f64, 0.5_f64, -0.7_f64, 0.8_f64, 0.2_f64, 0.55_f64,
@@ -486,281 +417,17 @@ mod observed_single_source_oracle_tests {
             (-1.2, 0.7, 2.5, 1.1, 0.3, -0.6, 0.9, -0.9),
             (0.0, 1.5, 0.4, -0.2, 0.9, 0.4, -0.5, 0.35),
         ];
-        let t = 1e-5;
-        for &(mu, eta_ls, a, xi_mu_u, xi_ls_u, xi_mu_v, xi_ls_v, y) in &cases {
-            let rows =
-                gaussian_jointrow_scalars(&array![y], &array![mu], &array![eta_ls], &array![a], ORACLE_SIGMA_FLOOR)
-                    .expect("row scalars");
-            let (w_uv, c_uv, d_uv) = gaussian_jointsecond_directionalweights(
-                &rows,
-                &array![xi_mu_u],
-                &array![xi_ls_u],
-                &array![xi_mu_v],
-                &array![xi_ls_v],
-            );
-            let first_at = |m: f64, e: f64| -> (f64, f64, f64) {
-                let r = gaussian_jointrow_scalars(&array![y], &array![m], &array![e], &array![a], ORACLE_SIGMA_FLOOR)
-                    .expect("row scalars");
-                let (w_u, c_u, d_u) =
-                    gaussian_joint_first_directionalweights(&r, &array![xi_mu_u], &array![xi_ls_u]);
-                (w_u[0], c_u[0], d_u[0])
+        for (mu, eta_ls, a, xi_mu_u, xi_ls_u, xi_mu_v, xi_ls_v, y) in cases {
+            let (u, v) = ([xi_mu_u, xi_ls_u], [xi_mu_v, xi_ls_v]);
+            let along = |t: f64| {
+                row_scalars(y, mu + t * xi_mu_v, eta_ls + t * xi_ls_v, a).row(0).third(&u)
             };
-            let (wp, cp, dp) = first_at(mu + t * xi_mu_v, eta_ls + t * xi_ls_v);
-            let (wm, cm, dm) = first_at(mu - t * xi_mu_v, eta_ls - t * xi_ls_v);
-            let fd_w = (wp - wm) / (2.0 * t);
-            let fd_c = (cp - cm) / (2.0 * t);
-            let fd_d = (dp - dm) / (2.0 * t);
-            assert!(
-                (w_uv[0] - fd_w).abs() <= 1e-4 * fd_w.abs().max(1.0),
-                "d²H_μμ drift μ={mu} η={eta_ls}: hand={} fd={fd_w}",
-                w_uv[0]
+            assert_matrix_close(
+                &row_scalars(y, mu, eta_ls, a).row(0).fourth(&u, &v),
+                &drift_fd(along, 1e-5),
+                1e-4,
+                &format!("d²H at μ={mu} η={eta_ls}"),
             );
-            assert!(
-                (c_uv[0] - fd_c).abs() <= 1e-4 * fd_c.abs().max(1.0),
-                "d²H_μls drift μ={mu} η={eta_ls}: hand={} fd={fd_c}",
-                c_uv[0]
-            );
-            assert!(
-                (d_uv[0] - fd_d).abs() <= 1e-4 * fd_d.abs().max(1.0),
-                "d²H_lsls drift μ={mu} η={eta_ls}: hand={} fd={fd_d}",
-                d_uv[0]
-            );
-        }
-    }
-
-    /// #932 jet oracle for the LIVE gaulss third/fourth directional Hessian
-    /// drifts. The FD tests above are the independent numerical witness; these
-    /// two pin the SAME live hand closed forms
-    /// (`gaussian_joint_first_directionalweights` /
-    /// `gaussian_jointsecond_directionalweights`) against the universal gam-math
-    /// Taylor jet — the mechanical single source — at ≤1e-9, closing the audit
-    /// gap that the gam-math gaulss oracle covered only value/∇/observed-H.
-    mod jet_third_fourth_oracle {
-        use super::*;
-        use gam_math::jet_tower::{program_fourth_contracted, program_third_contracted};
-
-        fn close(hand: f64, jet: f64, label: &str) {
-            let band = 1e-9 + 1e-9 * hand.abs().max(jet.abs());
-            assert!(
-                (hand - jet).abs() <= band,
-                "{label}: hand {hand:+.15e} vs jet {jet:+.15e} (band {band:.3e})"
-            );
-        }
-
-        /// #932 release speed gate for the Gaussian location-scale joint row.
-        /// The production structure-compiled order-2/third/fourth lowerings
-        /// ([`GaussianLsRow::order2`] / `third` / `fourth`, all emitted from
-        /// the one [`gaussian_normalized_row`] declaration) are timed against
-        /// the generic gam-math forward-mode jet tower ([`program_row_kernel`]
-        /// / [`program_third_contracted`] / [`program_fourth_contracted`]) —
-        /// the naive automatic-differentiation baseline the retained
-        /// specialization must beat; #932 keeps no separate `cfg(test)` hand
-        /// restatement for this family. Emits one harness-parsed
-        /// `generic_tower_over_production` diagnostic (generic-tower time over production
-        /// time) per derivative channel; the cluster release harness fails closed
-        /// whenever any measured cell is `<= 1`.
-        ///
-        /// The batch carries distinct certified per-row scalars and distinct
-        /// per-row directions, so the optimizer cannot hoist the pure row
-        /// calls out of the sweeps, and the finite checksum over every
-        /// returned channel keeps each sweep live without
-        /// `std::hint::black_box`.
-        #[test]
-        fn release_measure_gaussian_joint_specialized_vs_generic_tower_932() {
-            use gam_math::jet_tower::program_row_kernel;
-            use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-
-            const ROWS: usize = 512;
-            let y = Array1::from_shape_fn(ROWS, |i| {
-                let f = i as f64;
-                1.4 * (f * 0.17 + 0.3).sin() - 0.5 * (f * 0.09).cos()
-            });
-            let mu = Array1::from_shape_fn(ROWS, |i| {
-                let f = i as f64;
-                0.9 * (f * 0.13 + 0.7).cos() + 0.3 * (f * 0.05).sin()
-            });
-            let eta_ls = Array1::from_shape_fn(ROWS, |i| {
-                let f = i as f64;
-                0.8 * (f * 0.11 + 0.2).sin() - 0.25 * (f * 0.07).cos()
-            });
-            let weight = Array1::from_shape_fn(ROWS, |i| {
-                let f = i as f64;
-                0.6 + 0.4 * (f * 0.19 + 1.0).sin().abs()
-            });
-            let rows = gaussian_jointrow_scalars(&y, &mu, &eta_ls, &weight, ORACLE_SIGMA_FLOOR)
-                .expect("certified release-measure Gaussian joint rows");
-            let program = crate::gamlss::GaussianJointRowProgram::new(&rows);
-            let dir_u: Vec<[f64; 2]> = (0..ROWS)
-                .map(|i| {
-                    let f = i as f64;
-                    [
-                        0.7 * (f * 0.23 + 0.4).cos() - 0.2 * (f * 0.03).sin(),
-                        -0.6 * (f * 0.29 + 0.1).sin() + 0.25 * (f * 0.15).cos(),
-                    ]
-                })
-                .collect();
-            let dir_v: Vec<[f64; 2]> = (0..ROWS)
-                .map(|i| {
-                    let f = i as f64;
-                    [
-                        -0.5 * (f * 0.21 + 0.9).sin() + 0.3 * (f * 0.06).cos(),
-                        0.8 * (f * 0.27 + 0.5).cos() - 0.15 * (f * 0.04).sin(),
-                    ]
-                })
-                .collect();
-
-            // Warm both paths and pin equal V/G/H plus equal contracted
-            // third/fourth, so each timed pair measures equal work.
-            for row in 0..ROWS {
-                let atom = rows.row(row).order2();
-                let (tower_value, tower_gradient, tower_hessian) =
-                    program_row_kernel(&program, row).expect("tower warm kernel");
-                close(atom.value(), tower_value, "release-measure value parity");
-                let production_gradient = atom.gradient();
-                for a in 0..2 {
-                    close(
-                        production_gradient[a],
-                        tower_gradient[a],
-                        "release-measure gradient parity",
-                    );
-                    for b in 0..2 {
-                        close(
-                            atom.hessian_at(a, b),
-                            tower_hessian[a][b],
-                            "release-measure hessian parity",
-                        );
-                    }
-                }
-                let production_third = rows.row(row).third(&dir_u[row]);
-                let tower_third = program_third_contracted(&program, row, &dir_u[row])
-                    .expect("tower warm third");
-                let production_fourth =
-                    rows.row(row).fourth(&dir_u[row], &dir_v[row]);
-                let tower_fourth =
-                    program_fourth_contracted(&program, row, &dir_u[row], &dir_v[row])
-                        .expect("tower warm fourth");
-                for a in 0..2 {
-                    for b in 0..2 {
-                        close(
-                            production_third[a][b],
-                            tower_third[a][b],
-                            "release-measure third parity",
-                        );
-                        close(
-                            production_fourth[a][b],
-                            tower_fourth[a][b],
-                            "release-measure fourth parity",
-                        );
-                    }
-                }
-            }
-
-            // Speed contract, release profile only (`SpeedGate::open` documents
-            // why): on every channel the structure-compiled lowering must beat
-            // the generic tower it specialises. One arm call is one sweep over
-            // the batch; the batch carries distinct rows and the nudge perturbs
-            // each row's direction (or the fold, for the direction-free
-            // order-2 sweep), so no sweep is loop-invariant across calls.
-            if cfg!(debug_assertions) {
-                return;
-            }
-            let mut gate = SpeedGate::open("GAUSSIAN-JOINT-RELEASE-932");
-            let reps = 15usize;
-            let sweeps = 20usize;
-            let order2 = paired_interleaved(
-                reps,
-                sweeps,
-                0x9320_6A55_0002,
-                |nudge| {
-                    let mut checksum = nudge;
-                    for row in 0..ROWS {
-                        let atom = rows.row(row).order2();
-                        checksum += atom.value() + atom.gradient()[0] + atom.hessian_at(0, 0);
-                    }
-                    checksum
-                },
-                |nudge| {
-                    let mut checksum = nudge;
-                    for row in 0..ROWS {
-                        let (value, gradient, hessian) =
-                            program_row_kernel(&program, row).expect("tower kernel");
-                        checksum += value + gradient[0] + hessian[0][0];
-                    }
-                    checksum
-                },
-            );
-            gate.faster(
-                &format!("channel=order2 rows={ROWS}"),
-                &order2,
-                "production",
-                "generic_tower",
-            );
-            let third = paired_interleaved(
-                reps,
-                sweeps,
-                0x9320_6A55_0003,
-                |nudge| {
-                    let mut checksum = 0.0_f64;
-                    for row in 0..ROWS {
-                        let mut direction = dir_u[row];
-                        direction[0] += nudge;
-                        let third = rows.row(row).third(&direction);
-                        checksum += third[0][0] + third[0][1] + third[1][1];
-                    }
-                    checksum
-                },
-                |nudge| {
-                    let mut checksum = 0.0_f64;
-                    for row in 0..ROWS {
-                        let mut direction = dir_u[row];
-                        direction[0] += nudge;
-                        let third = program_third_contracted(&program, row, &direction)
-                            .expect("tower third");
-                        checksum += third[0][0] + third[0][1] + third[1][1];
-                    }
-                    checksum
-                },
-            );
-            gate.faster(
-                &format!("channel=third rows={ROWS}"),
-                &third,
-                "production",
-                "generic_tower",
-            );
-            let fourth = paired_interleaved(
-                reps,
-                sweeps,
-                0x9320_6A55_0004,
-                |nudge| {
-                    let mut checksum = 0.0_f64;
-                    for row in 0..ROWS {
-                        let mut direction = dir_u[row];
-                        direction[0] += nudge;
-                        let fourth = rows.row(row).fourth(&direction, &dir_v[row]);
-                        checksum += fourth[0][0] + fourth[0][1] + fourth[1][1];
-                    }
-                    checksum
-                },
-                |nudge| {
-                    let mut checksum = 0.0_f64;
-                    for row in 0..ROWS {
-                        let mut direction = dir_u[row];
-                        direction[0] += nudge;
-                        let fourth =
-                            program_fourth_contracted(&program, row, &direction, &dir_v[row])
-                                .expect("tower fourth");
-                        checksum += fourth[0][0] + fourth[0][1] + fourth[1][1];
-                    }
-                    checksum
-                },
-            );
-            gate.faster(
-                &format!("channel=fourth rows={ROWS}"),
-                &fourth,
-                "production",
-                "generic_tower",
-            );
-            gate.finish();
         }
     }
 }

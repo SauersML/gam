@@ -288,8 +288,7 @@ pub enum EstimationError {
          from the log smoothing parameters {rho_checkpoint:?}."
     )]
     BlockRemlDidNotConverge {
-        /// Which block Gaussian REML route refused: block-orthogonal or exact
-        /// joint.
+        /// Which solver refused.
         context: &'static str,
         /// Why the certified Newton trust region on the scale-profiled
         /// objective returned no stationary point.
@@ -674,7 +673,7 @@ pub enum EstimationError {
 
     /// The PENALIZED object an inner solve is built on did not resolve at this
     /// ρ: the penalized Hessian `H = XᵀWX + S(λ)` and its solves, the augmented
-    /// design `[√W X; E(λ)]`, the block-orthogonal profiled residual `q(λ)`, or
+    /// design `[√W X; E(λ)]`, the penalized inverse of a closed-form fit, or
     /// the reduced Fisher at the coefficients those produce. Every one of them
     /// carries `λ`, so the same computation can succeed at a heavier penalty:
     /// this is a fact about the trial point, and the outer search walks away
