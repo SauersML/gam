@@ -489,7 +489,7 @@ fn every_firth_link_prices_the_laplace_remainder() {
         let state = build_logit_state(&y, &w, &x, &s0, &cfg);
         let bundle = state.obtain_eval_bundle(&rho).expect("Firth bundle");
         let remainder = state
-            .build_auto_assembly(&rho, &bundle, EvalMode::ValueOnly, false)
+            .build_assembly(&rho, &bundle, EvalMode::ValueOnly, false)
             .expect("Firth assembly")
             .solution
             .firth

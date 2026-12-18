@@ -457,7 +457,7 @@ pub(crate) fn map_hessian_to_original_basis(
     // Exporting any other matrix would make dense inference, factorized
     // prediction, and constrained-posterior moments describe different local
     // Gaussians.
-    let h_t = &pirls.stabilizedhessian_transformed;
+    let h_t = &pirls.penalized_hessian_transformed;
     // H_original = Qs * H_transformed * Qs'
     // left_dot_matrix avoids densification for sparse Hessians.
     let tmp = h_t.left_dot_matrix(qs);

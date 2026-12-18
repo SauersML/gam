@@ -61,7 +61,7 @@ impl Problem {
         let penalties: Vec<_> = penalty.into_iter().take(lambda.iter().count()).collect();
         let rho = Array1::from_iter(lambda.map(f64::ln));
         let weights = Array1::ones(self.y.len());
-        let (fit, _) = fit_model_for_fixed_rho(
+        let fit = fit_model_for_fixed_rho(
             LogSmoothingParamsView::new(rho.view()).expect("a finite smoothing parameter"),
             PirlsProblem {
                 x: self.x.view(),
@@ -154,7 +154,7 @@ fn a_fit_solves_its_penalized_score_equations() {
         let weighted = x * &weights.insert_axis(ndarray::Axis(1));
         let hessian = x.t().dot(&weighted) + Array2::from_diag(&(&problem.ridge * lambda));
         let hessian = basis(&fit).t().dot(&hessian).dot(&basis(&fit));
-        let reported = fit.dense_stabilizedhessian_transformed("test").expect("a Hessian");
+        let reported = fit.dense_penalized_hessian_transformed("test").expect("a Hessian");
         let size = hessian.fold(0.0, |worst: f64, h| worst.max(h.abs()));
         let gap = (&hessian - &reported).fold(0.0, |worst: f64, d| worst.max(d.abs())) / size;
         assert!(gap < 1e-7, "{case}: the Hessian is off by {gap:.1e}");

@@ -6,7 +6,7 @@ use super::{
     ExportedLaplaceCurvature,
     FirthDiagnostics,
     GamWorkingModel,
-    GaussianFrozenRows,
+    GaussianRows,
     HessianCurvatureKind,
     // penalty types
     LinearInequalityConstraints,
@@ -28,10 +28,7 @@ use super::{
     // edf helpers
     calculate_edf,
     calculate_edf_from_factor,
-    computeworkingweight_derivatives_from_eta,
     constrained_stationarity_norm,
-    inf_norm,
-    pirls_data_log_kernel_from_eta,
     runworking_model_pirls,
     should_use_sparse_native_pirls,
     solve_penalized_least_squares_implicit,
@@ -44,10 +41,9 @@ use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
 use gam_linalg::faer_ndarray::factorize_signed_symmetric;
 use gam_problem::{
-    Coefficients, GlmLikelihoodSpec, LinearPredictor, LinkFunction,
-    LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
+    Coefficients, GlmLikelihoodSpec, LinkFunction, LogSmoothingParamsView, ResponseFamily,
 };
-use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use std::sync::Arc;
 
 /// The stationarity band for the reported pair `(β̂, scale)` after the scale was estimated again at
@@ -351,7 +347,7 @@ pub fn fit_model_for_fixed_rho<'a, X: Into<DesignMatrix> + Clone>(
     penalty: PenaltyConfig<'_>,
     config: &PirlsConfig,
     warm_start_beta: Option<&Coefficients>,
-) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+) -> Result<PirlsResult, EstimationError> {
     fit_model_for_fixed_rho_configured(
         rho,
         problem,
@@ -381,8 +377,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // Shared placeholders for the arrays over the rows, in a Gaussian evaluation of the value
     // alone: coefficients, deviance, gradient and curvature are exact, and `X beta` isn't formed.
     // `None` for a gradient and for an accepted fit.
-    cost_only_gaussian_rows: Option<&Arc<GaussianFrozenRows>>,
-) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+    cost_only_gaussian_rows: Option<&Arc<GaussianRows>>,
+) -> Result<PirlsResult, EstimationError> {
     let PirlsProblem {
         x,
         offset,
@@ -400,7 +396,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // Resolve family and scalar ownership once at the fit boundary. This makes
     // malformed family/metadata pairs fail before either the CPU or GPU path
     // can interpret an absent scalar as a unit value.
-    let resolved_likelihood_scale = likelihood.resolved_scale()?;
+    likelihood.resolved_scale()?;
     let link_function = likelihood.link_function();
 
     use gam_terms::construction::{PenaltyFrame, stable_reparameterization};
@@ -475,284 +471,211 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         penalty.reparam_invariant,
         frame,
     )?;
-    let transform_active = (coordinate_frame == PirlsCoordinateFrame::TransformedQs)
-        .then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
-    let penalty_active = PirlsPenalty {
-        gram: reparam.s_transformed.clone(),
-        root: reparam.e_transformed.clone(),
+    let fit = FramedFit {
+        x: x_original,
+        offset,
+        y,
+        priorweights,
+        config,
+        penalty: PirlsPenalty {
+            gram: reparam.s_transformed.clone(),
+            root: reparam.e_transformed.clone(),
+        },
+        reparam,
+        coordinate_frame,
     };
-    let linear_constraints =
-        build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?;
-
     if is_one_solve {
-        // Without the Jeffreys term all that moves between two strengths is the penalty.
-        let cache_for_solve = gaussian_fixed_cache.filter(|_| !config.firth_bias_reduction);
-        let components = if use_sparse_native {
-            None
+        solve_once(
+            fit,
+            &penalty,
+            lambdas_slice,
+            use_sparse_native,
+            gaussian_fixed_cache,
+            cost_only_gaussian_rows.map(Arc::as_ref),
+        )
+    } else {
+        solve_iteratively(
+            fit,
+            &penalty,
+            warm_start_beta,
+            glm_first_step_gram,
+            refine_dispersion_at_converged_eta,
+        )
+    }
+}
+
+/// A fit at fixed strengths with its penalty in the coordinates of the solve.
+struct FramedFit<'a> {
+    x: DesignMatrix,
+    offset: ArrayView1<'a, f64>,
+    y: ArrayView1<'a, f64>,
+    priorweights: ArrayView1<'a, f64>,
+    config: &'a PirlsConfig,
+    penalty: PirlsPenalty,
+    reparam: gam_terms::construction::ReparamResult,
+    coordinate_frame: PirlsCoordinateFrame,
+}
+
+/// The exact minimizer of a linear Gaussian fit, by one least-squares solve. With `shared_rows`
+/// only the value is wanted, and the result carries those rows in place of its own.
+fn solve_once(
+    fit: FramedFit<'_>,
+    penalty: &PenaltyConfig<'_>,
+    lambdas: &[f64],
+    sparse: bool,
+    gaussian_fixed_cache: Option<&GaussianFixedCache>,
+    shared_rows: Option<&GaussianRows>,
+) -> Result<PirlsResult, EstimationError> {
+    let FramedFit {
+        x: x_original,
+        offset,
+        y,
+        priorweights,
+        config,
+        penalty: penalty_active,
+        reparam,
+        coordinate_frame,
+    } = fit;
+    // Without the Jeffreys term all that moves between two strengths is the penalty.
+    let cache_for_solve = gaussian_fixed_cache.filter(|_| !config.firth_bias_reduction);
+    let components = if sparse {
+        None
+    } else {
+        Some(PenaltyComponents {
+            canonical: penalty.canonical_penalties,
+            projected: projected_canonical_penalties(&reparam, penalty.canonical_penalties)?,
+            lambdas,
+        })
+    };
+    let pls_result = solve_penalized_least_squares_implicit(
+        &x_original,
+        || &y - &offset,
+        priorweights,
+        &penalty_active,
+        components.as_ref(),
+        cache_for_solve,
+    )?;
+
+    let beta = pls_result.beta;
+    let penalized_hessian = pls_result.penalized_hessian;
+    let edf = pls_result.edf;
+    // A dense solve knows the deviance, the penalty and both scores from its factor, without the
+    // rounding of the coefficients. A sparse one forms them from the coefficients.
+    let (penalized_root, read) = pls_result.root.unzip();
+
+    let from_the_factor = read.as_ref().map(|read| {
+        let operands = [&read.data_score + &read.response_score, read.response_score.clone()];
+        (read.data_score.clone(), operands, read.weighted_rss)
+    });
+    let (final_offset, rows, (gradient_data, [xt_w_eta, xt_w_z], deviance)) =
+        if let Some((cache, rows)) = cache_for_solve.zip(shared_rows) {
+            // The value alone: the coefficients and what the cache holds of the rows determine the
+            // objective and its gradient, so `offset + Xβ` isn't formed. The deviance is the raw
+            // weighted sum of squares, for a profiled and for a fixed dispersion.
+            let sums = from_the_factor.unwrap_or_else(|| {
+                let (score, weighted_rss) = cache.score_and_weighted_rss(beta.as_ref());
+                let operands = [&score + &cache.xtwy_orig, cache.xtwy_orig.clone()];
+                (score, operands, weighted_rss)
+            });
+            (rows.eta.clone(), rows.clone(), sums)
         } else {
-            Some(PenaltyComponents {
-                canonical: penalty.canonical_penalties,
-                projected: projected_canonical_penalties(&reparam, penalty.canonical_penalties)?,
-                lambdas: lambdas_slice,
-            })
-        };
-        let pls_result = solve_penalized_least_squares_implicit(
-            &x_original,
-            || &y - &offset,
-            priorweights,
-            &penalty_active,
-            components.as_ref(),
-            cache_for_solve,
-        )?;
-
-        let beta = pls_result.beta;
-        let penalized_hessian = pls_result.penalized_hessian;
-        let edf = pls_result.edf;
-        // A dense solve knows the deviance, the penalty and both scores from its factor, without the
-        // rounding of the coefficients. A sparse one forms them from the coefficients.
-        let (penalized_root, read) = pls_result.root.unzip();
-
-        // A pure-rho criterion evaluation skips `η = offset + Xβ`: the Gaussian objective and
-        // gradient are fully determined by what the cache holds of the rows.
-        let sufficient_statistics = cache_for_solve.zip(cost_only_gaussian_rows);
-
-        // The length-`n` row arrays of the zero-iteration synthesis, in one
-        // place so the criterion-only path can share them O(1) while the exact
-        // path builds them owned and moves them into the shared representation.
-        struct ZeroIterRows {
-            final_offset: ArcArray1<f64>,
-            final_eta: ArcArray1<f64>,
-            finalmu: ArcArray1<f64>,
-            finalz: ArcArray1<f64>,
-            finalweights: ArcArray1<f64>,
-            solve_c_array: ArcArray1<f64>,
-            solve_d_array: ArcArray1<f64>,
-            /// Working-state η. Empty on the criterion-only path, which never
-            /// reads it; the freshly realised η on the exact path.
-            working_eta: LinearPredictor,
-            gradient_data: Array1<f64>,
-            /// The data score's operands `XᵀWη` and `XᵀWz`, up to the offset's share of
-            /// both, whose difference is `gradient_data`: the natural gradient scale is
-            /// built from them (#3339).
-            score_operands: [Array1<f64>; 2],
-            deviance: f64,
-            log_likelihood: f64,
-            max_abs_eta: f64,
-        }
-
-        let from_the_factor = read.as_ref().map(|read| {
-            let operands = [&read.data_score + &read.response_score, read.response_score.clone()];
-            (read.data_score.clone(), operands, read.weighted_rss)
-        });
-        let rows = if let Some((cache, bundle)) = sufficient_statistics {
-            // The criterion, gradient and inner solve are served from what the
-            // cache holds of the rows; the row arrays are trial-invariant
-            // placeholders shared from the once-built bundle.
-            let (gradient_data, score_operands, weighted_rss) =
-                from_the_factor.unwrap_or_else(|| {
-                    let (score, weighted_rss) = cache.score_and_weighted_rss(beta.as_ref());
-                    let operands = [&score + &cache.xtwy_orig, cache.xtwy_orig.clone()];
-                    (score, operands, weighted_rss)
-                });
-            match resolved_likelihood_scale {
-                ResolvedLikelihoodScale::ProfiledGaussian
-                | ResolvedLikelihoodScale::FixedGaussian { .. } => {}
-                other => {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "Gaussian identity cache received non-Gaussian resolved scale {other:?}"
-                    )));
-                }
-            }
-            // Conventional Gaussian deviance is raw weighted RSS for both a
-            // profiled and a fixed dispersion. Scale enters the fixed
-            // likelihood kernel and working curvature, never this reporting
-            // statistic.
-            let deviance = weighted_rss;
-
-            ZeroIterRows {
-                final_offset: bundle.eta.clone(),
-                final_eta: bundle.eta.clone(),
-                finalmu: bundle.eta.clone(),
-                finalz: bundle.z.clone(),
-                finalweights: bundle.weights.clone(),
-                solve_c_array: bundle.solve_c_array.clone(),
-                solve_d_array: bundle.solve_d_array.clone(),
-                working_eta: LinearPredictor::new(Array1::zeros(0)),
-                gradient_data,
-                score_operands,
-                deviance,
-                log_likelihood: bundle.log_likelihood,
-                max_abs_eta: bundle.max_abs_eta,
-            }
-        } else {
-            // Exact path: rows are freshly realised from the design.
-            let priorweights_owned = priorweights.to_owned();
-            let mut final_eta = x_original.apply(beta.as_ref());
-            final_eta += &offset;
-
-            let (gradient_data, score_operands, deviance) = match from_the_factor {
+            let mut eta = x_original.apply(beta.as_ref());
+            eta += &offset;
+            let sums = match from_the_factor {
                 Some(read) => read,
                 None => {
-                    let mut weighted_residual = &final_eta - &y;
-                    weighted_residual *= &priorweights_owned;
-                    let gradient_data = x_original.apply_transpose(&weighted_residual);
-                    let weighted_fit = &final_eta * &priorweights_owned;
-                    let xt_w_eta = x_original.apply_transpose(&weighted_fit);
-                    let xt_w_y = &xt_w_eta - &gradient_data;
-                    let deviance = calculate_deviance_from_eta(
-                        y,
-                        &final_eta,
-                        likelihood,
-                        priorweights,
-                    )?;
-                    (gradient_data, [xt_w_eta, xt_w_y], deviance)
+                    let mut weighted_residual = &eta - &y;
+                    weighted_residual *= &priorweights;
+                    let score = x_original.apply_transpose(&weighted_residual);
+                    let xt_w_eta = x_original.apply_transpose(&(&eta * &priorweights));
+                    let xt_w_y = &xt_w_eta - &score;
+                    let deviance =
+                        calculate_deviance_from_eta(y, &eta, &config.likelihood, priorweights)?;
+                    (score, [xt_w_eta, xt_w_y], deviance)
                 }
             };
-            let log_likelihood = pirls_data_log_kernel_from_eta(
-                y,
-                &final_eta,
-                likelihood,
-                priorweights,
-                deviance,
-            )?;
-            let max_abs_eta = inf_norm(final_eta.iter().copied());
-            let (c, d) = computeworkingweight_derivatives_from_eta(
-                &config.likelihood,
-                y,
-                &final_eta,
-                priorweights_owned.view(),
-            )?;
-            let working_eta = LinearPredictor::new(final_eta.clone());
-            let final_eta = final_eta.into_shared();
-            ZeroIterRows {
-                final_offset: offset.to_owned().into_shared(),
-                working_eta,
-                finalmu: final_eta.clone(),
-                final_eta,
-                finalz: y.to_owned().into_shared(),
-                finalweights: priorweights_owned.into_shared(),
-                solve_c_array: c.into_shared(),
-                solve_d_array: d.into_shared(),
-                gradient_data,
-                score_operands,
-                deviance,
-                log_likelihood,
-                max_abs_eta,
-            }
+            let rows = GaussianRows::at(eta, y, priorweights, &config.likelihood)?;
+            (offset.to_owned().into_shared(), rows, sums)
         };
-        let ZeroIterRows {
-            final_offset,
-            final_eta,
-            finalmu,
-            finalz,
-            finalweights,
-            solve_c_array,
-            solve_d_array,
-            working_eta,
-            gradient_data,
-            score_operands: [xt_w_eta, xt_w_z],
-            deviance,
-            log_likelihood,
-            max_abs_eta,
-        } = rows;
-        let (s_beta, penalty_term) = match &read {
-            Some(read) => (read.penalty_score.clone(), read.penalty),
-            None => {
-                (penalty_active.apply(beta.as_ref()), penalty_active.quadratic(beta.as_ref()))
-            }
-        };
-        let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
-        let mut gradient = gradient_data;
-        gradient += &s_beta;
-        // `solve_penalized_least_squares_implicit` assembles `H = XᵀWX + S_λ`
-        // with no stabilization ridge on both of its branches (#2901 V22), so
-        // `penalized_hessian` is the exact matrix the outer criterion reads, and
-        // `penalty_term` and the gradient carry no ridge term either.
-        let stabilizedhessian = penalized_hessian.clone();
-
-        let gradient_norm = array1_l2_norm(&gradient);
-        let working_state = WorkingState {
-            eta: working_eta,
-            gradient: gradient.clone(),
-            hessian: penalized_hessian.clone(),
-
-            log_likelihood,
-            deviance,
-            deviance_magnitude: deviance.abs(),
-            penalty_term,
-            firth: FirthDiagnostics::Inactive,
-            hessian_curvature: HessianCurvatureKind::Fisher,
-            gradient_natural_scale,
-        };
-
-        let zero_iter_penalized = deviance + penalty_term;
-        let working_summary = WorkingModelPirlsResult {
-            beta: beta.clone(),
-            state: working_state,
-            status: PirlsStatus::Converged,
-            iterations: 1,
-            lastgradient_norm: gradient_norm,
-            last_deviance_change: 0.0,
-            last_step_halving: 0,
-            max_abs_eta,
-            constraint_kkt: None,
-            min_penalized_deviance: if zero_iter_penalized.is_finite() {
-                zero_iter_penalized
-            } else {
-                f64::INFINITY
-            },
-            // Zero-iteration synthesis: the closed form is exact and no
-            // certificate was evaluated, so there is no tolerance that decided
-            // anything here.
-            final_kkt_tolerance: None,
-            // Zero-iteration synthesis assembles the Hessian with prior
-            // weights only; no observed-information re-evaluation has
-            // happened. Label honestly as a Fisher-type surrogate so
-            // outer Laplace consumers see the truth.
-            exported_laplace_curvature: ExportedLaplaceCurvature::ExpectedInformationSurrogate,
-        };
-
-        let pirls_result = PirlsResult {
-            likelihood: config.likelihood.clone(),
-            beta_transformed: beta,
-            penalized_hessian_transformed: penalized_hessian,
-            stabilizedhessian_transformed: stabilizedhessian,
-            deviance,
-            edf,
-            stable_penalty_term: penalty_term,
-            firth: FirthDiagnostics::Inactive,
-            finalweights: finalweights.clone(),
-            final_offset,
-            final_eta,
-            finalmu: finalmu.clone(),
-            solveweights: finalweights,
-            solveworking_response: finalz,
-            solvemu: finalmu,
-            solve_c_array,
-            solve_c_nontrivial: false,
-            solve_d_array,
-            status: PirlsStatus::Converged,
-            iteration: 1,
-            max_abs_eta,
-            lastgradient_norm: gradient_norm,
-            gradient_natural_scale,
-            penalized_gradient_transformed: gradient.clone(),
-            last_deviance_change: 0.0,
-            last_step_halving: 0,
-            hessian_curvature: HessianCurvatureKind::Fisher,
-            exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-            constraint_kkt: None,
-            final_kkt_tolerance: working_summary.final_kkt_tolerance,
-            linear_constraints_transformed: None,
-            reparam_result: reparam,
-            x_transformed: x_original,
-            coordinate_frame,
-            cache_compacted: false,
-            penalized_root,
-        };
-
-        return Ok((pirls_result, working_summary));
+    if !(deviance.is_finite() && deviance >= 0.0) {
+        return Err(EstimationError::InvalidInput(format!(
+            "a least-squares fit needs a finite deviance that is not negative, got \
+             {deviance}"
+        )));
     }
+    let (s_beta, penalty_term) = match &read {
+        Some(read) => (read.penalty_score.clone(), read.penalty),
+        None => {
+            (penalty_active.apply(beta.as_ref()), penalty_active.quadratic(beta.as_ref()))
+        }
+    };
+    let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
+    let mut gradient = gradient_data;
+    gradient += &s_beta;
+    let gradient_norm = array1_l2_norm(&gradient);
+    Ok(PirlsResult {
+        likelihood: config.likelihood.clone(),
+        beta_transformed: beta,
+        penalized_hessian_transformed: penalized_hessian,
+        deviance,
+        edf,
+        stable_penalty_term: penalty_term,
+        firth: FirthDiagnostics::Inactive,
+        finalweights: rows.weights.clone(),
+        final_offset,
+        final_eta: rows.eta.clone(),
+        finalmu: rows.eta,
+        solveweights: rows.weights,
+        solveworking_response: rows.z,
+        solve_c_array: rows.solve_c_array,
+        solve_c_nontrivial: false,
+        solve_d_array: rows.solve_d_array,
+        status: PirlsStatus::Converged,
+        iteration: 1,
+        max_abs_eta: rows.max_abs_eta,
+        lastgradient_norm: gradient_norm,
+        gradient_natural_scale,
+        penalized_gradient_transformed: gradient,
+        last_deviance_change: 0.0,
+        last_step_halving: 0,
+        hessian_curvature: HessianCurvatureKind::Fisher,
+        // The Hessian has the prior weights, which are Fisher's.
+        exported_laplace_curvature: ExportedLaplaceCurvature::ExpectedInformationSurrogate,
+        constraint_kkt: None,
+        // The solve is exact, so no tolerance decided anything.
+        final_kkt_tolerance: None,
+        linear_constraints_transformed: None,
+        reparam_result: reparam,
+        x_transformed: x_original,
+        coordinate_frame,
+        cache_compacted: false,
+        penalized_root,
+    })
+}
+
+/// The minimizer of any other fit, by damped Newton steps.
+fn solve_iteratively(
+    fit: FramedFit<'_>,
+    penalty: &PenaltyConfig<'_>,
+    warm_start_beta: Option<&Coefficients>,
+    glm_first_step_gram: Option<&Array2<f64>>,
+    refine_dispersion_at_converged_eta: bool,
+) -> Result<PirlsResult, EstimationError> {
+    let FramedFit {
+        x: x_original,
+        offset,
+        y,
+        priorweights,
+        config,
+        penalty: penalty_active,
+        reparam,
+        coordinate_frame,
+    } = fit;
+    let likelihood = &config.likelihood;
+    let transform_active = (coordinate_frame == PirlsCoordinateFrame::TransformedQs)
+        .then(|| WorkingReparamTransform(Arc::new(reparam.qs.clone())));
+    let linear_constraints =
+        build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?;
 
     // The solve begins at the lower of two points: the given start and the constant mean. A start
     // from other strengths can lie above that mean, or outside the link's range, where it has no
@@ -850,7 +773,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // Keep P-IRLS's exact Hessian so outer LAML derivatives stay consistent:
     // H_eff = X'W_H X + S_λ, with no stabilization ridge (#2901 V22).
     let penalized_hessian_transformed = working_summary.state.hessian.clone();
-    let stabilizedhessian_transformed = penalized_hessian_transformed.clone();
     let edf = match penalized_hessian_transformed.as_dense() {
         Some(dense) => calculate_edf_from_factor(
             &factorize_signed_symmetric(dense).map_err(|_| {
@@ -868,12 +790,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let x_transformed_final =
         make_reparam_operator(&x_original_for_result, transform_active.as_ref());
 
-    let finalmu = finalmu.into_shared();
-    let pirls_result = PirlsResult {
+    Ok(PirlsResult {
         likelihood: final_likelihood,
         beta_transformed: working_summary.beta.clone(),
         penalized_hessian_transformed,
-        stabilizedhessian_transformed,
         deviance: working_summary.state.deviance,
         edf,
         stable_penalty_term: penalty_term,
@@ -881,10 +801,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         finalweights: finalweights.into_shared(),
         final_offset: offset.to_owned().into_shared(),
         final_eta: working_summary.state.eta.as_ref().clone().into_shared(),
-        finalmu: finalmu.clone(),
+        finalmu: finalmu.into_shared(),
         solveweights: scoreweights.into_shared(),
         solveworking_response: finalz.into_shared(),
-        solvemu: finalmu,
         solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
         solve_c_array: final_c.into_shared(),
         solve_d_array: final_d.into_shared(),
@@ -906,9 +825,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         coordinate_frame,
         cache_compacted: false,
         penalized_root: None,
-    };
-
-    Ok((pirls_result, working_summary))
+    })
 }
 
 #[derive(Clone)]

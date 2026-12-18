@@ -275,7 +275,7 @@ impl RemlState<'_> {
             &pirls_config,
             None,
         ) {
-            Ok((result, _working)) => result,
+            Ok(result) => result,
             Err(err) => {
                 // The λ=∞ model failing to solve is a statement about the
                 // face (LIMIT_INNER_DIVERGED in the design's taxonomy), not

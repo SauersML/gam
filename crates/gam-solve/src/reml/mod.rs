@@ -791,11 +791,11 @@ pub(crate) fn pirls_cache_byte_budget(x: &DesignMatrix) -> usize {
 
 /// The bytes a compacted solve holds in the cache, all that `compact_for_reml_cache` keeps and the
 /// entry alone owns:
-/// - six arrays over the rows (final_eta, solveweights, solveworking_response, solvemu,
+/// - six arrays over the rows (final_eta, finalmu, solveweights, solveworking_response,
 ///   solve_c_array, solve_d_array);
 /// - the coefficients, the penalized gradient, the Jeffreys row score and any transformed
 ///   inequality constraints;
-/// - the two p×p Hessians, dense or sparse;
+/// - the p×p Hessian, dense or sparse;
 /// - of the `ReparamResult`: `s_transformed`, `qs`, `e_transformed` and `u_truncated`, but not the
 ///   penalties, which all evaluations share;
 /// - the factored root of a dense Gaussian fit.
@@ -807,12 +807,11 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
     let n_array_elems = result.final_eta.len()
         + result.solveweights.len()
         + result.solveworking_response.len()
-        + result.solvemu.len()
+        + result.finalmu.len()
         + result.solve_c_array.len()
         + result.solve_d_array.len();
     let p = result.beta_transformed.0.len();
-    let pen_h = symmetric_matrix_cache_bytes(&result.penalized_hessian_transformed);
-    let stab_h = symmetric_matrix_cache_bytes(&result.stabilizedhessian_transformed);
+    let hessian = symmetric_matrix_cache_bytes(&result.penalized_hessian_transformed);
     let firth = match &result.firth {
         crate::pirls::FirthDiagnostics::Inactive => 0,
         crate::pirls::FirthDiagnostics::Active { eta_score, hessian, .. } => {
@@ -829,8 +828,7 @@ pub(crate) fn pirls_result_cache_bytes(result: &PirlsResult) -> usize {
         + firth
         + constraints;
     small_arrays * size_of::<f64>()
-        + pen_h
-        + stab_h
+        + hessian
         + result.reparam_result.resident_bytes()
         + result.penalized_root.as_ref().map_or(0, |root| root.resident_bytes())
         + 1024
@@ -1026,7 +1024,7 @@ pub(crate) struct RemlState<'a> {
     /// Placeholders for the row arrays of a Gaussian solve from its products. They depend on
     /// nothing that moves, so all points share them. A final fit never uses them and forms its rows
     /// (#2435).
-    pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianFrozenRows>>,
+    pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianRows>>,
     /// What is a sum over `(y, weights, offset)` and so never changes in the life of this state
     /// (#1033): `gaussian_weight_log_sum_half`, `gaussian_dp_floor_scale`, the number of rows with
     /// positive weight and `rho_weight_anchor`. No rayon inside `get_or_init`.

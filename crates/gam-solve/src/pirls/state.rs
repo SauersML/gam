@@ -299,8 +299,6 @@ pub struct PirlsResult {
     // Coefficients and Hessian are now in the STABLE, TRANSFORMED basis
     pub beta_transformed: Coefficients,
     pub penalized_hessian_transformed: SymmetricMatrix,
-    // Single stabilized Hessian for consistent cost/gradient computation
-    pub stabilizedhessian_transformed: SymmetricMatrix,
 
     // The unpenalized deviance, calculated from mu and y
     pub deviance: f64,
@@ -331,7 +329,6 @@ pub struct PirlsResult {
     /// Score-side Fisher weights used in `X'W(z-eta) - S beta`.
     pub solveweights: ArcArray1<f64>,
     pub solveworking_response: ArcArray1<f64>,
-    pub solvemu: ArcArray1<f64>,
     /// `c_i = dW_i/dη_i` of the Hessian's weights at the accepted β̂, for `dH/dρ`.
     pub solve_c_array: ArcArray1<f64>,
     /// Whether an entry of `solve_c_array` is not zero, so that no evaluation of the value scans
@@ -381,13 +378,12 @@ pub struct PirlsResult {
 }
 
 impl PirlsResult {
-    /// The Hessian that PIRLS and REML used, `X'W_HX + S_λ` with a ridge where one is active, as a
-    /// dense matrix.
-    pub fn dense_stabilizedhessian_transformed(
+    /// The Hessian that PIRLS and REML used, `X'W_HX + S_λ`, as a dense matrix.
+    pub fn dense_penalized_hessian_transformed(
         &self,
         context: &str,
     ) -> Result<Array2<f64>, EstimationError> {
-        self.stabilizedhessian_transformed
+        self.penalized_hessian_transformed
             .try_to_dense_exact(context)
             .map_err(EstimationError::InvalidInput)
     }
@@ -436,7 +432,6 @@ impl PirlsResult {
         Self {
             finalweights: no_rows(),
             final_offset: no_rows(),
-            finalmu: no_rows(),
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 Array2::zeros((0, 0)),
             )),
@@ -491,7 +486,6 @@ impl PirlsResult {
         Ok(Self {
             finalweights,
             final_offset: offset.to_owned().into(),
-            finalmu: self.solvemu.clone(),
             solve_c_array,
             solve_d_array,
             x_transformed,

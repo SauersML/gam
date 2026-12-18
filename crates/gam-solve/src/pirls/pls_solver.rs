@@ -12,10 +12,7 @@ use super::{
     PirlsPenalty, StablePLSResult, calculate_edf_from_sparse_factor,
     certify_sparse_penalized_hessian, solve_sparse_spd, sparse_penalized_hessian,
 };
-use super::{
-    calculate_deviance_from_eta, computeworkingweight_derivatives_from_eta,
-    pirls_data_log_kernel_from_eta,
-};
+use super::computeworkingweight_derivatives_from_eta;
 use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
 use faer::sparse::SparseColMat;
@@ -26,79 +23,41 @@ use gam_problem::{Coefficients, GlmLikelihoodSpec};
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1};
 use std::sync::{Arc, OnceLock};
 
-/// Once-built, hyperparameter-invariant length-`n` row carrier for a
-/// Gaussian-identity sufficient-statistic-only evaluation.
+/// The rows of a Gaussian fit with the identity link at one predictor `η`, which is also the mean.
 ///
-/// On the fixed-design criterion-only ρ path (#2435) the inner "solve" is a
-/// zero-iteration synthesis whose length-`n` arrays are placeholders: the row
-/// predictions are not recomputed, so `η ≡ μ ≡ offset`, the working response
-/// `z ≡ y`, the score/Hessian weights `w ≡ priorweights`, and the
-/// working-weight derivatives are those at `η = offset`. All are functions of
-/// `(offset, y, weights)` and the fixed link, never of ρ.
-///
-/// Building them once per surface and sharing them by `ArcArray1` (O(1) clone)
-/// lets each trial's `PirlsResult` carry them with no per-trial row work. The
-/// two scalars (the data log-kernel at `μ = offset` and `‖offset‖∞`) are the
-/// only other length-`n` reductions the synthesis needs.
+/// An evaluation of the value alone (#2435) doesn't form `η`. It carries the rows at `η = offset`,
+/// which depend on no smoothing parameter: they are built once per surface, and a clone is O(1).
 #[derive(Debug, Clone)]
-pub struct GaussianFrozenRows {
-    /// `η ≡ μ ≡ offset` (identity link, stale rows) — shared by the
-    /// `final_offset`, `final_eta`, `finalmu`, and `solvemu` result fields.
+pub struct GaussianRows {
     pub eta: ArcArray1<f64>,
-    /// Working response `z ≡ y` — shared by `solveworking_response`.
+    /// The working response, which is `y`.
     pub z: ArcArray1<f64>,
-    /// Score/Hessian weights `w ≡ priorweights` — shared by `finalweights`
-    /// and `solveweights`.
+    /// The weights of score and Hessian, which are the prior weights.
     pub weights: ArcArray1<f64>,
-    /// `dW_H/dη` at `η=offset`.
+    /// `dW_H/dη`.
     pub solve_c_array: ArcArray1<f64>,
-    /// `d²W_H/dη²` at `η=offset`.
+    /// `d²W_H/dη²`.
     pub solve_d_array: ArcArray1<f64>,
-    /// Trial-invariant zero-iteration P-IRLS data log-kernel. For a profiled
-    /// Gaussian this is exactly negative one half of the raw weighted RSS, not
-    /// a physical unit-dispersion likelihood.
-    pub log_likelihood: f64,
-    /// `‖offset‖∞` — the trial-invariant `max_abs_eta`.
+    /// `‖η‖∞`.
     pub max_abs_eta: f64,
 }
 
-impl GaussianFrozenRows {
-    /// Build the row carrier once from the fit's `(offset, y, weights)` and fixed
-    /// link; every criterion-only ρ trial then shares it.
-    pub(crate) fn build(
-        offset: ArrayView1<'_, f64>,
+impl GaussianRows {
+    pub(crate) fn at(
+        eta: Array1<f64>,
         y: ArrayView1<'_, f64>,
         weights: ArrayView1<'_, f64>,
         likelihood: &GlmLikelihoodSpec,
     ) -> Result<Self, EstimationError> {
-        let eta_owned = offset.to_owned();
-        let (solve_c_array, solve_d_array) = computeworkingweight_derivatives_from_eta(
-            likelihood,
-            y,
-            &eta_owned,
-            weights,
-        )?;
-        let deviance = calculate_deviance_from_eta(
-            y.view(),
-            &eta_owned,
-            likelihood,
-            weights.view(),
-        )?;
-        let log_likelihood = pirls_data_log_kernel_from_eta(
-            y,
-            &eta_owned,
-            likelihood,
-            weights,
-            deviance,
-        )?;
-        let max_abs_eta = inf_norm(eta_owned.iter().copied());
+        let max_abs_eta = inf_norm(eta.iter().copied());
+        let (solve_c_array, solve_d_array) =
+            computeworkingweight_derivatives_from_eta(likelihood, y, &eta, weights)?;
         Ok(Self {
-            eta: eta_owned.into_shared(),
+            eta: eta.into_shared(),
             z: y.to_owned().into_shared(),
             weights: weights.to_owned().into_shared(),
             solve_c_array: solve_c_array.into_shared(),
             solve_d_array: solve_d_array.into_shared(),
-            log_likelihood,
             max_abs_eta,
         })
     }

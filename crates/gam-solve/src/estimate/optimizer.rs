@@ -567,7 +567,7 @@ fn fit_from(
             !held,
             None,
         )
-        .map(|(mut fit, _)| {
+        .map(|mut fit| {
             if held {
                 fit.likelihood = cfg.likelihood.clone();
             }
