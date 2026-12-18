@@ -126,31 +126,6 @@ impl PenaltyLabelLayout {
         outer.into_iter().collect()
     }
 
-    /// Whether an optimizer-coordinate rho must be expanded before it can be
-    /// stored in a warm start consumed by the physical per-block solver.
-    ///
-    /// Cardinality alone is not sufficient: a fixed physical slot and a new
-    /// joint coordinate can cancel in the counts while the physical map still
-    /// contains a hole. The map is direct only when every physical slot maps
-    /// to the optimizer coordinate at the identical index and the vectors have
-    /// equal lengths.
-    pub(crate) fn physical_rho_requires_remap(&self) -> bool {
-        self.initial_rho.len() != self.physical_to_outer.len()
-            || self
-                .physical_to_outer
-                .iter()
-                .enumerate()
-                .any(|(physical_idx, outer_idx)| *outer_idx != Some(physical_idx))
-    }
-
-    /// Whether rho can be passed directly to the legacy physical-coordinate
-    /// EFS evaluator. That evaluator sees only per-block penalties, so even an
-    /// identity rho map is ineligible when a joint penalty shares an existing
-    /// label and therefore adds no optimizer coordinate of its own.
-    pub(crate) fn supports_direct_physical_efs(&self) -> bool {
-        self.joint_specs.is_empty() && !self.physical_rho_requires_remap()
-    }
-
     /// Joint-penalty `log λ` values for the current outer ρ, parallel to
     /// `joint_specs` (each pulled from its tied outer coordinate). Empty when no
     /// joint penalties are present.
@@ -347,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_and_joint_count_cancellation_requires_physical_rho_remap_2315() {
+    fn a_fixed_and_a_joint_penalty_cancel_in_the_count_but_not_in_the_map_2315() {
         let specs = vec![one_block(
             vec![
                 PenaltyMatrix::Dense(Array2::<f64>::eye(2)).with_fixed_log_lambda(2.0),
@@ -367,8 +342,6 @@ mod tests {
         assert_eq!(layout.initial_rho.len(), layout.physical_count());
         assert_eq!(layout.physical_to_outer, vec![None, Some(0)]);
         assert_eq!(layout.joint_to_outer, vec![1]);
-        assert!(layout.physical_rho_requires_remap());
-        assert!(!layout.supports_direct_physical_efs());
     }
 
     #[test]
@@ -392,27 +365,19 @@ mod tests {
     }
 
     #[test]
-    fn joint_reusing_physical_label_is_not_direct_efs_compatible_2315() {
+    fn a_joint_penalty_may_share_a_physical_label_2315() {
         let specs = vec![one_block(
             vec![PenaltyMatrix::Dense(Array2::<f64>::eye(2)).with_precision_label("shared")],
             vec![-1.0],
         )];
-        let direct = penalty_label_layout_with_joint(&specs, vec![1], Vec::new())
-            .expect("ordinary one-to-one physical layout must be valid");
-        assert!(!direct.physical_rho_requires_remap());
-        assert!(direct.supports_direct_physical_efs());
-
         let with_joint =
             penalty_label_layout_with_joint(&specs, vec![1], vec![joint_penalty("shared", -1.0)])
                 .expect("joint penalty may share an existing physical precision label");
 
-        // The rho representation remains an exact identity, but the raw EFS
-        // evaluator would omit the joint penalty bundle entirely.
+        // The joint penalty adds no outer coordinate of its own.
         assert_eq!(with_joint.initial_rho.len(), with_joint.physical_count());
         assert_eq!(with_joint.physical_to_outer, vec![Some(0)]);
         assert_eq!(with_joint.joint_to_outer, vec![0]);
-        assert!(!with_joint.physical_rho_requires_remap());
-        assert!(!with_joint.supports_direct_physical_efs());
     }
 
     #[test]

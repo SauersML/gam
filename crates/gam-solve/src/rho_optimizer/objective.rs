@@ -2,8 +2,6 @@ use super::*;
 use super::rail_face::RailFaceLimitOutcome;
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
 
-pub use gam_problem::EfsEval;
-
 /// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
 ///
 /// - [`SeedOutcome::Installed`]: the β is stored and the next `eval*` starts from it.
@@ -111,8 +109,6 @@ impl std::fmt::Display for CriterionRank {
 ///   (`OuterEval::infeasible()`) still reads as infeasible but names no reason.
 /// - `eval_cost()` is used only for cost-based optimization paths.
 /// - `eval()` is the main evaluation path (cost + gradient + optional Hessian).
-/// - `eval_efs()` runs the inner solve and returns the per-coordinate step of the
-///   per-atom fixed point. The default returns an error.
 /// - `reset()` restores state to a clean baseline (for multi-start).
 pub trait OuterObjective {
     /// Declare what this objective can compute analytically.
@@ -143,14 +139,6 @@ pub trait OuterObjective {
                 self.eval(rho)
             }
         }
-    }
-
-    /// Cost and per-coordinate fixed-point step, for the per-atom route.
-    fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
-        Err(EstimationError::RemlOptimizationFailed(format!(
-            "EFS evaluation not implemented for this objective at rho_dim={}",
-            rho.len()
-        )))
     }
 
     /// Analytic λ→∞ limit data for a rail face (#2348 Inc 5).
@@ -342,7 +330,6 @@ pub struct ClosureObjective<
     Fc,
     Fe,
     Fr = fn(&mut S),
-    Fefs = fn(&mut S, &Array1<f64>) -> Result<EfsEval, EstimationError>,
     Feo = fn(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
     Fseed = fn(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
 > {
@@ -356,9 +343,6 @@ pub struct ClosureObjective<
     pub(crate) eval_order_fn: Option<Feo>,
     /// Optional reset closure. When `None`, `reset()` is a no-op.
     pub(crate) reset_fn: Option<Fr>,
-    /// Optional EFS evaluation closure. When `None`, the default
-    /// `OuterObjective::eval_efs` returns an error.
-    pub(crate) efs_fn: Option<Fefs>,
     /// Optional analytic λ→∞ rail-face limit hook (#2348 Inc 5). Installed by
     /// objectives whose criterion has an exact closed-form limit at an
     /// infinite-smoothing face; `None` means the outer certificate falls back
@@ -405,13 +389,12 @@ pub struct ClosureObjective<
     pub(crate) terminal_eval_order: Option<OuterEvalOrder>,
 }
 
-impl<S, Fc, Fe, Fr, Fefs, Feo, Fseed> OuterObjective
-    for ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo, Fseed>
+impl<S, Fc, Fe, Fr, Feo, Fseed> OuterObjective
+    for ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed>
 where
     Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
     Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
     Fr: FnMut(&mut S),
-    Fefs: FnMut(&mut S, &Array1<f64>) -> Result<EfsEval, EstimationError>,
     Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
     Fseed: FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
 {
@@ -443,15 +426,6 @@ where
                     (self.eval_fn)(&mut self.state, rho)
                 }
             },
-        }
-    }
-
-    fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
-        match self.efs_fn.as_mut() {
-            Some(f) => f(&mut self.state, rho),
-            None => Err(EstimationError::RemlOptimizationFailed(
-                "EFS evaluation not implemented for this objective".to_string(),
-            )),
         }
     }
 
@@ -589,7 +563,7 @@ where
     }
 }
 
-impl<S, Fc, Fe, Fr, Fefs, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo, Fseed> {
+impl<S, Fc, Fe, Fr, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed> {
     /// Force final state installation through one analytic evaluator order.
     /// Search-time solver selection remains unchanged.
     pub fn with_terminal_eval_order(mut self, order: OuterEvalOrder) -> Self {
@@ -669,19 +643,18 @@ impl<S, Fc, Fe, Fr, Fefs, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo,
     }
 }
 
-impl<S, Fc, Fe, Fr, Fefs, Feo> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo>
+impl<S, Fc, Fe, Fr, Feo> ClosureObjective<S, Fc, Fe, Fr, Feo>
 where
     Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
     Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
     Fr: FnMut(&mut S),
-    Fefs: FnMut(&mut S, &Array1<f64>) -> Result<EfsEval, EstimationError>,
     Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
 {
 
     pub fn with_seed_inner_state<Fseed>(
         self,
         seed_fn: Fseed,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Fefs, Feo, Fseed>
+    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed>
     where
         Fseed: FnMut(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>,
     {
@@ -692,7 +665,6 @@ where
             eval_fn: self.eval_fn,
             eval_order_fn: self.eval_order_fn,
             reset_fn: self.reset_fn,
-            efs_fn: self.efs_fn,
             rail_face_limit_fn: self.rail_face_limit_fn,
             zero_smoothing_face_fn: self.zero_smoothing_face_fn,
             criterion_invariance_fn: self.criterion_invariance_fn,
@@ -1121,24 +1093,6 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         let native = self.to_native(rho);
         let eval = self.inner.eval_with_order(&native, order)?;
         Ok(self.eval_to_canonical(eval))
-    }
-
-    fn eval_efs(&mut self, rho: &Array1<f64>) -> Result<EfsEval, EstimationError> {
-        let native = self.to_native(rho);
-        let mut efs = self.inner.eval_efs(&native)?;
-        // `steps` has one entry per θ-coordinate (length = n_rho + n_ext). The
-        // canonical permutation covers only the leading ρ-coordinate block, so
-        // map exactly those native→canonical; any trailing ψ/ext steps keep
-        // their position (the canonicalized path is ρ-only, psi_dim == 0).
-        let m = self.perm.len();
-        if efs.steps.len() >= m {
-            let leading = Array1::from_iter(efs.steps.iter().take(m).copied());
-            let canon_leading = permute_to_canonical(&leading, &self.perm);
-            for (c, v) in canon_leading.iter().enumerate() {
-                efs.steps[c] = *v;
-            }
-        }
-        Ok(efs)
     }
 
     fn rail_face_limit(

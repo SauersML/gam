@@ -77,8 +77,7 @@ impl CoefficientCovariance<'_> {
             Self::Factored(factor) => {
                 let mut rhs = Array2::<f64>::zeros((p_tot, design.nrows()));
                 rhs.slice_mut(s![range, ..]).assign(&design.t());
-                let (solution, _) = factor.solve_matrix(&rhs).map_err(|error| error.to_string())?;
-                Ok(solution)
+                factor.solve_matrix(&rhs).map_err(|error| error.to_string())
             }
         }
     }

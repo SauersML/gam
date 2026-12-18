@@ -67,7 +67,6 @@ fn the_exact_curvature_retry_resumes_the_gradient_only_incumbent_3306() {
         |trace: &mut Trace, rho: &Array1<f64>| Ok(trace.record(rho).cost),
         |trace: &mut Trace, rho: &Array1<f64>| Ok(trace.record(rho)),
         Some(|trace: &mut Trace| trace.attempt += 1),
-        None::<fn(&mut Trace, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     // The run's own result is not what this pins: under a two-iteration budget the
     // retry may still refuse. What it must not do is start over at the seed.
@@ -185,7 +184,6 @@ fn a_walled_incumbent_is_resumed_when_the_derived_start_certifies_nothing_3400()
         |trace: &mut Trace, rho: &Array1<f64>| walled_bowl(trace, rho).map(|eval| eval.cost),
         walled_bowl,
         Some(|trace: &mut Trace| trace.attempt += 1),
-        None::<fn(&mut Trace, &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let outcome = problem.run(&mut obj, "walled incumbent resume #3400");
     let trace = &obj.state;

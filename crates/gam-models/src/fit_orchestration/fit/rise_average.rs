@@ -316,7 +316,7 @@ impl RiseAverage {
         let summary =
             run_survival_pirls(&mut held, start, &options, "survival fit with its total rise held")
                 .map_err(|error| refused(error.to_string()))?;
-        if !survival_pirls_status_is_certified(summary.status) {
+        if !summary.status.is_converged() {
             return Err(refused(format!(
                 "status {:?} after {} iterations, gradient norm {:.3e}",
                 summary.status, summary.iterations, summary.lastgradient_norm

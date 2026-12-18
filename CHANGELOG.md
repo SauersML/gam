@@ -36,9 +36,9 @@
   types are independent given the smoothing, so each now has its own run of the same sampler, and
   `method` is `"hmc"`. A fit whose events are separated by a covariate keeps the approximation. An event
   code the model was not fitted to is refused.
-- **`sample()` draws from the exact posterior of a model with a `noise_formula`.**
-  These models drew from a normal approximation, cut at the constraints of a link wiggle. They now draw
-  from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
+- **`sample()` draws from the exact posterior of a model with a `noise_formula` and of a location-scale
+  survival model.** These models drew from a normal approximation, cut at their constraints. They now
+  draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
 - **`sample()` draws from the exact posterior of a GLM with constraints or a learned link.** A model with
@@ -52,6 +52,11 @@
   residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
   bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
   bounds leave free, as in all other fits.
+- **A smooth with more functions than `x` has values is no longer refused by chance.** What rounding
+  leaves of a bend that no row sees was read as data, about 1e-17 of it, and the smoothing was then also
+  tried at a strength of 1e-50. `s(x, bs="ps", k=5)` on two values of `x` could end in "positive-definite
+  Hessian required" or in a variance of -7e52. A search that also chooses a length scale, and that of the
+  survival marginal-slope model, now reads penalties on the same columns together, as all others do.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two

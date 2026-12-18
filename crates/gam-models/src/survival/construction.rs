@@ -1045,7 +1045,7 @@ where
 {
     use crate::fit_orchestration::{FitFailure, WorkflowError};
     use crate::model_types::EstimationError;
-    use gam_problem::{EfsEval, OuterEval};
+    use gam_problem::OuterEval;
     use std::cell::RefCell;
     // The initial config and its search domain are configuration; what the search itself reaches is
     // a fit's failure (#2937).
@@ -1099,7 +1099,6 @@ where
         |_: &mut (), theta: &Array1<f64>| evaluate(theta).map(|eval| eval.cost),
         |_: &mut (), theta: &Array1<f64>| evaluate(theta),
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
     let result = problem
         .run(&mut outer, context)

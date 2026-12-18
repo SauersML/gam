@@ -854,9 +854,7 @@ fn slope_design_psi_on_a_follow_up_margin_matches_finite_difference_2767() {
 // A learned Gaussian-shift frailty scale is an outer coordinate `log σ`. Its ψ
 // terms are the family's own objective, score and joint Hessian differentiated in
 // `log σ` at fixed β, and in the follow-up frame the scale moves all three slope
-// channels (gam#2767). The time-constant frame runs the compiled lowering and the
-// follow-up frame the parameter-jet one; the gates difference both against the
-// family's own hooks.
+// channels (gam#2767). The gates difference the family's own hooks in every frame.
 
 /// The drift fixture carrying a Gaussian-shift frailty scale `σ = exp(log_sigma)`.
 fn frailty_family_at(
@@ -984,6 +982,33 @@ fn log_sigma_psi_second_order_terms_match_finite_difference_2767() {
                     .expect("log-sigma ψ terms")
             },
         );
+    }
+}
+
+/// `∂_{log σ}` of the joint Hessian along a coefficient direction, differenced from the first-order
+/// terms, in every slope frame.
+#[test]
+fn log_sigma_hessian_drift_matches_finite_difference() {
+    let direction = ndarray::array![0.23, 0.17, 0.41, -0.27, 0.33, 0.19];
+    for frame in [SlopeFrame::Static, SlopeFrame::FollowUpVarying, SlopeFrame::Anchored] {
+        let (family, beta) = frailty_family_at(frame, 0.6_f64.ln());
+        let drift = family
+            .sigma_joint_hessian_drift(&states_at_beta(&family, &beta), &direction)
+            .expect("log-sigma Hessian drift");
+        let hessian = |t: f64| {
+            family
+                .sigma_joint_terms(&states_at_beta(&family, &(&beta + &(&direction * t))), false)
+                .expect("log-sigma ψ terms")
+                .2
+        };
+        let h = 1e-3;
+        let coarse = (hessian(h) - hessian(-h)) / (2.0 * h);
+        let fine = (hessian(0.5 * h) - hessian(-0.5 * h)) / h;
+        let scale = max_abs(drift.iter());
+        for (index, &analytic) in drift.indexed_iter() {
+            let label = format!("{} log-sigma drift{index:?}", frame.label());
+            assert_matches(&label, analytic, &ridders(coarse[index], fine[index]), scale);
+        }
     }
 }
 

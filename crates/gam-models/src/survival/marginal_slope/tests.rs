@@ -2404,9 +2404,9 @@ fn timewiggle_penalties_are_seeded_against_the_warp_jacobian_3061() {
     // The ρ domain is read against the same design, and the placeholder's all-zero
     // Gram carried no resolvability information for it.
     let (lo, hi) =
-        crate::fit_orchestration::drivers::penalized_block_rho_domain(&acting, penalties.iter());
+        crate::fit_orchestration::drivers::penalized_block_rho_domain(&acting, &penalties);
     let (placeholder_lo, placeholder_hi) =
-        crate::fit_orchestration::drivers::penalized_block_rho_domain(&placeholder, penalties.iter());
+        crate::fit_orchestration::drivers::penalized_block_rho_domain(&placeholder, &penalties);
     assert!(lo[0].is_finite() && hi[0].is_finite() && lo[0] < hi[0], "[{}, {}]", lo[0], hi[0]);
     assert_ne!(
         (lo[0], hi[0]),

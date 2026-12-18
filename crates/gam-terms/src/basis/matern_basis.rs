@@ -208,247 +208,6 @@ pub(crate) fn build_matern_basis_seeded(
     })
 }
 
-#[inline(always)]
-pub(crate) fn eval_polywith_derivatives(coeffs: &[f64], a: f64) -> (f64, f64, f64) {
-    let mut p = 0.0;
-    let mut p1 = 0.0;
-    let mut p2 = 0.0;
-    for (i, &c) in coeffs.iter().enumerate() {
-        p += c * a.powi(i as i32);
-        if i >= 1 {
-            p1 += (i as f64) * c * a.powi((i - 1) as i32);
-        }
-        if i >= 2 {
-            p2 += (i as f64) * ((i - 1) as f64) * c * a.powi((i - 2) as i32);
-        }
-    }
-    (p, p1, p2)
-}
-
-#[inline(always)]
-pub(crate) fn maternvalue_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-) -> Result<(f64, f64, f64), BasisError> {
-    // `φ(r) = P(a)·e^{−a}` with `a = s·r` and `s = √(2ν)·κ`, differentiated in `ψ = ln κ`.
-    validate_matern_inputs(r, length_scale)?;
-
-    let kappa = 1.0 / length_scale;
-    let (s, p): (f64, &[f64]) = match nu {
-        MaternNu::Half => (kappa, &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0, 1.0]),
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0, 1.0, 1.0 / 3.0]),
-        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0, 1.0, 2.0 / 5.0, 1.0 / 15.0]),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0, 1.0, 3.0 / 7.0, 2.0 / 21.0, 1.0 / 105.0],
-        ),
-    };
-    let a = s * r;
-    Ok(exp_poly_scaled_power_psi_triplet(s, a, p, 1.0, 0, 0.0))
-}
-
-/// `y(ψ) = scalar·s(ψ)^m·e^{−a}·P(a)` with its first two derivatives in `ψ = ln κ`. Here
-/// `a = s·r`, so `ds/dψ = s` and `da/dψ = a`:
-///   y'   = scalar·s^m e^{−a}[mP + a(P' − P)],
-///   y''  = scalar·s^m e^{−a}[m²P + (2m+1)a(P' − P) + a²(P'' − 2P' + P)].
-///
-/// Half of the exponential is multiplied before the polynomial and half behind it, so a result
-/// is zero only when it is too small for `f64` itself. A cutoff on `a` would take away the
-/// derivatives of a kernel value that is still there. All three are multiplied by `exp(decay)`,
-/// a constant here ([`nearest_decay`]).
-#[inline(always)]
-pub(crate) fn exp_poly_scaled_power_psi_triplet(
-    s: f64,
-    a: f64,
-    coeffs: &[f64],
-    scalar: f64,
-    power: i32,
-    decay: f64,
-) -> (f64, f64, f64) {
-    let half = (0.5 * (decay - a)).exp();
-    if half == 0.0 {
-        // The polynomial can be infinite here.
-        return (0.0, 0.0, 0.0);
-    }
-    let (p0, p1, p2) = eval_polywith_derivatives(coeffs, a);
-    let d = p1 - p0;
-    let m = f64::from(power);
-    let scale = scalar * s.powi(power) * half;
-    (
-        scale * p0 * half,
-        scale * (m * p0 + a * d) * half,
-        scale * (m * m * p0 + (2.0 * m + 1.0) * a * d + a * a * (p2 - 2.0 * p1 + p0)) * half,
-    )
-}
-
-/// Third-order radial scalars of a Matérn kernel that admits the third-order
-/// operator, with their ψ-derivatives at fixed `r` (ψ = log κ):
-///   t(r)  = (φ''(r) − φ'(r)/r)/r² = s⁴e^{−a}T(a),
-///   t'(r) = s⁵e^{−a}(T' − T)(a),
-/// returned as `((t, t_ψ, t_ψψ), (t', t'_ψ, t'_ψψ))`, each times `exp(decay)`, or `None` for a
-/// kernel without the operator.
-pub(crate) fn matern_third_order_psi_scalars(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-    decay: f64,
-) -> Option<((f64, f64, f64), (f64, f64, f64))> {
-    let kappa = 1.0 / length_scale;
-    let (s, t_poly, t_r_poly): (f64, &[f64], &[f64]) = match nu {
-        MaternNu::Half | MaternNu::ThreeHalves => return None,
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0 / 3.0], &[-1.0 / 3.0]),
-        MaternNu::SevenHalves => (
-            7.0_f64.sqrt() * kappa,
-            &[1.0 / 15.0, 1.0 / 15.0],
-            &[0.0, -1.0 / 15.0],
-        ),
-        MaternNu::NineHalves => (
-            3.0 * kappa,
-            &[1.0 / 35.0, 1.0 / 35.0, 1.0 / 105.0],
-            &[0.0, -1.0 / 105.0, -1.0 / 105.0],
-        ),
-    };
-    let a = s * r;
-    Some((
-        exp_poly_scaled_power_psi_triplet(s, a, t_poly, 1.0, 4, decay),
-        exp_poly_scaled_power_psi_triplet(s, a, t_r_poly, 1.0, 5, decay),
-    ))
-}
-
-/// `s = √(2ν)/ℓ` and the coefficients of `Q` in `φ'(r)/r = −s²·e^{−a}·Q(a)`, `a = s·r`. For
-/// ν = 1/2 it is `φ'(r)/r = −(s/r)·e^{−a}`.
-fn matern_ratio_polynomial(length_scale: f64, nu: MaternNu) -> (f64, &'static [f64]) {
-    let kappa = 1.0 / length_scale;
-    match nu {
-        MaternNu::Half => (kappa, &[1.0]),
-        MaternNu::ThreeHalves => (3.0_f64.sqrt() * kappa, &[1.0]),
-        MaternNu::FiveHalves => (5.0_f64.sqrt() * kappa, &[1.0 / 3.0, 1.0 / 3.0]),
-        MaternNu::SevenHalves => (7.0_f64.sqrt() * kappa, &[1.0 / 5.0, 1.0 / 5.0, 1.0 / 15.0]),
-        MaternNu::NineHalves => (
-            9.0_f64.sqrt() * kappa,
-            &[1.0 / 7.0, 1.0 / 7.0, 2.0 / 35.0, 1.0 / 105.0],
-        ),
-    }
-}
-
-/// `φ'(r)/r` and its first two derivatives in `ψ = ln κ` at a fixed `r`, each times `exp(decay)`.
-/// For ν = 1/2 or a `decay` other than zero, `r` must be positive.
-fn matern_ratio_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-    decay: f64,
-) -> (f64, f64, f64) {
-    let (s, q) = matern_ratio_polynomial(length_scale, nu);
-    let (scalar, power) = if matches!(nu, MaternNu::Half) { (-1.0 / r, 1) } else { (-1.0, 2) };
-    exp_poly_scaled_power_psi_triplet(s, s * r, q, scalar, power, decay)
-}
-
-#[inline(always)]
-pub(crate) fn matern_operator_psi_triplet(
-    r: f64,
-    length_scale: f64,
-    nu: MaternNu,
-    dimension: usize,
-) -> Result<
-    (
-        f64, // phi
-        f64, // phi_psi
-        f64, // phi_psi_psi
-        f64, // phi_r_over_r
-        f64, // derivative of phi_r_over_r with respect to psi
-        f64, // second derivative of phi_r_over_r with respect to psi
-        f64, // lap
-        f64, // lap_psi
-        f64, // lap_psi_psi
-    ),
-    BasisError,
-> {
-    // Operator-level analytic identities used by Thread-1 penalties:
-    //   D0 uses phi,
-    //   D1 uses phi'(r)/r,
-    //   D2 uses full Hessian rows:
-    //       ∂²φ/∂x_b∂x_c = δ_bc w_b q + (w_b h_b)(w_c h_c)t.
-    //
-    // For each half-integer nu, we use closed forms:
-    //   phi''(r)      = s^2 * e^{-a} * R_nu(a),
-    //   phi'(r)/r     = -s^2 * e^{-a} * Q_nu(a),  (nu>=3/2),
-    // where Q_nu, R_nu are low-degree polynomials.
-    // `matern_ratio_polynomial` and the `rr` arrays below are the literal
-    // coefficients of Q_nu(a) and R_nu(a), including the normalization factors
-    // such as 1/3, 1/15, and 1/105.
-    //
-    // Then psi-derivatives are obtained exactly through
-    // exp_poly_scaled_power_psi_triplet.
-    let (phi, phi_psi, phi_psi_psi) = maternvalue_psi_triplet(r, length_scale, nu)?;
-    let d = dimension as f64;
-    let (s, _) = matern_ratio_polynomial(length_scale, nu);
-    let rr: &[f64] = match nu {
-        MaternNu::Half => &[1.0],
-        MaternNu::ThreeHalves => &[-1.0, 1.0],
-        MaternNu::FiveHalves => &[-1.0 / 3.0, -1.0 / 3.0, 1.0 / 3.0],
-        MaternNu::SevenHalves => &[-1.0 / 5.0, -1.0 / 5.0, 0.0, 1.0 / 15.0],
-        MaternNu::NineHalves => &[
-            -1.0 / 7.0,
-            -1.0 / 7.0,
-            -1.0 / 35.0,
-            2.0 / 105.0,
-            1.0 / 105.0,
-        ],
-    };
-    let a = s * r;
-    let (phi_rr, phi_rr_psi, phi_rr_psi_psi) =
-        exp_poly_scaled_power_psi_triplet(s, a, rr, 1.0, 2, 0.0);
-
-    // nu=1/2: phi'(r)/r = -(s/r)·e^{-a} diverges at a center collision. The
-    // value path (`build_matern_collocation_operator_matrices`) defines it
-    // there by the exact 1-D convention phi'/r = 0 (the 1-D Laplacian is
-    // phi'' alone) and refuses d > 1, so the ψ-derivatives follow that same
-    // convention instead of evaluating the divergent ratio at a floored r.
-    let (ratio, ratio_psi, ratio_psi_psi) = if matches!(nu, MaternNu::Half) && r == 0.0 {
-        if dimension > 1 {
-            crate::bail_invalid_basis!(
-                "Matérn nu=1/2 has singular Laplacian at center collisions for d>1; choose nu>=3/2 or avoid collocation at centers"
-            );
-        }
-        (0.0, 0.0, 0.0)
-    } else {
-        matern_ratio_psi_triplet(r, length_scale, nu, 0.0)
-    };
-
-    let lap = phi_rr + (d - 1.0) * ratio;
-    let lap_psi = phi_rr_psi + (d - 1.0) * ratio_psi;
-    let lap_psi_psi = phi_rr_psi_psi + (d - 1.0) * ratio_psi_psi;
-
-    if !phi.is_finite()
-        || !phi_psi.is_finite()
-        || !phi_psi_psi.is_finite()
-        || !ratio.is_finite()
-        || !ratio_psi.is_finite()
-        || !ratio_psi_psi.is_finite()
-        || !lap.is_finite()
-        || !lap_psi.is_finite()
-        || !lap_psi_psi.is_finite()
-    {
-        crate::bail_invalid_basis!(
-            "non-finite Matérn psi-derivative operator values at r={r}, length_scale={length_scale}, nu={nu:?}"
-        );
-    }
-    Ok((
-        phi,
-        phi_psi,
-        phi_psi_psi,
-        ratio,
-        ratio_psi,
-        ratio_psi_psi,
-        lap,
-        lap_psi,
-        lap_psi_psi,
-    ))
-}
-
 pub(crate) fn gram_and_psi_derivatives_from_operator(
     d: &Array2<f64>,
     d_psi: &Array2<f64>,
@@ -506,141 +265,6 @@ pub(crate) fn normalize_penaltywith_psi_derivatives(
     (u, first, second, c)
 }
 
-pub fn build_matern_operator_penalty_psi_derivatives(
-    centers: ArrayView2<'_, f64>,
-    length_scale: f64,
-    nu: MaternNu,
-    include_intercept: bool,
-    z_opt: Option<&Array2<f64>>,
-    aniso_log_scales: Option<&[f64]>,
-) -> Result<(Vec<PenaltyPsiDerivative>, Vec<PenaltyPsiDerivative>), BasisError> {
-    let (p, d) = centers.dim();
-    if d == 0 {
-        crate::bail_invalid_basis!("a Matérn smooth needs at least one covariate");
-    }
-    let metric_weights = aniso_log_scales
-        .map(centered_aniso_metric_weights)
-        .unwrap_or_else(|| vec![1.0; d]);
-    let decay = nearest_decay(centers, aniso_log_scales, length_scale, nu);
-
-    // The operators of order 0, 1 and 2 have 1, `d` and `d²` rows a center. Each row holds the
-    // operator and its first and second ψ-derivative side by side.
-    let [mut mass, mut tension, mut stiffness] =
-        [1, d, d * d].map(|rows| Array2::<f64>::zeros((p * rows, 3 * p)));
-    mass.axis_chunks_iter_mut(Axis(0), 1)
-        .into_par_iter()
-        .zip(tension.axis_chunks_iter_mut(Axis(0), d))
-        .zip(stiffness.axis_chunks_iter_mut(Axis(0), d * d))
-        .enumerate()
-        .try_for_each(|(k, ((mut mass, mut tension), mut stiffness))| -> Result<(), BasisError> {
-            for j in 0..p {
-                let r = center_distance(centers, k, j, aniso_log_scales);
-                let (phi, phi_psi, phi_psi_psi, q, q_psi, q_psi_psi, _, lap_psi, lap_psi_psi) =
-                    matern_operator_psi_triplet(r, length_scale, nu, d)?;
-                let (_, _, t, _, _) =
-                    matern_aniso_extended_radial_scalars(r, length_scale, nu, 0.0)?;
-                // `t = (Δφ − d·q)/r²`, and `r` stays where it is as ψ moves. At a coincidence the
-                // displacements that `t` is multiplied with are zero.
-                let mixed = |lap: f64, q: f64| if r == 0.0 { 0.0 } else { (lap - d as f64 * q) / (r * r) };
-                // Zero at a coincidence, and without the decay that all other entries share.
-                let slope = if r > 0.0 {
-                    matern_ratio_psi_triplet(r, length_scale, nu, decay)
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-                let sides = [
-                    (phi, slope.0, q, t),
-                    (phi_psi, slope.1, q_psi, mixed(lap_psi, q_psi)),
-                    (phi_psi_psi, slope.2, q_psi_psi, mixed(lap_psi_psi, q_psi_psi)),
-                ];
-                for (side, (value, slope, q, t)) in sides.into_iter().enumerate() {
-                    let column = side * p + j;
-                    mass[[0, column]] = value;
-                    for b in 0..d {
-                        let h_b = centers[[k, b]] - centers[[j, b]];
-                        let w_b = metric_weights[b];
-                        tension[[b, column]] = slope * w_b * h_b;
-                        for c in 0..d {
-                            let h_c = centers[[k, c]] - centers[[j, c]];
-                            let w_c = metric_weights[c];
-                            stiffness[[b * d + c, column]] =
-                                hessian_operator_entry(q, t, h_b, h_c, w_b, w_c, b, c);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
-
-    // `Zᵀ(DᵀD)Z = (DZ)ᵀ(DZ)`, and `Z` does not move with ψ.
-    let coefficient_gauge = z_opt.map(|z| gam_problem::Gauge::from_block_transforms(&[z.clone()]));
-    let kernel_cols = z_opt.map_or(p, |z| z.ncols());
-    let in_chart = |rows: &Array2<f64>, side: usize, intercept: f64| -> Array2<f64> {
-        let raw = rows.slice(s![.., side * p..(side + 1) * p]);
-        let kernel = match &coefficient_gauge {
-            Some(gauge) => gauge.restrict_design(&raw),
-            None => raw.to_owned(),
-        };
-        if !include_intercept {
-            return kernel;
-        }
-        let mut padded = Array2::<f64>::from_elem((kernel.nrows(), kernel_cols + 1), intercept);
-        padded.slice_mut(s![.., ..kernel_cols]).assign(&kernel);
-        padded
-    };
-
-    // The operators of the forward builder, in its order (`build_matern_operator_penalty_candidates`).
-    let gate = DuchonOperatorPenaltySpec::matern_for_smoothness(nu, d);
-    let mut operators = Vec::with_capacity(4);
-    for (dial, rows, intercept) in
-        [(gate.mass, mass, 1.0), (gate.tension, tension, 0.0), (gate.stiffness, stiffness, 0.0)]
-    {
-        if matches!(dial, OperatorPenaltySpec::Active { .. }) {
-            operators.push([(0, intercept), (1, 0.0), (2, 0.0)].map(|(side, end)| in_chart(&rows, side, end)));
-        }
-    }
-    if nu.admits_third_order_operator() {
-        let radial = |_: usize, r: f64| -> Result<[(f64, f64); 3], BasisError> {
-            let ((t, t_psi, t_psi_psi), (t_r, t_r_psi, t_r_psi_psi)) =
-                matern_third_order_psi_scalars(r, length_scale, nu, decay).ok_or_else(|| {
-                    BasisError::InvalidInput(format!(
-                        "Matérn nu={nu:?} admits no third-order operator"
-                    ))
-                })?;
-            Ok([(t, t_r), (t_psi, t_r_psi), (t_psi_psi, t_r_psi_psi)])
-        };
-        let columns = kernel_cols + usize::from(include_intercept);
-        let mut rows = Array2::<f64>::zeros((0, 3 * columns));
-        third_order_operator_blocks(centers, aniso_log_scales, radial, |block| {
-            let kept = rows.nrows();
-            let mut stacked = Array2::<f64>::zeros((kept + block.nrows(), 3 * columns));
-            stacked.slice_mut(s![..kept, ..]).assign(&rows);
-            for side in 0..3 {
-                stacked
-                    .slice_mut(s![kept.., side * columns..(side + 1) * columns])
-                    .assign(&in_chart(&block, side, 0.0));
-            }
-            // The operator has `C(d+2, 3)` rows a center. The triangle of its QR factorization
-            // stands for all rows it has had so far: every product of two sides is the same.
-            rows = if stacked.nrows() > 12 * columns { householder_r(stacked) } else { stacked };
-        })?;
-        operators.push([0, 1, 2].map(|side| {
-            rows.slice(s![.., side * columns..(side + 1) * columns]).to_owned()
-        }));
-    }
-
-    let mut first = Vec::with_capacity(operators.len());
-    let mut second = Vec::with_capacity(operators.len());
-    for [operator, slope, bend] in operators {
-        // An operator that is zero throughout makes no penalty (`filter_penalty_candidates`).
-        let Some(operator) = NormalizedOperator::new(&operator) else { continue };
-        let slope = operator.slope(slope);
-        second.push(operator.second(&slope, &slope, bend));
-        first.push(operator.derivative(&slope));
-    }
-    Ok((first, second))
-}
-
 pub(crate) fn build_matern_design_psi_derivatives(
     data: ArrayView2<'_, f64>,
     centers: ArrayView2<'_, f64>,
@@ -685,14 +309,15 @@ pub fn build_matern_basis_log_kappa_derivatives(
         aniso,
     )?;
     let (penalties_derivative, penaltiessecond_derivative) =
-        build_matern_operator_penalty_psi_derivatives(
+        MaternOperators::new(
             centers.view(),
             length_scale,
             spec.nu,
             spec.include_intercept,
             z_opt.as_ref(),
             aniso,
-        )?;
+        )?
+        .scale_derivatives()?;
 
     Ok(BasisPsiDerivativeBundle::operator_backed(
         design_operator,
@@ -772,14 +397,15 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
         z_opt.as_ref(),
     )?;
 
-    let (per_axis, cross_pairs, cross_provider) = build_matern_operator_penalty_aniso_derivatives(
+    let (per_axis, cross_pairs, cross_provider) = MaternOperators::new(
         centers.view(),
         length_scale,
         spec.nu,
         spec.include_intercept,
         z_opt.as_ref(),
-        eta,
-    )?;
+        Some(eta),
+    )?
+    .axis_derivatives()?;
     (result.penalties_first, result.penalties_second_diag) = per_axis.into_iter().unzip();
     result.penalties_cross_pairs = cross_pairs;
     result.penalties_cross_provider = Some(cross_provider);
@@ -944,18 +570,6 @@ mod matern_rough_kernel_log_kappa_alignment_tests {
             }
         }
     }
-
-    /// At a center collision the ν = 1/2 ratio φ'/r takes the value path's exact
-    /// 1-D convention (0, constant in ψ), and d > 1 is refused as the forward
-    /// collocation builder refuses it — no finite r-floor stands in for either.
-    #[test]
-    fn rough_matern_collision_ratio_follows_the_value_path_convention() {
-        let (_, _, _, ratio, ratio_psi, ratio_psi_psi, _, _, _) =
-            matern_operator_psi_triplet(0.0, 0.7, MaternNu::Half, 1)
-                .expect("1-D ν = 1/2 collision is defined");
-        assert_eq!((ratio, ratio_psi, ratio_psi_psi), (0.0, 0.0, 0.0));
-        assert!(matern_operator_psi_triplet(0.0, 0.7, MaternNu::Half, 2).is_err());
-    }
 }
 
 #[cfg(test)]
@@ -991,42 +605,5 @@ mod penalty_normalization_tests {
         let zero = Array2::<f64>::zeros((3, 3));
         let (_, first, second, scale) = normalize_penaltywith_psi_derivatives(&zero, &s_a, &s_ab);
         assert_eq!((first, second, scale), (zero.clone(), zero, 1.0));
-    }
-
-    /// At a kernel range far below the centre spacing the tension Gram is tiny, and its
-    /// normalized form still moves with the range.
-    #[test]
-    fn short_range_matern_penalty_derivatives_match_central_differences() {
-        let centers = array![[0.0], [0.15], [0.4], [0.5505], [0.8], [1.0]];
-        let blocks = |psi: f64| {
-            build_matern_operator_penalty_psi_derivatives(
-                centers.view(),
-                (-psi).exp(),
-                MaternNu::FiveHalves,
-                false,
-                None,
-                None,
-            )
-            .expect("Matérn operator penalty derivatives")
-        };
-        let h = 1e-5;
-        for scaled_spacing in [20.0, 120.0, 180.0, 300.0, 730.0] {
-            let psi = (scaled_spacing / (5.0_f64.sqrt() * 0.15)).ln();
-            let (_, second) = blocks(psi);
-            let (plus, _) = blocks(psi + h);
-            let (minus, _) = blocks(psi - h);
-            assert_eq!(second.len(), 4, "all four penalties are active");
-            for (block, second) in second.iter().enumerate() {
-                let difference = (&plus[block].matrix - &minus[block].matrix) / (2.0 * h);
-                // The difference itself is good to about 1e-8 here.
-                let scale = difference.iter().fold(1e-3_f64, |m, v| m.max(v.abs()));
-                for (got, want) in second.matrix.iter().zip(&difference) {
-                    assert!(
-                        (got - want).abs() <= 1e-4 * scale,
-                        "κr = {scaled_spacing}, block {block}: {got:e} against {want:e}"
-                    );
-                }
-            }
-        }
     }
 }

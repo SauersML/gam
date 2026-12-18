@@ -64,11 +64,11 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"hmc"` | Every GLM that is not Gaussian, also with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; models with a `noise_formula`; the default and the Weibull survival models, also with several event types | the exact posterior |
+| `"hmc"` | Every GLM that is not Gaussian, also with a shape constraint, a slope kept in a range by `min=` or `max=`, or a `flexible(...)` link; models with a `noise_formula`; the default, the Weibull and the location-scale survival models, the first two also with several event types | the exact posterior |
 | `"laplace"` | Gaussian models | the exact posterior, which is normal |
-| `"laplace"` | Location-scale and latent survival models; marginal-slope models; a joint fit of several expectiles; models with a `bounded(...)` term | a normal approximation |
+| `"laplace"` | Latent survival models; marginal-slope models; a joint fit of several expectiles; models with a `bounded(...)` term | a normal approximation |
 | `"truncated-laplace"` | Gaussian models with such a constraint | the exact posterior |
-| `"truncated-laplace"` | Survival models with one or with a `flexible(...)` link; transformation-normal models | a normal distribution, cut to the constraint |
+| `"truncated-laplace"` | Marginal-slope and latent survival models with one or with a `flexible(...)` link; transformation-normal models | a normal distribution, cut to the constraint |
 
 The default survival model stays with `"hmc"` though its time coefficients are
 constrained: every draw has an increasing cumulative hazard.

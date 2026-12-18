@@ -76,7 +76,6 @@ fn an_uncertified_trial_retreats_and_the_search_certifies_elsewhere_2943() {
             }
         },
         None::<fn(&mut ())>,
-        None::<fn(&mut (), &Array1<f64>) -> Result<EfsEval, EstimationError>>,
     );
 
     let result = problem

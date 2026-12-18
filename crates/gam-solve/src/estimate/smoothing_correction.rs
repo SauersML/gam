@@ -400,6 +400,41 @@ pub(crate) fn first_order_correction(
     })
 }
 
+/// `XᵀWX` at a fit, in the basis of its `hessian` `H`.
+///
+/// It is assembled and not read off as `H − S`: a penalty at its limit is larger than the data by more
+/// than the digits of the difference. What is left there is rounding of either sign, and along columns
+/// that repeat each other nothing else is left at all.
+pub(crate) fn data_curvature(
+    reml_state: &RemlState<'_>,
+    fit: &pirls::PirlsResult,
+    strengths: &Array1<f64>,
+    hessian: &Array2<f64>,
+) -> Result<Array2<f64>, EstimationError> {
+    if let Some(data) = reml_state.gaussian_fixed_cache_if_eligible() {
+        return Ok(data.xtwx_orig.clone());
+    }
+    if matches!(fit.firth, pirls::FirthDiagnostics::Inactive) {
+        return gam_linalg::matrix::FiniteSignedWeightsView::try_new(fit.finalweights.view())
+            .and_then(|weights| {
+                gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(reml_state.x(), weights)
+            })
+            .map_err(EstimationError::InvalidInput);
+    }
+    // The curvature of the Firth term is not in the row weights, so the difference stays, and with it
+    // the digits it loses at a limit.
+    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
+        &fit.reparam_result,
+        &reml_state.canonical_penalties,
+    )?;
+    let mut gram = hessian.clone();
+    for (penalty, &strength) in penalties.iter().zip(strengths) {
+        let columns = penalty.col_range.clone();
+        gram.slice_mut(s![columns.clone(), columns]).scaled_add(-strength, &penalty.local);
+    }
+    Ok(gram)
+}
+
 /// What `average` makes of a fit whose likelihood is replaced by its parabola at the mode
 /// ([`crate::strength_average`]). `scale` is the coefficients' covariance scale, and `step` is `H⁻¹`
 /// times the penalized gradient: the parabola has its minimum at the mode less it.
@@ -426,31 +461,13 @@ pub(crate) fn with_parabola<T>(
     let qs = &fit.reparam_result.qs;
     let beta = qs.dot(fit.beta_transformed.as_ref());
     let gradient = qs.dot(&fit.penalized_gradient_transformed);
-    // The data's part is assembled and not read off as `H − S`: a penalty at its limit is larger
-    // than the data by more than the digits of the difference.
-    let (gram, response) = match (reml_state.gaussian_fixed_cache_if_eligible(), &fit.firth) {
-        (Some(data), _) => (data.xtwx_orig.clone(), data.xtwy_orig.clone()),
+    let gram = data_curvature(reml_state, fit, strengths, hessian)?;
+    let response = match (reml_state.gaussian_fixed_cache_if_eligible(), &fit.firth) {
+        (Some(data), _) => data.xtwy_orig.clone(),
         (None, pirls::FirthDiagnostics::Inactive) => {
-            let design = reml_state.x();
-            let weights =
-                gam_linalg::matrix::FiniteSignedWeightsView::try_new(fit.finalweights.view())
-                    .map_err(failed)?;
-            let gram = gam_linalg::matrix::LinearOperator::xt_diag_x_signed_op(design, weights)
-                .map_err(failed)?;
-            let response =
-                gram.dot(&beta) + design.transpose_vector_multiply(&fit.likelihood_score());
-            (gram, response)
+            gram.dot(&beta) + reml_state.x().transpose_vector_multiply(&fit.likelihood_score())
         }
-        // The curvature of the Firth term is not in the row weights, so the difference stays, and
-        // with it the digits it loses at a limit.
-        (None, pirls::FirthDiagnostics::Active { .. }) => {
-            let mut gram = hessian.clone();
-            for (penalty, &strength) in penalties.iter().zip(strengths) {
-                let columns = penalty.col_range.clone();
-                gram.slice_mut(s![columns.clone(), columns]).scaled_add(-strength, &penalty.local);
-            }
-            (gram, hessian.dot(&beta) - &gradient)
-        }
+        (None, pirls::FirthDiagnostics::Active { .. }) => hessian.dot(&beta) - &gradient,
     };
     let noise = if matches!(fit.likelihood.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
         let nullity = fit.seen_dim().saturating_sub(fit.reparam_result.e_transformed.nrows());
