@@ -2206,7 +2206,6 @@ mod tests_row_program_932;
 mod tests {
     use super::*;
     use crate::gamlss::test_support::dispersion_row_observed_hessian_weights;
-    use gam_math::nested_dual::JetField;
 
     #[test]
     fn saved_alo_gamma_row_geometry_matches_closed_form_and_keeps_meat_distinct() {
