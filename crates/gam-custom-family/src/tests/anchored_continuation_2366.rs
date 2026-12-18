@@ -263,16 +263,12 @@ impl Setting {
             .iter()
             .map(|start| start.map(|beta| CustomFamilyWarmStart { inner: start_at(beta) }))
             .collect();
-        let selection = evaluate_custom_family_joint_hyper_best_mode_shared(
-            &self.family,
-            &self.specs,
-            &self.options,
-            &array![rho],
-            Arc::new(test_design_hyper_layout(vec![Vec::new()])),
-            &starts,
-            EvalMode::ValueOnly,
-        )
-        .expect("a mode");
+        let layout = Arc::new(test_design_hyper_layout(vec![Vec::new()]));
+        let rho = array![rho];
+        let selection =
+            JointPoint::new(&self.family, &self.specs, &self.options, &rho, layout)
+                .and_then(|point| point.lowest_mode(&starts, EvalMode::ValueOnly))
+                .expect("a mode");
         let warm_start = &selection.result.warm_start;
         JointEvaluation {
             solves: selection.rejected_candidates.len(),
