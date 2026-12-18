@@ -86,14 +86,6 @@ impl<'a> RemlState<'a> {
         p: &Array1<f64>,
         synthetic_ext_count: usize,
     ) -> Result<f64, EstimationError> {
-        self.compute_cost_charging(p, synthetic_ext_count)
-    }
-
-    fn compute_cost_charging(
-        &self,
-        p: &Array1<f64>,
-        synthetic_ext_count: usize,
-    ) -> Result<f64, EstimationError> {
         let cost_call_idx = {
             let mut calls = self
                 .arena
