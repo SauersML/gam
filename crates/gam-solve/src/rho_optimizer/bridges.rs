@@ -5,9 +5,9 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     pub(crate) layout: OuterThetaLayout,
     /// Inner-PIRLS progress channel (see `InnerProgressFeedback`). The bridge
     /// reads the last inner solve's convergence report for the stationarity
-    /// certificate and raises the STUCK-stall cold re-evaluation pulse; it
-    /// never truncates the inner solve (#3536), so the line-search cost and
-    /// the gradient are evaluated at the same converged-inner objective.
+    /// certificate. It never truncates the inner solve (#3536), so the
+    /// line-search cost and the gradient are evaluated at the same
+    /// converged-inner objective.
     pub(crate) inner_progress: Option<InnerProgressFeedback>,
     /// Counts gradient EVALUATIONS, which is not the same thing as outer
     /// iterations and is why this is no longer called `iter_count` (#2613): the
@@ -1358,16 +1358,11 @@ impl OuterFirstOrderBridge<'_> {
         if self.cost_stall.is_none() || steps.is_empty() {
             return Ok(());
         }
-        let mut stuck = Ok(false);
         for step in &steps {
             match self.resolve_accepted_iterate(step) {
                 Some(sample) => {
                     self.incumbent = Some(OuterIncumbent::at(&sample));
-                    let folded = self.fold_accepted_iterate(&sample, step.predicted_decrease);
-                    stuck = folded.map(|now| now || matches!(stuck, Ok(true)));
-                    if stuck.is_err() {
-                        break;
-                    }
+                    self.fold_accepted_iterate(&sample, step.predicted_decrease)?;
                 }
                 None => log::trace!(
                     "[OUTER] accepted outer step {} (step_norm={:.3e}, actual_decrease={:.3e}) \
@@ -1381,13 +1376,6 @@ impl OuterFirstOrderBridge<'_> {
             }
         }
         self.pending_first_order.clear();
-        // Raise the cold-reeval pulse once no step of the batch stopped the search. It
-        // reaches objectives that subscribe to it (today the custom family, through
-        // `OuterProblem::with_stuck_stall_cold_reeval_signal`) and is inert on every
-        // other route (`InnerProgressFeedback::force_cold`).
-        if stuck? && let Some(feedback) = self.inner_progress.as_ref() {
-            feedback.force_cold.store(true, Ordering::Relaxed);
-        }
         Ok(())
     }
 
@@ -1461,15 +1449,14 @@ impl OuterFirstOrderBridge<'_> {
     /// gradient still exceeds the outer gradient tolerance is a flat-valley
     /// floor (`converged = false`), a stationary one is a real optimum
     /// (`converged = true`). Both share the sentinel; the verdict rides on the
-    /// published `CostStallExit.claim`. `Ok(true)` is a stuck stall the search
-    /// continues from.
+    /// published `CostStallExit.claim`.
     fn fold_accepted_iterate(
         &mut self,
         sample: &PendingOuterEval,
         predicted_decrease: f64,
-    ) -> Result<bool, ObjectiveEvalError> {
+    ) -> Result<(), ObjectiveEvalError> {
         let Some(guard) = self.cost_stall.as_mut() else {
-            return Ok(false);
+            return Ok(());
         };
             match guard.observe(
                 StallSample {
@@ -1491,11 +1478,10 @@ impl OuterFirstOrderBridge<'_> {
                     // above tolerance — a stuck stall from an inconsistent
                     // (non-converged inner solve) objective/gradient, NOT a flat
                     // valley. Do NOT halt: keep descending so the optimizer can
-                    // climb out toward the well-penalized optimum. Every inner
-                    // solve already runs to its residual tolerance (#3536), so
-                    // the remaining inconsistency is warm-start hysteresis on a
-                    // near-flat inner ridge (#2349), and the search goes on with
-                    // cold inner solves.
+                    // climb out toward the well-penalized optimum. The
+                    // criterion stays the one the search has descended: what an
+                    // inner solve leaves over is priced into its value and
+                    // gradient, so another inner start would not change them.
                     log::debug!(
                         "[OUTER] cost-stall STUCK (NOT a flat valley): an accepted outer step \
                          bought no decrease past the resolution {:.3e} and its linear model \
@@ -1521,7 +1507,6 @@ impl OuterFirstOrderBridge<'_> {
                             COST_STALL_CONVERGED_SENTINEL.to_string(),
                         ));
                     }
-                    return Ok(true);
                 }
                 CostStallVerdict::Converged => {
                     // Report the band the claim was judged by, the certificate's
@@ -1555,7 +1540,7 @@ impl OuterFirstOrderBridge<'_> {
                     return Err(ObjectiveEvalError::fatal(COST_STALL_CONVERGED_SENTINEL.to_string()));
                 }
             }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -1802,7 +1787,6 @@ impl OuterSecondOrderBridge<'_> {
         };
         let verdict = guard.observe(sample, predicted_decrease);
         let stalled = !matches!(verdict, CostStallVerdict::Continue);
-        let stuck = matches!(verdict, CostStallVerdict::StuckKeepDescending { .. });
         match verdict {
             CostStallVerdict::Continue => {}
             CostStallVerdict::StuckKeepDescending {
@@ -1899,11 +1883,6 @@ impl OuterSecondOrderBridge<'_> {
             && let Some(stop) = self.unprogressing_stall_exit()
         {
             return Some(stop);
-        }
-        // #2349: a stuck search goes on with cold inner solves, as on the
-        // first-order route.
-        if stuck && let Some(feedback) = self.inner_progress.as_ref() {
-            feedback.force_cold.store(true, Ordering::Relaxed);
         }
         None
     }
@@ -3100,9 +3079,8 @@ impl OuterOperatorBridge<'_> {
     /// predicted `predicted_decrease` (#3018), into the stall guard, and stop
     /// the run when a stall has bought nothing since the previous one (#2817).
     ///
-    /// A stall is handled as the dense route handles a deferred one: a stuck
-    /// stall asks for a cold inner re-evaluation, and continuing needs
-    /// [`opt::StallMonitor::license_continuation`]. This route holds only a
+    /// A stall is handled as the dense route handles a deferred one: continuing
+    /// needs [`opt::StallMonitor::license_continuation`]. This route holds only a
     /// Hessian operator at the bridge, so there is no second-order adjudication
     /// to run first; the terminal certificate judges whatever point this stops
     /// at.
@@ -3129,20 +3107,14 @@ impl OuterOperatorBridge<'_> {
     /// since the previous one (#2817).
     fn act_on_stall(&mut self, verdict: CostStallVerdict) -> Option<ObjectiveEvalError> {
         let guard = self.cost_stall.as_mut()?;
-        let stuck = match verdict {
+        match verdict {
             CostStallVerdict::Continue => return None,
-            CostStallVerdict::StuckKeepDescending { .. } => true,
+            CostStallVerdict::StuckKeepDescending { .. } => {}
             CostStallVerdict::Converged | CostStallVerdict::FlatValleyStall { .. } => {
                 guard.defer_finite_second_order_stall();
-                false
             }
-        };
-        let Some(stop) = guard.unprogressing_stop() else {
-            if stuck && let Some(feedback) = self.inner_progress.as_ref() {
-                feedback.force_cold.store(true, Ordering::Relaxed);
-            }
-            return None;
-        };
+        }
+        let stop = guard.unprogressing_stop()?;
         if let Ok(mut slot) = self.unprogressing_stop.lock() {
             *slot = Some(stop);
         }
