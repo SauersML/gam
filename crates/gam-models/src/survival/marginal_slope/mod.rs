@@ -112,7 +112,6 @@ mod block_layout;
 mod calibration;
 mod contraction;
 mod custom_family_impl;
-mod denested_cells;
 mod error;
 mod eval_rigid;
 mod eval_family;
