@@ -18,7 +18,7 @@ use super::inference::{AcceptedFit, CoefficientCovariance};
 use super::inference_factor::InverseHessian;
 use super::jeffreys_average::{JeffreysPrior, PriorLaw};
 use super::*;
-use crate::model_types::{CovarianceRoots, PosteriorCenter};
+use crate::model_types::{NormalLaw, PosteriorCenter};
 use crate::strength_average::{narrowed_root, root_of_the_sum};
 use gam_linalg::faer_ndarray::{FaerEigh, FaerSvd, fast_ab, fast_abt, fast_atb};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, xt_diag_x_signed};
@@ -50,8 +50,8 @@ const WIDE_REACH: f64 = 9.0;
 /// Dense matrices of the coefficients' size that are alive at once in the search for a covariance.
 const NORMAL_WORKSPACES: usize = 9;
 
-/// The normal nearest to the posterior of an unconstrained fit with a curved mean, `covariance` what
-/// the fit formed at the mode.
+/// The normals nearest to the posterior of an unconstrained fit, `covariance` what the fit formed at
+/// the mode. Where the mean is straight, that is the normal at the fitted strengths.
 pub(super) fn posterior_center(
     fit: &AcceptedFit<'_, '_>,
     inverse: InverseHessian<'_>,
@@ -59,15 +59,22 @@ pub(super) fn posterior_center(
     covariance_scale: f64,
 ) -> PosteriorCenter {
     let state = fit.state;
-    let found = row_spreads(fit, inverse, covariance.conditional.as_ref(), covariance_scale)
-        .map_err(|error| error.to_string())
-        .and_then(|spreads| nearest_law(fit, inverse, spreads, covariance_scale))
-        .and_then(|law| {
-            let roots = roots_beside(fit, covariance, &law, covariance_scale)?;
-            Ok((law.shift, roots))
-        });
-    match found {
-        Ok((shift, roots)) => PosteriorCenter::Shifted { shift, roots },
+    let law = if fit.config.likelihood.spec.has_curved_mean() {
+        row_spreads(fit, inverse, covariance.conditional.as_ref(), covariance_scale)
+            .map_err(|error| error.to_string())
+            .and_then(|spreads| nearest_law(fit, inverse, spreads, covariance_scale))
+    } else {
+        Ok(NearestLaw::at_the_mode(fit))
+    };
+    match law.and_then(|law| laws_beside(fit, covariance, &law, covariance_scale)) {
+        Ok((conditional, corrected)) => {
+            let published = NormalLaw::default();
+            if conditional == published && corrected.as_ref().is_none_or(|law| *law == published) {
+                PosteriorCenter::AtCoefficients
+            } else {
+                PosteriorCenter::Beside { conditional, corrected }
+            }
+        }
         Err(reason) => PosteriorCenter::NotFound(format!(
             "no posterior mean can be computed from {}: {reason}",
             evidence(&fit.pirls.likelihood.spec.response, state.y, state.weights)
@@ -75,34 +82,33 @@ pub(super) fn posterior_center(
     }
 }
 
-/// Roots of the covariances of `law` and of its average over the strengths, `None` where those at the
-/// mode are near enough.
-fn roots_beside(
+/// `law`, and what averaging over the strengths makes of it.
+fn laws_beside(
     fit: &AcceptedFit<'_, '_>,
     published: &CoefficientCovariance,
     law: &NearestLaw<'_>,
     covariance_scale: f64,
-) -> Result<Option<CovarianceRoots>, String> {
-    let Some([at_mode, root]) = &law.roots else {
-        return Ok(None);
-    };
-    let root = fast_ab(law.qs, root);
-    let corrected = match (&published.roots.corrected, &published.factorized_correction) {
-        (Some(at_the_mode), _) => Some(match &published.averaged {
-            Some(averaged) => averaged.root_about_the_centre(fit, law, covariance_scale)?,
-            None => law.carry(at_the_mode)?,
-        }),
-        (None, Some(correction)) => {
-            let factors = &correction.factors;
-            let seen = fast_ab(&fast_atb(&factors.narrowing, law.qs), at_mode);
-            let narrowed = narrowed_root(&root, &(seen / covariance_scale.sqrt()));
-            Some(root_of_the_sum(narrowed * factors.noise.sqrt(), &law.carry(&factors.spread)?))
+) -> Result<(NormalLaw, Option<NormalLaw>), String> {
+    let moved = law.shift.iter().any(|&shift| shift != 0.0);
+    let shift = moved.then(|| law.shift.clone());
+    let roots = law.roots.as_ref().map(|[at_mode, here]| (at_mode, fast_ab(law.qs, here)));
+    let factors = published.factorized_correction.as_ref().map(|correction| &correction.factors);
+    let corrected = match (&published.averaged, &roots, &published.roots.corrected, factors) {
+        (Some(averaged), ..) => Some(averaged.nearest(fit, law, covariance_scale)?),
+        (None, None, ..) => Some(NormalLaw { shift: shift.clone(), root: None }),
+        (None, Some(_), Some(at_the_mode), _) => {
+            Some(NormalLaw { shift: shift.clone(), root: Some(law.carry(at_the_mode)?) })
         }
-        // Nothing was smoothed.
-        (None, None) if fit.rho.is_empty() => Some(root.clone()),
-        (None, None) => None,
+        (None, Some((at_mode, root)), None, Some(factors)) => {
+            let seen = fast_ab(&fast_atb(&factors.narrowing, law.qs), at_mode);
+            let narrowed = narrowed_root(root, &(seen / covariance_scale.sqrt()));
+            let root = root_of_the_sum(narrowed * factors.noise.sqrt(), &law.carry(&factors.spread)?);
+            Some(NormalLaw { shift: shift.clone(), root: Some(root) })
+        }
+        (None, Some(_), None, None) => None,
     };
-    Ok(Some(CovarianceRoots { conditional: Some(root), corrected }))
+    let root = roots.map(|(_, root)| root);
+    Ok((NormalLaw { shift, root }, corrected))
 }
 
 /// The normal nearest to a fit's posterior, beside the one at its mode.

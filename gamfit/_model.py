@@ -61,11 +61,13 @@ class AffineDesign:
     the three covariances share. Each of them is optional: an unavailable
     smoothing-corrected covariance is never replaced by a conditional one.
 
-    ``posterior_center`` is the centre of the posterior they are the covariances
-    of. ``coefficients`` are its mode, and under a curved link the two differ:
-    :meth:`Model.predict` averages over the normal nearest to the posterior, whose
-    centre and covariances these are. The centre is ``None`` where the
-    data say too little for one, and ``predict`` refuses there.
+    ``posterior_center`` is the centre of the posterior with the conditional
+    covariance, and ``posterior_center_smoothing_corrected`` that of the one with the
+    smoothing-corrected covariance, which is averaged over the smoothing parameters.
+    ``coefficients`` are the mode at the best smoothing parameters. Under a curved
+    link even the first centre is beside it: :meth:`Model.predict` averages over the
+    normal nearest to the posterior. A centre is ``None`` where the data say too
+    little for one, and ``predict`` refuses there.
 
     ``eta_gradient`` is ``d eta / d coefficients``, which pairs with the
     covariances::
@@ -82,6 +84,7 @@ class AffineDesign:
     coefficients: NDArray[np.float64]
     coefficient_frame: AffineCoefficientFrame
     posterior_center: NDArray[np.float64] | None
+    posterior_center_smoothing_corrected: NDArray[np.float64] | None
     covariance_conditional: NDArray[np.float64] | None
     covariance_smoothing_corrected: NDArray[np.float64] | None
     covariance_frequentist: NDArray[np.float64] | None

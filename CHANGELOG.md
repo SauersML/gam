@@ -3,6 +3,13 @@
 - **A marginal slope that learns its frailty can be saved and predicts.** With `frailty_kind="gaussian-shift"` and
   no `frailty_sd=`, where the data can tell the two apart, the fit found the standard deviation and then ended
   with "requires a fixed GaussianShift sigma". The model now keeps the one that the fit found.
+- **A smooth that the best smoothing parameter flattens keeps the bend that the data still allow.** Predictions and
+  their intervals were centred on the curve at the best smoothing parameter. In weak data that is often a
+  straight line, while most of the parameters that the data allow leave a bend. Predictions under a straight link,
+  the default intervals of every fit without constraints, `sample()`, `partial_effect()` and
+  `difference_smooth()` now have the mean over the smoothing parameters as their centre.
+  `linear_predictor_plugin`, `mean_plugin` and the summary keep the coefficients at the best one.
+  `design_matrix()` gives both centres: `posterior_center_smoothing_corrected` is new.
 - **A weight of 3 gives the same fit as three rows in more models.** With three or more classes the probabilities
   could differ by up to 7.6e-5 on a table with 15 rows, because the search for the smoothing started at another
   place and stopped at a resolution counted in rows. It starts now where a penalty weighs as much as the data, and

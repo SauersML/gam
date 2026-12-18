@@ -426,8 +426,12 @@ fn affine_design_table(
     out.set_item("offset", affine.offset.into_pyarray(py))?;
     out.set_item("coefficients", affine.coefficients.into_pyarray(py))?;
     out.set_item("coefficient_frame", affine.coefficient_frame.name())?;
-    let center = affine.covariances.center.map(|center| center.into_pyarray(py));
-    out.set_item("posterior_center", center)?;
+    for (name, center) in [
+        ("posterior_center", affine.covariances.center),
+        ("posterior_center_smoothing_corrected", affine.covariances.center_smoothing_corrected),
+    ] {
+        out.set_item(name, center.map(|center| center.into_pyarray(py)))?;
+    }
     for (name, covariance) in [
         ("covariance_conditional", affine.covariances.conditional),
         ("covariance_smoothing_corrected", affine.covariances.smoothing_corrected),

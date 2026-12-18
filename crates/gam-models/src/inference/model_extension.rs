@@ -7,7 +7,7 @@ use crate::inference::model::{
 };
 use crate::inference::saved_summary::prediction_model_class_label;
 use gam_solve::estimate::{BlockRole, UnifiedFitResult};
-use gam_solve::model_types::{PosteriorCenter, SmoothingFactors};
+use gam_solve::model_types::SmoothingFactors;
 use ndarray::{Array1, Array2, ArrayView2, s};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -544,12 +544,7 @@ fn insert_coefficient_into_saved_fit(
         grown[[index, root.ncols()]] = variance.sqrt();
         grown
     };
-    if let PosteriorCenter::Shifted { shift, roots } = &mut fit.artifacts.posterior_center {
-        *shift = insert_array1(shift, index, 0.0);
-        if let Some(roots) = roots {
-            roots.carry(grow);
-        }
-    }
+    fit.artifacts.posterior_center.carry(|shift| insert_array1(shift, index, 0.0), grow);
     fit.artifacts.covariance_roots.carry(grow);
     let block_idx = fit
         .blocks

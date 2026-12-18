@@ -95,11 +95,11 @@ fn the_covariance_is_the_inverse_of_its_own_averaged_curvature() {
     let model = fitted("binomial", 300, &[2, 5, 9, 14, 20]).expect("a fit");
     let fit = &model.fit;
     let at_mode = fit.beta_covariance().expect("a covariance");
-    let nearest = fit.nearest_normal().expect("another covariance");
-    let root = nearest.conditional.as_ref().expect("the conditional one");
-    assert!(nearest.corrected.is_some());
+    let root = fit.posterior_root(InferenceCovarianceMode::Conditional).expect("another covariance");
+    assert!(fit.posterior_root(InferenceCovarianceMode::SmoothingCorrected).is_some());
     let covariance = root.dot(&root.t());
-    let shift = fit.posterior_shift().expect("a centre").expect("beside the mode");
+    let shift = fit.posterior_shift(InferenceCovarianceMode::Conditional);
+    let shift = shift.expect("a centre").expect("beside the mode");
     let x = model.design.design.to_dense();
     let spreads = |covariance: &Array2<f64>| (&x.dot(covariance) * &x).sum_axis(Axis(1)).mapv(f64::sqrt);
     let (spread, mode) = (spreads(&covariance), x.dot(&fit.beta));
@@ -211,9 +211,9 @@ fn averaged_by_draws(model: &StandardFitResult, y: &Array1<f64>) -> (Array1<f64>
         let columns = block.col_range.clone();
         penalty.slice_mut(s![columns.clone(), columns]).scaled_add(strength, &block.local);
     }
-    let root = fit.nearest_normal().and_then(|nearest| nearest.conditional.clone());
-    let root = root.expect("another covariance than the mode's");
-    let center = &fit.beta + fit.posterior_shift().expect("a centre").expect("beside the mode");
+    let conditional = InferenceCovarianceMode::Conditional;
+    let root = fit.posterior_root(conditional).expect("another covariance than the mode's");
+    let center = &fit.beta + fit.posterior_shift(conditional).expect("a centre").expect("beside the mode");
     let mut rng = TestRng::new(4656);
     let mut draws = Vec::with_capacity(DRAWS);
     for _ in 0..DRAWS {

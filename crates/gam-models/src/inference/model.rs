@@ -55,7 +55,7 @@ pub const SAVED_MODEL_KIND: &str = "gam";
 /// refitted. Bump it whenever the on-wire shape or the meaning of any saved
 /// field changes, so that a reader never decodes a file it would misread. A file
 /// states each fact once, and an unknown field is refused.
-pub const MODEL_PAYLOAD_VERSION: u32 = 58;
+pub const MODEL_PAYLOAD_VERSION: u32 = 59;
 
 /// Exact topology required to replay a saved survival location-scale fit.
 /// `None` for every other family; location-scale persistence requires `Some`.

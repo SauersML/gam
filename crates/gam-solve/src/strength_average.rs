@@ -101,8 +101,10 @@ pub struct AveragedCorrection {
     noise: f64,
     /// `M`, one column for each direction that lost variance.
     narrowing: Array2<f64>,
-    /// `B`.
+    /// `B`, about the average's own mean.
     spread: Array2<f64>,
+    /// That mean less the coefficients.
+    shift: Array1<f64>,
 }
 
 impl AveragedCorrection {
@@ -112,8 +114,20 @@ impl AveragedCorrection {
     /// `noise·Z(1 + ZᵀM·MᵀZ)⁻¹Zᵀ`. No difference is left in it, so the root keeps the digits that
     /// `φ̂H⁻¹` and `matrix` lose when they are added.
     pub fn covariance_root(&self, inverse_root: &Array2<f64>) -> Array2<f64> {
-        root_of_the_law(inverse_root, self.noise, &self.narrowing, &self.spread)
+        let spread = beside(&self.spread, &self.shift);
+        root_of_the_law(inverse_root, self.noise, &self.narrowing, &spread)
     }
+
+    /// The same about the average's own mean, and that mean less the coefficients.
+    pub(crate) fn root_and_shift(&self, inverse_root: &Array2<f64>) -> (Array2<f64>, Array1<f64>) {
+        let root = root_of_the_law(inverse_root, self.noise, &self.narrowing, &self.spread);
+        (root, self.shift.clone())
+    }
+}
+
+/// The spread about the coefficients of a law with this one about its mean, `shift` from them.
+fn beside(spread: &Array2<f64>, shift: &Array1<f64>) -> Array2<f64> {
+    ndarray::concatenate![Axis(1), *spread, shift.view().insert_axis(Axis(1))]
 }
 
 /// `R` with `R·Rᵀ = noise·(H + M·Mᵀ)⁻¹ + B·Bᵀ`, from `Z` with `Z·Zᵀ = H⁻¹`.
@@ -153,13 +167,6 @@ pub(crate) struct AveragedLaw {
 }
 
 impl AveragedLaw {
-    /// The same law about the coefficients: how far they are from its mean belongs to `B`.
-    fn about_the_coefficients(self) -> Self {
-        let away = self.shift.view().insert_axis(Axis(1));
-        let spread = ndarray::concatenate![Axis(1), self.spread, away];
-        Self { shift: Array1::zeros(self.shift.len()), spread, ..self }
-    }
-
     /// A root of the covariance about its mean, from a `Z` with `Z·Zᵀ = H⁻¹`, and that mean less the
     /// coefficients.
     pub(crate) fn root_and_shift(self, inverse_root: &Array2<f64>) -> (Array2<f64>, Array1<f64>) {
@@ -167,7 +174,8 @@ impl AveragedLaw {
         (root, self.shift)
     }
 
-    /// The averaged covariance as `hessian` and factors, for a fit without `H⁻¹`. Behind `walls` the
+    /// The averaged covariance about the coefficients as `hessian` and factors, for a fit without
+    /// `H⁻¹`. Behind `walls` the
     /// directions move along the free space alone, and the Hessian takes those moves to its own `M`.
     pub(crate) fn factors(self, hessian: &Array2<f64>, walls: Option<&Walls>) -> SmoothingFactors {
         let narrowing = match walls {
@@ -177,7 +185,7 @@ impl AveragedLaw {
         SmoothingFactors {
             noise: self.noise / self.at_fit,
             narrowing: no_wider_than_high(narrowing),
-            spread: no_wider_than_high(self.spread),
+            spread: no_wider_than_high(beside(&self.spread, &self.shift)),
         }
     }
 
@@ -187,8 +195,8 @@ impl AveragedLaw {
         inverse_root: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<AveragedCorrection, String> {
-        let Self { method, noise, at_fit, narrowing, spread, .. } = self;
-        let mut matrix = fast_ata(&spread.t());
+        let Self { method, noise, at_fit, narrowing, spread, shift, .. } = self;
+        let mut matrix = fast_ata(&beside(&spread, &shift).t());
         matrix.scaled_add(noise - at_fit, &fast_ata(&inverse_root.t()));
         if narrowing.ncols() > 0 {
             // `H⁻¹ − (H + M·Mᵀ)⁻¹ = Z·S(1 + SᵀS)⁻¹Sᵀ·Zᵀ` with `S = ZᵀM`, as a square. The directions of
@@ -203,7 +211,7 @@ impl AveragedLaw {
             matrix.scaled_add(-noise, &fast_ata(&lost.t()));
         }
         gam_linalg::matrix::symmetrize_in_place(&mut matrix);
-        Ok(AveragedCorrection { matrix, method, noise, narrowing, spread })
+        Ok(AveragedCorrection { matrix, method, noise, narrowing, spread, shift })
     }
 }
 
@@ -320,8 +328,8 @@ impl QuadraticFit<'_> {
     /// `ln λ`, zero for a strength at its limit. A strength behind its last row is fixed and has no average.
     ///
     /// A strength without an average keeps its part of the first-order correction `J·V_ρ·Jᵀ`, where
-    /// `slopes` is the `J = ∂β̂/∂ln λ` of that correction, with either sign. The coefficients are
-    /// reported at their mode, so the average's distance from it belongs to their variance.
+    /// `slopes` is the `J = ∂β̂/∂ln λ` of that correction, with either sign. It is a covariance about the
+    /// coefficients, so the distance of the average's mean from them belongs to it.
     ///
     /// Its method says how many strengths have no average. `None` where the `walls` leave no strength to
     /// average over. An average that misses its precision is an error.
@@ -351,7 +359,7 @@ impl QuadraticFit<'_> {
         }
         self.averages(inverse_root, rho_covariance.nrows(), walls, None)
             .and_then(|averages| self.combined(averages, rho_covariance, slopes))
-            .map(|law| Some(law.about_the_coefficients()))
+            .map(Some)
             .map_err(|error| error.to_string())
     }
 
