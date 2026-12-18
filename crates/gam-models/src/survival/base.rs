@@ -1439,25 +1439,13 @@ impl Clone for WorkingModelSurvival {
 }
 
 impl WorkingModelSurvival {
-    /// Derived (#2469): `ln(f64::MAX)`, the largest exponent `exp` returns finite
-    /// for (`f64::ln` is not a `const fn`, so the value is written out).
-    const LOG_F64_MAX: f64 = 709.782712893384;
-
+    /// `base·e^{log_scale}`, which can be in the range of `f64` when `e^{log_scale}` is not.
     #[inline]
-    fn scaled_exp_component(log_scale: f64, base: f64) -> Result<f64, EstimationError> {
+    fn scaled_exp_component(log_scale: f64, base: f64) -> f64 {
         if base == 0.0 {
-            return Ok(0.0);
+            return 0.0;
         }
-        let log_abs = log_scale + base.abs().ln();
-        if !log_abs.is_finite() {
-            crate::bail_invalid_estim!("survival interval term produced non-finite log-magnitude");
-        }
-        if log_abs > Self::LOG_F64_MAX {
-            crate::bail_invalid_estim!(
-                "survival interval term exceeds f64 range (log-magnitude={log_abs:.3e})"
-            );
-        }
-        Ok(base.signum() * log_abs.exp())
+        base.signum() * (log_scale + base.abs().ln()).exp()
     }
 
     pub(crate) fn coefficient_dim(&self) -> usize {
@@ -2178,7 +2166,15 @@ impl WorkingModelSurvival {
                 0.0
             };
             let interval_scaled = h_e_scaled - h_s_scaled;
-            let interval = Self::scaled_exp_component(interval_scale, interval_scaled)?;
+            let interval = Self::scaled_exp_component(interval_scale, interval_scaled);
+            if !interval.is_finite() {
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    i,
+                    "the cumulative hazard from entry to exit",
+                    interval_scale,
+                    interval,
+                ));
+            }
             let (deriv, deriv_slope) = self
                 .stabilized_structural_derivative(derivative_raw[i], bands.derivative[i])
                 .unwrap_or((derivative_raw[i], 1.0));
@@ -2232,9 +2228,12 @@ impl WorkingModelSurvival {
                 0.0
             };
             if !w_exit_i.is_finite() {
-                crate::bail_invalid_estim!(
-                    "survival interval term exceeds f64 range at row {i} (w*exp(eta_exit)={w_exit_i:.3e})"
-                );
+                return Err(EstimationError::pirls_row_geometry_unrepresentable(
+                    i,
+                    "the weighted cumulative hazard at exit",
+                    eta_exit[i],
+                    w_exit_i,
+                ));
             }
             w_hess_exit[i] = w_exit_i;
             w_hess_entry[i] = w_entry_i;

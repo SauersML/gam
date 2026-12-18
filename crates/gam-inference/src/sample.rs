@@ -464,7 +464,7 @@ fn sample_location_scale(
     let posterior = LocationScalePosterior::of_saved(model, rows)
         .map_err(|reason| FitFailure::input(format!("location-scale posterior: {reason}")))?;
     let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
@@ -484,7 +484,7 @@ fn sample_transformation_normal(
             FitFailure::input(format!("transformation-normal posterior: {reason}"))
         })?;
     let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
@@ -519,7 +519,10 @@ fn sample_marginal_slope(
         .map_err(FitFailure::input)?
         .saved_posterior(&fit, &input, &rows.response, &rows.prior_weights)
         .map_err(|error| FitFailure::from(error).context(CONTEXT))?;
-    let chain = || -> LogDensity<'_> { Box::new(posterior.log_density()) };
+    let chain = || -> LogDensity<'_> {
+        let mut log_density = posterior.log_density();
+        Box::new(move |beta, gradient| Ok(log_density(beta, gradient)))
+    };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
 
@@ -558,7 +561,7 @@ fn sample_survival_location_scale(
     let posterior = survival_location_scale_posterior(model, data, col_map, training_headers)
         .map_err(|error| FitFailure::from(error).context(CONTEXT))?;
     let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
@@ -593,7 +596,7 @@ fn sample_latent_survival(
     let posterior = LatentSurvivalPosterior::of_saved(model, rows, events, weights)
         .map_err(|reason| FitFailure::input(format!("{CONTEXT}: {reason}")))?;
     let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
@@ -619,7 +622,7 @@ fn sample_survival_marginal_slope(
     let posterior = SurvivalMarginalSlopePosterior::of_saved(model, rows, &events, &weights)
         .map_err(|reason| FitFailure::input(format!("{CONTEXT}: {reason}")))?;
     let chain = || -> LogDensity<'_> {
-        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+        Box::new(|beta, gradient| Ok(posterior.log_density(beta, gradient)))
     };
     sample_saved_posterior(&fit, cfg, Some(&chain))
 }
@@ -928,9 +931,11 @@ fn sample_bounded(
         Box::new(move |coordinates, gradient| {
             let mut beta = coordinates.clone();
             let slopes = bounded.to_coefficients(beta.view_mut());
-            let value = of_coefficients(&beta, gradient)?;
+            let Some(value) = of_coefficients(&beta, gradient)? else {
+                return Ok(None);
+            };
             *gradient *= &slopes;
-            Some(value + bounded.log_prior(coordinates, ridges, gradient)?)
+            Ok(Some(value + bounded.log_prior(coordinates, ridges, gradient)?))
         })
     };
     let followed: Option<&dyn Fn() -> _> = match fit.artifacts.jeffreys_arming_evidence {
@@ -1030,7 +1035,7 @@ fn sample_bent_posterior<'a>(
                     let saved = lift.dot(active) + origin;
                     let value = log_density(&saved, &mut saved_gradient)?;
                     gradient.assign(&fast_atv(lift, &saved_gradient));
-                    Some(value)
+                    Ok(value)
                 }
                 None => log_density(&(active + origin), gradient),
             })
@@ -1412,7 +1417,7 @@ mod tests {
             Box::new(|beta, gradient| {
                 let step = &center - beta;
                 gradient.assign(&precision.dot(&step));
-                Some(-0.5 * step.dot(&*gradient))
+                Ok(Some(-0.5 * step.dot(&*gradient)))
             })
         };
         let followed =
@@ -1681,7 +1686,8 @@ mod tests {
                     v[3] += 0.5 * f64::from(shape) * widths[3];
                     v[4] += 0.5 * f64::from(level) * widths[4];
                     v[5] += 0.5 * f64::from(effect);
-                    if let Some(log) = posterior.log_density(&v, &mut workspace, &mut gradient) {
+                    let log = posterior.log_density(&v, &mut workspace, &mut gradient);
+                    if let Some(log) = log.expect("an evaluation") {
                         posterior.to_coefficients(v.view_mut(), &mut workspace);
                         nodes.push(([v[3], v[4], v[5]], log));
                     }
@@ -1709,7 +1715,8 @@ mod tests {
         // The density goes on falling beyond the grid.
         let mut far = fit.beta.clone();
         far[5] -= 400.0;
-        let far = posterior.log_density(&far, &mut workspace, &mut gradient);
+        let far =
+            posterior.log_density(&far, &mut workspace, &mut gradient).expect("an evaluation");
         assert!(far.is_none_or(|log| log < top - 100.0), "{far:?} against {top}");
     }
 

@@ -1700,9 +1700,9 @@ pub(super) fn log_likelihood_rows(
 /// is `d log L / d eta_i` for that same value. The row oracle evaluates a zero
 /// prior-weight row before inspecting its response or predictor, preserves its
 /// contribution as exact zero, and uses log-domain family formulas in
-/// representable tails. On error, `eta_score` is left untouched; parallel row
-/// evaluation is collected in row order so the first invalid row is
-/// deterministic.
+/// representable tails. A sum of finite rows below the range of `f64` is `−∞`.
+/// On error, `eta_score` is left untouched; parallel row evaluation is
+/// collected in row order so the first invalid row is deterministic.
 pub fn eta_log_likelihood_value_and_score_into(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
@@ -1721,7 +1721,9 @@ pub fn eta_log_likelihood_value_and_score_into(
     let log_measure_scale = eta_log_measure_scale(likelihood)?;
     let (rows, values) =
         log_likelihood_rows(y, eta, likelihood, inverse_link, priorweights, log_measure_scale)?;
-    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")?;
+    // Every row is finite, so the sum fails only beyond the range.
+    let value = stable_finite_signed_sum(&values, "log-likelihood reduction")
+        .unwrap_or(f64::NEG_INFINITY);
     for (out, row) in eta_score.iter_mut().zip(&rows) {
         *out = -row.eta_score;
     }

@@ -138,22 +138,26 @@ impl HazardPosterior {
     }
 
     /// The log density at `v` up to a constant, with its gradient in `v`. `None` where there is
-    /// none.
+    /// none. An error is a failed evaluation, which leaves the density open.
     pub fn log_density(
         &self,
         v: &Array1<f64>,
         workspace: &mut [SurvivalPosteriorWorkspace],
         gradient: &mut Array1<f64>,
-    ) -> Option<f64> {
+    ) -> Result<Option<f64>, String> {
         let mut beta = v.clone();
         let (mut value, mut slopes) = (0.0, Array1::zeros(v.len()));
         let hazards = || self.hazards.iter().zip(&self.causes);
         for ((hazard, own), workspace) in hazards().zip(workspace.iter_mut()) {
-            value += hazard.log_likelihood(
+            let Some(of_hazard) = hazard.log_likelihood(
                 beta.slice_mut(s![own.clone()]),
                 workspace,
                 slopes.slice_mut(s![own.clone()]),
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
+            value += of_hazard;
         }
         let likelihood = match &self.jeffreys {
             None => (value, slopes),
@@ -164,14 +168,21 @@ impl HazardPosterior {
                     eta: Array1::zeros(0),
                 };
                 let states: Vec<_> = self.causes.iter().map(state).collect();
-                prior.add_to(family, &states, (value, slopes)).ok()??
+                match prior.add_to(family, &states, (value, slopes)) {
+                    Ok(Some(likelihood)) => likelihood,
+                    Ok(None) => return Ok(None),
+                    Err(error) if error.is_trial_point_infeasible() => return Ok(None),
+                    Err(error) => return Err(error.to_string()),
+                }
             }
         };
-        let value = self.prior.log_posterior(&beta, likelihood, gradient)?;
+        let Some(value) = self.prior.log_posterior(&beta, likelihood, gradient) else {
+            return Ok(None);
+        };
         for ((hazard, own), workspace) in hazards().zip(workspace.iter()) {
             hazard.pull_back(gradient.slice_mut(s![own.clone()]), workspace);
         }
-        Some(value)
+        Ok(Some(value))
     }
 
     /// Replace `v` by the coefficients there.
@@ -221,13 +232,16 @@ impl LinearExposure {
         mut v: ArrayViewMut1<'_, f64>,
         workspace: &mut SurvivalPosteriorWorkspace,
         mut slopes: ArrayViewMut1<'_, f64>,
-    ) -> Option<f64> {
+    ) -> Result<Option<f64>, String> {
         let mut at_v = Array1::zeros(v.len());
         let value =
-            self.model.log_posterior_and_gradient(&v.to_owned(), workspace, &mut at_v).ok()?;
+            match self.model.log_posterior_and_gradient(&v.to_owned(), workspace, &mut at_v) {
+                Err(error) if error.is_outside_the_likelihood() => return Ok(None),
+                value => value.map_err(|error| error.to_string())?,
+            };
         slopes.assign(&at_v);
         let Some(level) = self.level else {
-            return Some(value);
+            return Ok(Some(value));
         };
         let (exposure, exposure_gradient) = workspace.exposure();
         let excess = exposure.ln() - self.origin - self.slope.dot(&v);
@@ -235,7 +249,7 @@ impl LinearExposure {
         // Taking `r` off the level leaves `e^{−r}` of the exposure.
         let lost = -(-excess).exp_m1();
         slopes.scaled_add(lost, exposure_gradient);
-        Some(value + lost * exposure - self.events * excess)
+        Ok(Some(value + lost * exposure - self.events * excess))
     }
 
     /// From the slopes in the coefficients to those in `v`, where [`Self::log_likelihood`] was
@@ -350,16 +364,19 @@ mod tests {
 
             // Away from the fit: the slope in the coordinates, and the coefficients they stand for.
             let mut workspace = posterior.workspace();
+            let evaluated = |value: Result<Option<f64>, String>| {
+                value.expect("an evaluation").expect("a density")
+            };
             let v = fit.beta.mapv(|beta| 0.9 * beta + 0.03);
             let mut gradient = Array1::zeros(v.len());
             let value =
-                posterior.log_density(&v, &mut workspace, &mut gradient).expect("a density");
+                evaluated(posterior.log_density(&v, &mut workspace, &mut gradient));
             let mut unused = Array1::zeros(v.len());
             for j in 0..v.len() {
                 let mut at = |step: f64| {
                     let mut moved = v.clone();
                     moved[j] += step;
-                    posterior.log_density(&moved, &mut workspace, &mut unused).expect("a density")
+                    evaluated(posterior.log_density(&moved, &mut workspace, &mut unused))
                 };
                 let slope = (at(1e-5) - at(-1e-5)) / 2e-5;
                 assert!(
@@ -379,11 +396,13 @@ mod tests {
                 assert!(hazard.level.take().is_some(), "{name}: a level");
             }
             let there =
-                posterior.log_density(&beta, &mut workspace, &mut unused).expect("a density");
+                evaluated(posterior.log_density(&beta, &mut workspace, &mut unused));
             assert!((value - there).abs() < 1e-8 * (1.0 + there.abs()), "{name}: {value}, {there}");
 
             assert_posterior_of_fit(&name, fit, |beta, gradient| {
-                posterior.log_density(beta, &mut posterior.workspace(), gradient)
+                posterior
+                    .log_density(beta, &mut posterior.workspace(), gradient)
+                    .expect("an evaluation")
             });
         }
     }

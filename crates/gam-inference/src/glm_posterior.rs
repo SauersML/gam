@@ -125,36 +125,40 @@ impl<'a> GlmPosterior<'a> {
                 eta += offset;
             }
             let bases = match glm.warp {
-                Some(warp) => {
-                    Some([warp.basis(eta.view(), 0).ok()?, warp.basis(eta.view(), 1).ok()?])
-                }
+                Some(warp) => Some([warp.basis(eta.view(), 0)?, warp.basis(eta.view(), 1)?]),
                 None => None,
             };
             if let Some([bends, _]) = &bases {
                 eta += &bends.dot(&warp_beta);
             }
-            let mut value = gam_solve::pirls::eta_log_likelihood_value_and_score_into(
+            let mut value = match gam_solve::pirls::eta_log_likelihood_value_and_score_into(
                 glm.y,
                 &eta,
                 likelihood,
                 &likelihood.spec.link,
                 glm.weights,
                 &mut score,
-            )
-            .ok()?;
+            ) {
+                Err(error) if error.is_outside_the_likelihood() => return Ok(None),
+                value => value.map_err(|error| error.to_string())?,
+            };
             if let Some([bends, slopes]) = &bases {
                 gradient.slice_mut(s![columns..]).assign(&fast_atv(bends, &score));
                 score *= &(slopes.dot(&warp_beta) + 1.0);
             }
             gradient.slice_mut(s![..columns]).assign(&fast_atv(glm.x, &score));
             if let Some(jeffreys) = jeffreys {
-                let (half_log_det, slopes) = jeffreys.with_slopes(&eta).ok()??;
+                let Some((half_log_det, slopes)) =
+                    jeffreys.with_slopes(&eta).map_err(|error| error.to_string())?
+                else {
+                    return Ok(None);
+                };
                 value += half_log_det;
                 *gradient += &slopes;
             }
             fast_av_into(&glm.penalty_matrix, beta, &mut penalty_gradient);
             gradient.scaled_add(-cov_scale.recip(), &penalty_gradient);
-            Some(value - 0.5 * beta.dot(&penalty_gradient) / cov_scale)
+            Ok(Some(value - 0.5 * beta.dot(&penalty_gradient) / cov_scale))
         })
     }
 }
