@@ -163,7 +163,7 @@ pub use jeffreys_arming::{
     fit_custom_family_arming_on_evidence_with_rho_prior,
 };
 pub(crate) use jeffreys::*;
-pub use jeffreys::unpenalized_directions;
+pub use jeffreys::{build_joint_jeffreys_subspace, unpenalized_directions};
 pub use jeffreys_calculus::*;
 pub use joint_derivatives::*;
 pub use joint_newton::*;

@@ -66,11 +66,12 @@ use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, GradientAccumulation, JeffreysRotatedFirstDerivative,
     JeffreysThirdInformationDerivative, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
+    build_joint_jeffreys_subspace,
 };
 use crate::vector_response::{
     MultinomialLogitLikelihood, validate_multinomial_simplex,
 };
-use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
+use gam_linalg::faer_ndarray::{FaerCholesky, fast_ab, fast_atb};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam_math::jet_scalar::JetScalar;
 use gam_math::nested_dual::JetField;
@@ -1067,6 +1068,42 @@ impl MultinomialFamily {
             .value_gradient_hessian(eta, self.y_one_hot.view())
             .map_err(|error| error.to_string())?;
         Ok((log_lik, fisher, grad_eta_logl))
+    }
+
+    /// How many observations the Jeffreys prior counts for on each row at a mode (see
+    /// [`crate::multinomial_predictive`]): `h_i·K/(2(K − 1))`, with `h_i = tr(W_iH_i)` the
+    /// leverage of row `i` along the directions the prior acts on, and `H_i` the covariance of the
+    /// row's logits along them.
+    pub(crate) fn jeffreys_row_weights(
+        &self,
+        specs: &[ParameterBlockSpec],
+        block_states: &[ParameterBlockState],
+    ) -> Result<Array1<f64>, String> {
+        let mut leverage = Array1::<f64>::zeros(self.weights.len());
+        let directions =
+            build_joint_jeffreys_subspace(self, specs).map_err(|error| error.to_string())?;
+        let Some(directions) = directions else {
+            return Ok(leverage);
+        };
+        let eta = self.collect_eta_matrix(block_states)?;
+        let (_, fisher, _) = self.evaluate_row_kernels(eta.view())?;
+        let along = self.assemble_joint_hessian(&fisher)?.dot(&directions);
+        let information = directions.t().dot(&along).cholesky(faer::Side::Lower).map_err(|error| {
+            format!("the information along the prior's directions is not definite: {error}")
+        })?;
+        let covariance =
+            directions.dot(&information.solve_mat(&directions.t().to_owned()));
+        let (p, m) = (self.design.ncols(), self.active_classes());
+        for a in 0..m {
+            for b in 0..m {
+                let block = covariance.slice(ndarray::s![a * p..(a + 1) * p, b * p..(b + 1) * p]);
+                let images = self.design.dot(&block);
+                for (row, total) in leverage.iter_mut().enumerate() {
+                    *total += fisher[[row, a, b]] * images.row(row).dot(&self.design.row(row));
+                }
+            }
+        }
+        Ok(leverage * (0.5 * self.total_classes as f64 / m as f64))
     }
 
     /// Assemble the per-block gradient `∂(−log L)/∂β_a = X^T (p_a − y_a)`
@@ -3115,6 +3152,32 @@ mod tests {
     /// Classes that a threshold separates leave the likelihood without a maximum. There the prior is
     /// finite, bends upward along the least determined direction, and costs more than the likelihood
     /// gains when the slope doubles, so the mode is finite (#753).
+    /// Where groups have their own parameters, the prior is half an observation of every class in
+    /// every group, whatever the number of its rows, their weights and the probabilities are.
+    #[test]
+    fn the_prior_is_half_an_observation_of_each_class_of_a_group() {
+        let group = |row: usize| [0, 0, 1, 0, 2, 0, 0, 1][row % 8];
+        let design = Array2::from_shape_fn((40, 3), |(row, j)| {
+            f64::from(u8::from(j == 0 || group(row) == j))
+        });
+        let family = MultinomialFamily::new(
+            one_hot(40, 4, |row| row % 4),
+            Array1::from_shape_fn(40, |row| 0.5 + (row % 3) as f64),
+            4,
+            Arc::new(design),
+            Arc::new(Vec::new()),
+        )
+        .expect("a valid family");
+        let states = states_at(&family, &sample_betas(&family, 2.0));
+        let counts = family
+            .jeffreys_row_weights(&family.build_block_specs(), &states)
+            .expect("an informed design");
+        for of in 0..3 {
+            let total: f64 = (0..40).filter(|&row| group(row) == of).map(|row| counts[row]).sum();
+            assert!((total - 2.0).abs() <= 1e-12, "group {of} has {total} observations");
+        }
+    }
+
     #[test]
     fn the_prior_bounds_a_separated_fit() {
         use gam_linalg::faer_ndarray::FaerEigh;
