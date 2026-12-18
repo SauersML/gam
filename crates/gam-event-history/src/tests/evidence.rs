@@ -1,0 +1,175 @@
+//! The evidence for a new atom: the marginal likelihood of its loading and the prior it picks.
+
+use super::*;
+use crate::covariance::{
+    DirectionEvidence, DirectionProfile, RidgeProfile, effective_rank, empirical_bayes_ridge, quartic_direction_moments,
+    ridge_profile,
+};
+
+const GAMMA_QUARTER: f64 = 3.625_609_908_221_908_3;
+const GAMMA_THREE_QUARTERS: f64 = 1.225_416_702_465_177_6;
+/// The standardised score `μ / √J` at which the marginal likelihood's slope in `λ` changes sign
+/// at `λ = μ`: a property of the quartic integral, not a chosen level.
+const THRESHOLD: f64 = GAMMA_QUARTER / (2.0 * GAMMA_THREE_QUARTERS);
+
+fn quartic(eigenvalue: f64, information: f64) -> DirectionEvidence {
+    DirectionEvidence::Quartic { eigenvalue, information }
+}
+
+/// The profile `½μt² − ¼Jt⁴` and its slope at `per_mode` points per mode, up to `reach` modes.
+fn sampled(mu: f64, information: f64, per_mode: f64, reach: f64) -> DirectionEvidence {
+    let mode = (mu / information).sqrt();
+    let mut points = vec![0.0];
+    while points[points.len() - 1] < reach * mode {
+        points.push(points[points.len() - 1] + mode / per_mode);
+    }
+    DirectionEvidence::Sampled(DirectionProfile {
+        values: points.iter().map(|t| 0.5 * mu * t * t - 0.25 * information * t.powi(4)).collect(),
+        slopes: points.iter().map(|t| mu * t - information * t.powi(3)).collect(),
+        points,
+    })
+}
+
+/// The empirical-Bayes prior, which is either a stationary point `opt` certifies on the exact
+/// profile, with a positive gain, or the refusal `λ = ∞` with none.
+fn prior(directions: &[DirectionEvidence]) -> RidgeProfile {
+    let ridge = empirical_bayes_ridge(directions).unwrap_or_else(|error| panic!("{directions:?} has no prior: {error}"));
+    if ridge.log_lambda.is_infinite() {
+        assert!(ridge.log_lambda > 0.0 && ridge.gain == 0.0 && !ridge.accepted, "{directions:?}: {ridge:?}");
+        return ridge;
+    }
+    let (sample, _) = ridge_profile(directions, ridge.log_lambda);
+    let hessian = sample.hessian.as_ref().expect("the profile has an exact curvature");
+    let bands = sample.decrement_bands.as_ref().expect("the profile carries its rounding bands");
+    let verdict = opt::newton_decrement_verdict(hessian, &sample.gradient, None, bands);
+    assert!(verdict.is_certified(), "{directions:?}: {ridge:?} is not certified stationary: {verdict:?}");
+    assert!(ridge.gain > 0.0 && ridge.gain == -sample.value, "{directions:?}: a finite prior buys evidence, got {ridge:?}");
+    ridge
+}
+
+/// A negligible quartic reduces the marginal to the Gaussian one, and at the boundary `λ = μ`
+/// the integral is the pure quartic one, `∫ exp(−t⁴/4) dt = Γ(1/4) / √2`, with
+/// `E[t²] = 2 Γ(3/4) / Γ(1/4)`.
+#[test]
+fn the_quartic_marginal_is_exact() {
+    let gaussian = quartic_direction_moments(-3.0, 1e-9, 1.0);
+    assert_near("a Gaussian's integral", gaussian.log_integral, 0.5 * (0.5 * PI).ln(), 1e-8);
+    assert_near("its second moment", gaussian.second, 0.25, 1e-8);
+    assert_near("its fourth moment", gaussian.fourth, 3.0 / 16.0, 1e-8);
+    let pure = quartic_direction_moments(2.0, 1.0, 2.0);
+    assert_near("the quartic integral", pure.log_integral, (GAMMA_QUARTER / SQRT_2).ln(), 1e-8);
+    assert_near("its second moment", pure.second, 2.0 * GAMMA_THREE_QUARTERS / GAMMA_QUARTER, 1e-8);
+}
+
+/// The prior leaves the mode off zero exactly where the standardised score of the direction
+/// exceeds [`THRESHOLD`]. A strong direction lands near the Laplace-scale prior `λ = J / μ`,
+/// other directions charge their Occam factor, and an exact profile sampled from the quartic
+/// gives the closed form's prior.
+#[test]
+fn the_empirical_bayes_prior_decides_by_the_mode() {
+    let information: f64 = 100.0;
+    let at_threshold = THRESHOLD * information.sqrt();
+    assert!(!prior(&[quartic(0.9 * at_threshold, information)]).accepted, "a score below the threshold");
+    let above = prior(&[quartic(1.1 * at_threshold, information)]);
+    assert!(above.accepted && above.log_lambda.exp() < 1.1 * at_threshold && above.mode_scale > 0.0, "{above:?}");
+    let strong = prior(&[quartic(400.0, information)]);
+    assert!(strong.accepted && strong.gain > 300.0, "{strong:?}");
+    assert_near("a strong direction's prior", strong.log_lambda, (information / 400.0).ln(), 0.2);
+    let refused = prior(&[quartic(-5.0, information), quartic(-40.0, information)]);
+    assert!(refused.log_lambda.is_infinite(), "no positive direction: {refused:?}");
+    let beside = |eigenvalue: f64, negatives: usize| {
+        let mut directions = vec![quartic(eigenvalue, information)];
+        directions.extend((0..negatives).map(|_| quartic(-300.0, information)));
+        prior(&directions).accepted
+    };
+    assert!(beside(400.0, 3), "a strong direction beside three negative ones");
+    assert!(!beside(1.1 * at_threshold, 2), "a marginal direction beside two negative ones");
+    let profile = prior(&[sampled(400.0, information, 8.0, 1.25)]);
+    assert!(profile.accepted);
+    assert_near("the profile's prior", profile.log_lambda, strong.log_lambda, 1e-3);
+    assert_near("the profile's gain", profile.gain, strong.gain, 1e-2 * strong.gain);
+    assert_near("the profile's mode", profile.mode_scale, strong.mode_scale, 1e-3);
+}
+
+/// Every prior is certified or refused ([`prior`]). A positive first direction beside negative
+/// ones whose Occam factors outweigh it has its infimum at `λ → ∞`: a hand-rolled secant stopped
+/// at a finite `ρ` there and reported that prior with a negative gain. A profile whose value
+/// carries more rounding than a seed-relative tolerance must still certify: the second set's
+/// minimum −0.904 sits among channels of magnitude 7.5.
+#[test]
+fn the_empirical_bayes_prior_is_a_certified_minimum_or_a_refusal() {
+    let outweighed = prior(&[
+        quartic(0.087_776_022_525_470_23, 0.071_663_948_857_696_47),
+        quartic(-42.451_280_621_543_155, 24.034_589_866_078_31),
+        quartic(-27.985_945_809_076_46, 0.280_927_402_614_955),
+        quartic(-309.233_908_949_846_35, 1_158.957_268_798_450_5),
+    ]);
+    assert!(outweighed.log_lambda.is_infinite(), "{outweighed:?}");
+    let resolved = prior(&[
+        quartic(43.258, 73.916),
+        quartic(-404.07, 8.53),
+        quartic(-37.0, 1.56),
+        quartic(-0.1265, 1.18e-4),
+        quartic(-2.64, 0.163),
+    ]);
+    assert!(resolved.accepted && resolved.log_lambda.is_finite(), "{resolved:?}");
+    let mut rng = Rng(7);
+    let refused = (0..3000)
+        .filter(|_| {
+            let rank = 1 + (rng.uniform() * 5.0) as usize;
+            let directions: Vec<DirectionEvidence> = (0..rank)
+                .map(|i| {
+                    let information = 10f64.powf(rng.uniform() * 8.0 - 4.0);
+                    let strength = if i == 0 { rng.uniform() * 6.0 } else { rng.uniform() * 12.0 - 10.0 };
+                    quartic(strength * information.sqrt() * 10f64.powf(rng.uniform() * 2.0), information)
+                })
+                .collect();
+            prior(&directions).log_lambda.is_infinite()
+        })
+        .count();
+    assert!((1..3000).contains(&refused), "{refused} of 3000 refused");
+}
+
+/// A sampled profile's evidence tends to the current rank's `c = 0` as the prior pins the
+/// loading to zero, however coarse its sampling. Its likelihood integral is a trapezoidal rule
+/// of fixed spacing `h`; once the prior's width `λ^{−1/2}` falls below `h` that rule collapses
+/// onto the node at zero, and the prior's normaliser must be formed by the same rule or the
+/// ratio reads `c ≈ −½ ln(λh²/2π)`, falling without bound: the search then ran to `ρ → ∞`, and a
+/// fit with such a proposal failed instead of refusing the atom. The derivatives are the exact
+/// ones of that value, tail included.
+#[test]
+fn a_sampled_profile_normalises_its_prior_by_its_own_rule() {
+    let information: f64 = 100.0;
+    let at_threshold = THRESHOLD * information.sqrt();
+    for (mu, per_mode, reach) in
+        [(400.0, 1.0, 2.0), (400.0, 0.25, 2.0), (1.1 * at_threshold, 1.0, 3.0), (0.9 * at_threshold, 0.5, 3.0), (2.0, 1.0, 6.0)]
+    {
+        let directions = [sampled(mu, information, per_mode, reach), quartic(-30.0, 5.0)];
+        let (pinned, _) = ridge_profile(&directions[..1], 80.0);
+        let band = pinned.decrement_bands.as_ref().expect("bands").objective;
+        assert_near(format_args!("μ {mu}: c at ρ = 80"), pinned.value, 0.0, band);
+        for rho in [-4.0, 0.0, 3.0, 8.0, 14.0] {
+            let at = |rho: f64| {
+                let (sample, _) = ridge_profile(&directions, rho);
+                (sample.value, sample.gradient[0], sample.hessian.as_ref().expect("curvature")[[0, 0]])
+            };
+            let step = 1e-5;
+            let (low, (_, slope, curvature), high) = (at(rho - step), at(rho), at(rho + step));
+            let differences = ((high.0 - low.0) / (2.0 * step), (high.1 - low.1) / (2.0 * step));
+            assert!(apart(differences.0, slope) < 1e-5, "μ {mu} ρ {rho}: slope {slope} against {}", differences.0);
+            assert!(apart(differences.1, curvature) < 1e-5, "μ {mu} ρ {rho}: curvature {curvature} against {}", differences.1);
+        }
+        prior(&directions[..1]);
+        prior(&directions);
+    }
+}
+
+/// Eigenvalues 3 and 1 give `(3 + 1)² / (3² + 1²)`, in whatever units.
+#[test]
+fn effective_rank_is_invariant_to_extreme_covariance_units() {
+    let covariance = array![[2.0, 1.0], [1.0, 2.0]];
+    for scale in [1.0e-200, 1.0, 1.0e200] {
+        assert_near(format_args!("scale {scale:e}"), effective_rank(&(&covariance * scale)), 1.6, 1e-14);
+    }
+    assert_eq!(effective_rank(&Array2::zeros((2, 2))), 0.0);
+}
