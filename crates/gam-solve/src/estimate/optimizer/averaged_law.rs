@@ -79,7 +79,7 @@ impl Reference {
                 "the fit at the averages of the smoothing parameters did not converge".to_string(),
             ));
         }
-        let hessian = map_hessian_to_original_basis(&pirls)?;
+        let hessian = map_hessian_to_original_basis(&pirls);
         let penalized = pirls.reparam_result.e_transformed.nrows();
         let transformed = &pirls.stabilizedhessian_transformed;
         let factor = InferenceHessianFactor::new(transformed, state.y.len(), penalized)?;

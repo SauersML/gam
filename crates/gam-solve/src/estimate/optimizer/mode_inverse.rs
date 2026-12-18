@@ -94,7 +94,7 @@ impl ModeInverse {
         } else {
             let formed;
             let hessian = if fit.hessian.is_empty() {
-                formed = map_hessian_to_original_basis(pirls)?;
+                formed = map_hessian_to_original_basis(pirls);
                 &formed
             } else {
                 fit.hessian

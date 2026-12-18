@@ -301,7 +301,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
     let keeps_geometry = opts.fit.compute_inference || constraints.is_some();
     let penalized_hessian = if keeps_geometry {
-        map_hessian_to_original_basis(accepted)?
+        map_hessian_to_original_basis(accepted)
     } else {
         Array2::zeros((0, 0))
     };
@@ -519,7 +519,7 @@ pub(crate) fn optimize_external_design_with_specs(
     if let Some(units) = units {
         units.restore(&mut result, eta.view(), rows)?;
     }
-    conditioning.backtransform_external_result(result)
+    Ok(conditioning.backtransform_external_result(result))
 }
 
 /// A yes/no response with fewer cases of its rarer outcome than the model has coefficients leaves
