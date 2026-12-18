@@ -5,7 +5,7 @@ use faer::linalg::solvers;
 use faer::linalg::svd::{self, ComputeSvdVectors};
 use faer::perm::{Perm, PermRef};
 use faer::prelude::ReborrowMut;
-use faer::{Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
+use faer::{ColRef, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
 use ndarray::{Array1, Array2, ArrayBase, CowArray, Data, DataMut, Ix1, Ix2};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -997,9 +997,20 @@ struct RankedQr {
     turned: Vec<f64>,
 }
 
+/// `√(a² + b²)` at any scale, like `f64::hypot`, but in operations that a loop does for several
+/// numbers at once.
+#[inline(always)]
+fn length_of_both(a: f64, b: f64) -> f64 {
+    let (a, b) = (a.abs(), b.abs());
+    let (large, small) = if a > b { (a, b) } else { (b, a) };
+    // Two zeros and two infinities have no quotient.
+    let share = if small == large { 1.0 } else { small / large };
+    large * (1.0 + share * share).sqrt()
+}
+
 impl RankedQr {
     /// The rows of `a` stand in the order of their length, and its columns are divided by `size`. The
-    /// two numbers of row `i` in `rounded_at` are those of [`RowRounding`].
+    /// two columns of `rounded_at` are those of [`RowRounding`].
     ///
     /// A row that holds no more than `growth` times that is done. A pivot counts when it is above
     /// `growth` times the length of the rows that are left. But the rounding of the rows that are done
@@ -1014,7 +1025,7 @@ impl RankedQr {
     fn new(
         a: MatRef<'_, f64>,
         b: &[f64],
-        rounded_at: &[[f64; 2]],
+        rounded_at: MatRef<'_, f64>,
         size: &[f64],
         growth: f64,
     ) -> Self {
@@ -1022,60 +1033,73 @@ impl RankedQr {
         let qr = ColumnPivotedQr::new(a);
         let r = qr.thin_r();
         // What reflector `k` leaves the rows below it rounded at.
-        let mix = |own: &mut [[f64; 2]], k: usize| {
-            let below = || (k + 1..m).map(|i| (i, qr.basis[(i, k)]));
-            let squares = below().fold(1.0_f64, |squares, (_, v)| squares + v * v);
+        let mut shares = vec![0.0_f64; m];
+        let mut mix = |own: &mut Mat<f64>, k: usize| {
+            let below = &qr.basis.col_as_slice(k)[k + 1..];
+            let squares = below.iter().fold(1.0_f64, |squares, v| squares + v * v);
             for part in 0..2 {
-                let shares =
-                    below().fold(own[k][part], |shares, (i, v)| shares.hypot(v * own[i][part]));
-                for (i, v) in below() {
-                    own[i][part] = own[i][part].hypot(2.0 / squares * v * shares);
+                let own = &mut own.col_as_slice_mut(part)[k..];
+                shares[k] = own[0];
+                for ((share, v), own) in shares[k + 1..].iter_mut().zip(below).zip(&own[1..]) {
+                    *share = v * own;
+                }
+                let turned = 2.0 / squares * ColRef::from_slice(&shares[k..]).norm_l2();
+                for (own, v) in own[1..].iter_mut().zip(below) {
+                    *own = length_of_both(*own, v * turned);
                 }
             }
         };
-        let at_pivot =
-            |[by_column, by_row]: [f64; 2], k: usize| by_column.hypot(by_row / size[qr.forward[k]]);
-        let mut own = rounded_at.to_vec();
-        let left: Vec<f64> = (0..m.min(n))
-            .map(|k| {
-                let length = own[k..].iter().fold(0.0_f64, |sum, &row| sum.hypot(at_pivot(row, k)));
-                mix(&mut own, k);
-                length
-            })
-            .collect();
-        let above = |share: f64| {
-            (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > share * left[k]).count()
+        let at_pivot = |by_column: f64, by_row: f64, k: usize| {
+            length_of_both(by_column, by_row / size[qr.forward[k]])
         };
+        // How many pivots count, how many of them clearly, and what the rows are rounded at there.
+        let mut own = rounded_at.to_owned();
+        let mut at_clear = None;
+        let mut counted = 0;
+        while counted < m.min(n) {
+            let left = |part: usize| own.col(part).subrows(counted, m - counted).norm_l2();
+            let left = at_pivot(left(0), left(1), counted);
+            let above = |share: f64| r[(counted, counted)].abs() > share * left;
+            if at_clear.is_none() && !above(growth / f64::EPSILON.sqrt()) {
+                at_clear = Some((counted, own.clone()));
+            }
+            if !above(growth) {
+                break;
+            }
+            mix(&mut own, counted);
+            counted += 1;
+        }
+        let (clear, at_clear) = at_clear.unwrap_or_else(|| (counted, own.clone()));
         let reflectors = |rank: usize| {
             let coeff = qr.coeff.as_ref();
             (qr.basis.as_ref().submatrix(0, 0, m, rank), coeff.submatrix(0, 0, coeff.nrows(), rank))
         };
-        // What the first `rank` pivots leave of the other columns and of `b`, what the rows are rounded
-        // at then, and those below the pivots that are not done.
-        let after = |rank: usize| {
+        // What the first `rank` pivots leave of the other columns and of `b`, and the rows below the
+        // pivots that are not done, where they are rounded at `own`.
+        let after = |rank: usize, own: &Mat<f64>| {
             let free = n - rank;
             let mut rest = Mat::<f64>::from_fn(m, free + 1, |i, j| {
                 if j < free { a[(i, qr.forward[rank + j])] } else { b[i] }
             });
             let (basis, coeff) = reflectors(rank);
             apply_householder_transpose_on_the_left(basis, coeff, rest.as_mut());
-            let mut own = rounded_at.to_vec();
-            (0..rank).for_each(|k| mix(&mut own, k));
             // In units of its rounding.
             let holds = |i: usize| {
                 let entries = (0..free).filter(|&j| rest[(i, j)] != 0.0);
-                let shares = entries.map(|j| rest[(i, j)] / at_pivot(own[i], rank + j));
-                shares.fold(0.0_f64, f64::hypot)
+                let shares =
+                    entries.map(|j| rest[(i, j)] / at_pivot(own[(i, 0)], own[(i, 1)], rank + j));
+                shares.fold(0.0_f64, length_of_both)
             };
             let weak: Vec<usize> = (rank..m).filter(|&i| holds(i) > growth).collect();
-            (rest, own, weak)
+            (rest, weak)
         };
-        let (clear, counted) = (above(growth / f64::EPSILON.sqrt()), above(growth));
         let mut rank = clear;
-        let (mut rest, mut own, mut weak) = after(rank);
+        let (mut rest, mut weak) = after(rank, &at_clear);
         if clear < counted && weak.len() == m - clear {
             rank = counted;
-            (rest, own, weak) = after(rank);
+            (rest, weak) = after(rank, &own);
+        } else {
+            own = at_clear;
         }
         let free = n - rank;
         if weak.len() == m {
@@ -1085,9 +1109,9 @@ impl RankedQr {
         let alone = (!weak.is_empty()).then(|| {
             let a = Mat::<f64>::from_fn(weak.len(), free, |i, j| rest[(weak[i], j)]);
             let b: Vec<f64> = weak.iter().map(|&i| rest[(i, free)]).collect();
-            let own: Vec<[f64; 2]> = weak.iter().map(|&i| own[i]).collect();
+            let own = Mat::<f64>::from_fn(weak.len(), 2, |i, part| own[(weak[i], part)]);
             let size: Vec<f64> = qr.forward[rank..].iter().map(|&column| size[column]).collect();
-            Self::new(a.as_ref(), &b, &own, &size, growth)
+            Self::new(a.as_ref(), &b, own.as_ref(), &size, growth)
         });
 
         let mut order = qr.forward[..rank].to_vec();
@@ -1170,9 +1194,9 @@ pub fn shortest_least_squares(
 
     let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
     let right: Vec<f64> = order.iter().map(|&row| b[row]).collect();
-    let own: Vec<[f64; 2]> = order.iter().map(|&row| [by_column[row], by_row[row]]).collect();
+    let own = Mat::<f64>::from_fn(m, 2, |i, part| [by_column, by_row][part][order[i]]);
     let growth = m.max(n) as f64 * f64::EPSILON;
-    let qr = RankedQr::new(sorted.as_ref(), &right, &own, &size.to_vec(), growth);
+    let qr = RankedQr::new(sorted.as_ref(), &right, own.as_ref(), &size.to_vec(), growth);
     let (r, rank) = (qr.factor.as_ref(), qr.turned.len());
     // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
     // the other columns at zero, the rest say what those columns are made of.
