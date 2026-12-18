@@ -1188,7 +1188,7 @@ impl<'a> RemlState<'a> {
     }
 
     /// The factorization of `Xᵀdiag(weights)X + S_λ`, with the penalties that the solve applied.
-    pub(super) fn factored_rows(
+    pub(crate) fn factored_rows(
         &self,
         rho: &Array1<f64>,
         bundle: &EvalShared,
