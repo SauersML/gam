@@ -201,14 +201,12 @@ impl JeffreysInformation {
         }
     }
 
-    /// `None` where the term is zero to rounding. `workspace` is the full-data workspace at
-    /// `states`, whose rows it may read.
+    /// `None` where the term is zero to rounding.
     pub(crate) fn term<F: CustomFamily + Clone + Send + Sync + 'static>(
         &self,
         family: &F,
         states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
     ) -> Result<Option<JeffreysTerm>, CustomFamilyError> {
         let &Self { ref plan, strength, .. } = self;
         if !plan.is_active() {
@@ -219,7 +217,6 @@ impl JeffreysInformation {
             states,
             specs,
             plan.ambient_eigenbasis().view(),
-            workspace,
         )?;
         let completion = jeffreys_completion(family, states, specs, plan)?;
         let term = plan.term_from_rotated_rows(&rows)?.scaled(strength);

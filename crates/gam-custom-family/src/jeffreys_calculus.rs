@@ -88,7 +88,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
             return Ok(None);
         };
         information
-            .term(family, states, specs, None)?
+            .term(family, states, specs)?
             .map(|term| Self::new(family, states, specs, term))
             .transpose()
     }
@@ -207,29 +207,19 @@ fn missing(derivative: &str) -> CustomFamilyError {
 }
 
 /// `{Uᵀ D I[e_a] U}` as rows in the information's eigenbasis. A family that forms them itself
-/// builds no `p × p` axis matrix (#1082); a workspace at these states has its rows cached.
+/// builds no `p × p` axis matrix (#1082).
 pub(crate) fn jeffreys_first_rotated_rows<F: CustomFamily + Sync>(
     family: &F,
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     basis: ndarray::ArrayView2<'_, f64>,
-    workspace: Option<&Arc<dyn ExactNewtonJointHessianWorkspace>>,
 ) -> Result<Array2<f64>, CustomFamilyError> {
     if let Some(rotated) = family.jeffreys_rotated_first_derivative() {
         return Ok(rotated.first_directional_rotated_all_axes(states, specs, basis)?);
     }
-    let cached = match workspace {
-        Some(workspace) if family.joint_jeffreys_information_matches_observed_hessian() => {
-            workspace.directional_derivative_all_axes()?
-        }
-        _ => None,
-    };
-    let axes = match cached {
-        Some(axes) => Some(axes),
-        None => family
-            .joint_jeffreys_information_directional_derivative_all_axes_with_specs(states, specs)?,
-    };
-    let axes = axes.ok_or_else(|| missing("first information derivatives"))?;
+    let axes = family
+        .joint_jeffreys_information_directional_derivative_all_axes_with_specs(states, specs)?
+        .ok_or_else(|| missing("first information derivatives"))?;
     Ok(jeffreys_rotated_axis_rows(&axes, basis)?)
 }
 
