@@ -247,7 +247,7 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
         .completion_drift_action(
             &here.information(&[&u]),
             &here.rotated(&[&coefficient]),
-            &here.rotated(&[&u, &coefficient]),
+            &here.base.against_kernel(&here.rotated(&[&u, &coefficient])),
         )
         .unwrap();
     assert_close(
