@@ -27,6 +27,19 @@ pub(crate) fn dispersion_row_observed_hessian_weights(
     upper(DispersionRow::at(kind, yi, eta_mu, eta_d, prior_weight, 2).gradient_hessian().1)
 }
 
+/// The derivative of [`dispersion_row_observed_hessian_weights`] along `(du_mu, du_d)`.
+pub(crate) fn dispersion_row_observed_hessian_directional(
+    kind: DispersionFamilyKind,
+    yi: f64,
+    eta_mu: f64,
+    eta_d: f64,
+    prior_weight: f64,
+    du_mu: f64,
+    du_d: f64,
+) -> (f64, f64, f64) {
+    upper(DispersionRow::at(kind, yi, eta_mu, eta_d, prior_weight, 3).third(&[du_mu, du_d]))
+}
+
 /// Test oracle for the Tweedie series `ln W(y, η_d)` as a jet in `η_d` (#3511).
 ///
 /// `W = Σ_{j≥1} e^{z_j}` with `z_j = j (c₀ + η_d/(p−1)) − ln Γ(j+1) − ln Γ(jα)`,
