@@ -16,8 +16,8 @@ use super::{
 };
 use crate::estimate::EstimationError;
 use crate::loop_guard::{
-    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_FLOOR,
-    RejectEscalator,
+    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_FLOOR, RejectEscalator,
+    madsen_can_retry,
 };
 use faer::Side;
 use gam_linalg::LinalgError;
@@ -544,11 +544,6 @@ where
             _ => false,
         }
     }
-    // The shared loop guard decides when to give up, so that no branch here has a rule of its own
-    // (#874, #968).
-    fn lm_can_retry(loop_lambda: f64) -> bool {
-        crate::loop_guard::madsen_can_retry(loop_lambda)
-    }
     /// Where the trial left the link's domain, or `None` for any other failure.
     fn feasibility_witness(err: &EstimationError) -> Option<FeasibilityWitness> {
         match *err {
@@ -595,6 +590,15 @@ where
             last_change,
         }
     }
+
+    let stationarity_norm = |gradient: &Array1<f64>, beta: &Coefficients| {
+        constrained_stationarity_norm(
+            gradient,
+            beta.as_ref(),
+            options.coefficient_lower_bounds.as_ref(),
+            options.linear_constraints.as_ref(),
+        )
+    };
 
     if let Some(lb) = options.coefficient_lower_bounds.as_ref() {
         project_coefficients_to_lower_bounds(&mut beta.0, lb);
@@ -843,7 +847,7 @@ where
                     // More damping conditions the system better and shortens the step. A solve
                     // that fails at the largest damping has no step to offer, and the fit ends
                     // with its reason.
-                    if lm_can_retry(loop_lambda) {
+                    if madsen_can_retry(loop_lambda) {
                         madsen_escalator.escalate(&mut loop_lambda);
                         continue;
                     }
@@ -851,7 +855,7 @@ where
                 }
             };
             if !array_is_finite(direction) {
-                if lm_can_retry(loop_lambda) {
+                if madsen_can_retry(loop_lambda) {
                     madsen_escalator.escalate(&mut loop_lambda);
                     continue;
                 }
@@ -966,12 +970,7 @@ where
                         let old_beta = std::mem::replace(&mut beta, candidate_beta);
                         candidate_buf = old_beta.into();
 
-                        let candidategrad_norm = constrained_stationarity_norm(
-                            &accepted_state.gradient,
-                            beta.as_ref(),
-                            options.coefficient_lower_bounds.as_ref(),
-                            options.linear_constraints.as_ref(),
-                        );
+                        let candidategrad_norm = stationarity_norm(&accepted_state.gradient, &beta);
                         let deviance_change = actual_reduction;
 
                         if let Some(observe) = iteration_callback.as_deref_mut() {
@@ -994,8 +993,6 @@ where
                             .copied()
                             .map(f64::abs)
                             .fold(0.0, f64::max);
-
-                        let convergence_grad_norm = candidategrad_norm;
 
                         final_state_cache_key = Some(PirlsAcceptedStateCacheKey::accepted(
                             &beta,
@@ -1027,9 +1024,7 @@ where
                                 beta.as_ref(),
                                 options,
                             )
-                        } else if should_check_exact_nd
-                            && !has_explicit_constraints
-                        {
+                        } else if should_check_exact_nd {
                             // At the accepted state. A model that keeps a square root computes the
                             // decrement from it, without the gradient, whose terms cancel.
                             let curvature_correction =
@@ -1055,8 +1050,8 @@ where
                                 exact_decrement_sq.unwrap_or(f64::NAN),
                                 exact_nd_threshold,
                                 exact_nd_pass,
-                                convergence_grad_norm,
-                                final_state_ref.relative_gradient_norm(convergence_grad_norm),
+                                candidategrad_norm,
+                                final_state_ref.relative_gradient_norm(candidategrad_norm),
                                 final_state_ref.gradient_natural_scale,
                                 final_state_ref.penalized_objective(),
                                 actual_reduction,
@@ -1074,7 +1069,7 @@ where
                         // and never folded into one maximum with it (#2705,
                         // `constrained_stationarity_norm`).
                         let strict_kkt_pass =
-                            final_state_ref.certifies_kkt(convergence_grad_norm, kkt_tolerance);
+                            final_state_ref.certifies_kkt(candidategrad_norm, kkt_tolerance);
                         // The decrement vanishes without the gradient where the curvature diverges,
                         // as it does for a mean at the edge of its domain: `1/μ` for a Poisson mean
                         // with the identity link. If a step toward that edge was rejected as
@@ -1086,7 +1081,7 @@ where
                             return Err(boundary_optimum_error(
                                 witness,
                                 iter,
-                                convergence_grad_norm,
+                                candidategrad_norm,
                             ));
                         }
                         if (strict_kkt_pass || exact_nd_pass)
@@ -1161,7 +1156,7 @@ where
                         let near_stationary_plateau = soft_accept_kkt_ok
                             && pirls_soft_acceptance(
                                 final_state_ref,
-                                convergence_grad_norm,
+                                candidategrad_norm,
                                 SoftAcceptProgress::Realized {
                                     dev_change: deviance_change,
                                 },
@@ -1171,7 +1166,7 @@ where
                         if plateau_streak.note(near_stationary_plateau) == LoopVerdict::Plateaued {
                             log::trace!(
                                 "[PIRLS] iter {iter} early-exit on soft acceptance: \
-                                 near-stationary plateau (‖g‖={convergence_grad_norm:.3e}, \
+                                 near-stationary plateau (‖g‖={candidategrad_norm:.3e}, \
                                  Δdev={deviance_change:.3e})"
                             );
                             status = PirlsStatus::StalledAtValidMinimum;
@@ -1182,19 +1177,13 @@ where
                     } else {
                         candidate_buf = candidate_beta.into();
                         // Reject Step
-                        let stategrad_norm = constrained_stationarity_norm(
-                            &state.gradient,
-                            beta.as_ref(),
-                            options.coefficient_lower_bounds.as_ref(),
-                            options.linear_constraints.as_ref(),
-                        );
-                        let projected_grad = stategrad_norm;
+                        let stategrad_norm = stationarity_norm(&state.gradient, &beta);
                         // Every trial was rejected, but the gradient is tiny and the model promises
                         // almost nothing. By the same rule, with the promise in place of the
                         // progress.
                         let lm_rejection_soft = pirls_soft_acceptance(
                             &state,
-                            projected_grad,
+                            stategrad_norm,
                             SoftAcceptProgress::Predicted {
                                 predicted_reduction,
                                 current_penalized,
@@ -1203,12 +1192,12 @@ where
                             kkt_tolerance,
                         );
                         let near_stationary_pass =
-                            state.near_stationary_kkt(projected_grad, kkt_tolerance);
+                            state.near_stationary_kkt(stategrad_norm, kkt_tolerance);
 
                         if lm_rejection_soft {
                             log::trace!(
                                 "[PIRLS] LM-rejection soft acceptance: near-stationary plateau \
-                                 (‖g‖={projected_grad:.3e}, \
+                                 (‖g‖={stategrad_norm:.3e}, \
                                  predicted_reduction={predicted_reduction:.3e})"
                             );
                             lastgradient_norm = stategrad_norm;
@@ -1230,7 +1219,7 @@ where
                                 status = PirlsStatus::StalledAtValidMinimum;
                             } else {
                                 // Which bound was reached; the status does not say.
-                                let ceiling = !lm_can_retry(loop_lambda);
+                                let ceiling = !madsen_can_retry(loop_lambda);
                                 let attempts_used = lm_bound.count_exhausted();
                                 let max_abs_eta_now = state
                                     .eta
@@ -1238,7 +1227,7 @@ where
                                     .copied()
                                     .map(f64::abs)
                                     .fold(0.0_f64, f64::max);
-                                let relative_grad = state.relative_gradient_norm(projected_grad);
+                                let relative_grad = state.relative_gradient_norm(stategrad_norm);
                                 log::trace!(
                                     "[PIRLS] LM step search exhausted at iter={}: \
                                      attempts={}/{} lambda={:.3e} (ceiling={}) \
@@ -1250,7 +1239,7 @@ where
                                     lm_bound.max(),
                                     loop_lambda,
                                     ceiling,
-                                    projected_grad,
+                                    stategrad_norm,
                                     relative_grad,
                                     current_penalized,
                                     predicted_reduction,
@@ -1284,23 +1273,13 @@ where
                             return Err(boundary_optimum_error(
                                 witness,
                                 iter,
-                                constrained_stationarity_norm(
-                                    &state.gradient,
-                                    beta.as_ref(),
-                                    options.coefficient_lower_bounds.as_ref(),
-                                    options.linear_constraints.as_ref(),
-                                ),
+                                stationarity_norm(&state.gradient, &beta),
                             ));
                         }
                         return Err(lm_nonconvergence_error(
                             options,
                             iter,
-                            constrained_stationarity_norm(
-                                &state.gradient,
-                                beta.as_ref(),
-                                options.coefficient_lower_bounds.as_ref(),
-                                options.linear_constraints.as_ref(),
-                            ),
+                            stationarity_norm(&state.gradient, &beta),
                         ));
                     }
                     // A numerical failure: more damping.
@@ -1376,12 +1355,7 @@ where
                 );
                 break;
             };
-            let g_norm_before = constrained_stationarity_norm(
-                &state.gradient,
-                beta.as_ref(),
-                options.coefficient_lower_bounds.as_ref(),
-                options.linear_constraints.as_ref(),
-            );
+            let g_norm_before = stationarity_norm(&state.gradient, &beta);
             if state.certifies_kkt(g_norm_before, kkt_tolerance) {
                 log::trace!(
                     "[PIRLS] undamped polish step {}: stop, strict KKT certified (‖g‖={g_norm_before:.3e})",
@@ -1479,12 +1453,7 @@ where
                 );
                 break;
             }
-            let g_norm_after = constrained_stationarity_norm(
-                &polished_state.gradient,
-                polished_beta.as_ref(),
-                options.coefficient_lower_bounds.as_ref(),
-                options.linear_constraints.as_ref(),
-            );
+            let g_norm_after = stationarity_norm(&polished_state.gradient, &polished_beta);
             // Kept only where the objective did not rise, which excludes an overshoot, and where
             // there is progress: a smaller residual, or a decrease beyond rounding. The second is
             // what a steep penalty allows to be seen, since the residual `XᵀW(η − z) + λSβ` is
@@ -1553,12 +1522,7 @@ where
 
     // Post-loop rescue: use the constrained stationarity residual in the
     // current PIRLS basis, not the raw gradient norm.
-    let final_projected_grad = constrained_stationarity_norm(
-        &state.gradient,
-        beta.as_ref(),
-        options.coefficient_lower_bounds.as_ref(),
-        options.linear_constraints.as_ref(),
-    );
+    let final_projected_grad = stationarity_norm(&state.gradient, &beta);
     // Every finite state that is not certified yet gets one exact decrement here, whichever way the
     // loop ended. In the loop that is only computed on a plateau, and a stiff system can make
     // measurable progress in every iteration while its decrement is already below rounding; an LM
@@ -1699,12 +1663,7 @@ where
             // The exported `state` still carries the matrix the label describes:
             // the caller is told that downstream log|H| is not trustworthy.
             Err((min_eigenvalue, pd_tolerance)) => {
-                let gradient_norm = constrained_stationarity_norm(
-                    &state.gradient,
-                    beta.as_ref(),
-                    options.coefficient_lower_bounds.as_ref(),
-                    options.linear_constraints.as_ref(),
-                );
+                let gradient_norm = stationarity_norm(&state.gradient, &beta);
                 log::debug!(
                     "[PIRLS] post-convergence observed Hessian is not certified positive \
                      definite: λ_min ≥ {min_eigenvalue:.3e}, pd_tol={pd_tolerance:.3e}, \
