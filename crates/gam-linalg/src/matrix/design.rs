@@ -296,6 +296,15 @@ impl DesignMatrix {
         }
     }
 
+    /// Whether products with this design are best formed from its dense rows: it is a
+    /// dense array, or stored sparsely and nearly full.
+    pub fn has_full_rows(&self) -> bool {
+        match self {
+            Self::Dense(_) => self.as_dense_ref().is_some(),
+            Self::Sparse(matrix) => super::gram::fills_in(matrix),
+        }
+    }
+
     /// Borrow-only row-chunk accessor: writes the requested rows into an
     /// existing `(rows.len(), ncols())` buffer instead of allocating a fresh
     /// `Array2<f64>` like [`Self::try_row_chunk`]. Used by hot per-row loops

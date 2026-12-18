@@ -3,6 +3,7 @@
 // so `use super::*;` makes the sibling-concern symbols this module references
 // resolve through the parent namespace.
 use super::*;
+use gam_linalg::faer_ndarray::fast_joint_hessian_2x2;
 use gam_linalg::matrix::LinearOperator;
 use ndarray::{CowArray, Ix2};
 use std::ops::Range;
@@ -280,6 +281,99 @@ impl RowCoeffOperator {
         grams
     }
 
+    /// The dense matrix of two dense designs that read their own coefficients, one after the
+    /// other, or `None` for any other shape. A graphics card takes it as one operation.
+    fn two_full_blocks(&self) -> Option<Array2<f64>> {
+        let [a, b] = self.channels.as_slice() else { return None };
+        let [aa, ab, bb] = self.pair_coeffs.as_slice() else { return None };
+        let (x_a, x_b) = (a.design.matrix().as_dense_ref()?, b.design.matrix().as_dense_ref()?);
+        let adjoining = a.range.start == 0 && a.range.end == b.range.start && b.range.end == self.dim;
+        let places = [aa, ab, bb].map(|pair| (pair.a, pair.b));
+        (adjoining && places == [(0, 0), (0, 1), (1, 1)])
+            .then(|| fast_joint_hessian_2x2(x_a, x_b, &aa.coeff, &ab.coeff, &bb.coeff))
+    }
+
+    /// The part of the dense matrix that comes from pairs of `full` channels.
+    ///
+    /// The channels that read the same coefficients form a block. A pair of blocks takes one
+    /// product for each channel of the smaller one, against the sum of the other's weighted
+    /// designs, over so few rows at a time that they stay in cache. The result does not depend
+    /// on the number of threads.
+    fn full_channels_to_dense(&self, full: &[bool]) -> Array2<f64> {
+        let mut blocks: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
+        for (c, channel) in self.channels.iter().enumerate().filter(|&(c, _)| full[c]) {
+            match blocks.iter_mut().find(|(range, _)| *range == channel.range) {
+                Some((_, members)) => members.push(c),
+                None => blocks.push((channel.range.clone(), vec![c])),
+            }
+        }
+        blocks.sort_by_key(|(_, members)| members.len());
+        let count = self.channels.len();
+        let mut coefficients: Vec<Option<&Array1<f64>>> = vec![None; count * count];
+        for pair in self.pair_coeffs.iter().filter(|pair| pair.coeff.iter().any(|&c| c != 0.0)) {
+            coefficients[pair.a * count + pair.b] = Some(&pair.coeff);
+            coefficients[pair.b * count + pair.a] = Some(&pair.coeff);
+        }
+        // Adding two leaves then costs less than forming one.
+        let leaf = self.dim.max(gam_linalg::pairwise_reduce::BASE_CHUNK);
+        let half = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+            self.nrows.div_ceil(leaf),
+            leaf,
+            |leaves| {
+                let rows = leaves.start * leaf..(leaves.end * leaf).min(self.nrows);
+                gam_problem::with_nested_parallel(|| self.full_half(&blocks, &coefficients, rows))
+            },
+            |left, right| left + right,
+        );
+        let half = half.unwrap_or_else(|| Array2::zeros((self.dim, self.dim)));
+        &half + &half.t()
+    }
+
+    /// A matrix over the rows `rows` whose sum with its transpose is their share of
+    /// [`Self::full_channels_to_dense`].
+    fn full_half(
+        &self,
+        blocks: &[(Range<usize>, Vec<usize>)],
+        coefficients: &[Option<&Array1<f64>>],
+        rows: Range<usize>,
+    ) -> Array2<f64> {
+        let mut half = Array2::<f64>::zeros((self.dim, self.dim));
+        let designs = blocks.iter().map(|(_, members)| {
+            members.iter().map(|&c| self.channels[c].design.rows(rows.clone())).collect()
+        });
+        let designs: Vec<Vec<CowArray<'_, f64, Ix2>>> = designs.collect();
+        for (at, (left_range, lefts)) in blocks.iter().enumerate() {
+            for (to, (right_range, rights)) in blocks.iter().enumerate().skip(at) {
+                for (place, &a) in lefts.iter().enumerate() {
+                    let mut weighted = Array2::<f64>::zeros((rows.len(), right_range.len()));
+                    let mut used = false;
+                    for (other, &b) in rights.iter().enumerate() {
+                        if at == to && other < place {
+                            continue;
+                        }
+                        let Some(weights) = coefficients[a * self.channels.len() + b] else {
+                            continue;
+                        };
+                        let share = if a == b { 0.5 } else { 1.0 };
+                        let lines = weighted.rows_mut().into_iter().zip(designs[to][other].rows());
+                        for ((mut line, design), &weight) in
+                            lines.zip(weights.slice(s![rows.clone()]))
+                        {
+                            line.scaled_add(share * weight, &design);
+                        }
+                        used = true;
+                    }
+                    if used {
+                        let mut block =
+                            half.slice_mut(s![left_range.clone(), right_range.clone()]);
+                        block += &gam_linalg::faer_ndarray::fast_atb(&designs[at][place], &weighted);
+                    }
+                }
+            }
+        }
+        half
+    }
+
     pub(crate) fn trace_from_pair_gram_table(&self, grams: ArrayView2<'_, f64>) -> f64 {
         assert_eq!(grams.nrows(), self.nrows);
         assert_eq!(grams.ncols(), self.pair_coeffs.len());
@@ -428,18 +522,17 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         }
     }
 
+    /// Channels with full rows are read together, and every other pair is a product of its two
+    /// designs in their own storage.
     fn to_dense(&self) -> Array2<f64> {
-        // Assemble the dense operator directly from its `Σ X_aᵀ diag(c_ab) X_b`
-        // structure instead of probing `dim` basis columns through `mul_vec`
-        // (#1720). Basis probing runs `dim` matvecs on every channel design —
-        // `O(dim · n · Σ p_b)` — and re-forms the same block Grams `dim` times;
-        // the direct form computes each `p_a × p_b` block once as a single
-        // weighted `Xᵀ(diag(c) X)` gemm, cutting both the matmul FLOPs and the
-        // per-`mul_vec` scratch/latch traffic. The result is identical column
-        // for column: `mul_vec(e_j)` is exactly column `j` of this matrix.
-        let mut out = Array2::<f64>::zeros((self.dim, self.dim));
+        let full: Vec<bool> =
+            self.channels.iter().map(|channel| channel.design.matrix().has_full_rows()).collect();
+        let mut out = match self.two_full_blocks() {
+            Some(joint) => return joint,
+            None => self.full_channels_to_dense(&full),
+        };
         for pair in &self.pair_coeffs {
-            if pair.coeff.iter().all(|&c| c == 0.0) {
+            if (full[pair.a] && full[pair.b]) || pair.coeff.iter().all(|&c| c == 0.0) {
                 continue;
             }
             let (a, b) = (&self.channels[pair.a], &self.channels[pair.b]);

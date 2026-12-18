@@ -5,8 +5,9 @@
 
 use super::channel_rows::{Channels, RowLoss};
 use super::*;
-use gam_problem::HyperOperator;
-use std::sync::OnceLock;
+use gam_linalg::roundoff::GradientAccumulation;
+use gam_problem::{EvalMode, HyperOperator};
+use gam_runtime::resource::RayonSafeOnce;
 
 /// The likelihood rows at one set of block states, and the bases
 /// `B(q0), B′(q0), …` that their wiggle channels read; none without a wiggle.
@@ -68,15 +69,44 @@ pub(crate) trait PointDerivatives: Send + Sync {
     /// `s`.
     fn gradient(&self) -> Result<Array1<f64>, String>;
 
+    /// The sizes of the terms that `s` sums.
+    fn gradient_accumulation(&self) -> Result<GradientAccumulation, String>;
+
     /// `H`.
     fn hessian(&self) -> Result<Array2<f64>, String>;
 
+    /// `D_u H` for every `u` of `directions`.
+    fn hessians_along(&self, directions: &[Array1<f64>]) -> Result<Vec<RowCoeffOperator>, String>;
+
     /// `D_u H`.
-    fn hessian_along(&self, u: &Array1<f64>) -> Result<Array2<f64>, String>;
+    fn hessian_along(&self, u: &Array1<f64>) -> Result<Array2<f64>, String> {
+        Ok(self.hessians_along(std::slice::from_ref(u))?.remove(0).to_dense())
+    }
+
+    /// `D_v D_u H` for every pair `(u, v)`.
+    fn hessians_along_both(
+        &self,
+        pairs: &[(Array1<f64>, Array1<f64>)],
+    ) -> Result<Vec<RowCoeffOperator>, String>;
 
     /// `D_v D_u H`.
-    fn hessian_along_both(&self, u: &Array1<f64>, v: &Array1<f64>)
-    -> Result<Array2<f64>, String>;
+    fn hessian_along_both(
+        &self,
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+    ) -> Result<Array2<f64>, String> {
+        Ok(self.hessians_along_both(&[(u.clone(), v.clone())])?.remove(0).to_dense())
+    }
+
+    /// `tr(Fᵀ (D_u H + D_b D_a H) F)` for every pair `(a, b)` of columns of `directions`, where
+    /// `u` is the pair's column of `second_modes`.
+    fn second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Array1<f64>, String>;
 
     /// The second derivative of `tr(W H)` for a fixed `W`.
     fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String>;
@@ -112,22 +142,39 @@ impl<const K: usize, R: RowLoss<K> + Send + Sync> PointDerivatives for PointRows
         self.channels.gradient::<K, R>(&self.rows)
     }
 
+    fn gradient_accumulation(&self) -> Result<GradientAccumulation, String> {
+        self.channels.gradient_accumulation::<K, R>(&self.rows)
+    }
+
     fn hessian(&self) -> Result<Array2<f64>, String> {
         Ok(self.channels.hessian::<K, R>(&self.rows)?.to_dense())
     }
 
-    fn hessian_along(&self, u: &Array1<f64>) -> Result<Array2<f64>, String> {
-        let along = std::slice::from_ref(u);
-        Ok(self.channels.hessians_along::<K, R>(along, &self.rows)?.remove(0).to_dense())
+    fn hessians_along(&self, directions: &[Array1<f64>]) -> Result<Vec<RowCoeffOperator>, String> {
+        self.channels.hessians_along::<K, R>(directions, &self.rows)
     }
 
-    fn hessian_along_both(
+    fn hessians_along_both(
         &self,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Result<Array2<f64>, String> {
-        let along = [(u.clone(), v.clone())];
-        Ok(self.channels.hessians_along_both::<K, R>(&along, &self.rows)?.remove(0).to_dense())
+        pairs: &[(Array1<f64>, Array1<f64>)],
+    ) -> Result<Vec<RowCoeffOperator>, String> {
+        self.channels.hessians_along_both::<K, R>(pairs, &self.rows)
+    }
+
+    fn second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Array1<f64>, String> {
+        self.channels.second_correction_traces::<K, R>(
+            factor,
+            second_modes,
+            directions,
+            pairs,
+            &self.rows,
+        )
     }
 
     fn trace_curvature(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String> {
@@ -278,41 +325,64 @@ pub(crate) fn hessian_workspace<const K: usize, F: ChannelRowFamily<K>>(
 ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
     let blocks = predictor_designs(family, specs)?;
     let rows = family.likelihood_rows(block_states, 0)?;
-    let channels = rows.channels(&blocks)?;
-    let hessian = channels.hessian::<K, F::Row>(&rows.rows)?;
-    Ok(Some(Arc::new(JointHessianWorkspace::<K, F> {
-        family: family.clone(),
-        block_states: block_states.to_vec(),
-        blocks,
-        value: (channels, rows.rows),
-        hessian,
-        derivatives: OnceLock::new(),
-    })))
+    let score_depth = F::MEASURES_SCORE_TERMS.then_some(rows.rows.len());
+    let value = rows.derivatives(&blocks)?;
+    let point = Arc::new((family.clone(), block_states.to_vec()));
+    let at = Arc::clone(&point);
+    Ok(Some(Arc::new(RowWorkspace::new(
+        value,
+        score_depth,
+        move || at.0.log_likelihood_only(&at.1),
+        move |directions| point.0.likelihood_rows(&point.1, directions)?.derivatives(&blocks),
+    ))))
 }
 
-/// The matrix-free joint Hessian at fixed block states, with its derivatives.
-struct JointHessianWorkspace<const K: usize, F: ChannelRowFamily<K>> {
-    family: F,
-    block_states: Vec<ParameterBlockState>,
-    blocks: Vec<SharedDesign>,
-    /// The channels and rows of the gradient and the Hessian.
-    value: (Channels, Vec<F::Row>),
-    hessian: RowCoeffOperator,
-    /// The channels and rows of the derivatives, built on the first request so
-    /// that a value-only evaluation never builds them (#2940).
-    derivatives: OnceLock<(Channels, Vec<F::Row>)>,
+/// The joint Hessian at fixed block states and its derivatives, from rows that are evaluated
+/// once for all who ask.
+pub(crate) struct RowWorkspace {
+    /// The loss to second order.
+    value: Box<dyn PointDerivatives>,
+    /// Where the terms of the score are reported, the depth that their sum counts at least.
+    score_depth: Option<usize>,
+    /// How to evaluate the log-likelihood, and its value once it was asked for.
+    log_likelihood: Box<dyn Fn() -> Result<f64, String> + Send + Sync>,
+    evaluated: RayonSafeOnce<Result<f64, String>>,
+    /// The loss with rows deep enough for so many coefficient directions, one or two.
+    deeper: Box<dyn Fn(usize) -> Result<Box<dyn PointDerivatives>, String> + Send + Sync>,
+    hessian: RayonSafeOnce<Result<Array2<f64>, String>>,
+    /// The losses for one and for two directions, built on the first request: a value-only
+    /// evaluation never builds them (#2940).
+    derivatives: [RayonSafeOnce<Result<Box<dyn PointDerivatives>, String>>; 2],
 }
 
-impl<const K: usize, F: ChannelRowFamily<K>> JointHessianWorkspace<K, F> {
-    /// Two concurrent first requests may both build the rows; every operator
-    /// reads the ones that were kept, so all share one set of design identities.
-    fn derivatives(&self) -> Result<&(Channels, Vec<F::Row>), String> {
-        if let Some(built) = self.derivatives.get() {
-            return Ok(built);
+impl RowWorkspace {
+    pub(crate) fn new(
+        value: Box<dyn PointDerivatives>,
+        score_depth: Option<usize>,
+        log_likelihood: impl Fn() -> Result<f64, String> + Send + Sync + 'static,
+        deeper: impl Fn(usize) -> Result<Box<dyn PointDerivatives>, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            value,
+            score_depth,
+            log_likelihood: Box::new(log_likelihood),
+            evaluated: RayonSafeOnce::new(),
+            deeper: Box::new(deeper),
+            hessian: RayonSafeOnce::new(),
+            derivatives: [const { RayonSafeOnce::new() }; 2],
         }
-        let rows = self.family.likelihood_rows(&self.block_states, 2)?;
-        let channels = rows.channels(&self.blocks)?;
-        Ok(self.derivatives.get_or_init(|| (channels, rows.rows)))
+    }
+
+    fn log_likelihood(&self) -> Result<f64, String> {
+        self.evaluated.get_or_compute(|| (self.log_likelihood)()).clone()
+    }
+
+    /// The loss for derivatives along `directions` directions. Deeper rows serve as well.
+    fn along(&self, directions: usize) -> Result<&dyn PointDerivatives, String> {
+        let kept = &self.derivatives[directions - 1..];
+        let built = kept.iter().find_map(RayonSafeOnce::get);
+        let built = built.unwrap_or_else(|| kept[0].get_or_compute(|| (self.deeper)(directions)));
+        built.as_deref().map_err(Clone::clone)
     }
 }
 
@@ -320,19 +390,30 @@ fn shared(operator: RowCoeffOperator) -> Option<Arc<dyn HyperOperator>> {
     Some(Arc::new(operator))
 }
 
-impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
-    for JointHessianWorkspace<K, F>
-{
+impl ExactNewtonJointHessianWorkspace for RowWorkspace {
+    /// The outer search asks for the derivatives from inside a parallel loop, where building
+    /// the rows would hold up every other task.
+    fn warm_up_outer_caches_for_mode(&self, mode: EvalMode) -> Result<(), String> {
+        match mode {
+            EvalMode::ValueOnly => Ok(()),
+            EvalMode::ValueAndGradient => self.along(1).map(drop),
+            EvalMode::ValueGradientHessian => self.along(2).map(drop),
+        }
+    }
+
+    fn joint_log_likelihood_evaluation(&self) -> Result<Option<f64>, String> {
+        self.log_likelihood().map(Some)
+    }
+
     /// A family that answers its joint gradient analytically never builds the
     /// working sets that would carry the score of the certified mode to the
     /// constrained posterior, so the workspace hands it over (#2474).
     fn joint_gradient_evaluation(
         &self,
     ) -> Result<Option<ExactNewtonJointGradientEvaluation>, String> {
-        let (channels, rows) = &self.value;
         Ok(Some(ExactNewtonJointGradientEvaluation {
-            log_likelihood: self.family.log_likelihood_only(&self.block_states)?,
-            gradient: -channels.gradient::<K, F::Row>(rows)?,
+            log_likelihood: self.log_likelihood()?,
+            gradient: -self.value.gradient()?,
         }))
     }
 
@@ -342,27 +423,22 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
     /// standardized fit, so the sum rounds at about 1e-10, and a band built on the
     /// assembled gradient asked the inner solve for a residual of 1e-11 that its
     /// arithmetic cannot represent.
-    fn joint_gradient_accumulation(
-        &self,
-    ) -> Result<Option<gam_linalg::roundoff::GradientAccumulation>, String> {
-        if !F::MEASURES_SCORE_TERMS {
+    fn joint_gradient_accumulation(&self) -> Result<Option<GradientAccumulation>, String> {
+        let Some(least) = self.score_depth else {
             return Ok(None);
-        }
-        let (channels, rows) = &self.value;
-        Ok(Some(gam_linalg::roundoff::GradientAccumulation {
-            accumulation_depth: rows.len(),
-            absolute_sums: channels.score_term_sums::<K, F::Row>(rows)?,
-        }))
+        };
+        let mut terms = self.value.gradient_accumulation()?;
+        terms.accumulation_depth = terms.accumulation_depth.max(least);
+        Ok(Some(terms))
     }
 
+    /// Several readers in one Newton cycle need the same matrix.
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(self.hessian.to_dense()))
+        self.hessian.get_or_compute(|| self.value.hessian()).clone().map(Some)
     }
 
     fn directional_derivative(&self, u: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .directional_derivative_operator(u)?
-            .map(|operator| operator.to_dense()))
+        self.along(1)?.hessian_along(u).map(Some)
     }
 
     fn directional_derivative_operator(
@@ -376,8 +452,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         &self,
         directions: &[Array1<f64>],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        let (channels, rows) = self.derivatives()?;
-        let operators = channels.hessians_along::<K, F::Row>(directions, rows)?;
+        let operators = self.along(1)?.hessians_along(directions)?;
         Ok(operators.into_iter().map(shared).collect())
     }
 
@@ -386,9 +461,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         u: &Array1<f64>,
         v: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        Ok(self
-            .second_directional_derivative_operator(u, v)?
-            .map(|operator| operator.to_dense()))
+        self.along(2)?.hessian_along_both(u, v).map(Some)
     }
 
     fn second_directional_derivative_operator(
@@ -404,8 +477,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         &self,
         pairs: &[(Array1<f64>, Array1<f64>)],
     ) -> Result<Vec<Option<Arc<dyn HyperOperator>>>, String> {
-        let (channels, rows) = self.derivatives()?;
-        let operators = channels.hessians_along_both::<K, F::Row>(pairs, rows)?;
+        let operators = self.along(2)?.hessians_along_both(pairs)?;
         Ok(operators.into_iter().map(shared).collect())
     }
 
@@ -416,15 +488,8 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointHessianWorkspace
         directions: &Array2<f64>,
         pairs: &[(usize, usize)],
     ) -> Result<Option<Array1<f64>>, String> {
-        let (channels, rows) = self.derivatives()?;
-        let traces = channels.second_correction_traces::<K, F::Row>(
-            factor,
-            second_modes,
-            directions,
-            pairs,
-            rows,
-        )?;
-        Ok(Some(traces))
+        let loss = self.along(2)?;
+        loss.second_correction_traces(factor, second_modes, directions, pairs).map(Some)
     }
 }
 

@@ -15,7 +15,7 @@ pub use crate::products::{
     compensated_dot, fast_ab, fast_ab_into, fast_abt, fast_ata, fast_atb, fast_atb_with_parallelism,
     fast_atv, fast_av, fast_av_into, fast_av_view_into, fast_joint_hessian_2x2, fast_xt_diag_x,
     fast_xt_diag_x_with_parallelism, fast_xt_diag_y, matmul_parallelism,
-    stream_weighted_crossprod_into,
+    stream_weighted_crossprod_into, transpose_product_depth,
 };
 
 thread_local! {

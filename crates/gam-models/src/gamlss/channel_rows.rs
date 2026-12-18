@@ -788,9 +788,31 @@ impl Channels {
         Ok(gradient)
     }
 
-    /// `Σᵢ |X_ij g_i|` for every coefficient `j`: the size of the terms whose sum `s`
-    /// vanishes at a mode.
-    pub(crate) fn score_term_sums<const K: usize, R: RowLoss<K> + Sync>(
+    /// The most additions behind one coordinate of [`Self::gradient`].
+    fn gradient_depth(&self, rows: usize) -> usize {
+        let depth = |design: &SharedDesign| match design.matrix().as_dense_ref() {
+            Some(dense) if dense.is_standard_layout() => {
+                gam_linalg::faer_ndarray::transpose_product_depth(rows)
+            }
+            _ => rows,
+        };
+        self.designs.iter().map(depth).max().unwrap_or(0) + self.designs.len()
+    }
+
+    /// The sizes of the terms whose sum `s` vanishes at a mode: `Σᵢ |X_ij g_i|` for every
+    /// coefficient `j`.
+    pub(crate) fn gradient_accumulation<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        rows: &[R],
+    ) -> Result<gam_linalg::roundoff::GradientAccumulation, String> {
+        Ok(gam_linalg::roundoff::GradientAccumulation {
+            accumulation_depth: self.gradient_depth(rows.len()),
+            absolute_sums: self.score_term_sums(rows)?,
+        })
+    }
+
+    /// `Σᵢ |X_ij g_i|` for every coefficient `j`.
+    fn score_term_sums<const K: usize, R: RowLoss<K> + Sync>(
         &self,
         rows: &[R],
     ) -> Result<Array1<f64>, String> {
@@ -1202,5 +1224,160 @@ impl Channels {
             .zip(second_modes.columns())
             .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a, b]])
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod shared_primary_tests {
+    use super::*;
+    use gam_problem::HyperOperator;
+
+    /// The row loss `w·exp(a·η)`, whose every derivative is `w·exp(a·η)` times products of `a`.
+    struct Exponential {
+        size: f64,
+        slopes: [f64; 4],
+    }
+
+    impl RowLoss<4> for Exponential {
+        const ORDERS: [i32; 4] = [0; 4];
+
+        fn gradient(&self) -> Result<[f64; 4], String> {
+            Ok(self.slopes.map(|slope| self.size * slope))
+        }
+
+        fn curvature(&self, along: &[&[f64; 4]]) -> Result<[[f64; 4]; 4], String> {
+            let size: f64 = along.iter().map(|step| dot(&self.slopes, step)).product();
+            Ok(self.slopes.map(|a| self.slopes.map(|b| self.size * size * a * b)))
+        }
+    }
+
+    const ROWS: usize = 300;
+    const TOTAL: usize = 9;
+
+    fn wave(i: usize, j: usize, salt: usize) -> f64 {
+        ((3 * i + 7 * j + 11 * salt) as f64 * 0.37).sin()
+    }
+
+    /// Two time designs that move the entry and the exit, a covariate design that moves both, and
+    /// two slope designs with a primary each. With `levels` the covariate is a factor stored
+    /// sparsely, else a dense array.
+    fn channels(levels: bool) -> (Channels, [(usize, Array2<f64>, Moved); 5]) {
+        let dense = |p: usize, salt: usize| Array2::from_shape_fn((ROWS, p), |(i, j)| wave(i, j, salt));
+        let factor = Array2::from_shape_fn((ROWS, 5), |(i, j)| if i % 5 == j { 1.0 } else { 0.0 });
+        let parts = [
+            (0, dense(2, 1), smallvec![0]),
+            (0, dense(2, 2), smallvec![1]),
+            (2, if levels { factor } else { dense(5, 3) }, smallvec![0, 1]),
+            (7, dense(2, 4), smallvec![2]),
+            (7, dense(2, 5), smallvec![3]),
+        ];
+        let stored = |(start, design, moved): &(usize, Array2<f64>, Moved)| {
+            let matrix = if levels && *start == 2 {
+                let entries: Vec<_> = (0..ROWS)
+                    .map(|i| faer::sparse::Triplet::new(i, i % 5, 1.0))
+                    .collect();
+                let sparse = faer::sparse::SparseColMat::try_new_from_triplets(ROWS, 5, &entries);
+                DesignMatrix::from(sparse.expect("one entry to a row"))
+            } else {
+                DesignMatrix::from(design)
+            };
+            assert_eq!(matrix.has_full_rows(), !(levels && *start == 2));
+            (*start, SharedDesign::new(matrix), moved.clone())
+        };
+        (Channels::moving(parts.iter().map(stored)), parts)
+    }
+
+    fn close(what: &str, walked: ArrayView2<'_, f64>, reference: &Array2<f64>) {
+        assert_eq!(walked.dim(), reference.dim(), "{what}");
+        let size = reference.iter().fold(0.0_f64, |size, entry| size.max(entry.abs()));
+        let gap = (&walked - reference).iter().fold(0.0_f64, |gap, entry| gap.max(entry.abs()));
+        assert!(size > 0.0, "{what} of the fixture vanishes");
+        assert!(gap <= 1e-12 * size, "{what} is {gap:e} from its rows' sum, of size {size:e}");
+    }
+
+    /// Where a design moves two primaries, two designs add up at one, and two read the same
+    /// coefficients, the row is still `w·exp(b·β)` in the coefficients. With its whole slope `b`
+    /// written out, every walk has a closed form.
+    #[test]
+    fn walks_through_shared_primaries_are_those_of_the_whole_jacobian_932() {
+        for levels in [false, true] {
+            let (channels, parts) = channels(levels);
+            let rows: Vec<Exponential> = (0..ROWS)
+                .map(|i| Exponential {
+                    size: 0.5 + 0.4 * wave(i, 0, 6),
+                    slopes: std::array::from_fn(|a| 0.6 * wave(i, a, 7)),
+                })
+                .collect();
+            let whole = |i: usize| {
+                let mut slope = Array1::<f64>::zeros(TOTAL);
+                for (start, design, moved) in &parts {
+                    let through: f64 = moved.iter().map(|&a| rows[i].slopes[a]).sum();
+                    slope
+                        .slice_mut(s![*start..start + design.ncols()])
+                        .scaled_add(through, &design.row(i));
+                }
+                slope
+            };
+            // Σ_i w_i·f(b_i)·b_i b_iᵀ, and Σ_i w_i·b_i f(b_i)ᵀ for a vector f.
+            let matrix = |f: &dyn Fn(&Array1<f64>) -> f64| {
+                (0..ROWS).fold(Array2::<f64>::zeros((TOTAL, TOTAL)), |sum, i| {
+                    let b = whole(i);
+                    let column = b.view().insert_axis(Axis(1));
+                    sum + column.dot(&column.t()) * (rows[i].size * f(&b))
+                })
+            };
+            let table = |f: &dyn Fn(&Array1<f64>) -> Array1<f64>| {
+                (0..ROWS).map(|i| (rows[i].size, whole(i))).fold(None, |sum, (size, b)| {
+                    let entries = f(&b);
+                    let part = b.insert_axis(Axis(1)).dot(&entries.insert_axis(Axis(0))) * size;
+                    Some(sum.map_or_else(|| part.clone(), |sum: Array2<f64>| sum + &part))
+                })
+                .expect("the fixture has rows")
+            };
+            let direction = |salt: usize| Array1::from_shape_fn(TOTAL, |j| wave(j, 2, salt));
+            let (u, v) = (direction(8), direction(9));
+            let factor = Array2::from_shape_fn((TOTAL, 3), |(j, k)| wave(j, k, 10));
+            let weight = factor.dot(&factor.t());
+
+            let gradient = channels.gradient(&rows).expect("s").insert_axis(Axis(1));
+            close("s", gradient.view(), &table(&|_| Array1::ones(1)));
+            let hessian = channels.hessian(&rows).expect("H").to_dense();
+            close("H", hessian.view(), &matrix(&|_| 1.0));
+            assert_eq!(hessian, hessian.t(), "H is not exactly symmetric");
+            let along = channels.hessians_along(&[u.clone()], &rows).expect("D_u H");
+            close("D_u H", along[0].to_dense().view(), &matrix(&|b| b.dot(&u)));
+            let pair = [(u.clone(), v.clone())];
+            let both = channels.hessians_along_both(&pair, &rows).expect("D_v D_u H");
+            close("D_v D_u H", both[0].to_dense().view(), &matrix(&|b| b.dot(&u) * b.dot(&v)));
+            let curvature = channels.trace_curvature(&weight, &rows).expect("trace curvature");
+            let energy = |b: &Array1<f64>| b.dot(&weight.dot(b));
+            close("the trace's curvature", curvature.to_dense().view(), &matrix(&energy));
+
+            let squares = |b: &Array1<f64>| {
+                let image = factor.t().dot(b);
+                Array1::from_shape_fn(9, |at| image[at / 3] * image[at % 3])
+            };
+            for fixed in [vec![], vec![&u], vec![&u, &v]] {
+                let within = channels.along_each_within(&fixed, factor.view(), &rows).expect("axes");
+                let step = |b: &Array1<f64>| fixed.iter().map(|w| b.dot(*w)).product::<f64>();
+                close("Uᵀ D_a M U", within.view(), &table(&|b| squares(b) * step(b)));
+            }
+            let weights = [weight.clone()];
+            let against = channels.along_each_against(&[u.clone()], &weights, &rows).expect("axes");
+            let slope = |b: &Array1<f64>| Array1::from_elem(1, b.dot(&u) * energy(b));
+            close("⟨D_a D_u H, W⟩", against[0].view(), &table(&slope));
+
+            let directions = ndarray::stack(Axis(1), &[u.view(), v.view()]).expect("two columns");
+            let mode = direction(11);
+            let modes = mode.clone().insert_axis(Axis(1));
+            let traces = channels.second_correction_traces(&factor, &modes, &directions, &[(0, 1)], &rows);
+            let reference = (0..ROWS).map(|i| {
+                let b = whole(i);
+                rows[i].size * energy(&b) * (b.dot(&mode) + b.dot(&u) * b.dot(&v))
+            });
+            let traces = traces.expect("second corrections").insert_axis(Axis(1));
+            let reference = Array2::from_elem((1, 1), reference.sum::<f64>());
+            close("the second correction", traces.view(), &reference);
+        }
     }
 }

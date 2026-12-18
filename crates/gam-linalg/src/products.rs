@@ -206,6 +206,14 @@ fn av_into(a: ArrayView2<'_, f64>, v: ArrayView1<'_, f64>, mut out: ArrayViewMut
     );
 }
 
+/// The most additions that one coordinate of [`fast_atv`] passes through when the
+/// matrix has `rows` rows and is stored in row-major order: those of one block, then
+/// one for each level of the pairwise sum of the blocks.
+pub const fn transpose_product_depth(rows: usize) -> usize {
+    let block = if rows < ATV_BLOCK_ROWS { rows } else { ATV_BLOCK_ROWS };
+    block + rows.div_ceil(ATV_BLOCK_ROWS).next_power_of_two().trailing_zeros() as usize
+}
+
 /// `out = Σ add_block(first row, rows)` over blocks of [`ATV_BLOCK_ROWS`] rows.
 fn sum_row_blocks(
     a: &[f64],
