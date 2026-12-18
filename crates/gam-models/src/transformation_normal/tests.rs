@@ -1323,15 +1323,6 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
         &present(workspace.second_directional_derivative(&u, &v)),
         hessian_uv,
     );
-    let present = |result: Result<Option<Array1<f64>>, String>| {
-        result.expect("workspace vector").expect("workspace vector present")
-    };
-    assert_vector("H v", &present(workspace.hessian_matvec(&v)), &hessian.dot(&v));
-    assert_vector(
-        "diag H",
-        &present(workspace.hessian_diagonal()),
-        &hessian.diag().to_owned(),
-    );
 
     // The outer engine's projected traces, `tr(Fᵀ M F)`.
     let columns = |vectors: &[&Array1<f64>]| {

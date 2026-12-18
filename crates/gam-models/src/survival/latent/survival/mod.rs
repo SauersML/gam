@@ -4332,20 +4332,6 @@ where
         self.cached_dense_hessian().map(Some)
     }
 
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        self.family.joint_hessian_product(&self.block_states, v).map(Some)
-    }
-
-    fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        out.assign(&self.family.joint_hessian_product(&self.block_states, v)?);
-        Ok(true)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        let dense = self.cached_dense_hessian()?;
-        Ok(Some(dense.diag().to_owned()))
-    }
-
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,

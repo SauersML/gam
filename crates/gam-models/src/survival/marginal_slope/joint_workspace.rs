@@ -55,23 +55,6 @@ impl ExactNewtonJointHessianWorkspace for SurvivalMarginalSlopeExactNewtonJointH
         Ok(Some(self.joint.2.clone()))
     }
 
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.joint.2.dot(v)))
-    }
-
-    fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        ndarray::linalg::general_mat_vec_mul(1.0, &self.joint.2, v, 0.0, out);
-        Ok(true)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.joint.2.diag().to_owned()))
-    }
-
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,

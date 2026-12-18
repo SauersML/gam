@@ -1024,7 +1024,7 @@
     }
 
     #[test]
-    fn latent_binary_exact_joint_hessian_and_workspace_matvec_match_fd() {
+    fn latent_binary_exact_joint_hessian_and_workspace_derivative_match_fd() {
         let family = fixed_sigma_binary_test_family();
         let beta = array![0.15, 0.25, 0.1, -0.15];
         let states = latent_binary_states_from_joint_beta(&family, &beta);
@@ -1076,16 +1076,6 @@
             .expect("latent binary hessian workspace")
             .expect("workspace should exist");
         let direction = array![0.4, -0.2, 0.3, 0.1];
-        let hv = workspace
-            .hessian_matvec(&direction)
-            .expect("workspace matvec")
-            .expect("workspace should support matvec");
-        let dense_hv = analytic_hessian.dot(&direction);
-        assert!(
-            max_relative_array1(&hv, &dense_hv) < 1e-12,
-            "latent binary workspace HVP mismatch: hv={hv:?}, dense={dense_hv:?}"
-        );
-
         let dh = workspace
             .directional_derivative(&direction)
             .expect("workspace dH")

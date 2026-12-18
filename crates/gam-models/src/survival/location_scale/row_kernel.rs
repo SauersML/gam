@@ -2485,40 +2485,6 @@ impl crate::row_kernel::RowKernel<SLS_ROW_K> for SurvivalLsRowKernel<'_> {
         }
     }
 
-    fn add_diagonal_quadratic(
-        &self,
-        row: usize,
-        h: &[[f64; SLS_ROW_K]; SLS_ROW_K],
-        diag: &mut [f64],
-    ) {
-        // diag[c] += Σ_{a,b ∈ block(c)} h[a][b]·row_a[c]·row_b[c]. Only
-        // same-block channel pairs touch a given coefficient's diagonal slot.
-        let rows: Vec<Option<(usize, Array1<f64>)>> = (0..SLS_ROW_K)
-            .map(|ch| self.channel_block(ch).zip(self.channel_row(ch, row)))
-            .collect();
-        for a in 0..SLS_ROW_K {
-            let Some((ba, ra)) = rows[a].as_ref() else {
-                continue;
-            };
-            for b in 0..SLS_ROW_K {
-                let hab = h[a][b];
-                if hab == 0.0 {
-                    continue;
-                }
-                let Some((bb, rb)) = rows[b].as_ref() else {
-                    continue;
-                };
-                if ba != bb {
-                    continue;
-                }
-                let off = self.offsets[*ba];
-                for (k, (&va, &vb)) in ra.iter().zip(rb.iter()).enumerate() {
-                    diag[off + k] += hab * va * vb;
-                }
-            }
-        }
-    }
-
     /// Batched all-axes first directional derivative with each row's primary
     /// values and outer derivative plan built ONCE and reused across every
     /// swept axis.

@@ -649,59 +649,7 @@ pub(crate) fn outerobjective_andgradient<F: CustomFamily + Clone + Send + Sync +
 #[derive(Clone)]
 pub(crate) struct OneBlockIdentityFamily;
 
-pub(crate) struct CountingHessianWorkspace {
-    pub(crate) dense_calls: Arc<AtomicUsize>,
-    pub(crate) matvec_calls: Arc<AtomicUsize>,
-    pub(crate) builds_dense: bool,
-}
-
-impl ExactNewtonJointHessianWorkspace for CountingHessianWorkspace {
-    fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
-        self.dense_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(self.builds_dense.then(|| Array2::eye(2)))
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        self.matvec_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(v.clone()))
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(Array1::ones(2)))
-    }
-
-    fn directional_derivative(&self, arr: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(None)
-    }
-}
-
-#[test]
-pub(crate) fn a_workspace_hessian_is_its_dense_build_and_its_products_where_it_has_none() {
-    for (builds_dense, products) in [(true, 0), (false, 2)] {
-        let dense_calls = Arc::new(AtomicUsize::new(0));
-        let matvec_calls = Arc::new(AtomicUsize::new(0));
-        let workspace: Arc<dyn ExactNewtonJointHessianWorkspace> =
-            Arc::new(CountingHessianWorkspace {
-                dense_calls: Arc::clone(&dense_calls),
-                matvec_calls: Arc::clone(&matvec_calls),
-                builds_dense,
-            });
-        let hessian =
-            exact_newton_joint_hessian_from_workspace(&workspace, 2, "counting workspace")
-                .expect("the Hessian builds")
-                .expect("the workspace offers one");
-        assert_eq!(hessian, Array2::<f64>::eye(2));
-        assert_eq!(dense_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(matvec_calls.load(Ordering::Relaxed), products);
-    }
-}
-
-/// The quartic's joint curvature served through an HVP workspace AND declared as a
+/// The quartic's joint curvature served through a workspace AND declared as a
 /// dense p×p, counting every materialization of the declaration (#979, gam#1088).
 /// `consumed_non_finite` puts a NaN in the curvature the inner solve reads off the workspace.
 #[derive(Clone)]
@@ -727,19 +675,6 @@ impl DeclaredDenseQuarticWorkspace {
 impl ExactNewtonJointHessianWorkspace for DeclaredDenseQuarticWorkspace {
     fn hessian_dense(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(Some(array![[self.served_curvature()]]))
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, direction: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        assert_eq!(direction.len(), 1);
-        Ok(Some(direction * self.served_curvature()))
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(array![self.served_curvature()]))
     }
 
     fn directional_derivative(&self, direction: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {

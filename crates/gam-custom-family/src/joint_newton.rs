@@ -74,30 +74,17 @@ pub(crate) fn joint_hessian_finite_check(hessian: &Array2<f64>) -> Result<(), Cu
     }
 }
 
-/// The joint Hessian of a workspace, or `None` where it offers none: its own dense build, or one
-/// batched product with the identity, which sweeps the rows once for all columns.
+/// The joint Hessian of a workspace, or `None` where it offers none.
 pub fn exact_newton_joint_hessian_from_workspace(
     workspace: &Arc<dyn ExactNewtonJointHessianWorkspace>,
     total: usize,
     context: &str,
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     ensure_exact_joint_hessian_dense_budget(total, context)?;
-    let matrix = match workspace.hessian_dense()? {
-        Some(matrix) => matrix,
-        None if workspace.hessian_matvec_available() => {
-            let mut matrix = Array2::<f64>::zeros((total, total));
-            if !workspace.hessian_apply_mat(&Array2::eye(total), &mut matrix)? {
-                return Err(CustomFamilyError::UnsupportedConfiguration {
-                    reason: format!(
-                        "{context}: the workspace announced Hessian products and served none"
-                    ),
-                });
-            }
-            matrix
-        }
-        None => return Ok(None),
-    };
-    symmetrized_square_matrix(matrix, total, context).map(Some)
+    workspace
+        .hessian_dense()?
+        .map(|matrix| symmetrized_square_matrix(matrix, total, context))
+        .transpose()
 }
 
 pub(crate) fn symmetrized_square_matrix(

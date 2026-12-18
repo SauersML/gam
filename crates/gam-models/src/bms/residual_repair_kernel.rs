@@ -1315,31 +1315,6 @@ impl RowKernel<5> for ResidualDriveKernel {
             }
         }
     }
-
-    fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; 5]; 5], diag: &mut [f64]) {
-        {
-            let mut md = ndarray::ArrayViewMut1::from(&mut diag[self.slices.marginal.clone()]);
-            self.family
-                .marginal_design
-                .squared_axpy_row_into(row, h[0][0], &mut md)
-                .expect("marginal squared_axpy dim mismatch");
-        }
-        {
-            let mut gd = ndarray::ArrayViewMut1::from(&mut diag[self.slices.slope.clone()]);
-            self.family
-                .slope_design
-                .squared_axpy_row_into(row, h[1][1], &mut gd)
-                .expect("slope squared_axpy dim mismatch");
-        }
-        let rho = self.residual_jacobian_rows(row);
-        for (j, out) in diag[self.residual.clone()].iter_mut().enumerate() {
-            for a in 0..3 {
-                for b in 0..3 {
-                    *out += h[2 + a][2 + b] * rho[a][j] * rho[b][j];
-                }
-            }
-        }
-    }
 }
 
 impl ResidualDriveRows for ResidualDriveKernel {
@@ -1542,13 +1517,6 @@ mod residual_drive_kernel_tests {
                 target[[2 + j, 0]] += c_q[j];
                 target[[1, 2 + j]] += c_g[j];
                 target[[2 + j, 1]] += c_g[j];
-            }
-        }
-        fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; 5]; 5], diag: &mut [f64]) {
-            let mut dense = Array2::<f64>::zeros((self.theta.len(), self.theta.len()));
-            self.add_pullback_hessian(row, h, &mut dense);
-            for (j, out) in diag.iter_mut().enumerate() {
-                *out += dense[[j, j]];
             }
         }
     }
