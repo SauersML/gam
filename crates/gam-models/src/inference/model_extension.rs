@@ -127,15 +127,13 @@ impl FittedModel {
     }
 
     /// The variance of `η` that the rows of `data` carry beyond that of the coefficients, `None`
-    /// where no row does: what the measure-jet terms cannot know away from their support, and the
-    /// effects of a `group(g)` or `s(x, g, bs="re")` level that training never saw. Such an effect
-    /// is a draw `N(0, σ_b²)` from the fitted variance between groups, as
+    /// where no row does: the effects of a `group(g)` or `s(x, g, bs="re")` level that training
+    /// never saw. Such an effect is a draw `N(0, σ_b²)` from the fitted variance between groups, as
     /// [`FittedModel::extend_with_group`] has it.
     ///
-    /// `data` are the raw rows: clipped to the training ranges they no longer show how far out they
-    /// lie. A model that is not `Standard`, bends its link or obeys inequality constraints gets
-    /// `None` whatever its rows: its predictor adds no variance to its law, so its bands leave this
-    /// one out.
+    /// A model that is not `Standard`, bends its link or obeys inequality constraints gets `None`
+    /// whatever its rows: its predictor adds no variance to its law, so its bands leave this one
+    /// out.
     pub fn extrapolation_variance(
         &self,
         data: ArrayView2<'_, f64>,
@@ -148,12 +146,7 @@ impl FittedModel {
         {
             return Ok(None);
         }
-        let jets = self.measure_jet_extrapolation_variance(data, col_map)?;
-        let groups = self.unseen_group_variance(data, col_map)?;
-        Ok(match (jets, groups) {
-            (Some(jets), Some(groups)) => Some(jets + groups),
-            (jets, groups) => jets.or(groups),
-        })
+        self.unseen_group_variance(data, col_map)
     }
 
     fn unseen_group_variance(

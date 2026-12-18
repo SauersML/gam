@@ -1468,7 +1468,6 @@ fn smooth_form(name: &str) -> Option<SmoothForm> {
         "cyclic" => (SmoothKind::S, Some("cyclic"), 1, ANY),
         "matern" => (SmoothKind::S, Some("matern"), 1, ANY),
         "duchon" => (SmoothKind::S, Some("duchon"), 1, ANY),
-        "mjs" => (SmoothKind::S, Some("mjs"), 1, ANY),
         "curv" => (SmoothKind::S, Some("curv"), 1, ANY),
         "pca" => (SmoothKind::S, Some("pca"), 1, ANY),
         _ => return None,
@@ -1688,7 +1687,7 @@ fn parse_term(raw: &str) -> Result<FormulaPart, String> {
             return Err(format!(
                 "unknown term function `{name}` in '{raw}'. {advice}. \
                  Supported: s(), te(), t2(), ti(), fs(), sz(), tps(), \
-                 cyclic(), matern(), duchon(), sphere(), mjs(), curv(), pca(), linear(), \
+                 cyclic(), matern(), duchon(), sphere(), curv(), pca(), linear(), \
                  nonnegative(), nonpositive(), bounded(), group(), factor(), slope(), \
                  linkwiggle(), timewiggle(), link(), survmodel()"
             ));

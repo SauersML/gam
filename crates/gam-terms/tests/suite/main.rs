@@ -14,8 +14,6 @@ mod duchon_axis_scales;
 #[cfg(test)]
 mod factor_by_level_null_ridge_replays_the_fit;
 #[cfg(test)]
-mod measure_jet_geometry;
-#[cfg(test)]
 mod new_row_predictions_do_not_depend_on_the_batch;
 #[cfg(test)]
 mod parametric_orthogonality_costs_no_dimension_2747;

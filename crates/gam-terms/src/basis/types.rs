@@ -1400,42 +1400,6 @@ pub enum BasisMetadata {
         length_scale: f64,
         constraint_transform: Option<Array2<f64>>,
     },
-    /// Measure-jet spline smooth: multiscale local-jet-residual energy of the
-    /// empirical measure, quadratured on the center set. `centers` are the
-    /// REALIZED barycenter nodes; `order_s` stores the spec's order sentinel
-    /// verbatim as the mode marker (0.0 = per-level/spectral, > 0 = fused
-    /// pin — persisting a realized default would flip the rebuilt mode). The
-    /// penalty depends on the FIT data through `masses`, the realized
-    /// `eps_band`, the support anchors, and the normalization scales, so all
-    /// are persisted and replayed verbatim by
-    /// predict-time (and per-ψ-trial) rebuilds — recomputing either from
-    /// predict rows would change the penalty the coefficients were estimated
-    /// under. `constraint_transform` is the composed `z · z_parametric`
-    /// frozen by the global identifiability pipeline (#532 pattern).
-    MeasureJet {
-        centers: Array2<f64>,
-        input_scale: crate::IsotropicScale,
-        /// Kernel range in the STANDARDIZED frame — the SAME frame as
-        /// `centers`, and the odd one out among the four Euclidean spatial
-        /// families (ThinPlate/Matern/Duchon all store original units).  The
-        /// asymmetry is deliberate: a frozen MeasureJet range replays
-        /// verbatim, and the type carries that (#2636).
-        length_scale: crate::StandardizedUnits,
-        eps_band: Vec<f64>,
-        order_s: f64,
-        alpha: f64,
-        masses: Array1<f64>,
-        support_means: Vec<f64>,
-        penalty_normalization_scales: Vec<f64>,
-        raw_penalty_normalization_scales: Vec<f64>,
-        fused_penalty_normalization_scale: Option<f64>,
-        constraint_transform: Option<Array2<f64>>,
-        /// Ambient input-measurement-error scale `σ_coord` (issue #2225): the
-        /// perpendicular off-manifold residual spread of the fit rows, in the
-        /// centers' (standardized) frame. `None` when it could not be estimated.
-        /// Carried into `MeasureJetFrozenQuadrature::sigma_coord` at freeze time.
-        sigma_coord: Option<f64>,
-    },
     Matern {
         /// Kernel centers in the STANDARDIZED frame (`x / input_scale`).
         centers: Array2<f64>,
@@ -1590,18 +1554,14 @@ pub enum PenaltySource {
         penalized_margins: Vec<usize>,
     },
     TensorGlobalRidge,
-    /// The jet energy of a measure-jet smooth at one scale of its band.
-    MeasureJetScale {
-        level: usize,
-    },
     Other(String),
 }
 
 impl PenaltySource {
     /// Whether this is the curvature of a smooth, whose null space the ridge of the double
-    /// penalty shrinks. A smooth can have several: one for every scale or level.
+    /// penalty shrinks. A smooth can have several: one for every level.
     pub(crate) fn is_curvature(&self) -> bool {
-        matches!(self, Self::Primary | Self::MeasureJetScale { .. })
+        matches!(self, Self::Primary)
     }
 }
 

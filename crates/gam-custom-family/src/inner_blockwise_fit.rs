@@ -128,21 +128,6 @@ pub(crate) fn inner_blockwise_fit<F: CustomFamily + Clone + Send + Sync + 'stati
     let mut states = buildblock_states(family, specs)?;
     refresh_all_block_etas(family, specs, &mut states)?;
     let total_joint_p = specs.iter().map(|spec| spec.design.ncols()).sum::<usize>();
-    // The line search always applies `outer_score_subsample`, so the solve may see it
-    // only when its gradient and Hessian apply it too, which is what a workspace
-    // gradient does. Otherwise the trust region would compare the full-data objective
-    // with the reweighted one, a constant apart, and reject every step (gam#1135).
-    let inner_consumes_subsample = family.inner_coefficient_hessian_hvp_available(specs)
-        && family.inner_joint_workspace_gradient_available(specs);
-    let stripped_subsample_options;
-    let options = if !inner_consumes_subsample && options.outer_score_subsample.is_some() {
-        let mut cleaned = options.clone();
-        cleaned.outer_score_subsample = None;
-        stripped_subsample_options = cleaned;
-        &stripped_subsample_options
-    } else {
-        options
-    };
     let joint_bundle: Option<&gam_problem::JointPenaltyBundle> = options.joint_penalties.as_deref();
     if let Some(bundle) = joint_bundle {
         for (i, spec) in bundle.specs().iter().enumerate() {

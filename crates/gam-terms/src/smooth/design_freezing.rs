@@ -3,7 +3,7 @@ use super::*;
 
 use crate::basis::{
     CenterStrategy, ConstantCurvatureIdentifiability, DuchonSpectralBasis, MaternIdentifiability,
-    MeasureJetFrozenQuadrature, MeasureJetIdentifiability, SphericalSplineIdentifiability,
+    SphericalSplineIdentifiability,
 };
 
 fn frozen_knots(periodic: Option<(f64, f64, usize)>, knots: &Array1<f64>) -> BSplineKnotSpec {
@@ -143,49 +143,6 @@ fn freeze_smooth_basis_from_metadata(
                 Some(transform) => ConstantCurvatureIdentifiability::FrozenTransform { transform },
                 None => ConstantCurvatureIdentifiability::CenterSumToZero,
             };
-        }
-        (
-            SmoothBasisSpec::MeasureJet {
-                spec: s,
-                input_scale: scale,
-                ..
-            },
-            BasisMetadata::MeasureJet {
-                centers,
-                input_scale,
-                length_scale,
-                eps_band,
-                order_s,
-                alpha,
-                masses,
-                support_means,
-                penalty_normalization_scales,
-                raw_penalty_normalization_scales,
-                fused_penalty_normalization_scale,
-                constraint_transform,
-                sigma_coord,
-            },
-        ) => {
-            s.center_strategy = CenterStrategy::UserProvided(centers.clone());
-            s.length_scale = length_scale.standardized_value();
-            s.order_s = *order_s;
-            s.alpha = *alpha;
-            s.num_scales = eps_band.len();
-            // The penalty is an integral over the rows of the fit.
-            s.frozen_quadrature = Some(MeasureJetFrozenQuadrature {
-                masses: masses.clone(),
-                eps_band: eps_band.clone(),
-                support_means: support_means.clone(),
-                penalty_normalization_scales: penalty_normalization_scales.clone(),
-                raw_penalty_normalization_scales: raw_penalty_normalization_scales.clone(),
-                fused_penalty_normalization_scale: *fused_penalty_normalization_scale,
-                sigma_coord: *sigma_coord,
-            });
-            s.identifiability = match constraint_transform.clone() {
-                Some(transform) => MeasureJetIdentifiability::FrozenTransform { transform },
-                None => MeasureJetIdentifiability::CenterSumToZero,
-            };
-            *scale = Some(*input_scale);
         }
         (
             SmoothBasisSpec::Matern {

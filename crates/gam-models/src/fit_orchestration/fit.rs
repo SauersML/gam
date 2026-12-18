@@ -519,30 +519,9 @@ fn prior_uncertainty(
 /// `realized_design` is the design an earlier stage already realized from this
 /// request, when one did (the exact Gaussian boundary certificate does).
 pub(crate) fn fit_standard_model(
-    mut request: StandardFitRequest<'_>,
+    request: StandardFitRequest<'_>,
     realized_design: Option<TermCollectionDesign>,
 ) -> Result<StandardFitResult, FitFailure> {
-    // #2750: resolve every AUTO measure-jet representer range against the
-    // response, once, before anything reads the spec.
-    //
-    // λ cannot move the span a range chooses, so every branch of the dispatch must
-    // start from the same one. A term the screen declines keeps the geometry rule.
-    let seeded = crate::fit_orchestration::drivers::seed_measure_jet_auto_ranges(
-        request.data.view(),
-        request.y.view(),
-        request.weights.view(),
-        &mut request.spec,
-    );
-    if seeded > 0 {
-        log::debug!(
-            "[#2750] screened the representer range of {seeded} auto measure-jet term(s) against \
-             the response before the standard-fit dispatch"
-        );
-    }
-    // A screened range is a different spec from the one the handed design was
-    // realized from.
-    let realized_design = realized_design.filter(|_| seeded == 0);
-
     // #1762/#2273/#3129: a separated binomial design has no finite maximum
     // likelihood. The solver decides that from the realized design before its
     // first solve and, on a Firth-capable family, fits under the Jeffreys prior
@@ -862,86 +841,48 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
         "Gaussian location-scale response rescale must be finite and positive, got {s}"
     );
     let ln_s = s.ln();
-    // Intercept columns of the log-σ (Scale) design, expressed as offsets into
-    // the Scale block's coefficient vector (the block β is laid out in noise
-    // design column order). These are the only constant directions in η_σ
-    // (smooths are sum-to-zero), so shifting them adds `ln(s)` to η_σ uniformly.
-    let scale_intercept_range = result.fit.noise_design.intercept_range.clone();
-
-    // Per-block coefficient surgery. `blocks` is authoritative for
-    // `block_by_role` (predict, the FFI payload, and the reference tests all
-    // read it), and the joint `beta` / `block_states` mirror it.
-    let mut joint_offset = 0usize;
-    for (block_idx, block) in result.fit.fit.blocks.iter_mut().enumerate() {
-        let block_len = block.beta.len();
-        match block.role {
-            BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => {
-                block.beta.mapv_inplace(|v| v * s);
-                if result.fit.fit.beta.len() >= joint_offset + block_len {
-                    for i in 0..block_len {
-                        result.fit.fit.beta[joint_offset + i] *= s;
-                    }
-                }
-                if let Some(state) = result.fit.fit.block_states.get_mut(block_idx) {
-                    state.beta.mapv_inplace(|v| v * s);
-                }
-            }
-            BlockRole::Scale => {
-                for col in scale_intercept_range.clone() {
-                    if col < block.beta.len() {
-                        block.beta[col] += ln_s;
-                    }
-                    let joint_col = joint_offset + col;
-                    if joint_col < result.fit.fit.beta.len() {
-                        result.fit.fit.beta[joint_col] += ln_s;
-                    }
-                    if let Some(state) = result.fit.fit.block_states.get_mut(block_idx)
-                        && col < state.beta.len()
-                    {
-                        state.beta[col] += ln_s;
-                    }
-                }
-            }
-            BlockRole::Time | BlockRole::Threshold => {
-                // Survival-only roles are never produced by the Gaussian
-                // location-scale path; leave them untouched if ever present.
-            }
-        }
-        joint_offset += block_len;
-    }
-
-    // The link-wiggle knots/coefficients live on the mean (identity) channel.
-    if let Some(knots) = result.wiggle_knots.as_mut() {
-        knots.mapv_inplace(|v| v * s);
-    }
-    if let Some(beta_w) = result.beta_link_wiggle.as_mut() {
-        for coef in beta_w.iter_mut() {
-            *coef *= s;
-        }
-    }
-
     // The change of units is one affine map on the saved coefficients, `β_raw = D·β_internal + a`:
     // `D` is `s` on the location and wiggle rows and 1 on the scale rows, `a` is `ln(s)` on the
-    // scale intercepts and 0 elsewhere. A covariance becomes `D·Σ·D`.
+    // intercepts of log σ, its only constant directions, and 0 elsewhere. A covariance becomes
+    // `D·Σ·D`.
+    let scale_intercepts = result.fit.noise_design.intercept_range.clone();
     let mut row_factors: Vec<f64> = Vec::new();
     let mut raw_shift: Vec<f64> = Vec::new();
     for block in &result.fit.fit.blocks {
-        let f = match block.role {
-            BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => s,
-            BlockRole::Scale | BlockRole::Time | BlockRole::Threshold => 1.0,
-        };
-        let block_start = raw_shift.len();
-        row_factors.extend(std::iter::repeat_n(f, block.beta.len()));
-        raw_shift.extend(std::iter::repeat_n(0.0, block.beta.len()));
-        if matches!(block.role, BlockRole::Scale) {
-            for col in scale_intercept_range.clone() {
-                if col < block.beta.len() {
-                    raw_shift[block_start + col] = ln_s;
-                }
-            }
+        for column in 0..block.beta.len() {
+            let (factor, shift) = match block.role {
+                BlockRole::Mean | BlockRole::Location | BlockRole::LinkWiggle => (s, 0.0),
+                BlockRole::Scale if scale_intercepts.contains(&column) => (1.0, ln_s),
+                BlockRole::Scale | BlockRole::Time | BlockRole::Threshold => (1.0, 0.0),
+            };
+            row_factors.push(factor);
+            raw_shift.push(shift);
         }
     }
     let raw_shift = Array1::from(raw_shift);
+    let to_raw = |beta: &mut Array1<f64>, start: usize| {
+        let map = row_factors.iter().zip(&raw_shift).skip(start);
+        for (value, (factor, shift)) in beta.iter_mut().zip(map) {
+            *value = *value * factor + shift;
+        }
+    };
+    let fit = &mut result.fit.fit;
+    to_raw(&mut fit.beta, 0);
+    let mut start = 0;
+    for (index, block) in fit.blocks.iter_mut().enumerate() {
+        to_raw(&mut block.beta, start);
+        if let Some(state) = fit.block_states.get_mut(index) {
+            to_raw(&mut state.beta, start);
+        }
+        start += block.beta.len();
+    }
+    // The link wiggle bends the mean, so its knots are in the units of the response.
+    if let Some(knots) = result.wiggle_knots.as_mut() {
+        knots.mapv_inplace(|v| v * s);
+    }
+    if let Some(beta) = result.beta_link_wiggle.as_mut() {
+        beta.iter_mut().for_each(|value| *value *= s);
+    }
     if let Some(cov) = result.fit.fit.covariance_conditional.as_mut() {
         rescale_covariance_coordinates(cov, &row_factors);
     }
@@ -1027,32 +968,20 @@ pub(crate) fn rescale_gaussian_location_scale_to_raw_with_units(
     // by `ln(s)`, and the REML/LAML objective moves with it. The deviance is `Σ w (y − μ)²` (#2786)
     // and scales by `s²`.
     result.fit.fit.deviance *= s * s;
-    // The number of observations is the fitted eta length for any parameter
-    // block. Use the first block state instead of optional geometry so the
-    // public objective fields stay in one unit system even when covariance or
-    // ALO geometry was not retained.
-    if let Some(n_obs) = result
+    let rows = result.fit.fit.block_states.first().map_or(0, |state| state.eta.len());
+    let shift = rows as f64 * ln_s;
+    result.fit.fit.log_likelihood -= shift;
+    if let Some(mode_log_likelihood) = result
         .fit
         .fit
-        .block_states
-        .first()
-        .map(|state| state.eta.len() as f64)
-        .filter(|&n| n > 0.0)
+        .geometry
+        .as_mut()
+        .and_then(|geometry| geometry.constrained_posterior.as_mut())
+        .and_then(|constrained| constrained.mode_log_likelihood.as_mut())
     {
-        let ln_s = s.ln();
-        result.fit.fit.log_likelihood -= n_obs * ln_s;
-        if let Some(mode_log_likelihood) = result
-            .fit
-            .fit
-            .geometry
-            .as_mut()
-            .and_then(|geometry| geometry.constrained_posterior.as_mut())
-            .and_then(|constrained| constrained.mode_log_likelihood.as_mut())
-        {
-            *mode_log_likelihood -= n_obs * ln_s;
-        }
-        result.fit.fit.shift_criterion(n_obs * ln_s);
+        *mode_log_likelihood -= shift;
     }
+    result.fit.fit.shift_criterion(shift);
 
     result.response_scale = s;
     publish_raw_gaussian_location_scale_predictors(result, raw_offsets)
