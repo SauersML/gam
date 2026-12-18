@@ -1626,6 +1626,95 @@ mod tests {
         }
     }
 
+    /// The group `g` has no event, so the likelihood of its effect rises without end and only the
+    /// Jeffreys prior makes the posterior proper. The draws have the means and the spreads that a
+    /// grid over all three coefficients gives.
+    #[test]
+    fn draws_of_a_group_without_events_match_quadrature() {
+        use gam_models::fit_orchestration::{FitConfig, fit_formula_to_payload};
+
+        let records = (0..60)
+            .map(|i| {
+                let uniform = |step: f64| (0.5 + step * f64::from(i)).fract();
+                let (x, g) = (2.0 * uniform(0.618_033_988_75) - 1.0, i >= 40);
+                let chance = (1.0 + (-0.5 * (-0.5 * x).exp()).exp()).recip();
+                let yes = !g && uniform(0.754_877_666_25) < chance;
+                [f64::from(u8::from(yes)), x, f64::from(u8::from(g))]
+                    .map(|value| format!("{value:.17e}"))
+                    .to_vec()
+                    .into()
+            })
+            .collect();
+        let headers = ["y", "x", "g"].map(str::to_string).to_vec();
+        let data = gam_data::encode_recordswith_inferred_schema(headers, records).expect("encode");
+        let config = FitConfig {
+            family: Some("binomial".to_string()),
+            link: Some("logit".to_string()),
+            noise_formula: Some("linear(x, double_penalty=false)".to_string()),
+            ..FitConfig::default()
+        };
+        let formula = "y ~ linear(g, double_penalty=false)".to_string();
+        let payload = fit_formula_to_payload(formula, &data, &config).expect("a fitted model");
+        let model = SavedModel::from_payload(payload);
+        let fit = fit_result_from_saved_model_for_prediction(&model).expect("a saved fit");
+        assert!(fit.artifacts.jeffreys_arming_evidence.is_some(), "the fit needed the prior");
+        assert_eq!((fit.beta.len(), fit.lambdas.len()), (3, 0));
+
+        let columns = data.column_map();
+        let zeros = Array1::zeros(60);
+        let posterior = LocationScalePosterior::of_saved(
+            &model,
+            SavedRows {
+                data: data.values.view(),
+                col_map: &columns,
+                training_headers: model.training_headers.as_ref(),
+                response: data.values.column(columns["y"]).to_owned(),
+                prior_weights: Array1::ones(60),
+                offset: zeros.clone(),
+                offset_noise: zeros,
+            },
+        )
+        .expect("the density");
+        // Half a spread from node to node, and far out on the side to which the effect escapes.
+        let widths = fit.beta_covariance().expect("a covariance").diag().mapv(f64::sqrt);
+        let away = fit.beta[1].signum();
+        let mut gradient = Array1::zeros(3);
+        let mut nodes = Vec::new();
+        for level in -14..=14 {
+            for effect in -14..=60 {
+                for scale in -14..=14 {
+                    let steps = [f64::from(level), away * f64::from(effect), f64::from(scale)];
+                    let at = &fit.beta + &(&widths * &ndarray::arr1(&steps) * 0.5);
+                    if let Some(log) = posterior.log_density(&at, &mut gradient) {
+                        let edge = level.abs() == 14 || scale.abs() == 14;
+                        nodes.push((at, log, edge || effect == -14 || effect == 60));
+                    }
+                }
+            }
+        }
+        let top = nodes.iter().fold(f64::NEG_INFINITY, |top, node| top.max(node.1));
+        let sum = |value: &dyn Fn(&Array1<f64>) -> f64| -> f64 {
+            nodes.iter().map(|(at, log, _)| value(at) * (log - top).exp()).sum()
+        };
+        let mass = sum(&|_| 1.0);
+        let on_the_edge = nodes.iter().filter(|node| node.2).map(|node| (node.1 - top).exp());
+        let missed = on_the_edge.sum::<f64>() / mass;
+        assert!(missed < 1e-3, "the grid ends where {missed} of the mass lies");
+
+        let draws = draws_of(&model, &data, 4000);
+        assert!(draws.sampler.acceptance_rate().is_some(), "they follow a density");
+        assert!(draws.converged, "rhat {}, ess {}", draws.rhat, draws.ess);
+        let error = 5.0 / draws.ess.sqrt();
+        assert!(error < 0.1, "ess {}", draws.ess);
+        for j in 0..3 {
+            let mean = sum(&|at| at[j]) / mass;
+            let sd = (sum(&|at| (at[j] - mean).powi(2)) / mass).sqrt();
+            let (got, spread) = (draws.posterior_mean[j], draws.posterior_std[j]);
+            assert!((got - mean).abs() < error * sd, "{j}: mean {got}, not {mean}");
+            assert!((spread / sd - 1.0).abs() < error, "{j}: sd {spread}, not {sd}");
+        }
+    }
+
     fn draws_of(
         model: &SavedModel,
         data: &gam_data::EncodedDataset,
