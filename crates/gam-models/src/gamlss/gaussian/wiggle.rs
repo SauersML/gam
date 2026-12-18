@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 use gam_row_macros::row_program;
@@ -187,8 +183,7 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         self.weights.sum()
     }
 
-    // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
-    // not, but it is armed only when the unarmed fit proves it is needed (#979).
+    // Armed only when the unarmed fit proves the prior is needed (#979).
     fn joint_jeffreys_term_required(&self) -> bool {
         self.jeffreys_armed
     }
@@ -257,14 +252,8 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
                 if !q.is_finite() {
                     return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian mean-plus-wiggle predictor", eta_mu[i], q));
                 }
-                // A zero-weight row must be inert in the response channel too,
-                // not only in its weight. Substituting the row's own predictor
-                // `q = eta_mu + etaw` for `y` does that for BOTH split channels
-                // at once: `q - etaw = eta_mu` and `q - eta_mu = etaw`, i.e.
-                // each block's working response collapses to that block's own
-                // eta, which is exactly the neutralization
-                // `log_sigma_working_response` applies in the row kernel. Rows
-                // with positive weight are bit-unchanged.
+                // A row without weight takes its predictor `q = η_μ + η_w` for `y`. Each block's working
+                // response is then that block's own predictor, so the row is inert in the responses too.
                 let response = if self.weights[i] == 0.0 { q } else { self.y[i] };
                 let z_mu = response - etaw[i];
                 let z_wiggle = response - eta_mu[i];

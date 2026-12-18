@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 use crate::gamlss::channel_rows::dot;
@@ -290,10 +286,9 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         }
         let dq_dq0 = self.wiggle_dq_dq0(eta.view(), betaw.view())?;
 
-        // Certify the entire batch before constructing any working array.  The
-        // q-space NLL derivative stack is the single source of truth for both
-        // the objective and the working geometry; probability/variance and
-        // derivative floors would define a different loss in the tails.
+        // Every row is checked before any working array is built. The loss and its score come from one
+        // stack of derivatives in `q`; floors on a probability or a derivative would define another loss in
+        // the tails.
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             let q = eta[i] + etaw[i];
@@ -330,26 +325,10 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                 .map_err(|e| format!("fixed-link wiggle inverse-link evaluation failed: {e}"))?;
             let row_ll =
                 binomial_location_scale_log_likelihood(yi, wi, q, &self.link_kind, jet.mu)?;
-            // The objective and its gradient stay EXACT: `row_ll` is the true
-            // NLL and `m1` its exact q-space score. The working *curvature*,
-            // however, is the EXPECTED Fisher information
-            //   f = w·(μ'(q))² / (μ(1−μ)) ≥ 0,
-            // NOT the observed second derivative
-            //   m2 = −(ℓ''(μ)·μ'² + ℓ'(μ)·μ'').
-            // For a non-canonical binomial link (cauchit / loglog / …) the
-            // observed `m2` can go NEGATIVE at a row whose fitted probability
-            // disagrees with its response — cauchit at q≈1.248 with y=0 gives
-            // m2=−0.23 — because the ℓ'·μ'' term is unbounded below there. That
-            // is a genuine property of the observed Hessian, not an
-            // unrepresentable row, so keying representability off `m2 > 0`
-            // wrongly refused every such link (gam#2155). Fisher scoring uses the
-            // expected information, which is ≥ 0 for every interior μ, so the
-            // per-block working weight `X'WX` is PSD by construction and the
-            // inner solve and the outer REML `log|X'WX + S|` term are
-            // well-defined for every binomial link. This mirrors the
-            // location-scale sibling's expected-information choice
-            // (gam#1020 / gam#2353); the fixed point (score = 0) is identical to
-            // the observed-Newton one, only the iteration geometry changes.
+            // The loss and its score `m1` are exact. The working curvature is the expected information `f =
+            // w μ′(q)²/(μ(1−μ)) ≥ 0`, not the observed `m2`, which a non-canonical link can make negative
+            // where the fitted probability disagrees with the response: cauchit at `q ≈ 1.248` with `y = 0`
+            // has `m2 = −0.23` (gam#2155). The optimum, where the score vanishes, is the same.
             let (m1, _, _) = binomial_neglog_q_derivatives_dispatch(
                 yi,
                 wi,
@@ -379,18 +358,13 @@ impl CustomFamily for BinomialMeanWiggleFamily {
                     return Err(GamlssError::row_geometry_unrepresentable(i, quantity, q, value));
                 }
             }
-            // Natural-coordinate working geometry. The row score is carried
-            // directly rather than as an IRLS pseudo-response
-            // `z = η − m1/(f·slope)`: in a saturated tail the expected
-            // information `f` underflows to 0 (probit y=0 at q ≳ 8.3 gives
-            // μ == 1.0 in double; logit at q ≳ 36.7) while the exact score
-            // `−m1` stays finite and non-zero, so the pseudo-response does not
-            // exist and a `(z=η, w=0)` placeholder would silently drop the
-            // score from the joint gradient (`Xᵀ(w⊙(z−η)) = 0`), disagreeing
-            // with the log-likelihood the objective still reports. See
+            // The solver gets the score itself and not a pseudo-response `z = η − m1/(f·slope)`. In a
+            // saturated tail `f` underflows to 0 (probit with `y = 0` from `q ≈ 8.3`, logit from `q ≈
+            // 36.7`) while the score stays finite. No such `z` exists there, and a weight of zero would
+            // drop the score from the joint gradient although the loss still has it. See
             // `BlockWorkingSet::NaturalDiagonal`.
             //
-            // η block: `∂q/∂η = slope`, so score `−m1·slope`, curvature `f·slope²`.
+            // Index block: `∂q/∂η = slope`, so the score is `−m1·slope` and the curvature `f·slope²`.
             let score_eta_i = -m1 * slope;
             let curv_eta_i = fisher * slope * slope;
             if !score_eta_i.is_finite() {
