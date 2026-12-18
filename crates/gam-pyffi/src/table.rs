@@ -5,17 +5,17 @@ use crate::errors::{
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
-use gam::data::{ColumnKindTag, EncodedDataset, SchemaColumn};
+use gam::data::{ColumnKindTag, EncodedDataset, SchemaColumn, canonical_level_bits};
 use gam::inference::model::FittedModel;
 use gam_predict::model_frame::{
     ModelFrameError, project_columns_to_model_schema, project_labelled_to_model_schema,
     project_observed_to_model_schema, project_to_model_schema,
 };
-use ndarray::s;
+use ndarray::{ArrayView1, s};
 use numpy::PyReadonlyArray1;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -127,8 +127,11 @@ impl PyEncodedTable {
 /// gam-data.
 #[derive(FromPyObject)]
 enum PyTableColumn<'py> {
-    /// A numeric vector, already `float64`.
+    /// Numbers of any type but a whole one, and truth values, as `float64`.
     Numeric(PyReadonlyArray1<'py, f64>),
+    /// Whole numbers. An ID above 2^53 is another one as `float64`.
+    Signed(PyReadonlyArray1<'py, i64>),
+    Unsigned(PyReadonlyArray1<'py, u64>),
     /// A declared categorical: codes (`-1` = missing) into the level values.
     Categorical(PyReadonlyArray1<'py, i64>, Vec<Bound<'py, PyAny>>),
     /// A sequence of Python values with no declared type.
@@ -166,22 +169,61 @@ fn untyped_cell<'a>(value: &'a Bound<'_, PyAny>) -> gam::data::UntypedCell<'a> {
     }
 }
 
+/// The name of a number as a level, as the Arrow reader writes it: 3 and 3.0 are one level.
+fn level_of(number: f64) -> String {
+    // Adding zero turns -0 into 0.
+    (number + 0.0).to_string()
+}
+
+/// A column of numbers, or of the levels they name. `key` tells levels apart; a cell without one
+/// is missing.
+fn encode_numbers<T: Copy>(
+    name: &str,
+    values: ArrayView1<'_, T>,
+    is_factor: bool,
+    number: impl Fn(T) -> f64,
+    key: impl Fn(T) -> Option<u64>,
+    level: impl Fn(T) -> String,
+) -> Result<(SchemaColumn, Vec<f64>), gam::data::DataError> {
+    if !is_factor {
+        let values: Vec<f64> = values.iter().map(|&value| number(value)).collect();
+        let kind = gam::data::infer_numeric_column_kind(values.iter().copied());
+        return Ok((SchemaColumn { name: name.to_string(), kind, levels: Vec::new() }, values));
+    }
+    let mut levels = Vec::new();
+    let mut code_of = HashMap::new();
+    let codes: Vec<i64> = values
+        .iter()
+        .map(|&value| {
+            key(value).map_or(-1, |key| {
+                *code_of.entry(key).or_insert_with(|| {
+                    levels.push(level(value));
+                    levels.len() as i64 - 1
+                })
+            })
+        })
+        .collect();
+    gam::data::encode_categorical_codes(name, &codes, &levels)
+}
+
 fn encode_py_table_column(
     name: &str,
     column: &PyTableColumn<'_>,
+    is_factor: bool,
 ) -> Result<(SchemaColumn, Vec<f64>), gam::data::DataError> {
     match column {
         PyTableColumn::Numeric(values) => {
-            let values = values.as_array().to_vec();
-            let kind = gam::data::infer_numeric_column_kind(values.iter().copied());
-            Ok((
-                SchemaColumn {
-                    name: name.to_string(),
-                    kind,
-                    levels: Vec::new(),
-                },
-                values,
-            ))
+            let key = |value: f64| value.is_finite().then(|| canonical_level_bits(value));
+            encode_numbers(name, values.as_array(), is_factor, |value| value, key, level_of)
+        }
+        PyTableColumn::Signed(values) => {
+            let key = |value: i64| Some(value as u64);
+            let number = |value: i64| value as f64;
+            encode_numbers(name, values.as_array(), is_factor, number, key, |v| v.to_string())
+        }
+        PyTableColumn::Unsigned(values) => {
+            let number = |value: u64| value as f64;
+            encode_numbers(name, values.as_array(), is_factor, number, Some, |v| v.to_string())
         }
         PyTableColumn::Categorical(codes, levels) => {
             let codes = codes.as_array().to_vec();
@@ -217,20 +259,39 @@ fn encode_py_table_column(
                     })?;
                 cells[row] = gam::data::UntypedCell::Unsupported(&unsupported_type);
             }
+            use gam::data::UntypedCell::{Missing, Number};
+            if is_factor && cells.iter().all(|cell| matches!(cell, Missing | Number(_))) {
+                let levels = objects
+                    .iter()
+                    .zip(&cells)
+                    .map(|(object, cell)| match cell {
+                        // A whole number writes its own digits, however long.
+                        Number(value) if value.is_finite() => object
+                            .call_method0("__index__")
+                            .map_or_else(|_| Ok(level_of(*value)), |whole| py_display_text(&whole))
+                            .map(Some),
+                        _ => Ok(None),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let levels: Vec<_> = levels.iter().map(Option::as_deref).collect();
+                return gam::data::encode_optional_categorical_column(name, &levels);
+            }
             gam::data::encode_untyped_column(name, &cells, |row| py_display_text(&objects[row]))
         }
     }
 }
 
-/// The table of columns in their declared layouts: `float64` vectors and categorical codes cross
-/// without Python objects, and the cells of an untyped column are classified one by one here.
+/// The table of columns in their declared layouts: vectors of numbers and categorical codes cross
+/// without Python objects, and the cells of an untyped column are classified one by one here. The
+/// columns in `factors` are read as factors although they may hold numbers.
 #[pyfunction]
 fn encoded_table_from_columns(
     columns: Vec<(String, PyTableColumn<'_>)>,
+    factors: Vec<String>,
 ) -> PyResult<PyEncodedTable> {
     columns
         .iter()
-        .map(|(name, column)| encode_py_table_column(name, column))
+        .map(|(name, column)| encode_py_table_column(name, column, factors.contains(name)))
         .collect::<Result<Vec<_>, _>>()
         .and_then(EncodedDataset::from_columns)
         .map(|dataset| PyEncodedTable { dataset })
@@ -239,12 +300,13 @@ fn encoded_table_from_columns(
 
 /// Import a Polars/PyArrow provider through the Arrow C Stream
 /// PyCapsule protocol. The producer owns its buffers until arrow-rs consumes
-/// the stream; numeric primitives are read directly and only string columns
-/// allocate level labels.
+/// the stream; numeric primitives are read directly, and only string columns
+/// and the numbers of a column in `factors` allocate level labels.
 #[pyfunction]
 fn encoded_table_from_arrow(
     headers: Vec<String>,
     source: &Bound<'_, PyAny>,
+    factors: Vec<String>,
 ) -> PyResult<PyEncodedTable> {
     use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
     use pyo3::types::{PyCapsule, PyCapsuleMethods};
@@ -266,7 +328,8 @@ fn encoded_table_from_arrow(
             reason: format!("failed to import Arrow C stream: {error}"),
         })
     })?;
-    let dataset = gam::data::encode_arrow_table(&mut reader, headers, &Default::default())
+    let factors = factors.iter().map(String::as_str).collect();
+    let dataset = gam::data::encode_arrow_table(&mut reader, headers, &factors)
         .map_err(data_error_to_pyerr)?;
     Ok(PyEncodedTable { dataset })
 }

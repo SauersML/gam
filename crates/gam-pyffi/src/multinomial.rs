@@ -5,6 +5,7 @@ use crate::errors::{
     frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr,
 };
 use crate::table::PyEncodedTable;
+use gam::families::fit_orchestration::schema_factor_columns;
 use gam::families::multinomial::{
     MultinomialSavedModel, MultinomialSmoothContrast, posterior_predict_multinomial_formula,
     predict_multinomial_formula, predict_multinomial_formula_with_intervals,
@@ -12,6 +13,7 @@ use gam::families::multinomial::{
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
+use std::collections::BTreeSet;
 
 /// See `gamfit.MultinomialModel`.
 #[pyclass(module = "gamfit._rust", name = "_MultinomialModel", frozen)]
@@ -55,6 +57,12 @@ impl PyMultinomialModel {
     #[getter]
     fn training_headers(&self) -> Vec<String> {
         self.model.training_schema.columns.iter().map(|column| column.name.clone()).collect()
+    }
+
+    /// The factors that new rows may hold as numbers.
+    #[getter]
+    fn factor_columns(&self) -> BTreeSet<String> {
+        schema_factor_columns(&self.model.training_schema)
     }
 
     #[getter]

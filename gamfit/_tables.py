@@ -44,6 +44,7 @@ def normalize_table(
     data: Any,
     *,
     columns: Collection[str] | Callable[[list[str]], Collection[str]] | None = None,
+    factors: Collection[str] = (),
     positional_headers: Callable[[int], Sequence[str]] = array_headers,
 ) -> tuple[_EncodedTable, str]:
     """The table as ``(encoded rows, container kind)``.
@@ -51,6 +52,7 @@ def normalize_table(
     ``columns`` names what the request reads, or finds it from the headers. No other
     column is encoded, so it may hold anything. The engine reports a name the table
     lacks. A request that reads no column gets the first one, which counts the rows.
+    ``factors`` names the columns whose cells are names of groups even when they are numbers.
     ``positional_headers`` names the given number of columns of an array or a list of rows.
     """
     views, kind = _table_column_views(data, positional_headers)
@@ -69,9 +71,9 @@ def normalize_table(
     from ._binding import rust_module
 
     if kind in _ARROW_TABLE_KINDS:
-        return rust_module().encoded_table_from_arrow(headers, data), kind
+        return rust_module().encoded_table_from_arrow(headers, data, list(factors)), kind
     native = rust_module().encoded_table_from_columns(
-        [(name, _column_payload(name, view)) for name, view in views.items()]
+        [(name, _column_payload(name, view)) for name, view in views.items()], list(factors)
     )
     return native, kind
 
@@ -80,7 +82,10 @@ def model_table(model: Any, data: Any) -> tuple[_EncodedTable, str]:
     """:func:`normalize_table` for a fitted model of the engine: of a named table only the columns
     of the training table, and an array in the order that the predictors had there."""
     return normalize_table(
-        data, columns=model.training_headers, positional_headers=model.positional_headers
+        data,
+        columns=model.training_headers,
+        factors=model.factor_columns,
+        positional_headers=model.positional_headers,
     )
 
 
@@ -90,6 +95,8 @@ _ARROW_TABLE_KINDS = frozenset({"polars", "pyarrow"})
 
 # NumPy dtype kinds that are numbers: bool, signed and unsigned int, float.
 _NUMERIC_DTYPE_KINDS = "biuf"
+# The type that holds every whole number of a kind.
+_WHOLE_DTYPES = {"i": "int64", "u": "uint64"}
 # NumPy dtype kinds whose cells cross as raw values: object, str, bytes.
 _CELL_DTYPE_KINDS = "OUS"
 
@@ -97,10 +104,10 @@ _CELL_DTYPE_KINDS = "OUS"
 def _column_payload(name: str, values: Any) -> Any:
     """One column in the layout ``encoded_table_from_columns`` accepts.
 
-    Returns a ``float64`` ndarray for a declared numeric column, a
-    ``(codes, levels)`` tuple for a pandas categorical, or a list or object
-    array of raw values for everything else. Reads declared dtypes only; a
-    declared dtype that is neither numbers nor cells (datetime, timedelta,
+    Returns an ``int64`` or ``uint64`` ndarray for whole numbers, so that a large
+    ID keeps its digits, a ``float64`` one for other numbers and booleans, a
+    ``(codes, levels)`` tuple for a pandas categorical, or a list or object array
+    of raw values for everything else. Reads declared dtypes only; a declared dtype that is neither numbers nor cells (datetime, timedelta,
     complex) is refused for the whole column, as the Arrow reader refuses an
     unsupported Arrow type, because its values would cast to meaningless floats.
     """
@@ -115,8 +122,10 @@ def _column_payload(name: str, values: Any) -> Any:
                 list(dtype.categories),
             )
         _reject_unsupported_dtype(name, dtype)
-        if dtype.kind in _NUMERIC_DTYPE_KINDS:
-            # Nullable extension dtypes (Int64, boolean, Float64) map NA to NaN.
+        if dtype.kind in _WHOLE_DTYPES and not values.hasnans:
+            return values.to_numpy(dtype=_WHOLE_DTYPES[dtype.kind])
+        if dtype.kind in "bf":
+            # Nullable extension dtypes (boolean, Float64) map NA to NaN.
             return values.to_numpy(dtype=np.float64, na_value=np.nan)
         return values.to_numpy(dtype=object, na_value=None)
     if isinstance(values, np.ndarray) or (
@@ -125,7 +134,7 @@ def _column_payload(name: str, values: Any) -> Any:
         array = np.asarray(values)
         _reject_unsupported_dtype(name, array.dtype)
         if array.dtype.kind in _NUMERIC_DTYPE_KINDS:
-            return np.ascontiguousarray(array, dtype=np.float64)
+            return np.ascontiguousarray(array, dtype=_WHOLE_DTYPES.get(array.dtype.kind, "float64"))
         return array.astype(object, copy=False)
     # A plain sequence is passed as a list, never through ``np.asarray``, which
     # would render a NaN beside a string as the text 'nan'.
