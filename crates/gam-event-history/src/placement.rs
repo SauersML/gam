@@ -19,8 +19,8 @@
 //! Rauch-Tung-Striebel recursion back.
 
 use crate::chain::{
-    AtomTransition, Grid, Readings, SourceGivenTarget, axis_order, covariance_factor, precision_factor,
-    predicted_covariance, product, transposed,
+    AtomTransition, Envelope, Grid, Readings, SourceGivenTarget, axis_order, covariance_factor,
+    precision_factor, predicted_covariance, product, transposed,
 };
 use crate::cohort::{EventHistoryError, SubjectNodes};
 use crate::marginal::{FilteredNode, SubjectInputs, centred_baseline, posterior_moments, transitions_across};
@@ -56,7 +56,8 @@ struct History<'a, S> {
     readings: Vec<Option<Readings<S>>>,
 }
 
-/// One grid per node of the subject, each where the whole history puts the state there.
+/// One grid per node of the subject, each where the whole history puts the state there, with
+/// the Gaussian next to the density filtered up to that node.
 ///
 /// The filter starts from the stationary law or, across `inputs.continuation_gap`, from the
 /// filtered node `initial`. A jet carries the derivatives of the placement exactly, because
@@ -65,11 +66,12 @@ pub(crate) fn whole_history_grids<S: Jet>(
     inputs: &SubjectInputs<'_, S>,
     initial: Option<&FilteredNode<S>>,
     compensated: &[bool],
-) -> Result<Vec<Arc<Grid<S>>>, EventHistoryError> {
+) -> Result<Vec<(Arc<Grid<S>>, Envelope<S>)>, EventHistoryError> {
     let (gh, nodes, atoms) = (inputs.gh, inputs.nodes, inputs.rates.len());
     let standard = Grid::standard(gh, axis_order(inputs.rates), &inputs.eta0[0]);
     if atoms == 0 {
-        return Ok(vec![Arc::new(standard); nodes.len()]);
+        let envelope = standard.envelope();
+        return Ok(vec![(Arc::new(standard), envelope); nodes.len()]);
     }
     let marks = nodes.counts.ncols();
     let zero = inputs.eta0[0].constant_like(0.0);
@@ -113,10 +115,11 @@ pub(crate) fn whole_history_grids<S: Jet>(
         .map(|state| state.iter().map(|&z| zero.constant_like(z)).collect())
         .collect();
     for _ in 0..(S::ORDER + 1).next_power_of_two().trailing_zeros() {
-        path = history.smoothed_around(&path).into_iter().map(|law| law.mean).collect();
+        path = history.smoothed_around(&path).0.into_iter().map(|law| law.mean).collect();
     }
-    let laws = history.smoothed_around(&path);
-    Ok(laws.into_iter().map(|law| Arc::new(standard.at(gh, law.mean, &law.covariance))).collect())
+    let (laws, filtered) = history.smoothed_around(&path);
+    let grids = laws.into_iter().map(|law| Arc::new(standard.at(gh, law.mean, &law.covariance)));
+    Ok(grids.zip(filtered).collect())
 }
 
 /// `Φ m`: a mean across one gap.
@@ -215,8 +218,9 @@ impl<'a, S: JetField> History<'a, S> {
     }
 
     /// Every node's law given the whole history, with each node's term replaced by its
-    /// quadratic at `path`. The means are the path one Newton step on.
-    fn smoothed_around(&self, path: &[Vec<S>]) -> Vec<Law<S>> {
+    /// quadratic at `path`, and its law given only the history up to it. The means of the
+    /// first are the path one Newton step on.
+    fn smoothed_around(&self, path: &[Vec<S>]) -> (Vec<Law<S>>, Vec<Envelope<S>>) {
         let atoms = self.axes.len();
         // Every node's law given the history up to it: its mean and a factor of its covariance.
         let mut filtered: Vec<(Vec<S>, Vec<S>)> = Vec::with_capacity(path.len());
@@ -263,7 +267,7 @@ impl<'a, S: JetField> History<'a, S> {
             laws.push(law);
         }
         laws.reverse();
-        laws
+        (laws, filtered.into_iter().map(|(centre, factor)| Envelope { centre, factor }).collect())
     }
 }
 
@@ -278,7 +282,7 @@ impl History<'_, f64> {
         let atoms = self.axes.len();
         let mut path = vec![vec![0.0; atoms]; self.nodes.len()];
         for _ in 0..NEWTON_STEPS {
-            let laws = self.smoothed_around(&path);
+            let (laws, _) = self.smoothed_around(&path);
             let steps: Vec<Vec<f64>> = laws.iter().zip(&path).map(|(law, state)| difference(&law.mean, state)).collect();
             let (mut growth, mut moved) = (0.0_f64, 0.0_f64);
             for (n, (step, law)) in steps.iter().zip(&laws).enumerate() {
