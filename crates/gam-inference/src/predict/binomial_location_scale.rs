@@ -6,7 +6,10 @@ use crate::predict::PredictInput;
 use crate::predict::linalg::{PredictionCovarianceBackend, block_gradient};
 use crate::predict::linear_block::{LinearBlock, second_design, second_predictor};
 use crate::predict::observation::MeanMoments;
-use crate::predict::predictor::{EtaPosterior, Predictor, QUADRATURE, ScoreDerivative, bivariate_expectations};
+use crate::predict::predictor::{
+    EtaPosterior, Predictor, QUADRATURE, ScoreDerivative, bivariate_expectations,
+    expectations_given_second,
+};
 use gam_models::family_runtime::{ResolvedFamilyStrategy, strategy_for_spec};
 use gam_models::inference::model::SavedLinkWiggleRuntime;
 use gam_problem::{EstimationError, InverseLink, LikelihoodSpec, ResponseFamily};
@@ -78,6 +81,19 @@ impl BinomialLocationScalePredictor {
         .linear_predictor()
     }
 
+    /// The gradients of `t` and `s` in the coefficients.
+    fn predictor_gradients(
+        &self,
+        input: &PredictInput,
+        rows: Range<usize>,
+    ) -> Result<[Array2<f64>; 2], EstimationError> {
+        let width = self.coefficients();
+        Ok([
+            block_gradient(&input.design, rows.clone(), 0, width)?,
+            block_gradient(second_design(input)?, rows, self.beta_threshold.len(), width)?,
+        ])
+    }
+
     /// `E[f(m, sd)]` over the posterior of `(t, s)`, where `η | (t, s) ~ N(m, sd²)`: the warp's
     /// coefficients given `(t, s)` are Gaussian and `η` is linear in them. Without a warp `sd = 0`.
     fn expectations<R: GhqValue + Send>(
@@ -87,15 +103,8 @@ impl BinomialLocationScalePredictor {
         f: impl Fn(usize, f64, f64) -> Result<R, EstimationError> + Sync,
     ) -> Result<Vec<R>, EstimationError> {
         let threshold = self.threshold(input)?;
-        let design_noise = second_design(input)?;
         let log_sigma = second_predictor(input, &self.beta_noise)?;
-        let (width, scale_start) = (self.coefficients(), self.beta_threshold.len());
-        let gradients = |rows: Range<usize>| {
-            Ok([
-                block_gradient(&input.design, rows.clone(), 0, width)?,
-                block_gradient(design_noise, rows, scale_start, width)?,
-            ])
-        };
+        let gradients = |rows| self.predictor_gradients(input, rows);
         let warp = self
             .link_wiggle
             .as_ref()
@@ -229,9 +238,25 @@ impl Predictor for BinomialLocationScalePredictor {
         posterior: &EtaPosterior<'_>,
     ) -> Result<(Array1<f64>, Option<ScoreDerivative>), EstimationError> {
         let law = self.law();
-        let mean = self.expectations(posterior.input, posterior.covariance, |_, argument, error| {
-            law.posterior_mean(&QUADRATURE, argument, error)
-        })?;
+        let EtaPosterior { input, covariance, .. } = *posterior;
+        let mean = if self.link_wiggle.is_some() {
+            self.expectations(input, covariance, |_, argument, error| {
+                law.posterior_mean(&QUADRATURE, argument, error)
+            })?
+        } else {
+            // Given `s` the argument is normal. A rule for both predictors would have to resolve
+            // the step that `g⁻¹(−t/σ)` is in `t` where `σ` is small.
+            expectations_given_second(
+                covariance,
+                [&self.threshold(input)?, &second_predictor(input, &self.beta_noise)?],
+                |rows| self.predictor_gradients(input, rows),
+                |_, s, t, error| {
+                    let sigma = s.exp().max(f64::MIN_POSITIVE);
+                    let scale = (1.0 / sigma).min(SATURATED_ARGUMENT / t.abs().max(error));
+                    law.posterior_mean(&QUADRATURE, -scale * t, scale * error)
+                },
+            )?
+        };
         Ok((Array1::from(mean), None))
     }
 
@@ -324,17 +349,18 @@ mod tests {
         }
     }
 
-    /// `E[Φ(−t/σ)]` over the posterior of `t` and `log σ`. Given `log σ` the argument is normal, so the
-    /// expected value is one integral of `Φ(−m/√(σ² + v))` over `log σ`. The rule for two variables has
-    /// 51 nodes in each, which leaves 0.008 where `log σ` has a standard deviation of 3.
+    /// `E[Φ(−t/σ)]` over the posterior of `t` and `log σ`: one integral of `Φ(−m/√(σ² + v))` over
+    /// `log σ`. A rule of 51 by 51 nodes left 0.003 in the first case, whose threshold is uncertain
+    /// against a scale that is well known.
     #[test]
     fn the_mean_is_the_integral_over_threshold_and_scale() {
         let beta: Array1<f64> = array![-0.4, -1.3];
         let input = intercepts(array![0.0], array![0.0]);
         for ([threshold, cross, scale], bar) in [
-            ([0.02_f64, 0.05, 0.3], 1e-10),
-            ([0.2, 1.5, 20.0], 1e-3),
-            ([0.2, 0.0, 10.0], 0.01),
+            ([4.0_f64, 0.0, 0.04], 1e-12),
+            ([0.02, 0.05, 0.3], 1e-8),
+            ([0.2, 0.0, 10.0], 1e-4),
+            ([0.2, 1.5, 20.0], 2e-3),
         ] {
             let step = 1e-3;
             let exact: f64 = (-9000..=9000)

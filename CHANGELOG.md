@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **The mean of a binomial location-scale prediction is more exact.** It is one integral over the logarithm of
+  the scale now, where a rule for threshold and scale together was off by up to 0.015 when the threshold is
+  uncertain against the scale. Bands, and models with a flexible link, keep that rule.
 - **A term's curve is given where its band can't be.** With very few events the data can say too little for the
   mean of the posterior, which a band lies around. `partial_dependence()`, `plot_terms()`,
   `difference_smooth()` and `gam partial-effect` then give the curve alone. The standard errors and the bands
