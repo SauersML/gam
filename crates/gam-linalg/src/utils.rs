@@ -1,7 +1,7 @@
 use crate::LinalgError;
 use crate::faer_ndarray::{
     FaerArrayView, FaerCholeskyFactor, FaerLinalgError, array2_to_matmut,
-    factorize_symmetricwith_fallback,
+    factorize_symmetricwith_fallback, fast_ab,
 };
 use crate::faer_ndarray::{FaerCholesky, FaerEigh};
 use crate::matrix::symmetrize_in_place;
@@ -555,7 +555,7 @@ fn certify_symmetric_matrix_solution(
     allowed_backward_error: f64,
     label: &str,
 ) -> Result<SymmetricSolveCertificate, CertifiedSymmetricSolveError> {
-    let residual = matrix.dot(solution) - rhs;
+    let residual = fast_ab(matrix, solution) - rhs;
     certify_linear_system_residual(
         matrix.nrows(),
         matrix_max_abs,

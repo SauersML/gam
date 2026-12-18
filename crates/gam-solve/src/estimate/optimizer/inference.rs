@@ -20,7 +20,7 @@ use crate::model_types::{
 use crate::rho_optimizer::OuterResult;
 use crate::strength_average::{AveragedCorrection, root_of_the_sum};
 use gam_linalg::curvature_resolution::MeasuredHessianError;
-use gam_linalg::faer_ndarray::inverse_of_upper;
+use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_atb, inverse_of_upper};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ProblemHints, ResourcePolicy};
@@ -134,7 +134,7 @@ impl NearestFeasible {
 /// position may lie many standard errors from its bound at a distance of 1e-9.
 fn coefficient_units(fit: &PirlsResult, hessian: &Array2<f64>) -> Array1<f64> {
     let qs = &fit.reparam_result.qs;
-    let penalty = (qs.dot(&fit.reparam_result.s_transformed) * qs).sum_axis(Axis(1));
+    let penalty = (fast_ab(qs, &fit.reparam_result.s_transformed) * qs).sum_axis(Axis(1));
     let weight = fit.finalweights.sum();
     Array1::from_shape_fn(penalty.len(), |j| {
         ((hessian[[j, j]] - penalty[j]) / weight).max(1.0).sqrt().recip()
@@ -226,7 +226,7 @@ impl<'h> ModeFactors<'h> {
             // traces come from its own factor.
             let (traces, bands) = match &original {
                 Some(factor) => penalty_block_traces(
-                    roots.map(|root| qs.dot(&root)),
+                    roots.map(|root| fast_ab(qs, &root)),
                     fit.lambdas,
                     fit.hessian.iter().fold(0.0_f64, |acc, value| acc.max(value.abs())),
                     factor
@@ -235,7 +235,7 @@ impl<'h> ModeFactors<'h> {
                     |root| {
                         let solution = factor.solve_matrix(root).map_err(uncertified)?;
                         let solved = factor.solved_rhs(root);
-                        let residual = fit.hessian.dot(&solution) - &solved;
+                        let residual = fast_ab(fit.hessian, &solution) - &solved;
                         Ok((solution, solved, residual))
                     },
                 )?,
@@ -273,7 +273,7 @@ impl<'h> ModeFactors<'h> {
         label: &str,
     ) -> Result<Array2<f64>, EstimationError> {
         match &self.face {
-            Some(face) => Ok(qs.dot(&face.solve(&qs.t().dot(rhs), label)?)),
+            Some(face) => Ok(fast_ab(qs, &face.solve(&fast_atb(qs, rhs), label)?)),
             None => factor
                 .solve_matrix(rhs)
                 .map_err(|error| failed(format!("{label} did not certify: {error}"))),
@@ -574,7 +574,7 @@ impl CoefficientCovariance {
                 .slice_mut(s![range.clone(), range])
                 .scaled_add(lambda, &block.local_ref());
         }
-        let mut gram = fit.hessian - &qs.dot(&penalty).dot(&qs.t());
+        let mut gram = fit.hessian - &fast_abt(&fast_ab(qs, &penalty), qs);
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
         // `F = H⁻¹XᵀWX` is not symmetric and must stay so: `Ve = φ·H⁻¹Fᵀ` and the
         // reference degrees of freedom `tr(F²)` read it (gam#1027).
