@@ -236,10 +236,6 @@ pub fn fit_custom_family_with_rho_prior<F: CustomFamily + Clone + Send + Sync + 
     let mut problem = OuterProblem::new(n_rho)
         .with_gradient(Derivative::Analytic)
         .with_hessian(if hessian_declared { Derivative::Analytic } else { Derivative::Unavailable })
-        // An armed Jeffreys term makes the outer Hessian an order-five computation, most of an
-        // evaluation's cost, so the search then runs on the gradient and the certificate alone
-        // prices the Hessian (#2898). Without the term the Hessian pays for itself (#3306).
-        .with_prefer_gradient_only(family.joint_jeffreys_term_required())
         // The fit needs a local minimum and not only a stationary point. Where the family
         // declares no Hessian nothing can measure that, and the requirement would refuse
         // every fit for want of evidence.
