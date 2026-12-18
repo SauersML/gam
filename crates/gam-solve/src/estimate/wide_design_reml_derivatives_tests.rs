@@ -3,6 +3,7 @@
 //! the fit is that the rows outnumber the unpenalized directions.
 
 use super::criterion_fixture::{CriterionFixture, Probe};
+use super::reml::outer_eval::SkewedDirections;
 use super::*;
 use crate::rho_optimizer::OuterEvalOrder;
 use gam_terms::basis::{BasisOptions, Dense, KnotSource, create_basis};
@@ -151,7 +152,10 @@ fn wide_design_criterion_is_the_penalized_range_laplace_criterion() {
         let fit = wide(response.clone());
         let penalties = fit.canonical_penalties();
         let [(cost_a, book_a), (cost_b, book_b)] = [&a, &b].map(|rho| {
-            let read = fit.state().compute_outer_eval_with_order(rho, OuterEvalOrder::Value);
+            // The textbook's criterion is Laplace's, without the integral over a skewed direction.
+            let state = fit.state();
+            state.set_skewed_directions(SkewedDirections::Deferred);
+            let read = state.compute_outer_eval_with_order(rho, OuterEvalOrder::Value);
             let book = textbook_criterion(&response, &penalties, &fit.x, &fit.y, rho);
             (read.expect("a criterion with more coefficients than rows").cost, book)
         });

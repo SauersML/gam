@@ -1,6 +1,7 @@
 //! The criterion of a whole fit: its derivatives through the inner solve, the limits it has at the
 //! ends of a smoothing parameter's range, its refusals and its replays.
 
+use super::outer_eval::SkewedDirections;
 use super::reml_outer_engine::EvalMode;
 use super::{
     BundleRows, DirectionalHyperParam, HyperDesignDerivative, HyperPenaltyDerivative,
@@ -377,6 +378,8 @@ fn a_value_along_a_moving_design_is_corrected_for_the_inner_residual_2305() {
     let (y, w, x, s0) = logit_reset_fixture();
     let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-12, false);
     let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+    // Along a moving design no direction is integrated, so both values are Laplace's.
+    state.set_skewed_directions(SkewedDirections::Deferred);
     let rho = array![0.2];
     for (residual, off_the_mode) in
         [(array![0.18_f64, -0.11, 0.07], true), (Array1::zeros(3), false)]
