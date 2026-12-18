@@ -380,8 +380,8 @@ impl RowWorkspace {
     /// The derivative of the joint Hessian along each of `along`, one or two.
     fn drift(&self, along: Vec<Array1<f64>>) -> Result<Option<Arc<dyn HyperOperator>>, String> {
         let loss = Arc::clone(self.along(along.len())?);
-        let operator = RayonSafeOnce::new();
-        Ok(Some(Arc::new(Drift { loss, name: self.name, along, operator })))
+        let (operator, matrix) = (RayonSafeOnce::new(), RayonSafeOnce::new());
+        Ok(Some(Arc::new(Drift { loss, name: self.name, along, operator, matrix })))
     }
 }
 
@@ -389,8 +389,12 @@ impl RowWorkspace {
 ///
 /// With `t(β) = tr(Fᵀ H F)`, the trace `tr(Fᵀ D_u H F)` is `u·∇t`, and `tr(Fᵀ D_v D_u H F)` is
 /// `uᵀ ∇²t v`. So all directions share the derivatives of `t`, which take one walk over the rows
-/// and no numbers per row afterwards. A product with the operator forms its row coefficients on
-/// the first request.
+/// and no numbers per row afterwards.
+///
+/// Over `n` rows and `p` coefficients a product with `k` columns takes `2npk` multiplications
+/// through the rows. The matrix takes `np²/2` once, and `p²` for each column. So a product with
+/// `p/4` columns or more reads the matrix, which then holds at most four times the numbers of the
+/// product, and a narrower one the row coefficients. Each is formed on the first request.
 ///
 /// The operator's interface returns plain numbers. Where a row has no finite derivative they are
 /// NaN, and the reason goes to the log.
@@ -399,6 +403,7 @@ struct Drift {
     name: u64,
     along: Vec<Array1<f64>>,
     operator: RayonSafeOnce<Option<RowCoeffOperator>>,
+    matrix: RayonSafeOnce<Option<Array2<f64>>>,
 }
 
 fn logged<T>(result: Result<T, String>) -> Option<T> {
@@ -412,6 +417,23 @@ impl Drift {
 
     fn operator(&self) -> Option<&RowCoeffOperator> {
         self.operator.get_or_compute(|| self.formed()).as_ref()
+    }
+
+    /// The row coefficients of a drift that is only read as a matrix are not kept.
+    fn formed_matrix(&self) -> Option<Array2<f64>> {
+        match self.operator.get() {
+            Some(kept) => kept.as_ref().map(HyperOperator::to_dense),
+            None => self.formed().map(|operator| operator.to_dense()),
+        }
+    }
+
+    fn matrix(&self) -> Option<&Array2<f64>> {
+        self.matrix.get_or_compute(|| self.formed_matrix()).as_ref()
+    }
+
+    /// Whether the matrix serves a reader of `columns` columns better than the rows do.
+    fn is_read_as_matrix(&self, columns: usize) -> bool {
+        4 * columns >= self.dim()
     }
 
     /// `∇t` as one column for one direction, `∇²t` for two.
@@ -443,8 +465,24 @@ impl HyperOperator for Drift {
     }
 
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
-        let product = self.operator().map(|operator| operator.mul_mat(factor));
+        let product = if self.is_read_as_matrix(factor.ncols()) {
+            self.matrix().map(|matrix| fast_ab(matrix, factor))
+        } else {
+            self.operator().map(|operator| operator.mul_mat(factor))
+        };
         product.unwrap_or_else(|| Array2::from_elem(factor.dim(), f64::NAN))
+    }
+
+    fn mul_basis_columns_into(&self, start: usize, mut out: ndarray::ArrayViewMut2<'_, f64>) {
+        let columns = start..start + out.ncols();
+        let written = if self.is_read_as_matrix(columns.len()) {
+            self.matrix().map(|matrix| out.assign(&matrix.slice(s![.., columns])))
+        } else {
+            self.operator().map(|operator| operator.mul_basis_columns_into(start, out.view_mut()))
+        };
+        if written.is_none() {
+            out.fill(f64::NAN);
+        }
     }
 
     fn trace_projected_factor(&self, factor: &Array2<f64>) -> f64 {
@@ -462,12 +500,8 @@ impl HyperOperator for Drift {
         self.trace(&cache.get_or_insert_with(key, || self.trace_derivative(factor)))
     }
 
-    /// The row coefficients of a drift that is only read as a matrix are not kept.
     fn to_dense(&self) -> Array2<f64> {
-        let matrix = match self.operator.get() {
-            Some(kept) => kept.as_ref().map(HyperOperator::to_dense),
-            None => self.formed().map(|operator| operator.to_dense()),
-        };
+        let matrix = self.matrix.get().cloned().unwrap_or_else(|| self.formed_matrix());
         matrix.unwrap_or_else(|| Array2::from_elem((self.dim(), self.dim()), f64::NAN))
     }
 

@@ -9,17 +9,6 @@ use ndarray::{CowArray, Ix2};
 use smallvec::SmallVec;
 use std::ops::Range;
 
-/// The most rows that a product with a matrix of coefficients holds at once.
-const PRODUCT_CHUNK_ROWS: usize = 8192;
-
-/// The rows it holds when each takes `numbers` of them.
-fn product_chunk_rows(numbers: usize) -> usize {
-    const TARGET_BYTES: usize = 32 << 20;
-    const LEAST_ROWS: usize = 64;
-    let row_bytes = numbers.max(1).saturating_mul(std::mem::size_of::<f64>());
-    (TARGET_BYTES / row_bytes).clamp(LEAST_ROWS, PRODUCT_CHUNK_ROWS)
-}
-
 /// A design and the coefficients of the joint vector that it reads.
 pub(crate) struct RowCoeffChannel {
     range: Range<usize>,
@@ -218,9 +207,8 @@ impl RowCoeffOperator {
     ///
     /// The channels that read the same coefficients form a block. A pair of blocks takes one
     /// product for each channel of the smaller one, against the sum of the other's weighted
-    /// designs, over so few rows at a time that they stay in cache. A channel that its block
-    /// pairs only with itself takes half of one, for its product is symmetric. The result does
-    /// not depend on the number of threads.
+    /// designs. A channel that its block pairs only with itself takes half of one, for its product
+    /// is symmetric.
     fn full_channels_to_dense(&self, full: &[bool]) -> Array2<f64> {
         let mut blocks: Vec<(Range<usize>, Vec<usize>)> = Vec::new();
         for (c, channel) in self.channels.iter().enumerate().filter(|&(c, _)| full[c]) {
@@ -236,19 +224,55 @@ impl RowCoeffOperator {
             coefficients[pair.a * count + pair.b] = Some(&pair.coeff);
             coefficients[pair.b * count + pair.a] = Some(&pair.coeff);
         }
+        let half = self.over_rows(self.dim, |rows| self.full_half(&blocks, &coefficients, rows));
+        &half + &half.t()
+    }
+
+    /// The sum of the shares of all rows in a matrix with `columns` columns, over so few rows at a
+    /// time that they stay in cache. It does not depend on the number of threads.
+    fn over_rows(
+        &self,
+        columns: usize,
+        share: impl Fn(Range<usize>) -> Array2<f64> + Sync,
+    ) -> Array2<f64> {
         // Adding two leaves then costs less than forming one.
         let leaf = self.dim.max(gam_linalg::pairwise_reduce::BASE_CHUNK);
-        let half = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
+        let sum = gam_linalg::pairwise_reduce::par_deterministic_block_fold_by_work(
             self.nrows.div_ceil(leaf),
             leaf,
             |leaves| {
                 let rows = leaves.start * leaf..(leaves.end * leaf).min(self.nrows);
-                gam_problem::with_nested_parallel(|| self.full_half(&blocks, &coefficients, rows))
+                gam_problem::with_nested_parallel(|| share(rows))
             },
             |left, right| left + right,
         );
-        let half = half.unwrap_or_else(|| Array2::zeros((self.dim, self.dim)));
-        &half + &half.t()
+        sum.unwrap_or_else(|| Array2::zeros((self.dim, columns)))
+    }
+
+    /// The share of the rows `rows` in the product with `factor`. All its columns share two
+    /// products with each channel's design.
+    fn product_over(&self, factor: &Array2<f64>, rows: Range<usize>) -> Array2<f64> {
+        let columns = factor.ncols();
+        let designs = self.design_rows(rows.clone());
+        let projected = self.projected_channels(&designs, factor);
+        let mut weighted = vec![Array2::<f64>::zeros((rows.len(), columns)); self.channels.len()];
+        for pair in &self.pair_coeffs {
+            let coeff = pair.coeff.slice(s![rows.clone()]);
+            let both = [(pair.a, pair.b), (pair.b, pair.a)];
+            let orders = if pair.a == pair.b { &both[..1] } else { &both[..] };
+            for &(to, from) in orders {
+                let lines = weighted[to].rows_mut().into_iter().zip(projected[from].rows());
+                for ((mut line, from), &c) in lines.zip(coeff) {
+                    line.scaled_add(c, &from);
+                }
+            }
+        }
+        let mut product = Array2::<f64>::zeros((self.dim, columns));
+        for ((ch, design), weighted) in self.channels.iter().zip(&designs).zip(&weighted) {
+            let mut block = product.slice_mut(s![ch.range.clone(), ..]);
+            block += &fast_atb(design, weighted);
+        }
+        product
     }
 
     /// A matrix over the rows `rows` whose sum with its transpose is their share of
@@ -387,43 +411,22 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         out
     }
 
-    /// All columns of `factor` share two products with each channel's design per row chunk.
     fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
         assert_eq!(factor.nrows(), self.dim);
-        let columns = factor.ncols();
-        let mut out = Array2::<f64>::zeros((self.dim, columns));
-        let rows_per_chunk = product_chunk_rows(2 * columns * self.channels.len());
-        for start in (0..self.nrows).step_by(rows_per_chunk) {
-            let rows = start..(start + rows_per_chunk).min(self.nrows);
-            let designs = self.design_rows(rows.clone());
-            let projected = self.projected_channels(&designs, factor);
-            let mut weighted =
-                vec![Array2::<f64>::zeros((rows.len(), columns)); self.channels.len()];
-            for pair in &self.pair_coeffs {
-                let coeff = pair.coeff.slice(s![rows.clone()]);
-                let both = [(pair.a, pair.b), (pair.b, pair.a)];
-                let orders = if pair.a == pair.b { &both[..1] } else { &both[..] };
-                for &(to, from) in orders {
-                    let from = projected[from].columns();
-                    for (image, from) in weighted[to].columns_mut().into_iter().zip(from) {
-                        ndarray::Zip::from(image)
-                            .and(from)
-                            .and(coeff)
-                            .for_each(|image, &from, &c| *image += c * from);
-                    }
-                }
-            }
-            for ((ch, design), weighted) in self.channels.iter().zip(&designs).zip(&weighted) {
-                let mut block = out.slice_mut(s![ch.range.clone(), ..]);
-                block += &fast_atb(design, weighted);
-            }
-        }
-        out
+        self.over_rows(factor.ncols(), |rows| self.product_over(factor, rows))
     }
 
+    /// Designs with full rows take all columns together, and a sparse one takes each alone, by its
+    /// nonzeros.
     fn mul_basis_columns_into(&self, start: usize, mut out: ndarray::ArrayViewMut2<'_, f64>) {
         let cols = out.ncols();
         assert!(start + cols <= self.dim);
+        if self.channels.iter().all(|channel| channel.design.matrix().has_full_rows()) {
+            let mut basis = Array2::<f64>::zeros((self.dim, cols));
+            basis.slice_mut(s![start..start + cols, ..]).diag_mut().fill(1.0);
+            out.assign(&self.mul_mat(&basis));
+            return;
+        }
         let mut basis = Array1::<f64>::zeros(self.dim);
         for local_col in 0..cols {
             let global_col = start + local_col;
@@ -511,10 +514,10 @@ mod to_dense_direct_1720_tests {
         )
     }
 
-    /// More rows than one chunk holds, so the shares of the chunks have to add up.
+    /// More rows than one leaf holds, so the shares of the leaves have to add up.
     #[test]
     fn the_product_with_a_matrix_is_the_product_with_each_column() {
-        let op = build_op(PRODUCT_CHUNK_ROWS + 57, 5, 4);
+        let op = build_op(3 * gam_linalg::pairwise_reduce::BASE_CHUNK + 57, 5, 4);
         let factor = Array2::from_shape_fn((op.dim(), 3), |(i, j)| pseudo(i, j, 6));
         let product = op.mul_mat(&factor);
         assert_eq!(product.dim(), factor.dim());

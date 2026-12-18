@@ -501,4 +501,31 @@ mod rigid_walk_tests {
             }
         }
     }
+
+    /// A drift read by one column goes through the rows and one read by several through its
+    /// matrix, and both are the derivative of the Hessian.
+    #[test]
+    fn a_drift_is_the_same_through_its_rows_and_through_its_matrix() {
+        let (family, states) = fixture(Some(0.6));
+        let u = Array1::from_vec(vec![0.4, -0.3, 0.8, -0.6, 0.5]);
+        let derivatives = RigidRows::new(&family, &states).derivatives(1).expect("third tensors");
+        let expected = derivatives.hessian_along(&u).expect("D_u H");
+        let size = expected.iter().fold(0.0_f64, |size, entry| size.max(entry.abs()));
+        assert!(size > 0.0, "the drift of the fixture vanishes");
+        let workspace = RigidRows::new(&family, &states).workspace().expect("a workspace");
+        for width in [1, 5] {
+            let drift = workspace.directional_derivative_operator(&u).expect("a drift");
+            let drift = drift.expect("a rigid row has third derivatives");
+            for start in (0..5).step_by(width) {
+                let columns = expected.slice(s![.., start..start + width]);
+                let unit = Array2::from_shape_fn((5, width), |(i, j)| f64::from(i == start + j));
+                let mut written = Array2::<f64>::zeros((5, width));
+                drift.mul_basis_columns_into(start, written.view_mut());
+                for (what, read) in [("its columns", written), ("a product", drift.mul_mat(&unit))] {
+                    let gap = (&read - &columns).iter().fold(0.0_f64, |gap, x| gap.max(x.abs()));
+                    assert!(gap <= 1e-13 * size, "{what} at width {width}: {gap:e} of {size:e}");
+                }
+            }
+        }
+    }
 }
