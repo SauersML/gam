@@ -1,7 +1,8 @@
 //! A bad input ends the program with the exit code of its category and a message that names it.
 
-use crate::support::{Scratch, fixture};
+use crate::support::{SUBJECTS, Scratch, fixture};
 use gam::ErrorCategory::{Data, Formula};
+use serde_json::json;
 
 #[test]
 fn cli_fit_bad_inputs_exit_with_their_category_and_name_the_offending_input() {
@@ -36,6 +37,76 @@ fn a_fit_refuses_common_mistakes_with_the_way_out() {
     ] {
         let error = scratch.refused(&["fit", data, formula, "--out", out]);
         assert!(error.contains(expected), "{data} {formula}: {error}");
+    }
+}
+
+/// A request document has the formula and every setting, so neither may be given beside it.
+#[test]
+fn a_request_document_stands_alone() {
+    let request = ["fit", "train.csv", "--request", "request.json", "--out", "model.gam"];
+    for extra in [&["y ~ x"][..], &["--family", "auto"]] {
+        let error = Scratch::new().refusal(&[&request[..], extra].concat(), Formula);
+        assert!(error.contains("cannot be used with"), "{extra:?}: {error}");
+    }
+}
+
+/// A setting is refused with the same words from the command line and from a request document. The
+/// program once read some settings from the command line alone, so a document lost them.
+#[test]
+fn a_setting_is_refused_alike_from_flags_and_from_a_request() {
+    let slopes = "x,z,y\n-1.4,-1.3,0\n-1.1,-0.8,0\n-0.9,-0.5,0\n-0.6,-0.3,0\n-0.3,0.0,1\n\
+                  0.0,0.3,0\n0.2,0.5,1\n0.5,0.8,1\n0.8,1.3,1\n1.0,-0.5,0\n1.2,0.5,1\n1.4,0.8,1\n";
+    let line = "x,y\n-1.0,0.2\n-0.5,0.4\n0.0,0.9\n0.5,1.1\n1.0,1.6\n1.5,2.0\n";
+    let classes = "x,y\n-1.0,a\n0.0,b\n1.0,c\n-0.5,a\n0.5,b\n1.5,c\n";
+    let survival = "Surv(entry, exit, event) ~ x";
+    let of_score = "1 + s(z, bs=duchon, centers=6)";
+    for (table, formula, flags, config, parts) in [
+        (
+            slopes,
+            "y ~ x + z",
+            &["--slope-formula", "1", "--z-column", "z"][..],
+            json!({"slope_formula": "1", "z_column": "z"}),
+            &["reserves z column 'z'", "main formula"][..],
+        ),
+        (
+            slopes,
+            "y ~ x",
+            &["--slope-formula", of_score, "--z-column", "z"],
+            json!({"slope_formula": of_score, "z_column": "z"}),
+            &["reserves z column 'z'", "slope_formula"],
+        ),
+        (
+            classes,
+            "y ~ x",
+            &["--family", "multinomial", "--firth"],
+            json!({"family": "multinomial", "firth": true}),
+            &["manual firth is not accepted for the multinomial family"],
+        ),
+        (
+            line,
+            "y ~ x",
+            &["--baseline-target", "weibull"],
+            json!({"baseline_target": "weibull"}),
+            &["read only by the survival fit path"],
+        ),
+        (
+            SUBJECTS,
+            survival,
+            &["--family", "gaussian"],
+            json!({"family": "gaussian"}),
+            &["conflicts with a Surv(...) response"],
+        ),
+    ] {
+        let scratch = Scratch::new();
+        scratch.write("train.csv", table);
+        scratch.write_request(formula, config);
+        let fit = ["fit", "train.csv", "--out", "model.gam"];
+        let from_flags = scratch.refused(&[&fit[..], &[formula], flags].concat());
+        let from_request = scratch.refused(&[&fit[..], &["--request", "request.json"]].concat());
+        assert_eq!(from_flags, from_request, "{formula} {flags:?}");
+        for part in parts {
+            assert!(from_flags.contains(part), "{flags:?} does not name {part:?}: {from_flags}");
+        }
     }
 }
 
@@ -147,6 +218,69 @@ fn post_fit_commands_keep_the_data_refusal_category_and_remedy() {
         assert!(error.contains("non-finite value at row 2, column 'x'"), "{args:?}: {error}");
         assert!(error.contains("help: Drop or impute"), "{args:?}: {error}");
     }
+}
+
+/// The labeled rows of `--conformal` and the rows for a multinomial model have readers of their own.
+/// They keep category and remedy as well. A table without rows, or without a column the model was
+/// fitted on, is the data's fault everywhere; a column that only an option names is the call's.
+#[test]
+fn every_way_to_predict_keeps_the_data_refusal_category_and_remedy() {
+    let scratch = Scratch::new();
+    let mut draw = crate::support::normal_draws(7);
+    let mut rows = String::from("y,x,kind\n");
+    for i in 0..90 {
+        let x = f64::from(i) / 90.0;
+        let kind = ["a", "b", "c"][(3.0 * x + 0.8 * draw()).clamp(0.0, 2.0) as usize];
+        rows.push_str(&format!("{},{x},{kind}\n", x + 0.1 * draw()));
+    }
+    scratch.write("training.csv", &rows);
+    scratch.write("nan.csv", "y,x\n1.0,0.5\n2.0,NaN\n");
+    scratch.write("new.csv", "x\n0.5\n");
+    scratch.write("empty.csv", "y,x\n");
+    scratch.write("lacking.csv", "z\n0.5\n");
+    let fit = |formula: &str, family: &str, model: &str| {
+        scratch.gam(&["fit", "training.csv", formula, "--family", family, "--out", model]);
+    };
+    fit("y ~ x", "gaussian", "line.gam");
+    fit("kind ~ x", "multinomial", "kinds.gam");
+    let out = ["--out", "out.csv"];
+    for labeled in ["--training-data", "--calibration"] {
+        let args = ["predict", "line.gam", "new.csv", "--conformal", labeled, "nan.csv"];
+        let error = scratch.refusal(&[&args[..], &out].concat(), Data);
+        assert!(error.contains("non-finite value at row 2, column 'x'"), "{labeled}: {error}");
+        assert!(error.contains("help: Drop or impute"), "{labeled}: {error}");
+    }
+    for model in ["line.gam", "kinds.gam"] {
+        let error = scratch.refusal(&[&["predict", model, "empty.csv"][..], &out].concat(), Data);
+        assert!(error.contains("no rows"), "{model}: {error}");
+        let error = scratch.refusal(&[&["predict", model, "lacking.csv"][..], &out].concat(), Data);
+        assert!(error.contains("column 'x' not found"), "{model}: {error}");
+    }
+    let args = ["predict", "line.gam", "new.csv", "--offset-column", "exposure"];
+    let error = scratch.refusal(&[&args[..], &out].concat(), Formula);
+    assert!(error.contains("column 'exposure' not found"), "{error}");
+}
+
+/// The tables of `gam fit-events` have their own reader, with the same categories: a cell that
+/// can't be read and a history that can't be are the data's fault, a wrong formula is the call's.
+#[test]
+fn an_event_table_that_cannot_be_used_is_a_data_refusal() {
+    let scratch = Scratch::new();
+    scratch.write("events.csv", "id,time,mark\na,1,visit\n");
+    let tables = ["fit-events", "--subjects", "subjects.csv", "--events", "events.csv"];
+    let fit = |formula: &'static str| [&tables[..], &["--formula", formula]].concat();
+    scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,soon\n");
+    let error = scratch.refusal(&fit("1"), Data);
+    assert!(error.contains("subjects.csv: exit \"soon\" is not a number"), "{error}");
+    scratch.write("subjects.csv", "id,entry,exit\na,0,0.5\nb,0,4\n");
+    let error = scratch.refusal(&fit("1"), Data);
+    assert!(error.contains("has an event at 1, after its exit 0.5"), "{error}");
+    scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,4\n");
+    scratch.refusal(&fit("s(time"), Formula);
+    // One missing number once made a category of the column, with a level for each number.
+    scratch.write("covariates.csv", "id,start,x\na,0,1.5\nb,0,NA\n");
+    let error = scratch.refusal(&[&fit("1")[..], &["--covariates", "covariates.csv"]].concat(), Data);
+    assert!(error.contains("covariate \"x\" is missing or not finite in row 2"), "{error}");
 }
 
 #[test]

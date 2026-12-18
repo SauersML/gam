@@ -268,7 +268,7 @@ pub enum EstimationError {
         "Pre-fit perfect separation detected in the realized binomial inverse-link design: column {column_index} \
         has a threshold {threshold:.6e} that separates the binary outcomes \
         (positive_above_threshold={positive_above_threshold}). The likelihood has no finite maximizer along that column, and the Jeffreys prior that bounds it \
-        cannot be combined with optimized SAS or mixture link parameters; fix the link parameters or \
+        cannot be combined with optimized beta-logistic or mixture link parameters; fix the link parameters or \
         remove/reparameterize the separating column."
     )]
     PrefitPerfectSeparationDetected {
@@ -279,18 +279,13 @@ pub enum EstimationError {
 
     #[error(
         "Pre-fit linear separation detected in the realized binomial inverse-link design: \
-        {num_unpenalized_columns} directions no roughness penalty bounds (parametric columns, and a smooth's penalty null space, \
-        unpenalized or penalized only by a ridge) admit a separating direction \
-        with minimum signed margin {min_signed_margin:.6e}, zero for quasi-complete separation (columns {column_indices:?}). \
+        a combination of columns {column_indices:?} that no roughness penalty bounds (parametric columns, and a smooth's penalty \
+        null space, unpenalized or penalized only by a ridge) separates the binary outcomes, completely or quasi-completely. \
         The likelihood has no finite maximizer along that direction, and the Jeffreys prior that bounds it \
-        cannot be combined with optimized SAS or mixture link parameters; fix the link parameters or \
+        cannot be combined with optimized beta-logistic or mixture link parameters; fix the link parameters or \
         remove/reparameterize the separating columns."
     )]
-    PrefitLinearSeparationDetected {
-        min_signed_margin: f64,
-        num_unpenalized_columns: usize,
-        column_indices: Vec<usize>,
-    },
+    PrefitLinearSeparationDetected { column_indices: Vec<usize> },
 
     #[error(
         "Pre-fit separation detected in the Bernoulli marginal-slope latent score: the threshold \
@@ -514,9 +509,8 @@ pub enum EstimationError {
     #[error(
         "Fit assembly rejected a non-converged optimization state: inner status \
          {inner_status}, outer status {outer_status}, after {outer_iterations} outer \
-         iteration(s); final objective {}; stationarity {stationarity}, \
-         step {step}. The best rho checkpoint is \
-         {rho_checkpoint:?}; no fitted-model API was constructed.",
+         iteration(s); final objective {}; stationarity {stationarity}. The best rho checkpoint \
+         is {rho_checkpoint:?}; no fitted-model API was constructed.",
         .final_value.map_or_else(
             || "unavailable (this fit has no criterion value)".to_string(),
             |value| format!("{value:.6e}"),
@@ -534,9 +528,6 @@ pub enum EstimationError {
         final_value: Option<f64>,
         /// The first-order residual and its bound.
         stationarity: FitStationarityEvidence,
-        /// The accepted step and its bound. The one production site has no such comparison to
-        /// report and passes `NoComparison`.
-        step: FitStationarityEvidence,
         /// Smoothing parameters to resume from. Not a fit.
         rho_checkpoint: Vec<f64>,
     },
@@ -696,9 +687,6 @@ pub enum EstimationError {
         lower: f64,
         upper: f64,
     },
-
-    #[error("Invalid specification: {0}")]
-    InvalidSpecification(String),
 }
 
 /// The open interval `(lower, upper)` of a link's linear predictor as an inequality. An endpoint
@@ -747,7 +735,7 @@ impl EstimationError {
         // A binomial fit that can use Firth takes the Jeffreys prior when the pre-fit certificate
         // finds separation (#3129). So the certificate reaches a caller only where that prior
         // cannot be armed: with optimized link parameters (#2654).
-        const PREFIT_SEPARATION: &str = "Fix the SAS or mixture link parameters instead of \
+        const PREFIT_SEPARATION: &str = "Fix the beta-logistic or mixture link parameters instead of \
              optimizing them so the Jeffreys prior can be fitted, remove or regularize the \
              separating predictor, or switch link via link(type=...).";
         const NOT_CONVERGED: &str = "There is no model, because the fit stopped before it reached \
@@ -770,7 +758,7 @@ impl EstimationError {
             Self::PrefitPerfectSeparationDetected { column_index, .. } => Some(format!(
                 "Detected separation driven by unpenalized column {column_index}. {PREFIT_SEPARATION}"
             )),
-            Self::PrefitLinearSeparationDetected { column_indices, .. } => Some(format!(
+            Self::PrefitLinearSeparationDetected { column_indices } => Some(format!(
                 "Detected separation driven by unpenalized columns {column_indices:?}. {PREFIT_SEPARATION}"
             )),
             Self::PrefitLatentScoreSeparationDetected { .. } => Some(format!(
@@ -862,8 +850,7 @@ impl EstimationError {
             | Self::PirlsRowGeometryUnrepresentable { .. }
             | Self::ExactTweedieSeriesWorkLimit { .. }
             | Self::DenseMaterializationRefused { .. }
-            | Self::LogStrengthDomainViolation { .. }
-            | Self::InvalidSpecification { .. } => false,
+            | Self::LogStrengthDomainViolation { .. } => false,
         }
     }
 
@@ -998,8 +985,7 @@ impl EstimationError {
             | Self::InvalidInput(_)
             | Self::ProfiledResidualUnresolved { .. }
             // The size of the caller's data.
-            | Self::DenseMaterializationRefused { .. }
-            | Self::InvalidSpecification(_) => FailureCategory::Input,
+            | Self::DenseMaterializationRefused { .. } => FailureCategory::Input,
             Self::LinearSystemSolveFailed(_)
             | Self::EigendecompositionFailed(_)
             | Self::InnerSolveUnresolvedAtRho { .. }
@@ -1023,9 +1009,7 @@ impl EstimationError {
     pub fn error_category(&self) -> crate::ErrorCategory {
         let decisive = self.innermost_estimation_error();
         match decisive {
-            Self::InvalidSpecification(_) | Self::InvalidStabilization(_) | Self::BasisError(_) => {
-                crate::ErrorCategory::Formula
-            }
+            Self::InvalidStabilization(_) | Self::BasisError(_) => crate::ErrorCategory::Formula,
             Self::CustomFamily(err) => err.error_category(),
             _ => decisive.failure_category().error_category(),
         }
@@ -1122,7 +1106,6 @@ impl EstimationError {
             Self::LogStrengthDomainViolation { .. } => {
                 "EstimationError::LogStrengthDomainViolation"
             }
-            Self::InvalidSpecification(_) => "EstimationError::InvalidSpecification",
         }
     }
 }
@@ -1141,7 +1124,7 @@ mod advice_policy_tests {
         let advice = separation.advice().expect("separation advice");
         assert!(advice.contains("column 3"), "{advice}");
         assert!(advice.contains("Jeffreys"), "{advice}");
-        assert!(advice.contains("Fix the SAS or mixture link parameters"), "{advice}");
+        assert!(advice.contains("Fix the beta-logistic or mixture link parameters"), "{advice}");
 
         let conditioning = EstimationError::ModelIsUnidentified {
             context: "weighted design range",
@@ -1149,13 +1132,11 @@ mod advice_policy_tests {
         let advice = conditioning.advice().expect("conditioning advice");
         assert!(advice.contains("collinear"), "{advice}");
 
-        let basis = EstimationError::BasisError(BasisError::duchon_smoothness_insufficient(
-            "hybrid diagonal",
-            0,
-            3,
-            1,
-            0.5,
-        ));
+        let basis = EstimationError::BasisError(BasisError::DuchonSmoothnessInsufficient {
+            dimension: 3,
+            nullspace_order: 1,
+            power: 0.5,
+        });
         let advice = basis.advice().expect("basis advice");
         assert!(advice.contains("power"), "{advice}");
 
@@ -1519,30 +1500,24 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
 #[derive(Clone, Debug)]
 pub enum BlockQuadratureCorrectionStage {
     /// The order search could not resolve every block axis at this rho.
-    OrderSearchRefused(crate::laplace_sampler_contract::BlockQuadratureOrderRefusal),
-    /// Before the admission latched, the selected rule's paired differences did not resolve
-    /// `min(|Δ_b|, 1/n_eff²)` at this rho.
-    UnresolvedAtAdmission {
-        quadrature_error: f64,
-        resolution_target: f64,
-        axis_orders: Vec<usize>,
-        node_count: usize,
-    },
+    OrderSearchRefused(crate::block_quadrature_refusal::BlockQuadratureOrderRefusal),
     /// The corrector returned no gradient moments for a non-empty block. Its contract allows
     /// that only for an empty one, so this is a defect at every rho.
     CorrectorReturnedNoMoments { block_dim: usize },
-    /// The admission latched a block dimension without the block's spectral positions, or with
-    /// positions outside this rho's spectrum. The two latch together, so this is a defect at
-    /// every rho.
-    LatchedBlockUnavailable { block_dim: usize, spectrum_dim: usize },
+    /// The admission latched a block dimension without the block's functionals, or with ones of
+    /// another coefficient dimension. The two latch together, so this is a defect at every rho.
+    LatchedBlockUnavailable { block_dim: usize, coefficient_dim: usize },
+    /// At this rho the admitted block's functionals are not told apart by the posterior, so the
+    /// axes that move them are not determined.
+    BlockFunctionalsDependent { smallest_spread: f64, resolution: f64 },
     /// The penalized Hessian at this rho's mode has a non-positive or non-finite eigenvalue, so
     /// the implicit mode response the exact gradient channels contract against is undefined.
     NonPositivePenalizedCurvature { min_eigenvalue: f64 },
-    /// The per-eigenpair residual bounds that decide whether an eigenvalue gap is measured could
-    /// not be computed at this rho.
+    /// At admission the per-eigenpair residual bounds that decide whether an eigenvalue gap is
+    /// measured could not be computed.
     EigenpairResolutionUnavailable { reason: String },
-    /// A block eigenvalue and another eigenvalue of the penalized Hessian lie within the sum of
-    /// their measured resolutions at this rho, where the eigenframe is not differentiable.
+    /// At admission a flagged eigenvalue and another one of the penalized Hessian lie within the
+    /// sum of their measured resolutions, where the directions to integrate are not determined.
     EigenframeNearDegeneracy {
         block_eigenvalue: f64,
         other_eigenvalue: f64,
@@ -1562,8 +1537,8 @@ impl BlockQuadratureCorrectionStage {
     pub fn is_trial_point_local(&self) -> bool {
         match self {
             Self::OrderSearchRefused(_)
-            | Self::UnresolvedAtAdmission { .. }
             | Self::NonPositivePenalizedCurvature { .. }
+            | Self::BlockFunctionalsDependent { .. }
             | Self::EigenpairResolutionUnavailable { .. }
             | Self::EigenframeNearDegeneracy { .. }
             | Self::WithoutObservedCurvature { .. } => true,
@@ -1580,29 +1555,20 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
             Self::OrderSearchRefused(refusal) => {
                 write!(f, "the order search refused at this rho: {refusal}")
             }
-            Self::UnresolvedAtAdmission {
-                quadrature_error,
-                resolution_target,
-                axis_orders,
-                node_count,
-            } => write!(
-                f,
-                "at admission the paired Gauss-Hermite error {quadrature_error:.4e} does not \
-                 resolve min(|Δ_b|, 1/n_eff²)={resolution_target:.4e} (axis orders \
-                 {axis_orders:?}, {node_count} nodes)"
-            ),
             Self::CorrectorReturnedNoMoments { block_dim } => write!(
                 f,
                 "the corrector returned no gradient moments for a {block_dim}-direction block; \
                  its contract reserves absent moments for the empty block"
             ),
-            Self::LatchedBlockUnavailable {
-                block_dim,
-                spectrum_dim,
-            } => write!(
+            Self::LatchedBlockUnavailable { block_dim, coefficient_dim } => write!(
                 f,
-                "the admission latched a {block_dim}-direction block whose spectral positions are \
-                 absent or outside this rho's {spectrum_dim}-dimensional spectrum"
+                "the admission latched a {block_dim}-direction block whose functionals are absent \
+                 or not over this fit's {coefficient_dim} coefficients"
+            ),
+            Self::BlockFunctionalsDependent { smallest_spread, resolution } => write!(
+                f,
+                "the admitted block's functionals are not told apart at this rho: their smallest \
+                 spread {smallest_spread:.3e} is within its resolution {resolution:.3e}"
             ),
             Self::NonPositivePenalizedCurvature { min_eigenvalue } => write!(
                 f,
@@ -1623,8 +1589,8 @@ impl std::fmt::Display for BlockQuadratureCorrectionStage {
             } => write!(
                 f,
                 "block eigenvalue {block_eigenvalue:.6e} and eigenvalue {other_eigenvalue:.6e} \
-                 differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, where the \
-                 eigenframe is not differentiable"
+                 differ by {gap:.3e}, within their summed resolution {tolerance:.3e}, so the \
+                 directions to integrate are not determined"
             ),
             Self::WithoutObservedCurvature { block_dim } => write!(
                 f,

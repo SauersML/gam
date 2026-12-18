@@ -1,7 +1,6 @@
 //! What `gam predict` writes for a saved model: the mean, its bands, and why a band is refused.
 
-use crate::support::{Scratch, fixture};
-use gam::inference::model::FittedModel;
+use crate::support::{SUBJECTS, Scratch, fixture, normal_draws};
 use gam_math::probability::standard_normal_quantile;
 use gam_test_support::synthetic::SplitMixNormalRng;
 use std::collections::HashMap;
@@ -13,13 +12,17 @@ use std::path::Path;
 #[test]
 fn a_band_does_not_move_the_posterior_mean() {
     let new_data = fixture("bug_hunt_uncertainty_point_swap_newdata.csv");
-    for (family, train) in [
-        ("gaussian", "bug_hunt_uncertainty_point_swap_gaussian_train.csv"),
-        ("binomial", "bug_hunt_uncertainty_point_swap_train.csv"),
+    let (line, classes) = (
+        fixture("bug_hunt_uncertainty_point_swap_gaussian_train.csv"),
+        fixture("bug_hunt_uncertainty_point_swap_train.csv"),
+    );
+    for (train, family) in [
+        (&line, &["--family", "gaussian"][..]),
+        (&classes, &["--family", "binomial"]),
+        (&classes, &["--family", "binomial", "--firth"]),
     ] {
         let scratch = Scratch::new();
-        let train = fixture(train);
-        scratch.gam(&["fit", &train, "y ~ s(x)", "--family", family, "--out", "model.gam"]);
+        scratch.gam(&[&["fit", train, "y ~ s(x)", "--out", "model.gam"][..], family].concat());
         scratch.gam(&["predict", "model.gam", &new_data, "--out", "plain.csv"]);
         scratch.gam(&["predict", "model.gam", &new_data, "--uncertainty", "--out", "band.csv"]);
         let plain = scratch.column("plain.csv", "posterior_mean");
@@ -29,7 +32,7 @@ fn a_band_does_not_move_the_posterior_mean() {
         for (row, (plain, beside_band)) in plain.iter().zip(&beside_band).enumerate() {
             assert!(
                 (plain - beside_band).abs() <= 1e-9,
-                "{family}, row {row}: the mean is {plain} alone and {beside_band} beside its band"
+                "{family:?}, row {row}: the mean is {plain} alone and {beside_band} beside its band"
             );
         }
     }
@@ -77,7 +80,7 @@ fn an_observation_band_has_the_weight_of_its_row_4479() {
     let predict = ["predict", "model.gam", "new.csv", "--level", "0.9", "--out", "band.csv"];
     // The observation band is given beside the posterior band, never alone.
     let error = scratch.refused(&[&predict[..], &["--observation-interval"]].concat());
-    assert!(error.contains("requires --uncertainty"), "{error}");
+    assert!(error.contains("--uncertainty"), "{error}");
     let both = [&predict[..], &["--uncertainty", "--observation-interval"]].concat();
     let mut unweighted = both.clone();
     unweighted[2] = "unweighted.csv";
@@ -103,6 +106,84 @@ fn an_observation_band_has_the_weight_of_its_row_4479() {
     // `Var(y) = σ̂²/w + Var(μ)` at one x, so the differences of the squares are as 1/2 to 3/4.
     let ratio = (half[0].powi(2) - half[1].powi(2)) / (half[0].powi(2) - half[2].powi(2));
     assert!((ratio - 2.0 / 3.0).abs() <= 1e-9, "{ratio} instead of 2/3");
+}
+
+/// `rows` rows of `x`, `y` and a weight `w` of 1 and 100 in turn. The noise of `y` has the standard
+/// deviation `0.3/√w`.
+fn weighted_rows(rows: usize, seed: u64) -> String {
+    let mut normal = normal_draws(seed);
+    let row = |i: usize| {
+        let (x, w) = (i as f64 / rows as f64, [1.0_f64, 100.0][i % 2]);
+        format!("{x},{},{w}\n", 1.0 + x + (6.0 * x).sin() + 0.3 * normal() / w.sqrt())
+    };
+    let rows: String = (0..rows).map(row).collect();
+    format!("x,y,w\n{rows}")
+}
+
+/// A split-conformal band and the replicates of `gam generate` have the noise of each row's own weight.
+/// The band lies around the published mean and holds the responses of rows that nobody has seen.
+#[test]
+fn a_conformal_band_and_a_replicate_have_the_weight_of_their_row() {
+    let scratch = Scratch::new();
+    for (name, seed) in [("train.csv", 1), ("calibration.csv", 2), ("new.csv", 3)] {
+        scratch.write(name, &weighted_rows(400, seed));
+    }
+    scratch.gam(&["fit", "train.csv", "y ~ s(x)", "--weights-column", "w", "--out", "model.gam"]);
+    scratch.gam(&["predict", "model.gam", "new.csv", "--out", "plain.csv"]);
+    let conformal = ["--conformal", "--calibration", "calibration.csv", "--level", "0.9"];
+    let files = ["predict", "model.gam", "new.csv", "--out", "band.csv"];
+    scratch.gam(&[&files[..], &conformal].concat());
+
+    let [mean, lower, upper] = ["posterior_mean", "posterior_mean_lower", "posterior_mean_upper"]
+        .map(|name| scratch.column("band.csv", name));
+    assert_eq!(mean, scratch.column("plain.csv", "posterior_mean"));
+    // Neighbours hardly differ in the standard error of the mean.
+    for row in (0..400).step_by(2) {
+        let [light, heavy] = [row, row + 1].map(|row| upper[row] - lower[row]);
+        assert!(light > 3.0 * heavy, "row {row}: {light} and {heavy}");
+        assert!((upper[row] + lower[row] - 2.0 * mean[row]).abs() < 1e-9, "row {row}");
+    }
+    let y = scratch.column("new.csv", "y");
+    let held = (0..400).filter(|&row| lower[row] <= y[row] && y[row] <= upper[row]).count();
+    // 360 are expected. The 400 rows of the calibration and the 400 new ones each bring a standard
+    // deviation of 6, so 8.5 together.
+    assert!((326..=394).contains(&held), "the band at 90 % holds {held} of 400 responses");
+
+    scratch.write("two.csv", "x,w\n0.5,1\n0.5,100\n");
+    let draws = ["--n-draws", "4000", "--seed", "7", "--out", "draws.csv"];
+    scratch.gam(&[&["generate", "model.gam", "two.csv"][..], &draws].concat());
+    let [row, value] = ["row", "value"].map(|name| scratch.column("draws.csv", name));
+    let [light, heavy] = [0.0, 1.0].map(|wanted| {
+        let drawn: Vec<f64> =
+            row.iter().zip(&value).filter(|(row, _)| **row == wanted).map(|(_, y)| *y).collect();
+        assert_eq!(drawn.len(), 4000);
+        let mean = drawn.iter().sum::<f64>() / 4000.0;
+        (drawn.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / 4000.0).sqrt()
+    });
+    // Each standard deviation of 4,000 draws has a relative error of 1.1 %.
+    assert!((light / heavy / 10.0 - 1.0).abs() < 0.08, "{light} and {heavy}");
+}
+
+/// `--id-column` copies a column as it is written. Every cell here reads as a number, but a number has
+/// no zeros in front of it, has no 2⁵³ + 1, and is never `NA`.
+#[test]
+fn the_id_column_is_copied_as_it_is_written() {
+    let scratch = Scratch::new();
+    let rows: String = (0..20).map(|i| format!("{i},{}\n", 2 * i + i % 3)).collect();
+    scratch.write("train.csv", &format!("x,y\n{rows}"));
+    let ids = ["00123", "9007199254740993", "NA", "1.10"];
+    let rows: String = ids.iter().map(|id| format!("{id},{id},1.5\n")).collect();
+    scratch.write("new.csv", &format!("id,posterior_mean,x\n{rows}"));
+    scratch.gam(&["fit", "train.csv", "y ~ x", "--out", "model.gam"]);
+
+    let files = ["predict", "model.gam", "new.csv", "--out", "out.csv", "--id-column"];
+    scratch.gam(&[&files[..], &["id"]].concat());
+    let (header, rows) = scratch.table("out.csv");
+    assert_eq!(header[0], "id");
+    assert_eq!(rows.iter().map(|row| &row[0]).collect::<Vec<_>>(), ids);
+    // It can't take the name of a column that the prediction has.
+    let error = scratch.refused(&[&files[..], &["posterior_mean"]].concat());
+    assert!(error.contains("already contains id column 'posterior_mean'"), "{error}");
 }
 
 /// The predicted means on the grid of new data, which starts at `x = 0` and ends at `x = 1`.
@@ -160,11 +241,7 @@ fn a_separated_fit_is_saved_and_predicts_2273() {
 /// A Weibull model of six subjects in `model.gam`, and its predictions for them with the conditional
 /// covariance in `predicted.csv`.
 fn predict_six_subjects(scratch: &Scratch) {
-    scratch.write(
-        "subjects.csv",
-        "entry,exit,event,x\n10,15,1,-0.8\n20,35,0,0.4\n40,60,1,-0.2\n80,100,0,0.7\n\
-         120,150,1,0.1\n160,220,1,-0.5\n",
-    );
+    scratch.write("subjects.csv", SUBJECTS);
     let formula = "Surv(entry, exit, event) ~ x";
     let likelihood = ["--survival-likelihood", "weibull", "--out", "model.gam"];
     scratch.gam(&[&["fit", "subjects.csv", formula][..], &likelihood].concat());
@@ -182,8 +259,8 @@ fn a_survival_band_is_the_image_of_the_interval_of_eta_3560() {
     predict_six_subjects(&scratch);
     // An active monotonicity constraint makes the interval that of the truncated law instead of
     // η ± z·se. The band is still that interval's image, which contains the plug-in survival.
-    let constrained = FittedModel::load_from_path(&scratch.path("model.gam"))
-        .expect("load the model")
+    let constrained = scratch
+        .model()
         .fit_result
         .as_ref()
         .and_then(|fit| fit.geometry.as_ref())

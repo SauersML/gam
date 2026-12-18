@@ -29,22 +29,22 @@
 //! ```
 //!
 //! (differentiate `2w·T′ = R − T` j times by Leibniz). [`distance_kappa_jet`] composes them
-//! with [`gam_math::jet_tower::Tower2`].
+//! with [`gam_math::jet_scalar::Order2`].
 
 use ndarray::{Array1, Array2, ArrayView1};
 
 use crate::manifold::{GeometryError, GeometryResult, RiemannianManifold};
-use gam_math::jet_tower::Tower2;
+use gam_math::jet_scalar::{JetField, JetScalar, Order2};
 
 /// Where the series for `T` ends and the closed forms begin. Up to here each term is at most 0.54
 /// times the one before it, so a term that no longer moves the sum ends it.
 const T_SERIES_W_MAX: f64 = 0.25;
 
-/// `[T, T′, T″]` in `w` of `T(w) = atan(√w)/√w | artanh(√−w)/√−w`, for `w > −1`. Each is its own
-/// series near zero; the closed forms follow the recurrence.
-pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
+/// `T(w) = atan(√w)/√w | artanh(√−w)/√−w` for `w > −1` and its first `N − 1` derivatives. Each is
+/// its own series near zero; the closed forms follow the recurrence.
+pub(crate) fn arc_ratio<const N: usize>(w: f64) -> [f64; N] {
+    let mut t = [0.0; N];
     if w.abs() <= T_SERIES_W_MAX {
-        let mut t = [0.0; 3];
         for (j, slot) in t.iter_mut().enumerate() {
             // a_m = (−1)^m m!/(m−j)! w^{m−j} / (2m+1).
             let mut term = 1.0;
@@ -67,23 +67,21 @@ pub(crate) fn t_stacks3(w: f64) -> [f64; 3] {
             }
             *slot = acc;
         }
-        t
     } else {
-        let t0 = if w > 0.0 {
+        t[0] = if w > 0.0 {
             let r = w.sqrt();
             r.atan() / r
         } else {
             let r = (-w).sqrt();
             r.atanh() / r
         };
-        let mut t = [t0, 0.0, 0.0];
         let mut r_j = 1.0 / (1.0 + w);
-        for j in 0..2 {
+        for j in 0..N - 1 {
             t[j + 1] = (r_j - (2.0 * j as f64 + 1.0) * t[j]) / (2.0 * w);
             r_j *= -((j + 1) as f64) / (1.0 + w);
         }
-        t
     }
+    t
 }
 
 /// The constant-curvature manifold `M_κ` in the κ-stereographic chart.
@@ -141,11 +139,11 @@ impl ConstantCurvature {
     /// ```
     ///
     /// At κ = 0 this is `x + y`; for κ < 0 it is the Möbius addition of the Poincaré ball.
-    pub fn mobius_add(
+    pub(super) fn mobius_add(
         &self,
         x: ArrayView1<'_, f64>,
         y: ArrayView1<'_, f64>,
-    ) -> GeometryResult<Array1<f64>> {
+    ) -> GeometryResult<MobiusSum> {
         let k = self.kappa;
         let xy = x.dot(&y);
         let xx = x.dot(&x);
@@ -165,11 +163,8 @@ impl ConstantCurvature {
         }
         let a = 1.0 - 2.0 * k * xy - k * yy;
         let b = 1.0 + k * xx;
-        let mut out = Array1::zeros(x.len());
-        for i in 0..x.len() {
-            out[i] = (a * x[i] + b * y[i]) / denom;
-        }
-        Ok(out)
+        let sum = Array1::from_shape_fn(x.len(), |i| (a * x[i] + b * y[i]) / denom);
+        Ok(MobiusSum { sum, a, b, denom, xx, yy })
     }
 
     /// `tn_κ(t) = sn(t)/cs(t)`: `tan(√κ t)/√κ`, `t`, or `tanh(√−κ t)/√−κ`.
@@ -242,6 +237,16 @@ impl ConstantCurvature {
 
 }
 
+/// `x ⊕_κ y = (a·x + b·y)/denom` with its parts, `‖x‖²` and `‖y‖²`.
+pub(super) struct MobiusSum {
+    pub(super) sum: Array1<f64>,
+    a: f64,
+    b: f64,
+    denom: f64,
+    xx: f64,
+    yy: f64,
+}
+
 /// What [`ConstantCurvature::separation`] finds: `‖y − x‖`, `D` and the geodesic distance.
 struct Separation {
     span: f64,
@@ -282,7 +287,7 @@ impl RiemannianManifold for ConstantCurvature {
         let t = n / gauge; // λ_x‖v‖/2 = ‖v‖/(1 + κ‖x‖²)
         let scale = self.tn(t)? / n;
         let step = tangent_vec.mapv(|z| z * scale);
-        self.mobius_add(point, step.view())
+        Ok(self.mobius_add(point, step.view())?.sum)
     }
 
     /// The direction of `(−x) ⊕_κ y` with the length `d_κ(x, y)/λ_x`.
@@ -325,7 +330,7 @@ impl RiemannianManifold for ConstantCurvature {
         Ok(tangent.mapv(|value| value * scale))
     }
 
-    /// The reverse mode of `exp_map` with `mobius_add` inlined, in both arguments:
+    /// The reverse mode of `exp_map` in both arguments:
     ///
     /// ```text
     ///   gauge = 1 + κ‖x‖²,  n = ‖v‖,  t = n/gauge,  τ = tn_κ(t),
@@ -365,26 +370,8 @@ impl RiemannianManifold for ConstantCurvature {
         let tau = self.tn(t)?; // generalized tangent (errors at conjugate point)
         let scale = tau / n;
         let step = tangent_vec.mapv(|z| z * scale);
-        let p = point.dot(&step); // ⟨x, step⟩
-        let xx = point.dot(&point); // ‖x‖²
-        let ss = step.dot(&step); // ‖step‖²
-        let a = 1.0 - 2.0 * k * p - k * ss;
-        let b = 1.0 + k * xx; // = gauge
-        let denom = 1.0 - 2.0 * k * p + k * k * xx * ss;
-        // Same antipodal test as `mobius_add`: the denominator's rounding band.
-        let denom_band = gam_linalg::roundoff::accumulation_band(
-            2 * point.len() + 3,
-            1.0 + (2.0 * k * p).abs() + k * k * xx * ss,
-        );
-        if denom.abs() <= denom_band {
-            return Err(GeometryError::Singular(
-                "Möbius addition at the κ>0 antipodal point",
-            ));
-        }
-        let mut y = Array1::zeros(d);
-        for i in 0..d {
-            y[i] = (a * point[i] + b * step[i]) / denom;
-        }
+        let MobiusSum { sum: y, a, b, denom, xx, yy: ss } =
+            self.mobius_add(point, step.view())?;
 
         // Reverse.
         let g = grad_output;
@@ -433,7 +420,7 @@ impl RiemannianManifold for ConstantCurvature {
     }
 }
 
-type KJet = Tower2<1>;
+type KJet = Order2<1>;
 
 /// `(d, ∂d/∂κ, ∂²d/∂κ²)` of the geodesic distance `d = 2‖y − x‖·D^{−1/2}·T(κ‖y − x‖²/D)`, where
 /// only `κ` and `D = 1 + 2κ⟨x,y⟩ + κ²‖x‖²‖y‖²` move.
@@ -451,13 +438,16 @@ pub fn distance_kappa_jet(
     d.h[0][0] = 2.0 * squares;
     let inverse = 1.0 / denominator;
     let root = inverse.sqrt();
-    let reciprocal = d.compose_unary([inverse, -inverse * inverse, 2.0 * inverse.powi(3)]);
+    let reciprocal = d.compose_unary([inverse, -inverse * inverse, 2.0 * inverse.powi(3), 0.0, 0.0]);
     let argument = KJet::variable(manifold.kappa, 0) * reciprocal * (span * span);
+    let [t, t1, t2] = arc_ratio(argument.v);
     let jet = d.compose_unary([
         root,
         -0.5 * root * inverse,
         0.75 * root * inverse * inverse,
-    ]) * argument.compose_unary(t_stacks3(argument.v));
+        0.0,
+        0.0,
+    ]) * argument.compose_unary([t, t1, t2, 0.0, 0.0]);
     Ok((distance, 2.0 * span * jet.g[0], 2.0 * span * jet.h[0][0]))
 }
 
@@ -466,25 +456,27 @@ mod tests {
     use super::*;
     use ndarray::array;
 
-    /// Slot 0 is the closed form and each later slot the derivative of the one before it, on
-    /// both sides of zero and of the switch from the series to the closed forms.
+    /// The first entry is the closed form and each later one the derivative of the one before it,
+    /// on both sides of zero and of the switch from the series to the closed forms.
     #[test]
-    fn the_stack_is_the_function_and_its_derivatives() {
-        let arctangent = |w: f64| {
-            let r = w.abs().sqrt();
-            if w > 0.0 { r.atan() / r } else { r.atanh() / r }
-        };
-        let h = 1.0e-5;
+    fn the_arc_ratio_and_its_derivatives() {
         let is_near = |name: &str, at: f64, got: f64, want: f64, bound: f64| {
             assert!((got - want).abs() <= bound, "{name} at {at}: {got} is not {want}");
         };
-        for w in [-0.8, -0.26, -0.24, -0.1, 1.0e-3, 0.24, 0.26, 3.0] {
-            let t = t_stacks3(w);
-            is_near("T", w, t[0], arctangent(w), 1.0e-14 * t[0]);
-            let (hi, lo) = (t_stacks3(w + h), t_stacks3(w - h));
-            for j in 0..2 {
-                let bound = 1.0e-8 * t[j + 1].abs().max(1.0);
-                is_near("T′", w, t[j + 1], (hi[j] - lo[j]) / (2.0 * h), bound);
+        let at_zero = [1.0, -1.0 / 3.0, 2.0 / 5.0, -6.0 / 7.0];
+        for (got, want) in arc_ratio::<4>(0.0).into_iter().zip(at_zero) {
+            is_near("T", 0.0, got, want, 2.0 * f64::EPSILON);
+        }
+        for w in [-0.8_f64, -0.26, -0.24, -0.1, 1.0e-3, 0.24, 0.26, 3.0, 400.0] {
+            let t = arc_ratio::<4>(w);
+            let r = w.abs().sqrt();
+            let closed = if w > 0.0 { r.atan() / r } else { r.atanh() / r };
+            is_near("T", w, t[0], closed, 1.0e-14 * t[0]);
+            let h = 1.0e-5 * w.max(1.0);
+            let (hi, lo) = (arc_ratio::<4>(w + h), arc_ratio::<4>(w - h));
+            for j in 0..3 {
+                let bound = 1.0e-7 * t[j + 1].abs().max(1.0);
+                is_near("a derivative", w, t[j + 1], (hi[j] - lo[j]) / (2.0 * h), bound);
             }
         }
     }

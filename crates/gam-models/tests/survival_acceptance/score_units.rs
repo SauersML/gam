@@ -14,7 +14,7 @@ use gam_models::fit_orchestration::FitConfig;
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_models::inference::predict_input::build_predict_input_for_model;
-use gam_predict::FittedModelPredictExt;
+use gam_inference::predict::FittedModelPredictExt;
 use gam_test_support::calibration::standard_normal_quantile;
 use gam_test_support::rng::TestRng;
 use ndarray::Array1;

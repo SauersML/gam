@@ -27,9 +27,7 @@ pub mod dispersion_cov;
 mod error_category;
 pub mod estimation_error;
 pub mod failure_category;
-pub mod family_options;
 pub mod finite_validation;
-pub mod fisher_rao;
 pub mod gauge;
 pub mod identifiability_audit;
 pub mod jeffreys_arming;
@@ -46,11 +44,12 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod saved_model;
 pub mod serde_finite;
-pub mod laplace_sampler_contract;
+pub mod block_quadrature_refusal;
 pub mod row_reduction;
 #[cfg(test)]
+mod hyper_operator_tests;
+#[cfg(test)]
 mod projected_factor_cache_tests;
-mod seeding;
 pub mod solver_contract;
 pub mod test_support;
 pub mod types;
@@ -61,7 +60,6 @@ pub use block_role::BlockRole;
 pub use block_spec::{
     AdditiveBlockJacobian,
     BlockEffectiveJacobian,
-    BlockGeometryDirectionalDerivative,
     BlockWorkingSet,
     CoefficientCoordinate,
     FamilyLinearizationState,
@@ -71,8 +69,6 @@ pub use block_spec::{
 };
 pub use constraint_set::{
     ConstraintSet,
-    ContractFeasibleStep,
-    ContractFeasibleStepError,
     KhatriRaoConeConstraints,
     PRIMAL_FEASIBILITY_TOL,
     PlacedConstraintBlock,
@@ -93,7 +89,6 @@ pub use custom_family_error::{
 pub use dispersion::{Dispersion, DispersionError};
 pub use dispersion_cov::{
     CovarianceStandardErrorError,
-    PhiScaledCovariance,
     UnscaledPrecision,
     se_from_covariance,
 };
@@ -106,7 +101,6 @@ pub use estimation_error::{
 pub use estimation_error::FitStationarityEvidence;
 pub use failure_category::FailureCategory;
 pub use error_category::ErrorCategory;
-pub use family_options::ExactOuterDerivativeOrder;
 pub use finite_validation::{
     bail_if_cached_beta_non_finite,
     ensure_finite_scalar,
@@ -116,21 +110,16 @@ pub use finite_validation::{
     validate_all_finite_trial_point,
 };
 pub use serde_finite::{NonFiniteFloat, ensure_serialized_floats_are_finite};
-pub use fisher_rao::normalize_fisher_rao_blocks;
 pub use roundoff::weighted_residual_is_at_roundoff_floor;
 use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
 pub use gauge::Gauge;
-pub use identifiability_audit::{
-    BlockIdentity,
-    DroppedColumn,
-    IdentifiabilityAudit,
-};
+pub use identifiability_audit::{DroppedColumn, IdentifiabilityAudit};
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
-    structural_penalty_root,
+    VolumeAlong, structural_penalty_root,
 };
-pub use linear_constraints::LinearInequalityConstraints;
+pub use linear_constraints::{ContractFeasibleStepError, LinearInequalityConstraints};
 pub use log_strength::{
     log_gradient_resolution,
     precision_box,
@@ -148,7 +137,7 @@ pub use log_strength::{
 pub use penalty_coordinate::{
     PenaltyCoordinate, ProjectedBlockRoot, project_block_root_out_of_null_directions,
 };
-pub use penalty_matrix::{PenaltyMatrix, PenaltyPsiDerivative};
+pub use penalty_matrix::{PenaltyMatrix, PenaltyPsiDerivative, PenaltyRate};
 pub use penalty_null_basis::{
     PenaltyNullBasis, PenaltyNullBasisError, pulled_back_declared_nullity,
 };
@@ -167,7 +156,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     Derivative,
     ObjectiveEvalError,
@@ -413,17 +401,18 @@ pub(crate) fn projected_factor_value_fingerprint(factor: ArrayView2<'_, f64>) ->
     (h1, h2)
 }
 
-/// Projected factor products, kept by `(design, factor)` up to a budget in bytes. The entry used
-/// longest ago goes first.
+/// Projected factor products, kept by `(design, factor)` up to 2 GiB. The entry used longest ago
+/// goes first. A single product above that is kept as well, and displaces nothing.
+#[derive(Default)]
 pub struct ProjectedFactorCache {
     pub(crate) inner: Mutex<ProjectedFactorCacheInner>,
 }
 
+#[derive(Default)]
 pub(crate) struct ProjectedFactorCacheInner {
     pub(crate) entries: HashMap<ProjectedFactorKey, ProjectedFactorEntry>,
     pub(crate) next_seq: u64,
     pub(crate) total_bytes: usize,
-    pub(crate) budget_bytes: usize,
 }
 
 pub(crate) struct ProjectedFactorEntry {
@@ -442,25 +431,8 @@ impl ProjectedFactorCacheInner {
     }
 }
 
-impl Default for ProjectedFactorCache {
-    fn default() -> Self {
-        Self::with_budget(Self::DEFAULT_BUDGET_BYTES)
-    }
-}
-
 impl ProjectedFactorCache {
-    pub(crate) const DEFAULT_BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-    pub fn with_budget(budget_bytes: usize) -> Self {
-        Self {
-            inner: Mutex::new(ProjectedFactorCacheInner {
-                entries: HashMap::new(),
-                next_seq: 0,
-                total_bytes: 0,
-                budget_bytes,
-            }),
-        }
-    }
+    const BUDGET_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
     fn lock(&self) -> MutexGuard<'_, ProjectedFactorCacheInner> {
         self.inner.lock().expect("projected factor cache lock poisoned")
@@ -487,8 +459,8 @@ impl ProjectedFactorCache {
         if let Some(first) = inner.touch(&key) {
             return first;
         }
-        if bytes <= inner.budget_bytes {
-            while inner.total_bytes.saturating_add(bytes) > inner.budget_bytes {
+        if bytes <= Self::BUDGET_BYTES {
+            while inner.total_bytes.saturating_add(bytes) > Self::BUDGET_BYTES {
                 let oldest = inner.entries.iter().min_by_key(|(_, entry)| entry.last_used);
                 let Some(oldest) = oldest.map(|(key, _)| *key) else { break };
                 if let Some(removed) = inner.entries.remove(&oldest) {
@@ -504,24 +476,6 @@ impl ProjectedFactorCache {
         inner.entries.insert(key, entry);
         inner.total_bytes = inner.total_bytes.saturating_add(bytes);
         value
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|inner| inner.entries.len())
-            .unwrap_or(0)
-    }
-
-    pub fn total_bytes(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|inner| inner.total_bytes)
-            .unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -553,6 +507,10 @@ impl HyperOperator for DenseMatrixHyperOperator {
         for (row, out_value) in self.matrix.rows().into_iter().zip(out.iter_mut()) {
             *out_value = row.dot(&v);
         }
+    }
+
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        gam_linalg::faer_ndarray::fast_ab(&self.matrix, factor)
     }
 
     fn mul_basis_columns_into(&self, start: usize, mut out: ArrayViewMut2<'_, f64>) {
@@ -626,6 +584,15 @@ impl HyperOperator for BlockLocalDrift {
         let v_block = v.slice(ndarray::s![self.start..self.end]);
         let mut out_block = out.slice_mut(ndarray::s![self.start..self.end]);
         dense::matvec_into(&self.local, v_block, out_block.view_mut());
+    }
+
+    fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
+        assert_eq!(factor.nrows(), self.total_dim);
+        let rows = factor.slice(ndarray::s![self.start..self.end, ..]);
+        let mut out = Array2::zeros(factor.raw_dim());
+        out.slice_mut(ndarray::s![self.start..self.end, ..])
+            .assign(&gam_linalg::faer_ndarray::fast_ab(&self.local, &rows));
+        out
     }
 
     fn scaled_add_mul_vec(
@@ -833,6 +800,13 @@ impl std::fmt::Debug for DriftDerivResult {
 }
 
 impl DriftDerivResult {
+    pub fn into_dense(self) -> Array2<f64> {
+        match self {
+            Self::Dense(matrix) => matrix,
+            Self::Operator(operator) => operator.to_dense(),
+        }
+    }
+
     pub fn into_operator(self) -> Arc<dyn HyperOperator> {
         match self {
             Self::Dense(matrix) => Arc::new(DenseMatrixHyperOperator { matrix }),
@@ -856,13 +830,9 @@ impl DriftDerivResult {
     }
 }
 
+/// The callback `M_i[u] = D_β B_i[u]`, shared for the same reason as [`HyperCoordPairFn`] and as
+/// exact under projection.
 pub type FixedDriftDerivFn =
-    Box<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
-
-/// The callback `M_i[u] = D_β B_i[u]` as an `InnerSolution` stores it. It is shared for the same
-/// reason as [`HyperCoordPairFn`], and as exact under projection. A builder hands over a
-/// [`FixedDriftDerivFn`]; `Arc::from` converts it.
-pub type SharedFixedDriftDerivFn =
     Arc<dyn Fn(usize, &Array1<f64>) -> Result<Option<DriftDerivResult>, String> + Send + Sync>;
 
 pub struct ContractedPsiSecondOrder {

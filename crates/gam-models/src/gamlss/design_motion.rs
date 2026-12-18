@@ -16,13 +16,11 @@ use super::channel_rows::{self, Channels, Motion};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
 use gam_problem::{CustomFamilyError, DriftDerivResult, ExactNewtonJointPsiTerms};
-use gam_runtime::resource::ResourcePolicy;
 use std::ops::Range;
 use std::sync::OnceLock;
 
 struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
     family: F,
-    policy: ResourcePolicy,
     block_states: Vec<ParameterBlockState>,
     hyper_layout: CustomFamilyHyperLayout,
     designs: Vec<ChannelDesign>,
@@ -35,7 +33,6 @@ struct DesignMotionWorkspace<const K: usize, F: ChannelRowFamily<K>> {
 /// The design-motion terms of `family` at `block_states`.
 pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
     family: &F,
-    policy: &ResourcePolicy,
     block_states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     hyper_layout: &CustomFamilyHyperLayout,
@@ -56,10 +53,9 @@ pub(crate) fn workspace<const K: usize, F: ChannelRowFamily<K>>(
     }
     let mut workspace = DesignMotionWorkspace {
         family: family.clone(),
-        policy: policy.clone(),
         block_states: block_states.to_vec(),
         hyper_layout: hyper_layout.clone(),
-        designs: family.channel_designs(block_states, specs, policy)?,
+        designs: family.channel_designs(block_states, specs)?,
         motions: Vec::new(),
         rows: [const { OnceLock::new() }; 3],
     };
@@ -106,7 +102,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
         let p = self.block_states[block].beta.len();
         let label = format!("design of block {block} along ψ {psi}");
         self.motion(block, |n, rows| {
-            resolve_custom_family_x_psi_map(derivative, n, p, rows, &label, &self.policy)
+            resolve_custom_family_x_psi_map(derivative, n, p, rows, &label)
         })
         .map(Some)
     }
@@ -115,7 +111,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
     /// different blocks have none.
     fn second_motion(&self, a: usize, b: usize) -> Result<Option<Motion>, String> {
         let layout = &self.hyper_layout;
-        let (Some((block, _, first)), Some((other, place, second))) =
+        let (Some((block, _, first)), Some((other, _, second))) =
             (layout.design_derivative(a), layout.design_derivative(b))
         else {
             return Ok(None);
@@ -126,9 +122,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> DesignMotionWorkspace<K, F> {
             if block != other {
                 return Ok(PsiDesignMap::Zero { nrows: rows.len(), ncols: p });
             }
-            resolve_custom_family_x_psi_psi_map(
-                first, second, place, n, p, rows, &label, &self.policy,
-            )
+            resolve_custom_family_x_psi_psi_map(first, second, n, p, rows, &label)
         })
         .map(Some)
     }
@@ -245,8 +239,7 @@ impl<const K: usize, F: ChannelRowFamily<K>> ExactNewtonJointPsiWorkspace
     }
 }
 
-/// The ψ hooks of a [`ChannelRowFamily`] with a `policy` field. A gradient-only
-/// evaluation uses the workspace too: it evaluates the rows once for all ψ.
+/// The ψ hook of a [`ChannelRowFamily`].
 macro_rules! design_motion_hooks {
     () => {
         fn exact_newton_joint_psi_workspace(
@@ -255,11 +248,7 @@ macro_rules! design_motion_hooks {
             specs: &[ParameterBlockSpec],
             hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
         ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-            design_motion::workspace(self, &self.policy, block_states, specs, hyper_layout)
-        }
-
-        fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-            true
+            design_motion::workspace(self, block_states, specs, hyper_layout)
         }
     };
 }

@@ -3,7 +3,7 @@
 
 use super::rho_domain::PenaltyRangeGrams;
 use super::*;
-use gam_problem::OrderedRhoBounds;
+use crate::seeding::OrderedRhoBounds;
 
 impl RemlState<'_> {
     /// The row weights `W` of the data curvature `XᵀWX` that the λ search's
@@ -17,7 +17,7 @@ impl RemlState<'_> {
     pub(crate) fn start_curvature_weights(&self) -> Result<Array1<f64>, EstimationError> {
         let mut pirls_config = self.config.as_pirls_config();
         pirls_config.link_kind = self.runtime_inverse_link();
-        self.apply_lambda_search_freezes(&mut pirls_config.likelihood)?;
+        self.hold_search_scale(&mut pirls_config.likelihood)?;
         pirls::start_working_weights(
             self.x(),
             self.y,

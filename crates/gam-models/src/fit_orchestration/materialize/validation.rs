@@ -163,7 +163,6 @@ pub(super) fn effective_link_choice_for_materialize(
 ) -> Result<Option<LinkChoice>, WorkflowError> {
     if let Some(linkspec) = parsed.linkspec.as_ref()
         && (linkspec.mixture_rho.is_some()
-            || linkspec.sas_init.is_some()
             || linkspec.beta_logistic_init.is_some())
     {
         return Err(WorkflowError::InvalidConfig {
@@ -240,20 +239,12 @@ pub(crate) fn refuse_link_spellings(
 /// Reject a `flexible(...)` link choice (the implicit link wiggle) when the
 /// resolved response family is not binomial.
 ///
-/// `flexible(base)` adds a jointly-fit anchored spline offset to the base link.
-/// The whole offset engine ([`crate::gamlss::gaussian::BinomialMeanWiggleFamily`]
-/// and the location-scale wiggle solver) is specialised to the binomial mean
-/// likelihood: it differentiates the binomial neg-log-likelihood through the
-/// warped link to fourth order under a monotone-spline constraint. For a
-/// Gaussian / Poisson / Gamma / etc. response there is no implemented mean-wiggle
-/// solver, so the standard and location-scale materializers used to build the
-/// implicit wiggle and then drop it on the floor: a silent no-op of a
-/// documented link (`flexible(identity)` on Gaussian, `flexible(log)` on
-/// Poisson/Gamma fit bit-identically to the plain base link), gam#1275. Rather
-/// than silently discard a requested-and-documented link configuration we error
-/// loudly here, exactly as [`reject_explicit_linkwiggle_for_nonbinomial`] does
-/// for the explicit term. Wiring a genuine non-binomial mean-wiggle is tracked
-/// as a separate feature.
+/// `flexible(base)` adds a jointly fitted anchored spline to the base link. Its engine
+/// ([`crate::gamlss::gaussian::BinomialMeanWiggleFamily`] and the location-scale wiggle
+/// solver) differentiates the binomial negative log-likelihood through the warped link
+/// to fourth order under a monotone-spline constraint; no other family has one. A
+/// requested link that would be dropped is an error, as it is for the explicit term in
+/// [`reject_explicit_linkwiggle_for_nonbinomial`] (gam#1275).
 pub(super) fn reject_flexible_link_for_nonbinomial(
     link_choice: Option<&LinkChoice>,
     family: &LikelihoodSpec,
@@ -414,7 +405,6 @@ mod link_spelling_tests {
         let formula_link = LinkFormulaSpec {
             link: " probit ".to_string(),
             mixture_rho: None,
-            sas_init: None,
             beta_logistic_init: None,
         };
         let reason = refusal(Some(&formula_link), &FitConfig::default()).unwrap();

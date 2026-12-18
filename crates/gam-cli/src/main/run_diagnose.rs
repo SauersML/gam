@@ -8,7 +8,7 @@ fn format_alo_coordinates(values: &Array1<f64>) -> String {
         .join(", ")
 }
 
-fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
+fn print_multicoordinate_alo(alo: &gam_inference::predict::SavedModelAloDiagnostics) {
     let diagnostics = &alo.diagnostics;
     let mut rows = (0..diagnostics.leverage.len()).collect::<Vec<_>>();
     rows.sort_by(|&left, &right| {
@@ -43,19 +43,15 @@ fn print_multicoordinate_alo(alo: &gam_predict::SavedModelAloDiagnostics) {
 pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
     let model = load_formula_model(&args.model, "diagnose")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
-    require_dataset_rows("diagnose", &args.data, ds.values.nrows())?;
-    let observed = gam_predict::SavedAloObservations::read(&model, &ds)?;
-    let input = gam_predict::saved_alo_input(&model, &ds)
+    let observed = gam_inference::predict::SavedAloObservations::read(&model, &ds)?;
+    let input = gam_inference::predict::saved_alo_input(&model, &ds)
         .map_err(|error| CliError::from(error).context("diagnose cannot replay this model"))?;
-    let alo = gam_predict::compute_saved_model_alo(&model, &input, &observed)
+    let alo = gam_inference::predict::compute_saved_model_alo(&model, &input, &observed)
         .map_err(|error| CliError::from(error).context("saved-model ALO failed"))?;
     print_multicoordinate_alo(&alo);
 
-    // Model-comparison corroboration channels (#946): exact smoothing-corrected
-    // conditional AIC and zero-refit PSIS-LOO, computed from the fit-retained
-    // exact pieces (smoothing-parameter covariance Σ_ρ, ALO leave-one-out
-    // predictions) and reported alongside the diagnostics. The ALO solves
-    // already reused the fit's factored Hessian, so the LOO channel is free here.
+    // Corrected AIC and PSIS-LOO beside the diagnostics (#946). Both need no refit: they come from
+    // the fit's covariance of the smoothing parameters and from the leave-one-out predictions above.
     if model.predict_model_class() == PredictModelClass::Standard
         && let Some(unified) = model.unified()
     {
@@ -79,68 +75,32 @@ pub(crate) fn run_diagnose(args: DiagnoseArgs) -> CliResult<()> {
             Some(eta_loo.view()),
         )
         .map_err(|err| CliError::from(err).context("cannot resolve model-comparison dispersion"))?;
+        let number =
+            |value: Option<f64>| value.map_or("n/a".to_string(), |value| format!("{value:.4}"));
+        let edf = &comparison.edf;
+        let mut rows = vec![
+            ("edf (conditional)", number(Some(edf.conditional))),
+            ("edf (corrected, WPS)", number(edf.corrected)),
+            ("rho-uncertainty df", number(edf.rho_uncertainty_df())),
+            ("AIC (conditional)", number(Some(comparison.aic_conditional))),
+            ("AIC (corrected)", number(comparison.aic_corrected)),
+        ];
+        if let Some(loo) = &comparison.loo {
+            let k_hat = match &loo.k_hat_max {
+                Some(gam::psis::WeightTailShape::Pareto(value)) => format!("{value:.3}"),
+                Some(gam::psis::WeightTailShape::Flat) => "flat tail".to_string(),
+                None => "n/a".to_string(),
+            };
+            rows.push(("PSIS-LOO elpd", format!("{:.4} (se {})", loo.elpd, number(loo.se))));
+            rows.push(("PSIS k_hat (max)", format!("{k_hat} ({} unreliable)", loo.n_k_bad)));
+        }
         let mut summary = Table::new();
         summary
             .load_preset(UTF8_FULL)
             .set_content_arrangement(ContentArrangement::Dynamic)
             .set_header(vec!["criterion", "value"]);
-        summary.add_row(Row::from(vec![
-            Cell::new("edf (conditional)"),
-            Cell::new(format!("{:.4}", comparison.edf.conditional)),
-        ]));
-        summary.add_row(Row::from(vec![
-            Cell::new("edf (corrected, WPS)"),
-            Cell::new(
-                comparison
-                    .edf
-                    .corrected
-                    .map(|value| format!("{value:.4}"))
-                    .unwrap_or_else(|| "n/a".to_string()),
-            ),
-        ]));
-        summary.add_row(Row::from(vec![
-            Cell::new("rho-uncertainty df"),
-            Cell::new(
-                comparison
-                    .edf
-                    .rho_uncertainty_df()
-                    .map(|value| format!("{value:.4}"))
-                    .unwrap_or_else(|| "n/a".to_string()),
-            ),
-        ]));
-        summary.add_row(Row::from(vec![
-            Cell::new("AIC (conditional)"),
-            Cell::new(format!("{:.4}", comparison.aic_conditional)),
-        ]));
-        summary.add_row(Row::from(vec![
-            Cell::new("AIC (corrected)"),
-            Cell::new(
-                comparison
-                    .aic_corrected
-                    .map(|value| format!("{value:.4}"))
-                    .unwrap_or_else(|| "n/a".to_string()),
-            ),
-        ]));
-        if let Some(loo) = comparison.loo.as_ref() {
-            let se = loo
-                .se
-                .map(|value| format!("{value:.4}"))
-                .unwrap_or_else(|| "n/a".to_string());
-            summary.add_row(Row::from(vec![
-                Cell::new("PSIS-LOO elpd"),
-                Cell::new(format!("{:.4} (se {se})", loo.elpd)),
-            ]));
-            let k_hat = loo
-                .k_hat_max
-                .map(|shape| match shape {
-                    gam::psis::WeightTailShape::Pareto(value) => format!("{value:.3}"),
-                    gam::psis::WeightTailShape::Flat => "flat tail".to_string(),
-                })
-                .unwrap_or_else(|| "n/a".to_string());
-            summary.add_row(Row::from(vec![
-                Cell::new("PSIS k_hat (max)"),
-                Cell::new(format!("{k_hat} ({} unreliable)", loo.n_k_bad)),
-            ]));
+        for (criterion, value) in rows {
+            summary.add_row(vec![criterion, value.as_str()]);
         }
         cli_out!("Model comparison (corrected AIC + PSIS-LOO):");
         cli_out!("{summary}");

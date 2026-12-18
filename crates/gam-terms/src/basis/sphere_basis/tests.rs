@@ -195,6 +195,13 @@ fn a_kernel_basis_penalizes_functions_and_not_coefficients() {
     let low = s![.., 5..];
     let gap = &free.matrix * free.info.normalization_scale - design.t().dot(&design);
     assert!(largest(&gap.slice(low)) < 2e-9);
+    // The search for the free functions in the spectrum finds the harmonics and has the same ridge.
+    let searched =
+        function_space_nullspace_shrinkage(&basis.roughness(), &design.t().dot(&design))
+            .expect("a spectrum")
+            .expect("free functions");
+    let gap = &free.matrix * free.info.normalization_scale - &searched;
+    assert!(largest(&gap) < 1e-8 * largest(&searched));
 }
 
 /// Whatever the columns are, a function keeps its values, its slopes and its penalties.

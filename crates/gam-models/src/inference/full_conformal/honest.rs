@@ -1541,16 +1541,12 @@ enum RefitCheck {
 /// checked against the tube at that point: a refit whose criterion lies below
 /// the lower bound of every retained box contradicts the bound.
 ///
-/// Two outcomes are not the same and used to share one refusal (#3394). A
-/// refit whose criterion is undefined at the point the engine reached is a
-/// fact about the row, and it is the fact `RemlUndefined` already names. An
-/// outer engine that RUNS and does not certify is a fact about the solver:
-/// this refit is one smooth coordinate on a box with an analytic gradient and
-/// an analytic Hessian, so there is no configuration of the data for which it
-/// legitimately fails to converge. Recording that as a row refusal made the
-/// row's set the frozen one and left nothing that named the termination, which
-/// is why #3394 could be seen but not attributed. It is raised instead, with
-/// the engine's own error.
+/// A refit whose criterion is undefined at the point the engine reached is a fact
+/// about the row, `RemlUndefined`. An engine that runs and does not certify is a fact
+/// about the solver: this refit is one smooth coordinate on a box with an analytic
+/// gradient and Hessian, so no data make it fail legitimately. It is raised with the
+/// engine's own error, since as a row refusal nothing would name the termination
+/// (#3394).
 fn refit_at(
     basis: &Basis,
     data: &ChartData,

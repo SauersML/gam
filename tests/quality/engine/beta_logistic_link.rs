@@ -9,7 +9,7 @@ use gam::types::{InverseLink, LikelihoodSpec, ResponseFamily};
 use gam::{
     FitConfig, FitResult, encode_recordswith_inferred_schema, fit_from_formula, init_parallelism,
 };
-use gam_predict::{RowTerms, predict_gam_posterior};
+use gam_inference::predict::{RowTerms, predict_gam_posterior};
 use gam_solve::model_types::FittedLinkState;
 use ndarray::Array1;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -116,7 +116,7 @@ fn beta_logistic_link_recovers_probabilities() {
 fn beta_logistic_parametric_fit_keeps_logit_scale_2902() {
     init_parallelism();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/gam-cli/tests/fixtures/bug_hunt_sas_link_cap_guard.csv");
+        .join("crates/gam-cli/tests/fixtures/learned_link_a.csv");
     let mut reader = csv::Reader::from_path(&path).expect("read the #2685 fixture");
     let headers: Vec<String> = reader
         .headers()

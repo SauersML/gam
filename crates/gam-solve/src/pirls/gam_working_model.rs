@@ -58,9 +58,6 @@ pub(crate) struct GamWorkingModel<'a> {
     pub(crate) lasthessian_c: Array1<f64>,
     pub(crate) lasthessian_d: Array1<f64>,
     pub(crate) lasthessian_curvature: HessianCurvatureKind,
-    pub(crate) last_dmu_deta: Array1<f64>,
-    pub(crate) last_d2mu_deta2: Array1<f64>,
-    pub(crate) last_d3mu_deta3: Array1<f64>,
     /// The objective at the point the row arrays were last evaluated at.
     last_rows: CandidateRows,
     /// `S_λ` for a model that solves in sparse storage.
@@ -125,9 +122,6 @@ pub(crate) struct GamModelFinalState {
     pub(crate) finalz: Array1<f64>,
     pub(crate) final_c: Array1<f64>,
     pub(crate) final_d: Array1<f64>,
-    pub(crate) final_dmu_deta: Array1<f64>,
-    pub(crate) final_d2mu_deta2: Array1<f64>,
-    pub(crate) final_d3mu_deta3: Array1<f64>,
     pub(crate) penalty_term: f64,
 }
 
@@ -260,9 +254,6 @@ impl<'a> GamWorkingModel<'a> {
             lasthessian_c: Array1::zeros(n),
             lasthessian_d: Array1::zeros(n),
             lasthessian_curvature: HessianCurvatureKind::Fisher,
-            last_dmu_deta: Array1::zeros(n),
-            last_d2mu_deta2: Array1::zeros(n),
-            last_d3mu_deta3: Array1::zeros(n),
             last_rows: CandidateRows::default(),
             sparse_penalty,
             scale_held: false,
@@ -473,14 +464,9 @@ impl<'a> GamWorkingModel<'a> {
             lastmu,
             lastweights,
             lastz,
-            last_c: _,
-            last_d: _,
             lasthessian_weights,
             lasthessian_c,
             lasthessian_d,
-            last_dmu_deta,
-            last_d2mu_deta2,
-            last_d3mu_deta3,
             last_rows,
             ..
         } = self;
@@ -492,9 +478,6 @@ impl<'a> GamWorkingModel<'a> {
             finalz: lastz,
             final_c: lasthessian_c,
             final_d: lasthessian_d,
-            final_dmu_deta: last_dmu_deta,
-            final_d2mu_deta2: last_d2mu_deta2,
-            final_d3mu_deta3: last_d3mu_deta3,
             penalty_term: last_rows.penalty_term,
         }
     }
@@ -536,9 +519,9 @@ impl<'a> GamWorkingModel<'a> {
             // Only the materialized arm can use the shared dense assembly path.
             // Lazy operator-backed dense designs (TPS/Matern at large scale)
             // cannot be densified; fall through to the operator XᵀWX path.
-            DesignMatrix::Dense(x) if x.is_materialized_dense() => Ok(
-                crate::estimate::reml::assembly::xt_diag_x_dense(&x.to_dense_arc(), weights),
-            ),
+            DesignMatrix::Dense(x) if x.is_materialized_dense() => {
+                Ok(gam_linalg::faer_ndarray::fast_xt_diag_x(&*x.to_dense_arc(), weights))
+            }
             // Observed-Hessian assembly: working weights may be signed
             // (binomial + cloglog, Gamma + identity, etc.). Route through the
             // signed-Gram API so the CSC / sparse-accumulator paths preserve
@@ -699,13 +682,6 @@ impl<'a> GamWorkingModel<'a> {
             self.scale_held = true;
         }
 
-        let derivatives = WorkingDerivativeBuffersMut {
-            c: &mut self.last_c,
-            d: &mut self.last_d,
-            dmu_deta: &mut self.last_dmu_deta,
-            d2mu_deta2: &mut self.last_d2mu_deta2,
-            d3mu_deta3: &mut self.last_d3mu_deta3,
-        };
         WorkingRowRule::new(&self.likelihood, &self.link_kind)?.fill(
             self.y,
             &self.workspace.eta_buf,
@@ -713,7 +689,7 @@ impl<'a> GamWorkingModel<'a> {
             &mut self.lastmu,
             &mut self.lastweights,
             &mut self.lastz,
-            Some(derivatives),
+            Some([&mut self.last_c, &mut self.last_d]),
         )?;
         let (deviance, log_likelihood) = self.current_data_objective()?;
         let penalty_term = self.penalty.quadratic(beta.as_ref());

@@ -68,16 +68,16 @@ pub(crate) fn print_multinomial_fit_summary(saved: &MultinomialSavedModel) {
 pub(crate) fn run_predict_multinomial(
     args: &PredictArgs,
     saved: &MultinomialSavedModel,
-) -> Result<(), String> {
+) -> CliResult<()> {
     // New data need not have the response, so it is not among these.
     let columns: Vec<_> = saved.prediction_required_columns()?.into_iter().collect();
-    let factors = schema_factor_columns(&saved.training_schema);
-    let ds = load_dataset_with_factors(&args.new_data, &columns, &factors)?;
-    require_dataset_rows("predict", &args.new_data, ds.values.nrows())?;
+    let ds = load_new_rows_by_label(&args.new_data, &saved.training_schema, &columns)?;
 
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;
 
-    let failed = |error| format!("multinomial predict failed: {error}");
+    let failed = |error: gam::estimate::EstimationError| {
+        CliError::from(error).context("multinomial predict failed")
+    };
     let write = |mean: &Array2<f64>, bands: Option<&MultinomialPredictionIntervals>| {
         write_multinomial_prediction_csv(&args.out, ids.as_ref(), &saved.class_levels, mean, bands)
     };

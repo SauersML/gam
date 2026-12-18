@@ -1,7 +1,7 @@
 use super::*;
 use crate::text_table::TextTable;
 
-use gam_predict::partial_effect::{
+use gam_inference::predict::partial_effect::{
     PartialDependenceGrid, encode_labelled_grid, partial_effect, partial_effect_table,
 };
 

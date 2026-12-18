@@ -93,6 +93,24 @@ pub(crate) enum CovariateBlockKind {
     TimeVarying(TimeDependentCovariateBlockInput),
 }
 
+impl CovariateBlockKind {
+    /// How many penalties the block has, and so how many strengths. Along follow-up these are the
+    /// penalties of the covariates and those of the time margin.
+    pub(crate) fn penalty_count(&self) -> usize {
+        match self {
+            Self::Static(block) => block.penalties.len(),
+            Self::TimeVarying(block) => block.penalties.len(),
+        }
+    }
+
+    pub(crate) fn nullspace_dims(&self) -> &[usize] {
+        match self {
+            Self::Static(block) => &block.nullspace_dims,
+            Self::TimeVarying(block) => &block.nullspace_dims,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LinkWiggleBlockInput {
     pub design: DesignMatrix,

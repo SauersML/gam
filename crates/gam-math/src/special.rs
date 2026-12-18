@@ -1,8 +1,8 @@
 //! Scalar special-function kernels that need only `std` and `libm`. They live in the lowest
 //! crate so that any term, basis or inference code can use them without a dependency cycle.
 
-use crate::double_double::{DoubleDouble, accurate_sum, push_product_parts};
-use crate::roundoff::{UNIT_ROUNDOFF, accumulation_growth, inflated};
+use crate::double_double::DoubleDouble;
+use std::sync::OnceLock;
 
 pub use crate::polygamma::{
     digamma, ln_gamma_binet_remainder, ln_gamma_shift_gap, pentagamma, polygamma_shift_gap_stack,
@@ -124,143 +124,52 @@ pub fn stable_polynomial_times_exp_neg(x: f64, coeffs: &[f64]) -> f64 {
     sign * (log_abs - x).exp()
 }
 
-/// Gauss-Legendre nodes and weights on `[-1, 1]` for `n` points, by Newton iteration on the
-/// roots of the Legendre polynomial (Bonnet's recurrence, cosine initial guess). Returns
-/// `(nodes, weights)` with nodes ascending; for odd `n` the central node is exactly `0.0`.
+/// The Gauss-Legendre rule with `n` points on `[-1, 1]`: `(nodes, weights)`, the nodes ascending, every
+/// number within one unit in the last place of its true value. For odd `n` the middle node is `0.0`.
+///
+/// The nodes are the roots of the Legendre polynomial `P_n`. The weight of the root `x` is
+/// `2/Σ_{i<n} (2i + 1)·P_i(x)²`, a sum of positive terms. The roots are found and the sum is formed in
+/// double-double, because near `±1` a change of the node reaches the weight up to `4x/(1 − x²)` times
+/// larger. That is 11,000 for the outermost of 128 nodes, so a weight read off a node in `f64` keeps
+/// twelve digits there.
+///
+/// Up to [`KEPT_RULES`] points a rule is built once per process, because predictions ask for one at
+/// every row.
 pub fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut tmp: Vec<(f64, f64)> = Vec::with_capacity(n);
-    let half = n.div_ceil(2);
-    for i in 0..half {
-        let mut z = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-        // `(P_n(z), P_n'(z))` by Bonnet's recurrence and `P_n'(z) = n(z·P_n − P_{n−1})/(z² − 1)`.
-        let legendre_value_and_slope = |z: f64| {
-            let mut p1 = 1.0_f64;
-            let mut p2 = 0.0_f64;
-            for j in 0..n {
-                let p3 = p2;
-                p2 = p1;
-                p1 = ((2.0 * j as f64 + 1.0) * z * p2 - j as f64 * p3) / (j as f64 + 1.0);
-            }
-            (p1, n as f64 * (z * p1 - p2) / (z * z - 1.0))
-        };
-        // Newton contracts quadratically from the cosine guess, so every step is smaller than
-        // the one before until the iterate reaches the root's rounding band. The first step that
-        // does not shrink is noise and is not taken. The magnitudes strictly decrease through a
-        // finite set of floats, so the loop ends without a cap.
-        let mut last_step = f64::INFINITY;
-        loop {
-            let (p1, pp) = legendre_value_and_slope(z);
-            let step = p1 / pp;
-            if !(step.abs() < last_step) {
-                break;
-            }
-            z -= step;
-            last_step = step.abs();
-        }
-        // Evaluate `P_n'` AT the returned node; the loop's slope belongs to the iterate before
-        // the last step, while the weight reads the final `z` in `(1 − z²)`. Legendre's equation
-        // gives `P_n'' = 2z·P_n'/(1 − z²)` at a root, so a node offset `δ` would reach the weight
-        // amplified by `2·2z/(1 − z²)`, about 5900 for the outermost node at `n = 128`. The worst
-        // weight error is 1.9e-15 at `n = 16` and 5.6e-15 at `n = 32`.
-        //
-        // Past `n ≈ 64` the same amplification acts on the node's own irreducible ~1 ulp: the
-        // outer nodes crowd toward ±1, `1 − z²` falls to `3e-4`, and the weights there hold
-        // ~3e-13 however `pp` is evaluated. Escaping that needs a weight formula that does not
-        // route through `P_n'(z)`.
-        //
-        // Correcting for the node offset does not help. At a root `d(log w)/dz = −2z/(1 − z²)`
-        // and `δ = −P_n(z)/P_n'(z)`, so the correction `w·(1 + 2z·(P_n/P_n')/(1 − z²))` is free
-        // and exact in `δ`. But Bonnet evaluates `P_n` at its root only to an absolute `≈ n·ε`,
-        // so it carries noise `2z·(n·ε/P_n')/(1 − z²)`, within an order of the term it removes
-        // (outermost node: `5.6e−16` term, `2.8e−15` noise at `n = 16`; `1.5e−13` and `4.6e−14`
-        // at `n = 256`). It would need `P_n` evaluated wider than `f64`.
-        let (_, pp) = legendre_value_and_slope(z);
-        let w = 2.0 / ((1.0 - z * z) * pp * pp);
-        // For odd n the central node is at z = 0 and is recorded once.
-        if !n.is_multiple_of(2) && i == half - 1 {
-            tmp.push((0.0, w));
-        } else {
-            tmp.push((-z.abs(), w));
-            tmp.push((z.abs(), w));
-        }
+    static RULES: [OnceLock<(Vec<f64>, Vec<f64>)>; KEPT_RULES + 1] =
+        [const { OnceLock::new() }; KEPT_RULES + 1];
+    match RULES.get(n) {
+        Some(rule) => rule.get_or_init(|| build_gauss_legendre(n)).clone(),
+        None => build_gauss_legendre(n),
     }
-    tmp.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut nodes = Vec::with_capacity(n);
-    let mut weights = Vec::with_capacity(n);
-    for (z, w) in tmp.into_iter().take(n) {
-        nodes.push(z);
-        weights.push(w);
+}
+
+/// The largest Gauss-Legendre rule that is kept.
+const KEPT_RULES: usize = 384;
+
+fn build_gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
+    let (mut nodes, mut weights) = (vec![0.0; n], vec![0.0; n]);
+    for i in 0..n.div_ceil(2) {
+        let opposite = n - 1 - i;
+        let guess = (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+        let root = legendre_root(n, guess);
+        if i != opposite {
+            (nodes[i], nodes[opposite]) = (-root.high, root.high);
+        }
+        let values = legendre_values(n, root);
+        let norm = (0..n).fold(DoubleDouble::from_f64(0.0), |sum, k| {
+            sum.add(DoubleDouble::from_f64((2 * k + 1) as f64).mul(values[k].mul(values[k])))
+        });
+        weights[i] = 2.0 / norm.high;
+        weights[opposite] = weights[i];
     }
     (nodes, weights)
 }
 
-/// A Gauss-Legendre rule on `[−1, 1]` with derived bounds on the errors of its computed nodes
-/// and weights.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CertifiedGaussLegendreRule {
-    /// The computed nodes `x̂_j`, ascending.
-    pub nodes: Vec<f64>,
-    /// The computed weights `ŵ_j`.
-    pub weights: Vec<f64>,
-    /// An upper bound on `max_j |x̂_j − x_j|` over the true nodes. Infinite when the certificate
-    /// cannot separate the nodes.
-    pub node_error: f64,
-    /// An upper bound on `max_j |ŵ_j − w_j|/w_j` over the true weights. Infinite when the
-    /// certificate declines.
-    pub weight_relative_error: f64,
-}
-
-/// The `n`-point Gauss-Legendre rule, with its node and weight errors bounded by a residual
-/// certificate.
-///
-/// Each root seeded by [`gauss_legendre`] is refined by Newton's method in double-double
-/// arithmetic on Bonnet's recurrence. The refinement carries no bound: the certificate reads the
-/// refined values as the exact numbers they are.
-///
-/// # Certificate
-/// - **Eigenproblem.** The roots of `P_n` are the eigenvalues of the symmetric tridiagonal Jacobi
-///   matrix `J` with off-diagonal `β_j = j/√(4j² − 1)`. The weight of root `x_j` is
-///   `w_j = 2·v_{j,0}²` for the unit eigenvector `v_j` with `v_{j,0} > 0`.
-/// - **Integer residual.** For any `λ̂` and any values `P_0 = 1, P_1, …, P_{n−1}`, the vector
-///   `v_i = √(2i + 1)·P_i` satisfies `((J − λ̂)v)_i = s_i/√(2i + 1)`, with
-///   `s_i = (i + 1)P_{i+1}·[i < n − 1] + i·P_{i−1} − (2i + 1)λ̂P_i`. The diagonal similarity
-///   removes every irrational, so each `s_i` is an integer combination of the stored
-///   double-double values.
-/// - **Exact parts.** Every product in `s_i` and in `‖v‖² = Σ(2i + 1)P_i²` splits into
-///   `TwoProductFMA` parts: exact, or within `5·2^−1074` under underflow (Ogita, Rump and Oishi,
-///   *Accurate sum and dot product*, SIAM J. Sci. Comput. 26(6), 2005, Algorithm 3.5 and
-///   Theorem 3.4).
-/// - **Sums.** The parts are summed by `Sum2` (ibid., Algorithm 4.4), which errs by at most
-///   `u·|s| + γ²_{m−1}·Σ|parts|` over `m` parts (ibid., Proposition 4.5), with Wilkinson's
-///   `γ_k = k·u/(1 − k·u)`.
-/// - **Node radius.** By the Krylov–Weinstein theorem, some eigenvalue lies within
-///   `η_j = ‖(J − λ̂_j)v‖/‖v‖` of `λ̂_j`. The output node `x̂_j = fl(λ̂_j)` is within `u·|λ̂_j|`
-///   of it, so its radius is `η_j + u·|λ̂_j|`.
-/// - **Separation.** When the radii leave neighbouring intervals disjoint, each interval holds
-///   exactly one of the `n` eigenvalues. The distance `δ_j` from `λ̂_j` to the other eigenvalues
-///   is then at least the neighbour separation less the neighbours' radii.
-/// - **Eigenvector.** Write `û = v/‖v‖ = cos φ·v_j + sin φ·y` with `y ⊥ v_j`. Then
-///   `η_j ≥ |sin φ|·δ_j`, so `t = ‖û − v_j‖ ≤ √2·η_j/δ_j`.
-/// - **Weight.** `û_0 = 1/‖v‖`, so `|w_j − 2/‖v‖²| ≤ 2t(2û_0 + t)`. Relative to
-///   `w_j ≥ 2(û_0 − t)²`, and plus the rounding of `fl(2/‖v‖²)`, that bounds the weight's
-///   relative error.
-/// - **Rounding the bound itself.** Each bound quantity is a positive expression evaluated in
-///   `f64`, so it is inflated by `1 + γ_{k+3}` for its `k` rounded operations
-///   ([`accumulation_growth`]).
-pub fn gauss_legendre_certified(n: usize) -> CertifiedGaussLegendreRule {
-    let seeds = gauss_legendre(n).0;
-    let roots: Vec<DoubleDouble> = seeds.iter().map(|&seed| refine_legendre_root(n, seed)).collect();
-    certify_legendre_rule(n, &roots)
-}
-
-/// `P_0, …, P_n` at `x` in double-double, by Bonnet's recurrence
-/// `(j + 1)P_{j+1} = (2j + 1)x·P_j − j·P_{j−1}`.
-fn legendre_values_double_double(n: usize, x: DoubleDouble) -> Vec<DoubleDouble> {
+/// `P_0, …, P_n` at `x`, by Bonnet's recurrence `(j + 1)P_{j+1} = (2j + 1)x·P_j − j·P_{j−1}`.
+fn legendre_values(n: usize, x: DoubleDouble) -> Vec<DoubleDouble> {
     let mut values = Vec::with_capacity(n + 1);
-    values.push(DoubleDouble::from_f64(1.0));
-    if n >= 1 {
-        values.push(x);
-    }
+    values.extend([DoubleDouble::from_f64(1.0), x]);
     for j in 1..n {
         let degree = j as f64;
         let next = DoubleDouble::from_f64(2.0 * degree + 1.0)
@@ -273,143 +182,26 @@ fn legendre_values_double_double(n: usize, x: DoubleDouble) -> Vec<DoubleDouble>
     values
 }
 
-/// Newton's method for a root of `P_n` in double-double, from `seed`, with
-/// `P_n' = n(x·P_n − P_{n−1})/(x² − 1)`. It stops as [`gauss_legendre`] does.
-fn refine_legendre_root(n: usize, seed: f64) -> DoubleDouble {
-    let mut root = DoubleDouble::from_f64(seed);
+/// The root of `P_n` near `guess`, by Newton's method with `P_n' = n(x·P_n − P_{n−1})/(x² − 1)`.
+///
+/// Newton contracts quadratically from the cosine guess, so every step is smaller than the one before
+/// until the iterate reaches the root's rounding band. The first step that does not shrink is noise and
+/// is not taken. The magnitudes strictly decrease through a finite set of floats, so the loop ends
+/// without a cap.
+fn legendre_root(n: usize, guess: f64) -> DoubleDouble {
+    let mut root = DoubleDouble::from_f64(guess);
     let mut last_step = f64::INFINITY;
     loop {
-        let values = legendre_values_double_double(n, root);
+        let values = legendre_values(n, root);
         let slope = DoubleDouble::from_f64(n as f64)
             .mul(root.mul(values[n]).sub(values[n - 1]))
             .div(root.mul(root).sub(DoubleDouble::from_f64(1.0)));
         let step = values[n].div(slope);
-        let magnitude = (step.high + step.low).abs();
-        if !(magnitude < last_step) {
-            break;
+        if !(step.high.abs() < last_step) {
+            return root;
         }
         root = root.sub(step);
-        last_step = magnitude;
-    }
-    root
-}
-
-/// The residual certificate of a Gauss-Legendre rule at the double-double roots `roots` (see
-/// [`gauss_legendre_certified`]). A failed separation gives infinite errors.
-fn certify_legendre_rule(n: usize, roots: &[DoubleDouble]) -> CertifiedGaussLegendreRule {
-    let unit = UNIT_ROUNDOFF;
-    let declined = |nodes: Vec<f64>, weights: Vec<f64>| CertifiedGaussLegendreRule {
-        nodes,
-        weights,
-        node_error: f64::INFINITY,
-        weight_relative_error: f64::INFINITY,
-    };
-    let mut nodes = Vec::with_capacity(n);
-    let mut weights = Vec::with_capacity(n);
-    let mut offsets = Vec::with_capacity(n);
-    let mut residual_radii = Vec::with_capacity(n);
-    let mut norm_bounds = Vec::with_capacity(n);
-    let mut weight_roundings = Vec::with_capacity(n);
-    for &root in roots {
-        let values = legendre_values_double_double(n, root);
-        // ‖(J − λ̂)v‖² = Σ s_i²/(2i + 1), each s_i bounded above through Sum2.
-        let mut residual_squared = 0.0;
-        let mut parts = Vec::with_capacity(24);
-        for i in 0..n {
-            parts.clear();
-            let mut products = 0usize;
-            if i + 1 < n {
-                push_product_parts(&mut parts, (i + 1) as f64, values[i + 1]);
-                products += 2;
-            }
-            if i >= 1 {
-                push_product_parts(&mut parts, i as f64, values[i - 1]);
-                products += 2;
-            }
-            let scale = (2 * i + 1) as f64;
-            for component in [root.high, root.low] {
-                let head = scale * component;
-                let tail = scale.mul_add(component, -head);
-                for factor in [head, tail] {
-                    push_product_parts(&mut parts, -factor, values[i]);
-                    products += 2;
-                }
-            }
-            products += 2;
-            let (res, error) = accurate_sum(&mut parts, products);
-            let upper = inflated(res.abs() + error, 1);
-            residual_squared += upper * upper / scale;
-        }
-        let residual_bound = inflated(residual_squared, 4 * n).sqrt();
-        // ‖v‖² = Σ (2i + 1)·P_i², bounded on both sides through Sum2.
-        parts.clear();
-        let mut products = 0usize;
-        for (i, &value) in values.iter().take(n).enumerate() {
-            let scale = (2 * i + 1) as f64;
-            for component in [value.high, value.low] {
-                let head = component * value.high;
-                let tail = component.mul_add(value.high, -head);
-                push_product_parts(&mut parts, scale, DoubleDouble { high: head, low: tail });
-                let head_low = component * value.low;
-                let tail_low = component.mul_add(value.low, -head_low);
-                push_product_parts(&mut parts, scale, DoubleDouble { high: head_low, low: tail_low });
-                products += 6;
-            }
-        }
-        let (norm_squared, norm_error) = accurate_sum(&mut parts, products);
-        let norm_lower = (norm_squared - norm_error) * (1.0 - accumulation_growth(3));
-        let norm_upper = inflated(norm_squared + norm_error, 1);
-        if !(norm_lower > 0.0) {
-            return declined(nodes, weights);
-        }
-        let node = root.high + root.low;
-        nodes.push(node);
-        weights.push(2.0 / norm_squared);
-        offsets.push(inflated(unit * node.abs() / (1.0 - unit), 2));
-        // Two square roots and one division.
-        residual_radii.push(inflated(residual_bound / norm_lower.sqrt(), 3));
-        norm_bounds.push((norm_lower, norm_upper));
-        // fl(2/res) against 2/‖v‖²: res errs by norm_error and the division by u.
-        let relative = norm_error / norm_lower;
-        weight_roundings.push(inflated((relative + unit) / (1.0 - relative - unit), 4));
-    }
-    if nodes.windows(2).any(|pair| !(pair[0] < pair[1])) {
-        return declined(nodes, weights);
-    }
-    let radii: Vec<f64> = offsets.iter().zip(&residual_radii).map(|(offset, radius)| inflated(offset + radius, 1)).collect();
-    let mut node_error = 0.0_f64;
-    let mut weight_relative_error = 0.0_f64;
-    for j in 0..n {
-        // Distance from λ̂_j to the other eigenvalues: each lies in its own interval, so the
-        // nearest neighbours bound it.
-        let mut gap = f64::INFINITY;
-        for i in [j.wrapping_sub(1), j + 1] {
-            if i < n {
-                let separation = (nodes[i] - nodes[j]).abs() * (1.0 - accumulation_growth(2));
-                let distance = separation - inflated(radii[i] + offsets[j], 1);
-                if !(distance > inflated(radii[j], 1)) {
-                    return declined(nodes, weights);
-                }
-                gap = gap.min(distance);
-            }
-        }
-        let t = inflated(std::f64::consts::SQRT_2 * residual_radii[j] / gap, 3);
-        let (norm_lower, norm_upper) = norm_bounds[j];
-        let first_lower = (1.0 / norm_upper.sqrt()) * (1.0 - accumulation_growth(3));
-        let first_upper = inflated(1.0 / norm_lower.sqrt(), 2);
-        if !(first_lower > t) {
-            return declined(nodes, weights);
-        }
-        let eigenvector = inflated(t * (2.0 * first_upper + t) / ((first_lower - t) * (first_lower - t)), 6);
-        let rounding = weight_roundings[j];
-        weight_relative_error = weight_relative_error.max(inflated(rounding + eigenvector * (1.0 + rounding), 3));
-        node_error = node_error.max(radii[j]);
-    }
-    CertifiedGaussLegendreRule {
-        nodes,
-        weights,
-        node_error,
-        weight_relative_error,
+        last_step = step.high.abs();
     }
 }
 
@@ -467,7 +259,13 @@ pub fn expm1_minus_x(x: f64) -> f64 {
     if x.abs() > 0.5 {
         return x.exp_m1() - x;
     }
-    let mut term = 0.5 * x * x;
+    exponential_from_square(0.5 * x * x, x)
+}
+
+/// `term·(1 + x/3 + x²/(3·4) + …)` for `|x| ≤ 1/2`: the series of the exponential from its square
+/// term on, which the caller gives.
+#[inline]
+fn exponential_from_square(mut term: f64, x: f64) -> f64 {
     let mut sum = term;
     let mut k = 2.0;
     loop {
@@ -541,18 +339,7 @@ pub(crate) fn atanh_excess(z: f64) -> f64 {
 /// log_exprel can use log1p and keep the first-order term near zero.
 #[inline]
 fn exprel_minus_one_small(x: f64) -> f64 {
-    let mut term = 0.5 * x;
-    let mut sum = term;
-    let mut k = 2.0;
-    loop {
-        k += 1.0;
-        term *= x / k;
-        let next = sum + term;
-        if next == sum {
-            return next;
-        }
-        sum = next;
-    }
+    exponential_from_square(0.5 * x, x)
 }
 
 /// `ln(exprel(x))`; no exponential of a positive argument is formed.
@@ -971,8 +758,7 @@ mod tests {
         }
     }
 
-    /// `(node, weight)` over the positive half, from a 50-digit root solve printed to 18 digits, so they carry about
-    /// 1e−18 of their own. The rule is symmetric.
+    /// `(node, weight)` over the positive half, from a root solve with sixty digits. The rule is symmetric.
     const GL8: [(f64, f64); 4] = [
         (0.183434642495649805, 0.362683783378361983),
         (0.525532409916328986, 0.313706645877887287),
@@ -990,124 +776,26 @@ mod tests {
         (0.989400934991649933, 0.0271524594117540949),
     ];
 
-    /// The weights are read off `P_n'` at the returned node. One Newton step behind it they would be off by
-    /// `2·2z/(1−z²)` times the step, `8.3e−14` at `n = 16`.
-    #[test]
-    fn gauss_legendre_weights_match_independent_high_precision_reference() {
-        const NODE_TOL: f64 = 4.0e-16;
-        const WEIGHT_TOL: f64 = 1.0e-14;
+    /// The two outermost nodes of 128, where a weight read off a rounded node was wrong by 3e-13.
+    const GL128: [(f64, f64); 2] = [
+        (0.999077459977375895, 0.00104581267934034878),
+        (0.999824887947131914, 0.000449380960292090376),
+    ];
 
-        for (n, reference) in [(8usize, &GL8[..]), (16, &GL16[..])] {
+    #[test]
+    fn gauss_legendre_matches_sixty_digits_to_one_unit_in_the_last_place() {
+        for (n, reference) in [(8usize, &GL8[..]), (16, &GL16[..]), (128, &GL128[..])] {
             let (nodes, weights) = gauss_legendre(n);
-            for (k, &(want_node, want_weight)) in reference.iter().enumerate() {
-                // Positive half, ascending, is the back half of the rule.
-                let index = n / 2 + k;
+            for (k, &(node, weight)) in reference.iter().enumerate() {
+                let index = n - reference.len() + k;
                 let (got_node, got_weight) = (nodes[index], weights[index]);
-                assert!(
-                    (got_node - want_node).abs() < NODE_TOL,
-                    "n={n} node {index}: got {got_node:.17e}, want {want_node:.17e}"
-                );
-                let relative = (got_weight - want_weight).abs() / want_weight.abs();
-                assert!(
-                    relative < WEIGHT_TOL,
-                    "n={n} weight {index}: got {got_weight:.17e}, want {want_weight:.17e}, \
-                     rel {relative:.3e}"
-                );
-                // Symmetry: the mirrored entry must be bit-identical.
-                let mirror = n / 2 - 1 - k;
-                assert_eq!(
-                    nodes[mirror], -got_node,
-                    "n={n} node {mirror} mirrors {index}"
-                );
-                assert_eq!(weights[mirror], got_weight, "n={n} weight {mirror} mirrors");
+                assert!((got_node / node - 1.0).abs() <= f64::EPSILON, "n={n}: {got_node:e} for {node:e}");
+                let relative = (got_weight / weight - 1.0).abs();
+                assert!(relative <= f64::EPSILON, "n={n}: {got_weight:e} for {weight:e}");
+                let mirror = n - 1 - index;
+                assert_eq!((nodes[mirror], weights[mirror]), (-got_node, got_weight));
             }
         }
-    }
-
-    #[test]
-    fn certified_gauss_legendre_rule_bounds_its_node_and_weight_errors() {
-        // The certificate at these orders is about u·|x| for the output node's rounding, plus a residual radius near
-        // 2^−104. For the weights it is the norm's Sum2 rounding plus the division: a few u each.
-        for n in [1usize, 2, 3, 8, 9, 16, 33, 64, 100] {
-            let rule = gauss_legendre_certified(n);
-            assert_eq!(rule.nodes.len(), n);
-            assert_eq!(rule.weights.len(), n);
-            assert!(rule.nodes.windows(2).all(|pair| pair[0] < pair[1]), "n={n} nodes ascending");
-            assert!(rule.node_error <= 4.0 * f64::EPSILON, "n={n} node_error={:e}", rule.node_error);
-            assert!(
-                rule.weight_relative_error <= 8.0 * f64::EPSILON,
-                "n={n} weight_relative_error={:e}",
-                rule.weight_relative_error
-            );
-            // Degree-d exactness within the certified errors:
-            //   |ŵx̂ᵈ − w·xᵈ| ≤ e_w·w·|x̂|ᵈ + w·d·e_x·(1 + e_x)ᵈ, with w ≤ ŵ(1 + e_w),
-            // plus the powers' and the sum's rounding γ_{d+n+2}·Σ|ŵx̂ᵈ|.
-            let (e_x, e_w) = (rule.node_error, rule.weight_relative_error);
-            for degree in (0..2 * n).step_by(2) {
-                let d = degree as i32;
-                let quadrature: f64 = rule.nodes.iter().zip(&rule.weights).map(|(x, w)| w * x.powi(d)).sum();
-                let magnitude: f64 = rule.nodes.iter().zip(&rule.weights).map(|(x, w)| (w * x.powi(d)).abs()).sum();
-                let total_weight: f64 = rule.weights.iter().sum();
-                let exact = 2.0 / (degree as f64 + 1.0);
-                let allowance = e_w * magnitude * (1.0 + e_w)
-                    + total_weight * (1.0 + e_w) * degree as f64 * e_x * (1.0 + e_x).powi(d)
-                    + accumulation_growth(degree + n + 2) * magnitude;
-                assert!(
-                    (quadrature - exact).abs() <= allowance,
-                    "n={n} degree={degree}: quadrature={quadrature:.17e} exact={exact:.17e} allowance={allowance:e}"
-                );
-            }
-        }
-        for (n, reference) in [(8usize, &GL8[..]), (16, &GL16[..])] {
-            let rule = gauss_legendre_certified(n);
-            for (k, &(want_node, want_weight)) in reference.iter().enumerate() {
-                let index = n / 2 + k;
-                assert!(
-                    (rule.nodes[index] - want_node).abs() <= rule.node_error + 1.0e-18,
-                    "n={n} node {index}: got {:.17e}, want {want_node:.17e}, certified {:e}",
-                    rule.nodes[index],
-                    rule.node_error
-                );
-                assert!(
-                    (rule.weights[index] - want_weight).abs() <= (rule.weight_relative_error + 1.0e-17) * want_weight,
-                    "n={n} weight {index}: got {:.17e}, want {want_weight:.17e}, certified {:e}",
-                    rule.weights[index],
-                    rule.weight_relative_error
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn legendre_certificate_covers_roots_displaced_without_refinement() {
-        // Soundness control: roots displaced by 1e−9 and not refined. Krylov–Weinstein puts a true root within the
-        // certified radius, so the radius must reach the displacement. The weights computed at the displaced roots
-        // differ from the certified rule's by the weight function's variation, which the certificate must cover.
-        let n = 16;
-        let rule = gauss_legendre_certified(n);
-        let displacement = 1.0e-9;
-        let displaced: Vec<DoubleDouble> = rule
-            .nodes
-            .iter()
-            .map(|&x| DoubleDouble::from_f64(x + displacement))
-            .collect();
-        let certificate = certify_legendre_rule(n, &displaced);
-        assert!(
-            certificate.node_error >= 0.9 * displacement,
-            "node_error={:e} must reach the displacement",
-            certificate.node_error
-        );
-        for (displaced_weight, weight) in certificate.weights.iter().zip(&rule.weights) {
-            // |ŵ_d − ŵ| ≤ w·(e_d + e_r) and ŵ ≥ w·(1 − e_r).
-            let change = (displaced_weight - weight).abs() / weight;
-            assert!(
-                change * (1.0 - rule.weight_relative_error)
-                    <= certificate.weight_relative_error + rule.weight_relative_error,
-                "weight change {change:e} exceeds the certificate {:e}",
-                certificate.weight_relative_error
-            );
-        }
-        assert!(certificate.weight_relative_error > 1.0e3 * rule.weight_relative_error);
     }
 
     #[test]

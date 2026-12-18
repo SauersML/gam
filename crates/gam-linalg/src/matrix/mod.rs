@@ -46,7 +46,7 @@ pub use sparse_factor::{SparseFactor, SparseFactorDesign};
 pub use symmetric::{
     SymmetricMatrix, symmetrization_defect_2norm, symmetrize, symmetrize_in_place, xt_diag_x_signed,
 };
-pub use weights::{FiniteSignedWeightsView, PsdWeightsView, SignedWeightsArc, SignedWeightsView};
+pub use weights::{FiniteSignedWeightsView, SignedWeightsArc, SignedWeightsView};
 
 /// Typed error for the operations in this module.  All error sites in this
 /// module construct a `MatrixError` variant; trait method bodies that still
@@ -58,8 +58,7 @@ pub enum MatrixError {
     /// dimension contract.  Also covers integer-overflow in dimension products.
     DimensionMismatch { reason: String },
     /// Refused to materialize an operator-backed or sparse design to a dense
-    /// `Array2<f64>` because the active `ResourcePolicy` (size cap or strict
-    /// operator-only mode) forbids it.
+    /// `Array2<f64>` because the process's memory budget has no room for it.
     DensificationRefused { reason: String },
 }
 

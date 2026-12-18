@@ -8,7 +8,6 @@
 #[cfg(test)]
 mod n_block_realization_refusal_2953_tests {
     use super::*;
-    use super::design_assembly_constraint_tests::two_block_exact_joint_hyper_setup;
     use gam_terms::basis::{MaternBasisSpec, MaternNu};
 
     /// Two blocks of one anisotropic ν = 5/2 Matérn each, which carry per-axis log-κ
@@ -44,7 +43,15 @@ mod n_block_realization_refusal_2953_tests {
             }],
         };
         let specs = [spec("mean"), spec("noise")];
-        let joint_setup = two_block_exact_joint_hyper_setup(data.view(), &specs[0], &specs[1]);
+        let none = Array1::zeros(0);
+        let joint_setup = crate::location_scale_engine::build_location_scale_exact_joint_setup(
+            data.view(),
+            &specs.each_ref(),
+            none.clone(),
+            none.clone(),
+            none,
+        )
+        .expect("the search box of both blocks");
         (data, specs, joint_setup)
     }
 
@@ -71,11 +78,7 @@ mod n_block_realization_refusal_2953_tests {
             },
             &joint_setup,
             true,
-            true,
             Some(signals.clone()),
-            gam_problem::custom_family::OuterDerivativePolicy {
-                capability: gam_problem::ExactOuterDerivativeOrder::Second,
-            },
             |_, _, _, provenance| match provenance {
                 SpatialFitProvenance::Certified { mode, .. } => Ok(mode),
                 SpatialFitProvenance::NoOuterOptimization => panic!("the length scales are searched"),

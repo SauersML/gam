@@ -1,35 +1,13 @@
+//! Linear functionals `gᵀβ̂` of a penalized fit without the bias of its penalty.
+
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerCholesky;
-use crate::model_types::EstimationError;
-use crate::sensitivity::FitSensitivity;
+use gam_problem::bail_invalid_estim;
 use ndarray::{Array1, ArrayView1, ArrayView2};
 
-/// Closed-form Riesz representer for a linear functional of a fitted smooth.
-///
-/// `coefficients` is `H^-1 g`, where `H` is the penalized fitted Hessian and
-/// `g = d theta / d beta`. `influence` contains the per-observation influence
-/// values on the usual root-n scale. When leverages are supplied, the values are
-/// analytically own-observation removed by dividing by `1 - h_ii`.
-#[derive(Clone, Debug)]
-pub struct RieszRepresenter {
-    pub functional_gradient: Array1<f64>,
-    pub coefficients: Array1<f64>,
-    pub influence: Array1<f64>,
-    pub leverage: Option<Array1<f64>>,
-}
+use crate::model_types::EstimationError;
 
-#[derive(Clone, Debug)]
-pub struct RieszDebiasReport {
-    pub theta_plugin: f64,
-    pub theta_onestep: f64,
-    /// The standard error of `theta_onestep`.
-    pub se: f64,
-    pub penalty_bias: f64,
-    pub representer: RieszRepresenter,
-}
-
-/// Functional descriptor for the Layer-1 closed-form path. All variants are
-/// linear in the fitted coefficient vector.
+/// A functional of the fitted mean `m` that is linear in the coefficients.
 pub enum SmoothFunctional<'a> {
     /// `mean_i w_i * d m(x_i) / d x_j`, represented by derivative-basis rows.
     AverageDerivative {
@@ -48,162 +26,31 @@ pub enum SmoothFunctional<'a> {
     },
 }
 
-impl<'a> SmoothFunctional<'a> {
+impl SmoothFunctional<'_> {
+    /// `g = dθ/dβ`.
     pub fn gradient(&self) -> Result<Array1<f64>, EstimationError> {
         match self {
-            Self::AverageDerivative {
-                derivative_design,
-                weights,
-            } => average_derivative_gradient(*derivative_design, *weights),
-            Self::Contrast {
-                design_row_a,
-                design_row_b,
-            } => contrast_gradient(*design_row_a, *design_row_b),
-            Self::AverageValue {
-                value_design,
-                weights,
-            } => weighted_row_mean(*value_design, *weights, "average-value"),
+            Self::AverageDerivative { derivative_design, weights } => {
+                weighted_row_mean(*derivative_design, *weights, "average-derivative")
+            }
+            Self::Contrast { design_row_a, design_row_b } => {
+                let (a, b) = (design_row_a, design_row_b);
+                if a.is_empty() || a.len() != b.len() {
+                    bail_invalid_estim!(
+                        "Riesz contrast functional requires two non-empty design rows of equal \
+                         length, got {} and {}",
+                        a.len(),
+                        b.len()
+                    );
+                }
+                require_finite("contrast design rows", a.iter().chain(b))?;
+                Ok(a - b)
+            }
+            Self::AverageValue { value_design, weights } => {
+                weighted_row_mean(*value_design, *weights, "average-value")
+            }
         }
     }
-}
-
-struct RieszInput<'a> {
-    /// Fitted coefficients in the same basis as the Hessian and gradient.
-    beta: ArrayView1<'a, f64>,
-    /// Functional gradient `g = d theta / d beta`.
-    functional_gradient: ArrayView1<'a, f64>,
-    /// Per-row objective score contributions `s_i = d nll_i / d beta`.
-    row_scores: ArrayView2<'a, f64>,
-    /// Penalty gradient `S beta` in the same coefficient basis.
-    penalty_beta: ArrayView1<'a, f64>,
-    /// Optional ALO leverage values for exact own-observation removal.
-    leverage: Option<ArrayView1<'a, f64>>,
-}
-
-/// The one-step estimate with its own standard error.
-///
-/// With `r = H⁻¹g` the one-step estimate is `(g + S r)ᵀβ̂`, a linear functional
-/// of the fit whose gradient is `g + S r`. Its influence is that functional's,
-/// `−n·s_iᵀH⁻¹(g + S r)`. The influence of `g` alone omits the noise the penalty
-/// correction adds, so an interval around the one-step estimate built from it
-/// covers too rarely.
-pub fn debias_with_penalty(
-    beta: ArrayView1<'_, f64>,
-    functional_gradient: ArrayView1<'_, f64>,
-    row_scores: ArrayView2<'_, f64>,
-    leverage: Option<ArrayView1<'_, f64>>,
-    penalized_hessian: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-) -> Result<RieszDebiasReport, EstimationError> {
-    let p = beta.len();
-    validate_square(penalty, p, "penalty")?;
-    validate_square(penalized_hessian, p, "penalized Hessian")?;
-    let factor = penalized_hessian
-        .to_owned()
-        .cholesky(Side::Lower)
-        .map_err(|err| {
-            EstimationError::InvalidInput(format!(
-                "Riesz representer requires SPD penalized Hessian: {err}"
-            ))
-        })?;
-    let sensitivity = FitSensitivity::from_faer_cholesky(&factor);
-    let penalty_beta = penalty.dot(&beta);
-    let plugin_input = RieszInput {
-        beta,
-        functional_gradient,
-        row_scores,
-        penalty_beta: penalty_beta.view(),
-        leverage,
-    };
-    let plugin = debias_with_sensitivity(&plugin_input, &sensitivity)?;
-    let onestep_gradient = &functional_gradient + &penalty.dot(&plugin.representer.coefficients);
-    let onestep = debias_with_sensitivity(
-        &RieszInput {
-            functional_gradient: onestep_gradient.view(),
-            ..plugin_input
-        },
-        &sensitivity,
-    )?;
-    Ok(RieszDebiasReport {
-        se: onestep.se,
-        representer: onestep.representer,
-        ..plugin
-    })
-}
-
-fn debias_with_sensitivity(
-    input: &RieszInput<'_>,
-    sensitivity: &FitSensitivity<'_>,
-) -> Result<RieszDebiasReport, EstimationError> {
-    validate_input(input)?;
-    let p = input.beta.len();
-    if sensitivity.dim() != p {
-        gam_problem::bail_invalid_estim!(
-            "Riesz sensitivity dimension {} must equal beta length {p}",
-            sensitivity.dim()
-        );
-    }
-
-    let g = input.functional_gradient.to_owned();
-    let coefficients = sensitivity.apply(&g);
-    if coefficients.iter().any(|value| !value.is_finite()) {
-        gam_problem::bail_invalid_estim!("Riesz H^-1 gradient solve produced non-finite values");
-    }
-
-    let theta_plugin = g.dot(&input.beta);
-    let penalty_correction = coefficients.dot(&input.penalty_beta);
-    let penalty_bias = -penalty_correction;
-    let theta_onestep = theta_plugin - penalty_bias;
-
-    let influence = influence_values(input, &coefficients)?;
-    let se = plugin_standard_error(&centered(&influence))?;
-
-    if !theta_plugin.is_finite()
-        || !theta_onestep.is_finite()
-        || !se.is_finite()
-        || !penalty_bias.is_finite()
-    {
-        gam_problem::bail_invalid_estim!("Riesz debiasing produced non-finite estimate");
-    }
-
-    Ok(RieszDebiasReport {
-        theta_plugin,
-        theta_onestep,
-        se,
-        penalty_bias,
-        representer: RieszRepresenter {
-            functional_gradient: g,
-            coefficients,
-            influence,
-            leverage: input.leverage.map(|view| view.to_owned()),
-        },
-    })
-}
-
-fn average_derivative_gradient(
-    derivative_design: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<Array1<f64>, EstimationError> {
-    weighted_row_mean(derivative_design, weights, "average-derivative")
-}
-
-fn contrast_gradient(
-    design_row_a: ArrayView1<'_, f64>,
-    design_row_b: ArrayView1<'_, f64>,
-) -> Result<Array1<f64>, EstimationError> {
-    if design_row_a.is_empty() || design_row_a.len() != design_row_b.len() {
-        gam_problem::bail_invalid_estim!(
-            "Riesz contrast functional requires two non-empty design rows of equal length, got {} and {}",
-            design_row_a.len(),
-            design_row_b.len()
-        );
-    }
-    if design_row_a.iter().any(|value| !value.is_finite())
-        || design_row_b.iter().any(|value| !value.is_finite())
-    {
-        gam_problem::bail_invalid_estim!("Riesz contrast functional requires finite design rows");
-    }
-    Ok(&design_row_a.to_owned() - &design_row_b)
 }
 
 fn weighted_row_mean(
@@ -211,356 +58,186 @@ fn weighted_row_mean(
     weights: Option<ArrayView1<'_, f64>>,
     what: &str,
 ) -> Result<Array1<f64>, EstimationError> {
-    let n = rows.nrows();
-    let p = rows.ncols();
+    let (n, p) = rows.dim();
     if n == 0 || p == 0 {
-        gam_problem::bail_invalid_estim!(
-            "Riesz {what} functional requires non-empty basis rows, got {n}x{p}"
-        );
+        bail_invalid_estim!("Riesz {what} functional requires non-empty basis rows, got {n}x{p}");
     }
-    if rows.iter().any(|value| !value.is_finite()) {
-        gam_problem::bail_invalid_estim!("Riesz {what} functional requires finite basis rows");
+    require_finite("basis rows", &rows)?;
+    let mut total = n as f64;
+    if let Some(weights) = weights {
+        if weights.len() != n {
+            bail_invalid_estim!("Riesz {what} needs {n} weights, got {}", weights.len());
+        }
+        require_finite("weights", &weights)?;
+        total = weights.sum();
+        if !(total.is_finite() && total > 0.0) {
+            bail_invalid_estim!("Riesz {what} weights must have positive finite sum");
+        }
     }
-
     let mut gradient = Array1::<f64>::zeros(p);
-    match weights {
-        None => {
-            let scale = 1.0 / n as f64;
-            for row in rows.rows() {
-                for col in 0..p {
-                    gradient[col] += scale * row[col];
-                }
-            }
-        }
-        Some(w) => {
-            if w.len() != n || w.iter().any(|value| !value.is_finite()) {
-                gam_problem::bail_invalid_estim!(
-                    "Riesz {what} weights must be finite with length {n}, got {}",
-                    w.len()
-                );
-            }
-            let weight_sum = w.sum();
-            if !(weight_sum.is_finite() && weight_sum > 0.0) {
-                gam_problem::bail_invalid_estim!(
-                    "Riesz {what} weights must have positive finite sum"
-                );
-            }
-            for row_idx in 0..n {
-                let scale = w[row_idx] / weight_sum;
-                for col in 0..p {
-                    gradient[col] += scale * rows[[row_idx, col]];
-                }
-            }
-        }
+    for (index, row) in rows.rows().into_iter().enumerate() {
+        gradient.scaled_add(weights.map_or(1.0, |weights| weights[index]) / total, &row);
     }
     Ok(gradient)
 }
 
-fn validate_input(input: &RieszInput<'_>) -> Result<(), EstimationError> {
-    let p = input.beta.len();
-    let n = input.row_scores.nrows();
-    if p == 0 || n == 0 {
-        gam_problem::bail_invalid_estim!(
-            "Riesz input requires non-empty beta and row scores, got beta length {p}, row count {n}"
-        );
-    }
-    if input.functional_gradient.len() != p
-        || input.row_scores.ncols() != p
-        || input.penalty_beta.len() != p
-    {
-        gam_problem::bail_invalid_estim!(
-            "Riesz input dimension mismatch: beta={p}, gradient={}, row_scores={}x{}, penalty_beta={}",
-            input.functional_gradient.len(),
-            input.row_scores.nrows(),
-            input.row_scores.ncols(),
-            input.penalty_beta.len()
-        );
-    }
-    if let Some(leverage) = input.leverage {
-        if leverage.len() != n || leverage.iter().any(|value| !value.is_finite()) {
-            gam_problem::bail_invalid_estim!(
-                "Riesz leverage must be finite with length {n}, got {}",
-                leverage.len()
-            );
-        }
-        // Own-observation removal divides by `1 - h_ii`; a valid hat-matrix
-        // diagonal satisfies `h_ii ∈ [0, 1)`. Reject out-of-range leverage up
-        // front (negative leverage would otherwise slip past the magnitude
-        // check below, and `h_ii ≥ 1` is a structurally singular removal).
-        for (row_idx, &h_ii) in leverage.iter().enumerate() {
-            if !(0.0..1.0).contains(&h_ii) {
-                gam_problem::bail_invalid_estim!(
-                    "Riesz leverage must lie in [0, 1) for own-observation removal; row {row_idx} has {h_ii}"
-                );
-            }
-        }
-    }
-    if input.beta.iter().any(|value| !value.is_finite())
-        || input
-            .functional_gradient
-            .iter()
-            .any(|value| !value.is_finite())
-        || input.row_scores.iter().any(|value| !value.is_finite())
-        || input.penalty_beta.iter().any(|value| !value.is_finite())
-    {
-        gam_problem::bail_invalid_estim!(
-            "Riesz input requires finite beta, gradient, row scores, and penalty gradient"
-        );
-    }
-    Ok(())
-}
-
-fn validate_square(
-    matrix: ArrayView2<'_, f64>,
-    p: usize,
+fn require_finite<'a>(
     what: &str,
+    values: impl IntoIterator<Item = &'a f64>,
 ) -> Result<(), EstimationError> {
-    if matrix.dim() != (p, p) {
-        gam_problem::bail_invalid_estim!(
-            "Riesz {what} must be {p}x{p}, got {}x{}",
-            matrix.nrows(),
-            matrix.ncols()
-        );
-    }
-    if matrix.iter().any(|value| !value.is_finite()) {
-        gam_problem::bail_invalid_estim!("Riesz {what} must be finite");
+    if values.into_iter().any(|value| !value.is_finite()) {
+        bail_invalid_estim!("Riesz {what} must be finite");
     }
     Ok(())
 }
 
-fn influence_values(
-    input: &RieszInput<'_>,
-    coefficients: &Array1<f64>,
-) -> Result<Array1<f64>, EstimationError> {
-    let n = input.row_scores.nrows();
-    let mut influence = Array1::<f64>::zeros(n);
-    for row_idx in 0..n {
-        let raw = -(n as f64) * input.row_scores.row(row_idx).dot(coefficients);
-        influence[row_idx] = match input.leverage {
-            None => raw,
-            Some(leverage) => {
-                let denom = 1.0 - leverage[row_idx];
-                // `validate_input` already guarantees `leverage[row_idx] ∈ [0, 1)`,
-                // so `denom = 1 - h_ii ∈ (0, 1]`; a non-positive or sub-epsilon
-                // value here means a near-1 leverage that makes the removal
-                // singular.
-                if !denom.is_finite() || denom <= f64::EPSILON {
-                    gam_problem::bail_invalid_estim!(
-                        "Riesz own-observation removal is singular at row {row_idx}: leverage={}",
-                        leverage[row_idx]
-                    );
-                }
-                raw / denom
-            }
-        };
-    }
-    if influence.iter().any(|value| !value.is_finite()) {
-        gam_problem::bail_invalid_estim!("Riesz influence values must be finite");
-    }
-    Ok(influence)
+#[derive(Clone, Debug)]
+pub struct RieszDebiasReport {
+    pub theta_plugin: f64,
+    pub theta_onestep: f64,
+    /// The standard error of `theta_onestep`.
+    pub se: f64,
+    pub penalty_bias: f64,
 }
 
-fn centered(values: &Array1<f64>) -> Array1<f64> {
-    let mean = values.sum() / values.len() as f64;
-    values.mapv(|value| value - mean)
-}
-
-fn plugin_standard_error(centered_influence: &Array1<f64>) -> Result<f64, EstimationError> {
-    let n = centered_influence.len();
-    if n < 2 {
-        gam_problem::bail_invalid_estim!("Riesz plug-in SE requires at least two observations");
+/// The estimate `θ̂ = gᵀβ̂` and the one-step estimate beside it.
+///
+/// With the Riesz representer `r = H⁻¹g` of the functional, for the penalized Hessian `H` and the
+/// penalty `S`, the one-step estimate is `(g + S r)ᵀβ̂`, itself a linear functional of the fit.
+/// Its influence at a row with the score `s_i = −∂ℓ_i/∂β` is `−n·s_iᵀH⁻¹(g + S r)`. The influence
+/// of `g` alone omits the noise that the correction adds, so an interval built from it covers too
+/// rarely.
+pub fn debias_with_penalty(
+    beta: ArrayView1<'_, f64>,
+    functional_gradient: ArrayView1<'_, f64>,
+    row_scores: ArrayView2<'_, f64>,
+    penalized_hessian: ArrayView2<'_, f64>,
+    penalty: ArrayView2<'_, f64>,
+) -> Result<RieszDebiasReport, EstimationError> {
+    let (n, p) = (row_scores.nrows(), beta.len());
+    if p == 0 || n < 2 {
+        bail_invalid_estim!("Riesz debiasing needs coefficients and two rows, got {p} and {n}");
     }
-    let variance = centered_influence.dot(centered_influence) / (n - 1) as f64;
-    Ok(variance.sqrt() / (n as f64).sqrt())
+    let square = (p, p);
+    if functional_gradient.len() != p
+        || row_scores.ncols() != p
+        || penalized_hessian.dim() != square
+        || penalty.dim() != square
+    {
+        bail_invalid_estim!(
+            "Riesz input for {p} coefficients has a gradient of length {}, row scores {:?}, \
+             a penalized Hessian {:?} and a penalty {:?}",
+            functional_gradient.len(),
+            row_scores.dim(),
+            penalized_hessian.dim(),
+            penalty.dim()
+        );
+    }
+    require_finite("coefficients and gradient", beta.iter().chain(&functional_gradient))?;
+    require_finite("row scores", &row_scores)?;
+    require_finite("penalized Hessian and penalty", penalized_hessian.iter().chain(&penalty))?;
+    let factor = penalized_hessian.to_owned().cholesky(Side::Lower).map_err(|error| {
+        EstimationError::InvalidInput(format!(
+            "Riesz representer requires SPD penalized Hessian: {error}"
+        ))
+    })?;
+
+    let representer = factor.solvevec(&functional_gradient.to_owned());
+    let theta_plugin = functional_gradient.dot(&beta);
+    let penalty_bias = -representer.dot(&penalty.dot(&beta));
+    let theta_onestep = theta_plugin - penalty_bias;
+
+    let representer = factor.solvevec(&(&functional_gradient + &penalty.dot(&representer)));
+    let rows = n as f64;
+    let mut influence =
+        Array1::from_shape_fn(n, |row| -rows * row_scores.row(row).dot(&representer));
+    influence -= influence.sum() / rows;
+    let se = (influence.dot(&influence) / (rows - 1.0)).sqrt() / rows.sqrt();
+    require_finite("debiased estimate", &[theta_plugin, theta_onestep, penalty_bias, se])?;
+    Ok(RieszDebiasReport { theta_plugin, theta_onestep, se, penalty_bias })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array2, array};
+    use ndarray::{Array2, Axis, array};
 
-    fn dense_solve(mut a: Array2<f64>, mut b: Array1<f64>) -> Array1<f64> {
-        let n = b.len();
-        for pivot in 0..n {
-            let mut best = pivot;
-            let mut best_abs = a[[pivot, pivot]].abs();
-            for row in (pivot + 1)..n {
-                let candidate = a[[row, pivot]].abs();
-                if candidate > best_abs {
-                    best = row;
-                    best_abs = candidate;
-                }
-            }
-            assert!(best_abs > 1e-14, "dense oracle pivot is singular");
-            if best != pivot {
-                for col in 0..n {
-                    a.swap((pivot, col), (best, col));
-                }
-                b.swap(pivot, best);
-            }
-            let pivot_value = a[[pivot, pivot]];
-            for col in pivot..n {
-                a[[pivot, col]] /= pivot_value;
-            }
-            b[pivot] /= pivot_value;
-            for row in 0..n {
-                if row != pivot {
-                    let factor = a[[row, pivot]];
-                    for col in pivot..n {
-                        a[[row, col]] -= factor * a[[pivot, col]];
-                    }
-                    b[row] -= factor * b[pivot];
-                }
-            }
-        }
-        b
+    /// A line and two powers under a penalty, estimated from any response.
+    struct Fit {
+        x: Array2<f64>,
+        penalty: Array2<f64>,
+        gradient: Array1<f64>,
     }
 
-    #[test]
-    fn representer_matches_dense_oracle_on_small_fixture() {
-        let h = array![[6.0, 1.0, 0.5], [1.0, 4.5, -0.2], [0.5, -0.2, 3.5]];
-        let penalty = array![[1.0, 0.2, 0.0], [0.2, 0.8, -0.1], [0.0, -0.1, 0.5]];
-        let beta = array![0.3, -0.7, 1.1];
-        let gradient = array![1.0, 0.25, -0.5];
-        let row_scores = array![
-            [0.2, -0.1, 0.4],
-            [-0.3, 0.5, 0.2],
-            [0.1, 0.4, -0.6],
-            [0.0, -0.2, 0.3]
-        ];
-        let report = debias_with_penalty(
-            beta.view(),
-            gradient.view(),
-            row_scores.view(),
-            None,
-            h.view(),
-            penalty.view(),
-        )
-        .expect("Riesz report");
-
-        let plugin = dense_solve(h.clone(), gradient.clone());
-        let expected_theta = gradient.dot(&beta) + plugin.dot(&penalty.dot(&beta));
-        assert!((report.theta_onestep - expected_theta).abs() < 1e-12);
-
-        let oracle = dense_solve(h, &gradient + &penalty.dot(&plugin));
-        for col in 0..oracle.len() {
-            assert!(
-                (report.representer.coefficients[col] - oracle[col]).abs() < 1e-12,
-                "representer coefficient {col}: {} vs oracle {}",
-                report.representer.coefficients[col],
-                oracle[col]
-            );
+    impl Fit {
+        fn mean(&self, y: &Array1<f64>) -> (Array1<f64>, Array1<f64>, Array2<f64>) {
+            let hessian = self.x.t().dot(&self.x) + &self.penalty;
+            let factor = hessian.cholesky(Side::Lower).expect("a positive definite Hessian");
+            let beta = factor.solvevec(&self.x.t().dot(y));
+            (self.x.dot(&beta), beta, hessian)
         }
-        for row in 0..row_scores.nrows() {
-            let expected = -(row_scores.nrows() as f64) * row_scores.row(row).dot(&oracle);
-            assert!(
-                (report.representer.influence[row] - expected).abs() < 1e-12,
-                "influence row {row}: {} vs oracle {expected}",
-                report.representer.influence[row]
-            );
-        }
-    }
 
-    /// A penalized least-squares one-step estimate is linear in the response,
-    /// `θ̂ = Σ ℓ_i y_i`, so its influence at row `i` is `n·ℓ_i·(y_i − μ̂_i)`. The
-    /// weights `ℓ_i` are read off by estimating from each unit response.
-    #[test]
-    fn onestep_standard_error_is_that_of_the_onestep_estimate() {
-        let (n, p) = (15usize, 4usize);
-        let x = Array2::from_shape_fn((n, p), |(i, j)| (i as f64 / 7.0 - 1.0).powi(j as i32));
-        let mut penalty = Array2::<f64>::zeros((p, p));
-        penalty[[2, 2]] = 3.0;
-        penalty[[3, 3]] = 5.0;
-        penalty[[2, 3]] = 1.0;
-        penalty[[3, 2]] = 1.0;
-        let h = &x.t().dot(&x) + &penalty;
-        let gradient = array![1.0, 0.3, 0.09, 0.027];
-        let estimate = |y: &Array1<f64>| {
-            let beta = dense_solve(h.clone(), x.t().dot(y));
-            let residual = x.dot(&beta) - y;
-            let row_scores = &x * &residual.insert_axis(ndarray::Axis(1));
+        fn debiased(&self, y: &Array1<f64>) -> RieszDebiasReport {
+            let (mean, beta, hessian) = self.mean(y);
+            let row_scores = &self.x * &(mean - y).insert_axis(Axis(1));
             debias_with_penalty(
                 beta.view(),
-                gradient.view(),
+                self.gradient.view(),
                 row_scores.view(),
-                None,
-                h.view(),
-                penalty.view(),
+                hessian.view(),
+                self.penalty.view(),
             )
-            .expect("one-step report")
+            .expect("a one-step estimate")
+        }
+    }
+
+    /// The one-step estimate is linear in the response, `Σ ℓ_i y_i`, so its influence at row `i`
+    /// is `n·ℓ_i·(y_i − μ̂_i)`. The weights `ℓ_i` are the estimates from the unit responses.
+    #[test]
+    fn onestep_standard_error_is_that_of_the_onestep_estimate() {
+        let n = 15;
+        let fit = Fit {
+            x: Array2::from_shape_fn((n, 4), |(i, j)| (i as f64 / 7.0 - 1.0).powi(j as i32)),
+            penalty: array![
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 3.0, 1.0],
+                [0.0, 0.0, 1.0, 5.0]
+            ],
+            gradient: array![1.0, 0.3, 0.09, 0.027],
         };
         let y = Array1::from_shape_fn(n, |i| (1.7 * i as f64).sin());
-        let report = estimate(&y);
-        let mu = x.dot(&dense_solve(h.clone(), x.t().dot(&y)));
-        let mut linear_estimate = 0.0;
-        for i in 0..n {
-            let mut unit = Array1::<f64>::zeros(n);
-            unit[i] = 1.0;
-            let weight = estimate(&unit).theta_onestep;
-            linear_estimate += weight * y[i];
-            let expected = n as f64 * weight * (y[i] - mu[i]);
-            assert!(
-                (report.representer.influence[i] - expected).abs() < 1e-10,
-                "row {i}: influence {} against {expected}",
-                report.representer.influence[i]
-            );
-        }
-        assert!((linear_estimate - report.theta_onestep).abs() < 1e-10);
-        let expected_se = plugin_standard_error(&centered(&report.representer.influence))
-            .expect("standard error");
-        assert_eq!(report.se, expected_se);
+        let report = fit.debiased(&y);
+        let units = Array2::<f64>::eye(n);
+        let weights = Array1::from_shape_fn(n, |i| {
+            fit.debiased(&units.row(i).to_owned()).theta_onestep
+        });
+        assert!((weights.dot(&y) - report.theta_onestep).abs() < 1e-10);
+        let influence = n as f64 * &weights * &(&y - &fit.mean(&y).0);
+        let expected = influence.std(1.0) / (n as f64).sqrt();
+        assert!((report.se - expected).abs() < 1e-10, "{} beside {expected}", report.se);
     }
 
     #[test]
     fn penalty_debiasing_reduces_average_derivative_bias_under_oversmoothing() {
-        let n = 80usize;
-        let p = 3usize;
-        let mut x = Array2::<f64>::zeros((n, p));
-        let mut derivative_design = Array2::<f64>::zeros((n, p));
-        let mut weights = Array1::<f64>::zeros(n);
-        let beta_truth = array![0.2, -0.4, 2.5];
-        for row in 0..n {
-            let z = row as f64 / (n - 1) as f64;
-            x[[row, 0]] = 1.0;
-            x[[row, 1]] = z;
-            x[[row, 2]] = z * z;
-            derivative_design[[row, 1]] = 1.0;
-            derivative_design[[row, 2]] = 2.0 * z;
-            weights[row] = 1.0 + 4.0 * z;
-        }
-        let y = x.dot(&beta_truth);
-        let mut penalty = Array2::<f64>::zeros((p, p));
-        penalty[[2, 2]] = 0.1;
-        let h = &x.t().dot(&x) + &penalty;
-        let rhs = x.t().dot(&y);
-        let beta_hat = dense_solve(h.clone(), rhs);
-        let mu = x.dot(&beta_hat);
-        let mut row_scores = Array2::<f64>::zeros((n, p));
-        for row in 0..n {
-            let residual = mu[row] - y[row];
-            for col in 0..p {
-                row_scores[[row, col]] = x[[row, col]] * residual;
-            }
-        }
-        let gradient = average_derivative_gradient(derivative_design.view(), Some(weights.view()))
-            .expect("average derivative gradient");
-        let report = debias_with_penalty(
-            beta_hat.view(),
-            gradient.view(),
-            row_scores.view(),
-            None,
-            h.view(),
-            penalty.view(),
-        )
-        .expect("Riesz report");
-        let truth = gradient.dot(&beta_truth);
-        let plugin_bias = (report.theta_plugin - truth).abs();
-        let debiased_bias = (report.theta_onestep - truth).abs();
-
-        assert!(
-            debiased_bias < 0.25 * plugin_bias,
-            "debiased average derivative should remove most smoothing bias: plugin={plugin_bias:.6e}, debiased={debiased_bias:.6e}"
-        );
-        assert!(report.se.is_finite(), "the standard error must be finite");
+        let n = 80;
+        let at = |row: usize| row as f64 / (n - 1) as f64;
+        let slopes = Array2::from_shape_fn((n, 3), |(row, power)| [0.0, 1.0, 2.0 * at(row)][power]);
+        let weights = Array1::from_shape_fn(n, |row| 1.0 + 4.0 * at(row));
+        let functional = SmoothFunctional::AverageDerivative {
+            derivative_design: slopes.view(),
+            weights: Some(weights.view()),
+        };
+        let fit = Fit {
+            x: Array2::from_shape_fn((n, 3), |(row, power)| at(row).powi(power as i32)),
+            penalty: Array2::from_diag(&array![0.0, 0.0, 0.1]),
+            gradient: functional.gradient().expect("an average derivative"),
+        };
+        let truth = array![0.2, -0.4, 2.5];
+        let report = fit.debiased(&fit.x.dot(&truth));
+        let truth = fit.gradient.dot(&truth);
+        let (plugin, onestep) = (report.theta_plugin - truth, report.theta_onestep - truth);
+        assert!(onestep.abs() < 0.25 * plugin.abs(), "off by {onestep:e}, before by {plugin:e}");
+        assert!(report.se.is_finite());
     }
 }

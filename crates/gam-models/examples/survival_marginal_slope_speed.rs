@@ -8,6 +8,7 @@
 //! survival_marginal_slope_speed flex      <n> <frame>       # a score warp
 //! survival_marginal_slope_speed wiggles   <n> <frame>       # gam#979: score warp, link and time wiggle
 //! survival_marginal_slope_speed surface   <n> <frame> <K>   # gam#3005
+//! survival_marginal_slope_speed warped    <n> <frame> <K>   # gam#932: `surface` with a score warp
 //! survival_marginal_slope_speed rare      <n> <frame> <K>   # gam#3209
 //! survival_marginal_slope_speed stall     <n> <frame> <centers> # gam#979
 //! ```
@@ -205,6 +206,11 @@ fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> 
         let censor = 0.35 + 5.0 * unit(&mut state);
         rows.push(vec![time.min(censor).clamp(1e-3, 1e3), f64::from(time <= censor), z, x]);
     }
+    // A time wiggle is the whole time structure, so its fit has no time basis to size.
+    let mut base = base_config(frame);
+    if !wiggles {
+        base.time_num_internal_knots = 3;
+    }
     Ok(Shape {
         formula: if wiggles {
             "Surv(time, event) ~ x + timewiggle(internal_knots=8) + linkwiggle(internal_knots=8)"
@@ -218,8 +224,7 @@ fn flex(n: usize, frame: Frame, wiggles: bool) -> Result<Shape, Box<dyn Error>> 
                 if wiggles { "1 + linkwiggle(internal_knots=8)" } else { "1 + linkwiggle()" }.to_string(),
             ),
             frozen_score: true,
-            time_num_internal_knots: 3,
-            ..base_config(frame)
+            ..base
         },
     })
 }
@@ -237,8 +242,15 @@ const COHORT: Cohort = Cohort { level: -9.6, youngest: 20.0, age_range: 45.0 };
 const RARE_EVENTS: Cohort = Cohort { level: -10.65, youngest: 60.0, age_range: 14.0 };
 
 /// Duchon surfaces over `pcs` coordinates on the index and on the slope, age
-/// scale, delayed entry.
-fn surface(n: usize, frame: Frame, pcs: usize, cohort: Cohort) -> Result<Shape, Box<dyn Error>> {
+/// scale, delayed entry. `warped` flattens the score's effect above zero and fits a score warp:
+/// flexible rows that read many coefficients, where pulling them back can show in the time.
+fn surface(
+    n: usize,
+    frame: Frame,
+    pcs: usize,
+    cohort: Cohort,
+    warped: bool,
+) -> Result<Shape, Box<dyn Error>> {
     let mut state = 0x3005_0000_0001_u64;
     let mut headers = names(&["entry", "exit", "event", "z", "sex", "admin", "lookback"]);
     let pc_names: Vec<String> = (1..=pcs).map(|k| format!("PC{k}")).collect();
@@ -253,7 +265,8 @@ fn surface(n: usize, frame: Frame, pcs: usize, cohort: Cohort) -> Result<Shape, 
         let entry = cohort.youngest + cohort.age_range * unit(&mut state);
         let level = cohort.level + 0.15 * sex + 0.12 * pc[0] - 0.08 * (pc[1] * pc[1] - 1.0) + 0.01 * lookback;
         let slope = 0.30 + 0.05 * pc[0].tanh();
-        let time = event_time(level, 2.05, slope, z, entry, unit(&mut state))?;
+        let effect = if warped && z > 0.0 { 0.2 * z } else { z };
+        let time = event_time(level, 2.05, slope, effect, entry, unit(&mut state))?;
         let censor = entry + admin;
         let mut row = vec![
             entry,
@@ -268,13 +281,15 @@ fn surface(n: usize, frame: Frame, pcs: usize, cohort: Cohort) -> Result<Shape, 
         rows.push(row);
     }
     let pc_list = pc_names.join(", ");
+    let warp = if warped { " + linkwiggle()" } else { "" };
     Ok(Shape {
         formula: format!(
             "Surv(entry, exit, event) ~ sex + duchon({pc_list}, centers=24) + admin + lookback"
         ),
         data: encode(&headers, rows)?,
         config: FitConfig {
-            slope_formula: Some(format!("1 + duchon({pc_list}, centers=20)")),
+            slope_formula: Some(format!("1 + duchon({pc_list}, centers=20){warp}")),
+            frozen_score: warped && frame == Frame::Closed,
             ..base_config(frame)
         },
     })
@@ -321,7 +336,7 @@ fn stall(n: usize, frame: Frame, centers: usize) -> Result<Shape, Box<dyn Error>
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = "usage: survival_marginal_slope_speed \
-                 <weibull|intercept|flex|wiggles|surface|rare|stall> <n> <closed|anchored|auto> [K|centers]";
+                 <weibull|intercept|flex|wiggles|surface|warped|rare|stall> <n> <closed|anchored|auto> [K|centers]";
     let [shape, n, frame, rest @ ..] = args.as_slice() else {
         return Err(usage.into());
     };
@@ -338,8 +353,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("intercept", None) => intercept(n, frame)?,
         ("flex", None) => flex(n, frame, false)?,
         ("wiggles", None) => flex(n, frame, true)?,
-        ("surface", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, COHORT)?,
-        ("rare", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, RARE_EVENTS)?,
+        ("surface", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, COHORT, false)?,
+        ("warped", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, COHORT, true)?,
+        ("rare", Some(pcs)) if pcs >= 2 => surface(n, frame, pcs, RARE_EVENTS, false)?,
         ("stall", Some(centers)) => stall(n, frame, centers)?,
         _ => return Err(usage.into()),
     };

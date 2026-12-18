@@ -23,18 +23,7 @@ fn validate_bernoulli_marginal_slope_z_column_variance(
             ),
         });
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / weight_sum;
+    let (_, var) = crate::bms::weighted_mean_and_variance(z, weights, weight_sum);
     let weighted_sd = var.sqrt();
     // A spread inside the weighted mean's own rounding band `γ_n·max|z|` is
     // arithmetic, not variation: the score is numerically constant.
@@ -124,12 +113,6 @@ fn validate_marginal_slope_link_parameters(
     context: &'static str,
 ) -> Result<(), WorkflowError> {
     let refuse = |refusal| WorkflowError::MarginalSlopeLink { context, refusal };
-    if linkspec.sas_init.is_some() {
-        return Err(refuse(MarginalSlopeLinkRefusal::ForeignParameter {
-            parameter: "sas_init",
-            requires: "sas",
-        }));
-    }
     if linkspec.beta_logistic_init.is_some() {
         return Err(refuse(MarginalSlopeLinkRefusal::ForeignParameter {
             parameter: "beta_logistic_init",
@@ -209,14 +192,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
     )?;
 
     let mut inference_notes = FitNotes::default();
-    // Bernoulli marginal-slope: structurally operator-only at large scale, so
-    // flip the hint regardless of n to keep dense fallbacks blocked.
-    let policy = resolved_resource_policy(
-        config,
-        gam_runtime::resource::ProblemHints {
-            marginal_slope_large_scale_active: true,
-        },
-    );
     let aliased_col_map = column_map_with_alias(col_map, "z", z_column);
     let mut marginalspec = build_termspec_with_geometry_and_overrides(
         &parsed.terms,
@@ -316,7 +291,6 @@ pub(crate) fn materialize_bernoulli_marginal_slope<'a>(
             spec,
             options: blockwise_fit_options(config),
             kappa_options: config.spatial_optimization.clone(),
-            policy,
         }),
         inference_notes,
         unidentified_scalar_terms,

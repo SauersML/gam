@@ -113,6 +113,27 @@ fn a_coupled_quadratic_takes_one_step() {
     assert!(inner.active_constraints.is_none());
 }
 
+/// A start far off the kernel of a penalty of strength `e³⁰` is one step from the rest. In the
+/// metric of the curvature that step is 1e7 long, and beside the penalty's curvature the
+/// likelihood's own is weak. A radius that starts at 1 and doubles would need 24 steps.
+#[test]
+fn a_strong_penalty_does_not_hold_up_a_start_off_its_kernel() {
+    let family = Quadratic::new(array![1.0, 0.0], Array2::eye(2));
+    let spec = ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(array![[1.0, -1.0], [-1.0, 1.0]])],
+        initial_log_lambdas: array![30.0],
+        ..free_block("level and difference", array![3.0, -1.0])
+    };
+    let options = BlockwiseFitOptions::default();
+    let inner = inner_blockwise_fit(&family, &[spec], &[array![30.0]], &options, None)
+        .expect("a mode");
+    assert!(inner.converged);
+    assert!(inner.cycles <= 8, "{} cycles", inner.cycles);
+    for &level in &inner.block_states[0].beta {
+        assert!((level - 0.5).abs() < 1e-5, "{level}");
+    }
+}
+
 /// Blocks may differ in length, as a survival model's stacked time block and its scale block do.
 #[test]
 fn blocks_of_different_length_each_reach_their_optimum() {
@@ -174,8 +195,8 @@ fn a_blocked_face_is_an_answer_and_no_error_2719() {
             delta: &Array1<f64>,
         ) -> Result<Option<f64>, String> {
             self.0
-                .max_contract_feasible_step(states[block].beta.view(), delta.view())
-                .map(|limit| Some(limit.fraction))
+                .feasible_step_fraction(&states[block].beta, delta)
+                .map(Some)
                 .map_err(|error| error.to_string())
         }
     }
@@ -245,25 +266,46 @@ fn a_family_supplies_the_terms_of_its_hyperparameter() {
             self.0.exact_newton_joint_hessian_directional_derivative(states, direction)
         }
 
-        fn exact_newton_joint_psi_terms(
+        fn exact_newton_joint_psi_workspace(
             &self,
             states: &[ParameterBlockState],
             specs: &[ParameterBlockSpec],
             layout: &CustomFamilyHyperLayout,
-            psi_index: usize,
-        ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-            assert_eq!((states.len(), specs.len(), layout.len(), psi_index), (1, 1, 1, 0));
-            Ok(Some(ExactNewtonJointPsiTerms {
-                objective_psi: 3.5,
-                score_psi: array![0.0],
-                hessian_psi: array![[0.0]],
-                hessian_psi_operator: None,
-            }))
+        ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
+            assert_eq!((states.len(), specs.len(), layout.len()), (1, 1, 1));
+            Ok(Some(Arc::new(Slope)))
         }
     }
-    let still = || Array2::zeros((1, 1));
-    let parameter =
-        CustomFamilyBlockPsiDerivative::new(None, still(), still(), None, None, None, None);
+    struct Slope;
+    impl ExactNewtonJointPsiWorkspace for Slope {
+        fn first_order_terms(
+            &self,
+            psi: usize,
+        ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+            assert_eq!(psi, 0);
+            Ok(Some(ExactNewtonJointPsiTerms {
+                objective_psi: 3.5,
+                ..ExactNewtonJointPsiTerms::zeros(1)
+            }))
+        }
+
+        fn second_order_terms(
+            &self,
+            psi_i: usize,
+            psi_j: usize,
+        ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
+            Err(format!("the gradient asked for the pair ({psi_i}, {psi_j})"))
+        }
+
+        fn hessian_directional_derivative(
+            &self,
+            psi: usize,
+            direction: &Array1<f64>,
+        ) -> Result<Option<DriftDerivResult>, String> {
+            Err(format!("the gradient asked for the drift of {psi} along {direction}"))
+        }
+    }
+    let parameter = CustomFamilyBlockPsiDerivative::default();
     let family = Quadratic::new(array![0.0], array![[1.0]]);
     let result = evaluate_custom_family_joint_hyper(
         &WithParameter(family),
@@ -480,44 +522,6 @@ fn a_non_finite_hessian_drift_is_refused() {
     assert!(error.to_string().contains("non-finite"), "{error}");
 }
 
-/// The certificate removes exactly the nonnegative multipliers of the rows tight at `β`. A
-/// slack row (#3513), a multiplier of the wrong sign (#979) and a free coordinate keep
-/// their residual, and so does a block without constraints beside it.
-#[test]
-fn the_stationarity_certificate_removes_only_the_multipliers_of_tight_rows() {
-    let rows = |a, b| ConstraintSet::Dense(LinearInequalityConstraints { a, b });
-    let bound = || rows(array![[1.0, 0.0]], array![0.0]);
-    let sum = || rows(array![[1.0, 1.0]], array![1.0]);
-    let mut repeated = Array2::<f64>::zeros((4096, 2));
-    repeated.column_mut(0).fill(1.0);
-    for (constraints, beta, residual, expected) in [
-        (bound(), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
-        (bound(), [0.0, 2.0], [-0.2, 0.0], [-0.2, 0.0]),
-        (bound(), [1.5, 2.0], [0.4, 0.0], [0.4, 0.0]),
-        (bound(), [0.004, 2.0], [2.0, 0.0], [2.0, 0.0]),
-        (rows(Array2::eye(2), array![0.0, -f64::INFINITY]), [0.0, 2.0], [0.5, -0.1], [0.0, -0.1]),
-        (rows(Array2::eye(2), Array1::zeros(2)), [0.0, 0.0], [626.0, -5.0], [0.0, -5.0]),
-        (rows(repeated, Array1::zeros(4096)), [0.0, 0.0], [2.0, -3.0], [0.0, -3.0]),
-        (sum(), [0.25, 0.75], [3.0, 3.0], [0.0, 0.0]),
-        (sum(), [0.25, 0.75], [-3.0, -3.0], [-3.0, -3.0]),
-        (sum(), [0.75, 0.75], [3.0, 3.0], [3.0, 3.0]),
-    ] {
-        let states = [array![9.0], Array1::from(beta.to_vec())].map(|beta| ParameterBlockState {
-            eta: beta.clone(),
-            beta,
-        });
-        let constraints = [None, Some(constraints)];
-        let residual = array![7.0, residual[0], residual[1]];
-        let projected = projected_stationarity(residual.clone(), &states, &constraints);
-        for (&value, expected) in projected.iter().zip([7.0, expected[0], expected[1]]) {
-            assert_relative_eq!(value, expected, epsilon = 1e-10);
-        }
-        let for_ift = exact_newton_joint_kkt_residual_for_ift(residual, &states, &constraints)
-            .expect("a finite residual");
-        assert_eq!(for_ift.as_array(), &projected);
-    }
-}
-
 /// The penalty's gradient reads every block penalty and the full-width joint one.
 #[test]
 fn the_penalty_gradient_sums_block_and_joint_penalties() {
@@ -544,15 +548,13 @@ fn the_penalty_gradient_sums_block_and_joint_penalties() {
     }
 }
 
-/// A coordinate that moves no design has an empty `x_psi` and no operator. It resolves to the
+/// A coordinate that moves no design has no operator. It resolves to the
 /// zero map without an `n × p` array of zeros, 0.24 GiB at this size.
 #[test]
 fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
     let (n, p) = (320_000, 101);
-    let empty = || Array2::<f64>::zeros((0, 0));
-    let deriv = CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "empty", &policy)
+    let deriv = CustomFamilyBlockPsiDerivative::default();
+    let map = resolve_custom_family_x_psi_map(&deriv, n, p, 0..n, "empty")
         .expect("an empty design derivative");
     assert!(matches!(map, PsiDesignMap::Zero { nrows, ncols } if (nrows, ncols) == (n, p)));
 }
@@ -562,22 +564,20 @@ fn an_empty_psi_design_is_the_zero_map_without_an_allocation() {
 #[test]
 fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     let (n, p) = (3, 4);
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
-    let empty = || Array2::<f64>::zeros((0, 0));
     let smooth = |second: &Array2<f64>, columns: std::ops::Range<usize>| {
-        let mut deriv =
-            CustomFamilyBlockPsiDerivative::new(None, empty(), empty(), None, None, None, None);
-        deriv.implicit_operator = Some(
+        let operator =
             build_embedded_dense_psi_operator(&(second * 2.0), second, None, columns, p, 0)
-                .expect("dense operator"),
-        );
-        deriv
+                .expect("dense operator");
+        CustomFamilyBlockPsiDerivative {
+            implicit_operator: Some(operator),
+            ..CustomFamilyBlockPsiDerivative::default()
+        }
     };
     let second_a = array![[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]];
     let second_b = array![[-1.0, 0.25], [-1.5, 0.5], [-2.0, 0.75]];
     let block = [smooth(&second_a, 0..2), smooth(&second_b, 2..4)];
     let second = |i: usize, j: usize| {
-        resolve_custom_family_x_psi_psi_map(&block[i], &block[j], j, n, p, 0..n, "pair", &policy)
+        resolve_custom_family_x_psi_psi_map(&block[i], &block[j], n, p, 0..n, "pair")
             .and_then(|map| map.row_chunk(0..n))
             .expect("second design derivative")
     };
@@ -589,7 +589,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
 
     let u = array![1.0, -2.0, 3.0, -4.0];
     for (deriv, local, columns) in [(&block[0], &second_a, 0..2), (&block[1], &second_b, 2..4)] {
-        let first = resolve_custom_family_x_psi_map(deriv, n, p, 0..n, "first", &policy)
+        let first = resolve_custom_family_x_psi_map(deriv, n, p, 0..n, "first")
             .expect("first design derivative");
         let mut design = Array2::<f64>::zeros((n, p));
         design.slice_mut(ndarray::s![.., columns]).assign(&(local * 2.0));
@@ -613,7 +613,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     };
     let first = axis(0, 1, 0);
     let across = |other: &CustomFamilyBlockPsiDerivative| {
-        resolve_custom_family_x_psi_psi_map(&first, other, 1, n, p, 0..n, "group", &policy)
+        resolve_custom_family_x_psi_psi_map(&first, other, n, p, 0..n, "group")
             .and_then(|map| map.row_chunk(0..n))
             .expect("second design derivative")
     };
@@ -621,7 +621,7 @@ fn two_isotropic_smooths_have_no_design_derivative_across_the_pair() {
     assert_eq!(across(&axis(1, 0, 1)), Array2::<f64>::zeros((n, p)));
 
     let narrow = resolve_custom_family_x_psi_psi_map(
-        &block[0], &block[0], 0, n, p + 1, 0..n, "narrow", &policy,
+        &block[0], &block[0], n, p + 1, 0..n, "narrow",
     );
     assert!(narrow.is_err(), "an operator of another width is not a design that stands still");
 }
@@ -715,82 +715,12 @@ fn a_refused_step_is_excluded_from_the_next_radius() {
     );
 }
 
-/// The realized reduction is a difference of two evaluations, so each carries half
-/// of the ceiling; an evaluation of unknown rounding carries what was measured.
-#[test]
-fn the_evaluation_band_is_half_the_ceiling_or_the_larger_measurement() {
-    assert_eq!(joint_objective_evaluation_band(0.0, 2.0), 1.0);
-    assert_eq!(joint_objective_evaluation_band(3.0, 2.0), 3.0);
-    assert_eq!(joint_objective_evaluation_band(0.0, f64::INFINITY), 0.0);
-}
-
-/// A change of the objective that a finer step doesn't shrink is rounding, but only up to what the
-/// sums behind the objective can round by (#2612, #2718, #2748, #2959).
-///
-/// The ladders are measured ones, as `(‖δ‖, actual change, predicted change)`. Beyond its sums a
-/// claim is something else: the error of a quadratic model far outside its range, or two
-/// evaluators that disagree by a constant.
-#[test]
-fn a_ladder_measures_rounding_up_to_what_its_sums_can_carry() {
-    let sums = |summed_terms, magnitude, logdet_roundoff| ObjectiveAccumulation {
-        summed_terms,
-        magnitude,
-        logdet_roundoff,
-    };
-    let penalty: &[_] =
-        &[(1.0e-1, -2.6e-10, 6.7e-11), (1.0e-4, -2.1e-10, 5.9e-13), (1.0e-7, -1.9e-10, 5.9e-16)];
-    let cancelling: &[_] = &[
-        (1.034222e-5, -6.883027e-11, 5.176451e-16),
-        (2.309286e-6, -1.837535e-10, 2.053588e-16),
-        (3.608260e-8, -6.112799e-11, 3.605685e-18),
-    ];
-    let floored: &[_] = &[(1.0e-4, -3.0e-7, 1.0e-8), (1.0e-7, -6.0e-8, 1.0e-14)];
-    let far: &[_] = &[(2.144e5, -2.063e11, 2.064e10), (8.376e2, -8.049e8, 1.609e8)];
-    let two_evaluators: &[_] = &[
-        (2.074986e-4, -2.482921e-10, 2.031140e-13),
-        (1.037493e-4, -3.444886e-4, 1.523355e-13),
-        (1.621083e-6, -3.444896e-4, 3.161259e-15),
-        (1.036508e-12, -3.444889e-4, 2.029211e-21),
-    ];
-    // 3,000 rows and 432 penalty entries, with what the penalty summed at both ends.
-    let summed = ObjectiveAccumulation::between_endpoints(
-        3000,
-        432,
-        [2.837656175870e3, 2.837656520358e3],
-        [0.5 * 1.352930e8, 0.5 * 1.352930e8],
-        [0.0, 0.0],
-    );
-    for (name, sums, ladder, claim, admitted) in [
-        ("a penalty that cancels", sums(344, 2.0e8, 0.0), penalty, 2.1e-10, true),
-        ("a sum of unknown size", sums(1, f64::NAN, 0.0), penalty, 2.1e-10, true),
-        ("1,664 penalty entries", sums(180 + 1664, 6.005779e6, 0.0), cancelling, 6.11e-11, true),
-        ("a prior at its floor", sums(160, 2.2e2, 1.34e-4), floored, 6.0e-8, true),
-        ("a prior of unknown rounding", sums(160, 2.2e2, f64::NAN), floored, 6.0e-8, true),
-        ("the same without the prior", sums(160, 2.2e2, 0.0), floored, 6.0e-8, false),
-        ("a step far too long", sums(6000, 1.0e12, 0.0), far, 9.658e8, false),
-        ("two evaluators", summed, two_evaluators, 3.444896e-4, false),
-    ] {
-        let mut witness = ObjectiveResolutionWitness::default();
-        witness.start_ladder();
-        for &(step, actual, predicted) in ladder {
-            witness.observe(step, actual, predicted, sums);
-        }
-        let (found, other) = if admitted {
-            (witness.measured(), witness.refused().is_none())
-        } else {
-            let (found, ceiling) = witness.refused().expect(name);
-            (found, witness.measured() == 0.0 && ceiling == sums.roundoff_ceiling())
-        };
-        assert!((found - claim).abs() <= 0.01 * claim && other, "{name}: {witness:?}");
-    }
-}
-
 /// Two evaluations of an objective near 1.2e5 differed by 2.2e-10 at one point. That is no reason
 /// to refuse a step.
 #[test]
 fn rounding_at_a_large_objective_refuses_no_step() {
     let objective = 1.218530e5;
-    assert!(joint_objective_roundoff_slack(objective, objective + 2.183e-10, 0.0) > 2.183e-10);
+    assert!(joint_objective_roundoff_slack(objective, objective + 2.183e-10) > 2.183e-10);
 }
 
 /// The generalized eigenvalues `γ` of a design's Gram matrix `G` against a penalty `S` give the

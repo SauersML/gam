@@ -1,26 +1,12 @@
-//! Multi-GPU device pool.
+//! Independent work over every usable device.
 //!
-//! The runtime probe (`super::device_runtime`) already discovers every usable CUDA
-//! device into `GpuRuntime::devices` (sorted by `GpuDeviceInfo::score` desc),
-//! but every dispatch path historically pinned its work to the single primary
-//! `GpuRuntime::device`. This module turns that pool into usable parallelism:
+//! [`balanced_partition`] splits `n` items by each device's `GpuDeviceInfo::score`, and
+//! [`scatter_batched`] runs a closure on every part at once.
 //!
-//!   * [`GpuRuntime::device_count`] is the number of usable devices.
-//!   * [`balanced_partition`] splits `n` independent work items across the pool
-//!     weighted by each device's `GpuDeviceInfo::score`.
-//!   * [`scatter_batched`] runs an independent-per-item closure across every
-//!     device concurrently, binding each ordinal's context on its own worker
-//!     thread.
-//!
-//! ## Concurrency model
-//!
-//! Per-device fan-out uses [`std::thread::scope`], **not** rayon. A rayon
-//! `par_iter` worker that reaches a `OnceLock::get_or_init` whose closure itself
-//! does `into_par_iter` deadlocks the whole process (team-known hazard), and the
-//! cudarc context cache (`cuda_context_for`) is exactly such a lazily-initialized
-//! global. Scoped OS threads sidestep that entirely: each worker calls
-//! `ctx.bind_to_thread()` for its ordinal before issuing any CUDA work, so the
-//! thread-local current context is correct for every kernel launched on it.
+//! Each device has a [`std::thread::scope`] thread and not a rayon worker. A rayon worker that
+//! enters a `OnceLock::get_or_init` whose closure runs `into_par_iter` can deadlock the process,
+//! and the context cache (`cuda_context_for`) is such a lazily filled global. The current context
+//! belongs to the thread, so each one binds its device's before any CUDA call.
 
 use super::device::GpuDeviceInfo;
 use super::device_runtime::GpuRuntime;

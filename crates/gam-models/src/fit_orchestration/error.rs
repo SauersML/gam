@@ -159,10 +159,7 @@ impl std::fmt::Display for WorkflowError {
             ),
             WorkflowError::FormulaDsl(error) => std::fmt::Display::fmt(error, f),
             WorkflowError::TermBuilder { source } => std::fmt::Display::fmt(source, f),
-            // Reconstruct the display text from the structured payload so
-            // CLI / `to_string()` consumers see the same prose the legacy
-            // `missing_column_message` produced. The text is a function of
-            // the typed fields — not parsed back out anywhere.
+            // The text is a function of the typed fields, never parsed back.
             WorkflowError::ColumnNotFound {
                 name,
                 role,
@@ -389,7 +386,7 @@ pub enum FitFailure {
         reason: String,
     },
     /// Context a layer put in front of a failure it did not produce. Renders
-    /// `"{context}: {source}"`, the text those layers used to `format!`.
+    /// `"{context}: {source}"`.
     Context {
         context: String,
         source: Box<FitFailure>,
@@ -816,6 +813,26 @@ mod fit_failure_tests {
     }
 
     #[test]
+    fn a_refused_prediction_says_whether_the_call_the_model_or_a_solve_is_at_fault() {
+        use crate::inference::model::FittedModelError;
+        use crate::inference::predict_input::PredictInputError;
+        use crate::survival::predict::SurvivalPredictError;
+        let reason = || "why".to_string();
+        let refusals = [
+            (SurvivalPredictError::InvalidInput { reason: reason() }, ErrorCategory::Formula),
+            (SurvivalPredictError::MissingFitMetadata { reason: reason() }, ErrorCategory::Data),
+            (SurvivalPredictError::NumericalFailure { reason: reason() }, ErrorCategory::Convergence),
+            (FittedModelError::MissingField { reason: reason() }.into(), ErrorCategory::Data),
+        ];
+        for (refusal, category) in refusals {
+            let direct = WorkflowError::from(refusal.clone());
+            assert_eq!((direct.error_category(), direct.to_string()), (category, reason()));
+            let below = WorkflowError::from(PredictInputError::from(refusal));
+            assert_eq!((below.error_category(), below.to_string()), (category, reason()));
+        }
+    }
+
+    #[test]
     fn every_category_keeps_its_variant_through_the_fit_model_boundary_2937() {
         let cases = vec![
             (
@@ -971,9 +988,8 @@ mod fit_failure_tests {
     }
 
     /// A CTN prefit whose outer search declined a certified optimum and certified nothing
-    /// in its place used to reach its caller as `IntegrationFailed` text (#2953, at
-    /// 598f3da691). The transformation fit wraps the custom-family refusal under its
-    /// context, and the variant must survive that and the fit-model boundary by type.
+    /// in its place keeps its variant through the context the transformation fit wraps it
+    /// in and through the fit-model boundary (#2953).
     #[test]
     fn a_ctn_prefit_dominated_plateau_refusal_keeps_its_variant_by_type_2953() {
         let refusal = EstimationError::DominatedCertifiedPlateau {
@@ -1231,13 +1247,9 @@ mod fit_failure_tests {
     }
 }
 
-/// Catchall lift for legacy `Result<_, String>` chains that flow into a
-/// `WorkflowError`-returning function via `?`. Maps to `InvalidConfig` since
-/// the upstream call sites that still hand out bare strings are
-/// configuration / setup helpers (FitConfig parsing, payload assembly, etc.)
-/// that pre-date the typed-error migration. Specific leaves that carry
-/// structured payload (`DataError`, `FormulaDslError`, `EstimationError`,
-/// …) have their own dedicated `From` impls and bypass this fallback.
+/// A bare string that reaches a `WorkflowError` through `?` comes from configuration
+/// and setup helpers (request parsing, payload assembly). Leaves with a structured
+/// payload (`DataError`, `FormulaDslError`, `EstimationError`, …) have their own `From`.
 impl From<String> for WorkflowError {
     fn from(reason: String) -> Self {
         Self::InvalidConfig { reason }
@@ -1248,6 +1260,55 @@ impl From<&str> for WorkflowError {
     fn from(reason: &str) -> Self {
         Self::InvalidConfig {
             reason: reason.to_string(),
+        }
+    }
+}
+
+/// A solve that failed outside a fit, such as the residuals of a saved model.
+impl From<EstimationError> for WorkflowError {
+    fn from(err: EstimationError) -> Self {
+        FitFailure::from(err).into()
+    }
+}
+
+/// A saved model that this binary refuses, with its own text: a refit repairs it, not another call.
+impl From<crate::inference::model::FittedModelError> for WorkflowError {
+    fn from(err: crate::inference::model::FittedModelError) -> Self {
+        FitFailure::input(err.to_string()).into()
+    }
+}
+
+/// A survival prediction's refusal, under its variant's category, with its own text. A saved model's
+/// refusal below it is that refusal.
+impl From<crate::survival::predict::SurvivalPredictError> for WorkflowError {
+    fn from(err: crate::survival::predict::SurvivalPredictError) -> Self {
+        use crate::survival::predict::SurvivalPredictError as Refusal;
+        let reason = err.to_string();
+        match err {
+            Refusal::InvalidInput { .. } | Refusal::UnsupportedConfiguration { .. } => reason.into(),
+            Refusal::ModelPayload { source, .. } => source.into(),
+            Refusal::MissingFitMetadata { .. }
+            | Refusal::IncompatibleSchema { .. }
+            | Refusal::PosteriorCovariance { .. } => FitFailure::input(reason).into(),
+            Refusal::NumericalFailure { .. } | Refusal::DecreasingSurvival { .. } => {
+                FitFailure::numerical(reason).into()
+            }
+        }
+    }
+}
+
+/// The refusal of a prediction's design, by the same rule.
+impl From<crate::inference::predict_input::PredictInputError> for WorkflowError {
+    fn from(err: crate::inference::predict_input::PredictInputError) -> Self {
+        use crate::inference::predict_input::PredictInputError as Refusal;
+        let reason = err.to_string();
+        match err {
+            Refusal::InvalidInput { .. } => reason.into(),
+            Refusal::SurvivalPrediction { source, .. } => source.into(),
+            Refusal::ModelPayload { source, .. } => source.into(),
+            Refusal::DimensionMismatch { .. } | Refusal::MissingMetadata { .. } => {
+                FitFailure::input(reason).into()
+            }
         }
     }
 }

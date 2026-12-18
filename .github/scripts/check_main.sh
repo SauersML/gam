@@ -6,6 +6,10 @@
 # and a half it asks for a successor, and it ends once a younger follower is at work.
 # By hand and at night it looks at one commit. Each verdict is a check run on the commit
 # it is about, with the errors in it. The exit code is that of the last commit.
+#
+# A check generates no code, so it can't see a crash while the compiler does that. For that
+# an answering runner builds the usual test programs from time to time (answer.py), and
+# writes the verdict `builds`.
 set -uo pipefail
 
 mark() { # NAME COMMIT EXIT-CODE LOG
@@ -52,7 +56,7 @@ judge() { # all checks of the commit that is checked out; sets `bad`
 }
 
 judged() { # does the commit have its verdict already?
-  [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq .total_count)" -gt 0 ] 2>/dev/null
+  [ -n "$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=compiles" --jq '.check_runs[0].conclusion // empty')" ]
 }
 
 younger() { # the jobs of followers that were started after this one and have a runner

@@ -23,7 +23,7 @@ workspace = true
 gam = { path = "../.." }
 gam-build-identity = { path = "../gam-build-identity" }
 gam-problem = { path = "../gam-problem" }
-gam-predict = { path = "../gam-predict" }
+gam-inference = { path = "../gam-inference" }
 gam-runtime = { path = "../gam-runtime" }
 log = "0.4.33"
 # `extension-module` tells PyO3 NOT to link libpython (the host interpreter

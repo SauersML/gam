@@ -194,7 +194,7 @@ class Model:
         """
         rows, table_kind = self._table(data)
         row_ids = identifiers(data, id_column)
-        # interval='conformal' runs the gam_predict::conformal_routes column
+        # interval='conformal' runs the gam_inference::predict::conformal_routes column
         # builders `gam predict --conformal` uses: the exact full-conformal set
         # without a calibration fold, the split-conformal band with one. The
         # returned payload has the model-based predict column schema.
@@ -905,7 +905,7 @@ class Model:
         For ``term`` this returns ``f_t(x) = X_t(x) β_t``, its standard error
         ``sqrt(diag(X_t V_t X_tᵀ))``, pointwise intervals and a simultaneous
         band at ``level``, all from the Rust core
-        (``gam_predict::partial_effect::partial_effect``, the function the CLI's
+        (``gam_inference::predict::partial_effect::partial_effect``, the function the CLI's
         ``gam partial-effect`` also reads). The grid comes from the saved term
         specification: each numeric axis sweeps ``n_points`` values over its
         training range and each factor axis takes every level, as a product grid

@@ -73,26 +73,14 @@ pub fn trace_penalty_covariance_in_orthogonal_basis(
     trace_reduced_penalty_covariance(&reduced, covariance_basis)
 }
 
-/// Strict spectral classifier used as a final guard on penalty eigendecompositions.
+/// The eigenvalues of a penalty, those inside the band set to 0. One below it, or one that is not
+/// finite, is an error: a penalty is never repaired here.
 ///
-/// Penalty matrices fed to the GAM solver are required to be PSD by construction.
-/// This routine snaps eigenvalues the decomposition has not resolved from zero to
-/// exact zero, accepts resolved positive eigenvalues, and rejects resolved
-/// negative (materially indefinite) or non-finite spectra with a hard error
-/// rather than silently rewriting them.
-///
-/// The band is [`gam_linalg::roundoff::resolved_eigenvalue_band`]: the
-/// eigensolver's backward error `p·ε·max|λ|` plus `assembly_band`, the caller's
-/// bound on the error the matrix's own formation left in it. By Weyl every
-/// computed eigenvalue is within that band of the exact one, so an eigenvalue
-/// inside it is not resolved from zero and its sign is not a measurement, and an
-/// eigenvalue below `−band` is a genuinely negative eigenvalue of the operator
-/// the caller meant to form. This is the SAME predicate the structural rank
-/// counts with (`resolved_eigenvalue_count(eigs, assembly_band)`), so the snap
-/// can never pre-empt the rank decision: every eigenvalue it zeroes is one the
-/// rank rule already scores as null (#4057). Extreme-λ assembly roundoff (#1619)
-/// is covered by the caller's `assembly_band`, which grows with the λ-weighted
-/// row norms that produced it, not by a fixed relative floor.
+/// The band is the error of the decomposition, `p·ε·max|λ|`, plus `assembly_band`, the caller's
+/// bound on the error of the matrix itself ([`gam_linalg::roundoff::resolved_eigenvalue_band`]). An
+/// eigenvalue inside it can be 0, whatever its sign. The rank counts by the same rule, so what is 0
+/// here counts as free there (#4057). At an extreme λ the matrix has large errors, and
+/// `assembly_band` grows with them (#1619).
 fn classify_eigenvalues_strict(
     eigenvalues: &mut [f64],
     assembly_band: f64,
@@ -173,73 +161,44 @@ pub struct ReparamResult {
     pub det1: Array1<f64>,
     /// Orthogonal transformation matrix Qs
     pub qs: Array2<f64>,
-    /// The canonical penalty roots rotated into the TRANSFORMED frame, before the
-    /// split's projection. They describe each canonical `S_k`, not the `S̃` the
-    /// engine put in `H`: a rotated root keeps a relative leakage onto the null
-    /// coordinates, so a consumer whose Hessian carries `s_transformed` reads
-    /// [`ReparamResult::applied_penalties`] instead.
+    /// The roots in the transformed frame, before anything is projected. They are those of each
+    /// `S_k`, and not of what the Hessian holds: a rotated root keeps a small share on the free
+    /// directions. With a Hessian that carries `s_transformed` goes
+    /// [`ReparamResult::applied_penalties`].
     pub canonical_transformed: Vec<CanonicalPenalty>,
     /// Lambda-dependent penalty square root in TRANSFORMED coordinates (rank x p matrix).
     /// This is used for applying the actual penalty in the least squares solve.
     pub e_transformed: Array2<f64>,
-    /// Truncated eigenvectors (p × m where m = p - structural_rank).
-    ///
-    /// Coordinate frame note:
-    /// - This matrix is stored in the TRANSFORMED coefficient frame (post-`Qs`),
-    ///   i.e. it is compatible with `canonical_transformed`, `beta_transformed`,
-    ///   and transformed Hessians without additional coordinate mapping.
-    ///
-    /// These vectors span the structural null space used by positive-part
-    /// log-determinant conventions.
+    /// The free directions of all penalties together, `p × (p − rank)`, in the transformed frame
+    /// (after `Qs`), like `canonical_transformed` and `beta_transformed`.
     pub u_truncated: Array2<f64>,
 }
 
-/// The coefficient frame a set of penalty roots is expressed in.
-///
-/// The reparameterization's declared-null basis is stored in the TRANSFORMED
-/// (post-`Qs`) frame, so projecting an ORIGINAL-frame penalty against it
-/// requires rotating the basis by `Qs` first. Naming the frame at the call site
-/// is what keeps that rotation from being a coin flip.
+/// The coefficients in which a penalty is written. The free directions are stored in the
+/// transformed ones, so a penalty in the original ones needs them rotated by `Qs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PenaltyFrame {
     Original,
     Transformed,
 }
 
-/// The λ-invariant declared-null subspace of a penalty reparameterization,
-/// materialized in both coefficient frames (#2454).
+/// The directions that a reparameterization leaves free at every λ, in both frames (#2454).
 ///
-/// # The invariant this type exists to hold
+/// The model applies `S̃(λ) = EᵀE`, which keeps the resolved directions of the balanced penalty
+/// alone. The inner solve, the Hessian `H = −∇²ℓ + S̃` and the energy `‖E β̂‖²` are all made of it.
+/// A single `S_k` can have a share in a direction that `S̃` leaves free, and there it would be
+/// another penalty:
 ///
-/// `gam.reparam` keeps only balanced-penalty eigendirections above a relative
-/// rank tolerance and rebuilds the penalty the model applies as
-/// `S̃(λ) = E(λ)ᵀE(λ)` on that subspace alone. **Everything the criterion is
-/// made of is a function of `S̃`**: the inner solve minimizes `−ℓ + ½βᵀS̃β`,
-/// `H = −∇²ℓ + S̃`, and the reported penalty energy is `‖E β̂‖²`.
+/// 1. `½ λ_k β̂ᵀS_kβ̂` charges `β̂` where it is free and so of the size 1. That puts a term `c·λ`
+///    into the slope of the criterion, which turns its sign at a large λ.
+/// 2. `−½ log|Σ λ_k S_k|₊` counts more directions than `½ log|H|` can ever fill. The criterion then
+///    has a slope of `½(rank(S̃) − rank(S))` per unit of ρ and no optimum.
 ///
-/// A per-block `S_k` whose own root rank exceeds the split's penalized rank
-/// therefore describes a DIFFERENT penalty. Two things go wrong if one is used
-/// anywhere the criterion is differentiated or normalized:
+/// With `Π` the projection on the other directions, `Σ_k λ_k Π S_k Π = S̃(λ)`, and as `Π` does not
+/// depend on λ, `∂S̃/∂ρ_k = λ_k Π S_k Π`. So one penalty serves the value, the scores, the traces,
+/// `log|S|₊` with its rank, and the Hessian of the criterion.
 ///
-///  1. `½ λ_k β̂ᵀS_kβ̂` charges β̂'s energy in directions `S̃` never penalized —
-///     and `β̂` is free there, so that energy is `O(1)` and `∂/∂ρ_k` multiplies
-///     it by `λ_k`. That is an additive `c·λ` in the outer gradient, invisible
-///     at `‖ρ‖ ≤ 1` and sign-flipping it a dozen e-folds up.
-///  2. `−½log|Σ_k λ_k S_k|₊` charges MORE directions than `½log|H|` can ever
-///     inflate, because `H`'s penalty part is `S̃`. The two halves of the LAML
-///     ratio then saturate at different rates and the criterion acquires an
-///     asymptotic slope of `½(rank(S̃) − rank(S))` per unit ρ — unbounded
-///     below, with no interior optimum and no certifiable λ=∞ rail.
-///
-/// Projecting restores the identity every outer derivative is built on:
-/// `Σ_k λ_k (Π S_k Π) = Π (Σ_k λ_k S_k) Π = S̃(λ)`, and because `Π` is
-/// λ-invariant by construction, `∂S̃/∂ρ_k = λ_k · Π S_k Π` exactly. One penalty
-/// object then serves the value, the quadratic, the per-block scores, the
-/// `tr(H⁻¹Ḣ_k)` drift, the `log|S|₊` and its rank, and the outer Hessian.
-///
-/// A `None` basis means "nothing declared null" and every `project` is the
-/// identity, which is the case for any penalty whose numerical rank agrees
-/// with the split's.
+/// A basis of `None` means that nothing is free, and each projection is the identity.
 #[derive(Clone, Debug)]
 pub struct PenaltyNullSplit {
     transformed: Option<Array2<f64>>,
@@ -270,23 +229,8 @@ impl PenaltyNullSplit {
         }
     }
 
-    /// `Π S_k Π` for a canonical penalty expressed in `frame`.
-    ///
-    /// The penalty is returned unchanged when this split declares nothing null,
-    /// or when the basis does not match the penalty's dimension — a shape
-    /// disagreement the projection must not paper over by guessing.
-    pub fn project_canonical(
-        &self,
-        penalty: &CanonicalPenalty,
-        frame: PenaltyFrame,
-    ) -> Result<CanonicalPenalty, EstimationError> {
-        Ok(self
-            .projected_canonical(penalty, frame)?
-            .unwrap_or_else(|| penalty.clone()))
-    }
-
-    /// [`Self::project_canonical`], returning `None` where the projection
-    /// leaves `penalty` as it is.
+    /// `Π S_k Π` for a penalty in `frame`, or `None` where that is the penalty itself: nothing is
+    /// free, or the sizes differ, or [`CanonicalPenalty::projected_out_of_null_directions`] says so.
     pub fn projected_canonical(
         &self,
         penalty: &CanonicalPenalty,
@@ -314,12 +258,8 @@ impl PenaltyNullSplit {
 }
 
 impl ReparamResult {
-    /// The λ-invariant subspace split this reparameterization declared.
-    ///
-    /// `u_truncated` is `p × m` in the transformed frame; the original-frame
-    /// basis is `Qs · u_truncated` (`Qs` orthogonal, and `u_truncated` is
-    /// itself defined as `Qsᵀ Q_null`). A degenerate or absent basis yields the
-    /// identity split rather than a guessed rotation.
+    /// The free directions in both frames: `u_truncated` in the transformed one and
+    /// `Qs · u_truncated` in the original one.
     pub fn null_split(&self) -> PenaltyNullSplit {
         let u = &self.u_truncated;
         if u.ncols() == 0 || u.nrows() == 0 {
@@ -340,23 +280,22 @@ impl ReparamResult {
         }
     }
 
-    /// The penalties the criterion applies, one per smoothing coordinate, in the
-    /// transformed frame: `S̃_k = Π S_k Π`, the rotated roots projected onto the
-    /// λ-invariant penalized block this reparameterization declared (#2454).
-    /// `Σ_k λ_k S̃_k` is the `S̃ = EᵀE` in `s_transformed`, and because `Π` does not
-    /// move with ρ, `∂S̃/∂ρ_k = λ_k S̃_k` exactly.
+    /// The penalties that the criterion applies, in the transformed frame: `S̃_k = Π S_k Π`
+    /// (#2454). Their sum `Σ_k λ_k S̃_k` is `s_transformed`, and `∂S̃/∂ρ_k = λ_k S̃_k`.
     ///
-    /// Every consumer whose Hessian carries `s_transformed` reads its per-block
-    /// penalties here: traces `λ_k tr(H⁻¹S̃_k)`, the Gram `H − S̃`, the mode
-    /// response `H⁻¹λ_k S̃_k β̂`, `log|S̃|₊` and its derivatives. On
-    /// `y ~ s(x) + s(x, g, bs='fs')` at λ = 1.98e12, the raw roots' leakage onto
-    /// the null coordinates reached 8.9e4 against a data curvature of 121, and
-    /// the raw fs block's trace was 6.09e4 against 20.01 here (#2901).
+    /// Everything beside a Hessian with `s_transformed` reads its penalties here:
+    /// `λ_k tr(H⁻¹S̃_k)`, `H − S̃`, `H⁻¹λ_k S̃_k β̂`, `log|S̃|₊` and its derivatives. For
+    /// `y ~ s(x) + s(x, g, bs='fs')` at `λ = 2e12` the share of the raw roots on free directions
+    /// was 8.9e4 beside a curvature of the data of 121, and the trace 6.09e4 in place of 20.01
+    /// (#2901).
     pub fn applied_penalties(&self) -> Result<Vec<CanonicalPenalty>, EstimationError> {
         let split = self.null_split();
         self.canonical_transformed
             .iter()
-            .map(|penalty| split.project_canonical(penalty, PenaltyFrame::Transformed))
+            .map(|penalty| {
+                let projected = split.projected_canonical(penalty, PenaltyFrame::Transformed)?;
+                Ok(projected.unwrap_or_else(|| penalty.clone()))
+            })
             .collect()
     }
 
@@ -376,20 +315,13 @@ impl ReparamResult {
 // CanonicalPenalty — block-local processed penalty for the solver
 // ---------------------------------------------------------------------------
 
-/// A canonicalized penalty with block-local root, ready for the solver.
-///
-/// Instead of storing a full `p x p` penalty matrix, this stores only the
-/// `rank x block_dim` root and the column range, enabling O(p_k^2) operations
-/// instead of O(p^2).
+/// A penalty as its root `rank × block_dim` on a range of columns, so that work on it takes
+/// `O(block_dim²)` and not `O(p²)`.
 #[derive(Clone)]
 pub struct CanonicalPenalty {
-    /// Square root matrix: S_k = root^T * root.
-    /// Shape: `rank x block_dim` for block-local, `rank x p` for dense.
-    ///
-    /// Shared (copy-on-write) storage: every outer evaluation's
-    /// reparameterization carries the canonical penalties forward, and a
-    /// random-effect block's root is `levels × levels`, so an owned root would
-    /// be deep-copied on each of those clones.
+    /// `S_k = rootᵀ·root`, with `rank × block_dim` or `rank × p` entries. Shared, because every
+    /// evaluation of the criterion hands the penalties on, and the root of a random effect is
+    /// `levels × levels`.
     pub root: ArcArray2<f64>,
     /// Column range in the global coefficient vector [start..end).
     /// For dense penalties this is `0..p`.
@@ -398,13 +330,9 @@ pub struct CanonicalPenalty {
     pub total_dim: usize,
     /// Structural nullity of the local penalty.
     pub nullity: usize,
-    /// The block-local penalty matrix `root^T * root` (block_dim × block_dim).
-    /// Cached at construction time to avoid recomputing it in hot paths
-    /// (penalty assembly, trace products). It must be that reconstruction, not
-    /// the raw input: the reparameterization reads its penalized subspace from
-    /// the `local`s and measures its consistency on the `root`s, at a
-    /// tolerance derived from the rounding of forming one from the other.
-    /// Shared storage for the same reason as `root`.
+    /// `rootᵀ·root`, worked out once. It has to be this product and not the matrix the root was
+    /// made from: the reparameterization reads its directions from here and checks them on the
+    /// roots, up to the rounding of the product.
     pub local: ArcArray2<f64>,
     /// Positive eigenvalues of the local penalty matrix (length = rank).
     /// Cached at construction time for REML logdet block-factored paths.
@@ -555,41 +483,15 @@ impl CanonicalPenalty {
         scale * rv.dot(&rv)
     }
 
-    /// `Π S_k Π` for the declared-null basis `N` (orthonormal, `total_dim × m`)
-    /// in THIS penalty's coefficient frame, with `Π = I − N Nᵀ` (#2454).
+    /// `Π S_k Π` with `Π = I − N Nᵀ`, for orthonormal free directions `N` in this penalty's own
+    /// coefficients ([`PenaltyNullSplit`], #2454).
     ///
-    /// See [`PenaltyNullSplit`] for why every penalty the criterion touches has
-    /// to be projected onto the reparameterization's penalized subspace. This
-    /// is the `CanonicalPenalty` face of [`gam_problem::PenaltyCoordinate::
-    /// project_out_null_directions`]; both go through the same root primitive.
+    /// It is the penalty itself where `‖R N‖_max ≤ ‖R‖_max · ε · p`: its root then has no share in
+    /// `N` beyond its rounding. That is the usual case, and the answer is `None`, so a caller that
+    /// keeps the original need not copy its root to learn that nothing moved.
     ///
-    /// Returns `self` unchanged, cached spectrum and all, when
-    /// the projection is below the root's own representation noise
-    /// (`‖R N‖_max ≤ ‖R‖_max · ε · p`). That is not a shortcut but a statement
-    /// of exactness: a null direction the root does not resolve carries no
-    /// energy the criterion's `log|S|₊` can see either, so the projected and
-    /// unprojected penalties agree to every digit either object represents.
-    /// It is also the ordinary case — for any penalty whose structural null
-    /// space is exact, `N` spans `∩_k null(S_k)` and `Π S_k Π = S_k` in exact
-    /// arithmetic.
-    ///
-    /// When the projection does bite, block locality is preserved if the null
-    /// basis is itself block-local, `local` is rebuilt as `RᵀR` from the
-    /// projected root, and `positive_eigenvalues` becomes the projected root's
-    /// squared singular values — so `Σ positive_eigenvalues = tr(Π S_k Π)`
-    /// stays exact for the consumers that read it as a trace.
-    pub fn project_out_null_directions(
-        &self,
-        null_basis: ndarray::ArrayView2<'_, f64>,
-    ) -> Result<Self, EstimationError> {
-        Ok(self
-            .projected_out_of_null_directions(null_basis)?
-            .unwrap_or_else(|| self.clone()))
-    }
-
-    /// [`Self::project_out_null_directions`], returning `None` where that
-    /// returns the penalty itself, so a caller that keeps the original need
-    /// not copy its root to learn that nothing moved.
+    /// Otherwise a root on a block stays on it if `N` does, and `local` and `positive_eigenvalues`
+    /// are made from the new root, so that `Σ positive_eigenvalues = tr(Π S_k Π)`.
     pub fn projected_out_of_null_directions(
         &self,
         null_basis: ndarray::ArrayView2<'_, f64>,
@@ -600,8 +502,8 @@ impl CanonicalPenalty {
         }
         if null_basis.nrows() != self.total_dim {
             return Err(EstimationError::LayoutError(format!(
-                "CanonicalPenalty::project_out_null_directions: null-basis row count {} does \
-                 not match the penalty's total dimension {}",
+                "CanonicalPenalty::projected_out_of_null_directions: null-basis row count {} \
+                 does not match the penalty's total dimension {}",
                 null_basis.nrows(),
                 self.total_dim
             )));
@@ -625,10 +527,8 @@ impl CanonicalPenalty {
             ProjectedBlockRoot::BlockLocal { block, .. } => (block, self.col_range.clone()),
             ProjectedBlockRoot::FullWidth { root, .. } => (root, 0..self.total_dim),
         };
-        // `RᵀR` eigenvalues are the squared singular values of `R`; taking them
-        // from the root rather than from an eigendecomposition of the assembled
-        // `local` keeps the small ones (the whole point of a root-scale
-        // representation) and costs O(rank² · block_dim).
+        // The squares of the root's singular values keep more digits of the small ones than the
+        // eigenvalues of `local`, for less work.
         let positive_eigenvalues = match root.svd(false, false) {
             Ok((_, singular_values, _)) => {
                 let mut eigs = vec![0.0_f64; root.nrows()];
@@ -639,8 +539,8 @@ impl CanonicalPenalty {
             }
             Err(error) => {
                 return Err(EstimationError::LayoutError(format!(
-                    "CanonicalPenalty::project_out_null_directions: SVD of the projected root \
-                     failed: {error:?}"
+                    "CanonicalPenalty::projected_out_of_null_directions: SVD of the projected \
+                     root failed: {error:?}"
                 )));
             }
         };
@@ -671,9 +571,9 @@ impl CanonicalPenalty {
     }
 }
 
-/// The canonical form of one penalty, or `None` where it penalizes nothing. Costs
-/// O(block_dim³). The block's null space is measured from its spectrum; a caller that holds the
-/// design's declared null dimension calls [`canonicalize_penalty_spec_declared`].
+/// The canonical form of a penalty, `None` where it charges nothing, for `O(block_dim³)` work. Its
+/// free directions are counted on its spectrum. Whoever holds the number that the basis declares
+/// calls [`canonicalize_penalty_spec_declared`].
 pub fn canonicalize_penalty_spec(
     spec: &crate::PenaltySpec,
     p: usize,
@@ -683,23 +583,20 @@ pub fn canonicalize_penalty_spec(
     canonicalize_penalty_spec_declared(spec, p, idx, 0, context)
 }
 
-/// [`canonicalize_penalty_spec`] with the design's declared null dimension for this block; zero
-/// declares nothing.
+/// [`canonicalize_penalty_spec`] with the number of free directions that the basis declares, 0 for
+/// none.
 ///
-/// A basis knows its seminorm's null space as a theorem (Duchon's polynomial block, a tensor's
-/// joint null space), while the shipped matrix carries a conditioning term on top: the Duchon
-/// builder puts a ridge of `√ε` relative on its affine slopes, seven orders above the
-/// eigensolver's band, so a rank test reads them as penalized. The criterion then charges that
-/// direction in `log|S|₊` from the first unit of ρ, while `½ log|H|` answers only after
-/// `ln(1/√ε) ≈ 18` units. In between it falls by ½ per unit with no optimum, λ climbs, and the term
-/// ends below its own null dimension (gam#1561).
+/// A basis knows them as a theorem, but its matrix can have a small ridge on them: that of a Duchon
+/// spline has `√ε` on its slopes, far above the rounding, so that a rank would count them as
+/// charged. The criterion then has them in `log|S|₊` from the first unit of ρ, and in `½ log|H|`
+/// only after `ln(1/√ε) ≈ 18` units. In between it falls by ½ for each unit, λ climbs, and the term
+/// ends with fewer degrees of freedom than it has free directions (gam#1561).
 ///
 /// So the rank is `resolved.min(block_dim − declared)`, as in
-/// [`gam_problem::structural_penalty_root`]. A declaration only removes directions, the smallest
-/// eigenvalue first. It never restores one the spectrum doesn't resolve, because a block can lose
-/// rank to the data as well (a collinear covariate, an unobserved level). One wider than its
-/// block is refused. The negative-curvature directions of an indefinite block (the Duchon kernels
-/// in high dimension) are neither rooted nor counted as null.
+/// [`gam_problem::structural_penalty_root`], and the smallest eigenvalues go first. A declaration
+/// never adds a direction, because a penalty can lose rank to the data as well (a collinear
+/// covariate, a level without rows). More than the block has are an error. Directions of negative
+/// curvature, which the Duchon kernels have in high dimensions, are in no root and are not free.
 pub fn canonicalize_penalty_spec_declared(
     spec: &crate::PenaltySpec,
     p: usize,
@@ -729,15 +626,7 @@ pub fn canonicalize_penalty_spec_declared(
         log::trace!("{context}: penalty block idx={idx} has numerical rank zero and is dropped");
         return Ok(None);
     }
-    // The one classifier splits the spectrum, so the root cannot disagree with the block's own
-    // rank and nullity about which directions are penalized (#1425).
-    let classes = crate::basis::SpectralClassification::new(
-        &analysis.eigenvalues,
-        analysis.rank_tol,
-        analysis.noise_tol,
-    );
-    assert_eq!(classes.rank(), analysis.rank, "one classifier gives one rank (#1425)");
-    let measured_nullity = classes.nullity();
+    let measured_nullity = analysis.nullity;
     if declared_nullity > block_dim {
         crate::bail_invalid_estim!(
             "{context}: penalty block idx={idx} of dimension {block_dim} is declared to \
@@ -745,7 +634,8 @@ pub fn canonicalize_penalty_spec_declared(
              the block it is declared on (the block resolves {measured_nullity})"
         );
     }
-    let mut kept = classes.range_idx.to_vec();
+    let mut kept: Vec<usize> =
+        (0..block_dim).filter(|&i| analysis.eigenvalues[i] > analysis.rank_tol).collect();
     kept.sort_by(|&a, &b| analysis.eigenvalues[b].total_cmp(&analysis.eigenvalues[a]));
     let removed = declared_nullity.saturating_sub(measured_nullity);
     kept.truncate(analysis.rank.saturating_sub(removed));
@@ -753,11 +643,11 @@ pub fn canonicalize_penalty_spec_declared(
         log::trace!("{context}: penalty block idx={idx} is declared wholly null and is dropped");
         return Ok(None);
     }
-    if classes.is_indefinite() {
+    if analysis.negative_dim > 0 {
         log::trace!(
             "{context}: penalty block idx={idx} has {} direction(s) of negative curvature, \
              which are neither rooted nor null",
-            classes.negative_dim()
+            analysis.negative_dim
         );
     }
     let nullity = measured_nullity + analysis.rank - kept.len();
@@ -786,11 +676,9 @@ fn spectral_root(
     (root, eigenvalues)
 }
 
-/// Canonicalize a batch of penalty specs, dropping those that penalize nothing.
-/// Returns (active_penalties, active_nullspace_dims).
-///
-/// `nullspace_dims` is the design's declaration, one entry for each spec; see
-/// [`canonicalize_penalty_spec_declared`].
+/// The canonical forms of the penalties that charge something, with the numbers of their free
+/// directions. `nullspace_dims` has what the design declares for each
+/// ([`canonicalize_penalty_spec_declared`]).
 pub fn canonicalize_penalty_specs(
     specs: &[crate::PenaltySpec],
     nullspace_dims: &[usize],
@@ -818,17 +706,12 @@ pub fn canonicalize_penalty_specs(
     Ok((active, active_nullspace))
 }
 
-/// Structural rank of each penalty block, for a fit that re-realizes its
-/// penalties while ψ moves.
+/// The rank of each penalty, for a fit whose penalties change with the length scales.
 ///
-/// A generic block counts its resolved eigenvalues through the one Gram-side
-/// predicate, [`gam_linalg::roundoff::resolved_eigenvalue_count`], which counts
-/// those above the eigensolver's backward-error band `p·ε·‖S‖₂`. A
-/// canonicalization spec carries no assembly bound, so no assembly term applies.
-/// A hinted block (a ridge) keeps the rank of its closed-form root. A
-/// joint ρ+ψ fit computes these once at the build ψ, and every later realization
-/// is canonicalized at them through [`canonicalize_penalty_specs_at_frozen_ranks`],
-/// which reads the same predicate.
+/// A matrix counts its eigenvalues above `p·ε·‖S‖₂`
+/// ([`gam_linalg::roundoff::resolved_eigenvalue_count`]), and a ridge has the rank of its root. The
+/// fit counts once, at its first length scales, and gets all later penalties from
+/// [`canonicalize_penalty_specs_at_frozen_ranks`].
 pub fn penalty_structural_ranks_at_rounding_band(
     specs: &[crate::PenaltySpec],
     p: usize,
@@ -844,14 +727,10 @@ pub fn penalty_structural_ranks_at_rounding_band(
             continue;
         }
         crate::validate_penalty_spec_shape(idx, spec, p, context)?;
-        // An accumulated block's rank is a property of its FACTOR. Counting it
-        // on the Gram instead costs half the digits -- `λᵢ = σᵢ²`, so the Gram
-        // resolves only above `√(p·ε)` relative where the factor resolves above
-        // `max(m,n)·ε` -- and on a Matérn collocation penalty that difference is
-        // the whole defect: the count moves with κ, so the rank frozen here
-        // cannot be realized at another κ and every trial refuses (gam#2959,
-        // gam#1561). A block with no factor keeps the Gram path, which is right
-        // for it: its matrix is authoritative, not accumulated.
+        // A factor resolves `max(m,n)·ε` of its largest singular value, its square only `√(p·ε)`.
+        // The count on the matrix of a Matérn penalty changed with κ for that reason, and the rank
+        // from here could not be had at another κ (gam#2959, gam#1561). A penalty without a factor
+        // is its matrix.
         if let Some(factor) = penalty_spec_energy_factor(spec) {
             ranks.push(penalty_spec_factor_partition(factor, idx, context)?.rank);
             continue;
@@ -862,28 +741,19 @@ pub fn penalty_structural_ranks_at_rounding_band(
     Ok(ranks)
 }
 
-/// Canonicalize a batch of penalty specs at structural ranks frozen for the
-/// fit, dropping blocks frozen at rank zero.
+/// The canonical forms of the penalties at ranks that stay the same for the whole fit, without
+/// those of rank 0.
 ///
-/// [`canonicalize_penalty_spec`] roots a block from the eigenpairs above the
-/// spectral rank cutoff, so a moving ψ can push one of them across the cutoff
-/// and the priced penalty drops or regains a rank-one piece between two nearby
-/// trials. On a periodic Matérn smooth the REML cost jumped from -147.4001 to
-/// -148.0976 at one psi, because one eigenvalue crossed the cutoff, and every
-/// line search that bracketed that psi failed.
+/// [`canonicalize_penalty_spec`] takes the eigenvalues above a cutoff. When one of them crosses it
+/// as a length scale moves, the penalty loses or gains a piece between two close trials. For a
+/// periodic Matérn smooth the criterion jumped from −147.4001 to −148.0976 there, and every line
+/// search over that point failed.
 ///
-/// Here each generic block is rooted from its `frozen_ranks[idx]` largest
-/// eigenpairs at every ψ, so the priced penalty is a continuous function of the
-/// realized block. If the frozen rank exceeds the block's resolved eigenvalue
-/// count at this trial ([`gam_linalg::roundoff::resolved_eigenvalue_count`], the
-/// predicate the freeze counted with), the block cannot be rooted at that rank.
-/// Two states reach that one count, and the refusal names which: the kept
-/// eigenvalue is inside the rounding band, so the rank is UNRESOLVED; or it is
-/// resolved below `−band`, so the block is INDEFINITE at this trial and is not
-/// the PSD Gram a penalty must be. That trial
-/// is refused (`TrialPointRefused`), never re-ranked. Hinted blocks keep their
-/// closed-form roots and are refused when that root's rank differs from the
-/// frozen rank.
+/// Here each matrix gives its `frozen_ranks[idx]` largest eigenpairs, so the penalty is continuous.
+/// When fewer than that are resolved, by the same count as at the start, the trial is refused
+/// (`TrialPointRefused`) and never given another rank. The error says which it was: an eigenvalue
+/// inside the rounding, or one clearly below 0, so that the matrix is no penalty. A ridge keeps its
+/// own root, and is refused at another rank.
 pub fn canonicalize_penalty_specs_at_frozen_ranks(
     specs: &[crate::PenaltySpec],
     nullspace_dims: &[usize],
@@ -923,12 +793,8 @@ fn penalty_spec_ridge(spec: &crate::PenaltySpec) -> Option<f64> {
     }
 }
 
-/// The energy factor `A` this block carries, with `AᵀA = local`.
-///
-/// Present exactly when the factory built the quadratic from one, which is what
-/// makes the block's rank readable at `ε` instead of `√ε` relative: `λᵢ(S) =
-/// σᵢ(A)²`, so the Gram cannot separate from zero a mode the factor separates
-/// comfortably (gam#3236).
+/// The factor `A` with `AᵀA = local`, where the penalty was built from one. A rank read from it is
+/// right down to `ε` and not `√ε` (gam#3236).
 fn penalty_spec_energy_factor(spec: &crate::PenaltySpec) -> Option<&Array2<f64>> {
     match spec {
         crate::PenaltySpec::Block {
@@ -1003,18 +869,11 @@ fn canonicalize_penalty_spec_at_frozen_rank(
             "{context}: penalty {idx} frozen at rank {frozen_rank} exceeds its block dimension {block_dim}"
         );
     }
-    // An accumulated block is rooted from its FACTOR, at the factor's own
-    // band, because that is the operand its rank is a property of. The Gram
-    // route below reads `λᵢ = σᵢ²` at `p·ε·‖S‖₂`, which is `√(p·ε)` relative
-    // in `σ` -- half the digits -- so a mode the factor resolves comfortably
-    // comes back there as roundoff of either sign. That is what refused these
-    // trials: the frozen rank counted modes the trial's Gram could no longer
-    // separate from zero, at a κ a step away (gam#3236, gam#2959, gam#1561).
+    // From the factor, as the rank was counted. The matrix resolves half the digits, and a
+    // direction that the factor has clearly can come back from it as rounding of either sign.
+    // Trials close to the first one were refused for that (gam#3236, gam#2959, gam#1561).
     //
-    // The root is `σᵢ·vᵢᵀ` for the leading `frozen_rank` modes, so `RᵀR` is `S`
-    // on the resolved range, and `σᵢ²` are the positive eigenvalues. Nothing
-    // here takes `√` of an eigenvalue, so a negative one cannot become a NaN
-    // row: the sign question does not arise on the factor side.
+    // The root is `σᵢ·vᵢᵀ` for the leading directions and `σᵢ²` are its eigenvalues.
     if let Some(factor) = penalty_spec_energy_factor(spec) {
         let partition = penalty_spec_factor_partition(factor, idx, context)?;
         if partition.rank < frozen_rank {
@@ -1055,11 +914,9 @@ fn canonicalize_penalty_spec_at_frozen_rank(
     descending.sort_by(|&a, &b| analysis.eigenvalues[b].total_cmp(&analysis.eigenvalues[a]));
     let kept = &descending[..frozen_rank];
     let smallest_kept = analysis.eigenvalues[kept[frozen_rank - 1]];
-    // The predicate the freeze counted with. The eigenvalues descend, so the smallest kept one
-    // failing it means one of two things, and the refusal says which: it lies inside the rounding
-    // band, so the rank at this trial is unresolved and its logarithm would be noise; or it is
-    // resolved below the band, so the block is indefinite here and isn't the PSD Gram a penalty
-    // must be (gam#2959).
+    // The count is that of the start. The eigenvalues fall, so the smallest one kept is the one to
+    // look at. Inside the band its logarithm would be noise, and below it the matrix is no penalty
+    // (gam#2959).
     let eigenvalues = analysis.eigenvalues.to_vec();
     let band = gam_linalg::roundoff::resolved_eigenvalue_band(&eigenvalues, 0.0);
     if gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, 0.0) < frozen_rank {
@@ -1092,62 +949,34 @@ fn canonicalize_penalty_spec_at_frozen_rank(
     )))
 }
 
-/// Hard cap on the dimension `p` allowed to fall back to a dense p × p
-/// eigendecomposition of the overlapping balanced penalty.
-///
-/// Beyond this cap the overlapping-penalty path errors out instead of
-/// allocating an O(p²) workspace whose eigendecomposition would dominate the
-/// solve.
+/// The most coefficients for which penalties with overlapping columns are decomposed together, as
+/// one dense matrix. More are an error.
 pub(crate) const OVERLAPPING_PENALTY_DENSE_FALLBACK_MAX_P: usize = 4096;
 
-/// The λ-invariant penalty operator the structural rank is read from:
-/// `B = Σ_k S_k / ‖S_k‖_F`, each component embedded on its own column range,
-/// together with the bound on the rounding its formation left in it.
+/// `B = Σ_k S_k / ‖S_k‖_F`, from which the rank of all penalties together is read, with a bound on
+/// its rounding.
 ///
-/// # One rule, two readers
+/// The reparameterization finds the free directions on its spectrum, and `−½ log|S(λ)|₊` has to
+/// count just the others: every difference in rank is a slope of ½ in some `ρ_k` with no optimum.
+/// The rank of the plain sum `Σ_k S_k` is another one. A penalty that is small beside its
+/// neighbours, such as a ridge on free directions beside a Matérn penalty, can be above one cutoff
+/// and below the other (gam#2454: 10 against 9). With each penalty at the same size the rank
+/// belongs to their supports and not to their scales.
 ///
-/// The reparameterization splits the coefficient space into the penalized
-/// subspace `H + S̃` carries and the λ-invariant null space from THIS operator's
-/// spectrum. The outer criterion's `−½ log|S(λ)|₊` must range over exactly that
-/// penalized subspace — its asymptotic slope in `ρ_k` is `½(rank(S̃) −
-/// rank|S|₊)` per unit `ρ_k`, so any disagreement in rank is a criterion with no
-/// interior optimum along that coordinate. The criterion used to take its
-/// structural rank from the UNWEIGHTED sum `Σ_k S_k` at a `100·p·ε·max` cut,
-/// which is a different function of the same penalties: a component whose
-/// Frobenius norm is small against its neighbours (a double-penalty null-space
-/// term beside a Matérn range penalty) can sit above one cut and below the
-/// other. Measured on the iso-κ Matérn double-penalty ladder (gam#2454):
-/// `logdet_rank = 10` against `penalized_rank = 9`, and the gate
-/// `penalty_logdet_ranks_the_same_subspace_the_hessian_carries_2454` red on
-/// main. Normalizing every component first makes the rank a property of the
-/// penalties' supports, not of their scales, which is what "structural" means.
-///
-/// # The rank predicate
-///
-/// A direction is penalized iff its eigenvalue of `B` is resolved from zero:
-/// `gam_linalg::roundoff::resolved_eigenvalue_count(eigs, assembly_band)`, the
-/// eigensolver's backward error `d·ε·max|λ|` plus [`Self::assembly_band`]. Both
-/// readers — [`balanced_penalty_structural_rank`] and the reparameterization's
-/// split in [`precompute_reparam_invariant_from_canonical`] — call that one
-/// predicate on the same blocks (#4057), so no independent relative constant can
-/// make them disagree.
+/// A direction is charged if its eigenvalue is above `d·ε·max|λ|` plus [`Self::assembly_band`].
+/// [`balanced_penalty_structural_rank`] and [`precompute_reparam_invariant_from_canonical`] ask the
+/// same function on the same blocks (#4057).
 pub struct BalancedPenalty {
     /// `B`, over the block's own columns.
     pub matrix: Array2<f64>,
-    /// Spectral-norm bound, in the units of `B`, on `B̂ − B` where `B` is the
-    /// balanced sum of the exact Grams the components represent.
+    /// A bound on the norm of the error of `B`, whose parts are products `S_k = R_kᵀR_k`.
     ///
-    /// Each component is a PSD Gram `S_k = R_kᵀR_k` of at most `d_k` root rows
-    /// (the [`CanonicalPenalty`] contract: `local` is the reconstruction of the
-    /// stored root), so its computed entries carry `γ_{d_k}·(|R_k|ᵀ|R_k|)`;
-    /// scaling by `1/‖S_k‖_F` rounds once more and the `K` embedded components
-    /// of a block are added with `K − 1` additions. The entrywise majorant is
-    /// `Σ_k γ_{d_k+K+1}·|R_k|ᵀ|R_k| / ‖S_k‖_F`, PSD, so by Perron–Frobenius its
-    /// spectral norm — and the error's — is at most its trace
-    /// `Σ_k γ_{d_k+K+1}·tr(S_k)/‖S_k‖_F`, with `tr(S_k) = Σ_i |S_k,ii|`
-    /// (`gam_linalg::roundoff::weighted_gram_assembly_band`). The rounding of
-    /// the scale `1/‖S_k‖_F` itself only rescales a component by `1 + O(ε)`,
-    /// which moves no eigenvalue across zero.
+    /// An entry of such a product with `d_k` rows is off by up to `γ_{d_k}·(|R_k|ᵀ|R_k|)`. Dividing
+    /// by `‖S_k‖_F` rounds once more, and adding `K` parts `K − 1` times. The bound
+    /// `Σ_k γ_{d_k+K+1}·|R_k|ᵀ|R_k| / ‖S_k‖_F` for the entries is a positive matrix, so its norm,
+    /// and that of the error, is at most its trace `Σ_k γ_{d_k+K+1}·tr(S_k)/‖S_k‖_F`
+    /// (`gam_linalg::roundoff::weighted_gram_assembly_band`). The rounding of `1/‖S_k‖_F` itself
+    /// moves no eigenvalue over 0.
     pub assembly_band: f64,
 }
 
@@ -1201,11 +1030,8 @@ struct BalancedPenaltyBlock {
     diagonal: bool,
 }
 
-/// The column blocks the balanced operator is block-diagonal over, as
-/// `(col_range, member component indices)`, and whether two distinct ranges
-/// overlap. Components with no nonzero entry carry no structure and are
-/// dropped. When ranges overlap the operator does not decompose, and the single
-/// group is the whole `0..p_total`.
+/// The blocks of `B` as `(columns, penalties)`, and whether any two overlap. A penalty without an
+/// entry has no block. Where some overlap, everything is one block.
 fn balanced_penalty_groups(
     components: &[(ArrayView2<'_, f64>, Range<usize>)],
     p_total: usize,
@@ -1270,22 +1096,14 @@ fn balanced_penalty_block(
     }
 }
 
-/// Bound on the relative root energy `‖R_k Q̂_n‖_F² / ‖R_k‖_F²` a penalty of a
-/// balanced block keeps on the `null_count` computed null directions `Q̂_n` of
-/// that block, when the block's eigenvalues were read against `resolved_band`.
+/// How much of its root, `‖R_k Q̂_n‖² / ‖R_k‖²`, a penalty can have on the `null_count` free
+/// directions `Q̂_n` that were computed with the band `resolved_band`.
 ///
-/// A computed null eigenpair `(λ̂, q̂)` of `B̂` has `|λ̂| ≤ resolved_band` (it
-/// was not resolved from zero) and residual `‖B̂q̂ − λ̂q̂‖ ≤ d·ε·‖B̂‖ ≤
-/// resolved_band` (backward stability), and `‖B − B̂‖₂ ≤ assembly_band ≤
-/// resolved_band`, so `q̂ᵀBq̂ ≤ 2·resolved_band·‖q̂‖²`. Each member satisfies
-/// `S_k/‖S_k‖_F ≼ B`, so `tr(Q̂_nᵀS_kQ̂_n) ≤ 2·n·resolved_band·‖S_k‖_F·‖q̂‖²`,
-/// and `‖S_k‖_F ≤ tr(S_k) = ‖R_k‖_F²` for a PSD Gram: the exact product's
-/// relative null energy is at most `2·n·resolved_band·‖q̂‖²`. Forming `R_k Q̂`
-/// in floating point adds at most `γ_d·|R_k||Q̂_n|` entrywise, whose Frobenius
-/// norm is at most `γ_d·√n·‖R_k‖_F`, and `‖q̂‖² ≤ 1 + γ_d`. Hence the bound
-/// `(1 + γ_d)·(√(2·n·resolved_band) + γ_d·√n)²`. Energy above it is not
-/// roundoff of the split: the roots and the operator the split was read from
-/// disagree.
+/// For a computed pair `(λ̂, q̂)` both `|λ̂|` and `‖B̂q̂ − λ̂q̂‖` are at most the band, and so is
+/// `‖B − B̂‖`. So `q̂ᵀBq̂ ≤ 2·band·‖q̂‖²`. As `S_k/‖S_k‖_F ≼ B` and `‖S_k‖_F ≤ tr(S_k) = ‖R_k‖²`,
+/// the exact share is at most `2·n·band·‖q̂‖²`. The product `R_k Q̂` adds an error of up to
+/// `γ_d·√n·‖R_k‖`, and `‖q̂‖² ≤ 1 + γ_d`. Together that is `(1 + γ_d)·(√(2·n·band) + γ_d·√n)²`.
+/// With a larger share the roots and `B` don't belong together.
 fn balanced_null_leakage_tolerance(block_dim: usize, null_count: usize, resolved_band: f64) -> f64 {
     if null_count == 0 {
         return 0.0;
@@ -1315,12 +1133,11 @@ impl BalancedPart {
     }
 }
 
-/// The spectrum of a balanced block, a part for each set of coefficients that its penalties
-/// couple. The curves of the levels of `bs="fs"` are such sets: `G` levels of `q` coefficients
-/// take `G·q³` work and not `(G·q)³`. A diagonal block is one part, its spectrum the diagonal.
+/// The spectrum of a block of `B`, one part for each set of coefficients that its penalties couple.
+/// The curves of the levels of `bs="fs"` are such sets: `G` levels of `q` coefficients take `G·q³`
+/// work and not `(G·q)³`.
 ///
-/// The rank readers all call this routine and read one band off [`all_eigenvalues`], so they count
-/// the same computed eigenvalues.
+/// Every rank is read from [`all_eigenvalues`] of these parts, with one band.
 fn balanced_block_parts(
     block: &BalancedPenaltyBlock,
 ) -> Result<Vec<BalancedPart>, EstimationError> {
@@ -1367,16 +1184,10 @@ pub struct CoupledCoefficients {
     pub rank: usize,
 }
 
-/// Structural rank of a set of penalty components: the number of resolved
-/// eigenvalues of each `balanced_penalty_groups` block
-/// (`resolved_eigenvalue_count` at the block's [`BalancedPenalty::assembly_band`]),
-/// summed. This is the rank the reparameterization's penalized subspace has —
-/// [`precompute_reparam_invariant_from_canonical`] partitions and counts with the
-/// same calls — and the rank the criterion's `log|S(λ)|₊` must range over.
-///
-/// Only the count is read here, so no PSD classification is applied: a
-/// resolved negative eigenvalue is simply not counted, and the reparameterization
-/// is where an indefinite penalty is refused.
+/// The rank of several penalties together: the eigenvalues of each block of `B` above its band. It
+/// is the one that [`precompute_reparam_invariant_from_canonical`] finds with the same calls, and
+/// that `log|S(λ)|₊` has to have. An eigenvalue clearly below 0 isn't counted here, and refused
+/// there.
 pub fn balanced_penalty_structural_rank<'a, I>(
     components: I,
     p_total: usize,
@@ -1450,11 +1261,9 @@ pub fn coupled_by_roots(
     Ok(coupled_coefficients(&joined).into_iter().map(join).collect())
 }
 
-/// The eigenpairs of one penalty component that its structural rank counts, in the component's
-/// own units. They come off the balanced matrix and the band [`balanced_penalty_structural_rank`]
-/// reads, so a root built from them has exactly the rank of this one component. The rank of
-/// several components on the same columns is counted on their sum, whose band can be narrower
-/// than theirs together: a direction each holds only just below its own band can count there.
+/// The eigenpairs of one penalty that [`balanced_penalty_structural_rank`] counts, in its own
+/// units. For several penalties on the same columns the rank of the sum can be higher than theirs
+/// together: its band is narrower, and a direction just below the band of each can be above it.
 pub fn resolved_penalty_eigenpairs(
     local: ArrayView2<'_, f64>,
 ) -> Result<(Vec<f64>, Array2<f64>), EstimationError> {
@@ -1639,14 +1448,9 @@ pub fn is_diagonal(matrix: ArrayView2<'_, f64>) -> bool {
         .all(|((i, j), &value)| i == j || value == 0.0)
 }
 
-/// Precompute what the penalties fix for every λ.
-///
-/// The partition into blocks, the balanced operator of each block, its
-/// spectrum and the penalized/null cut are exactly those
-/// [`balanced_penalty_structural_rank`] reads (`balanced_penalty_groups`,
-/// `balanced_penalty_block`, `balanced_block_parts`, `resolved_eigenvalue_band`),
-/// so the penalized subspace here has the structural rank the criterion's
-/// `log|S(λ)|₊` ranges over by construction (#4057).
+/// What the penalties decide for every λ: the blocks, the spectrum of each, and which directions
+/// are free. These are the calls of [`balanced_penalty_structural_rank`], so the number of the
+/// others is the rank that `log|S(λ)|₊` has (#4057).
 pub fn precompute_reparam_invariant_from_canonical(
     penalties: &[CanonicalPenalty],
     p_total: usize,
@@ -1799,21 +1603,21 @@ fn split_part(
     Ok((penalized_rank > 0).then_some(block))
 }
 
-/// The penalty `S = Σ_k λ_k S_k` at one λ, its root `E`, `log|S|₊` and that logarithm's gradient,
-/// in the frame the solve works in.
+/// `S = Σ_k λ_k S_k` at one λ with its root `E`, `log|S|₊` and the slopes of that, in the frame of
+/// the solve.
 ///
-/// The transformed frame has the coordinates of `Qs = [Q_pen | Q_null]`, where `S` is zero outside
-/// its leading `penalized_rank` columns. `Qs` does not follow λ, so the coordinates stay put
-/// where eigenvalues cross. The original frame (`qs = I`) is the one of a sparse solve, which a
-/// random effect with thousands of levels keeps free of any `p × p` factorization.
+/// The transformed frame has the coordinates `Qs = [Q_pen | Q_null]`, in which `S` is 0 outside its
+/// first `penalized_rank` columns. `Qs` does not follow λ, so nothing jumps where eigenvalues
+/// cross. The original frame, `qs = I`, is that of a sparse solve: a random effect with thousands
+/// of levels needs no `p × p` decomposition.
 ///
-/// Coefficients that no penalty couples don't meet in `S`, so each set of them is decomposed alone,
-/// with its own resolution: O(Σ q³) over their sizes `q`, and O(q) for a diagonal block. `S` is
-/// `EᵀE`, not the weighted sum of the `S_k`: a mode that `log|S|₊` leaves out must not
-/// come back into the Hessian as roundoff times a large λ.
+/// Each set of coefficients that the penalties couple is decomposed alone, for `O(Σ q³)` work over
+/// their sizes `q`, and `O(q)` where it is diagonal. `S` is `EᵀE` and not the sum of the `S_k`: a
+/// direction that `log|S|₊` leaves out must not come back into the Hessian as rounding times a
+/// large λ.
 ///
-/// `invariant` is what [`precompute_reparam_invariant_from_canonical`] made of these `penalties`;
-/// it is computed here when absent.
+/// `invariant` is that of [`precompute_reparam_invariant_from_canonical`], worked out here where it
+/// is `None`.
 pub fn stable_reparameterization(
     penalties: &[CanonicalPenalty],
     lambdas: &[f64],

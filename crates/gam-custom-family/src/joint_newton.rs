@@ -215,7 +215,7 @@ impl ModeCurvature {
 /// [`JointDerivProvider`] owns the sign of the mode response.
 ///
 /// A family whose curvature moves with β and that publishes no second derivative of it has no
-/// outer Hessian. It says so in `outer_hessian_available`.
+/// outer Hessian, and a fit that asks for one is refused.
 pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &Arc<Vec<ParameterBlockState>>,
@@ -260,8 +260,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
                     reason: "the outer Hessian needs the second derivative of the family's \
                              curvature: implement \
                              `exact_newton_joint_hessiansecond_directional_derivative`, or \
-                             return false from `outer_hessian_available` to search on \
-                             the gradient"
+                             set `use_outer_hessian` to false to search on the gradient"
                         .to_string(),
                 });
             }
@@ -306,6 +305,7 @@ pub(crate) fn joint_curvature_drifts<F: CustomFamily + Clone + Send + Sync + 'st
         compute_d2h_many,
         second_correction_traces: workspace.cloned().map(second_correction_traces),
         stationarity: None,
+        volume: None,
     }
 }
 
@@ -373,82 +373,23 @@ pub(crate) fn distinct_direction_index<'d>(
     distinct.len() - 1
 }
 
-pub fn custom_family_outer_derivatives<F: CustomFamily + ?Sized>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-) -> (gam_problem::Derivative, gam_problem::Derivative) {
-    use gam_problem::Derivative;
-
-    // The outer declaration follows the family's capability: what it can
-    // compute analytically, whatever the problem size.
-    let policy = family.outer_derivative_policy(specs, options);
-    let gradient = if policy.capability.has_gradient() {
-        Derivative::Analytic
-    } else {
-        Derivative::Unavailable
-    };
-    let hessian = if custom_family_outer_hessian_absence(family, specs, options).is_none() {
-        Derivative::Analytic
-    } else {
-        Derivative::Unavailable
-    };
-
-    (gradient, hessian)
-}
-
-/// Why the custom-family outer search declares no analytic ρ-Hessian, or `None` when it declares
-/// one. [`custom_family_outer_derivatives`] and the smoothing-correction mint read this one
-/// predicate, so a fit's typed absence names exactly the condition that withheld the Hessian
-/// (#2677).
+/// Why the outer search of a fit has no exact Hessian, or `None` where it has one. The gradient is
+/// always exact. The search, its certificate and the correction for the smoothing parameters read
+/// this one answer (#2677).
 pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
     family: &F,
-    specs: &[ParameterBlockSpec],
     options: &BlockwiseFitOptions,
 ) -> Option<gam_solve::model_types::OuterHessianAbsence> {
     use gam_solve::model_types::OuterHessianAbsence;
 
-    // An armed Jeffreys term needs the family's third information derivative for its exact
-    // outer Hessian (`JeffreysCalculus`).
     if !options.use_outer_hessian {
         Some(OuterHessianAbsence::DisabledByOptions)
-    } else if !family
-        .outer_derivative_policy(specs, options)
-        .capability
-        .has_hessian()
-    {
-        Some(OuterHessianAbsence::FirstOrderCapability)
     } else if family.joint_jeffreys_term_required()
         && family.jeffreys_third_information_derivative().is_none()
     {
         Some(OuterHessianAbsence::ArmedJeffreysWithoutThirdInformationDerivative)
     } else {
         None
-    }
-}
-
-/// The band `ε_f` one evaluation of the inner objective is accurate to, as the
-/// Sun–Nocedal ratio of [`opt::TrustRegionPolicy::noise_tolerant`] reads it (gam#3240).
-///
-/// A realized reduction is a difference of two evaluations.
-/// [`ObjectiveAccumulation::between_endpoints`] bounds the rounding of that difference, so half
-/// of its ceiling is the band of one evaluation. One evaluation can carry more than half when its
-/// rounding sits at one endpoint, so the band is never below what
-/// [`ObjectiveResolutionWitness::measured`] has seen. A ceiling that is not finite bounds
-/// nothing.
-pub(crate) fn joint_objective_evaluation_band(
-    measured_resolution: f64,
-    evaluation_roundoff_ceiling: f64,
-) -> f64 {
-    let measured = if measured_resolution.is_finite() && measured_resolution > 0.0 {
-        measured_resolution
-    } else {
-        0.0
-    };
-    if evaluation_roundoff_ceiling.is_finite() && evaluation_roundoff_ceiling > 0.0 {
-        (0.5 * evaluation_roundoff_ceiling).max(measured)
-    } else {
-        measured
     }
 }
 
@@ -488,35 +429,16 @@ pub(crate) fn update_joint_trust_region_radius(
     )
 }
 
-/// The smallest change in the inner objective that is a fact about `β` rather
-/// than about the arithmetic: what [`ObjectiveResolutionWitness::measured`] has
-/// seen, and at least the rounding of an evaluation that does not cancel.
-///
-/// `ε·|F|` alone is not the resolution. At `λ = 4530` and `|β| = 75` the penalty
-/// is a cancellation at `2.5e7` whose result is of order ten, and one evaluation
-/// carries `1.5e-10` where `ε·|F|` claims `3.6e-15` (gam#2612). A controller that
-/// misses this shrinks on the noise until the radius is at its floor.
-pub(crate) fn joint_objective_roundoff_slack(
-    old_objective: f64,
-    trial_objective: f64,
-    measured_resolution: f64,
-) -> f64 {
-    let arithmetic = 64.0 * f64::EPSILON * (1.0 + old_objective.abs() + trial_objective.abs());
-    if measured_resolution.is_finite() && measured_resolution > arithmetic {
-        measured_resolution
-    } else {
-        arithmetic
-    }
+/// The smallest change of the inner objective that says something about `β`: the rounding of
+/// two evaluations whose terms do not cancel.
+pub(crate) fn joint_objective_roundoff_slack(old_objective: f64, trial_objective: f64) -> f64 {
+    64.0 * f64::EPSILON * (1.0 + old_objective.abs() + trial_objective.abs())
 }
 
 /// What one evaluation of the inner objective accumulates, as opposed to the
 /// value it returns, and the largest rounding that can produce (gam#2748).
 ///
-/// Rounding in a sum of `m` terms is at most `γ_m·Σ|terms|`. A backtracking ladder
-/// far outside the quadratic model's validity shows a discrepancy that does not
-/// decay either, and [`ObjectiveResolutionWitness`] would read that model error as
-/// rounding: one such ladder claimed `9.7e8` for an objective of `2.0e3`, and then
-/// accepted a step that raised it by `8e8`. No claim above this bound can be true.
+/// Rounding in a sum of `m` terms is at most `γ_m·Σ|terms|`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ObjectiveAccumulation {
     /// The likelihood's rows and the penalty's own summands.
@@ -546,7 +468,7 @@ impl ObjectiveAccumulation {
 
     /// What a comparison of `F = −ℓ + ½βᵀS_λβ − Φ` at two coefficient vectors
     /// accumulates. The penalty is charged as its root form sums it
-    /// ([`crate::blockwise_solve::BlockPenaltyRoots::value`], #2954).
+    /// ([`BlockPenaltyRoots::value`], #2954).
     pub(crate) fn between_endpoints(
         likelihood_rows: usize,
         penalty_entries: usize,
@@ -563,116 +485,6 @@ impl ObjectiveAccumulation {
             logdet_roundoff: logdet_roundoffs[0] + logdet_roundoffs[1],
         }
     }
-}
-
-/// The inner objective's evaluation resolution, measured on the trust region's own
-/// backtracking ladder (gam#2612).
-///
-/// The model's error `actual − predicted` falls at least as `‖δ‖²`, and as `‖δ‖³`
-/// for an exact Hessian. A discrepancy that survives a shrink of two decades is
-/// therefore no model error but what one evaluation carries in rounding, and no
-/// smaller change of `F` can be judged. A solve that never backtracks that far
-/// measures nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct ObjectiveResolutionWitness {
-    /// The largest `‖δ‖` of this ladder and `|actual − predicted|` there.
-    coarsest_step_norm: f64,
-    coarsest_discrepancy: f64,
-    /// The smallest `‖δ‖` of this ladder and its discrepancy.
-    finest_step_norm: f64,
-    finest_discrepancy: f64,
-    /// The largest resolution any ladder of this solve has shown.
-    measured: f64,
-    /// The largest claim above its ceiling, with that ceiling (gam#2748).
-    refused: Option<(f64, f64)>,
-}
-
-/// The decades of step norm a ladder must span before its discrepancy says anything,
-/// and the rate the model's error falls at.
-const OBJECTIVE_RESOLUTION_LADDER_DECADES: f64 = 2.0;
-const OBJECTIVE_RESOLUTION_REMAINDER_EXPONENT: i32 = 2;
-
-impl ObjectiveResolutionWitness {
-    /// Record one trust-region attempt over a step of metric norm `step_norm`.
-    /// `accumulation` bounds the rounding it can carry.
-    pub(crate) fn observe(
-        &mut self,
-        step_norm: f64,
-        actual: f64,
-        predicted: f64,
-        accumulation: ObjectiveAccumulation,
-    ) {
-        if !(step_norm.is_finite() && step_norm > 0.0)
-            || !actual.is_finite()
-            || !predicted.is_finite()
-        {
-            return;
-        }
-        let discrepancy = (actual - predicted).abs();
-        if self.coarsest_step_norm == 0.0 || step_norm > self.coarsest_step_norm {
-            self.coarsest_step_norm = step_norm;
-            self.coarsest_discrepancy = discrepancy;
-        }
-        if self.finest_step_norm == 0.0 || step_norm < self.finest_step_norm {
-            self.finest_step_norm = step_norm;
-            self.finest_discrepancy = discrepancy;
-        }
-        if let Some(resolution) = self.ladder_verdict() {
-            let ceiling = accumulation.roundoff_ceiling();
-            if resolution <= ceiling {
-                self.measured = self.measured.max(resolution);
-            } else {
-                let worst = self.refused.map_or(0.0, |(claim, _)| claim);
-                if resolution > worst {
-                    self.refused = Some((resolution, ceiling));
-                }
-            }
-        }
-    }
-
-    /// Start a new ladder. Discrepancies at different `β` are not comparable; what the
-    /// solve has measured stays.
-    pub(crate) fn start_ladder(&mut self) {
-        self.coarsest_step_norm = 0.0;
-        self.coarsest_discrepancy = 0.0;
-        self.finest_step_norm = 0.0;
-        self.finest_discrepancy = 0.0;
-    }
-
-    /// The resolution this solve has measured, `0.0` before any ladder spanned enough.
-    pub(crate) fn measured(&self) -> f64 {
-        self.measured
-    }
-
-    /// The largest `(claim, ceiling)` the arithmetic cannot have produced.
-    pub(crate) fn refused(&self) -> Option<(f64, f64)> {
-        self.refused
-    }
-
-    /// The discrepancy at the finest step where it fell more slowly than the model's error.
-    fn ladder_verdict(&self) -> Option<f64> {
-        if !(self.coarsest_step_norm > 0.0 && self.finest_step_norm > 0.0) {
-            return None;
-        }
-        let ratio = self.finest_step_norm / self.coarsest_step_norm;
-        if !(ratio > 0.0 && ratio < 1.0) {
-            return None;
-        }
-        if -ratio.log10() < OBJECTIVE_RESOLUTION_LADDER_DECADES {
-            return None;
-        }
-        let remainder_bound =
-            self.coarsest_discrepancy * ratio.powi(OBJECTIVE_RESOLUTION_REMAINDER_EXPONENT);
-        (self.finest_discrepancy > remainder_bound).then_some(self.finest_discrepancy)
-    }
-}
-
-pub(crate) fn joint_trust_region_metric_step_norm(
-    delta: &Array1<f64>,
-    metric_diag: &Array1<f64>,
-) -> f64 {
-    assert_eq!(delta.len(), metric_diag.len());
-    delta.iter().zip(metric_diag).map(|(step, weight)| step * step * weight).sum::<f64>().sqrt()
 }
 
 /// The floor and ceiling of every joint trust radius. The ceiling only keeps the square of the
@@ -834,9 +646,8 @@ mod penalized_hessian_rank_tests {
 
         let mut rhs = Array1::<f64>::zeros(P);
         rhs[WEAK_INDEX] = 0.25;
-        let metric = Array1::<f64>::ones(P);
         let exact = Array1::zeros(P);
-        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &exact, &metric)
+        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &exact)
             .expect("diagonal penalized Hessian must decompose");
         assert!(
             WEAK_CURVATURE > spectrum.numerical_floor,

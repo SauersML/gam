@@ -106,6 +106,7 @@ pub fn load_datasetwith_schema_projected(
             load_parquet_with_schema(path, schema, &unseen_policy, requested_columns)
         }
     })
+    .map_err(|error| error.for_fitted(schema))
 }
 
 /// Read one column as text, one string per data row, with no kind inference.

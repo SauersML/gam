@@ -47,8 +47,8 @@
 //! [`joint_anchor_into`] differentiates `G(α, q, r) = Σ_m w_m F(α + rᵀu_m) − F(q)`,
 //! `F(x) = Φ(−x)`, implicitly through every order the anchored order-two row
 //! reads: `α_q, α_r` through `α_qqq, α_qqr, α_qrr`. Every partial of `G` in `(α, r)`
-//! is a moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are the scalar
-//! anchor's (`AnchorDerivatives::at`) with the slope index promoted to a vector.
+//! is a moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are those of
+//! the scalar anchor with the slope index promoted to a vector.
 
 use super::*;
 
@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 /// radius, so it carries about twice that.
 pub(crate) const DEFAULT_JOINT_LATENT_NODES: usize = 128;
 
-/// The persisted joint law of a `K ≥ 2` score vector (gam#2929): the pooled
+/// The persisted joint law of a `K ≥ 2` score vector (gam#2929): normal, or the pooled
 /// whitened residual law and the affine map that transports it to a context.
 ///
 /// This is fit state prediction must replay. The coefficients of a fit on it are
@@ -71,15 +71,10 @@ pub(crate) const DEFAULT_JOINT_LATENT_NODES: usize = 128;
 pub struct SurvivalJointLatentLaw {
     /// Number of latent-score coordinates `K`. Always `≥ 2`.
     pub score_dim: usize,
-    /// The whitened residual nodes `ε_m`, `M × K`.
-    pub residual_nodes: Vec<Vec<f64>>,
-    /// Their weights, positive and summing to one.
-    pub weights: Vec<f64>,
-    /// The weighted score mean `μ`.
-    pub score_mean: Vec<f64>,
-    /// The lower Cholesky factor `L̄` of the pooled score covariance, `K × K`.
-    pub pooled_factor: Vec<Vec<f64>>,
-    /// The conditional covariance `Σ(a)` the transport reads in place of `L̄`,
+    /// The finite law the index is anchored on. `None` where every score counts as normal: they
+    /// follow `N(0, Σ(a))`, and the anchor is `q·√(1 + rᵀΣ(a)r)`.
+    pub finite: Option<FiniteJointLaw>,
+    /// The conditional covariance `Σ(a)` in place of the pooled one,
     /// when the gam#2766 pair gate escalated to one. Its factor is evaluated on
     /// the marginal-index span, so prediction must rebuild that span.
     pub conditional: Option<ConditionalScoreCovariance>,
@@ -102,14 +97,22 @@ pub struct SurvivalJointLatentLaw {
     pub score_calibrations: Vec<Option<crate::bms::LatentZConditionalCalibration>>,
 }
 
-impl SurvivalJointLatentLaw {
-    pub fn validate(&self, context: &str) -> Result<(), String> {
-        let k = self.score_dim;
-        if k < 2 {
-            return Err(format!(
-                "{context}: a joint latent law needs at least two score coordinates, got {k}"
-            ));
-        }
+/// A finite law of the whitened residuals of `K` scores, and what takes it to the scores where their
+/// covariance is the same for every row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FiniteJointLaw {
+    /// The whitened residual nodes `ε_m`, `M × K`.
+    pub residual_nodes: Vec<Vec<f64>>,
+    /// Their weights, positive and summing to one.
+    pub weights: Vec<f64>,
+    /// The weighted score mean `μ`.
+    pub score_mean: Vec<f64>,
+    /// The lower Cholesky factor `L̄` of the pooled score covariance, `K × K`.
+    pub pooled_factor: Vec<Vec<f64>>,
+}
+
+impl FiniteJointLaw {
+    fn validate(&self, k: usize, context: &str) -> Result<(), String> {
         let m = self.residual_nodes.len();
         if m <= k || self.weights.len() != m {
             return Err(format!(
@@ -171,6 +174,119 @@ impl SurvivalJointLatentLaw {
                     "{context}: joint latent pooled factor must be lower triangular (row {row})"
                 ));
             }
+        }
+        Ok(())
+    }
+}
+
+/// The maps of the scores a fit calibrated before it read them; empty if it calibrated none.
+fn saved_calibrations(
+    calibrations: &[crate::bms::LatentMeasureCalibration],
+) -> Vec<Option<crate::bms::LatentZConditionalCalibration>> {
+    use crate::bms::LatentMeasureCalibration;
+    let maps: Vec<_> = calibrations
+        .iter()
+        .map(|calibration| match calibration {
+            LatentMeasureCalibration::None => None,
+            LatentMeasureCalibration::ConditionalLocationScale(map) => Some(map.clone()),
+        })
+        .collect();
+    if maps.iter().all(Option::is_none) { Vec::new() } else { maps }
+}
+
+/// The law of several scores at the rows of a table.
+#[derive(Clone)]
+pub(crate) enum JointLawAtRows {
+    /// `N(0, Σ(a))`.
+    Normal(ScoreCovarianceField),
+    Finite(Box<JointLatentLawRuntime>),
+}
+
+impl JointLawAtRows {
+    /// The index and its time rate at `[q, q']` for the scores `z` of `row`. `workspace` is made on
+    /// the first call and can serve every later one on the same law.
+    pub(crate) fn index_and_rate(
+        &self,
+        row: usize,
+        [q, q_rate]: [f64; 2],
+        slopes: &[f64],
+        z: &[f64],
+        probit_scale: f64,
+        workspace: &mut Option<JointAnchorRowWorkspace>,
+    ) -> Result<(f64, f64), String> {
+        match self {
+            Self::Normal(covariance) => {
+                let variance = covariance.at_row(row).quadratic_form(slopes)?;
+                let scale = (1.0 + probit_scale * probit_scale * variance).sqrt();
+                let drive: f64 = slopes.iter().zip(z).map(|(slope, score)| slope * score).sum();
+                Ok((q * scale + probit_scale * drive, q_rate * scale))
+            }
+            Self::Finite(law) => joint_anchored_index_and_rate(
+                row,
+                q,
+                q_rate,
+                slopes,
+                z,
+                probit_scale,
+                law,
+                workspace.get_or_insert_with(|| JointAnchorRowWorkspace::new(law)),
+            ),
+        }
+    }
+}
+
+impl SurvivalJointLatentLaw {
+    /// The law of scores that all count as normal, with the calibrations the fit applied to them and
+    /// the covariance `model` where it moves with the row.
+    pub(crate) fn normal(
+        model: Option<&ConditionalScoreCovariance>,
+        score_calibrations: &[crate::bms::LatentMeasureCalibration],
+    ) -> Self {
+        let k = score_calibrations.len();
+        Self {
+            score_dim: k,
+            finite: None,
+            conditional: model.cloned(),
+            score_location: vec![0.0; k],
+            score_scale: vec![1.0; k],
+            score_calibrations: saved_calibrations(score_calibrations),
+        }
+    }
+
+    /// The law at `n_rows` rows whose marginal-index span is `conditioning`. `pooled` is the
+    /// covariance of the scores over all rows of the fit.
+    pub(crate) fn at_rows(
+        &self,
+        pooled: MarginalSlopeCovariance,
+        conditioning: Option<ArrayView2<'_, f64>>,
+        n_rows: usize,
+    ) -> Result<JointLawAtRows, String> {
+        if self.finite.is_some() {
+            let law = self.runtime(conditioning, n_rows)?;
+            return Ok(JointLawAtRows::Finite(Box::new(law)));
+        }
+        let covariance = match &self.conditional {
+            None => ScoreCovarianceField::pooled(pooled),
+            Some(model) => {
+                let span = conditioning.ok_or(
+                    "the covariance of several survival scores moves with the marginal index, and \
+                     its span is missing",
+                )?;
+                ScoreCovarianceField::conditional(pooled, model.clone(), span)?
+            }
+        };
+        Ok(JointLawAtRows::Normal(covariance))
+    }
+
+    pub fn validate(&self, context: &str) -> Result<(), String> {
+        let k = self.score_dim;
+        if k < 2 {
+            return Err(format!(
+                "{context}: a joint latent law needs at least two score coordinates, got {k}"
+            ));
+        }
+        if let Some(finite) = &self.finite {
+            finite.validate(k, context)?;
         }
         if let Some(model) = self.conditional.as_ref()
             && model.score_dim != k
@@ -242,8 +358,12 @@ impl SurvivalJointLatentLaw {
         n_rows: usize,
     ) -> Result<JointLatentLawRuntime, String> {
         self.validate("survival marginal-slope joint latent law")?;
+        let finite = self
+            .finite
+            .as_ref()
+            .ok_or("several survival scores that count as normal have no finite joint law")?;
         let k = self.score_dim;
-        let pooled: Vec<f64> = self
+        let pooled: Vec<f64> = finite
             .pooled_factor
             .iter()
             .flat_map(|row| row.iter().copied())
@@ -259,19 +379,19 @@ impl SurvivalJointLatentLaw {
                 JointFactors::PerRow(Arc::new(stack))
             }
         };
-        let weights = self.weights.clone();
+        let weights = finite.weights.clone();
         let log_weights = weights.iter().map(|weight| weight.ln()).collect();
         Ok(JointLatentLawRuntime {
             score_dim: k,
-            node_count: self.residual_nodes.len(),
-            residual_nodes: self
+            node_count: finite.residual_nodes.len(),
+            residual_nodes: finite
                 .residual_nodes
                 .iter()
                 .flat_map(|node| node.iter().copied())
                 .collect(),
             weights,
             log_weights,
-            score_mean: self.score_mean.clone(),
+            score_mean: finite.score_mean.clone(),
             factors,
         })
     }
@@ -772,7 +892,7 @@ pub(crate) fn build_joint_latent_law(
     covariance: &MarginalSlopeCovariance,
     model: Option<&ConditionalScoreCovariance>,
     conditioning: Option<ArrayView2<'_, f64>>,
-    score_units: &[LatentZNormalization],
+    score_units: &[SavedLatentZNormalization],
     score_calibrations: &[crate::bms::LatentMeasureCalibration],
     node_count: usize,
 ) -> Result<SurvivalJointLatentLaw, String> {
@@ -834,40 +954,25 @@ pub(crate) fn build_joint_latent_law(
     let (nodes, node_weights) = compress_joint_sample(&residuals, &positive_weights, k, node_count)?;
     let persisted = SurvivalJointLatentLaw {
         score_dim: k,
-        residual_nodes: nodes.chunks(k).map(<[f64]>::to_vec).collect(),
-        weights: node_weights,
-        score_mean,
-        pooled_factor: pooled.chunks(k).map(<[f64]>::to_vec).collect(),
+        finite: Some(FiniteJointLaw {
+            residual_nodes: nodes.chunks(k).map(<[f64]>::to_vec).collect(),
+            weights: node_weights,
+            score_mean,
+            pooled_factor: pooled.chunks(k).map(<[f64]>::to_vec).collect(),
+        }),
         conditional: model.cloned(),
         score_location: score_units.iter().map(|units| units.mean).collect(),
         score_scale: score_units.iter().map(|units| units.sd).collect(),
         // gam#2949: `scores` are what the row program reads, so a coordinate the
         // gate calibrated reached this builder as `ζ` and the law below is the
         // law of `ζ`. The map travels with the law so prediction reads a new
-        // score on the same axis. An all-`None` list is stored as the empty
-        // list, which is what a law over uncalibrated scores has always been.
-        score_calibrations: {
-            let maps: Vec<Option<crate::bms::LatentZConditionalCalibration>> = score_calibrations
-                .iter()
-                .map(|calibration| match calibration {
-                    crate::bms::LatentMeasureCalibration::None => None,
-                    crate::bms::LatentMeasureCalibration::ConditionalLocationScale(cal) => {
-                        Some(cal.clone())
-                    }
-                })
-                .collect();
-            if maps.iter().all(Option::is_none) {
-                Vec::new()
-            } else {
-                maps
-            }
-        },
+        // score on the same axis.
+        score_calibrations: saved_calibrations(score_calibrations),
     };
     persisted.validate("survival marginal-slope joint latent law")?;
     log::debug!(
         "[survival-marginal-slope latent-z] the row index is anchored on the joint law of K={k} \
-         scores: {} nodes, {} transport (gam#2929)",
-        persisted.weights.len(),
+         scores: at most {node_count} nodes, {} transport (gam#2929)",
         if model.is_some() {
             "conditional Σ(a)"
         } else {
@@ -1253,8 +1358,8 @@ pub(crate) fn joint_anchor_into(
 
 /// The implicit derivatives of the joint anchor at an already solved root:
 /// every partial of `G(α, q, r) = Σ_m w_m F(α + rᵀu_m) − F(q)` in `(α, r)` is a
-/// moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are the scalar
-/// anchor's (`AnchorDerivatives::at`) with the slope index promoted to a vector.
+/// moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are those of the
+/// scalar anchor with the slope index promoted to a vector.
 ///
 /// In `f64` this is the order-two lowering's anchor. In [`Rate`], with `alpha`,
 /// `q` and the drive carrying their derivatives along one direction, every
@@ -2559,9 +2664,9 @@ mod joint_latent_law_tests {
         let grid = skewed_grid();
         for &q in &[-1.7, -0.3, 0.4, 2.1] {
             for &b in &[-0.9, 0.2, 1.3] {
-                let alpha = solve_anchor(q, b, grid.view()).expect("scalar anchor root");
-                let scalar =
-                    AnchorDerivatives::at(alpha, q, b, grid.view()).expect("scalar anchor");
+                let scalar = AnchorTaylor::solve(q, b, grid.view())
+                    .expect("scalar anchor")
+                    .derivatives();
                 let joint = solve_joint(q, &[b], &grid.nodes, &grid.weights);
                 let close = |left: f64, right: f64, tol: f64, name: &str| {
                     assert!(
@@ -2649,10 +2754,12 @@ mod joint_latent_law_tests {
         let l11 = (covariance[1][1] - l10 * l10).sqrt();
         SurvivalJointLatentLaw {
             score_dim: 2,
-            residual_nodes: nodes.chunks(2).map(<[f64]>::to_vec).collect(),
-            weights: weights.to_vec(),
-            score_mean: mean.to_vec(),
-            pooled_factor: vec![vec![l00, 0.0], vec![l10, l11]],
+            finite: Some(FiniteJointLaw {
+                residual_nodes: nodes.chunks(2).map(<[f64]>::to_vec).collect(),
+                weights: weights.to_vec(),
+                score_mean: mean.to_vec(),
+                pooled_factor: vec![vec![l00, 0.0], vec![l10, l11]],
+            }),
             conditional: None,
             score_location: vec![0.0; 2],
             score_scale: vec![1.0; 2],
@@ -2842,26 +2949,27 @@ mod joint_latent_law_tests {
             &pooled,
             Some(&model),
             Some(design.view()),
-            &[LatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
+            &[SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; 2],
             &vec![crate::bms::LatentMeasureCalibration::None; 2],
             DEFAULT_JOINT_LATENT_NODES,
         )
         .expect("joint law");
         let runtime = persisted.runtime(Some(design.view()), n).expect("runtime");
+        let finite = persisted.finite.as_ref().expect("a finite law");
         assert_eq!(runtime.node_count(), DEFAULT_JOINT_LATENT_NODES);
 
         // Exact residual moments.
         let mut residuals = vec![0.0; 2 * n];
         for row in 0..n {
             for j in 0..2 {
-                residuals[2 * row + j] = scores[[row, j]] - persisted.score_mean[j];
+                residuals[2 * row + j] = scores[[row, j]] - finite.score_mean[j];
             }
             forward_substitute(runtime.factor(row).expect("factor"), 2, &mut residuals[2 * row..2 * row + 2]);
         }
         let (sample_mean, sample_covariance) =
             weighted_moments(&residuals, &vec![1.0; n], 2);
-        let flat: Vec<f64> = persisted.residual_nodes.iter().flatten().copied().collect();
-        let (node_mean, node_covariance) = weighted_moments(&flat, &persisted.weights, 2);
+        let flat: Vec<f64> = finite.residual_nodes.iter().flatten().copied().collect();
+        let (node_mean, node_covariance) = weighted_moments(&flat, &finite.weights, 2);
         for j in 0..2 {
             assert!((sample_mean[j] - node_mean[j]).abs() < 1e-10, "mean {j}");
         }
@@ -2897,7 +3005,7 @@ mod joint_latent_law_tests {
                 .expect("rows");
             let mut buffer = vec![0.0; 2 * runtime.node_count()];
             runtime.row_nodes_into(row, &mut buffer).expect("nodes");
-            let (_, covariance) = weighted_moments(&buffer, &persisted.weights, 2);
+            let (_, covariance) = weighted_moments(&buffer, &finite.weights, 2);
             covariance[2] / (covariance[0] * covariance[3]).sqrt()
         };
         let low = correlation_at(-0.9);
@@ -2952,7 +3060,7 @@ mod joint_latent_law_tests {
         let pooled =
             marginal_slope_covariance_from_scores(z.view(), &weights).expect("pooled covariance");
         let latent_law = anchored.then(|| {
-            let identity = vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; k];
+            let identity = vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; k];
             let runtime = build_joint_latent_law(
                 z.view(),
                 weights.view(),
@@ -3036,16 +3144,15 @@ mod joint_latent_law_tests {
 
     #[test]
     fn a_per_score_family_declares_its_outer_hessian() {
-        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_derivatives};
+        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_hessian_absence};
         let (mut family, ..) = per_score_family(2, 40, false);
-        let specs = [gam_problem::test_support::spec_from_dense("rows", Array2::ones((40, 1)))];
-        let declared = |family: &SurvivalMarginalSlopeFamily| {
-            custom_family_outer_derivatives(family, &specs, &BlockwiseFitOptions::default()).1
+        let absence = |family: &SurvivalMarginalSlopeFamily| {
+            custom_family_outer_hessian_absence(family, &BlockwiseFitOptions::default())
         };
-        assert_eq!(declared(&family), gam_problem::Derivative::Analytic);
+        assert_eq!(absence(&family), None);
         // The Jeffreys term needs one derivative more, which a slope per score doesn't have.
         family.jeffreys_armed = true;
-        assert_eq!(declared(&family), gam_problem::Derivative::Unavailable);
+        assert!(absence(&family).is_some());
     }
 
     /// gam#2938: a per-score likelihood reads a Gaussian-shift frailty only through the

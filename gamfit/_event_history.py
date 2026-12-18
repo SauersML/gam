@@ -11,12 +11,13 @@ chronological integral of a killed process. See ``docs/event-history.md``.
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 import numpy as np
 
 from ._binding import rust_module
 from .errors import DataError, FormulaError
+from ._tables import _column_payload, _reject_unsupported_dtype, _table_column_views
 from ._warnings import emit_inference_warnings
 
 if TYPE_CHECKING:
@@ -31,24 +32,37 @@ def _positional_index(value: Any, name: str) -> int:
     return int(value)
 
 
-def _column(frame: Any, name: str) -> np.ndarray:
-    if isinstance(frame, dict):
-        if name not in frame:
-            raise KeyError(f"missing column {name!r}")
-        return np.asarray(frame[name])
-    if hasattr(frame, "columns") and name not in list(frame.columns):
-        raise KeyError(f"missing column {name!r}")
-    column = frame[name]
-    if hasattr(column, "to_numpy"):
-        values: np.ndarray = column.to_numpy()
-        return values
-    return np.asarray(column)
+def _columns(table: Any) -> dict[str, np.ndarray]:
+    """The columns of a table of any kind that :func:`gamfit.fit` takes."""
+    return {name: np.asarray(view) for name, view in _table_column_views(table)[0].items()}
 
 
-def _column_names(frame: Any) -> list[str]:
-    if isinstance(frame, dict):
-        return list(frame.keys())
-    return [str(c) for c in frame.columns]
+def _column(table: Mapping[str, np.ndarray], name: str, which: str) -> np.ndarray:
+    """A column of the table that a message calls ``which``."""
+    if name not in table:
+        raise DataError(f"the {which} table has no column {name!r}; it has {list(table)}")
+    return table[name]
+
+
+def _numbers(
+    table: Mapping[str, np.ndarray],
+    name: str,
+    which: str,
+    read: Callable[[Any], float | None] = float,
+) -> list[Any]:
+    """The cells of a column, each through ``read``."""
+    values = _column(table, name, which)
+    _reject_unsupported_dtype(name, values.dtype)
+    numbers = []
+    for row, cell in enumerate(values, start=1):
+        try:
+            numbers.append(read(cell))
+        except (TypeError, ValueError):
+            raise DataError(
+                f"the {which} table has {str(cell)!r} in row {row} of the column {name!r}, "
+                "which is not a number"
+            ) from None
+    return numbers
 
 
 def _labels(values: np.ndarray, what: str) -> list[str]:
@@ -80,11 +94,11 @@ def _reading(value: Any) -> float | None:
     return float(value) if value is not None and _same_value(value, value) else None
 
 
-def _is_categorical(values: np.ndarray) -> bool:
-    """A covariate column is categorical when it is not numeric: strings,
-    booleans, pandas categoricals. Numeric codes stay continuous; declare
-    such a column categorical by giving it string labels."""
-    return values.dtype.kind in ("O", "U", "S", "b")
+def _covariate(name: str, view: Any) -> Any:
+    """A covariate column as every table hands it to the engine, but truth values as the labels
+    ``"False"`` and ``"True"``: they are levels here."""
+    values = np.asarray(view)
+    return [str(v) for v in values] if values.dtype.kind == "b" else _column_payload(name, view)
 
 
 class EventHistoryPredictor:
@@ -498,12 +512,14 @@ def fit_event_history(
 ) -> EventHistoryModel:
     """Fit an event-history model.
 
+    Each table may be of any kind that :func:`gamfit.fit` takes, with times as numbers.
     ``subjects`` has columns ``id, entry, exit``; ``events`` has ``id, time,
     mark``, and ``value`` when a mark is measured; ``covariates`` has ``id, start``
     and the covariate columns, one row per covariate segment (a subject's
     covariates are constant from ``start`` until its next segment), or is absent
     for a model of time alone. String, boolean or categorical covariate columns
-    are categorical covariates; numeric columns are continuous. ``formula``
+    are categorical covariates; numeric columns are continuous. A missing cell in
+    one is refused. ``events`` may be ``[]`` when ``marks`` is given. ``formula``
     is the right-hand side of a gam formula over the covariate columns and
     ``time``, e.g. ``"x + s(time)"``, or ``"1"`` for an intercept alone.
 
@@ -540,14 +556,17 @@ def fit_event_history(
     same model at rank zero, where there are no loadings to centre.
     """
     rust = rust_module()
-    subject_values = _column(subjects, id_column)
+    if isinstance(events, (list, tuple)) and not events:  # Records name the columns, and there are none.
+        events = dict.fromkeys((id_column, "time", "mark"), ())
+    subject_table, event_table = _columns(subjects), _columns(events)
+    subject_values = _column(subject_table, id_column, "subjects")
     subject_ids = _labels(subject_values, "subject identifiers")
     if len(set(subject_ids)) != len(subject_ids):
         raise DataError("subject identifiers must be distinct")
     index = {sid: i for i, sid in enumerate(subject_ids)}
-    entry = _column(subjects, "entry").astype(float).tolist()
-    exit_ = _column(subjects, "exit").astype(float).tolist()
-    mark_values = _labels(_column(events, "mark"), "mark names")
+    entry = _numbers(subject_table, "entry", "subjects")
+    exit_ = _numbers(subject_table, "exit", "subjects")
+    mark_values = _labels(_column(event_table, "mark", "events"), "mark names")
     # The native cohort resolver owns the default vocabulary (the observed marks,
     # all recurrent) and refuses events whose mark is outside the vocabulary.
     if marks is None:
@@ -561,35 +580,32 @@ def fit_event_history(
     else:
         declared_marks = [(str(m), "recurrent") for m in marks]
     event_subject = []
-    for v in _column(events, id_column):
+    for v in _column(event_table, id_column, "events"):
         label = str(v)
         if label not in index:
             raise DataError(f"event subject {label!r} is not in the subjects table")
         event_subject.append(index[label])
-    event_time = _column(events, "time").astype(float).tolist()
-    if covariates is None:
-        covariates = {id_column: subject_values, "start": _column(subjects, "entry")}
+    event_time = _numbers(event_table, "time", "events")
     event_values = (
-        [_reading(value) for value in _column(events, "value")]
-        if "value" in _column_names(events) else [None] * len(event_time)
+        _numbers(event_table, "value", "events", _reading)
+        if "value" in event_table else [None] * len(event_time)
     )
-    covariate_names = [
-        c for c in _column_names(covariates) if c not in (id_column, "start")
+    covariate_views = (
+        {id_column: subject_values, "start": subject_table["entry"]}
+        if covariates is None else _table_column_views(covariates)[0]
+    )
+    columns = [
+        (name, _covariate(name, view))
+        for name, view in covariate_views.items() if name not in (id_column, "start")
     ]
-    # A string, boolean or categorical column crosses as its labels and any
-    # other column as numbers; the native cohort encoder codes both, as the CLI's does.
-    columns: list[list[Any]] = []
-    for name in covariate_names:
-        values = _column(covariates, name)
-        columns.append([str(v) for v in values] if _is_categorical(values) else values.astype(float).tolist())
-    n_segments = len(_column(covariates, "start"))
+    covariate_table = {name: np.asarray(view) for name, view in covariate_views.items()}
+    segment_start = _numbers(covariate_table, "start", "covariates")
     segment_subject = []
-    for v in _column(covariates, id_column):
+    for v in _column(covariate_table, id_column, "covariates"):
         label = str(v)
         if label not in index:
             raise DataError(f"covariate subject {label!r} is not in the subjects table")
         segment_subject.append(index[label])
-    segment_start = _column(covariates, "start").astype(float).tolist()
     segment_row = list(range(len(segment_subject)))
     # The reference population: one covariate row per stratum, and each
     # subject's stratum. Without profiles the baselines keep the stationary
@@ -621,14 +637,13 @@ def fit_event_history(
                 f"reference_stratum indices must be in 0..{len(reference_rows) - 1}"
             )
     for row in reference_rows:
-        if not 0 <= row < n_segments:
+        if not 0 <= row < len(segment_start):
             raise FormulaError(
-                f"reference profile row {row} is outside the {n_segments} covariate rows"
+                f"reference profile row {row} is outside the {len(segment_start)} covariate rows"
             )
     native = rust.fit_event_history(
         declared_marks,
-        covariate_names,
-        columns,
+        rust.encoded_table_from_columns(columns, []) if columns else None,
         subject_ids,
         entry,
         exit_,

@@ -1,299 +1,42 @@
-// Behavior tests for the gamlss family stack (real `#[cfg(test)] mod tests`).
-// `super::*` resolves to the parent `gamlss` module, whose flat re-exports
-// surface every concern-submodule item these tests exercise.
-//
-// The scope claim above is made to the compiler, not just to the filename: the
-// sole declaration of this module (`crates/gam-models/src/gamlss.rs`) is
-// `#[cfg(test)] mod tests;`, so the inner attribute below is a no-op that makes
-// the test-only scope checkable in this file.
 #![cfg(test)]
+//! Location-scale fits from end to end, what they refuse, and their rows at the
+//! ends of the number line. The derivatives are in `derivative_tests.rs`.
 
+use super::derivative_tests::{block, dense};
+use super::dispersion_family::{DispersionGlmLocationScaleFamily, dispersion_row_kernel};
 use super::*;
-// Helpers exercised only by these tests; imported here (not at module scope)
-// so they are not flagged unused in a non-test `--lib` build.
-use super::dispersion_family::dispersion_row_kernel;
-
-use super::test_support::dispersion_tweedie_nll_generic;
-use crate::custom_family::CustomFamilyHyperLayout;
+use crate::custom_family::{PenaltyMatrix, fit_custom_family_fixed_log_lambdas};
 use crate::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
-
-/// Dense `Tower4<2>` Tweedie row NLL oracle: the #932 all-channels instantiation
-/// of the single-source [`dispersion_tweedie_nll_generic`] that production runs
-/// as `Order2<2>` (via `dispersion_tweedie_nll_order2`). Test-only — it lives
-/// here in the gamlss test module (its sole consumer) rather than as a
-/// production `src/` item with no production caller.
-#[inline]
-fn dispersion_tweedie_nll_tower(
-    yi: f64,
-    eta_mu: f64,
-    eta_d: f64,
-    p: f64,
-    wi: f64,
-) -> gam_math::jet_tower::Tower4<2> {
-    dispersion_tweedie_nll_generic::<gam_math::jet_tower::Tower4<2>>(yi, eta_mu, eta_d, p, wi)
-}
-use gam_data::encode_recordswith_inferred_schema;
-use gam_terms::basis::{CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternNu};
+use faer::Side;
+use gam_data::EncodedDataset;
+use gam_linalg::faer_ndarray::FaerEigh;
+use gam_problem::test_support::spec_from_dense;
+use gam_terms::basis::{
+    CenterStrategy, MaternBasisSpec, MaternIdentifiability, MaternNu,
+    initializewiggle_knots_from_seed,
+};
 use gam_terms::smooth::{ShapeConstraint, SmoothBasisSpec, SmoothTermSpec};
-use gam_test_support::binomial_location_scale_base_fixture;
-use ndarray::{Array2, Axis, array};
-use num_dual::{DualNum, second_derivative, third_partial_derivative_vec};
+use gam_test_support::reference::rmse;
+use gam_test_support::rng::TestRng;
+use ndarray::array;
+use std::f64::consts::PI;
 
-/// σ floor for fixtures that build a Gaussian location-scale family or its row
-/// kernels directly. Production fits derive the floor from the response's
-/// recording grid (`gaussian_resolution_sigma_floor`); the kernels are exact
-/// for any positive floor, so these fixtures pin one representative value.
+/// The floor of σ. A fit takes it from the grid its response was recorded on
+/// (`gaussian_resolution_sigma_floor`); the rows are exact for any.
 const TEST_SIGMA_FLOOR: f64 = 0.01;
+const PROBIT: InverseLink = InverseLink::Standard(StandardLink::Probit);
 
-fn test_design_hyper_layout(
-    derivative_blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-) -> CustomFamilyHyperLayout {
-    let axis_count = derivative_blocks.iter().map(Vec::len).sum::<usize>();
-    CustomFamilyHyperLayout::new(
-        derivative_blocks.to_vec(),
-        Vec::new(),
-        Array1::zeros(axis_count),
-    )
-    .expect("test design hyper layout")
-}
-
-pub(crate) fn compose_theta_from_hints_test(
-    mean_penalty_count: usize,
-    noise_penalty_count: usize,
-    mean_log_lambda_hint: &Option<Array1<f64>>,
-    noise_log_lambda_hint: &Option<Array1<f64>>,
-    extra_rho0: &Array1<f64>,
-) -> Array1<f64> {
-    let layout =
-        GamlssLambdaLayout::withwiggle(mean_penalty_count, noise_penalty_count, extra_rho0.len());
-    let mut theta = Array1::<f64>::zeros(layout.total());
-    if let Some(v) = mean_log_lambda_hint
-        && v.len() == layout.k_mean
-    {
-        theta.slice_mut(s![0..layout.noise_start()]).assign(v);
-    }
-    if let Some(v) = noise_log_lambda_hint
-        && v.len() == layout.k_noise
-    {
-        theta
-            .slice_mut(s![layout.noise_start()..layout.noise_end()])
-            .assign(v);
-    }
-    if layout.kwiggle > 0 {
-        theta
-            .slice_mut(s![layout.wiggle_start()..layout.wiggle_end()])
-            .assign(extra_rho0);
-    }
-    theta
-}
-
-pub(crate) fn assert_rel_close(label: &str, actual: f64, expected: f64, tol: f64) {
-    let scale = expected.abs().max(1.0);
-    assert!(
-        (actual - expected).abs() <= tol * scale,
-        "{label}: actual={actual:+.16e}, expected={expected:+.16e}, diff={:+.3e}, scale={scale:.3e}",
-        actual - expected
-    );
-}
-
+/// The curvature of a zero of the Tweedie family in `η_d = −log φ` is the observed `c/φ` with
+/// `c = μ^{2−p}/(2−p)`. The expected one of the whole density is `2c/φ` (#1107).
 #[test]
-// Regression for #1107: the Tweedie y=0 dispersion-channel curvature in the
-// η_d = −log φ link must equal the observed-information second derivative
-// ∂²(−ℓ)/∂η_d² = c/φ, NOT the Fisher-information shortcut 2c/φ. The shortcut
-// drops the first-order score term (valid only when E[score]=0, which holds
-// for the full density but not for the deterministic zero-mass branch alone)
-// and was 2× too large there. This asserts the kernel's reported per-row curvature (`disp_weight`
-// at unit prior weight) matches a centered finite-difference of the NLL.
-pub(crate) fn tweedie_zero_mass_dispersion_curvature_matches_finite_difference() {
-    // (p in (1,2), eta_mu, eta_d) cases spanning small/large μ and φ.
-    let cases = [
-        (1.3_f64, -2.0_f64, -1.0_f64),
-        (1.5, -0.5, 0.5),
-        (1.5, 1.0, -1.5),
-        (1.7, 2.0, 2.0),
-        (1.1, -3.0, 0.0),
-    ];
-    for (p, eta_mu, eta_d) in cases {
+fn a_tweedie_zero_has_its_observed_curvature_1107() {
+    for (p, eta_mu, eta_d) in
+        [(1.3, -2.0, -1.0), (1.5, -0.5, 0.5), (1.5, 1.0, -1.5), (1.7, 2.0, 2.0), (1.1, -3.0, 0.0)]
+    {
         let kind = DispersionFamilyKind::Tweedie { p };
-        // NLL(η_d) = −loglik(η_d) at unit prior weight; loglik is the kernel's
-        // reported log-likelihood contribution for this row.
-        let nll = |ed: f64| -dispersion_row_kernel(kind, 0.0, eta_mu, ed, 1.0).loglik;
-        let h = 1e-4;
-        let fd_curv = (nll(eta_d + h) - 2.0 * nll(eta_d) + nll(eta_d - h)) / (h * h);
-
-        let kernel = dispersion_row_kernel(kind, 0.0, eta_mu, eta_d, 1.0);
-        // disp_weight at unit prior weight is exactly the per-row curvature.
-        assert_rel_close(
-            "tweedie y=0 dispersion curvature vs finite difference",
-            kernel.disp_weight,
-            fd_curv,
-            1e-5,
-        );
-
-        // Closed-form guard: curvature must be c/φ, and a 2× error (the old
-        // 2c/φ) would be caught by the FD check above but we pin it explicitly.
-        let mu = (eta_mu as f64).exp();
-        let phi = (-eta_d).exp();
-        let c = mu.powf(2.0 - p) / (2.0 - p);
-        assert_rel_close(
-            "tweedie y=0 dispersion curvature equals c/phi (not 2c/phi)",
-            kernel.disp_weight,
-            c / phi,
-            1e-10,
-        );
-    }
-}
-
-#[test]
-// #932: the single-expression `dispersion_tweedie_nll_tower` IS the production
-// Tweedie row NLL; its mechanically-derived gradient and Hessian channels must
-// be the exact derivatives of its own value channel. Anchor every channel of
-// the tower against centered finite differences of the value, in BOTH predictor
-// directions (η_μ, η_d) and BOTH density branches (y > 0 exact series
-// density, y = 0 point mass), so a dropped chain term or a sign flip in the Faà-di-Bruno
-// composition shows up here independent of any closed-form witness.
-pub(crate) fn tweedie_nll_tower_is_finite_difference_consistent() {
-    // (p in (1,2), y, eta_mu, eta_d, weight); y = 0 hits the point-mass branch.
-    let cases = [
-        (1.5_f64, 0.0_f64, -0.7_f64, 0.4_f64, 0.9_f64),
-        (1.5, 3.2, 0.6, -0.3, 1.2),
-        (1.2, 0.0, 1.1, -0.8, 0.6),
-        (1.8, 7.5, -0.4, 1.0, 1.3),
-        (1.3, 2.0, 0.2, 0.7, 1.0),
-    ];
-    let eval = |p: f64, y: f64, em: f64, ed: f64, w: f64| -> f64 {
-        dispersion_tweedie_nll_tower(y, em, ed, p, w).v
-    };
-    for (p, y, em, ed, w) in cases {
-        let t = dispersion_tweedie_nll_tower(y, em, ed, p, w);
-        let h = 1e-5;
-        // value → gradient and gradient → Hessian, one direction at a time.
-        for (axis, perturb) in [(0usize, [h, 0.0]), (1usize, [0.0, h])] {
-            let vp = eval(p, y, em + perturb[0], ed + perturb[1], w);
-            let vm = eval(p, y, em - perturb[0], ed - perturb[1], w);
-            let fd_g = (vp - vm) / (2.0 * h);
-            assert_rel_close(
-                "tweedie tower gradient vs finite difference",
-                t.g[axis],
-                fd_g,
-                1e-5,
-            );
-            // Diagonal Hessian via the gradient of a perturbed tower.
-            let tp = dispersion_tweedie_nll_tower(y, em + perturb[0], ed + perturb[1], p, w);
-            let tm = dispersion_tweedie_nll_tower(y, em - perturb[0], ed - perturb[1], p, w);
-            let fd_h = (tp.g[axis] - tm.g[axis]) / (2.0 * h);
-            assert_rel_close(
-                "tweedie tower diagonal Hessian vs finite difference",
-                t.h[axis][axis],
-                fd_h,
-                1e-5,
-            );
-        }
-        // Mixed cross block — the #736 fragility shape — anchored both ways.
-        let cross = {
-            let tp = dispersion_tweedie_nll_tower(y, em + h, ed, p, w);
-            let tm = dispersion_tweedie_nll_tower(y, em - h, ed, p, w);
-            (tp.g[1] - tm.g[1]) / (2.0 * h)
-        };
-        assert_rel_close(
-            "tweedie tower cross-Hessian vs finite difference",
-            t.h[0][1],
-            cross,
-            1e-5,
-        );
-        assert_rel_close(
-            "tweedie tower Hessian symmetry",
-            t.h[0][1],
-            t.h[1][0],
-            1e-12,
-        );
-    }
-}
-
-// Source-of-truth Gaussian logb negloglik. Analytic helpers MUST autodiff-match this.
-pub(crate) fn gaussian_negloglik_log_sigma_psi_numdual<D: DualNum<f64> + Copy>(
-    beta_mu: D,
-    beta_ls: D,
-    psi: D,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    x_mu0: &Array1<f64>,
-    x_ls0: &Array1<f64>,
-    x_ls_psi: &Array1<f64>,
-    x_ls_psi_psi: &Array1<f64>,
-) -> D {
-    let half = D::from(0.5);
-    let mut out = D::zero();
-    for i in 0..y.len() {
-        let eta_mu = D::from(x_mu0[i]) * beta_mu;
-        let x_ls = D::from(x_ls0[i])
-            + psi * D::from(x_ls_psi[i])
-            + half * psi * psi * D::from(x_ls_psi_psi[i]);
-        let eta_ls = x_ls * beta_ls;
-        // Mirror the production logb noise link σ = TEST_SIGMA_FLOOR + exp(η_ls)
-        // (see `GaussianLocationScaleFamily::loglik`); using the bare-exp link
-        // here would diverge from the family's σ at the same η and break the
-        // psi-derivative identities that this reference negloglik certifies.
-        let sigma = D::from(TEST_SIGMA_FLOOR) + eta_ls.exp();
-        let resid = D::from(y[i]) - eta_mu;
-        out += D::from(weights[i]) * (half * (resid / sigma).powi(2) + sigma.ln());
-    }
-    out
-}
-
-pub(crate) fn gaussian_negloglik_log_sigma_psi_only_numdual<D: DualNum<f64> + Copy>(
-    psi: D,
-    beta_mu: f64,
-    beta_ls: f64,
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    x_mu0: &Array1<f64>,
-    x_ls0: &Array1<f64>,
-    x_ls_psi: &Array1<f64>,
-    x_ls_psi_psi: &Array1<f64>,
-) -> D {
-    gaussian_negloglik_log_sigma_psi_numdual(
-        D::from(beta_mu),
-        D::from(beta_ls),
-        psi,
-        y,
-        weights,
-        x_mu0,
-        x_ls0,
-        x_ls_psi,
-        x_ls_psi_psi,
-    )
-}
-
-pub(crate) fn gaussian_negloglik_log_sigma_beta_vec_numdual<D: DualNum<f64> + Copy>(
-    v: &[D],
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    x_mu0: &Array1<f64>,
-    x_ls0: &Array1<f64>,
-    x_ls_psi: &Array1<f64>,
-    x_ls_psi_psi: &Array1<f64>,
-) -> D {
-    gaussian_negloglik_log_sigma_psi_numdual(
-        v[0],
-        v[1],
-        v[2],
-        y,
-        weights,
-        x_mu0,
-        x_ls0,
-        x_ls_psi,
-        x_ls_psi_psi,
-    )
-}
-
-pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> ParameterBlockSpec {
-    let n = design.nrows();
-    ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
-        offset: Array1::zeros(n),
-        ..ParameterBlockSpec::defaults()
+        let found = dispersion_row_kernel(kind, 0.0, eta_mu, eta_d, 1.0).disp_weight;
+        let exact = ((2.0 - p) * eta_mu + eta_d).exp() / (2.0 - p);
+        assert!((found / exact - 1.0).abs() <= 1e-10, "p = {p}: {found:e}, exactly {exact:e}");
     }
 }
 
@@ -301,9 +44,6 @@ pub(crate) fn gaussian_psi_test_spec(name: &str, design: Array2<f64>) -> Paramet
 /// is lost with the probability it belongs to.
 #[test]
 fn a_binomial_location_scale_log_likelihood_survives_a_rounded_probability() {
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        Array2::from_elem((2, 1), 1.0),
-    ));
     for (link, threshold, expected) in [
         (StandardLink::Logit, array![-1000.0, 1000.0], -2000.0),
         (StandardLink::CLogLog, array![-20.0, 1000.0], -20.0_f64.exp() - 1000.0),
@@ -312,9 +52,8 @@ fn a_binomial_location_scale_log_likelihood_survives_a_rounded_probability() {
             y: array![0.0, 1.0],
             weights: Array1::ones(2),
             link_kind: InverseLink::Standard(link),
-            threshold_design: Some(design.clone()),
-            log_sigma_design: Some(design.clone()),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
+            threshold_design: None,
+            log_sigma_design: None,
             jeffreys_armed: false,
         };
         let states = [threshold, array![0.0, 0.0]]
@@ -327,247 +66,15 @@ fn a_binomial_location_scale_log_likelihood_survives_a_rounded_probability() {
     }
 }
 
-/// Helper: build a small Gaussian location-scale family + state + specs
-/// for matrix-free joint-Hessian validation.
-pub(crate) fn gls_workspace_fixture() -> (
-    GaussianLocationScaleFamily,
-    Vec<ParameterBlockState>,
-    Vec<ParameterBlockSpec>,
-) {
-    let n = 7usize;
-    let p_mu = 3usize;
-    let p_ls = 2usize;
-    let xmu = Array2::from_shape_fn((n, p_mu), |(i, j)| {
-        ((i as f64) * 0.13 + (j as f64) * 0.31).sin()
-    });
-    let xls = Array2::from_shape_fn((n, p_ls), |(i, j)| {
-        ((i as f64) * 0.21 + (j as f64) * 0.47).cos()
-    });
-    let beta_mu = array![0.10, -0.20, 0.30];
-    let beta_ls = array![0.40, -0.10];
-    let eta_mu = xmu.dot(&beta_mu);
-    let eta_ls = xls.dot(&beta_ls);
-    let y = Array1::from_shape_fn(n, |i| 0.5 + 0.1 * (i as f64).cos());
-    let weights = Array1::from_elem(n, 1.0);
-    let mu_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xmu.clone()));
-    let log_sigma_design =
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xls.clone()));
-    let family = GaussianLocationScaleFamily {
-        y,
-        weights,
-        mu_design: Some(mu_design.clone()),
-        log_sigma_design: Some(log_sigma_design.clone()),
+/// A Gaussian family with unit weights on responses of zero.
+fn gaussian_at_zero(rows: usize) -> GaussianLocationScaleFamily {
+    GaussianLocationScaleFamily {
+        y: Array1::zeros(rows),
+        weights: Array1::ones(rows),
+        mu_design: None,
+        log_sigma_design: None,
         sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         cached_row_scalars: std::sync::RwLock::new(None),
-    };
-    let states = vec![
-        ParameterBlockState {
-            beta: beta_mu,
-            eta: eta_mu,
-        },
-        ParameterBlockState {
-            beta: beta_ls,
-            eta: eta_ls,
-        },
-    ];
-    let specs = vec![
-        ParameterBlockSpec {
-            name: "mu".to_string(),
-            design: mu_design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-        ParameterBlockSpec {
-            name: "log_sigma".to_string(),
-            design: log_sigma_design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-    ];
-    (family, states, specs)
-}
-
-/// Helper: build a small Binomial location-scale family + state + specs
-/// for matrix-free joint-Hessian validation. Probit is the production link.
-pub(crate) fn bls_workspace_fixture() -> (
-    BinomialLocationScaleFamily,
-    Vec<ParameterBlockState>,
-    Vec<ParameterBlockSpec>,
-) {
-    let n = 8usize;
-    let pt = 3usize;
-    let pls = 2usize;
-    let xt = Array2::from_shape_fn((n, pt), |(i, j)| {
-        ((i as f64) * 0.17 + (j as f64) * 0.29).sin()
-    });
-    let xls = Array2::from_shape_fn((n, pls), |(i, j)| {
-        ((i as f64) * 0.23 + (j as f64) * 0.41).cos() * 0.5
-    });
-    let beta_t = array![0.20, -0.10, 0.05];
-    let beta_ls = array![0.30, -0.15];
-    let eta_t = xt.dot(&beta_t);
-    let eta_ls = xls.dot(&beta_ls);
-    let y = Array1::from_iter((0..n).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }));
-    let weights = Array1::from_elem(n, 1.0);
-    let threshold_design =
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xt.clone()));
-    let log_sigma_design =
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xls.clone()));
-    let family = BinomialLocationScaleFamily {
-        y,
-        weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        threshold_design: Some(threshold_design.clone()),
-        log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-    let states = vec![
-        ParameterBlockState {
-            beta: beta_t,
-            eta: eta_t,
-        },
-        ParameterBlockState {
-            beta: beta_ls,
-            eta: eta_ls,
-        },
-    ];
-    let specs = vec![
-        ParameterBlockSpec {
-            name: "threshold".to_string(),
-            design: threshold_design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-        ParameterBlockSpec {
-            name: "log_sigma".to_string(),
-            design: log_sigma_design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-    ];
-    (family, states, specs)
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_workspace_dh_operator_finite_difference() {
-    // FD check: [H(β + ε u) v − H(β − ε u) v] / (2ε) ≈ DH[u] v
-    // The operator must agree with a centered finite-difference of the
-    // dense Hessian along an arbitrary coefficient direction u.
-    let (family, states, specs) = bls_workspace_fixture();
-    let p = states[0].beta.len() + states[1].beta.len();
-    let u = array![0.07, -0.04, 0.21, 0.08, -0.13];
-    let v = array![0.30, -0.70, 0.50, -0.20, 0.15];
-    let eps = 1e-6;
-    // Build perturbed states (β ± ε u) using the fixture's designs to
-    // recompute η.
-    let perturb = |sign: f64| -> Vec<ParameterBlockState> {
-        let mut out = states.clone();
-        let pt = states[0].beta.len();
-        for j in 0..pt {
-            out[0].beta[j] += sign * eps * u[j];
-        }
-        for j in 0..(p - pt) {
-            out[1].beta[j] += sign * eps * u[pt + j];
-        }
-        // recompute η from spec design and new beta.
-        let xt_dense = specs[0].design.as_dense_ref().expect("dense xt");
-        let xls_dense = specs[1].design.as_dense_ref().expect("dense xls");
-        out[0].eta = xt_dense.dot(&out[0].beta);
-        out[1].eta = xls_dense.dot(&out[1].beta);
-        out
-    };
-    let states_plus = perturb(1.0);
-    let states_minus = perturb(-1.0);
-    let h_plus = family
-        .exact_newton_joint_hessian(&states_plus)
-        .expect("dense H+")
-        .expect("dense H+ present");
-    let h_minus = family
-        .exact_newton_joint_hessian(&states_minus)
-        .expect("dense H-")
-        .expect("dense H- present");
-    let fd = (h_plus.dot(&v) - h_minus.dot(&v)) / (2.0 * eps);
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(&states, &specs)
-        .expect("workspace build")
-        .expect("workspace present");
-    let dh_op = workspace
-        .directional_derivative_operator(&u)
-        .expect("dH op call")
-        .expect("dH op present");
-    let analytic = dh_op.mul_vec(&v);
-
-    for i in 0..p {
-        let tol = 1e-5 * fd[i].abs().max(1.0) + 1e-5;
-        assert!(
-            (fd[i] - analytic[i]).abs() <= tol,
-            "BLS dH FD mismatch at {i}: fd={:.6e}, analytic={:.6e}",
-            fd[i],
-            analytic[i]
-        );
-    }
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_workspace_d2h_operator_finite_difference() {
-    // FD check on the second directional: [DH(β + ε u') [u] v
-    //                                     − DH(β − ε u') [u] v]/(2ε)
-    // ≈ D²H[u', u] v. We choose u' = v as the FD-direction and probe
-    // with an arbitrary u.
-    let (family, states, specs) = bls_workspace_fixture();
-    let p = states[0].beta.len() + states[1].beta.len();
-    let u = array![0.07, -0.04, 0.21, 0.08, -0.13];
-    let u_fd = array![0.30, -0.70, 0.50, -0.20, 0.15];
-    let probe = array![-0.21, 0.11, 0.05, 0.32, -0.04];
-    let eps = 1e-6;
-    let perturb = |sign: f64| -> Vec<ParameterBlockState> {
-        let mut out = states.clone();
-        let pt = states[0].beta.len();
-        for j in 0..pt {
-            out[0].beta[j] += sign * eps * u_fd[j];
-        }
-        for j in 0..(p - pt) {
-            out[1].beta[j] += sign * eps * u_fd[pt + j];
-        }
-        let xt_dense = specs[0].design.as_dense_ref().expect("dense xt");
-        let xls_dense = specs[1].design.as_dense_ref().expect("dense xls");
-        out[0].eta = xt_dense.dot(&out[0].beta);
-        out[1].eta = xls_dense.dot(&out[1].beta);
-        out
-    };
-    let states_plus = perturb(1.0);
-    let states_minus = perturb(-1.0);
-    let dh_plus = family
-        .exact_newton_joint_hessian_directional_derivative(&states_plus, &u)
-        .expect("dense dH+")
-        .expect("dense dH+ present");
-    let dh_minus = family
-        .exact_newton_joint_hessian_directional_derivative(&states_minus, &u)
-        .expect("dense dH-")
-        .expect("dense dH- present");
-    let fd = (dh_plus.dot(&probe) - dh_minus.dot(&probe)) / (2.0 * eps);
-
-    let workspace = family
-        .exact_newton_joint_hessian_workspace(&states, &specs)
-        .expect("workspace build")
-        .expect("workspace present");
-    let d2h_op = workspace
-        .second_directional_derivative_operator(&u_fd, &u)
-        .expect("d2H op call")
-        .expect("d2H op present");
-    let analytic = d2h_op.mul_vec(&probe);
-
-    for i in 0..p {
-        let tol = 5e-5 * fd[i].abs().max(1.0) + 5e-5;
-        assert!(
-            (fd[i] - analytic[i]).abs() <= tol,
-            "BLS d2H FD mismatch at {i}: fd={:.6e}, analytic={:.6e}",
-            fd[i],
-            analytic[i]
-        );
     }
 }
 
@@ -578,15 +85,7 @@ pub(crate) fn binomial_location_scale_workspace_d2h_operator_finite_difference()
 #[test]
 fn gaussian_working_sets_are_exact_from_the_floor_to_the_far_tail() {
     let eta = array![350.0, 200.0, -20.0];
-    let family = GaussianLocationScaleFamily {
-        y: Array1::zeros(3),
-        weights: Array1::ones(3),
-        mu_design: None,
-        log_sigma_design: None,
-        sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cached_row_scalars: std::sync::RwLock::new(None),
-    };
+    let family = gaussian_at_zero(3);
     let states = |eta: &Array1<f64>| {
         [Array1::zeros(3), eta.clone()]
             .map(|eta| ParameterBlockState { beta: Array1::zeros(0), eta })
@@ -625,39 +124,14 @@ fn gaussian_working_sets_are_exact_from_the_floor_to_the_far_tail() {
 }
 
 #[test]
-pub(crate) fn gaussian_exact_joint_path_refuses_unrepresentable_scale_atomically() {
-    let mu_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]]));
-    let log_sigma_design =
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![[1.0]]));
-    let family = GaussianLocationScaleFamily {
-        y: array![0.0],
-        weights: array![1.0],
-        mu_design: Some(mu_design.clone()),
-        log_sigma_design: Some(log_sigma_design.clone()),
-        sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cached_row_scalars: std::sync::RwLock::new(None),
-    };
-    let beta_mu = array![0.0];
-    let beta_ls = array![710.0];
-    let states = vec![
-        ParameterBlockState {
-            beta: beta_mu.clone(),
-            eta: mu_design.matrixvectormultiply(&beta_mu),
-        },
-        ParameterBlockState {
-            beta: beta_ls.clone(),
-            eta: log_sigma_design.matrixvectormultiply(&beta_ls),
-        },
-    ];
-
-    let err = family
-        .exact_newton_joint_hessian(&states)
-        .expect_err("overflowing Gaussian scale must be refused");
-    assert!(
-        err.contains("row 0") && err.contains("Gaussian scale link"),
-        "typed row refusal should identify the first row and quantity: {err}"
-    );
+fn a_gaussian_scale_that_overflows_is_refused_by_its_row() {
+    let one = Array2::ones((1, 1));
+    let states = [0.0, 710.0].map(|beta| block(&one, array![beta].view()));
+    let specs = ["mu", "log_sigma"].map(|name| spec_from_dense(name, one.clone()));
+    let refusal = gaussian_at_zero(1)
+        .exact_newton_joint_hessian_with_specs(&states, &specs)
+        .expect_err("σ = e^710 has no value");
+    assert!(refusal.contains("row 0") && refusal.contains("Gaussian scale link"), "{refusal}");
 }
 
 pub(crate) fn simple_matern_term_collection(
@@ -665,8 +139,6 @@ pub(crate) fn simple_matern_term_collection(
     length_scale: f64,
 ) -> TermCollectionSpec {
     TermCollectionSpec {
-        linear_terms: Vec::new(),
-        random_effect_terms: Vec::new(),
         smooth_terms: vec![SmoothTermSpec {
             frozen_parametric_residualization: None,
             name: "spatial".to_string(),
@@ -685,7 +157,7 @@ pub(crate) fn simple_matern_term_collection(
             },
             shape: ShapeConstraint::None.into(),
         }],
-        level: Default::default(),
+        ..empty_term_collection()
     }
 }
 
@@ -698,89 +170,50 @@ pub(crate) fn empty_term_collection() -> TermCollectionSpec {
     }
 }
 
-pub(crate) fn single_linear_term_collection(name: &str, col: usize) -> TermCollectionSpec {
+/// A linear effect of the first covariate.
+fn linear_term_collection() -> TermCollectionSpec {
     TermCollectionSpec {
         linear_terms: vec![gam_terms::smooth::LinearTermSpec {
-            name: name.to_string(),
-            feature_cols: vec![col],
+            name: "t".to_string(),
+            feature_cols: vec![0],
             double_penalty: true,
             coefficient_geometry: gam_terms::smooth::LinearCoefficientGeometry::Unconstrained,
             coefficient_min: None,
             coefficient_max: None,
             frozen_function_mass: None,
         }],
-        random_effect_terms: Vec::new(),
-        smooth_terms: Vec::new(),
-        level: Default::default(),
+        ..empty_term_collection()
     }
 }
 
-pub(crate) fn spatial_fit_smoke_options() -> BlockwiseFitOptions {
-    BlockwiseFitOptions {
-        // The location-scale-wiggle spatial smoke test can need more than
-        // 24 blockwise cycles after the final outer REML refit; keep the
-        // tolerance unchanged and allow enough iterations for the same
-        // convergence criterion to be reached deterministically.
-        inner_max_cycles: 48,
-        inner_tol: 1e-4,
-        outer_tol: 1e-4,
-        ..BlockwiseFitOptions::default()
-    }
+/// `n` places along a curve in the plane: `t` over `[0, 1]`, and `wave(t)`.
+fn curve(n: usize, wave: impl Fn(f64) -> f64) -> Array2<f64> {
+    Array2::from_shape_fn((n, 2), |(i, j)| {
+        let t = i as f64 / (n as f64 - 1.0);
+        if j == 0 { t } else { wave(t) }
+    })
 }
 
-#[test]
-pub(crate) fn binomial_location_scale_exact_probit_tailobjects_stay_finite() {
-    let n = 6usize;
-    let y = Array1::from_vec(vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
-    let weights = Array1::from_elem(n, 1.0);
-    let threshold_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        Array2::from_elem((n, 1), 1.0),
-    ));
-    let log_sigma_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        Array2::from_elem((n, 1), 1.0),
-    ));
-    let family = BinomialLocationScaleFamily {
+/// A one where the row's number is a multiple of `a` or of `b`.
+fn binary(n: usize, a: usize, b: usize) -> Array1<f64> {
+    Array1::from_shape_fn(n, |i| if i % a == 0 || i % b == 0 { 1.0 } else { 0.0 })
+}
+
+/// The terms of a fit with unit weights and without offsets.
+fn unweighted(
+    y: Array1<f64>,
+    meanspec: TermCollectionSpec,
+    noisespec: TermCollectionSpec,
+) -> LocationScaleTermSpec {
+    let n = y.len();
+    LocationScaleTermSpec {
         y,
-        weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        threshold_design: Some(threshold_design.clone()),
-        log_sigma_design: Some(log_sigma_design.clone()),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: false,
-    };
-    let beta_t = array![250.0];
-    let beta_ls = array![0.0];
-    let states = vec![
-        ParameterBlockState {
-            beta: beta_t.clone(),
-            eta: threshold_design.matrixvectormultiply(&beta_t),
-        },
-        ParameterBlockState {
-            beta: beta_ls.clone(),
-            eta: log_sigma_design.matrixvectormultiply(&beta_ls),
-        },
-    ];
-
-    let eval = family
-        .evaluate(&states)
-        .expect("evaluate tail-stable family");
-    assert!(eval.log_likelihood.is_finite());
-    let joint = family
-        .exact_newton_joint_hessian(&states)
-        .expect("joint hessian")
-        .expect("expected exact joint hessian");
-    assert!(joint.iter().all(|v| v.is_finite()));
-    let direction = array![0.1, -0.2];
-    let d_h = family
-        .exact_newton_joint_hessian_directional_derivative(&states, &direction)
-        .expect("joint dH")
-        .expect("expected exact joint dH");
-    assert!(d_h.iter().all(|v| v.is_finite()));
-    let d2_h = family
-        .exact_newton_joint_hessiansecond_directional_derivative(&states, &direction, &direction)
-        .expect("joint d2H")
-        .expect("expected exact joint d2H");
-    assert!(d2_h.iter().all(|v| v.is_finite()));
+        weights: Array1::ones(n),
+        meanspec,
+        noisespec,
+        mean_offset: Array1::zeros(n),
+        noise_offset: Array1::zeros(n),
+    }
 }
 
 /// A location-scale fit refuses wrong input before any search, as the caller's mistake and with the
@@ -788,9 +221,9 @@ pub(crate) fn binomial_location_scale_exact_probit_tailobjects_stay_finite() {
 #[test]
 fn a_location_scale_fit_refuses_wrong_input_by_name() {
     let n = 8usize;
-    let data = Array2::from_shape_fn((n, 2), |(i, j)| [i as f64, (i as f64).cos()][j]);
+    let data = curve(n, f64::cos);
     let matern = || simple_matern_term_collection(&[0, 1], 0.4);
-    let labels = || Array1::from_shape_fn(n, |i| (i % 2) as f64);
+    let labels = || binary(n, 2, 2);
     let (options, kappa_options) =
         (BlockwiseFitOptions::default(), SpatialLengthScaleOptimizationOptions::default());
     let check = |refusal: Option<(gam_problem::FailureCategory, String)>, reason: &str| {
@@ -799,16 +232,8 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
         assert!(message.contains(reason), "{message}");
     };
 
-    let mut weights = Array1::ones(n);
-    weights[2] = -0.5;
-    let spec = GaussianLocationScaleTermSpec {
-        y: Array1::zeros(n),
-        weights,
-        meanspec: matern(),
-        log_sigmaspec: matern(),
-        mean_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
-    };
+    let mut spec = unweighted(Array1::zeros(n), matern(), matern());
+    spec.weights[2] = -0.5;
     let refusal = fit_gaussian_location_scale_terms(data.view(), spec, &options, &kappa_options)
         .err()
         .map(|err| (err.category(), err.to_string()));
@@ -816,7 +241,7 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
 
     let mut two = labels();
     two[3] = 2.0;
-    for (link, rows, y, log_sigmaspec, reason) in [
+    for (link, rows, y, noisespec, reason) in [
         (StandardLink::Probit, n, two, matern(), "binomial response must be finite in [0,1]"),
         (StandardLink::Probit, n - 1, labels(), matern(), "data row count must match response"),
         (StandardLink::Logit, n, labels(), matern(), "cannot have smooth, group or factor terms"),
@@ -828,84 +253,73 @@ fn a_location_scale_fit_refuses_wrong_input_by_name() {
             "intercept-only log_sigma is not a binomial scale model",
         ),
     ] {
-        let spec = BinomialLocationScaleTermSpec {
-            y,
-            weights: Array1::ones(n),
-            link_kind: InverseLink::Standard(link),
-            thresholdspec: matern(),
-            log_sigmaspec,
-            threshold_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
-        };
+        let spec = unweighted(y, matern(), noisespec);
         let observed = data.slice(s![..rows, ..]);
-        let refusal = fit_binomial_location_scale_terms(observed, spec, &options, &kappa_options)
-            .err()
-            .map(|err| (err.category(), err.to_string()));
+        let link = InverseLink::Standard(link);
+        let refusal =
+            fit_binomial_location_scale_terms(observed, spec, link, &options, &kappa_options)
+                .err()
+                .map(|err| (err.category(), err.to_string()));
         check(refusal, reason);
     }
 }
 
-// "Fit finitely" requires an interior REML optimum to certify. Linear, noiseless
-// data drives both Matern smooths to lambda -> +inf (a rail that cannot certify a
-// stationary interior optimum), so the fixture must carry genuine mean curvature
-// (finite mean lambda) and genuine heteroscedasticity (finite log-sigma lambda),
-// with deterministic Gaussian residuals, so each block has an interior optimum.
+/// The intercept of log σ is the exact scale gauge of `q = −threshold/σ`: a design with it is
+/// refused, not fitted to the collapse it brings (#3879). Without the constant the terms build.
 #[test]
-pub(crate) fn gaussian_location_scale_termswith_matern_spatial_blocks_fit_finitely() {
-    let n = 48usize;
-    let mut data = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        data[[i, 1]] = (2.0 * std::f64::consts::PI * t).sin();
-    }
-    // Deterministic LCG -> uniform(0,1); probit gives standard-normal draws
-    // (same generator idiom as the homoscedastic #365 fixture).
-    let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut next_unit = || {
-        lcg = lcg
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let bits = (lcg >> 11) as f64 / ((1u64 << 53) as f64);
-        bits.clamp(1.0e-6, 1.0 - 1.0e-6)
+fn a_binomial_log_sigma_with_an_intercept_is_refused_3879() {
+    let data = curve(12, |t| (2.0 * PI * t).sin());
+    let likelihood = BinomialLocationScale { link_kind: PROBIT };
+    let mean = simple_matern_term_collection(&[0, 1], 0.45);
+    let spec = unweighted(binary(12, 3, 5), mean, linear_term_collection());
+    let design = |terms: &TermCollectionSpec| {
+        build_term_collection_design(data.view(), terms).expect("design")
     };
-    let y = Array1::from_iter((0..n).map(|i| {
-        let x0 = data[[i, 0]];
-        let x1 = data[[i, 1]];
-        // Mean with genuine curvature over the domain (one full sine period in
-        // x0 plus an x1 tilt) — a Matern smooth with correlation 0.35 has real
-        // structure to fit, so its lambda stays finite/interior.
-        let true_mean = 0.6 * (2.0 * std::f64::consts::PI * x0).sin() + 0.2 * x1;
-        // Heteroscedastic scale that rises across the domain so the log-sigma
-        // Matern block has genuine signal and its lambda stays finite too.
-        let true_log_sigma = -0.9 + 1.0 * x0;
-        let z = standard_normal_quantile(next_unit()).expect("finite probit draw");
-        true_mean + true_log_sigma.exp() * z
-    }));
-    let weights = Array1::from_elem(n, 1.0);
-    let spec = GaussianLocationScaleTermSpec {
-        y,
-        weights,
-        meanspec: simple_matern_term_collection(&[0, 1], 0.35),
-        log_sigmaspec: simple_matern_term_collection(&[0, 1], 0.6),
-        mean_offset: Array1::zeros(n),
-        log_sigma_offset: Array1::zeros(n),
+    let mean_design = design(&spec.meanspec);
+    let blocks_on = |noise_design: &TermCollectionDesign| {
+        let rho = Array1::zeros(mean_design.penalties.len() + noise_design.penalties.len());
+        location_scale_blocks(&spec, &likelihood, &rho, [&mean_design, noise_design], None)
     };
-    // Production-sized outer budget: with genuine interior signal the REML
-    // optimum is a real stationary point, so give the outer enough iterations to
-    // reach and certify it (this is not budget-inflation to chase a saturated
-    // rail — the honest optimum here is interior).
-    let options = BlockwiseFitOptions {
+    let with_intercept = design(&spec.noisespec);
+    assert!(!with_intercept.intercept_range.is_empty());
+    let refusal = blocks_on(&with_intercept).err().expect("the scale gauge must be refused");
+    assert!(refusal.contains("exact scale gauge"), "{refusal}");
+
+    let gauged = design(&binomial_log_sigma_gauge_spec(linear_term_collection()));
+    assert!(gauged.intercept_range.is_empty());
+    assert_eq!(gauged.design.ncols(), 1);
+    let blocks = blocks_on(&gauged).expect("the terms without the constant build");
+    // Without the declaration the solver reads the rank off the stored matrix, where a structural
+    // zero can stand above the eigensolver's band (#2921).
+    assert!(!mean_design.nullspace_dims.is_empty());
+    assert_eq!(blocks[0].nullspace_dims, mean_design.nullspace_dims);
+    assert_eq!(blocks[1].nullspace_dims, gauged.nullspace_dims);
+}
+
+fn spatial_options() -> BlockwiseFitOptions {
+    BlockwiseFitOptions {
         inner_max_cycles: 48,
         inner_tol: 1e-4,
-        outer_max_iter: 60,
         outer_tol: 1e-4,
         ..BlockwiseFitOptions::default()
-    };
+    }
+}
+
+/// The mean is curved and the noise grows along the curve, so that both smooths have an optimum
+/// inside the range of their smoothing parameters.
+#[test]
+fn a_gaussian_fit_with_two_spatial_smooths_converges() {
+    let data = curve(48, |t| (2.0 * PI * t).sin());
+    let mut rng = TestRng::new(0x9E37);
+    let y = data
+        .outer_iter()
+        .map(|x| 0.6 * (2.0 * PI * x[0]).sin() + 0.2 * x[1] + (x[0] - 0.9).exp() * rng.normal())
+        .collect();
+    let [mean, noise] = [0.35, 0.6].map(|scale| simple_matern_term_collection(&[0, 1], scale));
     let fit = fit_gaussian_location_scale_terms(
         data.view(),
-        spec,
-        &options,
+        unweighted(y, mean, noise),
+        &BlockwiseFitOptions { outer_max_iter: 60, ..spatial_options() },
         &SpatialLengthScaleOptimizationOptions::default(),
     )
     .expect("gaussian location-scale spatial fit");
@@ -913,123 +327,17 @@ pub(crate) fn gaussian_location_scale_termswith_matern_spatial_blocks_fit_finite
     assert_eq!(fit.fit.block_states.len(), 2);
 }
 
-/// Issue #365 (primary symptom): a *homoscedastic* Gaussian fit with a
-/// smooth `noise_formula` must NOT degrade the mean fit. The released
-/// repro fed `y = 1 + 0.7x + sin(x) + N(0, σ²)` with constant σ to a model
-/// carrying a smooth mean *and* a smooth log-σ block and got a mean RMSE of
-/// ~1.5 (the predicted mean range collapsed inward toward the grand mean),
-/// versus ~0.03 for a plain GAM. A smooth scale block that is free to
-/// wiggle can absorb mean-residual structure into the variance, which lets
-/// the joint REML over-smooth the mean block. This test pins the headline
-/// contract directly: adding the smooth scale block to homoscedastic data
-/// must leave the recovered mean tracking the truth, not flattened.
-///
-/// It is deterministic (LCG uniforms pushed through the probit to draw the
-/// Gaussian residuals) and exercises the real end-to-end two-block joint
-/// solve, not a synthetic linear-algebra stub. A mean-flattening regression
-/// (the #365 failure mode) drives the RMSE far above the asserted bound.
 #[test]
-pub(crate) fn gaussian_location_scale_smooth_noise_homoscedastic_recovers_mean() {
-    let n = 300usize;
-    // Deterministic LCG -> uniform(0,1); probit gives standard-normal draws.
-    let mut lcg: u64 = 0x2545_F491_4F6C_DD1D;
-    let mut next_unit = || {
-        lcg = lcg
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        // Top 53 bits -> (0,1), nudged off the open-interval endpoints so
-        // the probit stays finite.
-        let bits = (lcg >> 11) as f64 / ((1u64 << 53) as f64);
-        bits.clamp(1.0e-6, 1.0 - 1.0e-6)
-    };
-
-    // x uniform on [-3, 3] (matches the released repro grid).
-    let mut xs = Vec::with_capacity(n);
-    for _ in 0..n {
-        xs.push(-3.0 + 6.0 * next_unit());
-    }
-    let true_mean: Vec<f64> = xs.iter().map(|&x| 1.0 + 0.7 * x + x.sin()).collect();
-    // Constant true scale: the data are homoscedastic (het = 0).
-    let true_sigma = (-0.5_f64).exp();
-    let y = Array1::from_iter((0..n).map(|i| {
-        let z = standard_normal_quantile(next_unit()).expect("finite probit draw");
-        true_mean[i] + true_sigma * z
-    }));
-    // Exercise the exact released formula path named by the regression report.
-    // The old fixture substituted the spatial Matérn smoke helper for `s(x)`;
-    // its three-penalty, five-column mean collapsed even when the scale block was
-    // constant, so it did not isolate a location-scale failure. This dataset and
-    // formula now pass through the same thin-plate materialization, joint fit,
-    // and raw-response rescaling users invoke.
-    let headers = vec!["x".to_string(), "y".to_string()];
-    let rows = xs
-        .iter()
-        .zip(y.iter())
-        .map(|(&x, &y)| csv::StringRecord::from(vec![format!("{x:.17e}"), format!("{y:.17e}")]))
-        .collect();
-    let dataset =
-        encode_recordswith_inferred_schema(headers, rows).expect("encode homoscedastic fixture");
-    let result = fit_from_formula(
-        "y ~ s(x, bs='tps')",
-        &dataset,
-        &FitConfig {
-            family: Some("gaussian".to_string()),
-            noise_formula: Some("1 + s(x, bs='tps')".to_string()),
-            ..FitConfig::default()
-        },
-    )
-    .expect("gaussian location-scale smooth-noise homoscedastic formula fit");
-    let FitResult::GaussianLocationScale(fit) = result else {
-        panic!("homoscedastic noise formula must route to Gaussian location-scale");
-    };
-
-    // The mean block (BLOCK_MU = 0) carries identity-link η = predicted mean
-    // (mean_offset is zero), so its state η is the fitted mean directly.
-    let mean_eta = &fit.fit.fit.block_states[GaussianLocationScaleFamily::BLOCK_MU].eta;
-    assert_eq!(mean_eta.len(), n);
-    let mut sq_err = 0.0;
-    for i in 0..n {
-        let d = mean_eta[i] - true_mean[i];
-        sq_err += d * d;
-    }
-    let mean_rmse = (sq_err / n as f64).sqrt();
-
-    // A correctly converged mean tracks the truth to well within the noise
-    // scale; the #365 collapse-to-grand-mean failure produces RMSE ~1.5.
-    // The bound below is far below that failure level yet comfortably above
-    // any honest small-n sampling/penalty bias, so it fails the bug and
-    // passes the fix without being a tautology.
-    assert!(
-        mean_rmse < 0.5,
-        "smooth noise_formula degraded the homoscedastic mean fit (issue #365): \
-             mean RMSE = {mean_rmse:.4} (expected < 0.5; the regression produced ~1.5)"
-    );
-}
-
-#[test]
-pub(crate) fn binomial_location_scale_termswith_matern_spatial_blocks_fit_finitely() {
-    let n = 36usize;
-    let mut data = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        data[[i, 1]] = (3.0 * std::f64::consts::PI * t).cos();
-    }
-    let y = Array1::from_iter((0..n).map(|i| if i % 5 == 0 || i % 7 == 0 { 1.0 } else { 0.0 }));
-    let weights = Array1::from_elem(n, 1.0);
-    let spec = BinomialLocationScaleTermSpec {
-        y,
-        weights,
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        thresholdspec: simple_matern_term_collection(&[0, 1], 0.4),
-        log_sigmaspec: empty_term_collection(),
-        threshold_offset: Array1::zeros(n),
-        log_sigma_offset: data.column(0).to_owned(),
-    };
+fn a_binomial_fit_with_a_spatial_threshold_and_a_known_scale_converges() {
+    let data = curve(36, |t| (3.0 * PI * t).cos());
+    let mean = simple_matern_term_collection(&[0, 1], 0.4);
+    let mut spec = unweighted(binary(36, 5, 7), mean, empty_term_collection());
+    spec.noise_offset = data.column(0).to_owned();
     let fit = fit_binomial_location_scale_terms(
         data.view(),
         spec,
-        &spatial_fit_smoke_options(),
+        PROBIT,
+        &spatial_options(),
         &SpatialLengthScaleOptimizationOptions::default(),
     )
     .expect("binomial location-scale spatial fit");
@@ -1039,659 +347,369 @@ pub(crate) fn binomial_location_scale_termswith_matern_spatial_blocks_fit_finite
     assert_eq!(fit.fit.block_states[1].beta.len(), 0);
 }
 
+/// A smooth of the noise leaves the mean alone where the noise is constant. In #365 it took up the
+/// residuals of the mean, which then fell flat: an error of about 1.5 against 0.03 of a plain fit.
 #[test]
-pub(crate) fn gaussian_log_sigma_psi_second_order_terms_match_autodiff_scalar_objective() {
-    let y = array![0.25, -0.4, 1.1];
-    let weights = array![1.0, 0.7, 1.3];
-    let x_mu0 = array![1.0, -0.35, 0.6];
-    let x_ls0 = array![0.8, -0.25, 0.45];
-    let x_ls_psi = array![0.2, -0.15, 0.1];
-    let x_ls_psi_psi = array![0.05, -0.03, 0.04];
-    let beta_mu0 = 0.35_f64;
-    let beta_ls0 = -0.2_f64;
-
-    let x_mu0_mat = x_mu0.clone().insert_axis(Axis(1));
-    let x_ls0_mat = x_ls0.clone().insert_axis(Axis(1));
-    let family = GaussianLocationScaleFamily {
-        y: y.clone(),
-        weights: weights.clone(),
-        sigma_floor: TEST_SIGMA_FLOOR,
-        mu_design: Some(DesignMatrix::Dense(
-            gam_linalg::matrix::DenseDesignMatrix::from(x_mu0_mat.clone()),
-        )),
-        log_sigma_design: Some(DesignMatrix::Dense(
-            gam_linalg::matrix::DenseDesignMatrix::from(x_ls0_mat.clone()),
-        )),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cached_row_scalars: std::sync::RwLock::new(None),
+fn a_smooth_noise_keeps_the_mean_of_homoscedastic_data_365() {
+    let mut rng = TestRng::new(0x365);
+    let x: Vec<f64> = (0..300).map(|_| 6.0 * rng.unit() - 3.0).collect();
+    let truth: Vec<f64> = x.iter().map(|x| 1.0 + 0.7 * x + x.sin()).collect();
+    let rows = x.iter().zip(&truth).map(|(&x, mean)| [x, mean + (-0.5_f64).exp() * rng.normal()]);
+    let data = EncodedDataset::from_rows(["x", "y"], rows);
+    let config = FitConfig {
+        family: Some("gaussian".to_string()),
+        noise_formula: Some("1 + s(x, bs='tps')".to_string()),
+        ..FitConfig::default()
     };
-    let specs = vec![
-        gaussian_psi_test_spec("mu", x_mu0_mat.clone()),
-        gaussian_psi_test_spec("log_sigma", x_ls0_mat.clone()),
-    ];
-    let states = vec![
-        ParameterBlockState {
-            beta: array![beta_mu0],
-            eta: x_mu0_mat.column(0).to_owned() * beta_mu0,
-        },
-        ParameterBlockState {
-            beta: array![beta_ls0],
-            eta: x_ls0_mat.column(0).to_owned() * beta_ls0,
-        },
-    ];
-    let derivative_blocks = vec![
-        Vec::new(),
-        vec![CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi: x_ls_psi.clone().insert_axis(Axis(1)),
-            s_psi: Array2::zeros((1, 1)),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: Some(vec![x_ls_psi_psi.clone().insert_axis(Axis(1))]),
-            s_psi_psi: Some(vec![Array2::zeros((1, 1))]),
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }],
-    ];
-
-    let psi2_terms = family
-        .exact_newton_joint_psisecond_order_terms(
-            &states,
-            &specs,
-            &test_design_hyper_layout(&derivative_blocks),
-            0,
-            0,
-        )
-        .expect("joint psi psi terms")
-        .expect("expected gaussian psi psi terms");
-
-    let vars = [beta_mu0, beta_ls0, 0.0_f64];
-    let (_, _, d2psi) = second_derivative(
-        |psi| {
-            gaussian_negloglik_log_sigma_psi_only_numdual(
-                psi,
-                beta_mu0,
-                beta_ls0,
-                &y,
-                &weights,
-                &x_mu0,
-                &x_ls0,
-                &x_ls_psi,
-                &x_ls_psi_psi,
-            )
-        },
-        0.0,
-    );
-    let (_, _, _, _, _, _, _, score_mu_psi_psi) = third_partial_derivative_vec(
-        |v| {
-            gaussian_negloglik_log_sigma_beta_vec_numdual(
-                v,
-                &y,
-                &weights,
-                &x_mu0,
-                &x_ls0,
-                &x_ls_psi,
-                &x_ls_psi_psi,
-            )
-        },
-        &vars,
-        0,
-        2,
-        2,
-    );
-    let (_, _, _, _, _, _, _, score_ls_psi_psi) = third_partial_derivative_vec(
-        |v| {
-            gaussian_negloglik_log_sigma_beta_vec_numdual(
-                v,
-                &y,
-                &weights,
-                &x_mu0,
-                &x_ls0,
-                &x_ls_psi,
-                &x_ls_psi_psi,
-            )
-        },
-        &vars,
-        1,
-        2,
-        2,
-    );
-
-    assert!(
-        (psi2_terms.objective_psi_psi - d2psi).abs() <= 1e-10,
-        "Gaussian log-sigma psi second objective mismatch: analytic={} autodiff={}",
-        psi2_terms.objective_psi_psi,
-        d2psi
-    );
-    assert!(
-        (psi2_terms.score_psi_psi[0] - score_mu_psi_psi).abs() <= 1e-9,
-        "Gaussian log-sigma psi second score_mu mismatch: analytic={} autodiff={}",
-        psi2_terms.score_psi_psi[0],
-        score_mu_psi_psi
-    );
-    assert!(
-        (psi2_terms.score_psi_psi[1] - score_ls_psi_psi).abs() <= 1e-9,
-        "Gaussian log-sigma psi second score_ls mismatch: analytic={} autodiff={}",
-        psi2_terms.score_psi_psi[1],
-        score_ls_psi_psi
-    );
+    let result = fit_from_formula("y ~ s(x, bs='tps')", &data, &config).expect("a fit");
+    let FitResult::GaussianLocationScale(fit) = result else {
+        panic!("a noise formula makes a Gaussian location-scale fit");
+    };
+    let mean = &fit.fit.fit.block_states[GaussianLocationScaleFamily::BLOCK_MU].eta;
+    let error = rmse(&mean.to_vec(), &truth);
+    assert!(error < 0.5, "the smooth noise cost the mean an error of {error:.4}");
 }
 
-// Sibling oracle: μ also depends on ψ. Used by the joint psi-second-order
-// guardrail; the original oracle leaves μ fixed in ψ.
-// Oracle with multi-column designs (β vectors). Used by the joint
-// static-Hessian guardrail and its directional derivatives.
-pub(crate) fn gaussian_negloglik_logb_dense_numdual<D: DualNum<f64> + Copy>(
-    beta_mu: &[D],
-    beta_ls: &[D],
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    xmu: &Array2<f64>,
-    x_ls: &Array2<f64>,
-) -> D {
-    let half = D::from(0.5);
-    let n = y.len();
-    let mut out = D::zero();
-    for i in 0..n {
-        let mut eta_mu = D::zero();
-        for k in 0..beta_mu.len() {
-            eta_mu += D::from(xmu[[i, k]]) * beta_mu[k];
-        }
-        let mut eta_ls = D::zero();
-        for k in 0..beta_ls.len() {
-            eta_ls += D::from(x_ls[[i, k]]) * beta_ls[k];
-        }
-        let sigma = D::from(TEST_SIGMA_FLOOR) + eta_ls.exp();
-        let resid = D::from(y[i]) - eta_mu;
-        out += D::from(weights[i]) * (half * (resid / sigma).powi(2) + sigma.ln());
-    }
-    out
+/// The binary rows of #2647, whose threshold is a spatial smooth.
+fn warped_table() -> (Array2<f64>, Array1<f64>, TermCollectionSpec) {
+    let data = curve(30, |t| (2.5 * PI * t).sin());
+    (data, binary(30, 4, 9), simple_matern_term_collection(&[0, 1], 0.45))
 }
 
-pub(crate) fn gaussian_logb_design_test_data() -> (
-    Array1<f64>,
-    Array1<f64>,
-    Array2<f64>,
-    Array2<f64>,
-    Array1<f64>,
-    Array1<f64>,
-) {
-    // n=5, two-column designs (intercept + smooth feature). β_ls0 chosen so
-    // that η_ls ≈ −0.4 on the central row → κ ≈ 0.985, which is noticeably
-    // less than 1 so κ' chain-rule contributions register at strict tolerance.
-    let y = array![0.25, -0.4, 1.1, 0.05, -0.2];
-    let weights = array![1.0, 0.7, 1.3, 0.9, 1.1];
-    let xmu = ndarray::arr2(&[[1.0, -0.6], [1.0, -0.2], [1.0, 0.1], [1.0, 0.4], [1.0, 0.7]]);
-    let x_ls = ndarray::arr2(&[[1.0, 0.5], [1.0, -0.1], [1.0, 0.3], [1.0, -0.4], [1.0, 0.2]]);
-    // β_ls = (−0.4, 0.05): η_ls hovers around −0.4, so σ ≈ 0.68 and κ ≈ 0.985.
-    let beta_mu = array![0.35, -0.25];
-    let beta_ls = array![-0.4, 0.05];
-    (y, weights, xmu, x_ls, beta_mu, beta_ls)
-}
-
-/// The likelihood rows of a Gaussian location-scale fit at the given predictors.
-fn gaussian_rows(
-    y: &Array1<f64>,
-    weights: &Array1<f64>,
-    etamu: &Array1<f64>,
-    eta_ls: &Array1<f64>,
-) -> LikelihoodRows<GaussianLsRow> {
-    let scalars = gaussian_jointrow_scalars(y, etamu, eta_ls, weights, TEST_SIGMA_FLOOR)
-        .expect("gaussian row scalars");
-    LikelihoodRows {
-        rows: (0..y.len()).map(|i| scalars.row(i)).collect(),
-        basis: Vec::new(),
-    }
-}
-
-#[test]
-pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
-    let (y, weights, xmu, x_ls, beta_mu, beta_ls) = gaussian_logb_design_test_data();
-    let etamu = xmu.dot(&beta_mu);
-    let eta_ls = x_ls.dot(&beta_ls);
-
-    let pmu = beta_mu.len();
-    let p_ls = beta_ls.len();
-    let total = pmu + p_ls;
-    let u: Array1<f64> = Array1::from_shape_fn(total, |k| 0.18 - 0.05 * (k as f64));
-    let v: Array1<f64> = Array1::from_shape_fn(total, |k| -0.11 + 0.09 * (k as f64));
-
-    let designs = [SharedDesign::new(&xmu), SharedDesign::new(&x_ls)];
-    let analytic = gaussian_rows(&y, &weights, &etamu, &eta_ls)
-        .derivatives(&designs)
-        .and_then(|loss| loss.hessian_along_both(&u, &v))
-        .expect("gaussian joint second-directional H");
-
-    // AD ground truth for ∂⁴N/∂β_i ∂β_j ∂ε_u ∂ε_v at (ε_u, ε_v) = (0, 0).
-    // num-dual ships native AD up to third order; the fourth order is
-    // obtained by central FD in ε_v of the AD third partial that already
-    // covers (β_i, β_j, ε_u). Augmented vector layout:
-    //   [β_μ ; β_ls ; ε_u]    of length total + 1 (ε_v lives outside AD).
-    let mut vars_base = vec![0.0_f64; total + 1];
-    for k in 0..pmu {
-        vars_base[k] = beta_mu[k];
-    }
-    for k in 0..p_ls {
-        vars_base[pmu + k] = beta_ls[k];
-    }
-    // vars_base[total] = ε_u = 0.
-
-    let h = 1e-4;
-    let mut ad = Array2::<f64>::zeros((total, total));
-    for i in 0..total {
-        for j in i..total {
-            let g_plus = |z: &[num_dual::HyperHyperDual<f64, f64>]| {
-                let mut bm = vec![num_dual::HyperHyperDual::from_re(0.0); pmu];
-                let mut bl = vec![num_dual::HyperHyperDual::from_re(0.0); p_ls];
-                let eps_u = z[total];
-                for k in 0..pmu {
-                    bm[k] = z[k]
-                        + eps_u * num_dual::HyperHyperDual::from_re(u[k])
-                        + num_dual::HyperHyperDual::from_re(h * v[k]);
-                }
-                for k in 0..p_ls {
-                    bl[k] = z[pmu + k]
-                        + eps_u * num_dual::HyperHyperDual::from_re(u[pmu + k])
-                        + num_dual::HyperHyperDual::from_re(h * v[pmu + k]);
-                }
-                gaussian_negloglik_logb_dense_numdual(&bm, &bl, &y, &weights, &xmu, &x_ls)
-            };
-            let g_minus = |z: &[num_dual::HyperHyperDual<f64, f64>]| {
-                let mut bm = vec![num_dual::HyperHyperDual::from_re(0.0); pmu];
-                let mut bl = vec![num_dual::HyperHyperDual::from_re(0.0); p_ls];
-                let eps_u = z[total];
-                for k in 0..pmu {
-                    bm[k] = z[k] + eps_u * num_dual::HyperHyperDual::from_re(u[k])
-                        - num_dual::HyperHyperDual::from_re(h * v[k]);
-                }
-                for k in 0..p_ls {
-                    bl[k] = z[pmu + k] + eps_u * num_dual::HyperHyperDual::from_re(u[pmu + k])
-                        - num_dual::HyperHyperDual::from_re(h * v[pmu + k]);
-                }
-                gaussian_negloglik_logb_dense_numdual(&bm, &bl, &y, &weights, &xmu, &x_ls)
-            };
-            let (_, _, _, _, _, _, _, d3_plus) =
-                third_partial_derivative_vec(g_plus, &vars_base, i, j, total);
-            let (_, _, _, _, _, _, _, d3_minus) =
-                third_partial_derivative_vec(g_minus, &vars_base, i, j, total);
-            let val = (d3_plus - d3_minus) / (2.0 * h);
-            ad[[i, j]] = val;
-            if i != j {
-                ad[[j, i]] = val;
-            }
-        }
-    }
-
-    // Tolerance: the 4th-order ground truth uses one FD step on top of an
-    // AD third partial, so we relax from 1e-10 to a value compatible with
-    // the central-difference truncation (O(h²) ≈ 1e-8) and the rounding
-    // floor of the AD third partial (≈ 1e-10 / h ≈ 1e-6).
-    // OBSERVED curvature contract (#1561): the rows give the second
-    // directional derivative of the OBSERVED joint Hessian at
-    // every block (the (ls,ls) second drift differentiates `κ'(a−n)+2κ²n`, the
-    // cross `2κm`), exactly what the AD `∂⁴N` ground truth differentiates. So the
-    // analytic d²H equals the AD d²H on every block directly, with no
-    // `Fisher − observed` gap correction.
-    let tol = 5e-6;
-    for i in 0..total {
-        for j in 0..total {
-            let diff = (analytic[[i, j]] - ad[[i, j]]).abs();
-            assert!(
-                diff <= tol,
-                "Gaussian d2H (second-directional) [{i},{j}] mismatch: analytic={} observed-AD={} diff={}",
-                analytic[[i, j]],
-                ad[[i, j]],
-                diff
-            );
-        }
-    }
-    let skew = (&analytic - &analytic.t())
-        .mapv(f64::abs)
-        .fold(0.0_f64, |acc, &v| acc.max(v));
-    assert!(
-        skew <= 1e-10,
-        "Gaussian second-directional d2H skew exceeds noise floor: {skew}"
-    );
-}
-
-pub(crate) fn assert_close_matrix(a: &Array2<f64>, b: &Array2<f64>, tol: f64, label: &str) {
-    assert_eq!(a.dim(), b.dim(), "{label} shape mismatch");
-    let max_err = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x - y).abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_err < tol,
-        "{label} max error {max_err:.3e} >= {tol:.3e}"
-    );
-}
-
-// Wiggle / binomial-location-scale / release-cell tests live in a child
-// module file to respect the crate-wide source-file length budget. Child
-// modules see this module's entire scope (helpers AND imports) via
-// `use super::*`, so the split is purely physical.
-/// Helper: build a GLS Wiggle family + states + specs fixture
-/// (mirrors the inline structure of
-/// `gaussian_location_scale_wiggle_workspace_matvec_matches_dense`).
-pub(crate) fn gls_wiggle_workspace_fixture() -> (
-    GaussianLocationScaleWiggleFamily,
-    Vec<ParameterBlockState>,
-    Vec<ParameterBlockSpec>,
-    Array2<f64>,
-    Array2<f64>,
-    Array2<f64>,
-) {
-    let n = 10usize;
-    let p_mu = 3usize;
-    let p_ls = 2usize;
-    let xmu = Array2::from_shape_fn((n, p_mu), |(i, j)| {
-        ((i as f64) * 0.13 + (j as f64) * 0.31).sin() * 0.4
-    });
-    let xls = Array2::from_shape_fn((n, p_ls), |(i, j)| {
-        ((i as f64) * 0.21 + (j as f64) * 0.47).cos() * 0.3
-    });
-    let beta_mu = array![0.10, -0.20, 0.30];
-    let beta_ls = array![0.40, -0.10];
-    let eta_mu = xmu.dot(&beta_mu);
-    let eta_ls = xls.dot(&beta_ls);
-    let q_seed = Array1::linspace(-1.0, 1.0, n);
-    let (wiggle_block, knots) =
-        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(q_seed.view(), 2, 3, 2, false)
+/// A link wiggle of degree 2 with a curvature penalty, over the indices of [`warped_table`].
+fn warp() -> SelectedWiggleBasis {
+    let seed = Array1::linspace(-1.5, 1.5, 30);
+    let (block, knots) =
+        BinomialLocationScaleWiggleFamily::buildwiggle_block_input(seed.view(), 2, 4, 2, false)
             .expect("wiggle block");
-    let pw = wiggle_block.design.ncols();
-    let beta_w = Array1::from_shape_fn(pw, |j| 0.05 * ((j + 1) as f64).sin());
-    let y = Array1::from_shape_fn(n, |i| 0.5 + 0.1 * (i as f64).cos());
-    let weights = Array1::from_elem(n, 1.0);
-    let mu_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xmu.clone()));
-    let log_sigma_design =
-        DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xls.clone()));
-    let family = GaussianLocationScaleWiggleFamily {
-        y,
-        weights,
-        mu_design: Some(mu_design.clone()),
-        log_sigma_design: Some(log_sigma_design.clone()),
-        sigma_floor: TEST_SIGMA_FLOOR,
-        wiggle_knots: knots,
-        wiggle_degree: 2,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        jeffreys_armed: true,
-    };
-    // The wiggle block has dynamic geometry (q0-dependent basis): the
-    // model is q = q0 + B(q0)·β_w, so η_w must be evaluated at the
-    // *current* q0, not at the spec's static seed grid. Mirror what
-    // `refresh_all_block_etas` does at fit time so the fixture state
-    // satisfies the analytical formula's invariant.
-    let xw_at_q0 = family
-        .wiggle_design(eta_mu.view())
-        .expect("wiggle basis at q0");
-    let eta_w = xw_at_q0.dot(&beta_w);
-    let states = vec![
-        ParameterBlockState {
-            beta: beta_mu,
-            eta: eta_mu,
-        },
-        ParameterBlockState {
-            beta: beta_ls,
-            eta: eta_ls,
-        },
-        ParameterBlockState {
-            beta: beta_w,
-            eta: eta_w,
-        },
-    ];
-    let specs = vec![
-        ParameterBlockSpec {
-            name: "mu".to_string(),
-            design: mu_design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-        ParameterBlockSpec {
-            name: "log_sigma".to_string(),
-            design: log_sigma_design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-        ParameterBlockSpec {
-            name: "wiggle".to_string(),
-            design: wiggle_block.design,
-            offset: Array1::zeros(n),
-            ..ParameterBlockSpec::defaults()
-        },
-    ];
-    (family, states, specs, xmu, xls, xw_at_q0)
+    let penalties = crate::wiggle::canonical_wiggle_function_penalties(&knots, 2, &[2], false)
+        .expect("wiggle penalties");
+    SelectedWiggleBasis { knots, degree: 2, block, penalty_metadata: penalties.metadata }
 }
 
-/// #2677: binomial location-scale's production third information derivative `{D³I[u, v, e_a]}`
-/// of its expected information equals a five-point β-difference of the second directional
-/// derivative along every axis, across closed-form and generic links, and the capability the outer
-/// planner reads serves the same matrices through the block specs.
+/// The criterion of a warped fit has a minimum (#2647). The linear element of the warp rescales the
+/// index it is composed onto. Without a penalty on it the objective fell along that orbit without
+/// end, and a solve returned wherever its cycles ran out. A guard makes such a solve stop, but not
+/// at one point from two budgets.
 #[test]
-pub(crate) fn binomial_location_scale_expected_information_third_directional_matches_difference_of_second_2677() {
-    let n = 9usize;
-    let pt = 2usize;
-    let pls = 2usize;
-    let total = pt + pls;
-    let xt = Array2::from_shape_fn((n, pt), |(i, j)| {
-        ((i as f64) * 0.31 + (j as f64) * 0.17).sin() + 0.4
+fn a_warped_fit_has_one_optimum_whatever_its_budget_2647() {
+    let (data, y, threshold) = warped_table();
+    let [short, long] = [48, 200].map(|inner_max_cycles| {
+        let fit = fit_binomial_location_scale_terms_with_selected_wiggle(
+            data.view(),
+            unweighted(y.clone(), threshold.clone(), linear_term_collection()),
+            PROBIT,
+            warp(),
+            &BlockwiseFitOptions { inner_max_cycles, ..spatial_options() },
+            &SpatialLengthScaleOptimizationOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{inner_max_cycles} cycles: {error}"));
+        assert_eq!(fit.fit.block_states.len(), 3);
+        fit.fit.penalized_objective().expect("a converged fit has an objective")
     });
-    let xls = Array2::from_shape_fn((n, pls), |(i, j)| {
-        ((i as f64) * 0.23 + (j as f64) * 0.41).cos() * 0.5
-    });
-    let beta = array![0.35, -0.20, 0.18, -0.27];
-    let u = array![0.6, -0.3, 0.25, 0.4];
-    let v = array![-0.2, 0.5, -0.35, 0.15];
-    let states_at = |coefficients: &Array1<f64>| {
-        let beta_t = coefficients.slice(ndarray::s![0..pt]).to_owned();
-        let beta_ls = coefficients.slice(ndarray::s![pt..total]).to_owned();
-        vec![
-            ParameterBlockState {
-                eta: xt.dot(&beta_t),
-                beta: beta_t,
-            },
-            ParameterBlockState {
-                eta: xls.dot(&beta_ls),
-                beta: beta_ls,
-            },
-        ]
+    assert!(
+        (short - long).abs() <= 1e-9 * (1.0 + short.abs()),
+        "48 cycles end at {short:.12e}, 200 cycles at {long:.12e}"
+    );
+}
+
+/// Only the penalty makes the joint system of a warped fit solvable, and it must do so in every
+/// direction (#2647). At `β = 0` all indices are zero and the warp's basis is one row over and
+/// over, so the Hessian of the likelihood has exact zeros in the warp's block. With the curvature
+/// penalty alone the linear warp stayed one: the smallest eigenvalue was a ridge of `1e-10`. It is
+/// now about a hundredth of the largest.
+#[test]
+fn the_penalty_leaves_no_direction_of_a_warped_fit_free_2647() {
+    let (data, y, threshold) = warped_table();
+    let n = y.len();
+    let threshold =
+        build_term_collection_design(data.view(), &threshold).expect("threshold design");
+    let SelectedWiggleBasis { knots, degree, block: warp, .. } = warp();
+    let family = BinomialLocationScaleWiggleFamily {
+        y,
+        weights: Array1::ones(n),
+        link_kind: PROBIT,
+        threshold_design: None,
+        log_sigma_design: None,
+        wiggle_knots: knots,
+        wiggle_degree: degree,
+        jeffreys_armed: false,
     };
-    let dense_spec = |name: &str, design: &Array2<f64>| ParameterBlockSpec {
-        name: name.to_string(),
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design.clone())),
+    let designs = [threshold.design.clone(), dense(Array2::zeros((n, 0))), warp.design.clone()];
+    let states = designs.each_ref().map(|design| ParameterBlockState {
+        beta: Array1::zeros(design.ncols()),
+        eta: Array1::zeros(n),
+    });
+    let specs = designs.map(|design| ParameterBlockSpec {
+        name: "block".to_string(),
+        design,
         offset: Array1::zeros(n),
         ..ParameterBlockSpec::defaults()
-    };
-    let specs = vec![dense_spec("threshold", &xt), dense_spec("log_sigma", &xls)];
-    let designs = [SharedDesign::new(&xt), SharedDesign::new(&xls)];
-    let step = 1.0e-3;
-    for link in [
-        InverseLink::Standard(StandardLink::Probit),
-        InverseLink::Standard(StandardLink::Logit),
-        InverseLink::Standard(StandardLink::CLogLog),
-        InverseLink::Standard(StandardLink::LogLog),
-    ] {
-        let family = BinomialLocationScaleFamily {
-            y: Array1::from_iter((0..n).map(|i| if i % 3 == 0 { 1.0 } else { 0.0 })),
-            weights: Array1::from_iter((0..n).map(|i| 0.5 + 0.2 * i as f64)),
-            link_kind: link.clone(),
-            threshold_design: None,
-            log_sigma_design: None,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            jeffreys_armed: true,
-        };
-        let states = states_at(&beta);
-        let axes = family
-            .jeffreys_third_information_derivative()
-            .expect("binomial location-scale must declare its third information derivative")
-            .third_directional_all_axes(&states, &specs, &u, &v)
-            .expect("capability evaluation")
-            .expect("the capability must serve the derivative through the block specs");
-        assert_eq!(axes.len(), total);
-        let second_at = |coefficients: &Array1<f64>| {
-            family
-                .information_rows(&states_at(coefficients), 2)
-                .and_then(|rows| rows.derivatives(&designs)?.hessian_along_both(&u, &v))
-                .expect("second information derivative")
-        };
-        let mut scale = 0.0_f64;
-        let mut worst = 0.0_f64;
-        for axis in 0..total {
-            let shifted = |offset: f64| {
-                let mut moved = beta.clone();
-                moved[axis] += offset;
-                second_at(&moved)
-            };
-            let difference = (shifted(-2.0 * step) - shifted(2.0 * step)
-                + 8.0 * (shifted(step) - shifted(-step)))
-                / (12.0 * step);
-            for (&analytic, &numeric) in axes[axis].iter().zip(difference.iter()) {
-                scale = scale.max(analytic.abs());
-                worst = worst.max((analytic - numeric).abs());
-            }
-            for row in 0..total {
-                for col in 0..total {
-                    assert_eq!(
-                        axes[axis][[row, col]],
-                        axes[axis][[col, row]],
-                        "{link:?} axis {axis}: D3I must be symmetric"
-                    );
-                }
-            }
-        }
-        assert!(
-            scale > 1.0e-6,
-            "{link:?}: the fixture's third derivative is too small to grade: scale={scale:.3e}"
-        );
-        assert!(
-            worst <= 1.0e-6 * scale,
-            "{link:?}: D3I disagrees with the difference of D2I: worst={worst:.3e} scale={scale:.3e}"
-        );
+    });
+    let mut hessian = family
+        .exact_newton_joint_hessian_with_specs(&states, &specs)
+        .expect("joint Hessian")
+        .expect("the family has a joint Hessian");
+
+    let start = threshold.design.ncols();
+    let (values, vectors) = hessian.eigh(Side::Lower).expect("eigenvalues");
+    let largest = values.iter().fold(0.0_f64, |most, value| most.max(value.abs()));
+    let free = (0..values.len())
+        .filter(|&k| values[k].abs() <= 1e-12 * largest)
+        .filter(|&k| vectors.slice(s![start.., k]).mapv(|entry| entry * entry).sum() > 0.99)
+        .count();
+    assert!(free >= 2, "the likelihood alone fixes all but {free} directions of the warp");
+
+    // λ = 1 on every penalty.
+    let of_the_threshold = threshold.penalties_as_penalty_matrix().into_iter().map(|s| (0, s));
+    let width = warp.design.ncols();
+    let of_the_warp = warp.penalties.iter().map(|s| (start, s.to_penalty_matrix(width)));
+    for (start, penalty) in of_the_threshold.chain(of_the_warp) {
+        let penalty = penalty.to_dense();
+        let block = start..start + penalty.nrows();
+        hessian.slice_mut(s![block.clone(), block]).scaled_add(1.0, &penalty);
     }
+    let sizes = hessian.eigh(Side::Lower).expect("eigenvalues").0.mapv(f64::abs);
+    let smallest = sizes.iter().fold(f64::INFINITY, |least, &size| least.min(size));
+    let largest = sizes.iter().fold(0.0_f64, |most, &size| most.max(size));
+    assert!(smallest > 1e-4 * largest, "eigenvalues from {smallest:.6e} to {largest:.6e}");
 }
 
-/// The row layer against itself where two of its parts give one matrix: the contracted trace of
-/// the expected information walks the rows once and equals the traces of the second directional
-/// derivatives, and a design that must never be formed gives what its dense copy gives.
+/// A fit of the mean and the precision of counts, both of which vary, converges at fixed smoothing
+/// parameters (#1606). The observed information of the precision is negative wherever a count lies
+/// below what the precision allows for. Such rows had been given a tiny weight instead, and the
+/// score divided by it sent the step to 1e10. The blocks step with the expected information.
 #[test]
-pub(crate) fn row_layer_contracts_traces_and_applies_operator_designs_932() {
-    let (family, states, specs) = bls_workspace_fixture();
-    let total = states.iter().map(|state| state.beta.len()).sum::<usize>();
-    let weight = Array2::from_shape_fn((total, total), |(i, j)| {
-        0.03 * ((i + 2 * j + 1) as f64).sin()
-    });
-    let contracted = family
-        .joint_jeffreys_information_contracted_trace_hessian_with_specs(&states, &specs, &weight)
-        .expect("contracted trace")
-        .expect("contracted trace present");
-    let unit = |axis: usize| {
-        Array1::from_shape_fn(total, |entry| if entry == axis { 1.0 } else { 0.0 })
-    };
-    let traces = Array2::from_shape_fn((total, total), |(a, b)| {
-        let second = family
-            .joint_jeffreys_information_second_directional_derivative_with_specs(
-                &states, &specs, &unit(a), &unit(b),
-            )
-            .expect("second information derivative")
-            .expect("second information derivative present");
-        (&weight * &second.t()).sum()
-    });
-    assert_close_matrix(&contracted, &traces, 1e-12, "contracted trace of the information");
+fn a_negative_binomial_fit_converges_on_heteroscedastic_counts_1606() {
+    const ROWS: usize = 600;
+    const COLUMNS: usize = 6;
+    let along = |i: usize| (i as f64 + 0.5) / ROWS as f64;
+    let across = |i: usize| (i as f64 * 0.6180339887) % 1.0;
+    let log_mean = Array1::from_shape_fn(ROWS, |i| 1.4 + 1.1 * (2.2 * along(i)).sin());
+    let log_precision = Array1::from_shape_fn(ROWS, |i| 3.4 * across(i) - 1.2);
 
-    let operators: Vec<ParameterBlockSpec> = specs
-        .iter()
-        .map(|spec| ParameterBlockSpec {
-            design: gam_test_support::no_densify_design(spec.design.to_dense()),
-            ..spec.clone()
+    // Each count is the first whose distribution function passes a uniform draw.
+    let mut rng = TestRng::new(0x1606);
+    let y = Array1::from_shape_fn(ROWS, |i| {
+        let (mean, precision) = (log_mean[i].exp(), log_precision[i].exp());
+        let (mut count, mut rest) = (0.0, rng.unit());
+        let mut mass = (precision / (precision + mean)).powf(precision);
+        while rest > mass && mass > 0.0 {
+            rest -= mass;
+            mass *= (count + precision) / (count + 1.0) * mean / (mean + precision);
+            count += 1.0;
+        }
+        count
+    });
+
+    // Cosines have no constant among them. The level of a block is its offset, so that the
+    // identifiability audit finds no column twice.
+    let smooth = |name: &str, place: &dyn Fn(usize) -> f64, level: f64| {
+        let design = Array2::from_shape_fn((ROWS, COLUMNS), |(i, j)| {
+            (2.0 / ROWS as f64).sqrt() * (PI * (j + 1) as f64 * place(i)).cos()
+        });
+        let penalty = Array2::from_diag(&array![0.0, 0.0, 1.0, 4.0, 9.0, 16.0]);
+        ParameterBlockSpec {
+            offset: Array1::from_elem(ROWS, level),
+            penalties: vec![PenaltyMatrix::Dense(penalty)],
+            nullspace_dims: vec![2],
+            initial_log_lambdas: array![0.5_f64.ln()],
+            ..spec_from_dense(name, design)
+        }
+    };
+    let specs = [
+        smooth("mean", &along, log_mean.sum() / ROWS as f64),
+        smooth("log_precision", &across, log_precision.sum() / ROWS as f64),
+    ];
+    let family = DispersionGlmLocationScaleFamily {
+        kind: DispersionFamilyKind::NegativeBinomial,
+        y,
+        weights: Array1::ones(ROWS),
+        jeffreys_armed: true,
+    };
+    let options = BlockwiseFitOptions::default();
+    let fit = fit_custom_family_fixed_log_lambdas(&family, &specs, &options)
+        .expect("the inner solve converges");
+    let fitted = &fit.block_states[DispersionGlmLocationScaleFamily::BLOCK_MEAN].eta;
+    let error = rmse(&fitted.to_vec(), &log_mean.to_vec());
+    assert!(error < 0.3, "the fitted log mean is off by {error:.3}");
+}
+
+/// A warped binomial family over 48 rows, with a state for each of its three blocks.
+fn warped_rows() -> (BinomialLocationScaleWiggleFamily, [ParameterBlockState; 3]) {
+    const ROWS: usize = 48;
+    let threshold = Array2::from_shape_fn((ROWS, 3), |(i, j)| {
+        (i as f64 * 0.17 + j as f64 * 0.29).sin() * 0.4
+    });
+    let log_sigma = Array2::from_shape_fn((ROWS, 2), |(i, j)| {
+        (i as f64 * 0.23 + j as f64 * 0.41).cos() * 0.3
+    });
+    let threshold = block(&threshold, array![0.20, -0.10, 0.05].view());
+    let log_sigma = block(&log_sigma, array![0.30, -0.15].view());
+    let seed = Array1::linspace(-1.0, 1.0, ROWS);
+    let family = BinomialLocationScaleWiggleFamily {
+        y: binary(ROWS, 2, 2),
+        weights: Array1::ones(ROWS),
+        link_kind: PROBIT,
+        threshold_design: None,
+        log_sigma_design: None,
+        wiggle_knots: initializewiggle_knots_from_seed(seed.view(), 2, 3).expect("wiggle knots"),
+        wiggle_degree: 2,
+        jeffreys_armed: false,
+    };
+    let index = Array1::from_shape_fn(ROWS, |i| {
+        let sigma = exp_sigma_from_eta_scalar(log_sigma.eta[i]);
+        binomial_location_scale_q0(threshold.eta[i], sigma)
+    });
+    let basis = family.wiggle_design(index.view()).expect("the warp's basis at the index");
+    let beta = Array1::from_shape_fn(basis.ncols(), |j| 0.05 * ((j + 1) as f64).cos());
+    let warp = block(&basis, beta.view());
+    (family, [threshold, log_sigma, warp])
+}
+
+/// Release speed gate for the Hessian of a binomial location-scale wiggle row
+/// (#932): one evaluation in Taylor coordinates, whose cost does not grow with
+/// the basis width `pw`, must beat `pw` independent `Order2<3>` compositions.
+///
+/// The timed unit is one row, over cores, bases and link derivatives built once
+/// for both arms. Each arm is outlined so that its fixture-invariant work cannot
+/// be hoisted out of the batch, and the predictors are nudged per call so that no
+/// two calls share an input.
+///
+/// Last timed 2026-12-18 on a Xeon 6975P-C, µs per pass over the fixture's rows: 0.24 against 5.4.
+#[test]
+fn release_measure_bls_wiggle_order2_rows_vs_per_column_tower_932() {
+    use gam_math::jet_scalar::{JetField, JetScalar, Order2};
+    use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
+
+    let (family, states) = warped_rows();
+    let n = family.y.len();
+    let eta_t = &states[BinomialLocationScaleWiggleFamily::BLOCK_T].eta;
+    let eta_ls = &states[BinomialLocationScaleWiggleFamily::BLOCK_LOG_SIGMA].eta;
+    let etaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].eta;
+    let betaw = &states[BinomialLocationScaleWiggleFamily::BLOCK_WIGGLE].beta;
+
+    let LikelihoodRows { rows, .. } = family.likelihood_rows(&states, 0).expect("wiggle rows");
+
+    #[inline(never)]
+    fn production_row(row: &BinomialLsWiggleRow, eta_t: f64, eta_ls: f64) -> f64 {
+        let mut row = *row;
+        row.eta_t = eta_t;
+        row.eta_ls = eta_ls;
+        let (_, h) = row.gradient_hessian();
+        h[0][0] + h[0][1] + h[2][2] + h[0][2]
+    }
+
+    // The naive generic assembly: per (row, column) an independent Order2<3>
+    // over (eta_t, eta_ls, betaw_j), composed exactly as the oracle above,
+    // over the same core and bases built once.
+    let core = binomial_location_scale_core(
+        &family.y,
+        &family.weights,
+        eta_t,
+        eta_ls,
+        Some(etaw),
+        &family.link_kind,
+    )
+    .expect("binomial location-scale core");
+    let b0 = family
+        .wiggle_basiswith_options(core.q0.view(), BasisOptions::value())
+        .expect("wiggle value basis");
+    let d0 = family
+        .wiggle_basiswith_options(core.q0.view(), BasisOptions::first_derivative())
+        .expect("wiggle first-derivative basis");
+    let dd0 = family
+        .wiggle_basiswith_options(core.q0.view(), BasisOptions::second_derivative())
+        .expect("wiggle second-derivative basis");
+
+    let loss: Vec<[f64; 2]> = (0..n)
+        .map(|row| {
+            let (m1, m2, _) = binomial_neglog_q_derivatives_dispatch(
+                family.y[row],
+                family.weights[row],
+                core.q0[row] + etaw[row],
+                core.mu[row],
+                core.dmu_dq[row],
+                core.d2mu_dq2[row],
+                core.d3mu_dq3[row],
+                &family.link_kind,
+            );
+            [m1, m2]
         })
         .collect();
-    let u = array![0.07, -0.04, 0.21, 0.08, -0.13];
-    let v = array![-0.11, 0.13, -0.05, -0.22, 0.09];
-    let matrices = |specs: &[ParameterBlockSpec]| {
-        let workspace = family
-            .exact_newton_joint_hessian_workspace(&states, specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        [
-            workspace.hessian_dense(),
-            workspace.directional_derivative(&u),
-            workspace.second_directional_derivative(&u, &v),
-        ]
-        .map(|matrix| matrix.expect("workspace matrix").expect("workspace matrix present"))
-    };
-    for (operator, dense) in matrices(&operators).iter().zip(&matrices(&specs)) {
-        assert_close_matrix(operator, dense, 1e-12, "designs applied as operators");
+
+    struct TowerBatch<'a> {
+        b0: &'a Array2<f64>,
+        d0: &'a Array2<f64>,
+        dd0: &'a Array2<f64>,
+        betaw: &'a Array1<f64>,
+        loss: &'a [[f64; 2]],
     }
-}
 
-#[path = "tests_wiggle_ls.rs"]
-mod wiggle_ls;
-
-// gam#2647: the joint penalized Hessian's non-singularity, asserted.
-#[path = "tests_2647_gauge.rs"]
-mod gauge_2647;
-
-/// gam#3879: the block builder refuses a log-sigma design that carries the
-/// intercept, the exact scale gauge of `q = -threshold/sigma`, instead of
-/// fitting the collapse it induces. The second half is the positive control:
-/// the same term collection through `binomial_log_sigma_gauge_spec` builds, has
-/// no intercept, and carries only the formula-native penalty.
-#[test]
-pub(crate) fn binomial_location_scale_builder_refuses_log_sigma_intercept_3879() {
-    let n = 12usize;
-    let mut data = Array2::<f64>::zeros((n, 2));
-    for i in 0..n {
-        let t = i as f64 / (n as f64 - 1.0);
-        data[[i, 0]] = t;
-        data[[i, 1]] = (2.0 * std::f64::consts::PI * t).sin();
+    #[inline(never)]
+    fn tower_row(batch: &TowerBatch<'_>, row: usize, eta_t: f64, eta_ls: f64) -> f64 {
+        let [m1, m2] = batch.loss[row];
+        let eta_t_t = Order2::<3>::variable(eta_t, 0);
+        let eta_ls_t = Order2::<3>::variable(eta_ls, 1);
+        let q0_tower = (eta_t_t * -1.0) * (eta_ls_t * -1.0).exp();
+        let pw = batch.b0.ncols();
+        let mut folded = 0.0;
+        for j in 0..pw {
+            let mut q = q0_tower;
+            for k in 0..pw {
+                let coef = if k == j {
+                    Order2::<3>::variable(batch.betaw[j], 2)
+                } else {
+                    Order2::<3>::constant(batch.betaw[k])
+                };
+                let basis_k =
+                    q0_tower.compose_unary([batch.b0[[row, k]], batch.d0[[row, k]], batch.dd0[[row, k]], 0.0, 0.0]);
+                q = q + coef * basis_k;
+            }
+            let nll = q.compose_unary([0.0, m1, m2, 0.0, 0.0]);
+            folded += nll.h[0][0] + nll.h[0][2] + nll.h[2][2];
+        }
+        folded
     }
-    let y = Array1::from_iter((0..n).map(|i| if i % 3 == 0 || i % 5 == 0 { 1.0 } else { 0.0 }));
-    let builder = BinomialLocationScaleTermBuilder {
-        mean_offset: Array1::zeros(n),
-        noise_offset: Array1::zeros(n),
-        y,
-        weights: Array1::from_elem(n, 1.0),
-        link_kind: InverseLink::Standard(StandardLink::Probit),
-        meanspec: simple_matern_term_collection(&[0, 1], 0.45),
-        noisespec: single_linear_term_collection("x0", 0),
-    };
-    let mean_design =
-        build_term_collection_design(data.view(), builder.meanspec()).expect("mean design");
-    let noise_design =
-        build_term_collection_design(data.view(), builder.noisespec()).expect("noise design");
-    assert!(
-        !noise_design.intercept_range.is_empty(),
-        "#3879 fixture premise: an ungauged log_sigma spec carries the intercept"
-    );
-    let rho = compose_theta_from_hints_test(
-        mean_design.penalties.len(),
-        noise_design.penalties.len(),
-        &None,
-        &None,
-        &Array1::zeros(0),
-    );
-    let err = match builder.build_blocks(&rho, &mean_design, &noise_design, None, None) {
-        Ok(_) => panic!("#3879: a binomial log_sigma design with an intercept must be refused"),
-        Err(err) => err.to_string(),
-    };
-    assert!(err.contains("exact scale gauge"), "{err}");
 
-    let gauged = binomial_log_sigma_gauge_spec(single_linear_term_collection("x0", 0));
-    let noise_design =
-        build_term_collection_design(data.view(), &gauged).expect("gauge-fixed design");
-    assert!(noise_design.intercept_range.is_empty());
-    assert_eq!(noise_design.design.ncols(), 1);
-    let rho = compose_theta_from_hints_test(
-        mean_design.penalties.len(),
-        noise_design.penalties.len(),
-        &None,
-        &None,
-        &Array1::zeros(0),
+    let tower_batch = TowerBatch {
+        b0: &b0,
+        d0: &d0,
+        dd0: &dd0,
+        betaw,
+        loss: &loss,
+    };
+
+    // Sanity: both arms produce finite folds on every row of the fixture.
+    for row in 0..n {
+        assert!(production_row(&rows[row], eta_t[row], eta_ls[row]).is_finite());
+        assert!(tower_row(&tower_batch, row, eta_t[row], eta_ls[row]).is_finite());
+    }
+
+    // Speed contract, release profile only (`SpeedGate::open` documents why):
+    // one arm call is one row; a batch walks the fixture's rows in turn, each at
+    // its own nudged predictors.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let mut gate = SpeedGate::open("BLS-WIGGLE-ORDER2-932");
+    let mut production_cursor = 0usize;
+    let mut tower_cursor = 0usize;
+    let timing = paired_interleaved(
+        15,
+        10,
+        0x9320_B15B,
+        batched(n, |nudge| {
+            let row = production_cursor % n;
+            production_cursor += 1;
+            production_row(&rows[row], eta_t[row] + nudge, eta_ls[row] + nudge)
+        }),
+        batched(n, |nudge| {
+            let row = tower_cursor % n;
+            tower_cursor += 1;
+            tower_row(&tower_batch, row, eta_t[row] + nudge, eta_ls[row] + nudge)
+        }),
     );
-    builder
-        .build_blocks(&rho, &mean_design, &noise_design, None, None)
-        .expect("#3879: the gauge-fixed log_sigma design builds");
+    gate.faster("order2", &timing, "production", "per_column_tower");
+    gate.finish();
 }

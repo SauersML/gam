@@ -115,10 +115,11 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
     let mut previous_error = f64::INFINITY;
     for order in [9, 15, 21] {
         let gh = GaussHermite::new(order).expect("rule");
-        let from = Grid::standard(&gh, vec![0], &0.0);
+        let from = Arc::new(Grid::standard(&gh, vec![0], &0.0));
         // The next node's grid, at the predicted moments.
         let to = from.at(&gh, vec![phi * mean], &[phi * phi * variance + q]);
         let density = SplitDensity {
+            grid: Arc::clone(&from),
             smooth: (0..from.size())
                 .map(|i| gaussian(*from.coordinate(i, 0), 0.0, 1.0).ln() - log_c)
                 .collect(),
@@ -132,7 +133,7 @@ fn a_forward_step_interpolates_no_node_factor_2964() {
                 constant: 0.0,
             },
         };
-        let kernel = ForwardKernel::new(&gh, &from, &density, &to, &[AtomTransition::new(&kappa)]);
+        let kernel = ForwardKernel::new(&gh, &density, &to, &[AtomTransition::new(&kappa)]);
         let predicted = kernel.log_predicted();
         let mut error = 0.0_f64;
         for (j, &log_p) in predicted.iter().enumerate() {
@@ -159,7 +160,7 @@ fn by_target(values: &[f64], targets: usize) -> Vec<Vec<f64>> {
 #[test]
 fn forward_kernel_is_exact_on_a_gaussian() {
     let gh = GaussHermite::new(15).expect("rule");
-    let from = Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0);
+    let from = Arc::new(Grid::new(&gh, vec![0.1], vec![0.9], vec![0], &0.0));
     let to = Grid::new(&gh, vec![0.4], vec![0.5], vec![0], &0.0);
     let kappa = 0.35;
     let transition = AtomTransition::new(&kappa);
@@ -176,7 +177,7 @@ fn forward_kernel_is_exact_on_a_gaussian() {
         .map(|i| gaussian(*from.coordinate(i, 0), mu0, sigma0 * sigma0).ln())
         .collect();
     let kernel =
-        ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &[transition.clone()]);
+        ForwardKernel::new(&gh, &SplitDensity::whole(&from, &log_alpha), &to, &[transition.clone()]);
     let predicted = kernel.log_predicted();
     let tau2 = phi * phi * sigma0 * sigma0 + q;
     let rows: Vec<Vec<f64>> = kernel.rows().flat_map(|rows| by_target(&rows.transfer(), rows.targets.len())).collect();
@@ -239,14 +240,15 @@ fn forward_kernel_is_exact_on_a_gaussian() {
     }
 }
 
-/// Two correlated atoms, one of which does not move: the prediction, the source's
-/// conditional mean and the innovation's are those of the bivariate normal law.
+/// Two correlated atoms, one of which does not move: the prediction and the source's
+/// conditional mean are those of the bivariate normal law.
 #[test]
 fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     let gh = GaussHermite::new(21).expect("rule");
     let transitions = [AtomTransition::new(&0.35), AtomTransition::new(&0.0)];
-    let from = Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0)
-        .at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]);
+    let from = Arc::new(
+        Grid::standard(&gh, axis_order(&[0.35, 0.0]), &0.0).at(&gh, vec![0.1, -0.1], &[0.55, -0.15, -0.15, 0.45]),
+    );
     assert_eq!(from.atoms, [1, 0], "the static atom's axis comes first");
     let (mean, cov) = ([0.3, -0.2], [0.5, -0.2, -0.2, 0.4]);
     let phi = [transitions[0].phi, transitions[1].phi];
@@ -265,24 +267,14 @@ fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
     };
     let point = |grid: &Grid<f64>, i: usize| [*grid.coordinate(i, 0), *grid.coordinate(i, 1)];
     let log_alpha: Vec<f64> = (0..from.size()).map(|i| log_normal(point(&from, i), mean, cov)).collect();
-    let kernel = ForwardKernel::new(&gh, &from, &SplitDensity::whole(&log_alpha), &to, &transitions);
+    let kernel = ForwardKernel::new(&gh, &SplitDensity::whole(&from, &log_alpha), &to, &transitions);
     let predicted = kernel.log_predicted();
     let targets = kernel.rows().flat_map(|rows| {
         let batch = rows.targets.len();
-        let innovations = [0, 1].map(|k| {
-            let (u, z) = kernel.innovations(&rows.targets, k);
-            (by_target(&u, batch), by_target(&z, batch))
-        });
-        let (transfer, weights) = (by_target(&rows.transfer(), batch), by_target(&rows.weights, batch));
-        rows.targets.enumerate().map(move |(at, j)| {
-            let moments = innovations.each_ref().map(|(u, z)| {
-                let mean = |values: &[f64]| weights[at].iter().zip(values).map(|(w, value)| w * value).sum::<f64>();
-                (mean(&u[at]), mean(&z[at]))
-            });
-            (j, transfer[at].clone(), moments)
-        })
+        let transfer = by_target(&rows.transfer(), batch);
+        rows.targets.zip(transfer)
     });
-    for (j, transfer, moments) in targets {
+    for (j, transfer) in targets {
         let target = point(&to, j);
         let next_mean = [phi[0] * mean[0], mean[1]];
         let exact = log_normal(target, next_mean, next);
@@ -292,10 +284,6 @@ fn forward_kernel_is_exact_on_a_correlated_gaussian_with_a_static_atom() {
             let exact = mean[k] + cov[2 * k] * phi[0] * s[0] + cov[2 * k + 1] * phi[1] * s[1];
             let carried: f64 = transfer.iter().enumerate().map(|(i, t)| t * from.coordinate(i, k)).sum();
             assert!((carried - exact).abs() < 1e-8, "node {j}, atom {k}: {carried} against {exact}");
-            let (u, z) = moments[k];
-            assert!((z - exact).abs() < 1e-8, "node {j}, atom {k}: {z} against {exact}");
-            let innovation = if k == 0 { (target[0] - phi[0] * exact) / q.sqrt() } else { 0.0 };
-            assert!((u - innovation).abs() < 1e-7, "node {j}, atom {k}: {u} against {innovation}");
         }
     }
 }
@@ -476,23 +464,28 @@ fn finite_difference_subject() -> (SubjectNodes, Vec<f64>) {
 }
 
 /// A subject's marginal with its derivatives in the node log-intensities
-/// themselves, mark by mark, then the loadings, the rates and the log noise scales,
-/// at the default quadrature tolerance, the accuracy a fit certifies its grid to.
+/// themselves, mark by mark, then the loadings and the log noise scales, at the
+/// default quadrature tolerance, the accuracy a fit certifies its grid to.
 fn node_derivatives<S: Jet>(inputs: &SubjectInputs<'_, S>) -> Result<SubjectOutput<S>, super::cohort::EventHistoryError> {
     let identity = Array2::eye(inputs.nodes.len());
-    let one = inputs.eta0[0].constant_like(1.0);
-    let zero = inputs.eta0[0].constant_like(0.0);
     let coefficients = Coefficients {
         designs: &vec![identity.view(); inputs.nodes.counts.ncols()],
-        charts: &vec![Some([one, zero]); inputs.rates.len()],
         normaliser_slopes: None,
     };
     let tolerance = EventHistorySpec::new(Vec::new()).quadrature_tolerance;
     subject_marginal(inputs, Evaluation::Derivatives { tolerance, coefficients })
 }
 
-/// `read` of the inputs of a two-mark subject on `atoms` atoms at `theta`, laid out as
-/// [`node_derivatives`] are; `measured` names the marks with a noise scale.
+/// The entries of [`at_theta`]'s `theta` that [`node_derivatives`] are taken in: all of the
+/// `width` but the rates of the `atoms`.
+fn without_rates(nodes: &SubjectNodes, atoms: usize, width: usize) -> Vec<usize> {
+    let rates = 2 * (nodes.len() + atoms)..2 * (nodes.len() + atoms) + atoms;
+    (0..width).filter(|q| !rates.contains(q)).collect()
+}
+
+/// `read` of the inputs of a two-mark subject on `atoms` atoms at `theta`: the node
+/// log-intensities mark by mark, the loadings, the rates and the log noise scales;
+/// `measured` names the marks with a noise scale.
 fn at_theta<S: Jet, R>(
     nodes: &SubjectNodes,
     gh: &GaussHermite,
@@ -549,7 +542,7 @@ fn derivative_mismatches<const P: usize>(
 ) -> Vec<String> {
     let slopes = |theta: &[f64]| slopes_at::<P>(nodes, gh, theta, atoms, measured);
     let base = at_theta(nodes, gh, theta, atoms, measured, node_derivatives).expect("marginal");
-    let (n, own) = (nodes.len(), slopes(theta));
+    let (n, own, read) = (nodes.len(), slopes(theta), without_rates(nodes, atoms, P));
     let mut mismatches = Vec::new();
     let mut compare = |what: String, value: f64, difference: f64, tolerance: f64| {
         let relative = (value - difference).abs() / (1.0 + difference.abs());
@@ -570,10 +563,12 @@ fn derivative_mismatches<const P: usize>(
         if i < 2 * n && !measured.contains(&(i / n)) {
             compare(format!("posterior score {i}"), base.scores[(i % n) * 2 + i / n], difference, tolerance);
         }
-        for j in 0..P {
+        let Some(row) = read.iter().position(|&q| q == i) else { continue };
+        for (column, &j) in read.iter().enumerate() {
             let difference = (plus.rows[j] - minus.rows[j]) / (2.0 * h);
-            compare(format!("Hessian entry {i}, {j}"), base.hessian[i * P + j], difference, 1e-3);
-            compare(format!("Hessian entry {j}, {i}"), base.hessian[j * P + i], base.hessian[i * P + j], 1e-9);
+            let [entry, mirrored] = [(row, column), (column, row)].map(|(a, b)| base.hessian[a * read.len() + b]);
+            compare(format!("Hessian entry {i}, {j}"), entry, difference, 1e-3);
+            compare(format!("Hessian entry {j}, {i}"), mirrored, entry, 1e-9);
         }
     }
     mismatches
@@ -581,7 +576,9 @@ fn derivative_mismatches<const P: usize>(
 
 #[test]
 fn gradient_and_hessian_match_central_differences() {
-    let gh = GaussHermite::new(31).expect("rule");
+    // At order 17 this subject's value is within 1e-9 of order 31's, so 15 points leave
+    // the limits room.
+    let gh = GaussHermite::new(15).expect("rule");
     let (nodes, theta) = finite_difference_subject();
     assert_eq!(derivative_mismatches::<14>(&nodes, &gh, &theta, 2, &[], 1e-6), Vec::<String>::new());
 }
@@ -610,7 +607,7 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     };
     let plus_u = evaluate_at(&nodes, &gh, &shifted(h, &u));
     let minus_u = evaluate_at(&nodes, &gh, &shifted(-h, &u));
-    for idx in 0..p * p {
+    for idx in 0..two.hessian.len() {
         let fd = (plus_u.hessian[idx] - minus_u.hessian[idx]) / (2.0 * h);
         let dual = two.hessian[idx].eps();
         assert!(
@@ -625,7 +622,7 @@ fn directional_duals_match_finite_differences_of_the_hessian() {
     };
     let plus_v = one_at(&shifted(h, &v));
     let minus_v = one_at(&shifted(-h, &v));
-    for idx in 0..p * p {
+    for idx in 0..two.hessian.len() {
         let fd = (plus_v[idx].eps() - minus_v[idx].eps()) / (2.0 * h);
         let dual = two.hessian[idx].eps_del();
         assert!(
@@ -1103,9 +1100,10 @@ fn the_information_behind_jeffreys_prior_matches_its_derivatives() {
     let contracted = Array2::from_shape_fn((2, 2), |(a, b)| (&weight * &second(&beta, &axes[a], &axes[b])).sum());
     let largest_gap = (&trace(&beta) - &contracted).iter().fold(0.0_f64, |most, x| most.max(x.abs()));
     assert!(largest_gap < 1e-12 * trace(&beta).sum().abs(), "{} against {contracted}", trace(&beta));
+    let third = family.jeffreys_third_information_derivative().expect("supplied");
     let completion = family.jeffreys_completion_outer_derivatives().expect("supplied");
     let along = |at: &Array1<f64>| {
-        read(completion.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
+        read(third.contracted_trace_hessian_directional(&states(at), &specs, &weight, &u))
     };
     check("trace, first", &along(&beta), &trace, &u);
     let twice = read(completion.contracted_trace_hessian_second_directional(&states(&beta), &specs, &weight, &u, &v));
@@ -3596,7 +3594,8 @@ fn constant_rates_match_their_exact_posterior_with_a_mark_nobody_had() {
 }
 
 /// Forty people followed for one unit of time, with `counts[d]` of them having mark `d`
-/// once. The people of each mark are spread over those of the mark before.
+/// once. The people of each mark are spread over those of the mark before, and as many
+/// people have two marks as would by chance.
 fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
     let subjects = 40;
     let steps = [1, 7, 11];
@@ -3613,7 +3612,7 @@ fn small_cohort(counts: &[usize]) -> EventHistoryCohort {
                 entry: 0.0,
                 exit: 1.0,
                 events: (0..counts.len())
-                    .filter(|&mark| steps[mark] * s % subjects < counts[mark])
+                    .filter(|&mark| (steps[mark] * s + 2 * mark) % subjects < counts[mark])
                     .map(|mark| Event { time: (2 * s + 1 + mark) as f64 / (2 * subjects + 3) as f64, mark })
                     .collect(),
                 segments: vec![CovariateSegment { start: 0.0, row: s }],
@@ -3831,9 +3830,10 @@ fn a_rare_rate_has_the_moments_of_its_gamma_posterior() {
     }
 }
 
-/// A forecast of a mark seen three times, over an exposure `E`, expects it `3t/E` times
-/// by `t`, with standard deviation `√3 t/E`: the moments of the rate's own posterior.
-/// The Gaussian at the mode expects 18 % more. The model's draws are held to a
+/// A mark seen three times over an exposure `E` has the baseline rate its exact posterior
+/// expects. In units of `1/E` the rate `m` has the density `m² e^{−m}` times Jeffreys'
+/// prior `√(1 − e^{−m/4})`, whose slope is the prior's share in [`events_with_prior`].
+/// The Gaussian at the mode expects about 15 % more. The model's draws are held to a
 /// twentieth of the standard deviation.
 #[test]
 fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
@@ -3850,11 +3850,17 @@ fn a_rare_marks_forecast_has_the_mean_of_its_rates_posterior() {
     let exposure: f64 = cohort.subjects.iter().map(|subject| subject.exit - subject.entry).sum();
     let fit = fit_event_history(&mut cohort, &EventHistorySpec::new(vec![intercept_only_spec()])).expect("fit");
     assert_eq!(fit.rank(), 0, "the constant-hazard fixture must be rank zero: {:?}", fit.rank_path);
-    assert!((fit.mark_coefficients(2)[0].exp() * exposure / 3.0 - 1.0).abs() < 1e-4);
+    let mode = fit.mark_coefficients(2)[0].exp() * exposure;
+    assert!((mode / events_with_prior(3.0) - 1.0).abs() < 1e-3, "fitted at {mode} events");
+    let moment = |power: i32| -> f64 {
+        (1..60_000).map(|i| f64::from(i) * 1e-3).map(|m| m.powi(power + 2) * (-m).exp() * (-(-m / 4.0).exp_m1()).sqrt()).sum()
+    };
+    let exact = moment(1) / moment(0);
+    let sd = (moment(2) / moment(0) - exact * exact).sqrt();
     let predictor = predictor_of(&fit, &cohort);
     let mean = predictor.baseline_rates(array![[0.0, 1.0]].view(), 0).expect("baseline rates")[[0, 2]] * exposure;
-    emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, 3 exact, {:.4} log-normal", 3.0 * (1.0_f64 / 6.0).exp()));
-    assert!((mean - 3.0).abs() < 2.0 * 0.05 * 3.0_f64.sqrt(), "mean rate {mean}/E for 3/E");
+    emit(&format!("[rare mark] {seen} events cut to 3: mean rate {mean:.4}/E, exact {exact:.4} ± {sd:.4}"));
+    assert!((mean - exact).abs() < 2.0 * 0.05 * sd, "mean rate {mean}/E, exact {exact}/E");
 }
 
 /// A saved predictor forecasts what the fit it came from forecasts, bit for
@@ -6184,8 +6190,8 @@ fn readings_alone_give_the_exact_gaussian_likelihood_at_any_order_2961() {
     }
 }
 
-/// The derivative pass against differences of the exact Gaussian likelihood, in every
-/// predictor, loading, rate and noise scale.
+/// The slopes against differences of the exact Gaussian likelihood in every predictor,
+/// loading, rate and noise scale, and the derivative pass's Hessian in all but the rates.
 #[test]
 fn reading_derivatives_match_the_exact_gaussian_likelihood_2961() {
     let (nodes, theta) = reading_chain(-0.7);
@@ -6193,6 +6199,7 @@ fn reading_derivatives_match_the_exact_gaussian_likelihood_2961() {
     let gh = GaussHermite::new(21).expect("rule");
     let out = at_theta(&nodes, &gh, &theta, 2, &[0, 1], node_derivatives).expect("marginal");
     let gradient = slopes_at::<18>(&nodes, &gh, &theta, 2, &[0, 1]).rows;
+    let read = without_rates(&nodes, 2, p);
     let at = |steps: &[(usize, f64)]| {
         let mut moved = theta.clone();
         for &(i, step) in steps {
@@ -6207,11 +6214,12 @@ fn reading_derivatives_match_the_exact_gaussian_likelihood_2961() {
         if !((gradient[i] - exact).abs() < 1e-6 * (1.0 + exact.abs())) {
             wrong.push(format!("gradient {i}: {} vs {exact}", gradient[i]));
         }
-        for j in 0..=i {
+        let Some(row) = read.iter().position(|&q| q == i) else { continue };
+        for (column, &j) in read[..=row].iter().enumerate() {
             let exact = (at(&[(i, g), (j, g)]) - at(&[(i, g), (j, -g)]) - at(&[(i, -g), (j, g)])
                 + at(&[(i, -g), (j, -g)]))
                 / (4.0 * g * g);
-            let value = out.hessian[i * p + j];
+            let value = out.hessian[row * read.len() + column];
             if !((value - exact).abs() < 1e-4 * (1.0 + exact.abs())) {
                 wrong.push(format!("hessian {i},{j}: {value} vs {exact}"));
             }

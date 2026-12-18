@@ -238,6 +238,30 @@ impl BernoulliMarginalSlopeFamily {
         }
     }
 
+    /// The log-likelihood and score of whichever model is fitted. Refuses a deviation that is not
+    /// monotone.
+    pub(super) fn joint_gradient(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<ExactNewtonJointGradientEvaluation, String> {
+        self.validate_exact_monotonicity(block_states)?;
+        if self.residual_active() {
+            // The tangent Jacobian's `v` row is `2Σ_rrβ`, so the generic
+            // gradient pullback is exact; only the Hessian channels carry the
+            // curvature of `v`.
+            let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
+            let cache = build_row_kernel_cache(&kernel)?;
+            return Ok(Self::row_kernel_joint_gradient(&kernel, &cache));
+        }
+        if self.effective_flex_active(block_states)? {
+            let cache = self.build_exact_eval_cache(block_states)?;
+            return self.flex_joint_gradient(block_states, &cache);
+        }
+        let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
+        let cache = build_row_kernel_cache(&kernel)?;
+        Ok(Self::row_kernel_joint_gradient(&kernel, &cache))
+    }
+
     /// The log-likelihood, score and joint Hessian of whichever model is fitted.
     pub(super) fn joint_gradient_hessian(
         &self,

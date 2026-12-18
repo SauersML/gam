@@ -7,8 +7,8 @@ use gam::estimate::outer_eval_capture::{
     QuadratureMarginalAudit, enable_rho_outer_audit, take_rho_outer_audit,
 };
 use gam::estimate::{
-    ExternalOptimOptions, FitOptions, evaluate_externalcost, evaluate_externalgradient,
-    optimize_external_designwith_heuristic_log_lambdas,
+    ExternalCriterion, ExternalOptimOptions, FitOptions, evaluate_externalcost,
+    optimize_external_designwith_heuristic_log_lambdas, with_external_criterion,
 };
 use gam::matrix::DesignMatrix;
 use gam::smooth::{BlockwisePenalty, build_term_collection_design};
@@ -110,18 +110,24 @@ impl Problem {
         (cost, audit.quadrature_marginal)
     }
 
+    /// `evaluate` on one criterion, which fixes what it carries at `first`.
     #[track_caller]
-    pub(crate) fn gradient(&self, rho: &[f64]) -> Array1<f64> {
-        evaluate_externalgradient(
+    pub(crate) fn on_one_criterion<R>(
+        &self,
+        first: &[f64],
+        evaluate: impl FnOnce(&ExternalCriterion<'_, '_>) -> R,
+    ) -> R {
+        with_external_criterion(
             self.y.view(),
             self.weights.view(),
             self.x.clone(),
             self.offset.view(),
             &self.penalties,
             &self.options,
-            &Array1::from(rho.to_vec()),
+            &Array1::from(first.to_vec()),
+            |criterion| Ok(evaluate(criterion)),
         )
-        .expect("outer gradient")
+        .expect("the criterion of the problem")
     }
 
     /// The gradient against a central difference of the criterion. Every entry must
@@ -131,24 +137,27 @@ impl Problem {
     pub(crate) fn check(&self, case: &str, points: &[&[f64]], step: f64, tolerance: f64) {
         let mut failures = Vec::new();
         for &point in points {
-            let analytic = self.gradient(point);
-            assert_eq!(analytic.len(), point.len());
-            for (k, &exact) in analytic.iter().enumerate() {
-                let at = |offset: f64| {
-                    let mut moved = point.to_vec();
-                    moved[k] += offset;
-                    self.cost(&moved).expect("outer criterion")
-                };
-                let numeric = (at(step) - at(-step)) / (2.0 * step);
-                let error = (exact - numeric).abs() / exact.abs().max(numeric.abs()).max(1e-3);
-                eprintln!("{case} rho={point:?} [{k}]: {exact:.8e} error {error:.1e}");
-                if !(error < tolerance) {
-                    failures.push(format!(
-                        "rho={point:?} entry {k}: analytic {exact:.8e}, difference {numeric:.8e}, \
-                         error {error:.1e}"
-                    ));
+            self.on_one_criterion(point, |criterion| {
+                let there = Array1::from(point.to_vec());
+                let analytic = criterion.gradient(&there).expect("outer gradient");
+                assert_eq!(analytic.len(), point.len());
+                for (k, &exact) in analytic.iter().enumerate() {
+                    let at = |offset: f64| {
+                        let mut moved = there.clone();
+                        moved[k] += offset;
+                        criterion.cost(&moved).expect("outer criterion")
+                    };
+                    let numeric = (at(step) - at(-step)) / (2.0 * step);
+                    let error = (exact - numeric).abs() / exact.abs().max(numeric.abs()).max(1e-3);
+                    eprintln!("{case} rho={point:?} [{k}]: {exact:.8e} error {error:.1e}");
+                    if !(error < tolerance) {
+                        failures.push(format!(
+                            "rho={point:?} entry {k}: analytic {exact:.8e}, difference \
+                             {numeric:.8e}, error {error:.1e}"
+                        ));
+                    }
                 }
-            }
+            });
         }
         assert!(
             failures.is_empty(),
@@ -162,9 +171,10 @@ impl Problem {
         vec![rho; self.penalties.len()]
     }
 
-    /// Search from `ρ = start` in every coordinate, without the inference after it.
+    /// Search from `ρ = start` in every coordinate, or from where a fit starts, without the
+    /// inference after it.
     #[track_caller]
-    pub(crate) fn fit_from(&self, start: f64) -> Optimum {
+    pub(crate) fn fit_from(&self, start: Option<f64>) -> Optimum {
         let options = ExternalOptimOptions {
             family: self.options.family.clone(),
             fit: FitOptions {
@@ -173,6 +183,7 @@ impl Problem {
                 ..self.options.fit.clone()
             },
         };
+        let first = start.map(|rho| self.everywhere(rho));
         enable_rho_outer_audit();
         let fit = optimize_external_designwith_heuristic_log_lambdas(
             self.y.view(),
@@ -180,12 +191,12 @@ impl Problem {
             self.x.clone(),
             self.offset.view(),
             self.penalties.clone(),
-            Some(&self.everywhere(start)),
+            first.as_deref(),
             &options,
         )
         .expect("the outer search");
         let audit = take_rho_outer_audit().expect("the search ran on this thread");
-        assert!(fit.outer_converged, "the search from {start} did not converge");
+        assert!(fit.outer_converged, "the search from {start:?} did not converge");
         Optimum {
             log_lambdas: fit.log_lambdas.to_vec(),
             criterion: fit.reml_score.expect("the fit has a criterion"),

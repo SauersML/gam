@@ -3,14 +3,11 @@ use super::reml_outer_engine::DesignDriftOperator;
 use gam_linalg::matrix::{DesignMatrix, SignedWeightsArc};
 use ndarray::Zip;
 
-#[inline]
 pub(crate) fn directional_curvature_weights(
     c_array: &Array1<f64>,
     eta_direction: &Array1<f64>,
 ) -> Array1<f64> {
-    let crate::pirls::DirectionalWorkingCurvature::Diagonal(weights) =
-        crate::pirls::directionalworking_curvature_from_c_array(c_array, eta_direction);
-    weights
+    c_array * eta_direction
 }
 
 // ─── Binomial auxiliary terms for link-parameter ext_coord construction ───
@@ -18,10 +15,6 @@ pub(crate) fn directional_curvature_weights(
 // Mirrors the `BinomialAuxTerms` in estimate.rs but is local to the REML
 // module so that hyper.rs can compute per-observation likelihood derivatives
 // without depending on the estimate module's private helpers.
-
-/// `(i, j) ↦` the fixed-β second partials of one coordinate pair.
-pub(crate) type HyperPairFn =
-    Box<dyn Fn(usize, usize) -> super::reml_outer_engine::HyperCoordPairResult + Send + Sync>;
 
 /// The fixed-β objects of every ψ coordinate at one evaluation.
 pub(crate) struct TauObjects {
@@ -36,29 +29,29 @@ pub(crate) struct TauObjects {
 }
 
 struct TauSecondOrder {
-    ext_pair: HyperPairFn,
-    rho_ext_pair: HyperPairFn,
+    ext_pair: super::reml_outer_engine::HyperCoordPairFn,
+    rho_ext_pair: super::reml_outer_engine::HyperCoordPairFn,
     /// `D_β B_τ[·]`, absent where the working weights do not move with `β`.
     fixed_drift: Option<super::reml_outer_engine::FixedDriftDerivFn>,
 }
 
 impl TauObjects {
-    /// Make these the design-moving coordinates of `assembly`.
+    /// Make these the design-moving coordinates of `solution`.
     pub(crate) fn install(
         self,
-        assembly: &mut super::assembly::InnerAssembly<'_>,
+        solution: &mut super::reml_outer_engine::InnerSolution<'_>,
     ) -> Result<(), EstimationError> {
-        assembly.ext_coords = self.coords;
+        solution.ext_coords = self.coords;
         if let Some(derivatives) = self.learned_link {
-            assembly.deriv_provider = Some(Arc::new(derivatives));
+            solution.deriv_provider = Arc::new(derivatives);
         }
         if let Some(second_order) = self.second_order {
-            assembly.ext_coord_pair_fn = Some(second_order.ext_pair);
-            assembly.rho_ext_pair_fn = Some(second_order.rho_ext_pair);
-            assembly.fixed_drift_deriv = second_order.fixed_drift;
+            solution.ext_coord_pair_fn = Some(second_order.ext_pair);
+            solution.rho_ext_pair_fn = Some(second_order.rho_ext_pair);
+            solution.fixed_drift_deriv = second_order.fixed_drift;
         }
         if let Some(geometry) = self.jeffreys
-            && let Some(laplace) = assembly.firth.as_ref().and_then(|term| term.laplace.as_ref())
+            && let Some(laplace) = solution.firth.as_ref().and_then(|term| term.laplace.as_ref())
         {
             laplace.move_design(geometry)?;
         }
@@ -330,7 +323,7 @@ impl<'a> RemlState<'a> {
                 }
             };
             let mut result =
-                self.evaluate_unified_with_psi_ext(&rho, Some(theta), eval_mode, hyper_dirs)?;
+                self.evaluate_unified_with_psi_ext(&rho, theta, eval_mode, hyper_dirs)?;
             let cost = result.cost;
             let grad = result
                 .gradient_for_mode(eval_mode, theta.len())
@@ -552,8 +545,8 @@ impl<'a> RemlState<'a> {
             jeffreys,
             learned_link,
             second_order: Some(TauSecondOrder {
-                ext_pair: Box::new(move |i: usize, j: usize| ext_geometry.tau_tau_pair(i, j)),
-                rho_ext_pair: Box::new(move |k: usize, j: usize| {
+                ext_pair: Arc::new(move |i: usize, j: usize| ext_geometry.tau_tau_pair(i, j)),
+                rho_ext_pair: Arc::new(move |k: usize, j: usize| {
                     let moved = rho_geometry.penalty_partials[j][k].as_ref();
                     let (a, g) = moved.map_or_else(
                         || (0.0, Array1::zeros(p)),
@@ -582,7 +575,7 @@ impl<'a> RemlState<'a> {
                 }),
                 fixed_drift: (!is_gaussian_identity).then(
                     || -> super::reml_outer_engine::FixedDriftDerivFn {
-                        Box::new(move |index: usize, delta: &Array1<f64>| {
+                        Arc::new(move |index: usize, delta: &Array1<f64>| {
                             geometry.fixed_drift_derivative(index, delta)
                         })
                     },
@@ -609,27 +602,10 @@ impl<'a> RemlState<'a> {
         let (y, eta) = (&self.y, &bundle.pirls_result.final_eta);
         let likelihood = &self.config.likelihood;
         let mixture = self.runtime_mixture_link_state.as_ref().filter(|mix| !mix.rho.is_empty());
-        let columns = if let Some(shape) = &self.runtime_sas_link_state {
-            let (epsilon, log_delta) = (shape.epsilon, shape.log_delta);
-            let beta_logistic = matches!(
-                self.config.link_function(),
-                gam_problem::LinkFunction::BetaLogistic
-            );
+        let columns = if let Some(shape) = &self.runtime_beta_logistic_state {
             ParameterColumns::of(2, self.weights, |i| {
-                let (jets, complement) = if beta_logistic {
-                    (
-                        links::beta_logistic_inverse_link_jetwith_param_partials(
-                            eta[i], log_delta, epsilon,
-                        ),
-                        links::beta_logistic_link_complement(eta[i], log_delta, epsilon),
-                    )
-                } else {
-                    let jets =
-                        links::sas_inverse_link_jetwith_param_partials(eta[i], epsilon, log_delta)?;
-                    let complement =
-                        links::sas_link_complement(eta[i], epsilon, log_delta, jets.jet.mu);
-                    (jets, complement)
-                };
+                let jets = links::beta_logistic_inverse_link_jetwith_param_partials(eta[i], shape);
+                let [_, complement] = links::beta_logistic_probabilities(eta[i], shape);
                 BinomialLinkRow::at(
                     i,
                     y[i],
@@ -703,7 +679,7 @@ impl<'a> RemlState<'a> {
                 a: -log_likelihood,
                 g: -x.t().dot(score),
                 drift: super::reml_outer_engine::HyperCoordDrift::from_dense(
-                    super::assembly::xt_diag_x_dense(&x, weight),
+                    gam_linalg::faer_ndarray::fast_xt_diag_x(&*x, weight),
                 ),
                 // The penalties do not depend on a parameter of the likelihood.
                 ld_s: 0.0,
@@ -781,15 +757,13 @@ fn link_ext_pair_objects_from_rows(
             continue;
         }
         g_pairs.push(-x_eff.t().dot(&d2u[idx]));
-        b_pairs.push(super::assembly::xt_diag_x_dense(&x_eff, &d2w[idx]));
+        b_pairs.push(gam_linalg::faer_ndarray::fast_xt_diag_x(&*x_eff, &d2w[idx]));
     }
 
     let a_pairs = std::sync::Arc::new(a_pairs);
     let g_pairs = std::sync::Arc::new(g_pairs);
     let b_pairs = std::sync::Arc::new(b_pairs);
-    let pair_fn: Box<
-        dyn Fn(usize, usize) -> super::reml_outer_engine::HyperCoordPairResult + Send + Sync,
-    > = Box::new(
+    let pair_fn: super::reml_outer_engine::HyperCoordPairFn = Arc::new(
         move |i: usize, j: usize| -> super::reml_outer_engine::HyperCoordPairResult {
             if i >= aux_dim || j >= aux_dim {
                 return Err(format!(
@@ -813,7 +787,7 @@ fn link_ext_pair_objects_from_rows(
 
     let drift_x = std::sync::Arc::clone(&x_eff);
     let dw_deta = std::sync::Arc::new(dw_deta);
-    let drift_fn: super::reml_outer_engine::FixedDriftDerivFn = Box::new(
+    let drift_fn: super::reml_outer_engine::FixedDriftDerivFn = Arc::new(
         move |i: usize,
               delta: &Array1<f64>|
               -> Result<Option<super::reml_outer_engine::DriftDerivResult>, String> {
@@ -837,7 +811,7 @@ fn link_ext_pair_objects_from_rows(
             let eta_dir = drift_x.dot(delta);
             let diag = mixed * &eta_dir;
             Ok(Some(super::reml_outer_engine::DriftDerivResult::Dense(
-                super::assembly::xt_diag_x_dense(&drift_x, &diag),
+                gam_linalg::faer_ndarray::fast_xt_diag_x(&*drift_x, &diag),
             )))
         },
     );
@@ -853,7 +827,6 @@ fn link_ext_pair_objects_from_rows(
 /// other leaves the same class of silent omission this pair of functions
 /// exists to close (#2665).
 pub(crate) struct LinkExtPairObjects {
-    pub(crate) pair_fn:
-        Box<dyn Fn(usize, usize) -> super::reml_outer_engine::HyperCoordPairResult + Send + Sync>,
+    pub(crate) pair_fn: super::reml_outer_engine::HyperCoordPairFn,
     pub(crate) drift_fn: super::reml_outer_engine::FixedDriftDerivFn,
 }

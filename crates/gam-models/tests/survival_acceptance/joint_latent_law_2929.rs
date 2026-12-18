@@ -1,36 +1,22 @@
-//! gam#2929 acceptance: `K ≥ 2` scores on the declared-law survival path.
-//!
-//! With one slope surface per score the row index is `η = α(q, r) + rᵀz`, and
-//! the anchor reads only the law of the drive `rᵀz` in the row's context. The
-//! fixture is the moving-conditional-correlation case the marginal-slope doc
-//! measures a factor of 1.46 on: two conditionally standard-normal scores whose
-//! correlation runs over `±0.8` along a covariate `x`, so the drive's variance
-//! `rᵀΣ(x)r` moves across the covariate space while the pooled `Σ̄` stays put.
-//!
-//! Two claims:
-//!
-//! 1. **The anchored fit is calibrated where the pooled-Σ closed form is not.**
-//!    The data are simulated from the family's own model with `Σ(x)`, so
-//!    `Φ(−q(t))` is the marginal survival in every context. A closed-form fit
-//!    that can only see the pooled covariance lowers the identity with one
-//!    `c̄ = √(1 + rᵀΣ̄r)` and mispredicts `S(t | x, z)`; the fit anchored on the
-//!    joint law of the score vector, transported by the conditional covariance
-//!    on the marginal-index span, predicts it.
-//! 2. **The joint law is persisted and replayed.** The saved model's index at
-//!    every training row is the anchor of the persisted law in that row's
-//!    context — recomputed here by bisection from the payload alone — and a JSON
-//!    round trip of the payload predicts bit for bit what the payload did.
+//! Survival marginal-slope models with two scores (gam#2929). A row's index is `α(q, r) + rᵀz`, and
+//! its anchor reads the law of `rᵀz` at the row's covariates. Here the scores are standard normal
+//! and their correlation runs from `−0.8` to `0.8` with a covariate `x`, so the variance of `rᵀz`
+//! moves with `x` while the pooled covariance stays.
 
 use super::{install, predict_at_training_rows};
 use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_math::probability::normal_cdf;
+use gam_models::bms::{
+    CLOSED_FORM_CERTIFICATE_ALPHA, ClosedFormAnchorResidual, LatentLawConsumed,
+    LatentNormalAdequacy, MovingLawArm,
+};
 use gam_models::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
 use gam_models::inference::model::FittedModel;
 use gam_models::inference::model_payload_builders::fit_formula_to_payload;
 use gam_test_support::calibration::standard_normal_quantile as normal_quantile;
 use gam_test_support::rng::TestRng;
-use ndarray::Array2;
+use ndarray::{Array1, Array2};
 
 const N: usize = 3_000;
 /// Rows of the test that holds a saved law against itself, where their number means nothing.
@@ -45,12 +31,6 @@ const CORRELATION_AMPLITUDE: f64 = 0.8;
 
 fn planted_index(time: f64) -> f64 {
     LOCATION_LEVEL + LOCATION_TREND * time.ln()
-}
-
-/// `c(x) = √(1 + bᵀΣ(x)b)` with `Σ(x) = [[1, ρ], [ρ, 1]]`, `ρ = 0.8·x`.
-fn conditional_scale(x: f64) -> f64 {
-    let rho = CORRELATION_AMPLITUDE * x;
-    (1.0 + SLOPES[0] * SLOPES[0] + SLOPES[1] * SLOPES[1] + 2.0 * rho * SLOPES[0] * SLOPES[1]).sqrt()
 }
 
 struct Fixture {
@@ -172,11 +152,11 @@ struct Fitted {
     /// `(location_k, scale_k)` of each score's fit units.
     score_units: [(f64, f64); 2],
     exit_index: Vec<f64>,
-    log_likelihood: f64,
     pooled_covariance: Array2<f64>,
     marginal_design: Array2<f64>,
-    joint_law_present: bool,
-    latent_law_consumed: gam_models::bms::LatentLawConsumed,
+    /// The index is anchored on a finite joint law of the scores, not in closed form.
+    finite_law: bool,
+    latent_law_consumed: LatentLawConsumed,
 }
 
 fn fit(data: &gam_data::EncodedDataset, formula: &str, config: &FitConfig) -> Fitted {
@@ -207,129 +187,60 @@ fn fit(data: &gam_data::EncodedDataset, formula: &str, config: &FitConfig) -> Fi
         standardized_slopes,
         score_units,
         exit_index: fit.fitted_exit_index.to_vec(),
-        log_likelihood: fit.fit.log_likelihood,
         pooled_covariance: fit.score_covariance.clone(),
         marginal_design: fit.marginal_design.design.to_dense(),
-        joint_law_present: fit.joint_latent_law.is_some(),
+        finite_law: fit.joint_latent_law.as_ref().is_some_and(|law| law.finite.is_some()),
         latent_law_consumed: fit.latent_law_consumed.clone(),
     }
 }
 
+/// The data follow the model itself, so `Φ(−q(t))` is the marginal survival at every `x`. A fit on
+/// the pooled covariance has one scale for all rows and is wrong. A fit on the joint law, moved by
+/// the covariance at the row's covariates, gives each row its survival.
 #[test]
 fn anchored_joint_law_is_calibrated_where_the_pooled_closed_form_is_not_2929() {
     install();
     let fixture = build_fixture(0x2929_0000_0001);
-    let truth = &fixture.survival;
+    // The mean error of the survival, and the standard error of this mean.
+    let error = |survival: &dyn Fn(usize) -> f64| {
+        let off = |row: usize| (survival(row) - fixture.survival[row]).abs();
+        let errors = Array1::from_shape_fn(N, off);
+        (errors.sum() / N as f64, errors.std(1.0) / (N as f64).sqrt())
+    };
 
-    // The pooled-Σ closed form: no covariate in the marginal formula, so the
-    // pair gate has no span to condition on and one `Σ̄` serves every row.
+    // Without a covariate in the formula one covariance serves every row. The scores are Gaussian,
+    // so the declaration has nothing to warn about.
     let pooled = fit(&fixture.data, "Surv(time, event) ~ 1", &config("standard-normal"));
-    assert!(!pooled.joint_law_present);
-    // gam#2926: one of these exact-Gaussian scores has a point beyond 4σ, which the
-    // former fixed shape screen failed at n = 3 000 (its 4σ tail bound was 0.41 of a
-    // point there). The screen's bounds are now its statistics' null quantiles at
-    // this n, and one point beyond 4σ is inside the Poisson bound of two, so the
-    // declaration is fitted as the Gaussian law it is, with nothing to warn about.
-    let gam_models::bms::LatentLawConsumed::DeclaredGaussian {
-        adequacy: None,
-        residual: None,
-        ..
-    } = &pooled.latent_law_consumed
+    assert!(!pooled.finite_law);
+    let LatentLawConsumed::DeclaredGaussian { adequacy: None, residual: None, .. } =
+        &pooled.latent_law_consumed
     else {
-        panic!(
-            "a Gaussian declaration on exact Gaussian scores must pass the shape screen; got {:?}",
-            pooled.latent_law_consumed
-        )
+        panic!("Gaussian scores fail the screen: {:?}", pooled.latent_law_consumed);
     };
-    // The anchored fit: the marginal-index span carries `x`, and the joint law
-    // is transported by the conditional covariance fitted on it.
-    let anchored_config = config("global-empirical");
-    let anchored = fit(&fixture.data, "Surv(time, event) ~ x + x2", &anchored_config);
-    assert!(
-        anchored.joint_law_present,
-        "a K=2 global-empirical request must anchor on the joint law"
-    );
+    let slopes = Array1::from_iter(pooled.slopes);
+    let scale = (1.0 + slopes.dot(&pooled.pooled_covariance.dot(&slopes))).sqrt();
+    let (wrong, noise) = error(&|row| {
+        let [z0, z1] = fixture.scores[row];
+        normal_cdf(-(pooled.exit_index[row] * scale + slopes[0] * z0 + slopes[1] * z1))
+    });
 
-    let pooled_scale = {
-        let s = pooled.slopes;
-        let sigma = &pooled.pooled_covariance;
-        (1.0 + s[0] * s[0] * sigma[[0, 0]]
-            + 2.0 * s[0] * s[1] * sigma[[0, 1]]
-            + s[1] * s[1] * sigma[[1, 1]])
-            .sqrt()
-    };
-    // The mean absolute error over the rows and its Monte Carlo standard error.
-    let mean_and_se = |errors: Vec<f64>| -> (f64, f64) {
-        let count = errors.len() as f64;
-        let mean = errors.iter().sum::<f64>() / count;
-        let variance = errors.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / (count - 1.0);
-        (mean, (variance / count).sqrt())
-    };
-    let (pooled_error, pooled_error_se) = mean_and_se(
-        (0..N)
-            .map(|row| {
-                let z = fixture.scores[row];
-                let eta = pooled.exit_index[row] * pooled_scale
-                    + pooled.slopes[0] * z[0]
-                    + pooled.slopes[1] * z[1];
-                (normal_cdf(-eta) - truth[row]).abs()
-            })
-            .collect(),
-    );
-
-    let payload = fit_formula_to_payload(
-        "Surv(time, event) ~ x + x2".to_string(),
-        &fixture.data,
-        &anchored_config,
-    )
-    .expect("fit the anchored K=2 model to a saved payload");
-    let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &fixture.data);
-    let (anchored_error, anchored_error_se) = mean_and_se(
-        (0..N)
-            .map(|row| (prediction.survival[[row, 0]] - truth[row]).abs())
-            .collect(),
-    );
-    // The planted correlation's reach: the factor the pooled lowering is off by
-    // at the covariate extremes.
-    let planted_factor = conditional_scale(1.0).max(conditional_scale(-1.0))
-        / conditional_scale(1.0).min(conditional_scale(-1.0));
-    eprintln!(
-        "[2929 calibration] n={N} planted b=({:.3}, {:.3}) c(x) range factor={planted_factor:.3} | \
-         slopes pooled=({:.4}, {:.4}) anchored=({:.4}, {:.4}) | mean |Ŝ(t,x,z) − S(t,x,z)|: \
-         pooled closed form={pooled_error:.4} (se {pooled_error_se:.5}) anchored={anchored_error:.4} \
-         (se {anchored_error_se:.5}) | log-lik pooled={:.3} anchored={:.3}",
-        SLOPES[0],
-        SLOPES[1],
-        pooled.slopes[0],
-        pooled.slopes[1],
-        anchored.slopes[0],
-        anchored.slopes[1],
-        pooled.log_likelihood,
-        anchored.log_likelihood,
-    );
-    assert!(
-        anchored_error < 0.02,
-        "the anchored K=2 fit must be calibrated in context; mean |Ŝ − S| = {anchored_error:.4}"
-    );
-    // The pooled lowering's miscalibration must be real, well clear of the Monte
-    // Carlo error of its mean over the rows, and more than twice the anchored
-    // fit's. The second half used to be an absolute floor of 0.03, calibrated
-    // while a Linear baseline was pinned to its cold-start Weibull offset
-    // (gnomon#2336): that put time-curve misfit into both arms on top of the
-    // pooled lowering's wrong scale, which is the only thing this test is about.
-    assert!(
-        pooled_error > 2.0 * anchored_error && pooled_error >= 4.0 * pooled_error_se,
-        "the pooled-Σ closed form must be measurably miscalibrated under a moving correlation; \
-         pooled {pooled_error:.4} (Monte Carlo se {pooled_error_se:.5}) vs anchored {anchored_error:.4}"
-    );
+    let formula = "Surv(time, event) ~ x + x2".to_string();
+    let payload = fit_formula_to_payload(formula, &fixture.data, &config("global-empirical"))
+        .expect("a model on the joint law");
+    let law = payload.survival_marginal_slope_joint_latent_law.as_ref().expect("the joint law");
+    // One intercept for each score, in the units the law standardizes that score to (gam#4331).
+    let beta = &payload.fit_result.as_ref().expect("a fit").blocks[2].beta;
+    let baseline = payload.baseline_slope.expect("a baseline slope");
+    assert_eq!(beta.len(), 2);
     for k in 0..2 {
-        assert!(
-            (anchored.slopes[k] - SLOPES[k]).abs() < 0.15,
-            "the anchored slope of score {k} must recover the planted one; got {:.4} vs {}",
-            anchored.slopes[k],
-            SLOPES[k]
-        );
+        let slope = (beta[k] + baseline) / law.score_scale[k];
+        assert!((slope - SLOPES[k]).abs() < 0.15, "score {k} has the slope {slope}");
     }
+    let prediction = predict_at_training_rows(&FittedModel::from_payload(payload), &fixture.data);
+    let (anchored, _) = error(&|row| prediction.survival[[row, 0]]);
+    eprintln!("mean error of the survival: pooled {wrong:.4} ({noise:.5}), joint law {anchored:.4}");
+    assert!(anchored < 0.02, "the survival is off by {anchored}");
+    assert!(wrong > 2.0 * anchored && wrong >= 4.0 * noise, "{wrong}, {noise}, {anchored}");
 }
 
 /// A Gaussian declaration on K = 2 scores whose first score's innovation is
@@ -342,8 +253,8 @@ fn declared_on_planted_scores(
     plant: impl Fn(f64) -> f64,
 ) -> Result<
     (
-        gam_models::bms::LatentNormalAdequacy,
-        gam_models::bms::ClosedFormAnchorResidual,
+        LatentNormalAdequacy,
+        ClosedFormAnchorResidual,
     ),
     String,
 > {
@@ -357,7 +268,7 @@ fn declared_on_planted_scores(
     let FitResult::SurvivalMarginalSlope(declared) = result else {
         panic!("expected a SurvivalMarginalSlope fit result");
     };
-    let gam_models::bms::LatentLawConsumed::DeclaredGaussian {
+    let LatentLawConsumed::DeclaredGaussian {
         adequacy: Some(adequacy),
         residual: Some(certificate),
         ..
@@ -440,7 +351,7 @@ fn a_gaussian_declaration_on_a_mildly_skewed_k2_score_keeps_a_loss_within_noise_
     assert!(
         certificate.excess_kl > 0.0
             && !certificate.closed_form_chosen
-            && certificate.null_p_value < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
+            && certificate.null_p_value < CLOSED_FORM_CERTIFICATE_ALPHA,
         "a skewed score must cost the declaration's anchor beyond the estimated law's own \
          sampling error: {certificate:?}"
     );
@@ -481,7 +392,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     let config = config("global-empirical");
     let formula = "Surv(time, event) ~ x + x2";
     let fitted = fit(&fixture.data, formula, &config);
-    assert!(fitted.joint_law_present);
+    assert!(fitted.finite_law);
     let payload = fit_formula_to_payload(formula.to_string(), &fixture.data, &config)
         .expect("fit the anchored K=2 model to a saved payload");
     let law = payload
@@ -489,6 +400,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
         .clone()
         .expect("the saved K=2 model must carry its joint latent law");
     assert_eq!(law.score_dim, 2);
+    let finite = law.finite.as_ref().expect("an estimated law is finite");
     assert_eq!(
         payload.z_columns,
         ["z0", "z1"],
@@ -515,18 +427,18 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
             None => {
                 for i in 0..k {
                     for j in 0..k {
-                        factor[[i, j]] = law.pooled_factor[i][j];
+                        factor[[i, j]] = finite.pooled_factor[i][j];
                     }
                 }
             }
         }
-        let drive: Vec<f64> = law
+        let drive: Vec<f64> = finite
             .residual_nodes
             .iter()
             .map(|epsilon| {
                 (0..k)
                     .map(|i| {
-                        let node = law.score_mean[i]
+                        let node = finite.score_mean[i]
                             + (0..=i).map(|j| factor[[i, j]] * epsilon[j]).sum::<f64>();
                         fitted.standardized_slopes[i] * node
                     })
@@ -539,7 +451,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
             let mid = 0.5 * (low + high);
             let survival: f64 = drive
                 .iter()
-                .zip(law.weights.iter())
+                .zip(finite.weights.iter())
                 .map(|(d, w)| w * normal_cdf(-(mid + d)))
                 .sum();
             if survival > target {
@@ -570,7 +482,7 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     eprintln!(
         "[2929 replay] n={FEW} nodes={} conditional transport={} | max |η̂_saved − anchor of the \
          persisted law| = {worst_gap:.3e} | max |η̂_saved − η̂_json_roundtrip| = {worst_roundtrip:.3e}",
-        law.residual_nodes.len(),
+        finite.residual_nodes.len(),
         law.conditional.is_some(),
     );
     assert!(
@@ -587,6 +499,50 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
     );
 }
 
+/// Scores that count as normal have their index in closed form, `q·√(1 + bᵀΣb) + bᵀz`. The saved
+/// model gives it, where one covariance serves every row and where it moves with the covariates.
+#[test]
+fn normal_scores_are_saved_with_the_covariance_of_each_row_2929() {
+    install();
+    let fixture = build_fixture_with(FEW, 0x2929_0000_0005, |e, _| e);
+    let config = config("standard-normal");
+    for (terms, moves) in [("1", false), ("x + x2", true)] {
+        let formula = format!("Surv(time, event) ~ {terms}");
+        let fitted = fit(&fixture.data, &formula, &config);
+        assert!(!fitted.finite_law, "{formula}: normal by declaration");
+        let payload = fit_formula_to_payload(formula.clone(), &fixture.data, &config)
+            .unwrap_or_else(|error| panic!("{formula}: {error}"));
+        assert_eq!(payload.z_columns, ["z0", "z1"]);
+        let saved = serde_json::to_string(&payload).expect("a saved model");
+        let read = serde_json::from_str(&saved).expect("the model read back");
+        let read = FittedModel::from_payload(read);
+        let law = read.survival_marginal_slope_joint_latent_law.as_ref().expect("a joint law");
+        assert_eq!((law.finite.is_some(), law.conditional.is_some()), (false, moves), "{formula}");
+        let predicted = predict_at_training_rows(&read, &fixture.data).linear_predictor;
+        let slopes = Array1::from_iter(fitted.slopes);
+        for row in 0..FEW {
+            let covariance = match &law.conditional {
+                None => fitted.pooled_covariance.clone(),
+                Some(model) => {
+                    let mut factor = Array2::zeros((2, 2));
+                    model
+                        .factor_into(fitted.marginal_design.row(row), &mut factor)
+                        .expect("the row's covariance");
+                    factor.dot(&factor.t())
+                }
+            };
+            let scale = (1.0 + slopes.dot(&covariance.dot(&slopes))).sqrt();
+            let [z0, z1] = fixture.scores[row];
+            let index = fitted.exit_index[row] * scale + slopes[0] * z0 + slopes[1] * z1;
+            assert!(
+                (predicted[row] - index).abs() <= 1e-9 * (1.0 + index.abs()),
+                "{formula}, row {row}: {} against {index}",
+                predicted[row]
+            );
+        }
+    }
+}
+
 /// gam#2949: the default where a score's conditional mean moves. The first score is
 /// recorded as `0.6·x + 0.8·z₀`, so the model simulated on `z₀` is the closed form on
 /// the calibrated score, and the certificate must keep it. With the upper half of
@@ -594,7 +550,6 @@ fn joint_law_is_persisted_and_replayed_at_prediction_2929() {
 /// with the first score's map, and read back by prediction.
 #[test]
 fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
-    use gam_models::bms::{LatentLawConsumed, MovingLawArm};
     install();
     let formula = "Surv(time, event) ~ x + x2";
     let moving = |seed: u64, plant: &dyn Fn(f64, f64) -> f64| {
@@ -647,78 +602,26 @@ fn the_default_certifies_the_joint_law_a_moving_score_follows_2949() {
     assert!(error < 0.02, "the saved fit must be calibrated in context; mean |Ŝ − S| = {error:.4}");
 }
 
-/// gam#2926: the default on the same two conditionally standard-normal scores.
-/// Each score passes the adequacy screen, so the fit lowers the identity in
-/// closed form at the conditional `Σ(x)` provisionally, and the converged fit
-/// certifies it on the joint law of the score vector. Either branch is a result: a
-/// null tail at or above the design rate keeps the closed form with its
-/// certificate, and one below it re-solves on the joint law. Both must be
-/// calibrated on the marginal index under the true law.
+/// The default on the same scores, each of which passes the screen for a normal law (gam#2926). The
+/// fit in closed form is tested on the joint law of the scores, and is kept or solved again on that
+/// law as the test says. Both are right about the marginal survival.
 #[test]
 fn default_on_several_scores_certifies_its_closed_form_on_the_joint_law_2926() {
     install();
     let fixture = build_fixture(0x2929_0000_0004);
-    let result = fit_from_formula("Surv(time, event) ~ x + x2", &fixture.data, &config("auto"))
-        .expect("the default K=2 fit");
-    let FitResult::SurvivalMarginalSlope(fit) = result else {
-        panic!("expected a SurvivalMarginalSlope fit result");
+    let fit = fit(&fixture.data, "Surv(time, event) ~ x + x2", &config("auto"));
+    let (test, solved_again) = match &fit.latent_law_consumed {
+        LatentLawConsumed::EstimatedGaussianAdequate { residual: Some(test), .. } => (test, false),
+        LatentLawConsumed::EstimatedGlobalByResidual { residual: test, .. } => (test, true),
+        other => panic!("no decision: {other:?}"),
     };
-    let marginal_error = fit
-        .fitted_exit_index
-        .iter()
-        .zip(fixture.times.iter())
-        .map(|(&q_hat, &time)| (normal_cdf(-q_hat) - normal_cdf(-planted_index(time))).abs())
-        .sum::<f64>()
-        / N as f64;
-    match &fit.latent_law_consumed {
-        gam_models::bms::LatentLawConsumed::EstimatedGaussianAdequate {
-            residual: Some(certificate),
-            ..
-        } => {
-            eprintln!(
-                "[2926 K=2 default] n={N} kept the closed form: {certificate:?} | mean \
-                 |Φ(−q̂)−Φ(−q)|={marginal_error:.4}"
-            );
-            assert!(
-                certificate.closed_form_chosen
-                    && certificate.null_p_value >= gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
-                "a kept closed form's recorded decision must be its null tail at or above the design \
-                 rate: {certificate:?}"
-            );
-            assert!(
-                fit.joint_latent_law.is_none(),
-                "a kept closed form must not persist a joint latent law"
-            );
-        }
-        gam_models::bms::LatentLawConsumed::EstimatedGlobalByResidual {
-            residual: certificate,
-            ..
-        } => {
-            eprintln!(
-                "[2926 K=2 default] n={N} re-solved on the joint law: {certificate:?} | mean \
-                 |Φ(−q̂)−Φ(−q)|={marginal_error:.4}"
-            );
-            assert!(
-                !certificate.closed_form_chosen
-                    && certificate.null_p_value < gam_models::bms::CLOSED_FORM_CERTIFICATE_ALPHA,
-                "a re-solve's recorded decision must be its null tail below the design rate: \
-                 {certificate:?}"
-            );
-            assert!(
-                fit.joint_latent_law.is_some(),
-                "a re-solve on the estimated law must anchor on the joint latent law"
-            );
-        }
-        other => panic!(
-            "the default on two scores that pass the screen must record a certified decision; \
-             got {other:?}"
-        ),
-    }
-    assert!(
-        marginal_error < 0.02,
-        "the default K=2 fit must be calibrated on the marginal index under the true law; mean \
-         |Φ(−q̂)−Φ(−q)| = {marginal_error:.4}"
-    );
+    assert_eq!(fit.finite_law, solved_again);
+    assert_eq!(test.closed_form_chosen, !solved_again, "{test:?}");
+    assert_eq!(test.null_p_value < CLOSED_FORM_CERTIFICATE_ALPHA, solved_again, "{test:?}");
+    let error = |(&q, &time): (&f64, &f64)| (normal_cdf(-q) - normal_cdf(-planted_index(time))).abs();
+    let error = fit.exit_index.iter().zip(&fixture.times).map(error).sum::<f64>() / N as f64;
+    eprintln!("solved again: {solved_again}, mean error of the marginal survival {error:.4}");
+    assert!(error < 0.02, "the marginal survival is off by {error}");
 }
 
 /// Two per-score configurations refuse at fit entry by name (gam#2938), before

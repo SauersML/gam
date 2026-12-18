@@ -2,15 +2,14 @@
 //! fit, and the choice between topologies.
 
 use crate::convert::json_to_py;
-use crate::errors::{
-    detach_py_result, detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
-};
+use crate::errors::{detach_typed_py_result, py_value_error, workflow_error_to_pyerr};
 use crate::saved_model::{PyFittedModel, open_saved_model};
 use crate::table::PyEncodedTable;
 use crate::PyObject;
 use gam::families::fit_orchestration::{
     self, FitConfig, FitFailure, WorkflowError, resolve_warm_start,
 };
+use gam::terms::inference::formula_dsl::formula_with_response;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::BTreeSet;
@@ -41,9 +40,20 @@ fn fit_table_columns(
         .map_err(workflow_error_to_pyerr)
 }
 
-/// The columns that the fit reads as factors although they may hold numbers.
-#[pyfunction]
-fn fit_factor_columns(formula: &str, config_json: &str) -> PyResult<BTreeSet<String>> {
+/// The columns that the fit reads as factors although they may hold numbers. With a response of
+/// several columns the left side of the formula is only a label, and may be missing: one of them,
+/// `response`, takes its place.
+#[pyfunction(signature = (formula, config_json, response = None))]
+fn fit_factor_columns(
+    formula: &str,
+    config_json: &str,
+    response: Option<&str>,
+) -> PyResult<BTreeSet<String>> {
+    let named = response
+        .map(|response| formula_with_response(formula, response))
+        .transpose()
+        .map_err(py_value_error)?;
+    let formula = named.as_deref().unwrap_or(formula);
     fit_orchestration::fit_factor_columns(formula, &fit_config(config_json)?)
         .map_err(workflow_error_to_pyerr)
 }
@@ -114,7 +124,7 @@ fn unsaved(error: impl std::fmt::Display) -> WorkflowError {
 }
 
 /// Select a topology by fitting every candidate on a table and ranking their evidence
-/// (`gam_predict::topology_selection`).
+/// (`gam_inference::predict::topology_selection`).
 ///
 /// `candidates_json` is a list of pairs of a name and a `TopologyCandidate`, or `null` for
 /// the named topologies that take the term's columns.
@@ -135,8 +145,8 @@ fn select_topology_table(
     let dataset = &rows.dataset;
     let candidates = serde_json::from_str(candidates_json)
         .map_err(|err| py_value_error(format!("invalid topology candidate: {err}")))?;
-    let (ranked, failures) = detach_py_result(py, "select_topology_table", move || {
-        let selection = gam_predict::topology_selection::select_topology(
+    let race = move || {
+        let selection = gam_inference::predict::topology_selection::select_topology(
             dataset,
             &formula,
             candidates,
@@ -145,13 +155,12 @@ fn select_topology_table(
         let ranked = selection
             .ranked
             .into_iter()
-            .map(|row| match row.model.to_saved_bytes() {
-                Ok(saved) => Ok((row.name, row.score, saved)),
-                Err(error) => Err(error.to_string()),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|row| Ok((row.name, row.score, row.model.to_saved_bytes()?)))
+            .collect::<Result<Vec<_>, WorkflowError>>()?;
         Ok((ranked, selection.failures))
-    })?;
+    };
+    let (ranked, failures) =
+        detach_typed_py_result(py, "select_topology_table", race, workflow_error_to_pyerr)?;
     let ranked = ranked
         .into_iter()
         .map(|(name, score, saved)| {

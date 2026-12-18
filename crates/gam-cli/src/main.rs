@@ -10,7 +10,7 @@ pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8
 pub(crate) use gam::sample::SamplingConfig;
 
 pub(crate) use gam::data::{
-    EncodedDataset as Dataset, UnseenCategoryPolicy,
+    DataSchema, EncodedDataset as Dataset, UnseenCategoryPolicy,
     load_datasetwith_schema_projected as load_dataset_auto_with_schema_projected,
 };
 
@@ -18,13 +18,13 @@ pub(crate) use gam::inference::formula_dsl::parse_formula;
 
 pub(crate) use gam::inference::model::{FittedModel as SavedModel, PredictModelClass};
 
-pub(crate) use gam_predict::input::build_transformation_normal_observed_scores;
+pub(crate) use gam_inference::predict::input::build_transformation_normal_observed_scores;
 
 pub(crate) use gam::families::multinomial::SAVED_MULTINOMIAL_KIND;
 
-pub(crate) use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
+pub(crate) use gam_inference::predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 
-pub(crate) use gam_predict::{
+pub(crate) use gam_inference::predict::{
     InferenceCovarianceMode, PredictOptions, Prediction,
     conformal_routes::{full_conformal_prediction, split_conformal_prediction}, predict_table,
 };
@@ -169,7 +169,3 @@ fn run() -> CliResult<()> {
         Command::ForecastEvents(args) => run_forecast_events(args),
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/src_modules/misc/cli_tests.rs"]
-mod cli_tests;

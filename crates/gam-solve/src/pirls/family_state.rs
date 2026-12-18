@@ -4,6 +4,21 @@
 use super::*;
 use gam_math::edm_row::EdmVariance;
 
+/// Refuses the fit where a row's `value` of this name does not hold what it must.
+#[inline]
+pub(crate) fn require_row(
+    holds: bool,
+    row: usize,
+    quantity: &'static str,
+    eta: f64,
+    value: f64,
+) -> Result<(), EstimationError> {
+    if holds {
+        return Ok(());
+    }
+    Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, value))
+}
+
 #[inline]
 pub(crate) fn finite_row_value(row: usize, quantity: &'static str, eta: f64, value: f64) -> Result<f64, EstimationError> {
     if value.is_finite() {
@@ -47,9 +62,8 @@ pub(crate) fn bernoulli_logit_row(
 ) -> Result<WorkingRow, EstimationError> {
     require_finite_eta("standard logit inverse link", eta)?;
     let jet = logit_inverse_link_jet5(eta);
-    let link = [jet.d1, jet.d2, jet.d3];
     if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, jet.mu, link));
+        return Ok(WorkingRow::weightless(eta, jet.mu));
     }
     certify_edm_response(EdmVariance::Bernoulli, row, eta, y)?;
     let residual = canonical_logit_residual(eta, y);
@@ -59,7 +73,7 @@ pub(crate) fn bernoulli_logit_row(
         // zero-weight limit. Any other response keeps a unit-order score that no
         // working response can carry.
         if residual == 0.0 {
-            return Ok(WorkingRow::weightless(eta, jet.mu, link));
+            return Ok(WorkingRow::weightless(eta, jet.mu));
         }
         return Err(EstimationError::pirls_row_geometry_unrepresentable(
             row,
@@ -74,7 +88,6 @@ pub(crate) fn bernoulli_logit_row(
         z: finite_row_value(row, "canonical-logit working response", eta, eta + residual / jet.d1)?,
         c: finite_row_value(row, "canonical-logit dW/deta", eta, prior_weight * jet.d2)?,
         d: finite_row_value(row, "canonical-logit d2W/deta2", eta, prior_weight * jet.d3)?,
-        link,
     })
 }
 
@@ -117,24 +130,26 @@ pub(crate) fn bernoulli_row_from_jet(
     omm: f64,
 ) -> Result<WorkingRow, EstimationError> {
     let mu = jet.mu;
-    if !((0.0..=1.0).contains(&mu)
-        && (0.0..=1.0).contains(&omm)
-        && jet.d1.is_finite()
-        && jet.d1 >= 0.0
-        && jet.d2.is_finite()
-        && jet.d3.is_finite())
-    {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "inverse-link jet", eta, mu));
-    }
-    let link = [jet.d1, jet.d2, jet.d3];
+    require_row(
+        (0.0..=1.0).contains(&mu)
+            && (0.0..=1.0).contains(&omm)
+            && jet.d1.is_finite()
+            && jet.d1 >= 0.0
+            && jet.d2.is_finite()
+            && jet.d3.is_finite(),
+        row,
+        "inverse-link jet",
+        eta,
+        mu,
+    )?;
     if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, mu, link));
+        return Ok(WorkingRow::weightless(eta, mu));
     }
     certify_edm_response(EdmVariance::Bernoulli, row, eta, y)?;
     if mu * omm == 0.0 || jet.d1 == 0.0 {
         let boundary = if mu >= 0.5 { 1.0 } else { 0.0 };
         if y == boundary {
-            return Ok(WorkingRow::weightless(eta, mu, link));
+            return Ok(WorkingRow::weightless(eta, mu));
         }
         return Err(EstimationError::pirls_row_geometry_unrepresentable(
             row,
@@ -174,7 +189,6 @@ pub(crate) fn bernoulli_row_from_jet(
             eta,
             prior_weight * (a2 * b + 2.0 * a1 * b1 + a * b2),
         )?,
-        link,
     })
 }
 
@@ -349,9 +363,8 @@ pub(crate) fn exact_beta_logit_row(
     require_finite_eta("standard logit inverse link", eta)?;
     let jet = logit_inverse_link_jet5(eta);
     let q = positive_row_value(row, "beta-logit inverse-link jet", eta, jet.d1)?;
-    let link = [q, jet.d2, jet.d3];
     if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, jet.mu, link));
+        return Ok(WorkingRow::weightless(eta, jet.mu));
     }
     // The exact logit pair, as the Beta deviance forms it. `1.0 - jet.mu` would
     // carry relative error ε·e^η in the upper tail (6e-4 at η = 30) and vanish
@@ -370,6 +383,5 @@ pub(crate) fn exact_beta_logit_row(
         z: finite_row_value(row, "beta working response", eta, eta + score_mu / (q * info_mu))?,
         c: finite_row_value(row, "beta dW/deta", eta, c)?,
         d: finite_row_value(row, "beta d2W/deta2", eta, d)?,
-        link,
     })
 }

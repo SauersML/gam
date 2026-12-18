@@ -34,7 +34,7 @@ pub struct StandardFitRequest<'a> {
 
 pub struct GaussianLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
-    pub spec: GaussianLocationScaleTermSpec,
+    pub spec: LocationScaleTermSpec,
     pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
@@ -42,7 +42,8 @@ pub struct GaussianLocationScaleFitRequest<'a> {
 
 pub struct BinomialLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
-    pub spec: BinomialLocationScaleTermSpec,
+    pub spec: LocationScaleTermSpec,
+    pub link_kind: InverseLink,
     pub wiggle: Option<LinkWiggleFormulaSpec>,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
@@ -50,7 +51,8 @@ pub struct BinomialLocationScaleFitRequest<'a> {
 
 pub struct DispersionLocationScaleFitRequest<'a> {
     pub data: ArrayView2<'a, f64>,
-    pub spec: DispersionGlmLocationScaleTermSpec,
+    pub kind: DispersionFamilyKind,
+    pub spec: LocationScaleTermSpec,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
 }
@@ -87,7 +89,6 @@ pub struct BernoulliMarginalSlopeFitRequest<'a> {
     pub spec: BernoulliMarginalSlopeTermSpec,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
-    pub policy: gam_runtime::resource::ResourcePolicy,
 }
 
 pub struct SurvivalMarginalSlopeFitRequest<'a> {
@@ -413,7 +414,7 @@ pub struct FitConfig {
     pub family: Option<String>,
     /// Fixed size/overdispersion parameter for `family="negative-binomial"`.
     pub negative_binomial_theta: Option<f64>,
-    /// Link: "identity", "logit", "probit", "cloglog", "sas", "beta-logistic", or None.
+    /// Link: "identity", "logit", "probit", "cloglog", "beta-logistic", or None.
     pub link: Option<String>,
     /// Optional additive offset column for the primary linear predictor.
     pub offset_column: Option<String>,
@@ -535,10 +536,6 @@ pub struct FitConfig {
     /// large workloads, `Off` pins execution to CPU kernels, and `Required` fails
     /// loudly when a requested GPU kernel has no compiled backend.
     pub gpu_policy: gam_gpu::GpuPolicy,
-    /// Optional override of the [`gam_runtime::resource::ResourcePolicy`] used when
-    /// planning spatial bases (TPS / Matern / Duchon) during term construction.
-    /// When `None`, the default-library policy is used.
-    pub resource_policy: Option<gam_runtime::resource::ResourcePolicy>,
 
     /// Optional per-group metadata supplied by the caller. Fitting ignores this
     /// field; saved-model builders pass it through so deployment consumers can
@@ -571,6 +568,9 @@ pub struct FitConfig {
     /// The strengths that loop's last fit ended at
     /// ([`FitOptions::start_log_strengths`]).
     pub start_log_strengths: Option<Vec<f64>>,
+    /// The likelihood of that fit, with the shape of its link
+    /// ([`FitOptions::start_likelihood`]).
+    pub start_likelihood: Option<LikelihoodSpec>,
     /// The length that the kernel of each smooth had in that fit, where it was learned: the
     /// search for it starts there. Empty without such a fit.
     pub start_lengths: Vec<Option<f64>>,
@@ -646,7 +646,6 @@ impl Default for FitConfig {
             spatial_optimization: SpatialLengthScaleOptimizationOptions::default(),
             firth: false,
             gpu_policy: gam_gpu::GpuPolicy::Auto,
-            resource_policy: None,
             group_metadata: None,
             training_table_kind: "unknown".to_string(),
             penalty_block_gamma_priors: Vec::new(),
@@ -654,6 +653,7 @@ impl Default for FitConfig {
             adaptive_resolution: None,
             evidence_only: false,
             start_log_strengths: None,
+            start_likelihood: None,
             start_lengths: Vec::new(),
         }
     }

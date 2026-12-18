@@ -520,7 +520,6 @@ impl<'a> SurvivalModel<'a, '_> {
             crate::survival::construction::SurvivalInverseLinkInput {
                 link: formula_link.map(|spec| spec.link.as_str()).or(argument),
                 mixture_rho: formula_link.and_then(|spec| spec.mixture_rho.as_deref()),
-                sas_init: formula_link.and_then(|spec| spec.sas_init.as_deref()),
                 beta_logistic_init: formula_link
                     .and_then(|spec| spec.beta_logistic_init.as_deref()),
                 survival_distribution: self
@@ -538,13 +537,14 @@ impl<'a> SurvivalModel<'a, '_> {
                 && matches!(choice.link, LinkFunction::LogLog | LinkFunction::Cauchit)
         });
         if let Some(choice) = fixed
-            && matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible)
+            && (self.parsed.linkwiggle.is_some()
+                || matches!(choice.mode, gam_terms::inference::formula_dsl::LinkMode::Flexible))
         {
             return Err(WorkflowError::InvalidConfig {
                 reason: format!(
                     "a survival {} link is a single-component mixture, not a link a link \
-                     deviation can flex, so flexible(...) is refused for it; use the plain \
-                     {} link",
+                     deviation can flex, so flexible(...) and linkwiggle(...) are refused for it; \
+                     use the plain {} link",
                     choice.link.name(),
                     choice.link.name()
                 ),

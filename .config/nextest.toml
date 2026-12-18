@@ -23,5 +23,5 @@ success-output = "never"
 
 # Tests that run several full fits before they can assert anything.
 [[profile.default.overrides]]
-filter = 'test(/declared_latent_law_2923::|joint_latent_law_2929::|bms_residual_repair_2924::residual_block_anchors_on_a_declared_skewed_score_law|moving_law_certificate_2926::|competing_risks_cif_is_invariant_to_cause_label_permutation_1593|survival_marginal_slope_auto_matern_slope_centers12_converges/)'
+filter = 'test(/declared_latent_law_2923::|joint_latent_law_2929::|residual_columns::residual_block_anchors_on_a_declared_skewed_score_law|moving_law_certificate_2926::|marginal_slope::moving_law::|competing_risks_cif_is_invariant_to_cause_label_permutation_1593|matern_surfaces_of_the_risk_and_the_slope_choose_their_length_scales_1040/)'
 slow-timeout = { period = "600s", terminate-after = 4 }

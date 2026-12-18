@@ -612,14 +612,15 @@ impl EventHistoryFamily {
         key
     }
 
-    /// Value and Louis Hessian (of the log-likelihood) in coefficient space,
-    /// generic in the scalar so a seeded scalar yields directional derivatives.
+    /// Value and Hessian of the log-likelihood in coefficient space, with a free rate also
+    /// its gradient ([`Self::louis_joint`]), generic in the scalar so a seeded scalar yields
+    /// directional derivatives.
     fn evaluate_generic<S: Directional>(
         &self,
         states: &[ParameterBlockState],
         u: Option<&Array1<f64>>,
         v: Option<&Array1<f64>>,
-    ) -> Result<(S, Vec<S>), String> {
+    ) -> Result<(S, Vec<S>, Option<Vec<S>>), String> {
         self.validate_states(states)?;
         for direction in [u, v].into_iter().flatten() {
             if direction.len() != self.total_width() || direction.iter().any(|x| !x.is_finite()) {
@@ -783,11 +784,12 @@ impl EventHistoryFamily {
     }
 
     /// Full `f64` joint evaluation, cached on the state: the value, its exact
-    /// gradient, and the Louis-identity Hessian.
+    /// gradient, and the Hessian of [`Self::louis_joint`].
     ///
     /// The Hessian is Louis' identity evaluated by the same quadrature as the
-    /// value; it agrees with the second derivative of the computed value to
-    /// the quadrature error the fit's certificate bounds. The gradient is the
+    /// value, and the computed slope's own change for the free rates; it agrees
+    /// with the second derivative of the computed value to the quadrature error
+    /// the fit's certificate bounds. The gradient is the
     /// exact derivative of the computed value. A Newton iteration with an
     /// exact gradient and a Hessian accurate to a small relative error
     /// converges at that relative rate, and the outer LAML's log-determinant
@@ -804,8 +806,11 @@ impl EventHistoryFamily {
         {
             return Ok(Arc::clone(value));
         }
-        let (loglik, hessian) = self.evaluate_generic::<f64>(states, None, None)?;
-        let gradient = self.exact_gradient(states)?;
+        let (loglik, hessian, swept) = self.evaluate_generic::<f64>(states, None, None)?;
+        let gradient = match swept {
+            Some(gradient) => gradient,
+            None => self.exact_gradient(states)?,
+        };
         let total = self.total_width();
         let mut negative_hessian = Array2::<f64>::zeros((total, total));
         for i in 0..total {
@@ -840,7 +845,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, hessian) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
+        let (_, hessian, _) = self.evaluate_generic::<OneSeed>(states, Some(u), None)?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -859,7 +864,7 @@ impl EventHistoryFamily {
     ) -> Result<Array2<f64>, String> {
         self.clear_reference_refusal();
         let total = self.total_width();
-        let (_, hessian) = self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
+        let (_, hessian, _) = self.evaluate_generic::<TwoSeed>(states, Some(u), Some(v))?;
         let mut out = Array2::<f64>::zeros((total, total));
         for i in 0..total {
             for j in 0..total {
@@ -1003,21 +1008,6 @@ pub(crate) fn rate_from_chart<S: JetField>(band: (f64, f64), u: &S) -> S {
     let square = u.mul(u);
     let fraction = square.mul(&recip(&add_real(&square, 1.0)));
     add_real(&fraction.scale(upper - lower), lower)
-}
-
-/// `ν'(u)` and `ν''(u)` of [`rate_from_chart`]:
-/// `ν' = 2Δ u / (1 + u²)²`, `ν'' = 2Δ (1 − 3u²) / (1 + u²)³`.
-fn rate_chart_derivatives<S: JetField>(band: (f64, f64), u: &S) -> [S; 2] {
-    let delta = band.1 - band.0;
-    let square = u.mul(u);
-    let inverse = recip(&add_real(&square, 1.0));
-    let inverse2 = inverse.mul(&inverse);
-    let first = u.mul(&inverse2).scale(2.0 * delta);
-    let second = add_real(&square.scale(-3.0), 1.0)
-        .mul(&inverse2)
-        .mul(&inverse)
-        .scale(2.0 * delta);
-    [first, second]
 }
 
 /// The inverse chart: the coordinate `u ≥ 0` at which [`rate_from_chart`]
@@ -1661,26 +1651,30 @@ impl Built {
 /// Bytes the family's evaluation may hold at once, one subject per thread.
 ///
 /// Every path holds a node or two and one forward kernel: a few densities on the
-/// grid, one row's bases and inner points, and `3K + 1` numbers per target point.
+/// grid, one row's bases and inner points, and `2K + 1` numbers per target point.
 /// The gradient's sweeps keep nothing else, in `1 + TANGENT_WIDTH` channels, and
-/// neither does the reference law, whose second derivatives take
-/// `4 (1 + TANGENT_WIDTH)²` (the block jet under two outer directions). Louis'
-/// sweep has at most four channels, and keeps every node's densities and four
-/// functions on the grid per coefficient.
+/// neither does the change of the slope along a fitted rate, in `8 (1 + TANGENT_WIDTH)`
+/// (that direction and two outer ones), nor the reference law, whose second
+/// derivatives take `4 (1 + TANGENT_WIDTH)²` (the block jet under two outer
+/// directions). Louis' sweep has at most four channels, and keeps every node's
+/// densities and four functions on the grid per coefficient.
 fn transient_footprint_bytes(order: usize, size: EvaluationSize) -> Result<f64, EventHistoryError> {
     let s = product_grid_size(order, size.axes)? as f64;
     let marks = size.marks as f64;
-    let step = s * (2.0 * (order as f64 + 1.0) + 3.0 * size.axes as f64 + 1.0 + 2.0 * (6.0 + marks));
+    let step = s * (2.0 * (order as f64 + 1.0) + 2.0 * size.axes as f64 + 1.0 + 2.0 * (6.0 + marks));
     let chain = s * (4.0 * size.width as f64 + size.nodes as f64 * (4.0 + marks));
     let sweep = 1.0 + TANGENT_WIDTH as f64;
-    let block = if size.reference { 4.0 * sweep * sweep } else { sweep };
+    let block = match size {
+        EvaluationSize { reference: true, .. } => 4.0 * sweep * sweep,
+        EvaluationSize { fitted_rate: true, .. } => 8.0 * sweep,
+        _ => sweep,
+    };
     Ok(8.0 * (block * step).max(4.0 * (step + chain)) * rayon::current_num_threads() as f64)
 }
 
 fn preflight(order: usize, size: EvaluationSize) -> Result<(), EventHistoryError> {
     let bytes = transient_footprint_bytes(order, size)?;
-    let budget = gam_runtime::resource::ResourcePolicy::default_library()
-        .max_single_materialization_bytes as f64;
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes() as f64;
     if bytes > budget {
         return Err(EventHistoryError::InvalidInput {
             reason: format!(
@@ -2150,7 +2144,7 @@ fn reference_tables(
     let rows = strata.strata().checked_mul(intervals + 1);
     let columns = widths.iter().try_fold(cohort.covariates.ncols() + 3, |sum, width| sum.checked_add(*width));
     let bytes = rows.zip(columns).and_then(|(rows, columns)| rows.checked_mul(columns)?.checked_mul(size_of::<f64>()));
-    let budget = gam_runtime::resource::ResourcePolicy::default_library().max_single_materialization_bytes;
+    let budget = gam_runtime::resource::MemoryGovernor::global().single_materialization_cap_bytes();
     if bytes.is_none_or(|bytes| bytes > budget) {
         return Err(EventHistoryError::NumericalFailure {
             reason: format!(
@@ -2196,6 +2190,8 @@ pub(crate) struct EvaluationSize {
     pub marks: usize,
     /// The coefficients of every block together.
     pub width: usize,
+    /// Whether a rate is among them.
+    pub fitted_rate: bool,
     /// Whether a reference population centres the factors.
     pub reference: bool,
 }
@@ -2207,6 +2203,7 @@ impl EvaluationSize {
             nodes: family.nodes.max_subject_nodes(),
             marks: family.marks(),
             width: family.total_width(),
+            fitted_rate: family.held_rates.iter().any(Option::is_none),
             reference: family.reference.is_some(),
         }
     }
@@ -2215,7 +2212,7 @@ impl EvaluationSize {
     /// a loading per mark and a rate.
     pub(crate) fn grown(family: &EventHistoryFamily) -> Self {
         let size = Self::of(family);
-        Self { axes: size.axes + 1, width: size.width + size.marks + 1, ..size }
+        Self { axes: size.axes + 1, width: size.width + size.marks + 1, fitted_rate: true, ..size }
     }
 }
 
@@ -2778,7 +2775,7 @@ fn added_atom_probe_on_mesh(
 fn loading_curvature(probe: &EventHistoryFamily, states: &[ParameterBlockState]) -> Result<Array2<f64>, EventHistoryError> {
     let marks = probe.marks();
     let beta: Vec<f64> = states.iter().flat_map(|s| s.beta.iter().copied()).collect();
-    let (_, hessian) = probe.louis_joint(states, &beta)?;
+    let (_, hessian, _) = probe.louis_joint(states, &beta)?;
     if hessian.iter().any(|x| !x.is_finite()) {
         return Err(EventHistoryError::NumericalFailure {
             reason: format!(

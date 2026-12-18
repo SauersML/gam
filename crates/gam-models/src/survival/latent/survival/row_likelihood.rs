@@ -123,8 +123,8 @@ impl LatentRowPoint<'_> {
         };
         let derivative = log_likelihood.0[PARTS - 1];
         let finite = derivative.value().is_finite()
-            && derivative.g().iter().all(|value| value.is_finite())
-            && derivative.h().iter().flatten().all(|value| value.is_finite());
+            && derivative.g.iter().all(|value| value.is_finite())
+            && derivative.h.iter().flatten().all(|value| value.is_finite());
         if finite {
             Ok(derivative)
         } else {
@@ -501,7 +501,7 @@ impl<const PARTS: usize, const SLOTS: usize> LatentLift<'_, PARTS, SLOTS> {
                     }
                 });
                 let cumulants = latent_certified_cumulants(slots, SLOTS - 1, context)?;
-                for (part, Order2(derivative)) in jet.0.iter_mut().enumerate() {
+                for (part, derivative) in jet.0.iter_mut().enumerate() {
                     let cumulant = |slot: usize| cumulants[(part << 2) | slot].value;
                     if a == b {
                         derivative.g[a] = cumulant(0b01);

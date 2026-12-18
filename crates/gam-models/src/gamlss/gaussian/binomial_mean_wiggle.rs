@@ -16,8 +16,6 @@ pub struct BinomialMeanWiggleFamily {
     pub weights: Array1<f64>,
     pub link_kind: InverseLink,
     pub warp: CentredWarp,
-    /// The memory policy of the designs that the length scales move.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether the joint Hessian takes `q` as straight in the coefficients. See
     /// [`CustomFamily::criterion_curvature_family`].
     pub(crate) straight: bool,
@@ -468,35 +466,13 @@ impl CustomFamily for BinomialMeanWiggleFamily {
         if spec.name != "wiggle" {
             return Ok((spec.design.clone(), spec.offset.clone()));
         }
-        if block_states.is_empty() {
+        let Some(state) = block_states.get(Self::BLOCK_ETA) else {
             return Err(GamlssError::UnsupportedConfiguration {
                 reason: "wiggle geometry requires eta block".to_string(),
             }
             .into());
-        }
-        let eta = &block_states[Self::BLOCK_ETA].eta;
-        if eta.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "BinomialMeanWiggleFamily eta size mismatch".to_string(),
-            }
-            .into());
-        }
-        let x = self.wiggle_design(eta.view())?;
-        if x.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "dynamic wiggle design col mismatch: got {}, expected {}",
-                    x.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        let nrows = x.nrows();
-        Ok((
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            Array1::zeros(nrows),
-        ))
+        };
+        self.warp_geometry(spec, state.eta.view())
     }
 
     fn block_geometry_is_dynamic(&self) -> bool {
@@ -520,7 +496,6 @@ mod learned_link_tests {
             weights: Array1::ones(n),
             link_kind: InverseLink::Standard(StandardLink::Logit),
             warp,
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             straight: false,
         };
         let spec = ParameterBlockSpec {
@@ -839,6 +814,9 @@ mod learned_link_tests {
     /// The row's third and fourth derivatives against the hand factorizations
     /// they replaced, in value and in speed (#932). The entries that
     /// `TAYLOR_ORDER` rules out are exactly zero.
+    ///
+    /// Last timed 2026-12-18 on a Xeon 6975P-C, ns per 64 rows, derived / by hand: third
+    /// 1008 / 968, fourth 1734 / 1191. Both lose.
     #[test]
     fn mean_wiggle_rows_match_and_are_not_slower_than_hand_932() {
         let mut draw = random_rows();

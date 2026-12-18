@@ -62,6 +62,22 @@ def test_the_posterior_of_a_survival_model_reads_its_events(weibull_fit) -> None
         model.sample(data.drop(columns="event"))
 
 
+def test_the_restricted_mean_names_the_time_at_which_it_stops(weibull) -> None:
+    model, rows = weibull
+    result = model.predict(rows)
+    survival, mean = np.asarray(result.survival)[:, -1], result.columns["rmst"]
+    np.testing.assert_array_equal(result.columns["survival_prob"], survival)
+    np.testing.assert_allclose(result.columns["failure_prob"], 1.0 - survival)
+    assert result.rmst_tau == result.times[-1] and np.all((0.0 < mean) & (mean < result.rmst_tau))
+
+
+def test_a_weibull_fit_has_no_wiggle_of_time(weibull_fit) -> None:
+    """The term was first an error of the search and then without any effect (#369)."""
+    formula = "Surv(entry, exit, event) ~ age + timewiggle(internal_knots=4)"
+    with pytest.raises(gamfit.errors.GamfitError, match=r"timewiggle\(\.\.\.\) is not defined for"):
+        gamfit.fit(weibull_fit[1], formula, survival_likelihood="weibull")
+
+
 def test_every_real_time_has_a_value() -> None:
     curve = _prediction([1.0, 2.0], [[-np.log(0.8), -np.log(0.5)]])
     times = [-5.0, 0.0, 1.0, 1.5, 2.0, 100.0, np.inf]
@@ -115,6 +131,46 @@ def test_concordance_scores_the_risk_order() -> None:
     early = curves.cumulative_hazard_at(10.0)
     assert curves.concordance([5.0, 15.0, 25.0], events, risk_score=early) == 1.0
     assert np.isnan(curves.concordance([5.0, 15.0, 25.0], np.zeros(3)))
+
+
+def test_metrics_score_the_probabilities_as_well(weibull_fit) -> None:
+    model, rows = weibull_fit
+    curves = model.predict(rows)
+    scores = curves.metrics(rows["exit"], rows["event"])
+    assert scores["concordance"] == curves.concordance(rows["exit"], rows["event"])
+    assert 0.0 < scores["brier_skill"] < 1.0
+
+    # Without a censored row the Brier score is a mean square, here on the times of the score.
+    curves = _constant_hazard([0.03, 0.09, 0.05, 0.2], [2.0, 5.0, 9.0])
+    time = np.array([8.0, 3.0, 5.0, 2.0])
+    grid = np.unique([0.0, *np.quantile(time, np.arange(1, 25) / 25), time.max()])
+    alive = time[:, None] > grid
+
+    def brier(survival: np.ndarray) -> float:
+        squares = np.mean((survival - alive) ** 2, axis=0)
+        return float(np.sum(np.diff(grid) * (squares[1:] + squares[:-1]) / 2.0) / grid[-1])
+
+    scores = curves.metrics(time, [1, 1, 1, 1])
+    assert scores["brier"] == pytest.approx(brier(curves.survival_at(grid)), rel=1e-12)
+    without_covariates = brier(np.mean(alive, axis=0))
+    assert scores["brier_skill"] == pytest.approx(1.0 - scores["brier"] / without_covariates)
+    # A better guess of who dies first has the smaller scores.
+    worse = _constant_hazard([0.2, 0.05, 0.09, 0.03], [2.0, 5.0, 9.0]).metrics(time, np.ones(4))
+    assert worse["brier"] > scores["brier"] and worse["logloss"] > scores["logloss"]
+
+
+@pytest.mark.parametrize("score", ["concordance", "metrics"])
+def test_a_score_refuses_outcomes_it_would_misread(score) -> None:
+    score = getattr(_constant_hazard([0.03, 0.015], [10.0, 20.0]), score)
+    # The common coding 1 for censored and 2 for dead would make an event of every row.
+    with pytest.raises(gamfit.errors.DataError, match="row 1 has 2"):
+        score([5.0, 15.0], [1, 2])
+    with pytest.raises(gamfit.errors.DataError, match="finite and positive, but row 0 has 0"):
+        score([0.0, 15.0], [1, 0])
+    with pytest.raises(gamfit.errors.DataError, match="finite and positive, but row 0 has NaN"):
+        score([np.nan, 15.0], [1, 0])
+    with pytest.raises(gamfit.errors.DataError, match="2 rows are predicted"):
+        score([5.0], [1])
 
 
 def test_diagnose_refuses_a_model_without_one_response_column(weibull) -> None:

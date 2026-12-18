@@ -16,7 +16,10 @@ use super::reml_outer_engine::DenseCholeskyOperator;
 use faer::Side;
 mod drift;
 mod spectral;
-pub use drift::{JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotatedAxes};
+pub use drift::{
+    JeffreysCurvatureTrace, JeffreysDirectionFrame, JeffreysHphiDriftBase, JeffreysRotated,
+    JeffreysRotatedAxes,
+};
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_problem::custom_family::jeffreys_symmetric_basis_contraction;
@@ -209,6 +212,9 @@ pub struct JointJeffreysPlan {
     basis: Array2<f64>,
     evals: Array1<f64>,
     differences: Arc<DividedDifferences>,
+    /// The rounding band `b` of the computed spectrum: every computed eigenvalue lies within `b`
+    /// of one of the exact `Z_Jᵀ·H·Z_J`. It is the family's assembly band where it declares one,
+    /// the eigensolve's own, and that of forming the product.
     information_rounding_band: f64,
     /// The share of the rounding band that the family's own assembly left.
     assembly_band: f64,
@@ -225,7 +231,7 @@ pub struct JointJeffreysTerm {
     /// completion ([`JointJeffreysPlan::observed_hessian_completion`]).
     pub curvature: Array2<f64>,
     /// `|fl(∇Φ_k) − ∇Φ_k| ≤ score_rounding_band[k]`, to first order in the rounding of the
-    /// information ([`JointJeffreysPlan::information_rounding_band`]).
+    /// information (`JointJeffreysPlan::information_rounding_band`).
     pub score_rounding_band: Array1<f64>,
 }
 
@@ -237,40 +243,6 @@ impl JointJeffreysTerm {
         self.curvature *= strength;
         self.score_rounding_band *= strength.abs();
         self
-    }
-}
-
-/// What contracts an information's derivatives along a coefficient direction `v` to the
-/// derivative of `∂_s Φ` along it, for a parameter `s` that enters the information itself:
-/// `∂²_{s,v} Φ = ⟨beta_information, D I[v]⟩ + ⟨mixed_information, D ∂_s I[v]⟩`.
-#[derive(Clone, Debug)]
-pub struct JointJeffreysExplicitMixedTraceWeights {
-    pub beta_information: Array2<f64>,
-    pub mixed_information: Array2<f64>,
-}
-
-impl JointJeffreysExplicitMixedTraceWeights {
-    pub fn contract(
-        &self,
-        beta_information_derivative: &Array2<f64>,
-        mixed_information_derivative: &Array2<f64>,
-    ) -> Result<f64, String> {
-        let shape = self.beta_information.dim();
-        if beta_information_derivative.dim() != shape || mixed_information_derivative.dim() != shape
-        {
-            return Err(format!(
-                "the information derivatives have shapes {:?} and {:?}, expected {shape:?}",
-                beta_information_derivative.dim(),
-                mixed_information_derivative.dim()
-            ));
-        }
-        let value = (&self.beta_information * beta_information_derivative).sum()
-            + (&self.mixed_information * mixed_information_derivative).sum();
-        if value.is_finite() {
-            Ok(value)
-        } else {
-            Err("the Jeffreys term's mixed explicit derivative is not finite".to_string())
-        }
     }
 }
 
@@ -361,13 +333,6 @@ impl JointJeffreysPlan {
         self.assembly_band = reduced.iter().map(|value| value * value).sum::<f64>().sqrt();
         self.information_rounding_band += self.assembly_band;
         Ok(())
-    }
-
-    /// The rounding band `b` of the computed spectrum: every computed eigenvalue lies within `b`
-    /// of one of the exact `Z_Jᵀ·H·Z_J`. It is the family's assembly band where it declares one,
-    /// the eigensolve's own, and that of forming the product.
-    pub fn information_rounding_band(&self) -> f64 {
-        self.information_rounding_band
     }
 
     /// Whether some direction has less than `spectral::SILENT_INFORMATION`. Otherwise the term

@@ -76,7 +76,7 @@ unwrap_used = "deny"
 # solves the ARC subproblem to its rounding on every spectrum (opt#19). This is
 # opt main; opt carries no other branch. Pinning the source commit makes the
 # line-search semantics reproducible.
-opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "6383c81868698d6a9db7892618b21de43626b6b9" }
+opt = { version = "=0.9.0", git = "https://github.com/SauersML/opt.git", rev = "6843eab1e2ad5560a347c96f88cbc1d10ed8a425" }
 cudarc = { version = "0.19.8", default-features = false, features = ["std", "driver", "runtime", "cublas", "fallback-dynamic-loading", "cuda-12000"] }
 
 [lints]
@@ -96,7 +96,6 @@ gam-solve = { path = "crates/gam-solve", version = "=0.3.157" }
 gam-models = { path = "crates/gam-models", version = "=0.3.157" }
 gam-event-history = { path = "crates/gam-event-history", version = "=0.3.157" }
 gam-inference = { path = "crates/gam-inference", version = "=0.3.157" }
-gam-predict = { path = "crates/gam-predict", version = "=0.3.157" }
 # `gam::test_support`: the helpers the integration tests share.
 gam-test-support = { path = "crates/gam-test-support", version = "=0.3.157" }
 

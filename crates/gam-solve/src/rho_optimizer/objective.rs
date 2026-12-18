@@ -1,6 +1,17 @@
 use super::*;
-use super::rail_face::RailFaceLimitOutcome;
+use super::rail_face::{FaceOutcome, RailFaceLimitOutcome};
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
+
+/// A face names ρ-coordinates of the point it is asked at.
+fn require_face_in_layout(rho: &Array1<f64>, face: &[usize]) -> Result<(), EstimationError> {
+    if face.iter().any(|&k| k >= rho.len()) {
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "rail face {face:?} is outside the rho layout of dimension {}",
+            rho.len()
+        )));
+    }
+    Ok(())
+}
 
 /// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
 ///
@@ -20,22 +31,16 @@ pub enum SeedOutcome {
     Incompatible,
 }
 
-/// Kept rank of the criterion an evaluation priced (#2765, #3436): the discrete
-/// branch its value lives on.
+/// The ranks an evaluation of the criterion kept (#2765, #3436).
 ///
-/// A criterion whose value depends on integer rank decisions is piecewise smooth.
-/// On one fixed assignment `r` of those ranks it is one smooth function `V_r(θ)`;
-/// where a rank flips, the value jumps to another function `V_{r'}`. Comparing two
-/// values certifies descent only when both were priced on the same assignment.
+/// A criterion that depends on integer ranks is piecewise smooth. With the ranks `r` fixed it is
+/// one smooth function `V_r(θ)`, and where a rank flips the value jumps to another one. So two
+/// values show a descent only if both kept the same ranks.
 ///
-/// A criterion with one rank decision (one pseudo-log-determinant) publishes one
-/// component. A criterion that sums independent rank decisions (one per atom of a
-/// sparse-autoencoder dictionary, #3436) publishes one component per decision, in
-/// an order the objective fixes. Equality compares component by component. Two
-/// assignments with the same total but a different split price two different
-/// functions and are two strata: atom 0 gains a direction where atom 1 loses one,
-/// and the total does not move. Folding the components into their sum would hide
-/// exactly that crossing.
+/// A criterion with one pseudo-log-determinant has one component. One that sums independent rank
+/// decisions, one per atom of a dictionary, has one for each, in an order the objective fixes, and
+/// they are compared one by one. Their sum would hide that atom 0 gained a direction where atom 1
+/// lost one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CriterionRank {
     components: Box<[usize]>,
@@ -85,31 +90,18 @@ impl std::fmt::Display for CriterionRank {
     }
 }
 
-/// Common interface for outer smoothing-parameter objectives.
+/// What the outer search over smoothing parameters asks of a model.
 ///
-/// Every model path that optimizes smoothing parameters implements this trait.
-/// The runner function consumes it and handles solver selection,
-/// multi-start, and logging while delegating derivative fallback policy to
-/// `opt`.
-///
-/// # Contract
-///
-/// - `capability()` must be stable (same result across calls).
-/// - `eval()` may return no Hessian at individual trial
-///   points even when `capability().hessian == Analytic`; `opt` degrades that
-///   step to first-order behavior instead of requiring the objective to fake a
-///   stale or non-finite Hessian.
-/// - An infeasible trial point returns `Err` carrying a refusal whose
-///   `EstimationError::is_trial_point_infeasible` answers true (for example
-///   `EstimationError::TrialPointRefused`), so the refusal's reason reaches the
-///   outer log and every consumer classifies the point by variant (#2735). Every
-///   other `Err` means the evaluation artifact itself cannot be constructed; it
-///   is fatal across multistart and solver plans and is never
-///   reinterpreted as another numerical trial. A +∞ cost
-///   (`OuterEval::infeasible()`) still reads as infeasible but names no reason.
-/// - `eval_cost()` is used only for cost-based optimization paths.
-/// - `eval()` is the main evaluation path (cost + gradient + optional Hessian).
-/// - `reset()` restores state to a clean baseline (for multi-start).
+/// - `capability()` gives the same answer at every call.
+/// - `eval()` may return no Hessian at a single trial even where `capability().hessian` is
+///   `Analytic`. `opt` then takes that step to first order, and nobody has to make up a Hessian.
+/// - A trial that isn't feasible is an `Err` for which `EstimationError::is_trial_point_infeasible`
+///   is true, such as `EstimationError::TrialPointRefused`. Its reason reaches the log, and
+///   everybody reads the variant (#2735). Any other `Err` means that the evaluation itself can't be
+///   done; it ends all starts and is never taken for a failed trial. An infinite cost
+///   (`OuterEval::infeasible()`) is infeasible too, but names no reason.
+/// - `eval_cost()` serves the searches that only need a value, `eval()` all others.
+/// - `reset()` brings the state back to where it was before the first start.
 pub trait OuterObjective {
     /// Declare what this objective can compute analytically.
     fn capability(&self) -> OuterCapability;
@@ -141,55 +133,37 @@ pub trait OuterObjective {
         }
     }
 
-    /// Analytic λ→∞ limit data for a rail face (#2348 Inc 5).
+    /// The criterion's limit where the strengths in `face` go to infinity (#2348).
     ///
-    /// `face` lists the ρ-coordinates sitting at their infinite-smoothing
-    /// bound. An objective that can form the limit EXACTLY — the fit
-    /// restricted to the railed penalties' common null space, together with
-    /// the analytic first-order form of the criterion's logdet and trace terms
-    /// there — returns it here, and the outer certificate proves the face from
-    /// it instead of probing a tail at finite λ.
+    /// An objective that can form it exactly returns the fit restricted to the common null space of
+    /// these penalties, with the first-order terms of the log-determinants and traces there. The
+    /// certificate then proves the face from the limit and doesn't have to probe a tail at finite
+    /// λ.
     ///
-    /// A decline is not a failure, and it is typed: `OutsideClosedForm` leaves
-    /// room for a different closed form to apply, while `FaceUnavailable` is a
-    /// statement about the face itself. Either way the caller keeps whatever
-    /// evidence it already had. The default declines for every objective that
-    /// has no analytic limit at all.
+    /// Declining is no failure: `OutsideClosedForm` leaves room for another closed form,
+    /// `FaceUnavailable` speaks of the face itself, and the caller keeps the evidence it has.
     fn rail_face_limit(
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         Ok(RailFaceLimitOutcome::OutsideClosedForm {
             reason: "this objective has no analytic face limit".to_string(),
         })
     }
 
-    /// The analytic ZERO-smoothing face law (#2348 Inc 5, lower face).
+    /// The criterion's law where the strengths in `face` go to zero (#2348).
     ///
-    /// `face` lists the ρ-coordinates sitting at their `λ → 0` bound. An
-    /// objective whose criterion is analytic at `λ_face = 0` returns the exact
-    /// first-order law `V = V(0) + Σ c′_j λ_j + O(λ²)` there, and the outer
-    /// certificate proves the face from the signs of `c′_j` instead of
-    /// probing a tail. The declines are typed exactly as for
-    /// [`Self::rail_face_limit`]; the default declines for every objective.
+    /// An objective that is analytic at `λ_face = 0` returns `V = V(0) + Σ c′_j λ_j + O(λ²)`, and
+    /// the certificate proves the face from the signs of `c′_j`. It declines as
+    /// [`Self::rail_face_limit`] does.
     fn zero_smoothing_face(
         &mut self,
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
             reason: "this objective has no analytic zero-smoothing face law".to_string(),
         })
@@ -220,35 +194,26 @@ pub trait OuterObjective {
         None
     }
 
-    /// Kept rank of the criterion the most recent evaluation priced (#2765).
-    ///
-    /// A criterion built on a pseudo-log-determinant `½·log|ZᵀMZ|₊` keeps only the
-    /// eigenpairs its rank rule admits, and the kept rank moves where the inner mode
-    /// changes face. Two evaluations with different kept ranks price two different
-    /// functions, so a line search comparing them compares nothing. The first-order
-    /// bridge reads this after each evaluation and refuses a trial whose rank differs
-    /// from its run's start. `None` means one criterion everywhere: no rank to keep.
-    /// A criterion with several rank decisions publishes all of them (#3436); see
-    /// [`CriterionRank`].
+    /// The ranks the last evaluation kept (#2765), see [`CriterionRank`]. The first-order search
+    /// reads them after each evaluation and refuses a trial whose ranks differ from those at its
+    /// start: a line search would compare two functions. `None` where the criterion has no rank to
+    /// keep.
     fn criterion_rank(&self) -> Option<CriterionRank> {
         None
     }
 
-    /// How far the mode the INCUMBENT's own start reached sat above the mode the most recent
-    /// evaluation published, at that evaluation's own θ (gam#3173).
+    /// How far the mode reached from the incumbent's own start lay above the mode that the last
+    /// evaluation published, at the same θ (#3173).
     ///
-    /// An objective whose inner problem has several local minima publishes ONE of them: the
-    /// certified mode with the lowest penalized objective `f` among the evaluation's starts. When
-    /// the winner is not the incumbent's own start, the branch the outer search is carrying is not
-    /// the posterior branch AT THAT θ, and this is the amount by which it is not, resolved by the
-    /// producer's own comparison band. `None` when the incumbent's start won, certified no mode,
-    /// or was not among the starts, and for every objective that publishes no inner mode.
+    /// An inner problem with several minima publishes the certified mode with the lowest penalized
+    /// objective `f`. If another start found it, the branch the search follows isn't the
+    /// posterior's branch there, by this amount, resolved to the band of the producer's comparison.
+    /// `None` if the incumbent's start won, certified no mode or wasn't among the starts, and for
+    /// an objective that publishes no mode.
     ///
-    /// Unlike a criterion value, this is comparable between two evaluations that keep different
-    /// ranks: `f` is the inner penalized objective at one θ, not the criterion, so no
-    /// pseudo-log-determinant enters it. That is what lets the stratum rule choose between the
-    /// trials it refused (`StratumProbe`, in the first-order bridge) without comparing two
-    /// criteria.
+    /// `f` holds no pseudo-log-determinant, so unlike the criterion it can be compared between
+    /// evaluations that kept different ranks. By it the search chooses among the trials it refused
+    /// for their rank (`StratumProbe`).
     fn incumbent_mode_excess(&self) -> Option<f64> {
         None
     }
@@ -273,26 +238,14 @@ pub trait OuterObjective {
         false
     }
 
-    /// Seed the inner-solver iterate before the first eval, e.g. when the
-    /// outer-iterate cache restored a `(ρ, β)` pair from a prior run.
-    ///
-    /// Objectives make an explicit choice via the [`SeedOutcome`] return:
-    /// implementations with an inner β slot return [`SeedOutcome::Installed`]
-    /// after storing β; implementations without one return
-    /// [`SeedOutcome::NoSlot`]. Genuine seeding failures (wrong dimension
-    /// when a slot exists, etc.) are reported via `Err(EstimationError)`.
-    ///
-    /// Callers that need to distinguish "no slot" from "installed" (the
-    /// outer cache warm-start path, which logs cache provenance) branch on
-    /// the variant.
+    /// Give the inner solver its first iterate, for instance the `β` that a stored `(ρ, β)` brought
+    /// back. The [`SeedOutcome`] says whether it was taken, so that the log claims no warm start
+    /// that didn't happen.
     fn seed_inner_state(&mut self, beta: &Array1<f64>) -> Result<SeedOutcome, EstimationError>;
 
-    /// Optional analytic evaluation order that must own the final installed
-    /// objective state, independently of the solver plan that found `rho`.
-    ///
-    /// The default follows the solver (BFGS finalizes through first order, ARC
-    /// through second order). Stateful profiled objectives may override this when only one evaluator produces the
-    /// ownership payload consumed by fit assembly.
+    /// The order of the evaluation that installs the final state, whichever solver found `rho`. By
+    /// default BFGS ends with first order and ARC with second. An objective overrides it if only
+    /// one evaluator produces the mode that the fit is assembled from.
     fn terminal_eval_order(&self) -> Option<OuterEvalOrder> {
         None
     }
@@ -434,12 +387,7 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         match self.rail_face_limit_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, face),
             None => Ok(RailFaceLimitOutcome::OutsideClosedForm {
@@ -453,12 +401,7 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         match self.zero_smoothing_face_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, face),
             None => Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
@@ -468,12 +411,8 @@ where
     }
 
     fn criterion_invariant_directions(&mut self, theta: &Array1<f64>) -> Option<Array2<f64>> {
-        // #2629 seam discipline: the closure speaks rho, the certificate speaks
-        // theta, and the psi/link block is
-        // EXACTLY zero because the invariance lives entirely in the penalty
-        // map. Doing the embedding here, from the declared layout, is what lets
-        // the standard-REML and the exact-joint spatial arms install a
-        // byte-identical hook.
+        // The closure speaks of ρ and the certificate of θ. The block of ψ and the link is exactly
+        // zero, because the invariance lies in the penalty map alone (#2629).
         let layout = self.cap.theta_layout();
         if theta.len() != layout.n_params {
             log::trace!(
@@ -551,14 +490,8 @@ where
     }
 
     fn owns_terminal_coefficient_mode(&self) -> bool {
-        // A forced terminal eval order is set *precisely* to install this
-        // objective's owned coefficient mode through one analytic evaluator at
-        // `rho_star` (see `terminal_eval_order`'s field doc and
-        // `with_terminal_eval_order`). So `terminal_eval_order.is_some()` is the
-        // existing, single-source-of-truth marker that this closure objective
-        // owns a terminal coefficient mode — no separate flag to keep in sync.
-        // Only the custom-family builder sets it; every other closure objective
-        // leaves it `None` and keeps the default `false`.
+        // A terminal order is only set to install the mode this objective owns, so it says that
+        // there is one.
         self.terminal_eval_order.is_some()
     }
 }
@@ -599,16 +532,11 @@ impl<S, Fc, Fe, Fr, Feo, Fseed> ClosureObjective<S, Fc, Fe, Fr, Feo, Fseed> {
         self
     }
 
-    /// Publish the criterion's exact invariance directions (#2676).
+    /// The directions along which the criterion is constant by construction (#2676).
     ///
-    /// The closure receives the FULL outer point and returns orthonormal
-    /// columns in the same coordinates, so an objective with auxiliary `psi` or
-    /// link coordinates supplies the embedding itself (the rho block is what
-    /// carries the invariance; every other coordinate is exactly zero).
-    ///
-    /// An objective whose criterion is not built on a penalty map must not
-    /// install this hook: `None` is the correct answer, and publishing an empty
-    /// matrix would be indistinguishable from publishing a real one.
+    /// The closure gets the full outer point and returns orthonormal columns in its coordinates,
+    /// zero outside the block of ρ. A criterion that doesn't stand on a penalty map leaves this
+    /// out: an empty matrix would look like an answer.
     pub fn with_criterion_invariance<Finv>(mut self, invariance: Finv) -> Self
     where
         Finv: FnMut(&mut S, &Array1<f64>) -> Option<Array2<f64>> + 'static,
@@ -700,12 +628,7 @@ pub(crate) fn finite_cost_or_error(context: &str, cost: f64) -> Result<f64, Obje
     }
 }
 
-/// Shared first-order validation: gradient length, finite cost, finite gradient.
-///
-/// Extracted so the cost+gradient checks live in exactly one place — both the
-/// full (`finite_outer_eval_or_error`) and first-order
-/// (`finite_outer_first_order_eval_or_error`) validators delegate here, keeping
-/// their error messages and check order bit-for-bit identical.
+/// The length of the gradient, and that it and the cost are finite.
 fn validate_outer_first_order(
     context: &str,
     layout: OuterThetaLayout,
@@ -787,15 +710,11 @@ fn permute_to_canonical(native: &Array1<f64>, perm: &[usize]) -> Array1<f64> {
     Array1::from_iter(perm.iter().map(|&i| native[i]))
 }
 
-/// The native coordinate a canonical slot names: `order[c]` (#2817).
+/// The native coordinate in canonical slot `c`, which is `order[c]` (#2817).
 ///
-/// `order` is the canonical run's `perm`, the same map [`permute_to_native`]
-/// applies to ρ, carried as `OuterConfig::native_coordinate_order`. Every
-/// coordinate index a refusal or a log line names inside the outer run is
-/// rendered through this, so the text reads in the caller's native order the
-/// moment it is written. `None` is a native-order run; an index past the
-/// permuted ρ block names a trailing coordinate the permutation does not cover
-/// and keeps its position.
+/// `order` is the run's permutation, as in [`permute_to_native`]. Every index that a refusal or a
+/// log line names goes through this, so that the text is in the caller's order from the start.
+/// `None` is a run in native order. An index beyond the block of ρ isn't permuted.
 pub(crate) fn native_coordinate(order: Option<&[usize]>, canonical: usize) -> usize {
     order
         .and_then(|order| order.get(canonical).copied())
@@ -883,16 +802,11 @@ pub(crate) fn outer_result_to_native(mut result: OuterResult, perm: &[usize]) ->
     result
 }
 
-/// Map a refusal raised inside the CANONICAL run back to the objective's native
-/// layout, the `Err` twin of [`outer_result_to_native`] (#2902). A refusal's
-/// checkpoint is the point a caller resumes from (`init_rhos`,
-/// `with_initial_rho`), so a checkpoint left in canonical order seeds the
-/// permuted point, and the resumed search starts at a criterion value other
-/// than the one the refusal reported. Every coordinate `reason` names was
-/// rendered in native order when the text was written, through
-/// [`native_coordinate`] on `OuterConfig::native_coordinate_order` (#2817), so
-/// only the points are permuted here: the checkpoint, and a dominated-plateau
-/// refusal's declined optimum (#2953).
+/// A refusal of the canonical run in the objective's native order, as [`outer_result_to_native`]
+/// does it for a result (#2902). A caller resumes from the refusal's checkpoint, and in canonical
+/// order that would be another point with another value. The declined optimum of a plateau is
+/// mapped as well (#2953). The coordinates in `reason` are in native order already
+/// ([`native_coordinate`]).
 pub(crate) fn outer_error_to_native(error: EstimationError, perm: &[usize]) -> EstimationError {
     let to_native = |rho: Vec<f64>| {
         if rho.len() == perm.len() {
@@ -948,12 +862,10 @@ pub(crate) fn outer_error_to_native(error: EstimationError, perm: &[usize]) -> E
     }
 }
 
-/// Rename the coordinates a criterion certificate names by index from canonical
-/// to native (`perm[c]` is the native coordinate at canonical slot `c`). The
-/// certificate is built inside the canonical run, so without this a report of a
-/// railed λ names a different smoothing parameter than the fit's native λ
-/// vector (#2735). An index past the permuted ρ block names a trailing
-/// coordinate the permutation does not cover and keeps its position.
+/// The certificate's coordinates in native order, where `perm[c]` is the native coordinate in
+/// canonical slot `c`. It is built inside the canonical run, and a report of a λ at its rail would
+/// otherwise name another smoothing parameter (#2735). An index beyond the block of ρ keeps its
+/// place.
 pub(crate) fn criterion_certificate_to_native(
     certificate: &mut crate::model_types::OuterCriterionCertificate,
     perm: &[usize],
@@ -991,13 +903,9 @@ pub(crate) fn criterion_certificate_to_native(
     }
 }
 
-/// Wraps any [`OuterObjective`] so the optimizer can work in a CANONICAL
-/// coordinate order while the wrapped objective continues to receive ρ in its
-/// NATIVE order. The optimizer hands canonical ρ to this wrapper; the wrapper
-/// permutes canonical→native before forwarding to the inner objective, so the
-/// inner objective (and any checkpointing/cache layer beneath it) sees native
-/// ρ exactly as before. Capability shape (`n_params`, `psi_dim`, …) is
-/// unchanged — only coordinate order differs.
+/// An [`OuterObjective`] seen in canonical order. The optimizer hands over ρ in that order, and the
+/// wrapped objective, with every cache beneath it, gets it in its own. Nothing but the order
+/// differs.
 pub(crate) struct CanonicalizedObjective<'a> {
     inner: &'a mut dyn OuterObjective,
     /// Canonical→native map: `perm[c]` is the native index at canonical slot `c`.
@@ -1030,6 +938,50 @@ impl<'a> CanonicalizedObjective<'a> {
         // `inner_beta_hint` is in the coefficient basis (not ρ-coordinate
         // order), so it is forwarded unchanged.
         eval
+    }
+
+    /// Asks the inner objective about `face` in its own order of the ρ-coordinates. The face it
+    /// reports, which it may have reordered, is named in this order again, and stays aligned with
+    /// the arrays beside it.
+    fn ask_about_face<T>(
+        &mut self,
+        rho: &Array1<f64>,
+        face: &[usize],
+        ask: impl FnOnce(
+            &mut dyn OuterObjective,
+            &Array1<f64>,
+            &[usize],
+        ) -> Result<FaceOutcome<T>, EstimationError>,
+        face_of: impl FnOnce(&mut T) -> &mut Vec<usize>,
+    ) -> Result<FaceOutcome<T>, EstimationError> {
+        let mut native_face = Vec::with_capacity(face.len());
+        for &canonical in face {
+            let Some(&native) = self.perm.get(canonical) else {
+                return Ok(FaceOutcome::FaceUnavailable {
+                    reason: format!(
+                        "face coordinate {canonical} is outside the canonical permutation"
+                    ),
+                });
+            };
+            native_face.push(native);
+        }
+        let native_rho = self.to_native(rho);
+        let mut formed = match ask(&mut *self.inner, &native_rho, &native_face)? {
+            FaceOutcome::Available(formed) => formed,
+            declined => return Ok(declined),
+        };
+        for coordinate in face_of(&mut *formed).iter_mut() {
+            let Some(canonical) = self.perm.iter().position(|native| *native == *coordinate) else {
+                return Ok(FaceOutcome::FaceUnavailable {
+                    reason: format!(
+                        "the reported face names native coordinate {coordinate}, which the \
+                         permutation does not cover"
+                    ),
+                });
+            };
+            *coordinate = canonical;
+        }
+        Ok(FaceOutcome::Available(formed))
     }
 }
 
@@ -1100,48 +1052,12 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        // The face is a set of ρ-coordinates, so it permutes exactly like ρ.
-        let native_rho = self.to_native(rho);
-        let mut native_face = Vec::with_capacity(face.len());
-        for &canonical in face.iter() {
-            match self.perm.get(canonical).copied() {
-                Some(native) => native_face.push(native),
-                None => {
-                    return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                        reason: format!(
-                            "face coordinate {canonical} is outside the canonical permutation"
-                        ),
-                    });
-                }
-            }
-        }
-        let mut limit = match self.inner.rail_face_limit(&native_rho, &native_face)? {
-            RailFaceLimitOutcome::Available(limit) => limit,
-            declined => return Ok(declined),
-        };
-        // The inner objective reports its face in NATIVE indices (and may have
-        // reordered it); map back so the certificate names canonical
-        // coordinates, keeping every per-coordinate array aligned with it.
-        let mut canonical_of_native = vec![usize::MAX; self.perm.len()];
-        for (canonical, &native) in self.perm.iter().enumerate() {
-            canonical_of_native[native] = canonical;
-        }
-        let mut canonical_face = Vec::with_capacity(limit.face.len());
-        for &native in limit.face.iter() {
-            match canonical_of_native.get(native).copied() {
-                Some(canonical) if canonical != usize::MAX => canonical_face.push(canonical),
-                _ => {
-                    return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                        reason: format!(
-                            "the reported face names native coordinate {native}, which the \
-                             permutation does not cover"
-                        ),
-                    });
-                }
-            }
-        }
-        limit.face = canonical_face;
-        Ok(RailFaceLimitOutcome::Available(limit))
+        self.ask_about_face(
+            rho,
+            face,
+            |inner, rho, face| inner.rail_face_limit(rho, face),
+            |limit| &mut limit.face,
+        )
     }
 
     fn zero_smoothing_face(
@@ -1149,47 +1065,12 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        // Same index discipline as `rail_face_limit`: permute the face in,
-        // and map the reported face back so every per-coordinate array stays
-        // aligned with canonical names.
-        let native_rho = self.to_native(rho);
-        let mut native_face = Vec::with_capacity(face.len());
-        for &canonical in face.iter() {
-            match self.perm.get(canonical).copied() {
-                Some(native) => native_face.push(native),
-                None => {
-                    return Ok(ZeroSmoothingFaceOutcome::FaceUnavailable {
-                        reason: format!(
-                            "face coordinate {canonical} is outside the canonical permutation"
-                        ),
-                    });
-                }
-            }
-        }
-        let mut law = match self.inner.zero_smoothing_face(&native_rho, &native_face)? {
-            ZeroSmoothingFaceOutcome::Available(law) => law,
-            declined => return Ok(declined),
-        };
-        let mut canonical_of_native = vec![usize::MAX; self.perm.len()];
-        for (canonical, &native) in self.perm.iter().enumerate() {
-            canonical_of_native[native] = canonical;
-        }
-        let mut canonical_face = Vec::with_capacity(law.face.len());
-        for &native in law.face.iter() {
-            match canonical_of_native.get(native).copied() {
-                Some(canonical) if canonical != usize::MAX => canonical_face.push(canonical),
-                _ => {
-                    return Ok(ZeroSmoothingFaceOutcome::FaceUnavailable {
-                        reason: format!(
-                            "the reported face names native coordinate {native}, which the \
-                             permutation does not cover"
-                        ),
-                    });
-                }
-            }
-        }
-        law.face = canonical_face;
-        Ok(ZeroSmoothingFaceOutcome::Available(law))
+        self.ask_about_face(
+            rho,
+            face,
+            |inner, rho, face| inner.zero_smoothing_face(rho, face),
+            |law| &mut law.face,
+        )
     }
 
     fn criterion_rank(&self) -> Option<CriterionRank> {

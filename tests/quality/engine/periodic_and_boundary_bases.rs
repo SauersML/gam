@@ -4,9 +4,9 @@ use gam::basis::BSplineEndpointBoundaryCondition::{Anchored, Clamped, Free};
 use gam::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineEndpointBoundaryCondition,
     BSplineIdentifiability, BSplineKnotSpec, BasisBuildResult, BasisError, BasisMetadata,
-    BasisOptions, CenterStrategy, Dense, FixedBasis, KnotSource, OneDimensionalBoundary,
-    SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d, build_spherical_spline_basis,
-    create_basis, cyclic_bspline_derivative_penalty_matrix,
+    BasisOptions, CenterStrategy, CurveFunctions, Dense, FixedBasis, KnotSource,
+    OneDimensionalBoundary, SphereMethod, SphericalSplineBasisSpec, build_bspline_basis_1d,
+    build_spherical_spline_basis, create_basis, cyclic_bspline_derivative_penalty_matrix,
 };
 use ndarray::{Array1, Array2, Axis, array};
 use std::f64::consts::TAU;
@@ -138,8 +138,8 @@ fn endpoint_conditions_hold_exactly_in_every_combination() {
             let (built, design) = at_ends(left, right);
             let removed = constraints(left) + constraints(right);
             assert_eq!(design.ncols() + removed, free, "{left:?}, {right:?}");
-            let BasisMetadata::BSpline1D {
-                knots,
+            let BasisMetadata::Curve {
+                functions: CurveFunctions::Open { knots, .. },
                 identifiability_transform,
                 ..
             } = built.metadata

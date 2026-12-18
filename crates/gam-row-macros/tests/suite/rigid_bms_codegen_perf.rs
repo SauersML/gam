@@ -558,22 +558,13 @@ fn generated_rigid_bms_matches_strongest_hand_932() {
         );
     }
 
-    // Parity above runs in every build; the speed contract opens only in the
-    // release profile (`SpeedGate::open` documents why) and takes one paired,
-    // interleaved, order-randomised measurement per channel. `order2`,
-    // `fourth` and `fourth_full` are `faster`: the generated lowering must
-    // beat the strongest direct analytic schedule of the same row. `third`
-    // and `third_full` are `not_slower`, a contract decision taken on 09-12:
-    // the two programs are within 3% of each other in instructions (cluster
-    // run), the generated arm wins on EPYC 7763 and physical EPYC 9534 and
-    // loses on EPYC 9V74, and the one code-shape margin left, absorbing the
-    // outcome sign, was measured and lost on three hosts (`row_program.rs`,
-    // dense compose arm). No speed claim is made there, and the cell fails
-    // only when the generated arm is slower beyond the paired ratios' own
-    // resolution. (This gate once carried its own seven-round harness and
-    // asserted in the dev lane as well, where the codegen it measured is not
-    // the shipped one; it is now one of the derived population and measured
-    // by the one instrument.)
+    // The two third-order programs differ by under 3% in instructions, and which one is faster
+    // depends on the processor: the generated one on EPYC 7763 and 9534, the hand-written one on
+    // EPYC 9V74. So `third` and `third_full` only have to be not slower. Absorbing the outcome's
+    // sign, the one difference in shape that is left, was slower on three processors.
+    //
+    // Last timed 2026-12-18 on a Xeon 6975P-C, µs per 512 rows, generated / by hand: order 2 18.7 /
+    // 19.0, third 20.3 / 20.8, fourth 27.3 / 34.6, full third 21.1 / 21.3, full fourth 27.2 / 40.8.
     if cfg!(debug_assertions) {
         return;
     }

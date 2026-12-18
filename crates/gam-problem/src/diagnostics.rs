@@ -3,7 +3,6 @@
 //! on the model: a diagnostic reads what the fit has already computed.
 
 use ndarray::Array1;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The decade of the smallest Hessian eigenvalue that was last reported.
@@ -54,7 +53,7 @@ pub struct PredictionDiagnostics {
 
 /// The equal-width probability bins of the calibration error in
 /// [`classification_metrics_from_predictions`].
-pub(crate) const DEFAULT_CALIBRATION_BINS: usize = 20;
+const CALIBRATION_BINS: usize = 20;
 
 /// Scores of one vector of predicted probabilities.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,109 +134,28 @@ fn validate_probability_inputs(
 }
 
 /// Mann-Whitney AUC; tied predictions count half. An observation above `0.5` is a positive, as in
-/// every binomial response here.
+/// every binomial response here. Without both classes it is `0.5`.
 pub fn auc_from_predictions(observed: &[f64], predicted_mean: &[f64]) -> Result<f64, String> {
-    weighted_auc_from_predictions(observed, predicted_mean, None)
-}
-
-/// [`auc_from_predictions`] in which a pair counts by the product of its two weights. `None` gives
-/// every row weight one.
-pub fn weighted_auc_from_predictions(
-    observed: &[f64],
-    predicted_mean: &[f64],
-    weights: Option<&[f64]>,
-) -> Result<f64, String> {
     validate_metric_inputs("auc", observed, predicted_mean)?;
-    if let Some(weights) = weights {
-        if weights.len() != observed.len() {
-            return Err(format!(
-                "auc length mismatch: observed={} weights={}",
-                observed.len(),
-                weights.len()
-            ));
-        }
-        if let Some((index, value)) = weights
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite() || *value < 0.0)
-        {
-            return Err(format!(
-                "auc: weights[{index}] must be finite and non-negative; got {value}"
-            ));
-        }
-    }
-
-    let weight_at = |index: usize| weights.map_or(1.0, |values| values[index]);
-    let mut pairs: Vec<(f64, bool, f64)> = observed
-        .iter()
-        .zip(predicted_mean)
-        .enumerate()
-        .map(|(index, (&y, &prediction))| (prediction, y > 0.5, weight_at(index)))
-        .collect();
-    // Each class is divided by its largest weight, which does not change the AUC. Then every
-    // weight is at most 1, and a common factor near `f64::MAX` cannot overflow the products.
-    //
-    // It is not divided by its total here, because `n` copies of `1/n` need not sum to 1. With unit
-    // weights every term below is a whole number or a half, exact in f64, so with one division at
-    // the end a perfect ranking scores exactly 1.
-    let positive_scale = pairs
-        .iter()
-        .filter(|(_, positive, _)| *positive)
-        .map(|(_, _, weight)| weight)
-        .copied()
-        .fold(0.0_f64, f64::max);
-    let negative_scale = pairs
-        .iter()
-        .filter(|(_, positive, _)| !*positive)
-        .map(|(_, _, weight)| weight)
-        .copied()
-        .fold(0.0_f64, f64::max);
-    if positive_scale <= 0.0 || negative_scale <= 0.0 {
+    let mut pairs: Vec<(f64, bool)> =
+        observed.iter().zip(predicted_mean).map(|(&y, &prediction)| (prediction, y > 0.5)).collect();
+    let positives = pairs.iter().filter(|(_, positive)| *positive).count() as f64;
+    let negatives = pairs.len() as f64 - positives;
+    if positives == 0.0 || negatives == 0.0 {
         return Ok(0.5);
     }
-    let positive_weight: f64 = pairs
-        .iter()
-        .filter(|(_, positive, _)| *positive)
-        .map(|(_, _, weight)| weight / positive_scale)
-        .sum();
-    let negative_weight: f64 = pairs
-        .iter()
-        .filter(|(_, positive, _)| !*positive)
-        .map(|(_, _, weight)| weight / negative_scale)
-        .sum();
-    pairs.sort_by(|(left, _, _), (right, _, _)| left.total_cmp(right));
-
+    pairs.sort_by(|(left, _), (right, _)| left.total_cmp(right));
+    // Every term is a whole number or a half, exact in f64, so with one division at the end a
+    // perfect ranking scores exactly 1.
     let mut concordant = 0.0_f64;
-    let mut negative_weight_below = 0.0_f64;
-    let mut start = 0usize;
-    while start < pairs.len() {
-        let mut end = start + 1;
-        while end < pairs.len() && pairs[end].0 == pairs[start].0 {
-            end += 1;
-        }
-        let positive_in_group: f64 = pairs[start..end]
-            .iter()
-            .filter(|(_, positive, _)| *positive)
-            .map(|(_, _, weight)| weight / positive_scale)
-            .sum();
-        let negative_in_group: f64 = pairs[start..end]
-            .iter()
-            .filter(|(_, positive, _)| !*positive)
-            .map(|(_, _, weight)| weight / negative_scale)
-            .sum();
-        concordant += positive_in_group * negative_weight_below;
-        concordant += 0.5 * positive_in_group * negative_in_group;
-        negative_weight_below += negative_in_group;
-        start = end;
+    let mut negatives_below = 0.0_f64;
+    for tied in pairs.chunk_by(|(left, _), (right, _)| left == right) {
+        let positives_here = tied.iter().filter(|(_, positive)| *positive).count() as f64;
+        let negatives_here = tied.len() as f64 - positives_here;
+        concordant += positives_here * (negatives_below + 0.5 * negatives_here);
+        negatives_below += negatives_here;
     }
-    // Both totals are positive: the row with a class's largest weight adds exactly 1.
-    let auc = concordant / (positive_weight * negative_weight);
-    if auc.is_finite() {
-        Ok(auc)
-    } else {
-        Err("auc: weighted pair total is not representable in f64".to_string())
-    }
+    Ok(concordant / (positives * negatives))
 }
 
 /// Mean squared error of the predicted probabilities.
@@ -370,30 +288,24 @@ pub(crate) fn precision_recall_auc_from_predictions(
     Ok(area)
 }
 
-/// Expected calibration error over `n_bins` equal-width bins.
+/// Expected calibration error over [`CALIBRATION_BINS`] equal-width bins.
 pub(crate) fn expected_calibration_error_from_predictions(
     observed: &[f64],
     predicted_mean: &[f64],
-    n_bins: usize,
 ) -> Result<f64, String> {
     validate_probability_inputs("expected_calibration_error", observed, predicted_mean)?;
-    if n_bins == 0 {
-        return Err("expected_calibration_error requires at least one bin".to_string());
-    }
-    // Only occupied bins are stored, at most one for each row, whatever `n_bins` is.
-    let mut bins: BTreeMap<usize, (usize, f64, f64)> = BTreeMap::new();
+    let mut bins = [(0.0_f64, 0.0_f64, 0.0_f64); CALIBRATION_BINS];
     for (&y, &prediction) in observed.iter().zip(predicted_mean) {
-        let index = ((prediction.clamp(0.0, 1.0) * n_bins as f64).floor() as usize).min(n_bins - 1);
-        let bin = bins.entry(index).or_insert((0, 0.0, 0.0));
-        bin.0 += 1;
+        let index = (prediction * CALIBRATION_BINS as f64).floor() as usize;
+        let bin = &mut bins[index.min(CALIBRATION_BINS - 1)];
+        bin.0 += 1.0;
         bin.1 += y;
         bin.2 += prediction;
     }
     let n = observed.len() as f64;
-    Ok(bins
-        .into_values()
+    let occupied = bins.into_iter().filter(|(count, ..)| *count > 0.0);
+    Ok(occupied
         .map(|(count, observed_sum, predicted_sum)| {
-            let count = count as f64;
             (count / n) * ((observed_sum / count) - (predicted_sum / count)).abs()
         })
         .sum())
@@ -423,7 +335,6 @@ pub fn classification_metrics_from_predictions(
         expected_calibration_error: expected_calibration_error_from_predictions(
             observed,
             predicted_mean,
-            DEFAULT_CALIBRATION_BINS,
         )?,
     })
 }
@@ -543,31 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn auc_is_tie_aware_and_weighted_auc_reduces_to_unit_weights() {
-        let observed = [0.0, 1.0, 0.0, 1.0];
-        let predicted = [0.1, 0.8, 0.8, 0.9];
-        let auc = auc_from_predictions(&observed, &predicted).unwrap();
-        assert_eq!(auc, 0.875);
-        assert_eq!(
-            weighted_auc_from_predictions(&observed, &predicted, Some(&[1.0; 4])).unwrap(),
-            auc
-        );
-
-        let weighted = weighted_auc_from_predictions(
-            &[1.0, 0.0, 1.0],
-            &[0.5, 0.5, 0.9],
-            Some(&[2.0, 3.0, 1.0]),
-        )
-        .unwrap();
-        assert_eq!(weighted, 2.0 / 3.0);
-        assert!(
-            weighted_auc_from_predictions(&[0.0, 1.0], &[0.2, 0.8], Some(&[1.0, -1.0])).is_err()
-        );
-        assert_eq!(
-            weighted_auc_from_predictions(&[1.0, 0.0], &[0.5, 0.5], Some(&[f64::MAX, f64::MAX]),)
-                .unwrap(),
-            0.5
-        );
+    fn a_tie_counts_half_and_one_class_alone_scores_half() {
+        let auc = auc_from_predictions(&[0.0, 1.0, 0.0, 1.0], &[0.1, 0.8, 0.8, 0.9]);
+        assert_eq!(auc, Ok(0.875));
+        assert_eq!(auc_from_predictions(&[1.0, 1.0], &[0.2, 0.8]), Ok(0.5));
     }
 
     /// A perfect ranking has Mann-Whitney AUC exactly 1, not 1 − 6 ulp. The class
@@ -616,7 +506,7 @@ mod tests {
         assert!((log_loss - std::f64::consts::LN_2).abs() < 1.0e-15);
         assert_eq!(brier_from_predictions(&observed, &predicted).unwrap(), 0.25);
         assert_eq!(
-            expected_calibration_error_from_predictions(&observed, &predicted, 2).unwrap(),
+            expected_calibration_error_from_predictions(&observed, &predicted).unwrap(),
             0.0
         );
         assert!(classification_metrics_from_predictions(&observed, &[0.5, 2.0], None).is_err());

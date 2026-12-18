@@ -224,30 +224,7 @@ pub struct ConstrainedPosteriorCorrection {
 }
 
 impl ConstrainedPosteriorCorrection {
-    /// `Σ ← Σ − G Δ Gᵀ`, in place. The correction is rank `q`, so this never
-    /// allocates a second `p × p` matrix next to the one being corrected.
-    pub fn apply_to_covariance_in_place(&self, covariance: &mut Array2<f64>) {
-        let scaled = self.lift.dot(&self.removed_normal_variance);
-        let p = covariance.nrows();
-        for i in 0..p {
-            for j in 0..=i {
-                let removed = scaled.row(i).dot(&self.lift.row(j));
-                covariance[[i, j]] -= removed;
-                if i != j {
-                    covariance[[j, i]] = covariance[[i, j]];
-                }
-            }
-        }
-    }
-
-    /// `Σ_π = Σ − G Δ Gᵀ`.
-    pub fn apply_to_covariance(&self, covariance: &Array2<f64>) -> Array2<f64> {
-        let mut corrected = covariance.clone();
-        self.apply_to_covariance_in_place(&mut corrected);
-        corrected
-    }
-
-    /// The same `Σ_π`, assembled as a SUM OF TWO GRAMS instead of as a
+    /// `Σ_π = Σ − G Δ Gᵀ`, assembled as a SUM OF TWO GRAMS instead of as a
     /// subtraction — so its diagonal cannot be a cancellation and cannot come
     /// out negative (#2705 group A).
     ///
@@ -814,9 +791,38 @@ impl ConstrainedPosteriorGeometry {
         }
     }
 
+    /// The same posterior behind a map of single coefficients, along the tangent of the map at the
+    /// mode: `slopes` are its slopes there, `mode` and `mean` the images of the mode and the mean.
+    /// A curved map takes the mean off the tangent, so the centre moves until the law has `mean`.
+    /// The constraints stay what they are, so they may read only coefficients that the map keeps.
+    pub fn along_tangent(
+        self,
+        slopes: &Array1<f64>,
+        mode: Array1<f64>,
+        mean: &Array1<f64>,
+    ) -> Result<Self, String> {
+        for (index, &slope) in slopes.iter().enumerate() {
+            let read = self.constraints.a.column(index).iter().any(|&entry| entry != 0.0);
+            if read && slope != 1.0 {
+                return Err(format!("a linear constraint reads coefficient {index}, which is bent"));
+            }
+        }
+        let beyond_mean = self.unconstrained_center()? - &self.posterior_mean()?;
+        Ok(Self {
+            unconstrained_center: Some(beyond_mean * slopes + mean),
+            correction: self.correction.map(|correction| ConstrainedPosteriorCorrection {
+                lift: correction.lift * &slopes.view().insert_axis(Axis(1)),
+                ..correction
+            }),
+            mode,
+            mode_log_likelihood: None,
+            ..self
+        })
+    }
+
     /// The same posterior for the coefficients of the original columns, from the one
-    /// for the conditioned columns a standard fit solves in.
-    pub(crate) fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
+    /// for the conditioned columns a fit solves in.
+    pub fn rebase(&mut self, conditioning: &ParametricColumnConditioning) {
         self.constraints.a = conditioning.right_multiply_by_m_inv(&self.constraints.a);
         self.mode = conditioning.backtransform_beta(&self.mode);
         if let Some(center) = self.unconstrained_center.as_mut() {
@@ -1655,7 +1661,7 @@ fn scalar_truncated_moments(
     let width = ((upper - mode) / sd).min(reach) - low;
     // `d = low + width·logistic(π·sinh t)` makes the integrand vanish doubly
     // exponentially at both walls.
-    let [mass, first, second] = crate::quadrature::settled_trapezoid(-3.0, 3.0, |t: f64| {
+    let [mass, first, second] = gam_math::quadrature::settled_trapezoid(-3.0, 3.0, |t: f64| {
         let s = std::f64::consts::PI * t.sinh();
         let share = gam_math::special::logistic(s);
         let d = low + width * share;

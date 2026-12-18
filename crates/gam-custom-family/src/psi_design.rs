@@ -5,7 +5,6 @@
 use super::*;
 use gam_linalg::matrix::{EmbeddedColumnBlock, dense_rowwise_kronecker};
 use gam_problem::BasisError;
-use gam_runtime::resource::{DerivativeStorageMode, ResourcePolicy};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Weak;
@@ -407,9 +406,6 @@ pub enum PsiDesignMap {
         nrows: usize,
         ncols: usize,
     },
-    Dense {
-        matrix: Arc<Array2<f64>>,
-    },
     Operator {
         action: CustomFamilyPsiDesignAction,
     },
@@ -419,7 +415,6 @@ impl PsiDesignMap {
     pub fn nrows(&self) -> usize {
         match self {
             Self::Zero { nrows, .. } => *nrows,
-            Self::Dense { matrix } => matrix.nrows(),
             Self::Operator { action } => action.nrows(),
         }
     }
@@ -427,7 +422,6 @@ impl PsiDesignMap {
     pub fn ncols(&self) -> usize {
         match self {
             Self::Zero { ncols, .. } => *ncols,
-            Self::Dense { matrix } => matrix.ncols(),
             Self::Operator { action } => action.ncols(),
         }
     }
@@ -435,7 +429,6 @@ impl PsiDesignMap {
     pub fn forward_mul(&self, u: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
             Self::Zero { nrows, .. } => Array1::zeros(*nrows),
-            Self::Dense { matrix } => matrix.dot(&u),
             Self::Operator { action } => action.forward_mul(u),
         }
     }
@@ -443,7 +436,6 @@ impl PsiDesignMap {
     pub fn transpose_mul(&self, v: ArrayView1<'_, f64>) -> Array1<f64> {
         match self {
             Self::Zero { ncols, .. } => Array1::zeros(*ncols),
-            Self::Dense { matrix } => gam_linalg::faer_ndarray::fast_atv(matrix, &v),
             Self::Operator { action } => action.transpose_mul(v),
         }
     }
@@ -452,7 +444,6 @@ impl PsiDesignMap {
         check_psi_rows(&(row..row + 1), self.nrows(), "design derivative")?;
         Ok(match self {
             Self::Zero { ncols, .. } => Array1::zeros(*ncols),
-            Self::Dense { matrix } => matrix.row(row).to_owned(),
             Self::Operator { action } => action.row_vector(row)?,
         })
     }
@@ -461,14 +452,9 @@ impl PsiDesignMap {
         check_psi_rows(&rows, self.nrows(), "design derivative")?;
         Ok(match self {
             Self::Zero { ncols, .. } => Array2::zeros((rows.len(), *ncols)),
-            Self::Dense { matrix } => matrix.slice(s![rows, ..]).to_owned(),
             Self::Operator { action } => action.row_chunk(rows)?,
         })
     }
-}
-
-pub(crate) fn is_zero_array(a: &Array2<f64>) -> bool {
-    a.iter().all(|x| *x == 0.0)
 }
 
 pub struct CustomFamilyJointDesignChannel {
@@ -667,85 +653,43 @@ fn check_psi_rows(rows: &Range<usize>, n: usize, label: &str) -> Result<(), Cust
     Ok(())
 }
 
-/// The map of a dense derivative `slot`. An empty one says that the design stands still.
-fn dense_psi_design_map(
-    dense: &Array2<f64>,
-    slot: &str,
-    n: usize,
-    p: usize,
-    rows: Range<usize>,
-    label: &str,
-    policy: &ResourcePolicy,
-) -> Result<PsiDesignMap, CustomFamilyError> {
-    let still = PsiDesignMap::Zero { nrows: rows.len(), ncols: p };
-    if dense.is_empty() {
-        return Ok(still);
-    }
-    if dense.dim() != (n, p) {
-        return Err(CustomFamilyError::DimensionMismatch {
-            reason: format!("{label}: {slot} shape {:?} does not match ({n}, {p})", dense.dim()),
-        });
-    }
-    if matches!(
-        policy.derivative_storage_mode,
-        DerivativeStorageMode::AnalyticOperatorRequired
-    ) {
-        if is_zero_array(dense) {
-            return Ok(still);
-        }
-        return Err(CustomFamilyError::UnsupportedConfiguration {
-            reason: format!(
-                "{label}: dense {slot} fallback disabled by AnalyticOperatorRequired"
-            ),
-        });
-    }
-    Ok(PsiDesignMap::Dense {
-        matrix: Arc::new(dense.slice(s![rows, ..]).to_owned()),
-    })
-}
-
+/// The derivative of a block's design along `deriv`, on the rows `row_range`.
 pub fn resolve_custom_family_x_psi_map(
     deriv: &CustomFamilyBlockPsiDerivative,
     n: usize,
     p: usize,
     row_range: Range<usize>,
     label: &str,
-    policy: &ResourcePolicy,
 ) -> Result<PsiDesignMap, CustomFamilyError> {
-    check_psi_rows(&row_range, n, label)?;
-    if let Some(operator) = deriv.implicit_operator.as_ref() {
-        let first = PsiDerivative::First(deriv.implicit_axis);
-        let action =
-            CustomFamilyPsiDesignAction::new(operator, first, (n, p), row_range, label)?;
-        return Ok(PsiDesignMap::Operator { action });
-    }
-    dense_psi_design_map(&deriv.x_psi, "x_psi", n, p, row_range, label, policy)
+    let first = PsiDerivative::First(deriv.implicit_axis);
+    psi_design_map(deriv.implicit_operator.as_ref(), first, (n, p), row_range, label)
 }
 
+/// The derivative of that derivative along `deriv_j`.
 pub fn resolve_custom_family_x_psi_psi_map(
     deriv_i: &CustomFamilyBlockPsiDerivative,
     deriv_j: &CustomFamilyBlockPsiDerivative,
-    local_j: usize,
     n: usize,
     p: usize,
     row_range: Range<usize>,
     label: &str,
-    policy: &ResourcePolicy,
+) -> Result<PsiDesignMap, CustomFamilyError> {
+    let second = PsiDerivative::Second(deriv_i.implicit_axis, deriv_j.implicit_axis);
+    psi_design_map(shared_psi_operator(deriv_i, deriv_j), second, (n, p), row_range, label)
+}
+
+/// A block's design without an operator stands still.
+fn psi_design_map(
+    operator: Option<&Arc<dyn CustomFamilyPsiDerivativeOperator>>,
+    derivative: PsiDerivative,
+    (n, p): (usize, usize),
+    row_range: Range<usize>,
+    label: &str,
 ) -> Result<PsiDesignMap, CustomFamilyError> {
     check_psi_rows(&row_range, n, label)?;
-    let still = PsiDesignMap::Zero { nrows: row_range.len(), ncols: p };
-    if deriv_i.implicit_operator.is_some() {
-        let Some(operator) = shared_psi_operator(deriv_i, deriv_j) else {
-            return Ok(still);
-        };
-        let second = PsiDerivative::Second(deriv_i.implicit_axis, deriv_j.implicit_axis);
-        let action =
-            CustomFamilyPsiDesignAction::new(operator, second, (n, p), row_range, label)?;
-        return Ok(PsiDesignMap::Operator { action });
-    }
-
-    match deriv_i.x_psi_psi.as_ref().and_then(|slots| slots.get(local_j)) {
-        Some(dense) => dense_psi_design_map(dense, "x_psi_psi", n, p, row_range, label, policy),
-        None => Ok(still),
-    }
+    let Some(operator) = operator else {
+        return Ok(PsiDesignMap::Zero { nrows: row_range.len(), ncols: p });
+    };
+    let action = CustomFamilyPsiDesignAction::new(operator, derivative, (n, p), row_range, label)?;
+    Ok(PsiDesignMap::Operator { action })
 }

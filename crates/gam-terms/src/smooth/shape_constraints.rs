@@ -1,23 +1,20 @@
-//! Exact shape-constraint (monotone / convex / concave) machinery.
+//! Monotone, convex and concave smooths.
 //!
-//! Shape constraints are admitted only for open, untransformed B-spline
-//! control coefficients.  In that chart, non-negative first control-point
-//! differences certify monotonicity on every knot span, while non-decreasing
-//! Greville-scaled control-polygon slopes certify convexity. A shaped smooth is
-//! the same basis with the same penalties as the free one, held to those rows
-//! `A β ≥ 0`; no sampled evaluation grid is involved.
+//! An open B-spline is monotone if its coefficients are ordered, and convex if those of its slope
+//! are. So a smooth with a shape is the free one, with the same basis and penalties, held to rows
+//! `A β ≥ 0`. They hold it everywhere and not at a grid of points.
 //!
-//! A term's request is a [`ShapeSpec`]: either one conjunction of atomic
-//! shapes for a 1-D smooth (`shape=[monotone_increasing, concave]`), or one
-//! conjunction per margin of a `te()` tensor product
-//! (`shape=[monotone_increasing, none]`). [`parse_shape_spec`] reads both.
+//! A term asks for shapes by a [`ShapeSpec`]: `shape=[monotone_increasing, concave]` for a smooth
+//! of one covariate, or one entry for each margin of a `te()`, `shape=[monotone_increasing, none]`.
+//! [`parse_shape_spec`] reads both.
 
 use super::{
     ShapeConstraint, SmoothBasisSpec, SmoothTermSpec, TensorBSplineIdentifiability,
     TensorBSplineSpec,
 };
 use crate::basis::{
-    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata, OneDimensionalBoundary,
+    BSplineBasisSpec, BSplineIdentifiability, BSplineKnotSpec, BasisError, BasisMetadata,
+    CurveFunctions, OneDimensionalBoundary,
 };
 use crate::inference::formula_dsl::{option_entries, option_list};
 use gam_problem::LinearInequalityConstraints;
@@ -25,13 +22,9 @@ use ndarray::{Array1, Array2, ArrayView1, s};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// A conjunction of atomic shape constraints along one coordinate direction.
-///
-/// At most one monotone direction and one curvature direction can be held, so
-/// the contradictory pairs (increasing with decreasing, convex with concave)
-/// are unrepresentable: [`ShapeSet::insert`] rejects them with an explanation
-/// of the degenerate function class they would force. It is saved as its list of
-/// atoms, so a saved model cannot hold them either.
+/// The shapes a function has in one covariate: at most one direction and one curvature.
+/// [`ShapeSet::insert`] refuses the pairs that contradict each other, and says what they would
+/// leave. It is saved as a list, so a saved model can't have such a pair either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ShapeConstraint>", into = "Vec<ShapeConstraint>")]
 pub struct ShapeSet {
@@ -54,10 +47,9 @@ impl ShapeSet {
         }
     }
 
-    /// Add `atom` to the conjunction. Repeating an atom is a no-op; opposing
-    /// atoms are an error because their intersection is not a shape class the
-    /// user can have meant: it collapses the function to a constant (both
-    /// monotone directions) or to an affine function (both curvatures).
+    /// Add `atom`. The same one twice is one. Two opposite ones are an error, as nobody can mean
+    /// them: only a constant is both increasing and decreasing, and only a straight line both
+    /// convex and concave.
     pub fn insert(&mut self, atom: ShapeConstraint) -> Result<(), String> {
         let (slot, opposite_consequence) = match atom {
             ShapeConstraint::None => return Ok(()),
@@ -134,12 +126,11 @@ impl fmt::Display for ShapeSet {
     }
 }
 
-/// The shape request of one smooth term.
+/// What a term asks for.
 ///
-/// * [`ShapeSpec::Joint`] constrains a 1-D smooth (also inside a `by=`
-///   wrapper) by a conjunction of atoms.
-/// * [`ShapeSpec::PerMargin`] constrains a `te()` tensor product along each
-///   margin in margin order; an empty entry leaves that margin free.
+/// * [`ShapeSpec::Joint`]: the shapes of a smooth of one covariate, also with a `by=`.
+/// * [`ShapeSpec::PerMargin`]: those of a `te()` along each margin, in their order. An empty entry
+///   leaves a margin free.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ShapeSpec {
     #[default]
@@ -279,14 +270,10 @@ pub fn parse_shape_spec(raw: &str, tensor_margins: Option<usize>) -> Result<Shap
 /// Why a raw B-spline marginal chart cannot carry the exact coefficient cone,
 /// or `None` when it can.
 fn open_bspline_chart_obstruction(spec: &BSplineBasisSpec) -> Option<&'static str> {
-    // A cyclic spline cannot be globally monotone unless it is constant, and
-    // the periodic coefficient chart requires a wrap-around constraint that
-    // the open cumulative transform does not encode.  Natural cubic regression
-    // coefficients are knot values rather than raw B-spline control points, so
-    // coefficient differences do not certify against cubic overshoot.  Endpoint
-    // boundary conditions likewise introduce a raw-basis nullspace transform.
-    // Reject all three instead of pretending their transformed coordinates have
-    // the control-polygon geometry used by the exact cone below.
+    // The rows below are about the coefficients of an open B-spline. A periodic one has another
+    // condition where its ends meet, the coefficients of a cubic regression spline are values at
+    // the knots, between which it can overshoot, and conditions at the ends change the
+    // coefficients.
     if matches!(&spec.knotspec, BSplineKnotSpec::PeriodicUniform { .. })
         || !matches!(&spec.boundary, OneDimensionalBoundary::Open)
     {
@@ -310,14 +297,10 @@ fn open_bspline_chart_obstruction(spec: &BSplineBasisSpec) -> Option<&'static st
              exact cone is written in",
         );
     }
-    if matches!(
-        &spec.identifiability,
-        BSplineIdentifiability::RemoveLinearTrend
-            | BSplineIdentifiability::OrthogonalToDesignColumns { .. }
-    ) {
+    if matches!(&spec.identifiability, BSplineIdentifiability::RemoveLinearTrend) {
         return Some(
             "only sum-to-zero or no identifiability constraint is supported; removing a linear \
-             trend or projecting out design columns does not preserve the shape cone",
+             trend does not preserve the shape cone",
         );
     }
     None
@@ -389,12 +372,10 @@ fn validate_tensor_shape_request(
     }
     for (j, (set, marginal)) in margins.iter().zip(&spec.marginalspecs).enumerate() {
         if set.is_empty() {
-            // The cone makes every fibre along a shaped margin carry the
-            // shape; the surface is a combination of those fibres weighted by
-            // this margin's basis functions, which inherits the shape only
-            // when those weights are non-negative. Open and periodic
-            // B-splines are; a cr cardinal basis and a boundary-conditioned
-            // B-spline basis take negative values.
+            // The rows give the shape to the curve along the shaped margin at each coefficient of
+            // the others. The surface is a sum of these curves with this margin's functions as
+            // weights, and has the shape only if no weight is negative. Those of a cubic regression
+            // spline, or of B-splines with conditions at the ends, can be.
             let signed = if matches!(
                 &marginal.knotspec,
                 BSplineKnotSpec::NaturalCubicRegression { .. }
@@ -427,15 +408,11 @@ fn validate_tensor_shape_request(
     Ok(())
 }
 
-/// Map raw-coefficient cone rows through a realized identifiability chart
-/// `β_raw = Z γ` and row-normalize them.
+/// The rows for the coefficients `γ` of the smooth, `β = Z γ`, each of length 1.
 ///
-/// Every shape row is a (divided) difference of control coefficients, so it
-/// annihilates the constant: shifting all control points by `c` leaves the
-/// cone unchanged. A sum-to-zero chart only removes that shift (a clamped
-/// B-spline basis is a partition of unity), so `A Z γ ≥ 0` describes the same
-/// centred function class exactly; the tensor sum-to-zero chart removes the
-/// constant along each margin in the same way.
+/// Every row is a difference of coefficients, so a constant added to all of them changes nothing.
+/// All that a transform for the sum to zero takes away is such a constant, for a `te()` as well,
+/// and `A Z γ ≥ 0` describes the same functions.
 fn cone_rows_in_chart(
     raw: LinearInequalityConstraints,
     chart: Option<&Array2<f64>>,
@@ -468,10 +445,8 @@ pub(super) fn shape_constraint_rows(
         (ShapeSpec::None, _) => return Ok(None),
         (
             ShapeSpec::Joint(set),
-            BasisMetadata::BSpline1D {
-                knots,
-                degree: Some(degree),
-                periodic: None,
+            BasisMetadata::Curve {
+                functions: CurveFunctions::Open { knots, degree },
                 identifiability_transform,
                 ..
             },
@@ -483,27 +458,12 @@ pub(super) fn shape_constraint_rows(
             return Err(fail("requires realized open B-spline knot and degree metadata"));
         }
         (
-            ShapeSpec::PerMargin(margins),
-            BasisMetadata::TensorBSpline {
-                knots,
-                degrees,
-                periods,
-                is_cr,
-                identifiability_transform,
-                ..
-            },
-        ) => {
-            let knot_valued: Vec<bool> = (0..margins.len())
-                .map(|j| {
-                    is_cr.get(j).copied().unwrap_or(false)
-                        || periods.get(j).copied().flatten().is_some()
-                })
-                .collect();
-            (
-                tensor_bspline_shape_linear_constraints(knots, degrees, &knot_valued, margins)?,
-                identifiability_transform,
-            )
-        }
+            ShapeSpec::PerMargin(shapes),
+            BasisMetadata::TensorBSpline { margins, identifiability_transform, .. },
+        ) => (
+            tensor_bspline_shape_linear_constraints(margins, shapes)?,
+            identifiability_transform,
+        ),
         (ShapeSpec::PerMargin(_), _) => {
             return Err(fail("requires realized tensor B-spline metadata"));
         }
@@ -535,15 +495,11 @@ fn normalize_constraint_rows(
     Ok(LinearInequalityConstraints { a, b })
 }
 
-/// Exact cone for a conjunction of shapes on one open B-spline chart.
+/// The rows for all `set` shapes of an open B-spline.
 ///
-/// A lone atom is [`bspline_shape_linear_constraints`]. Monotonicity together
-/// with a curvature is not the plain stack of both row families: under the
-/// curvature cone the first-derivative controls are ordered (non-decreasing
-/// for convex, non-increasing for concave), so the monotone sign of every
-/// control is implied by the sign of the single extreme one. Keeping only that
-/// row describes the same cone with `p - 1` instead of `2p - 3` rows, none of
-/// them redundant.
+/// Where there is a direction and a curvature, not all rows of both are needed. The curvature
+/// orders the coefficients of the slope, so the sign of the first or the last one gives that of
+/// all. That makes `p − 1` rows and not `2p − 3`, none of them redundant.
 pub fn bspline_shape_set_linear_constraints(
     knots: ArrayView1<'_, f64>,
     degree: usize,
@@ -573,71 +529,40 @@ pub fn bspline_shape_set_linear_constraints(
     ))
 }
 
-/// Exact per-margin cone of a tensor-product B-spline in raw (unidentified)
-/// coefficients.
+/// The rows for the shapes of a `te()` along its margins, in its raw coefficients.
 ///
-/// The tensor coefficient of `(i_0, …, i_{d-1})` sits at the row-major index
-/// with margin 0 outermost, matching the Khatri–Rao design and the
-/// `S_0 ⊗ … ⊗ S_{d-1}` penalty layout. Along margin `j` the surface is, for
-/// every fixed index of the other margins, a 1-D B-spline in margin `j` whose
-/// control coefficients are that fibre, so the cone is
-/// `I_{q_0} ⊗ … ⊗ A_j ⊗ … ⊗ I_{q_{d-1}}` for the 1-D cone `A_j`. Because every
-/// other margin's basis is non-negative, a monotone/convex fibre for every
-/// index certifies the shape of the whole surface along margin `j`.
+/// The coefficient `(i_0, …, i_{d−1})` has its place with margin 0 outermost, as in the design and
+/// the penalties. For fixed indices of the other margins the coefficients along margin `j` are
+/// those of a B-spline, so the rows are `I ⊗ … ⊗ A_j ⊗ … ⊗ I` with those of the margin, `A_j`. The
+/// functions of the other margins are not negative, so the whole surface has the shape.
 ///
-/// `knot_valued[j]` marks a margin whose recorded knots are one per
-/// coefficient (a cubic regression margin's value knots, or a periodic
-/// margin's control sites) rather than an open B-spline knot vector. Such a
-/// margin can only be unconstrained; it still sets the identity width.
-pub fn tensor_bspline_shape_linear_constraints(
-    knots: &[Array1<f64>],
-    degrees: &[usize],
-    knot_valued: &[bool],
-    margins: &[ShapeSet],
+/// A cubic regression spline and a periodic margin can't have a shape and only count with their
+/// width.
+fn tensor_bspline_shape_linear_constraints(
+    margins: &[CurveFunctions],
+    shapes: &[ShapeSet],
 ) -> Result<Option<LinearInequalityConstraints>, BasisError> {
-    if knots.len() != margins.len()
-        || degrees.len() != margins.len()
-        || knot_valued.len() != margins.len()
-    {
+    if margins.len() != shapes.len() {
         return Err(BasisError::DimensionMismatch(format!(
-            "tensor shape request has {} margins but the basis has {} knot vectors, {} degrees \
-             and {} margin kinds",
-            margins.len(),
-            knots.len(),
-            degrees.len(),
-            knot_valued.len()
+            "tensor shape request has {} margins but the basis has {}",
+            shapes.len(),
+            margins.len()
         )));
     }
-    let widths = knots
-        .iter()
-        .zip(degrees)
-        .zip(knot_valued)
-        .map(|((k, &d), &valued)| {
-            if valued {
-                return Ok(k.len());
-            }
-            k.len().checked_sub(d + 1).ok_or_else(|| {
-                BasisError::InvalidKnotVector(format!(
-                    "tensor margin knot vector of length {} is too short for degree {d}",
-                    k.len()
-                ))
-            })
-        })
-        .collect::<Result<Vec<usize>, _>>()?;
+    let widths: Vec<usize> = margins.iter().map(CurveFunctions::count).collect();
     let total: usize = widths.iter().product();
     let mut blocks = Vec::<LinearInequalityConstraints>::new();
-    for (j, set) in margins.iter().enumerate() {
+    for (j, (margin, set)) in margins.iter().zip(shapes).enumerate() {
         if set.is_empty() {
             continue;
         }
-        if knot_valued[j] {
+        let CurveFunctions::Open { knots, degree } = margin else {
             return Err(BasisError::InvalidInput(format!(
                 "tensor margin {j} is not an open B-spline, so its coefficients are not control \
                  points and cannot certify a shape"
             )));
-        }
-        let Some(cone) = bspline_shape_set_linear_constraints(knots[j].view(), degrees[j], *set)?
-        else {
+        };
+        let Some(cone) = bspline_shape_set_linear_constraints(knots.view(), *degree, *set)? else {
             continue;
         };
         if cone.a.ncols() != widths[j] {
@@ -679,51 +604,19 @@ fn shape_order_and_sign(shape: ShapeConstraint) -> Option<(usize, f64)> {
     }
 }
 
-/// First-derivative control denominators for an open B-spline basis.
+/// The spans `(t[i + d + 1] − t[i + 1]) / d` of an open B-spline basis of degree `d`: the slope of
+/// `Σ β_i N_{i,d}` has the coefficients `(β[i + 1] − β[i]) / span[i]`.
 ///
-/// For `f = sum_i beta_i N_{i,d}`, the derivative control multiplying the
-/// degree-`d - 1` basis function is
-///
-/// `d * (beta[i + 1] - beta[i]) / (t[i + d + 1] - t[i + 1])`.
-///
-/// Dividing every denominator by `d` gives the adjacent Greville-abscissa
-/// gaps, but computing the gaps directly from knot differences avoids loss of
-/// translation invariance from subtracting two separately averaged abscissae.
+/// They are the gaps between the Greville abscissae. As differences of these averages they would
+/// change with a shift of the covariate.
 pub(crate) fn bspline_first_derivative_control_spans(
     knots: ArrayView1<'_, f64>,
     degree: usize,
 ) -> Result<Array1<f64>, BasisError> {
-    if degree == 0 {
-        return Err(BasisError::InvalidDegree(degree));
-    }
-    let required = degree
-        .checked_add(1)
-        .and_then(|value| value.checked_mul(2))
-        .ok_or_else(|| BasisError::InvalidInput("B-spline degree overflows usize".to_string()))?;
-    if knots.len() < required {
-        return Err(BasisError::InsufficientKnotsForDegree {
-            degree,
-            required,
-            provided: knots.len(),
-        });
-    }
-    if knots.iter().any(|value| !value.is_finite()) {
-        return Err(BasisError::InvalidKnotVector(
-            "knot vector contains non-finite (NaN or Infinity) values".to_string(),
-        ));
-    }
-    for pair in knots.windows(2) {
-        if pair[0] > pair[1] {
-            return Err(BasisError::InvalidKnotVector(
-                "knot vector is not non-decreasing".to_string(),
-            ));
-        }
-    }
-
-    let coefficient_count = knots.len() - degree - 1;
-    let mut spans = Array1::<f64>::zeros(coefficient_count.saturating_sub(1));
-    let degree_scale = degree as f64;
-    for i in 0..spans.len() {
+    crate::basis::validate_knots_for_degree(knots, degree)?;
+    let count = knots.len() - degree - 2;
+    let mut spans = Array1::<f64>::zeros(count);
+    for (i, span) in spans.iter_mut().enumerate() {
         let width = knots[i + degree + 1] - knots[i + 1];
         if !width.is_finite() || width <= 0.0 {
             return Err(BasisError::InvalidKnotVector(format!(
@@ -732,22 +625,18 @@ pub(crate) fn bspline_first_derivative_control_spans(
                 i + 1,
             )));
         }
-        spans[i] = width / degree_scale;
+        *span = width / degree as f64;
     }
     Ok(spans)
 }
 
-/// Exact continuum shape cone for raw open-B-spline control coefficients.
+/// The rows `A β ≥ 0` for one shape of an open B-spline with the coefficients `β`.
 ///
-/// The returned rows describe `A * beta >= 0`. Monotonicity rows constrain
-/// consecutive control-point differences. Curvature rows constrain consecutive
-/// first-derivative controls, using the exact knot-dependent denominators. As a
-/// result, the number and values of the rows depend only on the realized spline
-/// chart and never on an evaluation grid.
+/// A monotone one has ordered coefficients, and a convex or concave one ordered coefficients of its
+/// slope. That holds for the whole function, and no grid of points is involved.
 ///
-/// `ShapeConstraint::None` returns `None`. A nontrivial shape on an affine basis
-/// can legitimately return a zero-row constraint: an affine function is both
-/// convex and concave without imposing a coefficient restriction.
+/// `None` for no shape, and no rows for the curvature of a straight line, which is both convex and
+/// concave.
 pub fn bspline_shape_linear_constraints(
     knots: ArrayView1<'_, f64>,
     degree: usize,
@@ -757,41 +646,24 @@ pub fn bspline_shape_linear_constraints(
         return Ok(None);
     };
     let spans = bspline_first_derivative_control_spans(knots, degree)?;
-    let coefficient_count = spans.len() + 1;
-    let row_count = coefficient_count.saturating_sub(order);
-    let mut a = Array2::<f64>::zeros((row_count, coefficient_count));
-
-    match order {
-        1 => {
-            for row in 0..row_count {
-                a[[row, row]] = -sign;
-                a[[row, row + 1]] = sign;
-            }
-        }
-        2 => {
-            for row in 0..row_count {
-                let left = spans[row];
-                let right = spans[row + 1];
-                // Positive scaling by left*right turns the reciprocal form
-                // [1/left, -(1/left + 1/right), 1/right] into this stable row.
-                // Divide both spans by their maximum before adding them so a
-                // valid very-large-domain spline cannot overflow in `left + right`.
-                let span_scale = left.max(right);
-                let left = left / span_scale;
-                let right = right / span_scale;
-                a[[row, row]] = sign * right;
-                a[[row, row + 1]] = -sign * (left + right);
-                a[[row, row + 2]] = sign * left;
-            }
-        }
-        _ => {
-            return Err(BasisError::InvalidInput(format!(
-                "unsupported B-spline shape derivative order {order}"
-            )));
+    let coefficients = spans.len() + 1;
+    let mut a = Array2::<f64>::zeros((coefficients.saturating_sub(order), coefficients));
+    for (i, mut row) in a.rows_mut().into_iter().enumerate() {
+        if order == 1 {
+            row[i] = -sign;
+            row[i + 1] = sign;
+        } else {
+            // [1/left, −(1/left + 1/right), 1/right] times both spans. Each is divided by the
+            // larger one first, as the sum of two very large ones could overflow.
+            let largest = spans[i].max(spans[i + 1]);
+            let (left, right) = (spans[i] / largest, spans[i + 1] / largest);
+            row[i] = sign * right;
+            row[i + 1] = -sign * (left + right);
+            row[i + 2] = sign * left;
         }
     }
-
-    normalize_constraint_rows(a, Array1::zeros(row_count)).map(Some)
+    let b = Array1::zeros(a.nrows());
+    normalize_constraint_rows(a, b).map(Some)
 }
 
 #[cfg(test)]
@@ -1126,18 +998,17 @@ mod shape_spec_tests {
         let kx = irregular_cubic_knots();
         let kz = array![0.0, 0.0, 0.0, 0.3, 0.55, 1.0, 1.0, 1.0];
         let (qx, qz) = (kx.len() - 4, kz.len() - 3);
-        let knots = [kx.clone(), kz.clone()];
-        let degrees = [3usize, 2];
-        let open = [false, false];
+        let margins = [
+            CurveFunctions::Open { knots: kx.clone(), degree: 3 },
+            CurveFunctions::Open { knots: kz.clone(), degree: 2 },
+        ];
 
         let ax = bspline_shape_linear_constraints(kx.view(), 3, MonotoneIncreasing)
             .unwrap()
             .unwrap()
             .a;
         let along_x = tensor_bspline_shape_linear_constraints(
-            &knots,
-            &degrees,
-            &open,
+            &margins,
             &[set(&[MonotoneIncreasing]), set(&[])],
         )
         .unwrap()
@@ -1149,15 +1020,13 @@ mod shape_spec_tests {
             .unwrap()
             .a;
         let along_z =
-            tensor_bspline_shape_linear_constraints(&knots, &degrees, &open, &[set(&[]), set(&[Concave])])
+            tensor_bspline_shape_linear_constraints(&margins, &[set(&[]), set(&[Concave])])
                 .unwrap()
                 .unwrap();
         assert_eq!(along_z.a, kron(&Array2::eye(qx), &az));
 
         let both = tensor_bspline_shape_linear_constraints(
-            &knots,
-            &degrees,
-            &open,
+            &margins,
             &[set(&[MonotoneIncreasing]), set(&[Concave])],
         )
         .unwrap()
@@ -1165,7 +1034,7 @@ mod shape_spec_tests {
         assert_eq!(both.a.nrows(), along_x.a.nrows() + along_z.a.nrows());
         assert_eq!(both.a.slice(s![..along_x.a.nrows(), ..]), along_x.a);
         assert!(
-            tensor_bspline_shape_linear_constraints(&knots, &degrees, &open, &[set(&[]), set(&[])])
+            tensor_bspline_shape_linear_constraints(&margins, &[set(&[]), set(&[])])
                 .unwrap()
                 .is_none()
         );
@@ -1179,17 +1048,16 @@ mod shape_spec_tests {
         let kx = irregular_cubic_knots();
         let kz = array![0.0, 0.2, 0.5, 0.8, 1.0];
         let qx = kx.len() - 4;
-        let knots = [kx.clone(), kz.clone()];
-        let degrees = [3usize, 3];
-        let kinds = [false, true];
+        let margins = [
+            CurveFunctions::Open { knots: kx.clone(), degree: 3 },
+            CurveFunctions::NaturalCubic { knots: kz.clone() },
+        ];
         let ax = bspline_shape_linear_constraints(kx.view(), 3, MonotoneIncreasing)
             .unwrap()
             .unwrap()
             .a;
         let along_x = tensor_bspline_shape_linear_constraints(
-            &knots,
-            &degrees,
-            &kinds,
+            &margins,
             &[set(&[MonotoneIncreasing]), set(&[])],
         )
         .unwrap()
@@ -1198,9 +1066,7 @@ mod shape_spec_tests {
         assert_eq!(along_x.a, kron(&ax, &Array2::eye(kz.len())));
         assert!(
             tensor_bspline_shape_linear_constraints(
-                &knots,
-                &degrees,
-                &kinds,
+                &margins,
                 &[set(&[]), set(&[MonotoneIncreasing])],
             )
             .is_err()

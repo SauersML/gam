@@ -50,19 +50,13 @@ impl FirthDiagnostics {
     }
 }
 
-/// Which information matrix the penalized Hessian carries at the current
-/// PIRLS iterate.
+/// Which information the penalized Hessian carries.
 ///
-/// Canonical links (logit-Binomial, log-Poisson) have W_obs == W_Fisher, so
-/// the two choices coincide. Non-canonical links (probit, cloglog, mixture,
-/// flexible, Gamma-log, ...) need observed information W_obs = W_Fisher -
-/// (y - mu) * B for the outer REML/Laplace log|H| and trace terms to be
-/// exact; Fisher weights alone yield a PQL-type surrogate. The kind is a
-/// property of the model, never of the solve history (#3962): a model that
-/// supports observed information iterates on it at every iterate, and an
-/// indefinite observed Hessian away from the mode is answered by the Newton
-/// direction's Gill–Murray modification and the LM damping, not by switching
-/// to a different likelihood surface.
+/// For a canonical link (logit, log-Poisson) observed and Fisher weights are one. For any other the
+/// outer `log|H|` and its traces are exact only with the observed `W_obs = W_Fisher − (y − mu)·B`;
+/// Fisher weights give a PQL-like surrogate. The kind belongs to the model and never to the solve's
+/// history (#3962): a model that has observed information iterates on it, and an indefinite Hessian
+/// away from the mode is met by the modified factorization and the damping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HessianCurvatureKind {
     /// Expected (Fisher) information: W_Fisher = h'^2 / (phi * V(mu)).
@@ -96,22 +90,16 @@ pub struct WorkingState {
     /// store the strict eta-space log-likelihood omitting response constants.
     pub log_likelihood: f64,
     pub deviance: f64,
-    /// The magnitude `deviance` accumulates before any cancellation: the sum of
-    /// its per-row pieces' absolute values. A family whose unit deviances share a
-    /// sign stores `|deviance|`. A likelihood whose per-row pieces cancel (a
-    /// survival cumulative hazard against its event log terms) stores the pieces'
-    /// absolute sum, which is what the deviance's rounding scales with (#2627).
+    /// The sum of the absolute values of the deviance's terms per row, which its rounding scales
+    /// with. It is `|deviance|` where the terms share a sign, and larger where they cancel, as a
+    /// survival fit's cumulative hazard does against its events (#2627).
     pub deviance_magnitude: f64,
     pub penalty_term: f64,
     pub firth: FirthDiagnostics,
     pub hessian_curvature: HessianCurvatureKind,
-    // Natural scale of the penalized gradient, used to form a scale-invariant
-    // KKT certificate: [`penalized_gradient_natural_scale`] of the terms whose
-    // combination is the gradient, ||X'W eta||_2 + ||X'W z||_2 + ||S*beta||_2.
-    // Under stochastic noise the score operands scale as O(sqrt(n)) or faster,
-    // so an absolute ||g||_2 < tol test rejects fits whose normalized
-    // stationarity residual is already negligible. Convergence uses
-    // ||g||_2 / this.
+    // [`penalized_gradient_natural_scale`]: ||X'W eta||_2 + ||X'W z||_2 + ||S*beta||_2. The
+    // convergence test divides by it, because these terms grow with `n` and an absolute bound on
+    // ||g||_2 would refuse fits that are long stationary.
     pub gradient_natural_scale: f64,
 }
 
@@ -143,28 +131,13 @@ impl WorkingState {
         relative_gradient_residual(g_norm, self.gradient_natural_scale)
     }
 
-    /// Strict KKT acceptance: the relative stationarity residual
-    /// [`Self::relative_gradient_norm`] is below `tol`.
-    ///
-    /// The certificate is dimensionless, so `tol` means the same thing at
-    /// every sample size and in every response unit. At large `n` the score
-    /// and `S·β` grow together (both `O(√n)` for standardized columns), so the
-    /// ratio does not tighten with `n` the way an absolute `‖g‖ < τ` test does.
-    /// Ill-conditioned states whose gradient stays large while `H⁻¹g` is below
-    /// the objective's rounding are certified by the exact Newton decrement,
-    /// the solver's other acceptance.
+    /// Whether [`Self::relative_gradient_norm`] is below `tol`, which means the same at every
+    /// sample size and in every unit of the response. An ill-conditioned state whose gradient stays
+    /// large while `H⁻¹g` is below the objective's rounding is certified by the exact Newton
+    /// decrement instead.
     #[inline]
     pub fn certifies_kkt(&self, g_norm: f64, tol: f64) -> bool {
         self.relative_gradient_norm(g_norm) < tol
-    }
-
-    /// Near-stationary band, 10 times the strict KKT tolerance, on the same dimensionless residual.
-    /// A plateau inside it is classified as `StalledAtValidMinimum` and not as a hard
-    /// non-convergence. It has no floor, so a caller who asks for `tol = 1e-12` gets a band of
-    /// 1e-11.
-    #[inline]
-    pub(crate) fn near_stationary_kkt(&self, g_norm: f64, tol: f64) -> bool {
-        self.relative_gradient_norm(g_norm) <= tol * 10.0
     }
 }
 
@@ -180,25 +153,17 @@ pub fn relative_gradient_residual(g_norm: f64, natural_scale: f64) -> f64 {
     }
 }
 
-/// Natural scale of the penalized gradient `g = XᵀW(η − z) + S_λβ`: the norms
-/// of the terms whose combination forms it, `‖XᵀWη‖ + ‖XᵀWz‖ + ‖S_λβ‖`.
+/// The size of the terms that make up the penalized gradient `g = XᵀW(η − z) + S_λβ`:
+/// `‖XᵀWη‖ + ‖XᵀWz‖ + ‖S_λβ‖`.
 ///
-/// The scale is read at the optimum, where `g` cancels, so it has to be built
-/// from the operands of that cancellation rather than from any part of the
-/// result. The score `XᵀW(η − z)` is itself cancelled: at an interior optimum
-/// of an unpenalised coefficient `S_λβ = 0` and the score is rounding-level,
-/// so a scale `‖score‖ + ‖S_λβ‖` collapsed to the gradient's own magnitude and
-/// the stationarity ratio read about 1 on a fully converged fit (#3339).
-/// `XᵀWη` and `XᵀWz` are the P-IRLS analogue of the metric projection's `Hβ`
-/// and `rhs`: they are what the score subtracts, they stay at the data's
-/// magnitude however well the fit has converged, and they scale with the
-/// objective (`W → cW`) and with the coefficients (`X → XD`) exactly as the
-/// gradient does, so the ratio stays unit-free. By the triangle inequality the
-/// scale is never smaller than `‖score‖ + ‖S_λβ‖`.
+/// At the optimum `g` cancels, so the scale is built from what cancels and not from any part of the
+/// result. The score `XᵀW(η − z)` cancels too: for an unpenalized coefficient it is rounding, and a
+/// scale `‖score‖ + ‖S_λβ‖` made the ratio 1 on a converged fit (#3339). `XᵀWη` and `XᵀWz` stay at
+/// the size of the data, and follow a rescaling of the objective or the coefficients as the
+/// gradient does.
 ///
-/// `xt_w_eta` and `xt_w_z` must be in the basis the gradient is reported in,
-/// and `s_beta` is the penalty's shifted gradient `S_λβ − shift` the producer
-/// added to the score.
+/// All three are in the gradient's basis. `s_beta` is the penalty's gradient `S_λβ − shift`, as it
+/// was added to the score.
 #[inline]
 pub fn penalized_gradient_natural_scale(
     xt_w_eta: &Array1<f64>,
@@ -208,15 +173,7 @@ pub fn penalized_gradient_natural_scale(
     array1_l2_norm(xt_w_eta) + array1_l2_norm(xt_w_z) + array1_l2_norm(s_beta)
 }
 
-/// Numerically stable Euclidean norm of an `Array1<f64>`.
-///
-/// Used to assemble the penalized-gradient natural scale at every
-/// `WorkingState` construction site (main GAM, identity-link short circuit,
-/// survival, test mocks). Centralizing here avoids drift between sites and
-/// makes the convergence certificate's denominator a single source of truth.
-///
-/// One pass, no allocation, O(p). At p≈10⁴ the cost is ≪ the O(np²) PIRLS
-/// inner work, so this is free in any setting where it matters.
+/// Euclidean norm of a vector.
 #[inline]
 pub fn array1_l2_norm(v: &Array1<f64>) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
@@ -245,42 +202,15 @@ pub struct WorkingModelPirlsResult {
     pub last_step_halving: usize,
     pub max_abs_eta: f64,
     pub constraint_kkt: Option<ConstraintKktDiagnostics>,
-    /// The KKT tolerance this solve's convergence certificate was actually
-    /// decided against (`WorkingModelPirlsOptions::convergence_tolerance`).
-    ///
-    /// Carried because a refusal that says "the inner mode did not converge"
-    /// is unreadable without it: the certificate is
-    /// `‖g‖/natural scale < tol`, and the bound moves
-    /// with `tol`, which the REML caller tightens to the outer-derivative
-    /// tolerance `reml_tolerance/100`. Without this number
-    /// a reader cannot tell a fit that stalled from a fit that was asked for
-    /// more precision than the inner solver's own tolerances can deliver
-    /// (#2705 group B).
-    ///
-    /// `None` where no certificate was evaluated at all — the zero-iteration
-    /// closed-form syntheses, which are exact and have nothing to certify. An
-    /// absent measurement stays absent rather than borrowing the configured
-    /// tolerance as if it had decided something.
+    /// The tolerance this solve's certificate was decided against. A refusal quotes it: only with
+    /// it can a reader tell a fit that stalled from one that was asked for more than the arithmetic
+    /// gives (#2705). `None` for a closed form without iterations, which has nothing to certify.
     pub final_kkt_tolerance: Option<f64>,
-    /// Gain ratio (`actual_reduction / predicted_reduction`) at the
-    /// last accepted inner iter. `None` when no step was accepted
-    /// (rejection-exhausted, MaxIterationsReached without acceptance).
-    /// Programmatic counterpart to the per-iter `[PIRLS lm-trajectory]`
-    /// log line's `accept_rho` field — the log is grep-only, this
-    /// field is queryable by the outer schedule and convergence guard.
-    /// Values near 1.0 indicate the quadratic model is faithful;
-    /// values much smaller indicate the LM model is over-stating
-    /// predicted reduction and the inner Newton may benefit from
-    /// shorter steps.
+    /// Actual over predicted decrease at the last accepted step, near one where the quadratic model
+    /// is good. `None` when no step was accepted.
     pub final_accept_rho: Option<f64>,
-    /// Minimum penalized objective (`½(state.deviance + state.penalty_term)`)
-    /// observed across all iterations whose state was computed during the
-    /// inner P-IRLS loop. The penalized objective is monotonically decreasing
-    /// along any descent path the inner solver takes, so this minimum is a
-    /// diagnostic that remains meaningful even when the solver hit its
-    /// iteration cap before reaching the mode. `f64::INFINITY`
-    /// when no state was ever computed (paths that synthesize a result
-    /// without iterating, e.g. zero-iteration warm-only paths).
+    /// The smallest penalized objective of all iterates, which says something even where the solver
+    /// ran out of iterations. `f64::INFINITY` when none was computed.
     pub min_penalized_deviance: f64,
     pub exported_laplace_curvature: ExportedLaplaceCurvature,
 }
@@ -290,20 +220,11 @@ pub struct WorkingModelPirlsResult {
 pub enum PirlsStatus {
     /// Converged successfully within tolerance.
     Converged,
-    /// Reached the iteration limit at a near-stationary checkpoint whose local
-    /// gradient/Hessian diagnostics look minimum-like. This remains a
-    /// non-converged checkpoint; only `Converged` may mint a fit.
-    StalledAtValidMinimum,
     /// Reached maximum iterations without converging.
     MaxIterationsReached,
-    /// Levenberg-Marquardt step search exhausted its retry budget (damping λ
-    /// reached its ceiling, attempts counter expired, or λ went non-finite)
-    /// before the projected gradient entered the near-stationary band. Distinct
-    /// from `MaxIterationsReached`, which means the outer iteration counter
-    /// itself ran out — that exhaustion is a "looped 100×, made progress each
-    /// time but never converged" signal, while this one is a "no acceptable
-    /// step direction even after damping" signal pointing at curvature trouble
-    /// or saturated likelihoods.
+    /// No damping gave an acceptable step, or none whose gain could be told from rounding.
+    /// `MaxIterationsReached` is a fit that kept making progress. This is one that found no
+    /// direction, which points at the curvature or a saturated likelihood.
     LmStepSearchExhausted,
     /// Fitting process became unstable, likely due to perfect separation.
     Unstable,
@@ -328,7 +249,6 @@ impl PirlsStatus {
     pub const fn label(self) -> &'static str {
         match self {
             PirlsStatus::Converged => "Converged",
-            PirlsStatus::StalledAtValidMinimum => "Stalled at valid minimum",
             PirlsStatus::MaxIterationsReached => "Max iterations reached",
             PirlsStatus::LmStepSearchExhausted => "LM step search exhausted",
             PirlsStatus::Unstable => "Unstable (possible separation)",
@@ -344,41 +264,15 @@ impl PirlsStatus {
     }
 }
 
-/// Holds the result of a converged P-IRLS inner loop for a fixed rho.
+/// The inner fit at one ρ: the posterior mode, not the posterior mean.
 ///
-/// # Basis of Returned Tensors
+/// `beta_transformed` and the Hessians are in the stable basis chosen for these smoothing
+/// parameters. The original coefficients are `reparam_result.qs.dot(&beta_transformed)`.
 ///
-/// **IMPORTANT:** All vector and matrix outputs in this struct (`beta_transformed`,
-/// `penalized_hessian_transformed`) are in the **stable, transformed basis**
-/// that was computed for the given set of smoothing parameters.
-///
-/// To obtain coefficients in the original, interpretable basis, the caller must
-/// back-transform them using the `qs` matrix from the `reparam_result` field:
-/// `beta_original = reparam_result.qs.dot(&beta_transformed)`
-///
-/// # Fields
-///
-/// * `beta_transformed`: The estimated coefficient vector in the STABLE, TRANSFORMED basis.
-/// * `penalized_hessian_transformed`: The penalized Hessian matrix at convergence
-///   (`X'W_H X + S_λ`, with `W_H` equal to Fisher or observed curvature,
-///   depending on the accepted PIRLS step) in the STABLE, TRANSFORMED basis.
-/// * `deviance`: The final deviance value. This is family-specific:
-///    - Gaussian identity: weighted residual sum of squares.
-///    - Binomial families: binomial deviance.
-///    - Poisson log: Poisson deviance.
-///    - Gamma log: Gamma unit deviance scaled by the fitted Gamma shape.
-/// * `finalweights`: The final Hessian-side working weights at convergence.
-/// * `solveweights`: The final score-side Fisher weights used in
-///   `X'W(z-eta) - S beta`.
-/// * `reparam_result`: Contains the transformation matrix (`qs`) and other reparameterization data.
-///
-/// # Point Estimate: Posterior Mode (MAP)
-///
-/// The coefficients returned by PIRLS are the **posterior mode** (Maximum A Posteriori estimate),
-/// not the posterior mean. For risk predictions, the posterior mean is theoretically preferable
-/// mode ≈ mean and it doesn't matter. For asymmetric posteriors (rare events, boundary effects),
-/// the mean would give more accurate calibrated probabilities. To obtain the posterior mean,
-/// one would need MCMC sampling from the posterior and average f(patient, β) over samples.
+/// The deviance is the family's own: the weighted residual sum of squares for a Gaussian fit, the
+/// binomial or Poisson deviance, and for a Gamma fit the unit deviance times the fitted shape.
+/// `finalweights` belong to the Hessian, `solveweights` are the Fisher weights of the score
+/// `X'W(z-eta) - S beta`.
 #[derive(Clone)]
 pub struct PirlsResult {
     pub likelihood: GlmLikelihoodSpec,
@@ -402,24 +296,12 @@ pub struct PirlsResult {
     /// Firth diagnostics in the converged PIRLS state.
     pub firth: FirthDiagnostics,
 
-    // Diagonal weights defining the Hessian surface returned to outer REML/LAML.
+    // The weights of the Hessian that the outer criterion prices: the observed information at the
+    // accepted β̂ wherever the model has it, which `exported_laplace_curvature` states together
+    // with the inertia of that Hessian.
     //
-    // For canonical links Fisher = Observed identically. For non-canonical links,
-    // PIRLS always recomputes observed weights at the accepted β̂ in a
-    // post-convergence finalization step (see "Post-convergence Laplace curvature
-    // finalization"), so `finalweights` carries the *observed-information* diagonal
-    // whenever the model supports it. Exact label of what these represent is in
-    // `exported_laplace_curvature`, which also carries the inertia certificate of
-    // the observed Hessian at β̂.
-    // #1868: the length-`n` row fields are `ArcArray1` (reference-counted
-    // ndarray, O(1) clone) so the criterion-only ρ path can share the
-    // once-built row bundle across trials instead of re-materialising these
-    // placeholders per callback. On the exact path they
-    // are built owned and moved into the shared representation via
-    // `.into_shared()` (O(1) — no element copy). `ArcArray1` is an `ArrayBase`,
-    // so reads (indexing, iteration, `.dot`, `&a - &b`, `.len`, `.view`) work
-    // unchanged; only sites needing an owned `Array1`/`&Array1` take
-    // `.to_owned()`/`.view()`.
+    // The arrays over the rows are shared (`ArcArray1`), so evaluations of the value alone can pass
+    // one set of them on (#1868).
     pub finalweights: ArcArray1<f64>,
     // Additional PIRLS state captured at the accepted step to support
     // cost/gradient consistency in the outer optimization
@@ -430,27 +312,12 @@ pub struct PirlsResult {
     pub solveweights: ArcArray1<f64>,
     pub solveworking_response: ArcArray1<f64>,
     pub solvemu: ArcArray1<f64>,
-    pub solve_dmu_deta: ArcArray1<f64>,
-    pub solve_d2mu_deta2: ArcArray1<f64>,
-    pub solve_d3mu_deta3: ArcArray1<f64>,
-    /// First eta-derivative of the diagonal Hessian curvature W_H(eta):
-    /// c_i := dW_i/deta_i at the accepted PIRLS solution.
-    ///
-    /// This carries 3rd-order likelihood information used in exact dH/dρ
-    /// terms for outer LAML derivatives.
+    /// `c_i = dW_i/dη_i` of the Hessian's weights at the accepted β̂, for `dH/dρ`.
     pub solve_c_array: ArcArray1<f64>,
-    /// Exact certificate that at least one entry of `solve_c_array` is nonzero.
-    ///
-    /// Assembly uses this to choose the intrinsic-Hessian correction. Carrying
-    /// the fact from row finalization prevents every value-only REML probe from
-    /// rescanning all observations; Gaussian identity stamps `false`
-    /// analytically because its working curvature is eta-invariant (#2435).
+    /// Whether an entry of `solve_c_array` is not zero, so that no evaluation of the value scans
+    /// the rows for it (#2435). A Gaussian identity fit knows that none is.
     pub solve_c_nontrivial: bool,
-    /// Second eta-derivative of the diagonal Hessian curvature W_H(eta):
-    /// d_i := d²W_i/deta_i² at the accepted PIRLS solution.
-    ///
-    /// This carries 4th-order likelihood information used in exact d²H/dρ²
-    /// terms for the outer LAML Hessian.
+    /// `d_i = d²W_i/dη_i²` of the Hessian's weights at the accepted β̂, for `d²H/dρ²`.
     pub solve_d_array: ArcArray1<f64>,
 
     // Keep all other fields as they are
@@ -458,37 +325,18 @@ pub struct PirlsResult {
     pub iteration: usize,
     pub max_abs_eta: f64,
     pub lastgradient_norm: f64,
-    /// Natural scale of the penalized gradient at the accepted PIRLS state,
-    /// equal to ‖Xᵀ(weighted residual)‖₂ + ‖Sβ‖₂ (+ ridge·‖β‖₂ when active).
-    /// Mirrors `WorkingState::gradient_natural_scale` so that callers reading
-    /// `PirlsResult` directly (e.g. diagnostics) can form
-    /// the scale-invariant residual r_g = ‖g‖ / (1 + this) without rebuilding
-    /// the score and penalty norms.
+    /// [`WorkingState::gradient_natural_scale`] at the accepted state.
     pub gradient_natural_scale: f64,
-    /// Penalized inner KKT residual `r = ∇_β L_pen(β̂) = Sβ̂ − ∇ℓ(β̂) (+ridge·β̂)`
-    /// at the accepted P-IRLS iterate, in the STABLE/TRANSFORMED coefficient
-    /// basis (the same frame as `beta_transformed` and the transformed penalized
-    /// Hessian). This is the exact vector whose L2 norm `lastgradient_norm`
-    /// records (see `WorkingState::gradient`, assembled as `Xᵀ(η−z)·w + Sβ`,
-    /// which equals `Sβ − ∇ℓ` because `Xᵀ(η−z)·w = −∇ℓ`). Storing the vector —
-    /// not just its norm — lets the outer REML/LAML evaluator engage the
-    /// inner-KKT envelope correction `Ṽ = V − ½·rᵀH⁻¹r` on design-moving
-    /// flexible-link and ψ/anisotropy paths, where the inner solve certifies β̂
-    /// at a finite KKT tolerance short of exact stationarity. The
-    /// correction and its θ-gradient vanish as `r → 0`, so a fully-converged
-    /// fit is unchanged. See [`crate::model_types::ProjectedKktResidual`].
+    /// The gradient `r = ∇_β L_pen(β̂) = Sβ̂ − ∇ℓ(β̂)` at the accepted iterate, in the basis of
+    /// `beta_transformed`; `lastgradient_norm` is its norm. Where the design moves with an outer
+    /// coordinate the criterion is corrected by it, `Ṽ = V − ½·rᵀH⁻¹r`. See
+    /// [`crate::model_types::ProjectedKktResidual`].
     pub penalized_gradient_transformed: Array1<f64>,
     pub last_deviance_change: f64,
     pub last_step_halving: usize,
     pub hessian_curvature: HessianCurvatureKind,
     pub exported_laplace_curvature: ExportedLaplaceCurvature,
-    /// Gain ratio of the last accepted LM step inside this PIRLS solve,
-    /// `None` when no step was accepted (e.g. zero-iteration synthesis,
-    /// rejection-exhausted, MaxIterations without acceptance). Mirrors
-    /// `WorkingModelPirlsResult::final_accept_rho`. Programmatic
-    /// counterpart to the per-iter `[PIRLS lm-trajectory]` log line's
-    /// `accept_rho` field, queryable by outer consumers (diagnostics,
-    /// convergence guard) for inner-Newton model-fidelity decisions.
+    /// As in [`WorkingModelPirlsResult`].
     pub final_accept_rho: Option<f64>,
     /// Optional KKT diagnostics when inequality constraints were active.
     pub constraint_kkt: Option<ConstraintKktDiagnostics>,
@@ -506,27 +354,17 @@ pub struct PirlsResult {
     // Cached X·Qs for this PIRLS result (transformed design matrix)
     pub x_transformed: DesignMatrix,
     pub coordinate_frame: PirlsCoordinateFrame,
-    /// True when this result was compacted for REML LRU storage and needs
-    /// cold artifacts (for example `x_transformed`) rehydrated before exact
-    /// bundle construction.
+    /// Whether the result was compacted for the cache and has to be filled up again before it is
+    /// used.
     pub cache_compacted: bool,
-    /// Minimum penalized objective observed across the inner P-IRLS loop.
-    /// Mirrors `WorkingModelPirlsResult::min_penalized_deviance`; reported in
-    /// inner-solve diagnostics.
-    pub min_penalized_deviance: f64,
     /// The factorization a dense Gaussian fit without constraints was solved with, on which the
     /// outer criterion is priced.
     pub(crate) penalized_root: Option<Arc<PenalizedRoot>>,
 }
 
 impl PirlsResult {
-    /// Export the stabilized transformed Hessian as an exact dense matrix for
-    /// downstream solve paths that require explicit Hessians.
-    ///
-    /// The returned matrix is the convergence Hessian already used by PIRLS and
-    /// REML (`X'W_HX + S_λ`, plus the explicit stabilization ridge when active).
-    /// Sparse-native fits are materialized from their assembled sparse Hessian;
-    /// no numerical Hessian approximation or compatibility fallback is used.
+    /// The Hessian that PIRLS and REML used, `X'W_HX + S_λ` with a ridge where one is active, as a
+    /// dense matrix.
     pub fn dense_stabilizedhessian_transformed(
         &self,
         context: &str,
@@ -548,12 +386,9 @@ impl PirlsResult {
         self.firth.jeffreys_logdet()
     }
 
-    /// Typed view of the Hessian-side working weight diagonal stored on this
-    /// result, sign-honest. `finalweights` carries the observed-information
-    /// diagonal whenever the model supports it (see `exported_laplace_curvature`),
-    /// and observed weights `W_obs = W_F - (y - μ) · B` can be negative for
-    /// non-canonical links. A consumer takes this typed view and not the raw
-    /// `Array1<f64>`, so that no product reads the weights as non-negative.
+    /// The Hessian's weights in a type that says whether they may be negative, as observed weights
+    /// `W_F - (y - μ)·B` can be for a link that isn't canonical. No product then reads them as
+    /// non-negative.
     #[inline]
     pub(crate) fn final_weights_signed(&self) -> SignedWeightsView<'_> {
         SignedWeightsView::new(self.finalweights.view())
@@ -569,65 +404,26 @@ impl PirlsResult {
         score
     }
 
-    /// Scale-invariant relative gradient residual at the accepted PIRLS state.
-    ///
-    /// Returns ‖g‖ / (‖score‖ + ‖Sβ‖ + ridge·‖β‖), the dimensionless residual
-    /// of [`WorkingState::relative_gradient_norm`]. Numerator is
-    /// `lastgradient_norm`; denominator is `gradient_natural_scale`.
-    /// This is the scale-invariant inner gradient residual "r_g".
+    /// [`WorkingState::relative_gradient_norm`] at the accepted state.
     #[inline]
     pub fn relative_gradient_norm(&self) -> f64 {
         relative_gradient_residual(self.lastgradient_norm, self.gradient_natural_scale)
     }
 
+    /// Without what the design, the response and the final predictor give back
+    /// ([`Self::rehydrate_after_reml_cache`]). The penalized gradient stays: it needs the
+    /// transformed design, and the inner-KKT correction of the criterion reads it.
     pub(crate) fn compact_for_reml_cache(&self) -> Self {
+        let no_rows = || ArcArray1::zeros(0);
         Self {
-            likelihood: self.likelihood.clone(),
-            beta_transformed: self.beta_transformed.clone(),
-            penalized_hessian_transformed: self.penalized_hessian_transformed.clone(),
-            stabilizedhessian_transformed: self.stabilizedhessian_transformed.clone(),
-            final_kkt_tolerance: self.final_kkt_tolerance,
-            deviance: self.deviance,
-            edf: self.edf,
-            stable_penalty_term: self.stable_penalty_term,
-            firth: self.firth.clone(),
-            finalweights: ArcArray1::zeros(0),
-            final_offset: ArcArray1::zeros(0),
-            final_eta: self.final_eta.clone(),
-            finalmu: ArcArray1::zeros(0),
-            solveweights: self.solveweights.clone(),
-            solveworking_response: self.solveworking_response.clone(),
-            solvemu: self.solvemu.clone(),
-            solve_dmu_deta: ArcArray1::zeros(0),
-            solve_d2mu_deta2: ArcArray1::zeros(0),
-            solve_d3mu_deta3: ArcArray1::zeros(0),
-            solve_c_array: self.solve_c_array.clone(),
-            solve_c_nontrivial: self.solve_c_nontrivial,
-            solve_d_array: self.solve_d_array.clone(),
-            status: self.status,
-            iteration: self.iteration,
-            max_abs_eta: self.max_abs_eta,
-            lastgradient_norm: self.lastgradient_norm,
-            gradient_natural_scale: self.gradient_natural_scale,
-            // Length-p vector; carried across compaction/rehydration so the
-            // inner-KKT envelope correction survives an LRU round-trip without
-            // rebuilding the score from the (dropped) transformed design.
-            penalized_gradient_transformed: self.penalized_gradient_transformed.clone(),
-            last_deviance_change: self.last_deviance_change,
-            last_step_halving: self.last_step_halving,
-            hessian_curvature: self.hessian_curvature,
-            exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_accept_rho: self.final_accept_rho,
-            constraint_kkt: self.constraint_kkt.clone(),
-            linear_constraints_transformed: self.linear_constraints_transformed.clone(),
-            reparam_result: self.reparam_result.clone(),
+            finalweights: no_rows(),
+            final_offset: no_rows(),
+            finalmu: no_rows(),
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 Array2::zeros((0, 0)),
             )),
-            coordinate_frame: self.coordinate_frame,
             cache_compacted: true,
-            min_penalized_deviance: self.min_penalized_deviance,
-            penalized_root: self.penalized_root.clone(),
+            ..self.clone()
         }
     }
 
@@ -643,18 +439,8 @@ impl PirlsResult {
             return Ok(self.clone());
         }
 
-        // #1868: cold LRU rehydration path — materialise the compacted rows from
-        // the frozen link/derivatives and re-wrap into the shared `ArcArray1`
-        // fields (`.into()`, O(1) once owned).
+        // The rows from the link at the final predictor, shared as before.
         let final_eta_owned = self.final_eta.to_owned();
-        let (score_c_array, score_d_array, solve_dmu_deta, solve_d2mu_deta2, solve_d3mu_deta3) =
-            computeworkingweight_derivatives_from_eta(
-                &self.likelihood,
-                inverse_link,
-                y,
-                &final_eta_owned,
-                priorweights,
-            )?;
         let (finalweights, solve_c_array, solve_d_array): (
             ArcArray1<f64>,
             ArcArray1<f64>,
@@ -669,11 +455,14 @@ impl PirlsResult {
             )?;
             (fw.into(), sc.into(), sd.into())
         } else {
-            (
-                self.solveweights.clone(),
-                score_c_array.clone().into(),
-                score_d_array.clone().into(),
-            )
+            let (c, d) = computeworkingweight_derivatives_from_eta(
+                &self.likelihood,
+                inverse_link,
+                y,
+                &final_eta_owned,
+                priorweights,
+            )?;
+            (self.solveweights.clone(), c.into(), d.into())
         };
         // `X·Qs` stays a lazy operator.
         let x_transformed = match self.coordinate_frame {
@@ -685,50 +474,14 @@ impl PirlsResult {
             }
         };
         Ok(Self {
-            likelihood: self.likelihood.clone(),
-            beta_transformed: self.beta_transformed.clone(),
-            penalized_hessian_transformed: self.penalized_hessian_transformed.clone(),
-            stabilizedhessian_transformed: self.stabilizedhessian_transformed.clone(),
-            final_kkt_tolerance: self.final_kkt_tolerance,
-            deviance: self.deviance,
-            edf: self.edf,
-            stable_penalty_term: self.stable_penalty_term,
-            firth: self.firth.clone(),
             finalweights,
             final_offset: offset.to_owned().into(),
-            final_eta: self.final_eta.clone(),
             finalmu: self.solvemu.clone(),
-            solveweights: self.solveweights.clone(),
-            solveworking_response: self.solveworking_response.clone(),
-            solvemu: self.solvemu.clone(),
-            solve_dmu_deta: solve_dmu_deta.into(),
-            solve_d2mu_deta2: solve_d2mu_deta2.into(),
-            solve_d3mu_deta3: solve_d3mu_deta3.into(),
             solve_c_array,
-            solve_c_nontrivial: self.solve_c_nontrivial,
             solve_d_array,
-            status: self.status,
-            iteration: self.iteration,
-            max_abs_eta: self.max_abs_eta,
-            lastgradient_norm: self.lastgradient_norm,
-            gradient_natural_scale: self.gradient_natural_scale,
-            // Length-p vector; carried across compaction/rehydration so the
-            // inner-KKT envelope correction survives an LRU round-trip without
-            // rebuilding the score from the (dropped) transformed design.
-            penalized_gradient_transformed: self.penalized_gradient_transformed.clone(),
-            last_deviance_change: self.last_deviance_change,
-            last_step_halving: self.last_step_halving,
-            hessian_curvature: self.hessian_curvature,
-            exported_laplace_curvature: self.exported_laplace_curvature.clone(),
-            final_accept_rho: self.final_accept_rho,
-            constraint_kkt: self.constraint_kkt.clone(),
-            linear_constraints_transformed: self.linear_constraints_transformed.clone(),
-            reparam_result: self.reparam_result.clone(),
             x_transformed,
-            coordinate_frame: self.coordinate_frame,
             cache_compacted: false,
-            min_penalized_deviance: self.min_penalized_deviance,
-            penalized_root: self.penalized_root.clone(),
+            ..self.clone()
         })
     }
 }

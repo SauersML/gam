@@ -33,7 +33,7 @@ use gam_problem::{
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, ShapeBuilder, concatenate, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
-pub use gam_problem::{BlockIdentity, DroppedColumn, IdentifiabilityAudit};
+pub use gam_problem::{DroppedColumn, IdentifiabilityAudit};
 
 /// Observations assembled at a time.
 const ROW_CHUNK: usize = 4096;
@@ -419,19 +419,7 @@ impl Information {
         near_copies.sort_unstable();
         let (yielding, dropped_columns): (Vec<usize>, Vec<DroppedColumn>) =
             dropped.into_iter().unzip();
-        let blocks = specs
-            .iter()
-            .enumerate()
-            .map(|(block, spec)| {
-                let original_dim = spec.design.ncols();
-                let yielded = yielding.iter().filter(|&&column| block_of[column] == block).count();
-                BlockIdentity {
-                    block_name: spec.name.clone(),
-                    original_dim,
-                    effective_dim: original_dim - yielded,
-                }
-            })
-            .collect();
+        let rank = width - yielding.len();
         let detail = if !refusals.is_empty() {
             format!("FATAL: {}", refusals.join("; "))
         } else if yielding.is_empty() {
@@ -442,14 +430,13 @@ impl Information {
             format!("redundant columns yield: {}", reasons.join("; "))
         };
         let summary = format!(
-            "identifiability audit: {} block(s), {} output(s), rank {} of {width} columns; {detail}",
+            "identifiability audit: {} block(s), {} output(s), rank {rank} of {width} columns; {detail}",
             specs.len(),
             self.outputs,
-            width - yielding.len(),
         );
         Ok(Verdict {
             audit: IdentifiabilityAudit {
-                blocks,
+                rank,
                 dropped_columns,
                 fatal: !refusals.is_empty(),
                 summary,
@@ -634,10 +621,6 @@ mod tests {
         spec
     }
 
-    fn kept(audit: &IdentifiabilityAudit) -> usize {
-        audit.blocks.iter().map(|block| block.effective_dim).sum()
-    }
-
     fn drops(audit: &IdentifiabilityAudit) -> Vec<(&str, usize)> {
         audit
             .dropped_columns
@@ -702,7 +685,7 @@ mod tests {
         };
         let audit = audit_identifiability(&[spec_from_dense("year", powers(0.0))]).expect("audit");
         assert!(!audit.fatal, "{}", audit.summary);
-        assert_eq!(kept(&audit), 3, "{}", audit.summary);
+        assert_eq!(audit.rank, 3, "{}", audit.summary);
         assert!(audit.summary.contains("centre or rescale"), "{}", audit.summary);
         assert_clean(&[spec_from_dense("year", powers(2010.0))]);
     }
@@ -784,7 +767,7 @@ mod tests {
                 .collect();
             let audit = audit_identifiability(&specs).expect("audit");
             assert!(audit.fatal, "{}", audit.summary);
-            assert_eq!(kept(&audit), rank, "{}", audit.summary);
+            assert_eq!(audit.rank, rank, "{}", audit.summary);
             for spec in &specs {
                 assert!(audit.summary.contains(&spec.name), "{}", audit.summary);
             }
@@ -821,7 +804,7 @@ mod tests {
         ])
         .expect("audit");
         assert_eq!(drops(&audit), vec![("alias", 0)], "{}", audit.summary);
-        assert_eq!(kept(&audit), 19);
+        assert_eq!(audit.rank, 19);
         assert!(audit.fatal);
     }
 
@@ -835,7 +818,7 @@ mod tests {
         ])
         .expect("audit");
         assert_eq!(drops(&audit), vec![("spatial", 2)], "{}", audit.summary);
-        assert_eq!(kept(&audit), 4);
+        assert_eq!(audit.rank, 4);
         assert!(audit.fatal, "{}", audit.summary);
     }
 
@@ -848,7 +831,8 @@ mod tests {
         ])
         .expect("audit");
         assert!(!audit.fatal, "{}", audit.summary);
-        assert_eq!((kept(&audit), audit.blocks[0].effective_dim), (8, 1), "{}", audit.summary);
+        assert_eq!(audit.rank, 8, "{}", audit.summary);
+        assert!(drops(&audit).iter().all(|(block, _)| *block == "wide"), "{}", audit.summary);
     }
 
     /// Two blocks with one design are aliases on a shared predictor and
@@ -872,7 +856,7 @@ mod tests {
                 .collect();
             let audit = audit_identifiability(&specs).expect("audit");
             assert_eq!(!audit.fatal, clean, "{}", audit.summary);
-            assert_eq!(kept(&audit), if clean { 6 } else { 3 });
+            assert_eq!(audit.rank, if clean { 6 } else { 3 });
         }
     }
 
@@ -898,8 +882,8 @@ mod tests {
             .collect();
         let audit = audit_identifiability(&specs).expect("audit");
         assert!(!audit.fatal, "{}", audit.summary);
-        assert_eq!(audit.blocks[1].effective_dim, 1, "{}", audit.summary);
-        assert_eq!(kept(&audit), 2);
+        assert_eq!(audit.rank, 2, "{}", audit.summary);
+        assert!(drops(&audit).iter().all(|(block, _)| *block == "block_1"), "{}", audit.summary);
     }
 
     /// A null direction of the data counts as identified exactly when some
@@ -919,7 +903,7 @@ mod tests {
             let ones = Array2::from_elem((3, 3), 1.0);
             let audit = audit_identifiability(&[penalized(design.clone(), &[ones])]).unwrap();
             assert!(audit.fatal, "unit {unit:e}: {}", audit.summary);
-            assert_eq!(kept(&audit), 2, "unit {unit:e}: {}", audit.summary);
+            assert_eq!(audit.rank, 2, "unit {unit:e}: {}", audit.summary);
             assert_clean(&[penalized(design, &[Array2::eye(3)])]);
         }
         // `2·ramp` in the second block copies a column of the first, and only a
@@ -954,7 +938,7 @@ mod tests {
             let aliased = design(&|_| 1.0);
             let audit = audit_identifiability(&[spec_from_dense("time", aliased.clone())]).unwrap();
             assert!(audit.fatal, "{units:?}: {}", audit.summary);
-            assert_eq!(kept(&audit), 2, "{units:?}: {}", audit.summary);
+            assert_eq!(audit.rank, 2, "{units:?}: {}", audit.summary);
             let ridge = Array2::from_shape_fn((3, 3), |(i, j)| {
                 if i == j { units[i] * units[j] } else { 0.0 }
             });

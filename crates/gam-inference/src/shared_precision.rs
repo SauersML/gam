@@ -54,6 +54,7 @@
 //! `implied_lambda` is the EM/Fellner–Schall iteration for the shared precision.
 
 use crate::model::FittedModel;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_models::inference::saved_summary::saved_predictor_designs;
 use gam_models::survival::predict::saved_fit_result;
 use ndarray::{ArrayView1, ArrayView2, s};
@@ -135,39 +136,43 @@ fn penalty_moments(
 /// smoothing-parameter layout. `β̂`, `Vb` and `c` come from the saved fit.
 pub fn penalty_posterior_moments(
     model: &FittedModel,
-) -> Result<Vec<PenaltyPosteriorMoments>, String> {
+) -> Result<Vec<PenaltyPosteriorMoments>, WorkflowError> {
     let fit = saved_fit_result(model)?;
     let p = fit.beta.len();
     let covariance = fit.beta_covariance().ok_or_else(|| {
-        "the saved fit carries no conditional coefficient covariance Vb; refit".to_string()
+        FitFailure::input("the saved fit carries no conditional coefficient covariance Vb; refit")
     })?;
     if covariance.dim() != (p, p) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "the saved coefficient covariance is {}x{} but the fit has {p} coefficients",
             covariance.nrows(),
             covariance.ncols()
-        ));
+        )).into());
     }
     let scale = fit
         .coefficient_covariance_scale()
-        .map_err(|err| format!("the fit's coefficient covariance scale is unavailable: {err}"))?;
+        .map_err(|error| {
+            FitFailure::input(format!(
+                "the fit's coefficient covariance scale is unavailable: {error}"
+            ))
+        })?;
     if !(scale.is_finite() && scale > 0.0) {
-        return Err(format!(
+        return Err(FitFailure::input(format!(
             "the fit's coefficient covariance scale must be finite and positive, got {scale}"
-        ));
+        )).into());
     }
     // A coefficient gauge `β = Tθ + a` centres its penalty at the shift `a`, the only
     // centre a penalty block has.
-    let gauge_centred = fit.beta_from_gauge_shift()?;
+    let gauge_centred = fit.beta_from_gauge_shift().map_err(FitFailure::input)?;
     let mut moments = Vec::new();
     for predictor in saved_predictor_designs(model, fit, "penalty posterior moments")? {
         let design = &predictor.design;
         if design.penaltyinfo.len() != design.penalties.len() {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "the replayed design has {} penalty blocks but {} penalty records",
                 design.penalties.len(),
                 design.penaltyinfo.len()
-            ));
+            )).into());
         }
         for (position, (penalty, info)) in
             design.penalties.iter().zip(&design.penaltyinfo).enumerate()
@@ -178,21 +183,21 @@ pub fn penalty_posterior_moments(
                 info.penalty.source, info.termname
             );
             let fitted_lambda = *fit.lambdas.get(penalty_index).ok_or_else(|| {
-                format!(
+                FitFailure::input(format!(
                     "{context}: the fit has only {} smoothing parameters",
                     fit.lambdas.len()
-                )
+                ))
             })?;
             let columns = (predictor.offset.coefficients + penalty.col_range.start)
                 ..(predictor.offset.coefficients + penalty.col_range.end);
             let width = columns.len();
             if columns.end > p || penalty.local.dim() != (width, width) {
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "{context}: its {}x{} penalty on coefficients {columns:?} does not fit the \
                      fit's {p} coefficients",
                     penalty.local.nrows(),
                     penalty.local.ncols()
-                ));
+                )).into());
             }
             let centre = gauge_centred.slice(s![columns.clone()]);
             let (quadratic_form, trace_penalty_covariance) = penalty_moments(
@@ -206,10 +211,10 @@ pub fn penalty_posterior_moments(
                 && normalization_scale.is_finite()
                 && normalization_scale > 0.0)
             {
-                return Err(format!(
+                return Err(FitFailure::input(format!(
                     "{context}: non-finite moments (quadratic form {quadratic_form}, trace \
                      {trace_penalty_covariance}, normalization {normalization_scale})"
-                ));
+                )).into());
             }
             moments.push(PenaltyPosteriorMoments {
                 label: info.termname.clone(),
@@ -315,15 +320,16 @@ fn validate_groups(groups: &[SharedPrecisionGroup], n_fits: usize) -> Result<(),
 pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
     fits: &[(K, &FittedModel)],
     groups: &[SharedPrecisionGroup],
-) -> Result<BTreeMap<String, SharedPrecisionUpdate<K>>, String> {
+) -> Result<BTreeMap<String, SharedPrecisionUpdate<K>>, WorkflowError> {
     if fits.is_empty() {
-        return Err("at least one model is required".to_string());
+        return Err("at least one model is required".into());
     }
     validate_groups(groups, fits.len())?;
     let moments = fits
         .iter()
         .map(|(key, model)| {
-            penalty_posterior_moments(model).map_err(|err| format!("model {key}: {err}"))
+            penalty_posterior_moments(model)
+                .map_err(|error| FitFailure::from(error).context(format!("model {key}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut updates = BTreeMap::new();
@@ -357,7 +363,7 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
                         group.name,
                         matched.len(),
                         listing()
-                    ));
+                    ).into());
                 }
                 Some(position) => *matched.get(position).ok_or_else(|| {
                     format!(
@@ -371,10 +377,10 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
             };
             let quadratic_contribution = block.physical_penalty_expectation();
             if !quadratic_contribution.is_finite() {
-                return Err(format!(
+                return Err(FitFailure::numerical(format!(
                     "shared precision group {:?} has non-finite contribution in model {key}",
                     group.name
-                ));
+                )).into());
             }
             quadratic_sum += quadratic_contribution;
             ranks.insert(block.rank);
@@ -399,7 +405,7 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
             return Err(format!(
                 "shared precision group {:?} did not match any model coefficients",
                 group.name
-            ));
+            ).into());
         }
         let dimension = match ranks.iter().copied().collect::<Vec<_>>().as_slice() {
             [rank] => *rank,
@@ -408,7 +414,7 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
                     "shared precision group {:?} matched penalty blocks of inconsistent \
                      dimensions (penalty ranks): {ranks:?}",
                     group.name
-                ));
+                ).into());
             }
         };
         let numerator = contributions.len() as f64 * dimension as f64 + 2.0 * (group.shape - 1.0);
@@ -417,13 +423,13 @@ pub fn shared_precision_updates<K: Clone + std::fmt::Display>(
             return Err(format!(
                 "shared precision group {:?} has non-positive MAP numerator",
                 group.name
-            ));
+            ).into());
         }
         if !(denominator > 0.0 && denominator.is_finite()) {
             return Err(format!(
                 "shared precision group {:?} has non-positive/non-finite denominator",
                 group.name
-            ));
+            ).into());
         }
         let lambda = numerator / denominator;
         for contribution in &mut contributions {
@@ -645,11 +651,13 @@ mod tests {
 
         let two = fit("y ~ x + group(g)", &table(1.0, 12, &LEVELS[..2]));
         let err = shared_precision_updates(&[(0, &three), (1, &two)], &[group("g", 1.0, 0.0, 2)])
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("inconsistent dimensions"), "{err}");
 
-        let err =
-            shared_precision_updates(&[(0, &three)], &[group("group", 1.0, 0.0, 1)]).unwrap_err();
+        let err = shared_precision_updates(&[(0, &three)], &[group("group", 1.0, 0.0, 1)])
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("did not match any model coefficients"),
             "{err}"
@@ -677,7 +685,8 @@ mod tests {
         assert!(blocks.len() >= 2, "{smooth} has {} blocks", blocks.len());
 
         let mut shared = group(&smooth, 1.0, 0.0, 1);
-        let err = shared_precision_updates(&[(0, &model)], &[shared.clone()]).unwrap_err();
+        let err =
+            shared_precision_updates(&[(0, &model)], &[shared.clone()]).unwrap_err().to_string();
         assert!(err.contains("name the shared one with `penalty`"), "{err}");
 
         shared.penalty = Some(1);
@@ -707,8 +716,9 @@ mod tests {
     fn shared_precision_groups_validate_their_request_3523() {
         let model = fit("y ~ x + group(g)", &table(1.0, 12, &LEVELS));
         let fits = [(0, &model)];
-        let refused =
-            |groups: &[SharedPrecisionGroup]| shared_precision_updates(&fits, groups).unwrap_err();
+        let refused = |groups: &[SharedPrecisionGroup]| {
+            shared_precision_updates(&fits, groups).unwrap_err().to_string()
+        };
         assert!(refused(&[]).contains("at least one shared precision group"));
         assert!(
             refused(&[group("g", 1.0, 0.0, 1), group("g", 2.0, 0.0, 1)])
@@ -721,6 +731,7 @@ mod tests {
         assert!(
             shared_precision_updates(&no_fits, &[group("g", 1.0, 0.0, 0)])
                 .unwrap_err()
+                .to_string()
                 .contains("at least one model")
         );
     }

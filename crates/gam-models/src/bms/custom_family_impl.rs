@@ -1,5 +1,5 @@
 use super::exact_eval_cache::*;
-use super::expected_information::InformationSlot;
+use super::expected_information::{ExpectedInformationMotion, InformationSlot};
 use super::family::*;
 use super::residual_repair_kernel::{
     ResidualDriveKernel, residual_hessian_directional_derivative,
@@ -23,13 +23,6 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for BernoulliMargi
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Vec<Array2<f64>>>, String> {
         self.expected_information_specs_match(specs)?;
-        if self.residual_active() {
-            // The residual row kernel derives its channels from the canonical
-            // jet lowering, which stops at the fourth order; the order-five
-            // contraction this term needs has no generic lowering. `None` keeps
-            // the released value-only Jeffreys semantics for an armed fit.
-            return Ok(None);
-        }
         let slots = [d_beta_u_flat, d_beta_v_flat].map(InformationSlot::Coefficients);
         self.expected_information_all_axes(block_states, &slots, None).map(Some)
     }
@@ -106,10 +99,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
 
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         self.validate_exact_monotonicity(block_states)?;
         self.evaluate_blockwise_exact_newton(block_states)
@@ -146,23 +135,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::validate_blockspec_consistency(specs).map_err(|err| {
             format!("BernoulliMarginalSlopeFamily exact Newton joint gradient evaluation: {err}")
         })?;
-        self.validate_exact_monotonicity(block_states)?;
-        let gradient = if self.residual_active() {
-            // The tangent Jacobian's `v` row is `2Σ_rrβ`, so the generic
-            // gradient pullback is exact; only the Hessian channels carry the
-            // curvature of `v`.
-            let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel)?;
-            Self::row_kernel_joint_gradient(&kernel, &cache)
-        } else if self.effective_flex_active(block_states)? {
-            let cache = self.build_exact_eval_cache(block_states)?;
-            self.flex_joint_gradient(block_states, &cache)?
-        } else {
-            let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel)?;
-            Self::row_kernel_joint_gradient(&kernel, &cache)
-        };
-        Ok(Some(gradient))
+        self.joint_gradient(block_states).map(Some)
     }
 
     fn exact_newton_joint_hessian_workspace(
@@ -352,83 +325,27 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         self.residual_active()
     }
 
-    /// A design hyperparameter reshapes a marginal or slope design row and the log Gaussian
-    /// frailty scale rescales the row index, and the expected information moves with either:
-    /// `∂_ψ I|_β`. A flexible fit publishes no frailty-scale motion, as it publishes no observed one.
-    fn joint_jeffreys_information_psi_derivative(
+    fn jeffreys_information_motion(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<crate::custom_family::JeffreysInformationMotion<Array2<f64>>, String> {
-        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_index], |slots, second_design| {
-            self.expected_information(block_states, slots, second_design)
-        })
-    }
-
-    /// `{∂_ψ D_β I[e_a]|_β}` of the expected information on every coefficient axis.
-    fn joint_jeffreys_information_psi_derivative_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<crate::custom_family::JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_index], |slots, second_design| {
-            self.expected_information_all_axes(block_states, slots, second_design)
-        })
-    }
-
-    /// `∂_{ψ_i}∂_{ψ_j} I|_β` of the expected information along two hyperparameters.
-    fn joint_jeffreys_information_psi_second_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<crate::custom_family::JeffreysInformationMotion<Array2<f64>>, String> {
-        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_i, psi_j], |slots, second_design| {
-            self.expected_information(block_states, slots, second_design)
-        })
-    }
-
-    /// `{∂_{ψ_i}∂_{ψ_j} D_β I[e_a]|_β}` of the expected information on every coefficient axis.
-    fn joint_jeffreys_information_psi_second_derivative_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<crate::custom_family::JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_i, psi_j], |slots, second_design| {
-            self.expected_information_all_axes(block_states, slots, second_design)
-        })
-    }
-
-    /// `{∂_ψ D²_β I[direction, e_a]|_β}` of the expected information on every coefficient axis.
-    fn joint_jeffreys_information_psi_directional_second_all_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-        direction: &Array1<f64>,
-    ) -> Result<crate::custom_family::JeffreysInformationMotion<Vec<Array2<f64>>>, String> {
-        self.expected_information_motion(block_states, specs, hyper_layout, &[psi_index], |slots, second_design| {
-            let slots = [slots, &[InformationSlot::Coefficients(direction)]].concat();
-            self.expected_information_all_axes(block_states, &slots, second_design)
-        })
+    ) -> Result<
+        Arc<dyn crate::custom_family::JeffreysInformationMotion>,
+        crate::custom_family::CustomFamilyError,
+    > {
+        let motion = ExpectedInformationMotion::new(self, block_states, specs, hyper_layout)?;
+        Ok(Arc::new(motion))
     }
 
     /// The expected information's third coefficient derivative on every row: one
-    /// contracted row fourth per row, rigid or flexible.
+    /// contracted row fourth per row, rigid or flexible. The residual repair block's prior
+    /// reads the observed Hessian, whose third derivative is the likelihood's fifth, and its
+    /// row kernel stops at the fourth: the outer search of such a fit runs on the gradient.
     fn jeffreys_third_information_derivative(
         &self,
     ) -> Option<&dyn crate::custom_family::JeffreysThirdInformationDerivative> {
-        Some(self)
+        if self.residual_active() { None } else { Some(self) }
     }
 
     /// `∇²_β tr(W·I(β))` of the expected information for a caller-supplied full-joint

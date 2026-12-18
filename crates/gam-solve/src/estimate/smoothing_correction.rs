@@ -90,7 +90,7 @@ pub(crate) struct FirstOrderCorrection {
     /// fit that can't hold a `p × p` matrix keeps the correction in this form (#3283).
     pub factor: Array2<f64>,
     pub rho_covariance: Array2<f64>,
-    /// `−J`.
+    /// `J`.
     pub slopes: Array2<f64>,
 }
 
@@ -222,7 +222,7 @@ pub fn invert_identified_rho_hessian(
     for (column, &index) in (judged.ncols()..).zip(&railed) {
         not_deflated[[index, column]] = 1.0;
     }
-    let deflated = crate::penalty_invariance::deflated_directions(n, &not_deflated);
+    let deflated = crate::penalty_invariance::deflated_directions(&not_deflated);
 
     let mut block = judged.t().dot(hessian_rho).dot(&judged);
     let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&block)
@@ -301,7 +301,7 @@ pub fn invert_identified_rho_hessian(
     Ok(InvertedRhoHessian { root, classifications })
 }
 
-/// The correction at the certified optimum `rho`.
+/// The correction at the certified optimum `rho`, for the coefficients of `fit`.
 ///
 /// `outer_hessian` is the matrix the outer certificate judged. A second assembly at the same `ρ`
 /// differs from it by rounding, and could refuse a point accepted at the edge of the
@@ -354,33 +354,12 @@ pub(crate) fn first_order_correction(
         );
     }
 
-    // `∂β̂/∂ρ_k = −H⁻¹·λ_k S̃_k β̂` through the stationarity system the fit solved: `H` is
-    // `XᵀWX + S`, less the curvature of the Jeffreys term under Firth.
-    let hessian = reml_state.objective_innerhessian(rho).map_err(|error| error.to_string())?;
+    // `∂β̂/∂ρ_k = −H⁻¹·λ_k S̃_k β̂` through the stationarity system this fit solved, all three in its
+    // frame. The criterion's own solve at `ρ` is another fit where there are constraints: it holds
+    // them, and turns the coefficients where a Gaussian fit without them doesn't.
+    let hessian = reml_state.objective_innerhessian(fit).map_err(|error| error.to_string())?;
     let beta = fit.beta_transformed.as_ref();
     let p = beta.len();
-    let (cholesky, identified);
-    let sensitivity = match hessian.cholesky(faer::Side::Lower) {
-        Ok(factor) => {
-            cholesky = factor;
-            crate::sensitivity::FitSensitivity::from_faer_cholesky(&cholesky)
-        }
-        // Each right-hand side lies in `range(S_k)`, orthogonal to `null(H)`, where the
-        // minimum-norm solve is exact (#2901).
-        Err(refusal) => {
-            identified = super::identified_hessian::IdentifiedHessianInverse::from_dense(
-                &hessian,
-                fit.reparam_result.e_transformed.nrows(),
-            )
-            .map_err(|error| {
-                format!(
-                    "the inner Hessian is not positive definite ({refusal:?}), nor on its \
-                     identified subspace ({error})"
-                )
-            })?;
-            identified.sensitivity()
-        }
-    };
     let mut slopes = Array2::<f64>::zeros((p, rho.len()));
     for (index, penalty) in penalties.iter().enumerate() {
         let block = penalty.col_range.clone();
@@ -389,10 +368,30 @@ pub(crate) fn first_order_correction(
             .slice_mut(s![block, index])
             .assign(&(penalty.root.t().dot(&image) * lambdas[index]));
     }
-    let response = sensitivity
-        .mode_response(slopes.view())
-        .ok_or("the response of the mode to the smoothing parameters has no finite solution")?;
-    let slopes = fit.reparam_result.qs.dot(&response);
+    let response = match hessian.cholesky(faer::Side::Lower) {
+        Ok(factor) => {
+            factor.solve_mat_in_place(&mut slopes);
+            slopes
+        }
+        // Each right-hand side lies in `range(S_k)`, orthogonal to `null(H)`, where the
+        // minimum-norm solve is exact (#2901).
+        Err(refusal) => super::identified_hessian::IdentifiedHessianInverse::from_dense(
+            &hessian,
+            fit.reparam_result.e_transformed.nrows(),
+        )
+        .map_err(|error| {
+            format!(
+                "the inner Hessian is not positive definite ({refusal:?}), nor on its identified \
+                 subspace ({error})"
+            )
+        })?
+        .apply(&slopes),
+    };
+    if response.iter().any(|value| !value.is_finite()) {
+        return Err("the response of the mode to the smoothing parameters has no finite solution"
+            .to_string());
+    }
+    let slopes = fit.reparam_result.qs.dot(&-response);
     Ok(FirstOrderCorrection {
         factor: slopes.dot(&inverted.root),
         rho_covariance: inverted.inverse(),

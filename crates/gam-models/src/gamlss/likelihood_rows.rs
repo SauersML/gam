@@ -195,13 +195,12 @@ pub(crate) trait ChannelRowFamily<const K: usize>:
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
-        policy: &gam_runtime::resource::ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
         assert_eq!(block_states.len(), specs.len(), "one state per block");
         let predictors = specs[..Self::PREDICTORS].iter().enumerate();
         predictors
             .map(|(block, spec)| {
-                let design = spec.design.try_to_dense_arc_with_policy(&spec.name, policy)?;
+                let design = spec.design.try_to_dense_arc(&spec.name)?;
                 Ok(ChannelDesign {
                     design: SharedDesign::new(design),
                     block,

@@ -597,48 +597,6 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         Ok(pairwise_sum(&values))
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let dims = self.joint_block_dims();
-        if block_idx >= dims.len() {
-            return Ok(None);
-        }
-        if d_beta.len() != dims[block_idx] {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "block {block_idx} d_beta length mismatch: got {}, expected {}",
-                    d_beta.len(),
-                    dims[block_idx]
-                ),
-            }
-            .into());
-        }
-        let offsets = self.joint_block_offsets();
-        let mut d_beta_flat = Array1::<f64>::zeros(
-            *offsets
-                .last()
-                .expect("joint block offsets always end with the total joint width"),
-        );
-        d_beta_flat
-            .slice_mut(s![offsets[block_idx]..offsets[block_idx + 1]])
-            .assign(d_beta);
-        // The derivative of the plain Hessian that `evaluate` returns, and not of the
-        // rescaled one that the outer curvature takes.
-        let d_joint = self.derivatives(block_states)?.hessian_along(&d_beta_flat)?;
-        Ok(Some(
-            d_joint
-                .slice(s![
-                    offsets[block_idx]..offsets[block_idx + 1],
-                    offsets[block_idx]..offsets[block_idx + 1]
-                ])
-                .to_owned(),
-        ))
-    }
-
     fn exact_newton_joint_hessian(
         &self,
         block_states: &[ParameterBlockState],
@@ -680,88 +638,22 @@ impl CustomFamily for SurvivalLocationScaleFamily {
         self.outer_derivatives(block_states)?.hessian_along(d_beta_flat).map(Some)
     }
 
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        if let Some(axis) = hyper_layout.family_axis(psi_index) {
-            // The family-owned axes are the inverse-link shape parameters, in
-            // the link's own parameter order (#2904), then the parametric
-            // baseline's shape θ (#3413).
-            let link_axes = self.link_param_axis_count()?;
-            if axis < link_axes {
-                return self.link_param_joint_psi_terms(block_states, axis);
-            }
-            return self.baseline_theta_joint_psi_terms(block_states, axis - link_axes);
-        }
-        match self.design_motion(block_states, specs, hyper_layout)? {
-            Some(workspace) => workspace.first_order_terms(psi_index),
-            None => Ok(None),
-        }
-    }
-
-    /// Without family-owned axes: their terms come one axis at a time.
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        self.baseline_theta_tangents.is_none() && self.link_param_axis_count() == Ok(0)
-    }
-
     fn exact_newton_joint_psi_workspace(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if hyper_layout.family_axis_count() != 0 {
-            return Err(
-                "SurvivalLocationScaleFamily has no exact-psi workspace over its family-owned \
-                 (inverse-link shape / baseline θ) axes"
-                    .to_string(),
-            );
+        let designs = self.design_motion(block_states, specs, hyper_layout)?;
+        if hyper_layout.family_axis_count() == 0 {
+            return Ok(designs);
         }
-        self.design_motion(block_states, specs, hyper_layout)
-    }
-
-    fn exact_newton_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some(axis) = hyper_layout.family_axis(psi_index) else {
-            let workspace = self.design_motion(block_states, specs, hyper_layout)?;
-            let drift = match workspace {
-                Some(workspace) => workspace.hessian_directional_derivative(psi_index, d_beta_flat)?,
-                None => None,
-            };
-            return Ok(drift.map(|drift| match drift {
-                gam_problem::DriftDerivResult::Dense(matrix) => matrix,
-                gam_problem::DriftDerivResult::Operator(operator) => operator.to_dense(),
-            }));
-        };
-        // The family-owned axes are the inverse-link shape parameters, in the
-        // link's own parameter order (#2904), then the parametric baseline's
-        // shape θ (#3413).
-        let direction = d_beta_flat
-            .as_slice()
-            .ok_or_else(|| "joint psi Hessian direction must be contiguous".to_string())?;
-        let link_axes = self.link_param_axis_count()?;
-        if axis < link_axes {
-            return self.link_param_joint_psihessian_directional_derivative(
-                block_states,
-                axis,
-                d_beta_flat,
-            );
-        }
-        self.baseline_theta_joint_psihessian_directional_derivative(
-            block_states,
-            axis - link_axes,
-            direction,
-        )
+        Ok(Some(Arc::new(OwnedAxes {
+            family: self.clone(),
+            states: block_states.to_vec(),
+            layout: hyper_layout.clone(),
+            designs,
+        })))
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(
@@ -914,6 +806,66 @@ impl CustomFamily for SurvivalLocationScaleFamily {
     }
 }
 
+/// The motion of the designs and of the family-owned axes: the inverse-link shape parameters in the
+/// link's own order (#2904), then the parametric baseline's shape θ (#3413).
+struct OwnedAxes {
+    family: SurvivalLocationScaleFamily,
+    states: Vec<ParameterBlockState>,
+    layout: CustomFamilyHyperLayout,
+    designs: Option<Arc<dyn ExactNewtonJointPsiWorkspace>>,
+}
+
+impl ExactNewtonJointPsiWorkspace for OwnedAxes {
+    fn first_order_terms(&self, psi: usize) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
+        let Some(axis) = self.layout.family_axis(psi) else {
+            return match self.designs.as_ref() {
+                Some(designs) => designs.first_order_terms(psi),
+                None => Ok(None),
+            };
+        };
+        match axis.checked_sub(self.family.link_param_axis_count()?) {
+            Some(baseline) => self.family.baseline_theta_joint_psi_terms(&self.states, baseline),
+            None => self.family.link_param_joint_psi_terms(&self.states, axis),
+        }
+    }
+
+    /// Only for two design axes; the caller refuses any other pair.
+    fn second_order_terms(
+        &self,
+        psi_i: usize,
+        psi_j: usize,
+    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
+        let owned = [psi_i, psi_j].iter().any(|&psi| self.layout.family_axis(psi).is_some());
+        match self.designs.as_ref().filter(|_| !owned) {
+            Some(designs) => designs.second_order_terms(psi_i, psi_j),
+            None => Ok(None),
+        }
+    }
+
+    fn hessian_directional_derivative(
+        &self,
+        psi: usize,
+        direction: &Array1<f64>,
+    ) -> Result<Option<DriftDerivResult>, String> {
+        let Some(axis) = self.layout.family_axis(psi) else {
+            return match self.designs.as_ref() {
+                Some(designs) => designs.hessian_directional_derivative(psi, direction),
+                None => Ok(None),
+            };
+        };
+        let (family, states) = (&self.family, &self.states);
+        let drift = match axis.checked_sub(family.link_param_axis_count()?) {
+            Some(baseline) => family.baseline_theta_joint_psihessian_directional_derivative(
+                states, baseline, direction,
+            ),
+            None => family.link_param_joint_psihessian_directional_derivative(
+                states, axis, direction,
+            ),
+        }?;
+        Ok(drift.map(DriftDerivResult::Dense))
+    }
+}
+
 jeffreys_information_forms!(SurvivalLocationScaleFamily, third);
 
 /// The joint Hessian and its derivatives along many directions at one β, from rows that are
@@ -1026,7 +978,6 @@ mod post_update_roundoff_floor_symmetry_2722_tests {
             wiggle_degree: None,
             location_log_time: None,
             entry_active: Arc::from(vec![true; 3]),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
             jeffreys_armed: true,
             baseline_theta_tangents: None,
         }

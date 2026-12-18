@@ -15,10 +15,9 @@
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, CowArray, Ix2};
 use serde::{Deserialize, Serialize};
 
-use super::bspline_size::scores_sizes_of;
 use super::{ByVariableSpec, SmoothBasisSpec};
 use crate::basis::{
-    BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
+    BSplineKnotPlacement, BSplineKnotSpec, BasisMetadata, CenterStrategy, OneDimensionalBoundary,
     SPHERICAL_HARMONIC_MAX_DEGREE, SphereMethod, center_strategy_is_auto,
     center_strategy_spectral_basis, center_strategy_with_num_centers, count_unique_coordinate_rows,
     default_num_centers, default_spherical_harmonic_degree,
@@ -41,6 +40,9 @@ pub enum AdaptiveResolution {
     /// Internal-knot count of an open formula-default B-spline, or of the
     /// shared marginal of a factor smooth.
     InternalKnots(usize),
+    /// Internal-knot count of an open formula-default B-spline with even knots, which a formula
+    /// asked for or fewer of which do ([`super::needed_internal_knots`]).
+    EvenKnots(usize),
     /// Basis dimension of a formula-default cyclic smooth.
     PeriodicBasis(usize),
     /// Maximum degree of a formula-default spherical-harmonic basis.
@@ -59,6 +61,7 @@ impl AdaptiveResolution {
         match self {
             Self::Centers(v) => Self::Centers(v.min(most)),
             Self::InternalKnots(v) => Self::InternalKnots(v.min(most)),
+            Self::EvenKnots(v) => Self::EvenKnots(v.min(most)),
             Self::PeriodicBasis(v) => Self::PeriodicBasis(v.min(most)),
             Self::HarmonicDegree(v) => Self::HarmonicDegree(v.min(most)),
             Self::TensorIntervals(_) => self,
@@ -70,15 +73,30 @@ impl AdaptiveResolution {
         match self {
             Self::Centers(v)
             | Self::InternalKnots(v)
+            | Self::EvenKnots(v)
             | Self::PeriodicBasis(v)
             | Self::HarmonicDegree(v) => Some(*v),
             Self::TensorIntervals(_) => None,
         }
     }
 
+    /// The tensor halfway to `finer` in coefficients, each margin at the geometric mean of its two
+    /// numbers of intervals. `None` where no whole number lies between them in any margin.
+    pub fn halfway_to(&self, finer: &Self) -> Option<Self> {
+        let (Self::TensorIntervals(from), Self::TensorIntervals(to)) = (self, finer) else {
+            return None;
+        };
+        let mean = |(&a, &b): (&usize, &usize)| ((a * b) as f64).sqrt().round() as usize;
+        let halfway = Self::TensorIntervals(from.iter().zip(to).map(mean).collect());
+        (halfway.exceeds(self) && finer.exceeds(&halfway)).then_some(halfway)
+    }
+
     fn same_kind(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::TensorIntervals(a), Self::TensorIntervals(b)) => a.len() == b.len(),
+            // Both count the knots of one curve, wherever they lie.
+            (Self::InternalKnots(_), Self::EvenKnots(_))
+            | (Self::EvenKnots(_), Self::InternalKnots(_)) => true,
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
@@ -93,11 +111,7 @@ impl AdaptiveResolution {
             (Self::TensorIntervals(a), Self::TensorIntervals(b)) => {
                 Self::TensorIntervals(a.iter().zip(b).map(|(&x, &y)| x.min(y)).collect())
             }
-            (Self::Centers(a), Self::Centers(b)) => Self::Centers(*a.min(b)),
-            (Self::InternalKnots(a), Self::InternalKnots(b)) => Self::InternalKnots(*a.min(b)),
-            (Self::PeriodicBasis(a), Self::PeriodicBasis(b)) => Self::PeriodicBasis(*a.min(b)),
-            (Self::HarmonicDegree(a), Self::HarmonicDegree(b)) => Self::HarmonicDegree(*a.min(b)),
-            _ => self.clone(),
+            _ => bound.scalar().map_or_else(|| self.clone(), |most| self.clone().at_most(most)),
         }
     }
 
@@ -120,6 +134,7 @@ impl std::fmt::Display for AdaptiveResolution {
         match self {
             Self::Centers(c) => write!(f, "{c} centers"),
             Self::InternalKnots(k) => write!(f, "{k} internal knots"),
+            Self::EvenKnots(k) => write!(f, "{k} even knots"),
             Self::PeriodicBasis(b) => write!(f, "cyclic basis dimension {b}"),
             Self::HarmonicDegree(l) => write!(f, "harmonic degree {l}"),
             Self::TensorIntervals(m) => write!(f, "tensor margin intervals {m:?}"),
@@ -268,11 +283,31 @@ fn bspline_nests(
     coarse: &crate::basis::BSplineBasisSpec,
     fine: &crate::basis::BSplineBasisSpec,
 ) -> bool {
-    coarse.degree == fine.degree
-        && coarse.penalty_order == fine.penalty_order
-        && coarse.double_penalty == fine.double_penalty
-        && std::mem::discriminant(&coarse.boundary) == std::mem::discriminant(&fine.boundary)
-        && knotspec_nests(&coarse.knotspec, &fine.knotspec)
+    same_penalty(coarse, fine) && knotspec_nests(&coarse.knotspec, &fine.knotspec)
+}
+
+/// Whether two B-splines are penalized by the same functional of their curves, but for the range
+/// of their knots.
+fn same_penalty(a: &crate::basis::BSplineBasisSpec, b: &crate::basis::BSplineBasisSpec) -> bool {
+    a.degree == b.degree
+        && a.penalty_order == b.penalty_order
+        && a.double_penalty == b.double_penalty
+        && std::mem::discriminant(&a.boundary) == std::mem::discriminant(&b.boundary)
+}
+
+/// Whether the knots of two B-splines of one kind cover the same range.
+fn same_range(a: &BSplineKnotSpec, b: &BSplineKnotSpec) -> bool {
+    use BSplineKnotSpec as K;
+    match (a, b) {
+        (K::Provided(a), K::Provided(b))
+        | (K::NaturalCubicRegression { knots: a }, K::NaturalCubicRegression { knots: b }) => {
+            a.first() == b.first() && a.last() == b.last()
+        }
+        (K::PeriodicUniform { data_range: a, .. }, K::PeriodicUniform { data_range: b, .. }) => {
+            a == b
+        }
+        _ => false,
+    }
 }
 
 fn rows_nest(coarse: &Array2<f64>, fine: &Array2<f64>) -> bool {
@@ -290,6 +325,11 @@ fn rows_nest(coarse: &Array2<f64>, fine: &Array2<f64>) -> bool {
 /// centers the fits actually used, not the requests that produced them. The
 /// check is exact: a refinement whose realized knots or centers drifted is not
 /// nested and its evidence is never compared against the coarse fit's.
+///
+/// A curve and the margins of a tensor only have to cover the same ranges, because a curve can
+/// change to even knots and a tensor also grows by less than a split of its intervals. Their
+/// penalties are functionals of the curve or surface and leave the same functions free in every
+/// size, so the evidence compares two sizes nested or not.
 pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) -> bool {
     use SmoothBasisSpec as B;
     match (coarse, fine) {
@@ -305,7 +345,7 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
                 feature_col: col_b,
                 spec: b,
             },
-        ) => col_a == col_b && bspline_nests(a, b),
+        ) => col_a == col_b && same_penalty(a, b) && same_range(&a.knotspec, &b.knotspec),
         (B::FactorSmooth { spec: a }, B::FactorSmooth { spec: b }) => {
             a.feature_col == b.feature_col
                 && a.group_col == b.group_col
@@ -333,7 +373,7 @@ pub fn realized_basis_nests(coarse: &SmoothBasisSpec, fine: &SmoothBasisSpec) ->
                 && a.marginalspecs
                     .iter()
                     .zip(&b.marginalspecs)
-                    .all(|(x, y)| bspline_nests(x, y))
+                    .all(|(x, y)| same_penalty(x, y) && same_range(&x.knotspec, &y.knotspec))
         }
         (B::Sphere { spec: a, .. }, B::Sphere { spec: b, .. })
             if matches!(a.method, SphereMethod::Harmonic)
@@ -414,11 +454,14 @@ pub fn adaptive_resolution_of(basis: &SmoothBasisSpec) -> Option<AdaptiveResolut
             (
                 BSplineKnotSpec::Automatic {
                     num_internal_knots: knots,
+                    placement,
                     adaptive: true,
-                    ..
                 },
                 OneDimensionalBoundary::Open,
-            ) => Some(AdaptiveResolution::InternalKnots(*knots)),
+            ) => Some(match placement {
+                BSplineKnotPlacement::Uniform => AdaptiveResolution::EvenKnots(*knots),
+                _ => AdaptiveResolution::InternalKnots(*knots),
+            }),
             (
                 BSplineKnotSpec::PeriodicUniform {
                     num_basis,
@@ -479,17 +522,6 @@ fn tensor_margin_width(margin: &crate::basis::BSplineBasisSpec, intervals: usize
     }
 }
 
-/// The most internal knots an open B-spline starts with where the fit scores all of its sizes
-/// ([`super::needed_internal_knots`]).
-///
-/// One fit then says which size the curve needs, however far that is from the first: a wave that
-/// the small basis misses is in the rows it leaves. So the first fit need not be large enough for
-/// a rough curve, and its time grows with the cube of its columns. With 200,000 rows the
-/// `⌈n^{1/3}⌉` directions of the pilot are 57 knots, and 20 smooths have 1,201 columns; most
-/// curves need far fewer. Seven knots halve the range three times, which puts them on an even grid
-/// where the rows are even.
-const SCORED_SPLINE_START: usize = 7;
-
 /// The resolution the standard formula workflow starts a basis it grows at:
 /// the penalized-resolution pilot, the smallest basis whose penalized span
 /// holds every direction an optimally smoothed fit on the basis's rows keeps,
@@ -506,8 +538,7 @@ const SCORED_SPLINE_START: usize = 7;
 ///
 /// * open B-spline: the order-`m` null space plus the `⌈n^{1/3}⌉` directions
 ///   the roughest admissible truth keeps (the penalized resolution rank of the
-///   minimal embedding order, not of the penalty's own order; #3331), but at
-///   most seven knots where every size is scored from the rows of one fit;
+///   minimal embedding order, not of the penalty's own order; #3331);
 /// * cyclic basis: the constant plus the same rank, at least `degree + 1`;
 /// * factor-smooth marginal: the least-populated group's pilot, held below the
 ///   smallest group's covariate resolution;
@@ -562,14 +593,16 @@ pub fn starting_resolution(
             };
             AdaptiveResolution::Centers(centers)
         }
-        (AdaptiveResolution::InternalKnots(_), B::BSpline1D { spec, .. }) => {
+        (
+            AdaptiveResolution::InternalKnots(_) | AdaptiveResolution::EvenKnots(_),
+            B::BSpline1D { spec, .. },
+        ) => {
             let order = spec.penalty_order.min(spec.degree).max(1);
-            let pilot = pilot_internal_knots(n, spec.degree, order);
-            AdaptiveResolution::InternalKnots(if scores_sizes_of(spec, pilot) {
-                pilot.min(SCORED_SPLINE_START)
-            } else {
-                pilot
-            })
+            let start = pilot_internal_knots(n, spec.degree, order);
+            match current {
+                AdaptiveResolution::EvenKnots(_) => AdaptiveResolution::EvenKnots(start),
+                _ => AdaptiveResolution::InternalKnots(start),
+            }
         }
         (AdaptiveResolution::InternalKnots(_), B::FactorSmooth { spec }) => {
             AdaptiveResolution::InternalKnots(factor_smooth_pilot_internal_knots(
@@ -627,9 +660,7 @@ pub fn starting_bends(metadata: &BasisMetadata, rows: usize) -> Option<usize> {
         penalized_resolution_rank(rows, covariates, minimal_embedding_order(covariates))
     };
     match metadata {
-        BasisMetadata::BSpline1D { .. } | BasisMetadata::CubicRegression1D { .. } => {
-            Some(resolved(1))
-        }
+        BasisMetadata::Curve { .. } => Some(resolved(1)),
         BasisMetadata::ThinPlate { centers, .. } => Some(resolved(centers.ncols())),
         // Its penalties can charge the constant and the lines too.
         BasisMetadata::Duchon { centers, .. } => {
@@ -664,6 +695,7 @@ pub fn refined_adaptive_resolution(
     let next = match current {
         R::Centers(c) => R::Centers(refined_num_centers(*c)),
         R::InternalKnots(k) => R::InternalKnots(refined_internal_knots(*k)),
+        R::EvenKnots(k) => R::EvenKnots(refined_internal_knots(*k)),
         R::PeriodicBasis(b) => R::PeriodicBasis(refined_periodic_basis(*b)),
         R::HarmonicDegree(l) => R::HarmonicDegree(refined_harmonic_degree(*l)),
         R::TensorIntervals(margins) => {
@@ -733,7 +765,10 @@ pub fn adaptive_resolution_support(
         )));
     }
     match (basis, &current) {
-        (B::BSpline1D { feature_col, spec }, AdaptiveResolution::InternalKnots(_)) => {
+        (
+            B::BSpline1D { feature_col, spec },
+            AdaptiveResolution::InternalKnots(_) | AdaptiveResolution::EvenKnots(_),
+        ) => {
             let u = distinct_finite(column(data, *feature_col)?);
             Some(AdaptiveResolution::InternalKnots(
                 u.saturating_sub(spec.degree + 1),
@@ -809,8 +844,11 @@ pub fn adaptive_resolution_width(
             };
             (k + spec.marginal.degree + 1).saturating_mul(levels.max(1))
         }
-        (B::BSpline1D { spec, .. }, AdaptiveResolution::InternalKnots(k)) => k + spec.degree + 1,
-        (_, AdaptiveResolution::InternalKnots(k)) => *k,
+        (
+            B::BSpline1D { spec, .. },
+            AdaptiveResolution::InternalKnots(k) | AdaptiveResolution::EvenKnots(k),
+        ) => k + spec.degree + 1,
+        (_, AdaptiveResolution::InternalKnots(k) | AdaptiveResolution::EvenKnots(k)) => *k,
         (B::TensorBSpline { spec, .. }, AdaptiveResolution::TensorIntervals(margins)) => spec
             .marginalspecs
             .iter()
@@ -851,11 +889,17 @@ pub fn apply_adaptive_resolution(
         format!("adaptive resolution {resolution:?} cannot be written into a {basis} basis")
     };
     match (basis, resolution) {
-        (B::BSpline1D { spec, .. }, AdaptiveResolution::InternalKnots(k)) => {
+        (
+            B::BSpline1D { spec, .. },
+            AdaptiveResolution::InternalKnots(k) | AdaptiveResolution::EvenKnots(k),
+        ) => {
             match &mut spec.knotspec {
-                BSplineKnotSpec::Automatic {
-                    num_internal_knots, ..
-                } => *num_internal_knots = *k,
+                BSplineKnotSpec::Automatic { num_internal_knots, placement, .. } => {
+                    *num_internal_knots = *k;
+                    if matches!(resolution, AdaptiveResolution::EvenKnots(_)) {
+                        *placement = BSplineKnotPlacement::Uniform;
+                    }
+                }
                 other => return Err(unsupported(&format!("B-spline {other:?}"))),
             }
         }
@@ -990,6 +1034,12 @@ mod tests {
             refine(&saturated, &R::TensorIntervals(vec![7, 11])),
             saturated
         );
+        let halfway = |from: [usize; 2], to: [usize; 2]| {
+            R::TensorIntervals(from.to_vec()).halfway_to(&R::TensorIntervals(to.to_vec()))
+        };
+        assert_eq!(halfway([8, 8], [16, 16]), Some(R::TensorIntervals(vec![11, 11])));
+        assert_eq!(halfway([8, 4], [8, 8]), Some(R::TensorIntervals(vec![8, 6])));
+        assert_eq!(halfway([1, 4], [2, 4]), None);
         assert!(R::TensorIntervals(vec![4, 12]).exceeds(&saturated));
         assert!(!saturated.exceeds(&R::TensorIntervals(vec![4, 12])));
         assert!(!R::TensorIntervals(vec![9]).exceeds(&saturated));

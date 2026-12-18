@@ -1,24 +1,17 @@
-//! Intrinsic S² (sphere) smooth specification types.
-//!
-//! These configuration types own the user-facing description of an intrinsic
-//! sphere smooth (construction method, reproducing kernel, penalty order, and
-//! realized-design identifiability policy). `sphere_basis` makes the basis and
-//! its penalties from them.
+//! What a user can say about a smooth on the sphere. `sphere_basis` makes the basis and its
+//! penalties from it.
 
 use ndarray::Array2;
 use serde::{Deserialize, Serialize};
 
 use super::CenterStrategy;
 
-/// Which intrinsic S² smooth construction to use.
+/// How a smooth on the sphere is built.
 ///
-/// - `Wahba`: reproducing-kernel basis on a center set selected by
-///   `center_strategy`. The kernel function itself is chosen via
-///   `wahba_kernel` (the `H^m(S²)` Sobolev kernel Σ [l(l+1)]^{-m} P_l, in
-///   closed form or truncated at a finite Legendre degree).
-/// - `Harmonic`: real spherical-harmonic truncation up to `max_degree` with
-///   the Laplace-Beltrami eigenvalue penalty `[l(l+1)]^m`. Basis
-///   dimension is `max_degree * (max_degree + 2)`; centers are ignored.
+/// - `Wahba`: one kernel function for each center that `center_strategy` chooses, with the kernel
+///   `wahba_kernel`.
+/// - `Harmonic`: the spherical harmonics up to `max_degree`, `max_degree * (max_degree + 2)`
+///   columns with the penalty `[l(l+1)]^m`. It has no centers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SphereMethod {
     #[default]
@@ -26,28 +19,18 @@ pub enum SphereMethod {
     Harmonic,
 }
 
-/// Which reproducing kernel to use for `SphereMethod::Wahba`.
-///
-/// Both variants are the reproducing kernel of `H^m(S²)` under the
-/// Laplace–Beltrami inner product, `penalty_order m ∈ {1, 2, 3, 4}`:
+/// How the kernel of `SphereMethod::Wahba` is evaluated. It is that of `H^m(S²)` for
+/// `m = penalty_order ∈ {1, 2, 3, 4}`,
 ///
 /// `K_m(γ) = (1/4π) Σ_{l ≥ 1} (2l+1) · [l(l+1)]^{-m} · P_l(cos γ)`,
 ///
-/// whose penalty quadratic form recovers `‖f‖²_{H^m} = Σ_l [l(l+1)]^m · |f̂_l|²`,
-/// the same Laplace–Beltrami eigenvalue penalty `SphereMethod::Harmonic`
-/// applies. They differ only in how the series is evaluated.
-///
-/// - **Sobolev** (default): for m=2, 3 via the closed forms from
-///   Beatson & zu Castell (2018) "Thinplate Splines on the Sphere"
-///   (SIGMA 14 (2018), 083) using elementary functions plus the
-///   di/trilogarithm. For m=4 the spectral Legendre series.
-/// - **SobolevTruncated**: the series cut at a finite degree `lmax`.
+/// with the penalty `‖f‖²_{H^m} = Σ_l [l(l+1)]^m · |f̂_l|²`, which is that of
+/// `SphereMethod::Harmonic` too.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SphereWahbaKernel {
-    /// True Sobolev `H^m(S²)` reproducing kernel via closed-form
-    /// (elementary + Li_n) for m=2,3 and 96 degrees of the series for m=4. At
-    /// m=1 it is infinite where two points meet, and refused. This is the
-    /// user-facing default.
+    /// The default. A formula with `Li₂` and `Li₃` for `m = 2, 3` (Beatson & zu Castell 2018,
+    /// "Thinplate Splines on the Sphere", SIGMA 14, 083), and 96 degrees of the series for `m = 4`.
+    /// For `m = 1` the kernel is infinite where two points meet, and refused.
     #[default]
     Sobolev,
     /// Finite truncated-spectral Sobolev kernel evaluated by the Legendre
@@ -67,13 +50,8 @@ pub struct SphericalSplineBasisSpec {
     /// Center/knot selection strategy in latitude/longitude coordinates
     /// (used only when `method == Wahba`).
     pub center_strategy: CenterStrategy,
-    /// Sphere roughness penalty order m ∈ {1, 2, 3, 4}.
-    ///
-    /// - **Wahba method**: the reproducing-kernel norm is
-    ///   `Σ_l [l(l+1)]^m · |f̂_l|²` — the canonical `H^m(S²)` Sobolev
-    ///   norm. `m=2` is the usual curvature (thin-plate analogue) penalty.
-    /// - **Harmonic method**: raises the Laplace-Beltrami eigenvalue
-    ///   penalty to `[l(l+1)]^m` (same as the Sobolev kernel norm above).
+    /// The order `m ∈ {1, 2, 3, 4}` of the penalty `Σ_l [l(l+1)]^m · |f̂_l|²`. `m = 2` is the usual
+    /// one on the curvature, like that of a thin plate.
     pub penalty_order: usize,
     /// Add a ridge-like shrinkage penalty.
     pub double_penalty: bool,
@@ -87,30 +65,16 @@ pub struct SphericalSplineBasisSpec {
     /// Maximum spherical-harmonic degree L when `method == Harmonic`. Basis
     /// dimension is `L * (L + 2)`. Ignored for Wahba.
     pub max_degree: Option<usize>,
-    /// When `method == Wahba`, how the `H^m(S²)` reproducing kernel is
-    /// evaluated. See `SphereWahbaKernel` docs.
-    ///
-    /// Deserialised specs that omit this field fall back to the standard
-    /// `Default` (Sobolev). Saved models that pre-date this field are not
-    /// supported — they must be re-fit with the current encoding.
+    /// How the kernel of `Wahba` is evaluated.
     pub wahba_kernel: SphereWahbaKernel,
-    /// Realized-design identifiability policy for the Wahba sphere (#532).
+    /// What makes the columns of `Wahba` independent of the rest of the model (#532).
     ///
-    /// The finite-center Wahba kernel design `K(data, centers) · z` can span a
-    /// near-constant direction on the data rows even though the continuous
-    /// kernel omits the l=0 mode.
-    /// In any model with a parametric intercept this collides with the global
-    /// intercept — the #531 constant-vs-intercept rank-1 collision class. The
-    /// fix (mirroring `MaternIdentifiability::FrozenTransform`) lets the global
-    /// identifiability pipeline compose a parametric-orthogonalization onto `z`
-    /// and freeze the composed transform here, so the predict-time rebuild
-    /// reuses the exact fit-time realized transform instead of silently dropping
-    /// the orthogonalization.
+    /// The kernel has no constant, but on the rows its columns can come close to one, which is the
+    /// intercept (#531). The model then makes them orthogonal to its parametric columns and keeps
+    /// the whole transform here, so that a prediction has the columns of the fit.
     pub identifiability: SphericalSplineIdentifiability,
-    /// `true` when nobody chose the harmonic `max_degree`: it is the formula
-    /// default's starting resolution, which the standard formula workflow
-    /// refines from the converged fit's own evidence. An explicit degree or
-    /// `k=` is `false` and honoured verbatim.
+    /// `true` when nobody chose `max_degree`. It is then where the formula workflow starts, which
+    /// refines it by the evidence of the fit. A degree or `k=` that is given stays as it is.
     pub adaptive_degree: bool,
 }
 
@@ -122,11 +86,9 @@ pub enum SphericalSplineIdentifiability {
     /// the parametric block.
     #[default]
     CenterSumToZero,
-    /// Predict-time replay: use this frozen realized-design transform directly
-    /// (the composed raw-chart/parametric transform captured at fit time).
-    /// `transform.nrows()` equals the raw Wahba basis width after its
-    /// finite-center kernel / low-degree harmonic decomposition;
-    /// `transform.ncols()` is the constrained smooth dimension.
+    /// The transform of the fit, for a prediction. It has a row for each column of the raw basis,
+    /// after its split into kernel and low harmonics, and a column for each coefficient of the
+    /// smooth.
     FrozenTransform { transform: Array2<f64> },
 }
 

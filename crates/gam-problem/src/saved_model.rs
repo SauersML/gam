@@ -128,15 +128,6 @@ pub fn saved_model_text<T: Serialize>(
 }
 
 /// The model in a saved document of `kind` at `version`.
-pub fn read_saved_model_text<T: DeserializeOwned>(
-    text: &str,
-    kind: &'static str,
-    version: u64,
-) -> Result<T, SavedModelError> {
-    read_saved_model_bytes(text.as_bytes(), kind, version)
-}
-
-/// The model in a saved document of `kind` at `version`.
 pub fn read_saved_model_bytes<T: DeserializeOwned>(
     bytes: &[u8],
     kind: &'static str,
@@ -444,7 +435,7 @@ mod tests {
             std::f64::consts::PI,
         ];
         let text = saved_model_text("test", 3, &values).unwrap();
-        let reloaded: Vec<f64> = read_saved_model_text(&text, "test", 3).unwrap();
+        let reloaded: Vec<f64> = read_saved_model_bytes(text.as_bytes(), "test", 3).unwrap();
         assert_eq!(bits(&reloaded), bits(&values));
     }
 
@@ -494,9 +485,9 @@ mod tests {
         let text = saved_model_text("test", 3, &vec![0.5_f64]).unwrap();
         assert!(text.starts_with("{\"kind\":\"test\",\"version\":3,"), "{text}");
         let refusals = [
-            read_saved_model_text::<Vec<f64>>(&text, "other", 3).unwrap_err(),
-            read_saved_model_text::<Vec<f64>>(&text, "test", 4).unwrap_err(),
-            read_saved_model_text::<Vec<f64>>("{", "test", 3).unwrap_err(),
+            read_saved_model_bytes::<Vec<f64>>(text.as_bytes(), "other", 3).unwrap_err(),
+            read_saved_model_bytes::<Vec<f64>>(text.as_bytes(), "test", 4).unwrap_err(),
+            read_saved_model_bytes::<Vec<f64>>(b"{", "test", 3).unwrap_err(),
             saved_model_text("test", 3, &vec![f64::NAN]).unwrap_err(),
         ];
         assert!(matches!(refusals[0], SavedModelError::Kind { .. }));
@@ -590,11 +581,11 @@ mod tests {
     #[test]
     fn documents_refuse_a_missing_model_a_missing_kind_and_a_path_without_a_file_name() {
         assert!(matches!(
-            read_saved_model_text::<Vec<f64>>("{\"kind\": \"test\", \"version\": 3}", "test", 3),
+            read_saved_model_bytes::<Vec<f64>>(b"{\"kind\": \"test\", \"version\": 3}", "test", 3),
             Err(SavedModelError::Malformed { reason }) if reason == "the document has no model"
         ));
         assert!(matches!(
-            read_saved_model_text::<Vec<f64>>("{\"version\": 3, \"model\": []}", "test", 3),
+            read_saved_model_bytes::<Vec<f64>>(b"{\"version\": 3, \"model\": []}", "test", 3),
             Err(SavedModelError::Kind {
                 found: None,
                 expected: "test"

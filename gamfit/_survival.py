@@ -111,6 +111,10 @@ def _query_times(times: Any) -> Any:
     return np.asarray(times, dtype=float).reshape(-1)
 
 
+def _outcomes(event_times: Any, events: Any) -> tuple[list[float], list[float]]:
+    return _query_times(event_times).tolist(), _query_times(events).tolist()
+
+
 @dataclass(frozen=True, slots=True)
 class SurvivalPrediction:
     """Per-row hazard, survival and cumulative-hazard curves on a shared time grid.
@@ -184,24 +188,20 @@ class SurvivalPrediction:
         *,
         risk_score: Any | None = None,
     ) -> float:
-        """Harrell's concordance index (C-index) for this prediction.
+        """How well this prediction ranks its rows: Harrell's concordance index.
 
-        Quantifies how well the model's risk ordering agrees with the
-        observed (possibly right-censored) failure ordering: of all
-        comparable subject pairs, the fraction the model ranks correctly
-        (ties counted as one half). ``0.5`` is chance, ``1.0`` is perfect
-        discrimination. Computed by the Rust ``survival_concordance`` routine.
+        Of all pairs of rows in which it is known who had the event first, the share in which that
+        one had the higher predicted risk. A tie counts as one half, so ``0.5`` is chance and
+        ``1.0`` a perfect order.
 
         Parameters
         ----------
         event_times : array-like of float
-            Observed event / censoring time per row, aligned with this
-            prediction's rows.
-        events : array-like of float
-            Event indicator per row (``1`` = observed failure, ``0`` =
-            censored).
+            When the event happened or follow-up ended, one time per predicted row.
+        events : array-like
+            1 where the event happened, 0 where follow-up ended without it.
         risk_score : array-like of float, optional
-            One number per row; a larger one means an earlier expected failure.
+            One number per row; a larger one means an earlier expected event.
             The default is the cumulative hazard at the largest of
             ``event_times``. For another time ``t`` pass
             ``prediction.cumulative_hazard_at(t)``.
@@ -209,20 +209,53 @@ class SurvivalPrediction:
         Returns
         -------
         float
-            Harrell's C-index in ``[0, 1]``, or ``nan`` when the sample has no
-            comparable pairs (e.g. every row censored) and the C-index is
-            undefined.
+            ``nan`` when no pair can be compared, as when every row is censored.
 
         Examples
         --------
-        >>> prediction.concordance(times, events)
-        0.78
+        >>> model.predict(test).concordance(test.time, test.dead)
         """
-        event_times = np.asarray(event_times, dtype=float).reshape(-1)
-        if risk_score is None:
-            risk_score = self.cumulative_hazard_at(event_times.max())
+        event_times, events = _outcomes(event_times, events)
+        if risk_score is not None:
+            risk_score = _query_times(risk_score).tolist()
         return rust_module().survival_concordance(
-            event_times.tolist(),
-            np.asarray(risk_score, dtype=float).reshape(-1).tolist(),
-            np.asarray(events, dtype=float).reshape(-1).tolist(),
+            self.times, self.cumulative_hazard, event_times, events, risk_score
         )
+
+    def metrics(self, event_times: Any, events: Any) -> dict[str, float]:
+        """How well these curves predicted what happened to their rows.
+
+        Use rows that the fit has not seen, and compare models on the same rows. Everybody has to
+        be observed from time 0 on.
+
+        Parameters
+        ----------
+        event_times : array-like of float
+            When the event happened or follow-up ended, one time per predicted row.
+        events : array-like
+            1 where the event happened, 0 where follow-up ended without it.
+
+        Returns
+        -------
+        dict
+            - ``concordance``: how well the rows are ranked, see :meth:`concordance`.
+            - ``brier``: the squared difference between the predicted survival and what was seen,
+              1 before the event and 0 after it, as a mean over the rows and over time up to the
+              largest of ``event_times``. Rows are weighted to make up for the censored ones.
+              Smaller is better.
+            - ``brier_skill``: by which share ``brier`` is smaller than that of the Kaplan-Meier
+              curve of these rows, which knows no covariates. 1 is perfect, and a negative number
+              is worse than that curve.
+            - ``logloss``: the mean negative log-likelihood of the times. The hazard is taken as
+              constant between at most 26 times, the same for every model. Smaller is better.
+
+            A score that these rows do not determine is ``nan``.
+
+        Examples
+        --------
+        >>> scores = model.predict(test).metrics(test.time, test.dead)
+        >>> scores["brier"], scores["brier_skill"]
+        """
+        event_times, events = _outcomes(event_times, events)
+        scores = rust_module().survival_metrics(self.times, self.survival, event_times, events)
+        return {"concordance": self.concordance(event_times, events), **scores}

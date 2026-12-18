@@ -24,7 +24,7 @@ pub(super) struct FitLatentLaw {
     pub(super) score_units: Vec<(f64, f64)>,
     /// Score `j`'s map from the units it was recorded in to those it is fitted in;
     /// `(0, 1)` keeps its axis.
-    pub(super) score_maps: Vec<LatentZNormalization>,
+    pub(super) score_maps: Vec<SavedLatentZNormalization>,
     pub(super) covariance: ScoreCovarianceField,
     /// The persisted joint law of `K ≥ 2` scores (gam#2929).
     pub(super) joint: Option<SurvivalJointLatentLaw>,
@@ -76,7 +76,7 @@ impl FitLatentLaw {
         if let Some(arms) = calibration.moving_law.as_mut() {
             arms.set_standard_units(&score_units);
         }
-        let mut score_maps = vec![LatentZNormalization { mean: 0.0, sd: 1.0 }; score_count];
+        let mut score_maps = vec![SavedLatentZNormalization { mean: 0.0, sd: 1.0 }; score_count];
         if score_count == 1 || anchors_on_joint_law {
             for col in 0..score_count {
                 let measure = std::mem::replace(
@@ -97,10 +97,10 @@ impl FitLatentLaw {
                 } else {
                     law_units
                 };
-                score_maps[col] = LatentZNormalization { mean, sd };
+                score_maps[col] = SavedLatentZNormalization { mean, sd };
             }
         }
-        for (col, &LatentZNormalization { mean, sd }) in score_maps.iter().enumerate() {
+        for (col, &SavedLatentZNormalization { mean, sd }) in score_maps.iter().enumerate() {
             if (mean, sd) != (0.0, 1.0) {
                 spec.z
                     .column_mut(col)
@@ -130,7 +130,12 @@ impl FitLatentLaw {
                 runtime,
             )));
             resolved.joint = Some(persisted);
-        } else if score_count == 1 {
+        } else if score_count >= 2 {
+            resolved.joint = Some(SurvivalJointLatentLaw::normal(
+                resolved.covariance.model(),
+                &resolved.calibration.per_score,
+            ));
+        } else {
             resolved.law =
                 SurvivalLatentLaw::from_kind(resolved.calibration.primary_measure(), spec.z.nrows())
                     .map_err(FitFailure::invariant)?

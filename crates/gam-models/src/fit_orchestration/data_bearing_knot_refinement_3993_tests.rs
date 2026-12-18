@@ -15,8 +15,8 @@ use csv::StringRecord;
 use gam_data::encode_recordswith_inferred_schema;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotPlacement,
-    BSplineKnotSpec, BasisMetadata, OneDimensionalBoundary, build_bspline_basis_1d,
-    generate_full_knot_vector,
+    BSplineKnotSpec, BasisMetadata, CurveFunctions, OneDimensionalBoundary,
+    build_bspline_basis_1d, generate_full_knot_vector,
 };
 use gam_terms::smooth::build_term_collection_design;
 use ndarray::{Array1, Array2};
@@ -54,8 +54,9 @@ fn chain_internal_knots(x: &[f64], num_internal_knots: usize) -> Vec<f64> {
     // than the 1-D B-spline it was asked for, is a fixture defect.
     let built = build_bspline_basis_1d(data.view(), &spec)
         .unwrap_or_else(|e| panic!("chain at K={num_internal_knots}: {e:?}"));
-    let BasisMetadata::BSpline1D { knots, .. } = built.metadata else {
-        panic!("expected BSpline1D metadata");
+    let BasisMetadata::Curve { functions: CurveFunctions::Open { knots, .. }, .. } = built.metadata
+    else {
+        panic!("expected an open B-spline");
     };
     assert_eq!(knots.len(), num_internal_knots + 2 * (DEGREE + 1));
     knots.slice(ndarray::s![DEGREE + 1..knots.len() - DEGREE - 1]).to_vec()
@@ -156,6 +157,24 @@ fn fit_on_bulk_grid(formula: &str, x: &[f64], y: &[f64], grid: &[f64]) -> (Vec<f
     let design = build_term_collection_design(mat.view(), &resolvedspec).expect("grid design");
     let predicted: Array1<f64> = design.design.matrixvectormultiply(&fit.beta);
     (predicted.to_vec(), edf)
+}
+
+/// Waves of one length along a skewed covariate reach into its thin tail, where the chain comes
+/// last. The fit changes to even knots there and is as good as one that has them from the start.
+#[test]
+fn a_smooth_that_bends_in_a_thin_tail_changes_to_even_knots() {
+    let mut rng = StdRng::seed_from_u64(20);
+    let normal = Normal::new(0.0_f64, 1.0).expect("a positive spread");
+    let x: Vec<f64> = (0..3000).map(|_| (1.2 * normal.sample(&mut rng)).exp()).collect();
+    let truth = |x: f64| (0.5 * std::f64::consts::PI * x).sin();
+    let y: Vec<f64> = x.iter().map(|&x| truth(x) + 0.3 * normal.sample(&mut rng)).collect();
+    let error = |formula: &str| {
+        let (fitted, _) = fit_on_bulk_grid(formula, &x, &y, &x);
+        let squares = fitted.iter().zip(&x).map(|(fitted, &x)| (fitted - truth(x)).powi(2));
+        (squares.sum::<f64>() / x.len() as f64).sqrt()
+    };
+    let (default, even) = (error("y ~ s(x)"), error("y ~ s(x, knot_placement=uniform)"));
+    assert!(default < 1.1 * even, "{default} beside {even} with even knots");
 }
 
 #[test]

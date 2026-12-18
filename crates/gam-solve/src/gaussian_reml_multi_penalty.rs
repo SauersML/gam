@@ -12,7 +12,7 @@
 //! ```
 //!
 //! with `M_p = dim ∩_k ker S_k`, the declared null space. At `m = 1`, `K = 1` this is the criterion of
-//! [`crate::gaussian_reml::gaussian_reml_closed_form`].
+//! [`crate::gaussian_reml::gaussian_reml_multi_closed_form`].
 //!
 //! **No penalty.** Without a penalty `log|S_λ|₊ = 0`, the null space is all of `B`, and the fit is least squares.
 //!

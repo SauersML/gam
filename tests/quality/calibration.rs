@@ -6,7 +6,7 @@
 use gam::families::multinomial::{MultinomialPredictionIntervals, MultinomialSmoothSignificance};
 use gam::families::survival::predict::SurvivalPredictResult;
 use gam::terms::inference::smooth_score_test::SmoothTestResult;
-use gam_predict::{CredibleBand, InferenceCovarianceMode, ObservationBand, PosteriorPrediction};
+use gam_inference::predict::{CredibleBand, InferenceCovarianceMode, ObservationBand, PosteriorPrediction};
 use gam_solve::inference::alo::MultiBlockAloDiagnostics;
 use std::collections::BTreeSet;
 use std::path::Path;

@@ -63,11 +63,9 @@ impl RemlState<'_> {
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
         // Scope clauses shared by BOTH closed forms: each names a criterion
         // term (or a geometry) neither form models.
-        let outside = if self.linear_constraints.is_some()
-            || self.coefficient_lower_bounds.is_some()
-        {
+        let outside = if self.linear_constraints.is_some() {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if self.runtime_mixture_link_state.is_some() || self.runtime_sas_link_state.is_some()
+        } else if self.runtime_mixture_link_state.is_some() || self.runtime_beta_logistic_state.is_some()
         {
             Some(
                 "the link carries runtime state, so the criterion is not one the closed forms model",
@@ -169,11 +167,9 @@ impl RemlState<'_> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        let outside = if self.linear_constraints.is_some()
-            || self.coefficient_lower_bounds.is_some()
-        {
+        let outside = if self.linear_constraints.is_some() {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if self.runtime_mixture_link_state.is_some() || self.runtime_sas_link_state.is_some()
+        } else if self.runtime_mixture_link_state.is_some() || self.runtime_beta_logistic_state.is_some()
         {
             Some(
                 "the link carries runtime state, so the criterion is not one the closed form models",
@@ -324,7 +320,6 @@ impl RemlState<'_> {
             canonical_penalties: &reduced_penalties,
             reparam_invariant: None,
             p: pinned,
-            coefficient_lower_bounds: None,
             linear_constraints_original: None,
         };
         let reduced_rho = Array1::from(reduced_rho);
@@ -488,7 +483,6 @@ mod rail_face_limit_tests {
                 4,
                 &self.config,
                 Some(free),
-                None,
                 None,
             )
             .expect("a state")

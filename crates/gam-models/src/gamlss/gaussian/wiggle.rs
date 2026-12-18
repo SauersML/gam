@@ -132,11 +132,6 @@ pub struct GaussianLocationScaleWiggleFamily {
     pub sigma_floor: f64,
     pub wiggle_knots: Array1<f64>,
     pub wiggle_degree: usize,
-    /// Resource policy threaded into PsiDesignMap construction (and any other
-    /// per-call materialization decision) made during exact-Newton joint psi
-    /// derivative evaluation. Defaults to `ResourcePolicy::default_library()`
-    /// when the family is built without an explicit policy.
-    pub policy: gam_runtime::resource::ResourcePolicy,
     /// Whether this member's Jeffreys/Firth prior is armed. A fit arms it only
     /// on the unarmed fit's own evidence, through
     /// `fit_custom_family_arming_on_evidence` (#979).
@@ -417,35 +412,13 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         if spec.name != "wiggle" {
             return Ok((spec.design.clone(), spec.offset.clone()));
         }
-        if block_states.is_empty() {
+        let Some(state) = block_states.get(Self::BLOCK_MU) else {
             return Err(GamlssError::UnsupportedConfiguration {
                 reason: "Gaussian wiggle geometry requires mean block".to_string(),
             }
             .into());
-        }
-        let eta_mu = &block_states[Self::BLOCK_MU].eta;
-        if eta_mu.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "Gaussian wiggle geometry input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let x = self.wiggle_design(eta_mu.view())?;
-        if x.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "Gaussian dynamic wiggle design col mismatch: got {}, expected {}",
-                    x.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        let nrows = x.nrows();
-        Ok((
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            Array1::zeros(nrows),
-        ))
+        };
+        self.warp_geometry(spec, state.eta.view())
     }
 
     fn block_geometry_is_dynamic(&self) -> bool {

@@ -367,7 +367,7 @@ impl PenaltyPseudologdet {
     /// unweighted active penalty span and then applied to the current weighted
     /// spectrum. That keeps real range-space modes active even when one lambda
     /// is tiny relative to another same-block penalty.
-    pub(crate) fn from_penalties(
+    pub fn from_penalties(
         penalties: &[CanonicalPenalty],
         lambdas: &[f64],
         p_total: usize,

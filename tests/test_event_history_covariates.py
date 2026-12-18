@@ -57,3 +57,18 @@ def test_a_record_has_names_or_an_order_and_can_change(model: gamfit.EventHistor
     assert _count(model, [0.0, "high"]) == _count(model, high)
     halves = 0.5 * (_count(model, high) + _count(model, low))
     assert _count(model, [(4.0, high), (4.5, low)]) == pytest.approx(halves, rel=0.02)
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [[1.5, None], [1.5, np.nan], pd.Series([1, None], dtype="Int64"), ["low", None], ["low", np.nan]],
+)
+def test_a_missing_covariate_is_refused_and_no_level(cells) -> None:
+    ids = ["a", "b"]
+    with pytest.raises(gamfit.errors.DataError, match='"x" is missing or not finite in row 2'):
+        gamfit.fit_event_history(
+            {"id": ids, "entry": [0.0, 0.0], "exit": [4.0, 4.0]},
+            [{"id": "a", "time": 1.0, "mark": "visit"}],
+            {"id": ids, "start": [0.0, 0.0], "x": cells},
+            "x",
+        )

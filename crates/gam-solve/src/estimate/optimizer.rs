@@ -33,6 +33,7 @@ mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
 mod jeffreys_average;
+mod mode_inverse;
 mod posterior_center;
 mod response_units;
 mod search;
@@ -95,11 +96,11 @@ pub(crate) fn optimize_external_design_with_specs(
     let x_fit = conditioning.apply_to_design(&x);
     let mut constraints =
         conditioning.transform_linear_constraints_to_internal(opts.fit.linear_constraints.clone());
-    let (mut cfg, sas_link) = resolved_external_config(opts)?;
+    let (mut cfg, beta_logistic) = resolved_external_config(opts)?;
     reject_prefit_unidentifiable_unpenalized_space(w, p, &canonical)?;
-    let shape = ShapeSearch::of(opts, sas_link, &cfg, y, offset, w)?;
+    let shape = ShapeSearch::of(opts, beta_logistic, &cfg, y, offset, w)?;
     if let Some(shape) = &shape {
-        cfg = shape.config_at(&cfg, ArrayView1::from(&shape.start()))?;
+        cfg = shape.config_at(&cfg, ArrayView1::from(&shape.neutral()))?;
     }
     let jeffreys_arming_evidence =
         arm_jeffreys_on_prefit_binomial_separation(&mut cfg, opts, y, w, &x_fit, &canonical)?;
@@ -128,7 +129,6 @@ pub(crate) fn optimize_external_design_with_specs(
         p,
         Arc::clone(&cfg),
         Some(nullspace_dims),
-        None,
         constraints.clone(),
     )?;
     install_shape(&mut state, &cfg);
@@ -150,7 +150,7 @@ pub(crate) fn optimize_external_design_with_specs(
         .resolved_scale()
         .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
     // Before any warm start can reach the state (#2363).
-    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, heuristic_log_lambdas, 0)?;
+    freeze_lambda_search_nuisance_at_canonical_anchor(&state, &scale, k, 0)?;
     // `W` is the working weight at the cold P-IRLS start under the frozen
     // nuisance, so the domain follows the response's units (#2812, #2902). It
     // needs no inner solve.
@@ -192,8 +192,9 @@ pub(crate) fn optimize_external_design_with_specs(
     let mut outer = loop {
         let mut outer = match &shape {
             Some(shape) if restart.is_none() => {
+                let start = shape.start(opts.fit.start_likelihood.as_ref());
                 let (mut outer, probe) =
-                    search.over_rho_and_shape(&mut state, shape).map_err(refused)?;
+                    search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
                 install_shape(&mut state, &cfg);
@@ -220,9 +221,10 @@ pub(crate) fn optimize_external_design_with_specs(
         // An admitted correction changes the criterion, so the search goes on
         // under it from this optimum (#1082), unless the optimum is that of the
         // corrected criterion too (#4595). The band the certificate judged the
-        // criterion in is what the correction is resolved to (#3004).
+        // criterion in is what the correction is resolved to (#3004). A fit that only
+        // starts another search leaves the correction to that one.
         let rho = outer.rho.slice(s![..k]).to_owned();
-        if !opts.fit.evidence_only
+        if !(opts.fit.evidence_only || opts.fit.preliminary)
             && shape.as_ref().is_none_or(ShapeSearch::takes_block_correction)
             && certified_optimum(&outer)
             && state.block_correction_admission_deferred()
@@ -446,7 +448,7 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    // The shape of a blended, SAS or beta-logistic link is fitted too, and the likelihood belongs
+    // The shape of a blended or beta-logistic link is fitted too, and the likelihood belongs
     // to the fitted one.
     let mut likelihood = accepted.likelihood.clone();
     likelihood.spec.link = cfg.link_kind.clone();
@@ -578,7 +580,7 @@ fn fit_from(
     // The outer search estimated `θ`, so every solve holds it.
     let held = match cfg.likelihood.scale {
         LikelihoodScaleMetadata::EstimatedNegBinTheta { theta } => {
-            config.likelihood = cfg.likelihood.clone().with_negbin_theta_frozen_for_search(theta);
+            config.likelihood = cfg.likelihood.clone().with_scale_held(theta);
             true
         }
         _ => false,
@@ -599,7 +601,6 @@ fn fit_from(
                 canonical_penalties: state.canonical_penalties(),
                 reparam_invariant: None,
                 p: state.x().ncols(),
-                coefficient_lower_bounds: None,
                 linear_constraints_original: constraints,
             },
             &config,

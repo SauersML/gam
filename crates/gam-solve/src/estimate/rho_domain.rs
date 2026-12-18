@@ -157,7 +157,7 @@ fn range_gammas(
         // What the free directions take up of the data.
         let taken = over_root(&through.dot(&all.null).dot(&free.range), &free.eigenvalues);
         let left = symmetric(through.dot(&scaled) - taken.dot(&taken.t()));
-        let (values, _) = left.eigh(Side::Lower).ok()?;
+        let values = left.eigenvalues(Side::Lower).ok()?;
         let unseen = largest_unseen_gamma(gram, penalty, free);
         gammas.extend(values.iter().map(|&gamma| if gamma > unseen { gamma } else { 0.0 }));
     }
@@ -466,22 +466,6 @@ pub fn resolvability_domain_from_gram_blocks<'a>(
         }
     }
     (lower, upper)
-}
-
-/// The per-coordinate domain of a penalized design given one canonical penalty
-/// per ρ coordinate, from the weighted Gram of each penalty's own columns. The
-/// Grams are accumulated by streaming the design in the library's byte-balanced
-/// row chunks (`byte_balanced_row_chunk`), so no `p × p` matrix is formed and
-/// sparse or lazy designs are read through the same stream. A coordinate whose
-/// block cannot be projected keeps the precision box.
-pub(crate) fn resolvability_domain_from_design(
-    weights: ArrayView1<'_, f64>,
-    design: &DesignMatrix,
-    penalties: &[CanonicalPenalty],
-) -> Result<(Array1<f64>, Array1<f64>), String> {
-    let curvature = PenaltyRangeGrams::from_design(weights, design, penalties)?;
-    let domain = resolvability_domain_and_limit_faces(Some(&curvature), penalties);
-    Ok((domain.lower, domain.upper))
 }
 
 /// The #2812 resolvability domain with the kind of each of its faces (#2954).

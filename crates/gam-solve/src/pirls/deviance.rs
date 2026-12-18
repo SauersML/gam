@@ -3,6 +3,7 @@
 //! (stable `xlogy`, log-gamma corrections, Stirling) they rely on.
 
 use super::*;
+use gam_math::roundoff::CompensatedSum;
 use gam_math::special::{
     HALF_LN_TWO_PI, bd0, bernoulli_kl_from_logits, expm1_minus_x, ln_gamma_binet_remainder,
     log_abs_one_minus_exp, log_exprel, log1p_minus_x, logaddexp, softplus, stirling_gap,
@@ -68,32 +69,10 @@ fn probit_binomial_geometry(y: f64, eta: f64) -> (f64, f64, f64) {
 }
 
 /// Stable Bernoulli log-probabilities and negative-log-likelihood score for the
-/// sinh-arcsinh (SAS) link, from its latent probit argument.
-///
-/// The SAS link *is* the probit CDF composed with a smooth, strictly increasing
-/// reparameterization `z(eta)` (see
-/// [`crate::mixture_link::sas_latent_probit_argument`]), so its log-space
-/// geometry is [`probit_binomial_geometry`] evaluated at `z` with the score
-/// chained through `dz = dz/deta`. Routing SAS through the mean instead — the
-/// only route it had — costs the whole saturating tail: at `eta = -59.45` the
-/// mean is exactly `0.0` in f64 while `ln mu = -1774.6` is an entirely ordinary
-/// number, so the row was refused as unrepresentable when nothing about it is.
-///
-/// `dz` is exactly `1.0` at the SAS identity parameters `(epsilon = 0,
-/// delta = 1)`, where this reduces bitwise to the standard probit geometry.
-#[inline]
-fn sas_binomial_geometry(y: f64, z: f64, dz: f64) -> (f64, f64, f64) {
-    let (log_mu, log_one_minus_mu, negative_score_z) = probit_binomial_geometry(y, z);
-    // `z` is bounded by `sinh` of the SAS latent domain, so the probit Mills ratios are
-    // finite and this product is a plain chain rule, never `inf * 0`.
-    (log_mu, log_one_minus_mu, negative_score_z * dz)
-}
-
-/// Stable Bernoulli log-probabilities and negative-log-likelihood score for the
 /// beta-logistic link (#2902 row 34).
 ///
 /// The link is a regularized incomplete beta of `logistic(η)`, and its mean
-/// route saturates the way SAS's did: at shapes `(0.01494, 0.00598)` and
+/// route saturates: at shapes `(0.01494, 0.00598)` and
 /// `η = 42.77`, `u` rounds to `1.0`, so `μ` is exactly `1.0` while `1 − μ` is
 /// `0.5532`. The pair comes from
 /// [`crate::mixture_link::beta_logistic_binomial_log_probabilities`], and the
@@ -103,11 +82,10 @@ fn sas_binomial_geometry(y: f64, z: f64, dz: f64) -> (f64, f64, f64) {
 fn beta_logistic_binomial_geometry(
     y: f64,
     eta: f64,
-    log_shape_center: f64,
-    epsilon: f64,
+    state: &gam_problem::BetaLogisticState,
 ) -> (f64, f64, f64) {
     let (log_mu, log_one_minus_mu, log_d1) =
-        crate::mixture_link::beta_logistic_binomial_log_probabilities(eta, log_shape_center, epsilon);
+        crate::mixture_link::beta_logistic_binomial_log_probabilities(eta, state);
     let dlog_mu = (log_d1 - log_mu).exp();
     let dlog_survival = (log_d1 - log_one_minus_mu).exp();
     let negative_score = if y == 1.0 {
@@ -205,7 +183,6 @@ pub struct DevianceEtaRow {
     pub eta_score: f64,
 }
 
-
 #[inline]
 fn finite_signed_from_log(
     row: usize,
@@ -217,9 +194,7 @@ fn finite_signed_from_log(
     if log_abs == f64::NEG_INFINITY || sign == 0.0 {
         return Ok(0.0);
     }
-    if !log_abs.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, log_abs));
-    }
+    require_row(log_abs.is_finite(), row, quantity, eta, log_abs)?;
     let magnitude = log_abs.exp();
     let value = sign * magnitude;
     if value.is_finite() {
@@ -238,7 +213,7 @@ fn representable_half(direct: f64) -> Option<f64> {
 
 /// Deterministic signed reduction that cannot overflow on an intermediate
 /// partial sum when the final sum is representable.  Scaling by the largest
-/// magnitude keeps every add bounded; Neumaier compensation retains small
+/// magnitude keeps every add bounded; the compensated sum retains small
 /// residuals across cancellation, and the final rescale happens in log space.
 pub fn stable_finite_signed_sum(
     values: &[f64],
@@ -256,19 +231,11 @@ pub fn stable_finite_signed_sum(
     if max_abs == 0.0 {
         return Ok(0.0);
     }
-    let mut sum = 0.0_f64;
-    let mut compensation = 0.0_f64;
+    let mut sum = CompensatedSum::default();
     for &value in values {
-        let term = value / max_abs;
-        let next = sum + term;
-        compensation += if sum.abs() >= term.abs() {
-            (sum - next) + term
-        } else {
-            (term - next) + sum
-        };
-        sum = next;
+        sum.add(value / max_abs);
     }
-    let normalized = sum + compensation;
+    let normalized = sum.value();
     if normalized == 0.0 {
         return Ok(0.0);
     }
@@ -782,26 +749,27 @@ pub fn deviance_eta_row_on_measure(
         weight,
         log_weight,
     } = *measure;
-    if !(prior_weight.is_finite() && prior_weight >= 0.0) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "prior weight", eta, prior_weight));
-    }
+    require_row(
+        prior_weight.is_finite() && prior_weight >= 0.0,
+        row,
+        "prior weight",
+        eta,
+        prior_weight,
+    )?;
     if prior_weight == 0.0 {
         return Ok(DevianceEtaRow {
             half_deviance: 0.0,
             eta_score: 0.0,
         });
     }
-    if !eta.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "linear predictor", eta, eta));
-    }
-    if !log_measure_scale.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "log likelihood measure scale",
-            eta,
-            log_measure_scale,
-        ));
-    }
+    require_row(eta.is_finite(), row, "linear predictor", eta, eta)?;
+    require_row(
+        log_measure_scale.is_finite(),
+        row,
+        "log likelihood measure scale",
+        eta,
+        log_measure_scale,
+    )?;
     if let Some(cell) = EdmCell::classify(&likelihood.spec.response, inverse_link) {
         let (half_deviance, eta_score) = cell.deviance_row(row, y, eta, weight)?;
         return Ok(DevianceEtaRow {
@@ -809,43 +777,30 @@ pub fn deviance_eta_row_on_measure(
             eta_score,
         });
     }
+    let signed = |quantity: &'static str, sign: f64, log_abs: f64| {
+        finite_signed_from_log(row, quantity, eta, sign, log_abs)
+    };
     let (half_deviance, eta_score) = match &likelihood.spec.response {
         ResponseFamily::InverseGaussian => {
             // Log link: μ = e^η, so ½d = (y − μ)²/(2yμ²) and the score is
             // w (μ − y) μ / μ³ = w (1 − y/μ) / μ.
-            if !(y.is_finite() && y > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "inverse-Gaussian response",
-                    eta,
-                    y,
-                ));
-            }
+            require_row(y.is_finite() && y > 0.0, row, "inverse-Gaussian response", eta, y)?;
             let log_y = y.ln();
             let (sign, log_abs_residual) = signed_log_exp_difference(log_y, eta);
-            let half = finite_signed_from_log(
-                row,
+            let half = signed(
                 "inverse-Gaussian half-deviance",
-                eta,
                 1.0,
-                log_weight + 2.0 * log_abs_residual
-                    - std::f64::consts::LN_2
-                    - log_y
-                    - 2.0 * eta,
+                log_weight + 2.0 * log_abs_residual - std::f64::consts::LN_2 - log_y - 2.0 * eta,
             )?;
-            let score = finite_signed_from_log(
-                row,
+            let score = signed(
                 "inverse-Gaussian eta score",
-                eta,
                 -sign,
                 log_weight + log_abs_residual - 2.0 * eta,
             )?;
             (half, score)
         }
         ResponseFamily::Gaussian => {
-            if !y.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Gaussian response", eta, y));
-            }
+            require_row(y.is_finite(), row, "Gaussian response", eta, y)?;
             // The conventional reported deviance is weighted RSS and therefore
             // receives `log_measure_scale = 0`.  Exact likelihood/score callers
             // pass `-log(phi)` through that same explicit channel.  Keeping phi
@@ -885,20 +840,16 @@ pub fn deviance_eta_row_on_measure(
                         let (residual_sign, residual_log_abs) = signed_log_difference(y, eta);
                         let half = match direct_half {
                             Some(value) => value,
-                            None => finite_signed_from_log(
-                                row,
+                            None => signed(
                                 "Gaussian half-deviance",
-                                eta,
                                 1.0,
                                 log_weight + 2.0 * residual_log_abs - std::f64::consts::LN_2,
                             )?,
                         };
                         let score = match direct_score {
                             Some(value) => value,
-                            None => finite_signed_from_log(
-                                row,
+                            None => signed(
                                 "Gaussian eta score",
-                                eta,
                                 -residual_sign,
                                 log_weight + residual_log_abs,
                             )?,
@@ -909,9 +860,7 @@ pub fn deviance_eta_row_on_measure(
             }
         }
         ResponseFamily::Poisson => {
-            if !gam_problem::is_poisson_response(y) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Poisson response", eta, y));
-            }
+            require_row(gam_problem::is_poisson_response(y), row, "Poisson response", eta, y)?;
             let log_r = if y == 0.0 {
                 f64::NEG_INFINITY
             } else {
@@ -938,60 +887,42 @@ pub fn deviance_eta_row_on_measure(
                 .and_then(representable_half);
             let half = match direct_half {
                 Some(value) => value,
-                None => {
-                    finite_signed_from_log(row, "Poisson half-deviance", eta, 1.0, log_half)?
-                }
+                None => signed("Poisson half-deviance", 1.0, log_half)?,
             };
             let (score_sign, score_log_abs) = if y == 0.0 {
                 (1.0, eta)
             } else {
                 signed_log_exp_difference(eta, y.ln())
             };
-            let score = finite_signed_from_log(
-                row,
-                "Poisson eta score",
-                eta,
-                score_sign,
-                log_weight + score_log_abs,
-            )?;
+            let score = signed("Poisson eta score", score_sign, log_weight + score_log_abs)?;
             (half, score)
         }
         ResponseFamily::Gamma => {
-            if !(y.is_finite() && y > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Gamma response", eta, y));
-            }
+            require_row(y.is_finite() && y > 0.0, row, "Gamma response", eta, y)?;
             let log_r = y.ln() - eta;
-            let half = finite_signed_from_log(
-                row,
+            let half = signed(
                 "Gamma half-deviance",
-                eta,
                 1.0,
                 log_weight + log_gamma_ratio_deviance(log_r),
             )?;
             let score_sign = if log_r > 0.0 { -1.0 } else { 1.0 };
-            let score = finite_signed_from_log(
-                row,
+            let score = signed(
                 "Gamma eta score",
-                eta,
                 score_sign,
                 log_weight + log_abs_one_minus_exp(log_r),
             )?;
             (half, score)
         }
         ResponseFamily::Tweedie { p } => {
-            if !is_valid_tweedie_power(*p) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Tweedie power", eta, *p));
-            }
-            if !valid_tweedie_response(y) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "Tweedie response", eta, y));
-            }
+            require_row(is_valid_tweedie_power(*p), row, "Tweedie power", eta, *p)?;
+            require_row(valid_tweedie_response(y), row, "Tweedie response", eta, y)?;
             let q = 2.0 - *p;
             let log_half = if y == 0.0 {
                 log_weight + q * eta - q.ln()
             } else {
                 log_tweedie_half_deviance(log_weight, y.ln(), eta, *p)
             };
-            let half = finite_signed_from_log(row, "Tweedie half-deviance", eta, 1.0, log_half)?;
+            let half = signed("Tweedie half-deviance", 1.0, log_half)?;
             let (score_sign, score_log_abs) = if y == 0.0 {
                 (1.0, log_weight + q * eta)
             } else {
@@ -999,41 +930,25 @@ pub fn deviance_eta_row_on_measure(
                 let log_negative = log_weight + y.ln() + (1.0 - *p) * eta;
                 signed_log_exp_difference(log_positive, log_negative)
             };
-            let score =
-                finite_signed_from_log(row, "Tweedie eta score", eta, score_sign, score_log_abs)?;
+            let score = signed("Tweedie eta score", score_sign, score_log_abs)?;
             (half, score)
         }
         ResponseFamily::NegativeBinomial { theta, .. } => {
-            if !valid_negbin_theta(*theta) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "negative-binomial theta",
-                    eta,
-                    *theta,
-                ));
-            }
-            if !gam_problem::is_count_value(y) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "negative-binomial response",
-                    eta,
-                    y,
-                ));
-            }
+            require_row(valid_negbin_theta(*theta), row, "negative-binomial theta", eta, *theta)?;
+            require_row(gam_problem::is_count_value(y), row, "negative-binomial response", eta, y)?;
             let log_theta = theta.ln();
             let kl = if y == 0.0 {
                 softplus(eta - log_theta)
             } else {
                 bernoulli_kl_from_logits(y.ln() - log_theta, eta - log_theta)
             };
-            if !(kl.is_finite() && kl >= 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "negative-binomial deviance ratio",
-                    eta,
-                    kl,
-                ));
-            }
+            require_row(
+                kl.is_finite() && kl >= 0.0,
+                row,
+                "negative-binomial deviance ratio",
+                eta,
+                kl,
+            )?;
             let log_total = if y == 0.0 {
                 log_theta
             } else {
@@ -1050,10 +965,8 @@ pub fn deviance_eta_row_on_measure(
             } else {
                 match representable_half(weight * total * kl) {
                     Some(value) => value,
-                    None => finite_signed_from_log(
-                        row,
+                    None => signed(
                         "negative-binomial half-deviance",
-                        eta,
                         1.0,
                         log_weight + log_total + kl.ln(),
                     )?,
@@ -1083,19 +996,17 @@ pub fn deviance_eta_row_on_measure(
                 };
                 log_weight + log_mu_minus_y - (eta - log_theta).exp().ln_1p()
             };
-            let score = finite_signed_from_log(
-                row,
-                "negative-binomial eta score",
-                eta,
-                score_sign,
-                score_log_abs,
-            )?;
+            let score = signed("negative-binomial eta score", score_sign, score_log_abs)?;
             (half, score)
         }
         ResponseFamily::Binomial => {
-            if !(y.is_finite() && (0.0..=1.0).contains(&y)) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "binomial response", eta, y));
-            }
+            require_row(
+                y.is_finite() && (0.0..=1.0).contains(&y),
+                row,
+                "binomial response",
+                eta,
+                y,
+            )?;
             let (half_unit, score_unit) =
                 if matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)) {
                     let (mu, one_minus_mu) = logit_probability_pair(eta);
@@ -1115,16 +1026,8 @@ pub fn deviance_eta_row_on_measure(
                         InverseLink::Standard(StandardLink::Cauchit) => {
                             cauchit_binomial_geometry(y, eta)
                         }
-                        InverseLink::Sas(state) => {
-                            let (z, dz) = crate::mixture_link::sas_latent_probit_argument(
-                                eta,
-                                state.epsilon,
-                                state.log_delta,
-                            )?;
-                            sas_binomial_geometry(y, z, dz)
-                        }
                         InverseLink::BetaLogistic(state) => {
-                            beta_logistic_binomial_geometry(y, eta, state.log_delta, state.epsilon)
+                            beta_logistic_binomial_geometry(y, eta, state)
                         }
                         _ => mean_binomial_geometry(row, y, eta, inverse_link)?,
                     };
@@ -1137,45 +1040,41 @@ pub fn deviance_eta_row_on_measure(
                     };
                     (half, score)
                 };
-            if !(half_unit.is_finite() && half_unit >= 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "binomial half-deviance",
-                    eta,
-                    half_unit,
-                ));
-            }
+            require_row(
+                half_unit.is_finite() && half_unit >= 0.0,
+                row,
+                "binomial half-deviance",
+                eta,
+                half_unit,
+            )?;
             (
                 measure.scaled(row, "binomial half-deviance", eta, half_unit)?,
                 measure.scaled(row, "binomial eta score", eta, score_unit)?,
             )
         }
         ResponseFamily::Beta { phi } => {
-            if !valid_beta_phi(*phi) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta precision", eta, *phi));
-            }
-            if !valid_beta_response(y) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta response", eta, y));
-            }
-            if !matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "beta inverse link (logit required)",
-                    eta,
-                    eta,
-                ));
-            }
+            require_row(valid_beta_phi(*phi), row, "beta precision", eta, *phi)?;
+            require_row(valid_beta_response(y), row, "beta response", eta, y)?;
+            require_row(
+                matches!(inverse_link, InverseLink::Standard(StandardLink::Logit)),
+                row,
+                "beta inverse link (logit required)",
+                eta,
+                eta,
+            )?;
             let (mu, one_minus_mu) = logit_probability_pair(eta);
             let tail = (-eta.abs()).exp();
             let dmu = tail / ((1.0 + tail) * (1.0 + tail));
-            if !(dmu.is_finite() && dmu >= 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta-logit derivative", eta, dmu));
-            }
+            require_row(dmu.is_finite() && dmu >= 0.0, row, "beta-logit derivative", eta, dmu)?;
             let a = mu * *phi;
             let b = one_minus_mu * *phi;
-            if !(a.is_finite() && a >= 0.0 && b.is_finite() && b >= 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta shape", eta, a.max(b)));
-            }
+            require_row(
+                a.is_finite() && a >= 0.0 && b.is_finite() && b >= 0.0,
+                row,
+                "beta shape",
+                eta,
+                a.max(b),
+            )?;
             let logit_y = y.ln() - (1.0 - y).ln();
             let saturated_eta = beta_eta_for_logit_target(logit_y, *phi)?;
             let saturated = beta_fitted_loglikelihood_unit_from_eta(y, saturated_eta, *phi)?;
@@ -1238,19 +1137,16 @@ pub fn deviance_eta_row_on_measure(
                     "Beta likelihood deviance difference",
                 )?
             };
-            if !half_unit.is_finite() || half_unit < 0.0 {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    row,
-                    "beta half-deviance",
-                    eta,
-                    half_unit,
-                ));
-            }
+            require_row(
+                half_unit.is_finite() && half_unit >= 0.0,
+                row,
+                "beta half-deviance",
+                eta,
+                half_unit,
+            )?;
             let half = measure.scaled(row, "beta half-deviance", eta, half_unit)?;
             let c = *phi * dmu;
-            if !c.is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(row, "beta score scale", eta, c));
-            }
+            require_row(c.is_finite(), row, "beta score scale", eta, c)?;
             let scaled_psi_a = beta_scaled_digamma(c, a, one_minus_mu);
             let scaled_psi_b = beta_scaled_digamma(c, b, mu);
             let score_unit = scaled_psi_a - scaled_psi_b - c * logit_y;
@@ -1678,9 +1574,7 @@ fn saturated_less_half_deviance(
     deviance: DevianceEtaRow,
 ) -> Result<f64, EstimationError> {
     let quantity = "saturated log-likelihood";
-    if !saturated.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(row, quantity, eta, saturated));
-    }
+    require_row(saturated.is_finite(), row, quantity, eta, saturated)?;
     let weighted = DevianceRowMeasure::new(prior_weight, 0.0).scaled(row, quantity, eta, saturated)?;
     stable_finite_signed_sum(&[weighted, -deviance.half_deviance], "log-likelihood row")
 }
@@ -2149,14 +2043,7 @@ fn full_log_likelihood_row(
         ResponseFamily::Binomial => binomial_log_coefficient_from_proportion(weight, y),
         _ => scale_normalizer_row(row, response, y, weight, log_measure_scale)?,
     };
-    if !normalizer.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "response normalizer",
-            eta,
-            normalizer,
-        ));
-    }
+    require_row(normalizer.is_finite(), row, "response normalizer", eta, normalizer)?;
     stable_finite_signed_sum(&[omitted, normalizer], "full log-likelihood row")
 }
 
@@ -2240,14 +2127,7 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
     let log_weight = weight.ln();
     let log_lambda = q * eta + log_weight - log_phi - q.ln();
     let lambda = log_lambda.exp();
-    if !lambda.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "exact Tweedie Poisson rate",
-            eta,
-            lambda,
-        ));
-    }
+    require_row(lambda.is_finite(), row, "exact Tweedie Poisson rate", eta, lambda)?;
     if y == 0.0 {
         return Ok(-lambda);
     }
@@ -2256,14 +2136,13 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
     let log_y = y.ln();
     let log_gamma_scale = log_phi - log_weight + p_minus_one.ln() + p_minus_one * eta;
     let y_over_scale = (log_y - log_gamma_scale).exp();
-    if !y_over_scale.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "exact Tweedie gamma-scale ratio",
-            eta,
-            y_over_scale,
-        ));
-    }
+    require_row(
+        y_over_scale.is_finite(),
+        row,
+        "exact Tweedie gamma-scale ratio",
+        eta,
+        y_over_scale,
+    )?;
     const MAX_EXACT_TERMS: usize = 100_000;
     let work_limit =
         |required_terms_lower_bound: f64| EstimationError::ExactTweedieSeriesWorkLimit {
@@ -2368,26 +2247,10 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
     }
     let k_peak = lower as f64;
     let f_peak = log_term(k_peak)?;
-    if !f_peak.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "exact Tweedie peak term",
-            eta,
-            f_peak,
-        ));
-    }
+    require_row(f_peak.is_finite(), row, "exact Tweedie peak term", eta, f_peak)?;
     let mut terms = 1_usize;
-    let compensated_add = |sum: &mut f64, compensation: &mut f64, term: f64| {
-        let next = *sum + term;
-        *compensation += if sum.abs() >= term.abs() {
-            (*sum - next) + term
-        } else {
-            (term - next) + *sum
-        };
-        *sum = next;
-    };
-    let mut accumulator = 1.0_f64;
-    let mut compensation = 0.0_f64;
+    let mut series = CompensatedSum::default();
+    series.add(1.0);
 
     // The lower tail has finitely many terms. Sum every one through k=1; no
     // heuristic truncation is needed or permitted.
@@ -2402,7 +2265,7 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
                 difference,
             ));
         }
-        compensated_add(&mut accumulator, &mut compensation, difference.exp());
+        series.add(difference.exp());
         k -= 1.0;
         terms += 1;
         if terms > MAX_EXACT_TERMS {
@@ -2420,15 +2283,14 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
         if difference == f64::NEG_INFINITY {
             break;
         }
-        if !difference.is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row,
-                "exact Tweedie upper series term",
-                eta,
-                difference,
-            ));
-        }
-        compensated_add(&mut accumulator, &mut compensation, difference.exp());
+        require_row(
+            difference.is_finite(),
+            row,
+            "exact Tweedie upper series term",
+            eta,
+            difference,
+        )?;
+        series.add(difference.exp());
         terms += 1;
         if terms > MAX_EXACT_TERMS {
             return Err(work_limit(terms as f64));
@@ -2438,26 +2300,25 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
         if next_difference == f64::NEG_INFINITY {
             break;
         }
-        if !next_difference.is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row,
-                "exact Tweedie upper-tail certificate",
-                eta,
-                next_difference,
-            ));
-        }
+        require_row(
+            next_difference.is_finite(),
+            row,
+            "exact Tweedie upper-tail certificate",
+            eta,
+            next_difference,
+        )?;
         let log_ratio = next_difference - difference;
         if log_ratio < 0.0 {
             let one_minus_ratio = -log_ratio.exp_m1();
             let remaining_bound = next_difference.exp() / one_minus_ratio;
-            let represented_sum = accumulator + compensation;
+            let represented_sum = series.value();
             if represented_sum + remaining_bound == represented_sum {
                 break;
             }
         }
         k += 1.0;
     }
-    let value = f_peak + (accumulator + compensation).ln();
+    let value = f_peak + series.value().ln();
     if value.is_finite() {
         Ok(value)
     } else {

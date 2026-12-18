@@ -29,8 +29,8 @@ pub fn balanced_block_start<F: CustomFamily + Clone + Send + Sync + 'static>(
     specs: &[ParameterBlockSpec],
     block: usize,
 ) -> Result<Vec<Option<f64>>, CustomFamilyError> {
-    let mut states = crate::blockwise_solve::buildblock_states(family, specs)?;
-    crate::blockwise_solve::refresh_all_block_etas(family, specs, &mut states)?;
+    let mut states = buildblock_states(family, specs)?;
+    refresh_all_block_etas(family, specs, &mut states)?;
     let evaluation = family.evaluate(&states).map_err(CustomFamilyError::trial_point)?;
     let spec = &specs[block];
     let curvature = match &evaluation.blockworking_sets[block] {

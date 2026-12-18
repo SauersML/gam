@@ -1,8 +1,9 @@
-//! Inner-assembly construction, the unified joint cost/gradient
-//! evaluators, the joint outer-evaluate entry points, and block-local penalty assembly, split out of
-//! `outer_objective.rs` by concern (#1145). Re-exported via `custom_family`.
+//! The outer criterion at one coefficient mode: its value, gradient and Hessian, and how the
+//! penalties and the constraint rows of a block move with the hyperparameters.
 
 use super::*;
+use gam_solve::estimate::reml::assembly::InnerAssembly;
+use gam_solve::estimate::reml::reml_outer_engine::InnerSolution;
 
 /// The unified REML/LAML assembly of an inner mode, and the smoothing coordinates its
 /// penalties answer to: the blocks' own, then one per joint penalty (gam#1587).
@@ -21,7 +22,7 @@ fn inner_assembly<'dp>(
     options: &BlockwiseFitOptions,
     deriv_provider: Arc<dyn HessianDerivativeProvider + 'dp>,
     ext_bundle: Option<ExtCoordBundle>,
-) -> Result<(gam_solve::estimate::reml::assembly::InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
+) -> Result<(InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
     use gam_problem::PenaltyCoordinate;
 
     // The solve's objective, the criterion's ρ-gradient and its `log|S|₊` all read one set of
@@ -54,32 +55,15 @@ fn inner_assembly<'dp>(
 
     // `gam-solve` states the pair callbacks over rendered errors (gam#2689).
     let rendered = |pair: PsiPairFn| {
-        Box::new(move |i: usize, j: usize| pair(i, j).map_err(|error| error.to_string()))
-            as Box<dyn Fn(usize, usize) -> Result<HyperCoordPair, String> + Send + Sync>
+        Arc::new(move |i: usize, j: usize| pair(i, j).map_err(|error| error.to_string()))
+            as gam_problem::HyperCoordPairFn
     };
     let psi = ext_bundle.unwrap_or_default();
-    let assembly = gam_solve::estimate::reml::assembly::InnerAssembly {
-        log_likelihood: inner.log_likelihood,
-        // `β̂ᵀSβ̂`; the inner result carries half of it.
-        penalty_quadratic: 2.0 * inner.penalty_value,
-        beta: beta.clone(),
-        n_observations: inner.block_states.first().map_or(0, |state| state.eta.len()),
-        hessian_op,
-        mode_response_op: None,
-        penalty_coords,
-        penalty_logdet,
-        dispersion: DispersionHandling::Fixed {
-            phi: 1.0,
-            include_logdet_h: true,
-            include_logdet_s: true,
-        },
+    let solution = InnerSolution {
         rho_curvature_scale,
         hessian_logdet_correction,
         penalty_subspace_trace,
-        free_curvature: None,
-        deriv_provider: Some(deriv_provider),
-        firth: None,
-        nullspace_dim: None,
+        deriv_provider,
         ext_coords: psi.coords,
         ext_coord_pair_fn: psi.ext_ext_fn.map(rendered),
         rho_ext_pair_fn: psi.rho_ext_fn.map(rendered),
@@ -87,30 +71,48 @@ fn inner_assembly<'dp>(
         contracted_psi_second_order: psi.contracted_psi_fn,
         kkt_residual: inner.kkt_residual.clone(),
         active_constraints: inner.active_constraints.clone(),
-        cone_normalizer: inner.cone_normalizer.clone(),
+        ..InnerSolution::new(
+            inner.log_likelihood,
+            // `β̂ᵀSβ̂`; the inner result carries half of it.
+            2.0 * inner.penalty_value,
+            beta.clone(),
+            inner.block_states.first().map_or(0, |state| state.eta.len()),
+            hessian_op,
+            penalty_coords,
+            penalty_logdet,
+            DispersionHandling::Fixed {
+                phi: 1.0,
+                include_logdet_h: true,
+                include_logdet_s: true,
+            },
+        )
     };
+    let assembly = InnerAssembly { solution, cone: inner.cone_normalizer.clone() };
     Ok((assembly, log_lambdas))
 }
 
-/// `c·S_λ` over the blocks and the joint penalties, and `c·(H + S_λ)` as its parts, in the scale
-/// `c` the family states its curvature in.
+/// `c·S_λ` over the blocks and the joint penalties at the mode `beta`, and `c·(H + S_λ)` as its
+/// parts, in the scale `c` the family states its curvature in.
 fn penalized_curvature(
     inner: &BlockwiseInnerResult,
     likelihood: &LikelihoodCurvature,
     ranges: &[(usize, usize)],
-    total: usize,
+    beta: &Array1<f64>,
     options: &BlockwiseFitOptions,
 ) -> (Array2<f64>, PenalizedCurvature) {
+    let total = beta.len();
+    let joint = options.joint_penalties.as_deref().map(|bundle| bundle.at(beta.view()));
     let mut penalty = Array2::<f64>::zeros((total, total));
     add_joint_penalty_to_matrix(
         &mut penalty,
         ranges,
         inner.penalties.s_lambdas(),
-        options.joint_penalties.as_deref(),
+        joint.as_deref(),
     );
     let scale = likelihood.rho_curvature_scale;
     penalty *= scale;
-    let root = inner.penalties.stacked_root(ranges, total, scale);
+    let held = joint.as_deref().and_then(|bundle| bundle.held());
+    let root = inner.penalties.stacked_root(ranges, total, scale, held);
     (penalty, PenalizedCurvature::new(likelihood.hessian.clone(), root))
 }
 
@@ -236,7 +238,19 @@ pub(crate) fn joint_outer_evaluate(
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
     let ranges = block_param_ranges(specs);
-    let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
+    let volume = options.joint_penalties.as_deref().and_then(|bundle| bundle.volume());
+    if volume.is_some() && (likelihood.rescaled || drifts.stationarity.is_some()) {
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "a volume beside the penalties needs a criterion on the curvature of the \
+                     coefficient solve, in its scale"
+                .to_string(),
+        });
+    }
+    let volume = volume.map(|volume| {
+        VolumeAtMode::new(volume.power, &volume.direction, volume.size(beta_flat.view()))
+    });
+    let drifts = JointDerivProvider { volume, ..drifts };
+    let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, beta_flat, options);
     // Near separation the two triangles of `H_Φ` round apart enough to move the spectrum of the one
     // that a factorization reads (gam#1395, #1854). The parts take their mean.
     let with = |curvature: Option<&Array2<f64>>| match curvature {
@@ -320,10 +334,10 @@ pub(crate) fn joint_outer_evaluate(
         provider,
         ext_bundle.map(|bundle| bundle.scaled(scale)),
     )?;
-    assembly.mode_response_op = mode_response_op;
+    assembly.solution.mode_response_op = mode_response_op;
     // The inner mode minimizes `−ℓ + ½βᵀSβ − Φ`, so the criterion subtracts the same `Φ(β̂)`
     // (gam#979).
-    assembly.firth = jeffreys
+    assembly.solution.firth = jeffreys
         .as_ref()
         .map(|jeffreys| ExactJeffreysTerm::value_only(jeffreys.value));
     let mut result = assembly
@@ -437,11 +451,14 @@ pub(crate) fn free_directions(
 
 /// `Σ_k λ_k S_k'` over the block's own coefficients, from each penalty's derivative.
 fn block_penalty_motion(
-    parts: impl IntoIterator<Item = (usize, HyperPenaltyDerivative)>,
+    parts: &[(usize, PenaltyRate)],
     lambdas: &Array1<f64>,
     width: usize,
 ) -> Result<PenaltyMotion, CustomFamilyError> {
-    PenaltyMotion::new(parts.into_iter().map(|(penalty, part)| (lambdas[penalty], part)), width)
+    let parts = parts
+        .iter()
+        .map(|(penalty, rate)| (lambdas[*penalty], HyperPenaltyDerivative::from(rate.whole())));
+    PenaltyMotion::new(parts, width)
         .map_err(|error| CustomFamilyError::DimensionMismatch { reason: error.to_string() })
 }
 
@@ -451,15 +468,7 @@ pub(crate) fn assemble_block_local_s_psi(
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
 ) -> Result<PenaltyMotion, CustomFamilyError> {
-    let parts: Vec<(usize, HyperPenaltyDerivative)> =
-        if let Some(parts) = &deriv.s_psi_penalty_components {
-            parts.iter().map(|(k, part)| (*k, part.to_dense().into())).collect()
-        } else if let Some(parts) = &deriv.s_psi_components {
-            parts.iter().map(|(k, part)| (*k, part.clone().into())).collect()
-        } else {
-            deriv.penalty_index.map(|k| (k, deriv.s_psi.clone().into())).into_iter().collect()
-        };
-    block_penalty_motion(parts, per_block_lambdas, p_block)
+    block_penalty_motion(&deriv.penalties, per_block_lambdas, p_block)
 }
 
 /// `S_{ψ_i ψ_j} = Σ_k λ_k ∂²S_k/∂ψ_i∂ψ_j` in the block's own coefficients.
@@ -469,18 +478,7 @@ pub(crate) fn assemble_block_local_s_psi_psi(
     per_block_lambdas: &Array1<f64>,
     p_block: usize,
 ) -> Result<PenaltyMotion, CustomFamilyError> {
-    let parts: Vec<(usize, HyperPenaltyDerivative)> =
-        if let Some(rows) = &deriv_i.s_psi_psi_penalty_components {
-            let row = rows.get(local_j).into_iter().flatten();
-            row.map(|(k, part)| (*k, part.to_dense().into())).collect()
-        } else if let Some(rows) = &deriv_i.s_psi_psi_components {
-            let row = rows.get(local_j).into_iter().flatten();
-            row.map(|(k, part)| (*k, part.clone().into())).collect()
-        } else {
-            let part = deriv_i.s_psi_psi.as_ref().and_then(|parts| parts.get(local_j));
-            let part = part.zip(deriv_i.penalty_index);
-            part.map(|(part, k)| (k, part.clone().into())).into_iter().collect()
-        };
+    let parts = deriv_i.penalties_second.get(local_j).map_or(&[][..], Vec::as_slice);
     block_penalty_motion(parts, per_block_lambdas, p_block)
 }
 
@@ -662,10 +660,6 @@ pub struct BlockwiseInnerResult {
     /// looser request; changing accuracy requires correcting the stored mode.
     pub(crate) solved_inner_tol: f64,
     pub block_states: Vec<ParameterBlockState>,
-    /// The rows' weights and responses at `block_states`, where the model is one block of
-    /// diagonal curvature. Several blocks have several row measures, and an exact Newton
-    /// block has none.
-    pub(crate) working: Option<WorkingGeometry>,
     /// `∇F = S_λβ − ∇ℓ − ∇Φ` at `block_states`, before any projection.
     pub(crate) gradient: Array1<f64>,
     /// `Some` for a certified mode.
@@ -692,7 +686,7 @@ pub struct BlockwiseInnerResult {
     pub(crate) penalties: BlockPenaltyRoots,
     pub joint_workspace: Option<Arc<dyn ExactNewtonJointHessianWorkspace>>,
     /// Projected KKT residual at the converged inner iterate, propagated to
-    /// the unified evaluator's `InnerAssembly::kkt_residual` for the
+    /// the unified evaluator's `InnerSolution::kkt_residual` for the
     /// outer REML/LAML scoring path. `None` when the solve did not converge.
     pub kkt_residual: Option<ProjectedKktResidual>,
     /// Active linear-inequality constraint rows at the converged inner

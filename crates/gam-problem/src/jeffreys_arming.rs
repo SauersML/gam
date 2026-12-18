@@ -76,13 +76,10 @@ pub enum JeffreysArmingEvidence {
         threshold: f64,
         positive_above_threshold: bool,
     },
-    /// Before the fit: a direction in the design's parametric columns separates the binary
-    /// outcomes with this smallest signed margin, so the likelihood has no finite maximizer
+    /// Before the fit: a direction along these design columns separates the binary outcomes,
+    /// completely or with rows tied at its threshold, so the likelihood has no finite maximizer
     /// along it.
-    PrefitLinearSeparation {
-        column_indices: Vec<usize>,
-        min_signed_margin: f64,
-    },
+    PrefitLinearSeparation { column_indices: Vec<usize> },
     /// Before a Bernoulli marginal-slope fit: a threshold on the latent score `z` separates the
     /// binary outcomes, so the pooled probit likelihood of `y` on `z` (the rigid pilot) has no
     /// finite mode.
@@ -117,12 +114,9 @@ impl JeffreysArmingEvidence {
                     "separation: the latent score puts every success {side} {threshold:.6e}"
                 )
             }
-            Self::PrefitLinearSeparation {
-                column_indices,
-                min_signed_margin,
-            } => format!(
+            Self::PrefitLinearSeparation { column_indices } => format!(
                 "separation: a combination of design columns {column_indices:?} separates \
-                 the outcomes with margin {min_signed_margin:.3e}"
+                 the outcomes, completely or quasi-completely"
             ),
             Self::DescendingRay { block, .. } => format!(
                 "the likelihood kept improving along a direction block {block}'s penalty \
@@ -171,14 +165,11 @@ impl crate::EstimationError {
                 threshold: *threshold,
                 positive_above_threshold: *positive_above_threshold,
             }),
-            Self::PrefitLinearSeparationDetected {
-                min_signed_margin,
-                column_indices,
-                ..
-            } => Some(JeffreysArmingEvidence::PrefitLinearSeparation {
-                column_indices: column_indices.clone(),
-                min_signed_margin: *min_signed_margin,
-            }),
+            Self::PrefitLinearSeparationDetected { column_indices } => {
+                Some(JeffreysArmingEvidence::PrefitLinearSeparation {
+                    column_indices: column_indices.clone(),
+                })
+            }
             Self::PrefitLatentScoreSeparationDetected {
                 threshold,
                 positive_above_threshold,
@@ -497,10 +488,8 @@ mod tests {
                 },
             ),
         ];
-        let separation = JeffreysArmingEvidence::PrefitLinearSeparation {
-            column_indices: vec![0, 2],
-            min_signed_margin: 0.125,
-        };
+        let separation =
+            JeffreysArmingEvidence::PrefitLinearSeparation { column_indices: vec![0, 2] };
         let mut saved = vec![separation];
         for (refusal, evidence) in certified {
             assert_eq!(refusal.jeffreys_arming_evidence(), Some(evidence.clone()), "{refusal}");
@@ -579,17 +568,11 @@ mod tests {
             "{}",
             column_evidence.reason()
         );
-        let linear = EstimationError::PrefitLinearSeparationDetected {
-            min_signed_margin: 0.25,
-            num_unpenalized_columns: 2,
-            column_indices: vec![0, 1],
-        };
+        let linear =
+            EstimationError::PrefitLinearSeparationDetected { column_indices: vec![0, 1] };
         assert_eq!(
             linear.separation_arming_evidence(),
-            Some(JeffreysArmingEvidence::PrefitLinearSeparation {
-                column_indices: vec![0, 1],
-                min_signed_margin: 0.25,
-            })
+            Some(JeffreysArmingEvidence::PrefitLinearSeparation { column_indices: vec![0, 1] })
         );
         // A fit that did not finish proves nothing about the likelihood.
         for unfinished in [

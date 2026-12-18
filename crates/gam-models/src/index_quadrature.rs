@@ -5,7 +5,7 @@
 
 use gam_math::probability::{normal_logcdf, signed_probit_logcdf_and_mills_ratio};
 use gam_math::roundoff::UNIT_ROUNDOFF;
-use gam_math::special::{CertifiedGaussLegendreRule, gauss_legendre_certified, logaddexp};
+use gam_math::special::{gauss_legendre, logaddexp};
 
 /// The largest Gauss–Legendre rule a cell is integrated with.
 pub const TERMINAL_GL_ORDER: usize = 384;
@@ -14,22 +14,20 @@ pub const TERMINAL_GL_ORDER: usize = 384;
 const NODE_STEP: usize = 2;
 
 /// The Gauss–Legendre rule on `[-1, 1]` with `order` nodes, a multiple of [`NODE_STEP`] up to
-/// [`TERMINAL_GL_ORDER`], built once per process by gam-math's certified construction. Its node and
-/// weight errors are the residual certificate's (about one ulp each), so the rule itself contributes
-/// nothing above rounding (#3315).
+/// [`TERMINAL_GL_ORDER`], built once per process. Its nodes and weights are right to one unit in the
+/// last place, so the rule itself contributes nothing above rounding (#3315).
 fn gl_rule(order: usize) -> &'static Rule {
     static RULES: [std::sync::OnceLock<Rule>; TERMINAL_GL_ORDER / NODE_STEP] =
         [const { std::sync::OnceLock::new() }; TERMINAL_GL_ORDER / NODE_STEP];
     RULES[order / NODE_STEP - 1].get_or_init(|| {
-        let certified = gauss_legendre_certified(order);
-        let log_weights = certified.weights.iter().map(|weight| weight.ln()).collect();
-        Rule { certified, log_weights }
+        let (nodes, weights) = gauss_legendre(order);
+        Rule { nodes, log_weights: weights.iter().map(|weight| weight.ln()).collect() }
     })
 }
 
 /// A rule with the logarithms of its weights.
 struct Rule {
-    certified: CertifiedGaussLegendreRule,
+    nodes: Vec<f64>,
     log_weights: Vec<f64>,
 }
 
@@ -276,7 +274,7 @@ fn visit_nodes<const TERMS: usize, F: FnMut(f64, f64)>(
     let half_width = 0.5 * (right - left);
     let log_scale = half_width.ln() - 0.5 * std::f64::consts::TAU.ln();
     let rule = gl_rule(order);
-    for (&node, &log_weight) in rule.certified.nodes.iter().zip(&rule.log_weights) {
+    for (&node, &log_weight) in rule.nodes.iter().zip(&rule.log_weights) {
         let z = center + half_width * node;
         visit(z, log_weight + log_scale - 0.5 * z * z);
     }
@@ -384,48 +382,15 @@ mod tests {
     use gam_math::probability::normal_cdf;
     use gam_math::roundoff::accumulation_growth;
 
-    /// #3315: the largest rule's certificate bounds every node within a few ulps
-    /// of the true root and every weight within a few ulps relative of the true
-    /// weight, and it integrates `z^{2k}` exactly through the rule's degree
-    /// `2·384 − 1` to that same rounding level.
+    /// The largest rule integrates `z^{2k}` to rounding, with its weights within one unit in the last
+    /// place and its nodes too, which `z^{2k}` multiplies by `2k` (#3315).
     #[test]
-    fn terminal_rule_is_the_certified_gauss_legendre_rule_3315() {
-        let rule = &gl_rule(TERMINAL_GL_ORDER).certified;
-        assert_eq!(rule.nodes.len(), TERMINAL_GL_ORDER);
-        assert_eq!(rule.weights.len(), TERMINAL_GL_ORDER);
-        let certified = gauss_legendre_certified(TERMINAL_GL_ORDER);
-        assert_eq!(rule, &certified);
-        let ulp_budget = 8.0 * f64::EPSILON;
-        assert!(
-            rule.node_error <= ulp_budget,
-            "certified node error {:e}",
-            rule.node_error
-        );
-        assert!(
-            rule.weight_relative_error <= ulp_budget,
-            "certified weight relative error {:e}",
-            rule.weight_relative_error
-        );
-        // ∫_{-1}^{1} z^{2k} dz = 2/(2k+1), exact for 2k ≤ 2·384 − 1. The sum of
-        // positive terms carries relative rounding ≤ n·u, the weights their
-        // certificate, and each `z^{2k}` (|z| ≤ 1) moves by at most `2k` times
-        // the node error plus its own rounding, which the weights (summing to
-        // 2) carry to `2k(2k+1)` of that relative to `2/(2k+1)`.
-        let summation = TERMINAL_GL_ORDER as f64 * f64::EPSILON;
-        for k in [0usize, 1, 5, 50, 200] {
-            let power = (2 * k * (2 * k + 1)) as f64 * (rule.node_error + f64::EPSILON);
-            let quad: f64 = rule
-                .nodes
-                .iter()
-                .zip(&rule.weights)
-                .map(|(&z, &w)| w * z.powi(2 * k as i32))
-                .sum();
-            let exact = 2.0 / (2 * k + 1) as f64;
-            assert!(
-                ((quad - exact) / exact).abs() <= summation + rule.weight_relative_error + power,
-                "∫z^{} : {quad:e} vs {exact:e}",
-                2 * k
-            );
+    fn the_largest_rule_integrates_powers_to_rounding_3315() {
+        let (nodes, weights) = gauss_legendre(TERMINAL_GL_ORDER);
+        for k in [0, 1, 5, 50, 200, TERMINAL_GL_ORDER - 1] {
+            let sum: f64 = nodes.iter().zip(&weights).map(|(z, w)| w * z.powi(2 * k as i32)).sum();
+            let error = (sum * (2 * k + 1) as f64 / 2.0 - 1.0).abs();
+            assert!(error <= (TERMINAL_GL_ORDER + 4 * k) as f64 * f64::EPSILON, "z^{}: {error:e}", 2 * k);
         }
     }
 
@@ -533,11 +498,11 @@ mod tests {
         }
 
         /// The value `∫φ(z)·Φ(η) dz` and the moments `∫ zᵏ·e^{−(z² + η²)/2} dz` by `rule`.
-        fn integrals(self, max_degree: usize, rule: &CertifiedGaussLegendreRule) -> (f64, Vec<f64>) {
+        fn integrals(self, max_degree: usize, rule: &(Vec<f64>, Vec<f64>)) -> (f64, Vec<f64>) {
             let [left, right] = self.ends;
             let half_width = 0.5 * (right - left);
             let (mut value, mut moments) = (0.0, vec![0.0; max_degree + 1]);
-            for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
+            for (node, weight) in rule.0.iter().zip(&rule.1) {
                 let z = 0.5 * (left + right) + half_width * node;
                 let eta = polynomial_value(&self.index, z);
                 let mass = half_width * weight * (-0.5 * z * z).exp();
@@ -566,7 +531,7 @@ mod tests {
         /// and the unit roundoff the rule itself may be off by (1).
         const VALUE_TERM_OPERATIONS: usize = 23;
         let [left, right] = cell.ends;
-        let largest = &gl_rule(TERMINAL_GL_ORDER).certified;
+        let largest = &gauss_legendre(TERMINAL_GL_ORDER);
         let edge = |k: usize| match k {
             PANELS => right,
             _ => left + (right - left) * k as f64 / PANELS as f64,
@@ -585,7 +550,7 @@ mod tests {
             // Each term's own rounding: its sums and products, and the exponent, which magnifies the
             // rounding of the node and of the cubic.
             let half_width = 0.5 * (ends[1] - ends[0]);
-            for (node, weight) in largest.nodes.iter().zip(&largest.weights) {
+            for (node, weight) in largest.0.iter().zip(&largest.1) {
                 let z = 0.5 * (ends[0] + ends[1]) + half_width * node;
                 let eta = polynomial_value(&cell.index, z);
                 let cubic = polynomial_value(&cell.index.map(f64::abs), z.abs());
@@ -603,7 +568,7 @@ mod tests {
         let farthest = left.abs().max(right.abs());
         let nearest = 0.0_f64.clamp(left, right).abs();
         let scale = farthest.min(nearest.max(1.0));
-        let (value_by_rule, by_rule) = cell.integrals(max_degree, &gl_rule(order).certified);
+        let (value_by_rule, by_rule) = cell.integrals(max_degree, &gauss_legendre(order));
         // Below the normal numbers a relative promise says nothing.
         let over = |error: f64, promised: f64| error.abs() / (promised + f64::MIN_POSITIVE);
         let mut errors = vec![over(value_by_rule - value, UNIT_ROUNDOFF * value + 2.0 * value_rounding)];
@@ -630,9 +595,9 @@ mod tests {
             let center = between(-4.0, 4.0);
             let local = [4.0, 2.0, 1.0, 0.5, 0.25, 0.1].map(|bound: f64| between(-bound, bound));
             let integrals = |left: f64, right: f64, order: usize| {
-                let rule = &gl_rule(order).certified;
+                let (nodes, weights) = gauss_legendre(order);
                 let mut sums = [0.0; 3];
-                for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
+                for (node, weight) in nodes.iter().zip(&weights) {
                     let z = 0.5 * (left + right) + 0.5 * (right - left) * node;
                     let eta = shifted_polynomial(local, z - center)[0];
                     let mass = 0.5 * (right - left) * weight * (-0.5 * z * z).exp();

@@ -15,10 +15,8 @@ use crate::bms::{
 };
 
 use crate::gamlss::{
-    BinomialLocationScaleFitResult, BinomialLocationScaleTermSpec, BlockwiseTermFitResult,
-    BlockwiseTermWiggleFitResult, DispersionFamilyKind,
-    DispersionGlmLocationScaleTermSpec, GaussianLocationScaleFitResult,
-    GaussianLocationScaleTermSpec, fit_binomial_location_scale_terms,
+    BinomialLocationScaleFitResult, BlockwiseTermFitResult, DispersionFamilyKind,
+    GaussianLocationScaleFitResult, LocationScaleTermSpec, fit_binomial_location_scale_terms,
     fit_binomial_location_scale_terms_with_selected_wiggle,
     fit_binomial_mean_wiggle_terms_with_selected_basis, fit_dispersion_glm_location_scale_terms,
     fit_gaussian_location_scale_terms, fit_gaussian_location_scale_terms_with_selected_wiggle,
@@ -51,11 +49,11 @@ use crate::transformation_normal::{
     fit_transformation_normal,
 };
 
-use crate::wiggle::{WiggleBlockConfig, WigglePenaltyMetadata};
+use crate::wiggle::{SelectedWiggleBasis, WiggleBlockConfig, WigglePenaltyMetadata};
 
 use gam_data::ColumnKindTag;
 
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use gam_solve::mixture_link::state_fromspec;
 
 use gam_terms::smooth::{
     LinearTermSpec, SpatialLengthScaleOptimizationOptions, TermCollectionDesign,
@@ -73,8 +71,8 @@ use gam_terms::smooth::build_term_collection_design;
 use crate::survival::PenaltyBlock;
 
 use gam_problem::{
-    InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction, MixtureLinkSpec,
-    ResponseColumnKind, ResponseFamily, SasLinkSpec, StandardLink, WigglePenaltyConfig,
+    BetaLogisticState, InverseLink, LatentCLogLogState, LikelihoodSpec, LinkFunction,
+    MixtureLinkSpec, ResponseColumnKind, ResponseFamily, StandardLink, WigglePenaltyConfig,
 };
 
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
@@ -145,25 +143,10 @@ mod warm_start_from;
 #[cfg(test)]
 mod data_bearing_knot_refinement_3993_tests;
 #[cfg(test)]
-mod gaussian_high_edf_observation_interval_tests;
+mod gaussian_smooth_tests;
 
 #[cfg(test)]
-mod binomial_separation_convergence_1762_tests;
-
-#[cfg(test)]
-mod perfect_binomial_separation_2273_tests;
-
-#[cfg(test)]
-mod binomial_separation_jeffreys_tests;
-
-#[cfg(test)]
-mod gaussian_reml_stall_edf_collapse_1788_tests;
-
-#[cfg(test)]
-mod gaussian_reml_lower_face_basin_1561_tests;
-
-#[cfg(test)]
-mod gaussian_reml_near_linear_offset_plateau_2299_tests;
+mod binomial_separation_tests;
 
 #[cfg(test)]
 mod curv_fixed_kappa_2152_tests;

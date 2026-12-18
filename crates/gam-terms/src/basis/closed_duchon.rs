@@ -380,16 +380,15 @@ pub(crate) fn build_closed_duchon_basis(
         match (length_scale, periods) {
             (Some(length_scale), [Some(length)]) => {
                 let kappa = duchon_inverse_length_scale(length_scale, "closed Duchon spline")?;
-                let amplification = duchon_kernel_amplification(
+                let amplification = DuchonKernel::new(
                     centers.view(),
                     Some(length_scale),
-                    order,
-                    power,
-                    1,
+                    power as f64,
+                    nullspace_order,
                     None,
-                    Some(&duchon_partial_fraction_coeffs(order, power, kappa)),
-                    None,
-                );
+                )?
+                .chart
+                .scale;
                 let kernel = BlendedCircleKernel::new(*length, kappa, order, power)?;
                 Box::new(move |x, center| amplification * kernel.value(x[0], center[0]))
             }
@@ -562,6 +561,38 @@ mod tests {
                     .sum();
                 let gap = (kernel.derivative(0, 0, length * t, 0.0) - series).abs();
                 assert!(gap <= left_out + 1e-12 * first, "order {order}, t = {t}: off by {gap:e}");
+            }
+        }
+    }
+
+    /// With a length scale the terms are `(2/L)·ω^(−2p)·(κ² + ω²)^(−s)·cos(ωr)` at `ω = 2πk/L`, all
+    /// with a positive weight, so the matrix of any centers is positive definite. The open kernel at
+    /// the shorter distance around the circle was not (#2372).
+    #[test]
+    fn a_circle_with_a_length_scale_has_the_sum_of_its_waves_2372() {
+        let turn = std::f64::consts::TAU;
+        for length_scale in [0.1, 0.25, 0.5, 2.0, 5.0] {
+            let kappa: f64 = 1.0 / length_scale;
+            for s in 1..=3 {
+                let case = format!("length scale {length_scale}, s = {s}");
+                let kernel = BlendedCircleKernel::new(1.0, kappa, 1, s).expect("a kernel");
+                for r in [0.03, 0.17, 0.31, 0.5] {
+                    let series: f64 = (1..=4000)
+                        .map(|k| {
+                            let square = (turn * f64::from(k)).powi(2);
+                            let weight = 2.0 / (square * (kappa * kappa + square).powi(s as i32));
+                            weight * (turn * f64::from(k) * r).cos()
+                        })
+                        .sum();
+                    let gap = (kernel.value(r, 0.0) - series).abs();
+                    assert!(gap < 1e-6 * series.abs(), "{case}, r = {r}: off by {gap:e}");
+                }
+                let centers = [0.0, 0.11, 0.27, 0.53, 0.68, 0.9];
+                let gram = Array2::from_shape_fn((6, 6), |(i, j)| {
+                    kernel.value(centers[i], centers[j])
+                });
+                let (spectrum, _) = symmetrize(&gram).eigh(Side::Lower).expect("the spectrum");
+                assert!(spectrum.iter().all(|&value| value > 0.0), "{case}: {spectrum}");
             }
         }
     }

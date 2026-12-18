@@ -17,7 +17,7 @@ use crate::custom_family::{
 use crate::fit_orchestration::drivers::{
     spatial_length_scale_term_indices, try_build_spatial_log_kappa_derivativeinfo_list,
 };
-use gam_problem::{BasisError, PenaltyPsiDerivative, PsiDerivative};
+use gam_problem::{BasisError, PenaltyPsiDerivative, PenaltyRate, PsiDerivative};
 use gam_terms::smooth::{TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut1};
 use std::collections::HashMap;
@@ -302,21 +302,22 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                 .map(|op| transform.transform_operator(op))
                 .transpose()?;
             let penalty_indices = info.penalty_indices.clone();
-            let embed_penalty = |local: &PenaltyPsiDerivative| -> PenaltyPsiDerivative {
+            let embed_penalty = |local: &PenaltyPsiDerivative| -> PenaltyRate {
                 let embedded = if local.matrix.is_empty() {
                     Array2::<f64>::zeros((info.total_p, info.total_p)).into()
                 } else {
                     local.embedded(info.global_range.clone(), info.total_p)
                 };
-                transform.transform_penalty(embedded)
+                transform.transform_penalty(embedded).into()
             };
             // The transform has its own penalties as matrices only.
             let of_transform = |parts: &mut Vec<(usize, Array2<f64>)>| {
                 std::mem::take(parts)
                     .into_iter()
                     .map(|(penalty, matrix)| (penalty, PenaltyPsiDerivative::from(matrix)))
+                    .map(|(penalty, derivative)| (penalty, PenaltyRate::from(derivative)))
             };
-            let mut s_components: Vec<(usize, PenaltyPsiDerivative)> = info
+            let mut penalties: Vec<(usize, PenaltyRate)> = info
                 .penalty_indices
                 .into_iter()
                 .zip(
@@ -325,11 +326,9 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                         .map(|local| embed_penalty(&local)),
                 )
                 .collect();
-            s_components.extend(of_transform(&mut owned.first[psi_idx]));
-            // Build s_psi_psi_components with cross-penalty terms
-            let mut s_psi_psi_comp_rows =
-                vec![Vec::<(usize, PenaltyPsiDerivative)>::new(); psi_dim];
-            s_psi_psi_comp_rows[psi_idx] = penalty_indices
+            penalties.extend(of_transform(&mut owned.first[psi_idx]));
+            let mut penalties_second = vec![Vec::<(usize, PenaltyRate)>::new(); psi_dim];
+            penalties_second[psi_idx] = penalty_indices
                 .iter()
                 .copied()
                 .zip(info.s_psi_psi_components_local.iter().map(&embed_penalty))
@@ -347,27 +346,19 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
                     if local_components.is_empty() {
                         continue;
                     }
-                    s_psi_psi_comp_rows[*global_j] = penalty_indices
+                    penalties_second[*global_j] = penalty_indices
                         .iter()
                         .copied()
                         .zip(local_components.iter().map(embed_penalty))
                         .collect();
                 }
             }
-            for (row, owned_row) in s_psi_psi_comp_rows.iter_mut().zip(&mut owned.second[psi_idx])
-            {
+            for (row, owned_row) in penalties_second.iter_mut().zip(&mut owned.second[psi_idx]) {
                 row.extend(of_transform(owned_row));
             }
             Ok(CustomFamilyBlockPsiDerivative {
-                penalty_index: Some(info.penalty_index),
-                x_psi: Array2::<f64>::zeros((0, 0)),
-                s_psi: Array2::<f64>::zeros((0, 0)),
-                s_psi_components: Some(s_components),
-                s_psi_penalty_components: None,
-                x_psi_psi: None,
-                s_psi_psi: None,
-                s_psi_psi_components: Some(s_psi_psi_comp_rows),
-                s_psi_psi_penalty_components: None,
+                penalties,
+                penalties_second,
                 implicit_operator: design_operator,
                 implicit_axis: info.implicit_axis,
                 implicit_group_id: info.aniso_group_id,
@@ -491,19 +482,12 @@ mod tests {
                 "transformed row chunks must equal X_psi[rows] T",
             );
 
-            for ((raw_index, raw_penalty), (current_index, current_penalty)) in raw
-                .s_psi_components
-                .as_ref()
-                .expect("raw first penalty derivatives")
-                .iter()
-                .zip(
-                    current
-                        .s_psi_components
-                        .as_ref()
-                        .expect("transformed first penalty derivatives"),
-                )
+            assert_eq!(raw.penalties.len(), current.penalties.len());
+            for ((raw_index, raw_penalty), (current_index, current_penalty)) in
+                raw.penalties.iter().zip(&current.penalties)
             {
                 assert_eq!(raw_index, current_index);
+                let (raw_penalty, current_penalty) = (raw_penalty.whole(), current_penalty.whole());
                 let expected = raw_from_current
                     .t()
                     .dot(&raw_penalty.matrix.dot(&raw_from_current));

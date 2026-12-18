@@ -430,7 +430,7 @@ impl<'a> Span<'a> {
 #[derive(Clone, Copy)]
 struct Node {
     z: f64,
-    /// `z − left` on the node's score span.
+    /// `z − left` in the node's cell.
     t: f64,
     eta: f64,
     /// `ω·φ(η)/N`.
@@ -442,10 +442,16 @@ struct Node {
 struct Cell {
     score: usize,
     link: usize,
+    /// The score at `t = 0`: the left end of the score span, and `centre` where the span is one
+    /// constant.
+    left: f64,
+    /// A node in the middle of the cell's. About a point far from them, the powers through the
+    /// row's degree are large and cancel in those of `σ`.
+    centre: f64,
     h: [f64; TERMS],
     w: [f64; TERMS],
     nodes: Range<usize>,
-    /// `E[φ(η)·t^k]/N` over the stretch, `k` through the row's degree.
+    /// `E[φ(η)·(z − centre)^k]/N` over the stretch, `k` through the row's degree.
     moments: [f64; MOMENTS],
 }
 
@@ -470,7 +476,7 @@ struct CellLaw<S> {
 }
 
 /// A cell's deviations over the scalar: `h(z) = Σ_m h_m·t^m` with
-/// `t = z − score_left`, and `w(u) = Σ_n w_n·σ^n` with
+/// `t = z − left`, and `w(u) = Σ_n w_n·σ^n` with
 /// `σ = u − link_left = offset + b·t`.
 struct CellPoint<S> {
     h: [S; TERMS],
@@ -640,6 +646,30 @@ fn through_affine<S: RowScalar>(c: &[S; TERMS], offset: S, slope: S) -> [S; TERM
     out
 }
 
+/// The coefficients in `x` of the polynomial `c` at `x + shift`.
+#[inline]
+fn about<S: RowScalar>(mut c: [S; TERMS], shift: f64) -> [S; TERMS] {
+    for done in 0..TERMS - 1 {
+        for k in (done..TERMS - 1).rev() {
+            let above = c[k + 1] * shift;
+            c[k] += above;
+        }
+    }
+    c
+}
+
+/// A functional's values on `(x + shift)^k` from those on `x^k`, `k < D`.
+#[inline]
+fn moved_powers<S: RowScalar, const D: usize>(mut moments: [S; D], shift: f64) -> [S; D] {
+    for done in 1..D {
+        for k in (done..D).rev() {
+            let below = moments[k - 1] * shift;
+            moments[k] += below;
+        }
+    }
+    moments
+}
+
 /// A functional's values on `σ^n·t^m` from those on `t^k`, `k < D`, for
 /// `σ = offset + b·t`.
 fn local_powers<S: RowScalar, const D: usize>(moments: [S; D], offset: S, b: S) -> Powers<S, D> {
@@ -659,6 +689,11 @@ pub(super) struct FlexRow<'a> {
     b: f64,
     beta_h: &'a [f64],
     beta_w: &'a [f64],
+    /// The score that `z`, the nodes and the cells are measured from once the row is built: the
+    /// law's mean under `φ(η)`. The model is the same about any score. In a tail the law's mass is
+    /// far from zero, and a derivative in `b` about zero is a difference of large powers.
+    origin: f64,
+    /// `u` at `origin`.
     a: f64,
     scale: f64,
     z: f64,
@@ -711,6 +746,7 @@ impl<'a> FlexRow<'a> {
             b,
             beta_h,
             beta_w,
+            origin: 0.0,
             a,
             scale: index.scale,
             z,
@@ -754,7 +790,35 @@ impl<'a> FlexRow<'a> {
             sign * stack[3],
             stack[4],
         ];
+        row.measure_from_the_mean();
         Ok(row)
+    }
+
+    /// Moves `origin` from zero to the law's mean under `φ(η)`, and `a` with it.
+    fn measure_from_the_mean(&mut self) {
+        let (mut mass, mut first) = (0.0, 0.0);
+        for Cell { centre, moments, .. } in &self.cells {
+            mass += moments[0];
+            first += moments[0] * centre + moments[1];
+        }
+        let origin = first / mass;
+        if !origin.is_finite() {
+            return;
+        }
+        self.origin = origin;
+        self.a += self.b * origin;
+        self.z -= origin;
+        self.observed_spans[0].left -= origin;
+        for cell in &mut self.cells {
+            cell.left -= origin;
+            cell.centre -= origin;
+        }
+        for node in &mut self.nodes {
+            node.z -= origin;
+        }
+        for kink in &mut self.kinks {
+            kink.z -= origin;
+        }
     }
 
     /// The index in `cells` of the one holding `piece`. The pieces are visited in the order of
@@ -769,9 +833,14 @@ impl<'a> FlexRow<'a> {
         let link = Span::enter(&mut self.link_spans, link_dev, self.a + self.b * z)?;
         if !self.cells.last().is_some_and(|cell| cell.score == score && cell.link == link) {
             let first = self.nodes.len();
+            let centre = piece.nodes.get(piece.nodes.len() / 2).map_or(z, |&(node, _)| node);
+            let span = &self.score_spans[score];
+            let left = if span.terms > 1 { span.left } else { centre };
             self.cells.push(Cell {
                 score,
                 link,
+                left,
+                centre,
                 h: piece.warp.coefficients,
                 w: piece.link.coefficients,
                 nodes: first..first,
@@ -786,7 +855,7 @@ impl<'a> FlexRow<'a> {
     fn index(&self, cell: usize, z: f64) -> f64 {
         let cell = &self.cells[cell];
         let u = self.a + self.b * z;
-        let warp = horner(&cell.h, z - self.score_spans[cell.score].left);
+        let warp = horner(&cell.h, z - cell.left);
         let link = horner(&cell.w, u - self.link_spans[cell.link].left);
         self.scale * (u + self.b * warp + link)
     }
@@ -796,9 +865,9 @@ impl<'a> FlexRow<'a> {
         let eta = self.index(cell, z);
         let density = unit.weighted_density(log_weight, eta);
         let cell = &mut self.cells[cell];
-        let t = z - self.score_spans[cell.score].left;
-        let square = t * t;
-        let mut powers = [density, density * t, density * square, density * square * t];
+        let x = z - cell.centre;
+        let square = x * x;
+        let mut powers = [density, density * x, density * square, density * square * x];
         let step = square * square;
         let held = (self.degree + 1).next_multiple_of(LANES);
         for moments in cell.moments[..held].chunks_exact_mut(LANES) {
@@ -808,7 +877,7 @@ impl<'a> FlexRow<'a> {
             }
         }
         cell.nodes.end += 1;
-        self.nodes.push(Node { z, t, eta, density });
+        self.nodes.push(Node { z, t: z - cell.left, eta, density });
     }
 
     /// `cell` with the deviations' polynomials `h` and `w`, at the intercept `a` and the
@@ -821,9 +890,9 @@ impl<'a> FlexRow<'a> {
         a: S,
         b: S,
     ) -> CellPoint<S> {
-        let Cell { score, link, .. } = self.cells[cell];
+        let Cell { left, link, .. } = self.cells[cell];
         let link_left = self.link_spans[link].left;
-        let offset = a + b * self.score_spans[score].left - S::constant(link_left);
+        let offset = a + b * left - S::constant(link_left);
         CellPoint { h, w, link_left, offset, b }
     }
 
@@ -891,15 +960,23 @@ impl<'a> FlexRow<'a> {
         calibration.x.iter().map(|&f| -(f * inverse)).collect()
     }
 
-    /// The law on a cell, from its moments `held` at the row's root.
+    /// The law on `cell` at `point`, from the cell's moments at the row's root.
     ///
     /// Off the root the index moves by `δ`, its seed part, and
     /// `φ(η + δ) = φ(η)·(1 − η·δ + (η² − 1)·δ²/2)` turns the moved moments into
-    /// combinations of the held ones: `η` and `δ` are polynomials in `t`.
-    fn cell_law<S: RowScalar>(&self, held: &[f64], cell: &CellPoint<S>, second: bool) -> CellLaw<S> {
+    /// combinations of the held ones: `η` and `δ` are polynomials in `x = z − centre`.
+    fn cell_law<S: RowScalar>(
+        &self,
+        cell: &Cell,
+        point: &CellPoint<S>,
+        second: bool,
+    ) -> CellLaw<S> {
         let zero = S::constant(0.0);
         let s = self.scale;
-        let index = cell.index(s);
+        let held = &cell.moments[..=self.degree];
+        // `t = x + shift`.
+        let shift = cell.centre - cell.left;
+        let index = about(point.index(s), shift);
         let mut factor = [zero; 2 * SQUARE_DEGREE + 1];
         factor[0] = S::constant(1.0);
         if S::ORDER > 0 {
@@ -938,7 +1015,7 @@ impl<'a> FlexRow<'a> {
 
         let first = std::array::from_fn(|k| moments[k] * s);
         let mut law = CellLaw {
-            first: local_powers(first, cell.offset, cell.b),
+            first: local_powers(moved_powers(first, shift), point.offset, point.b),
             second: [[zero; CURVED]; CURVED],
         };
         if second {
@@ -949,7 +1026,7 @@ impl<'a> FlexRow<'a> {
                 }
                 sum * (s * s)
             });
-            law.second = local_powers(by_index, cell.offset, cell.b);
+            law.second = local_powers(moved_powers(by_index, shift), point.offset, point.b);
         }
         law
     }
@@ -975,12 +1052,11 @@ impl<'a> FlexRow<'a> {
         let mut slope_slope = zero;
         let mut slope_a = zero;
         for (index, cell) in self.cells.iter().enumerate() {
-            let left = self.score_spans[cell.score].left;
+            let left = cell.left;
             let (score, link) = (&mut score[cell.score], &mut link[cell.link]);
             let (h, w) = (score.deviation, link.deviation);
             let local = self.cell_point(index, h, w, point.a, point.b);
-            let CellLaw { first, second: curved } =
-                self.cell_law(&cell.moments[..=self.degree], &local, second);
+            let CellLaw { first, second: curved } = self.cell_law(cell, &local, second);
             // `∂η/∂a = s·e_a` and `∂η/∂b = s·e_b`, with `e_a = 1 + w′(u)` a
             // polynomial in `σ` and `e_b = z·e_a + h(z)`.
             let mut e_a = slope_terms(&w);
@@ -1877,30 +1953,8 @@ impl BernoulliMarginalSlopeFamily {
         need_hessian: bool,
         scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
     ) -> Result<f64, String> {
-        self.lower_flex_row_at(
-            row,
-            block_states[0].eta[row],
-            block_states[1].eta[row],
-            self.score_beta(block_states)?,
-            self.link_beta(block_states)?,
-            row_ctx,
-            need_hessian,
-            scratch,
-        )
-    }
-
-    /// [`Self::lower_flex_row`] at explicit primaries.
-    pub(super) fn lower_flex_row_at(
-        &self,
-        row: usize,
-        q: f64,
-        b: f64,
-        beta_h: Option<&Array1<f64>>,
-        beta_w: Option<&Array1<f64>>,
-        row_ctx: &BernoulliMarginalSlopeRowExactContext,
-        need_hessian: bool,
-        scratch: &mut BernoulliMarginalSlopeFlexRowScratch,
-    ) -> Result<f64, String> {
+        let (q, b) = (block_states[0].eta[row], block_states[1].eta[row]);
+        let (beta_h, beta_w) = (self.score_beta(block_states)?, self.link_beta(block_states)?);
         let degree = if need_hessian { HESSIAN_DEGREE } else { GRADIENT_DEGREE };
         self.with_flex_row_at(row, q, b, beta_h, beta_w, row_ctx, degree, |lowered| {
             let order2 = lowered.order2(need_hessian);
@@ -1910,8 +1964,10 @@ impl BernoulliMarginalSlopeFamily {
                     *entry = order2.hessian[i.min(j) * lowered.r + i.max(j)];
                 }
             }
-            let slope = &order2.intercept_gradient;
-            self.cache_row_intercept_predictor(row, row_ctx.intercept, q, b, beta_h, beta_w, slope);
+            // `u` at the row's origin is `a + b·origin`.
+            let mut a_x = order2.intercept_gradient;
+            a_x[1] -= lowered.origin;
+            self.cache_row_intercept_predictor(row, row_ctx.intercept, q, b, beta_h, beta_w, &a_x);
             lowered.neglog()
         })
     }

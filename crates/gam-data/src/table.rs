@@ -166,6 +166,25 @@ impl EncodedDataset {
         }
     }
 
+    /// The table of numeric `rows` under `headers`, each column typed by its cells
+    /// ([`infer_numeric_column_kind`]).
+    pub fn from_rows<const K: usize>(
+        headers: [&str; K],
+        rows: impl IntoIterator<Item = [f64; K]>,
+    ) -> Self {
+        let values = Array2::from(rows.into_iter().collect::<Vec<_>>());
+        let columns = headers
+            .iter()
+            .zip(values.columns())
+            .map(|(name, cells)| SchemaColumn {
+                name: name.to_string(),
+                kind: infer_numeric_column_kind(cells.iter().copied()),
+                levels: Vec::new(),
+            })
+            .collect();
+        Self::new(columns, values)
+    }
+
     /// The table of columns that were encoded one by one.
     pub fn from_columns(columns: Vec<(SchemaColumn, Vec<f64>)>) -> Result<Self, DataError> {
         let rows = columns.first().map_or(0, |(_, cells)| cells.len());

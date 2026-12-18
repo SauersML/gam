@@ -2,8 +2,8 @@
 
 use crate::convert::{detach_to_py, json_to_py};
 use crate::errors::{
-    DataError, category_error, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
-    frame_error_to_pyerr, py_value_error, saved_document_error_to_pyerr, saved_model_error_to_pyerr,
+    DataError, category_error, detach_typed_py_result, estimation_error_to_pyerr, py_value_error,
+    saved_document_error_to_pyerr, saved_model_error_to_pyerr, workflow_error_to_pyerr,
 };
 use crate::event_history_ffi::PyEventHistoryPredictor;
 use crate::multinomial::PyMultinomialModel;
@@ -11,7 +11,7 @@ use crate::PyObject;
 use crate::response_geometry::PyResponseGeometryModel;
 use crate::table::PyEncodedTable;
 use gam::event_history::EVENT_HISTORY_MODEL_KIND;
-use gam::families::fit_orchestration::schema_factor_columns;
+use gam::families::fit_orchestration::{FitFailure, schema_factor_columns};
 use gam::families::inference::saved_summary::{
     SummaryPayload, compare_saved_models, prediction_model_class_label,
     saved_model_summary,
@@ -22,8 +22,8 @@ use gam::inference::model::{FittedFamily, FittedModel, SAVED_MODEL_KIND};
 use gam::inference::model_extension::ExtendGroupRequest;
 use gam::report::render_html;
 use gam::types::ResponseFamily;
-use gam_predict::model_report::saved_model_report;
-use gam_predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
+use gam_inference::predict::model_report::saved_model_report;
+use gam_inference::predict::response_geometry::SAVED_RESPONSE_GEOMETRY_KIND;
 use gam_problem::saved_model::{saved_model_header, write_saved_model};
 use ndarray::Array2;
 use numpy::PyArray2;
@@ -128,11 +128,13 @@ impl PyFittedModel {
         let request: ExtendGroupRequest = serde_json::from_str(request_json)
             .map_err(|error| py_value_error(format!("extend_with_group: {error}")))?;
         let model = Arc::clone(&self.model);
-        let saved = detach_py_result(py, "extend_with_group", move || {
+        let extend = move || {
             let mut model = FittedModel::clone(&model);
             model.extend_with_group(request)?;
-            model.to_saved_bytes().map_err(|error| error.to_string())
-        })?;
+            Ok(model.to_saved_bytes()?)
+        };
+        let saved =
+            detach_typed_py_result(py, "extend_with_group", extend, workflow_error_to_pyerr)?;
         Self::open(PyBytes::new(py, &saved))
     }
 
@@ -177,10 +179,10 @@ impl PyFittedModel {
         &self.model.training_table_kind
     }
 
-    /// See [`gam_predict::model_frame::positional_headers`].
+    /// See [`gam_inference::predict::model_frame::positional_headers`].
     fn positional_headers(&self, width: usize) -> PyResult<Vec<String>> {
-        gam_predict::model_frame::model_positional_headers(&self.model, width)
-            .map_err(frame_error_to_pyerr)
+        gam_inference::predict::model_frame::model_positional_headers(&self.model, width)
+            .map_err(workflow_error_to_pyerr)
     }
 
     /// What the fit changed in the request, such as a basis reduced to the support of the data.
@@ -237,7 +239,7 @@ impl PyFittedModel {
         let Some(name) = self.response_name() else {
             return Err(py_value_error(format!(
                 "{:?} has no single response column to compare predictions with; score a survival \
-                 model with SurvivalPrediction.concordance",
+                 model with SurvivalPrediction.metrics",
                 self.model.payload().formula
             )));
         };
@@ -345,7 +347,9 @@ fn report_html(
 ) -> PyResult<String> {
     let model = Arc::clone(&model.model);
     let table = table.map(|table| table.training_rows(py, &model)).transpose()?;
-    detach_py_result(py, "report_html", move || {
-        render_html(&saved_model_report(&model, "<in-memory>".to_string(), table.as_ref())?)
-    })
+    let report = move || {
+        let input = saved_model_report(&model, "<in-memory>".to_string(), table.as_ref())?;
+        Ok(render_html(&input).map_err(FitFailure::invariant)?)
+    };
+    detach_typed_py_result(py, "report_html", report, workflow_error_to_pyerr)
 }

@@ -1986,7 +1986,6 @@ mod row_covariance_cache_tests {
         let slope_x = Array2::from_shape_fn((n, pg), |(i, j)| {
             if j == 0 { 0.5 + 0.3 * (2.1 * a[[i, 0]]).cos() } else { (3.3 * a[[i, 0]]).sin() }
         });
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         let family = BernoulliMarginalSlopeFamily {
             jeffreys_armed: false,
             residual: Some(Arc::new(runtime)),
@@ -2001,7 +2000,6 @@ mod row_covariance_cache_tests {
             slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
             score_warp: None,
             link_dev: None,
-            policy: policy.clone(),
             intercept_warm_starts: None,
             outer_start_levels: None,
         };
@@ -2023,6 +2021,22 @@ mod row_covariance_cache_tests {
             },
         ];
         (family, states)
+    }
+
+    /// An armed prior's outer Hessian reads the third derivative of its information. With a
+    /// residual block there is none, and the search must know before it asks: declared and then
+    /// missing, it refuses every point where the search wants a Hessian.
+    #[test]
+    fn an_armed_residual_fit_declares_no_outer_hessian() {
+        use crate::custom_family::{BlockwiseFitOptions, custom_family_outer_hessian_absence};
+        let (mut family, _) = conditional_fixture(600, 2);
+        family.jeffreys_armed = true;
+        let absence = |family: &BernoulliMarginalSlopeFamily| {
+            custom_family_outer_hessian_absence(family, &BlockwiseFitOptions::default())
+        };
+        assert!(absence(&family).is_some(), "the residual kernel has no fifth derivative");
+        family.residual = None;
+        assert!(absence(&family).is_none(), "the expected information has its third derivative");
     }
 
     /// Every channel the fit reads, as one bit stream.

@@ -5,30 +5,18 @@ use super::*;
 pub struct RemlLamlResult {
     /// The REML/LAML objective value (to be minimized).
     pub cost: f64,
-    /// Additive scalar decomposition of `cost`, retained through outer
-    /// correction atoms so structured finite-difference audits can compare
-    /// each analytic gradient atom with the derivative of the scalar it owns.
+    /// The parts of `cost`, so that each part of the gradient can be compared with the derivative
+    /// of its own scalar.
     pub criterion_components: RemlCriterionComponents,
-    /// Newton-decrement energy `½ rᵀH⁻¹r` of the converged inner KKT
-    /// residual at this `ρ`, where `r = ∇_β L(β̂, ρ)` and `H` is the inner
-    /// Hessian. Bounds the inner sub-optimality `|V(β̂) − V(β*)| ≤
-    /// ½ rᵀH⁻¹r` to first order, and is consumed by the trust-energy gate in
-    /// the outer strategy, which shrinks the trust radius when this energy
-    /// exceeds `TRUST_ENERGY_FACTOR × |predicted_decrease|`.
+    /// `½ rᵀH⁻¹r` of the inner residual `r = ∇_β L(β̂, ρ)` at this `ρ`: to first order what the
+    /// criterion can still lose to the inner solve. The outer search shrinks its trust radius when
+    /// this exceeds `TRUST_ENERGY_FACTOR × |predicted_decrease|`.
     ///
-    /// `None` when the inner solve did not compute an energy estimate
-    /// (e.g., projected-pseudo-inverse paths that lack a full-H solve).
+    /// `None` where no solve against the full `H` gave it, as on the projected paths.
     pub ift_residual_energy: Option<f64>,
-    /// One-Newton-step inner polish vector `w = H⁻¹ r`, populated only
-    /// when the evaluator solves against the full inner Hessian `H` (not
-    /// the projected pseudo-inverse used on rank-deficient paths).
-    ///
-    /// Applied by the runtime as a *free* refinement of the warm-start β
-    /// at the next outer iteration: `β_warm ← β̂ + w` short-circuits one
-    /// PIRLS step, exploiting the Hessian factorization already paid for
-    /// during the cost-side IFT correction. `None` whenever the polish
-    /// step was not produced (projected-pseudo-inverse path, value-only
-    /// evaluation, etc.).
+    /// The Newton step `w = H⁻¹ r` of the inner solve. The next outer iteration starts at `β̂ + w`,
+    /// one step nearer, with the factorization already paid for. `None` as above and for a
+    /// value-only evaluation.
     pub inner_polish_step: Option<Array1<f64>>,
     /// Gradient ∂V/∂ρ (present if mode ≥ ValueAndGradient).
     pub gradient: Option<Array1<f64>>,
@@ -43,10 +31,7 @@ pub struct RemlLamlResult {
     /// curvature is resolved, and may still sit so close to the saddle bounding its basin that
     /// another basin is within one solve. `None` when the mode response names no span to grade.
     pub inner_mode_fold: Option<InnerModeFold>,
-    /// WHY this evaluation carries no outer Hessian.
-    ///
-    /// `Some` exactly when `hessian` is `None`, and set beside it so the two
-    /// cannot drift.
+    /// Why there is no outer Hessian: `Some` exactly when `hessian` is `None`.
     pub hessian_absence: Option<OuterHessianAbsence>,
 }
 
@@ -56,25 +41,19 @@ pub enum OuterHessianAbsence {
     /// The evaluation mode did not ask for one. Nothing is wrong and nothing
     /// was attempted.
     NotRequested,
-    /// The envelope-gradient tripwire suppressed this evaluation's outputs, so
-    /// no Hessian was assembled for a point whose gradient is already invalid
-    /// as a descent direction. A numerical event at this trial, not a property
-    /// of the model.
+    /// The envelope check suppressed this evaluation's derivatives, so no Hessian was assembled at
+    /// a point whose gradient is no descent direction. An event of this trial, not a property of
+    /// the model.
     EnvelopeSuppressed,
 }
 
 impl RemlLamlResult {
     /// The outer gradient an evaluation in `mode` hands its caller.
     ///
-    /// `gradient` is `None` in exactly two situations. A value-only evaluation computes
-    /// no gradient, and its caller never reads the gradient slot, so it gets zeros of
-    /// length `dim`. A derivative-bearing evaluation has no gradient only when the
-    /// envelope-gradient tripwire suppressed an invalid descent direction. There is no
-    /// gradient at that θ, and zeros would say the point is stationary. On the #979
-    /// 160×6 survival repro they did: BFGS reported "Converged by gradient ||g||=0" and
-    /// the screening certificate read |g| = 0 as stationary. That
-    /// evaluation is refused instead, so the outer search retreats from the trial or
-    /// rejects the seed, which is what the tripwire exists to cause.
+    /// `gradient` is `None` for a value-only evaluation, whose caller never reads the slot and gets
+    /// zeros of length `dim`, and where the envelope check suppressed an invalid descent direction.
+    /// There zeros would say that the point is stationary, and once did (#979). That evaluation is
+    /// refused, so the outer search retreats from the trial or rejects the seed.
     pub fn gradient_for_mode(&mut self, mode: EvalMode, dim: usize) -> Result<Array1<f64>, String> {
         match (self.gradient.take(), mode) {
             (Some(gradient), _) => Ok(gradient),
@@ -247,12 +226,9 @@ impl From<RemlError> for RemlLamlError {
     }
 }
 
-/// Four additive scalar atoms of the unified criterion.
-///
-/// `fixed_beta` owns every scalar other than the two determinant terms and the
-/// accepted-inner-mode correction. This includes configured priors,
-/// Firth, Tierney–Kadane, and sampled-block corrections. The four values always
-/// sum to [`RemlLamlResult::cost`].
+/// Four parts of the criterion, which add up to [`RemlLamlResult::cost`]. `fixed_beta` holds all
+/// but the two determinants and the correction for the accepted inner mode: also priors, Firth,
+/// Tierney–Kadane and sampled blocks.
 #[derive(Clone, Copy, Debug)]
 pub struct RemlCriterionComponents {
     pub fixed_beta: f64,
@@ -261,36 +237,24 @@ pub struct RemlCriterionComponents {
     pub kkt: f64,
 }
 
+impl RemlCriterionComponents {
+    pub fn parts(&self) -> [f64; 4] {
+        [self.fixed_beta, self.logdet_h, self.logdet_s, self.kkt]
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  Soft floor for penalized deviance (Gaussian profiled scale)
 // ═══════════════════════════════════════════════════════════════════════════
 
 // Canonical definitions live in estimate.rs; re-use them here.
 
-/// Residual degrees of freedom `ν = n − M_p` of the profiled-Gaussian scale.
+/// Residual degrees of freedom `ν = n − M_p` of the profiled Gaussian scale: `n` observations of
+/// positive weight less the `M_p = p − rank(S_λ)` unpenalized coefficient directions.
 ///
-/// `n` is the positive-weight observation count and `M_p = p − rank(S_λ)` the
-/// number of UNPENALIZED coefficient directions, so `ν` is a difference of two
-/// integer counts: it is either `≥ 1` or `≤ 0`, never in between. Both
-/// consumers — the profiled scale `φ̂ = D_p/ν` and the `(ν/2)·log(2πφ̂)`
-/// REML term — are undefined at `ν ≤ 0`: a design whose unpenalized directions
-/// already exhaust the observations carries no residual information from which
-/// to estimate a scale. This refuses there, which is what the rest of the
-/// codebase does with exactly this condition
-/// (`estimate/optimizer.rs`, `gaussian_reml.rs` × 3,
-/// `fit_orchestration/drivers/design_construction.rs`).
-///
-/// It replaces a `.max(1e-8)` clamp (#2669). Because `ν` is integer-valued that
-/// clamp could never interpolate: it was exactly `if ν ≤ 0 { 1e-8 }`, and what
-/// it produced there was `φ̂ = D_p/1e-8`, which collapses the data-fit term
-/// `D_p/(2φ̂) = ν/2` to `5e-9` INDEPENDENTLY of the response and leaves the
-/// outer optimizer selecting λ against a bare `½(log|H| − log|S|)` determinant
-/// ratio. Fabricating a finite criterion for a structurally invalid fit is
-/// worse than refusing it (SPEC: a fit object must only ever come from a
-/// converged optimization).
-///
-/// Takes the two scalars rather than the whole `InnerSolution` so the refusal
-/// is directly exercisable — see `profiled_gaussian_residual_dof_tests`.
+/// The scale `φ̂ = D_p/ν` and the term `(ν/2)·log(2πφ̂)` do not exist at `ν ≤ 0`, where those
+/// directions use up the observations, so this refuses. `ν` is a whole number: a clamp to a small
+/// positive one would put a criterion without data where there is none (#2669).
 pub(crate) fn profiled_gaussian_residual_dof(
     n_observations: usize,
     nullspace_dim: f64,
@@ -351,10 +315,9 @@ impl ProfiledGaussianScale {
 
 /// The profiled Gaussian scale at an inner mode, from the four quantities it is a function of.
 ///
-/// This is the ONE rule for `φ̂`. The criterion reads it in [`reml_laml_evaluate`], and the
-/// constrained Laplace term reads it again when it prices its integral on the posterior precision
-/// `H/φ̂` (gam#2765): two spellings of `φ̂` would price two posteriors for one mode, and the
-/// term's gradient would then not be the derivative of the criterion's value.
+/// The criterion reads it in [`reml_laml_evaluate`], and the constrained Laplace term prices its
+/// integral with it on the posterior precision `H/φ̂` (gam#2765). With two rules the term's
+/// gradient would not be the derivative of the criterion's value.
 pub(crate) fn profiled_gaussian_scale(
     log_likelihood: f64,
     penalty_quadratic: f64,
@@ -376,22 +339,13 @@ pub(crate) fn profiled_gaussian_scale(
     })
 }
 
-/// Apply the curvature-conditioning scale `s = rho_curvature_scale` to a
-/// raw ρ-coordinate `λ_k = exp(ρ_k)`.
+/// `s · λ_k`, the coefficient of the drift `∂H_op/∂ρ_k = s · λ_k · S_k` under the curvature scale
+/// `s` of [`InnerSolution::rho_curvature_scale`].
 ///
-/// Returns `s · λ_k`, which is the per-coordinate drift coefficient
-/// `∂H_op/∂ρ_k = s · λ_k · S_k` under the convention documented on
-/// [`InnerSolution::rho_curvature_scale`].  The matching
-/// `hessian_logdet_correction = −p · log(s)` (additive in ρ, derivative
-/// zero) cancels the `p · log(s)` term in `log|H_op|` so that the cost
-/// the evaluator reports and the trace `tr(K · s·λ_k·S_k)` (with
-/// `K = H_op⁻¹ = (1/s) · H_orig⁻¹`) both correspond to the SAME unscaled
-/// `log|H_orig|` and its analytic derivative `tr(H_orig⁻¹ · λ_k S_k)`.
-///
-/// If you change this scaling, you MUST also update the corresponding
-/// `hessian_logdet_correction` in every caller that sets
-/// `rho_curvature_scale ≠ 1`, or the cost and gradient will disagree by
-/// a factor `s` — see issue #200 for the failure mode.
+/// Whoever sets `s ≠ 1` also sets `hessian_logdet_correction = −p · log(s)`. It takes the
+/// `p · log(s)` out of `log|H_op|`, so the cost is that of the unscaled `log|H|`, whose derivative
+/// is the trace `tr(H_op⁻¹ · s·λ_k·S_k) = tr(H⁻¹ · λ_k S_k)`. Without it cost and gradient disagree
+/// by the factor `s` (#200).
 #[inline]
 pub(crate) fn rho_curvature_lambda(solution: &InnerSolution<'_>, lambda: f64) -> f64 {
     solution.rho_curvature_scale * lambda
@@ -447,9 +401,7 @@ pub(crate) fn penalty_coord_to_operator(
                 .scaled_add_penalty_view(v, scale * self.scale, out);
         }
 
-        // `B = scale · RᵀR` on the root's column block, so every factor
-        // contraction is two GEMMs through the root `R` (rank × block) rather
-        // than the trait default's two matvecs per factor column.
+        // Two products with the root instead of two per column of the factor.
         fn mul_mat(&self, factor: &Array2<f64>) -> Array2<f64> {
             let (root, start, end) = self.root_block();
             let root_factor = fast_ab(root, &factor.slice(s![start..end, ..]));
@@ -584,33 +536,7 @@ pub(crate) fn hyper_coord_total_drift_result(
     }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Constraint-tangent-space projection
-// ═══════════════════════════════════════════════════════════════════════════
-//
-// When the inner solver converges at a constrained-stationary point with a
-// non-empty active inequality-constraint set `A_act β = b_act` (k_act rows),
-// the Laplace approximation lives on the tangent manifold `T = β̂ + null(A_act)`.
-// With orthonormal basis `Z ∈ ℝ^{p × m}` for null(A_act) (m = p − k_act), the
-// principled outer LAML objective is
-//
-//   V_T(ρ) = -ℓ(β̂) + ½ β̂ᵀ S(λ) β̂ + ½ log|ZᵀHZ| − ½ log|Zᵀ S(λ) Z|_+ + …
-//
-// (β̂-quadratic terms stay in p-space; β̂ doesn't change under projection.)
-// The gradient is the envelope-theorem derivative at fixed β̂:
-//
-//   ∂_ρ_k V_T = ½ λ_k β̂ᵀ S_k β̂ + ½ tr((ZᵀHZ)⁻¹ Zᵀ(λ_k S_k) Z)
-//             − ½ λ_k tr((ZᵀSZ)⁺ ZᵀS_kZ)
-//
-// Refs: Wood 2011; Wood–Pya–Säfken 2016 §3; Marra–Wood 2012 §2.
-//
-// The implementation strategy: wrap the inner Hessian operator in a
-// tangent-projected adapter that transforms its trace/solve/logdet APIs
-// from p-space to tangent space, recompute `PenaltyLogdetDerivs` for
-// `ZᵀS(λ)Z`, then recurse into the regular `reml_laml_evaluate` with
-// `active_constraints = None`. This routes the entire downstream pipeline
-// (gradient, Hessian, IFT corrections) through the projected operator
-// without duplicating cost/gradient formulas.
+// ════ The tangent space of an active constraint face
 
 /// Authoritative coefficient geometry of a non-empty active constraint face.
 #[derive(Debug)]
@@ -621,18 +547,12 @@ pub enum ActiveConstraintTangentGeometry {
     Tangent(Array2<f64>),
 }
 
-/// Row-normalize a non-empty active constraint block, returning the normalized
-/// rows alongside the norms that were divided out.
+/// The rows of a non-empty active block at unit length, and the lengths divided out.
 ///
-/// Constraint feasibility, working-face membership, and every active-set KKT
-/// gate are defined in scaled slack `(a·beta-b)/‖a‖`; rank, tangent and affine
-/// solutions must be invariant to multiplying an inequality by an arbitrary
-/// positive constant as well. Factoring raw Khatri–Rao rows lets large-norm
-/// rows numerically erase independent small-norm rows, producing a direction
-/// that is tangent only in an unscaled least-squares aggregate and leaves the
-/// solver's actual face. A zero or non-finite row is left alone with a unit
-/// norm so the caller's own row validity check — not this scaling — is what
-/// reports it.
+/// Feasibility, the working face and every KKT gate are stated in the scaled slack
+/// `(a·beta-b)/‖a‖`, so rank and tangent may not depend on the length of a row either: long rows
+/// would hide short independent ones, and the direction would leave the solver's face. A zero or
+/// non-finite row keeps a unit norm, and the caller's own check reports it.
 fn normalize_active_face_rows(a_act: &Array2<f64>) -> (Array2<f64>, Array1<f64>) {
     let mut normalized = a_act.clone();
     let mut row_norms = Array1::<f64>::ones(a_act.nrows());
@@ -646,12 +566,9 @@ fn normalize_active_face_rows(a_act: &Array2<f64>) -> (Array2<f64>, Array1<f64>)
     (normalized, row_norms)
 }
 
-/// Numerical row rank and tangent geometry of an already-normalized active
-/// block, read off a factorization the caller already paid for.
-///
-/// Splitting this out is what lets the tangent, the rank and the affine
-/// particular solution of one face be answered from ONE factorization instead
-/// of from three that can disagree (gam#2600).
+/// Rank and tangent of a normalized active block, from a factorization the caller has already. The
+/// rank, the tangent and the particular solution of a face must come from one factorization, or
+/// they can disagree (gam#2600).
 fn tangent_from_row_factorization(
     normalized: &Array2<f64>,
     singular: &Array1<f64>,
@@ -682,9 +599,7 @@ fn tangent_from_row_factorization(
         )
     })?;
 
-    // This routine is the shared authority for both optimization and LAML
-    // projection. Refuse geometry that cannot preserve the solver's working-
-    // face contract instead of silently returning a numerically false tangent.
+    // Optimizer and criterion both use this tangent: refuse one that does not stay on the face.
     for row in normalized.rows() {
         let row_norm = row.dot(&row).sqrt();
         if row_norm == 0.0 {
@@ -702,12 +617,11 @@ fn tangent_from_row_factorization(
     Ok((rank, ActiveConstraintTangentGeometry::Tangent(z)))
 }
 
-/// Compute the coefficient geometry of a non-empty active constraint face.
+/// The tangent of a non-empty active face.
 ///
-/// This is shared by the terminal inner determinant and the outer evaluator so
-/// the value cannot classify curvature in one coefficient space while its
-/// derivatives use another. A non-empty row block with zero numerical rank is
-/// invalid active-set evidence, not an unconstrained fallback.
+/// The inner determinant and the outer evaluator share it, so that value and derivatives live in
+/// one coefficient space. A non-empty block of rank zero is invalid evidence of an active set and
+/// does not mean "unconstrained".
 pub fn active_constraint_tangent_geometry(
     a_act: &Array2<f64>,
 ) -> Result<ActiveConstraintTangentGeometry, String> {
@@ -720,18 +634,12 @@ pub fn active_constraint_tangent_geometry(
     }
     let (normalized, _row_norms) = normalize_active_face_rows(a_act);
 
-    // Factor the rectangular normalized row block directly. Forming `A_actᵀ A_act`
-    // squares its condition number and can erase independent active rows near
-    // machine precision. That produces a tangent which leaks in a constraint-
-    // normal direction: the next accepted point then falls off the working
-    // face and discards the entire warm active set. The thin SVD gives the row
-    // rank without normal equations; complete its right-singular row basis to
-    // an orthonormal null basis by pivoted Gram–Schmidt on the coordinate axes.
+    // Factor the rows themselves: `A_actᵀ A_act` squares their condition number and can lose an
+    // independent row near machine precision. The tangent then leaks along a constraint's normal,
+    // the next point falls off the face, and the whole active set is lost.
     //
-    // Left singular vectors are NOT requested here: this entry point answers
-    // only the tangent question, and the callers that also need the affine
-    // particular solution go through `active_constraint_face_geometry`, which
-    // pays for `U` once and shares this exact rank rule and completion.
+    // The left singular vectors are only needed for a particular solution, see
+    // `active_constraint_face_geometry`.
     let (_u, singular, vt) = normalized
         .svd(false, true)
         .map_err(|error| format!("active constraint tangent SVD failed: {error}"))?;
@@ -748,9 +656,8 @@ pub struct ParticularFaceSolution {
     /// `‖A δ − rhs‖∞`, in scaled-slack units — the same units feasibility,
     /// working-face membership and every active-set gate are stated in.
     pub residual_inf: f64,
-    /// Largest residual a *consistent* face can leave at this scale. Anything
-    /// above it means the equalities cannot be met simultaneously: the face is
-    /// wrong, not the arithmetic.
+    /// The largest residual that rounding leaves on a consistent face. Above it the equalities
+    /// contradict each other.
     pub residual_tolerance: f64,
 }
 
@@ -794,17 +701,11 @@ impl ActiveConstraintFaceGeometry {
         &self.tangent
     }
 
-    /// Minimum-Euclidean-norm solution of `A δ = rhs` over the numerically
-    /// identified row space.
+    /// The shortest solution of `A δ = rhs` over the resolved row space.
     ///
-    /// `rhs` is stated against the ORIGINAL (unnormalized) rows and is scaled
-    /// here by the same row norms the factorization used, so a face and its
-    /// positively rescaled twin produce the identical `δ`.
-    ///
-    /// Truncating the directions below the rank floor is what makes this
-    /// total: those directions cannot be resolved by any step of bounded norm,
-    /// so the honest answer is the solution that ignores them plus the
-    /// residual they leave — reported, not swallowed.
+    /// `rhs` belongs to the original rows and is scaled here as they were, so rescaled rows give
+    /// the same `δ`. No step of bounded length resolves a direction below the rank band: the
+    /// solution leaves it out and reports the residual.
     pub fn minimum_norm_particular(
         &self,
         rhs: &Array1<f64>,
@@ -844,12 +745,9 @@ impl ActiveConstraintFaceGeometry {
             .fold(0.0_f64, f64::max);
         let delta_norm = delta.dot(&delta).sqrt();
         let rhs_norm = scaled_rhs.dot(&scaled_rhs).sqrt();
-        // Backward-error bound for a truncated-SVD least-squares solve. The
-        // rows are unit-normalized, so `‖A‖₂ ≤ √rows`, and a CONSISTENT face
-        // leaves at most `O(eps)·(‖A‖‖δ‖ + ‖rhs‖)`. Same `100·eps·max(k,p)`
-        // factor the rank floor above uses, and — like it — scale-covariant
-        // with no absolute floor, so a face stated in tiny units is not
-        // declared inconsistent for being small.
+        // Backward error of a least-squares solve by a truncated SVD: the rows have unit length, so
+        // `‖A‖₂ ≤ √rows`, and a consistent face leaves at most `O(eps)·(‖A‖‖δ‖ + ‖rhs‖)`. No
+        // absolute floor, so a face in tiny units is not called inconsistent for being small.
         let residual_tolerance =
             self.rounding() * ((rows as f64).sqrt() * delta_norm + rhs_norm);
         Ok(ParticularFaceSolution {
@@ -919,9 +817,8 @@ mod active_constraint_tangent_geometry_tests {
 
     #[test]
     fn direct_rectangular_factorization_preserves_ill_conditioned_row_rank() {
-        // The two independent rows have condition number O(1e8), so forming
-        // AᵀA pushes their squared condition to machine precision. The true
-        // tangent is exactly the third coordinate and must remain one-dimensional.
+        // The rows have condition number O(1e8), and that of AᵀA is at machine precision. The true
+        // tangent is the third coordinate.
         let a = ndarray::array![[1.0, 1.0, 0.0], [1.0, 1.0 + 1e-7, 0.0]];
         let ActiveConstraintTangentGeometry::Tangent(z) =
             active_constraint_tangent_geometry(&a).expect("direct SVD geometry")
@@ -968,10 +865,9 @@ mod active_constraint_tangent_geometry_tests {
         }
     }
 
-    /// #2469: the row rank is read at the SVD's own band `max(rows, p)·ε·σ_max`.
-    /// Two unit rows at angle `θ ≈ 1.33e-14` have `σ₂ ≈ θ/√2 ≈ 9.4e-15`, ten
-    /// times that band (`3·ε·√2 ≈ 9.4e-16`) and a tenth of the `100×` cutoff it
-    /// replaced. The face is rank two, and its tangent is the one untouched axis.
+    /// The row rank is read at the SVD's own band (#2469). Two unit rows at the angle
+    /// `θ ≈ 1.33e-14` have `σ₂ ≈ θ/√2 ≈ 9.4e-15`, ten times the band `3·ε·√2 ≈ 9.4e-16`: the face
+    /// has rank two, and its tangent is the untouched axis.
     #[test]
     fn row_rank_is_read_at_the_svd_rounding_band_2469() {
         let theta = 1.33e-14_f64;
@@ -998,10 +894,8 @@ mod active_constraint_tangent_geometry_tests {
 
     #[test]
     fn face_geometry_and_tangent_geometry_cannot_disagree_about_rank_2600() {
-        // Two rows whose normalized independence is O(1e-8) and a third
-        // coordinate nobody touches. Both entry points must report the same
-        // rank and the same tangent dimension, because they now read the same
-        // rule off the same factorization.
+        // Two rows, independent to O(1e-8), and a coordinate nobody touches: both entry points
+        // report the same rank and tangent.
         let a = ndarray::array![[1.0, 1.0, 0.0], [1.0, 1.0 + 1e-8, 0.0]];
         let geometry = active_constraint_face_geometry(&a).expect("face geometry");
         assert_eq!(geometry.rank(), 2);
@@ -1014,10 +908,8 @@ mod active_constraint_tangent_geometry_tests {
             panic!("face geometry must agree that the face has a tangent");
         };
         assert_eq!(direct.dim(), shared.dim());
-        // Both bases are built by the same pivoted completion
-        // from the same rank, so they span the same line; assert the span
-        // rather than the bits, since only one of the two SVD calls also asks
-        // for `U` and the factorization is free to differ in the last digits.
+        // The two SVD calls may differ in the last digits, since only one asks for `U`: compare the
+        // lines the bases span.
         for row in a.rows() {
             for column in shared.columns() {
                 assert!(row.dot(&column).abs() / row.dot(&row).sqrt() < 1e-12);
@@ -1027,9 +919,8 @@ mod active_constraint_tangent_geometry_tests {
 
     #[test]
     fn minimum_norm_particular_solves_a_consistent_face_and_reports_its_residual_2600() {
-        // Rank-one face in three dimensions: `x = 2` with a redundant restated
-        // copy at ten times the scale. The minimum-norm solution is the axis
-        // point, and it must not depend on the redundancy or the row scaling.
+        // `x = 2`, stated twice, once at ten times the scale. The shortest solution is the axis
+        // point and depends on neither.
         let a = ndarray::array![[1.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
         let rhs = ndarray::array![2.0, 20.0];
         let geometry = active_constraint_face_geometry(&a).expect("face geometry");
@@ -1051,9 +942,7 @@ mod active_constraint_tangent_geometry_tests {
 
     #[test]
     fn minimum_norm_particular_names_an_inconsistent_face_instead_of_solving_it_2600() {
-        // The same two parallel rows now demand contradictory offsets. No step
-        // satisfies both, and that has to surface as a residual above the
-        // backward-error bound rather than as a plausible-looking `delta`.
+        // The two parallel rows contradict each other: the residual must exceed the rounding bound.
         let a = ndarray::array![[1.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
         let rhs = ndarray::array![2.0, 30.0];
         let geometry = active_constraint_face_geometry(&a).expect("face geometry");
@@ -1293,37 +1182,24 @@ impl HessianFactorization for FaceModeResponse {
     }
 }
 
-/// If the inner solution carries a non-empty active inequality-constraint
-/// set, restrict the implicit response of its constrained mode to the face and
-/// keep whatever value/trace geometry the solution's kernel carries.
+/// Evaluates a solution with active inequality constraints with the response of its mode held on
+/// the face; `Ok(None)` without such constraints.
 ///
-/// A producer that installs a `penalty_subspace_trace` owns the criterion's
-/// geometry. The custom-family projected route builds that kernel on the active
-/// face, pricing 1/2 log|Z' M_true Z|+ with u_s = Z V (gam#2894, option A). That
-/// supersedes 4c3c7f960's full-space value for constrained families: a
-/// full-space pseudo-determinant drops an eigenvalue crossing zero off the face,
-/// and its gradient never vanishes there. A solution without a kernel keeps the
-/// full-space operator determinant.
+/// With `Z` an orthonormal basis of `null(A_act)` and `M_true` the inner stationarity system, which
+/// may differ from the operator of the log-determinant (#2612),
 ///
-/// Active geometry enters through the derivative of the constrained mode. With
-/// Z an orthonormal basis of null(A_act),
+///   d beta_hat / d theta = -Z (Z' M_true Z)^-1 Z' d g / d theta
 ///
-/// d beta_hat / d theta = -Z (Z' M_true Z)^-1 Z' d g / d theta
+/// while the active rows stay in place. Rows that move with theta take the mode with them
+/// ([`FaceMotion`]), for which the cone term gets the face. The value and the traces keep the
+/// geometry of the solution's kernel: with a `penalty_subspace_trace` the determinant on the face,
+/// `1/2 log|Z' M_true Z|+` (gam#2894), because a full-space pseudo-determinant drops an eigenvalue
+/// that crosses zero off the face and its gradient never vanishes there. Without one it is the
+/// determinant of the full-space operator.
 ///
-/// while the active rows stay in place, where M_true is the inner stationarity
-/// system (which may deliberately differ from the log-determinant operator;
-/// #2612). Rows that move with theta take the mode with them ([`FaceMotion`]),
-/// for which the cone term gets the face. The borrowed solution
-/// therefore retains the solution's value/trace objects and installs only this
-/// tangent-restricted mode-response operator. Clearing active_constraints on
-/// it prevents recursion; the constraint's first-order effect is already
-/// represented by the installed operator.
-///
-/// Returns Ok(None) when no active constraints are present and Ok(Some(result))
-/// after evaluating the full-space criterion with the constrained response. A
-/// backend that cannot materialize the true response curvature returns a named
-/// error rather than silently differentiating through the log-determinant
-/// curvature.
+/// The evaluated copy has no active constraints, which ends the recursion. A backend that can't
+/// state the true response curvature gives an error and is not differentiated through the
+/// log-determinant's.
 pub(crate) fn try_tangent_projected_evaluate(
     solution: &InnerSolution<'_>,
     rho: &[f64],
@@ -1367,9 +1243,8 @@ pub(crate) fn try_tangent_projected_evaluate(
     let constrained = InnerSolution {
         log_likelihood: solution.log_likelihood,
         penalty_quadratic: solution.penalty_quadratic,
-        // Value and trace geometry are the kernel's: on the face for the
-        // custom-family projected route (gam#2894). Only the constrained mode
-        // response is installed here.
+        // Only the response of the constrained mode is installed here; value and traces keep the
+        // kernel's geometry.
         hessian_op: Arc::clone(&solution.hessian_op),
         mode_response_op: Some(constrained_mode_response),
         beta: solution.beta.clone(),
@@ -1407,37 +1282,17 @@ pub(crate) fn try_tangent_projected_evaluate(
 mod profiled_gaussian_residual_dof_tests {
     use super::profiled_gaussian_residual_dof;
 
-    /// The positive control: the refusal this replaced `.max(DENOM_RIDGE)`
-    /// with must actually fire, at the step of one in an integer where the old
-    /// clamp used to take over.
+    /// One residual degree of freedom is enough for a scale and none is not (#2669).
     #[test]
     fn refuses_at_and_below_zero_residual_dof_and_accepts_one() {
-        assert_eq!(
-            profiled_gaussian_residual_dof(8, 7.0).expect("nu = 1 is a fittable model"),
-            1.0
-        );
-        for nullspace_dim in [8.0, 9.0, 23.0] {
-            let refusal = profiled_gaussian_residual_dof(8, nullspace_dim)
-                .expect_err("nu <= 0 has no profiled scale and must refuse");
-            assert!(
-                refusal.contains("residual degrees of freedom must be positive"),
-                "refusal must name the condition, got: {refusal}"
-            );
+        for (n, unpenalized) in [(8, 7.0), (3, 2.0)] {
+            let dof = profiled_gaussian_residual_dof(n, unpenalized);
+            assert_eq!(dof.expect("one degree of freedom is left"), 1.0);
         }
-    }
-
-    /// The old clamp's whole justification was "denominator safety", and the
-    /// value it delivered at `nu <= 0` was `1e-8`, eight orders of magnitude
-    /// below the `nu = 1` it neighbours across a step of one in an integer.
-    /// Nothing may return a positive number in that regime again.
-    #[test]
-    fn no_fabricated_positive_denominator_below_one() {
-        assert!(profiled_gaussian_residual_dof(0, 0.0).is_err());
-        assert!(profiled_gaussian_residual_dof(3, 3.0).is_err());
-        assert_eq!(
-            profiled_gaussian_residual_dof(3, 2.0).expect("nu = 1"),
-            1.0
-        );
+        for (n, unpenalized) in [(8, 8.0), (8, 9.0), (8, 23.0), (0, 0.0), (3, 3.0)] {
+            let refusal = profiled_gaussian_residual_dof(n, unpenalized).expect_err("nothing left");
+            assert!(refusal.contains("residual degrees of freedom must be positive"), "{refusal}");
+        }
     }
 }
 
@@ -1447,10 +1302,9 @@ mod penalty_hyper_operator_factor_tests {
     use gam_problem::PenaltyCoordinate;
     use ndarray::{Array2, s};
 
-    /// The penalty drift operator contracts a factor through its root with two
-    /// GEMMs; each contraction must equal the dense `scale · S` it stands for,
-    /// on a block root placed inside a wider coefficient vector (rows outside
-    /// the block must come back exactly zero) and on a full-width root.
+    /// The penalty drift operator contracts a factor through its root. Each contraction equals the
+    /// dense `scale · S`, for a block root inside a wider coefficient vector, zero outside the
+    /// block, and for a full-width root.
     #[test]
     fn root_factor_contractions_match_the_dense_penalty() {
         let (p, start, end, k) = (9usize, 2usize, 7usize, 4usize);

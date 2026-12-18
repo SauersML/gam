@@ -21,7 +21,7 @@ pub struct BernoulliMarginalSlopeSavedAloReplay {
     pub link_deviation_dimension: usize,
 }
 
-pub(crate) struct BernoulliMarginalSlopeSavedAloReplayInput<'a> {
+pub(crate) struct BernoulliMarginalSlopeSavedRows<'a> {
     pub base_link: &'a InverseLink,
     pub marginal_design: &'a DesignMatrix,
     pub slope_design: &'a DesignMatrix,
@@ -50,10 +50,10 @@ fn validate_optional_flex_block(
     runtime: Option<&DeviationRuntime>,
     beta: Option<&Array1<f64>>,
     label: &str,
-) -> Result<usize, String> {
+) -> Result<(), String> {
     match (runtime, beta) {
-        (None, None) => Ok(0),
-        (Some(runtime), Some(beta)) if runtime.basis_dim() == beta.len() => Ok(beta.len()),
+        (None, None) => Ok(()),
+        (Some(runtime), Some(beta)) if runtime.basis_dim() == beta.len() => Ok(()),
         (Some(runtime), Some(beta)) => Err(format!(
             "saved {label} runtime has basis dimension {}; beta has {} entries",
             runtime.basis_dim(),
@@ -66,15 +66,13 @@ fn validate_optional_flex_block(
     }
 }
 
-/// Replay the exact fit-time BMS row program from frozen saved state.
+/// The family of a saved fit on saved rows, and its blocks at the fitted coefficients.
 ///
-/// No basis compilation, fitting, numerical differentiation, or alternate
-/// likelihood is permitted here.  The saved cubic tables are rehydrated in
-/// their fitted coefficient frame and passed to the same observed-Hessian
-/// row authority used by the optimizer.
-pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
-    input: BernoulliMarginalSlopeSavedAloReplayInput<'_>,
-) -> Result<BernoulliMarginalSlopeSavedAloReplay, String> {
+/// Its rows have the likelihood of the fit. A Jeffreys prior belongs to the fit as a whole and is
+/// not armed here.
+pub(super) fn saved_family_at_fit(
+    input: BernoulliMarginalSlopeSavedRows<'_>,
+) -> Result<(BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>), String> {
     let n = input.response.len();
     if n == 0
         || input.prior_weights.len() != n
@@ -85,7 +83,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         || input.latent_z.len() != n
     {
         return Err(format!(
-            "saved BMS ALO row mismatch: response={n}, weights={}, marginal_design={}, slope_design={}, marginal_eta={}, slope={}, z={}",
+            "saved marginal-slope row mismatch: response={n}, weights={}, marginal_design={}, slope_design={}, marginal_eta={}, slope={}, z={}",
             input.prior_weights.len(),
             input.marginal_design.nrows(),
             input.slope_design.nrows(),
@@ -98,7 +96,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         || input.slope_design.ncols() != input.slope_beta.len()
     {
         return Err(format!(
-            "saved BMS ALO affine frame mismatch: marginal design/beta={}/{}, slope design/beta={}/{}",
+            "saved marginal-slope affine frame mismatch: marginal design/beta={}/{}, slope design/beta={}/{}",
             input.marginal_design.ncols(),
             input.marginal_beta.len(),
             input.slope_design.ncols(),
@@ -113,7 +111,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         .find(|(_, weight)| !weight.is_finite() || *weight < 0.0)
     {
         return Err(format!(
-            "saved BMS ALO prior weight[{row}] must be finite and non-negative, got {weight}"
+            "saved marginal-slope prior weight[{row}] must be finite and non-negative, got {weight}"
         ));
     }
     if let Some((row, response)) = input
@@ -124,7 +122,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         .find(|(_, response)| *response != 0.0 && *response != 1.0)
     {
         return Err(format!(
-            "saved BMS ALO response[{row}] must be exactly 0 or 1, got {response}"
+            "saved marginal-slope response[{row}] must be exactly 0 or 1, got {response}"
         ));
     }
     for (label, values) in [
@@ -141,7 +139,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
             .find(|(_, value)| !value.is_finite())
         {
             return Err(format!(
-                "saved BMS ALO {label}[{row}] must be finite, got {value}"
+                "saved marginal-slope {label}[{row}] must be finite, got {value}"
             ));
         }
     }
@@ -156,19 +154,19 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
                 .find(|(_, value)| !value.is_finite())
         }) {
             return Err(format!(
-                "saved BMS ALO {label} beta[{coordinate}] must be finite, got {value}"
+                "saved marginal-slope {label} beta[{coordinate}] must be finite, got {value}"
             ));
         }
     }
     input
         .latent_measure
-        .validate("saved BMS ALO latent measure")?;
-    let score_warp_dimension = validate_optional_flex_block(
+        .validate("saved marginal-slope latent measure")?;
+    validate_optional_flex_block(
         input.score_warp_runtime,
         input.score_warp_beta,
         "score-warp",
     )?;
-    let link_deviation_dimension = validate_optional_flex_block(
+    validate_optional_flex_block(
         input.link_deviation_runtime,
         input.link_deviation_beta,
         "link-deviation",
@@ -191,7 +189,7 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
             }
             if beta.len() != geometry.width() {
                 return Err(format!(
-                    "saved BMS ALO residual beta has {} coefficients; the geometry names {}",
+                    "saved marginal-slope residual beta has {} coefficients; the geometry names {}",
                     beta.len(),
                     geometry.width()
                 ));
@@ -203,12 +201,12 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
                 .find(|(_, value)| !value.is_finite())
             {
                 return Err(format!(
-                    "saved BMS ALO residual beta[{coordinate}] must be finite, got {value}"
+                    "saved marginal-slope residual beta[{coordinate}] must be finite, got {value}"
                 ));
             }
             let a_block = input
                 .marginal_design
-                .try_to_dense_arc("saved BMS ALO residual repair conditioning span")?;
+                .try_to_dense_arc("saved marginal-slope residual repair conditioning span")?;
             Some(Arc::new(
                 super::residual_repair::ResidualBlockRuntime::from_geometry(
                     geometry.clone(),
@@ -219,16 +217,15 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         }
         _ => {
             return Err(
-                "saved BMS ALO residual repair block requires its geometry, coefficients and \
+                "saved marginal-slope residual repair block requires its geometry, coefficients and \
                  features together"
                     .to_string(),
             );
         }
     };
     let residual_dimension = residual.as_ref().map_or(0, |runtime| runtime.width());
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let family = BernoulliMarginalSlopeFamily {
-        jeffreys_armed: true,
+        jeffreys_armed: false,
         residual,
         search: None,
         y: Arc::new(input.response.clone()),
@@ -241,12 +238,9 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         slope_design: input.slope_design.clone(),
         score_warp,
         link_dev,
-        policy: policy.clone(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };
-    let slices = block_slices(&family);
-    let primary = primary_slices(&slices);
     let mut block_states = vec![
         ParameterBlockState {
             beta: input.marginal_beta.clone(),
@@ -281,16 +275,37 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         });
     }
     family.validate_exact_block_state_shapes(&block_states)?;
+    Ok((family, block_states))
+}
+
+/// Replay the exact fit-time BMS row program from frozen saved state.
+///
+/// No basis compilation, fitting, numerical differentiation, or alternate
+/// likelihood is permitted here.  The saved cubic tables are rehydrated in
+/// their fitted coefficient frame and passed to the same observed-Hessian
+/// row authority used by the optimizer.
+pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
+    input: BernoulliMarginalSlopeSavedRows<'_>,
+) -> Result<BernoulliMarginalSlopeSavedAloReplay, String> {
+    let (family, block_states) = saved_family_at_fit(input)?;
+    let residual_dimension = family.residual.as_ref().map_or(0, |runtime| runtime.width());
+    let deviation = |runtime: &Option<DeviationRuntime>| {
+        runtime.as_ref().map_or(0, DeviationRuntime::basis_dim)
+    };
+    let score_warp_dimension = deviation(&family.score_warp);
+    let link_deviation_dimension = deviation(&family.link_dev);
+    let slices = block_slices(&family);
+    let primary = primary_slices(&slices);
 
     // Every coefficient past the slope is its own coordinate.
     let coefficients: Vec<f64> =
         block_states[2..].iter().flat_map(|state| state.beta.iter().copied()).collect();
-    let (marginal_eta, slope) = (input.marginal_eta.clone(), input.slope.clone());
+    let (marginal_eta, slope) = (block_states[0].eta.clone(), block_states[1].eta.clone());
     type RowDerivatives = (f64, Array1<f64>, Array2<f64>);
     let geometry = move |row: usize, derivatives: RowDerivatives| {
         let (nll, nll_score, observed_hessian) = derivatives;
         if !nll.is_finite() {
-            return Err(format!("saved BMS ALO row {row} has negative log-likelihood {nll}"));
+            return Err(format!("saved marginal-slope row {row} has negative log-likelihood {nll}"));
         }
         let indices = [marginal_eta[row], slope[row]];
         Ok(AloRowGeometry {
@@ -391,7 +406,7 @@ mod tests {
         let response = Array1::from_vec(vec![1.0]);
         let prior_weights = Array1::from_vec(vec![1.3]);
         let replay =
-            replay_saved_bernoulli_marginal_slope_alo(BernoulliMarginalSlopeSavedAloReplayInput {
+            replay_saved_bernoulli_marginal_slope_alo(BernoulliMarginalSlopeSavedRows {
                 base_link: &InverseLink::Standard(StandardLink::Probit),
                 marginal_design: &marginal_design,
                 slope_design: &slope_design,

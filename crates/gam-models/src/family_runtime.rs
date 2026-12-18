@@ -1,13 +1,11 @@
 use crate::model_types::{EstimationError, FittedLinkState, UnifiedFitResult};
 use crate::quadrature::{
-    QuadratureContext, cloglog_posterior_meanvariance,
-    integrated_family_moments_jet, integrated_inverse_link_jetwith_state,
-    integrated_inverse_link_mean_and_derivative, logit_posterior_meanvariance,
-    logit_posterior_meanwith_deriv,
-    normal_expectation_1d_adaptive, normal_expectation_1d_adaptive_pair,
-    probit_posterior_meanvariance, reciprocal_link_posterior_meanvariance, survival_posterior_mean, survival_posterior_meanvariance,
+    QuadratureContext, cloglog_posterior_meanvariance, link_posterior_mean, logit_posterior_mean,
+    logit_posterior_meanvariance, normal_expectation_1d_adaptive,
+    normal_expectation_1d_adaptive_pair, probit_posterior_meanvariance,
+    reciprocal_link_posterior_meanvariance, survival_posterior_mean,
+    survival_posterior_meanvariance,
 };
-use crate::survival::lognormal_kernel::latent_cloglog_inverse_link_jet;
 use gam_math::half_line_normal::{ExponentialMoments, exponential_moments};
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam_solve::mixture_link::{InverseLinkJet, inverse_link_jet_for_family_public};
@@ -38,7 +36,6 @@ pub fn strategy_from_fit(
         FittedLinkState::Standard(Some(link)) => Some(InverseLink::Standard(link)),
         FittedLinkState::Standard(None) => None,
         FittedLinkState::LatentCLogLog { state } => Some(InverseLink::LatentCLogLog(state)),
-        FittedLinkState::Sas { state, .. } => Some(InverseLink::Sas(state)),
         FittedLinkState::BetaLogistic { state, .. } => Some(InverseLink::BetaLogistic(state)),
         FittedLinkState::Mixture { state, .. } => Some(InverseLink::Mixture(state)),
     };
@@ -85,44 +82,14 @@ impl ResolvedFamilyStrategy {
         eta: f64,
         se_eta: f64,
     ) -> Result<f64, EstimationError> {
-        let link_function = self.spec.link.link_function();
         match (&self.spec.response, &self.spec.link) {
             (ResponseFamily::StudentT { .. }, _) => Ok(eta),
-            (ResponseFamily::Beta { .. }, _) => {
-                logit_posterior_meanwith_deriv(eta, se_eta).map(|(mean, _)| mean)
-            }
+            (ResponseFamily::Beta { .. }, _) => logit_posterior_mean(eta, se_eta),
             (ResponseFamily::RoystonParmar, _) => Ok(survival_posterior_mean(quadctx, eta, se_eta)),
-            // An exponent past the f64 range gives +inf, the correctly rounded
-            // value of the integral.
-            _ if self.has_lognormal_mean() => Ok((eta + 0.5 * se_eta * se_eta).exp()),
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Log)) => {
                 log_probability_moments(eta, se_eta).map(|moments| moments.mean)
             }
-            (_, InverseLink::Standard(_)) => {
-                integrated_inverse_link_mean_and_derivative(quadctx, link_function, eta, se_eta)
-                    .map(|v| v.mean)
-            }
-            (_, InverseLink::LatentCLogLog(state)) => {
-                latent_cloglog_inverse_link_jet(quadctx, eta, se_eta.hypot(state.latent_sd))
-                    .map(|v| v.mean)
-            }
-            (_, InverseLink::Sas(state) | InverseLink::BetaLogistic(state)) => {
-                integrated_inverse_link_jetwith_state(
-                    quadctx,
-                    link_function,
-                    eta,
-                    se_eta,
-                    None,
-                    Some(state),
-                )
-                .map(|v| v.mean)
-            }
-            (_, InverseLink::Mixture(state)) => {
-                let likelihood = gam_problem::GlmLikelihoodSpec::canonical(
-                    LikelihoodSpec::binomial_mixture(state.clone()),
-                );
-                integrated_family_moments_jet(quadctx, &likelihood, eta, se_eta).map(|v| v.mean)
-            }
+            (_, link) => link_posterior_mean(quadctx, link, eta, se_eta),
         }
     }
 
@@ -152,7 +119,7 @@ impl ResolvedFamilyStrategy {
                 InverseLink::Standard(
                     reciprocal @ (StandardLink::Inverse | StandardLink::InverseSquared),
                 ),
-            ) => reciprocal_link_posterior_meanvariance(reciprocal.as_link_function(), eta, se_eta),
+            ) => reciprocal_link_posterior_meanvariance(*reciprocal, eta, se_eta),
             (_, InverseLink::Standard(StandardLink::Logit)) => {
                 logit_posterior_meanvariance(eta, se_eta)
             }
@@ -168,7 +135,7 @@ impl ResolvedFamilyStrategy {
             }
             (
                 _,
-                InverseLink::Standard(_) | InverseLink::Sas(_) | InverseLink::BetaLogistic(_),
+                InverseLink::Standard(_) | InverseLink::BetaLogistic(_),
             ) => self.quadrature_meanvariance(eta, se_eta),
             (_, InverseLink::LatentCLogLog(_) | InverseLink::Mixture(_)) => {
                 let mean = self.posterior_mean(quadctx, eta, se_eta)?;
@@ -213,7 +180,7 @@ impl ResolvedFamilyStrategy {
             // logistic of η whatever its link tag, as `posterior_mean` integrates it.
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit))
             | (ResponseFamily::Beta { .. }, _) => {
-                logit_posterior_meanwith_deriv(-eta, se_eta).map(|(mean, _)| mean)
+                logit_posterior_mean(-eta, se_eta)
             }
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Probit)) => {
                 // E[Φ(η)] = Φ(eta / √(1 + se²)), so E[1 − Φ(η)] = Φ(−eta / √(1 + se²)).
@@ -438,8 +405,7 @@ mod log_link_public_jet_tests {
             for link in [StandardLink::Inverse, StandardLink::InverseSquared] {
                 let strategy = standard_strategy(response.clone(), link);
                 let expected =
-                    reciprocal_link_posterior_meanvariance(link.as_link_function(), eta, se)
-                        .unwrap();
+                    reciprocal_link_posterior_meanvariance(link, eta, se).unwrap();
                 assert_eq!(
                     strategy.posterior_meanvariance(&quadctx, eta, se).unwrap(),
                     expected
@@ -466,13 +432,13 @@ mod log_link_public_jet_tests {
     /// has no digit of it. At a wide `se` the two agree.
     #[test]
     fn quadrature_variances_survive_a_small_standard_error() {
-        use gam_problem::{LatentCLogLogState, LinkComponent, MixtureLinkState, SasLinkState};
-        let shape = SasLinkState { epsilon: 0.2, log_delta: -0.1, delta: (-0.1_f64).exp() };
+        use gam_problem::{
+            BetaLogisticState, LatentCLogLogState, LinkComponent, MixtureLinkState,
+        };
         let links = [
             InverseLink::Standard(StandardLink::LogLog),
             InverseLink::Standard(StandardLink::Cauchit),
-            InverseLink::Sas(shape),
-            InverseLink::BetaLogistic(shape),
+            InverseLink::BetaLogistic(BetaLogisticState::at(0.2, -0.1)),
             InverseLink::LatentCLogLog(LatentCLogLogState::new(0.4).unwrap()),
             InverseLink::Mixture(MixtureLinkState {
                 components: vec![LinkComponent::Probit, LinkComponent::CLogLog],

@@ -1,10 +1,9 @@
-//! Turning an operator into a dense matrix, under the memory policy.
+//! Turning an operator into a dense matrix, within the memory budget.
 
 use super::MatrixError;
 use super::operator::DenseDesignOperator;
 use gam_runtime::resource::{
-    MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, MemoryReservation,
-    ResourcePolicy, dense_f64_bytes, rows_for_target_bytes,
+    MatrixMaterializationError, MemoryGovernor, MemoryReservation, rows_for_target_bytes,
 };
 use ndarray::{Array2, s};
 
@@ -59,52 +58,8 @@ fn refusal(n: usize, p: usize, context: &str, reason: &str) -> String {
     MatrixError::DensificationRefused { reason }.into()
 }
 
-/// Refuses a dense copy that the caller's policy, or the one `design` was built under, forbids.
-///
-/// A refusal by size names both numbers, in exact bytes. A limit near zero is not a large design:
-/// the governor fails closed when it cannot read the memory limit of its environment, and that is
-/// mended at the probe (gam#2684).
-pub(super) fn allow_dense<O: DenseDesignOperator + ?Sized>(
-    design: &O,
-    policy: &ResourcePolicy,
-    context: &str,
-) -> Result<(), String> {
-    let (n, p) = (design.nrows(), design.ncols());
-    let bytes = dense_f64_bytes(n, p).unwrap_or(usize::MAX);
-    for policy in [Some(policy.material_policy()), design.materialization_policy()].into_iter().flatten() {
-        if !policy.allow_operator_materialization {
-            return Err(refusal(n, p, context, "its policy requires that it is streamed"));
-        }
-        let limit = policy.max_single_dense_bytes;
-        if bytes > limit {
-            let reason = format!(
-                "its {bytes} bytes exceed the limit of {limit} bytes for one matrix (a limit near \
-                 zero means that no memory budget could be measured)"
-            );
-            return Err(refusal(n, p, context, &reason));
-        }
-    }
-    Ok(())
-}
-
 /// The dense copy that a caller without a `Result` has committed to.
 pub(super) fn required<T>(dense: Result<T, String>) -> T {
     // SAFETY: an accessor that returns a dense matrix is only called where one is allowed.
     dense.unwrap_or_else(|reason| std::panic::panic_any(reason))
-}
-
-pub(super) fn merge_operator_materialization_policies(
-    left: Option<MaterializationPolicy>,
-    right: Option<MaterializationPolicy>,
-) -> Option<MaterializationPolicy> {
-    match (left, right) {
-        (None, policy) | (policy, None) => policy,
-        (Some(left), Some(right)) => Some(MaterializationPolicy {
-            max_single_dense_bytes: left
-                .max_single_dense_bytes
-                .min(right.max_single_dense_bytes),
-            allow_operator_materialization: left.allow_operator_materialization
-                && right.allow_operator_materialization,
-        }),
-    }
 }

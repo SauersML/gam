@@ -11,7 +11,8 @@ use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
 };
-use gam_problem::{Derivative, OrderedRhoBounds, OuterEval};
+use crate::seeding::OrderedRhoBounds;
+use gam_problem::{Derivative, OuterEval};
 use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
@@ -41,7 +42,7 @@ impl SearchProblem<'_> {
         let domain = &self.domain;
         let tail = shape.map_or(0, ShapeSearch::dim);
         let (lower, upper) = shape.map_or_else(Default::default, |shape| {
-            shape.bounds(self.cfg.link_function())
+            shape.bounds()
         });
         let limits = |of_rho: &[bool]| [of_rho, &vec![false; tail]].concat();
         OuterProblem::new(domain.lower.len() + tail)
@@ -183,18 +184,19 @@ impl SearchProblem<'_> {
         Ok(start)
     }
 
-    /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape, and
-    /// probe the least-penalized face as [`Self::over_rho`] does.
+    /// Search `(ρ, shape)` jointly on the LAML, the shape from this `start` and with no prior
+    /// on it, and probe the least-penalized face as [`Self::over_rho`] does.
     pub(super) fn over_rho_and_shape(
         &self,
         state: &mut RemlState<'_>,
         shape: &ShapeSearch,
+        start: Vec<f64>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let k = self.domain.lower.len();
         let problem = self.outer_problem(state, Some(shape));
         let first = problem
             .clone()
-            .with_initial_rho(joint(&self.start_rho(state, None)?, shape.start()));
+            .with_initial_rho(joint(&self.start_rho(state, None)?, start));
         let certified = self.run_over_rho_and_shape(state, &first, shape)?;
         if k == 0 {
             return Ok((certified, None));
@@ -333,8 +335,8 @@ fn seed_inner_beta(
 /// the link state stores them through its smooth bounds.
 pub(super) enum ShapeSearch {
     Mixture(MixtureLinkSpec),
-    /// `(ε, ln δ)` of a sinh-arcsinh or beta-logistic link.
-    Sas(SasLinkSpec),
+    /// `(ε, ln δ)` of a beta-logistic link.
+    BetaLogistic(BetaLogisticState),
     /// `(ln(σ/s₀), ln ν)` at the response's own scale `s₀`
     /// ([`pirls::student_t_reference_scale`]). The shift leaves every
     /// derivative in `ln σ` alone and makes the coordinate, its box and its zero
@@ -349,7 +351,7 @@ impl ShapeSearch {
     /// The shape `opts` asks this fit to search, if any.
     pub(super) fn of(
         opts: &ExternalOptimOptions,
-        sas_link: Option<SasLinkSpec>,
+        beta_logistic: Option<BetaLogisticState>,
         cfg: &RemlConfig,
         y: ArrayView1<'_, f64>,
         offset: ArrayView1<'_, f64>,
@@ -360,11 +362,11 @@ impl ShapeSearch {
             .mixture_link
             .clone()
             .filter(|spec| opts.fit.optimize_mixture && !spec.initial_rho.is_empty());
-        let sas = sas_link.filter(|_| opts.fit.optimize_sas);
+        let beta_logistic = beta_logistic.filter(|_| opts.fit.optimize_beta_logistic);
         Ok(if let Some(spec) = mixture {
             Some(Self::Mixture(spec))
-        } else if let Some(spec) = sas {
-            Some(Self::Sas(spec))
+        } else if let Some(state) = beta_logistic {
+            Some(Self::BetaLogistic(state))
         } else if cfg.likelihood.student_t_parameters().is_some() {
             Some(Self::StudentT(pirls::student_t_reference_scale(
                 y, offset, w,
@@ -391,39 +393,60 @@ impl ShapeSearch {
     fn dim(&self) -> usize {
         match self {
             Self::Mixture(spec) => spec.initial_rho.len(),
-            Self::Sas(_) | Self::StudentT(_) => 2,
+            Self::BetaLogistic(_) | Self::StudentT(_) => 2,
             Self::NegativeBinomial(_) => 1,
         }
     }
 
-    pub(super) fn start(&self) -> Vec<f64> {
+    /// Where the search starts: at the values of an `earlier` fit's likelihood, if it has them
+    /// ([`FitOptions::start_likelihood`]). One at the edge of its range says only that those rows
+    /// and that basis found no end there.
+    pub(super) fn start(&self, earlier: Option<&LikelihoodSpec>) -> Vec<f64> {
+        let known = earlier.and_then(|earlier| match (self, &earlier.link, &earlier.response) {
+            (Self::Mixture(spec), InverseLink::Mixture(state), _)
+                if state.components == spec.components =>
+            {
+                Some(state.rho.to_vec())
+            }
+            (Self::BetaLogistic(_), InverseLink::BetaLogistic(state), _) => {
+                Some(vec![state.epsilon(), state.log_delta()])
+            }
+            (Self::StudentT(reference), _, ResponseFamily::StudentT { sigma, nu }) => {
+                Some(vec![(sigma / reference).ln(), nu.ln()])
+            }
+            (Self::NegativeBinomial(reference), _, ResponseFamily::NegativeBinomial { theta, .. }) => {
+                Some(vec![(theta / reference).ln()])
+            }
+            _ => None,
+        });
+        let (lower, upper) = precision_box();
+        known
+            .filter(|at| at.iter().all(|&at| lower < at && at < upper))
+            .unwrap_or_else(|| self.neutral())
+    }
+
+    /// The shape of a fit that knows nothing yet. The range of the strengths is measured there.
+    pub(super) fn neutral(&self) -> Vec<f64> {
         match self {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
-            Self::Sas(spec) => vec![spec.initial_epsilon, spec.initial_log_delta],
+            Self::BetaLogistic(state) => vec![state.epsilon(), state.log_delta()],
             Self::StudentT(_) => vec![0.0, 0.0],
             Self::NegativeBinomial(_) => vec![0.0],
         }
     }
 
     /// Each is a log-scale or shape coordinate with no penalty spectrum, so it
-    /// takes the precision box (#2902, #4482), except that sinh-arcsinh's
-    /// `ln δ` passes a smooth bound and stops moving at the edge of its support.
-    fn bounds(&self, link: LinkFunction) -> (Vec<f64>, Vec<f64>) {
+    /// takes the precision box (#2902, #4482).
+    fn bounds(&self) -> (Vec<f64>, Vec<f64>) {
         let (lower, upper) = precision_box();
-        let mut bounds = (vec![lower; self.dim()], vec![upper; self.dim()]);
-        if matches!(self, Self::Sas(_)) && !matches!(link, LinkFunction::BetaLogistic) {
-            (bounds.0[1], bounds.1[1]) = crate::mixture_link::smooth_bound_support(
-                crate::mixture_link::sas_log_delta_domain_bound(),
-            );
-        }
-        bounds
+        (vec![lower; self.dim()], vec![upper; self.dim()])
     }
 
     fn context(&self) -> &'static str {
         match self {
             Self::StudentT(_) => "Student-t scale and degrees of freedom",
             Self::NegativeBinomial(_) => "negative-binomial overdispersion",
-            Self::Mixture(_) | Self::Sas(_) => "mixture/SAS flexible link",
+            Self::Mixture(_) | Self::BetaLogistic(_) => "shape of the link",
         }
     }
 
@@ -435,8 +458,8 @@ impl ShapeSearch {
     ) -> Result<RemlConfig, EstimationError> {
         let mut cfg = cfg.clone();
         let family_link = cfg.link_function();
-        let link = |mixture: Option<&MixtureLinkSpec>, sas: Option<SasLinkSpec>| {
-            resolved_external_inverse_link(family_link, None, mixture, sas)
+        let link = |mixture: Option<&MixtureLinkSpec>, shape: Option<BetaLogisticState>| {
+            resolved_external_inverse_link(family_link, None, mixture, shape)
         };
         match self {
             Self::Mixture(spec) => {
@@ -446,14 +469,9 @@ impl ShapeSearch {
                 };
                 cfg.link_kind = link(Some(&spec), None)?;
             }
-            Self::Sas(_) => {
-                cfg.link_kind = link(
-                    None,
-                    Some(SasLinkSpec {
-                        initial_epsilon: at[0],
-                        initial_log_delta: at[1],
-                    }),
-                )?;
+            Self::BetaLogistic(_) => {
+                let shape = BetaLogisticState::at(at[0], at[1]);
+                cfg.link_kind = link(None, Some(shape))?;
             }
             Self::StudentT(reference) => {
                 cfg.likelihood = cfg
@@ -472,7 +490,7 @@ impl ShapeSearch {
 pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
     state.set_link_states(
         cfg.link_kind.mixture_state().cloned(),
-        cfg.link_kind.sas_state().copied(),
+        cfg.link_kind.beta_logistic_state().copied(),
     );
     state.set_likelihood_parameters(&cfg.likelihood);
 }
@@ -488,8 +506,8 @@ pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
 ///
 /// So P-IRLS is solved at ρ = 0, the reference point `canonical_rho_keys` uses too, without a warm
 /// start, and the ordinary capture path freezes ψ at that solve's converged η. If it doesn't
-/// converge, the caller's full-length heuristic ρ, clamped into the design's resolvability
-/// envelope, is the one other anchor tried.
+/// converge, the fit ends here and says so: ψ from a caller's ρ or from a later trial would be one
+/// that depends on the start or the path.
 ///
 /// The warm-start slots are emptied on the way in, so the anchor can't inherit a caller's β. The β
 /// it leaves behind is a function of data and model too and stays, so that a cold and a warm run
@@ -506,24 +524,24 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     reml_state: &RemlState<'_>,
     resolved_likelihood_scale: &gam_problem::ResolvedLikelihoodScale,
     k: usize,
-    heuristic_log_lambdas: Option<&[f64]>,
     external_hyper_count: usize,
 ) -> Result<(), EstimationError> {
-    let (frozen, family) = match resolved_likelihood_scale {
+    let family = match resolved_likelihood_scale {
         gam_problem::ResolvedLikelihoodScale::Gamma {
             estimated: true, ..
-        } => (&reml_state.frozen_gamma_shape, "gamma shape"),
+        } => "gamma shape",
         gam_problem::ResolvedLikelihoodScale::Tweedie {
             estimated: true, ..
-        } => (&reml_state.frozen_tweedie_phi, "tweedie dispersion"),
+        } => "tweedie dispersion",
         gam_problem::ResolvedLikelihoodScale::BetaPrecision {
             estimated: true, ..
-        } => (&reml_state.frozen_beta_phi, "beta precision"),
+        } => "beta precision",
         gam_problem::ResolvedLikelihoodScale::Dispersion {
             estimated: true, ..
-        } => (&reml_state.frozen_dispersion_phi, "dispersion"),
+        } => "dispersion",
         _ => return Ok(()),
     };
+    let frozen = &reml_state.frozen_scale;
     if k == 0 || frozen.load(Ordering::Relaxed) != 0 {
         return Ok(());
     }
@@ -532,62 +550,27 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
     reml_state.clear_warm_start_mode();
     reml_state.clear_warm_start_adaptive_signals();
 
-    // The anchors are clamped into the envelope of the design's own #2812
-    // resolvability domain, the domain the λ search then runs on (#2902 row 9).
-    // Past the ρ = 0 anchor they are tried only when its inner solve refused.
-    // They are read at the prior weights: the start working weight carries the
-    // nuisance this freeze is about to fix, so it is not yet defined here.
-    let (domain_lower, domain_upper) =
-        crate::estimate::rho_domain::resolvability_domain_from_design(
-            reml_state.weights,
-            &reml_state.x,
-            &reml_state.canonical_penalties,
-        )
-        .map_err(EstimationError::LayoutError)?;
-    let envelope = gam_problem::OrderedRhoBounds::envelope(
-        domain_lower.iter().copied(),
-        domain_upper.iter().copied(),
-    )?;
-    let mut anchors = vec![Array1::<f64>::zeros(k)];
-    let known = |given: &&[f64]| given.len() == k && given.iter().all(|value| value.is_finite());
-    if let Some(heuristic) = heuristic_log_lambdas.filter(known) {
-        let clamped = Array1::from_iter(heuristic.iter().map(|&value| envelope.clamp(value)));
-        if clamped.iter().any(|value| *value != 0.0) {
-            anchors.push(clamped);
-        }
-    }
-    for anchor in &anchors {
-        if let Err(error) = reml_state.compute_cost_with_ext_count(anchor, external_hyper_count) {
-            log::trace!("[OUTER] nuisance anchor candidate rejected: {error:?}");
-            continue;
-        }
-        let bits = frozen.load(Ordering::Relaxed);
-        if bits != 0 {
-            log::debug!(
-                "[OUTER] {family} λ-search freeze anchored at ρ=[{}] before any warm start (#2363): \
-                 value {:.6e}; the outer criterion is now a function of the data and the model spec alone",
-                anchor
-                    .iter()
-                    .take(4)
-                    .map(|value| format!("{value:.3}"))
-                    .collect::<Vec<_>>()
-                    .join(","),
-                f64::from_bits(bits),
-            );
-            break;
-        }
-    }
-    if frozen.load(Ordering::Relaxed) == 0 {
-        // No deterministic anchor produced a converged inner solve. The search
-        // is about to try the same points and will report its own refusal;
-        // leaving the freeze unset keeps the pre-existing capture path rather
-        // than converting an outer-search failure into a different error here.
+    let anchor = Array1::<f64>::zeros(k);
+    let solved = reml_state.compute_cost_with_ext_count(&anchor, external_hyper_count);
+    let bits = frozen.load(Ordering::Relaxed);
+    if bits != 0 {
         log::debug!(
-            "[OUTER] no deterministic anchor converged for the {family} λ-search freeze; \
-             the outer criterion cannot be pinned before the outer search"
+            "[OUTER] the {family} is held at {:.6e} for the whole λ search, from the solve at ρ = 0 \
+             (#2363)",
+            f64::from_bits(bits),
         );
+        return Ok(());
     }
-    Ok(())
+    match solved {
+        // No other trial cures this one, so it is the fit's refusal and not a trial's.
+        Err(error) if error.is_trial_point_infeasible() => {
+            Err(EstimationError::RemlOptimizationFailed(format!(
+                "the search holds one {family}, estimated where every smoothing parameter is 1, and \
+                 the solve there found no minimum: {error}"
+            )))
+        }
+        other => other.map(drop),
+    }
 }
 
 /// `gᵀH⁻¹g` over the coordinates with a gradient, twice what a Newton step gains. A
@@ -711,28 +694,22 @@ mod certified_shape_tests {
             let t = 2.0 * (i as f64 + 0.5) / n as f64 - 1.0;
             [1.0, 2.0 * t, (5.0 * t).sin()][j]
         });
-        let link = |epsilon: f64, log_delta: f64| SasLinkSpec {
-            initial_epsilon: epsilon,
-            initial_log_delta: log_delta,
-        };
-        let truth = state_from_sasspec(link(0.3, -0.25)).expect("a valid shape");
+        let truth = BetaLogisticState::at(0.3, -0.25);
         let y = x.dot(&array![-0.2, 1.1, 0.5]).mapv(|eta| {
-            let mean = crate::mixture_link::sas_inverse_link_jet(eta, truth.epsilon, truth.log_delta)
-                .expect("a finite predictor")
-                .mu;
+            let mean = crate::mixture_link::beta_logistic_inverse_link_jet(eta, &truth).mu;
             (trials * mean).round() / trials
         });
         let w = Array1::from_elem(n, trials);
         let offset = Array1::zeros(n);
         let penalties = || vec![BlockwisePenalty::new(1..3, Array2::eye(2))];
-        let options = |start: SasLinkSpec, optimize_sas: bool| ExternalOptimOptions {
+        let options = |start: BetaLogisticState, optimize_beta_logistic: bool| ExternalOptimOptions {
             family: LikelihoodSpec::new(
                 ResponseFamily::Binomial,
-                InverseLink::Sas(state_from_sasspec(start).expect("a valid start")),
+                InverseLink::BetaLogistic(start),
             ),
             fit: FitOptions {
-                sas_link: Some(start),
-                optimize_sas,
+                beta_logistic: Some(start),
+                optimize_beta_logistic,
                 compute_inference: false,
                 max_iter: 200,
                 tol: 1e-8,
@@ -747,11 +724,11 @@ mod certified_shape_tests {
             offset.view(),
             penalties(),
             None,
-            &options(link(0.0, 0.0), true),
+            &options(BetaLogisticState::default(), true),
         )
         .expect("a certified fit");
-        let FittedLinkState::Sas { state, .. } = fit.fitted_link else {
-            panic!("a sinh-arcsinh fit reports its link");
+        let FittedLinkState::BetaLogistic { state, .. } = fit.fitted_link else {
+            panic!("a beta-logistic fit reports its link");
         };
         let at_reported_shape = crate::estimate::evaluate_externalcost(
             y.view(),
@@ -759,7 +736,7 @@ mod certified_shape_tests {
             x,
             offset.view(),
             &penalties(),
-            &options(link(state.epsilon, state.log_delta), false),
+            &options(state, false),
             &fit.log_lambdas,
         )
         .expect("the criterion at the reported point");

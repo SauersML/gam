@@ -8,7 +8,7 @@ use gam_math::probability::standard_normal_quantile;
 use gam_math::special::trigamma;
 use gam_problem::{
     LikelihoodScaleMetadata, LinkComponent, LogSmoothingParamsView, MixtureLinkSpec,
-    PRIMAL_FEASIBILITY_TOL, SasLinkState,
+    PRIMAL_FEASIBILITY_TOL, BetaLogisticState,
 };
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::array;
@@ -53,8 +53,8 @@ fn working_row(
     rule.rows(array![y].view(), &array![eta], array![weight].view()).map(|rows| rows[0])
 }
 
-/// `W = w μ′²/(φ V(μ))` and `z = η + (y − μ)/μ′`, and every derivative a row carries is the slope
-/// of the value before it.
+/// `W = w μ′²/(φ V(μ))` and `z = η + (y − μ)/μ′`, and the derivatives a row carries are the slopes
+/// of its weight.
 #[test]
 fn a_row_follows_from_its_variance_and_its_link() {
     use StandardLink::{
@@ -122,11 +122,10 @@ fn a_row_follows_from_its_variance_and_its_link() {
         let near = |got: f64, want: f64, size: f64, what: &str| {
             assert!((got - want).abs() <= 1e-6 * size, "{label}: {what} is {got:e}, not {want:e}");
         };
-        let [d1, d2, d3] = row.link;
-        let link_size = d1.abs() + d2.abs() + d3.abs();
-        near(d1, slope(|row| row.mu), link_size, "dμ/dη");
-        near(d2, slope(|row| row.link[0]), link_size, "d²μ/dη²");
-        near(d3, slope(|row| row.link[1]), link_size, "d³μ/dη³");
+        let (mu, d1) =
+            crate::mixture_link::inverse_link_mu_d1_for_inverse_link(&standard(link), eta)
+                .expect("a mean");
+        near(row.mu, mu, mu.abs(), "μ");
         near(row.weight, weight * d1 * d1 / (phi * variance(row.mu)), row.weight, "W");
         near(row.z, eta + (y - row.mu) / d1, 1.0, "z");
         let weight_size = row.weight + row.c.abs() + row.d.abs();
@@ -145,7 +144,6 @@ fn log_link_rows_are_exact_at_the_ends_of_their_domain() {
     {
         let row = working_row(&poisson, y, eta, weight).expect("a row of the log link");
         assert_eq!(row.mu, eta.exp());
-        assert_eq!(row.link, [row.mu; 3]);
         assert_eq!([row.weight, row.c, row.d], [weight * row.mu; 3]);
         assert!(row.z.is_finite() && (weight > 0.0 || row.z == eta), "z = {}", row.z);
     }
@@ -600,13 +598,8 @@ fn the_observed_beta_weight_keeps_its_order_in_the_tails() {
 fn a_row_has_the_curvature_of_its_score() {
     let log = standard(StandardLink::Log);
     let logit = standard(StandardLink::Logit);
-    let state = |epsilon: f64, log_delta: f64| SasLinkState {
-        epsilon,
-        log_delta,
-        delta: log_delta.exp(),
-    };
-    let beta_logistic = InverseLink::BetaLogistic(state(0.35, 0.6));
-    let sas = InverseLink::Sas(state(-0.3, 0.25));
+    let beta_logistic =
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.35, 0.6));
     let mixture = InverseLink::Mixture(
         crate::mixture_link::state_fromspec(&MixtureLinkSpec {
             components: vec![LinkComponent::Logit, LinkComponent::Probit],
@@ -627,9 +620,6 @@ fn a_row_has_the_curvature_of_its_score() {
         (ResponseFamily::Binomial, &beta_logistic, 1.0, 300.0),
         (ResponseFamily::Binomial, &beta_logistic, 0.0, 764.0),
         (ResponseFamily::Binomial, &beta_logistic, 0.25, -900.0),
-        (ResponseFamily::Binomial, &sas, 1.0, 8.0),
-        (ResponseFamily::Binomial, &sas, 0.0, 60.0),
-        (ResponseFamily::Binomial, &sas, 0.25, -60.0),
         (ResponseFamily::Binomial, &mixture, 1.0, -2.0),
         (ResponseFamily::Binomial, &mixture, 0.0, 2.0),
     ] {
@@ -650,7 +640,7 @@ fn a_row_has_the_curvature_of_its_score() {
                 .eta_score
         };
         // Five points: the error is `h⁴/30` of the score's fifth derivative, and the score's
-        // rounding over `h`. The sinh-arcsinh score at 8 falls by `e^26` for each unit.
+        // rounding over `h`.
         let h = 0.001;
         let slope = (8.0 * (score(eta + h) - score(eta - h))
             - (score(eta + 2.0 * h) - score(eta - 2.0 * h)))
@@ -989,7 +979,7 @@ fn a_cold_start_is_the_constant_mean() {
     let (y, phi) = (array![0.6_f64, 1.4, 0.9, 2.2], 0.7);
     let config = config(
         canonical(ResponseFamily::InverseGaussian, &standard(StandardLink::InverseSquared))
-            .with_dispersion_phi_frozen_for_search(phi),
+            .with_scale_held(phi),
         100,
     );
     let offset = Array1::zeros(4);
@@ -1056,7 +1046,6 @@ fn fit(
             canonical_penalties: penalties,
             reparam_invariant: None,
             p: x.ncols(),
-            coefficient_lower_bounds: None,
             linear_constraints_original: None,
         },
         config,
@@ -1345,21 +1334,21 @@ impl<F: Fn(&Array1<f64>) -> Point> WorkingModel for Objective<F> {
 fn the_gradient_test_has_no_units() {
     let verdict = |norm: f64, scale: f64, tolerance: f64| {
         let state = Point { scale, ..incline(1.0, 0.0) }.state(HessianCurvatureKind::Fisher, 0.0);
-        (state.certifies_kkt(norm, tolerance), state.near_stationary_kkt(norm, tolerance))
+        state.certifies_kkt(norm, tolerance)
     };
     for (norm, scale, tolerance, want) in [
-        (1.465e-5, 1e3, 1e-6, (true, true)),
-        (5e-8, 1.0, 1e-8, (false, true)),
-        (4.72e-12, 1e-5, 1e-10, (false, false)),
-        (4.72e-16, 1e-5, 1e-10, (true, true)),
+        (1.465e-5, 1e3, 1e-6, true),
+        (5e-8, 1.0, 1e-8, false),
+        (4.72e-12, 1e-5, 1e-10, false),
+        (4.72e-16, 1e-5, 1e-10, true),
     ] {
         for unit in [1e-6, 1.0, 1e6] {
             let got = verdict(unit * norm, unit * scale, tolerance);
             assert_eq!(got, want, "{norm:e} on {scale:e}");
         }
     }
-    assert_eq!(verdict(0.0, 0.0, 1e-6), (true, true));
-    assert_eq!(verdict(2e-6, 0.0, 1e-6), (false, false));
+    assert!(verdict(0.0, 0.0, 1e-6));
+    assert!(!verdict(2e-6, 0.0, 1e-6));
 }
 
 /// A mode is also certified where the Newton decrement `gᵀH⁻¹g` is below what the objective's
@@ -1421,11 +1410,18 @@ fn a_solve_that_runs_out_is_judged_by_its_last_state() {
     });
     let end = line.solve(array![0.0], 25, 4, Some(-100.0));
     assert!(
-        !matches!(end.status, PirlsStatus::Converged | PirlsStatus::StalledAtValidMinimum),
+        !end.status.is_converged(),
         "a line has no minimum, got {:?} after {} steps",
         end.status,
         end.iterations
     );
+
+    // A gradient five times its tolerance, and a decrement of 2.5e-19 above a rounding of 2.2e-19:
+    // near a minimum is not at one.
+    let mut near = Objective::new(|_| Point { scale: 1.0, ..incline(5e-4, 5e-10) });
+    near.rise = 1.0;
+    let end = near.solve(array![0.0], 5, 4, None);
+    assert_eq!(end.status, PirlsStatus::LmStepSearchExhausted, "{} steps", end.iterations);
 }
 
 /// At a bound that holds the point the slope is a multiplier, and the solve is done.

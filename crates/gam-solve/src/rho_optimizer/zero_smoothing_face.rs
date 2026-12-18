@@ -50,12 +50,12 @@
 
 use gam_linalg::utils::frobenius_norm;
 use super::rail_face::{
-    RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split, split_face_penalties,
-    symmetric_eigh,
+    FaceOutcome, RailFaceLimitOutcome, basis_columns, criterion_residual_dof, range_null_split,
+    split_face_penalties, symmetric_eigh, weighted_normal_equations,
 };
 use gam_linalg::roundoff::accumulation_growth;
 use gam_terms::construction::CanonicalPenalty;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 /// The zero-smoothing face data: the exact first-order law off `λ_L = 0` and
 /// the rounding band of each slope.
@@ -72,41 +72,12 @@ pub struct ZeroSmoothingFace {
     pub slope_bands: Vec<f64>,
     /// The zero-smoothing fit `β̂₀ = H₀⁻¹XᵀWy`.
     pub limit_beta: Array1<f64>,
-    /// Profiled dispersion `D_p⁰/(n − M_p)` at the limit fit.
-    pub limit_dispersion: f64,
     /// `‖β̂(ρ̂) − β̂₀‖ = ‖(H₀ + S_L)⁻¹S_Lβ̂₀‖`, exact at the certified `λ_L`.
     pub estimand_travel: f64,
 }
 
-/// Why a zero-smoothing face law is or is not available. The same two
-/// declines as [`RailFaceLimitOutcome`], for the same reason: "outside this
-/// closed form" and "this face is not a face" call for different responses.
-#[derive(Clone, Debug)]
-pub enum ZeroSmoothingFaceOutcome {
-    /// The law was formed.
-    Available(Box<ZeroSmoothingFace>),
-    /// The criterion is outside the closed form. Says nothing about the face.
-    OutsideClosedForm {
-        /// Which clause of the form's scope failed.
-        reason: String,
-    },
-    /// The closed form applies, but `λ_L = 0` is not a face of the criterion
-    /// (uncovered, exact fit, unidentified) or a check did not hold.
-    FaceUnavailable {
-        /// The measured evidence behind the refusal.
-        reason: String,
-    },
-}
-
-impl ZeroSmoothingFaceOutcome {
-    /// The face law, when one was formed.
-    pub fn available(self) -> Option<ZeroSmoothingFace> {
-        match self {
-            Self::Available(face) => Some(*face),
-            _ => None,
-        }
-    }
-}
+/// The law at `λ → 0` along a face.
+pub type ZeroSmoothingFaceOutcome = FaceOutcome<ZeroSmoothingFace>;
 
 impl From<RailFaceLimitOutcome> for ZeroSmoothingFaceOutcome {
     fn from(outcome: RailFaceLimitOutcome) -> Self {
@@ -303,19 +274,7 @@ pub(crate) fn gaussian_zero_smoothing_face(
     let range_basis = basis_columns(&survivor_vectors, &range_cols);
 
     // ── the zero-smoothing model: H₀ = XᵀWX + S_R and its fit ───────────
-    let weight_sqrt: Array1<f64> = weights.iter().map(|w| w.sqrt()).collect();
-    let mut x_scaled = design.to_owned();
-    for (i, mut row) in x_scaled.axis_iter_mut(Axis(0)).enumerate() {
-        let scale = weight_sqrt[i];
-        row.mapv_inplace(|v| v * scale);
-    }
-    let response_scaled: Array1<f64> = response
-        .iter()
-        .zip(weight_sqrt.iter())
-        .map(|(y, w)| y * w)
-        .collect();
-    let xtwx = x_scaled.t().dot(&x_scaled);
-    let xtwy = x_scaled.t().dot(&response_scaled);
+    let (xtwx, xtwy) = weighted_normal_equations(design, response, weights);
     let h0 = &xtwx + &split.s_rest;
     let (h_values, h_vectors) = match symmetric_eigh(&h0) {
         Some(pair) => pair,
@@ -388,7 +347,6 @@ pub(crate) fn gaussian_zero_smoothing_face(
             ),
         };
     }
-    let dispersion = deviance / (2.0 * half_dof);
 
     // ── the survivors' pseudo-inverse on their fixed range ──────────────
     let survivor_block = range_basis.t().dot(&split.s_rest).dot(&range_basis);
@@ -471,7 +429,6 @@ pub(crate) fn gaussian_zero_smoothing_face(
         slopes,
         slope_bands,
         limit_beta,
-        limit_dispersion: dispersion,
         estimand_travel,
     }))
 }
@@ -488,7 +445,6 @@ mod zero_smoothing_face_tests {
             slopes,
             slope_bands: bands,
             limit_beta: Array1::zeros(0),
-            limit_dispersion: 1.0,
             estimand_travel: 0.0,
         }
     }

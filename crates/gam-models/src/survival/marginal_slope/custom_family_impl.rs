@@ -79,9 +79,7 @@ impl crate::custom_family::JeffreysThirdInformationDerivative for SurvivalMargin
                 .map(Some)
         })
     }
-}
 
-impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMarginalSlopeFamily {
     fn contracted_trace_hessian_directional(
         &self,
         states: &[ParameterBlockState],
@@ -112,7 +110,9 @@ impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMargin
             })
             .map(Some)
     }
+}
 
+impl crate::custom_family::JeffreysCompletionOuterDerivatives for SurvivalMarginalSlopeFamily {
     fn contracted_trace_hessian_second_directional(
         &self,
         states: &[ParameterBlockState],
@@ -224,10 +224,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         true
     }
 
-    fn exact_newton_joint_psi_workspace_for_first_order_terms(&self) -> bool {
-        true
-    }
-
     fn evaluate(&self, block_states: &[ParameterBlockState]) -> Result<FamilyEvaluation, String> {
         self.evaluate_blockwise_exact_newton(block_states)
     }
@@ -326,26 +322,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.len()
             ));
         }
-        let (log_likelihood, gradient) = if self.per_z_slope_active() {
-            let (log_likelihood, gradient, _) =
-                self.evaluate_exact_newton_joint_dense_per_z(block_states)?;
-            (log_likelihood, gradient)
-        } else if self.composed() {
-            self.row_composition(block_states)?.joint_gradient()?
-        } else {
-            in_slope_frame!(self, P, Frame, {
-                let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                );
-                let cache = build_row_kernel_cache(&kern)?;
-                (row_kernel_log_likelihood(&cache), -row_kernel_gradient(&kern, &cache))
-            })
-        };
-        Ok(Some(ExactNewtonJointGradientEvaluation {
-            log_likelihood,
-            gradient,
-        }))
+        self.joint_gradient(block_states).map(Some)
     }
 
     fn exact_newton_joint_hessian_workspace(
@@ -618,61 +595,12 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         })
     }
 
-    fn exact_newton_joint_psi_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout)?
-            .first_order_terms(psi_index)
-    }
-
-    fn exact_newton_joint_psisecond_order_terms(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout)?
-            .second_order_terms(psi_i, psi_j)
-    }
-
-    fn exact_newton_joint_psihessian_directional_derivatives_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout)?
-            .hessian_drifts(psi_index)
-    }
-
-    fn exact_newton_joint_psihessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.psi_workspace(block_states, specs, hyper_layout)?
-            .hessian_drift(psi_index, d_beta_flat)
-    }
-
     fn exact_newton_joint_psi_workspace(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
         hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
-        if self.per_z_slope_active() {
-            return Ok(None);
-        }
         let workspace = self.psi_workspace(block_states, specs, hyper_layout)?;
         Ok(Some(Arc::new(workspace)))
     }

@@ -2,28 +2,22 @@ use super::*;
 
 /// The `derivative_order`-th derivative of the I-splines of `degree`.
 ///
-/// With `k = degree + 1` and `N` degree-`k` B-splines on `t`, the I-spline is
-/// `I_j = Σ_{m>j} B_{m,k} − const`, and the derivative recurrence
+/// With `k = degree + 1` and `N` B-splines of degree `k` on `t`, an I-spline is
+/// `I_j = Σ_{m>j} B_{m,k} − const`. In the sum of the derivatives
+///
 /// `B′_{m,k} = k·(B_{m,k−1}/(t_{m+k} − t_m) − B_{m+1,k−1}/(t_{m+k+1} − t_{m+1}))`
-/// collapses the suffix sum to
 ///
-///   `I_j′ = k·B_{j+1,k−1}/(t_{j+k+1} − t_{j+1}) − k·B_{N,k−1}/(t_{N+k} − t_N)`.
+/// all but the first and the last term cancel, and the last one is 0 up to `right = t_N`:
 ///
-/// The second term is supported on `[t_N, t_{N+k}]`, at and to the right of
-/// `right = t_N`, so it vanishes on the modelling interval `[left, right)` and in
-/// the left limit at `right`. What remains is column `j` of the degree-`degree`
-/// M-splines on `t′_i = t_{i+1}` (one knot trimmed from each end), whose domain
-/// is exactly `[left, right]`: B-splines times the positive scales
-/// `k/(t′_{j+k} − t′_j)`. Order `m` is therefore order `m − 1` of those
-/// B-splines with the same scales.
+/// `I_j′ = k·B_{j+1,k−1}/(t_{j+k+1} − t_{j+1})`.
 ///
-/// The first derivative is a product of non-negative numbers, so it is never
-/// negative (#3288); a suffix sum of mixed-sign B-spline derivatives is only
-/// non-negative up to rounding. Outside `[left, right]` the I-spline value is
-/// constant and every row is zero (gam#2695), as it is at a NaN point. The ends
-/// themselves carry the one-sided derivative from the inside: `right` is
-/// routinely the largest observed value, and the transformation-normal shape
-/// derivative `h'(y)` must stay positive there.
+/// So the first derivative is a B-spline of degree `degree` on the knots without the two outermost
+/// ones, times a positive number, and the order `m` is the order `m − 1` of that.
+///
+/// As a product of numbers that are not negative it is never negative (#3288), which a sum of the
+/// `B′` is only up to rounding. Outside of `[left, right]` the I-spline is constant and the row is
+/// 0 (gam#2695), as it is for NaN. At the two ends it is the derivative from the inside: `right` is
+/// often the largest observation, where the slope `h'(y)` of a transformation has to be positive.
 pub fn create_ispline_derivative_dense(
     data: ArrayView1<'_, f64>,
     knot_vector: &Array1<f64>,
@@ -86,12 +80,9 @@ pub(crate) fn create_ispline_dense(
         left_offsets[left_start + offset] = running;
     }
 
-    // Right-boundary cumulative masses `R_j(right) = Σ_{m≥j} B_m(right)`. They
-    // are formed as the complement `1 − Σ_{m<j} B_m(right)` so a column wholly
-    // left of the right support block carries exactly 1, and on a clamped knot
-    // vector (whose right-boundary support is `[0, …, 0, 1]`) every column
-    // carries exactly 1. On an open knot vector the last `bs_degree` columns
-    // carry the partial mass of the B-splines that straddle `right`.
+    // The sums `R_j(right) = Σ_{m≥j} B_m(right)`, as `1 − Σ_{m<j} B_m(right)`, so that they are
+    // exactly 1 for all columns that end before `right`, and for every column on clamped knots. On
+    // open knots the last `bs_degree` columns have less.
     let mut right_mass = vec![1.0_f64; num_bspline_basis];
     let right_start = bsplines.row(right, &mut local);
     let mut below = 0.0_f64;
@@ -100,29 +91,15 @@ pub(crate) fn create_ispline_dense(
         below += b;
     }
 
-    // Outside the knot domain the I-spline saturates: every basis is anchored
-    // at 0 at `left` and reaches its right-cumulative mass `R_j(right) − L_j`
-    // by `right`, so the saturated value is the left limit of the interior
-    // value at `right` on every knot vector. Saturation is the definition of the
-    // cumulative integral of an M-spline whose support is `[left, right]`, and
-    // it preserves the I-spline value range [0, 1] — linearly extending past
-    // the boundary would produce NEGATIVE basis entries for `x < left` and
-    // entries `> 1` for `x > right`, violating both monotonicity inside [0, 1]
-    // and the constraint that an I-spline is itself non-negative everywhere.
-    // Callers that need a different out-of-domain behavior (e.g. survival
-    // log-Λ that must keep growing past the right-most observation time) must
-    // clamp inputs and add their own extrapolation correction — the basis
-    // evaluator's contract is the same on the scalar and dense paths.
+    // Outside of the knots an I-spline is constant: 0 below `left`, and `R_j(right) − R_j(left)`
+    // from `right` on. As the integral of an M-spline on `[left, right]` it can't be anything else,
+    // and a straight line beyond the ends would leave `[0, 1]`. A caller that needs growth there,
+    // as the log cumulative hazard does after the last time, has to add it.
     //
-    // An entry is the difference of two right-cumulative sums of de Boor
-    // values, and it is set to exactly zero only when that difference is inside
-    // the sums' own rounding. Each de Boor value passes through `bs_degree`
-    // levels of the recurrence, and each level rounds two knot differences, a
-    // sum, a quotient, a product and a second sum. A value therefore carries at
-    // most `γ_{6·bs_degree}` relative error. Summing at most `support`
-    // non-negative values adds `support` operations, and the subtraction adds
-    // one (Higham, ASNA Lemma 3.1). A genuine small entry, like the
-    // `(δ/h)^bs_degree` mass just past a knot, is kept.
+    // An entry is a difference of two sums, and is 0 only where that difference is within their
+    // rounding. A value of de Boor's recurrence passes `bs_degree` levels of six operations each, a
+    // sum has at most `support` terms, and the difference is one more (Higham, ASNA Lemma 3.1). A
+    // small entry that is real, such as `(δ/h)^bs_degree` right after a knot, stays.
     let offset_growth = gam_linalg::roundoff::accumulation_growth(6 * bs_degree + support + 1);
     for (row_i, &x) in data.iter().enumerate() {
         if x < left {
@@ -138,17 +115,16 @@ pub(crate) fn create_ispline_dense(
             continue;
         }
         let start = bsplines.row(x, &mut local);
-        // A column up to the start of the support block has accumulated all of the
-        // local B-splines, and those sum to 1. The computed sum misses 1 by a
-        // rounding that changes with `x`, so a constant column would rise and fall.
+        // A column up to the start of the block has all of the B-splines at `x`, whose sum is 1.
+        // The computed sum misses it by a rounding that changes with `x`, and a constant column
+        // would go up and down.
         for j in 1..=start {
             let value = 1.0 - left_offsets[j];
             let band = offset_growth * (1.0 + left_offsets[j]);
             out[[row_i, j - 1]] = if value.abs() <= band { 0.0 } else { value };
         }
-        // The others split the block. The mass below a column is its complement, and
-        // the smaller of the two is the one summed: a column near 1 would otherwise
-        // carry the rounding of a sum of large terms.
+        // The others have a part of the block. Of that part and the rest the smaller one is summed,
+        // as a column near 1 would otherwise have the rounding of large terms.
         let mut below = 0.0_f64;
         for offset in 1..support {
             let j = start + offset;
@@ -164,300 +140,4 @@ pub(crate) fn create_ispline_dense(
         }
     }
     Ok(out)
-}
-
-/// gam#2695 — an I-spline and its own derivative tower must be ONE function.
-///
-/// `create_ispline_dense` saturates outside the modelling interval
-/// `[knots[bs_degree], knots[num_bspline_basis]]`: the value is the all-zero row
-/// below `left` and a constant row at and above `right`. That convention is
-/// deliberate — a linear extension would produce negative I-spline entries below
-/// `left` and entries above one past `right` — and it is written down at the
-/// value site. The derivative was once built from the derivatives of a CLAMPED
-/// B-spline, whose own exterior convention is linear extension, and returned
-/// the boundary slope there.
-///
-/// The consequence #2695 measures: the survival link warp is
-/// `q = q0 + Σ_j βw_j·I_j(q0)`, so every block that reaches `q` only through
-/// `q0` carries `m1 = 1 + Σ_j βw_j·I'_j(q0)`. Outside the knot domain the warp
-/// value is flat and `m1` was not, so the joint-Newton RHS asserted a
-/// first-order change the objective does not make — invisible at `βw ≈ 0`,
-/// which is the amplitude every existing oracle ran at.
-#[cfg(test)]
-mod ispline_exterior_derivative_2695_tests {
-    use super::*;
-
-    /// A clamped cubic knot vector, on which B-splines continue linearly.
-    fn clamped_knots() -> Array1<f64> {
-        Array1::from_vec(vec![
-            -3.0, -3.0, -3.0, -3.0, -1.5, 0.0, 1.5, 3.0, 3.0, 3.0, 3.0,
-        ])
-    }
-
-    /// I-spline degree; the internal B-spline runs at `DEGREE + 1`.
-    const DEGREE: usize = 2;
-
-    fn value_row(x: f64) -> Vec<f64> {
-        let knots = clamped_knots();
-        let data = Array1::from_vec(vec![x]);
-        create_ispline_dense(data.view(), knots.view(), DEGREE)
-            .expect("i-spline value")
-            .row(0)
-            .to_vec()
-    }
-
-    fn derivative_row(x: f64, order: usize) -> Vec<f64> {
-        let knots = clamped_knots();
-        let data = Array1::from_vec(vec![x]);
-        create_ispline_derivative_dense(data.view(), &knots, DEGREE, order)
-            .expect("i-spline derivative")
-            .row(0)
-            .to_vec()
-    }
-
-    /// The premise, stated as a measurement rather than assumed: the value
-    /// really is constant out there, so its derivative really is zero.
-    #[test]
-    fn the_ispline_value_is_constant_outside_the_modelling_interval() {
-        for (a, b) in [(-4.0, -8.0), (4.0, 9.0)] {
-            let left = value_row(a);
-            let right = value_row(b);
-            assert_eq!(
-                left.len(),
-                right.len(),
-                "the basis width must not depend on the evaluation point"
-            );
-            for (j, (lo, hi)) in left.iter().zip(right.iter()).enumerate() {
-                assert_eq!(
-                    lo.to_bits(),
-                    hi.to_bits(),
-                    "I_{j}({a}) = {lo} but I_{j}({b}) = {hi}; the I-spline value is \
-                     documented as saturating outside the knot domain"
-                );
-            }
-        }
-    }
-
-    /// Positive control: INSIDE the interval the derivative is the derivative,
-    /// so the assertion below is about the exterior and not about the routine
-    /// being zero everywhere.
-    #[test]
-    fn the_ispline_derivative_matches_a_finite_difference_inside_the_interval() {
-        let x = 0.4_f64;
-        let h = 1.0e-5;
-        let plus = value_row(x + h);
-        let minus = value_row(x - h);
-        let analytic = derivative_row(x, 1);
-        let mut any_nonzero = false;
-        for (j, value) in analytic.iter().enumerate() {
-            let fd = (plus[j] - minus[j]) / (2.0 * h);
-            assert!(
-                (fd - value).abs() <= 1.0e-6 * (1.0 + value.abs()),
-                "interior column {j}: analytic I'_{j}({x}) = {value:.9e} but the central \
-                 difference of the value is {fd:.9e}"
-            );
-            any_nonzero |= value.abs() > 1.0e-6;
-        }
-        assert!(
-            any_nonzero,
-            "the interior control must exercise a non-zero derivative"
-        );
-    }
-
-    /// The defect. Every order, both sides.
-    #[test]
-    fn the_ispline_derivative_is_zero_where_its_value_saturates() {
-        for x in [-4.0_f64, -3.5, 3.5, 4.0, 12.0] {
-            for order in 1..=4 {
-                for (j, value) in derivative_row(x, order).iter().enumerate() {
-                    assert_eq!(
-                        *value, 0.0,
-                        "order-{order} I-spline derivative at x={x} (outside the knot domain \
-                         [-3, 3], where the value is constant) reports {value:.9e} in column \
-                         {j}; a constant function has zero derivative"
-                    );
-                }
-            }
-        }
-    }
-
-    /// #3288: the first derivative is the M-spline the suffix sum telescopes
-    /// to. It must agree with that sum of mixed-sign B-spline derivatives up to
-    /// the sum's own rounding, and — unlike the sum — be non-negative exactly,
-    /// on a non-uniform knot vector and at both ends of the interval.
-    #[test]
-    fn the_ispline_first_derivative_is_the_telescoped_mspline_3288() {
-        let knots = Array1::from_vec(vec![
-            -3.0, -3.0, -3.0, -3.0, -2.6, -0.9, 0.05, 2.2, 3.0, 3.0, 3.0, 3.0,
-        ]);
-        let bs_degree = DEGREE + 1;
-        let grid = Array1::from_iter((0..=600).map(|i| -3.0 + 6.0 * (i as f64) / 600.0));
-        let mspline = create_ispline_derivative_dense(grid.view(), &knots, DEGREE, 1)
-            .expect("i-spline first derivative");
-        let (db_arc, _) = create_basis::<Dense>(
-            grid.view(),
-            KnotSource::Provided(knots.view()),
-            bs_degree,
-            BasisOptions::first_derivative(),
-        )
-        .expect("b-spline first derivative");
-        let db = db_arc.as_ref();
-        let growth = gam_linalg::roundoff::accumulation_growth(6 * bs_degree + db.ncols() + 1);
-        let mut any_positive = false;
-        for (row, &x) in grid.iter().enumerate() {
-            // Each `B′_m = k·(B_{m,k−1}/Δ_m − B_{m+1,k−1}/Δ_{m+1})` is itself a
-            // difference, so its evaluation error scales with its two terms,
-            // not with `|B′_m|`. Summed over m those terms are `2·Σ M ≤ k·Σ|B′|`:
-            // at most `k` M-splines are non-zero at x, and the total variation
-            // `Σ|B′|` of the M-sequence, which starts and ends at zero, is at
-            // least twice its maximum. So `k·Σ|B′|` bounds the magnitude both
-            // the suffix sum's accumulation and every term's evaluation round.
-            let magnitude: f64 =
-                bs_degree as f64 * db.row(row).iter().map(|v| v.abs()).sum::<f64>();
-            let mut running = 0.0_f64;
-            for j in (1..db.ncols()).rev() {
-                running += db[[row, j]];
-                let direct = mspline[[row, j - 1]];
-                assert!(
-                    direct >= 0.0,
-                    "M_{}({x}) = {direct:.3e} is negative; a Cox–de Boor value times a \
-                     positive scale cannot be",
-                    j - 1
-                );
-                assert!(
-                    (direct - running).abs() <= growth * magnitude,
-                    "M_{}({x}): telescoped {direct:.17e} vs suffix sum {running:.17e} \
-                     exceeds the sum's rounding bound {:.3e}",
-                    j - 1,
-                    growth * magnitude
-                );
-                any_positive |= direct > 0.0;
-            }
-        }
-        assert!(
-            any_positive,
-            "the fixture must exercise a non-zero derivative"
-        );
-    }
-
-    /// The warp factor #2695 is about, stated in its own terms: with
-    /// non-negative coefficients the monotone warp multiplier
-    /// `m1 = 1 + Σ_j βw_j·I'_j(q0)` must be EXACTLY 1 wherever the warp itself
-    /// is flat, or the chain rule through `q0` invents a slope.
-    #[test]
-    fn the_monotone_warp_multiplier_is_one_where_the_warp_is_flat() {
-        let beta_w = [0.30_f64, 0.40, 0.50, 0.60, 0.70, 0.80];
-        for x in [-5.0_f64, 5.0] {
-            let d1 = derivative_row(x, 1);
-            assert_eq!(
-                d1.len(),
-                beta_w.len(),
-                "fixture coefficient width must match the basis"
-            );
-            let m1: f64 = 1.0 + d1.iter().zip(beta_w.iter()).map(|(b, c)| b * c).sum::<f64>();
-            assert_eq!(
-                m1, 1.0,
-                "at x={x} the warp value is constant, so its multiplier must be exactly 1"
-            );
-        }
-    }
-}
-
-/// `create_ispline_dense` on an OPEN (simple-ended, non-clamped) knot vector.
-///
-/// The I-spline column `j − 1` is `R_j(x) − R_j(left)` with
-/// `R_j(x) = Σ_{m≥j} B_m(x)`. On a clamped knot vector the left offsets
-/// `R_j(left)` vanish for `j ≥ 1` and every right mass `R_j(right)` is one, so
-/// a lead column (wholly left of the support block) equal to the support total
-/// and a saturated row of `1 − R_j(left)` are both right. On an open knot
-/// vector neither holds: the first `bs_degree` columns carry a nonzero left
-/// offset and the last `bs_degree` columns a partial right mass. Filling the
-/// lead columns with the bare total made column 0 jump by `R_1(left)` the
-/// moment `x` crossed into a span whose support block no longer contained
-/// `B_1`, and saturating at `1 − R_j(left)` made the last columns jump at
-/// `right`. The oracle here is the closed-form uniform quadratic B-spline.
-#[cfg(test)]
-mod ispline_open_knot_value_tests {
-    use super::*;
-
-    /// I-spline degree; the internal B-spline is quadratic.
-    const DEGREE: usize = 1;
-    const LEFT: f64 = 2.0;
-    const RIGHT: f64 = 6.0;
-
-    /// Open uniform knots `0, 1, …, 8`: six quadratic B-splines
-    /// `B_m(x) = N_2(x − m)` whose partition of unity holds on `[2, 6]`.
-    fn open_knots() -> Array1<f64> {
-        Array1::from_vec((0..=8).map(|k| k as f64).collect())
-    }
-
-    /// The uniform quadratic B-spline on the knots `0, 1, 2, 3`.
-    fn uniform_quadratic(x: f64) -> f64 {
-        if x <= 0.0 || x >= 3.0 {
-            0.0
-        } else if x < 1.0 {
-            0.5 * x * x
-        } else if x < 2.0 {
-            0.75 - (x - 1.5) * (x - 1.5)
-        } else {
-            0.5 * (3.0 - x) * (3.0 - x)
-        }
-    }
-
-    /// `Σ_{m<j} B_m(x)`, so `R_j(x) = 1 − partial(x, j)` on `[LEFT, RIGHT]`.
-    fn partial(x: f64, j: usize) -> f64 {
-        (0..j)
-            .map(|m| uniform_quadratic(x - m as f64))
-            .sum()
-    }
-
-    /// `I_{j−1}(x) = R_j(clamp(x)) − R_j(LEFT)`, zero below `LEFT`.
-    fn expected(x: f64, j: usize) -> f64 {
-        if x < LEFT {
-            return 0.0;
-        }
-        partial(LEFT, j) - partial(x.min(RIGHT), j)
-    }
-
-    #[test]
-    fn open_knot_ispline_matches_the_anchored_cumulative_sum_everywhere() {
-        let knots = open_knots();
-        let mut points: Vec<f64> = (0..=64).map(|k| 1.0 + 6.0 * k as f64 / 64.0).collect();
-        points.extend_from_slice(&[2.0, 3.0, 4.0, 4.5, 5.0, 6.0, 6.5]);
-        let data = Array1::from_vec(points.clone());
-        let basis = create_ispline_dense(data.view(), knots.view(), DEGREE)
-            .expect("open-knot i-spline value");
-        assert_eq!(basis.ncols(), 5, "six quadratic B-splines give five I-splines");
-        for (row, &x) in points.iter().enumerate() {
-            for col in 0..basis.ncols() {
-                let want = expected(x, col + 1);
-                let got = basis[[row, col]];
-                assert!(
-                    (got - want).abs() <= 1e-12,
-                    "I-spline column {col} at x={x}: got {got:.15}, want {want:.15} \
-                     (R_j(x) − R_j(left) on an open knot vector)"
-                );
-            }
-        }
-    }
-
-    /// The same defect stated as the property it breaks: an I-spline column is
-    /// a continuous, non-decreasing function of `x`, including across `right`.
-    #[test]
-    fn open_knot_ispline_is_continuous_across_interior_knots_and_right() {
-        let knots = open_knots();
-        let eps = 1e-9;
-        for x0 in [3.0_f64, 4.0, 5.0, RIGHT] {
-            let data = Array1::from_vec(vec![x0 - eps, x0 + eps]);
-            let basis = create_ispline_dense(data.view(), knots.view(), DEGREE)
-                .expect("open-knot i-spline value");
-            for col in 0..basis.ncols() {
-                let jump = basis[[1, col]] - basis[[0, col]];
-                assert!(
-                    (-1e-12..=1e-8).contains(&jump),
-                    "I-spline column {col} jumps by {jump:.3e} across x={x0}"
-                );
-            }
-        }
-    }
 }

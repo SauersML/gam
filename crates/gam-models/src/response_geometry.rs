@@ -151,7 +151,7 @@ fn fit_by_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gam_linalg_test_support::no_densify_design;
+    use gam_test_support::no_densify_design;
     use ndarray::{Array3, array};
     use rand::SeedableRng;
     use rand::rngs::StdRng;

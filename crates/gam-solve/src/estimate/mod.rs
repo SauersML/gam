@@ -24,18 +24,17 @@
 use crate::estimate::reml::{DirectionalHyperParam, RemlState};
 
 // Crate-level imports
-use crate::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use crate::mixture_link::state_fromspec;
 pub use crate::model_types::{Dispersion, EstimationError, PenaltySpec};
 use crate::pirls::{self, PirlsResult};
 use gam_linalg::matrix::DesignMatrix;
 use gam_linalg::utils::row_mismatch_message;
 use gam_math::roundoff::CompensatedSum;
 use gam_problem::{
-    Coefficients, GlmLikelihoodSpec, InverseLink, LatentCLogLogState, LikelihoodScaleMetadata,
-    LikelihoodSpec, LinkFunction, LogLikelihoodNormalization, LogSmoothingParamsView,
-    ResponseFamily, StandardLink,
+    BetaLogisticState, Coefficients, GlmLikelihoodSpec, InverseLink, LatentCLogLogState,
+    LikelihoodScaleMetadata, LikelihoodSpec, LinkFunction, LogLikelihoodNormalization,
+    LogSmoothingParamsView, MixtureLinkSpec, ResponseFamily, StandardLink,
 };
-use gam_problem::{MixtureLinkSpec, SasLinkSpec};
 use gam_terms::construction::{CanonicalPenalty, ReparamInvariant};
 use gam_terms::smooth::BlockwisePenalty;
 
@@ -83,7 +82,8 @@ pub use crate::model_types::{
     FittedBlock, FittedLinkState, NO_COMPARABLE_CRITERION_WITHOUT_NULL_SPACE,
     OuterCriterionCertificate, OuterStationarityCertificate,
     UnifiedFitResult, UnifiedFitResultParts, WorkingGeometry, is_zero_dispersion_boundary,
-    saved_latent_cloglog_state_from_fit, saved_mixture_state_from_fit, saved_sas_state_from_fit,
+    saved_beta_logistic_state_from_fit, saved_latent_cloglog_state_from_fit,
+    saved_mixture_state_from_fit,
     validate_dense_hessian_export, validate_explicit_dense_hessian_for_whitening,
 };
 pub use active_face::penalty_root_on_face;
@@ -91,10 +91,12 @@ pub use edf_accounting::{
     EdfBundle, EdfRankBound, EdfRankCertificate, numerical_rank_bound,
     penalized_edf_bundle_within_bands, sparse_numerical_rank_bound,
 };
-pub use evaluation::{evaluate_externalcost, evaluate_externalgradient, evaluate_externalhessian};
+pub use evaluation::{
+    ExternalCriterion, evaluate_externalcost, evaluate_externalgradient, with_external_criterion,
+};
 pub use external_options::{ExternalOptimOptions, ExternalOptimResult};
 pub(crate) use external_options::{
-    effective_sas_link_for_family, resolved_external_config, validate_penalty_spec_shape,
+    effective_beta_logistic_for_family, resolved_external_config, validate_penalty_spec_shape,
 };
 pub use fit::{fit_gam_with_penalty_specs, fit_gamwith_heuristic_log_lambdas, with_link_state};
 pub use gam_problem::{ensure_finite_scalar, validate_all_finite};
@@ -122,9 +124,9 @@ mod constrained_marginal_truncation_2705_tests;
 #[cfg(test)]
 mod continuous_order_tests;
 #[cfg(test)]
-mod estimate_policy_tests;
+mod criterion_fixture;
 #[cfg(test)]
-mod gaussian_high_edf_scale_tests;
+mod estimate_policy_tests;
 #[cfg(test)]
 mod gaussian_observation_interval_calibration_tests;
 #[cfg(test)]
@@ -134,13 +136,13 @@ mod invert_regularized_rho_hessian_tests;
 #[cfg(test)]
 mod link_ext_hessian_2665_tests;
 #[cfg(test)]
-mod many_smoothing_parameter_correction_tests;
-#[cfg(test)]
 mod row_variance_tests;
 #[cfg(test)]
 mod ridge_continuity_tests;
 #[cfg(test)]
 mod likelihood_parameter_laml_tests;
+#[cfg(test)]
+mod smoothing_correction_tests;
 #[cfg(test)]
 mod wide_design_reml_derivatives_tests;
 

@@ -1,16 +1,8 @@
 use super::*;
 
-use gam_linalg::faer_ndarray::FaerSvd;
+use gam_linalg::faer_ndarray::{FaerQr, FaerSvd};
 
-/// Generate a B-spline knot vector spanning a 1-D seed sample.
-///
-/// Family-agnostic knot-generation helper relocated DOWN into `gam-terms`
-/// under #1521 (was `gam_models::wiggle::initializewiggle_knots_from_seed`): it
-/// only drives the basis builder's `KnotSource::Generate` path and carries no
-/// model-family type, so the wiggle-bearing families (gamlss / bms /
-/// transformation-normal) consume it from the basis layer instead of reaching
-/// across the family stack. A degenerate (near-constant) seed is widened to a
-/// fixed half-range so the generated knots stay well-conditioned.
+/// Clamped B-spline knots over [`seed_knot_range`].
 pub fn initializewiggle_knots_from_seed(
     seed: ArrayView1<'_, f64>,
     degree: usize,
@@ -31,14 +23,8 @@ pub fn initializewiggle_knots_from_seed(
     Ok(knots)
 }
 
-/// The knot domain a 1-D seed sample spans: `[min, max]`, widened to a fixed
-/// half-range about its midpoint when the sample is (nearly) constant so the
-/// generated spans stay well-conditioned. `None` when the sample holds a
-/// non-finite value or is empty.
-///
-/// Shared by the clamped wiggle generator
-/// ([`initializewiggle_knots_from_seed`]) and the monotone warp generator
-/// ([`monotone_warp_knots_from_seed`]) so both place knots over one domain.
+/// `[min, max]` of the values. Where they are all but equal it is 6 wide around them, so that the
+/// knots stay apart. `None` when one isn't finite or there are none.
 pub fn seed_knot_range(seed: ArrayView1<'_, f64>) -> Option<(f64, f64)> {
     const MIN_SEED_SPAN: f64 = 1e-8;
     const DEGENERATE_SEED_HALF_RANGE: f64 = 3.0;
@@ -85,10 +71,6 @@ pub fn select_centers_by_strategy(
         CenterStrategy::FarthestPoint { num_centers } => {
             select_thin_plate_knots(data, *num_centers)
         }
-        CenterStrategy::KMeans {
-            num_centers,
-            max_iter,
-        } => select_kmeans_centers(data, *num_centers, *max_iter),
         CenterStrategy::UniformGrid { points_per_dim } => {
             select_uniform_grid_centers(data, *points_per_dim)
         }
@@ -103,44 +85,18 @@ pub fn build_bspline_basis_1d(
     build_bspline_basis_1d_realizing(data, spec, true)
 }
 
-/// [`build_bspline_basis_1d`] with the penalty set optional.
-///
-/// The design, affine offset and metadata never read the penalties, so a
-/// caller that only evaluates the design (a prediction rebuild) passes
-/// `realize_penalties = false` and gets empty active and dropped penalty lists
-/// without paying for the roughness factor, the null-space ridge or the
-/// penalty rank analysis.
+/// [`build_bspline_basis_1d`], without penalties where `realize_penalties` is false: a prediction
+/// reads the design alone.
 pub(crate) fn build_bspline_basis_1d_realizing(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
     realize_penalties: bool,
 ) -> Result<BasisBuildResult, BasisError> {
-    // A natural cubic regression spline is parameterized by its values at the
-    // knots and carries its own metadata.
-    if let BSplineKnotSpec::NaturalCubicRegression { knots } = &spec.knotspec {
-        return build_cubic_regression_basis_1d(data, spec, knots, realize_penalties);
-    }
-    if let OneDimensionalBoundary::Cyclic { start, end } = spec.boundary
-        && end <= start
-    {
-        return Err(BasisError::InvalidRange(start, end));
-    }
-
-    let degree = spec.degree;
-    let periodic = periodic_bspline_geometry(spec)?;
-    let knots = match periodic {
-        Some((start, period, num_basis)) => {
-            cyclic_uniform_knot_vector(start, start + period, degree, num_basis)
-        }
-        None => bspline_knot_vector(data, spec)?,
-    };
-    let rows: Arc<dyn BandedRows> = match periodic {
-        Some((start, period, num_basis)) => Arc::new(PeriodicBsplineRows::new(
-            start, period, degree, num_basis, 0,
-        )?),
-        None => Arc::new(BsplineRows::new(knots.view(), degree, 0)?.into_owned()),
-    };
-    let raw = BandedRowsDesign::new(data, rows);
+    let functions = CurveFunctions::place(data, spec)?;
+    let degree = functions.degree();
+    let (knots, natural) = functions.splines()?;
+    let rows = functions.rows(&knots, 0)?;
+    let raw = BandedRowsDesign::new(data, rows).in_chart(natural.as_ref())?;
 
     // The endpoint conditions `C·β = c` leave `β = β_p + Z·γ`: `Z` starts the
     // chart of the free coefficients and `B·β_p` is a fixed offset (#2297). A
@@ -174,14 +130,9 @@ pub(crate) fn build_bspline_basis_1d_realizing(
     };
 
     let filtered = if realize_penalties {
-        let (order, double_penalty) = (spec.penalty_order, spec.double_penalty);
-        match periodic {
-            Some((_, period, num_basis)) => {
-                CurvePenalties::cyclic(degree, order, period, num_basis, double_penalty)?
-            }
-            None => CurvePenalties::open(&knots, degree, order, double_penalty, None)?,
-        }
-        .in_chart(transform.as_ref())?
+        functions
+            .penalties(spec.penalty_order, spec.double_penalty)?
+            .in_chart(transform.as_ref())?
     } else {
         filter_penalty_candidates(Vec::new())?
     };
@@ -190,150 +141,10 @@ pub(crate) fn build_bspline_basis_1d_realizing(
         affine_offset,
         active_penalties: filtered.active,
         dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::BSpline1D {
-            knots,
+        metadata: BasisMetadata::Curve {
+            functions,
             identifiability_transform: transform,
-            periodic,
-            degree: Some(degree),
             anchor_offset_coeffs,
-        },
-    })
-}
-
-/// `(start, period, number of functions)` of a smooth on a circle, `None` on an
-/// interval.
-fn periodic_bspline_geometry(
-    spec: &BSplineBasisSpec,
-) -> Result<Option<(f64, f64, usize)>, BasisError> {
-    let boundary = spec.boundary.period().map(|(start, end, _)| (start, end));
-    let (start, end, num_basis) = match (&spec.knotspec, boundary) {
-        (
-            BSplineKnotSpec::PeriodicUniform {
-                data_range,
-                num_basis,
-                ..
-            },
-            boundary,
-        ) => {
-            if let Some((start, end)) = boundary {
-                let tol = 1e-12 * (end - start).abs().max(1.0);
-                if (data_range.0 - start).abs() > tol || (data_range.1 - end).abs() > tol {
-                    crate::bail_invalid_basis!(
-                        "periodic B-spline knot range ({}, {}) conflicts with cyclic boundary ({start}, {end})",
-                        data_range.0,
-                        data_range.1
-                    );
-                }
-            }
-            (data_range.0, data_range.1, *num_basis)
-        }
-        (_, None) => return Ok(None),
-        (
-            BSplineKnotSpec::Generate {
-                num_internal_knots, ..
-            }
-            | BSplineKnotSpec::Automatic {
-                num_internal_knots, ..
-            },
-            Some((start, end)),
-        ) => (start, end, num_internal_knots + spec.degree + 1),
-        (BSplineKnotSpec::Provided(knots), Some((start, end))) => {
-            (start, end, knots.len().saturating_sub(spec.degree + 1))
-        }
-        (BSplineKnotSpec::NaturalCubicRegression { knots }, Some((start, end))) => {
-            (start, end, knots.len())
-        }
-    };
-    if spec.degree < 1 {
-        crate::bail_invalid_basis!(
-            "cyclic P-splines require degree >= 1, got degree={}",
-            spec.degree
-        );
-    }
-    if !spec.boundary_conditions.is_free() {
-        crate::bail_invalid_basis!(
-            "periodic B-splines cannot also declare endpoint boundary conditions"
-        );
-    }
-    Ok(Some((start, end - start, num_basis)))
-}
-
-/// The full knot vector a spec realizes on `data`.
-fn bspline_knot_vector(
-    data: ArrayView1<'_, f64>,
-    spec: &BSplineBasisSpec,
-) -> Result<Array1<f64>, BasisError> {
-    match &spec.knotspec {
-        BSplineKnotSpec::Generate {
-            data_range,
-            num_internal_knots,
-        } => internal::generate_full_knot_vector(*data_range, *num_internal_knots, spec.degree),
-        BSplineKnotSpec::Automatic {
-            num_internal_knots,
-            placement,
-            ..
-        } => automatic_knot_vector(data, *num_internal_knots, *placement, spec.degree),
-        BSplineKnotSpec::Provided(knots) | BSplineKnotSpec::NaturalCubicRegression { knots } => {
-            Ok(knots.clone())
-        }
-        BSplineKnotSpec::PeriodicUniform {
-            data_range,
-            num_basis,
-            ..
-        } => Ok(cyclic_uniform_knot_vector(
-            data_range.0,
-            data_range.1,
-            spec.degree,
-            *num_basis,
-        )),
-    }
-}
-
-/// Build a natural cubic regression spline (`bs="cr"`, #1074) from its knots.
-///
-/// The smooth is a cubic B-spline smooth in the chart of
-/// [`natural_cubic_chart`]: its coefficients are its values at the knots. The
-/// stored `identifiability_transform` maps from those values. `bs="cs"` differs
-/// only by `spec.double_penalty`.
-pub(crate) fn build_cubic_regression_basis_1d(
-    data: ArrayView1<'_, f64>,
-    spec: &BSplineBasisSpec,
-    knots: &Array1<f64>,
-    realize_penalties: bool,
-) -> Result<BasisBuildResult, BasisError> {
-    if matches!(
-        spec.identifiability,
-        BSplineIdentifiability::RemoveLinearTrend
-    ) {
-        crate::bail_invalid_basis!(
-            "natural cubic regression spline (bs=\"cr\"/\"cs\") does not support \
-             RemoveLinearTrend identifiability; use the default sum-to-zero centering"
-        );
-    }
-    if !spec.boundary_conditions.is_free() {
-        crate::bail_invalid_basis!(
-            "natural cubic regression splines do not support additional endpoint boundary conditions; their natural second-derivative conditions are structural"
-        );
-    }
-
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let rows = Arc::new(BsplineRows::new(spline_knots.view(), 3, 0)?.into_owned());
-    let values = BandedRowsDesign::new(data, rows).in_chart(Some(&chart))?;
-    let transform =
-        bspline_identifiability_transform(&values, &spline_knots, 3, &spec.identifiability)?;
-    let filtered = if realize_penalties {
-        CurvePenalties::natural_cubic(knots, spec.double_penalty)?.in_chart(transform.as_ref())?
-    } else {
-        filter_penalty_candidates(Vec::new())?
-    };
-    Ok(BasisBuildResult {
-        design: values.in_chart(transform.as_ref())?.into_design_matrix(),
-        affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::CubicRegression1D {
-            knots: knots.clone(),
-            identifiability_transform: transform,
         },
     })
 }
@@ -391,24 +202,12 @@ fn bspline_boundary_constraints(
     Ok(Some((constraints, Array1::from_vec(targets))))
 }
 
-/// Raw-basis particular solution `β_p` of the (possibly inhomogeneous) endpoint
-/// boundary constraint `C · β = rhs`, or `None` when every anchor is zero
-/// (`rhs = 0`, i.e. free/clamped/zero-anchor bases).
+/// The coefficients `β_p` that hold the values asked for at the endpoints, or `None` when all of
+/// these are 0.
 ///
-/// The full anchored coefficient vector decomposes as `β = β_p + Z · γ`, where
-/// `Z` spans `null(C)` — the *same* nullspace the zero-anchor case uses for its
-/// constrained design — and `γ` is the free fitted coefficient. The term's
-/// contribution to the linear predictor is therefore
-///
-/// ```text
-///   B_raw · β = B_raw · β_p  +  (B_raw · Z) · γ,
-/// ```
-///
-/// a fixed affine **offset function** `B_raw · β_p` plus the ordinary
-/// constrained design `B_raw · Z`. `β_p` is the minimum-norm solution
-/// `Cᵀ (C Cᵀ)⁻¹ rhs`, so it is orthogonal to `range(Z)` and contributes nothing
-/// the fitted `γ` could also represent. At the anchored endpoint the offset
-/// reproduces the pin exactly: value = anchor, first derivative = 0.
+/// With the conditions `C·β = rhs` the coefficients are `β = β_p + Z·γ` for a basis `Z` of the null
+/// space of `C` and free `γ`. So the smooth is the fixed function `B·β_p` plus the design `B·Z`.
+/// `β_p = Cᵀ (C Cᵀ)⁻¹ rhs` is the shortest solution and orthogonal to `Z`.
 pub(crate) fn bspline_anchor_offset_coeffs(
     knots: &Array1<f64>,
     degree: usize,
@@ -420,11 +219,8 @@ pub(crate) fn bspline_anchor_offset_coeffs(
     if rhs.iter().all(|value| *value == 0.0) {
         return Ok(None);
     }
-    // `C Cᵀ` is the small (r × r) Gram of the endpoint rows (r ≤ 4). The value
-    // and derivative rows at each active endpoint are linearly independent for
-    // degree ≥ 1, so it is strictly positive definite; a rank drop (degenerate
-    // knot geometry) surfaces as a `strict_metric_inverse` error rather than a
-    // silently wrong offset.
+    // The rows of values and slopes at the ends are independent for a degree of 1 or more. Knots
+    // for which they are not end in an error here.
     let gram = fast_abt(&c, &c);
     let gram_inv = strict_metric_inverse(&gram)?;
     let alpha = gram_inv.dot(&rhs);
@@ -455,115 +251,46 @@ fn bspline_identifiability_transform(
     degree: usize,
     identifiability: &BSplineIdentifiability,
 ) -> Result<Option<Array2<f64>>, BasisError> {
-    let n = basis.nrows();
-    let or_ones = |weights: &Option<Array1<f64>>| match weights {
-        Some(weights) if weights.len() != n => Err(BasisError::WeightsDimensionMismatch {
-            expected: n,
-            found: weights.len(),
-        }),
-        Some(weights) => Ok(weights.clone()),
-        None => Ok(Array1::ones(n)),
-    };
     Ok(match identifiability {
         BSplineIdentifiability::None => None,
-        BSplineIdentifiability::WeightedSumToZero { weights } => Some(sum_to_zero_transform(
-            &basis.apply_transpose(&or_ones(weights)?),
-        )?),
+        BSplineIdentifiability::WeightedSumToZero { weights } => {
+            let n = basis.nrows();
+            let sums = match weights {
+                Some(weights) if weights.len() != n => {
+                    return Err(BasisError::WeightsDimensionMismatch {
+                        expected: n,
+                        found: weights.len(),
+                    });
+                }
+                Some(weights) => basis.apply_transpose(weights),
+                None => basis.apply_transpose(&Array1::ones(n)),
+            };
+            Some(sum_to_zero_transform(&sums)?)
+        }
         BSplineIdentifiability::RemoveLinearTrend => Some(compute_geometric_constraint_transform(
             knots,
             degree,
             basis.chart(),
         )?),
-        BSplineIdentifiability::OrthogonalToDesignColumns { columns, weights } => {
-            if columns.nrows() != n {
-                return Err(BasisError::ConstraintMatrixRowMismatch {
-                    basisrows: n,
-                    constraintrows: columns.nrows(),
-                });
-            }
-            if columns.ncols() == 0 {
-                return Ok(Some(Array2::eye(basis.ncols())));
-            }
-            let weighted = columns * &or_ones(weights)?.insert_axis(Axis(1));
-            Some(orthogonality_transform_from_cross_and_gram(
-                &basis.cross(weighted.view()),
-                &basis.gram(None),
-            )?)
-        }
         BSplineIdentifiability::FrozenTransform { transform } => Some(transform.clone()),
     })
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct PsdSpectralSummary {
-    pub(crate) min_eigenvalue: f64,
-    pub(crate) max_abs_eigenvalue: f64,
-    /// The bound [`validate_psd_penalty`] refused a negative eigenvalue beyond:
-    /// the NOISE cutoff [`spectral_noise_tolerance`], not the rank cutoff
-    /// `effective_rank` was counted at. The two were one number until
-    /// `0f72c1e70e` (#2901) moved the rank cutoff to `dim·ε·max|λ|`, and this
-    /// field kept reporting the rank cutoff while the check applied the noise
-    /// cutoff, 4.5e5 times wider. A caller asserting `min_eigenvalue ≥
-    /// −tolerance` on a summary the check had just accepted could then fail on
-    /// roundoff the check deliberately admits.
-    pub(crate) tolerance: f64,
-    pub(crate) effective_rank: usize,
-}
-
-pub(crate) fn symmetrize_penalty(penalty: &Array2<f64>) -> Array2<f64> {
-    gam_linalg::matrix::symmetrize(penalty)
-}
-
-/// The relative width of the penalty-spectrum cutoff below which a NEGATIVE
-/// eigenvalue is read as roundoff rather than as genuine negative curvature.
-///
-/// This is a different question from the rank cutoff, and it has the opposite
-/// safety direction. The rank cutoff decides how many directions are penalized:
-/// too loose and genuinely penalized low-curvature modes are misreported as
-/// unpenalized null (measured: a 4th-difference penalty at `m = 300` loses 20
-/// degrees of freedom). The noise cutoff decides whether `λ_min < 0` is a
-/// numerical artifact or a real indefiniteness worth refusing on: too tight and
-/// PSD penalties start being rejected for roundoff.
-///
-/// They were one constant, so no value could be right for both. Equal today, so
-/// this split changes no decision; separating them is what makes the rank cutoff
-/// movable without arming every PSD refusal in the crate (#2469).
+/// How far below 0 an eigenvalue of a penalty may lie, relative to the largest one, and still be
+/// rounding ([`spectral_noise_tolerance`]).
 pub(crate) const SPECTRAL_NOISE_RELATIVE_TOLERANCE: f64 = 1e-10;
 
-/// The canonical penalty-spectrum rank cutoff at a caller-stated dimension:
-/// the eigensolver's own backward-error band `dim·ε·max|λ|`.
+/// The eigenvalue above which a penalty charges a direction: the error `dim·ε·max|λ|` of the
+/// eigenvalues of a matrix of the order `dim`.
 ///
-/// This is the SAME predicate the frozen ρ+ψ ranks, the balanced structural
-/// rank and `response_geometry` already count with — `gam_linalg::roundoff`'s
-/// resolved-eigenvalue band at an exactly-formed operator — so "how many
-/// directions does this penalty penalize?" now has one answer on every path
-/// (gam#4057, gam#2469). It used to be `dim·1e-10·max|λ|`, four to five decades
-/// looser, and that width is not a property of any decomposition: by Weyl a
-/// backward-stable symmetric eigensolver resolves an eigenvalue exactly down to
-/// `p·ε·‖H‖₂`, and everything above that is a measurement the rank rule has no
-/// licence to discard. The measured cost of discarding it was recorded on the
-/// old constant itself: a 4th-difference penalty at `m = 300` lost 20 degrees of
-/// freedom to an unpenalized null space no `λ` could shrink.
+/// A wider one takes real curvature for none. With `dim·1e−10·max|λ|` a penalty on fourth
+/// differences of 300 coefficients lost 20 of its directions, which no λ could shrink then
+/// (gam#4057, gam#2469). A block's own rank takes its own order. A floor that has to survive in a
+/// larger matrix takes the order of that one.
 ///
-/// The dimension is an explicit argument because the consumers do not all score
-/// the spectrum they hold: a block's rank is decided at its own dimension,
-/// while a floor that must survive a later congruence and renormalization is
-/// scored at the EMBEDDED dimension of the assembled block. Making the caller
-/// state which one it means is what keeps the two from silently reaching for
-/// whichever count is in scope.
-///
-/// The band is in eigenvalue units, so uniform penalty scaling does not change
-/// a rank decision for the same spectrum shape. It is NOT the cutoff below
-/// which a negative eigenvalue is read as roundoff — that is
-/// [`spectral_noise_tolerance`], a different question with the opposite safety
-/// direction, and it does not move with this one.
-///
-/// Below this band a genuine eigenvalue is indistinguishable from the
-/// decomposition's own error, so no spectral threshold can recover it: an
-/// `m`-th order difference or Duchon penalty whose smallest genuine relative
-/// eigenvalue is `(π/p)^{2m}` reaches `8.8e-16` at `m = 4, p = 400`, under
-/// `p·ε = 8.8e-14`. Those nullities must be DECLARED by the basis that knows
-/// its polynomial null space (gam#3023), not read off a spectrum.
+/// An eigenvalue below it cannot be told from 0 by any rule. The smallest relative one of a penalty
+/// of the order `m` on `p` coefficients is about `(π/p)^{2m}`, `8.8e−16` for `m = 4` and `p = 400`,
+/// where `p·ε` is `8.8e−14`. So a basis that knows its null space has to declare it (gam#3023).
 pub(crate) fn spectral_tolerance_for_dim(dim: usize, evals: &Array1<f64>) -> f64 {
     gam_linalg::roundoff::symmetric_spectrum_rounding_band_at_dim(
         dim,
@@ -573,165 +300,25 @@ pub(crate) fn spectral_tolerance_for_dim(dim: usize, evals: &Array1<f64>) -> f64
     )
 }
 
-/// The canonical penalty-spectrum rank cutoff for a spectrum scored at its own
-/// dimension — a symmetric eigendecomposition returns one eigenvalue per
-/// dimension, so `evals.len()` IS the matrix order.
-///
-/// Takes the spectrum alone. The matrix it came from is deliberately not a
-/// parameter: it was only ever read for `.nrows()`, and demanding it locked out
-/// every caller holding a spectrum without its Gram, which is why the formula
-/// ended up hand-inlined at the sites that could not call this.
+/// [`spectral_tolerance_for_dim`] for the spectrum of a whole matrix.
 pub(crate) fn spectral_tolerance(evals: &Array1<f64>) -> f64 {
     spectral_tolerance_for_dim(evals.len(), evals)
 }
 
-/// The canonical cutoff for deciding whether a negative eigenvalue is roundoff.
+/// How far below 0 an eigenvalue may lie and still be rounding.
 ///
-/// Same shape as [`spectral_tolerance`], and a DIFFERENT VALUE since
-/// `0f72c1e70e` (#2901): the rank cutoff moved to the eigensolver's own band
-/// `dim·ε·max|λ|` and this one kept `SPECTRAL_NOISE_RELATIVE_TOLERANCE = 1e-10`,
-/// so the two now differ by about five decades. They were equal when this note
-/// was written, and the note said they would not move together; they did not,
-/// and it is the note that went stale. `analyze_penalty_block` states the live
-/// split correctly: "the rank convention is the eigensolver's own relative
-/// band, `ε` per dimension; the noise convention is its own constant and is
-/// unrelated to it" (#1561).
+/// This is another question than [`spectral_tolerance`], and it errs to the other side: a narrow
+/// band here refuses good penalties, a wide one there loses real curvature. So the two have values
+/// of their own (#2469, #1561).
 pub(crate) fn spectral_noise_tolerance(evals: &Array1<f64>) -> f64 {
     let max_abs_ev = evals
         .iter()
         .copied()
         .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    // The `η = 2⁻¹⁰⁷⁴` term is the arithmetic's absolute error under gradual
-    // underflow (see `symmetric_spectrum_rounding_band`): without it a spectrum
-    // at subnormal scale has a noise cutoff of exactly zero and a `−η`
-    // eigenvalue reads as negative curvature.
+    // The smallest number above 0 is the error of a sum that underflows. Without it a tiny penalty
+    // would have no band at all.
     (evals.len().max(1) as f64)
         * (SPECTRAL_NOISE_RELATIVE_TOLERANCE * max_abs_ev + f64::from_bits(1))
-}
-
-/// Where a single eigenvalue of a symmetric penalty sits relative to the
-/// spectral tolerance — the *only* place the three-way convention is defined.
-///
-/// A symmetric penalty's spectrum has exactly three structural classes, and
-/// conflating any two of them is the #1425 defect class:
-///
-/// * [`Range`](EigenClass::Range) — `ev > tol`: a direction the penalty
-///   genuinely penalizes (positive curvature). Spans `range(S)`; its square
-///   root enters the penalty root `R` (so `RᵀR = S` on this subspace).
-/// * [`Null`](EigenClass::Null) — `|ev| <= tol`: an *unpenalized* direction
-///   (`Sβ = 0`). Spans `null(S)`.
-/// * [`Negative`](EigenClass::Negative) — `ev < -tol`: a direction of genuine
-///   *negative* curvature — the penalty is non-PSD there. This is NEITHER
-///   range nor null: it must never be square-rooted into `R` (its sqrt is
-///   imaginary) and must never be counted toward `nullity` (it is not
-///   unpenalized). The old binary `ev <= tol` split had no name for this
-///   class, so it silently mislabeled negative curvature as null space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EigenClass {
-    Range,
-    Null,
-    Negative,
-}
-
-impl EigenClass {
-    /// Classify a single eigenvalue against a (non-negative) spectral
-    /// tolerance. This is the canonical, single-definition partition every
-    /// penalty-spectrum consumer routes through.
-    #[inline]
-    /// Classify one eigenvalue against the two cutoffs the three classes
-    /// actually answer to.
-    ///
-    /// `rank_tol` separates Range from Null — how much curvature counts as
-    /// penalized. `noise_tol` separates Null from Negative — how negative a
-    /// value must be before it is indefiniteness rather than roundoff. The Null
-    /// band is therefore `[-noise_tol, rank_tol]` and is asymmetric whenever the
-    /// two differ, which is correct: nothing requires the answer to "is this
-    /// direction penalized?" and the answer to "is this negative value real?"
-    /// to be the same number, and they have opposite safety directions.
-    pub(crate) fn of(eigenvalue: f64, rank_tol: f64, noise_tol: f64) -> EigenClass {
-        if eigenvalue > rank_tol {
-            EigenClass::Range
-        } else if eigenvalue < -noise_tol {
-            EigenClass::Negative
-        } else {
-            EigenClass::Null
-        }
-    }
-}
-
-/// The complete three-way structural partition of a symmetric penalty's
-/// spectrum: which eigen-indices are range, null, and negative-curvature.
-///
-/// This is the single source of truth for `rank` / `nullity` /
-/// `negative_dim` and for the null basis. Building it once from `(evals, tol)`
-/// and deriving all answers from it is what makes the range/null/negative
-/// convention impossible to apply inconsistently across call sites (#1425).
-#[derive(Debug, Clone)]
-pub(crate) struct SpectralClassification {
-    /// Indices (into the eigenvalue array) with `ev > tol`.
-    pub(crate) range_idx: Vec<usize>,
-    /// Indices with `|ev| <= tol` — the genuine null space.
-    pub(crate) null_idx: Vec<usize>,
-    /// Indices with `ev < -tol` — genuine negative curvature (non-PSD).
-    pub(crate) negative_idx: Vec<usize>,
-}
-
-impl SpectralClassification {
-    /// Partition `evals` against `tol` into range / null / negative classes.
-    pub(crate) fn new(
-        evals: &Array1<f64>,
-        rank_tol: f64,
-        noise_tol: f64,
-    ) -> SpectralClassification {
-        let mut range_idx = Vec::new();
-        let mut null_idx = Vec::new();
-        let mut negative_idx = Vec::new();
-        for (i, &ev) in evals.iter().enumerate() {
-            match EigenClass::of(ev, rank_tol, noise_tol) {
-                EigenClass::Range => range_idx.push(i),
-                EigenClass::Null => null_idx.push(i),
-                EigenClass::Negative => negative_idx.push(i),
-            }
-        }
-        SpectralClassification {
-            range_idx,
-            null_idx,
-            negative_idx,
-        }
-    }
-
-    /// Number of positively-penalized directions, `dim(range(S))`.
-    #[inline]
-    pub(crate) fn rank(&self) -> usize {
-        self.range_idx.len()
-    }
-
-    /// Number of genuinely unpenalized directions, `dim(null(S))`. Excludes
-    /// negative-curvature directions, which are not unpenalized.
-    #[inline]
-    pub(crate) fn nullity(&self) -> usize {
-        self.null_idx.len()
-    }
-
-    /// Number of negative-curvature directions. `> 0` iff the penalty is
-    /// non-PSD beyond the noise floor.
-    #[inline]
-    pub(crate) fn negative_dim(&self) -> usize {
-        self.negative_idx.len()
-    }
-
-    /// True iff the penalty carries genuine negative curvature (non-PSD).
-    #[inline]
-    pub(crate) fn is_indefinite(&self) -> bool {
-        !self.negative_idx.is_empty()
-    }
-
-    /// True iff every eigenvalue is within tolerance of zero (the whole
-    /// block is numerically the zero matrix).
-    #[inline]
-    pub(crate) fn iszero(&self) -> bool {
-        self.range_idx.is_empty() && self.negative_idx.is_empty()
-    }
 }
 
 /// The sets of coefficients that a symmetric matrix couples: it is block diagonal on them.
@@ -769,7 +356,7 @@ pub fn coupled_coefficients(sym: &Array2<f64>) -> Vec<Vec<usize>> {
 pub(crate) fn spectral_summary(
     penalty: &Array2<f64>,
 ) -> Result<(Array2<f64>, Array1<f64>, Array2<f64>), BasisError> {
-    let sym = symmetrize_penalty(penalty);
+    let sym = symmetrize(penalty);
     let n = sym.nrows();
     let sets = coupled_coefficients(&sym);
     if sets.len() == 1 && n > 1 {
@@ -800,39 +387,39 @@ pub(crate) fn spectral_summary(
     Ok((sym, evals, evecs))
 }
 
+/// The eigenvalues of [`spectral_summary`] alone, for a matrix that is symmetric already.
+fn penalty_eigenvalues(sym: &Array2<f64>) -> Result<Array1<f64>, BasisError> {
+    let mut evals = Vec::with_capacity(sym.nrows());
+    for members in coupled_coefficients(sym) {
+        if let [only] = members[..] {
+            evals.push(sym[[only, only]]);
+        } else {
+            let block = sym.select(Axis(0), &members).select(Axis(1), &members);
+            evals.extend(block.eigenvalues(Side::Lower).map_err(BasisError::LinalgError)?);
+        }
+    }
+    evals.sort_by(f64::total_cmp);
+    Ok(evals.into())
+}
+
+/// Refuse a penalty with an eigenvalue below zero by more than rounding
+/// ([`spectral_noise_tolerance`]). As a free direction or a penalized one it would be another
+/// penalty (#1425).
 pub(crate) fn validate_psd_penalty(
     penalty: &Array2<f64>,
     context: &str,
     guidance: &str,
-) -> Result<PsdSpectralSummary, BasisError> {
+) -> Result<(), BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("{context}: penalty matrix must be square for PSD validation");
     }
-    if penalty.nrows() == 0 {
-        return Ok(PsdSpectralSummary {
-            min_eigenvalue: 0.0,
-            max_abs_eigenvalue: 0.0,
-            // An empty block has no spectrum to scale against; carry the noise
-            // convention itself, as `analyze_penalty_block` does.
-            tolerance: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
-            effective_rank: 0,
-        });
+    if penalty.is_empty() {
+        return Ok(());
     }
-
-    let (_, evals, _) = spectral_summary(penalty)?;
-    let tolerance = spectral_noise_tolerance(&evals);
-    let classes = SpectralClassification::new(&evals, spectral_tolerance(&evals), tolerance);
+    let evals = penalty_eigenvalues(&symmetrize(penalty))?;
     let min_eigenvalue = evals.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_abs_eigenvalue = evals
-        .iter()
-        .copied()
-        .fold(0.0_f64, |acc, v| acc.max(v.abs()));
-    let effective_rank = classes.rank();
-
-    // A PSD penalty has no negative-curvature class. Surface any genuine
-    // negative eigendirection as an indefinite-penalty error rather than
-    // letting it masquerade as range or null downstream (#1425).
-    if classes.is_indefinite() {
+    let tolerance = spectral_noise_tolerance(&evals);
+    if min_eigenvalue < -tolerance {
         return Err(BasisError::IndefinitePenalty {
             context: context.to_string(),
             min_eigenvalue,
@@ -840,68 +427,45 @@ pub(crate) fn validate_psd_penalty(
             guidance: guidance.to_string(),
         });
     }
-
-    Ok(PsdSpectralSummary {
-        min_eigenvalue,
-        max_abs_eigenvalue,
-        tolerance,
-        effective_rank,
-    })
+    Ok(())
 }
 
+/// How many directions a penalty with these eigenvalues charges, leaves free and gives a negative
+/// curvature.
+///
+/// An eigenvalue above [`spectral_tolerance`] is charged, and one below minus
+/// [`spectral_noise_tolerance`] is negative; between them the direction is free. A direction of
+/// negative curvature is none of the other two: it has no real root, and it is not free (#1425).
+fn split_spectrum(eigenvalues: &Array1<f64>) -> (usize, usize, usize) {
+    let rank_tol = spectral_tolerance(eigenvalues);
+    let noise_tol = spectral_noise_tolerance(eigenvalues);
+    let rank = eigenvalues.iter().filter(|&&value| value > rank_tol).count();
+    let negative_dim = eigenvalues.iter().filter(|&&value| value < -noise_tol).count();
+    (rank, eigenvalues.len() - rank - negative_dim, negative_dim)
+}
+
+/// The spectrum of a penalty, with the counts of [`split_spectrum`].
 pub fn analyze_penalty_block(penalty: &Array2<f64>) -> Result<CanonicalPenaltyBlock, BasisError> {
     if penalty.nrows() != penalty.ncols() {
         crate::bail_dim_basis!("penalty matrix must be square when analyzing penalty");
     }
-    if penalty.nrows() == 0 {
-        return Ok(CanonicalPenaltyBlock {
-            sym_penalty: Array2::<f64>::zeros((0, 0)),
-            eigenvalues: Array1::<f64>::zeros(0),
-            eigenvectors: Array2::<f64>::zeros((0, 0)),
-            rank: 0,
-            nullity: 0,
-            negative_dim: 0,
-            // An empty block has no spectrum to scale against; carry the
-            // conventions themselves rather than a literal standing in for them.
-            // The rank convention is the eigensolver's own relative band, `ε`
-            // per dimension (gam#4057); the noise convention is its own
-            // constant and is unrelated to it.
-            rank_tol: f64::EPSILON,
-            noise_tol: SPECTRAL_NOISE_RELATIVE_TOLERANCE,
-            iszero: true,
-        });
-    }
-
-    let (sym, evals, evecs) = spectral_summary(penalty)?;
-    let tol = spectral_tolerance(&evals);
-    // Route the entire range / null / negative-curvature partition through the
-    // single canonical classifier so this block can never disagree with any
-    // other penalty-spectrum consumer about which directions are unpenalized
-    // (the #1425 defect class). `nullity` is the genuine null space
-    // (`|ev| <= tol`); negative-curvature directions are tracked separately in
-    // `negative_dim` and are neither range nor null.
-    let noise_tol = spectral_noise_tolerance(&evals);
-    let classes = SpectralClassification::new(&evals, tol, noise_tol);
+    let (sym_penalty, eigenvalues, eigenvectors) = spectral_summary(penalty)?;
+    let (rank, nullity, negative_dim) = split_spectrum(&eigenvalues);
     Ok(CanonicalPenaltyBlock {
-        sym_penalty: sym,
-        eigenvalues: evals,
-        eigenvectors: evecs,
-        rank: classes.rank(),
-        nullity: classes.nullity(),
-        negative_dim: classes.negative_dim(),
-        rank_tol: tol,
-        noise_tol,
-        iszero: classes.iszero(),
+        rank_tol: spectral_tolerance(&eigenvalues),
+        sym_penalty,
+        eigenvalues,
+        eigenvectors,
+        rank,
+        nullity,
+        negative_dim,
     })
 }
 
-/// Canonicalize candidate matrices and partition them into active penalty
-/// identities and separately typed dropped diagnostics.
+/// Split the penalties of a smooth into those that charge something and those that don't.
 ///
-/// A retained candidate is emitted as one [`ActivePenalty`], so its matrix,
-/// nullity, semantic source, and normalization can never acquire different
-/// positional offsets. Rank-zero candidates exist only in
-/// `FilteredPenalties::dropped` and therefore cannot be indexed as matrices.
+/// An [`ActivePenalty`] holds the matrix with its nullity, source and scale, so none of them can be
+/// matched with another's. One without any rank stands in [`FilteredPenalties::dropped`] only.
 pub fn filter_penalty_candidates(
     candidates: Vec<PenaltyCandidate>,
 ) -> Result<FilteredPenalties, BasisError> {
@@ -916,23 +480,17 @@ pub fn filter_penalty_candidates(
         } = candidate;
         let structural_null_frame = matrix.structural_null_frame().cloned();
         let energy_factor = matrix.factor().clone();
-        let analysis = analyze_penalty_block(&matrix)?;
-        // A declared frame as wide as the chart says the seminorm vanishes on
-        // EVERY representable function: the cyclic harmonic roughness on three
-        // translates, whose discrete frequency-zero and frequency-one modes
-        // `{1, sin, cos}` are all of `R³`. Its spectrum then holds nothing but
-        // the fundamental's spline alias energy, the same energy the
-        // declaration exists to keep from being read as curvature (#2445), so
-        // the block is structurally zero on this chart and is dropped like
-        // one. Because an orthonormal frame never has more columns than rows,
-        // this is also exactly the case in which honouring a declaration would
-        // remove every penalized direction the spectrum resolved.
+        let sym_penalty = symmetrize(&matrix);
+        let (charged, free, negative) = split_spectrum(&penalty_eigenvalues(&sym_penalty)?);
+        // A declared null space as wide as the chart means that the penalty is zero on every
+        // function there. The roughness of a cyclic smooth on three coefficients is one:
+        // `{1, sin, cos}` are all of them. Its spectrum has nothing but alias energy, for which the
+        // null space is declared (#2445). It is dropped like a zero.
         let declared_whole_chart = structural_null_frame.as_ref().is_some_and(|frame| {
-            frame.nrows() == analysis.sym_penalty.nrows()
-                && frame.ncols() >= analysis.sym_penalty.nrows()
+            frame.nrows() == sym_penalty.nrows() && frame.ncols() >= sym_penalty.nrows()
         });
-        let dropped_reason = if analysis.rank == 0 {
-            Some(if analysis.iszero {
+        let dropped_reason = if charged == 0 {
+            Some(if negative == 0 {
                 PenaltyDropReason::ZeroMatrix
             } else {
                 PenaltyDropReason::NumericalRankZero
@@ -956,39 +514,20 @@ pub fn filter_penalty_candidates(
                 normalization_scale,
             });
         } else {
-            // A builder that carried a structural null frame has DECLARED its
-            // seminorm's null space as a theorem, and that declaration outranks
-            // a rank test on a matrix the same builder deliberately conditioned
-            // (gam#1561). The Duchon builder places a `√ε`-relative ridge on
-            // its affine slope columns so the affine trend "stays in the
-            // EFFECTIVE NULL SPACE while the slopes remain structurally
-            // (non-zero) penalized"; `√ε` is seven orders above the band
-            // `analysis.nullity` was counted at, so without this the record
-            // leaves here saying the direction is penalized and every
-            // consumer of `nullity` -- `nullspace_dims`, and through it
-            // `canonicalize_penalty_spec_declared` and `log|S|₊` -- believes
-            // it. `spectral_tolerance_for_dim`'s own doc reaches the same
-            // conclusion from the other side: a nullity the decomposition's
-            // error swallows "must be DECLARED by the basis that knows its
-            // polynomial null space (gam#3023), not read off a spectrum".
+            // A declared null space overrides the spectrum of a matrix that the same builder has
+            // conditioned (gam#1561). The Duchon penalty has a ridge of `√ε` on its slopes, far
+            // above the band of `free`. Counted as charged they would enter `log|S|₊`.
             //
-            // A declaration only ever REMOVES directions, the direction
-            // `gam_problem::structural_penalty_root` already resolves the same
-            // way on the custom-family route: a block that resolves MORE null
-            // space than it declares keeps the spectrum's answer, because
-            // losing rank beyond a structural declaration is something the
-            // DATA can do and telling that apart from a formation error needs
-            // a band no producer carries yet.
+            // A declaration only takes directions away. Where the spectrum has more free ones than
+            // declared, it stands: a penalty can lose rank to the data as well.
             let declared_null_dim = structural_null_frame
                 .as_ref()
-                .filter(|frame| frame.nrows() == analysis.sym_penalty.nrows())
-                .map_or(analysis.nullity, |frame| frame.ncols());
-            // `declared_null_dim < nrows` here (the whole-chart declaration was
-            // dropped above), so `removed < analysis.rank` and a penalized
-            // direction always survives the declaration.
-            let removed = declared_null_dim.saturating_sub(analysis.nullity);
-            let rank = analysis.rank - removed;
-            let nullity = analysis.nullity + removed;
+                .filter(|frame| frame.nrows() == sym_penalty.nrows())
+                .map_or(free, |frame| frame.ncols());
+            // The whole chart is not declared free here, so `removed < charged`.
+            let removed = declared_null_dim.saturating_sub(free);
+            let rank = charged - removed;
+            let nullity = free + removed;
             log::trace!(
                 "Retained penalty block source={:?} original_index={} rank={} \
                  nullity={} declared={}",
@@ -999,7 +538,7 @@ pub fn filter_penalty_candidates(
                 declared_null_dim,
             );
             active.push(ActivePenalty {
-                matrix: analysis.sym_penalty,
+                matrix: sym_penalty,
                 nullity,
                 info: ActivePenaltyInfo {
                     source,
@@ -1007,19 +546,8 @@ pub fn filter_penalty_candidates(
                     effective_rank: rank,
                     normalization_scale,
                     structural_null_frame,
-                    // The candidate's own factor, carried rather than
-                    // re-derived. `ConstructiveQuadratic` documents it as the
-                    // authoritative representation and says rank logic must use
-                    // it; this is the point where the record stops being a
-                    // candidate and the factor would otherwise be dropped.
-                    //
-                    // `try_from_dense_psd` reconstructs a factor from the dense
-                    // Gram's spectrum, so for a bridged factory the factor is a
-                    // function of the matrix and carries nothing the matrix does
-                    // not. It is carried anyway: `AᵀA` is the matrix either way,
-                    // and a reader gains nothing by having to know which
-                    // constructor a factory used. `matrix` here is the SYMMETRIZED
-                    // Gram, so the two agree to that symmetrization's rounding.
+                    // The factor and not the matrix is what later ranks are read from
+                    // ([`ConstructiveQuadratic`]).
                     energy_factor: Some(energy_factor),
                 },
             });
@@ -1217,33 +745,9 @@ pub fn bspline_function_gram(
     Ok(fast_ata(&bspline_mass_factor(knots.view(), degree)?))
 }
 
-/// Exact L² Gram of the natural cubic regression basis indexed by `knots`.
-pub(crate) fn cubic_regression_function_gram(
-    knots: &Array1<f64>,
-) -> Result<Array2<f64>, BasisError> {
-    let (spline_knots, chart) = natural_cubic_chart(knots)?;
-    let gram = bspline_function_gram(&spline_knots, 3)?;
-    Ok(fast_atb(&chart, &fast_ab(&gram, &chart)))
-}
-
-/// Exact L² Gram of a periodic cardinal B-spline basis over one full period.
-pub(crate) fn periodic_bspline_function_gram(
-    start: f64,
-    end: f64,
-    degree: usize,
-    num_basis: usize,
-) -> Result<Array2<f64>, BasisError> {
-    if !(start.is_finite() && end.is_finite() && end > start) {
-        return Err(BasisError::InvalidRange(start, end));
-    }
-    Ok(fast_ata(&cyclic_mass_factor(degree, num_basis, end - start)?))
-}
-
-/// Generalized-null frame for `S v = μ H v`, with `H` strictly positive
-/// definite. The returned columns are H-orthonormal and correspond to the zero
-/// generalized eigenvalues. Whitening before classifying the spectrum is
-/// essential: ordinary eigenvalue cutoffs change under a harmless rescaling of
-/// the coefficient basis, while generalized eigenvalues do not.
+/// The free functions of a penalty as columns of coefficients that are orthonormal in the positive
+/// definite `metric`. They solve `S v = μ H v` for `μ = 0`. The eigenvalues `μ` don't change with
+/// the scale of the coefficients, as those of `S` alone do.
 fn generalized_nullspace_basis(
     penalty: &Array2<f64>,
     metric: &Array2<f64>,
@@ -1263,7 +767,7 @@ fn generalized_nullspace_basis(
         return Ok(None);
     }
 
-    let metric_sym = symmetrize_penalty(metric);
+    let metric_sym = symmetrize(metric);
     let factor = gam_linalg::faer_ndarray::FaerCholesky::cholesky(&metric_sym, Side::Lower)
         .map_err(|error| {
             BasisError::InvalidInput(format!(
@@ -1271,12 +775,12 @@ fn generalized_nullspace_basis(
             ))
         })?;
     let lower = factor.lower_triangular();
-    let penalty_sym = symmetrize_penalty(penalty);
+    let penalty_sym = symmetrize(penalty);
     let left =
         gam_linalg::triangular::forward_substitution_lower_matrix(lower.view(), penalty_sym.view());
     let whitened =
         gam_linalg::triangular::forward_substitution_lower_matrix(lower.view(), left.t());
-    let whitened = symmetrize_penalty(&whitened);
+    let whitened = symmetrize(&whitened);
     let (evals, evecs) = FaerEigh::eigh(&whitened, Side::Lower).map_err(BasisError::LinalgError)?;
     let tol = generalized_spectral_tolerance(&evals, &whitened);
     let mut zero_idx = Vec::new();
@@ -1285,12 +789,9 @@ fn generalized_nullspace_basis(
             zero_idx.push(index);
             continue;
         }
-        // Whitening by L^{-1} can amplify roundoff when the function metric is
-        // ill-conditioned. Adjudicate every questionable eigenpair in the
-        // original PSD quadratic: v=L^{-T}u and μ=vᵀSv because vᵀHv=1. The
-        // `null_quadratic_band` envelope is a backward-error test on the source
-        // penalty, so it accepts only curvature numerically indistinguishable
-        // from zero rather than widening a global generalized-eigenvalue floor.
+        // An ill-conditioned metric magnifies the rounding of `μ`. So a doubtful one is measured
+        // again on the penalty itself, as `vᵀSv` with `v = L⁻ᵀu`, against the error of that
+        // product.
         let generalized = gam_linalg::triangular::back_substitution_lower_transpose(
             lower.view(),
             evecs.column(index),
@@ -1322,54 +823,38 @@ fn generalized_nullspace_basis(
     Ok(Some(null_basis))
 }
 
-/// Scale-relative working-precision cutoff for a generalized symmetric
-/// eigensystem. Unlike the broad canonical-penalty reporting tolerance, this
-/// decides a structural null space and must not erase genuine low-frequency
-/// modes merely because the largest generalized frequency grows with basis
-/// resolution.
+/// The error of the eigenvalues of `operator`. The whole null space depends on it, so it must not
+/// reach the real low frequencies, however large the highest one is.
 pub(crate) fn generalized_spectral_tolerance(evals: &Array1<f64>, operator: &Array2<f64>) -> f64 {
     let spectral_scale = evals
         .iter()
         .copied()
         .fold(0.0_f64, |largest, value| largest.max(value.abs()));
-    // Symmetric eigensolvers are backward stable in an operator norm, while the
-    // computed eigenvalues alone can slightly underestimate that norm after the
-    // two triangular whitening solves above. The maximum absolute row sum is a
-    // deterministic upper bound on ||A||₂, so this is the standard O(n·eps·||A||)
-    // roundoff envelope rather than a fitted absolute floor.
+    // The error goes with the norm of the matrix. The largest eigenvalue can come out a little
+    // below it, the largest row sum is never below it.
     let operator_scale = max_abs_row_sum(operator);
     let scale = spectral_scale.max(operator_scale);
     operator.nrows() as f64 * f64::EPSILON * scale
 }
 
-/// Function-mass components of a penalty's null space, one energy factor per
-/// component, for giving each null component its own smoothing parameter.
+/// The parts of a penalty's null space, one energy factor for each, so that each can have a
+/// strength of its own.
 ///
-/// The null space `N` of `penalty` is a space of functions, so splitting it into
-/// separately penalized components has to use the function metrics, never the
-/// coefficient axes. With `G = ∫ b bᵀ` the function Gram and `D₁ = ∫ b' b'ᵀ` the
-/// slope energy of the same basis, take a `G`-orthonormal frame `Q` of `N` and
-/// the eigenvectors `U` of `QᵀD₁Q`: the columns of `Φ = QU` are `L²`-orthonormal
-/// null functions ordered by `∫φ'²`. For a polynomial null space on `[a, b]` the
-/// first is the constant (`∫φ'² = 0`) and, for `m = 2`, the second is the linear
-/// function centred at the interval's midpoint. Eigenvectors sharing an
-/// eigenvalue are one component (their split is an eigensolver gauge, not a
-/// property of the functions), so each component `g` is the span `Φ_g` of one
-/// eigenspace.
+/// Which parts there are is a question about functions and not about coefficients. `G = ∫ b bᵀ` is
+/// the Gram matrix of the basis and `D₁ = ∫ b' b'ᵀ` its slope energy. For a frame `Q` of the null
+/// space that is orthonormal in `G`, and the eigenvectors `U` of `QᵀD₁Q`, the columns of `Φ = QU`
+/// are orthonormal functions in the order of `∫φ'²`. For polynomials on `[a, b]` the first is the
+/// constant and the second the line through 0 at the middle. Functions with the same eigenvalue are
+/// one part, since nothing tells them apart.
 ///
-/// Component `g` charges `Σ_{φ∈Φ_g} ⟨f, φ⟩²`, the `L²` mass of `f` along it: its
-/// energy factor is `(GΦ_g)ᵀ` and its penalty `GΦ_gΦ_gᵀG`. On the null space the
-/// components are mutually orthogonal and sum to the `L²` norm, so equal
-/// smoothing parameters reproduce the single null-function ridge. Under a
-/// change of coefficient chart `β = Tβ'` every input transforms by congruence
-/// with `T`, and so does every returned penalty (`R' = TᵀRT`): the penalized fit
-/// is the same function in every chart.
+/// Part `g` charges `Σ_{φ∈Φ_g} ⟨f, φ⟩²`, so its factor is `(GΦ_g)ᵀ`. With equal strengths the parts
+/// together are the ridge on the whole null space. In other coefficients `β = Tβ'` each of them is
+/// `TᵀRT`, so the fit is the same function.
 ///
-/// `slope_energy` is evaluated only when the null space has more than one
-/// dimension. The penalties are not spectrally complementary to `penalty` (a
-/// curved function with non-zero mass along a null component is charged), but
-/// each has rank `|g|` on the `N` directions, so
-/// `log|λ_S S + Σ λ_g R_g| = (p − dim N)ρ_S + Σ |g|ρ_g + const` still separates.
+/// A curved function with a share in a part is charged too. But each part has the rank `|g|` on the
+/// null space, so `log|λ_S S + Σ λ_g R_g| = (p − dim N)ρ_S + Σ |g|ρ_g + const`.
+///
+/// `slope_energy` is only asked for when the null space has more than one dimension.
 pub(crate) fn null_function_mass_components(
     penalty: &Array2<f64>,
     gram: &Array2<f64>,
@@ -1379,7 +864,7 @@ pub(crate) fn null_function_mass_components(
     let Some(frame) = generalized_nullspace_basis(penalty, gram, context)? else {
         return Ok(Vec::new());
     };
-    let gram_sym = symmetrize_penalty(gram);
+    let gram_sym = symmetrize(gram);
     if frame.ncols() == 1 {
         return Ok(vec![gram_sym.dot(&frame).reversed_axes()]);
     }
@@ -1393,7 +878,7 @@ pub(crate) fn null_function_mass_components(
             gram.ncols()
         );
     }
-    let restricted = symmetrize_penalty(&frame.t().dot(&symmetrize_penalty(&slope).dot(&frame)));
+    let restricted = symmetrize(&frame.t().dot(&symmetrize(&slope).dot(&frame)));
     let (evals, evecs) =
         FaerEigh::eigh(&restricted, Side::Lower).map_err(BasisError::LinalgError)?;
     let tol = generalized_spectral_tolerance(&evals, &restricted);
@@ -1421,23 +906,16 @@ fn max_abs_row_sum(matrix: &Array2<f64>) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-/// The metric ridge `G N (NᵀG N)⁻¹ NᵀG` from the metric's own energy FACTOR, so the
-/// restricted metric is a Gram by construction and cannot come out indefinite.
+/// The ridge `N M Nᵀ` with `M = Nᵀ G N` on the free directions `N`, from a factor of the metric
+/// `G = AᵀA`.
 ///
-/// `M = Nᵀ G_c N` with `G_c = A_Gᵀ A_G` is identically `(A_G N)ᵀ (A_G N)`. The
-/// two expressions agree in exact arithmetic and differ sharply in floating
-/// point: materializing `G_c` first squares `A_G`'s condition number and leaves
-/// an absolute error `O(ε·‖G_c‖)` on entries of `M`, which is unbounded
-/// *relative to `M`* whenever `N` sits where `G_c` is small. That error is
-/// signed, so a Gram that cannot be indefinite comes out indefinite, and the
-/// caller — having correctly observed that its input must be PSD — refuses.
+/// `M` is `(AN)ᵀ(AN)`, and its eigenpairs come from the singular values of `AN`. `G` itself has an
+/// error of `ε·‖G‖`, which can be larger than all of `M` where `N` lies in a direction in which `G`
+/// is small. `M` then had negative eigenvalues and the smooth was refused (#2761, #2318).
 ///
-/// Four of four cases of a sweep over kernel smooths died of it (#2761).
-///
-/// So the eigenpairs are taken from an SVD of `B = A_G N` (`M = V Σ² Vᵀ`) and
-/// `M` is never formed at all. This is the #2318 rule — *rank revelation acts
-/// on `A`, not on `AᵀA`* — applied to the metric restriction, which is where
-/// the sibling `null(S_c)` computation twenty lines up already applies it.
+/// It is not the projector `GN (NᵀGN)⁻¹ NᵀG`, which weighs the free directions in the same way.
+/// That one's range is not `N`, so it charges directions that the penalty charges already, and the
+/// strengths of the two are no longer apart (#2372).
 pub(crate) fn constructive_ridge_from_null_metric_factor(
     n: &Array2<f64>,
     metric_factor: &Array2<f64>,
@@ -1450,13 +928,10 @@ pub(crate) fn constructive_ridge_from_null_metric_factor(
             context: "null-metric restriction: right singular vectors were not returned",
         })
     })?;
-    // The rank is read on `B` itself (#2318), in singular-value units. Two
-    // errors separate a computed `σᵢ` from `B`'s exact one: the SVD's backward
-    // error, `factor_singular_band(rows, cols, σ_max)`, and the formation of
-    // `B = A_G N`, entrywise at most `γ_k·(|A_G||N|)` with `k` the inner
-    // dimension (Higham, *ASNA* 2nd ed., §3.5). By Weyl the latter moves each
-    // `σᵢ` by at most its Frobenius norm. A mode at or below the sum is not
-    // resolved from zero (#4045).
+    // Two errors separate a computed `σᵢ` from the exact one: that of the decomposition, and that
+    // of the product `AN`, whose entries are off by up to `γ_k·(|A||N|)` for the inner dimension
+    // `k` (Higham, *ASNA* 2nd ed., §3.5). The second moves each `σᵢ` by its Frobenius norm at most
+    // (#4045).
     let sigma_max = singular.iter().copied().fold(0.0_f64, f64::max);
     let formation_band = gam_linalg::roundoff::accumulation_growth(n.nrows())
         * fast_ab(&metric_factor.mapv(f64::abs), &n.mapv(f64::abs))
@@ -1469,16 +944,9 @@ pub(crate) fn constructive_ridge_from_null_metric_factor(
         restricted.ncols(),
         sigma_max,
     ) + formation_band;
-    // A SINGULAR metric is admissible. The double penalty is not obliged to
-    // cover every unpenalized direction: Duchon deliberately leaves the model
-    // intercept free while shrinking only the affine trend, so a null space
-    // that is larger than the ridge's own subspace is the designed state, not a
-    // defect. `N M Nᵀ` with PSD `M` is identically `Ñ M̃ Ñᵀ` on `M`'s positive
-    // part, so dropping the null part is an identity rather than an
-    // approximation, and an all-zero `M` correctly yields a zero block that the
-    // candidate filter then drops. Rejecting this instead made the shipped
-    // topology depend on whether the primary's numerical null space happened to
-    // coincide with the ridge's support (gam#2433).
+    // A metric without full rank is right here. A ridge need not reach every free direction: a
+    // Duchon spline leaves its intercept free and shrinks the slopes alone. Leaving the others out
+    // changes nothing in `N M Nᵀ`, and an empty one is dropped as a penalty (gam#2433).
     let kept: Vec<usize> = (0..singular.len())
         .filter(|&index| singular[index] > tol)
         .collect();
@@ -1492,15 +960,6 @@ pub(crate) fn constructive_ridge_from_null_metric_factor(
         }
     }
     let evals = Array1::from_iter(kept.iter().map(|&index| singular[index] * singular[index]));
-    // The double-penalty ridge is `R = N M Nᵀ`, NOT the metric projector
-    // `W M⁻¹ Wᵀ = G_c N (Nᵀ G_c N)⁻¹ Nᵀ G_c`. Both weight the null directions by the
-    // function metric `M`, but `R`'s range is `span(N) = null(S_c)` (so `S_c·R = 0`
-    // exactly — spectral complementarity: the ridge shrinks ONLY the primary's null
-    // space and never re-penalizes curvature), whereas the projector's range is
-    // `span(G_c N) ⊄ null(S_c)`, which leaks into `range(S_c)` and couples the two
-    // REML coordinates (#2372: the projector gave `‖S_c·R‖_F ≈ 0.05–0.15`). With
-    // `M = V Λ Vᵀ`, `R = (N V Λ^{1/2})(N V Λ^{1/2})ᵀ`, so the energy factor columns
-    // are `N V Λ^{1/2}`.
     let mut metric_columns = n.dot(&evecs);
     for (mut column, &eigenvalue) in metric_columns.axis_iter_mut(Axis(1)).zip(evals.iter()) {
         column *= eigenvalue.sqrt();
@@ -1508,35 +967,13 @@ pub(crate) fn constructive_ridge_from_null_metric_factor(
     ConstructiveQuadratic::from_energy_factor(metric_columns.t().to_owned(), context)
 }
 
-/// Structural null space of a constructive quadratic.
+/// The null space of a penalty from its factor `A`, `None` where it is empty.
 ///
-/// Rank revelation acts on `A`, not on `AᵀA`: this avoids squaring the
-/// condition number and, critically, there is no negative-eigenvalue class to
-/// adjudicate because PSD is encoded by the type.
-///
-/// The null/range CUTOFF, however, is the canonical penalty-spectrum
-/// convention — [`spectral_tolerance`] — not machine epsilon. This is the
-/// #1425 single-classifier rule applied to the constructive representation: a
-/// direction is unpenalized exactly when its penalty eigenvalue is at or below
-/// `p · 1e-10 · λ_max`, which is what [`analyze_penalty_block`] reports
-/// as `nullity` for the very same block. The energy factor's singular values
-/// are `√λ`, so the cutoff transfers as `√tol`.
-///
-/// Using RRQR's machine-precision rank band here instead made this the one
-/// penalty-spectrum consumer with its own convention, five decades tighter than
-/// every other. The observable consequence (gam#2433) is that whether a block
-/// has a null space depended on whether a `try_from_dense_psd` — which applies
-/// the loose canonical tolerance and DROPS sub-tolerance modes from the factor
-/// — happened to be interposed before a gauge restriction. The term collection
-/// restricts an already-factored raw penalty (`try_from_dense_psd` in the RAW
-/// chart, then `.restricted(Z)`), so a mode that collapses to `6.9e-13·λ_max`
-/// under `Z` stayed in the factor and read as full rank; the frozen single-term
-/// replay factors the dense constrained penalty (`try_from_dense_psd` in the
-/// CONSTRAINED chart), so the same mode was dropped and read as nullity 1. Both
-/// blocks then reported `nullity = 1` from `analyze_penalty_block`, while this
-/// function told the double-penalty rebuild there was nothing to shrink in one
-/// of them — a self-contradiction inside a single built term, and the origin of
-/// the realized 5-vs-4 Duchon penalty-topology split.
+/// The factor has the square root of the condition number of `AᵀA`, and no eigenvalue of it can be
+/// negative. What counts as free is what [`analyze_penalty_block`] counts: an eigenvalue up to
+/// [`spectral_tolerance`], and so a singular value up to its root. A narrower band here once made
+/// two paths to the same smooth disagree about its null space, so that one had a ridge that the
+/// other had not (gam#2433).
 pub(crate) fn constructive_nullspace_basis(
     quadratic: &ConstructiveQuadratic,
 ) -> Result<Option<Array2<f64>>, BasisError> {
@@ -1547,11 +984,8 @@ pub(crate) fn constructive_nullspace_basis(
     if quadratic.factor().nrows() == 0 {
         return Ok(Some(Array2::eye(coefficient_dim)));
     }
-    // Canonical eigenvalue-unit cutoff, read off the same dense Gram and with
-    // the same helper `analyze_penalty_block` uses, so the two can
-    // never disagree about this block's nullity.
-    let sym = symmetrize_penalty(quadratic.dense());
-    let (evals, _) = FaerEigh::eigh(&sym, Side::Lower).map_err(BasisError::LinalgError)?;
+    let sym = symmetrize(quadratic.dense());
+    let evals = sym.eigenvalues(Side::Lower).map_err(BasisError::LinalgError)?;
     let singular_cutoff = spectral_tolerance(&evals).sqrt();
     let factor_transpose = quadratic.factor().t().to_owned();
     let (null, rank) = rrqr_nullspace_basis_with_cutoff(&factor_transpose, singular_cutoff)
@@ -1578,77 +1012,12 @@ fn strict_metric_inverse(matrix: &Array2<f64>) -> Result<Array2<f64>, BasisError
     Ok(fast_abt(&scaled, &evecs))
 }
 
-/// The metric projector `G N (Nᵀ G N)⁻¹ Nᵀ G` of a fixed frame `N`, and its first two
-/// derivatives along one hyper-coordinate that moves the basis Gram `G`.
-pub(crate) struct SubspaceShrinkageJet {
-    pub(crate) value: Array2<f64>,
-    pub(crate) first: Array2<f64>,
-    pub(crate) second: Array2<f64>,
-}
-
-/// `gram`, `gram_1` and `gram_2` are the Gram and its two derivatives.
-pub(crate) fn function_space_subspace_shrinkage_derivatives(
-    frame: &Array2<f64>,
-    gram: &Array2<f64>,
-    gram_1: &Array2<f64>,
-    gram_2: &Array2<f64>,
-) -> Result<SubspaceShrinkageJet, BasisError> {
-    let p = gram.nrows();
-    if gram.ncols() != p
-        || frame.nrows() != p
-        || gram_1.dim() != gram.dim()
-        || gram_2.dim() != gram.dim()
-    {
-        crate::bail_dim_basis!(
-            "function-space subspace derivative shape mismatch: frame={:?}, G={:?}, G'={:?}, G''={:?}",
-            frame.dim(),
-            gram.dim(),
-            gram_1.dim(),
-            gram_2.dim()
-        );
-    }
-    if frame.ncols() == 0 {
-        let zero = || Array2::<f64>::zeros((p, p));
-        return Ok(SubspaceShrinkageJet { value: zero(), first: zero(), second: zero() });
-    }
-
-    let [(w, c), (w_1, c_1), (w_2, c_2)] = [gram, gram_1, gram_2].map(|g| {
-        let w = g.dot(frame);
-        let c = frame.t().dot(&w);
-        (w, c)
-    });
-    let inverse = strict_metric_inverse(&c)?;
-    let inverse_1 = -fast_ab(&fast_ab(&inverse, &c_1), &inverse);
-    let inverse_2 = fast_ab(&fast_ab(&inverse_1, &c_1), &inverse).mapv(|value| -2.0 * value)
-        - fast_ab(&fast_ab(&inverse, &c_2), &inverse);
-
-    let sandwich = |left: &Array2<f64>, middle: &Array2<f64>, right: &Array2<f64>| {
-        fast_abt(&fast_ab(left, middle), right)
-    };
-    let value = sandwich(&w, &inverse, &w);
-    // The terms left out here are the transposes of those that count twice.
-    let first = sandwich(&w_1, &inverse, &w) * 2.0 + sandwich(&w, &inverse_1, &w);
-    let second = sandwich(&w_2, &inverse, &w) * 2.0
-        + sandwich(&w_1, &inverse_1, &w) * 4.0
-        + sandwich(&w_1, &inverse, &w_1) * 2.0
-        + sandwich(&w, &inverse_2, &w);
-
-    Ok(SubspaceShrinkageJet {
-        value: symmetrize_penalty(&value),
-        first: symmetrize_penalty(&first),
-        second: symmetrize_penalty(&second),
-    })
-}
-
-/// Function-space double-penalty ridge: shrink the *function* component that
-/// the primary penalty cannot see, not the raw coefficients (SPEC rule 5).
+/// A ridge on the part of the *function* that the penalty leaves free, and not on its coefficients
+/// (SPEC rule 5).
 ///
-/// The Euclidean Marra & Wood projector `ZZᵀ` penalizes `‖null coefficients‖²`,
-/// which changes under a harmless basis rescaling/reparameterization even when
-/// the represented function is identical. With the basis Gram `G = ∫ b bᵀ`, the
-/// ridge `G Z (ZᵀGZ)⁻¹ ZᵀG` penalizes `∫ (null component of f)²` instead — a
-/// property of the function alone, covariant under any basis change
-/// (`S → MᵀSM`, `G → MᵀGM` maps the ridge to exactly `MᵀRM`).
+/// `ZZᵀ` (Marra and Wood) charges the squares of the free coefficients, which change with the scale
+/// of the basis. `G Z (ZᵀGZ)⁻¹ ZᵀG` with `G = ∫ b bᵀ` charges `∫ (free part of f)²`. In other
+/// coefficients, `S → MᵀSM` and `G → MᵀGM`, it is `MᵀRM`.
 pub fn function_space_nullspace_shrinkage(
     penalty: &Array2<f64>,
     gram: &Array2<f64>,
@@ -1677,14 +1046,26 @@ pub fn function_space_nullspace_shrinkage(
     Ok(Some(fast_abt(&gz, &gz)))
 }
 
-/// Orthonormal frame of the null space of `primary`, `None` where it is empty.
+/// The ridge of [`function_space_nullspace_shrinkage`] on free functions that are known, from the
+/// values `D` of the basis at some places, which stand for the integral.
 ///
-/// A declared frame overrides the rank test (#2445): the null space of a curvature
-/// seminorm is a theorem (Duchon's polynomial block), and the shipped primary
-/// contains a `√ε`-relative conditioning ridge on exactly those directions
-/// (gam#880/#1816), so a rank test would let the Gram's conditioning decide the
-/// topology, on a frame that rotates with ψ (#2444). `restricted` carries the
-/// declaration through every chart.
+/// It is `‖QᵀDβ‖²` for an orthonormal basis `Q` of the values of the free functions, the part of a
+/// function that they hold. `free` has them as columns of coefficients.
+pub(crate) fn ridge_on_values(
+    values: &Array2<f64>,
+    free: &Array2<f64>,
+    context: &str,
+) -> Result<ConstructiveQuadratic, BasisError> {
+    let (held, _) = fast_ab(values, free).qr().map_err(BasisError::LinalgError)?;
+    ConstructiveQuadratic::from_energy_factor(fast_atb(&held, values), context)
+}
+
+/// The free directions of `primary` as orthonormal columns, `None` where there are none.
+///
+/// A declared frame overrides the rank (#2445). The null space of a curvature is a theorem, and the
+/// penalty of a Duchon spline has a ridge of `√ε` on just those directions (gam#880, #1816). A rank
+/// would let that ridge decide, on a frame that turns with the length scale (#2444).
+/// [`ConstructiveQuadratic::restricted`] carries the frame into every chart.
 pub(crate) fn free_functions(
     primary: &ConstructiveQuadratic,
 ) -> Result<Option<Array2<f64>>, BasisError> {
@@ -1694,32 +1075,13 @@ pub(crate) fn free_functions(
     }
 }
 
-/// Rebuild a double-penalty ridge after a coefficient reparameterization while
-/// PRESERVING the function-space metric the original ridge encoded.
+/// The ridge on the free functions of a penalty in new coefficients, from the penalty and the ridge
+/// there. `None` when the penalty leaves nothing free.
 ///
-/// For any ridge of the form `R = G Z (ZᵀGZ)⁻¹ ZᵀG` (`G` SPD, `Z` spanning
-/// `null(S)`) and any injective transform `M` applied as the congruences
-/// `S_c = MᵀSM`, `R_c = MᵀRM`, the identity `R_c v = (MᵀGM) v` holds for every
-/// `v ∈ null(S_c)`: `Mv ∈ null(S)` (PSD `S`), and the G-orthogonal projector
-/// underlying `R` fixes null vectors. So the constrained-chart null-function
-/// metric `M = Nᵀ G_c N` is computable from `(S_c, R_c)` alone — no Gram needs to
-/// travel with the candidate:
-///
-///   `N = null(S_c)`,  `W = R_c N (= G_c N)`,  `ridge = N (NᵀW) Nᵀ`.
-///
-/// The ridge is `N M Nᵀ` (`M = Nᵀ G_c N`), NOT the metric projector
-/// `W (NᵀW)⁻¹ Wᵀ = G_c N (Nᵀ G_c N)⁻¹ Nᵀ G_c`: both weight the null directions by
-/// `M`, but only `N M Nᵀ` keeps `range(ridge) = null(S_c)`, so `S_c·ridge = 0`
-/// exactly (spectral complementarity — the ridge is a second REML coordinate that
-/// shrinks ONLY the primary's null space, never re-penalizing curvature). The
-/// projector's range `span(G_c N)` leaks into `range(S_c)` (#2372).
-///
-/// The structural null space is revealed from the authoritative energy factor
-/// `A_c` (`S_c=A_cᵀA_c`) with rank-revealing QR, rather than recovered from
-/// signed eigenvalues of the rounded dense Gram.  This avoids squaring the
-/// factor's condition number and makes negative-curvature classification
-/// impossible by construction (#2318). Returns `Ok(None)` when the constrained
-/// primary has no null space.
+/// For `R = G Z (ZᵀGZ)⁻¹ ZᵀG` with `Z` the null space of `S`, and `S_c = MᵀSM` and `R_c = MᵀRM` for
+/// the new coefficients, `R_c v = (MᵀGM) v` for every `v` in the null space `N` of `S_c`. So
+/// `Nᵀ R_c N` is the metric of the free functions, and no Gram matrix has to come along. The new
+/// ridge is that of [`constructive_ridge_from_null_metric_factor`].
 pub(crate) fn rebuild_metric_consistent_ridge(
     primary_constrained: &ConstructiveQuadratic,
     ridge_constrained: &ConstructiveQuadratic,
@@ -1741,10 +1103,6 @@ pub(crate) fn rebuild_metric_consistent_ridge(
     let Some(n) = free_functions(primary_constrained)? else {
         return Ok(None);
     };
-    // The metric enters through its AUTHORITATIVE energy factor, not through
-    // its dense materialization: `Nᵀ R_c N = (A_R N)ᵀ (A_R N)` is the same
-    // object, PSD by construction, and does not square `A_R`'s conditioning on
-    // the way (see `constructive_ridge_from_null_metric_factor`).
     Ok(Some(constructive_ridge_from_null_metric_factor(
         &n,
         ridge_constrained.factor(),
@@ -1843,52 +1201,6 @@ fn curvature_and_null_ridges(
     Ok(sum(PenaltySource::is_curvature)?.zip(sum(is_null_ridge)?))
 }
 
-/// The clamped knot vector a [`BSplineKnotSpec::Automatic`] spec realizes on
-/// `data`: the one place each [`BSplineKnotPlacement`] becomes knots.
-pub(crate) fn automatic_knot_vector(
-    data: ArrayView1<'_, f64>,
-    num_internal_knots: usize,
-    placement: BSplineKnotPlacement,
-    degree: usize,
-) -> Result<Array1<f64>, BasisError> {
-    match placement {
-        BSplineKnotPlacement::Uniform => internal::generate_full_knot_vector(
-            finite_data_range(data)?,
-            num_internal_knots,
-            degree,
-        ),
-        BSplineKnotPlacement::Quantile => {
-            internal::generate_full_knot_vector_quantile(data, num_internal_knots, degree)
-        }
-        BSplineKnotPlacement::Fullest => internal::generate_full_knot_vector_fullest(
-            data,
-            finite_data_range(data)?,
-            num_internal_knots,
-            degree,
-        ),
-    }
-}
-
-pub(crate) fn finite_data_range(data: ArrayView1<'_, f64>) -> Result<(f64, f64), BasisError> {
-    if data.is_empty() {
-        crate::bail_invalid_basis!("cannot infer knot range from empty data");
-    }
-    if data.iter().any(|v| !v.is_finite()) {
-        crate::bail_invalid_basis!("automatic knot placement requires finite data values");
-    }
-    let mut minv = f64::INFINITY;
-    let mut maxv = f64::NEG_INFINITY;
-    for &x in data {
-        if x < minv {
-            minv = x;
-        }
-        if x > maxv {
-            maxv = x;
-        }
-    }
-    Ok((minv, maxv))
-}
-
 pub fn expand_periodic_centers(
     centers: &Array2<f64>,
     periodic: Option<&[Option<f64>]>,
@@ -1959,79 +1271,6 @@ mod function_space_null_shrinkage_tests {
             .fold(0.0_f64, f64::max)
     }
 
-    fn max_abs(matrix: &Array2<f64>) -> f64 {
-        matrix
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max)
-    }
-
-    fn assert_matrix_close(
-        label: &str,
-        analytic: &Array2<f64>,
-        finite_difference: &Array2<f64>,
-        relative_tolerance: f64,
-        absolute_tolerance: f64,
-    ) {
-        let error = max_abs_difference(analytic, finite_difference);
-        let scale = max_abs(analytic).max(max_abs(finite_difference));
-        let bound = absolute_tolerance + relative_tolerance * scale;
-        assert!(
-            error <= bound,
-            "{label}: max error {error:.3e} exceeds {bound:.3e} (analytic scale {:.3e}, FD scale {:.3e})",
-            max_abs(analytic),
-            max_abs(finite_difference),
-        );
-    }
-
-    #[test]
-    fn function_space_subspace_shrinkage_derivatives_match_independent_central_differences() {
-        // G(t) is the Gram of an explicitly moving, full-rank chart B(t) = B + t B'. The frame is
-        // neither a coordinate frame nor orthogonal, so every term of the product and inverse
-        // rules contributes. The differences rebuild the value from its formula.
-        let base = array![
-            [1.0, 0.2, -0.3],
-            [0.1, 1.1, 0.4],
-            [-0.5, 0.3, 1.2],
-            [0.7, -0.8, 0.2],
-            [-0.2, 0.6, -0.9],
-        ];
-        let tangent = array![
-            [0.2, -0.4, 0.1],
-            [-0.3, 0.2, 0.5],
-            [0.4, 0.1, -0.2],
-            [0.1, 0.3, 0.4],
-            [-0.5, 0.2, 0.3],
-        ];
-        let frame = array![[1.0, 0.25], [-0.4, 1.1], [0.7, -0.3]];
-        let gram_at =
-            |t: f64| symmetrize_penalty(&fast_ata(&(&base + &tangent.mapv(|value| t * value))));
-        let gram_1 = symmetrize_penalty(&(fast_atb(&tangent, &base) + fast_atb(&base, &tangent)));
-        let gram_2 = symmetrize_penalty(&fast_ata(&tangent)).mapv(|value| 2.0 * value);
-        let analytic =
-            function_space_subspace_shrinkage_derivatives(&frame, &gram_at(0.0), &gram_1, &gram_2)
-                .expect("analytic moving-metric projector jet");
-        let value_at = |t: f64| {
-            let action = gram_at(t).dot(&frame);
-            let m = frame.t().dot(&action);
-            let determinant = m[[0, 0]] * m[[1, 1]] - m[[0, 1]] * m[[1, 0]];
-            let inverse = array![[m[[1, 1]], -m[[0, 1]]], [-m[[1, 0]], m[[0, 0]]]] / determinant;
-            action.dot(&inverse).dot(&action.t())
-        };
-        let value = value_at(0.0);
-        assert_matrix_close("value", &analytic.value, &value, 5.0e-13, 5.0e-14);
-        let step = 1.0e-5;
-        let first = (value_at(step) - value_at(-step)) / (2.0 * step);
-        assert_matrix_close("first", &analytic.first, &first, 2.0e-7, 2.0e-10);
-        let step = 2.0e-4;
-        let second = (value_at(step) - &value * 2.0 + value_at(-step)) / (step * step);
-        assert_matrix_close("second", &analytic.second, &second, 2.0e-5, 2.0e-7);
-        // A derivative hard-coded to zero cannot pass.
-        for (label, derivative) in [("first", &first), ("second", &second)] {
-            assert!(max_abs(derivative) > 1.0e-4, "the {label} derivative is not resolved here");
-        }
-    }
-
     #[test]
     fn degree_one_hat_basis_has_exact_analytic_gram() {
         let knots = array![0.0, 0.0, 1.0, 1.0];
@@ -2065,30 +1304,13 @@ mod function_space_null_shrinkage_tests {
         );
     }
 
-    /// gam#2433: the constructive rank revelation and `analyze_penalty_block`
-    /// are two views of ONE object — a candidate is filtered (and its `nullity`
-    /// reported) by the second, while its double-penalty ridge is rebuilt from
-    /// the first — so a private cutoff in either makes a single built term
-    /// self-contradictory: `nullity = 1` and "full rank, nothing to shrink" at
-    /// once. That is what dropped the Duchon trend ridge from the collection
-    /// design while the frozen replay kept it.
+    /// A penalty is filtered by the spectrum of its matrix, and its ridge is made from its factor.
+    /// The two have to agree about its null space: a Duchon smooth once lost the ridge on its
+    /// slopes in one of the two paths that build it (gam#2433).
     #[test]
     fn constructive_null_space_uses_the_canonical_penalty_spectrum_cutoff_2433() {
-        // λ = (1, 1e-20). Canonically that second direction is UNPENALIZED,
-        // but in singular-value units it is 1e-10 — four decades above RRQR's
-        // machine-precision cutoff (100·ε·2 ≈ 4.4e-14), which is what the
-        // constructive path used to ask. THAT GAP is what this test is about,
-        // and it is the √ε-versus-ε gap: a Gram resolves a direction only above
-        // its own band, its factor resolves the square root of the same number.
-        //
-        // The numbers moved with `0f72c1e70e` (#2901) and not with this test's
-        // subject. `spectral_tolerance` was `dim·1e-10·λ_max` = 2e-10 when this
-        // fixture was written, so λ = 1e-12 was two decades under it. It is now
-        // the spectrum's rounding band `dim·ε·λ_max` = 2·2.22e-16 = 4.44e-16,
-        // and 1e-12 is three decades OVER that — the direction became resolved
-        // and `nullity` went 1 → 0. λ = 1e-20 is four decades under the band
-        // again, with σ = 1e-10 still far above the RRQR cutoff, so the fixture
-        // asks the same question of the arithmetic actually in force (#1561).
+        // The eigenvalue 1e−20 is far below the band `2ε` of the matrix, and its root 1e−10 far
+        // above that of the factor.
         let quadratic = ConstructiveQuadratic::from_energy_factor(
             array![[1.0, 0.0], [0.0, 1.0e-10]],
             "#2433 canonical-cutoff fixture",
@@ -2116,34 +1338,13 @@ mod function_space_null_shrinkage_tests {
         );
     }
 
-    /// The #2433 shape itself: one penalty, two routes into the same
-    /// constrained chart, which must not disagree about its null space.
-    ///
-    /// `try_from_dense_psd` applies the canonical tolerance and DROPS
-    /// sub-tolerance modes from the energy factor, so *where* it sits relative
-    /// to the identifiability restriction decides whether a mode that only
-    /// falls below tolerance under `Z` is still present when rank is revealed.
-    /// The term collection factors the RAW penalty and then restricts it; the
-    /// frozen single-term replay projects first and factors the CONSTRAINED
-    /// penalty. With a machine-precision cutoff those two answered differently.
+    /// One penalty in one chart by two ways: factored and then restricted, or restricted and then
+    /// factored. A direction that the chart makes tiny is still in the first factor and no longer
+    /// in the second (gam#2433).
     #[test]
     fn constructive_null_space_is_independent_of_where_the_chart_is_applied_2433() {
-        // A raw penalty whose second direction is far ABOVE the raw chart's
-        // tolerance and, after an orthonormal restriction that keeps only a
-        // small component of it, far BELOW the constrained chart's.
-        //
-        // Retuned for the tolerance actually in force (#1561). `0f72c1e70e`
-        // (#2901) replaced `dim·1e-10·λ_max` with the rounding band
-        // `dim·ε·λ_max`, so the raw chart's cutoff went 3e-10 → 6.66e-16 and
-        // the constrained chart's 2e-10 → 4.44e-16. The old `component = 1e-2`
-        // put the restricted eigenvalue at `1e-8·(1e-2)² = 1e-12`, which WAS
-        // 200× under 2e-10 and is now 2250× OVER 4.44e-16, so the restricted
-        // penalty stopped having a null direction at all.
-        //
-        // `component = 1e-5` puts it at `1e-8·(1e-5)² = 1e-18`, three decades
-        // under the constrained band, while the raw direction stays at 1e-8,
-        // seven decades over the raw band. Same two-sided question, current
-        // arithmetic.
+        // The second direction is 1e−8 before and `1e−8·(1e−5)² = 1e−18` after the restriction: far
+        // above the band `3ε` of the one matrix and far below `2ε` of the other.
         let component = 1.0e-5_f64;
         let z = array![
             [1.0, 0.0],
@@ -2167,12 +1368,7 @@ mod function_space_null_shrinkage_tests {
         )
         .expect("PSD dense congruence");
 
-        // The two routes describe the same penalty to the precision each one is
-        // entitled to: route B re-factors the dense congruence, so it discards
-        // the sub-tolerance mode that route A carries in its factor. That
-        // difference is bounded by the canonical cutoff itself, and it is
-        // precisely why the two used to disagree about the NULL SPACE — which
-        // is the thing asserted below.
+        // The second way has lost the tiny direction, which is below the band.
         let gap = max_abs_difference(by_restriction.dense(), by_refactoring.dense());
         assert!(
             gap < 1.0e-8,
@@ -2306,16 +1502,8 @@ mod function_space_null_shrinkage_tests {
             .expect("metric rebuild")
             .expect("surviving null direction");
 
-        // #2372: the rebuilt ridge is the constrained-chart COMPLEMENTARY metric
-        // ridge `N M Nᵀ` (`M = Nᵀ G_c N`), NOT the metric projector
-        // `G_c N (Nᵀ G_c N)⁻¹ Nᵀ G_c` that `function_space_nullspace_shrinkage`
-        // produces raw (whose range `span(G_c N)` leaks into `range(S_c)`). It must
-        // satisfy the two defining invariants of a double-penalty null-space ridge:
-        //   (1) spectral complementarity `S_c · R = 0` — the ridge is a SEPARATE
-        //       REML coordinate that shrinks ONLY the primary's null space and never
-        //       re-penalizes curvature; and
-        //   (2) metric consistency `vᵀ R v = vᵀ G_c v` for every `v ∈ null(S_c)` —
-        //       it still charges each null direction its exact function `L²` energy.
+        // The ridge charges nothing that the penalty charges, `S_c·R = 0`, and gives every free `v`
+        // its energy `vᵀ G_c v` (#2372).
         let sc_r = penalty_t.dot(rebuilt.dense());
         let sc_r_norm = sc_r.iter().map(|value| value * value).sum::<f64>().sqrt();
         assert!(
@@ -2410,7 +1598,7 @@ mod anchor_offset_tests {
     use super::*;
 
     fn cubic_knots() -> Array1<f64> {
-        internal::generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
+        generate_full_knot_vector((0.0, 1.0), 5, 3).expect("cubic knot vector")
     }
 
     /// The minimum-norm particular solution reproduces the endpoint pin exactly:
@@ -2514,10 +1702,7 @@ mod anchor_offset_tests {
         );
     }
 
-    /// The offset lives in the raw basis and is *disjoint* from the constrained
-    /// design's nullspace `Z`: `β_p` is the minimum-norm solution, hence
-    /// `Zᵀ β_p = 0`. This is what makes `β = β_p + Z γ` a clean split with no
-    /// double-counting of the anchored direction.
+    /// `Zᵀ β_p = 0`, so `β = β_p + Z·γ` counts no direction twice.
     #[test]
     fn offset_is_orthogonal_to_constrained_nullspace() {
         let knots = cubic_knots();
@@ -2542,38 +1727,20 @@ mod anchor_offset_tests {
 }
 
 #[cfg(test)]
-mod psd_summary_tolerance_tests {
+mod psd_penalty_tests {
     use super::*;
     use ndarray::array;
 
-    /// A summary the PSD check accepted must satisfy its own reported bound.
-    ///
-    /// `−1e-13` relative to `λ_max = 1` is inside the noise cutoff the check
-    /// refuses beyond (`2·1e-10`) and outside the rank cutoff (`2·ε`). Before the
-    /// fix the summary reported the rank cutoff, so `min ≥ −tolerance` failed on
-    /// a penalty `validate_psd_penalty` had just accepted, which is what the
-    /// thin-plate builder asserts after calling it: the positive control is this
-    /// assertion on the old field.
+    /// `−1e-13` beside 1 is rounding, though it is beyond the cutoff at which the rank is counted.
+    /// `−1e-3` is not.
     #[test]
-    fn an_accepted_penalty_satisfies_the_bound_its_summary_reports() {
-        let penalty = array![[1.0, 0.0], [0.0, -1.0e-13]];
+    fn a_negative_eigenvalue_is_refused_beyond_rounding_alone() {
         let evals = array![-1.0e-13, 1.0];
-        assert!(
-            -1.0e-13 < -spectral_tolerance(&evals) && -1.0e-13 > -spectral_noise_tolerance(&evals),
-            "the fixture's negative eigenvalue must sit between the two cutoffs"
-        );
-        let summary = validate_psd_penalty(
-            &penalty,
-            "noise-band penalty",
-            "roundoff inside the noise band is not indefiniteness",
-        )
-        .expect("a negative eigenvalue inside the noise cutoff is accepted");
-        assert!(
-            summary.min_eigenvalue >= -summary.tolerance,
-            "accepted summary violates its own bound: min_eigenvalue={:e}, tolerance={:e}",
-            summary.min_eigenvalue,
-            summary.tolerance
-        );
-        assert_eq!(summary.effective_rank, 1, "the rank is still counted at the rank cutoff");
+        assert!(evals[0] < -spectral_tolerance(&evals));
+        let check = |smallest: f64| {
+            validate_psd_penalty(&array![[1.0, 0.0], [0.0, smallest]], "a penalty", "")
+        };
+        check(-1.0e-13).expect("rounding is accepted");
+        assert!(matches!(check(-1.0e-3), Err(BasisError::IndefinitePenalty { .. })));
     }
 }

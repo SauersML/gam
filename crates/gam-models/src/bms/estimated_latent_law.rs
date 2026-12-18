@@ -126,18 +126,7 @@ pub(crate) fn conditional_law_evidence(
             "conditional latent-law test requires positive finite total weight".to_string(),
         );
     }
-    let mean = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / total_weight;
-    let var = z
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - mean) * (zi - mean))
-        .sum::<f64>()
-        / total_weight;
+    let (mean, var) = weighted_mean_and_variance(z.view(), weights.view(), total_weight);
     if !(var.is_finite() && var > 0.0) {
         // A constant score has no conditional law to move; whatever consumes it
         // refuses it for what it is.
@@ -230,7 +219,7 @@ pub(crate) fn conditional_law_evidence(
 /// ```
 ///
 /// the cross-stage channel of the stacked first-stage bread
-/// ([`stacked_first_stage_inverse_bread`]). The estimated `ḡ` and the weighted
+/// ([`LatentZConditionalCalibration::theta1_cov`]). The estimated `ḡ` and the weighted
 /// centring of `ã` need no term: `Σ_i w_i ã_i = 0` and
 /// `Σ_i w_i (g(û_i) − ḡ) = 0` exactly. `moment` holds `g(û_i) − ḡ` and
 /// `moment_slope` holds `g'(û_i)`.

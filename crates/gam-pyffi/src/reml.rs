@@ -11,19 +11,16 @@ use gam::linalg::utils::{
     gaussian_weighted_ridge_batch as weighted_ridge_batch,
 };
 use gam::solver::constrained_gaussian_reml::{
-    ConstrainedGaussianRemlBackwardProblem, ConstrainedGaussianRemlForwardProblem,
-    ConstrainedGaussianRemlForwardResult, constrained_gaussian_reml_backward,
-    constrained_gaussian_reml_forward,
+    ConstrainedGaussianRemlFit, ConstrainedGaussianRemlProblem,
+    constrained_gaussian_reml_backward, constrained_gaussian_reml_forward,
 };
-use gam::solver::estimate::EstimationError;
 use gam::solver::gaussian_reml::{
-    GaussianRemlBackwardResult, GaussianRemlMultiResult,
-    gaussian_reml_fit_blocks_backward_analytic, gaussian_reml_fit_blocks_exact,
-    gaussian_reml_multi_closed_form_backward,
+    GaussianRemlMultiResult, gaussian_reml_fit_blocks_backward_analytic,
+    gaussian_reml_fit_blocks_exact,
 };
 use gam::solver::pirls::LinearInequalityConstraints;
 use gam::solver::segmented_gaussian_reml::{Gate, SegmentCotangents, SegmentedGaussianReml};
-use ndarray::{Array1, Array2, Array3, ArrayView2, Axis, s};
+use ndarray::{Array1, Array2, Array3, Axis, s};
 use numpy::{IntoPyArray, PyArray2, PyArray3, ToPyArray};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -316,13 +313,12 @@ fn gaussian_reml_fit_constrained<'py>(
     )
     .map_err(py_value_error)?;
     let fit = detach_estimation_result(py, "gaussian_reml_fit_constrained", || {
-        constrained_gaussian_reml_forward(ConstrainedGaussianRemlForwardProblem {
+        constrained_gaussian_reml_forward(&ConstrainedGaussianRemlProblem {
             x: x.view(),
             y: y.view(),
             penalty: penalty.view(),
             weights: weights.as_ref().map(|weights| weights.view()),
-            constraints: Some(&constraints),
-            init_lambda: None,
+            constraints: &constraints,
         })
     })?;
     let out = PyDict::new(py);
@@ -351,7 +347,7 @@ pub(crate) struct ConstrainedGaussianRemlState {
     penalty: Array2<f64>,
     weights: Option<Array1<f64>>,
     constraints: LinearInequalityConstraints,
-    fit: ConstrainedGaussianRemlForwardResult,
+    fit: ConstrainedGaussianRemlFit,
 }
 
 #[pymethods]
@@ -376,7 +372,15 @@ impl ConstrainedGaussianRemlState {
         let coefficients = optional_matrix(grad_coefficients, "grad_coefficients")?;
         let fitted = optional_matrix(grad_fitted, "grad_fitted")?;
         let gradient = detach_estimation_result(py, "constrained_gaussian_reml_backward", || {
-            self.pull_back(
+            constrained_gaussian_reml_backward(
+                &ConstrainedGaussianRemlProblem {
+                    x: self.x.view(),
+                    y: self.y.view(),
+                    penalty: self.penalty.view(),
+                    weights: self.weights.as_ref().map(|weights| weights.view()),
+                    constraints: &self.constraints,
+                },
+                &self.fit,
                 grad_lambda,
                 coefficients.as_ref().map(|values| values.view()),
                 fitted.as_ref().map(|values| values.view()),
@@ -390,52 +394,6 @@ impl ConstrainedGaussianRemlState {
         out.set_item("grad_penalty", gradient.grad_penalty.into_pyarray(py))?;
         out.set_item("grad_weights", gradient.grad_weights.into_pyarray(py))?;
         Ok(out)
-    }
-}
-
-impl ConstrainedGaussianRemlState {
-    fn pull_back(
-        &self,
-        grad_lambda: f64,
-        grad_coefficients: Option<ArrayView2<'_, f64>>,
-        grad_fitted: Option<ArrayView2<'_, f64>>,
-        grad_reml_score: f64,
-        grad_edf: f64,
-    ) -> Result<GaussianRemlBackwardResult, EstimationError> {
-        let weights = self.weights.as_ref().map(|weights| weights.view());
-        if self.fit.active_indices.is_empty() {
-            // The unconstrained optimum satisfies the constraints strictly, and
-            // so does that of every nearby problem.
-            return gaussian_reml_multi_closed_form_backward(
-                self.x.view(),
-                self.y.view(),
-                self.penalty.view(),
-                weights,
-                Some(self.fit.lambda),
-                grad_lambda,
-                grad_coefficients,
-                grad_fitted,
-                grad_reml_score,
-                grad_edf,
-            );
-        }
-        constrained_gaussian_reml_backward(ConstrainedGaussianRemlBackwardProblem {
-            x: self.x.view(),
-            y: self.y.view(),
-            penalty: self.penalty.view(),
-            weights,
-            a_inequality: self.constraints.a.view(),
-            b_inequality: self.constraints.b.view(),
-            active_indices: self.fit.active_indices.view(),
-            lambda: self.fit.lambda,
-            coefficients: self.fit.coefficients.view(),
-            grad_coefficients,
-            grad_fitted,
-            grad_lambda,
-            grad_log_lambda: 0.0,
-            grad_reml_score,
-            grad_edf,
-        })
     }
 }
 

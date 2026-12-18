@@ -4,20 +4,34 @@
 //! validation; this layer only moves arrays.
 
 use crate::errors::{
-    detach_py_result, detach_typed_py_result, py_value_error, saved_document_error_to_pyerr,
+    category_error, detach_typed_py_result, py_value_error, saved_document_error_to_pyerr,
 };
+use crate::table::PyEncodedTable;
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::event_history::{
-    CovariateCells, CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryFit,
-    EventHistoryPredictor, ForecastRequest, FutureSegment, MarkKind, PopulationForecastRequest,
-    ReferenceStrata, SubjectHistory, code_covariate_value, fit_event_history_formulas,
-    mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
+    CovariateSegment, CovariateValue, EventHistoryCohort, EventHistoryError,
+    EventHistoryFit, EventHistoryPredictor, ForecastRequest, FutureSegment, MarkKind,
+    PopulationForecastRequest, ReferenceStrata, SubjectHistory, code_covariate_value,
+    fit_event_history_formulas, mark_index_of, pit_uniform_distance, resolve_mark_vocabulary,
 };
 use ndarray::{Array2, Array3};
 use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyModule};
 use std::sync::Arc;
+
+fn event_error_to_pyerr(error: EventHistoryError) -> PyErr {
+    category_error(error.error_category(), error.to_string())
+}
+
+/// [`detach_typed_py_result`] for the calls of the event-history engine.
+fn detach_event_result<T, F>(py: Python<'_>, context: &'static str, f: F) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce() -> Result<T, EventHistoryError> + Send,
+{
+    detach_typed_py_result(py, context, f, event_error_to_pyerr)
+}
 
 /// A fitted event-history model held in memory.
 #[pyclass(module = "gamfit._rust", name = "_EventHistoryModel", frozen)]
@@ -52,7 +66,7 @@ fn coded_record(predictor: &EventHistoryPredictor, values: &[Bound<'_, PyAny>]) 
             } else {
                 CovariateValue::Label(value.str()?.to_string())
             };
-            code_covariate_value(name, levels, value).map_err(|e| py_value_error(e.to_string()))
+            code_covariate_value(name, levels, value).map_err(event_error_to_pyerr)
         })
         .collect()
 }
@@ -210,10 +224,8 @@ impl PyEventHistoryModel {
         let stratum = self.stratum_of(subject)?;
         let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
-        let state = detach_py_result(py, "event-history latent state", move || {
-            predictor
-                .latent_state(cohort.covariates.view(), &cohort.subjects[subject], stratum)
-                .map_err(|e| e.to_string())
+        let state = detach_event_result(py, "event-history latent state", move || {
+            predictor.latent_state(cohort.covariates.view(), &cohort.subjects[subject], stratum)
         })?;
         let atoms = self.fit.rank();
         let mut covariance = Array3::<f64>::zeros((state.times.len(), atoms, atoms));
@@ -306,16 +318,14 @@ impl PyEventHistoryModel {
         let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
         let future = future_segments(&self.predictor, future)?;
-        let result = detach_py_result(py, "event-history forecast", move || {
-            predictor
-                .forecast(&ForecastRequest {
-                    history: &cohort.subjects[subject],
-                    covariates: cohort.covariates.view(),
-                    stratum,
-                    horizons: &horizons,
-                    future: &future,
-                })
-                .map_err(|e| e.to_string())
+        let result = detach_event_result(py, "event-history forecast", move || {
+            predictor.forecast(&ForecastRequest {
+                history: &cohort.subjects[subject],
+                covariates: cohort.covariates.view(),
+                stratum,
+                horizons: &horizons,
+                future: &future,
+            })
         })?;
         forecast_dict(py, result)
     }
@@ -328,10 +338,8 @@ impl PyEventHistoryModel {
         let stratum = self.stratum_of(subject)?;
         let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
-        let pits = detach_py_result(py, "event-history pit", move || {
-            predictor
-                .predictive_pit(cohort.covariates.view(), &cohort.subjects[subject], stratum)
-                .map_err(|e| e.to_string())
+        let pits = detach_event_result(py, "event-history pit", move || {
+            predictor.predictive_pit(cohort.covariates.view(), &cohort.subjects[subject], stratum)
         })?;
         let marks = self.fit.marks();
         let mut probabilities = Array2::<f64>::zeros((pits.len(), marks));
@@ -365,14 +373,10 @@ impl PyEventHistoryModel {
         let predictor = Arc::clone(&self.predictor);
         let cohort = Arc::clone(&self.cohort);
         let strata = self.strata.clone();
-        let (distance, spells, events) = detach_py_result(py, "event-history pit", move || {
+        let (distance, spells, events) = detach_event_result(py, "event-history pit", move || {
             let mut pits = Vec::new();
             for (subject, &stratum) in cohort.subjects.iter().zip(&strata) {
-                pits.extend(
-                    predictor
-                        .predictive_pit(cohort.covariates.view(), subject, stratum)
-                        .map_err(|e| e.to_string())?,
-                );
+                pits.extend(predictor.predictive_pit(cohort.covariates.view(), subject, stratum)?);
             }
             let events = pits.iter().filter(|p| p.observed).count();
             Ok((pit_uniform_distance(&pits), pits.len(), events))
@@ -461,7 +465,7 @@ impl PyEventHistoryPredictor {
                 *cell = value;
             }
         }
-        let rates = self.predictor.baseline_rates(rows.view(), stratum).map_err(|e| py_value_error(e.to_string()))?;
+        let rates = self.predictor.baseline_rates(rows.view(), stratum).map_err(event_error_to_pyerr)?;
         Ok(PyArray2::from_owned_array(py, rates))
     }
 
@@ -477,15 +481,13 @@ impl PyEventHistoryPredictor {
     ) -> PyResult<Bound<'py, PyDict>> {
         let future = future_segments(&self.predictor, future)?;
         let predictor = Arc::clone(&self.predictor);
-        let result = detach_py_result(py, "event-history population forecast", move || {
-            predictor
-                .population_forecast(&PopulationForecastRequest {
-                    start,
-                    horizons: &horizons,
-                    future: &future,
-                    stratum,
-                })
-                .map_err(|e| e.to_string())
+        let result = detach_event_result(py, "event-history population forecast", move || {
+            predictor.population_forecast(&PopulationForecastRequest {
+                start,
+                horizons: &horizons,
+                future: &future,
+                stratum,
+            })
         })?;
         forecast_dict(py, result)
     }
@@ -546,26 +548,22 @@ impl PyEventHistoryPredictor {
         for ((&time, label), &value) in event_time.iter().zip(&event_marks).zip(&event_values) {
             mark_index_of(self.predictor.mark_names(), label)
                 .and_then(|mark| history.record(self.predictor.mark_kinds(), time, mark, value))
-                .map_err(|e| py_value_error(e.to_string()))?;
+                .map_err(event_error_to_pyerr)?;
         }
         let future = future_segments(&self.predictor, future)?;
         let predictor = Arc::clone(&self.predictor);
-        let result = detach_py_result(py, "event-history forecast", move || {
+        let result = detach_event_result(py, "event-history forecast", move || {
             let history = match cutoff {
-                Some(cutoff) => history
-                    .prefix(cutoff, predictor.mark_kinds())
-                    .map_err(|e| e.to_string())?,
+                Some(cutoff) => history.prefix(cutoff, predictor.mark_kinds())?,
                 None => history,
             };
-            predictor
-                .forecast(&ForecastRequest {
-                    history: &history,
-                    covariates: table.view(),
-                    stratum,
-                    horizons: &horizons,
-                    future: &future,
-                })
-                .map_err(|e| e.to_string())
+            predictor.forecast(&ForecastRequest {
+                history: &history,
+                covariates: table.view(),
+                stratum,
+                horizons: &horizons,
+                future: &future,
+            })
         })?;
         forecast_dict(py, result)
     }
@@ -573,12 +571,11 @@ impl PyEventHistoryPredictor {
 
 /// Fit an event-history model from flat arrays.
 #[pyfunction]
-#[pyo3(signature = (declared_marks, covariate_names, covariate_columns, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
+#[pyo3(signature = (declared_marks, covariates, subject_ids, entry, exit, event_subject, event_time, event_marks, event_values, segment_subject, segment_start, segment_row, formulas, reference_rows, reference_stratum))]
 fn fit_event_history(
     py: Python<'_>,
     declared_marks: Option<Vec<(String, String)>>,
-    covariate_names: Vec<String>,
-    covariate_columns: Vec<Bound<'_, PyAny>>,
+    covariates: Option<PyRef<'_, PyEncodedTable>>,
     subject_ids: Vec<String>,
     entry: Vec<f64>,
     exit: Vec<f64>,
@@ -616,48 +613,25 @@ fn fit_event_history(
                 .map(|(name, kind)| {
                     MarkKind::parse(&kind)
                         .map(|kind| (name, kind))
-                        .map_err(|e| py_value_error(e.to_string()))
+                        .map_err(event_error_to_pyerr)
                 })
                 .collect::<PyResult<Vec<(String, MarkKind)>>>()
         })
         .transpose()?;
     let event_mark_labels: Vec<&str> = event_marks.iter().map(String::as_str).collect();
     let (mark_names, mark_kinds, event_mark) = resolve_mark_vocabulary(declared, &event_mark_labels)
-        .map_err(|e| py_value_error(e.to_string()))?;
-    if covariate_columns.len() != covariate_names.len() {
-        return Err(py_value_error(format!(
-            "{} covariate columns for {} covariate names",
-            covariate_columns.len(),
-            covariate_names.len()
-        )));
-    }
-    // A column of labels is categorical; any other column is continuous. The
-    // shared cohort encoder codes both, as the CLI's does.
-    let mut encoded = Vec::with_capacity(covariate_columns.len());
-    for column in &covariate_columns {
-        let cells = match column.extract::<Vec<String>>() {
-            Ok(labels) => CovariateCells::Labels(labels),
-            Err(_) => CovariateCells::Numbers(column.extract::<Vec<f64>>()?),
-        };
-        encoded.push(cells.encode());
-    }
-    let rows = segment_row.iter().copied().max().map_or(0, |row| row + 1);
-    let rows = encoded.first().map_or(rows, |(codes, _)| codes.len());
-    let mut covariates = Array2::<f64>::zeros((rows, encoded.len()));
-    let mut covariate_levels = Vec::with_capacity(encoded.len());
-    for (j, (codes, levels)) in encoded.into_iter().enumerate() {
-        if codes.len() != rows {
-            return Err(py_value_error(format!(
-                "covariate {:?} has {} values for {rows} rows",
-                covariate_names[j],
-                codes.len()
-            )));
+        .map_err(event_error_to_pyerr)?;
+    let (covariate_names, covariate_levels, covariates) = match covariates {
+        Some(table) => {
+            let table = &table.dataset;
+            let levels = table.schema.columns.iter().map(|column| column.levels.clone()).collect();
+            (table.headers.clone(), levels, table.values.clone())
         }
-        for (i, code) in codes.into_iter().enumerate() {
-            covariates[[i, j]] = code;
+        None => {
+            let rows = segment_row.iter().copied().max().map_or(0, |row| row + 1);
+            (Vec::new(), Vec::new(), Array2::zeros((rows, 0)))
         }
-        covariate_levels.push(levels);
-    }
+    };
     let mut subjects: Vec<SubjectHistory> = subject_ids
         .iter()
         .zip(entry.iter().zip(exit.iter()))
@@ -676,7 +650,7 @@ fn fit_event_history(
         let subject = subjects
             .get_mut(s)
             .ok_or_else(|| py_value_error(format!("event subject index {s} is out of range")))?;
-        subject.record(&mark_kinds, time, mark, value).map_err(|e| py_value_error(e.to_string()))?;
+        subject.record(&mark_kinds, time, mark, value).map_err(event_error_to_pyerr)?;
     }
     for ((&s, &start), &row) in segment_subject
         .iter()
@@ -713,15 +687,14 @@ fn fit_event_history(
             subject: reference_stratum,
         })
     };
-    let (fit, predictor, cohort) = detach_py_result(py, "event-history fit", move || {
+    let (fit, predictor, cohort) = detach_event_result(py, "event-history fit", move || {
         let fit = fit_event_history_formulas(
             &mut cohort,
             &formulas,
             BlockwiseFitOptions::default(),
             reference,
-        )
-        .map_err(|e| e.to_string())?;
-        let predictor = EventHistoryPredictor::of(&fit, &cohort).map_err(|e| e.to_string())?;
+        )?;
+        let predictor = EventHistoryPredictor::of(&fit, &cohort)?;
         Ok((fit, predictor, cohort))
     })?;
     let strata = if fit.centring.is_none() {
@@ -742,4 +715,20 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyEventHistoryPredictor>()?;
     module.add_function(wrap_pyfunction!(fit_event_history, module)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// It was a `FormulaError`, as if the call were wrong.
+    #[test]
+    fn an_event_fit_that_did_not_finish_is_a_convergence_error() {
+        crate::test_support::attach(|py| {
+            let raised = event_error_to_pyerr(EventHistoryError::Fit {
+                reason: "stalled".to_string(),
+            });
+            assert!(raised.is_instance_of::<crate::errors::ConvergenceError>(py));
+        });
+    }
 }

@@ -2,13 +2,11 @@ use super::*;
 use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::saved_model_summary;
 use gam::families::inference::summary_text::render_summary_text;
-use gam_predict::model_report::saved_model_report;
+use gam_inference::predict::model_report::saved_model_report;
 
 pub(crate) fn run_sample(args: SampleArgs) -> CliResult<()> {
-    validate_positive_optional_usize("--samples", args.samples)?;
     let model = load_formula_model(&args.model, "sample")?;
     let ds = load_datasetwith_model_schema_for_diagnostics(&args.data, &model)?;
-    require_dataset_rows("sample", &args.data, ds.values.nrows())?;
     let col_map = ds.column_map();
     let training_headers = model.training_headers.as_ref();
     let default = SamplingConfig::default();
@@ -100,8 +98,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     // A weighted fit draws each row at its own weight, so the weight column is an input here.
     let weight_column = model.weight_column.clone();
     let ds = load_datasetwith_model_schema_extra(&args.data, &model, weight_column.as_slice())?;
-    require_dataset_rows("generate", &args.data, ds.values.nrows())?;
-    let spec = gam_predict::generative_spec_for_saved_model(&model, &ds)?;
+    let spec = gam_inference::predict::generative_spec_for_saved_model(&model, &ds)?;
 
     let seed = args.seed.unwrap_or(42);
     let out = args
@@ -110,14 +107,13 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     let rows = spec.nobs();
     let mut table = CsvTable::create(&out, &["draw", "row", "value"])?;
     let chunk_draws = gam_runtime::resource::rows_for_target_bytes(
-        gam::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         rows,
     );
     for start in (0..args.n_draws).step_by(chunk_draws) {
         let draws = chunk_draws.min(args.n_draws - start);
         let values =
-            gam::generative::sampleobservation_seeded_replicates(&spec, start, draws, seed)
-                .map_err(|error| format!("failed to sample synthetic observations: {error}"))?;
+            gam::generative::sampleobservation_seeded_replicates(&spec, start, draws, seed)?;
         table.append(draws * rows, |index, record| {
             let (draw, row) = (index / rows, index % rows);
             record.push_field((start + draw).to_string().as_bytes());
@@ -140,7 +136,7 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
         return run_summary_response_geometry(&args);
     }
     let model = load_formula_model(&args.model, "summary")?;
-    let summary = saved_model_summary(&model).map_err(|err| err.to_string())?;
+    let summary = saved_model_summary(&model)?;
     // `--json` prints the payload itself, the document gamfit's
     // `Model.summary()` reads; otherwise one renderer owns the text, and
     // gamfit prints the same string from the same payload.
@@ -159,14 +155,8 @@ pub(crate) fn run_summary(args: SummaryArgs) -> CliResult<()> {
 
 pub(crate) fn run_report(args: ReportArgs) -> CliResult<()> {
     let model = load_formula_model(&args.model, "report")?;
-    let table = match args.data.as_ref() {
-        Some(path) => {
-            let table = load_datasetwith_model_schema_for_diagnostics(path, &model)?;
-            require_dataset_rows("report", path, table.values.nrows())?;
-            Some(table)
-        }
-        None => None,
-    };
+    let load = |path| load_datasetwith_model_schema_for_diagnostics(path, &model);
+    let table = args.data.as_deref().map(load).transpose()?;
     let label = args.model.display().to_string();
     let input = saved_model_report(&model, label, table.as_ref())?;
     let out = report::write_report(&input, args.out.as_deref(), &args.model)?;

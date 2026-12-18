@@ -1,5 +1,6 @@
 #![cfg(test)]
 use super::*;
+use crate::test_support::design_derivative;
 use gam_test_support::assert_matrix_derivativefd;
 use ndarray::array;
 
@@ -229,7 +230,7 @@ fn ctn_penalty_scale_seed_preserves_effective_strength_across_units() {
 }
 
 /// First-order κ-derivative of the response-roughness penalty `S_y ⊗ G_x(κ)`
-/// (assembled from the emitted `s_psi_penalty_components`) matches a central
+/// (assembled from the emitted `penalties`) matches a central
 /// finite difference of the assembled penalty, rebuilding Ψ(κ±h) per leg so the
 /// covariate mass Gram `G_x` is re-evaluated each side (no frozen cache). This
 /// is the desync guard for the moving-Ψ penalty channel (gam#2306).
@@ -251,10 +252,8 @@ pub(crate) fn ctn_response_penalty_gx_first_order_kappa_derivative_matches_fd() 
 
     let analytic_first = |derivs: &[CustomFamilyBlockPsiDerivative], a: usize| -> Array2<f64> {
         let mut s = Array2::<f64>::zeros((p_total, p_total));
-        if let Some(components) = derivs[a].s_psi_penalty_components.as_ref() {
-            for (idx, component) in components {
-                s.scaled_add(lambdas[*idx], &component.to_dense());
-            }
+        for (idx, component) in &derivs[a].penalties {
+            s.scaled_add(lambdas[*idx], &component.whole().matrix);
         }
         s
     };
@@ -284,7 +283,7 @@ pub(crate) fn ctn_response_penalty_gx_first_order_kappa_derivative_matches_fd() 
 }
 
 /// Second-order κ-derivative of `S_y ⊗ G_x(κ)` (assembled from
-/// `s_psi_psi_penalty_components`) matches a central finite difference of the
+/// `penalties_second`) matches a central finite difference of the
 /// first-order derivative, per-leg Ψ rebuild. Validates the `d²G_x/dκ²` channel
 /// — including the `(∂Ψ/∂κ_a)ᵀW(∂Ψ/∂κ_j)` cross term — used by the outer
 /// exact-Newton Hessian (gam#2306).
@@ -301,22 +300,16 @@ pub(crate) fn ctn_response_penalty_gx_second_order_kappa_derivative_matches_fd()
     let analytic_first_at = |psi_eval: &Array1<f64>, a: usize| -> Array2<f64> {
         let (_, blocks, _, _) = toy_family_and_derivatives_with_penalty_mode(psi_eval, true);
         let mut s = Array2::<f64>::zeros((p_total, p_total));
-        if let Some(components) = blocks[0][a].s_psi_penalty_components.as_ref() {
-            for (idx, component) in components {
-                s.scaled_add(lambdas[*idx], &component.to_dense());
-            }
+        for (idx, component) in &blocks[0][a].penalties {
+            s.scaled_add(lambdas[*idx], &component.whole().matrix);
         }
         s
     };
     let analytic_second = |a: usize, j: usize| -> Array2<f64> {
         let (_, blocks, _, _) = toy_family_and_derivatives_with_penalty_mode(&psi, true);
         let mut s = Array2::<f64>::zeros((p_total, p_total));
-        if let Some(rows) = blocks[0][a].s_psi_psi_penalty_components.as_ref() {
-            if let Some(pairs) = rows.get(j) {
-                for (idx, component) in pairs {
-                    s.scaled_add(lambdas[*idx], &component.to_dense());
-                }
-            }
+        for (idx, component) in &blocks[0][a].penalties_second[j] {
+            s.scaled_add(lambdas[*idx], &component.whole().matrix);
         }
         s
     };
@@ -357,24 +350,8 @@ pub(crate) fn toy_covariate_design_and_derivs(
         + &(x_bb.clone() * (0.5 * psi[1] * psi[1]));
     let d_a = &x_a + &(x_aa.clone() * psi[0]) + &(x_ab.clone() * psi[1]);
     let d_b = &x_b + &(x_ab.clone() * psi[0]) + &(x_bb.clone() * psi[1]);
-    let deriv_a = CustomFamilyBlockPsiDerivative::new(
-        None,
-        d_a,
-        Array2::zeros((0, 0)),
-        None,
-        Some(vec![x_aa.clone(), x_ab.clone()]),
-        None,
-        None,
-    );
-    let deriv_b = CustomFamilyBlockPsiDerivative::new(
-        None,
-        d_b,
-        Array2::zeros((0, 0)),
-        None,
-        Some(vec![x_ab, x_bb]),
-        None,
-        None,
-    );
+    let deriv_a = design_derivative(0, d_a, vec![x_aa.clone(), x_ab.clone()]);
+    let deriv_b = design_derivative(1, d_b, vec![x_ab, x_bb]);
     (design, vec![deriv_a, deriv_b])
 }
 
@@ -785,7 +762,7 @@ pub(crate) fn ctn_response_penalty_matches_direct_function_roughness_quadrature(
     // The scale-free difference operator does NOT reproduce the function-space
     // roughness — this is exactly why the difference operator was wrong.
     let difference =
-        gam_linalg_test_support::coefficient_difference_penalty(p_shape, order);
+        gam_test_support::coefficient_difference_penalty(p_shape, order);
     let difference_form = beta_shape.dot(&difference.dot(&beta_shape));
     let diff_rel = (difference_form - integral).abs() / integral.abs();
     assert!(
@@ -1347,6 +1324,12 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
 
     // ψ: the design moves, `C(s, t) = C + s C_i + t C_j + s t C_ij`.
     let (_, moved) = toy_covariate_design_and_derivs(&psi);
+    let design_moves = |derivative: PsiDerivative| {
+        let (PsiDerivative::First(axis) | PsiDerivative::Second(axis, _)) = derivative;
+        let operator = moved[axis].implicit_operator.as_ref().expect("the design moves");
+        operator.matrix(derivative).expect("a stored matrix")
+    };
+    let first_moves = [0, 1].map(|axis| design_moves(PsiDerivative::First(axis)));
     let layout = test_design_hyper_layout(&derivative_blocks);
     let assert_not_flat = |label: &str, value: f64, score: &Array1<f64>, hessian: &Array2<f64>| {
         assert!(
@@ -1356,28 +1339,32 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
             "the exact {label} is flat, so comparing with it shows nothing"
         );
     };
+    let motion = family
+        .exact_newton_joint_psi_workspace(&states, &specs, &layout)
+        .expect("psi workspace")
+        .expect("the design moves");
     assert_not_flat("likelihood", exact.value[0], score, hessian);
     assert_not_flat("dH[u]", exact.value[1], &exact.score[1], hessian_u);
     assert_not_flat("d2H[u,v]", exact.value[3], &exact.score[3], hessian_uv);
     for i in 0..moved.len() {
         for j in 0..moved.len() {
-            let mixed = &moved[i].x_psi_psi.as_ref().expect("second design derivatives")[j];
+            let mixed = &design_moves(PsiDerivative::Second(i, j));
             let exact = LikelihoodJet::new(
                 &family,
-                [cov, &moved[i].x_psi, &moved[j].x_psi, mixed],
+                [cov, &first_moves[i], &first_moves[j], mixed],
                 [&beta, &still, &still],
             );
             assert_not_flat("psi", exact.value[1], &exact.score[1], &exact.hessian[1]);
             assert_not_flat("psi-psi", exact.value[3], &exact.score[3], &exact.hessian[3]);
-            let first = family
-                .exact_newton_joint_psi_terms(&states, &specs, &layout, i)
+            let first = motion
+                .first_order_terms(i)
                 .expect("psi terms")
                 .expect("psi terms present");
             assert_close(&format!("V_{i}"), first.objective_psi, exact.value[1]);
             assert_vector(&format!("g_{i}"), &first.score_psi, &exact.score[1]);
             assert_matrix(&format!("H_{i}"), &first.hessian_psi, &exact.hessian[1]);
-            let second = family
-                .exact_newton_joint_psisecond_order_terms(&states, &specs, &layout, i, j)
+            let second = motion
+                .second_order_terms(i, j)
                 .expect("psi-psi terms")
                 .expect("psi-psi terms present");
             assert_close(&format!("V_{i}{j}"), second.objective_psi_psi, exact.value[3]);
@@ -1386,15 +1373,15 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
         }
         let exact = LikelihoodJet::new(
             &family,
-            [cov, &moved[i].x_psi, &still_rows, &still_rows],
+            [cov, &first_moves[i], &still_rows, &still_rows],
             [&beta, &still, &u],
         );
         assert_not_flat("psi drift", exact.value[3], &exact.score[3], &exact.hessian[3]);
-        let drift = family
-            .exact_newton_joint_psihessian_directional_derivative(&states, &specs, &layout, i, &u)
+        let drift = motion
+            .hessian_directional_derivative(i, &u)
             .expect("psi Hessian drift")
             .expect("psi Hessian drift present");
-        assert_matrix(&format!("dH_{i}[u]"), &drift, &exact.hessian[3]);
+        assert_matrix(&format!("dH_{i}[u]"), &drift.into_dense(), &exact.hessian[3]);
     }
 }
 

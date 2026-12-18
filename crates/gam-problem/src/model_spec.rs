@@ -1,3 +1,4 @@
+use gam_math::logit_beta::LogitBeta;
 use ndarray::{Array1, ArrayView1};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,7 @@ impl WigglePenaltyConfig {
 
 /// The name of a link, without its state: what the command line and the formula language parse
 /// and what [`InverseLink::link_function`] projects to. It includes the links that need a state
-/// (`Sas`, `BetaLogistic`); [`StandardLink`] is the subset that needs none.
+/// (`BetaLogistic`); [`StandardLink`] is the subset that needs none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkFunction {
     Logit,
@@ -34,7 +35,6 @@ pub enum LinkFunction {
     CLogLog,
     LogLog,
     Cauchit,
-    Sas,
     BetaLogistic,
     Identity,
     Log,
@@ -51,7 +51,7 @@ pub enum LinkFunction {
 impl LinkFunction {
     /// Every link, in the order error messages list them. Parsers, legality listings and
     /// diagnostics take their names from this table.
-    pub const ALL: [LinkFunction; 12] = [
+    pub const ALL: [LinkFunction; 11] = [
         Self::Identity,
         Self::Log,
         Self::Sqrt,
@@ -62,7 +62,6 @@ impl LinkFunction {
         Self::CLogLog,
         Self::LogLog,
         Self::Cauchit,
-        Self::Sas,
         Self::BetaLogistic,
     ];
 
@@ -74,7 +73,6 @@ impl LinkFunction {
             Self::CLogLog => "cloglog",
             Self::LogLog => "loglog",
             Self::Cauchit => "cauchit",
-            Self::Sas => "sas",
             Self::BetaLogistic => "beta-logistic",
             Self::Identity => "identity",
             Self::Log => "log",
@@ -86,12 +84,14 @@ impl LinkFunction {
 
     /// Refused spellings, each with the link it means: one spelling per behavior (SPEC R25).
     /// [`UnknownLinkName`] uses it to name the accepted one.
-    const REMOVED_SPELLINGS: [(&'static str, Self); 8] = [
+    const REMOVED_SPELLINGS: [(&'static str, Self); 9] = [
         ("1/mu", Self::Inverse),
         ("1/mu^2", Self::InverseSquared),
         ("inv-squared", Self::InverseSquared),
         ("inv_squared", Self::InverseSquared),
         ("betalogistic", Self::BetaLogistic),
+        // A link of its own once; `beta-logistic` learns the same two properties.
+        ("sas", Self::BetaLogistic),
         ("binomial-logit", Self::Logit),
         ("binomial-probit", Self::Probit),
         ("binomial-cloglog", Self::CLogLog),
@@ -156,9 +156,8 @@ impl std::fmt::Display for UnknownLinkName {
 
 impl std::error::Error for UnknownLinkName {}
 
-/// The links that need no state, for [`InverseLink::Standard`]. `Sas` and `BetaLogistic` carry a
-/// state and have variants of their own there, so a stateless placeholder for them does not
-/// compile.
+/// The links that need no state, for [`InverseLink::Standard`]. `BetaLogistic` carries a state
+/// and has a variant of its own there, so a stateless placeholder for it does not compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StandardLink {
     Logit,
@@ -203,8 +202,8 @@ impl From<StandardLink> for LinkFunction {
     }
 }
 
-/// A link that carries a state (`Sas`, `BetaLogistic`) where a [`StandardLink`] is needed. Use
-/// [`InverseLink::Sas`] or [`InverseLink::BetaLogistic`].
+/// A link that carries a state where a [`StandardLink`] is needed. Use
+/// [`InverseLink::BetaLogistic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateBearingLinkInStandardSlot(pub LinkFunction);
 
@@ -213,7 +212,7 @@ impl std::fmt::Display for StateBearingLinkInStandardSlot {
         write!(
             f,
             "state-bearing link `{}` cannot be carried by `InverseLink::Standard`; \
-             route through `InverseLink::Sas` / `InverseLink::BetaLogistic`",
+             route through `InverseLink::BetaLogistic`",
             self.0.name()
         )
     }
@@ -237,9 +236,7 @@ impl TryFrom<LinkFunction> for StandardLink {
             LinkFunction::Sqrt => Ok(Self::Sqrt),
             LinkFunction::Inverse => Ok(Self::Inverse),
             LinkFunction::InverseSquared => Ok(Self::InverseSquared),
-            LinkFunction::Sas | LinkFunction::BetaLogistic => {
-                Err(StateBearingLinkInStandardSlot(link))
-            }
+            LinkFunction::BetaLogistic => Err(StateBearingLinkInStandardSlot(link)),
         }
     }
 }
@@ -285,26 +282,91 @@ pub struct MixtureLinkState {
     pub pi: Array1<f64>,
 }
 
-/// What a user configures of the sinh-arcsinh inverse link.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SasLinkSpec {
-    pub initial_epsilon: f64,
-    pub initial_log_delta: f64,
+/// The two shape parameters of the beta-logistic link, the distribution function of the logit of a
+/// Beta(a, b) variable, standardized. The default is the logit link, where a search starts.
+///
+/// With `a = e^{log_delta − epsilon}` and `b = e^{log_delta + epsilon}`, `μ(η) = P(Z ≤ E Z + s·η)` for
+/// the law of `Z = ln(U/(1 − U))`, `U ~ Beta(a, b)`, and `s` its standard deviation over that of the
+/// logit's. The link then keeps the logit's location and scale whatever the shapes, and at
+/// `a = b = 1` it is the logit.
+///
+/// Without that, the shapes and the coefficients both carry the scale of `η`. A flatter link lets
+/// the coefficients grow while the observed information collapses, and `½ log|H|` lowers the
+/// criterion along that shared direction although the fit worsens (#2902).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(from = "BetaLogisticShape", into = "BetaLogisticShape")]
+pub struct BetaLogisticState {
+    epsilon: f64,
+    log_delta: f64,
+    law: LogitBeta,
 }
 
-/// State of the two-parameter links `Sas` and `BetaLogistic`: the skew `epsilon` and a log scale.
-/// Derivative kernels take `log_delta`, never `delta`, whose meaning depends on the link.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SasLinkState {
-    pub epsilon: f64,
-    /// The parameter the optimizer moves. `Sas`: log tail weight before the bound is applied.
-    /// `BetaLogistic`: log of the geometric mean of the two beta shapes.
-    pub log_delta: f64,
-    /// The positive companion of `log_delta`:
-    /// - `Sas`: tail parameter `exp(g(log_delta))`, with `g` the compact-support map
-    ///   `mixture_link::smooth_bound_jet` on the domain `sas_log_delta_domain_bound`.
-    /// - `BetaLogistic`: geometric-mean beta shape `exp(log_delta) = sqrt(a*b)`.
-    pub delta: f64,
+/// What is saved of a [`BetaLogisticState`].
+#[derive(Serialize, Deserialize)]
+struct BetaLogisticShape {
+    epsilon: f64,
+    log_delta: f64,
+}
+
+impl From<BetaLogisticShape> for BetaLogisticState {
+    fn from(shape: BetaLogisticShape) -> Self {
+        Self::at(shape.epsilon, shape.log_delta)
+    }
+}
+
+impl From<BetaLogisticState> for BetaLogisticShape {
+    fn from(state: BetaLogisticState) -> Self {
+        Self { epsilon: state.epsilon, log_delta: state.log_delta }
+    }
+}
+
+impl PartialEq for BetaLogisticState {
+    fn eq(&self, other: &Self) -> bool {
+        self.epsilon == other.epsilon && self.log_delta == other.log_delta
+    }
+}
+
+impl Default for BetaLogisticState {
+    fn default() -> Self {
+        Self::at(0.0, 0.0)
+    }
+}
+
+impl BetaLogisticState {
+    #[must_use]
+    pub fn at(epsilon: f64, log_delta: f64) -> Self {
+        let law = LogitBeta::new((log_delta - epsilon).exp(), (log_delta + epsilon).exp());
+        Self { epsilon, log_delta, law }
+    }
+
+    /// The skew, `ln(b/a)/2`.
+    #[inline]
+    #[must_use]
+    pub const fn epsilon(&self) -> f64 {
+        self.epsilon
+    }
+
+    /// The weight of the tails, `ln(ab)/2`.
+    #[inline]
+    #[must_use]
+    pub const fn log_delta(&self) -> f64 {
+        self.log_delta
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn law(&self) -> &LogitBeta {
+        &self.law
+    }
+
+    pub fn new(epsilon: f64, log_delta: f64) -> Result<Self, String> {
+        if !(epsilon.is_finite() && log_delta.is_finite()) {
+            return Err(format!(
+                "the parameters of a beta-logistic link must be finite, got ({epsilon}, {log_delta})"
+            ));
+        }
+        Ok(Self::at(epsilon, log_delta))
+    }
 }
 
 /// Fixed standard deviation of the latent Gaussian in the exact marginal cloglog family.
@@ -330,8 +392,7 @@ impl LatentCLogLogState {
 pub enum InverseLink {
     Standard(StandardLink),
     LatentCLogLog(LatentCLogLogState),
-    Sas(SasLinkState),
-    BetaLogistic(SasLinkState),
+    BetaLogistic(BetaLogisticState),
     Mixture(MixtureLinkState),
 }
 
@@ -344,7 +405,6 @@ impl InverseLink {
         match self {
             Self::Standard(link) => link.name(),
             Self::LatentCLogLog(_) => "latent-cloglog",
-            Self::Sas(_) => "sas",
             Self::BetaLogistic(_) => "beta-logistic",
             Self::Mixture(_) => "mixture",
         }
@@ -355,7 +415,6 @@ impl InverseLink {
         match self {
             Self::Standard(link) => link.as_link_function(),
             Self::LatentCLogLog(_) => LinkFunction::CLogLog,
-            Self::Sas(_) => LinkFunction::Sas,
             Self::BetaLogistic(_) => LinkFunction::BetaLogistic,
             Self::Mixture(_) => LinkFunction::Logit,
         }
@@ -370,9 +429,9 @@ impl InverseLink {
     }
 
     #[inline]
-    pub const fn sas_state(&self) -> Option<&SasLinkState> {
+    pub const fn beta_logistic_state(&self) -> Option<&BetaLogisticState> {
         match self {
-            Self::Sas(state) | Self::BetaLogistic(state) => Some(state),
+            Self::BetaLogistic(state) => Some(state),
             _ => None,
         }
     }
@@ -398,7 +457,6 @@ impl InverseLink {
                     | StandardLink::LogLog
                     | StandardLink::Cauchit,
             ) | Self::LatentCLogLog(_)
-                | Self::Sas(_)
                 | Self::BetaLogistic(_)
                 | Self::Mixture(_)
         )
@@ -406,16 +464,10 @@ impl InverseLink {
 }
 
 /// An `InverseLink` of this name for legality questions only. `is_legal_cell` never reads the
-/// state of a link, so a neutral one (`ε = 0`, `log δ = 0`) stands in.
+/// state of a link, so the default one stands in.
 fn legality_probe(link: LinkFunction) -> InverseLink {
-    const NEUTRAL: SasLinkState = SasLinkState {
-        epsilon: 0.0,
-        log_delta: 0.0,
-        delta: 1.0,
-    };
     match link {
-        LinkFunction::Sas => InverseLink::Sas(NEUTRAL),
-        LinkFunction::BetaLogistic => InverseLink::BetaLogistic(NEUTRAL),
+        LinkFunction::BetaLogistic => InverseLink::BetaLogistic(BetaLogisticState::default()),
         LinkFunction::Logit => InverseLink::Standard(StandardLink::Logit),
         LinkFunction::Probit => InverseLink::Standard(StandardLink::Probit),
         LinkFunction::CLogLog => InverseLink::Standard(StandardLink::CLogLog),
@@ -1268,26 +1320,6 @@ impl GenericEdmCell {
             Self::BinomialLog => "Binomial Log",
         }
     }
-
-    #[inline]
-    pub const fn link(self) -> StandardLink {
-        match self {
-            Self::GaussianLog => StandardLink::Log,
-            Self::GaussianSqrt => StandardLink::Sqrt,
-            Self::GaussianInverseSquared => StandardLink::InverseSquared,
-            Self::PoissonIdentity => StandardLink::Identity,
-            Self::PoissonSqrt => StandardLink::Sqrt,
-            Self::PoissonInverse => StandardLink::Inverse,
-            Self::PoissonInverseSquared => StandardLink::InverseSquared,
-            Self::GammaIdentity => StandardLink::Identity,
-            Self::GammaSqrt => StandardLink::Sqrt,
-            Self::GammaInverseSquared => StandardLink::InverseSquared,
-            Self::InverseGaussianIdentity => StandardLink::Identity,
-            Self::InverseGaussianSqrt => StandardLink::Sqrt,
-            Self::InverseGaussianInverse => StandardLink::Inverse,
-            Self::BinomialLog => StandardLink::Log,
-        }
-    }
 }
 
 /// The legal cells of [`LikelihoodSpec`], one variant each, for naming, predicates and dispatch.
@@ -1311,8 +1343,7 @@ pub enum FamilySpecKind {
     BinomialLogLog,
     BinomialCauchit,
     BinomialLatentCLogLog(LatentCLogLogState),
-    BinomialSas(SasLinkState),
-    BinomialBetaLogistic(SasLinkState),
+    BinomialBetaLogistic(BetaLogisticState),
     BinomialMixture(MixtureLinkState),
     /// A cell served by the generic variance × link kernel.
     GenericEdm(GenericEdmCell),
@@ -1341,7 +1372,6 @@ impl FamilySpecKind {
             Self::BinomialLogLog => "binomial-loglog",
             Self::BinomialCauchit => "binomial-cauchit",
             Self::BinomialLatentCLogLog(_) => "latent-cloglog-binomial",
-            Self::BinomialSas(_) => "binomial-sas",
             Self::BinomialBetaLogistic(_) => "binomial-beta-logistic",
             Self::BinomialMixture(_) => "binomial-blended-inverse-link",
             Self::GenericEdm(cell) => cell.name(),
@@ -1370,7 +1400,6 @@ impl FamilySpecKind {
             Self::BinomialLogLog => "Binomial LogLog",
             Self::BinomialCauchit => "Binomial Cauchit",
             Self::BinomialLatentCLogLog(_) => "Latent CLogLog Binomial",
-            Self::BinomialSas(_) => "Binomial SAS",
             Self::BinomialBetaLogistic(_) => "Binomial Beta-Logistic",
             Self::BinomialMixture(_) => "Binomial Blended Inverse-Link",
             Self::GenericEdm(cell) => cell.pretty_name(),
@@ -1387,7 +1416,6 @@ impl FamilySpecKind {
                 | Self::BinomialLogLog
                 | Self::BinomialCauchit
                 | Self::BinomialLatentCLogLog(_)
-                | Self::BinomialSas(_)
                 | Self::BinomialBetaLogistic(_)
                 | Self::BinomialMixture(_)
                 | Self::GenericEdm(GenericEdmCell::BinomialLog)
@@ -1400,11 +1428,6 @@ impl FamilySpecKind {
     }
 
     #[inline]
-    pub(crate) const fn is_royston_parmar(&self) -> bool {
-        matches!(self, Self::RoystonParmar)
-    }
-
-    #[inline]
     pub(crate) const fn is_latent_cloglog(&self) -> bool {
         matches!(self, Self::BinomialLatentCLogLog(_))
     }
@@ -1412,11 +1435,6 @@ impl FamilySpecKind {
     #[inline]
     pub(crate) const fn is_binomial_mixture(&self) -> bool {
         matches!(self, Self::BinomialMixture(_))
-    }
-
-    #[inline]
-    pub(crate) const fn is_binomial_sas(&self) -> bool {
-        matches!(self, Self::BinomialSas(_))
     }
 
     #[inline]
@@ -1494,7 +1512,6 @@ impl LikelihoodSpec {
                     | StandardLink::InverseSquared,
                 ) => false,
                 InverseLink::LatentCLogLog(_)
-                | InverseLink::Sas(_)
                 | InverseLink::BetaLogistic(_)
                 | InverseLink::Mixture(_) => true,
             },
@@ -1599,11 +1616,6 @@ impl LikelihoodSpec {
             ResponseFamily::Binomial,
             InverseLink::Standard(StandardLink::Probit),
         )
-    }
-
-    #[inline]
-    pub fn binomial_mixture(state: MixtureLinkState) -> Self {
-        Self::new(ResponseFamily::Binomial, InverseLink::Mixture(state))
     }
 
     #[inline]
@@ -1717,9 +1729,6 @@ impl LikelihoodSpec {
             (ResponseFamily::Binomial, InverseLink::LatentCLogLog(state)) => {
                 FamilySpecKind::BinomialLatentCLogLog(*state)
             }
-            (ResponseFamily::Binomial, InverseLink::Sas(state)) => {
-                FamilySpecKind::BinomialSas(*state)
-            }
             (ResponseFamily::Binomial, InverseLink::BetaLogistic(state)) => {
                 FamilySpecKind::BinomialBetaLogistic(*state)
             }
@@ -1749,11 +1758,6 @@ impl LikelihoodSpec {
     }
 
     #[inline]
-    pub fn is_royston_parmar(&self) -> bool {
-        self.kind().is_royston_parmar()
-    }
-
-    #[inline]
     pub fn is_latent_cloglog(&self) -> bool {
         self.kind().is_latent_cloglog()
     }
@@ -1761,11 +1765,6 @@ impl LikelihoodSpec {
     #[inline]
     pub fn is_binomial_mixture(&self) -> bool {
         self.kind().is_binomial_mixture()
-    }
-
-    #[inline]
-    pub fn is_binomial_sas(&self) -> bool {
-        self.kind().is_binomial_sas()
     }
 
     #[inline]
@@ -1973,7 +1972,6 @@ pub fn inverse_link_to_binomial_spec(
             Ok(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
         }
         InverseLink::LatentCLogLog(_)
-        | InverseLink::Sas(_)
         | InverseLink::BetaLogistic(_)
         | InverseLink::Mixture(_) => {
             Ok(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()))
@@ -1991,9 +1989,9 @@ pub fn inverse_link_to_binomial_spec(
 /// What a fit does with the scale of its likelihood, and the scale's current value.
 ///
 /// An estimated scale is held fixed while the smoothing parameters are searched (see
-/// [`GlmLikelihoodSpec::with_dispersion_phi_frozen_for_search`]). In every variant with a value,
-/// the IRLS weight already carries it, so the coefficient covariance is `H⁻¹` with no further
-/// factor ([`GlmLikelihoodSpec::coefficient_covariance_scale`]).
+/// [`GlmLikelihoodSpec::with_scale_held`]). In every variant with a value, the IRLS weight already
+/// carries it, so the coefficient covariance is `H⁻¹` with no further factor
+/// ([`GlmLikelihoodSpec::coefficient_covariance_scale`]).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum LikelihoodScaleMetadata {
     /// Gaussian with identity link: `σ²` is profiled out of the criterion.
@@ -2010,9 +2008,8 @@ pub enum LikelihoodScaleMetadata {
     /// `Var(y) = mu(1-mu)/(1+phi)`: a larger `phi` means less noise.
     EstimatedBetaPhi { phi: f64 },
     /// Beta precision `phi`, held fixed while λ is searched (#2369). It enters every expression as
-    /// `EstimatedBetaPhi` does, but the inner solver does not refresh it
-    /// (`beta_phi_is_estimated()` is false). Only `with_beta_phi_frozen_for_search` makes it; the
-    /// reported fit refreshes `phi` and records `EstimatedBetaPhi`.
+    /// `EstimatedBetaPhi` does, but the inner solver does not refresh it. Only `with_scale_held`
+    /// makes it; the reported fit refreshes `phi` and records `EstimatedBetaPhi`.
     FixedBetaPhi { phi: f64 },
     /// Tweedie dispersion `phi`, estimated (#771). `Var(yᵢ) = phi · μᵢ^p / wᵢ`, since prior weights
     /// are precisions. The estimator is the Pearson moment
@@ -2075,35 +2072,12 @@ impl LikelihoodScaleMetadata {
         }
     }
 
-    /// Whether the Beta precision is estimated.
-    #[inline]
-    pub(crate) const fn beta_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedBetaPhi { .. })
-    }
-
-    /// Whether the Tweedie dispersion is estimated.
-    #[inline]
-    pub(crate) const fn tweedie_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedTweediePhi { .. })
-    }
-
-    /// Whether the generic dispersion ([`Self::EstimatedDispersion`]) is estimated.
-    #[inline]
-    pub const fn dispersion_phi_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedDispersion { .. })
-    }
-
     #[inline]
     pub const fn gamma_shape(self) -> Option<f64> {
         match self {
             Self::FixedGammaShape { shape } | Self::EstimatedGammaShape { shape } => Some(shape),
             _ => None,
         }
-    }
-
-    #[inline]
-    pub(crate) const fn gamma_shape_is_estimated(self) -> bool {
-        matches!(self, Self::EstimatedGammaShape { .. })
     }
 
     /// Whether the dispersion `φ` in the coefficient covariance was estimated from this fit's own
@@ -2338,13 +2312,6 @@ impl ResolvedLikelihoodScale {
             other => Err(other.wrong_family("a fixed Gaussian dispersion")),
         }
     }
-
-    pub fn gaussian_phi(self) -> Result<f64, InvalidLikelihoodScale> {
-        match self {
-            Self::FixedGaussian { phi } | Self::Dispersion { phi, .. } => Ok(phi.value()),
-            other => Err(other.wrong_family("a fixed Gaussian dispersion")),
-        }
-    }
 }
 
 /// A scale that is invalid or does not fit its family.
@@ -2539,8 +2506,8 @@ impl GlmLikelihoodSpec {
                     estimated: true,
                 })
             }
-            // Frozen for the λ search (#2369): `with_beta_phi_frozen_for_search` writes `phi` to
-            // both places, and `estimated: false` keeps the inner solver from refreshing it.
+            // Held for the λ search (#2369): `with_scale_held` writes `phi` to both places, and
+            // `estimated: false` keeps the inner solver from refreshing it.
             (ResponseFamily::Beta { phi }, Metadata::FixedBetaPhi { phi: metadata_phi }) => {
                 if phi.to_bits() != metadata_phi.to_bits() {
                     return Err(InvalidLikelihoodScale::new(format!(
@@ -2755,99 +2722,51 @@ impl GlmLikelihoodSpec {
         }
     }
 
-    /// Hold the estimated dispersion at `phi` while the smoothing parameters are searched.
+    /// Hold an estimated scale at `value` while the smoothing parameters are searched. A scale that
+    /// is already fixed, profiled or absent stays.
     ///
-    /// The five `with_*_frozen_for_search` functions do this for one family each, and leave every
-    /// other family as it is. All but the negative-binomial one also leave a scale that is
-    /// already fixed. An estimated scale becomes its fixed variant, which enters every weight,
-    /// deviance and covariance the same way but which `GamWorkingModel::update_with_curvature`
-    /// does not refresh in each inner solve. A refresh would take the scale from the warm-start η
-    /// of that solve and make it move with ρ, while the analytic outer gradient holds it fixed:
-    /// the projected gradient could not reach its tolerance. With the scale frozen,
-    /// `F(ρ) = REML(ρ, scale)` is one function of ρ; mgcv holds the scale of a Tweedie or Gamma
-    /// model in the same way. Except for the negative-binomial `theta`, the reported fit
-    /// estimates the scale again at the converged η (`refine_dispersion_at_converged_eta`).
-    #[inline]
-    #[must_use]
-    pub fn with_dispersion_phi_frozen_for_search(mut self, phi: f64) -> Self {
-        if self.scale.dispersion_phi_is_estimated() {
-            self.scale = LikelihoodScaleMetadata::FixedDispersion { phi };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the Tweedie dispersion (#1477), which
-    /// becomes `FixedDispersion`.
+    /// The estimated variant becomes its fixed one, which enters every weight, deviance and
+    /// covariance the same way but which the inner solver does not refresh. A refresh would take
+    /// the scale from the start of that solve and make it move with ρ, while the analytic outer
+    /// gradient holds it fixed: the projected gradient could not reach its tolerance. With the
+    /// scale held, `F(ρ) = REML(ρ, scale)` is one function of ρ; mgcv does the same for a Tweedie
+    /// or Gamma model. Except for the negative-binomial `theta`, the reported fit estimates the
+    /// scale again at the converged η.
     ///
-    /// Here a moving `phi` would also reward over-smoothing. The Tweedie LAML omits the saddlepoint
-    /// normalizer `a(y,φ)` from `−ℓ(β̂)`, which is valid only for a fixed `phi`. A larger
-    /// null-space `λ` that removes a real linear trend raises the residuals and so `phî`; the
-    /// deviance term `[yθ−κ]/φ` shrinks with no normalizer to charge for it, and `λ` runs to its
-    /// bound. The Gaussian profiled scale keeps its normalizer `(n−Mp)/2·log(2πφ̂)` and is safe.
-    #[inline]
+    /// What a moving scale did, by family:
+    /// - Tweedie `phi` (#1477): the LAML omits the saddlepoint normalizer `a(y,φ)`, which is valid
+    ///   only for a fixed `phi`. A larger null-space `λ` that removes a real linear trend raises
+    ///   the residuals and so `phî`; the term `[yθ−κ]/φ` shrinks with nothing to charge for it, and
+    ///   `λ` ran to its bound. The profiled Gaussian scale keeps its normalizer and is safe.
+    /// - Gamma shape `k` (#1074): the working weight is `prior·k` and the data fit `k·½·D(ρ)`, with
+    ///   the normalizer that depends on `k` dropped (#359). `H = k·XᵀX + λS` and the data fit
+    ///   jumped with ρ while β̂ hardly moved, and `V(ρ)` had spikes between its smooth basins.
+    /// - Beta precision (#2369): it does not factor out of the score
+    ///   `phi·Σ xᵢ(y*ᵢ − μ*ᵢ)`, `μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ)`, so β̂(ρ) itself moved.
+    /// - Negative-binomial `theta` (#1082): the working response, the deviance and the
+    ///   log-determinant all read it.
     #[must_use]
-    pub fn with_tweedie_phi_frozen_for_search(mut self, phi: f64) -> Self {
-        if matches!(self.spec.response, ResponseFamily::Tweedie { .. })
-            && self.scale.tweedie_phi_is_estimated()
-        {
-            self.scale = LikelihoodScaleMetadata::FixedDispersion { phi };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the negative-binomial `theta` (#1082),
-    /// which becomes `FixedNegBinTheta` with `theta_fixed = true`. The working response, the
-    /// deviance and the penalty log-determinant all read it. The reported fit keeps this `theta`.
-    /// A `theta` the user fixed is overwritten too, so call this only for an estimated one.
-    #[inline]
-    #[must_use]
-    pub fn with_negbin_theta_frozen_for_search(mut self, theta: f64) -> Self {
-        if let ResponseFamily::NegativeBinomial {
-            theta: family_theta,
-            theta_fixed,
-        } = &mut self.spec.response
-        {
-            *family_theta = theta;
-            *theta_fixed = true;
-            self.scale = LikelihoodScaleMetadata::FixedNegBinTheta { theta };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the Gamma shape `k = 1/φ` (#1074), which
-    /// becomes `FixedGammaShape`.
-    ///
-    /// The working weight is `W = prior·k` and the log-likelihood without its constants
-    /// `ℓ(β̂) = −k·½·D(ρ)`, since the saturated normalizer that depends on `k` is dropped (#359). A
-    /// `k` that follows the warm-start η would make `H = k·XᵀX + λS` and the data fit `k·½D` jump
-    /// with ρ while β̂ hardly moves, and `V(ρ)` would have spikes between its smooth basins.
-    #[inline]
-    #[must_use]
-    pub fn with_gamma_shape_frozen_for_search(mut self, shape: f64) -> Self {
-        if matches!(self.spec.response, ResponseFamily::Gamma)
-            && self.scale.gamma_shape_is_estimated()
-        {
-            self.scale = LikelihoodScaleMetadata::FixedGammaShape { shape };
-        }
-        self
-    }
-
-    /// [`Self::with_dispersion_phi_frozen_for_search`] for the Beta precision (#2369), which
-    /// becomes `FixedBetaPhi`. `phi` is set on the family variant and in the metadata, which
-    /// `resolved_scale` needs to agree.
-    ///
-    /// The Beta precision does not factor out of the mean: the score is
-    /// `∂ℓ/∂β = phi·Σ xᵢ(y*ᵢ − μ*ᵢ)` with `μ*ᵢ = ψ(μᵢφ) − ψ((1−μᵢ)φ)`. A `phi` that follows the
-    /// warm-start η would move β̂(ρ) itself, not only the data fit and the log-determinant.
-    #[inline]
-    #[must_use]
-    pub fn with_beta_phi_frozen_for_search(mut self, phi: f64) -> Self {
-        if let ResponseFamily::Beta { phi: family_phi } = &mut self.spec.response
-            && self.scale.beta_phi_is_estimated()
-        {
-            *family_phi = phi;
-            self.scale = LikelihoodScaleMetadata::FixedBetaPhi { phi };
-        }
+    pub fn with_scale_held(mut self, value: f64) -> Self {
+        use LikelihoodScaleMetadata as Scale;
+        self.scale = match (self.scale, &mut self.spec.response) {
+            (Scale::EstimatedGammaShape { .. }, _) => Scale::FixedGammaShape { shape: value },
+            (Scale::EstimatedTweediePhi { .. } | Scale::EstimatedDispersion { .. }, _) => {
+                Scale::FixedDispersion { phi: value }
+            }
+            (Scale::EstimatedBetaPhi { .. }, ResponseFamily::Beta { phi }) => {
+                *phi = value;
+                Scale::FixedBetaPhi { phi: value }
+            }
+            (
+                Scale::EstimatedNegBinTheta { .. },
+                ResponseFamily::NegativeBinomial { theta, theta_fixed },
+            ) => {
+                *theta = value;
+                *theta_fixed = true;
+                Scale::FixedNegBinTheta { theta: value }
+            }
+            (other, _) => other,
+        };
         self
     }
 }
@@ -2927,7 +2846,6 @@ mod tests {
         ] {
             assert_eq!(StandardLink::try_from(link.as_link_function()), Ok(link));
         }
-        assert!(StandardLink::try_from(LinkFunction::Sas).is_err());
         assert!(StandardLink::try_from(LinkFunction::BetaLogistic).is_err());
     }
 
@@ -3248,6 +3166,7 @@ mod tests {
             ("inv_squared", "inverse-squared"),
             ("inv-squared", "inverse-squared"),
             ("betalogistic", "beta-logistic"),
+            ("sas", "beta-logistic"),
             ("inverse_squared", "inverse-squared"),
             ("Beta_Logistic", "beta-logistic"),
             ("binomial-logit", "logit"),

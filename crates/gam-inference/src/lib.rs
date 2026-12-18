@@ -8,10 +8,12 @@ pub mod draws;
 pub mod effects;
 pub mod glm_posterior;
 pub mod interval_reference;
+mod linear_exposure;
 mod mixing;
 pub mod model_comparison;
 pub mod partial_dependence;
 pub mod posterior;
+pub mod predict;
 pub use gam_models::inference::{
     ctn, formula_validation, full_conformal, full_conformal_glm, generative, model,
     model_extension, model_payload_builders, predict_io,

@@ -1,8 +1,11 @@
 //! Arguments from Python and results to Python.
 
-use crate::errors::{category_error, detach_py_result, py_value_error};
+use crate::errors::{
+    category_error, detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
+};
 use crate::PyObject;
 use gam::ErrorCategory;
+use gam::families::fit_orchestration::WorkflowError;
 use ndarray::{Array, Array1, Array2, Array3, ArrayD, Axis, Dimension, Ix0};
 use numpy::{PyArrayDyn, PyArrayMethods};
 use pyo3::exceptions::PyTypeError;
@@ -131,7 +134,7 @@ pub(crate) fn json_to_py(py: Python<'_>, value: &impl Serialize) -> PyResult<PyO
 pub(crate) fn detach_to_py<T: Serialize + Send>(
     py: Python<'_>,
     context: &'static str,
-    work: impl FnOnce() -> Result<T, String> + Send,
+    work: impl FnOnce() -> Result<T, WorkflowError> + Send,
 ) -> PyResult<PyObject> {
-    json_to_py(py, &detach_py_result(py, context, work)?)
+    json_to_py(py, &detach_typed_py_result(py, context, work, workflow_error_to_pyerr)?)
 }

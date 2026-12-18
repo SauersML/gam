@@ -11,8 +11,8 @@ pub struct StandardFitOptionsInputs {
     pub latent_cloglog: Option<LatentCLogLogState>,
     pub mixture_link: Option<MixtureLinkSpec>,
     pub optimize_mixture: bool,
-    pub sas_link: Option<SasLinkSpec>,
-    pub optimize_sas: bool,
+    pub beta_logistic: Option<BetaLogisticState>,
+    pub optimize_beta_logistic: bool,
     pub linear_constraints: Option<gam_solve::pirls::LinearInequalityConstraints>,
     pub firth_bias_reduction: bool,
 }
@@ -26,15 +26,11 @@ pub fn canonical_standard_fit_options(
     inputs: StandardFitOptionsInputs,
 ) -> FitOptions {
     FitOptions {
-        resource_policy: resolved_resource_policy(
-            config,
-            gam_runtime::resource::ProblemHints::default(),
-        ),
         latent_cloglog: inputs.latent_cloglog,
         mixture_link: inputs.mixture_link,
         optimize_mixture: inputs.optimize_mixture,
-        sas_link: inputs.sas_link,
-        optimize_sas: inputs.optimize_sas,
+        beta_logistic: inputs.beta_logistic,
+        optimize_beta_logistic: inputs.optimize_beta_logistic,
         // Posterior covariance is always computed so `predict --uncertainty`
         // works for every family.
         compute_inference: true,
@@ -52,6 +48,7 @@ pub fn canonical_standard_fit_options(
         linear_constraints: inputs.linear_constraints,
         firth_bias_reduction: inputs.firth_bias_reduction,
         start_log_strengths: config.start_log_strengths.clone(),
+        start_likelihood: config.start_likelihood.clone(),
         ..FitOptions::default()
     }
 }
@@ -135,21 +132,6 @@ fn fit_model_on_pool(request: FitRequest<'_>) -> Result<FitResult, WorkflowError
             .map(FitResult::TransformationNormal)
             .map_err(wrap_solver_err),
     }
-}
-
-/// Resolve the [`gam_runtime::resource::ResourcePolicy`] backing term construction
-/// for a given [`FitConfig`] + dataset.
-///
-/// The caller's policy when there is one, else
-/// [`gam_runtime::resource::ResourcePolicy::for_problem`].
-pub(crate) fn resolved_resource_policy(
-    config: &FitConfig,
-    hints: gam_runtime::resource::ProblemHints,
-) -> gam_runtime::resource::ResourcePolicy {
-    if let Some(p) = config.resource_policy.clone() {
-        return p;
-    }
-    gam_runtime::resource::ResourcePolicy::for_problem(hints)
 }
 
 /// The training table with every zero-weight row removed.
@@ -396,14 +378,14 @@ fn refuse_unread_term_constraints(request: &FitRequest<'_>) -> Result<(), Workfl
         FitRequest::Standard(request) if request.wiggle.is_none() => return Ok(()),
         FitRequest::Standard(request) => ("a link-wiggle fit", vec![&request.spec]),
         FitRequest::GaussianLocationScale(request) => {
-            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.log_sigmaspec]);
+            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.noisespec]);
         }
         FitRequest::BinomialLocationScale(request) => (
             "a binomial location-scale fit",
-            vec![&request.spec.thresholdspec, &request.spec.log_sigmaspec],
+            vec![&request.spec.meanspec, &request.spec.noisespec],
         ),
         FitRequest::DispersionLocationScale(request) => {
-            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.log_dispspec]);
+            return refuse_bounded_terms([&request.spec.meanspec, &request.spec.noisespec]);
         }
         FitRequest::BernoulliMarginalSlope(request) => (
             "a marginal-slope fit",
@@ -651,19 +633,14 @@ mod unread_firth_and_family_refusal_tests {
 #[cfg(test)]
 mod required_device_tests {
     use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
 
     /// `gpu="required"` on a host without a device is refused before anything is
     /// fitted, on every route.
     #[test]
     fn a_required_device_that_is_absent_refuses_the_fit() {
         use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
-        let headers = ["x", "y"].map(String::from).to_vec();
-        let rows = (0..60)
-            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
-            .collect();
-        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        let rows = (0..60).map(|i| [f64::from(i), f64::from(i * 37 % 11)]);
+        let data = gam_data::EncodedDataset::from_rows(["x", "y"], rows);
         if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
             let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
             let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");

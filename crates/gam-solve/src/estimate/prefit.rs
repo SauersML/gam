@@ -11,74 +11,48 @@ pub(crate) fn validate_penalty_specs(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PrefitSeparationDiagnostic {
-    pub(crate) column_index: usize,
-    pub(crate) threshold: f64,
-    pub(crate) positive_above_threshold: bool,
+/// Show the rows of a design in order to `visit`. They are read a block at a time.
+fn visit_rows(
+    x: &DesignMatrix,
+    check: &str,
+    mut visit: impl FnMut(usize, ArrayView1<'_, f64>),
+) -> Result<(), EstimationError> {
+    let height = gam_runtime::resource::byte_balanced_row_chunk(x.ncols(), x.nrows());
+    let mut buffer = Array2::zeros((height, x.ncols()));
+    for start in (0..x.nrows()).step_by(height) {
+        let end = (start + height).min(x.nrows());
+        let mut block = buffer.slice_mut(s![..end - start, ..]);
+        x.row_chunk_into(start..end, block.view_mut()).map_err(|err| {
+            EstimationError::LayoutError(format!(
+                "pre-fit {check} failed to stream design rows: {err}"
+            ))
+        })?;
+        for (row, values) in (start..end).zip(block.rows()) {
+            visit(row, values);
+        }
+    }
+    Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct PrefitLinearSeparationDiagnostic {
-    min_signed_margin: f64,
-    num_unpenalized_columns: usize,
-    column_indices: Vec<usize>,
-}
-
-fn prefit_binary_response_classes(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-) -> Option<Vec<Option<bool>>> {
-    let mut class = Vec::with_capacity(y.len());
-    let mut active_rows = 0usize;
-    let mut has_negative = false;
-    let mut has_positive = false;
-    for (&yi, &wi) in y.iter().zip(w.iter()) {
-        if !wi.is_finite() || wi <= 0.0 {
-            class.push(None);
-            continue;
-        }
-        if !yi.is_finite() {
-            return None;
-        }
-        active_rows += 1;
-        if yi <= f64::EPSILON {
-            has_negative = true;
-            class.push(Some(false));
-        } else if yi >= 1.0 - f64::EPSILON {
-            has_positive = true;
-            class.push(Some(true));
+/// The class of each row that carries weight. `None` where a response is neither 0 nor 1, or all
+/// are the same.
+fn binary_classes(y: ArrayView1<'_, f64>, w: ArrayView1<'_, f64>) -> Option<Vec<Option<bool>>> {
+    let class = |(&y, &w): (&f64, &f64)| {
+        if !w.is_finite() || w <= 0.0 {
+            Some(None)
+        } else if !y.is_finite() {
+            None
+        } else if y <= f64::EPSILON {
+            Some(Some(false))
+        } else if y >= 1.0 - f64::EPSILON {
+            Some(Some(true))
         } else {
-            return None;
+            None
         }
-    }
-    if active_rows == 0 || !has_negative || !has_positive {
-        return None;
-    }
-    Some(class)
-}
-
-fn canonical_unpenalized_column_mask<'a>(
-    penalties: impl IntoIterator<Item = &'a CanonicalPenalty>,
-    p: usize,
-) -> Vec<bool> {
-    let mut unpenalized = vec![true; p];
-    for penalty in penalties {
-        let scale = penalty
-            .local
-            .diag()
-            .iter()
-            .fold(0.0_f64, |acc, value| acc.max(value.abs()))
-            .max(1.0);
-        let tol = 1e-12 * scale;
-        for local_col in 0..penalty.col_range.len() {
-            let global_col = penalty.col_range.start + local_col;
-            if global_col < p && penalty.local[[local_col, local_col]].abs() > tol {
-                unpenalized[global_col] = false;
-            }
-        }
-    }
-    unpenalized
+    };
+    let classes: Vec<Option<bool>> = y.iter().zip(w).map(class).collect::<Option<_>>()?;
+    let both = [false, true].iter().all(|&class| classes.contains(&Some(class)));
+    both.then_some(classes)
 }
 
 /// The columns that no penalty touches.
@@ -86,87 +60,60 @@ pub(crate) fn unpenalized_columns<'a>(
     penalties: impl IntoIterator<Item = &'a CanonicalPenalty>,
     p: usize,
 ) -> Vec<usize> {
-    unpenalized_column_indices(&canonical_unpenalized_column_mask(penalties, p))
-}
-
-fn unpenalized_column_indices(unpenalized_columns: &[bool]) -> Vec<usize> {
-    unpenalized_columns
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &unpenalized)| unpenalized.then_some(idx))
-        .collect()
-}
-
-/// Refuse a design whose unpenalized columns are linearly dependent, from one pass
-/// over its rows.
-pub(crate) fn reject_rank_deficient_columns(
-    w: ArrayView1<'_, f64>,
-    x: &DesignMatrix,
-    unpenalized_columns: &[bool],
-) -> Result<(), EstimationError> {
-    if x.nrows() != w.len() || x.ncols() != unpenalized_columns.len() {
-        return Ok(());
+    let mut unpenalized = vec![true; p];
+    for penalty in penalties {
+        let diagonal = penalty.local.diag();
+        let scale = diagonal.iter().fold(1.0_f64, |scale, value| scale.max(value.abs()));
+        for (column, value) in penalty.col_range.clone().zip(diagonal) {
+            if column < p && value.abs() > 1e-12 * scale {
+                unpenalized[column] = false;
+            }
+        }
     }
+    (0..p).filter(|&column| unpenalized[column]).collect()
+}
 
-    let column_indices = unpenalized_column_indices(unpenalized_columns);
+/// Refuse a design whose unpenalized columns are linearly dependent. `xtwx` is the whole design's
+/// `XᵀWX` where the fit already holds it; the rows are read only without it.
+///
+/// Where every eigenvalue clears the rounding, the Gram resolves every unpenalized direction, and
+/// no condition number makes the model unfittable. The solve's error along the weakest direction
+/// grows like `ε·cond`, but the standard error there is `σ/√λ_min` and equally large: such a
+/// direction gets wide intervals, not a refusal. Whether the fit converges is certified by the
+/// solver that runs it.
+pub(crate) fn reject_prefit_unpenalized_rank_deficiency(
+    w: ArrayView1<'_, f64>,
+    x_fit: &DesignMatrix,
+    xtwx: Option<&Array2<f64>>,
+    penalties: &[CanonicalPenalty],
+) -> Result<(), EstimationError> {
+    let column_indices = unpenalized_columns(penalties, x_fit.ncols());
     let q = column_indices.len();
     if q <= 1 {
         return Ok(());
     }
-
-    let mut gram = Array2::<f64>::zeros((q, q));
-    let p = x.ncols();
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit rank check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
-            let weight = w[start + local_row];
-            if !weight.is_finite() {
-                return Ok(());
+    let gram = if let Some(xtwx) = xtwx {
+        xtwx.select(Axis(0), &column_indices).select(Axis(1), &column_indices)
+    } else {
+        let mut gram = Array2::<f64>::zeros((q, q));
+        visit_rows(x_fit, "rank check", |row, values| {
+            // A weight that is not a number goes into the Gram, which then decides nothing.
+            if w[row] <= 0.0 {
+                return;
             }
-            if weight <= 0.0 {
-                continue;
-            }
-            for (local_col_a, &global_col_a) in column_indices.iter().enumerate() {
-                let value_a = chunk[[local_row, global_col_a]];
-                if !value_a.is_finite() {
-                    return Ok(());
-                }
-                for (local_col_b, &global_col_b) in
-                    column_indices[..=local_col_a].iter().enumerate()
-                {
-                    let value_b = chunk[[local_row, global_col_b]];
-                    if !value_b.is_finite() {
-                        return Ok(());
-                    }
-                    gram[[local_col_a, local_col_b]] += weight * value_a * value_b;
+            for (a, &column_a) in column_indices.iter().enumerate() {
+                for (b, &column_b) in column_indices[..=a].iter().enumerate() {
+                    gram[[a, b]] += w[row] * values[column_a] * values[column_b];
                 }
             }
+        })?;
+        for a in 0..q {
+            for b in 0..a {
+                gram[[b, a]] = gram[[a, b]];
+            }
         }
-    }
-    for row in 0..q {
-        for col in 0..row {
-            gram[[col, row]] = gram[[row, col]];
-        }
-    }
-    reject_rank_deficient_gram(w, &gram, column_indices)
-}
-
-/// `gram` is `XᵀWX` over the unpenalized columns `column_indices`.
-fn reject_rank_deficient_gram(
-    w: ArrayView1<'_, f64>,
-    gram: &Array2<f64>,
-    column_indices: Vec<usize>,
-) -> Result<(), EstimationError> {
-    let q = column_indices.len();
+        gram
+    };
     let active_rows = crate::model_types::weighted_row_count(w);
     if active_rows == 0 || gram.iter().any(|value| !value.is_finite()) {
         return Ok(());
@@ -177,74 +124,40 @@ fn reject_rank_deficient_gram(
     if eigenvalues.iter().any(|value| !value.is_finite()) {
         return Ok(());
     }
-    let spectral_scale = eigenvalues
-        .iter()
-        .fold(0.0_f64, |scale, &value| scale.max(value.abs()));
-    // Rank tolerance is the floating-point noise floor for the Gram entries.
-    // Each Gram entry is a sum of `active_rows` products with error ~eps per
-    // term; the spectral perturbation bound is `O(active_rows · eps ·
-    // λ_max(Gram))`. A looser cutoff (the previous `1e-10 · λ_max`) demotes
-    // genuine full-rank-but-ill-conditioned designs as rank-deficient — e.g.
-    // two columns differing by a 1e-6 input perturbation yield λ_min ≈ 1e-12,
-    // well above the noise floor but inside the old 1e-10 cutoff.
-    let tolerance = (active_rows.max(q) as f64) * f64::EPSILON * spectral_scale;
-    let rank = eigenvalues
-        .iter()
-        .filter(|&&value| value > tolerance)
-        .count();
-    let min_eigenvalue = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
-    if rank < q {
-        return Err(EstimationError::PrefitRankDeficientDesignDetected {
-            rank,
-            num_unpenalized_columns: q,
-            min_eigenvalue,
-            tolerance,
-            column_indices,
-        });
+    // An entry of the Gram sums one product per row, so its spectrum is off by at most
+    // `rows·ε·λ_max`. A looser bound refused designs of full rank, such as two columns that differ
+    // by 1e-6, with `λ_min ≈ 1e-12`.
+    let largest = eigenvalues.iter().fold(0.0_f64, |scale, &value| scale.max(value.abs()));
+    let tolerance = (active_rows.max(q) as f64) * f64::EPSILON * largest;
+    let rank = eigenvalues.iter().filter(|&&value| value > tolerance).count();
+    if rank == q {
+        return Ok(());
     }
-
-    // Every eigenvalue clears the noise floor, so the Gram resolves every
-    // unpenalized direction. However large its condition number is, that
-    // number does not make the model unfittable. The solve's forward error
-    // along the weakest direction grows like `ε · cond(Gram)`, but the
-    // statistical standard error along that direction is `σ / √λ_min`, and
-    // that is equally large. A poorly identified direction gets wide
-    // intervals, not a refusal. Whether the fit converges is certified by the
-    // solver that runs it, never by a guessed condition-number cutoff here.
-    Ok(())
+    Err(EstimationError::PrefitRankDeficientDesignDetected {
+        rank,
+        num_unpenalized_columns: q,
+        min_eigenvalue: eigenvalues.iter().copied().fold(f64::INFINITY, f64::min),
+        tolerance,
+        column_indices,
+    })
 }
 
-/// Sample-size identifiability of a penalized fit.
+/// Refuse a fit with no more rows than unpenalized directions.
 ///
-/// Write `p` for the coefficient count and `M_p = p − rank(Σ_k S_k)` for the
-/// dimension of the penalty null space: the coefficient directions no penalty
-/// touches (intercept, parametric columns, the polynomial trend of a singly
-/// penalized smooth — zero for a double-penalized smooth, whose second penalty
-/// covers that trend). REML and LAML integrate those `M_p` directions out under
-/// a flat prior, so the criterion is the density of the `n − M_p` error
-/// contrasts orthogonal to the unpenalized column space: the Gaussian profiled
-/// scale is `φ̂ = (‖y − Xβ̂‖² + β̂ᵀSβ̂)/(n − M_p)`, and for any family the
-/// Laplace criterion's `λ`-dependence comes only from the residual the
-/// unpenalized directions cannot absorb. With `n ≤ M_p` there are no such
-/// contrasts: the unpenalized directions alone reproduce the data, and the
-/// criterion carries no information about `λ` (nor `φ`), so no smoothing
-/// parameter optimum exists to converge to. With `n > M_p` the fit is
-/// identified however large `p` is, because every penalized direction is pinned
-/// by its penalty rather than by the data; the total column count is not a
-/// constraint. (Whether the data identify the unpenalized directions — the rank
-/// of the unpenalized design — is the separate check
+/// REML and LAML integrate the `M_p = p − rank(Σ_k S_k)` directions that no penalty touches out
+/// under a flat prior, so the criterion is the density of the `n − M_p` contrasts orthogonal to
+/// the unpenalized columns. With `n ≤ M_p` there are none: the unpenalized directions alone
+/// reproduce the data, and no smoothing parameter has an optimum. With `n > M_p` the fit is
+/// identified however large `p` is, because its penalty pins every other direction. (Whether the
+/// data tell the unpenalized directions apart is the question of
 /// [`reject_prefit_unpenalized_rank_deficiency`].)
 ///
-/// Identified is not the same as smooth. Once the penalized directions REML may
-/// release span the `n − M_p` contrasts, the Gaussian marginal likelihood has a
-/// finite limit as `φ → 0`, since the random-effect covariance alone is then
-/// nonsingular. On some data REML's optimum lies at that limit and the fit
-/// interpolates. That is the criterion's answer, not an unidentified model, so
-/// this gate does not refuse it.
+/// An identified fit may still interpolate. Once the penalized directions that REML may release
+/// span the contrasts, the marginal likelihood of a Gaussian has a finite limit as `φ → 0`, and on
+/// some data its optimum lies there. That is the criterion's answer and not refused.
 ///
-/// `n` counts positive-weight rows, the same count the REML objective uses, and
-/// the rank is the balanced structural rank the reparameterization and the
-/// criterion's `log|S|₊` use, so this gate and the criterion agree on `M_p`.
+/// `n` counts the rows of positive weight, as the criterion does, and the rank is the balanced
+/// structural rank of its `log|S|₊`, so both agree on `M_p`.
 pub(crate) fn reject_prefit_unidentifiable_unpenalized_space(
     w: ArrayView1<'_, f64>,
     p: usize,
@@ -268,352 +181,142 @@ pub(crate) fn reject_prefit_unidentifiable_unpenalized_space(
     })
 }
 
-/// `xtwx` is the whole design's `XᵀWX` where the fit already holds it; the rows are
-/// read only without it.
-pub(crate) fn reject_prefit_unpenalized_rank_deficiency(
-    w: ArrayView1<'_, f64>,
-    x_fit: &DesignMatrix,
-    xtwx: Option<&Array2<f64>>,
-    penalties: &[CanonicalPenalty],
-) -> Result<(), EstimationError> {
-    let unpenalized_columns = canonical_unpenalized_column_mask(penalties, x_fit.ncols());
-    let Some(xtwx) = xtwx else {
-        return reject_rank_deficient_columns(w, x_fit, &unpenalized_columns);
-    };
-    let columns = unpenalized_column_indices(&unpenalized_columns);
-    if columns.len() <= 1 {
-        return Ok(());
-    }
-    let gram = xtwx.select(Axis(0), &columns).select(Axis(1), &columns);
-    reject_rank_deficient_gram(w, &gram, columns)
-}
+/// What the messages of a design that cannot be read call this check.
+const SEPARATION_CHECK: &str = "binomial separation check";
 
-fn separator_from_column_extrema(
-    unpenalized_columns: &[bool],
-    min_pos: &[f64],
-    max_pos: &[f64],
-    min_neg: &[f64],
-    max_neg: &[f64],
-) -> Option<PrefitSeparationDiagnostic> {
-    for col in 0..unpenalized_columns.len() {
-        if !unpenalized_columns[col] {
-            continue;
-        }
-        if min_pos[col] > max_neg[col] {
-            return Some(PrefitSeparationDiagnostic {
-                column_index: col,
-                threshold: 0.5 * (min_pos[col] + max_neg[col]),
-                positive_above_threshold: true,
-            });
-        }
-        if min_neg[col] > max_pos[col] {
-            return Some(PrefitSeparationDiagnostic {
-                column_index: col,
-                threshold: 0.5 * (min_neg[col] + max_pos[col]),
-                positive_above_threshold: false,
-            });
-        }
-    }
-
-    None
-}
-
-pub(crate) fn detect_prefit_binomial_single_column_separation_in_design(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    x: &DesignMatrix,
-    unpenalized_columns: &[bool],
-) -> Result<Option<PrefitSeparationDiagnostic>, EstimationError> {
-    if x.nrows() != y.len() || x.nrows() != w.len() || x.ncols() != unpenalized_columns.len() {
-        return Ok(None);
-    }
-    let Some(class) = prefit_binary_response_classes(y, w) else {
-        return Ok(None);
-    };
-    let p = x.ncols();
-    if p == 0 {
-        return Ok(None);
-    }
-
-    let mut min_pos = vec![f64::INFINITY; p];
-    let mut max_pos = vec![f64::NEG_INFINITY; p];
-    let mut min_neg = vec![f64::INFINITY; p];
-    let mut max_neg = vec![f64::NEG_INFINITY; p];
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial separation check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
-            let Some(is_positive) = class[start + local_row] else {
-                continue;
-            };
-            for col in 0..p {
-                if !unpenalized_columns[col] {
-                    continue;
-                }
-                let value = chunk[[local_row, col]];
-                if !value.is_finite() {
-                    return Ok(None);
-                }
-                if is_positive {
-                    min_pos[col] = min_pos[col].min(value);
-                    max_pos[col] = max_pos[col].max(value);
-                } else {
-                    min_neg[col] = min_neg[col].min(value);
-                    max_neg[col] = max_neg[col].max(value);
-                }
-            }
-        }
-    }
-
-    Ok(separator_from_column_extrema(
-        unpenalized_columns,
-        &min_pos,
-        &max_pos,
-        &min_neg,
-        &max_neg,
-    ))
-}
-
-fn certify_prefit_binomial_linear_separator(
+/// The columns of a direction that no response opposes, as places in `columns`, or `None` where
+/// every direction is opposed.
+///
+/// Write `aᵢ` for a row's values in `columns`, turned round for the negative class. Along a `d`
+/// with `aᵢ·d ≥ 0` on every row and `> 0` on some, the likelihood rises toward a supremum it never
+/// attains: complete separation, or quasi-complete where some rows are tied at zero. Without such a
+/// `d` it has a maximum (Albert & Anderson 1984).
+///
+/// Which of the two holds is decided and not searched for. Either such a `d` exists, or some
+/// strictly positive combination of the rows is zero (Stiemke). Project `−Σᵢ aᵢ/‖aᵢ‖` onto the cone
+/// of the rows, and let `d` be what is left over, with its sign changed. No row opposes `d`, since
+/// a projection's remainder lies in the polar cone, and `‖d‖² = Σᵢ aᵢ·d/‖aᵢ‖`, since it is
+/// orthogonal to the projection. So a `d` other than zero separates, and `d = 0` writes zero as
+/// such a combination.
+///
+/// `rounding` bounds the error of each column's values and is empty where they are the design's
+/// own. A row no longer than its rounding is zero and opposes nothing. `d` is known to the rounding
+/// of the projection, of the sum and of the rows that both are made of.
+fn separating_columns(
     class: &[Option<bool>],
-    x: &DesignMatrix,
-    column_indices: &[usize],
-    direction: &[f64],
-) -> Result<Option<PrefitLinearSeparationDiagnostic>, EstimationError> {
-    if x.nrows() != class.len() || column_indices.len() != direction.len() {
-        return Ok(None);
-    }
-    let direction_norm = direction
-        .iter()
-        .map(|value| value * value)
-        .sum::<f64>()
-        .sqrt();
-    if !direction_norm.is_finite() || direction_norm <= 0.0 {
-        return Ok(None);
-    }
-
-    let p = x.ncols();
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    let mut min_signed_margin = f64::INFINITY;
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial linear-separation certification failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
-            let Some(is_positive) = class[start + local_row] else {
-                continue;
-            };
-            let mut dot = 0.0;
-            let mut magnitude = 0.0;
-            for (local_col, &global_col) in column_indices.iter().enumerate() {
-                let value = chunk[[local_row, global_col]];
-                if !value.is_finite() {
-                    return Ok(None);
-                }
-                let term = direction[local_col] * value;
-                dot += term;
-                magnitude += term.abs();
-            }
-            if !magnitude.is_finite() {
-                return Ok(None);
-            }
-            let signed_margin = if is_positive { dot } else { -dot };
-            // The margin is a rounded sum of `q` products: it certifies a side only
-            // beyond that sum's rounding band `gamma_q * sum |d_j x_ij|` (#2469).
-            let tolerance =
-                gam_linalg::roundoff::accumulation_growth(column_indices.len()) * magnitude;
-            if signed_margin <= tolerance {
-                return Ok(None);
-            }
-            min_signed_margin = min_signed_margin.min(signed_margin / direction_norm);
-        }
-    }
-    if !min_signed_margin.is_finite() {
-        return Ok(None);
-    }
-
-    Ok(Some(PrefitLinearSeparationDiagnostic {
-        min_signed_margin,
-        num_unpenalized_columns: column_indices.len(),
-        column_indices: column_indices.to_vec(),
-    }))
-}
-
-fn detect_prefit_binomial_linear_combination_separation_in_design(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    x: &DesignMatrix,
-    unpenalized_columns: &[bool],
-) -> Result<Option<PrefitLinearSeparationDiagnostic>, EstimationError> {
-    if x.nrows() != y.len() || x.nrows() != w.len() || x.ncols() != unpenalized_columns.len() {
-        return Ok(None);
-    }
-    let Some(class) = prefit_binary_response_classes(y, w) else {
-        return Ok(None);
-    };
-    let column_indices = unpenalized_column_indices(unpenalized_columns);
-    let q = column_indices.len();
-    if q == 0 {
-        return Ok(None);
-    }
-
-    let p = x.ncols();
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    let mut direction = vec![0.0_f64; q];
-    let max_passes = (8 * q.max(1)).clamp(16, 128);
-    for _ in 0..max_passes {
-        let mut mistakes = 0usize;
-        for start in (0..x.nrows()).step_by(chunk_rows) {
-            let end = (start + chunk_rows).min(x.nrows());
-            let rows = end - start;
-            x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-                .map_err(|err| {
-                    EstimationError::LayoutError(format!(
-                        "pre-fit binomial linear-separation check failed to stream design rows: {err}"
-                    ))
-                })?;
-            for local_row in 0..rows {
-                let Some(is_positive) = class[start + local_row] else {
-                    continue;
-                };
-                let sign = if is_positive { 1.0 } else { -1.0 };
-                let mut dot = 0.0;
-                let mut magnitude = 0.0;
-                let mut row_norm_sq = 0.0;
-                for (local_col, &global_col) in column_indices.iter().enumerate() {
-                    let value = chunk[[local_row, global_col]];
-                    if !value.is_finite() {
-                        return Ok(None);
-                    }
-                    let term = direction[local_col] * value;
-                    dot += term;
-                    magnitude += term.abs();
-                    row_norm_sq += value * value;
-                }
-                if !row_norm_sq.is_finite() {
-                    return Ok(None);
-                }
-                let signed_margin = sign * dot;
-                // Same rounding band as the certificate: a margin inside it is a mistake.
-                let margin_tolerance = gam_linalg::roundoff::accumulation_growth(q) * magnitude;
-                if signed_margin > margin_tolerance {
-                    continue;
-                }
-                mistakes += 1;
-                if row_norm_sq <= 0.0 {
-                    continue;
-                }
-                let update_scale = sign / row_norm_sq;
-                for (local_col, &global_col) in column_indices.iter().enumerate() {
-                    direction[local_col] += update_scale * chunk[[local_row, global_col]];
-                }
-            }
-        }
-        if mistakes == 0 {
-            return certify_prefit_binomial_linear_separator(
-                &class,
-                x,
-                &column_indices,
-                &direction,
-            );
-        }
-    }
-
-    certify_prefit_binomial_linear_separator(&class, x, &column_indices, &direction)
-}
-
-/// Per-class extrema of the design's `columns` over the rows that carry a
-/// class, from one streaming pass.
-struct PrefitColumnStatistics {
-    min_pos: Vec<f64>,
-    max_pos: Vec<f64>,
-    min_neg: Vec<f64>,
-    max_neg: Vec<f64>,
-}
-
-impl PrefitColumnStatistics {
-    /// The column's value when it takes one value on every classed row.
-    fn constant_value(&self, k: usize) -> Option<f64> {
-        let value = self.min_pos[k];
-        (value.is_finite()
-            && value == self.max_pos[k]
-            && value == self.min_neg[k]
-            && value == self.max_neg[k])
-            .then_some(value)
-    }
-}
-
-/// `None` when a column is not finite on some classed row.
-fn prefit_column_statistics(
-    class: &[Option<bool>],
-    x: &DesignMatrix,
+    design: &DesignMatrix,
     columns: &[usize],
-) -> Result<Option<PrefitColumnStatistics>, EstimationError> {
-    let q = columns.len();
-    let p = x.ncols();
-    let mut statistics = PrefitColumnStatistics {
-        min_pos: vec![f64::INFINITY; q],
-        max_pos: vec![f64::NEG_INFINITY; q],
-        min_neg: vec![f64::INFINITY; q],
-        max_neg: vec![f64::NEG_INFINITY; q],
-    };
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial quasi-separation check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
-            let Some(is_positive) = class[start + local_row] else {
-                continue;
-            };
-            for (k, &column) in columns.iter().enumerate() {
-                let value = chunk[[local_row, column]];
-                if !value.is_finite() {
-                    return Ok(None);
-                }
-                if is_positive {
-                    statistics.min_pos[k] = statistics.min_pos[k].min(value);
-                    statistics.max_pos[k] = statistics.max_pos[k].max(value);
-                } else {
-                    statistics.min_neg[k] = statistics.min_neg[k].min(value);
-                    statistics.max_neg[k] = statistics.max_neg[k].max(value);
-                }
-            }
+    rounding: &[f64],
+) -> Result<Option<Vec<usize>>, EstimationError> {
+    let norm = |values: &Array1<f64>| values.dot(values).sqrt();
+    let turned = |row: usize, value: f64| if class[row] == Some(false) { -value } else { value };
+    let row_rounding = rounding.iter().map(|value| value * value).sum::<f64>().sqrt();
+
+    // The length of each row that has a class, and the sum of these rows at length one.
+    let mut lengths = vec![0.0_f64; class.len()];
+    let mut sums = vec![CompensatedSum::default(); columns.len()];
+    let mut sizes = Array1::<f64>::zeros(columns.len());
+    let mut inverse_lengths = 0.0_f64;
+    visit_rows(design, SEPARATION_CHECK, |row, values| {
+        if class[row].is_none() {
+            return;
         }
+        let square: f64 = columns.iter().map(|&column| values[column] * values[column]).sum();
+        let length = square.sqrt();
+        if length <= row_rounding {
+            return;
+        }
+        lengths[row] = length;
+        inverse_lengths += length.recip();
+        for ((sum, size), &column) in sums.iter_mut().zip(&mut sizes).zip(columns) {
+            let entry = turned(row, values[column]) / length;
+            sum.add(entry);
+            *size += entry.abs();
+        }
+    })?;
+    // A design with a value that is not a number is refused where it is solved.
+    if lengths.iter().any(|length| !length.is_finite()) {
+        return Ok(None);
     }
-    Ok(Some(statistics))
+
+    let opposite: Array1<f64> = sums.iter().map(|sum| -sum.value()).collect();
+    let projection = crate::active_set::nonnegative_cone_projection_by_rows(
+        &lengths,
+        &opposite,
+        |along| {
+            let mut products = Array1::<f64>::zeros(class.len());
+            visit_rows(design, SEPARATION_CHECK, |row, values| {
+                if lengths[row] > 0.0 {
+                    let terms = columns.iter().zip(along).map(|(&column, d)| values[column] * d);
+                    products[row] = turned(row, terms.sum());
+                }
+            })
+            .ok()?;
+            Some(products)
+        },
+        |rows| {
+            let mut gathered = design.try_row_gather(rows).ok()?.select(Axis(1), columns);
+            for (mut values, &row) in gathered.rows_mut().into_iter().zip(rows) {
+                values.mapv_inplace(|value| turned(row, value));
+            }
+            Some(gathered)
+        },
+    )
+    .ok_or_else(|| {
+        EstimationError::InvalidInput(format!(
+            "double precision does not decide whether a combination of the {} columns that no \
+             roughness penalty bounds separates the binary outcomes; rescale these columns, or ask \
+             for the Jeffreys prior (firth), which fits either way",
+            columns.len()
+        ))
+    })?;
+    let multipliers: f64 = projection.multipliers.iter().map(|&(_, multiplier)| multiplier).sum();
+    let band = projection.rounding
+        + gam_linalg::roundoff::accumulation_growth(3) * norm(&sizes)
+        + row_rounding * (inverse_lengths + multipliers);
+    if norm(&projection.residual) <= band {
+        return Ok(None);
+    }
+    // At least one entry is beyond its share of the band, because the whole is beyond all of it.
+    let share = band / (columns.len() as f64).sqrt();
+    let entries = projection.residual.iter().enumerate();
+    Ok(Some(entries.filter(|(_, entry)| entry.abs() > share).map(|(place, _)| place).collect()))
 }
 
-fn prefit_binomial_separation_supported_link(link: &InverseLink) -> bool {
-    matches!(
-        link,
-        InverseLink::Standard(StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog)
-            | InverseLink::LatentCLogLog(_)
-            | InverseLink::Sas(_)
-            | InverseLink::BetaLogistic(_)
-            | InverseLink::Mixture(_)
-    )
+/// The first of `columns` whose values alone keep the classes apart, as its place in `columns`, a
+/// threshold between them and whether the positive class lies above it. The model has to be able to
+/// put its threshold there: at zero, or anywhere if one of the columns is constant.
+fn separating_threshold(
+    class: &[Option<bool>],
+    design: &DesignMatrix,
+    columns: &[usize],
+) -> Result<Option<(usize, f64, bool)>, EstimationError> {
+    // The least and the greatest value of each column, in the negative and the positive class.
+    let mut ranges = vec![[[f64::INFINITY, f64::NEG_INFINITY]; 2]; columns.len()];
+    visit_rows(design, SEPARATION_CHECK, |row, values| {
+        if let Some(is_positive) = class[row] {
+            for (range, &column) in ranges.iter_mut().zip(columns) {
+                let [least, greatest] = &mut range[usize::from(is_positive)];
+                *least = least.min(values[column]);
+                *greatest = greatest.max(values[column]);
+            }
+        }
+    })?;
+    let offset = ranges.iter().any(|[negative, positive]| {
+        negative == positive && negative[0] == negative[1] && negative[0] != 0.0
+    });
+    Ok(ranges.iter().enumerate().find_map(|(place, [negative, positive])| {
+        let above = positive[0] > negative[1];
+        let (low, high) =
+            if above { (negative[1], positive[0]) } else { (positive[1], negative[0]) };
+        if low >= high {
+            None
+        } else if offset {
+            Some((place, 0.5 * (low + high), above))
+        } else {
+            (low <= 0.0 && high >= 0.0).then_some((place, 0.0, above))
+        }
+    }))
 }
 
 /// Choose between the flat-prior and the Jeffreys-prior binomial estimator
@@ -628,7 +331,7 @@ fn prefit_binomial_separation_supported_link(link: &InverseLink) -> bool {
 /// never of whether a flat-prior solve happened to certify.
 ///
 /// The certificate stays a refusal only where the prior cannot be armed: an
-/// optimized SAS or mixture link appends link-parameter outer coordinates
+/// optimized beta-logistic or mixture link appends link-parameter outer coordinates
 /// that the Firth outer derivative does not define (#2654).
 pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     cfg: &mut RemlConfig,
@@ -644,7 +347,7 @@ pub(crate) fn arm_jeffreys_on_prefit_binomial_separation(
     let Some(evidence) = refusal.separation_arming_evidence() else {
         return Err(refusal);
     };
-    if !opts.family.supports_firth() || opts.fit.optimize_sas || opts.fit.optimize_mixture {
+    if !opts.family.supports_firth() || opts.fit.optimize_beta_logistic || opts.fit.optimize_mixture {
         return Err(refusal);
     }
     cfg.firth_bias_reduction = true;
@@ -658,195 +361,67 @@ pub(crate) fn reject_prefit_binomial_separation(
     x_fit: &DesignMatrix,
     penalties: &[CanonicalPenalty],
 ) -> Result<(), EstimationError> {
-    if !matches!(cfg.likelihood.spec.response, ResponseFamily::Binomial)
-        || !prefit_binomial_separation_supported_link(&cfg.link_kind)
-        || cfg.firth_bias_reduction
-    {
+    let read = matches!(cfg.likelihood.spec.response, ResponseFamily::Binomial)
+        && !cfg.firth_bias_reduction
+        && matches!(
+            cfg.link_kind,
+            InverseLink::Standard(
+                StandardLink::Logit | StandardLink::Probit | StandardLink::CLogLog
+            ) | InverseLink::LatentCLogLog(_)
+                | InverseLink::BetaLogistic(_)
+                | InverseLink::Mixture(_)
+        );
+    let Some(class) = read.then(|| binary_classes(y, w)).flatten() else {
         return Ok(());
-    }
-    // The certificate reads every parametric scalar column whatever its ridge. A
+    };
+    // The check reads every parametric scalar column whatever its ridge. A
     // one-column penalty block is a parametric effect's null-recovery ridge
     // (b7b874a2a): along a separating direction REML sends its λ toward zero, so it
     // bounds nothing there. Multi-column blocks are basis expansions, and enough
     // basis columns separate any response, so their columns stay out (#2898);
     // only the directions inside them that no roughness penalty bounds are read
     // (`penalty_free_block_frames`).
-    let certified_columns = canonical_unpenalized_column_mask(
-        penalties
-            .iter()
-            .filter(|penalty| penalty.col_range.len() > 1),
+    let parametric = unpenalized_columns(
+        penalties.iter().filter(|penalty| penalty.col_range.len() > 1),
         x_fit.ncols(),
     );
     let frames = penalty_free_block_frames(penalties, x_fit.ncols());
-    if frames.is_empty() {
-        return reject_separation_along_columns(y, w, x_fit, &certified_columns, |columns| {
-            columns.to_vec()
-        });
-    }
-
-    let direct_columns = unpenalized_column_indices(&certified_columns);
-    let (projected, rounding) =
-        project_onto_penalty_free_directions(x_fit, &direct_columns, &frames)?;
-    let mut direct_mask = vec![false; projected.ncols()];
-    direct_mask[..direct_columns.len()].fill(true);
-    if let Some(diagnostic) =
-        detect_prefit_binomial_single_column_separation_in_design(y, w, &projected, &direct_mask)?
-    {
-        return Err(EstimationError::PrefitPerfectSeparationDetected {
-            column_index: direct_columns[diagnostic.column_index],
-            threshold: diagnostic.threshold,
-            positive_above_threshold: diagnostic.positive_above_threshold,
-        });
-    }
-    // The realized-design columns each projected column is read from, in the
-    // order `project_onto_penalty_free_directions` lays them out.
-    let supports: Vec<&[usize]> = direct_columns
+    // The columns read, parametric ones first, and those of the design each is made from.
+    let sources: Vec<&[usize]> = parametric
         .iter()
         .map(std::slice::from_ref)
         .chain(frames.iter().flat_map(|frame| {
             std::iter::repeat_n(frame.columns.as_slice(), frame.frame.ncols())
         }))
         .collect();
-    let support = |projected_columns: &[usize]| {
-        let mut global: Vec<usize> = projected_columns
-            .iter()
-            .flat_map(|&column| supports[column].iter().copied())
-            .collect();
-        global.sort_unstable();
-        global.dedup();
-        global
-    };
-    reject_linear_separation_along_columns(
-        y,
-        w,
-        &projected,
-        &vec![true; projected.ncols()],
-        &support,
-    )?;
-    if let Some(diagnostic) = detect_prefit_binomial_null_space_quasi_separation(
-        y,
-        w,
-        &projected,
-        direct_columns.len(),
-        &rounding,
-    )? {
-        return Err(EstimationError::PrefitLinearSeparationDetected {
-            min_signed_margin: diagnostic.min_signed_margin,
-            num_unpenalized_columns: diagnostic.num_unpenalized_columns,
-            column_indices: support(&diagnostic.column_indices),
-        });
+    if sources.is_empty() {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// A quasi-complete separator along one penalty-free smooth direction: the
-/// classes' values of a frame column `z_k` meet at a threshold `t` without
-/// crossing it, `max_neg ≤ t ≤ min_pos` (or mirrored), and some row lies
-/// strictly past it. Then `±(z_k − t)` is ≥ 0 on every row and > 0 on some, so
-/// the likelihood rises without bound along that direction toward a supremum
-/// it never attains, and the flat prior leaves the posterior improper there
-/// (Albert & Anderson 1984). The offset `t` must be expressible, so either
-/// `t = 0` or some projected column takes one nonzero value on every classed
-/// row (the intercept).
-///
-/// Rows tied at the threshold have margin exactly zero, which no rounding band
-/// can certify, so the comparisons read the projected values as computed:
-/// identical design rows give identical values, and a row whose value the
-/// arithmetic cannot tell from `t` is tied to it. The row past the threshold
-/// must clear both rows' rounding bands. Strict separators are the exact
-/// certificates' to find; only frame columns (from `first_frame_column` on) are
-/// read, because the null-space ridge keeps each inner problem bounded while
-/// REML drives its λ to the rail, so a flat-prior fit returns a railed optimum
-/// instead of refusing, and nothing downstream would engage the Jeffreys prior.
-fn detect_prefit_binomial_null_space_quasi_separation(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    projected: &DesignMatrix,
-    first_frame_column: usize,
-    rounding: &[f64],
-) -> Result<Option<PrefitLinearSeparationDiagnostic>, EstimationError> {
-    if projected.nrows() != y.len() || projected.ncols() != rounding.len() {
-        return Ok(None);
-    }
-    let Some(class) = prefit_binary_response_classes(y, w) else {
-        return Ok(None);
+    let projection = if frames.is_empty() {
+        None
+    } else {
+        Some(project_onto_penalty_free_directions(x_fit, &parametric, &frames)?)
     };
-    let columns: Vec<usize> = (0..projected.ncols()).collect();
-    let Some(statistics) = prefit_column_statistics(&class, projected, &columns)? else {
-        return Ok(None);
+    let (design, columns, rounding): (&DesignMatrix, Vec<usize>, &[f64]) = match &projection {
+        None => (x_fit, parametric.clone(), &[]),
+        Some((projected, rounding)) => (projected, (0..sources.len()).collect(), rounding),
     };
-    let constant = (0..columns.len()).find(|&j| {
-        statistics
-            .constant_value(j)
-            .is_some_and(|value| value != 0.0)
-    });
-    for k in first_frame_column..columns.len() {
-        let (min_pos, max_pos) = (statistics.min_pos[k], statistics.max_pos[k]);
-        let (min_neg, max_neg) = (statistics.min_neg[k], statistics.max_neg[k]);
-        let band = 2.0 * rounding[k];
-        let threshold = if max_neg <= min_pos && max_pos - min_neg > band {
-            0.5 * (max_neg + min_pos)
-        } else if max_pos <= min_neg && max_neg - min_pos > band {
-            0.5 * (max_pos + min_neg)
-        } else {
-            continue;
-        };
-        let offset = if threshold == 0.0 {
-            None
-        } else if let Some(j) = constant {
-            Some(j)
-        } else {
-            continue;
-        };
-        let mut column_indices: Vec<usize> = std::iter::once(k).chain(offset).collect();
-        column_indices.sort_unstable();
-        return Ok(Some(PrefitLinearSeparationDiagnostic {
-            min_signed_margin: 0.0,
-            num_unpenalized_columns: column_indices.len(),
-            column_indices,
-        }));
-    }
-    Ok(None)
-}
-
-/// Raise the single-column certificate over `columns`, then the linear one;
-/// `support` maps the linear certificate's columns to the realized design's.
-fn reject_separation_along_columns(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    x: &DesignMatrix,
-    columns: &[bool],
-    support: impl Fn(&[usize]) -> Vec<usize>,
-) -> Result<(), EstimationError> {
-    if let Some(diagnostic) =
-        detect_prefit_binomial_single_column_separation_in_design(y, w, x, columns)?
-    {
+    let Some(directions) = separating_columns(&class, design, &columns, rounding)? else {
+        return Ok(());
+    };
+    let alone = separating_threshold(&class, design, &columns[..parametric.len()])?;
+    if let Some((place, threshold, positive_above_threshold)) = alone {
         return Err(EstimationError::PrefitPerfectSeparationDetected {
-            column_index: diagnostic.column_index,
-            threshold: diagnostic.threshold,
-            positive_above_threshold: diagnostic.positive_above_threshold,
+            column_index: parametric[place],
+            threshold,
+            positive_above_threshold,
         });
     }
-    reject_linear_separation_along_columns(y, w, x, columns, support)
-}
-
-fn reject_linear_separation_along_columns(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    x: &DesignMatrix,
-    columns: &[bool],
-    support: impl Fn(&[usize]) -> Vec<usize>,
-) -> Result<(), EstimationError> {
-    if let Some(diagnostic) =
-        detect_prefit_binomial_linear_combination_separation_in_design(y, w, x, columns)?
-    {
-        return Err(EstimationError::PrefitLinearSeparationDetected {
-            min_signed_margin: diagnostic.min_signed_margin,
-            num_unpenalized_columns: diagnostic.num_unpenalized_columns,
-            column_indices: support(&diagnostic.column_indices),
-        });
-    }
-    Ok(())
+    let mut column_indices: Vec<usize> =
+        directions.iter().flat_map(|&direction| sources[direction].iter().copied()).collect();
+    column_indices.sort_unstable();
+    column_indices.dedup();
+    Err(EstimationError::PrefitLinearSeparationDetected { column_indices })
 }
 
 /// Directions inside one multi-column penalty block that no roughness penalty
@@ -900,9 +475,9 @@ fn penalty_free_block_frames(penalties: &[CanonicalPenalty], p: usize) -> Vec<Pe
             })
             .collect();
         // A column no penalty on the block touches is already read on its own.
-        let unpenalized = canonical_unpenalized_column_mask(members.iter().copied(), p);
+        let unpenalized = unpenalized_columns(members.iter().copied(), p);
         let local: Vec<usize> = (0..range.len())
-            .filter(|&column| !unpenalized[range.start + column])
+            .filter(|&column| unpenalized.binary_search(&(range.start + column)).is_err())
             .collect();
         let dim = local.len();
         if dim == 0 {
@@ -964,7 +539,7 @@ fn penalty_free_block_frames(penalties: &[CanonicalPenalty], p: usize) -> Vec<Pe
 }
 
 /// `[X_direct, X_B1·F1, X_B2·F2, …]`: the design read along the directions the
-/// certificate may use, the direct columns first; and per column, the largest
+/// check may use, the direct columns first; and per column, the largest
 /// rounding band `γ_m Σ_j |x_ij f_j|` of any row's computed value (zero for a
 /// direct column, which is copied).
 fn project_onto_penalty_free_directions(
@@ -974,44 +549,30 @@ fn project_onto_penalty_free_directions(
 ) -> Result<(DesignMatrix, Vec<f64>), EstimationError> {
     let width =
         direct_columns.len() + frames.iter().map(|frame| frame.frame.ncols()).sum::<usize>();
-    let p = x.ncols();
     let mut projected = Array2::<f64>::zeros((x.nrows(), width));
     let mut rounding = vec![0.0_f64; width];
-    let chunk_rows = gam_runtime::resource::byte_balanced_row_chunk(p, x.nrows());
-    let mut chunk = Array2::<f64>::zeros((chunk_rows, p));
-    for start in (0..x.nrows()).step_by(chunk_rows) {
-        let end = (start + chunk_rows).min(x.nrows());
-        let rows = end - start;
-        x.row_chunk_into(start..end, chunk.slice_mut(s![0..rows, ..]))
-            .map_err(|err| {
-                EstimationError::LayoutError(format!(
-                    "pre-fit binomial separation check failed to stream design rows: {err}"
-                ))
-            })?;
-        for local_row in 0..rows {
-            let row = chunk.row(local_row);
-            let mut target = projected.row_mut(start + local_row);
-            for (column, &global) in direct_columns.iter().enumerate() {
-                target[column] = row[global];
-            }
-            let mut column = direct_columns.len();
-            for frame in frames {
-                let growth = gam_linalg::roundoff::accumulation_growth(frame.columns.len());
-                for direction in frame.frame.columns() {
-                    let mut value = 0.0;
-                    let mut magnitude = 0.0;
-                    for (&global, &weight) in frame.columns.iter().zip(direction.iter()) {
-                        let term = row[global] * weight;
-                        value += term;
-                        magnitude += term.abs();
-                    }
-                    target[column] = value;
-                    rounding[column] = rounding[column].max(growth * magnitude);
-                    column += 1;
+    visit_rows(x, SEPARATION_CHECK, |row, values| {
+        let mut target = projected.row_mut(row);
+        for (column, &global) in direct_columns.iter().enumerate() {
+            target[column] = values[global];
+        }
+        let mut column = direct_columns.len();
+        for frame in frames {
+            let growth = gam_linalg::roundoff::accumulation_growth(frame.columns.len());
+            for direction in frame.frame.columns() {
+                let mut value = 0.0;
+                let mut magnitude = 0.0_f64;
+                for (&global, &weight) in frame.columns.iter().zip(direction) {
+                    let term = values[global] * weight;
+                    value += term;
+                    magnitude += term.abs();
                 }
+                target[column] = value;
+                rounding[column] = rounding[column].max(growth * magnitude);
+                column += 1;
             }
         }
-    }
+    })?;
     Ok((
         DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(projected)),
         rounding,

@@ -24,9 +24,14 @@ fn on_curvature() -> OuterProblem {
 /// Rejected trials are no steps that gained nothing. Counted as such, they stopped the search at
 /// its start after six of them. The first walk, up to the first point outside of what the start
 /// and its first trial span, has to reach the optimum itself.
+///
+/// The Newton step from this start is 21 long. A half and a quarter of it still end above the
+/// start, and the search goes at most half as far after each refusal.
 #[test]
 fn a_walk_goes_on_through_its_rejected_trials_3017() {
+    let start = 3.8;
     let problem = on_curvature()
+        .with_initial_rho(array![start])
         .with_bounds(array![-30.0], array![30.0])
         .with_problem_size(100_000, 1);
     let mut objective = problem.closed_form(|rho: &Array1<f64>| Ok(growing(rho[0])));
@@ -36,10 +41,10 @@ fn a_walk_goes_on_through_its_rejected_trials_3017() {
 
     let derived = objective.asked.iter().filter(|(order, _)| *order != OuterEvalOrder::Value);
     let points: Vec<f64> = derived.map(|(_, rho)| rho[0]).collect();
-    let span = START..=points[1];
+    let span = start..=points[1];
     let walk: Vec<f64> = points.into_iter().take_while(|rho| span.contains(rho)).collect();
     assert!(walk.iter().any(|rho| (rho - OPTIMUM).abs() < 1.0e-3), "{walk:?}");
-    let above = walk.iter().filter(|&&rho| growing(rho).cost > growing(START).cost);
+    let above = walk.iter().filter(|&&rho| growing(rho).cost > growing(start).cost);
     assert!(above.count() >= 2, "two stalls end a search, so two have to be rejected: {walk:?}");
 }
 

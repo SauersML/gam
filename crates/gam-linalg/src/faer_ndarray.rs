@@ -968,10 +968,121 @@ pub struct ShortestLeastSquares {
     pub order: Vec<usize>,
     /// Orthonormal columns that span the `x` with `A x = 0`.
     pub unseen: Array2<f64>,
-    /// How far each row of `A`, in units of the columns' sizes, reaches along those directions. It
-    /// is rounding, except for a row that acts on one of them and is too weak beside the others to
-    /// count towards the rank.
-    pub reach: Array1<f64>,
+}
+
+/// `A P = Q R` on the directions that `A` sees, and `Qᵀb`.
+struct RankedQr {
+    range: Mat<f64>,
+    factor: Mat<f64>,
+    order: Vec<usize>,
+    turned: Vec<f64>,
+}
+
+impl RankedQr {
+    /// The rows of `a` stand in the order of their length. Row `i` was rounded at `rounded_at[i]`.
+    ///
+    /// A row that holds no more than `growth` times that is done. A pivot counts when it is above
+    /// `growth` times the length of the rows that are left. But the rounding of the rows that are done
+    /// is in it too, with its square beside the pivot's. Where that could show, the rows that are not
+    /// done go on alone. So a direction counts however weak the only row is that sees it, and it
+    /// counts for what that row holds. A reflector gives a row a share of the others and of their
+    /// rounding, so what remains of a row is no direction where it is the rounding of another.
+    fn new(a: MatRef<'_, f64>, b: &[f64], rounded_at: &[f64], growth: f64) -> Self {
+        let (m, n) = a.shape();
+        let qr = ColumnPivotedQr::new(a);
+        let r = qr.thin_r();
+        // What reflector `k` leaves the rows below it rounded at.
+        let mix = |own: &mut [f64], k: usize| {
+            let below = || (k + 1..m).map(|i| (i, qr.basis[(i, k)]));
+            let (squares, shares) = below().fold((1.0_f64, own[k]), |(squares, shares), (i, v)| {
+                (squares + v * v, shares.hypot(v * own[i]))
+            });
+            for (i, v) in below() {
+                own[i] = own[i].hypot(2.0 / squares * v * shares);
+            }
+        };
+        let mut own = rounded_at.to_vec();
+        let left: Vec<f64> = (0..m.min(n))
+            .map(|k| {
+                let length = own[k..].iter().fold(0.0_f64, |length, &row| length.hypot(row));
+                mix(&mut own, k);
+                length
+            })
+            .collect();
+        let above = |share: f64| {
+            (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > share * left[k]).count()
+        };
+        let reflectors = |rank: usize| {
+            let coeff = qr.coeff.as_ref();
+            (qr.basis.as_ref().submatrix(0, 0, m, rank), coeff.submatrix(0, 0, coeff.nrows(), rank))
+        };
+        // What the first `rank` pivots leave of the other columns and of `b`, what the rows are rounded
+        // at then, and those below the pivots that are not done.
+        let after = |rank: usize| {
+            let free = n - rank;
+            let mut rest = Mat::<f64>::from_fn(m, free + 1, |i, j| {
+                if j < free { a[(i, qr.forward[rank + j])] } else { b[i] }
+            });
+            let (basis, coeff) = reflectors(rank);
+            apply_householder_transpose_on_the_left(basis, coeff, rest.as_mut());
+            let mut own = rounded_at.to_vec();
+            (0..rank).for_each(|k| mix(&mut own, k));
+            let holds = |i: usize| (0..free).fold(0.0_f64, |held, j| held.hypot(rest[(i, j)]));
+            let weak: Vec<usize> = (rank..m).filter(|&i| holds(i) > growth * own[i]).collect();
+            (rest, own, weak)
+        };
+        let (clear, counted) = (above(growth / f64::EPSILON.sqrt()), above(growth));
+        let mut rank = clear;
+        let (mut rest, mut own, mut weak) = after(rank);
+        if clear < counted && weak.len() == m - clear {
+            rank = counted;
+            (rest, own, weak) = after(rank);
+        }
+        let free = n - rank;
+        if weak.len() == m {
+            // No pivot counted and no row is done: together they hold no more than rounding.
+            weak.clear();
+        }
+        let alone = (!weak.is_empty()).then(|| {
+            let a = Mat::<f64>::from_fn(weak.len(), free, |i, j| rest[(weak[i], j)]);
+            let b: Vec<f64> = weak.iter().map(|&i| rest[(i, free)]).collect();
+            let own: Vec<f64> = weak.iter().map(|&i| own[i]).collect();
+            Self::new(a.as_ref(), &b, &own, growth)
+        });
+
+        let mut order = qr.forward[..rank].to_vec();
+        let mut turned: Vec<f64> = (0..rank).map(|i| rest[(i, free)]).collect();
+        let mut behind: Vec<usize> = (0..free).collect();
+        if let Some(alone) = &alone {
+            turned.extend(&alone.turned);
+            behind.clone_from(&alone.order);
+        }
+        order.extend(behind.iter().map(|&j| qr.forward[rank + j]));
+        let mut range = Mat::<f64>::identity(m, turned.len());
+        let mut factor = Mat::<f64>::zeros(turned.len(), n);
+        for j in 0..n {
+            let column = if j < rank { j } else { rank + behind[j - rank] };
+            for i in 0..rank {
+                factor[(i, j)] = r[(i, column)];
+            }
+        }
+        if let Some(alone) = &alone {
+            for j in 0..alone.turned.len() {
+                range[(rank + j, rank + j)] = 0.0;
+                for (i, &row) in weak.iter().enumerate() {
+                    range[(row, rank + j)] = alone.range[(i, j)];
+                }
+            }
+            for j in 0..free {
+                for i in 0..alone.turned.len() {
+                    factor[(rank + i, rank + j)] = alone.factor[(i, j)];
+                }
+            }
+        }
+        let (basis, coeff) = reflectors(rank);
+        apply_householder_on_the_left(basis, coeff, range.as_mut());
+        Self { range, factor, order, turned }
+    }
 }
 
 /// [`ShortestLeastSquares`] by column-pivoted Householder QR of `A` itself. `size` is the length
@@ -979,8 +1090,9 @@ pub struct ShortestLeastSquares {
 ///
 /// The rows are taken in the order of their length. With the pivoting, each then carries rounding
 /// of its own size (Cox and Higham, 1998): a row of weight `1e12` leaves one of weight one its
-/// digits. The heavy rows are used up by the first pivots, so a later pivot counts towards the rank
-/// when it is above `max(m, n)·ε` times the length of the rows that are left.
+/// digits. The heavy rows are used up by the first pivots, so a later pivot is measured by
+/// `max(m, n)·ε` times the length of the rows that are left, and a direction that only a weak row
+/// sees counts at any weight.
 ///
 /// A row that comes out of a calculation was rounded there, and not at its own length. `rounded_at`
 /// is the length it was rounded at, in units of the columns' sizes, and counts where it is longer.
@@ -1008,7 +1120,6 @@ pub fn shortest_least_squares(
             factor: Array2::zeros((0, n)),
             order: (0..n).collect(),
             unseen: Array2::eye(n),
-            reach: Array1::zeros(m),
         });
     }
     let scaled = a / size;
@@ -1017,21 +1128,16 @@ pub fn shortest_least_squares(
     order.sort_by(|&one, &other| lengths[other].total_cmp(&lengths[one]));
 
     let sorted = Mat::<f64>::from_fn(m, n, |i, j| scaled[[order[i], j]]);
-    let qr = ColumnPivotedQr::new(sorted.as_ref());
-    let r = qr.thin_r();
-    let mut left = vec![0.0_f64; m + 1];
-    for k in (0..m).rev() {
-        left[k] = left[k + 1].hypot(lengths[order[k]].max(rounded_at[order[k]]));
-    }
+    let right: Vec<f64> = order.iter().map(|&row| b[row]).collect();
+    let own: Vec<f64> = order.iter().map(|&row| lengths[row].max(rounded_at[row])).collect();
     let growth = m.max(n) as f64 * f64::EPSILON;
-    let rank = (0..m.min(n)).take_while(|&k| r[(k, k)].abs() > growth * left[k]).count();
-    let mut turned = Mat::<f64>::from_fn(m, 1, |i, _| b[order[i]]);
-    apply_householder_transpose_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), turned.as_mut());
+    let qr = RankedQr::new(sorted.as_ref(), &right, &own, growth);
+    let (r, rank) = (qr.factor.as_ref(), qr.turned.len());
     // `R = [T U]` over the kept rows. The first column of `T⁻¹[c U]` solves for the pivots with
     // the other columns at zero, the rest say what those columns are made of.
     let free = n - rank;
     let mut solved = Mat::<f64>::from_fn(rank, 1 + free, |i, j| {
-        if j == 0 { turned[(i, 0)] } else { r[(i, rank + j - 1)] }
+        if j == 0 { qr.turned[i] } else { r[(i, rank + j - 1)] }
     });
     faer::linalg::triangular_solve::solve_upper_triangular_in_place(
         r.submatrix(0, 0, rank, rank),
@@ -1040,21 +1146,19 @@ pub fn shortest_least_squares(
     );
     let mut solution = Array1::<f64>::zeros(n);
     let mut unseen = Array2::<f64>::zeros((n, free));
-    for (i, &column) in qr.forward[..rank].iter().enumerate() {
+    for (i, &column) in qr.order[..rank].iter().enumerate() {
         solution[column] = solved[(i, 0)] / size[column];
         for j in 0..free {
             unseen[[column, j]] = -solved[(i, 1 + j)];
         }
     }
-    for (j, &column) in qr.forward[rank..].iter().enumerate() {
+    for (j, &column) in qr.order[rank..].iter().enumerate() {
         unseen[[column, j]] = 1.0;
     }
     for mut direction in unseen.columns_mut() {
         let length = direction.dot(&direction).sqrt();
         direction /= length;
     }
-    let reach =
-        scaled.dot(&unseen).map_axis(ndarray::Axis(1), |along| along.dot(&along).sqrt());
     if free > 0 {
         (unseen, _) = (&unseen / &size.view().insert_axis(ndarray::Axis(1))).qr()?;
         solution -= &unseen.dot(&unseen.t().dot(&solution));
@@ -1065,16 +1169,14 @@ pub fn shortest_least_squares(
         });
     }
 
-    let mut span = Mat::<f64>::identity(m, rank);
-    apply_householder_on_the_left(qr.basis.as_ref(), qr.coeff.as_ref(), span.as_mut());
     let mut range = Array2::<f64>::zeros((m, rank));
     for (i, &row) in order.iter().enumerate() {
         for j in 0..rank {
-            range[[row, j]] = span[(i, j)];
+            range[[row, j]] = qr.range[(i, j)];
         }
     }
     let factor = Array2::from_shape_fn((rank, n), |(i, j)| r[(i, j)]);
-    Ok(ShortestLeastSquares { solution, range, factor, order: qr.forward, unseen, reach })
+    Ok(ShortestLeastSquares { solution, range, factor, order: qr.order, unseen })
 }
 
 #[inline]
@@ -1158,6 +1260,9 @@ pub trait FaerSvd {
 
 impl<S: Data<Elem = f64>> FaerSvd for ArrayBase<S, Ix2> {
     fn svd(&self, compute_u: bool, computevt: bool) -> Result<ThinSvd, FaerLinalgError> {
+        if let Some(read_off) = svd_of_single_entries(self.view(), compute_u, computevt) {
+            return Ok(read_off);
+        }
         faer_svd(self.view(), compute_u, computevt).or_else(|refused| {
             if self.iter().all(|value| value.is_finite()) {
                 svd_through_qr(self.view(), compute_u, computevt)
@@ -1166,6 +1271,45 @@ impl<S: Data<Elem = f64>> FaerSvd for ArrayBase<S, Ix2> {
             }
         })
     }
+}
+
+/// The SVD of a matrix with no more than one entry in a row or a column, `None` for any other. The
+/// singular values are the sizes of the entries, and the vectors are coordinate vectors.
+///
+/// The root of diagonal penalties is one, at every set of smoothing parameters.
+fn svd_of_single_entries(
+    a: ndarray::ArrayView2<'_, f64>,
+    compute_u: bool,
+    computevt: bool,
+) -> Option<ThinSvd> {
+    let (rows, cols) = a.dim();
+    let rank = rows.min(cols);
+    let (mut row_taken, mut column_taken) = (vec![false; rows], vec![false; cols]);
+    let mut entries = Vec::with_capacity(rank);
+    for (row, values) in a.rows().into_iter().enumerate() {
+        let mut own = values.iter().enumerate().filter(|&(_, &value)| value != 0.0);
+        let Some((column, &value)) = own.next() else { continue };
+        if own.next().is_some() || column_taken[column] || !value.is_finite() {
+            return None;
+        }
+        (row_taken[row], column_taken[column]) = (true, true);
+        entries.push((row, column, value));
+    }
+    entries.sort_by(|left, right| right.2.abs().total_cmp(&left.2.abs()));
+    let free = |taken: Vec<bool>| (0..taken.len()).filter(move |&index| !taken[index]);
+    let empty = free(row_taken).zip(free(column_taken)).map(|(row, column)| (row, column, 0.0));
+    entries.extend(empty.take(rank - entries.len()));
+    let mut u = compute_u.then(|| Array2::<f64>::zeros((rows, rank)));
+    let mut vt = computevt.then(|| Array2::<f64>::zeros((rank, cols)));
+    for (index, &(row, column, value)) in entries.iter().enumerate() {
+        if let Some(u) = &mut u {
+            u[[row, index]] = if value < 0.0 { -1.0 } else { 1.0 };
+        }
+        if let Some(vt) = &mut vt {
+            vt[[index, column]] = 1.0;
+        }
+    }
+    Some((u, entries.iter().map(|entry| entry.2.abs()).collect(), vt))
 }
 
 /// The SVD of `A` from that of its triangular factor: with `A = QR` and `R = UΣVᵀ` it is
@@ -1226,6 +1370,35 @@ fn faer_svd(
 
 pub trait FaerEigh {
     fn eigh(&self, side: Side) -> Result<(Array1<f64>, Array2<f64>), FaerLinalgError>;
+
+    /// The eigenvalues of [`Self::eigh`] without the work for the vectors.
+    fn eigenvalues(&self, side: Side) -> Result<Array1<f64>, FaerLinalgError>;
+}
+
+/// The eigenvalues of a diagonal matrix, ascending, and its coordinate vectors. `None` where the
+/// triangle `side` has anything beside the diagonal.
+fn eigh_of_diagonal(
+    a: ndarray::ArrayView2<'_, f64>,
+    side: Side,
+) -> Option<(Array1<f64>, Array2<f64>)> {
+    let n = a.nrows();
+    let beside = |(row, values): (usize, ndarray::ArrayView1<'_, f64>)| {
+        let named = match side {
+            Side::Lower => values.slice_move(ndarray::s![..row]),
+            Side::Upper => values.slice_move(ndarray::s![row + 1..]),
+        };
+        named.iter().any(|&value| value != 0.0)
+    };
+    if a.rows().into_iter().enumerate().any(beside) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&left, &right| a[[left, left]].total_cmp(&a[[right, right]]));
+    let mut vectors = Array2::<f64>::zeros((n, n));
+    for (index, &own) in order.iter().enumerate() {
+        vectors[[own, index]] = 1.0;
+    }
+    Some((order.iter().map(|&own| a[[own, own]]).collect(), vectors))
 }
 
 /// Self-adjoint eigendecomposition `A = U diag(S) Uᵀ` of the triangle `side`
@@ -1238,6 +1411,17 @@ pub trait FaerEigh {
 /// the normal range, so scaling `A` by one scales its eigenvalues and nothing
 /// else.
 pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
+    let mut vectors = Mat::<f64>::zeros(a.nrows(), a.nrows());
+    let values = scaled_evd(a, side, Some(vectors.as_mut()))?;
+    Ok((values, vectors))
+}
+
+/// [`self_adjoint_evd`], with the vectors where there is a place for them.
+fn scaled_evd(
+    a: MatRef<'_, f64>,
+    side: Side,
+    vectors: Option<MatMut<'_, f64>>,
+) -> Result<Diag<f64>, solvers::EvdError> {
     let n = a.nrows();
     let lower = match side {
         Side::Lower => a,
@@ -1247,7 +1431,7 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
         .flat_map(|j| (j..n).map(move |i| (i, j)))
         .fold(0.0_f64, |acc, (i, j)| acc.max(lower[(i, j)].abs()));
     if max_abs == 0.0 || !max_abs.is_finite() {
-        return lower_triangle_evd(lower, evd_parallelism(n));
+        return lower_triangle_evd(lower, vectors, evd_parallelism(n));
     }
     // `2^k` itself overflows for `k > 1023`, which a subnormal matrix needs, so
     // the power is applied as two representable halves; each product is exact.
@@ -1256,37 +1440,73 @@ pub fn self_adjoint_evd(a: MatRef<'_, f64>, side: Side) -> Result<(Diag<f64>, Ma
     let scaled = Mat::<f64>::from_fn(n, n, |i, j| {
         if i >= j { lower[(i, j)] * lead * tail } else { 0.0 }
     });
-    let (mut s, vectors) = lower_triangle_evd(scaled.as_ref(), evd_parallelism(n))?;
+    let mut s = lower_triangle_evd(scaled.as_ref(), vectors, evd_parallelism(n))?;
     for k in 0..n {
         let value = s.as_ref().column_vector()[k];
         s.as_mut().column_vector_mut()[k] = value / lead / tail;
     }
-    Ok((s, vectors))
+    Ok(s)
 }
 
-/// [`self_adjoint_evd`] of a lower triangle at its own scale and a given degree.
+/// [`scaled_evd`] of a lower triangle at its own scale and a given degree.
 fn lower_triangle_evd(
     lower: MatRef<'_, f64>,
+    vectors: Option<MatMut<'_, f64>>,
     par: Par,
-) -> Result<(Diag<f64>, Mat<f64>), solvers::EvdError> {
+) -> Result<Diag<f64>, solvers::EvdError> {
+    use faer::linalg::evd::ComputeEigenvectors;
     let n = lower.nrows();
     let mut s = Diag::<f64>::zeros(n);
-    let mut u = Mat::<f64>::zeros(n, n);
     let mut mem = MemBuffer::new(faer::linalg::evd::self_adjoint_evd_scratch::<f64>(
         n,
-        faer::linalg::evd::ComputeEigenvectors::Yes,
+        if vectors.is_some() { ComputeEigenvectors::Yes } else { ComputeEigenvectors::No },
         par,
         Default::default(),
     ));
     faer::linalg::evd::self_adjoint_evd(
         lower,
         s.as_mut(),
-        Some(u.as_mut()),
+        vectors,
         par,
         MemStack::new(&mut mem),
         Default::default(),
     )?;
-    Ok((s, u))
+    Ok(s)
+}
+
+/// Refuses what no eigensolver takes: a matrix that is not square or not finite.
+fn check_eigen_input(a: ndarray::ArrayView2<'_, f64>) -> Result<(), FaerLinalgError> {
+    if a.nrows() != a.ncols() {
+        return Err(FaerLinalgError::FactorizationFailed {
+            context: "self-adjoint eigendecomposition non-square input",
+        });
+    }
+    if a.iter().any(|value| !value.is_finite()) {
+        return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
+            context: "self-adjoint eigendecomposition input validation",
+        });
+    }
+    Ok(())
+}
+
+/// A solver's result, or an error where it panicked, failed or gave back numbers that are not
+/// finite.
+fn check_eigen_output<T>(
+    solve: impl FnOnce() -> Result<T, solvers::EvdError>,
+    finite: impl FnOnce(&T) -> bool,
+) -> Result<T, FaerLinalgError> {
+    let solved = catch_unwind(AssertUnwindSafe(solve))
+        .map_err(|_| FaerLinalgError::FactorizationFailed {
+            context: "self-adjoint eigendecomposition panic boundary",
+        })?
+        .map_err(FaerLinalgError::SelfAdjointEigen)?;
+    if finite(&solved) {
+        Ok(solved)
+    } else {
+        Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
+            context: "self-adjoint eigendecomposition output validation",
+        })
+    }
 }
 
 /// [`FaerEigh::eigh`] of a matrix that has to be symmetric up to the rounding of how it was built.
@@ -1312,33 +1532,30 @@ pub fn strict_symmetric_eigh<S: Data<Elem = f64>>(
 
 impl<S: Data<Elem = f64>> FaerEigh for ArrayBase<S, Ix2> {
     fn eigh(&self, side: Side) -> Result<(Array1<f64>, Array2<f64>), FaerLinalgError> {
-        if self.nrows() != self.ncols() {
-            return Err(FaerLinalgError::FactorizationFailed {
-                context: "self-adjoint eigendecomposition non-square input",
-            });
-        }
-        if self.nrows() == 0 {
-            return Ok((Array1::zeros(0), Array2::zeros((0, 0))));
-        }
-        if self.iter().any(|value| !value.is_finite()) {
-            return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
-                context: "self-adjoint eigendecomposition input validation",
-            });
+        check_eigen_input(self.view())?;
+        if let Some(read_off) = eigh_of_diagonal(self.view(), side) {
+            return Ok(read_off);
         }
         let view = FaerArrayView::new(self);
-        let (values, vectors) =
-            catch_unwind(AssertUnwindSafe(|| self_adjoint_evd(view.as_ref(), side)))
-                .map_err(|_| FaerLinalgError::FactorizationFailed {
-                    context: "self-adjoint eigendecomposition panic boundary",
-                })?
-                .map_err(FaerLinalgError::SelfAdjointEigen)?;
-        let (values, vectors) = (diag_to_array(values.as_ref()), mat_to_array(vectors.as_ref()));
-        if values.iter().chain(&vectors).any(|value| !value.is_finite()) {
-            return Err(FaerLinalgError::SelfAdjointEigenNonFiniteInput {
-                context: "self-adjoint eigendecomposition output validation",
-            });
+        let solve = || {
+            let (values, vectors) = self_adjoint_evd(view.as_ref(), side)?;
+            Ok((diag_to_array(values.as_ref()), mat_to_array(vectors.as_ref())))
+        };
+        check_eigen_output(solve, |(values, vectors): &(Array1<f64>, Array2<f64>)| {
+            values.iter().chain(vectors).all(|value| value.is_finite())
+        })
+    }
+
+    fn eigenvalues(&self, side: Side) -> Result<Array1<f64>, FaerLinalgError> {
+        check_eigen_input(self.view())?;
+        if let Some((values, _)) = eigh_of_diagonal(self.view(), side) {
+            return Ok(values);
         }
-        Ok((values, vectors))
+        let view = FaerArrayView::new(self);
+        let solve = || Ok(diag_to_array(scaled_evd(view.as_ref(), side, None)?.as_ref()));
+        check_eigen_output(solve, |values: &Array1<f64>| {
+            values.iter().all(|value| value.is_finite())
+        })
     }
 }
 
@@ -1574,7 +1791,7 @@ fn pivoted_nullspace_basis<S: Data<Elem = f64>>(
 ///
 /// `Qᵀ·Eᵀ` is exactly zero past its staircase. `EᵀE + C` rounds at `ε·‖E‖²` in every direction;
 /// in these coordinates it does so only along those that the long rows reach.
-pub fn graded_basis(rows: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
+pub(crate) fn graded_basis(rows: &Array2<f64>) -> (Array2<f64>, Array2<f64>) {
     let (count, width) = rows.dim();
     let mut turned = Array2::<f64>::zeros((width, count));
     if rows.iter().all(|value| *value == 0.0) {
@@ -1764,6 +1981,30 @@ mod tests {
         }
     }
 
+    /// What is read off is a decomposition, with complete vectors where rows or columns are empty.
+    #[test]
+    fn a_matrix_of_single_entries_is_its_own_decomposition() {
+        let mut a = Array2::<f64>::zeros((5, 4));
+        (a[[3, 0]], a[[0, 2]], a[[4, 1]]) = (-2.0, 0.5, 3.0);
+        let even = -1.5 * Array2::<f64>::eye(3);
+        for a in [a.clone(), a.reversed_axes(), Array2::zeros((3, 3)), even] {
+            let (u, singular, vt) =
+                svd_of_single_entries(a.view(), true, true).expect("single entries");
+            let (u, vt) = (u.expect("left vectors"), vt.expect("right vectors"));
+            assert_eq!((&u * &singular).dot(&vt), a);
+            assert_orthonormal(&u);
+            assert_orthonormal(&vt.t().to_owned());
+            assert!(singular.windows(2).into_iter().all(|pair| pair[0] >= pair[1]), "{singular}");
+        }
+        for beside in [array![[1.0, 0.1], [0.0, 2.0]], array![[1.0, 0.0], [0.1, 0.0]]] {
+            assert!(svd_of_single_entries(beside.view(), true, true).is_none());
+        }
+        let below = array![[2.0, 0.0], [0.1, 1.0]];
+        assert!(eigh_of_diagonal(below.view(), Side::Lower).is_none());
+        let (values, vectors) = eigh_of_diagonal(below.view(), Side::Upper).expect("a diagonal");
+        assert_eq!((values, vectors), (array![1.0, 2.0], array![[0.0, 1.0], [1.0, 0.0]]));
+    }
+
     /// `A = V·diag(λ)·Vᵀ` with the eigenvalues ascending, so equal ones stand together, which the
     /// callers that look for a repeated one rely on.
     #[test]
@@ -1775,6 +2016,8 @@ mod tests {
                 assert!(values.windows(2).into_iter().all(|pair| pair[0] <= pair[1]), "{values}");
                 assert_orthonormal(&vectors);
                 assert!(largest(&((&vectors * &values).dot(&vectors.t()) - &a)) < 1e-13);
+                let alone = a.eigenvalues(side).expect("finite");
+                assert!((&alone - &values).iter().all(|gap| gap.abs() < 1e-13), "{alone} {values}");
             }
         }
         let broken = array![[1.0, 0.0], [f64::NAN, 1.0]];
@@ -1835,8 +2078,9 @@ mod tests {
         let alone = on_a_pool_of(1);
         assert!(alone == on_a_pool_of(4) && alone == on_a_pool_of(24));
         for (degree, same) in [(EVD_DEPLOYMENT_DEGREE, true), (EVD_DEPLOYMENT_DEGREE - 2, false)] {
-            let direct = lower_triangle_evd(a, Par::rayon(degree)).expect("EVD");
-            assert_eq!(bits(direct) == alone, same, "degree {degree}");
+            let mut vectors = Mat::<f64>::zeros(n, n);
+            let values = lower_triangle_evd(a, Some(vectors.as_mut()), Par::rayon(degree));
+            assert_eq!(bits((values.expect("EVD"), vectors)) == alone, same, "degree {degree}");
         }
     }
 
@@ -1981,6 +2225,38 @@ mod tests {
                 let size = if row == tie { 1e13 } else { 1.0 };
                 assert!((value - wanted).abs() < 1e-13 * size, "{value} for {wanted} in row {row}");
             }
+        }
+    }
+
+    /// Three rows span a plane and leave rounding across it. The row that alone sees that direction is
+    /// far shorter than the rounding, and decides about it all the same.
+    #[test]
+    fn a_direction_counts_however_weak_its_only_row_is() {
+        let (one, two) = (array![1.0_f64, 2.0, -1.0], array![0.3_f64, -0.7, 0.2]);
+        let both = &one * 0.6 - &two * 1.3;
+        let across = array![
+            one[1] * two[2] - one[2] * two[1],
+            one[2] * two[0] - one[0] * two[2],
+            one[0] * two[1] - one[1] * two[0]
+        ];
+        // `|det|` of the three rows in their plane, from the areas of the pairs.
+        let plane = across.dot(&across).sqrt() * (1.0_f64 + 0.6 * 0.6 + 1.3 * 1.3).sqrt();
+        let expected = array![1.5, -2.0, 0.25];
+        for weight in [1e-10_f64, 1e-20, 1e-100] {
+            let weak = array![0.2_f64, 0.5, 1.0] * weight;
+            let mut a = Array2::<f64>::zeros((4, 3));
+            for (mut row, of) in a.rows_mut().into_iter().zip([&weak, &one, &both, &two]) {
+                row.assign(of);
+            }
+            let fit = shortest_least_squares(&a, &a.dot(&expected), &Array1::ones(3), &Array1::zeros(4))
+                .expect("a finite system");
+            assert_eq!(fit.range.ncols(), 3, "weight {weight:e}");
+            assert_orthonormal(&fit.range);
+            let gap = &fit.solution - &expected;
+            assert!(gap.iter().all(|gap| gap.abs() < 1e-12), "{} at {weight:e}", fit.solution);
+            let found = fit.factor.diag().product().abs();
+            let exact = plane * weak.dot(&across).abs() / across.dot(&across).sqrt();
+            assert!((found / exact - 1.0).abs() < 1e-9, "{found:e} for {exact:e}");
         }
     }
 

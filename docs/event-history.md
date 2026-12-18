@@ -44,6 +44,10 @@ print(model.forecast_history(entry=0.0, exit=2.0, events=[], covariates={"risk":
 | `events` | `id`, `time`, `mark`, and `value` if a mark is measured |
 | `covariates` | `id`, `start`, and one column per covariate. Add a row when a value changes. |
 
+Each may be a table of any kind that `gamfit.fit` takes. Times are numbers in one
+unit, such as years since a common start; a column of dates is refused, and so is a
+covariate with a missing cell.
+
 A mark is `"recurrent"`, `"once"`, `"terminal"` or `"measured"`.
 
 Without covariates, leave out the third table and the formulas: every kind of event

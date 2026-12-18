@@ -8,14 +8,8 @@ pub enum DispersionHandling {
     /// The cost includes (n−M_p)/2 · log(2πφ̂) and the gradient includes
     /// the profiled scale derivative. Always includes both logdet terms.
     ProfiledGaussian,
-    /// Non-Gaussian LAML or maximum penalized likelihood.
-    ///
-    /// `include_logdet_h` controls whether ½ log|H| is included (true for full
-    /// LAML, false for MPL/PQL).
-    /// `include_logdet_s` controls whether −½ log|S|₊ is included.
-    ///
-    /// Standard LAML: `Fixed { phi: 1.0, include_logdet_h: true, include_logdet_s: true }`
-    /// MaxPenalizedLikelihood: `Fixed { phi: 1.0, include_logdet_h: false, include_logdet_s: false }`
+    /// Non-Gaussian LAML, or maximum penalized likelihood without its two determinants `½ log|H|`
+    /// and `−½ log|S|₊`.
     Fixed {
         phi: f64,
         include_logdet_h: bool,
@@ -41,30 +35,23 @@ pub struct ConeNormalizerInput {
     pub constraint_motion: Option<Arc<dyn ConeRowMotionSource>>,
     /// `Some(φ̂)` where the criterion profiles a Gaussian scale out, `None` at fixed dispersion.
     ///
-    /// The Laplace integral the term normalizes is `∫_{Aβ ≥ b} exp(−E(β)/φ̂) dβ`, so the
-    /// posterior it truncates has precision `M/φ̂` and KKT gradient `g/φ̂`. At fixed dispersion
-    /// `φ̂` is 1 and the two are the objective's own. Read through
-    /// `profiled_gaussian_scale`, the one rule for `φ̂`, so
-    /// the term and the criterion cannot price two posteriors for one mode (gam#2765).
+    /// The term normalizes `∫_{Aβ ≥ b} exp(−E(β)/φ̂) dβ`, a posterior with precision `M/φ̂` and
+    /// gradient `g/φ̂`. `φ̂` is that of `profiled_gaussian_scale`, so the term and the criterion
+    /// price one posterior (gam#2765).
     pub profiled_scale: Option<f64>,
 }
 
 /// The constraint system's motion along the ψ coordinates (gam#3171).
 ///
-/// A family whose inequality rows are built on a design serves `Ȧ` and `ḃ` here; the
-/// transformation-normal monotonicity cone is the case the issue names, whose rows
-/// `α_k(x_i) = ψ_iᵀA[k,:] ≥ 0` are the covariate design rows and therefore move with the Duchon
-/// length scale.
+/// A family whose inequality rows are built on a design serves `Ȧ` and `ḃ` here, as the monotone
+/// transformation does, whose rows `α_k(x_i) = ψ_iᵀA[k,:] ≥ 0` move with a length scale.
 ///
-/// The index is the ψ coordinate's own, `0..ext_dim` — the engine's coordinate `c` minus its
-/// `ρ` count `k`, which is the same index the hyper layout addresses its design axes by. The
-/// rates are over the rows exactly as [`ConeNormalizerInput::rows`] carries them, at that row
-/// scale: `P(u ≥ 0)` is invariant to a positive rescaling of any row, so the term's internal
-/// unit-scaling contributes nothing and a producer hands over `d(rows)/dψ` unnormalized.
+/// The index is that of the ψ coordinate, `0..ext_dim`. The rates are those of
+/// [`ConeNormalizerInput::rows`] at the scale of those rows: `P(u ≥ 0)` doesn't change when a row
+/// is multiplied by a positive number, so the term's own scaling adds nothing.
 ///
-/// Both methods answer on demand rather than by materializing `ext_dim` (and `ext_dim²`) dense
-/// row blocks: a cone with `n·(p_resp − 1)` rows is already the largest object the term reads,
-/// and the pair grid would square it.
+/// Both methods answer on demand. The rows of such a cone are the largest object the term reads,
+/// and one block for each pair of coordinates would square them.
 pub trait ConeRowMotionSource: std::fmt::Debug + Send + Sync {
     /// `(Ȧ_e, ḃ_e)` along ψ coordinate `e`, or `None` where it does not move the system.
     fn first(
@@ -146,14 +133,11 @@ impl ConeNormalizerTerm {
     /// Price `L` at a mode. The criterion's log-determinant is then taken on `Λ = M + AᵀT̃A`, whose
     /// second part is [`Self::added_rows`].
     ///
-    /// `precision` is `M`, the precision the criterion prices, in the objective's own (unscaled)
-    /// units; it may be indefinite along an active row's normal, which is the regime the
-    /// covariance form cannot represent. `Λ` is positive definite wherever the mode is a strict
-    /// minimum on the cone, so the criterion's log-determinant on it is an ordinary determinant
-    /// with no rank floor and no eigenvalue regularization.
-    ///
-    /// [`crate::estimate::reml::assembly::InnerAssembly`] calls it as it builds a solution, and
-    /// installs `Λ` as that solution's `hessian_op`; nothing else may form a second one.
+    /// `precision` is `M` in the objective's units. It may be indefinite along an active row's
+    /// normal, and `Λ` is positive definite all the same wherever the mode is a strict minimum on
+    /// the cone, so its determinant needs no rank floor.
+    /// [`crate::estimate::reml::assembly::InnerAssembly`] installs `Λ` as the solution's
+    /// `hessian_op`, the only one there is.
     pub fn price(
         input: &Arc<ConeNormalizerInput>,
         beta: &Array1<f64>,
@@ -224,12 +208,7 @@ pub(crate) fn memoized_pair_fn(pair_fn: HyperCoordPairFn) -> HyperCoordPairFn {
     })
 }
 
-/// The unified inner solution produced by any inner solver.
-///
-/// Contains everything the outer REML/LAML evaluator needs. Produced by:
-/// - Single-block PIRLS (via `PirlsResult::into_inner_solution()`)
-/// - Blockwise coupled Newton (via `BlockwiseInnerResult::into_inner_solution()`)
-/// - Sparse Cholesky (via `SparsePenalizedSystem::into_inner_solution()`)
+/// What the outer evaluator needs of an inner solve, whichever solver did it.
 pub struct InnerSolution<'dp> {
     // === Objective ingredients ===
     /// ℓ(β̂) — log-likelihood at the converged mode.
@@ -240,14 +219,12 @@ pub struct InnerSolution<'dp> {
     pub penalty_quadratic: f64,
 
     // === The factorization (single source of truth for all linear algebra) ===
-    /// The Hessian operator providing logdet, trace, and solve.
-    /// Both cost and gradient use this same object.
+    /// The factorization of the Hessian: value, gradient and Hessian of the criterion read this one
+    /// object.
     ///
-    /// IMPORTANT: This MUST encode the **observed** Hessian H_obs = X'W_obs X + S
-    /// at the converged mode, where W_obs includes the residual-dependent correction
-    /// for non-canonical links. Using expected Fisher H_Fisher = X'W_Fisher X + S
-    /// would make this a PQL surrogate rather than the exact Laplace approximation.
-    /// See response.md Section 3 for the mathematical justification.
+    /// It is that of the observed Hessian `X'W_obs X + S` at the mode. With Fisher weights the
+    /// criterion would be a PQL surrogate for a link that isn't canonical, and no Laplace
+    /// approximation.
     ///
     /// The exception is a family with a `CustomFamily::criterion_curvature_family` (gam#2748),
     /// whose Hessian has a term that can cancel the curvature at the mode without widening the
@@ -255,58 +232,33 @@ pub struct InnerSolution<'dp> {
     /// with a learned link of one predictor is priced on the expected weight for the same reason.
     pub hessian_op: Arc<dyn HessianFactorization>,
 
-    /// OPTIONAL distinct operator for the IFT mode response `v_k = ∂β̂/∂θ_k`.
+    /// The operator of the mode's response `v_k = ∂β̂/∂θ_k`, where it isn't [`Self::hessian_op`].
     ///
-    /// `v_k` is a property of the INNER STATIONARITY SYSTEM, so it must be
-    /// solved against the exact Hessian of the objective the inner solve
-    /// converged on. That is normally [`Self::hessian_op`], and `None` — the
-    /// default — says exactly that.
-    ///
-    /// The two part company when the criterion's `log|·|` is deliberately taken
-    /// on a curvature surrogate rather than on the inner objective's true
-    /// Hessian. A `CustomFamily::criterion_curvature_family` is one case (gam#2748). The
-    /// Jeffreys/Firth path is the other (#2612): the LAML
-    /// logdet and its trace kernel share the divided-difference
-    /// `M_DD = H + S_λ + H_Φ`, because folding the second-order completion into
-    /// the scalar would need the completion's own β-drift (third directional
-    /// derivatives no family exposes) to keep the trace consistent with it —
-    /// while the inner mode genuinely solves `M_true = M_DD + completion`.
-    /// Borrowing `hessian_op` for `v_k` there makes the analytic outer gradient
-    /// the derivative of a different function than the criterion's value,
-    /// because `v_k` enters the gradient through the drift trace
-    /// `½ tr(M_DD⁻¹ D_β M_DD[v_k])`.
-    ///
-    /// A Firth fit of one linear predictor is another: its remainder completes
-    /// `½log|H|` on `XᵀWX + S_λ`, while the inner mode solves `XᵀWX + S_λ − H_φ`.
-    ///
-    /// Set this ONLY to a genuinely different operator; leaving it `None` keeps
-    /// every existing lane byte-identical.
+    /// `v_k` is solved against the exact Hessian of the objective the inner solve converged on. The
+    /// criterion's log-determinant can be taken on another curvature on purpose: for a
+    /// `CustomFamily::criterion_curvature_family` (gam#2748); under Firth, where value and trace
+    /// share `M_DD = H + S_λ + H_Φ` while the mode solves `M_DD` plus a completion whose own
+    /// derivative no family has (#2612); and for a Firth fit of one predictor, priced on
+    /// `XᵀWX + S_λ` while the mode solves `XᵀWX + S_λ − H_φ`. With `hessian_op` in its place the
+    /// gradient, which reads `v_k` through `½ tr(M_DD⁻¹ D_β M_DD[v_k])`, would be that of another
+    /// function.
     pub mode_response_op: Option<Arc<dyn HessianFactorization>>,
 
     // === Coefficients and penalty structure ===
     /// β̂ — coefficients at the converged mode (in the operator's native basis).
     pub beta: Array1<f64>,
 
-    /// Penalty coordinates for the rho block.
-    ///
-    /// Each coordinate represents one smoothing-parameter direction
-    ///   A_k = λ_k S_k
-    /// through either a full-root or a block-local root.
+    /// The penalty `λ_k S_k` of each ρ, by a full root or a root of its block.
     pub penalty_coords: Vec<PenaltyCoordinate>,
 
     /// Derivatives of log|S(ρ)|₊ — precomputed from penalty structure.
     pub penalty_logdet: PenaltyLogdetDerivs,
 
     // === Family-specific derivative info ===
-    /// Provider of third-derivative corrections for non-Gaussian families.
-    ///
-    /// The c and d arrays (dW/deta, d^2W/deta^2) carried by this provider MUST
-    /// be the **observed** derivatives, not the Fisher derivatives. For non-canonical
-    /// links the observed c/d include residual-dependent corrections:
+    /// The third and fourth derivatives of a family that isn't Gaussian. They are those of the
+    /// observed weights, with the terms of the residual that a link has when it isn't canonical:
     ///   c_obs = c_Fisher + h'*B - (y-mu)*B_eta
     ///   d_obs = d_Fisher + h''*B + 2*h'*B_eta - (y-mu)*B_etaeta
-    /// These corrections matter for the outer gradient (C\[v\] correction) and
-    /// outer Hessian (Q[v_k, v_l] correction). See response.md Section 3.
     pub deriv_provider: Arc<dyn HessianDerivativeProvider + 'dp>,
 
     // === Corrections ===
@@ -327,43 +279,16 @@ pub struct InnerSolution<'dp> {
     /// `log|H|`. `None` takes nothing away.
     pub free_curvature: Option<Arc<FreeCurvature>>,
 
-    /// Uniform scale `s` applied to rho-coordinate penalty derivatives in the
-    /// H-dependent trace / solve parts of the outer calculus.
+    /// The scale `s` of a `hessian_op` that is `s` times the curvature,
+    /// `H_op = s · (∇²(-ℓ) + Σ_k e^{ρ_k} S_k)`. A survival family uses it to keep the
+    /// eigendecomposition in range.
     ///
-    /// ## Contract (CRITICAL — gradient/cost consistency)
-    ///
-    /// `rho_curvature_scale` is NOT a free knob.  It encodes the convention
-    /// that the supplied `hessian_op` represents the **rescaled** curvature
-    /// `H_op = s · (∇²(-ℓ) + Σ_k e^{ρ_k} S_k)`, i.e. every contribution to
-    /// the curvature (likelihood Hessian AND penalty `λ_k S_k`) has been
-    /// uniformly multiplied by `s` before reaching the evaluator.  Under this
-    /// convention:
-    ///
-    /// * `∂H_op/∂ρ_k = s · λ_k S_k` (matches the `curvature_lambdas = s · λ`
-    ///   drift used inside the gradient's trace term),
-    /// * `K = H_op⁻¹ = (1/s) · (∇²(-ℓ) + λS)⁻¹`,
-    /// * `tr(K · ∂H_op/∂ρ_k) = tr((∇²(-ℓ) + λS)⁻¹ · λ_k S_k)` (the analytic
-    ///   gradient of the **unscaled** `log|H|`),
-    /// * `log|H_op| = log|∇²(-ℓ) + λS| + p · log(s)`, which the caller MUST
-    ///   un-scale by supplying `hessian_logdet_correction += −p · log(s)` so
-    ///   that `hop.logdet() + hessian_logdet_correction` evaluates the same
-    ///   unscaled `log|H|` whose derivative the gradient trace computes.
-    ///
-    /// Callers that set `rho_curvature_scale ≠ 1` without ALSO pre-scaling
-    /// `hessian_op` AND adding the matching `−p·log(s)` term to
-    /// `hessian_logdet_correction` will get a gradient that is off by the
-    /// factor `s` from `dV/dρ_k`.  The unified evaluator does **not** scale
-    /// `hop` for the caller — that would defeat the purpose of the
-    /// curvature-conditioning trick survival families use to keep the
-    /// outer eigendecomposition numerically stable.
-    ///
-    /// See `survival::location_scale::exact_newton_outer_curvature` for the
-    /// canonical example: `rho_curvature_scale = exp(-log_scale)` paired with
-    /// `hessian_logdet_correction = p · log_scale = −p · log(scale)`.
-    ///
-    /// The evaluator enforces `rho_curvature_scale > 0` and finite; pass
-    /// `1.0` (the documented default) when no curvature conditioning is in
-    /// play.
+    /// `∂H_op/∂ρ_k = s · λ_k S_k`, so the trace with `H_op⁻¹` is the derivative of the unscaled
+    /// `log|H|`. The value `log|H_op|` has `p · log(s)` too much, which the caller takes out
+    /// through `hessian_logdet_correction = −p · log(s)`. One who sets `s ≠ 1` has to do both, or
+    /// gradient and value disagree by the factor `s`.
+    /// `survival::location_scale::exact_newton_outer_curvature` is the example. Positive and
+    /// finite, `1.0` without a scale.
     pub rho_curvature_scale: f64,
 
     // === Model dimensions ===
@@ -373,27 +298,13 @@ pub struct InnerSolution<'dp> {
     /// M_p: dimension of the penalty null space (unpenalized coefficients).
     pub nullspace_dim: f64,
 
-    /// ½·Σᵢ log(wᵢ) — half the sum of log prior weights.
+    /// `½·Σᵢ log(wᵢ)` over the prior weights: the part of the Gaussian normalization
+    /// `½·Σᵢ log(2π·φ/wᵢ) = (n/2)·log(2πφ) − ½·Σᵢ log(wᵢ)` that `log_likelihood` leaves out.
     ///
-    /// This is the per-observation Gaussian normalization constant that the
-    /// `log_likelihood` (computed by
-    /// `crate::pirls::pirls_data_log_kernel_from_eta`) deliberately drops. The
-    /// full weighted-Gaussian negative log-likelihood normalization is
-    ///   ½·Σᵢ log(2π·φ/wᵢ) = (n/2)·log(2πφ) − ½·Σᵢ log(wᵢ),
-    /// because `Var(yᵢ) = φ/wᵢ` under inverse-variance prior weights.
-    ///
-    /// Dropping `−½·Σ log(wᵢ)` does not move the ρ-argmin in exact arithmetic
-    /// (it is constant in ρ), but it makes the ProfiledGaussian objective VALUE
-    /// scale-dependent: under a global rescale `w → c·w` the invariance-
-    /// preserving smoothing `λ → c·λ` leaves the cost SHAPE fixed but inflates
-    /// its absolute value by `(n/2)·log c`. That inflation breaks the exact
-    /// weight-scale invariance of the selected λ̂ / EDF / fit (issue #877).
-    /// Restoring this term makes the ProfiledGaussian cost value exactly
-    /// invariant to `w → c·w` (with σ̂² absorbing the c factor), matching mgcv.
-    ///
-    /// Only consumed by the `ProfiledGaussian` arm; the `Fixed`-dispersion arm
-    /// already omits the Gaussian normalization constant by design and is not
-    /// affected.
+    /// It is constant in ρ. But without it a common factor `c` of all weights adds `(n/2)·log c` to
+    /// the value of the profiled criterion, and the selected λ̂ then depended on the unit of the
+    /// weights (#877). A criterion at fixed dispersion has no such normalization and doesn't read
+    /// it.
     pub gaussian_weight_log_sum_half: f64,
 
     /// The magnitude the profiled deviance is accumulated from, whose unit roundoff floors it
@@ -408,27 +319,17 @@ pub struct InnerSolution<'dp> {
     /// These are appended after the ρ coordinates in the gradient/Hessian output.
     pub ext_coords: Vec<HyperCoord>,
 
-    /// Callback to compute second-order fixed-β objects for a pair (i, j)
-    /// of external coordinates (or external × ρ cross pairs).
-    /// Arguments: (ext_index_i, ext_index_j) → Result<HyperCoordPair, String>.
-    /// When None, the outer Hessian is not computed for extended coordinates.
-    ///
-    /// `Arc`-backed ([`HyperCoordPairFn`]) so a derived solution — notably the
-    /// tangent-projected solution built under active inequality constraints —
-    /// can clone the same callback through to `ValueGradientHessian` assembly.
+    /// The second-order terms at fixed β of a pair of extended coordinates, or of one with a ρ.
+    /// `None` gives no outer Hessian for them. Shared, so that a derived solution such as that of
+    /// an active face can pass it on.
     pub ext_coord_pair_fn: Option<HyperCoordPairFn>,
 
     /// Callback for ρ × ext cross pairs:
     /// (rho_index, ext_index) → Result<HyperCoordPair, String>.
     pub rho_ext_pair_fn: Option<HyperCoordPairFn>,
 
-    /// M_i\[u\] = D_β B_i\[u\] callback for extended coordinates.
-    /// Arguments: (ext_index, direction) → correction matrix.
-    ///
-    /// `Arc`-backed ([`SharedFixedDriftDerivFn`]) so the tangent-projected
-    /// solution can clone it through — the drift `M` is a p-space matrix the
-    /// wrapper projects via `ZᵀMZ` in `trace_logdet_*`.
-    pub fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
+    /// `M_i[u] = D_β B_i[u]` for an extended coordinate and a direction, shared as above.
+    pub fixed_drift_deriv: Option<FixedDriftDerivFn>,
 
     /// Direction-contracted second-order ψ hook (#740). The outer Hessian applies
     /// it once per ψ axis, which answers a column of ψψ pairs in one family row
@@ -436,14 +337,9 @@ pub struct InnerSolution<'dp> {
     /// [`ContractedPsiSecondOrderFn`].
     pub contracted_psi_second_order: Option<ContractedPsiSecondOrderFn>,
 
-    /// Optional inner KKT residual `r = ∇_β L_pen(β̂)` at the converged β̂,
-    /// already projected onto the free subspace (see [`ProjectedKktResidual`]
-    /// for the invariant and why the type wraps this). `Some` activates the
-    /// implicit-function-theorem corrections in `reml_laml_evaluate` (cost
-    /// gets `−½ rᵀ H⁻¹ r`, ρ-gradient and ρρ Hessian get the matching first
-    /// and second derivatives of that same scalar correction). `None` keeps
-    /// the envelope-only behaviour for callers that genuinely guarantee
-    /// exact KKT.
+    /// The residual `r = ∇_β L_pen(β̂)` on the free subspace (see [`ProjectedKktResidual`]). `Some`
+    /// corrects the value by `−½ rᵀ H⁻¹ r` and the derivatives by those of that term. `None` is for
+    /// a caller whose mode is exact.
     pub kkt_residual: Option<ProjectedKktResidual>,
 
     /// Optional active linear-inequality constraints at the converged inner
@@ -460,11 +356,8 @@ pub struct InnerSolution<'dp> {
 }
 
 impl InnerSolution<'_> {
-    /// The operator the IFT mode response `v_k = ∂β̂/∂θ_k` must be solved
-    /// against: [`Self::mode_response_op`] when a lane installed a distinct one,
-    /// otherwise [`Self::hessian_op`]. Every mode-response site reads this
-    /// rather than `hessian_op` directly, so the two can never disagree about
-    /// which system `β̂(θ)` is differentiated through.
+    /// The operator every response `v_k = ∂β̂/∂θ_k` is solved against: [`Self::mode_response_op`]
+    /// where there is one, else [`Self::hessian_op`].
     pub(crate) fn mode_response_operator(&self) -> &dyn HessianFactorization {
         match self.mode_response_op.as_deref() {
             Some(op) => op,

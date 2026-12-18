@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::custom_family::BlockWorkingSet;
-use gam_problem::{LinkComponent, MixtureLinkSpec, SasLinkSpec};
-use gam_solve::mixture_link::{state_from_beta_logisticspec, state_from_sasspec, state_fromspec};
+use gam_problem::{BetaLogisticState, LinkComponent, MixtureLinkSpec};
+use gam_solve::mixture_link::state_fromspec;
 use ndarray::{Array1, array};
 
 fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
@@ -39,7 +39,6 @@ fn survival_exact_newton_test_family() -> SurvivalLocationScaleFamily {
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; 3]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -85,7 +84,7 @@ fn survival_exact_newton_test_states(
 /// deriv]` time predictor by `h·t_k` is the offset move of axis `k`, so central
 /// differences of `−ℓ`, `∇_β(−ℓ)`, the observed information and its drift along
 /// `u` reproduce `objective_psi`, `score_psi`, `hessian_psi` and the mixed
-/// drift, for a location-only and a SAS link.
+/// drift, for a location-only and a beta-logistic link.
 #[test]
 fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
     let tangents = Arc::new(SurvivalBaselineThetaTangents {
@@ -93,15 +92,10 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
         exit: array![[0.7, 0.1], [-0.4, 0.6], [0.2, -0.3]],
         deriv: array![[0.15, -0.05], [0.25, 0.1], [-0.1, 0.2]],
     });
-    let sas = InverseLink::Sas(
-        state_from_sasspec(SasLinkSpec {
-            initial_epsilon: 0.15,
-            initial_log_delta: -0.25,
-        })
-        .expect("sas state"),
-    );
+    let beta_logistic =
+        InverseLink::BetaLogistic(BetaLogisticState::at(0.15, -0.25));
     let gaussian = survival_exact_newton_test_family().inverse_link;
-    for link in [gaussian, sas] {
+    for link in [gaussian, beta_logistic] {
         let mut family = survival_exact_newton_test_family();
         family.inverse_link = link;
         family.baseline_theta_tangents = Some(tangents.clone());
@@ -146,11 +140,7 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
                 .expect("baseline θ psi terms")
                 .expect("baseline θ axis");
             let drift = family
-                .baseline_theta_joint_psihessian_directional_derivative(
-                    &states,
-                    axis,
-                    direction.as_slice().expect("contiguous direction"),
-                )
+                .baseline_theta_joint_psihessian_directional_derivative(&states, axis, &direction)
                 .expect("baseline θ mixed drift")
                 .expect("baseline θ axis");
             let (plus, minus) = (shifted(axis, h), shifted(axis, -h));
@@ -185,21 +175,17 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
     }
 }
 
-/// #2904: the exact-joint LAML gradient along the SAS shape axes is the
+/// #2904: the exact-joint LAML gradient along the shape axes of the link is the
 /// derivative of the LAML value. The family serves the shape as family-owned
 /// hyper coordinates evaluated gradient-only, and a central difference of the
 /// profiled objective over each parameter, at the same ρ and warm-started from
 /// the base mode, reproduces the analytic component.
 #[test]
-fn survival_location_scale_outer_link_shape_gradient_matches_finite_difference_sas_2904() {
+fn survival_location_scale_outer_link_shape_gradient_matches_finite_difference_2904() {
     let (epsilon0, log_delta0) = (0.15, -0.25);
     let family_at = |epsilon: f64, log_delta: f64| {
-        survival_exact_newton_test_familywith_inverse_link(InverseLink::Sas(
-            state_from_sasspec(SasLinkSpec {
-                initial_epsilon: epsilon,
-                initial_log_delta: log_delta,
-            })
-            .expect("sas state"),
+        survival_exact_newton_test_familywith_inverse_link(InverseLink::BetaLogistic(
+            BetaLogisticState::at(epsilon, log_delta),
         ))
     };
     let layout_at = |epsilon: f64, log_delta: f64| {
@@ -561,7 +547,6 @@ fn survival_ls_default_guard_unit_family() -> SurvivalLocationScaleFamily {
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; 1]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -675,7 +660,6 @@ fn survival_ls_joint_oracle_family(
         wiggle_degree: None,
         location_log_time: None,
         entry_active: Arc::from(vec![true; n]),
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
         jeffreys_armed: true,
         baseline_theta_tangents: None,
     }
@@ -826,24 +810,8 @@ fn survival_non_probit_test_links() -> Vec<(&'static str, InverseLink)> {
             residual_distribution_inverse_link(ResidualDistribution::Gumbel),
         ),
         (
-            "sas",
-            InverseLink::Sas(
-                state_from_sasspec(SasLinkSpec {
-                    initial_epsilon: 0.1,
-                    initial_log_delta: -0.2,
-                })
-                .expect("sas state"),
-            ),
-        ),
-        (
             "beta-logistic",
-            InverseLink::BetaLogistic(
-                state_from_beta_logisticspec(SasLinkSpec {
-                    initial_epsilon: 0.05,
-                    initial_log_delta: 0.1,
-                })
-                .expect("beta-logistic state"),
-            ),
+            InverseLink::BetaLogistic(BetaLogisticState::at(0.05, 0.1)),
         ),
     ]
 }
@@ -890,10 +858,15 @@ fn exact_newton_block_directional_derivatives_matchfd_for_non_probit_links() {
             (SurvivalLocationScaleFamily::BLOCK_THRESHOLD, array![1.0]),
             (SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA, array![1.0]),
         ] {
-            let analytic = family
-                .exact_newton_hessian_directional_derivative(&states, block_idx, &direction)
-                .expect("analytic dH")
-                .expect("expected exact dH");
+            // Each block has one coefficient. The derivative is that of the plain Hessian in the
+            // working sets, and not of the rescaled one that the outer curvature takes.
+            let mut joint_direction = Array1::<f64>::zeros(3);
+            joint_direction[block_idx] = direction[0];
+            let joint = family
+                .derivatives(&states)
+                .and_then(|derivatives| derivatives.hessian_along(&joint_direction))
+                .expect("analytic dH");
+            let analytic = array![[joint[[block_idx, block_idx]]]];
 
             let mut beta_time_plus = beta_time.clone();
             let mut beta_threshold_plus = beta_threshold.clone();
