@@ -494,19 +494,6 @@ fn bspline_identifiability_transform(
     })
 }
 
-pub fn estimate_penalty_nullity(penalty: &Array2<f64>) -> Result<usize, BasisError> {
-    if penalty.nrows() != penalty.ncols() {
-        crate::bail_dim_basis!("penalty matrix must be square when estimating nullspace");
-    }
-    if penalty.nrows() == 0 {
-        return Ok(0);
-    }
-
-    let (_, evals, _) = spectral_summary(penalty)?;
-    let tol = spectral_tolerance(&evals);
-    Ok(SpectralClassification::new(&evals, tol, spectral_noise_tolerance(&evals)).nullity())
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct PsdSpectralSummary {
     pub(crate) min_eigenvalue: f64,

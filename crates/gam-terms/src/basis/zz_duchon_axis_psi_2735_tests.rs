@@ -267,25 +267,10 @@ fn duchon_direct_pfd_axis_collision_uses_exact_algebraic_carrier_2735() {
     assert_eq!(encoded_value, value);
 
     let c = duchon_scaling_exponent(p_order, s_order, dim) / dim as f64;
-    let first = ImplicitDesignPsiDerivative::first_kernel_value(
-        1.0,
-        encoded_value,
-        encoded_q,
-        ALGEBRAIC_PER_AXIS_COMPONENT,
-        c,
-    );
-    let second = ImplicitDesignPsiDerivative::second_kernel_value(
-        1.0,
-        encoded_value,
-        encoded_q,
-        encoded_t,
-        ALGEBRAIC_PER_AXIS_COMPONENT,
-        ALGEBRAIC_PER_AXIS_COMPONENT,
-        0.0,
-        c,
-        c,
-        0.0,
-    );
+    let first = first_kernel_value(encoded_value, encoded_q, ALGEBRAIC_PER_AXIS_COMPONENT, c);
+    let jet = [encoded_value, encoded_q, encoded_t];
+    let second =
+        second_kernel_value(jet, [ALGEBRAIC_PER_AXIS_COMPONENT; 2], false, [c, c], 0.0);
     let expected_first = global_first / dim as f64;
     let expected_second = global_second / (dim * dim) as f64;
     assert!(
