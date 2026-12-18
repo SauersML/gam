@@ -218,7 +218,6 @@ mod tests {
             score_warp_runtime: None,
             link_deviation_runtime: None,
             gaussian_frailty_sd: None,
-            prepared_law: Default::default(),
             residual_repair: None,
             beta_residual: None,
             latent_z_conditional_calibration: None,

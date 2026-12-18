@@ -29,7 +29,6 @@ pub(crate) fn rigid_predictor(q: f64, b: f64) -> BernoulliMarginalSlopePredictor
         latent_z_normalization: SavedLatentZNormalization { mean: 0.0, sd: 1.0 },
         latent_z_conditional_calibration: None,
         latent_measure: LatentMeasureKind::StandardNormal,
-        prepared_law: Default::default(),
         baseline_marginal: 0.0,
         baseline_slope: 0.0,
         score_warp_runtime: None,

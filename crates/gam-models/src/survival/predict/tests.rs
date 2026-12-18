@@ -181,7 +181,6 @@ fn the_index_of_a_saved_model_moves_with_its_slope_2767() {
         link_deviation_runtime: None,
         gaussian_frailty_sd: None,
         latent_z_conditional_calibration: None,
-        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
     };
