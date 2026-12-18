@@ -5,6 +5,8 @@ One line per change that a user can notice: what is different, not how it was do
 Put it under Changed, Added or Fixed. Commit messages hold the rest.
 -->
 
+## gamfit 0.1.278 (2026-12-18)
+
 This version repairs results that were wrong and fits many models that 0.1.277 refused. What can still go wrong is under "Known problems".
 
 **Fit saved models again:** files from older versions are refused. Many names in formulas and options have changed. An old name is refused, and the message gives the new one.

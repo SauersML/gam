@@ -10,7 +10,7 @@ same numbers.
 pip install "gamfit[pandas,plot]"
 ```
 
-The newest release is 0.1.277 (16 December 2026). These pages describe the main
+The newest release is 0.1.278 (18 December 2026). These pages describe the main
 branch, so the release may lack a newer option.
 
 Wheels cover Linux (x86_64, aarch64), macOS and Windows, for Python 3.10 and later.
