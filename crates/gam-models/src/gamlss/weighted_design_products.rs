@@ -1,14 +1,11 @@
 //! Weighted Gram and cross-product builders for the GAMLSS location-scale
-//! Hessian assembly, plus the small dense-matrix utilities they share.
+//! Hessian assembly.
 //!
 //! These form the `Xᵀ diag(w) X` / `Xᵀ diag(w) Y` kernels (dense and
 //! `DesignMatrix`-backed, the latter chunking row blocks for operator-only
-//! designs), a signed magnitude floor, an upper→lower symmetric mirror, and a
-//! scaled rank-1 accumulate. All are pure shape-checked wrappers around the
-//! `faer_ndarray` fast kernels; the only domain error they raise is a
-//! `GamlssError::DimensionMismatch` (or a stable bare-string mismatch for the
-//! `DesignMatrix` paths). Extracted verbatim from `gamlss.rs` (issue #780) —
-//! no behavior change.
+//! designs). All are shape-checked wrappers around the `faer_ndarray` fast
+//! kernels; the only domain error they raise is a `GamlssError::DimensionMismatch`
+//! (or a bare-string mismatch for the `DesignMatrix` paths).
 
 use gam_linalg::faer_ndarray::{fast_xt_diag_x, fast_xt_diag_y};
 use gam_linalg::matrix::{DesignMatrix, FiniteSignedWeightsView, LinearOperator};
@@ -116,12 +113,4 @@ pub(super) fn xt_diag_y_design(
         out += &fast_xt_diag_y(&left_chunk, &diag.slice(s![rows]), &right_chunk);
     }
     Ok(out)
-}
-
-pub(super) fn mirror_upper_to_lower(target: &mut Array2<f64>) {
-    for i in 0..target.nrows() {
-        for j in 0..i {
-            target[[i, j]] = target[[j, i]];
-        }
-    }
 }
