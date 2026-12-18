@@ -2,7 +2,7 @@
 //! What the #784 correction hands to its integration rules, seen through a stand-in for them.
 
 use super::*;
-use crate::estimate::evaluation::with_external_reml_state;
+use crate::estimate::with_external_criterion;
 use crate::estimate::ExternalOptimOptions;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
@@ -139,7 +139,7 @@ fn correct(
     rules: &dyn LaplaceMarginalCorrector,
 ) {
     let rho = Array1::from(rho.to_vec());
-    let (terms, _) = with_external_reml_state(
+    let (terms, _) = with_external_criterion(
         y.view(),
         Array1::<f64>::ones(y.len()).view(),
         x.clone(),
@@ -147,8 +147,8 @@ fn correct(
         penalties,
         options,
         &rho,
-        "the block correction's tests",
-        |state, _| {
+        |criterion| {
+            let state = criterion.state;
             let bundle = state.obtain_eval_bundle(&rho)?;
             state.block_local_quadrature_correction_compute(&rho, &bundle, 0, false, 1e-9, rules)
         },

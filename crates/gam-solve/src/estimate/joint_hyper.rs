@@ -1,5 +1,15 @@
 use super::*;
 
+/// The number of design coordinates behind the `rho_dim` strengths in `theta`.
+fn psi_dim(theta: &Array1<f64>, rho_dim: usize) -> Result<usize, EstimationError> {
+    theta.len().checked_sub(rho_dim).ok_or_else(|| {
+        EstimationError::InvalidInput(format!(
+            "rho_dim {rho_dim} exceeds theta dimension {}",
+            theta.len()
+        ))
+    })
+}
+
 pub(crate) fn validate_joint_hyper_direction_shapes(
     x: &DesignMatrix,
     canonical_len: usize,
@@ -7,16 +17,8 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
     rho_dim: usize,
     hyper_dirs: &[DirectionalHyperParam],
 ) -> Result<(), EstimationError> {
-    if rho_dim > theta.len() {
-        crate::bail_invalid_estim!(
-            "rho_dim {} exceeds theta dimension {}",
-            rho_dim,
-            theta.len()
-        );
-    }
-
     let p = x.ncols();
-    let psi_dim = theta.len() - rho_dim;
+    let psi_dim = psi_dim(theta, rho_dim)?;
     if hyper_dirs.len() != psi_dim {
         crate::bail_invalid_estim!(
             "joint hyper-gradient derivative count mismatch: psi_dim={}, hyper_dirs={}",
@@ -493,7 +495,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         order: crate::rho_optimizer::OuterEvalOrder,
         design_revision: Option<u64>,
     ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
-        self.anchor_fit_nuisance(theta.len() - rho_dim)?;
+        self.anchor_fit_nuisance(psi_dim(theta, rho_dim)?)?;
         self.prepare_eval_state(
             x,
             s_list,
@@ -515,19 +517,12 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         )
     }
 
-    /// Cost-only evaluation at the current κ-realized design. Used by the
-    /// joint [ρ, ψ] BFGS line-search cost callback so probes pay neither the
-    /// `try_build_spatial_log_kappa_hyper_dirs` cost nor the gradient assembly
-    /// cost. The gradient callback continues to use `evaluate_with_order`.
+    /// The value alone, for the probes of a line search: they pay for no derivative of the design
+    /// and for no gradient.
     ///
-    /// Contract: the caller MUST have already realized the design at the κ
-    /// implied by `theta`'s ψ tail (typically via the
-    /// `SingleBlockExactJointDesignCache::ensure_theta` path). The penalty
-    /// gradients w.r.t. ρ are independent of κ for the spatial single-block
-    /// path, but correction gates still need to know that the objective lives
-    /// on a joint `[ρ, ψ]` surface. Pass the ψ-tail count into the shared cost
-    /// bridge so value-only probes decline the same ext-coordinate-incomplete
-    /// corrections as the analytic joint path.
+    /// `x` and `s_list` are those of the design coordinates in `theta`, as in
+    /// [`Self::evaluate_with_order`]. The criterion is told how many of these there are, because a
+    /// correction that has no derivative along them is left out of the value too.
     pub fn evaluate_cost_only(
         &mut self,
         x: &DesignMatrix,
@@ -540,14 +535,8 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         context: &str,
         design_revision: Option<u64>,
     ) -> Result<f64, EstimationError> {
-        if rho_dim > theta.len() {
-            crate::bail_invalid_estim!(
-                "rho_dim {} exceeds theta dimension {}",
-                rho_dim,
-                theta.len()
-            );
-        }
-        self.anchor_fit_nuisance(theta.len() - rho_dim)?;
+        let psi_dim = psi_dim(theta, rho_dim)?;
+        self.anchor_fit_nuisance(psi_dim)?;
         self.prepare_eval_state(
             x,
             s_list,
@@ -562,6 +551,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         )?;
         let rho = theta.slice(s![..rho_dim]).to_owned();
         self.reml_state
-            .compute_cost_with_ext_count(&rho, theta.len() - rho_dim)
+            .compute_cost_with_ext_count(&rho, psi_dim)
     }
 }

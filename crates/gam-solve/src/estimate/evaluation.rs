@@ -1,26 +1,6 @@
 use super::*;
 
-pub(crate) fn link_outer_hessian(
-    hessian: Option<Array2<f64>>,
-    theta_dim: usize,
-) -> Result<Array2<f64>, EstimationError> {
-    let Some(h) = hessian else {
-        crate::bail_invalid_estim!(
-            "unified evaluator returned no analytic Hessian in ValueGradientHessian mode"
-        );
-    };
-    if h.dim() != (theta_dim, theta_dim) {
-        crate::bail_invalid_estim!(
-            "unified evaluator Hessian shape {}x{} != theta_dim {}",
-            h.nrows(),
-            h.ncols(),
-            theta_dim
-        );
-    }
-    Ok(h)
-}
-
-/// Evaluate the analytic gradient of the external REML objective.
+/// The gradient at `rho` of the criterion that a fit with these inputs minimizes.
 pub fn evaluate_externalgradient<X>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -33,20 +13,10 @@ pub fn evaluate_externalgradient<X>(
 where
     X: Into<DesignMatrix>,
 {
-    with_external_reml_state(
-        y,
-        w,
-        x,
-        offset,
-        s_list,
-        opts,
-        rho,
-        "evaluate_externalgradient",
-        |state, _| state.compute_gradient(rho),
-    )
+    with_external_criterion(y, w, x, offset, s_list, opts, rho, |criterion| criterion.gradient(rho))
 }
 
-/// Evaluate the external outer REML/LAML cost at `rho`.
+/// The criterion at `rho` that a fit with these inputs minimizes.
 pub fn evaluate_externalcost<X>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -59,17 +29,7 @@ pub fn evaluate_externalcost<X>(
 where
     X: Into<DesignMatrix>,
 {
-    with_external_reml_state(
-        y,
-        w,
-        x,
-        offset,
-        s_list,
-        opts,
-        rho,
-        "evaluate_externalcost",
-        |state, conditioning| Ok(state.compute_cost(rho)? + conditioning.criterion_shift()),
-    )
+    with_external_criterion(y, w, x, offset, s_list, opts, rho, |criterion| criterion.cost(rho))
 }
 
 /// The outer criterion of one fit, for values that have to belong together.
@@ -79,7 +39,7 @@ where
 /// evaluated at. Every `evaluate_external…` call is a criterion of its own, so the
 /// difference of two of them is no difference of one function. Two values from here are.
 pub struct ExternalCriterion<'c, 'a> {
-    state: &'c RemlState<'a>,
+    pub(crate) state: &'c RemlState<'a>,
     conditioning: &'c ParametricColumnConditioning,
 }
 
@@ -97,7 +57,8 @@ impl ExternalCriterion<'_, '_> {
     }
 }
 
-/// Run `evaluate` on one [`ExternalCriterion`], whose first evaluation is to be at `first`.
+/// Build the state of the criterion as a fit does and run `evaluate` on it, whose first evaluation
+/// is to be at `first`.
 pub fn with_external_criterion<X, R>(
     y: ArrayView1<'_, f64>,
     w: ArrayView1<'_, f64>,
@@ -111,38 +72,7 @@ pub fn with_external_criterion<X, R>(
 where
     X: Into<DesignMatrix>,
 {
-    with_external_reml_state(
-        y,
-        w,
-        x,
-        offset,
-        s_list,
-        opts,
-        first,
-        "with_external_criterion",
-        |state, conditioning| evaluate(&ExternalCriterion { state, conditioning }),
-    )
-}
-
-/// Build the external REML state exactly as the fitting entry does and run
-/// `evaluate` on it at `rho`.
-pub(super) fn with_external_reml_state<X, R>(
-    y: ArrayView1<'_, f64>,
-    w: ArrayView1<'_, f64>,
-    x: X,
-    offset: ArrayView1<'_, f64>,
-    s_list: &[BlockwisePenalty],
-    opts: &ExternalOptimOptions,
-    rho: &Array1<f64>,
-    context: &str,
-    evaluate: impl FnOnce(
-        &RemlState<'_>,
-        &ParametricColumnConditioning,
-    ) -> Result<R, EstimationError>,
-) -> Result<R, EstimationError>
-where
-    X: Into<DesignMatrix>,
-{
+    const CONTEXT: &str = "the external criterion";
     let mut specs: Vec<PenaltySpec> = s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
     let x = x.into();
     if let Some(message) = row_mismatch_message(y.len(), w.len(), x.nrows(), offset.len()) {
@@ -150,18 +80,18 @@ where
     }
 
     let p = x.ncols();
-    validate_penalty_specs(&specs, p, context)?;
+    validate_penalty_specs(&specs, p, CONTEXT)?;
     let conditioning = ParametricColumnConditioning::for_fit(&x, &mut specs);
     let (canonical, active_nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
         &specs,
         &opts.fit.nullspace_dims,
         p,
-        context,
+        CONTEXT,
     )?;
-    if rho.len() != active_nullspace_dims.len() {
+    if first.len() != active_nullspace_dims.len() {
         crate::bail_invalid_estim!(
             "rho dimension mismatch: rho_dim={}, active_penalties={}",
-            rho.len(),
+            first.len(),
             active_nullspace_dims.len()
         );
     }
@@ -194,5 +124,5 @@ where
         cfg.link_kind.beta_logistic_state().copied(),
     );
 
-    evaluate(&reml_state, &conditioning)
+    evaluate(&ExternalCriterion { state: &reml_state, conditioning: &conditioning })
 }

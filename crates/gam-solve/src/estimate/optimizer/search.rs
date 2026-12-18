@@ -2,7 +2,6 @@
 //! parameters of a flexible link or of the likelihood.
 
 use super::*;
-use crate::estimate::evaluation::link_outer_hessian;
 use crate::estimate::external_options::resolved_external_inverse_link;
 use crate::estimate::reml::reml_outer_engine::EvalMode;
 use crate::estimate::rho_domain::{PenaltyRangeGrams, ResolvabilityDomain, precision_box};
@@ -256,13 +255,18 @@ impl SearchProblem<'_> {
                     let gradient = result
                         .gradient_for_mode(mode, dim)
                         .map_err(|reason| EstimationError::TrialPointRefused { reason })?;
+                    let hessian = result.hessian.filter(|hessian| hessian.dim() == (dim, dim));
+                    if hessian.is_none() {
+                        crate::bail_invalid_estim!(
+                            "the criterion over {k} strengths and {} shape parameters has no \
+                             Hessian of that size",
+                            dim - k
+                        );
+                    }
                     Ok(OuterEval {
                         cost: result.cost,
                         gradient,
-                        hessian: Some(link_outer_hessian(
-                            result.hessian,
-                            dim,
-                        )?),
+                        hessian,
                         inner_beta_hint: state.current_original_basis_beta(),
                     })
                 },
