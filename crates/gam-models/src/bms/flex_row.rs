@@ -39,9 +39,8 @@
 //! `f64` it is the row's order two. At a truncated scalar seeded along directions
 //! `d` of the primaries it is exact forward differentiation of that same Hessian:
 //! [`OneSeed`] carries `∂³ℓ[d, ·, ·]` and [`TwoSeed`] carries `∂⁴ℓ[d, d′, ·, ·]`,
-//! several directions at once. [`Traced`] carries `Σ_d ∂⁴ℓ[d, d, ·, ·]` alone, at
-//! half the work. The third derivative traced against a Gram matrix is
-//! [`FlexRow::third_trace`].
+//! several directions at once. The third and fourth derivatives traced against a
+//! Gram matrix are [`FlexRow::traces`], in closed form.
 
 use super::exact_eval_cache::BernoulliMarginalSlopeExactEvalCache;
 use super::family::BernoulliMarginalSlopeFamily;
@@ -54,6 +53,8 @@ use crate::latent_anchor::CalibrationUnit;
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
 use std::ops::{Add, AddAssign, Mul, Neg, Range, Sub};
+
+mod traces;
 
 /// Directions a seeded scalar carries at once.
 const LANES: usize = 4;
@@ -132,16 +133,6 @@ struct TwoSeed<const L: usize> {
     st: [f64; L],
 }
 
-/// `v + Σ_l ε_l·d[l]` with the sum `trace` of its second derivatives along the `L` directions. A
-/// product's trace reads only its factors' traces and first derivatives, so no direction's own
-/// second derivative is kept.
-#[derive(Clone, Copy)]
-struct Traced<const L: usize> {
-    v: f64,
-    d: [f64; L],
-    trace: [f64; 1],
-}
-
 #[inline(always)]
 fn lanes<const L: usize>(f: impl Fn(usize) -> f64) -> [f64; L] {
     std::array::from_fn(f)
@@ -194,7 +185,6 @@ macro_rules! linear_in_parts {
 
 linear_in_parts!(OneSeed { d });
 linear_in_parts!(TwoSeed { s, t, st });
-linear_in_parts!(Traced { d, trace });
 
 impl<const L: usize> Mul for OneSeed<L> {
     type Output = Self;
@@ -270,53 +260,6 @@ impl<const L: usize> RowScalar for TwoSeed<L> {
             s: lanes(|l| stack[1] * self.s[l]),
             t: lanes(|l| stack[1] * self.t[l]),
             st: lanes(|l| stack[1] * self.st[l] + stack[2] * self.s[l] * self.t[l]),
-        }
-    }
-    #[inline(always)]
-    fn seeds(self) -> Self {
-        Self { v: 0.0, ..self }
-    }
-}
-
-/// `Σ_l left[l]·right[l]`.
-#[inline(always)]
-fn dot_lanes<const L: usize>(left: &[f64; L], right: &[f64; L]) -> f64 {
-    (0..L).map(|l| left[l] * right[l]).sum()
-}
-
-impl<const L: usize> Mul for Traced<L> {
-    type Output = Self;
-    #[inline(always)]
-    fn mul(self, o: Self) -> Self {
-        let across = 2.0 * dot_lanes(&self.d, &o.d);
-        Self {
-            v: self.v * o.v,
-            d: lanes(|l| self.v * o.d[l] + self.d[l] * o.v),
-            trace: [self.v * o.trace[0] + across + self.trace[0] * o.v],
-        }
-    }
-}
-
-impl<const L: usize> RowScalar for Traced<L> {
-    const ORDER: usize = 2;
-    #[inline(always)]
-    fn constant(value: f64) -> Self {
-        Self {
-            v: value,
-            d: [0.0; L],
-            trace: [0.0],
-        }
-    }
-    #[inline(always)]
-    fn value(self) -> f64 {
-        self.v
-    }
-    #[inline(always)]
-    fn compose(self, stack: [f64; 3]) -> Self {
-        Self {
-            v: stack[0],
-            d: lanes(|l| stack[1] * self.d[l]),
-            trace: [stack[1] * self.trace[0] + stack[2] * dot_lanes(&self.d, &self.d)],
         }
     }
     #[inline(always)]
@@ -1416,200 +1359,9 @@ impl<'a> FlexRow<'a> {
         self.derivatives(&self.point(seed, TwoSeed::constant(self.z)), true)
     }
 
-    /// `Σ_ab G_ab·∂⁴ℓ/∂x_a∂x_b∂x_c∂x_d` from a root `G = R·Rᵀ`, given row-major
-    /// as `r × rank`.
-    pub(super) fn fourth_trace(&self, root: &[f64], rank: usize) -> Array2<f64> {
-        let columns: Vec<Array1<f64>> = (0..rank)
-            .map(|k| (0..self.r).map(|axis| root[axis * rank + k]).collect())
-            .filter(|column: &Array1<f64>| column.iter().any(|&value| value != 0.0))
-            .collect();
-        let mut sum = vec![0.0; self.r * self.r];
-        for chunk in columns.chunks(LANES) {
-            let seed = |axis: usize| Traced::<LANES> {
-                v: 0.0,
-                d: lanes(|l| chunk.get(l).map_or(0.0, |column| column[axis])),
-                trace: [0.0],
-            };
-            let jet = self.derivatives(&self.point(seed, Traced::constant(self.z)), true);
-            for (sum, entry) in sum.iter_mut().zip(&jet.hessian) {
-                *sum += entry.trace[0];
-            }
-        }
-        self.symmetric(|index| sum[index])
-    }
-
     fn symmetric(&self, upper: impl Fn(usize) -> f64) -> Array2<f64> {
         let r = self.r;
         Array2::from_shape_fn((r, r), |(i, j)| upper(i.min(j) * r + i.max(j)))
-    }
-
-    /// `Σ_ab G_ab·∂³ℓ/∂x_a∂x_b∂x_c`, for a Gram matrix `G` read through its
-    /// symmetric part.
-    ///
-    /// Differentiating the index `η(a(x), x)` three times and tracing two of
-    /// the slots against `G` gives, for the observed index and for the
-    /// calibration alike,
-    ///
-    /// ```text
-    ///     Lᵀ·E‴[LGLᵀ] + ⟨G, a_xx⟩·ε + 2·a_xx·G·ε + E_a·⟨G, a_xxx⟩,
-    ///     L = ∂(a, x)/∂x,   ε = Lᵀ·E″·e_a,
-    /// ```
-    ///
-    /// and the calibration's vanishes, which gives `⟨G, a_xxx⟩`. `E‴[LGLᵀ]` is
-    /// one vector of node sums.
-    pub(super) fn third_trace(&self, gram: &[f64]) -> Array1<f64> {
-        let r = self.r;
-        let [_, l1, l2, l3, _] = self.loss;
-        let point = self.at_root();
-        let calibration = self.calibration(&point, true);
-        let observed = self.observed(&point);
-        let inverse = 1.0 / calibration.a;
-        let a_x: Vec<f64> = calibration.x.iter().map(|f| -f * inverse).collect();
-        let gram: Vec<f64> = (0..r * r)
-            .map(|index| 0.5 * (gram[index] + gram[(index % r) * r + index / r]))
-            .collect();
-        let apply = |v: &[f64]| -> Vec<f64> { gram.chunks_exact(r).map(|row| dot(row, v)).collect() };
-
-        let along = |ax: &[f64], aa: f64| -> Vec<f64> {
-            ax.iter().zip(&a_x).map(|(ax, a)| ax + aa * a).collect()
-        };
-        let calibration_along = along(&calibration.ax, calibration.aa);
-        let observed_along = along(&observed.ax, observed.aa);
-        let a_xx: Vec<f64> = (0..r * r)
-            .map(|index| {
-                let (i, j) = ((index / r).min(index % r), (index / r).max(index % r));
-                -(calibration.xx[i * r + j]
-                    + calibration.ax[i] * a_x[j]
-                    + a_x[i] * calibration_along[j])
-                    * inverse
-            })
-            .collect();
-        let a_xx_apply =
-            |v: &[f64]| -> Vec<f64> { a_xx.chunks_exact(r).map(|row| dot(row, v)).collect() };
-        let a_trace = dot(&gram, &a_xx);
-
-        let lifted = LiftedGram::new(&gram, &a_x, r);
-        let mut node_third = self.calibration_third_trace(&lifted);
-        node_third.x[0] = -self.marginal[3] * gram[0];
-        let observed_third = self.observed_third_trace(&lifted);
-        // `Lᵀ·E‴[LGLᵀ] + ⟨G, a_xx⟩·ε + 2·a_xx·G·ε`.
-        let pulled = |third: &ThirdTrace, along: &[f64]| -> Vec<f64> {
-            let turned = a_xx_apply(&apply(along));
-            (0..r)
-                .map(|c| third.a * a_x[c] + third.x[c] + a_trace * along[c] + 2.0 * turned[c])
-                .collect()
-        };
-        let calibration_side = pulled(&node_third, &calibration_along);
-        let observed_side = pulled(&observed_third, &observed_along);
-
-        let eta_x: Vec<f64> = a_x
-            .iter()
-            .zip(&observed.x)
-            .map(|(a, x)| observed.a * a + x)
-            .collect();
-        let turned = apply(&eta_x);
-        // `η_xx·v` and `⟨G, η_xx⟩` from the parts of `η_xx`.
-        let through_a = a_xx_apply(&turned);
-        let (a_v, along_v) = (dot(&a_x, &turned), dot(&observed.ax, &turned));
-        let bx_v = dot(&observed.bx, &turned) - observed.bx[1] * turned[1];
-        let mut eta_xx_v: Vec<f64> = (0..r)
-            .map(|c| {
-                observed.a * through_a[c]
-                    + observed_along[c] * a_v
-                    + a_x[c] * along_v
-                    + observed.bx[c] * turned[1]
-            })
-            .collect();
-        eta_xx_v[1] += bx_v;
-        let gram_a = apply(&a_x);
-        let eta_xx_trace = observed.a * a_trace
-            + dot(&gram_a, &observed.ax)
-            + dot(&gram_a, &observed_along)
-            + 2.0 * dot(&gram[r..2 * r], &observed.bx)
-            - gram[r + 1] * observed.bx[1];
-        let along_eta = l3 * dot(&eta_x, &turned) + l2 * eta_xx_trace;
-        (0..r)
-            .map(|c| {
-                along_eta * eta_x[c]
-                    + 2.0 * l2 * eta_xx_v[c]
-                    + l1 * (observed_side[c] - observed.a * inverse * calibration_side[c])
-            })
-            .collect()
-    }
-
-    /// `F‴[LGLᵀ]` over the calibration's nodes, without the marginal's own term.
-    fn calibration_third_trace(&self, gram: &LiftedGram<'_>) -> ThirdTrace {
-        let s = self.scale;
-        let mut score = vec![[0.0; TERMS]; self.score_spans.len()];
-        let mut link = vec![[0.0; TERMS]; self.link_spans.len()];
-        let mut out = ThirdTrace {
-            a: 0.0,
-            x: vec![0.0; self.r],
-        };
-        let mut local = LocalGram::default();
-        let mut previous = [usize::MAX; 2];
-        for cell in &self.cells {
-            let spans = [&self.score_spans[cell.score], &self.link_spans[cell.link]];
-            let changed = [previous[0] != cell.score, previous[1] != cell.link];
-            local.restrict(gram, spans, changed, self.h(), self.w());
-            previous = [cell.score, cell.link];
-            for node in &self.nodes[cell.nodes.clone()] {
-                let t = powers(node.t);
-                let sigma = power_derivatives(self.a + self.b * node.z - spans[1].left);
-                let jet = IndexJet::new(node.z, self.b, dot_terms(&cell.h, &t), &cell.w, t, sigma);
-                let (square, turned) = local.apply(&jet);
-                let traced = local.second_trace(&jet);
-                let Node { eta, density, .. } = *node;
-                jet.accumulate_third(
-                    &local,
-                    &turned,
-                    [
-                        density * s * s * ((eta * eta - 1.0) * s * square - eta * traced),
-                        -2.0 * density * eta * s * s,
-                        density * s,
-                    ],
-                    [&mut out.a, &mut out.x[1]],
-                    &mut score[cell.score],
-                    &mut link[cell.link],
-                );
-            }
-        }
-        for (span, sums) in self.score_spans.iter().zip(&score) {
-            span.lift(sums, &mut out.x[2..2 + self.beta_h.len()]);
-        }
-        let w = self.w();
-        for (span, sums) in self.link_spans.iter().zip(&link) {
-            span.lift(sums, &mut out.x[w.clone()]);
-        }
-        out
-    }
-
-    /// `η‴[LGLᵀ]` at the observed score.
-    fn observed_third_trace(&self, gram: &LiftedGram<'_>) -> ThirdTrace {
-        let [score, link] = &self.observed_spans;
-        let mut out = ThirdTrace {
-            a: 0.0,
-            x: vec![0.0; self.r],
-        };
-        let mut local = LocalGram::default();
-        local.restrict(gram, [score, link], [true; 2], self.h(), self.w());
-        let t = powers(self.z - score.left);
-        let sigma = power_derivatives(self.a + self.b * self.z - link.left);
-        let warp = dot_terms(&score.combine(self.beta_h), &t);
-        let jet = IndexJet::new(self.z, self.b, warp, &link.combine(self.beta_w), t, sigma);
-        let (_, turned) = local.apply(&jet);
-        let (mut score_sums, mut link_sums) = ([0.0; TERMS], [0.0; TERMS]);
-        jet.accumulate_third(
-            &local,
-            &turned,
-            [0.0, 0.0, self.scale],
-            [&mut out.a, &mut out.x[1]],
-            &mut score_sums,
-            &mut link_sums,
-        );
-        let w = self.w();
-        link.lift(&link_sums, &mut out.x[w]);
-        out
     }
 }
 
@@ -1631,241 +1383,6 @@ fn lift_gram<S: RowScalar>(span: &Span<'_>, sums: &[S; CURVED], start: usize, r:
             for (out, &column) in out.iter_mut().zip(&span.columns[n][k..]) {
                 *out += row[n] * column;
             }
-        }
-    }
-}
-
-fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right).map(|(l, r)| l * r).sum()
-}
-
-/// A third derivative in `(a, x)` traced over two slots.
-struct ThirdTrace {
-    a: f64,
-    x: Vec<f64>,
-}
-
-/// `L·G·Lᵀ` over `(a, x)`: the intercept's rows beside `G` itself.
-struct LiftedGram<'a> {
-    aa: f64,
-    ax: Vec<f64>,
-    xx: &'a [f64],
-    r: usize,
-}
-
-impl<'a> LiftedGram<'a> {
-    fn new(gram: &'a [f64], a_x: &[f64], r: usize) -> Self {
-        let ax: Vec<f64> = gram.chunks_exact(r).map(|row| dot(row, a_x)).collect();
-        Self {
-            aa: dot(&ax, a_x),
-            ax,
-            xx: gram,
-            r,
-        }
-    }
-}
-
-/// The lifted Gram restricted to a cell's coordinates `(a, b, t^m, σ^m)`.
-#[derive(Default)]
-struct LocalGram {
-    aa: f64,
-    ab: f64,
-    bb: f64,
-    a_score: [f64; TERMS],
-    b_score: [f64; TERMS],
-    a_link: [f64; TERMS],
-    b_link: [f64; TERMS],
-    score: [[f64; TERMS]; TERMS],
-    link: [[f64; TERMS]; TERMS],
-    /// `score_link[m][n]` pairs `t^m` with `σ^n`.
-    score_link: [[f64; TERMS]; TERMS],
-    /// The score side of `score_link`, still over the link columns.
-    half: Vec<f64>,
-    scratch: Vec<f64>,
-}
-
-impl LocalGram {
-    /// Move to the cell of `spans`, redoing only what a changed span enters.
-    fn restrict(
-        &mut self,
-        gram: &LiftedGram<'_>,
-        spans: [&Span<'_>; 2],
-        changed: [bool; 2],
-        h: Range<usize>,
-        w: Range<usize>,
-    ) {
-        let r = gram.r;
-        let row = |i: usize| &gram.xx[i * r..(i + 1) * r];
-        (self.aa, self.ab, self.bb) = (gram.aa, gram.ax[1], gram.xx[r + 1]);
-        let [score, link] = spans;
-        if changed[0] {
-            self.a_score = score.restrict(&gram.ax[h.clone()]);
-            self.b_score = score.restrict(&row(1)[h.clone()]);
-            self.score = [[0.0; TERMS]; TERMS];
-            self.half.clear();
-            self.half.resize(TERMS * w.len(), 0.0);
-            for m in score.powers() {
-                self.scratch.clear();
-                self.scratch.resize(r, 0.0);
-                for (k, &column) in h.clone().zip(score.columns[m]) {
-                    if column != 0.0 {
-                        for (sum, &value) in self.scratch.iter_mut().zip(row(k)) {
-                            *sum += column * value;
-                        }
-                    }
-                }
-                self.score[m] = score.restrict(&self.scratch[h.clone()]);
-                self.half[m * w.len()..(m + 1) * w.len()]
-                    .copy_from_slice(&self.scratch[w.clone()]);
-            }
-        }
-        if changed[1] {
-            self.a_link = link.restrict(&gram.ax[w.clone()]);
-            self.b_link = link.restrict(&row(1)[w.clone()]);
-            self.link = [[0.0; TERMS]; TERMS];
-            for m in link.powers() {
-                self.scratch.clear();
-                self.scratch.resize(w.len(), 0.0);
-                for (k, &column) in w.clone().zip(link.columns[m]) {
-                    if column != 0.0 {
-                        for (sum, &value) in self.scratch.iter_mut().zip(&row(k)[w.clone()]) {
-                            *sum += column * value;
-                        }
-                    }
-                }
-                self.link[m] = link.restrict(&self.scratch);
-            }
-        }
-        if changed[0] || changed[1] {
-            for m in 0..TERMS {
-                self.score_link[m] = link.restrict(&self.half[m * w.len()..(m + 1) * w.len()]);
-            }
-        }
-    }
-
-    /// `(ζᵀGζ, Gζ)` for the index's gradient `ζ`.
-    #[inline]
-    fn apply(&self, jet: &IndexJet) -> (f64, LocalVector) {
-        let turned = LocalVector {
-            a: self.aa * jet.a
-                + self.ab * jet.b
-                + dot_terms(&self.a_score, &jet.score)
-                + dot_terms(&self.a_link, &jet.sigma[0]),
-            b: self.ab * jet.a
-                + self.bb * jet.b
-                + dot_terms(&self.b_score, &jet.score)
-                + dot_terms(&self.b_link, &jet.sigma[0]),
-            score: lanes(|m| {
-                self.a_score[m] * jet.a
-                    + self.b_score[m] * jet.b
-                    + dot_terms(&self.score[m], &jet.score)
-                    + dot_terms(&self.score_link[m], &jet.sigma[0])
-            }),
-            link: lanes(|n| {
-                self.a_link[n] * jet.a
-                    + self.b_link[n] * jet.b
-                    + (0..TERMS).map(|m| self.score_link[m][n] * jet.score[m]).sum::<f64>()
-                    + dot_terms(&self.link[n], &jet.sigma[0])
-            }),
-        };
-        let square = turned.a * jet.a
-            + turned.b * jet.b
-            + dot_terms(&turned.score, &jet.score)
-            + dot_terms(&turned.link, &jet.sigma[0]);
-        (square, turned)
-    }
-
-    /// `G` against the direction `u = a + b·z` in both slots.
-    #[inline]
-    fn index_index(&self, z: f64) -> f64 {
-        self.aa + z * (2.0 * self.ab + z * self.bb)
-    }
-
-    /// `G` against `u` in one slot and `Σ_m c_m·σ^m` in the other.
-    #[inline]
-    fn index_link(&self, z: f64, powers: &[f64; TERMS]) -> f64 {
-        dot_terms(&self.a_link, powers) + z * dot_terms(&self.b_link, powers)
-    }
-
-    /// `⟨G, ζ′⟩` for the index's second derivative `ζ′`.
-    #[inline]
-    fn second_trace(&self, jet: &IndexJet) -> f64 {
-        jet.bend * self.index_index(jet.z)
-            + 2.0 * dot_terms(&self.b_score, &jet.t)
-            + 2.0 * self.index_link(jet.z, &jet.sigma[1])
-    }
-}
-
-struct LocalVector {
-    a: f64,
-    b: f64,
-    score: [f64; TERMS],
-    link: [f64; TERMS],
-}
-
-/// The unscaled index `u + b·h(z) + w(u)` at one score, in the coordinates
-/// `(a, b, t^m, σ^m)`: its gradient is `(a, b, score, sigma[0])`.
-struct IndexJet {
-    z: f64,
-    a: f64,
-    b: f64,
-    t: [f64; TERMS],
-    /// `b·t^m`.
-    score: [f64; TERMS],
-    /// `σ^m` and its first three derivatives.
-    sigma: [[f64; TERMS]; 4],
-    /// `w″(u)` and `w‴(u)`.
-    bend: f64,
-    twist: f64,
-}
-
-impl IndexJet {
-    #[inline]
-    fn new(
-        z: f64,
-        b: f64,
-        warp: f64,
-        w: &[f64; TERMS],
-        t: [f64; TERMS],
-        sigma: [[f64; TERMS]; 4],
-    ) -> Self {
-        let a = 1.0 + dot_terms(w, &sigma[1]);
-        Self {
-            z,
-            a,
-            b: z * a + warp,
-            t,
-            score: t.map(|power| b * power),
-            sigma,
-            bend: dot_terms(w, &sigma[2]),
-            twist: dot_terms(w, &sigma[3]),
-        }
-    }
-
-    /// Add `c₀·ζ + c₁·ζ′·v + c₂·ζ″[G]`, with `ζ`, `ζ′` and `ζ″` the index's
-    /// first three derivatives and `v = turned`.
-    #[inline]
-    fn accumulate_third(
-        &self,
-        gram: &LocalGram,
-        turned: &LocalVector,
-        [c0, c1, c2]: [f64; 3],
-        [out_a, out_b]: [&mut f64; 2],
-        out_score: &mut [f64; TERMS],
-        out_link: &mut [f64; TERMS],
-    ) {
-        let z = self.z;
-        let along_u = turned.a + z * turned.b;
-        let index_index = gram.index_index(z);
-        let through_u = c1 * (self.bend * along_u + dot_terms(&self.sigma[1], &turned.link))
-            + c2 * (self.twist * index_index + 2.0 * gram.index_link(z, &self.sigma[2]));
-        *out_a += c0 * self.a + through_u;
-        *out_b += c0 * self.b + z * through_u + c1 * dot_terms(&self.t, &turned.score);
-        for m in 0..TERMS {
-            out_score[m] += c0 * self.score[m] + c1 * turned.b * self.t[m];
-            out_link[m] += c0 * self.sigma[0][m]
-                + c1 * along_u * self.sigma[1][m]
-                + c2 * index_index * self.sigma[2][m];
         }
     }
 }
