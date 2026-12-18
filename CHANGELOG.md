@@ -194,6 +194,10 @@
   `y ~ matern(x)` on 20,000 rows could give 0.0 for a curve that followed a wave. The matrix now
   comes from the root of the covariance and keeps its digits, and so do the frequentist covariance and the
   reference degrees of freedom, which are read from it.
+- **The slope of a separated yes/no fit no longer depends on the number of rows.** Such a fit has the
+  Jeffreys prior, which stopped telling small amounts of information apart too early. With rows one unit
+  apart and the events on one side of zero, the slope was 0.86 for 100 rows and 3.17 for 1,000. It is now
+  the same for 100, 1,000 and 10,000 rows to one part in a thousand.
 - **A separated yes/no fit averages its predictions over its own posterior.** Such a fit has the Jeffreys
   prior, and its predictions were averaged over the normal at the mode. With the last 12 of 300 rows as the
   events, the predicted probabilities added up to 17.8. They are now averaged over the normal nearest to the
