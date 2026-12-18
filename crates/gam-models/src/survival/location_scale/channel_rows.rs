@@ -2,10 +2,11 @@
 //! location or the log-σ design adds to the joint criterion comes from
 //! [`design_motion`], out of the row programs that give the Hessian.
 
+use super::wiggle_row::{ENTRY_ORDERS, EXIT_ORDERS};
 use super::*;
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::gamlss::SharedDesign;
-use crate::gamlss::channel_rows::ChannelRow;
+use crate::gamlss::channel_rows::{ChannelRow, Channels};
 use crate::gamlss::design_motion;
 use crate::gamlss::likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows};
 use gam_runtime::resource::ResourcePolicy;
@@ -16,7 +17,7 @@ const EXIT_ENTRY: [(usize, usize); 2] = [(3, 4), (6, 7)];
 /// Which of [`EXIT_ENTRY`] read one design, because their block does not vary
 /// with time. The exit channel then stands for both.
 #[derive(Clone, Copy)]
-struct Tied([bool; 2]);
+pub(super) struct Tied([bool; 2]);
 
 impl Tied {
     fn pairs(self) -> impl Iterator<Item = (usize, usize)> {
@@ -25,7 +26,7 @@ impl Tied {
     }
 
     /// A direction in the channels, in the row program's primaries.
-    fn spread<const K: usize>(self, z: &[f64; K]) -> [f64; K] {
+    pub(super) fn spread<const K: usize>(self, z: &[f64; K]) -> [f64; K] {
         let mut z = *z;
         for (exit, entry) in self.pairs() {
             z[entry] = z[exit];
@@ -33,7 +34,7 @@ impl Tied {
         z
     }
 
-    fn gather<const K: usize>(self, mut gradient: [f64; K]) -> [f64; K] {
+    pub(super) fn gather<const K: usize>(self, mut gradient: [f64; K]) -> [f64; K] {
         for (exit, entry) in self.pairs() {
             gradient[exit] += gradient[entry];
             gradient[entry] = 0.0;
@@ -41,7 +42,7 @@ impl Tied {
         gradient
     }
 
-    fn gather_both<const K: usize>(self, mut matrix: [[f64; K]; K]) -> [[f64; K]; K] {
+    pub(super) fn gather_both<const K: usize>(self, mut matrix: [[f64; K]; K]) -> [[f64; K]; K] {
         for (exit, entry) in self.pairs() {
             let moved = std::mem::replace(&mut matrix[entry], [0.0; K]);
             for (kept, moved) in matrix[exit].iter_mut().zip(moved) {
@@ -96,119 +97,6 @@ impl ChannelRow<SLS_ROW_K> for SurvivalLsRow {
     }
 }
 
-/// Taylor coefficients of the link wiggle that a row reads: `0..=4` at the exit
-/// index, whose rate factor `1 + B′(q)·β_w` asks for one more, `0..=3` at entry.
-const EXIT_ORDERS: usize = 5;
-const ENTRY_ORDERS: usize = 4;
-/// The nine primaries and those Taylor coefficients.
-const SLS_WIGGLE_K: usize = SLS_ROW_K + EXIT_ORDERS + ENTRY_ORDERS;
-/// The amplitudes of [`SurvivalLsWiggleRow::evaluate`]: one for each Taylor
-/// coefficient, zero at the current wiggle, and one for the current wiggle.
-const AMPLITUDES: usize = EXIT_ORDERS + ENTRY_ORDERS + 1;
-const PROGRAM_K: usize = SLS_ROW_K + AMPLITUDES;
-
-/// One row of a family with a link wiggle.
-#[derive(Clone, Copy)]
-pub(crate) struct SurvivalLsWiggleRow {
-    likelihood: Option<([f64; SLS_ROW_K], SurvivalExactRowKernel)>,
-    /// The current wiggle's derivatives from its value on, at the entry index and
-    /// at the exit index.
-    entry: [f64; 5],
-    exit: [f64; 6],
-    tied: Tied,
-}
-
-impl SurvivalLsWiggleRow {
-    /// Run the wiggle's row program on the basis `1, δ, δ²/2, …` in the distance
-    /// `δ` from the row's own index, whose amplitudes are Taylor coefficients.
-    fn evaluate<T>(
-        &self,
-        program: impl FnOnce(
-            &[f64; SLS_ROW_K],
-            &[f64; AMPLITUDES],
-            &SurvivalExactRowKernel,
-            &SlsWiggleRowBasis<'_>,
-        ) -> T,
-    ) -> Option<T> {
-        let (primary, kernel) = self.likelihood.as_ref()?;
-        let current = AMPLITUDES - 1;
-        let mut amplitudes = [0.0; AMPLITUDES];
-        amplitudes[current] = 1.0;
-        let mut entry = [[0.0; AMPLITUDES]; 5];
-        let mut exit = [[0.0; AMPLITUDES]; 6];
-        for (order, basis) in entry.iter_mut().enumerate() {
-            if order < ENTRY_ORDERS {
-                basis[EXIT_ORDERS + order] = 1.0;
-            }
-            basis[current] = self.entry[order];
-        }
-        for (order, basis) in exit.iter_mut().enumerate() {
-            if order < EXIT_ORDERS {
-                basis[order] = 1.0;
-            }
-            basis[current] = self.exit[order];
-        }
-        let basis = SlsWiggleRowBasis {
-            b_u0: entry.each_ref().map(|basis| basis.as_slice()),
-            b_u1: exit.each_ref().map(|basis| basis.as_slice()),
-        };
-        Some(program(primary, &amplitudes, kernel, &basis))
-    }
-
-    /// A channel direction, along which the current wiggle's amplitude rests.
-    fn direction(&self, z: &[f64; SLS_WIGGLE_K]) -> [f64; PROGRAM_K] {
-        let z = self.tied.spread(z);
-        std::array::from_fn(|c| z.get(c).copied().unwrap_or(0.0))
-    }
-
-    /// The channels' part of the program's row-major matrix.
-    fn channels(&self, matrix: Option<Vec<f64>>) -> [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K] {
-        matrix.map_or([[0.0; SLS_WIGGLE_K]; SLS_WIGGLE_K], |matrix| {
-            self.tied.gather_both(std::array::from_fn(|c| {
-                std::array::from_fn(|d| matrix[c * PROGRAM_K + d])
-            }))
-        })
-    }
-}
-
-impl ChannelRow<SLS_WIGGLE_K> for SurvivalLsWiggleRow {
-    fn gradient_hessian(&self) -> ([f64; SLS_WIGGLE_K], [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K]) {
-        let (gradient, hessian) = self
-            .evaluate(|primary, amplitudes, kernel, basis| {
-                let mut scratch = SlsWiggleOrder2Scratch::new();
-                sls_wiggle_row_order2(primary, amplitudes, kernel, basis, &mut scratch);
-                (scratch.gradient, scratch.hessian)
-            })
-            .unzip();
-        let gradient = gradient.map_or([0.0; SLS_WIGGLE_K], |gradient| {
-            self.tied.gather(std::array::from_fn(|c| gradient[c]))
-        });
-        (gradient, self.channels(hessian))
-    }
-
-    fn third(&self, z: &[f64; SLS_WIGGLE_K]) -> [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K] {
-        let z = self.direction(z);
-        self.channels(self.evaluate(|primary, amplitudes, kernel, basis| {
-            let mut scratch = SlsWiggleThirdScratch::new();
-            sls_wiggle_row_third(primary, amplitudes, kernel, basis, &z, &mut scratch);
-            scratch.third
-        }))
-    }
-
-    fn fourth(
-        &self,
-        z: &[f64; SLS_WIGGLE_K],
-        w: &[f64; SLS_WIGGLE_K],
-    ) -> [[f64; SLS_WIGGLE_K]; SLS_WIGGLE_K] {
-        let [z, w] = [z, w].map(|direction| self.direction(direction));
-        self.channels(self.evaluate(|primary, amplitudes, kernel, basis| {
-            let mut scratch = SlsWiggleFourthScratch::new();
-            sls_wiggle_row_fourth(primary, amplitudes, kernel, basis, &z, &w, &mut scratch);
-            scratch.fourth
-        }))
-    }
-}
-
 impl SurvivalLocationScaleFamily {
     /// What the ψ of the location and log-σ designs add to the joint criterion.
     pub(crate) fn design_motion(
@@ -237,18 +125,15 @@ impl SurvivalLocationScaleFamily {
     /// neither has the rate of a block that does not vary with time.
     fn primary_designs(
         &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
+        dynamic: &SurvivalDynamicGeometry,
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let time = [dynamic.time_jac_entry, dynamic.time_jac_exit, dynamic.time_jac_deriv];
+        let time = [&dynamic.time_jac_entry, &dynamic.time_jac_exit, &dynamic.time_jac_deriv];
         let mut designs: Vec<ChannelDesign> = time
             .into_iter()
             .enumerate()
             .map(|(copy, design)| ChannelDesign {
-                design: SharedDesign::new(design),
+                design: SharedDesign::new(design.clone()),
                 block: Self::BLOCK_TIME,
                 copy,
                 copies: 3,
@@ -279,6 +164,74 @@ impl SurvivalLocationScaleFamily {
         }
         Ok(designs)
     }
+
+    /// The rows with a link wiggle at `dynamic`, every part divided by `exp(log_scale)`.
+    ///
+    /// The wiggle bends the plain index `q = −η_t·e^{−η_ls}`, so its bases are taken there.
+    /// `dynamic.q_exit` and `dynamic.q_entry` are bent already.
+    fn wiggle_rows(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        log_scale: f64,
+    ) -> Result<LikelihoodRows<SurvivalLsWiggleRow>, String> {
+        let (Some(knots), Some(degree), Some(beta)) =
+            (&self.wiggle_knots, self.wiggle_degree, &dynamic.wiggle_beta)
+        else {
+            return Err("a link wiggle needs its knots, its degree and its coefficients".to_string());
+        };
+        let entry: [Array2<f64>; 5] =
+            survival_wiggle_derivatives(dynamic.q_base_entry.view(), knots, degree)?;
+        let exit: [Array2<f64>; 6] =
+            survival_wiggle_derivatives(dynamic.q_base_exit.view(), knots, degree)?;
+        if exit[0].ncols() != beta.len() {
+            return Err(format!(
+                "a link wiggle of {} columns has {} coefficients",
+                exit[0].ncols(),
+                beta.len()
+            ));
+        }
+        let entry_bend: [Array1<f64>; 4] = std::array::from_fn(|order| entry[order + 1].dot(beta));
+        let exit_bend: [Array1<f64>; 5] = std::array::from_fn(|order| exit[order + 1].dot(beta));
+        let kernel = self.survival_ls_row_kernel_rescaled(dynamic, log_scale);
+        let tied = self.tied();
+        let rows = (0..self.n).into_par_iter().map(|row| {
+            Ok::<_, String>(SurvivalLsWiggleRow {
+                likelihood: kernel.row_nll_inputs_opt(row)?,
+                entry_bend: bend_at(&entry_bend, row),
+                exit_bend: bend_at(&exit_bend, row),
+                tied,
+            })
+        });
+        let rows = rows.collect::<Result<_, _>>()?;
+        let exit = exit.into_iter().take(EXIT_ORDERS);
+        Ok(LikelihoodRows {
+            rows,
+            basis: exit.chain(entry.into_iter().take(ENTRY_ORDERS)).map(Arc::new).collect(),
+        })
+    }
+
+    /// [`Self::wiggle_rows`] and their channels.
+    pub(super) fn wiggle_channels(
+        &self,
+        dynamic: &SurvivalDynamicGeometry,
+        log_scale: f64,
+    ) -> Result<WiggleChannels, String> {
+        let rows = self.wiggle_rows(dynamic, log_scale)?;
+        let designs = self.primary_designs(dynamic, &self.policy)?;
+        let channels = rows.reading(&designs, &self.joint_block_offsets());
+        Ok((channels, rows.rows))
+    }
+}
+
+/// The channels and rows of a family with a link wiggle, which give its joint Hessian and
+/// the derivatives of that.
+pub(super) type WiggleChannels = (Channels, Vec<SurvivalLsWiggleRow>);
+
+/// The derivatives of `q + B(q)·β` in `q` at one row, from those of `B(q)·β`.
+fn bend_at<const ORDERS: usize>(wiggle: &[Array1<f64>; ORDERS], row: usize) -> [f64; ORDERS] {
+    let mut bend = wiggle.each_ref().map(|derivative| derivative[row]);
+    bend[0] += 1.0;
+    bend
 }
 
 impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
@@ -292,7 +245,8 @@ impl ChannelRowFamily<SLS_ROW_K> for SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.primary_designs(block_states, specs, policy)
+        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
+        self.primary_designs(&self.build_dynamic_geometry(block_states)?, policy)
     }
 
     fn likelihood_rows(
@@ -327,7 +281,8 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         specs: &[ParameterBlockSpec],
         policy: &ResourcePolicy,
     ) -> Result<Vec<ChannelDesign>, String> {
-        self.primary_designs(block_states, specs, policy)
+        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily design motion")?;
+        self.primary_designs(&self.build_dynamic_geometry(block_states)?, policy)
     }
 
     /// The rows are as deep for one direction as for two.
@@ -339,26 +294,6 @@ impl ChannelRowFamily<SLS_WIGGLE_K> for SurvivalLocationScaleFamily {
         if directions > 2 {
             return Err("the link-wiggle row ends at its fourth derivative".to_string());
         }
-        let dynamic = self.build_dynamic_geometry(block_states)?;
-        let SurvivalLsWiggleRowKernel { base, betaw, b_u0, b_u1, .. } =
-            SurvivalLsWiggleRowKernel::new(self, &dynamic, 0.0)?;
-        let betaw = Array1::from(betaw);
-        let entry = b_u0.each_ref().map(|basis| basis.dot(&betaw));
-        let exit = b_u1.each_ref().map(|basis| basis.dot(&betaw));
-        let tied = self.tied();
-        let rows = (0..self.n).into_par_iter().map(|row| {
-            Ok::<_, String>(SurvivalLsWiggleRow {
-                likelihood: base.row_nll_inputs_opt(row)?,
-                entry: entry.each_ref().map(|values| values[row]),
-                exit: exit.each_ref().map(|values| values[row]),
-                tied,
-            })
-        });
-        let rows = rows.collect::<Result<_, _>>()?;
-        let exit = b_u1.into_iter().take(EXIT_ORDERS);
-        Ok(LikelihoodRows {
-            rows,
-            basis: exit.chain(b_u0.into_iter().take(ENTRY_ORDERS)).map(Arc::new).collect(),
-        })
+        self.wiggle_rows(&self.build_dynamic_geometry(block_states)?, 0.0)
     }
 }
