@@ -10,12 +10,11 @@
 //! Subtracting `S_λ` from `H` does not bring `XᵀWX` back, for its digits went when `H` was formed.
 
 use gam_linalg::faer_ndarray::householder_r;
-use gam_linalg::matrix::{DesignMatrix, SparseDesignMatrix};
+use gam_linalg::matrix::{DenseDesignOperator, DesignMatrix, SparseDesignMatrix};
 use gam_linalg::pairwise_reduce::{
     deterministic_try_block_fold_by_work, par_deterministic_try_block_fold_by_work,
 };
 use gam_runtime::resource::MemoryGovernor;
-use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView1, ArrayViewMut2, ShapeBuilder, s};
 use std::collections::BTreeSet;
 
@@ -31,6 +30,10 @@ fn row_block(p: usize) -> usize {
 /// `2p` rows on each level above, on `p` columns or fewer. To first order
 /// `Δ log|H| = 2·tr(B⁺ΔB)`. Row `j` of `B⁺` has the length `(H⁻¹)_jj^½`, given as `spread`, so that
 /// is at most `2γ·Σ_j ‖b_j‖·(H⁻¹)_jj^½`, whatever the columns' units.
+///
+/// The root that `SparseFactorDesign::weighted_row_root` takes from a Gram in two words, and then
+/// one QR of its few rows, moves a column by less. The rounding `4m·8u²` of that Gram for the `m`
+/// rows of a block is `6u·√(q·m)` in a root with `q` columns.
 pub(crate) fn rows_logdet_error(
     column_norms: &Array1<f64>,
     source_rows: usize,
@@ -60,12 +63,10 @@ fn rows_by_rarest_column(design: &SparseDesignMatrix) -> Vec<usize> {
     rows
 }
 
-/// The triangular factor of some rows on the columns they touch, and the squared lengths of all
-/// columns.
+/// The triangular factor of some rows on the columns they touch.
 struct RowFactor {
     columns: Vec<usize>,
     upper: Array2<f64>,
-    column_sq: Array1<f64>,
 }
 
 impl RowFactor {
@@ -77,8 +78,7 @@ impl RowFactor {
     }
 }
 
-/// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`, and the squared lengths
-/// of its columns.
+/// The triangular factor of `√W·X`, or of `√W·[X z]` with a response `z`.
 ///
 /// Each block of rows is factored by itself, and the factors are combined in pairs
 /// (`R ← qr([R_a; R_b])`) on a tree that depends on the number of rows alone. So the design is read
@@ -91,12 +91,15 @@ impl RowFactor {
 /// curvature far below that. In one with 300 rows and 14 columns the six smallest eigenvalues were
 /// rounding, and `½tr(H⁻¹∂H/∂ψ)` read 105.4 where the criterion's own difference was 20.7. Here
 /// `R = Qᵀ(√W·X + ΔB)` with `‖Δb_j‖ ≤ γ·‖b_j‖`.
+///
+/// A design that is evaluated by the nonzeros of its rows gives the same from a Gram in two words,
+/// without a dense row.
 pub(crate) fn weighted_row_root(
     design: &DesignMatrix,
     weights: ArrayView1<'_, f64>,
     response: Option<ArrayView1<'_, f64>>,
     governor: &MemoryGovernor,
-) -> Result<(Array2<f64>, Array1<f64>), String> {
+) -> Result<Array2<f64>, String> {
     let n = design.nrows();
     let of_design = design.ncols();
     let p = of_design + usize::from(response.is_some());
@@ -105,6 +108,9 @@ pub(crate) fn weighted_row_root(
     }
     if weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) {
         return Err("the weights are not all finite and non-negative, so √W·X does not exist".to_string());
+    }
+    if let Some(rows) = design.sparse_rows() {
+        return rows.weighted_row_root(weights, response);
     }
     // The block's size is a memory choice, not a numerical one: every step of the tree is the
     // same backward-stable QR.
@@ -140,14 +146,10 @@ pub(crate) fn weighted_row_root(
             block.column_mut(columns.len()).assign(&z.select(ndarray::Axis(0), &rows));
             columns.push(of_design);
         }
-        let mut column_sq = Array1::<f64>::zeros(p);
         for (mut values, &row) in block.rows_mut().into_iter().zip(&rows) {
             values *= weights[row].sqrt();
-            for (&column, v) in columns.iter().zip(&values) {
-                column_sq[column] += v * v;
-            }
         }
-        Ok(RowFactor { columns, upper: householder_r(block), column_sq })
+        Ok(RowFactor { columns, upper: householder_r(block) })
     };
     let combine = |first: RowFactor, second: RowFactor| {
         let columns = ascending(first.columns.iter().chain(&second.columns).copied());
@@ -155,8 +157,7 @@ pub(crate) fn weighted_row_root(
         let mut stacked = Array2::zeros((above + second.upper.nrows(), columns.len()).f());
         first.write_on(&columns, stacked.slice_mut(s![..above, ..]));
         second.write_on(&columns, stacked.slice_mut(s![above.., ..]));
-        let column_sq = first.column_sq + second.column_sq;
-        Ok(RowFactor { columns, upper: householder_r(stacked), column_sq })
+        Ok(RowFactor { columns, upper: householder_r(stacked) })
     };
     // A design is streamed because it may not fit, so the blocks that run side by side are
     // reserved. That happens once and before the fold: a leaf that waited for memory inside it
@@ -178,39 +179,12 @@ pub(crate) fn weighted_row_root(
         deterministic_try_block_fold_by_work(blocks, block_rows, factor_blocks, combine)
     }?;
     let Some(factor) = folded else {
-        return Ok((Array2::zeros((0, p)), Array1::zeros(p)));
+        return Ok(Array2::zeros((0, p)));
     };
     let every: Vec<usize> = (0..p).collect();
     let mut upper = Array2::zeros((factor.upper.nrows(), p));
     factor.write_on(&every, upper.view_mut());
-    Ok((upper, factor.column_sq))
-}
-
-/// The upper triangular `T` with `TᵀT = XᵀWX + Σ_k λ_k S_k`, from the rows of the design and of
-/// the penalties. The formed sum rounds away what the rows say about nearly collinear columns.
-pub(crate) fn hessian_triangle(
-    design: &DesignMatrix,
-    weights: ArrayView1<'_, f64>,
-    penalties: &[CanonicalPenalty],
-    lambdas: &[f64],
-) -> Result<Array2<f64>, String> {
-    let (triangle, _) = weighted_row_root(design, weights, None, MemoryGovernor::global())?;
-    let mut rows: Vec<Array1<f64>> = triangle.rows().into_iter().map(|row| row.to_owned()).collect();
-    for (penalty, &lambda) in penalties.iter().zip(lambdas) {
-        for penalized in penalty.root.rows() {
-            let mut row = Array1::zeros(design.ncols());
-            row.slice_mut(s![penalty.col_range.clone()]).assign(&(&penalized * lambda.sqrt()));
-            rows.push(row);
-        }
-    }
-    // A penalty at its limit is longer than the data by many digits. With the longest rows first,
-    // the reflections don't mix its rounding into the data.
-    rows.sort_by(|a, b| b.dot(b).total_cmp(&a.dot(a)));
-    let mut stacked = Array2::zeros((rows.len(), design.ncols()).f());
-    for (mut target, row) in stacked.rows_mut().into_iter().zip(&rows) {
-        target.assign(row);
-    }
-    Ok(householder_r(stacked))
+    Ok(upper)
 }
 
 #[cfg(test)]
@@ -246,13 +220,11 @@ mod tests {
                 .install(|| weighted_row_root(&design, weights.view(), None, governor))
                 .expect("the triangle")
         };
-        let (triangle, column_sq) = triangle_on(1, MemoryGovernor::global());
+        let triangle = triangle_on(1, MemoryGovernor::global());
         assert_eq!(triangle.nrows(), p);
         let ample = MemoryGovernor::with_budget_bytes(1 << 30);
         for governor in [&ample, &MemoryGovernor::with_budget_bytes(1)] {
-            let (other, other_sq) = triangle_on(4, governor);
-            assert_eq!(triangle, other);
-            assert_eq!(column_sq, other_sq);
+            assert_eq!(triangle, triangle_on(4, governor));
         }
 
         let (_, got, _) = triangle.svd(false, false).expect("the singular values");
@@ -262,7 +234,8 @@ mod tests {
                 "singular value {got:e} against {expected:e}"
             );
         }
-        for (j, square) in column_sq.iter().enumerate() {
+        for (j, column) in triangle.columns().into_iter().enumerate() {
+            let square = column.dot(&column);
             let expected = (0..p).map(|m| (singular[m] * cosine(j, m, p)).powi(2)).sum::<f64>();
             assert!((square - expected).abs() <= 2e-13 * expected, "column {j}: {square:e}");
         }
@@ -297,18 +270,15 @@ mod tests {
                 weighted_row_root(design, weights.view(), response, MemoryGovernor::global())
                     .expect("the row root")
             };
-            let ((got, got_sq), (expected, expected_sq)) = (root(&sparse), root(&dense));
+            let (got, expected) = (root(&sparse), root(&dense));
             for ((i, j), &value) in got.indexed_iter() {
                 assert!(j >= i || value == 0.0, "({i}, {j}) below the diagonal: {value:e}");
             }
             let (products, twin) = (got.t().dot(&got), expected.t().dot(&expected));
             assert_eq!(products.dim(), twin.dim());
             for ((i, j), value) in products.indexed_iter() {
-                let size = (expected_sq[i] * expected_sq[j]).sqrt();
+                let size = (twin[[i, i]] * twin[[j, j]]).sqrt();
                 assert!((value - twin[[i, j]]).abs() <= 1e-13 * size, "({i}, {j}): {value:e}");
-            }
-            for (got, expected) in got_sq.iter().zip(&expected_sq) {
-                assert!((got - expected).abs() <= 1e-13 * expected, "{got:e} against {expected:e}");
             }
         }
     }

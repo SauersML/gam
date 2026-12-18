@@ -101,6 +101,14 @@ impl SparseFactor {
         Self::leaf(FactorColumns::Sparse(x.clone()))
     }
 
+    /// Whether some of its columns are stored by their nonzeros.
+    pub(super) fn has_sparse_rows(&self) -> bool {
+        let full = |block: &FactorColumns| {
+            matches!(block, FactorColumns::Ones(_) | FactorColumns::Dense(_))
+        };
+        !self.columns.iter().all(full)
+    }
+
     fn raw_ncols(&self) -> usize {
         self.columns.iter().map(FactorColumns::ncols).sum()
     }
@@ -463,6 +471,27 @@ impl RunRows {
             }
         }
     }
+
+    /// `out += S[rows, :]ᵀ·products` for row-major matrices of `width` columns.
+    #[inline(always)]
+    fn add_transposed_body(
+        &self,
+        rows: Range<usize>,
+        products: &[f64],
+        width: usize,
+        out: &mut [f64],
+    ) {
+        for (row, line) in rows.zip(products.chunks_exact(width)) {
+            for (start, run) in self.row(row) {
+                let block = &mut out[start * width..(start + RUN) * width];
+                for (out, &value) in block.chunks_exact_mut(width).zip(run) {
+                    for (out, &product) in out.iter_mut().zip(line) {
+                        *out = value.mul_add(product, *out);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Multiply-adds one row of `runs` runs costs in [`RunRows::gram_rows`].
@@ -505,14 +534,14 @@ fn add_run(out: &mut [f64], scale: f64, run: &Run) {
 /// Compile a row kernel for `fma,avx2` and pick it when the CPU has them, so
 /// the `mul_add`s are packed instructions. The value is the same either way.
 macro_rules! row_kernel {
-    ($name:ident, $wide:ident, $body:ident, ($($arg:ident: $ty:ty),*)) => {
+    ($name:ident, $wide:ident, $body:ident, ($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = "fma,avx2")]
-        fn $wide(&self, $($arg: $ty),*) {
+        fn $wide(&self, $($arg: $ty),*) $(-> $ret)? {
             self.$body($($arg),*)
         }
 
-        fn $name(&self, $($arg: $ty),*) {
+        fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
             #[cfg(target_arch = "x86_64")]
             if crate::products::fma_avx2_available() {
                 // SAFETY: the probe is for exactly the features the variant enables.
@@ -523,14 +552,20 @@ macro_rules! row_kernel {
     };
 }
 
+// Below the macro, which it uses.
+mod two_words;
+
 impl RunRows {
     row_kernel!(gram_rows, gram_rows_wide, gram_rows_body,
         (w: &[f64], rows: Range<usize>, half: &mut [f64]));
     row_kernel!(times, times_wide, times_body,
         (rows: Range<usize>, m: &[f64], width: usize, out: &mut [f64]));
+    row_kernel!(add_transposed, add_transposed_wide, add_transposed_body,
+        (rows: Range<usize>, products: &[f64], width: usize, out: &mut [f64]));
 }
 
 /// The operator `X = S·T` evaluated through its factors.
+#[derive(Clone)]
 pub struct SparseFactorDesign {
     rows: Arc<Governed<RunRows>>,
     /// `T`, `q × p`, row-major.
@@ -588,35 +623,70 @@ impl SparseFactorDesign {
         })
     }
 
-    /// `S·M` over all rows, for a row-major `q × width` matrix, handed to
-    /// `consume` one row chunk at a time together with that chunk's outputs.
-    fn for_each_product_chunk(
-        &self,
-        m: &Array2<f64>,
-        out: &mut Array1<f64>,
-        consume: impl Fn(&[f64]) -> f64 + Sync,
-    ) {
-        let width = m.ncols();
+    /// `X·T₂`, on the same stored rows.
+    pub(super) fn turned(&self, next: &Array2<f64>) -> Self {
+        Self { rows: Arc::clone(&self.rows), transform: self.transformed(next.view()) }
+    }
+
+    /// `‖(XF)_i‖²` for every row `i`.
+    pub fn row_energies(&self, factor: ArrayView2<'_, f64>) -> Array1<f64> {
+        let mut energies = Array1::<f64>::zeros(self.rows.n);
+        let width = factor.ncols();
         if width == 0 {
-            return;
+            return energies;
         }
-        let m = m.as_slice().expect("a fresh product is row-major");
-        let chunk_rows = OPERATOR_ROW_CHUNK_SIZE;
-        out.as_slice_mut()
+        let raw = self.transformed(factor);
+        let raw = raw.as_slice().expect("a fresh product is row-major");
+        energies
+            .as_slice_mut()
             .expect("a fresh vector is contiguous")
-            .par_chunks_mut(chunk_rows)
+            .par_chunks_mut(OPERATOR_ROW_CHUNK_SIZE)
             .enumerate()
             .for_each_init(
-                || vec![0.0; chunk_rows * width],
-                |product, (chunk, out)| {
-                    let start = chunk * chunk_rows;
-                    let product = &mut product[..out.len() * width];
-                    self.rows.times(start..start + out.len(), m, width, product);
-                    for (out, row) in out.iter_mut().zip(product.chunks_exact(width)) {
-                        *out = consume(row);
+                || vec![0.0; OPERATOR_ROW_CHUNK_SIZE * width],
+                |product, (chunk, energies)| {
+                    let start = chunk * OPERATOR_ROW_CHUNK_SIZE;
+                    let product = &mut product[..energies.len() * width];
+                    self.rows.times(start..start + energies.len(), raw, width, product);
+                    for (energy, row) in energies.iter_mut().zip(product.chunks_exact(width)) {
+                        *energy = row.iter().map(|value| value * value).sum();
                     }
                 },
             );
+        energies
+    }
+
+    /// `Xᵀ·diag(w)·X·V`, two passes over the nonzeros of a row for all columns of `V` together.
+    pub fn normal_product(&self, weights: &Array1<f64>, v: ArrayView2<'_, f64>) -> Array2<f64> {
+        let (n, q, width) = (self.rows.n, self.rows.q, v.ncols());
+        assert_eq!(weights.len(), n);
+        if width == 0 {
+            return Array2::zeros((self.ncols(), 0));
+        }
+        let raw = self.transformed(v);
+        let raw = raw.as_slice().expect("a fresh product is row-major");
+        let sum = crate::pairwise_reduce::par_deterministic_block_fold_by_work(
+            n.div_ceil(OPERATOR_ROW_CHUNK_SIZE),
+            OPERATOR_ROW_CHUNK_SIZE,
+            |chunks| {
+                let mut sum = Array2::<f64>::zeros((q, width));
+                let out = sum.as_slice_mut().expect("a fresh matrix is row-major");
+                let mut product = vec![0.0; OPERATOR_ROW_CHUNK_SIZE * width];
+                for start in chunks.map(|chunk| chunk * OPERATOR_ROW_CHUNK_SIZE) {
+                    let rows = start..(start + OPERATOR_ROW_CHUNK_SIZE).min(n);
+                    let product = &mut product[..rows.len() * width];
+                    self.rows.times(rows.clone(), raw, width, product);
+                    for (line, row) in product.chunks_exact_mut(width).zip(rows.clone()) {
+                        line.iter_mut().for_each(|value| *value *= weights[row]);
+                    }
+                    self.rows.add_transposed(rows, product, width, out);
+                }
+                sum
+            },
+            |sum, partial| sum + partial,
+        )
+        .unwrap_or_else(|| Array2::zeros((q, width)));
+        fast_atb(&self.transform, &sum)
     }
 
     /// `T·M`, row-major.
@@ -728,12 +798,8 @@ impl DenseDesignOperator for SparseFactorDesign {
         })
     }
 
-    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
-        let mut energy = Array1::<f64>::zeros(self.rows.n);
-        self.for_each_product_chunk(&self.transformed(factor), &mut energy, |row| {
-            row.iter().map(|value| value * value).sum()
-        });
-        Some(energy)
+    fn sparse_rows(&self) -> Option<SparseFactorDesign> {
+        Some(self.clone())
     }
 
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {
@@ -849,11 +915,11 @@ mod tests {
     use faer::sparse::{SparseColMat, Triplet};
 
     /// Deterministic values in `(-1, 1)`.
-    fn noise(seed: usize) -> f64 {
+    pub(super) fn noise(seed: usize) -> f64 {
         ((seed as f64 * 12.989_8).sin() * 43_758.545_3).fract()
     }
 
-    fn banded(n: usize, q: usize, seed: usize) -> SparseDesignMatrix {
+    pub(super) fn banded(n: usize, q: usize, seed: usize) -> SparseDesignMatrix {
         let mut triplets = Vec::new();
         for row in 0..n {
             let start = (noise(row * 7 + seed).abs() * (q - RUN + 1) as f64) as usize;
@@ -864,7 +930,7 @@ mod tests {
         SparseDesignMatrix::new(SparseColMat::try_new_from_triplets(n, q, &triplets).unwrap())
     }
 
-    fn matrix(rows: usize, cols: usize, seed: usize) -> Array2<f64> {
+    pub(super) fn matrix(rows: usize, cols: usize, seed: usize) -> Array2<f64> {
         Array2::from_shape_fn((rows, cols), |(i, j)| noise(i * 131 + j * 17 + seed))
     }
 
@@ -876,7 +942,7 @@ mod tests {
 
     /// `[1 | parametric | B₁Z₁ | B₂Z₂ − C·R]`, conditioned: the shape a term
     /// collection with two centered B-splines hands the solver.
-    fn collection(n: usize) -> DesignMatrix {
+    pub(super) fn collection(n: usize) -> DesignMatrix {
         let parametric = Array2::from_shape_fn((n, 2), |(i, j)| match j {
             0 => f64::from(u8::from(i % 3 == 0)),
             _ => noise(i + 5),
@@ -942,7 +1008,7 @@ mod tests {
 
         let f = matrix(p, 7, 41);
         let xf = x.dot(&f);
-        let energy = factored.structured_row_energy(f.view()).unwrap();
+        let energy = factored.sparse_rows().unwrap().row_energies(f.view());
         close(
             &column(&energy),
             &column(&xf.map_axis(Axis(1), |row| row.dot(&row))),
@@ -965,7 +1031,7 @@ mod tests {
         let reparam =
             crate::matrix::ReparamOperator::new(design.with_sparse_factor(), Arc::new(q));
         let f = matrix(x.ncols(), 5, 2);
-        let energy = reparam.structured_row_energy(f.view()).unwrap();
+        let energy = reparam.sparse_rows().unwrap().row_energies(f.view());
         let expected = x.dot(&f).map_axis(Axis(1), |row| row.dot(&row));
         close(&column(&energy), &column(&expected));
         let design = DesignMatrix::Dense(DenseDesignMatrix::from(Arc::new(reparam)));
@@ -982,6 +1048,34 @@ mod tests {
         let factored = DesignMatrix::Dense(design).with_sparse_factor();
         assert!(factored.as_dense_ref().is_none());
         close(&factored.to_dense(), &product);
+    }
+
+    #[test]
+    fn a_matrix_less_a_product_is_a_matrix_and_keeps_its_factor() {
+        let (n, q) = (3_000, 60);
+        let sparse = banded(n, q, 6);
+        let z = matrix(q, q - 1, 8);
+        let product = DesignMatrix::Sparse(sparse.clone()).to_dense().dot(&z);
+        let (columns, coefficients) = (matrix(n, 2, 4), matrix(2, q - 1, 5));
+        let expected = &product - &columns.dot(&coefficients);
+        let less = |design: DenseDesignMatrix| {
+            design.minus_product(columns.view(), coefficients.view())
+        };
+
+        let factored = less(DenseDesignMatrix::from_sparse_product(product.clone(), &sparse, &z));
+        let factored = factored.expect("a product that is written out");
+        let full = less(DenseDesignMatrix::from(product)).expect("a matrix");
+        for design in [&factored, &full] {
+            assert!(design.is_materialized_dense());
+            close(&design.to_dense(), &expected);
+        }
+        let by_nonzeros = DesignMatrix::Dense(factored).with_sparse_factor();
+        assert!(by_nonzeros.as_dense_ref().is_none());
+        close(&by_nonzeros.to_dense(), &expected);
+        assert!(DesignMatrix::Dense(full).with_sparse_factor().as_dense_ref().is_some());
+
+        let operator = DenseDesignMatrix::from(Arc::new(DesignMatrix::Sparse(sparse)));
+        assert!(less(operator).is_none());
     }
 
     /// At `mean/scale = 1e8` the raw column's `Σwx²` holds none of the digits

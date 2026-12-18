@@ -306,6 +306,7 @@ fn fit_expectile(
     refuse_family_of_the_other_response(config, survival)?;
     let gaussian = expectile_working_config(formula, config, &levels)?;
     let mat = materialize_resolved(formula, data, &gaussian, false)?;
+    refuse_constraints_beside_a_varying_spread(&mat.request)?;
     let result = match levels.as_slice() {
         [tau] => FitResult::Standard(fit_expectile_laws(mat.request, *tau)?),
         _ => FitResult::ExpectileLocationScale(fit_expectile_location_scale(mat.request, levels)?),

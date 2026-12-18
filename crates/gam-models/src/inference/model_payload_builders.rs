@@ -766,14 +766,13 @@ pub(crate) fn payload_for_survival_marginal_slope(
     time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
     let marginal = frozen(&result.marginalspec_resolved, &result.marginal_design, "marginal")?;
-    let slope = frozen(&result.slopespec_resolved, &result.slope_design, "slope")?;
     let slope_formula =
         fit_config.slope_formula.clone().unwrap_or_else(|| "same-as-main".to_string());
     let z_column = setting(&fit_config.z_column, "z_column")?;
     result.latent_law_consumed.require_recorded("survival marginal-slope payload")?;
     let conditional = result.persisted_latent_z_calibrations()?;
-    let score_covariance = result.persistable_score_covariance()?;
-    let score_covariance = score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
+    let score_covariance =
+        result.score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
     let mut payload = new_survival_payload(
         formula,
         royston_parmar(
@@ -831,7 +830,8 @@ pub(crate) fn payload_for_survival_marginal_slope(
         payload.survival_marginal_slope_joint_latent_law = Some(law.clone());
     } else {
         payload.z_columns = vec![z_column];
-        payload.resolved_slopespecs = vec![slope];
+        payload.resolved_slopespecs =
+            vec![frozen(&result.slopespec_resolved, &result.slope_design, "slope")?];
     }
     payload.slope_time_basis = result.slope_time_basis;
     payload.slope_formula = Some(slope_formula);
@@ -1125,10 +1125,7 @@ mod joint_latent_law_save_tests {
         let law = |maps: Vec<Option<LatentZConditionalCalibration>>| {
             crate::survival::marginal_slope::SurvivalJointLatentLaw {
                 score_dim: 2,
-                residual_nodes: vec![vec![-1.0, 0.0], vec![0.0, 1.0], vec![1.0, -1.0]],
-                weights: vec![0.25, 0.5, 0.25],
-                score_mean: vec![0.0, 0.0],
-                pooled_factor: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+                finite: None,
                 conditional: None,
                 score_location: vec![0.0, 0.0],
                 score_scale: vec![1.0, 1.0],

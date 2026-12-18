@@ -156,10 +156,10 @@ pub(crate) fn materialize_standard<'a>(
     options.evidence_only = config.evidence_only
         && linkwiggle.is_none()
         && (!family.is_gaussian_identity() || spec.has_constrained_terms())
-        && spec
-            .smooth_terms
-            .iter()
-            .any(|term| gam_terms::smooth::adaptive_refinement_can_nest(&term.basis));
+        && spec.smooth_terms.iter().any(|term| {
+            gam_terms::smooth::grows_with_the_rows(&term.basis)
+                && gam_terms::smooth::adaptive_refinement_can_nest(&term.basis)
+        });
     let kappa_options = config.spatial_optimization.clone();
 
     let wiggle = match linkwiggle {
@@ -287,14 +287,17 @@ mod linkwiggle_link_tests {
     fn a_learned_link_is_not_fitted_twice_at_the_size_it_chose() {
         let data = binary_dataset();
         let sizing = FitConfig { evidence_only: true, ..binomial() };
-        for (formula, stops_early) in
-            [("b ~ s(x)", true), ("b ~ s(x) + link(type=flexible(probit))", false)]
-        {
+        for (formula, stops_early) in [
+            ("b ~ s(x)", true),
+            // Its size is known, and its knots seldom move.
+            ("b ~ s(x, k=5)", false),
+            ("b ~ s(x) + link(type=flexible(probit))", false),
+        ] {
             let model = materialize(formula, &data, &sizing).expect(formula);
             let FitRequest::Standard(request) = model.request else {
                 panic!("`{formula}` must be a standard request");
             };
-            assert_eq!(request.wiggle.is_none(), stops_early, "`{formula}`");
+            assert_eq!(request.wiggle.is_some(), formula.contains("link("), "`{formula}`");
             assert_eq!(request.options.evidence_only, stops_early, "`{formula}`");
         }
     }

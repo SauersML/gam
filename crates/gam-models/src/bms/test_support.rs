@@ -1,6 +1,6 @@
 //! What several test modules share: six rows with both deviations, a derivative held to a
-//! difference, and the ordinary standard-normal row as one jet program, the reference tower its
-//! closed forms are compared against.
+//! difference, what chance allows a count and a set of p-values, and the ordinary standard-normal
+//! row as one jet program, the reference tower its closed forms are compared against.
 
 use super::family::*;
 use super::*;
@@ -109,6 +109,35 @@ impl FlexFixture {
         }
         states
     }
+}
+
+/// The counts of `trials` independent events of probability `rate` that chance allows: one below
+/// them, and one above them, has a probability under 1e-3.
+pub(super) fn count_band(trials: u32, rate: f64) -> std::ops::RangeInclusive<u32> {
+    let mut mass = (1.0 - rate).powi(trials as i32);
+    let mut up_to_most = mass;
+    let (mut least, mut most) = (0, 0);
+    while 1.0 - up_to_most > 1e-3 {
+        if up_to_most < 1e-3 {
+            least = most + 1;
+        }
+        mass *= f64::from(trials - most) / f64::from(most + 1) * (rate / (1.0 - rate));
+        up_to_most += mass;
+        most += 1;
+    }
+    least..=most
+}
+
+/// Fails unless `p_values` are as uniform on (0, 1) as all but a fraction `level` of uniform
+/// samples.
+pub(super) fn assert_uniform(what: &str, mut p_values: Vec<f64>, level: f64) {
+    p_values.sort_by(f64::total_cmp);
+    let count = p_values.len() as f64;
+    let distance = p_values.iter().enumerate().fold(0.0_f64, |distance, (i, &p)| {
+        distance.max(p - i as f64 / count).max((i + 1) as f64 / count - p)
+    });
+    let bound = kolmogorov_critical_distance(level, count);
+    assert!(distance <= bound, "{what}: {distance} from uniform, above {bound}");
 }
 
 /// [`difference_misses_at`] a step of `1e-3`.

@@ -1,5 +1,5 @@
 use super::*;
-use gam_solve::gauge::Gauge;
+use gam_problem::gauge::Gauge;
 
 pub(crate) fn time_derivative_guard_rows(
     design_derivative_exit: &DesignMatrix,

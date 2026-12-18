@@ -233,7 +233,7 @@ fn a_latent_cloglog_fit_takes_the_observed_information() {
     let link = latent_cloglog();
     let likelihood =
         GlmLikelihoodSpec::canonical(LikelihoodSpec::new(ResponseFamily::Binomial, link.clone()));
-    assert!(supports_observed_hessian_curvature_for_likelihood(&likelihood, &link));
+    assert!(supports_observed_hessian_curvature_for_likelihood(&likelihood));
     let [no, yes] = [0.0, 1.0].map(|y| {
         bernoulli_observed_information_jet(&link, -0.4, y, 1.0, 1.0).expect("information")[0]
     });
@@ -275,7 +275,6 @@ fn a_saturated_row_keeps_its_variance() {
             array![eta].view(),
             array![1.0].view(),
             &likelihood,
-            &link,
             ResidualKind::Pearson,
         )
         .expect("a Pearson residual");

@@ -1,3 +1,4 @@
+use super::optimizer::ModeInverse;
 use super::*;
 
 /// Default inner P-IRLS tolerance floor.
@@ -11,7 +12,6 @@ pub(crate) const PIRLS_INNER_TOLERANCE_FLOOR: f64 = 1e-6;
 #[derive(Clone)]
 pub(crate) struct RemlConfig {
     pub(crate) likelihood: GlmLikelihoodSpec,
-    pub(crate) link_kind: InverseLink,
     pub(crate) pirls_convergence_tolerance: f64,
     pub(crate) max_iterations: usize,
     pub(crate) reml_convergence_tolerance: f64,
@@ -27,10 +27,8 @@ impl RemlConfig {
         // The inner tolerance is at most the outer tolerance, so tightening the outer also
         // tightens the inner, and never coarser than the floor.
         let pirls_tol = reml_tol.min(PIRLS_INNER_TOLERANCE_FLOOR);
-        let link_kind = likelihood.spec.link.clone();
         Self {
             likelihood,
-            link_kind,
             pirls_convergence_tolerance: pirls_tol,
             max_iterations: 0,
             reml_convergence_tolerance: reml_tol,
@@ -44,20 +42,17 @@ impl RemlConfig {
         self
     }
 
-    pub(crate) fn link_function(&self) -> LinkFunction {
-        self.link_kind.link_function()
+    /// Whether the criterion and its inner solve carry the Jeffreys term.
+    pub(crate) fn carries_jeffreys(&self) -> bool {
+        self.firth_bias_reduction && self.likelihood.spec.supports_firth()
     }
 
     pub(crate) fn as_pirls_config(&self) -> pirls::PirlsConfig {
         pirls::PirlsConfig {
             likelihood: self.likelihood.clone(),
-            link_kind: self.link_kind.clone(),
             max_iterations: self.max_iterations,
             convergence_tolerance: self.pirls_convergence_tolerance,
             firth_bias_reduction: self.firth_bias_reduction,
-            // Caller (the REML runtime) populates this hint just before
-            // each `execute_pirls_if_needed` call from the cached final
-            // λ of the previous successful PIRLS solve.
         }
     }
 }
@@ -90,7 +85,7 @@ pub(crate) struct FirstOrderCorrection {
     /// fit that can't hold a `p × p` matrix keeps the correction in this form (#3283).
     pub factor: Array2<f64>,
     pub rho_covariance: Array2<f64>,
-    /// `−J`.
+    /// `J`.
     pub slopes: Array2<f64>,
 }
 
@@ -301,47 +296,41 @@ pub fn invert_identified_rho_hessian(
     Ok(InvertedRhoHessian { root, classifications })
 }
 
-/// The correction at the certified optimum `rho`.
+/// The correction at the certified optimum `rho`, for the coefficients of `fit` with their `inverse`.
+///
+/// The criterion's own solve at `ρ` is another fit where there are constraints: it holds them, and turns
+/// the coefficients where a Gaussian fit without them doesn't.
 ///
 /// `outer_hessian` is the matrix the outer certificate judged. A second assembly at the same `ρ`
 /// differs from it by rounding, and could refuse a point accepted at the edge of the
 /// certificate's resolution (#2748), so one is formed only where there is none.
-pub(crate) fn first_order_correction(
+pub(super) fn first_order_correction(
     reml_state: &RemlState<'_>,
     rho: &Array1<f64>,
-    lambdas: &Array1<f64>,
     fit: &pirls::PirlsResult,
+    inverse: &ModeInverse,
     outer_gradient: &Array1<f64>,
     outer_hessian: Option<&Array2<f64>>,
     measured_error: &[gam_linalg::curvature_resolution::MeasuredHessianError],
     railed: &[usize],
 ) -> Result<FirstOrderCorrection, String> {
-    use gam_linalg::faer_ndarray::FaerCholesky;
-
     let outer_hessian = match outer_hessian {
         Some(judged) => judged.clone(),
         None => reml_state.compute_lamlhessian(rho).map_err(|error| error.to_string())?,
     };
 
-    // The mode response and the penalty map's invariance read the penalties `H` carries,
-    // `S̃_k = Π·S_k·Π` (#2454, #2901). On `y ~ s(x) + s(x, g, bs='fs')` the raw roots moved the
-    // fs coordinate's response by 1.79e4 against a response of 1.09e-6. The invariance is the
-    // same in either basis; the original one keeps the penalties block-local.
-    let penalties = fit.reparam_result.applied_penalties().map_err(|error| error.to_string())?;
-    let original = crate::estimate::reml::applied_canonical_penalties_for(
-        &fit.reparam_result,
-        &reml_state.canonical_penalties,
-    )
-    .map_err(|error| error.to_string())?;
+    // The invariance reads the penalties `H` carries, `S̃_k = Π·S_k·Π` (#2454, #2901), as the slopes do. On
+    // `y ~ s(x) + s(x, g, bs='fs')` the raw roots moved the response of the fs coordinate by 1.79e4
+    // against a response of 1.09e-6.
     let invariance = crate::penalty_invariance::PenaltyMapInvariance::from_canonical_penalties(
-        &original,
+        &inverse.penalties,
         reml_state.p,
     )?;
     let inverted = invert_identified_rho_hessian(
         &outer_hessian,
         invariance.dimension(),
         outer_gradient,
-        invariance.directions_at(lambdas).as_ref(),
+        invariance.directions_at(&inverse.strengths).as_ref(),
         railed,
         measured_error,
     )?;
@@ -354,43 +343,7 @@ pub(crate) fn first_order_correction(
         );
     }
 
-    // `∂β̂/∂ρ_k = −H⁻¹·λ_k S̃_k β̂` through the stationarity system the fit solved: `H` is
-    // `XᵀWX + S`, less the curvature of the Jeffreys term under Firth.
-    let hessian = reml_state.objective_innerhessian(rho).map_err(|error| error.to_string())?;
-    let beta = fit.beta_transformed.as_ref();
-    let p = beta.len();
-    let mut slopes = Array2::<f64>::zeros((p, rho.len()));
-    for (index, penalty) in penalties.iter().enumerate() {
-        let block = penalty.col_range.clone();
-        let image = penalty.root.dot(&beta.slice(s![block.clone()]));
-        slopes
-            .slice_mut(s![block, index])
-            .assign(&(penalty.root.t().dot(&image) * lambdas[index]));
-    }
-    let response = match hessian.cholesky(faer::Side::Lower) {
-        Ok(factor) => {
-            factor.solve_mat_in_place(&mut slopes);
-            slopes
-        }
-        // Each right-hand side lies in `range(S_k)`, orthogonal to `null(H)`, where the
-        // minimum-norm solve is exact (#2901).
-        Err(refusal) => super::identified_hessian::IdentifiedHessianInverse::from_dense(
-            &hessian,
-            fit.reparam_result.e_transformed.nrows(),
-        )
-        .map_err(|error| {
-            format!(
-                "the inner Hessian is not positive definite ({refusal:?}), nor on its identified \
-                 subspace ({error})"
-            )
-        })?
-        .apply(&slopes),
-    };
-    if response.iter().any(|value| !value.is_finite()) {
-        return Err("the response of the mode to the smoothing parameters has no finite solution"
-            .to_string());
-    }
-    let slopes = fit.reparam_result.qs.dot(&-response);
+    let slopes = inverse.slopes(reml_state, fit).map_err(|error| error.to_string())?;
     Ok(FirstOrderCorrection {
         factor: slopes.dot(&inverted.root),
         rho_covariance: inverted.inverse(),
@@ -398,7 +351,7 @@ pub(crate) fn first_order_correction(
     })
 }
 
-/// `XᵀWX` at a fit, in the basis of its `hessian` `H`.
+/// `XᵀWX` at a fit.
 ///
 /// It is assembled and not read off as `H − S`: a penalty at its limit is larger than the data by more
 /// than the digits of the difference. What is left there is rounding of either sign, and along columns
@@ -406,29 +359,12 @@ pub(crate) fn first_order_correction(
 pub(crate) fn data_curvature(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
-    strengths: &Array1<f64>,
-    hessian: &Array2<f64>,
 ) -> Result<Array2<f64>, EstimationError> {
     if let Some(data) = reml_state.gaussian_fixed_cache_if_eligible() {
         return Ok(data.xtwx_orig.clone());
     }
-    if matches!(fit.firth, pirls::FirthDiagnostics::Inactive) {
-        let weights = fit.finalweights.to_owned();
-        return gam_linalg::matrix::LinearOperator::diag_xtw_x(reml_state.x(), &weights)
-            .map_err(EstimationError::InvalidInput);
-    }
-    // The curvature of the Firth term is not in the row weights, so the difference stays, and with it
-    // the digits it loses at a limit.
-    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
-        &fit.reparam_result,
-        &reml_state.canonical_penalties,
-    )?;
-    let mut gram = hessian.clone();
-    for (penalty, &strength) in penalties.iter().zip(strengths) {
-        let columns = penalty.col_range.clone();
-        gram.slice_mut(s![columns.clone(), columns]).scaled_add(-strength, &penalty.local);
-    }
-    Ok(gram)
+    gam_linalg::matrix::LinearOperator::diag_xtw_x(reml_state.x(), &fit.finalweights.to_owned())
+        .map_err(EstimationError::InvalidInput)
 }
 
 /// What `average` makes of a fit whose likelihood is replaced by its parabola at the mode
@@ -457,13 +393,14 @@ pub(crate) fn with_parabola<T>(
     let qs = &fit.reparam_result.qs;
     let beta = qs.dot(fit.beta_transformed.as_ref());
     let gradient = qs.dot(&fit.penalized_gradient_transformed);
-    let gram = data_curvature(reml_state, fit, strengths, hessian)?;
-    let response = match (reml_state.gaussian_fixed_cache_if_eligible(), &fit.firth) {
-        (Some(data), _) => data.xtwy_orig.clone(),
-        (None, pirls::FirthDiagnostics::Inactive) => {
-            gram.dot(&beta) + reml_state.x().transpose_vector_multiply(&fit.likelihood_score())
+    let gram = data_curvature(reml_state, fit)?;
+    let response = match reml_state.gaussian_fixed_cache_if_eligible() {
+        Some(data) => data.xtwy_orig.clone(),
+        None => {
+            // The working response carries the score of a Jeffreys prior too.
+            let score = &fit.solveweights * &(&fit.solveworking_response - &fit.final_eta);
+            gram.dot(&beta) + reml_state.x().transpose_vector_multiply(&score)
         }
-        (None, pirls::FirthDiagnostics::Active { .. }) => hessian.dot(&beta) - &gradient,
     };
     let noise = if matches!(fit.likelihood.scale, LikelihoodScaleMetadata::ProfiledGaussian) {
         let nullity = fit.seen_dim().saturating_sub(fit.reparam_result.e_transformed.nrows());

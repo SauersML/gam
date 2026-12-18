@@ -74,20 +74,6 @@ fn refresh_single_block_eta<F: CustomFamily + Clone + Send + Sync + 'static>(
     Ok(())
 }
 
-pub(crate) fn shift_linear_constraints_to_delta(
-    constraints: &ConstraintSet,
-    beta: &Array1<f64>,
-) -> Result<ConstraintSet, CustomFamilyError> {
-    if constraints.ncols() != beta.len() {
-        return Err(CustomFamilyError::ConstraintViolation {
-            reason: "linear constraints: shape mismatch".to_string(),
-        });
-    }
-    constraints
-        .shifted_to_delta(beta.view())
-        .map_err(|error| CustomFamilyError::trial_point(error.to_string()))
-}
-
 pub(crate) fn collect_block_linear_constraints<F: CustomFamily + ?Sized>(
     family: &F,
     states: &[ParameterBlockState],
@@ -243,7 +229,7 @@ pub(crate) fn positive_multiplier_face(
     let norms: Vec<f64> = (0..m)
         .map(|row| rows.row(row).dot(&rows.row(row)).sqrt())
         .collect();
-    let (multipliers, _) = gam_solve::active_set::nonnegative_cone_projection_by_rows(
+    let projection = gam_solve::active_set::nonnegative_cone_projection_by_rows(
         &norms,
         gradient,
         |candidate| Some(rows.dot(candidate)),
@@ -258,7 +244,7 @@ pub(crate) fn positive_multiplier_face(
             Some(gathered)
         },
     )?;
-    let mut face: Vec<usize> = multipliers.into_iter().map(|(row, _)| row).collect();
+    let mut face: Vec<usize> = projection.multipliers.into_iter().map(|(row, _)| row).collect();
     face.sort_unstable();
     face.dedup();
     Some(face)

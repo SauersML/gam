@@ -68,6 +68,7 @@ mod optimizer;
 pub mod outer_eval_capture;
 mod parametric_term_summary;
 mod penalty;
+mod penalty_spending;
 mod prefit;
 pub mod rho_domain;
 mod search_start;
@@ -100,11 +101,14 @@ pub(crate) use external_options::{
 };
 pub use fit::{fit_gam_with_penalty_specs, fit_gamwith_heuristic_log_lambdas, with_link_state};
 pub use gam_problem::{ensure_finite_scalar, validate_all_finite};
-pub use joint_hyper::{ExternalJointHyperEvaluator, gaussian_identity_outer_response_conditioning};
+pub use joint_hyper::{
+    ExternalJointHyperEvaluator, TrialSurface, gaussian_identity_outer_response_conditioning,
+};
 pub use null_space_normalizer::null_space_normalizer_metadata;
 pub use optimizer::optimize_external_designwith_heuristic_log_lambdas;
 pub use penalty::ParametricColumnConditioning;
 pub(crate) use penalty::map_hessian_to_original_basis;
+pub use penalty_spending::{ChargedPenalty, PenaltySpending};
 pub(crate) use prefit::{unpenalized_columns, validate_penalty_specs};
 pub(crate) use smoothing_correction::{RemlConfig, smooth_floor_dp};
 pub use parametric_term_summary::parametric_term_summary_rows;

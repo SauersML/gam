@@ -64,7 +64,7 @@ fn every_residual_is_that_of_the_textbook() {
         let column = |k: usize| Array1::from_iter(case.rows.iter().map(|row| row[k]));
         let (y, eta, w) = (column(0), column(1), column(2));
         for kind in ResidualKind::ALL {
-            let got = glm_residuals(y.view(), eta.view(), w.view(), &likelihood, &link, kind);
+            let got = glm_residuals(y.view(), eta.view(), w.view(), &likelihood, kind);
             for (&[y, eta, w], &got) in case.rows.iter().zip(&got.expect("the residuals")) {
                 let mu = (case.mean)(eta);
                 let wanted = match kind {
@@ -105,6 +105,6 @@ fn mismatched_lengths_are_refused() {
     let likelihood = GlmLikelihoodSpec::canonical(likelihood);
     let (two, one) = (array![1.0, 2.0], array![1.0]);
     let kind = ResidualKind::Response;
-    let got = glm_residuals(two.view(), one.view(), two.view(), &likelihood, &link, kind);
+    let got = glm_residuals(two.view(), one.view(), two.view(), &likelihood, kind);
     assert!(got.is_err());
 }

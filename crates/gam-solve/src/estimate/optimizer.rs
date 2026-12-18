@@ -33,11 +33,12 @@ mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
 mod jeffreys_average;
+mod mode_inverse;
 mod posterior_center;
 mod response_units;
 mod search;
 
-pub(super) use inference_factor::InferenceHessianFactor;
+pub(super) use mode_inverse::ModeInverse;
 pub(crate) use response_units::ResponseUnits;
 pub(crate) use search::freeze_lambda_search_nuisance_at_canonical_anchor;
 
@@ -45,7 +46,7 @@ use inference::{
     AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, NearestFeasible,
     reserve_inference_memory,
 };
-use search::{SearchProblem, ShapeSearch, install_shape};
+use search::{SearchProblem, ShapeSearch};
 
 /// Fit an external design. `heuristic_log_lambdas` is where the smoothing search
 /// starts, when it has one value for each penalty.
@@ -85,7 +86,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let p = x.ncols();
     validate_penalty_specs(&s_list, p, ROUTE)?;
     let conditioning = ParametricColumnConditioning::for_fit(&x, &mut s_list);
-    let (canonical, nullspace_dims) = gam_terms::construction::canonicalize_penalty_specs(
+    let canonical = gam_terms::construction::canonicalize_penalty_specs(
         &s_list,
         &opts.fit.nullspace_dims,
         p,
@@ -107,7 +108,7 @@ pub(crate) fn optimize_external_design_with_specs(
         "[GAM fit] n={} p={p} k={k} fam={:?} link={:?} reml_iter={} firth={}",
         y.len(),
         opts.family,
-        cfg.link_function(),
+        cfg.likelihood.link_function(),
         opts.fit.max_iter,
         cfg.firth_bias_reduction
     );
@@ -119,18 +120,16 @@ pub(crate) fn optimize_external_design_with_specs(
     let (y, offset) = conditioned
         .as_ref()
         .map_or((y, offset), |(y, offset)| (y.view(), offset.view()));
-    let mut state = RemlState::newwith_offset_shared(
+    let mut state = RemlState::new(
         y,
         x_fit,
         w,
         offset,
         Arc::clone(&canonical),
-        p,
         Arc::clone(&cfg),
-        Some(nullspace_dims),
         constraints.clone(),
     )?;
-    install_shape(&mut state, &cfg);
+    state.install_shape(&cfg);
     reject_prefit_unpenalized_rank_deficiency(
         w,
         state.x(),
@@ -196,7 +195,7 @@ pub(crate) fn optimize_external_design_with_specs(
                     search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
-                install_shape(&mut state, &cfg);
+                state.install_shape(&cfg);
                 // What follows reads the certified derivatives in ρ at this shape.
                 outer.final_hessian = outer
                     .final_hessian
@@ -262,7 +261,7 @@ pub(crate) fn optimize_external_design_with_specs(
     // The rest reads the criterion and its inner state at the certified point
     // itself: a search's last evaluation can be a refused trial.
     let rho = outer.rho.slice(s![..k]).to_owned();
-    install_shape(&mut state, &cfg);
+    state.install_shape(&cfg);
     let mut finalgrad_norm = 0.0;
     if k > 0 {
         let (value, gradient) = state.compute_cost_and_gradient(&rho)?;
@@ -300,7 +299,7 @@ pub(crate) fn optimize_external_design_with_specs(
     let lambdas = LogSmoothingParamsView::new(rho.view())?.exact_exp();
     let keeps_geometry = opts.fit.compute_inference || constraints.is_some();
     let penalized_hessian = if keeps_geometry {
-        map_hessian_to_original_basis(accepted)?
+        map_hessian_to_original_basis(accepted)
     } else {
         Array2::zeros((0, 0))
     };
@@ -339,7 +338,7 @@ pub(crate) fn optimize_external_design_with_specs(
         hessian: &penalized_hessian,
         railed: &railed,
     };
-    let factors = ModeFactors::at(&fit, y.len(), dense)?;
+    let factors = ModeFactors::at(&fit, dense)?;
     let edf = factors.edf.edf_total;
     // The accepted fit of a Gaussian response is the one without the constraints. What they
     // keep out of the mode is in its residuals.
@@ -357,7 +356,7 @@ pub(crate) fn optimize_external_design_with_specs(
             Some(inference::constrained_posterior(
                 accepted,
                 nearest,
-                &factors.transformed,
+                factors.inverse(),
                 &dispersion,
                 constraints,
             )?)
@@ -379,13 +378,7 @@ pub(crate) fn optimize_external_design_with_specs(
             let deviance = if gaussian {
                 residual_sum_of_squares(eta.view())
             } else {
-                pirls::calculate_deviance_from_eta(
-                    y,
-                    &eta,
-                    &accepted.likelihood,
-                    &cfg.link_kind,
-                    w,
-                )?
+                pirls::calculate_deviance_from_eta(y, &eta, &accepted.likelihood, w)?
             };
             let transformed = qs.t().dot(&beta);
             let penalty =
@@ -420,7 +413,7 @@ pub(crate) fn optimize_external_design_with_specs(
         {
             posterior_center = posterior_center::posterior_center(
                 &fit,
-                &factors,
+                factors.inverse(),
                 &covariance,
                 dispersion.covariance_scale,
             );
@@ -447,19 +440,16 @@ pub(crate) fn optimize_external_design_with_specs(
     drop(memory);
 
     let standard_deviation = dispersion.response.phi().sqrt();
-    // The shape of a blended or beta-logistic link is fitted too, and the likelihood belongs
-    // to the fitted one.
-    let mut likelihood = accepted.likelihood.clone();
-    likelihood.spec.link = cfg.link_kind.clone();
+    let likelihood = &accepted.likelihood;
     let (log_likelihood, log_likelihood_normalization) =
-        pirls::fitted_log_likelihood(y, eta.view(), &likelihood, standard_deviation, w)?;
-    let fitted_link = FittedLinkState::from(cfg.link_kind.clone());
+        pirls::fitted_log_likelihood(y, eta.view(), likelihood, standard_deviation, w)?;
+    let fitted_link = FittedLinkState::from(likelihood.spec.link.clone());
     let mut result = ExternalOptimResult {
         log_lambdas: rho,
         lambdas,
         // The accepted fit's own family, which carries the fitted `θ`, `φ` or
         // `(σ, ν)` where its kernel reads them (#802, #1608).
-        likelihood_family: likelihood.spec,
+        likelihood_family: likelihood.spec.clone(),
         likelihood_scale: likelihood.scale,
         log_likelihood_normalization,
         log_likelihood,
@@ -518,7 +508,7 @@ pub(crate) fn optimize_external_design_with_specs(
     if let Some(units) = units {
         units.restore(&mut result, eta.view(), rows)?;
     }
-    conditioning.backtransform_external_result(result)
+    Ok(conditioning.backtransform_external_result(result))
 }
 
 /// A yes/no response with fewer cases of its rarer outcome than the model has coefficients leaves

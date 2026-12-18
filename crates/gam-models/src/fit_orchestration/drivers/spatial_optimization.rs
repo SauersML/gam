@@ -618,7 +618,6 @@ impl SpatialHyperKind {
 /// single source of truth for both anisotropic and isotropic spatial terms.
 struct SpatialJointContext<'d> {
     data: ArrayView2<'d, f64>,
-    rho_dim: usize,
     kind: SpatialHyperKind,
     cache: SingleBlockExactJointDesignCache<'d>,
     evaluator: gam_solve::estimate::ExternalJointHyperEvaluator<'d>,
@@ -679,7 +678,6 @@ impl<'d> SpatialJointContext<'d> {
             &mut self.evaluator,
             self.cache.design(),
             theta,
-            self.rho_dim,
             hyper_dirs,
             warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
             order,
@@ -706,7 +704,7 @@ impl<'d> SpatialJointContext<'d> {
         // #787/#808 outer stall), so probe and incumbent values live in ONE
         // refinement regime (measure-consistent Armijo). It is cheaper only
         // because it skips the gradient / hyper-dir assembly.
-        let (label, rho_dim) = (self.kind.label(), self.rho_dim);
+        let label = self.kind.label();
         // #2481: both stages answer through the derivative lane's classifier. A
         // basis or inner-solve refusal at this trial is a wall the search retreats
         // from; layout, topology and invalid-input failures end the fit.
@@ -722,21 +720,11 @@ impl<'d> SpatialJointContext<'d> {
             .ensure_theta(theta)
             .map_err(|error| refused("design realization", error))?;
         let warm_beta = self.evaluator.current_beta();
-        let design_revision = Some(self.cache.design_revision());
-        let design = self.cache.design();
+        let revision = Some(self.cache.design_revision());
+        let surface = trial_surface(self.cache.design(), revision, label);
         let cost = self
             .evaluator
-            .evaluate_cost_only(
-                &design.design,
-                &design.penalties,
-                &design.nullspace_dims,
-                design.linear_constraints.as_ref(),
-                theta,
-                rho_dim,
-                warm_beta.as_ref().map(|b: &Array1<f64>| b.view()),
-                label,
-                design_revision,
-            )
+            .evaluate_cost_only(surface, theta, warm_beta.as_ref().map(|b| b.view()))
             .map_err(|error| refused("cost evaluation", error))?;
         self.cache.memo.store_cost(theta, cost);
         Ok(cost)
@@ -1183,7 +1171,6 @@ fn prepare_exact_joint_spatial_route<'d>(
 
     let ctx = SpatialJointContext {
         data,
-        rho_dim,
         kind,
         cache: SingleBlockExactJointDesignCache::new(
             data,

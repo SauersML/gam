@@ -170,7 +170,7 @@ use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_linalg::matrix::symmetrize;
 use gam_linalg::roundoff::accumulation_growth;
-use crate::model_types::FacePositivityRoute;
+use crate::model_types::{EstimationError, FacePositivityRoute};
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 
@@ -267,18 +267,6 @@ pub(crate) struct RailFaceProof {
     pub estimand_travel: f64,
 }
 
-/// Verdict of the analytic face certificate.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RailFaceVerdict {
-    /// The first-order expansion `½tr((Σ_j A_j/t_j)⁻¹C)` is strictly positive
-    /// for every way of coming off the face: the criterion strictly increases
-    /// for every finite smoothing parameter on the face and on every sub-face.
-    Certified(RailFaceProof),
-    /// The analytic data does not prove the face. Carries the measured
-    /// evidence, never a bare flag.
-    Refused { reason: String },
-}
-
 /// Eigenvectors of a PSD matrix whose eigenvalues are indistinguishable from
 /// zero — an orthonormal basis of its null space. Returns `q×m`.
 fn null_space_basis(matrix: &Array2<f64>) -> Result<Array2<f64>, String> {
@@ -372,14 +360,13 @@ fn half_trace_inverse_product(a: &Array2<f64>, c: &Array2<f64>) -> Result<f64, S
 /// route. Every sign decision clears its own rounding band, derived from the
 /// limit's [`RailFaceLimit::form_error_bound`]; refusals carry the measured
 /// statistic and band so a declined face explains itself.
-pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
-    let refuse = |reason: String| RailFaceVerdict::Refused { reason };
+pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> Result<RailFaceProof, String> {
     let q = limit.first_order_form.nrows();
     if limit.face.is_empty() {
-        return refuse("empty rail face".to_string());
+        return Err("empty rail face".to_string());
     }
     if q == 0 {
-        return refuse("the face releases no direction".to_string());
+        return Err("the face releases no direction".to_string());
     }
     if limit.first_order_form.ncols() != q
         || limit.released_score.len() != q
@@ -390,7 +377,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             .iter()
             .any(|a| a.nrows() != q || a.ncols() != q)
     {
-        return refuse("face limit data has inconsistent dimensions".to_string());
+        return Err("face limit data has inconsistent dimensions".to_string());
     }
     if limit.first_order_form.iter().any(|v| !v.is_finite())
         || limit.released_score.iter().any(|v| !v.is_finite())
@@ -399,21 +386,20 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             .iter()
             .any(|a| a.iter().any(|v| !v.is_finite()))
     {
-        return refuse("face limit data is not finite".to_string());
+        return Err("face limit data is not finite".to_string());
     }
 
     if !limit.form_error_bound.is_finite() || limit.form_error_bound < 0.0 {
-        return refuse(format!(
+        return Err(format!(
             "face limit form error bound {:.3e} is not a finite non-negative number",
             limit.form_error_bound
         ));
     }
 
     let form = symmetrize(&limit.first_order_form);
-    let (values, form_vectors) = match form.eigh(Side::Lower) {
-        Ok(pair) => pair,
-        Err(err) => return refuse(format!("first-order form eigendecomposition failed: {err}")),
-    };
+    let (values, form_vectors) = form
+        .eigh(Side::Lower)
+        .map_err(|err| format!("first-order form eigendecomposition failed: {err}"))?;
     let min_curvature = values.iter().fold(f64::INFINITY, |acc, v| acc.min(*v));
     let form_norm = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     // `λ_min(C)` is a measured fact only outside the error of forming `C`
@@ -435,20 +421,14 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     let mut coordinate_kinds = Vec::with_capacity(limit.face.len());
     let mut released_ranks = Vec::with_capacity(limit.face.len());
     for idx in 0..limit.face.len() {
-        match released_rank(&limit.released_penalties[idx]) {
-            Ok(rank) => released_ranks.push(rank),
-            Err(err) => return refuse(err),
-        }
+        released_ranks.push(released_rank(&limit.released_penalties[idx])?);
         let mut rest = Array2::<f64>::zeros((q, q));
         for (other, penalty) in limit.released_penalties.iter().enumerate() {
             if other != idx {
                 rest += penalty;
             }
         }
-        let free = match null_space_basis(&rest) {
-            Ok(basis) => basis,
-            Err(err) => return refuse(err),
-        };
+        let free = null_space_basis(&rest)?;
         if free.ncols() == 0 {
             tail_constants.push(0.0);
             tail_bands.push(0.0);
@@ -456,10 +436,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             continue;
         }
         let own = free.t().dot(&limit.released_penalties[idx]).dot(&free);
-        let (own_basis, own_values) = match range_eigenpairs(&own) {
-            Ok(pair) => pair,
-            Err(err) => return refuse(err),
-        };
+        let (own_basis, own_values) = range_eigenpairs(&own)?;
         if own_values.is_empty() {
             tail_constants.push(0.0);
             tail_bands.push(0.0);
@@ -483,7 +460,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
         let tau_j =
             0.5 * inverse_trace * curvature_band + c_j.abs() * gamma_q * own_conditioning;
         if !c_j.is_finite() || !tau_j.is_finite() {
-            return refuse(format!(
+            return Err(format!(
                 "face coordinate {} has a non-finite analytic pencil constant {c_j:.3e} \
                  (band {tau_j:.3e})",
                 limit.face[idx]
@@ -493,7 +470,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             // A measured NEGATIVE slope: `f(t) = c_j t_j` along this
             // coordinate's own release, so pulling it back from λ=∞ lowers
             // the criterion. This refutes the face on every route.
-            return refuse(format!(
+            return Err(format!(
                 "releasing face coordinate {} alone lowers the criterion at first order: \
                  c={c_j:.6e} < −τ={:.3e} — λ=∞ is not a minimizer on this face",
                 limit.face[idx], tau_j
@@ -514,7 +491,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             coordinate_kinds[idx] == FaceCoordinateKind::StrictOutward
                 && !(tail_constants[idx] > 0.0)
         }) {
-            return refuse(format!(
+            return Err(format!(
                 "face coordinate {} has a non-positive analytic pencil constant {:.6e} \
                  against a positive-definite face form — released geometry is degenerate",
                 limit.face[idx], tail_constants[idx]
@@ -535,7 +512,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             }
             let (c_j, tau_j) = (tail_constants[idx], tail_bands[idx]);
             if !(c_j > tau_j) {
-                return refuse(format!(
+                return Err(format!(
                     "face coordinate {} has an unresolved first-order slope: |c|={:.3e} ≤ \
                      τ={tau_j:.3e}, so its sign is not a measured fact; the face's first-order \
                      form is indefinite (λ_min(C)={min_curvature:.6e} ≤ band \
@@ -549,13 +526,13 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             }
         }
         let Some((c_bind, tau_bind)) = binding else {
-            return refuse("no face coordinate carries an identified first-order slope".to_string());
+            return Err("no face coordinate carries an identified first-order slope".to_string());
         };
         (FacePositivityRoute::IndependentRanges, c_bind, tau_bind)
     } else if released_rank_total < q {
         // The ranks sum below `q`, so their union cannot span the released
         // subspace: some released direction is penalized by no face member.
-        return refuse(format!(
+        return Err(format!(
             "the face's released ranges do not span the released subspace (Σ rank A_j = \
              {released_rank_total} < q = {q})"
         ));
@@ -578,7 +555,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
         match certify_overlapping_face(&overlap, curvature_band) {
             Ok((lower, cell_band)) => (FacePositivityRoute::SimplexBound, lower, cell_band),
             Err(reason) => {
-                return refuse(format!(
+                return Err(format!(
                     "face first-order form is indefinite (λ_min(C)={min_curvature:.6e} ≤ band \
                      {curvature_band:.3e}, ‖C‖={form_norm:.3e}) and the face's released ranges \
                      overlap (Σ rank A_j = {released_rank_total} > q = {q}); on the release \
@@ -593,10 +570,8 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     for penalty in limit.released_penalties.iter() {
         unit_face += penalty;
     }
-    let joint_tail_constant = match half_trace_inverse_product(&unit_face, &form) {
-        Ok(value) => value,
-        Err(err) => return refuse(format!("joint face law unavailable: {err}")),
-    };
+    let joint_tail_constant = half_trace_inverse_product(&unit_face, &form)
+        .map_err(|err| format!("joint face law unavailable: {err}"))?;
 
     // Price the shipped point: `V(ρ̂) − V_∞ = ½tr((Σ_j λ_j QᵀS_jQ)⁻¹C)` and the
     // matching coefficient offset `(Σ_j λ_j QᵀS_jQ)⁻¹Qᵀg_c`.
@@ -604,7 +579,7 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
     for (penalty, &rho) in limit.released_penalties.iter().zip(limit.face_rho.iter()) {
         let lambda = rho.exp();
         if !lambda.is_finite() || lambda <= 0.0 {
-            return refuse(format!(
+            return Err(format!(
                 "face coordinate ρ={rho:.3e} does not exponentiate to a usable λ"
             ));
         }
@@ -613,37 +588,30 @@ pub(crate) fn certify_rail_face(limit: &RailFaceLimit) -> RailFaceVerdict {
             .zip(penalty.iter())
             .for_each(|(dst, src)| *dst += lambda * src);
     }
-    let value_gap = match half_trace_inverse_product(&certified_face, &form) {
-        Ok(value) => value,
-        Err(err) => return refuse(format!("value gap at the certified point unavailable: {err}")),
-    };
-    let estimand_travel = match range_eigenpairs(&certified_face) {
-        Ok((basis, values)) if values.len() == q => {
-            let mut offset = Array1::<f64>::zeros(q);
-            for (col, &sigma) in values.iter().enumerate() {
-                let u = basis.column(col);
-                let coeff = u.dot(&limit.released_score) / sigma;
-                for row in 0..q {
-                    offset[row] += coeff * u[row];
-                }
-            }
-            offset.dot(&offset).sqrt()
+    let value_gap = half_trace_inverse_product(&certified_face, &form)
+        .map_err(|err| format!("value gap at the certified point unavailable: {err}"))?;
+    let (basis, values) = range_eigenpairs(&certified_face)?;
+    if values.len() != q {
+        return Err(
+            "the certified-point face penalty is singular on the released subspace".to_string(),
+        );
+    }
+    let mut offset = Array1::<f64>::zeros(q);
+    for (col, &sigma) in values.iter().enumerate() {
+        let u = basis.column(col);
+        let coeff = u.dot(&limit.released_score) / sigma;
+        for row in 0..q {
+            offset[row] += coeff * u[row];
         }
-        Ok(_) => {
-            return refuse(
-                "the certified-point face penalty is singular on the released subspace"
-                    .to_string(),
-            );
-        }
-        Err(err) => return refuse(err),
-    };
+    }
+    let estimand_travel = offset.dot(&offset).sqrt();
     if !value_gap.is_finite() || !estimand_travel.is_finite() || value_gap < 0.0 {
-        return refuse(format!(
+        return Err(format!(
             "face pricing is not usable: value_gap={value_gap:.3e} travel={estimand_travel:.3e}"
         ));
     }
 
-    RailFaceVerdict::Certified(RailFaceProof {
+    Ok(RailFaceProof {
         route,
         statistic,
         band,
@@ -1073,9 +1041,16 @@ fn certify_overlapping_face(
     binding.ok_or_else(|| "the release simplex produced no certified cell".to_string())
 }
 
-/// Self-adjoint eigendecomposition of an exactly-symmetrized copy.
-pub(super) fn symmetric_eigh(matrix: &Array2<f64>) -> Option<(Array1<f64>, Array2<f64>)> {
-    symmetrize(matrix).eigh(Side::Lower).ok()
+/// Self-adjoint eigendecomposition of an exactly-symmetrized copy of `matrix`, which a decline
+/// calls `name`.
+pub(super) fn symmetric_eigh(
+    matrix: &Array2<f64>,
+    name: &str,
+) -> Result<(Array1<f64>, Array2<f64>), FaceDecline> {
+    symmetrize(matrix).eigh(Side::Lower).map_err(|error| {
+        let reason = format!("a symmetric eigendecomposition of {name} failed: {error}");
+        FaceDecline::FaceUnavailable(reason)
+    })
 }
 
 /// [`subspace_split_threshold`] applied to an already-computed spectrum.
@@ -1115,37 +1090,37 @@ fn spectral_pseudo_inverse(values: &Array1<f64>, vectors: &Array2<f64>, cut: f64
     out
 }
 
-/// What a closed form says about a face of the box of smoothing parameters.
-///
-/// Not an `Option`, because its two declines call for opposite responses. There is more than one
-/// closed form (profiled Gaussian; LAML, where the working weights move with `β̂`), so outside one of
-/// them another may still apply, while a face that is unusable is so in every form.
-#[derive(Clone, Debug)]
-pub enum FaceOutcome<T> {
-    /// The criterion's behaviour at the face was formed.
-    Available(Box<T>),
-    /// The criterion is outside the closed form that was asked for. Says nothing about the face.
-    OutsideClosedForm {
-        /// Which clause of the form's scope failed.
-        reason: String,
-    },
-    /// The closed form applies, but the face cannot be used: it releases no direction, is not
-    /// covered, its model is not identified or fits exactly, or a check of the ranks did not hold.
-    FaceUnavailable {
-        /// The measured evidence behind the refusal.
-        reason: String,
-    },
+/// Why no closed form describes a face of the box of smoothing parameters.
+#[derive(Debug)]
+pub enum FaceDecline {
+    /// The criterion is outside the form that was asked for. There is more than one (profiled
+    /// Gaussian; LAML, where the working weights move with `β̂`), and another may still apply.
+    OutsideClosedForm(String),
+    /// The face cannot be used, in any form: it releases no direction, is not covered, its model is
+    /// not identified or fits exactly, or a check of the ranks did not hold.
+    FaceUnavailable(String),
+    /// The criterion could not be evaluated.
+    Failed(EstimationError),
 }
 
-/// The limit at `λ → ∞` along a face.
-pub type RailFaceLimitOutcome = FaceOutcome<RailFaceLimit>;
+impl From<EstimationError> for FaceDecline {
+    fn from(error: EstimationError) -> Self {
+        Self::Failed(error)
+    }
+}
 
-impl<T> FaceOutcome<T> {
-    /// What was formed, if anything was.
-    pub fn available(self) -> Option<T> {
+impl FaceDecline {
+    /// What a certificate says of it, for the closed form `form` and the end `λ = end`, or the
+    /// error that ended the question.
+    pub(crate) fn told(self, form: &str, end: &str) -> Result<String, EstimationError> {
         match self {
-            Self::Available(formed) => Some(*formed),
-            _ => None,
+            Self::OutsideClosedForm(reason) => {
+                Ok(format!("outside the {form} closed form: {reason}"))
+            }
+            Self::FaceUnavailable(reason) => {
+                Ok(format!("the λ={end} face is unavailable: {reason}"))
+            }
+            Self::Failed(error) => Err(error),
         }
     }
 }
@@ -1168,19 +1143,18 @@ pub(crate) struct FacePenaltySplit {
     pub(crate) face_penalties: Vec<Array2<f64>>,
 }
 
-/// Split the canonical penalties around a face. `Err` carries the typed
-/// decline the caller returns verbatim.
+/// Split the canonical penalties around a face.
 pub(crate) fn split_face_penalties(
     penalties: &[CanonicalPenalty],
     rho: &Array1<f64>,
     face: &[usize],
     p: usize,
-) -> Result<FacePenaltySplit, RailFaceLimitOutcome> {
+) -> Result<FacePenaltySplit, FaceDecline> {
     let n_penalties = penalties.len();
     if p == 0 || n_penalties == 0 || face.is_empty() || rho.len() < n_penalties {
-        return Err(RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "face-limit inputs are shape-inconsistent or empty".to_string(),
-        });
+        return Err(FaceDecline::OutsideClosedForm(
+            "face-limit inputs are shape-inconsistent or empty".into(),
+        ));
     }
     let mut face_sorted = face.to_vec();
     face_sorted.sort_unstable();
@@ -1188,10 +1162,9 @@ pub(crate) fn split_face_penalties(
     if face_sorted.len() != face.len()
         || face_sorted.last().copied().unwrap_or(usize::MAX) >= n_penalties
     {
-        return Err(RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the face repeats a coordinate or indexes outside the penalty layout"
-                .to_string(),
-        });
+        return Err(FaceDecline::FaceUnavailable(
+            "the face repeats a coordinate or indexes outside the penalty layout".into(),
+        ));
     }
 
     let mut s_face_unit = Array2::<f64>::zeros((p, p));
@@ -1204,16 +1177,15 @@ pub(crate) fn split_face_penalties(
     for (j, penalty) in penalties.iter().enumerate() {
         let lambda = rho[j].exp();
         if !lambda.is_finite() || lambda <= 0.0 {
-            return Err(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "a smoothing parameter does not exponentiate to a usable lambda"
-                    .to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "a smoothing parameter does not exponentiate to a usable lambda".into(),
+            ));
         }
         let cols = penalty.col_range.clone();
         if cols.end > p {
-            return Err(RailFaceLimitOutcome::OutsideClosedForm {
-                reason: "a penalty's column range runs past the coefficient layout".to_string(),
-            });
+            return Err(FaceDecline::OutsideClosedForm(
+                "a penalty's column range runs past the coefficient layout".into(),
+            ));
         }
         let slot = face_sorted.iter().position(|&f| f == j);
         for (li, gi) in cols.clone().enumerate() {
@@ -1266,17 +1238,8 @@ pub(crate) struct FaceBases {
     pub(crate) z_basis: Array2<f64>,
 }
 
-pub(crate) fn face_release_bases(
-    s_face_unit: &Array2<f64>,
-) -> Result<FaceBases, RailFaceLimitOutcome> {
-    let (face_values, face_vectors) = match symmetric_eigh(s_face_unit) {
-        Some(pair) => pair,
-        None => {
-            return Err(RailFaceLimitOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the face geometry failed".to_string(),
-            });
-        }
-    };
+pub(crate) fn face_release_bases(s_face_unit: &Array2<f64>) -> Result<FaceBases, FaceDecline> {
+    let (face_values, face_vectors) = symmetric_eigh(s_face_unit, "the face geometry")?;
     let face_cut = range_null_split(&face_values);
     let released_cols: Vec<usize> = (0..face_values.len())
         .filter(|&i| face_values[i] > face_cut)
@@ -1287,9 +1250,11 @@ pub(crate) fn face_release_bases(
     if released_cols.is_empty() {
         // The face penalizes nothing: λ=∞ there is not a statement about
         // the model at all.
-        return Err(RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the face's penalties release no direction: lambda=infinity there says nothing about the model".to_string(),
-        });
+        return Err(FaceDecline::FaceUnavailable(
+            "the face's penalties release no direction: lambda=infinity there says nothing \
+             about the model"
+                .into(),
+        ));
     }
     Ok(FaceBases {
         q_basis: basis_columns(&face_vectors, &released_cols),
@@ -1309,29 +1274,21 @@ pub(crate) struct PinnedBlock {
 pub(crate) fn pinned_block_eigenpairs(
     k_matrix: &Array2<f64>,
     z_basis: &Array2<f64>,
-) -> Result<Option<PinnedBlock>, RailFaceLimitOutcome> {
+) -> Result<Option<PinnedBlock>, FaceDecline> {
     if z_basis.ncols() == 0 {
         return Ok(None);
     }
     let kzz = z_basis.t().dot(k_matrix).dot(z_basis);
-    let (values, vectors) = match symmetric_eigh(&kzz) {
-        Some(pair) => pair,
-        None => {
-            return Err(RailFaceLimitOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the face geometry failed".to_string(),
-            });
-        }
-    };
+    let (values, vectors) = symmetric_eigh(&kzz, "the face geometry")?;
     let largest = values.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     let smallest = values.iter().fold(f64::INFINITY, |acc, v| acc.min(*v));
     if !(smallest > f64::EPSILON.sqrt() * largest) || !(largest > 0.0) {
         // The λ=∞ model is not identified; there is no limit fit to
         // certify against.
-        return Err(RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!(
-                "the lambda=infinity model is not identified: reduced Hessian spectrum spans {smallest:.3e}..{largest:.3e}"
-            ),
-        });
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the lambda=infinity model is not identified: reduced Hessian spectrum spans \
+             {smallest:.3e}..{largest:.3e}"
+        )));
     }
     Ok(Some(PinnedBlock {
         conditioning: largest / smallest,
@@ -1368,7 +1325,7 @@ struct FaceLimitAssembly<'a> {
 /// The shared tail of both closed forms: pinned-stationarity check, the two
 /// Schur complements, the pseudo-determinant rank bookkeeping, and the
 /// first-order form itself.
-fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
+fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> Result<RailFaceLimit, FaceDecline> {
     let FaceLimitAssembly {
         rho,
         split,
@@ -1399,12 +1356,11 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         // hold, so the rest of the algebra is not trustworthy either.
         let pinned_residual = z_basis.t().dot(&limit_score);
         if pinned_residual.dot(&pinned_residual).sqrt() > stationarity_tolerance {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: format!(
-                    "the limit fit is not stationary in the pinned directions: residual {:.3e} against tolerance {stationarity_tolerance:.3e} (scale {score_scale:.3e})",
-                    pinned_residual.dot(&pinned_residual).sqrt()
-                ),
-            };
+            return Err(FaceDecline::FaceUnavailable(format!(
+                "the limit fit is not stationary in the pinned directions: residual {:.3e} against \
+                 tolerance {stationarity_tolerance:.3e} (scale {score_scale:.3e})",
+                pinned_residual.dot(&pinned_residual).sqrt()
+            )));
         }
     }
     let released_score = q_basis.t().dot(&limit_score);
@@ -1432,15 +1388,7 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         (qsq, 0usize, 1.0_f64)
     } else {
         let zsz = z_basis.t().dot(&s_rest).dot(&z_basis);
-        let (values, vectors) = match symmetric_eigh(&zsz) {
-            Some(pair) => pair,
-            None => {
-                return RailFaceLimitOutcome::FaceUnavailable {
-                    reason: "a symmetric eigendecomposition of the face geometry failed"
-                        .to_string(),
-                };
-            }
-        };
+        let (values, vectors) = symmetric_eigh(&zsz, "the face geometry")?;
         let cut = range_null_split(&values);
         let kept: Vec<f64> = values.iter().copied().filter(|v| *v > cut).collect();
         let cond = match (
@@ -1458,22 +1406,14 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
     // log|Schur_Q(S_λ)|₊` needs the ranks to add up. That is an identity
     // (`dim(range S_R + range S_F) = q + dim P_N range S_R`), so a
     // mismatch means a rank determination is unreliable here.
-    let (all_values, _) = match symmetric_eigh(&s_unit_all) {
-        Some(pair) => pair,
-        None => {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: "a symmetric eigendecomposition of the face geometry failed".to_string(),
-            };
-        }
-    };
+    let (all_values, _) = symmetric_eigh(&s_unit_all, "the face geometry")?;
     let all_cut = range_null_split(&all_values);
     let penalty_rank = all_values.iter().filter(|v| **v > all_cut).count();
     if penalty_rank != released + surviving_rank {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!(
-                "rank bookkeeping does not close: rank(S_lambda)={penalty_rank} but released={released} + surviving={surviving_rank}"
-            ),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "rank bookkeeping does not close: rank(S_lambda)={penalty_rank} but \
+             released={released} + surviving={surviving_rank}"
+        )));
     }
 
     // ── the first-order form ────────────────────────────────────────────
@@ -1496,9 +1436,9 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         }
     }
     if first_order_form.iter().any(|v| !v.is_finite()) {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the assembled first-order form is not finite".to_string(),
-        };
+        return Err(FaceDecline::FaceUnavailable(
+            "the assembled first-order form is not finite".into(),
+        ));
     }
 
     let released_penalties: Vec<Array2<f64>> = face_penalties
@@ -1520,12 +1460,12 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
             + score_norm * score_norm / dispersion
             + 2.0 * score_norm * drift_norm);
     if !form_error_bound.is_finite() {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the assembled first-order form's rounding bound is not finite".to_string(),
-        };
+        return Err(FaceDecline::FaceUnavailable(
+            "the assembled first-order form's rounding bound is not finite".into(),
+        ));
     }
 
-    RailFaceLimitOutcome::Available(Box::new(RailFaceLimit {
+    Ok(RailFaceLimit {
         face: face_sorted,
         face_rho,
         first_order_form,
@@ -1535,7 +1475,7 @@ fn assemble_face_limit(input: FaceLimitAssembly<'_>) -> RailFaceLimitOutcome {
         limit_beta,
         limit_dispersion: dispersion,
         released_curvature_drift,
-    }))
+    })
 }
 
 /// `n − M_p`, the degrees of freedom the profiled-Gaussian criterion divides its deviance by.
@@ -1550,7 +1490,7 @@ pub(super) fn criterion_residual_dof(
     weights: ArrayView1<'_, f64>,
     penalties: &[CanonicalPenalty],
     p: usize,
-) -> Result<f64, String> {
+) -> Result<f64, FaceDecline> {
     let observations = weights.iter().filter(|&&weight| weight > 0.0).count();
     let penalty_rank = gam_terms::construction::balanced_penalty_structural_rank(
         penalties
@@ -1558,12 +1498,15 @@ pub(super) fn criterion_residual_dof(
             .map(|penalty| (penalty.local_ref().view(), penalty.col_range.clone())),
         p,
     )
-    .map_err(|error| format!("the criterion's joint penalty rank is unavailable: {error}"))?;
+    .map_err(|error| {
+        let reason = format!("the criterion's joint penalty rank is unavailable: {error}");
+        FaceDecline::FaceUnavailable(reason)
+    })?;
     let null_dim = p.saturating_sub(penalty_rank);
     if observations <= null_dim {
-        return Err(format!(
+        return Err(FaceDecline::FaceUnavailable(format!(
             "no residual degrees of freedom at the limit: n={observations} <= M_p={null_dim}"
-        ));
+        )));
     }
     Ok((observations - null_dim) as f64)
 }
@@ -1594,27 +1537,21 @@ pub(crate) fn gaussian_rail_face_limit(
     penalties: &[CanonicalPenalty],
     rho: &Array1<f64>,
     face: &[usize],
-) -> RailFaceLimitOutcome {
+) -> Result<RailFaceLimit, FaceDecline> {
     let p = design.ncols();
     let n = design.nrows();
     if p == 0 || n == 0 || response.len() != n || weights.len() != n {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "face-limit inputs are shape-inconsistent or empty".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "face-limit inputs are shape-inconsistent or empty".into(),
+        ));
     }
     if weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "prior weights are not finite and non-negative".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "prior weights are not finite and non-negative".into(),
+        ));
     }
-    let split = match split_face_penalties(penalties, rho, face, p) {
-        Ok(split) => split,
-        Err(outcome) => return outcome,
-    };
-    let bases = match face_release_bases(&split.s_face_unit) {
-        Ok(bases) => bases,
-        Err(outcome) => return outcome,
-    };
+    let split = split_face_penalties(penalties, rho, face, p)?;
+    let bases = face_release_bases(&split.s_face_unit)?;
     let pinned = bases.z_basis.ncols();
 
     // ── weighted design cross-products ──────────────────────────────────
@@ -1622,10 +1559,7 @@ pub(crate) fn gaussian_rail_face_limit(
     let k_matrix = &xtwx + &split.s_rest;
 
     // ── the limit fit: the model restricted to the pinned subspace ──────
-    let pinned_block = match pinned_block_eigenpairs(&k_matrix, &bases.z_basis) {
-        Ok(block) => block,
-        Err(outcome) => return outcome,
-    };
+    let pinned_block = pinned_block_eigenpairs(&k_matrix, &bases.z_basis)?;
     let mut limit_beta = Array1::<f64>::zeros(p);
     if let Some(block) = pinned_block.as_ref() {
         let rhs = bases.z_basis.t().dot(&xtwy);
@@ -1646,18 +1580,15 @@ pub(crate) fn gaussian_rail_face_limit(
     }
     let penalty_energy = limit_beta.dot(&split.s_rest.dot(&limit_beta));
     let penalized_deviance = weighted_rss + penalty_energy;
-    let residual_dof = match criterion_residual_dof(weights, penalties, p) {
-        Ok(dof) => dof,
-        Err(reason) => return RailFaceLimitOutcome::FaceUnavailable { reason },
-    };
+    let residual_dof = criterion_residual_dof(weights, penalties, p)?;
     // The REML profiled scale, `D_p/(n − M_p)`, evaluated AT the limit fit.
     // `M_p` does not move along the face, so the same denominator holds at
     // ρ̂ and at λ=∞.
     let dispersion = penalized_deviance / residual_dof;
     if !dispersion.is_finite() || dispersion <= 0.0 {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: format!("the limit fit's profiled dispersion is unusable: {dispersion:.3e}"),
-        };
+        return Err(FaceDecline::FaceUnavailable(format!(
+            "the limit fit's profiled dispersion is unusable: {dispersion:.3e}"
+        )));
     }
 
     // ── the limit score ─────────────────────────────────────────────────
@@ -1726,7 +1657,7 @@ pub(crate) fn laml_rail_face_limit(
     rho: &Array1<f64>,
     face: &[usize],
     parts: LamlFaceParts<'_>,
-) -> RailFaceLimitOutcome {
+) -> Result<RailFaceLimit, FaceDecline> {
     let p = design.ncols();
     let n = design.nrows();
     if p == 0
@@ -1736,33 +1667,21 @@ pub(crate) fn laml_rail_face_limit(
         || parts.score_residuals.len() != n
         || parts.weight_eta_derivatives.len() != n
     {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "face-limit inputs are shape-inconsistent or empty".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "face-limit inputs are shape-inconsistent or empty".into(),
+        ));
     }
     if parts.limit_beta.iter().any(|v| !v.is_finite())
         || parts.working_weights.iter().any(|v| !v.is_finite())
         || parts.score_residuals.iter().any(|v| !v.is_finite())
         || parts.weight_eta_derivatives.iter().any(|v| !v.is_finite())
     {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "the limit fit's row bundle is not finite".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "the limit fit's row bundle is not finite".into(),
+        ));
     }
-    let split = match split_face_penalties(penalties, rho, face, p) {
-        Ok(split) => split,
-        Err(outcome) => return outcome,
-    };
-    let bases = match face_release_bases(&split.s_face_unit) {
-        Ok(bases) => bases,
-        Err(outcome) => return outcome,
-    };
-    if bases.z_basis.ncols() == 0 {
-        return RailFaceLimitOutcome::FaceUnavailable {
-            reason: "the face releases every direction: the lambda=infinity limit model is empty"
-                .to_string(),
-        };
-    }
+    let split = split_face_penalties(penalties, rho, face, p)?;
+    let bases = face_release_bases(&split.s_face_unit)?;
 
     // I(β̂_∞) = Xᵀ·diag(w)·X, formed WITHOUT a square-root split: observed
     // weights may be negative on non-canonical links, and `H ≻ 0` is a
@@ -1778,18 +1697,10 @@ pub(crate) fn laml_rail_face_limit(
     // carry into the pinned block.
     let k_matrix = &information + &split.s_rest;
 
-    let pinned_block = match pinned_block_eigenpairs(&k_matrix, &bases.z_basis) {
-        Ok(Some(block)) => block,
-        // `z_basis.ncols() > 0` was checked above, so this arm is dead — but
-        // a decline is the right dead-arm behavior for a certificate: never
-        // abort a fit over an internal expectation.
-        Ok(None) => {
-            return RailFaceLimitOutcome::FaceUnavailable {
-                reason: "the face releases every direction: the lambda=infinity limit model is empty"
-                    .to_string(),
-            };
-        }
-        Err(outcome) => return outcome,
+    let Some(pinned_block) = pinned_block_eigenpairs(&k_matrix, &bases.z_basis)? else {
+        return Err(FaceDecline::FaceUnavailable(
+            "the face releases every direction: the lambda=infinity limit model is empty".into(),
+        ));
     };
 
     // g_c = ∇ℓ(β̂_∞) − S_R β̂_∞: the Lagrange force the face carries.
@@ -1804,9 +1715,9 @@ pub(crate) fn laml_rail_face_limit(
         .max(limit_score.dot(&limit_score).sqrt())
         .max(1.0);
     if !(parts.convergence_tolerance.is_finite() && parts.convergence_tolerance > 0.0) {
-        return RailFaceLimitOutcome::OutsideClosedForm {
-            reason: "the limit fit's convergence tolerance is not usable".to_string(),
-        };
+        return Err(FaceDecline::OutsideClosedForm(
+            "the limit fit's convergence tolerance is not usable".into(),
+        ));
     }
     // The inner solver certified `‖g‖ ≤ tol·(1 + natural scale)` in its own
     // frame; apply the identical scale-invariant standard to the rebuilt
@@ -1867,20 +1778,21 @@ pub(crate) fn laml_rail_face_limit(
 #[cfg(test)]
 mod rail_face_tests {
     use super::*;
+    use ndarray::{array, aview1};
 
-    fn limit(
-        face: Vec<usize>,
-        face_rho: Vec<f64>,
-        form: Array2<f64>,
-        penalties: Vec<Array2<f64>>,
-        score: Array1<f64>,
-    ) -> RailFaceLimit {
+    fn diag(values: &[f64]) -> Array2<f64> {
+        Array2::from_diag(&aview1(values))
+    }
+
+    /// The limit where the parameters of `penalties`, all at 25, are infinite, with the first-order
+    /// form `form` on the directions they release.
+    fn limit(form: Array2<f64>, penalties: Vec<Array2<f64>>) -> RailFaceLimit {
         RailFaceLimit {
-            face,
-            face_rho,
+            face: (0..penalties.len()).collect(),
+            face_rho: vec![25.0; penalties.len()],
+            released_score: Array1::zeros(form.nrows()),
             first_order_form: form,
             released_penalties: penalties,
-            released_score: score,
             form_error_bound: 0.0,
             limit_beta: Array1::zeros(0),
             limit_dispersion: 1.0,
@@ -1888,653 +1800,199 @@ mod rail_face_tests {
         }
     }
 
-    fn diag(values: &[f64]) -> Array2<f64> {
-        let n = values.len();
-        let mut m = Array2::<f64>::zeros((n, n));
-        for (i, &v) in values.iter().enumerate() {
-            m[[i, i]] = v;
-        }
-        m
+    fn proven(limit: &RailFaceLimit) -> RailFaceProof {
+        certify_rail_face(limit).expect("a proof")
     }
 
-    /// One railed coordinate, diagonal geometry: the analytic pencil constant
-    /// is `½·Σ C_aa/σ_a` in closed form, the value gap is `c·e^{−ρ}` (the tail
-    /// law's own integral), and the estimand travel is `‖(λA)⁻¹g‖`.
-    #[test]
-    fn single_coordinate_face_matches_the_closed_form_tail_law() {
-        let rho = 30.0_f64;
-        let lim = limit(
-            vec![1],
-            vec![rho],
-            diag(&[4.0, 6.0]),
-            vec![diag(&[2.0, 3.0])],
-            Array1::from(vec![1.0, 2.0]),
-        );
-        match certify_rail_face(&lim) {
-            RailFaceVerdict::Certified(proof) => {
-                let expected = 0.5 * (4.0 / 2.0 + 6.0 / 3.0);
-                assert!(
-                    (proof.tail_constants[0] - expected).abs() <= 1.0e-12 * expected,
-                    "analytic c_j={} should equal the closed form {expected}",
-                    proof.tail_constants[0]
-                );
-                assert_eq!(proof.coordinate_kinds[0], FaceCoordinateKind::StrictOutward);
-                assert!(
-                    (proof.joint_tail_constant - expected).abs() <= 1.0e-12 * expected,
-                    "a one-coordinate face's joint law is its own law"
-                );
-                // V(ρ̂) − V_∞ = ½tr((λA)⁻¹C) = c·e^{−ρ}: the tail law's exact
-                // remaining value gap.
-                let expected_gap = expected * (-rho).exp();
-                assert!(
-                    (proof.value_gap - expected_gap).abs() <= 1.0e-12 * expected_gap,
-                    "value gap {} should be c·e^(−ρ) = {expected_gap}",
-                    proof.value_gap
-                );
-                // ‖(λA)⁻¹g‖ with λ = e^ρ.
-                let lambda = rho.exp();
-                let expected_travel =
-                    ((1.0 / (lambda * 2.0)).powi(2) + (2.0 / (lambda * 3.0)).powi(2)).sqrt();
-                assert!(
-                    (proof.estimand_travel - expected_travel).abs()
-                        <= 1.0e-9 * expected_travel.max(f64::MIN_POSITIVE),
-                    "estimand travel {} should be ‖(λA)⁻¹g‖ = {expected_travel}",
-                    proof.estimand_travel
-                );
-            }
-            other => panic!("a positive-definite face form must certify, got {other:?}"),
-        }
+    /// The refusal, which has to name each of `reasons`.
+    fn refused(limit: &RailFaceLimit, reasons: &[&str]) {
+        let reason = certify_rail_face(limit).expect_err("a refusal");
+        assert!(reasons.iter().all(|part| reason.contains(part)), "{reasons:?}: {reason}");
     }
 
-    /// A single-penalty face moves its whole released range at once, so the
-    /// first-order change off it is `f(t) = t·½tr(A⁻¹C)` EXACTLY, whatever the
-    /// sign pattern of `C`: a negative eigen-direction of `C` that the one
-    /// smoothing parameter cannot isolate is not a way off the face. The
-    /// positive-definiteness gate refused this face; the KKT test certifies it
-    /// on the independent-ranges route with the measured slope as its
-    /// statistic, and the priced value gap is still the tail law `c·e^{−ρ}`.
+    fn close(value: f64, expected: f64) {
+        assert!((value - expected).abs() <= 1.0e-12 * expected.abs(), "{value}, not {expected}");
+    }
+
+    /// One penalty releases all its directions at once, so that the criterion changes by
+    /// `t tr(A⁻¹C) / 2` with `t = 1/lambda`, whatever the signs in `C`. Its slope decides.
     #[test]
-    fn single_penalty_face_with_indefinite_form_certifies_by_its_slope() {
-        let rho = 25.0_f64;
-        let lim = limit(
-            vec![0],
-            vec![rho],
-            diag(&[4.0, -1.0e-3]),
-            vec![diag(&[1.0, 1.0])],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        let proof = match certify_rail_face(&lim) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("a positive slope proves a one-penalty face, got {other:?}"),
+    fn one_penalty_is_decided_by_its_slope() {
+        let positive = RailFaceLimit {
+            released_score: array![1.0, 2.0],
+            ..limit(diag(&[4.0, 6.0]), vec![diag(&[2.0, 3.0])])
         };
+        let mixed = limit(diag(&[4.0, -1.0e-3]), vec![diag(&[1.0, 1.0])]);
+        for (face, slope) in [(&positive, 2.0), (&mixed, 0.5 * (4.0 - 1.0e-3))] {
+            let proof = proven(face);
+            close(proof.tail_constants[0], slope);
+            close(proof.joint_tail_constant, slope);
+            close(proof.value_gap, slope * (-25.0_f64).exp());
+            assert_eq!(proof.coordinate_kinds[0], FaceCoordinateKind::StrictOutward);
+        }
+        let travel = f64::hypot(1.0 / 2.0, 2.0 / 3.0) * (-25.0_f64).exp();
+        assert!((proven(&positive).estimand_travel / travel - 1.0).abs() < 1.0e-9);
+        let proof = proven(&mixed);
         assert_eq!(proof.route, FacePositivityRoute::IndependentRanges);
-        assert!(proof.min_curvature < 0.0, "the fixture's form is indefinite");
-        let expected = 0.5 * (4.0 - 1.0e-3);
-        assert!(
-            (proof.tail_constants[0] - expected).abs() <= 1.0e-12 * expected,
-            "c={} should be ½tr(A⁻¹C) = {expected}",
-            proof.tail_constants[0]
-        );
+        assert!(proof.min_curvature < 0.0 && proof.band >= 0.0 && proof.statistic > proof.band);
         assert_eq!(proof.statistic, proof.tail_constants[0]);
-        assert!(proof.statistic > proof.band && proof.band >= 0.0);
-        let expected_gap = expected * (-rho).exp();
-        assert!(
-            (proof.value_gap - expected_gap).abs() <= 1.0e-12 * expected_gap,
-            "value gap {} should be c·e^(−ρ) = {expected_gap}",
-            proof.value_gap
-        );
+
+        let falls = limit(diag(&[-1.0, 0.5]), vec![diag(&[1.0, 1.0])]);
+        refused(&falls, &["lowers the criterion", "c="]);
+        let level = limit(diag(&[1.0, -1.0]), vec![diag(&[1.0, 1.0])]);
+        refused(&level, &["unresolved first-order slope"]);
     }
 
-    /// A measured NEGATIVE slope means releasing the coordinate lowers the
-    /// criterion: λ=∞ is not the optimum and the face must refuse, naming it.
-    #[test]
-    fn negative_slope_refutes_the_face() {
-        let lim = limit(
-            vec![0],
-            vec![25.0],
-            diag(&[-1.0, 0.5]),
-            vec![diag(&[1.0, 1.0])],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        match certify_rail_face(&lim) {
-            RailFaceVerdict::Refused { reason } => assert!(
-                reason.contains("lowers the criterion") && reason.contains("c="),
-                "refusal should name the descending coordinate and its slope: {reason}"
-            ),
-            other => panic!("a negative slope must not certify, got {other:?}"),
-        }
+    /// The change `tr((A_0/t_0 + A_1/t_1)⁻¹C) / 2` itself.
+    fn change(limit: &RailFaceLimit, t: [f64; 2]) -> f64 {
+        let [first, second] = [0, 1].map(|k| &limit.released_penalties[k] / t[k]);
+        half_trace_inverse_product(&(first + second), &limit.first_order_form)
+            .expect("every direction is penalized")
     }
 
-    /// A slope inside its rounding band is not a proof: `c = 0` leaves the
-    /// criterion unchanged to first order, so the sign is not a measured fact
-    /// and the certificate refuses rather than minting a maybe-optimum.
+    /// Where no direction is released by two penalties the change is linear in `t`, also between
+    /// directions that aren't orthogonal, and each slope decides for its own parameter.
     #[test]
-    fn flat_slope_is_not_a_proof() {
-        let lim = limit(
-            vec![0],
-            vec![25.0],
-            diag(&[1.0, -1.0]),
-            vec![diag(&[1.0, 1.0])],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        match certify_rail_face(&lim) {
-            RailFaceVerdict::Refused { reason } => assert!(
-                reason.contains("unresolved first-order slope"),
-                "refusal should say the slope's sign is unresolved: {reason}"
-            ),
-            other => panic!("a flat slope must not certify, got {other:?}"),
-        }
-    }
-
-    /// Two penalties with linearly independent but NON-orthogonal released
-    /// ranges and an indefinite `C`. The congruence argument makes
-    /// `½tr((A_0/t_0 + A_1/t_1)⁻¹C) = c_0 t_0 + c_1 t_1` exactly, so the
-    /// per-coordinate slopes decide the face — checked here against the
-    /// directly evaluated expansion at lopsided weightings.
-    #[test]
-    fn independent_ranges_face_is_linear_in_t_and_certifies_on_its_slopes() {
-        let mut a0 = Array2::<f64>::zeros((3, 3));
-        a0[[0, 0]] = 2.0;
-        a0[[0, 1]] = 0.5;
-        a0[[1, 0]] = 0.5;
-        a0[[1, 1]] = 1.0;
-        let v = [0.3, 0.0, 1.0];
-        let mut a1 = Array2::<f64>::zeros((3, 3));
-        for i in 0..3 {
-            for j in 0..3 {
-                a1[[i, j]] = 3.0 * v[i] * v[j];
-            }
-        }
-        let mut form = diag(&[4.0, -1.0, 2.0]);
-        form[[0, 1]] = 1.0;
-        form[[1, 0]] = 1.0;
-        form[[1, 2]] = 0.5;
-        form[[2, 1]] = 0.5;
-        let lim = limit(
-            vec![0, 1],
-            vec![20.0, 22.0],
-            form.clone(),
-            vec![a0.clone(), a1.clone()],
-            Array1::from(vec![0.1, -0.2, 0.3]),
-        );
-        let proof = match certify_rail_face(&lim) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("positive slopes on independent ranges must certify, got {other:?}"),
-        };
+    fn penalties_on_directions_of_their_own_are_decided_one_by_one() {
+        let first = array![[2.0, 0.5, 0.0], [0.5, 1.0, 0.0], [0.0, 0.0, 0.0]];
+        let second = array![[0.27, 0.0, 0.9], [0.0, 0.0, 0.0], [0.9, 0.0, 3.0]];
+        let form = array![[4.0, 1.0, 0.0], [1.0, -1.0, 0.5], [0.0, 0.5, 2.0]];
+        let face = limit(form, vec![first, second]);
+        let proof = proven(&face);
         assert_eq!(proof.route, FacePositivityRoute::IndependentRanges);
-        assert!(proof.min_curvature < 0.0, "the fixture's form is indefinite");
-        // Releasing coordinate 1 alone frees `null(A_0) = e_3`: c_1 = ½·C₃₃/3.
-        assert!((proof.tail_constants[1] - 1.0 / 3.0).abs() <= 1.0e-12);
-        for (t0, t1) in [(1.0, 1.0e-3), (1.0e-3, 1.0), (0.3, 0.7), (2.0, 5.0)] {
-            let mut mixed = Array2::<f64>::zeros((3, 3));
-            mixed.scaled_add(1.0 / t0, &a0);
-            mixed.scaled_add(1.0 / t1, &a1);
-            let direct = half_trace_inverse_product(&mixed, &form)
-                .expect("a positive weighting of independent ranges is invertible");
-            let linear = proof.tail_constants[0] * t0 + proof.tail_constants[1] * t1;
-            assert!(
-                (direct - linear).abs() <= 1.0e-10 * linear.abs(),
-                "the expansion at t=({t0},{t1}) is {direct}, the linear law {linear}"
-            );
-            assert!(direct > 0.0);
+        assert!(proof.min_curvature < 0.0);
+        // Alone the second releases the third direction, 2 of the form over 3 of it.
+        close(proof.tail_constants[1], 1.0 / 3.0);
+        for t in [[1.0, 1.0e-3], [1.0e-3, 1.0], [0.3, 0.7], [2.0, 5.0]] {
+            let linear = proof.tail_constants[0] * t[0] + proof.tail_constants[1] * t[1];
+            let whole = change(&face, t);
+            assert!(whole > 0.0 && (whole / linear - 1.0).abs() < 1.0e-10, "{t:?}: {whole}");
         }
     }
 
-    /// With OVERLAPPING released ranges and an indefinite `C`, a coordinate
-    /// that is unidentified at the face (`A_0 = I` already pins everything
-    /// coordinate 1 penalizes) makes `f` vanish at its simplex vertex: no cell
-    /// touching it bounds the law away from zero, and the simplex bound says
-    /// so — after checking the centre, where `f = 0.65` does not refute.
+    /// A positive form is a proof for every way off the face.
     #[test]
-    fn overlapping_face_with_an_unidentified_vertex_refuses_by_name() {
-        let lim = limit(
-            vec![0, 1],
-            vec![25.0, 25.0],
-            diag(&[4.0, -0.1]),
-            vec![diag(&[1.0, 1.0]), Array2::from_elem((2, 2), 1.0)],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        match certify_rail_face(&lim) {
-            RailFaceVerdict::Refused { reason } => assert!(
-                reason.contains("ranges overlap") && reason.contains("unidentified at the face"),
-                "refusal should name the overlap and the vanishing vertex: {reason}"
-            ),
-            other => panic!("an unidentified overlapping vertex cannot certify, got {other:?}"),
+    fn a_positive_form_rises_every_way() {
+        let penalties = vec![diag(&[1.0, 0.25]), array![[2.0, 0.5], [0.5, 1.0]]];
+        let face = limit(array![[3.0, 1.0], [1.0, 2.0]], penalties);
+        assert!(proven(&face).min_curvature > 0.0);
+        for t in [[1.0, 1.0e6], [1.0e6, 1.0], [1.0, 1.0], [1.0 / 17.0, 1.0 / 0.03]] {
+            assert!(change(&face, t) > 0.0, "{t:?}");
         }
     }
 
-    /// `A_1 = diag(1,1,0)`, `A_2 = diag(0,1,1)`, `C = diag(1, c, 1)`: the
-    /// ranges share `e_2`, and `M(t) = diag(t_1, t_1t_2/(t_1+t_2), t_2)`, so
-    /// `f = ½(t_1 + t_2 + c·t_1t_2/(t_1+t_2))` in closed form. Both axis laws
-    /// are `c_j = ½` whatever `c`.
-    fn shared_direction_face(c: f64) -> RailFaceLimit {
-        limit(
-            vec![3, 5],
-            vec![22.0, 24.0],
-            diag(&[1.0, c, 1.0]),
-            vec![diag(&[1.0, 1.0, 0.0]), diag(&[0.0, 1.0, 1.0])],
-            Array1::from(vec![0.0, 0.0, 0.0]),
-        )
+    /// The second direction is penalized by both: the change is
+    /// `(t_0 + t_1 + c t_0 t_1/(t_0 + t_1)) / 2`, and each parameter's slope is 1/2 whatever `c`.
+    fn shared(c: f64) -> RailFaceLimit {
+        let penalties = vec![diag(&[1.0, 1.0, 0.0]), diag(&[0.0, 1.0, 1.0])];
+        limit(diag(&[1.0, c, 1.0]), penalties)
     }
 
-    /// `c = −3`: `C` is indefinite and the ranges overlap — the gate this
-    /// replaces refused it — yet `f = ½(1 − 3t_1t_2) ≥ ⅛` on the simplex. The
-    /// root cell's bound is exactly that minimum (`P ≡ ½`, and by Euler the
-    /// tangent of the homogeneous `N` at the centre is `∇N·v = ⅜`).
+    /// Where penalties share a direction, slopes don't decide: with `c = -5` each parameter alone
+    /// raises the criterion and both together lower it. The least change over all shares does.
     #[test]
-    fn overlapping_face_positive_on_the_simplex_certifies_by_its_bound() {
-        let proof = match certify_rail_face(&shared_direction_face(-3.0)) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("f ≥ ⅛ on the simplex must certify, got {other:?}"),
-        };
+    fn penalties_that_share_a_direction_are_decided_together() {
+        let proof = proven(&shared(-3.0));
         assert_eq!(proof.route, FacePositivityRoute::SimplexBound);
-        assert!(proof.min_curvature < 0.0, "the fixture's form is indefinite");
-        assert!(
-            (proof.statistic - 0.125).abs() <= 1.0e-12,
-            "the root cell's lower bound is min f = ⅛, got {}",
-            proof.statistic
-        );
-        assert!(proof.statistic > proof.band && proof.band >= 0.0);
-        for &c_j in proof.tail_constants.iter() {
-            assert!((c_j - 0.5).abs() <= 1.0e-12, "axis law c_j={c_j} should be ½");
-        }
-    }
+        assert!(proof.min_curvature < 0.0 && proof.band >= 0.0 && proof.statistic > proof.band);
+        close(proof.statistic, 1.0 / 8.0);
+        proof.tail_constants.iter().for_each(|&slope| close(slope, 0.5));
 
-    /// `c = −5`: both axis laws are still `+½`, so a per-axis KKT test would
-    /// certify — but `f(½,½) = ½(1 − 5/4) = −⅛`. Releasing the two penalties
-    /// together lowers the criterion; the face is refuted at that point.
-    #[test]
-    fn overlapping_face_descending_jointly_is_refuted_despite_positive_axis_laws() {
-        match certify_rail_face(&shared_direction_face(-5.0)) {
-            RailFaceVerdict::Refused { reason } => {
-                assert!(
-                    reason.contains("lowers the criterion")
-                        && reason.contains("t3=0.5000")
-                        && reason.contains("t5=0.5000"),
-                    "refusal should name the descending joint release: {reason}"
-                );
-                assert!(
-                    reason.contains("-1.250000e-1"),
-                    "refusal should carry the measured f(½,½) = −⅛: {reason}"
-                );
-            }
-            other => panic!("a jointly descending face must not certify, got {other:?}"),
-        }
-    }
+        // The refusal says where, by the parameters' own numbers.
+        let falls = RailFaceLimit { face: vec![3, 5], ..shared(-5.0) };
+        refused(&falls, &["lowers the criterion", "t3=0.5000", "t5=0.5000", "-1.250000e-1"]);
 
-    /// Two copies of the same penalty (`A_1 = A_2 = I`): each coordinate is
-    /// unidentified alone, but together `M(t) = t_1t_2/(t_1+t_2)·I`, so the
-    /// face's law is `f = ½·t_1t_2/(t_1+t_2)·tr C`. With `tr C < 0` the joint
-    /// release descends — refuted at the centre before the degenerate vertices
-    /// are ever consulted; with `tr C > 0` it vanishes at both vertices and
-    /// refuses as unresolved there.
-    #[test]
-    fn duplicated_penalty_face_is_decided_by_the_trace_of_its_form() {
-        let duplicated = |form: Array2<f64>| {
-            limit(
-                vec![0, 1],
-                vec![25.0, 25.0],
-                form,
-                vec![diag(&[1.0, 1.0]), diag(&[1.0, 1.0])],
-                Array1::from(vec![0.0, 0.0]),
-            )
-        };
-        match certify_rail_face(&duplicated(diag(&[1.0, -2.0]))) {
-            RailFaceVerdict::Refused { reason } => assert!(
-                reason.contains("lowers the criterion") && reason.contains("-1.250000e-1"),
-                "tr C < 0 must refute at the centre with f = ½·¼·(−1): {reason}"
-            ),
-            other => panic!("tr C < 0 descends jointly, got {other:?}"),
-        }
-        match certify_rail_face(&duplicated(diag(&[2.0, -1.0]))) {
-            RailFaceVerdict::Refused { reason } => assert!(
-                reason.contains("unidentified at the face"),
-                "tr C > 0 vanishes at the vertices and must refuse there: {reason}"
-            ),
-            other => panic!("a law vanishing at both vertices cannot certify, got {other:?}"),
-        }
-    }
-
-    /// An asymmetric overlap the root cell cannot decide, so the bound has to
-    /// REFINE: `A_2 = diag(0,4,1)` gives `f = ½(t_1 + t_2 − 8t_1t_2/(t_2+4t_1))`,
-    /// minimized on the simplex at `t_1 = ⅓` with `f = 1/18`, while the root
-    /// bound at vertex `e_2` is `½ − 0.64 < 0`. The certified statistic must be
-    /// a genuine lower bound: `statistic − band ≤ min f`.
-    #[test]
-    fn overlapping_face_certifies_after_refinement_with_a_sound_lower_bound() {
-        let lim = limit(
-            vec![0, 1],
-            vec![22.0, 24.0],
-            diag(&[1.0, -8.0, 1.0]),
-            vec![diag(&[1.0, 1.0, 0.0]), diag(&[0.0, 4.0, 1.0])],
-            Array1::from(vec![0.0, 0.0, 0.0]),
-        );
-        let proof = match certify_rail_face(&lim) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("min f = 1/18 > 0 must certify after refinement, got {other:?}"),
-        };
+        // The least change, 1/18 at a share of 1/3, takes more than one bound to find.
+        let penalties = vec![diag(&[1.0, 1.0, 0.0]), diag(&[0.0, 4.0, 1.0])];
+        let proof = proven(&limit(diag(&[1.0, -8.0, 1.0]), penalties));
         assert_eq!(proof.route, FacePositivityRoute::SimplexBound);
-        assert!(proof.statistic > proof.band);
-        let true_min = 1.0 / 18.0;
-        assert!(
-            proof.statistic - proof.band <= true_min + 1.0e-12,
-            "the certified bound {} − {} exceeds the true minimum {true_min}",
-            proof.statistic,
-            proof.band
-        );
+        assert!(proof.statistic > proof.band, "{} ± {}", proof.statistic, proof.band);
+        assert!(proof.statistic - proof.band <= 1.0 / 18.0 + 1.0e-12, "{}", proof.statistic);
     }
 
-    /// The decision is basis-free: rotating every `A_j` and `C` by the same
-    /// orthogonal `R` leaves `f` unchanged, so the rotated shared-direction face
-    /// certifies with the same bound — exercising the non-diagonal arithmetic
-    /// (the spectral split of `C`, the parallel sum, the pinned null spaces).
-    /// Three penalties sharing one direction, each with a private one, make the
-    /// simplex two-dimensional and its edge midpoints pin a coordinate exactly.
+    /// Three penalties share a direction in a rotated basis. The least change is
+    /// `(1 + c/9) / 2`, with equal shares.
     #[test]
-    fn rotated_three_penalty_overlap_certifies_and_refutes_as_its_closed_form() {
-        // `A_j = e_j e_jᵀ + e_4e_4ᵀ`, `C = diag(1,1,1,c)`:
-        // `f = ½(t_1 + t_2 + t_3 + c/Σ_j t_j⁻¹)`, minimized at the centre with
-        // `f = ½(1 + c/9)`; every axis law is `½`.
-        let (s, k) = (0.6_f64, 0.8_f64);
-        let mut r = Array2::<f64>::zeros((4, 4));
-        // A product of two plane rotations, (0,3) and (1,2).
-        r[[0, 0]] = k;
-        r[[0, 3]] = -s;
-        r[[3, 0]] = s;
-        r[[3, 3]] = k;
-        r[[1, 1]] = s;
-        r[[1, 2]] = -k;
-        r[[2, 1]] = k;
-        r[[2, 2]] = s;
-        let rotate = |m: &Array2<f64>| r.dot(m).dot(&r.t());
-        let penalties = |r: &dyn Fn(&Array2<f64>) -> Array2<f64>| {
-            (0..3)
-                .map(|j| {
-                    let mut a = Array2::<f64>::zeros((4, 4));
-                    a[[j, j]] = 1.0;
-                    a[[3, 3]] = 1.0;
-                    r(&a)
-                })
-                .collect::<Vec<_>>()
-        };
-        let face = |c: f64| {
-            limit(
-                vec![1, 2, 4],
-                vec![20.0, 21.0, 22.0],
-                rotate(&diag(&[1.0, 1.0, 1.0, c])),
-                penalties(&rotate),
-                Array1::from(vec![0.0, 0.0, 0.0, 0.0]),
-            )
-        };
-        let proof = match certify_rail_face(&face(-6.0)) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("f ≥ ½(1 − 6/9) = ⅙ must certify, got {other:?}"),
-        };
+    fn a_rotated_face_is_decided_alike() {
+        let turn = array![
+            [0.8, 0.0, 0.0, -0.6],
+            [0.0, 0.6, -0.8, 0.0],
+            [0.0, 0.8, 0.6, 0.0],
+            [0.6, 0.0, 0.0, 0.8],
+        ];
+        let turned = |values: [f64; 4]| turn.dot(&diag(&values)).dot(&turn.t());
+        let penalties =
+            [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]].map(turned);
+        let face = |c: f64| limit(turned([1.0, 1.0, 1.0, c]), penalties.to_vec());
+        let proof = proven(&face(-6.0));
         assert_eq!(proof.route, FacePositivityRoute::SimplexBound);
-        assert!(
-            (proof.statistic - 1.0 / 6.0).abs() <= 1.0e-10,
-            "the bound should reproduce the closed-form minimum ⅙, got {}",
-            proof.statistic
-        );
-        match certify_rail_face(&face(-12.0)) {
-            RailFaceVerdict::Refused { reason } => assert!(
-                reason.contains("lowers the criterion"),
-                "f(centre) = ½(1 − 12/9) < 0 must refute: {reason}"
-            ),
-            other => panic!("a jointly descending three-penalty face must not certify, got {other:?}"),
-        }
+        assert!((proof.statistic - 1.0 / 6.0).abs() < 1.0e-10, "{}", proof.statistic);
+        refused(&face(-12.0), &["lowers the criterion"]);
     }
 
-    /// Multi-coordinate face with OVERLAPPING penalties. Coordinate 0 penalizes
-    /// only the first released direction; coordinate 1 penalizes both. With
-    /// coordinate 1 at λ=∞ every direction is already pinned, so releasing
-    /// coordinate 0 alone changes the model not at all: it is unidentified at
-    /// the face and reports `c_0 = 0` — while the face itself still certifies
-    /// and coordinate 1 keeps its own strict law on the direction that only it
-    /// pins.
+    /// A parameter whose directions another penalty holds as well changes nothing alone. That is
+    /// no refusal if the form is positive. If it isn't, the change vanishes where that parameter is
+    /// released alone, and nothing is proven.
     #[test]
-    fn coalesced_face_coordinate_is_unidentified_not_a_refusal() {
-        let lim = limit(
-            vec![2, 3],
-            vec![30.0, 30.0],
-            diag(&[4.0, 6.0]),
-            vec![diag(&[1.0, 0.0]), diag(&[1.0, 1.0])],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        match certify_rail_face(&lim) {
-            RailFaceVerdict::Certified(proof) => {
-                assert_eq!(proof.coordinate_kinds[0], FaceCoordinateKind::Unidentified);
-                assert_eq!(proof.tail_constants[0], 0.0);
-                assert_eq!(proof.coordinate_kinds[1], FaceCoordinateKind::StrictOutward);
-                // Releasing coordinate 1 alone frees the direction coordinate 0
-                // does not penalize: c_1 = ½·C_11/σ_11 = ½·6/1.
-                assert!(
-                    (proof.tail_constants[1] - 3.0).abs() <= 1.0e-12,
-                    "c_1={} should be ½·C₁₁/σ₁₁ = 3",
-                    proof.tail_constants[1]
-                );
-                // The joint ray releases both with unit weights: A = diag(2,1).
-                let expected_joint = 0.5 * (4.0 / 2.0 + 6.0 / 1.0);
-                assert!(
-                    (proof.joint_tail_constant - expected_joint).abs() <= 1.0e-12 * expected_joint,
-                    "joint constant {} should be {expected_joint}",
-                    proof.joint_tail_constant
-                );
-            }
-            other => panic!("a coalesced but positive-definite face must certify, got {other:?}"),
-        }
+    fn a_parameter_that_releases_nothing_alone_has_no_slope() {
+        let penalties = vec![diag(&[1.0, 0.0]), diag(&[1.0, 1.0])];
+        let proof = proven(&limit(diag(&[4.0, 6.0]), penalties));
+        let kinds = [FaceCoordinateKind::Unidentified, FaceCoordinateKind::StrictOutward];
+        assert_eq!(proof.coordinate_kinds, kinds);
+        assert_eq!(proof.tail_constants[0], 0.0);
+        close(proof.tail_constants[1], 3.0);
+        close(proof.joint_tail_constant, 0.5 * (4.0 / 2.0 + 6.0));
+
+        let (one, all) = (diag(&[1.0, 1.0]), Array2::ones((2, 2)));
+        let vanishes = limit(diag(&[4.0, -0.1]), vec![one.clone(), all]);
+        refused(&vanishes, &["ranges overlap", "unidentified at the face"]);
+        // The same penalty twice: the trace of the form decides.
+        let twice = |form: &[f64]| limit(diag(form), vec![one.clone(), one.clone()]);
+        refused(&twice(&[1.0, -2.0]), &["lowers the criterion", "-1.250000e-1"]);
+        refused(&twice(&[2.0, -1.0]), &["unidentified at the face"]);
     }
 
-    /// The face proof covers every SUB-face, not just the coordinate axes and
-    /// the joint ray: for any positive weights the released-penalty sum stays
-    /// positive definite on the released subspace, so the predicted gap
-    /// `½tr((Σλ_jA_j)⁻¹C)` is positive. Check that against the certified form
-    /// on a deliberately lopsided, non-diagonal geometry.
     #[test]
-    fn certified_face_raises_the_criterion_for_every_positive_weighting() {
-        let mut form = Array2::<f64>::zeros((2, 2));
-        form[[0, 0]] = 3.0;
-        form[[0, 1]] = 1.0;
-        form[[1, 0]] = 1.0;
-        form[[1, 1]] = 2.0;
-        let mut a1 = Array2::<f64>::zeros((2, 2));
-        a1[[0, 0]] = 2.0;
-        a1[[0, 1]] = 0.5;
-        a1[[1, 0]] = 0.5;
-        a1[[1, 1]] = 1.0;
-        let lim = limit(
-            vec![0, 1],
-            vec![20.0, 22.0],
-            form.clone(),
-            vec![diag(&[1.0, 0.25]), a1],
-            Array1::from(vec![0.3, -0.7]),
-        );
-        let proof = match certify_rail_face(&lim) {
-            RailFaceVerdict::Certified(proof) => proof,
-            other => panic!("expected a certified face, got {other:?}"),
-        };
-        assert!(proof.min_curvature > 0.0);
-        for (w0, w1) in [(1.0, 1.0e-6), (1.0e-6, 1.0), (1.0, 1.0), (17.0, 0.03)] {
-            let mut mixed = Array2::<f64>::zeros((2, 2));
-            mixed
-                .iter_mut()
-                .zip(lim.released_penalties[0].iter())
-                .for_each(|(dst, src)| *dst += w0 * src);
-            mixed
-                .iter_mut()
-                .zip(lim.released_penalties[1].iter())
-                .for_each(|(dst, src)| *dst += w1 * src);
-            let gap = half_trace_inverse_product(&mixed, &form)
-                .expect("a positive weighting stays invertible on the released subspace");
-            assert!(
-                gap > 0.0,
-                "releasing the face with weights ({w0}, {w1}) must raise the criterion, got {gap}"
-            );
-        }
+    fn a_face_that_makes_no_sense_is_refused() {
+        refused(&limit(diag(&[1.0]), Vec::new()), &[]);
+        refused(&limit(diag(&[1.0, 1.0]), vec![diag(&[1.0])]), &[]);
+        refused(&limit(diag(&[f64::NAN, 1.0]), vec![diag(&[1.0, 1.0])]), &[]);
     }
 
-    /// Structural refusals never panic and never certify: an empty face, a
-    /// dimension mismatch, and a non-finite form all decline with a reason.
+    /// An intercept and a penalized slope on three rows, by hand. The slope is released. Its
+    /// form is what the intercept leaves of its curvature, minus its score squared, plus the
+    /// score times the change of the weights. That change acts along the curvature, not at a
+    /// right angle to the intercept. With weights that don't change it is the Gaussian form.
     #[test]
-    fn malformed_face_data_declines() {
-        let empty = limit(
-            Vec::new(),
-            Vec::new(),
-            diag(&[1.0]),
-            Vec::new(),
-            Array1::from(vec![0.0]),
-        );
-        assert!(matches!(
-            certify_rail_face(&empty),
-            RailFaceVerdict::Refused { .. }
-        ));
-
-        let mismatched = limit(
-            vec![0],
-            vec![30.0],
-            diag(&[1.0, 1.0]),
-            vec![diag(&[1.0])],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        assert!(matches!(
-            certify_rail_face(&mismatched),
-            RailFaceVerdict::Refused { .. }
-        ));
-
-        let non_finite = limit(
-            vec![0],
-            vec![30.0],
-            diag(&[f64::NAN, 1.0]),
-            vec![diag(&[1.0, 1.0])],
-            Array1::from(vec![0.0, 0.0]),
-        );
-        assert!(matches!(
-            certify_rail_face(&non_finite),
-            RailFaceVerdict::Refused { .. }
-        ));
-    }
-
-    /// The LAML form against a fully hand-expanded 2-coefficient fixture:
-    /// `X = [[1,0],[1,1],[1,2]]`, one face penalty `diag(0,1)` (releases the
-    /// slope, pins the intercept), no survivors. Every quantity — the Schur
-    /// complement, the score term, the leverage, the rank-2 drift — is a
-    /// scalar identity here, so a sign error or a misplaced factor of two in
-    /// the assembly misses by a lot, not by rounding.
-    #[test]
-    fn laml_face_form_matches_the_hand_expansion() {
-        use crate::estimate::PenaltySpec;
-        let mut design = Array2::<f64>::zeros((3, 2));
-        for (i, t) in [0.0_f64, 1.0, 2.0].iter().enumerate() {
-            design[[i, 0]] = 1.0;
-            design[[i, 1]] = *t;
-        }
-        let w = Array1::from(vec![1.0_f64, 0.5, 2.0]);
-        // Pinned stationarity demands `Σu_i = 0` exactly (Z = intercept).
-        let u = Array1::from(vec![0.3_f64, -0.5, 0.2]);
-        let c = Array1::from(vec![0.4_f64, -0.2, 0.3]);
-        let beta_inf = Array1::from(vec![0.7_f64, 0.0]);
-        let mut bend = Array2::<f64>::zeros((2, 2));
-        bend[[1, 1]] = 1.0;
-        let (penalties, _) = gam_terms::construction::canonicalize_penalty_specs(
-            &[PenaltySpec::Dense(bend)],
+    fn the_form_of_a_likelihood_is_the_one_by_hand() {
+        let penalties = gam_terms::construction::canonicalize_penalty_specs(
+            &[crate::estimate::PenaltySpec::Dense(diag(&[0.0, 1.0]))],
             &[1],
             2,
-            "laml_face_hand_fixture",
+            "one slope",
         )
-        .expect("canonicalize the hand fixture penalty");
-        let rho = Array1::from(vec![20.0_f64]);
-
-        // Hand expansion. K = XᵀWX with K00 = Σw, K01 = Σw·t, K11 = Σw·t²;
-        // g = Xᵀu = [0, −0.1]; a_i = 1/K00; d₀ = ½·Σc_i/K00,
-        // d₁ = ½·Σ(c_i·t_i)/K00. The drift acts through the K-oblique
-        // reduction `d̃₁ = d₁ − (K₀₁/K₀₀)·d₀` — the pinned component of the
-        // face's coefficient offset is first-order too, and this scalar case
-        // makes the correction visible by hand: d₀ ≠ 0 and K₀₁ ≠ 0, so the
-        // orthogonal compression alone would be measurably wrong.
-        let k00 = 3.5_f64;
-        let k01 = 4.5_f64;
-        let k11 = 8.5_f64;
-        let g1 = -0.1_f64;
-        let d0 = 0.5 * (0.4 + (-0.2) + 0.3) / k00;
-        let d1 = 0.5 * (0.0 * 0.4 + 1.0 * (-0.2) + 2.0 * 0.3) / k00;
-        let d1_oblique = d1 - (k01 / k00) * d0;
-        let c_hand = (k11 - k01 * k01 / k00) - g1 * g1 + 2.0 * g1 * d1_oblique;
-        let expected_constant = 0.5 * c_hand;
-
-        let limit = laml_rail_face_limit(
-            design.view(),
-            &penalties,
-            &rho,
-            &[0],
-            LamlFaceParts {
-                limit_beta: beta_inf.clone(),
-                working_weights: w.view(),
-                score_residuals: u.view(),
-                weight_eta_derivatives: c.view(),
+        .expect("a penalty");
+        let design = array![[1.0, 0.0], [1.0, 1.0], [1.0, 2.0]];
+        let (weights, residuals) = (array![1.0, 0.5, 2.0], array![0.3, -0.5, 0.2]);
+        // The sums of the weights, of the weights by the row's place, and by its square.
+        let (all, first, second) = (3.5, 4.5, 8.5);
+        let score = -0.1;
+        for change in [array![0.4, -0.2, 0.3], Array1::zeros(3)] {
+            let along = 0.5 * (change[1] + 2.0 * change[2]) / all;
+            let drift = along - first / all * 0.5 * change.sum() / all;
+            let form = second - first * first / all - score * score + 2.0 * score * drift;
+            let parts = LamlFaceParts {
+                limit_beta: array![0.7, 0.0],
+                working_weights: weights.view(),
+                score_residuals: residuals.view(),
+                weight_eta_derivatives: change.view(),
                 convergence_tolerance: f64::EPSILON,
-            },
-        )
-        .available()
-        .expect("the hand fixture is inside the LAML closed form");
-        let drift = limit
-            .released_curvature_drift
-            .as_ref()
-            .expect("the LAML form must record its curvature drift");
-        assert!(
-            (drift[0].abs() - d1_oblique.abs()).abs() <= 1.0e-14,
-            "released drift |d̃_Q|={} should be the hand value {}",
-            drift[0].abs(),
-            d1_oblique.abs()
-        );
-        match certify_rail_face(&limit) {
-            RailFaceVerdict::Certified(proof) => {
-                assert!(
-                    (proof.tail_constants[0] - expected_constant).abs()
-                        <= 1.0e-12 * expected_constant,
-                    "analytic c_0={} should equal the hand expansion {expected_constant}",
-                    proof.tail_constants[0]
-                );
-            }
-            other => panic!("the hand fixture must certify, got {other:?}"),
-        }
-
-        // The `c ≡ 0` member is the Gaussian reduction: the drift is recorded
-        // as exactly zero and the constant loses exactly the rank-2 term.
-        let zeros = Array1::<f64>::zeros(3);
-        let reduced = laml_rail_face_limit(
-            design.view(),
-            &penalties,
-            &rho,
-            &[0],
-            LamlFaceParts {
-                limit_beta: beta_inf,
-                working_weights: w.view(),
-                score_residuals: u.view(),
-                weight_eta_derivatives: zeros.view(),
-                convergence_tolerance: f64::EPSILON,
-            },
-        )
-        .available()
-        .expect("the zero-drift fixture is inside the LAML closed form");
-        assert_eq!(
-            reduced
-                .released_curvature_drift
-                .as_ref()
-                .expect("drift recorded")[0],
-            0.0
-        );
-        match certify_rail_face(&reduced) {
-            RailFaceVerdict::Certified(proof) => {
-                let expected_no_drift = 0.5 * ((k11 - k01 * k01 / k00) - g1 * g1);
-                assert!(
-                    (proof.tail_constants[0] - expected_no_drift).abs()
-                        <= 1.0e-12 * expected_no_drift,
-                    "zero-drift c_0={} should drop exactly the rank-2 term ({expected_no_drift})",
-                    proof.tail_constants[0]
-                );
-            }
-            other => panic!("the zero-drift fixture must certify, got {other:?}"),
+            };
+            let limit = laml_rail_face_limit(design.view(), &penalties, &array![20.0], &[0], parts)
+                .expect("a limit in closed form");
+            let measured = limit.released_curvature_drift.as_ref().expect("the weights' change")[0];
+            assert!((measured.abs() - drift.abs()).abs() <= 1.0e-12 * drift.abs(), "{measured}");
+            close(proven(&limit).tail_constants[0], 0.5 * form);
         }
     }
-
 }

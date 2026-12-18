@@ -11,7 +11,7 @@ use gam_terms::basis::{
 use gam_custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation,
     FamilyLinearizationState, JeffreysArming, ParameterBlockSpec, ParameterBlockState,
-    fit_custom_family_arming_on_evidence,
+    fit_custom_family, fit_custom_family_arming_on_evidence,
 };
 
 use gam_solve::estimate::{
@@ -103,22 +103,9 @@ include!("spatial_aniso_psi_layout_2760_tests.rs");
 // orphaning story — driver deps live HERE post-carve. Self-contained
 // `#[cfg(test)] mod`, so it adds nothing to the non-test build.
 include!("spatial_length_scale_monotone_tests.rs");
-// #1601 relocation debt: the 88 design-assembly / constraint / IFT-cache
-// regression guards. Same orphaning story as the siblings above — their
-// `build_term_collection_design` / freeze / incremental-realizer / tensor+streamed
-// eval deps live HERE post-#1521 carve, but #1601 commented the include! out of
-// `gam_terms::smooth::tests` "for relocation" that never happened (the parked
-// `tests/src_modules/` tree was `mod`'d into no binary). Self-contained
-// `#[cfg(test)] mod`.
-include!("design_assembly_constraint_tests.rs");
-// #1601 relocation debt: the LAST of the three orphaned smooth test files — the
-// bounded / pure-Duchon regression guards (the adaptive-regularization guards
-// left with the engine they tested, #2670). Same story:
-// commented out of `gam_terms::smooth::tests` by #1601 "for relocation" and
-// parked in the `tests/src_modules/` tree that compiled into no binary. Re-homed
-// here where its `build_term_collection_design` / freeze / link-state /
-// joint-hyper FD deps resolve post-#1521 carve. Self-contained `#[cfg(test)] mod`.
-include!("adaptive_bounded_duchon_tests.rs");
+include!("term_fixtures.rs");
+include!("spatial_search_tests.rs");
+include!("bounded_coefficient_tests.rs");
 include!("bounded_beside_constraints_tests.rs");
 
 // #2458: FD gates for the constant-curvature κ profile derivative jet. The

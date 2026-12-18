@@ -39,15 +39,15 @@ fn row_log_sigma_terms<const P: usize, G: SlopeRowGeometry<P>>(
 impl SurvivalMarginalSlopeFamily {
     /// The log-likelihood at the given coefficients.
     pub(crate) fn log_likelihood(&self, block_states: &[ParameterBlockState]) -> Result<f64, String> {
-        let flex_active = self.effective_flex_active(block_states)?;
-        if flex_active {
+        if let Some(flex) = self.flex_rows_at(block_states)? {
             self.validate_exact_monotonicity(block_states)?;
             let total = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold(
                 self.n,
                 |range| -> Result<f64, String> {
                     let mut ll = 0.0;
                     for row in range {
-                        ll -= self.flex_row_value(row, block_states)?;
+                        let q = self.row_dynamic_q_values(row, block_states)?;
+                        ll -= flex.value(row, [q.q0, q.q1, q.qd1], block_states[2].eta[row])?;
                     }
                     Ok(ll)
                 },

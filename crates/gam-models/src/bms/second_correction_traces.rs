@@ -8,12 +8,12 @@
 //! `Σ_i (T3_i[G_i, u_i] + T4_i[G_i, d_a,i, d_b,i])`, with `T3_i` and `T4_i` the
 //! row's third and fourth primary derivatives, `G_i = J_i·F·Fᵀ·J_iᵀ` and
 //! `d_i = J_i·d`. Per row, `t_i = T3_i[G_i, ·]` is the third-order trace
-//! gradient, and `N_i = T4_i[G_i, ·, ·] = Σ_c T4_i[f_c, f_c, ·, ·]` over the
-//! projected factor columns `f_c = J_i·F·e_c`; every pair is then
-//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. `N_i` depends on `F` only through `G_i`, so a
-//! factor wider than the row's `r` primaries is replaced by the `r` columns
-//! `√λ_k·v_k` of `G_i`'s eigenpairs. Forming the drifts instead takes two fourth
-//! contractions and one third per row and pair.
+//! gradient, and `N_i = T4_i[G_i, ·, ·]`; every pair is then
+//! `t_i·u_i + d_a,iᵀ·N_i·d_b,i`. A flexible row sums `N_i = Σ_c T4_i[f_c, f_c, ·, ·]`
+//! over the projected factor columns `f_c = J_i·F·e_c`. `N_i` depends on `F` only
+//! through `G_i`, so a factor wider than the row's `r` primaries is replaced by the
+//! `r` columns `√λ_k·v_k` of `G_i`'s eigenpairs. Forming the drifts instead takes
+//! two fourth contractions and one third per row and pair.
 //!
 //! A block of rows projects `F` and the directions with one matrix product per
 //! surface. The third-order part needs no projection of the `u`: with
@@ -77,18 +77,13 @@ impl BernoulliMarginalSlopeFamily {
         if pairs.is_empty() || n == 0 || rank == 0 {
             return Ok(Array1::zeros(pairs.len()));
         }
-        let flex = self.effective_flex_active(block_states)?;
         let m = directions.ncols();
-        // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
-        // columns of any root of `G_i`. Past `r` factor columns they are the
-        // gram's own eigendirections, `r` of them (gam#2922).
-        let seed_rank = rank.min(primary.total);
-        // A row costs one fourth contraction per seed, so the fold declares that
-        // work and its leaves fan across the pool even at a few hundred rows.
-        // The tree is a function of the row count and seed count alone.
+        // A flexible row costs one fourth contraction per column of its gram's root, so the
+        // fold declares that work and its leaves fan across the pool even at a few hundred
+        // rows. The tree is a function of the row count and that column count alone.
         let traces = gam_linalg::pairwise_reduce::par_deterministic_try_block_fold_by_work(
             n,
-            seed_rank,
+            rank.min(primary.total),
             |rows| -> Result<(Array1<f64>, Array2<f64>), String> {
                 // Each block runs on a Rayon worker: keep the row kernels' own
                 // parallelism sequential so they do not re-fan the pool.
@@ -96,41 +91,19 @@ impl BernoulliMarginalSlopeFamily {
                     let r = primary.total;
                     let mut slope = Array1::<f64>::zeros(slices.total);
                     let mut curvature = Array2::<f64>::zeros((m, m));
-                    let mut gram_root = vec![0.0; r * r];
                     let projections = self.primary_image_rows(rows.clone(), slices, factor.view())?;
                     let steps = self.primary_image_rows(rows.clone(), slices, directions.view())?;
                     for (local, row) in rows.enumerate() {
                         let projection = projections.row(local);
                         let projection = projection.to_slice().expect("an image block is row-major");
-                        let gram = Self::row_primary_gram_from_projection(r, rank, projection);
-                        let seeds: &[f64] = if rank > r {
-                            Self::row_primary_gram_root(r, &gram, &mut gram_root)?;
-                            &gram_root
-                        } else {
-                            projection
-                        };
-                        let trace_gradient = self.row_third_trace_gradient(row, block_states, cache, &gram)?;
+                        let (trace_gradient, contracted) =
+                            self.row_traces(row, block_states, cache, projection, rank)?;
                         self.pullback_primary_vector_add_into(
                             row,
                             slices,
                             trace_gradient.view(),
                             &mut slope.view_mut(),
                         )?;
-                        let contracted = if flex {
-                            self.with_flex_row(row, block_states, cache, FOURTH_DEGREE, |lowered| {
-                                lowered.fourth_trace(seeds, seed_rank)
-                            })?
-                        } else {
-                            let seeds = (0..seed_rank)
-                                .map(|column| {
-                                    Array1::from_shape_fn(r, |axis| seeds[axis * seed_rank + column])
-                                })
-                                .collect::<Vec<_>>();
-                            let pairs = seeds.iter().map(|seed| (seed, seed)).collect::<Vec<_>>();
-                            self.row_fourths(row, block_states, cache, &pairs)?
-                                .iter()
-                                .fold(Array2::zeros((r, r)), |sum, fourth| sum + fourth)
-                        };
                         let step = steps.row(local);
                         let step = step.to_slice().expect("an image block is row-major");
                         let step = ArrayView2::from_shape((r, m), step).map_err(|error| error.to_string())?;
@@ -153,6 +126,36 @@ impl BernoulliMarginalSlopeFamily {
             .zip(second_modes.columns())
             .map(|(&(a, b), mode)| slope.dot(&mode) + curvature[[a, b]])
             .collect())
+    }
+
+    /// `t_i` and `N_i` of row `row` from the factor's image `J_i·F` there, given row-major as
+    /// `r × rank`.
+    fn row_traces(
+        &self,
+        row: usize,
+        block_states: &[ParameterBlockState],
+        cache: &BernoulliMarginalSlopeExactEvalCache,
+        image: &[f64],
+        rank: usize,
+    ) -> Result<(Array1<f64>, Array2<f64>), String> {
+        let r = cache.primary.total;
+        let gram = Self::row_primary_gram_from_projection(r, rank, image);
+        if self.effective_flex_active(block_states)? {
+            let own_root =
+                if rank > r { Some(Self::row_primary_gram_root(r, &gram)?) } else { None };
+            let (root, columns) = own_root.as_deref().map_or((image, rank), |root| (root, r));
+            return self.with_flex_row(row, block_states, cache, FOURTH_DEGREE, |lowered| {
+                (lowered.third_trace(&gram), lowered.fourth_trace(root, columns))
+            });
+        }
+        let thirds = self.surface_thirds(row, block_states, cache)?;
+        let third = thirds
+            .iter()
+            .map(|third| third.iter().zip(&gram).map(|(value, weight)| value * weight).sum::<f64>())
+            .collect();
+        let [marginal, mixed, slope] = self.surface_fourths(row, block_states, cache)?;
+        let fourth = gram[0] * &marginal + (gram[1] + gram[2]) * &mixed + gram[3] * &slope;
+        Ok((third, fourth))
     }
 
     /// `J_i·C` for the rows `rows` and a coefficient-space matrix `C`: a line for
@@ -185,11 +188,11 @@ impl BernoulliMarginalSlopeFamily {
         Ok(images)
     }
 
-    /// A root `R` of the row gram, `R·Rᵀ = G`, written row-major `r × r` into
-    /// `root`: column `k` is `√λ_k·v_k` over the gram's eigenpairs. The gram is
+    /// A root `R` of the row gram, `R·Rᵀ = G`, row-major `r × r`: column `k` is
+    /// `√λ_k·v_k` over the gram's eigenpairs. The gram is
     /// PSD by construction, so a negative eigenvalue is eigensolver rounding and
     /// its root is taken at zero, as in `penalty_subspace_trace_factor`.
-    fn row_primary_gram_root(r: usize, gram: &[f64], root: &mut [f64]) -> Result<(), String> {
+    fn row_primary_gram_root(r: usize, gram: &[f64]) -> Result<Vec<f64>, String> {
         let symmetric = Array2::from_shape_fn((r, r), |(a, b)| gram[a * r + b]);
         let (values, vectors) =
             gam_linalg::faer_ndarray::FaerEigh::eigh(&symmetric, faer::Side::Lower).map_err(
@@ -200,13 +203,14 @@ impl BernoulliMarginalSlopeFamily {
                     )
                 },
             )?;
+        let mut root = vec![0.0; r * r];
         for (column, &value) in values.iter().enumerate() {
             let scale = value.max(0.0).sqrt();
             for axis in 0..r {
                 root[axis * r + column] = vectors[[axis, column]] * scale;
             }
         }
-        Ok(())
+        Ok(root)
     }
 }
 

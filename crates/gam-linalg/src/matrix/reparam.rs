@@ -3,7 +3,7 @@
 use crate::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 use super::design::DesignMatrix;
 use super::operator::{DenseDesignOperator, LinearOperator};
-use super::sparse_factor::SparseFactor;
+use super::sparse_factor::{SparseFactor, SparseFactorDesign};
 use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis};
 use std::ops::Range;
@@ -86,9 +86,8 @@ impl DenseDesignOperator for ReparamOperator {
         Some(self.x_original.sparse_factor()?.then(&self.qs))
     }
 
-    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
-        self.x_original
-            .structured_row_energy(fast_ab(&self.qs, &factor).view())
+    fn sparse_rows(&self) -> Option<SparseFactorDesign> {
+        Some(self.x_original.sparse_rows()?.turned(&self.qs))
     }
 
     fn quadratic_form_diag(&self, middle: &Array2<f64>) -> Result<Array1<f64>, String> {

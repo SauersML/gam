@@ -1,15 +1,16 @@
 //! Dense designs: a materialized matrix or a lazy operator with a governed memo.
 
 use crate::faer_ndarray::{
-    fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
+    fast_ab, fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
 use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::materialize::{charged_dense, required};
 use super::operator::{
-    DenseDesignOperator, LinearOperator, quadratic_form_diag_by_rows, sequential_matmul_into,
+    DenseDesignOperator, LinearOperator, OPERATOR_ROW_CHUNK_SIZE, quadratic_form_diag_by_rows,
+    sequential_matmul_into,
 };
 use super::sparse_design::SparseDesignMatrix;
-use super::sparse_factor::SparseFactor;
+use super::sparse_factor::{SparseFactor, SparseFactorDesign};
 use gam_runtime::resource::{Governed, MatrixMaterializationError};
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use std::ops::Range;
@@ -135,6 +136,35 @@ impl DenseDesignMatrix {
             values: Arc::new(product),
             factor: Some(Arc::new(SparseFactor::sparse(sparse).then(transform))),
         })
+    }
+
+    /// `X − C·R`, a matrix again, where `X` is held as a matrix; `None` where it is not.
+    ///
+    /// As a product with `[I; −R]` it would multiply all its columns at every read of a row. A
+    /// sparse factor of `X` becomes one of the difference.
+    pub fn minus_product(
+        &self,
+        columns: ArrayView2<'_, f64>,
+        coefficients: ArrayView2<'_, f64>,
+    ) -> Option<Self> {
+        let mut values = self.as_dense_ref()?.clone();
+        let (n, p) = values.dim();
+        let q = columns.ncols();
+        assert_eq!((columns.nrows(), coefficients.dim()), (n, (q, p)));
+        for start in (0..n).step_by(OPERATOR_ROW_CHUNK_SIZE) {
+            let rows = start..(start + OPERATOR_ROW_CHUNK_SIZE).min(n);
+            let product = fast_ab(&columns.slice(s![rows.clone(), ..]), &coefficients);
+            let mut block = values.slice_mut(s![rows, ..]);
+            block -= &product;
+        }
+        let factor = self.sparse_factor().filter(SparseFactor::has_sparse_rows).map(|factor| {
+            let mut transform = Array2::<f64>::zeros((p + q, p));
+            transform.slice_mut(s![..p, ..]).diag_mut().fill(1.0);
+            transform.slice_mut(s![p.., ..]).assign(&coefficients.mapv(|value| -value));
+            let columns = SparseFactor::dense(Arc::new(columns.to_owned()));
+            Arc::new(SparseFactor::beside(vec![factor, columns]).then(&transform))
+        });
+        Some(Self::Materialized(MaterializedDense { values: Arc::new(values), factor }))
     }
 
     /// Stable identity for cache keying.
@@ -289,10 +319,10 @@ impl DenseDesignOperator for DenseDesignMatrix {
         }
     }
 
-    fn structured_row_energy(&self, factor: ArrayView2<'_, f64>) -> Option<Array1<f64>> {
+    fn sparse_rows(&self) -> Option<SparseFactorDesign> {
         match self {
             Self::Materialized(_) => None,
-            Self::Lazy(lazy) => lazy.op.structured_row_energy(factor),
+            Self::Lazy(lazy) => lazy.op.sparse_rows(),
         }
     }
 

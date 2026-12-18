@@ -52,13 +52,6 @@ impl FreeCurvature {
 
     /// `diag(X·FFᵀ·Xᵀ)`.
     pub(crate) fn leverage(&self, x: &DesignMatrix) -> Array1<f64> {
-        let mut leverage = Array1::<f64>::zeros(x.nrows());
-        for_each_shared_projected_row_chunk(x, &self.factor, Some(&self.cache), |rows, xf| {
-            let mut chunk = leverage.slice_mut(ndarray::s![rows]);
-            for (value, row) in chunk.iter_mut().zip(xf.rows()) {
-                *value = row.dot(&row);
-            }
-        });
-        leverage
+        kept_row_energies(x, &self.factor, &self.cache, None).column(0).to_owned()
     }
 }

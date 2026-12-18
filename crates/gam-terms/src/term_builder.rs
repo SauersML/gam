@@ -1667,18 +1667,28 @@ fn explicit_knot_placement(
     parse_choice(options, "knot_placement", &[("uniform", Uniform), ("quantile", Quantile)])
 }
 
+/// What a formula leaves to the rows of a smooth's knots.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeftToRows {
+    Nothing,
+    /// Where a given number of knots goes.
+    Places,
+    /// How many there are as well.
+    NumberAndPlaces,
+}
+
 /// The knots of an open B-spline smooth, or of the curves of a factor smooth. The first of these
 /// that holds:
 /// 1. `knots=[...]`: those positions, [`BSplineKnotSpec::Provided`].
 /// 2. Nobody chose a count: [`BSplineKnotSpec::Automatic`] with `adaptive: true`, where `n_knots`
 ///    is only the start of a search for the size.
 /// 3. `knot_placement="quantile"`: [`BSplineKnotSpec::Automatic`].
-/// 4. Evenly spaced: [`BSplineKnotSpec::Generate`].
+/// 4. A count and no placement: [`BSplineKnotSpec::Automatic`], and the fit compares two of them.
+/// 5. Evenly spaced: [`BSplineKnotSpec::Generate`].
 ///
 /// `data` is the column and `data_range` its range. A `domain`, from `domain=`, takes the place of
-/// the range, and as the adaptive spec has no place for it, it fixes the count. Where no placement
-/// is given the knots follow the rows if the count comes from the data too, and are evenly spaced
-/// if the count or the span is given.
+/// the range. An automatic spec has no place for it, so it fixes the count, and the knots are evenly
+/// spaced unless the formula says otherwise.
 fn resolve_nonperiodic_bspline_knotspec(
     options: &BTreeMap<String, String>,
     names: &str,
@@ -1687,7 +1697,7 @@ fn resolve_nonperiodic_bspline_knotspec(
     domain: Option<(f64, f64)>,
     degree: usize,
     n_knots: usize,
-    adaptive: bool,
+    left: LeftToRows,
     notes: &mut dyn FitNoteSink,
 ) -> Result<BSplineKnotSpec, String> {
     use crate::basis::{BSplineKnotPlacement, clamped_knot_vector_from_internal_positions};
@@ -1705,21 +1715,24 @@ fn resolve_nonperiodic_bspline_knotspec(
         return Ok(BSplineKnotSpec::Provided(knots));
     }
     let declared = explicit_knot_placement(options)?;
-    if adaptive && domain.is_none() {
-        return Ok(BSplineKnotSpec::Automatic {
-            num_internal_knots: n_knots,
-            placement: declared.unwrap_or(BSplineKnotPlacement::Fullest),
-            adaptive: true,
-        });
-    }
-    if declared == Some(BSplineKnotPlacement::Quantile) {
-        quantile_bspline_knotspec(names, data, n_knots, degree, domain, notes)
-    } else {
+    let automatic = |placement, adaptive| {
+        Ok(BSplineKnotSpec::Automatic { num_internal_knots: n_knots, placement, adaptive })
+    };
+    match (declared, left) {
+        (_, LeftToRows::NumberAndPlaces) if domain.is_none() => {
+            automatic(declared.unwrap_or(BSplineKnotPlacement::Fullest), true)
+        }
+        (Some(BSplineKnotPlacement::Quantile), _) => {
+            quantile_bspline_knotspec(names, data, n_knots, degree, domain, notes)
+        }
+        (None, LeftToRows::Places) if domain.is_none() => {
+            automatic(BSplineKnotPlacement::QuantileOrUniform, false)
+        }
         // `knot_placement=` parses to uniform or quantile only.
-        Ok(BSplineKnotSpec::Generate {
+        _ => Ok(BSplineKnotSpec::Generate {
             data_range: knot_range,
             num_internal_knots: n_knots,
-        })
+        }),
     }
 }
 

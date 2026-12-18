@@ -3,9 +3,7 @@
 // / materialization concerns each own a real module; the parent re-exports every
 // module's items so callers keep the flat `solver::fit_orchestration::Foo` namespace.
 
-use gam_custom_family::{
-    AdditiveBlockJacobian, BlockwiseFitOptions, ParameterBlockSpec, PenaltyMatrix,
-};
+use gam_custom_family::BlockwiseFitOptions;
 
 use gam_solve::estimate::{FitOptions, FittedLinkState, UnifiedFitResult};
 

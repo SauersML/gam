@@ -1660,6 +1660,9 @@ mod tests {
     /// curvature in the loading are held to a fine even grid's, at the fit's order and at the
     /// next: on the grid that follows the event the value was off by 5e-2 and the curvature
     /// of the computed value was twenty times the true one.
+    ///
+    /// At a loading of 8.8 the wall is more than 1e12 deep. The density read beside it must
+    /// not gain from that depth: it once gained `exp(1e12)`.
     #[test]
     fn two_events_in_a_row_leave_the_value_and_its_curvature_right() {
         use crate::cohort::{CovariateSegment, Event, EventHistoryCohort, MarkKind, SubjectHistory, expand_nodes};
@@ -1680,13 +1683,12 @@ mod tests {
         };
         let nodes = expand_nodes(&cohort, 9, 0).expect("nodes");
         let subject = &nodes.subjects[0];
-        let eta0 = [-2.322849441915, -2.453600823990].repeat(subject.len());
-        let value = |gh: &GaussHermite, loading: f64| {
+        let value = |gh: &GaussHermite, eta0: [f64; 2], loadings: [f64; 2]| {
             let inputs = SubjectInputs {
                 log_noise: &[],
                 nodes: subject,
-                eta0: &eta0,
-                loadings: &[loading, 2.141150411301],
+                eta0: &eta0.repeat(subject.len()),
+                loadings: &loadings,
                 rates: &[1.0],
                 time_scale: 1.0,
                 gh,
@@ -1698,11 +1700,14 @@ mod tests {
         let (loading, step) = (2.418155684083, 1e-3);
         for (order, off, bent) in [(9, 4e-3, 0.05), (17, 2e-5, 5e-3)] {
             let gh = GaussHermite::new(order).expect("rule");
-            let [below, at, above] = [-step, 0.0, step].map(|by| value(&gh, loading + by));
+            let [below, at, above] = [-step, 0.0, step]
+                .map(|by| value(&gh, [-2.322849441915, -2.453600823990], [loading + by, 2.141150411301]));
             let curvature = (2.0 * at - below - above) / (step * step);
             assert!((at + 3.582438385).abs() < off, "order {order}: value {at}");
             assert!((curvature - 0.41928).abs() < bent, "order {order}: curvature {curvature}");
         }
+        let steep = value(&GaussHermite::new(33).expect("rule"), [-2.5; 2], [8.8; 2]);
+        assert!((steep + 11.124552).abs() < 0.1, "at a loading of 8.8: value {steep}");
     }
 
     /// A slow atom's first smoothed marginal is right although it is far narrower than its
