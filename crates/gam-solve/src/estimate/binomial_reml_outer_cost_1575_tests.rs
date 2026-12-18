@@ -63,7 +63,7 @@ impl Coins {
             x.slice_mut(s![.., columns.clone()]).assign(&basis);
             penalties.push(BlockwisePenalty::new(
                 columns,
-                gam_linalg_test_support::coefficient_difference_penalty(BASIS, 2),
+                gam_test_support::coefficient_difference_penalty(BASIS, 2),
             ));
         }
         let y = Array1::from_shape_fn(n, |i| {

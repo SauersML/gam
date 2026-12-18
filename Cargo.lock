@@ -1143,18 +1143,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gam-linalg-test-support"
-version = "0.3.157"
-dependencies = [
- "approx",
- "faer",
- "gam-linalg",
- "gam-runtime",
- "gam-workspace-hack",
- "ndarray",
-]
-
-[[package]]
 name = "gam-math"
 version = "0.3.157"
 dependencies = [
@@ -1176,7 +1164,6 @@ dependencies = [
  "gam-gpu",
  "gam-inference",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-row-macros",
@@ -1272,11 +1259,11 @@ dependencies = [
  "faer",
  "gam-gpu",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-runtime",
  "gam-terms",
+ "gam-test-support",
  "gam-workspace-hack",
  "log",
  "ndarray",
@@ -1321,8 +1308,8 @@ name = "gam-test-support"
 version = "0.3.157"
 dependencies = [
  "csv",
+ "faer",
  "gam-linalg",
- "gam-linalg-test-support",
  "gam-math",
  "gam-problem",
  "gam-runtime",

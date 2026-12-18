@@ -40,7 +40,6 @@ thiserror = "2.0.18"
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 approx = "0.5.1"
 csv = "1.4.0"
-gam-linalg-test-support = { path = "../gam-linalg-test-support" }
 gam-inference = { path = "../gam-inference" }
 gam-test-support = { path = "../gam-test-support" }
 num-dual = "0.14.1"
