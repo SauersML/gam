@@ -48,6 +48,23 @@ fn fast_xt_diag_x_matches_naive_above_threshold() {
     }
 }
 
+/// Several threads split a result this wide into parts. A split at 4,681, which is no whole number of
+/// vectors, let one part overwrite the packed end of the part before it (private-gemm-x86 0.1.20, with
+/// a third-level cache of 32 MB).
+#[test]
+fn a_product_wider_than_one_part_is_the_sum_of_its_products() {
+    let (n, k) = (5000, 392);
+    let (a, b) = (design(n, k, 11), design(k, n, 12));
+    let row_sums = |a: &Array2<f64>, b: &Array2<f64>| fast_av(a, &fast_av(b, &Array1::ones(n)));
+    let got = fast_av(&fast_ab(&a, &b), &Array1::ones(n));
+    let want = row_sums(&a, &b);
+    let size = row_sums(&a.mapv(f64::abs), &b.mapv(f64::abs));
+    for i in 0..n {
+        let bound = 2.0 * crate::roundoff::accumulation_band(n + k, size[i]);
+        assert!((got[i] - want[i]).abs() <= bound, "row {i}: {:e}, not {:e}", got[i], want[i]);
+    }
+}
+
 /// The streamed form reproduces the naive `Xᵀ·diag(w)·X` for weights of both
 /// signs, whether it replaces or adds, on the GEMM path and on the tiny one.
 #[test]
