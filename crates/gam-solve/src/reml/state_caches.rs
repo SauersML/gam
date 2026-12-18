@@ -81,31 +81,12 @@ impl EvalShared {
             }
             return Ok(Arc::clone(scores));
         }
-        let beta_hat = self.pirls_result.beta_transformed.as_ref();
-        let scores = Arc::new(
-            canonical_penalties
-                .iter()
-                .map(|pen| transformed_penalty_matvec(pen, beta_hat))
-                .collect::<Vec<_>>(),
-        );
-        match self.penalty_scores_at_mode.set(Arc::clone(&scores)) {
-            Ok(()) => Ok(scores),
-            // A concurrent caller initialized the cell first; both vectors
-            // were built from identical inputs (same β̂, same penalties) —
-            // return the canonical winner so every consumer holds literally
-            // the same allocation.
-            Err(_) => Ok(Arc::clone(
-                self.penalty_scores_at_mode
-                    .get()
-                    .expect("OnceLock set raced, so it is initialized"),
-            )),
-        }
+        super::kept_or_made(&self.penalty_scores_at_mode, || {
+            let beta_hat = self.pirls_result.beta_transformed.as_ref();
+            let score = |penalty| transformed_penalty_matvec(penalty, beta_hat);
+            Ok(Arc::new(canonical_penalties.iter().map(score).collect()))
+        })
     }
-}
-
-pub(crate) struct PenaltySubspace {
-    pub(crate) evals: Array1<f64>,
-    pub(crate) rank: usize,
 }
 
 /// A term of the outer criterion computed beside the unified evaluator, over its (ρ, ext)

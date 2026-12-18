@@ -94,74 +94,52 @@ impl<'a> RemlState<'a> {
         }
     }
 
-    pub(crate) fn dense_penalty_logdet_derivs(
+    /// `log|Σ λ_k S_k|₊` with its rounding error, its rank and its slopes in ρ, of which the second
+    /// ones are there where `mode` asks for them.
+    ///
+    /// All of it comes from the bundle's one [`PenaltyPseudologdet`](super::penalty_logdet), so the
+    /// gradient differentiates exactly the value the cost reports. Two sources would range over
+    /// different eigenspaces whenever a penalty eigenvalue sits near the noise band (#901). The
+    /// determinant is orthogonal-invariant, so the canonical penalties in the original basis serve.
+    pub(crate) fn penalty_logdet_derivs(
         &self,
         rho: &Array1<f64>,
-        e_for_logdet: &Array2<f64>,
         bundle: &EvalShared,
         mode: super::reml_outer_engine::EvalMode,
     ) -> Result<(usize, super::reml_outer_engine::PenaltyLogdetDerivs), EstimationError> {
         let logdet_s_start = std::time::Instant::now();
-        let lambdas =
-            Array1::from_vec(gam_problem::checked_exp_log_strengths(rho.iter().copied())?);
-
-        // Value, rank and ρ-derivatives of `log|Σ λ_k S_k|₊` all come from one
-        // [`PenaltyPseudologdet`], so the gradient differentiates exactly the value the cost
-        // reports. Two sources would range over different eigenspaces whenever a penalty eigenvalue
-        // sits near the noise band (#901). The determinant is orthogonal-invariant, so the
-        // canonical penalties in the original basis serve.
-        let (penalty_rank, log_det_s, value_error, det1, det2_full) = if !self.canonical_penalties.is_empty()
-            && self.canonical_penalties.len() == rho.len()
-        {
-            let (value, value_error, rank, det1, det2) =
-                self.structural_penalty_logdet_value_and_derivatives_block_local(&lambdas, bundle)?;
-            (rank, value, value_error, det1, det2)
-        } else {
-            // No canonical penalties. There is one λ per canonical penalty, so this is the fit
-            // without smoothing parameters, whose derivative arrays are empty. The subspace
-            // eigensystem of `EᵀE` gives value and rank but no `S_k`, so with `rho.len() > 0` the
-            // derivatives `λ_k·tr((ΣλS)⁺ S_k)` could not be formed; zeros in their place would be a
-            // gradient that is not the cost's (#901), hence the error.
-            let subspace = self.compute_penalty_subspace(e_for_logdet)?;
-            let (rank, value) = self.fixed_subspace_penalty_rank_and_logdet_from_subspace(&subspace);
-            if !rho.is_empty() {
-                crate::bail_invalid_estim!(
-                    "penalty log|Σλ S|₊ ρ-derivatives unavailable: rho_dim={} but no canonical \
-                     penalties provide a per-component S_k representation. The combined EᵀE subspace eigensystem yields the value \
-                     and rank but cannot form the exact ρ-gradient λ_k·tr((ΣλS)⁺ S_k) — refusing \
-                     to feed the outer REML optimizer an identically-zero gradient for a \
-                     ρ-dependent cost term (#901 objective↔gradient desync). penalty_rank={}",
-                    rho.len(),
-                    rank
-                );
-            }
-            (
-                rank,
-                value,
-                0.0, // without a penalty the determinant is an empty product
-                Array1::zeros(rho.len()),
-                Array2::zeros((rho.len(), rho.len())),
-            )
-        };
+        let lambdas = gam_problem::checked_exp_log_strengths(rho.iter().copied())?;
+        if lambdas.len() != self.canonical_penalties.len() {
+            crate::bail_invalid_estim!(
+                "{} log strengths were given for {} penalties",
+                lambdas.len(),
+                self.canonical_penalties.len()
+            );
+        }
+        let pld = bundle.penalty_pseudologdet_original(
+            &self.canonical_penalties,
+            &self.penalty_unit_spectra(),
+            &lambdas,
+            self.p,
+        )?;
+        // Of the penalties the factorization was built from (#2454): `λ_k tr(S̃⁺S̃_k)` is the slope
+        // of `pld.value()` only where the `S̃_k` add up to what `pld` factorized.
+        let applied = bundle.applied_canonical_penalties(&self.canonical_penalties)?;
+        let (first, second) = pld.rho_derivatives_from_penalties(&applied, &lambdas);
         log::debug!(
             "[STAGE] logdet S rho_dim={} penalty_rank={} elapsed={:.3}s",
             rho.len(),
-            penalty_rank,
+            pld.rank(),
             logdet_s_start.elapsed().as_secs_f64(),
         );
-
-        let det2 = if mode == super::reml_outer_engine::EvalMode::ValueGradientHessian {
-            Some(det2_full)
-        } else {
-            None
-        };
+        let second_order = mode == super::reml_outer_engine::EvalMode::ValueGradientHessian;
         Ok((
-            penalty_rank,
+            pld.rank(),
             super::reml_outer_engine::PenaltyLogdetDerivs {
-                value: log_det_s,
-                value_error,
-                first: det1,
-                second: det2,
+                value: pld.value(),
+                value_error: pld.value_error(),
+                first,
+                second: second_order.then_some(second),
             },
         ))
     }
@@ -993,80 +971,6 @@ impl<'a> RemlState<'a> {
         Ok(())
     }
 
-    pub(super) fn compute_penalty_subspace(
-        &self,
-        e_transformed: &Array2<f64>,
-    ) -> Result<PenaltySubspace, EstimationError> {
-        let p = e_transformed.ncols();
-        if e_transformed.nrows() == 0 || p == 0 {
-            return Ok(PenaltySubspace {
-                evals: Array1::zeros(p),
-                rank: 0,
-            });
-        }
-        let cached =
-            self.cache_manager
-                .cached_penalty_subspace(e_transformed, || {
-                    let s_lambda = e_transformed.t().dot(e_transformed);
-                    let (evals, _) = s_lambda
-                        .eigh(Side::Lower)
-                        .map_err(EstimationError::EigendecompositionFailed)?;
-                    let rank = if self.canonical_penalties.is_empty() {
-                        positive_penalty_rank_and_logdet(
-                            evals
-                                .as_slice()
-                                .expect("eigh returns an owned contiguous eigenvalue Array1"),
-                        )
-                        .0
-                    } else {
-                        self.canonical_penalties
-                            .iter()
-                            .map(gam_terms::construction::CanonicalPenalty::rank)
-                            .sum::<usize>()
-                            .min(p)
-                    };
-                    Ok(PenaltySubspace { evals, rank })
-                })?;
-        Ok(PenaltySubspace {
-            evals: cached.evals.clone(),
-            rank: cached.rank,
-        })
-    }
-
-    pub(crate) fn fixed_subspace_penalty_rank_and_logdet_from_subspace(
-        &self,
-        penalty_subspace: &PenaltySubspace,
-    ) -> (usize, f64) {
-        if penalty_subspace.rank == 0 || penalty_subspace.evals.is_empty() {
-            return (0, 0.0);
-        }
-
-        if self.canonical_penalties.is_empty() {
-            return positive_penalty_rank_and_logdet(
-                penalty_subspace
-                    .evals
-                    .as_slice()
-                    .expect("penalty-subspace eigenvalues are an owned contiguous Array1"),
-            );
-        }
-
-        // eigh returns eigenvalues sorted ascending; the structural null
-        // directions live at the bottom of the spectrum. Sum the top
-        // `structural_rank` log-eigenvalues for log|S|+.
-        let p = penalty_subspace.evals.len();
-        let evals_slice = penalty_subspace
-            .evals
-            .as_slice()
-            .expect("penalty-subspace eigenvalues are an owned contiguous Array1");
-        let log_det: f64 = evals_slice
-            .iter()
-            .skip(p.saturating_sub(penalty_subspace.rank))
-            .filter_map(|&ev| if ev > 0.0 { Some(ev.ln()) } else { None })
-            .sum();
-
-        (penalty_subspace.rank, log_det)
-    }
-
     pub(super) fn updatewarm_start_from(&self, pr: &PirlsResult) {
         if !self.warm_start_enabled.load(Ordering::Relaxed) {
             return;
@@ -1590,31 +1494,6 @@ impl<'a> RemlState<'a> {
             &s_lambda,
             gaussian_cache.as_ref().and_then(|cache| cache.xtwx_sparse_orig.as_deref()),
         )?;
-        let lambdas_slice = lambdas.as_slice().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "non-contiguous lambda storage in sparse penalty logdet".to_string(),
-            )
-        })?;
-        let spectra = self.penalty_unit_spectra();
-        let penalty_logdet = if spectra.serves(&applied_penalties) {
-            super::penalty_logdet::PenaltyPseudologdet::from_penalty_spectra(
-                &spectra,
-                lambdas_slice,
-                self.p,
-            )
-        } else {
-            super::penalty_logdet::PenaltyPseudologdet::from_penalties(
-                &applied_penalties,
-                lambdas_slice,
-                self.p,
-            )
-        }
-        .map_err(EstimationError::InvalidInput)?;
-        let penalty_rank = penalty_logdet.rank();
-        let logdet_s_pos = penalty_logdet.value();
-        let logdet_s_error = penalty_logdet.value_error();
-        let (det1_values, _) =
-            penalty_logdet.rho_derivatives_from_penalties(&applied_penalties, lambdas_slice);
         let firth_dense_operator = self.jeffreys_operator_at_mode(pirls_result.as_ref())?;
 
         Ok(Some(EvalShared {
@@ -1628,16 +1507,12 @@ impl<'a> RemlState<'a> {
                 let factor = Arc::new(sparse_system.factor);
                 // The inverse's entries on the pattern of the factor (Takahashi): traces then cost
                 // `O(nnz)` instead of a solve for each column (#3634).
-                let takahashi = Some(Arc::new(factor.selected_inverse()?));
+                let takahashi = Arc::new(factor.selected_inverse()?);
                 SparseExactEvalData {
                     factor,
                     takahashi,
                     hessian: Arc::new(sparse_system.h_sparse),
                     logdet_h,
-                    logdet_s_pos,
-                    logdet_s_error,
-                    penalty_rank,
-                    det1_values: Arc::new(det1_values),
                 }
             })),
             firth_dense_operator,
