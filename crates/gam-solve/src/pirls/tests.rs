@@ -1048,7 +1048,6 @@ fn fit(
             canonical_penalties: penalties,
             reparam_invariant: None,
             p: x.ncols(),
-            coefficient_lower_bounds: None,
             linear_constraints_original: None,
         },
         config,

@@ -53,7 +53,6 @@ fn build_state<'a>(
         p,
         cfg,
         Some(null_dims),
-        None,
         constraints,
     )
     .expect("a state")
@@ -449,7 +448,6 @@ fn check_a_response_shift_the_model_explains(n: usize) {
             p,
             &cfg,
             Some(vec![2]),
-            None,
             None,
         )
         .expect("state");

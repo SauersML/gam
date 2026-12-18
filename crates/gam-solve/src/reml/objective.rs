@@ -1415,7 +1415,6 @@ mod tests {
             &config,
             Some(vec![1]),
             None,
-            None,
         )
         .expect("build RemlState");
         state.set_rho_prior(RhoPrior::Flat);

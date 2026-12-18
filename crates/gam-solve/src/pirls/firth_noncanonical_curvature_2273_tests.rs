@@ -111,7 +111,6 @@ fn firth_inner_solve(link: StandardLink) -> PirlsResult {
         canonical_penalties: &canonical,
         reparam_invariant: None,
         p,
-        coefficient_lower_bounds: None,
         linear_constraints_original: None,
     };
     let rho = Array1::<f64>::zeros(0);

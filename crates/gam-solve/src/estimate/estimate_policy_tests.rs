@@ -649,7 +649,7 @@ fn state<'a>(
     ridge[[0, 0]] = 0.0;
     let ridge = penalties(p, vec![(ridge, 0..p)]);
     RemlState::newwith_offset(
-        y.view(), x.clone(), w.view(), offset.view(), ridge, p, cfg, Some(vec![1]), None, None,
+        y.view(), x.clone(), w.view(), offset.view(), ridge, p, cfg, Some(vec![1]), None,
     )
     .expect("a state")
 }

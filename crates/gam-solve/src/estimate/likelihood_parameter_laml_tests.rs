@@ -250,7 +250,6 @@ impl Probe {
             p,
             &config,
             Some(active_nullspace_dims),
-            None,
             self.trend_limit.map(trend_at_most),
         )
         .expect("build the REML state");

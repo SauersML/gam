@@ -38,9 +38,7 @@ use super::{
     should_use_sparse_native_pirls,
     solve_penalized_least_squares_implicit,
 };
-use super::{
-    GamModelFinalState, WorkingModel, project_coefficients_to_lower_bounds, start_coefficients,
-};
+use super::{GamModelFinalState, WorkingModel, start_coefficients};
 use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::PenaltyComponents;
 use crate::estimate::reml::projected_canonical_penalties;
@@ -51,7 +49,7 @@ use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
     LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
 };
-use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2, s};
+use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2};
 use std::sync::Arc;
 
 /// The stationarity band for the reported pair `(β̂, scale)` after the scale was estimated again at
@@ -358,7 +356,6 @@ pub struct PenaltyConfig<'a> {
     pub canonical_penalties: &'a [gam_terms::construction::CanonicalPenalty],
     pub reparam_invariant: Option<&'a gam_terms::construction::ReparamInvariant>,
     pub p: usize,
-    pub coefficient_lower_bounds: Option<&'a Array1<f64>>,
     pub linear_constraints_original: Option<&'a LinearInequalityConstraints>,
 }
 
@@ -467,7 +464,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 }
                 s_lambda
             },
-            penalty.coefficient_lower_bounds,
             penalty.linear_constraints_original,
         )
     };
@@ -479,10 +475,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // responses with an identity link are not quadratic, and a bound makes it an active-set problem.
     let is_one_solve = matches!(link_function, LinkFunction::Identity)
         && likelihood.spec.is_gaussian_identity()
-        && penalty.linear_constraints_original.is_none()
-        && !penalty
-            .coefficient_lower_bounds
-            .is_some_and(|bounds| bounds.iter().any(|bound| bound.is_finite()));
+        && penalty.linear_constraints_original.is_none();
 
     // The weighted penalty with its root, log-determinant and derivatives. REML reads this same
     // result, so `H = XᵀWX + S` and the penalty's log-determinant belong to one penalty. A sparse
@@ -507,10 +500,8 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         gram: reparam.s_transformed.clone(),
         root: reparam.e_transformed.clone(),
     };
-    let linear_constraints = merge_linear_constraints(
-        build_transformed_lower_bound_constraints(&reparam.qs, penalty.coefficient_lower_bounds)?,
-        build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?,
-    )?;
+    let linear_constraints =
+        build_transformed_linear_constraints(&reparam.qs, penalty.linear_constraints_original)?;
 
     if is_one_solve {
         // Without the Jeffreys term all that moves between two strengths is the penalty.
@@ -864,10 +855,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         },
     );
 
-    let mut start = warm.cloned().unwrap_or(mean);
-    if let Some(lb) = penalty.coefficient_lower_bounds {
-        project_coefficients_to_lower_bounds(&mut start, lb);
-    }
+    let start = warm.cloned().unwrap_or(mean);
     let firth_active = config.firth_bias_reduction
         && matches!(config.likelihood.spec.response, ResponseFamily::Binomial)
         && config.link_kind.has_fisher_weight_jet();
@@ -1072,35 +1060,6 @@ pub(crate) fn make_reparam_operator(
 // A constraint whose shape does not match the coefficient vector is a caller
 // error. It is refused, never dropped: dropping it would silently turn a
 // constrained fit into an unconstrained one.
-pub(super) fn build_transformed_lower_bound_constraints(
-    qs: &Array2<f64>,
-    coefficient_lower_bounds: Option<&Array1<f64>>,
-) -> Result<Option<LinearInequalityConstraints>, EstimationError> {
-    let Some(lb) = coefficient_lower_bounds else {
-        return Ok(None);
-    };
-    if lb.len() != qs.nrows() {
-        crate::bail_invalid_estim!(
-            "coefficient lower bounds have length {} but the model has {} coefficients",
-            lb.len(),
-            qs.nrows()
-        );
-    }
-    let activerows: Vec<usize> = (0..lb.len()).filter(|&i| lb[i].is_finite()).collect();
-    if activerows.is_empty() {
-        return Ok(None);
-    }
-    let mut a = Array2::<f64>::zeros((activerows.len(), qs.ncols()));
-    let mut b = Array1::<f64>::zeros(activerows.len());
-    for (r, &idx) in activerows.iter().enumerate() {
-        a.row_mut(r).assign(&qs.row(idx));
-        b[r] = lb[idx];
-    }
-    LinearInequalityConstraints::new(a, b)
-        .map(Some)
-        .map_err(EstimationError::InvalidInput)
-}
-
 pub(super) fn build_transformed_linear_constraints(
     qs: &Array2<f64>,
     linear_constraints: Option<&LinearInequalityConstraints>,
@@ -1118,34 +1077,6 @@ pub(super) fn build_transformed_linear_constraints(
     LinearInequalityConstraints::new(lc.a.dot(qs), lc.b.clone())
         .map(Some)
         .map_err(EstimationError::InvalidInput)
-}
-
-pub(super) fn merge_linear_constraints(
-    first: Option<LinearInequalityConstraints>,
-    second: Option<LinearInequalityConstraints>,
-) -> Result<Option<LinearInequalityConstraints>, EstimationError> {
-    Ok(match (first, second) {
-        (None, None) => None,
-        (Some(c), None) | (None, Some(c)) => Some(c),
-        (Some(c1), Some(c2)) => {
-            if c1.a.ncols() != c2.a.ncols() {
-                crate::bail_invalid_estim!(
-                    "cannot merge constraint blocks with {} and {} columns",
-                    c1.a.ncols(),
-                    c2.a.ncols()
-                );
-            }
-            let rows = c1.a.nrows() + c2.a.nrows();
-            let cols = c1.a.ncols();
-            let mut a = Array2::<f64>::zeros((rows, cols));
-            a.slice_mut(s![0..c1.a.nrows(), ..]).assign(&c1.a);
-            a.slice_mut(s![c1.a.nrows()..rows, ..]).assign(&c2.a);
-            let mut b = Array1::<f64>::zeros(rows);
-            b.slice_mut(s![0..c1.b.len()]).assign(&c1.b);
-            b.slice_mut(s![c1.b.len()..rows]).assign(&c2.b);
-            Some(LinearInequalityConstraints { a, b })
-        }
-    })
 }
 
 pub(super) fn sparse_from_denseview(x: ArrayView2<f64>) -> Option<DesignMatrix> {

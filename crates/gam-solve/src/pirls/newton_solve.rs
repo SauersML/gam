@@ -977,7 +977,6 @@ pub(super) fn constraint_geometry_is_certified(
 pub(super) fn should_use_sparse_native_pirls(
     x_original: &DesignMatrix,
     s_lambda: impl FnOnce() -> Array2<f64>,
-    coefficient_lower_bounds: Option<&Array1<f64>>,
     linear_constraints_original: Option<&LinearInequalityConstraints>,
 ) -> SparsePirlsDecision {
     let p = x_original.ncols();
@@ -993,9 +992,7 @@ pub(super) fn should_use_sparse_native_pirls(
     };
 
     // Constrained solves require the dense active-set / projected Newton machinery.
-    if linear_constraints_original.is_some()
-        || coefficient_lower_bounds.is_some_and(|bounds| bounds.iter().any(|b| b.is_finite()))
-    {
+    if linear_constraints_original.is_some() {
         return dense_reject("constraints_present", None);
     }
     let Some(x_sparse) = x_original.as_sparse() else {
