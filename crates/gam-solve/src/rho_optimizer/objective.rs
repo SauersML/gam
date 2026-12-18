@@ -761,25 +761,12 @@ pub(crate) fn outer_result_to_native(mut result: OuterResult, perm: &[usize]) ->
     if let Some(certificate) = result.criterion_certificate.as_mut() {
         criterion_certificate_to_native(certificate, perm);
     }
-    let reseeds = [
-        result.saddle_escape_reseed.as_mut(),
-        result.wrong_rail_reseed.as_mut(),
-    ];
-    let active_set = result
-        .active_set_reseed
-        .as_mut()
-        .map(|reseed| [&mut reseed.rho, &mut reseed.bounds.0, &mut reseed.bounds.1]);
-    for point in reseeds
-        .into_iter()
-        .flatten()
-        .chain(active_set.into_iter().flatten())
-        .chain(
-            result
-                .dominated_plateau
-                .as_mut()
-                .map(|plateau| &mut plateau.plateau_rho),
-        )
-    {
+    let reseed = result.reseed.as_mut().into_iter().flat_map(|reseed| {
+        let bounds = reseed.bounds.as_mut().map(|(lower, upper)| [lower, upper]);
+        std::iter::once(&mut reseed.rho).chain(bounds.into_iter().flatten())
+    });
+    let plateau = result.dominated_plateau.as_mut().map(|plateau| &mut plateau.plateau_rho);
+    for point in reseed.chain(plateau) {
         if point.len() == perm.len() {
             *point = permute_to_native(point, perm);
         }

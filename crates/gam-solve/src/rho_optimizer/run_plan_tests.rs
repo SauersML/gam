@@ -233,12 +233,12 @@ fn only_a_coordinate_balanced_by_its_edge_is_frozen_2392() {
         });
         let (verdict, claim) = objective.certified_at(&cube(n, 30.0), rho.clone());
         assert!(verdict.is_err(), "ρ = {rho} is unpolished");
-        let next = claim.active_set_reseed.expect("the edge is held");
-        assert_eq!(next.rho, rho);
+        let next = claim.reseed.expect("the edge is held");
+        assert_eq!((next.kind, next.rho), (CertifyReseedKind::ActiveSet, rho));
+        let (lower, upper) = next.bounds.expect("a smaller box");
         for (k, bounds) in boxes.into_iter().enumerate() {
-            assert_eq!((next.bounds.0[k], next.bounds.1[k]), bounds, "coordinate {k} of {rho}");
+            assert_eq!((lower[k], upper[k]), bounds, "coordinate {k} of {n}");
         }
-        assert!(n > 2 || claim.wrong_rail_reseed.is_none(), "a balanced edge is not left");
     }
 }
 
@@ -265,7 +265,9 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         "the wrong edge",
     )
     .expect_err("the criterion falls inwards");
-    let next = refusal.result.wrong_rail_reseed.expect("a point further in");
+    let next = refusal.result.reseed.expect("a point further in");
+    assert_eq!(next.kind, CertifyReseedKind::WrongRail);
+    let next = next.rho;
     let there = criterion(&next);
     assert!(next[0] < edge[0] && there.cost < criterion(&edge).cost, "{next}");
     assert!(there.gradient[0] > 1.0e-3, "{next} has the slope {}", there.gradient[0]);

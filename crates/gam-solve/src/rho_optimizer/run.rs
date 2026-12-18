@@ -893,22 +893,9 @@ pub struct OuterResult {
     /// disagree, or evaluations are noisy. With `MaxAttempts` the bracket never closed, which is
     /// the landscape's.
     pub line_search_failure: Option<(LineSearchFailureReason, usize)>,
-    /// Where to start again from a certified strict saddle (#2357): a small projected gradient,
-    /// `hessian_psd = Some(false)` and nothing railed. A search that stops on the gradient can
-    /// arrive there and leave a direction of descent untaken. The point is `ρ + α·v` along the
-    /// eigenvector of the most negative curvature, at a lower value; the plan runner starts from it
-    /// once.
-    pub saddle_escape_reseed: Option<Array1<f64>>,
-    /// Where to start again when the criterion falls along a tail from the point
-    /// (`flat_tail::walk_tails`): the lowest state of that walk. Set by a refused
-    /// certificate whose railed coordinates went to the wrong bound (#2392).
-    pub wrong_rail_reseed: Option<Array1<f64>>,
-    /// Where to start again when the interior is not stationary and a coordinate sits on the box
-    /// with a gradient of rounding only (#2392). That coordinate's ill-conditioned row spoils the
-    /// joint step, so it is frozen at its bound and the interior converges without it. The
-    /// certificate is then taken under the original bounds, and a frozen coordinate that no longer
-    /// wants its bound is released.
-    pub active_set_reseed: Option<ActiveSetReseed>,
+    /// Where the refused certificate says to start again. It names one point: a saddle comes before
+    /// a wrong rail, and that before a frozen edge.
+    pub reseed: Option<CertifyReseed>,
     /// `(σ̂, Δ)` over the window of a cost stall: the objective's change per step, and the radius
     /// the accepted steps moved. `Δ` tells a flat surface from a search that took microscopic
     /// steps. Reported only; no bound reads it (#2817).
@@ -954,13 +941,31 @@ pub struct RankBoundaryStall {
     pub band: f64,
 }
 
-/// See [`OuterResult::active_set_reseed`].
+/// Where the search starts again after a refused certificate.
 #[derive(Clone, Debug)]
-pub struct ActiveSetReseed {
-    /// The refused checkpoint with the frozen coordinates at their bounds.
+pub struct CertifyReseed {
     pub rho: Array1<f64>,
-    /// The original box, with `lower[k] == upper[k]` for each frozen coordinate.
-    pub bounds: (Array1<f64>, Array1<f64>),
+    /// The box to search where that is a smaller one: the original, with `lower[k] == upper[k]` for
+    /// each frozen coordinate.
+    pub bounds: Option<(Array1<f64>, Array1<f64>)>,
+    pub kind: CertifyReseedKind,
+}
+
+/// How a refused certificate says to start again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertifyReseedKind {
+    /// From a lower point beside a certified strict saddle (#2155, #2357, #2612). A search that
+    /// stops on the gradient can arrive there and leave a direction of descent untaken. The point
+    /// is `ρ + α·v` along the eigenvector of the most negative curvature.
+    SaddleEscape,
+    /// From the lowest state along a tail that the criterion falls from (`flat_tail::walk_tails`),
+    /// as where a railed coordinate went to the wrong bound (#2392).
+    WrongRail,
+    /// With the railed coordinates frozen, where the interior is not stationary and a coordinate
+    /// sits on the box with a gradient of rounding only (#2392). Its ill-conditioned row spoils the
+    /// joint step, so the interior converges without it. The certificate is then taken under the
+    /// original bounds, and a frozen coordinate that no longer wants its bound is released.
+    ActiveSet,
 }
 
 impl OuterResult {
@@ -984,9 +989,7 @@ impl OuterResult {
             solver_termination: None,
             criterion_certificate: None,
             line_search_failure: None,
-            saddle_escape_reseed: None,
-            wrong_rail_reseed: None,
-            active_set_reseed: None,
+            reseed: None,
             cost_stall_probe_scale: None,
             rank_boundary_stall: None,
             domain_wall_refusals: 0,
@@ -1987,8 +1990,8 @@ fn fall_from_certified_point(
                 result.final_grad_norm,
                 StationarityStandard::NoComparison,
             );
-            let (kind, search_bounds_override) = (CertifyReseedKind::WrongRail, None);
-            Ok(Some((refusal, CertifyReseed { rho, search_bounds_override, kind })))
+            let kind = CertifyReseedKind::WrongRail;
+            Ok(Some((refusal, CertifyReseed { rho, bounds: None, kind })))
         }
     }
 }
@@ -2939,7 +2942,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     ) && certificate.curvature_floor.is_some_and(|clearance| {
         clearance.cleared && clearance.interior_min_eigenvalue < -clearance.decided_at_resolution
     });
-    result.saddle_escape_reseed = None;
+    // Where to start again belongs to this point, not to one that was certified before (#2392).
+    result.reseed = None;
     let mut criterion_descends = false;
     if certificate.is_stationary()
         && (!certificate.curvature_not_refused()
@@ -2976,7 +2980,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     result.criterion_certificate = Some(certificate.clone());
                 }
                 if allow_certify_reseed {
-                    result.saddle_escape_reseed = Some(point);
+                    let kind = CertifyReseedKind::SaddleEscape;
+                    result.reseed = Some(CertifyReseed { rho: point, bounds: None, kind });
                 } else {
                     log::debug!(
                         "[CERTIFICATE] {context}: the criterion CONFIRMS the reported negative \
@@ -3077,9 +3082,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         );
     }
     if !certificate.certifies() || !curvature_requirement_met {
-        // Where to start again belongs to this point, not to one that was certified before (#2392).
-        result.wrong_rail_reseed = None;
-        result.active_set_reseed = None;
         // A stationary point refused for its curvature without a trial: say what was missing for
         // one, so that the refusal is not read as proof that nothing lower exists (#2665).
         if certificate.is_stationary()
@@ -3104,7 +3106,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 );
             }
         }
-        // Where to start again from a railed point (#2392), once:
+        // Where to start again from a railed point (#2392), once, if no saddle has said it:
         // - on the wrong rail: the criterion falls along the tails of the railed coordinates
         //   (`flat_tail`), and the lowest state of that walk is the start. A true rail rises inward
         //   and stays;
@@ -3113,12 +3115,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         //   point it finds is certified in the original box.
         //
         // The first comes first: a wrong rail is never frozen.
-        if allow_certify_reseed && !certificate_railed.is_empty() {
+        if allow_certify_reseed && result.reseed.is_none() && !certificate_railed.is_empty() {
             let (lower, upper) = &bounds;
             let walk =
                 super::flat_tail::walk_tails(obj, config, context, result, Some(&certificate_railed));
             if let FlatTail::Falls { rho, .. } = walk {
-                result.wrong_rail_reseed = Some(rho);
+                let kind = CertifyReseedKind::WrongRail;
+                result.reseed = Some(CertifyReseed { rho, bounds: None, kind });
             } else if let Some(hessian) = result.final_hessian.as_ref() {
                 // Freezing takes a Hessian, to show that the interior has something left. Leaving a
                 // wrong rail does not, so that a search on gradients alone recovers too.
@@ -3176,9 +3179,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                         froze_any = true;
                     }
                     if froze_any {
-                        result.active_set_reseed = Some(ActiveSetReseed {
+                        result.reseed = Some(CertifyReseed {
                             rho: reseed,
-                            bounds: (froz_lower, froz_upper),
+                            bounds: Some((froz_lower, froz_upper)),
+                            kind: CertifyReseedKind::ActiveSet,
                         });
                     }
                 }
@@ -3943,55 +3947,6 @@ fn build_and_assess_rail_coordinate(
 /// coarser floor would end that after the first.
 const CERTIFY_RESUME_PROGRESS_REL: f64 = 32.0 * f64::EPSILON;
 
-/// How a refused certificate says to start again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CertifyReseedKind {
-    /// From a lower point beside a saddle (#2155, #2357, #2612).
-    SaddleEscape,
-    /// From the lowest state along the tail of a coordinate on the wrong rail (#2392).
-    WrongRail,
-    /// With the railed coordinates frozen, so that the interior converges (#2392).
-    ActiveSet,
-}
-
-/// Where the search starts again, and within which box where that is a reduced one.
-struct CertifyReseed {
-    rho: Array1<f64>,
-    search_bounds_override: Option<(Array1<f64>, Array1<f64>)>,
-    kind: CertifyReseedKind,
-}
-
-/// Take the new start a refused certificate published: a saddle's before a wrong rail's before a
-/// frozen set. The others are dropped, so that none is left over for a later point.
-///
-/// It is taken whether or not the solver claimed convergence: with an exact Hessian the terminal
-/// certificate can be the first to find the point stationary. Without one the refusal stands. The
-/// same search from the same point would only add iterations (SPEC 21 and 23, #2817).
-fn take_certify_reseed(result: &mut OuterResult) -> Option<CertifyReseed> {
-    let saddle_escape = result.saddle_escape_reseed.take();
-    let wrong_rail = result.wrong_rail_reseed.take();
-    let active_set = result.active_set_reseed.take();
-    if let Some(reseed) = saddle_escape {
-        return Some(CertifyReseed {
-            rho: reseed,
-            search_bounds_override: None,
-            kind: CertifyReseedKind::SaddleEscape,
-        });
-    }
-    if let Some(reseed) = wrong_rail {
-        return Some(CertifyReseed {
-            rho: reseed,
-            search_bounds_override: None,
-            kind: CertifyReseedKind::WrongRail,
-        });
-    }
-    active_set.map(|reseed| CertifyReseed {
-        rho: reseed.rho,
-        search_bounds_override: Some(reseed.bounds),
-        kind: CertifyReseedKind::ActiveSet,
-    })
-}
-
 /// How to call the refusal where a lower state than the certified optimum was refused itself
 /// (#2953). `untaken_reseed` is what its certificate published and could not take.
 ///
@@ -4142,8 +4097,11 @@ pub(crate) fn run_outer(
         obj.finalize_outer_result(&result.rho, &result.plan_used)?;
         certify_outer_optimality(obj, config, context, result)
     };
-    // Where the certificate refuses and says where to start again (`take_certify_reseed`), the
-    // search runs from there and is certified in turn (#2348, #2357, #2392). After the first, a new
+    // Where the certificate refuses and says where to start again ([`OuterResult::reseed`]), the
+    // search runs from there and is certified in turn (#2348, #2357, #2392), whether or not the
+    // solver claimed convergence: with an exact Hessian the terminal certificate can be the first
+    // to find the point stationary. Where it says nothing the refusal stands, since the same search
+    // from the same point would only add iterations (SPEC 21 and 23, #2817). After the first, a new
     // start is taken only while the certified value still falls (`certify_reseed_admitted`), so the
     // loop ends without a count. What counts is the certified value and not the solver's own
     // (#2155, #2363).
@@ -4167,7 +4125,7 @@ pub(crate) fn run_outer(
                     (refusal, Some(reseed))
                 }
             },
-            Err(refusal) => (refusal, take_certify_reseed(&mut result)),
+            Err(refusal) => (refusal, result.reseed.take()),
         };
         match refused {
             (refusal, None) => {
@@ -4211,7 +4169,7 @@ pub(crate) fn run_outer(
                 // With frozen rails the search has a smaller box (#2392). The certificate at the
                 // top of the loop reads `model_domain_bounds`, which this cannot narrow, and the
                 // next run starts from `config` again.
-                if let Some(frozen_bounds) = reseed.search_bounds_override {
+                if let Some(frozen_bounds) = reseed.bounds {
                     retry_cfg.search_bounds_override = Some(frozen_bounds);
                 }
                 retry_cfg.heuristic_log_lambdas = None;

@@ -1145,7 +1145,11 @@ pub(crate) fn run_outer_with_plan(
                             "[OUTER] {context}: solver convergence claim failed analytic \
                              certification: {error}; retaining only a resume checkpoint"
                         );
-                        saddle_escape_reseed_point = checkpoint.saddle_escape_reseed.clone();
+                        saddle_escape_reseed_point = checkpoint
+                            .reseed
+                            .as_ref()
+                            .filter(|reseed| reseed.kind == CertifyReseedKind::SaddleEscape)
+                            .map(|reseed| reseed.rho.clone());
                         retain_best_outer_checkpoint(&mut best_checkpoint, checkpoint);
                         refusal = Some(search_failed(&error));
                     }
