@@ -475,6 +475,13 @@ impl EventHistoryFamily {
         self.rate_band
     }
 
+    /// The decrease of a criterion this cohort cannot tell from none, by the count of rows the
+    /// joint fit's own smoothing search is certified with.
+    pub(crate) fn criterion_resolution(&self) -> f64 {
+        gam_solve::rho_optimizer::criterion_statistical_resolution(self.nodes.total_nodes as f64)
+            .expect("a cohort has nodes")
+    }
+
     /// Whether each atom's rate is held on a plateau of the residuals' resolution.
     pub fn rate_held(&self) -> Vec<bool> {
         self.held_rates.iter().map(Option::is_some).collect()
@@ -2872,8 +2879,10 @@ fn propose_atom(
         }
         profiles.push(profile);
     }
+    let resolution = fit.family.criterion_resolution();
     let evidence = |profiles: &[DirectionProfile]| {
-        empirical_bayes_ridge(&profiles.iter().cloned().map(DirectionEvidence::Sampled).collect::<Vec<_>>())
+        let sampled: Vec<_> = profiles.iter().cloned().map(DirectionEvidence::Sampled).collect();
+        empirical_bayes_ridge(&sampled, resolution)
     };
     let refined = loop {
         let refined = evidence(&profiles)?;
@@ -3195,7 +3204,9 @@ fn fit_event_history_on_grid(
             .family
             .residuals(&fit.fit.block_states)
             .map_err(|reason| EventHistoryError::Fit { reason })?;
-        let Some(proposal) = best_new_atom(&residuals, marks, time_scale, fit.family.rate_band())?
+        let resolution = fit.family.criterion_resolution();
+        let Some(proposal) =
+            best_new_atom(&residuals, marks, time_scale, fit.family.rate_band(), resolution)?
         else {
             break;
         };

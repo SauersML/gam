@@ -741,9 +741,15 @@ pub(crate) struct RidgeProfile {
 /// Every channel is charged `γ_m` of its magnitude, with `m` the longest
 /// accumulation: a direction's quadrature sums followed by the sum over
 /// directions.
+///
+/// `resolution` is the decrease the cohort can tell from none,
+/// [`gam_solve::rho_optimizer::criterion_statistical_resolution`]. A
+/// certificate may leave that much less the value's own band, and never has
+/// to resolve more than the band.
 pub(crate) fn ridge_profile(
     directions: &[DirectionEvidence],
     rho: f64,
+    resolution: f64,
 ) -> (SecondOrderSample, f64) {
     let lambda = rho.exp();
     let mut value = 0.0;
@@ -783,13 +789,14 @@ pub(crate) fn ridge_profile(
             slope_channel_i + spread_magnitude(&likelihood) + spread_magnitude(&prior);
     }
     let growth = accumulation_growth(terms + directions.len());
+    let band = growth * value_channel;
     let sample = SecondOrderSample {
         value,
         gradient: Array1::from_elem(1, d_rho),
         hessian: Some(Array2::from_elem((1, 1), d2_rho)),
         decrement_bands: Some(DecrementBands {
-            objective: growth * value_channel,
-            tolerance: growth * value_channel,
+            objective: band,
+            tolerance: (resolution - band).max(band),
             gradient: Array1::from_elem(1, growth * slope_channel),
             hessian: growth * curvature_channel,
         }),
@@ -811,13 +818,15 @@ pub(crate) fn ridge_profile(
 /// `dc/dλ = Σ_i ½ (E_Z[t²] − E_P[t²])` and
 /// `d²c/dλ² = Σ_i ¼ (Var_P(t²) − Var_Z(t²))`, from the Laplace-scale start of
 /// the first direction, and only a certified stationary point is read: the
-/// Newton decrement there lies inside the rounding band of the value itself,
-/// charged on the magnitudes the quadrature sums accumulate. A profile whose
+/// decrease the Newton decrement leaves there is below `resolution`, what the
+/// cohort can tell from none, or inside the rounding band of the value itself
+/// where that is wider (see [`ridge_profile`]). A profile whose
 /// first direction has its maximiser at zero has no finite minimiser and is
 /// refused without a search, and so is one whose minimum does not lie below
 /// the current rank's `c = 0`: no finite prior raises the evidence.
 pub(crate) fn empirical_bayes_ridge(
     directions: &[DirectionEvidence],
+    resolution: f64,
 ) -> Result<RidgeProfile, EventHistoryError> {
     let refused = RidgeProfile {
         log_lambda: f64::INFINITY,
@@ -832,13 +841,13 @@ pub(crate) fn empirical_bayes_ridge(
         Array1::from_elem(1, start.ln()),
         None,
         None,
-        |point: &Array1<f64>| Ok(ridge_profile(directions, point[0]).0),
+        |point: &Array1<f64>| Ok(ridge_profile(directions, point[0], resolution).0),
     )
     .map_err(|error| EventHistoryError::NumericalFailure {
         reason: format!("the empirical-Bayes loading prior has no certified optimum: {error}"),
     })?;
     let rho = solution.final_point[0];
-    let (sample, mode_scale) = ridge_profile(directions, rho);
+    let (sample, mode_scale) = ridge_profile(directions, rho, resolution);
     let value = sample.value;
     if !(value < 0.0) {
         return Ok(refused);
@@ -957,6 +966,7 @@ pub(crate) fn best_new_atom(
     marks: usize,
     time_scale: f64,
     band: (f64, f64),
+    resolution: f64,
 ) -> Result<Option<NewAtom>, EventHistoryError> {
     let evaluate = |rho: f64| -> Result<GainPoint, EventHistoryError> {
         let [m0, m1, _] = covariance_score(subjects, marks, rho, time_scale);
@@ -1088,7 +1098,7 @@ pub(crate) fn best_new_atom(
             }
         }))
         .collect();
-    let ridge = empirical_bayes_ridge(&directions)?;
+    let ridge = empirical_bayes_ridge(&directions, resolution)?;
     let standardised_gain = if point.information > 0.0 {
         point.top * point.top.abs() / (4.0 * point.information)
     } else {

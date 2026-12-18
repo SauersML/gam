@@ -108,6 +108,10 @@
   of these points or past it. The points now follow the whole history. For a person with twelve events the
   log-likelihood was off by 0.05; it is now off by 0.000004 at the same number of points. For two events in a
   row its curvature was wrong by a factor of twenty, and small cohorts could be refused as not converging.
+- **Event histories are no longer refused over the last digits of a factor's prior.** The strength of the prior
+  on a new factor's loadings is found by a search of its own. That search had to be exact to the rounding of
+  its criterion, and a fit could end with "the empirical-Bayes loading prior has no certified optimum". It now
+  stops where the rest is less than the data can tell, by the same measure as the search for the smoothing.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in

@@ -31,14 +31,16 @@ fn sampled(mu: f64, information: f64, per_mode: f64, reach: f64) -> DirectionEvi
 }
 
 /// The empirical-Bayes prior, which is either a stationary point `opt` certifies on the exact
-/// profile, with a positive gain, or the refusal `λ = ∞` with none.
+/// profile, with a positive gain, or the refusal `λ = ∞` with none. A resolution of zero holds the
+/// search to the rounding of the profile's value.
 fn prior(directions: &[DirectionEvidence]) -> RidgeProfile {
-    let ridge = empirical_bayes_ridge(directions).unwrap_or_else(|error| panic!("{directions:?} has no prior: {error}"));
+    let ridge = empirical_bayes_ridge(directions, 0.0)
+        .unwrap_or_else(|error| panic!("{directions:?} has no prior: {error}"));
     if ridge.log_lambda.is_infinite() {
         assert!(ridge.log_lambda > 0.0 && ridge.gain == 0.0 && !ridge.accepted, "{directions:?}: {ridge:?}");
         return ridge;
     }
-    let (sample, _) = ridge_profile(directions, ridge.log_lambda);
+    let (sample, _) = ridge_profile(directions, ridge.log_lambda, 0.0);
     let hessian = sample.hessian.as_ref().expect("the profile has an exact curvature");
     let bands = sample.decrement_bands.as_ref().expect("the profile carries its rounding bands");
     let verdict = opt::newton_decrement_verdict(hessian, &sample.gradient, None, bands);
@@ -145,12 +147,12 @@ fn a_sampled_profile_normalises_its_prior_by_its_own_rule() {
         [(400.0, 1.0, 2.0), (400.0, 0.25, 2.0), (1.1 * at_threshold, 1.0, 3.0), (0.9 * at_threshold, 0.5, 3.0), (2.0, 1.0, 6.0)]
     {
         let directions = [sampled(mu, information, per_mode, reach), quartic(-30.0, 5.0)];
-        let (pinned, _) = ridge_profile(&directions[..1], 80.0);
+        let (pinned, _) = ridge_profile(&directions[..1], 80.0, 0.0);
         let band = pinned.decrement_bands.as_ref().expect("bands").objective;
         assert_near(format_args!("μ {mu}: c at ρ = 80"), pinned.value, 0.0, band);
         for rho in [-4.0, 0.0, 3.0, 8.0, 14.0] {
             let at = |rho: f64| {
-                let (sample, _) = ridge_profile(&directions, rho);
+                let (sample, _) = ridge_profile(&directions, rho, 0.0);
                 (sample.value, sample.gradient[0], sample.hessian.as_ref().expect("curvature")[[0, 0]])
             };
             let step = 1e-5;
