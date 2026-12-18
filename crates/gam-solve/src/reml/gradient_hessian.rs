@@ -532,7 +532,7 @@ impl<'a> RemlState<'a> {
     ///
     /// `W_H` is the final observed-information weight (equal to the Fisher weight for a canonical
     /// link). P-IRLS may rebuild the final curvature arrays after it compacts the accepted state,
-    /// so `H` is rebuilt from `finalweights`: `stabilizedhessian_transformed` would give the value
+    /// so `H` is rebuilt from `finalweights`: `penalized_hessian_transformed` would give the value
     /// on the weights of the accepted step and the hyper-gradient on the final ones.
     pub(super) fn effectivehessian(
         &self,
@@ -545,7 +545,7 @@ impl<'a> RemlState<'a> {
         // neither the design nor the penalty identifies (an intercept beside unconstrained
         // B-splines, #1575). The criterion scores such an H on its identified subspace and refuses
         // there what it can't score.
-        let h = pr.stabilizedhessian_transformed.to_dense();
+        let h = pr.penalized_hessian_transformed.to_dense();
         if h.iter().any(|value| !value.is_finite()) {
             return Err(EstimationError::InnerSolveUnresolvedAtRho {
                 context: "penalized Hessian has non-finite entries",
@@ -1405,7 +1405,7 @@ impl<'a> RemlState<'a> {
                 cost_only_gaussian_rows.as_ref(),
             );
             let pirls_elapsed = pirls_start.elapsed();
-            if let Ok((ref res, ref wm)) = result {
+            if let Ok(ref res) = result {
                 // One line per P-IRLS call, to see which inner solves dominate the time of a large
                 // fit. It names the row source, because the cost swings on it and `iters` and
                 // `status` don't show it (#2465). A solve carries real rows for one of two reasons:
@@ -1418,7 +1418,7 @@ impl<'a> RemlState<'a> {
                 };
                 log::debug!(
                     "[STAGE] inner pirls solve iters={} status={:?} max_eta={:.1} jeffreys_logdet={} rows={} elapsed={:.3}s",
-                    wm.iterations,
+                    res.iteration,
                     res.status,
                     res.max_abs_eta,
                     res.jeffreys_logdet()
@@ -1436,8 +1436,7 @@ impl<'a> RemlState<'a> {
             // A failed trial leaves the start as it is: a line search returns to points near it.
         }
 
-        let (pirls_result, _) = pirls_result?; // Propagate error if it occurred
-        let pirls_result = Arc::new(pirls_result);
+        let pirls_result = Arc::new(pirls_result?);
         // The search holds the scale of its first converged solve. In an ordinary fit that solve is
         // the anchor at ρ = 0, before any warm start
         // (`freeze_lambda_search_nuisance_at_canonical_anchor`), so the scale depends on data and

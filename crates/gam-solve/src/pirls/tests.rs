@@ -1066,7 +1066,7 @@ fn fit(
     penalties: &[CanonicalPenalty],
     rho: &Array1<f64>,
     start: Option<(&Coefficients, &Array2<f64>)>,
-) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+) -> Result<PirlsResult, EstimationError> {
     let (ones, zeros) = (Array1::ones(y.len()), Array1::zeros(y.len()));
     fit_model_for_fixed_rho(
         LogSmoothingParamsView::new(rho.view()).expect("finite log strengths"),
@@ -1135,7 +1135,7 @@ fn a_sparse_fit_ends_at_a_stationary_point() {
     ] {
         let label = format!("{:?}", likelihood.spec.response);
         let x = DesignMatrix::from(x);
-        let (result, _) = fit(&x, &y, &config(likelihood, 100), &penalties, &rho, None)
+        let result = fit(&x, &y, &config(likelihood, 100), &penalties, &rho, None)
             .unwrap_or_else(|error| panic!("{label}: {error}"));
         assert_eq!(result.status, PirlsStatus::Converged, "{label}");
         assert_eq!(result.coordinate_frame, PirlsCoordinateFrame::Original, "{label}");
@@ -1179,7 +1179,7 @@ fn a_gamma_fit_estimates_its_shape_on_its_own_link() {
     for link in [StandardLink::Log, StandardLink::Inverse] {
         let config = config(canonical(ResponseFamily::Gamma, &standard(link)), 100);
         let none = [penalty(array![[0.0]])];
-        let (result, _) = fit(&x, &y, &config, &none, &array![0.0], None).expect("an intercept");
+        let result = fit(&x, &y, &config, &none, &array![0.0], None).expect("an intercept");
         assert_close(result.finalmu[0], mean, 1e-8, format!("the mean under {link:?}"));
         let shape = result.likelihood.gamma_shape().expect("a fitted shape");
         let got = shape.ln() - digamma(shape);
@@ -1233,9 +1233,9 @@ fn a_stiff_penalty_does_not_read_the_first_step_gram() {
     let penalties = [ridge(3, 1..2), ridge(3, 2..3)];
     let end = |log_strength: f64, gram: f64| {
         let (rho, gram) = (array![0.0, log_strength], Array2::<f64>::eye(3) * gram);
-        let (result, summary) =
+        let result =
             fit(&x, &y, &config, &penalties, &rho, Some((&start, &gram))).expect("a logistic fit");
-        (summary.last_deviance_change, result.beta_transformed.as_ref().clone())
+        (result.last_deviance_change, result.beta_transformed.as_ref().clone())
     };
     assert_ne!(end(0.0, 20.0), end(0.0, 50.0));
     assert_eq!(end(25.0, 20.0), end(25.0, 50.0));

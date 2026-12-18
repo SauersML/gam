@@ -83,7 +83,7 @@ fn stored_products_and_rows_give_the_penalized_solution() {
                 &config,
                 None,
             );
-            let (fit, _) = fit.expect("a fit");
+            let fit = fit.expect("a fit");
             let beta = match fit.coordinate_frame {
                 PirlsCoordinateFrame::Original => fit.beta_transformed.as_ref().clone(),
                 PirlsCoordinateFrame::TransformedQs => {

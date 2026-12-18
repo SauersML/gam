@@ -77,7 +77,7 @@ impl ModeInverse {
             &fit.reparam_result,
             &state.canonical_penalties,
         )?;
-        let (root, rows, rounding) = match &fit.stabilizedhessian_transformed {
+        let (root, rows, rounding) = match &fit.penalized_hessian_transformed {
             SymmetricMatrix::Dense(_) => {
                 let rows = match &fit.penalized_root {
                     Some(rows) => Arc::clone(rows),
@@ -99,7 +99,7 @@ impl ModeInverse {
             }
             // In the basis of the design.
             SymmetricMatrix::Sparse(_) => {
-                let hessian = fit.dense_stabilizedhessian_transformed("the inverse at the mode")?;
+                let hessian = fit.dense_penalized_hessian_transformed("the inverse at the mode")?;
                 let root = gam_linalg::utils::certified_spd_factorize(
                     &hessian,
                     SymmetricAssembly::Mirrored,

@@ -12,10 +12,7 @@ use super::{
     PirlsPenalty, StablePLSResult, calculate_edf_from_sparse_factor,
     certify_sparse_penalized_hessian, solve_sparse_spd, sparse_penalized_hessian,
 };
-use super::{
-    calculate_deviance_from_eta, computeworkingweight_derivatives_from_eta,
-    pirls_data_log_kernel_from_eta,
-};
+use super::computeworkingweight_derivatives_from_eta;
 use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::{PenalizedRoot, PenaltyComponents, RowTriangle};
 use faer::sparse::SparseColMat;
@@ -38,12 +35,11 @@ use std::sync::{Arc, OnceLock};
 ///
 /// Building them once per surface and sharing them by `ArcArray1` (O(1) clone)
 /// lets each trial's `PirlsResult` carry them with no per-trial row work. The
-/// two scalars (the data log-kernel at `μ = offset` and `‖offset‖∞`) are the
-/// only other length-`n` reductions the synthesis needs.
+/// scalar `‖offset‖∞` is the only other length-`n` reduction the synthesis needs.
 #[derive(Debug, Clone)]
 pub struct GaussianFrozenRows {
     /// `η ≡ μ ≡ offset` (identity link, stale rows) — shared by the
-    /// `final_offset`, `final_eta`, `finalmu`, and `solvemu` result fields.
+    /// `final_offset`, `final_eta` and `finalmu` result fields.
     pub eta: ArcArray1<f64>,
     /// Working response `z ≡ y` — shared by `solveworking_response`.
     pub z: ArcArray1<f64>,
@@ -54,10 +50,6 @@ pub struct GaussianFrozenRows {
     pub solve_c_array: ArcArray1<f64>,
     /// `d²W_H/dη²` at `η=offset`.
     pub solve_d_array: ArcArray1<f64>,
-    /// Trial-invariant zero-iteration P-IRLS data log-kernel. For a profiled
-    /// Gaussian this is exactly negative one half of the raw weighted RSS, not
-    /// a physical unit-dispersion likelihood.
-    pub log_likelihood: f64,
     /// `‖offset‖∞` — the trial-invariant `max_abs_eta`.
     pub max_abs_eta: f64,
 }
@@ -78,19 +70,6 @@ impl GaussianFrozenRows {
             &eta_owned,
             weights,
         )?;
-        let deviance = calculate_deviance_from_eta(
-            y.view(),
-            &eta_owned,
-            likelihood,
-            weights.view(),
-        )?;
-        let log_likelihood = pirls_data_log_kernel_from_eta(
-            y,
-            &eta_owned,
-            likelihood,
-            weights,
-            deviance,
-        )?;
         let max_abs_eta = inf_norm(eta_owned.iter().copied());
         Ok(Self {
             eta: eta_owned.into_shared(),
@@ -98,7 +77,6 @@ impl GaussianFrozenRows {
             weights: weights.to_owned().into_shared(),
             solve_c_array: solve_c_array.into_shared(),
             solve_d_array: solve_d_array.into_shared(),
-            log_likelihood,
             max_abs_eta,
         })
     }

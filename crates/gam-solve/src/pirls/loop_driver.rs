@@ -31,7 +31,6 @@ use super::{
     computeworkingweight_derivatives_from_eta,
     constrained_stationarity_norm,
     inf_norm,
-    pirls_data_log_kernel_from_eta,
     runworking_model_pirls,
     should_use_sparse_native_pirls,
     solve_penalized_least_squares_implicit,
@@ -44,7 +43,7 @@ use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
 use gam_linalg::faer_ndarray::factorize_signed_symmetric;
 use gam_problem::{
-    Coefficients, GlmLikelihoodSpec, LinearPredictor, LinkFunction,
+    Coefficients, GlmLikelihoodSpec, LinkFunction,
     LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
 };
 use ndarray::{ArcArray1, Array1, Array2, ArrayView1, ArrayView2};
@@ -351,7 +350,7 @@ pub fn fit_model_for_fixed_rho<'a, X: Into<DesignMatrix> + Clone>(
     penalty: PenaltyConfig<'_>,
     config: &PirlsConfig,
     warm_start_beta: Option<&Coefficients>,
-) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+) -> Result<PirlsResult, EstimationError> {
     fit_model_for_fixed_rho_configured(
         rho,
         problem,
@@ -382,7 +381,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // alone: coefficients, deviance, gradient and curvature are exact, and `X beta` isn't formed.
     // `None` for a gradient and for an accepted fit.
     cost_only_gaussian_rows: Option<&Arc<GaussianFrozenRows>>,
-) -> Result<(PirlsResult, WorkingModelPirlsResult), EstimationError> {
+) -> Result<PirlsResult, EstimationError> {
     let PirlsProblem {
         x,
         offset,
@@ -527,16 +526,12 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             finalweights: ArcArray1<f64>,
             solve_c_array: ArcArray1<f64>,
             solve_d_array: ArcArray1<f64>,
-            /// Working-state η. Empty on the criterion-only path, which never
-            /// reads it; the freshly realised η on the exact path.
-            working_eta: LinearPredictor,
             gradient_data: Array1<f64>,
             /// The data score's operands `XᵀWη` and `XᵀWz`, up to the offset's share of
             /// both, whose difference is `gradient_data`: the natural gradient scale is
             /// built from them (#3339).
             score_operands: [Array1<f64>; 2],
             deviance: f64,
-            log_likelihood: f64,
             max_abs_eta: f64,
         }
 
@@ -577,11 +572,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 finalweights: bundle.weights.clone(),
                 solve_c_array: bundle.solve_c_array.clone(),
                 solve_d_array: bundle.solve_d_array.clone(),
-                working_eta: LinearPredictor::new(Array1::zeros(0)),
                 gradient_data,
                 score_operands,
                 deviance,
-                log_likelihood: bundle.log_likelihood,
                 max_abs_eta: bundle.max_abs_eta,
             }
         } else {
@@ -608,13 +601,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                     (gradient_data, [xt_w_eta, xt_w_y], deviance)
                 }
             };
-            let log_likelihood = pirls_data_log_kernel_from_eta(
-                y,
-                &final_eta,
-                likelihood,
-                priorweights,
-                deviance,
-            )?;
             let max_abs_eta = inf_norm(final_eta.iter().copied());
             let (c, d) = computeworkingweight_derivatives_from_eta(
                 &config.likelihood,
@@ -622,11 +608,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 &final_eta,
                 priorweights_owned.view(),
             )?;
-            let working_eta = LinearPredictor::new(final_eta.clone());
             let final_eta = final_eta.into_shared();
             ZeroIterRows {
                 final_offset: offset.to_owned().into_shared(),
-                working_eta,
                 finalmu: final_eta.clone(),
                 final_eta,
                 finalz: y.to_owned().into_shared(),
@@ -636,7 +620,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 gradient_data,
                 score_operands,
                 deviance,
-                log_likelihood,
                 max_abs_eta,
             }
         };
@@ -648,13 +631,17 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             finalweights,
             solve_c_array,
             solve_d_array,
-            working_eta,
             gradient_data,
             score_operands: [xt_w_eta, xt_w_z],
             deviance,
-            log_likelihood,
             max_abs_eta,
         } = rows;
+        if !(deviance.is_finite() && deviance >= 0.0) {
+            return Err(EstimationError::InvalidInput(format!(
+                "a least-squares fit needs a finite deviance that is not negative, got \
+                 {deviance}"
+            )));
+        }
         let (s_beta, penalty_term) = match &read {
             Some(read) => (read.penalty_score.clone(), read.penalty),
             None => {
@@ -664,59 +651,11 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         let gradient_natural_scale = penalized_gradient_natural_scale(&xt_w_eta, &xt_w_z, &s_beta);
         let mut gradient = gradient_data;
         gradient += &s_beta;
-        // `solve_penalized_least_squares_implicit` assembles `H = XᵀWX + S_λ`
-        // with no stabilization ridge on both of its branches (#2901 V22), so
-        // `penalized_hessian` is the exact matrix the outer criterion reads, and
-        // `penalty_term` and the gradient carry no ridge term either.
-        let stabilizedhessian = penalized_hessian.clone();
-
         let gradient_norm = array1_l2_norm(&gradient);
-        let working_state = WorkingState {
-            eta: working_eta,
-            gradient: gradient.clone(),
-            hessian: penalized_hessian.clone(),
-
-            log_likelihood,
-            deviance,
-            deviance_magnitude: deviance.abs(),
-            penalty_term,
-            firth: FirthDiagnostics::Inactive,
-            hessian_curvature: HessianCurvatureKind::Fisher,
-            gradient_natural_scale,
-        };
-
-        let zero_iter_penalized = deviance + penalty_term;
-        let working_summary = WorkingModelPirlsResult {
-            beta: beta.clone(),
-            state: working_state,
-            status: PirlsStatus::Converged,
-            iterations: 1,
-            lastgradient_norm: gradient_norm,
-            last_deviance_change: 0.0,
-            last_step_halving: 0,
-            max_abs_eta,
-            constraint_kkt: None,
-            min_penalized_deviance: if zero_iter_penalized.is_finite() {
-                zero_iter_penalized
-            } else {
-                f64::INFINITY
-            },
-            // Zero-iteration synthesis: the closed form is exact and no
-            // certificate was evaluated, so there is no tolerance that decided
-            // anything here.
-            final_kkt_tolerance: None,
-            // Zero-iteration synthesis assembles the Hessian with prior
-            // weights only; no observed-information re-evaluation has
-            // happened. Label honestly as a Fisher-type surrogate so
-            // outer Laplace consumers see the truth.
-            exported_laplace_curvature: ExportedLaplaceCurvature::ExpectedInformationSurrogate,
-        };
-
         let pirls_result = PirlsResult {
             likelihood: config.likelihood.clone(),
             beta_transformed: beta,
             penalized_hessian_transformed: penalized_hessian,
-            stabilizedhessian_transformed: stabilizedhessian,
             deviance,
             edf,
             stable_penalty_term: penalty_term,
@@ -724,10 +663,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             finalweights: finalweights.clone(),
             final_offset,
             final_eta,
-            finalmu: finalmu.clone(),
+            finalmu,
             solveweights: finalweights,
             solveworking_response: finalz,
-            solvemu: finalmu,
             solve_c_array,
             solve_c_nontrivial: false,
             solve_d_array,
@@ -736,13 +674,15 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             max_abs_eta,
             lastgradient_norm: gradient_norm,
             gradient_natural_scale,
-            penalized_gradient_transformed: gradient.clone(),
+            penalized_gradient_transformed: gradient,
             last_deviance_change: 0.0,
             last_step_halving: 0,
             hessian_curvature: HessianCurvatureKind::Fisher,
-            exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
+            // The Hessian has the prior weights, which are Fisher's.
+            exported_laplace_curvature: ExportedLaplaceCurvature::ExpectedInformationSurrogate,
             constraint_kkt: None,
-            final_kkt_tolerance: working_summary.final_kkt_tolerance,
+            // The solve is exact, so no tolerance decided anything.
+            final_kkt_tolerance: None,
             linear_constraints_transformed: None,
             reparam_result: reparam,
             x_transformed: x_original,
@@ -751,7 +691,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             penalized_root,
         };
 
-        return Ok((pirls_result, working_summary));
+        return Ok(pirls_result);
     }
 
     // The solve begins at the lower of two points: the given start and the constant mean. A start
@@ -850,7 +790,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     // Keep P-IRLS's exact Hessian so outer LAML derivatives stay consistent:
     // H_eff = X'W_H X + S_λ, with no stabilization ridge (#2901 V22).
     let penalized_hessian_transformed = working_summary.state.hessian.clone();
-    let stabilizedhessian_transformed = penalized_hessian_transformed.clone();
     let edf = match penalized_hessian_transformed.as_dense() {
         Some(dense) => calculate_edf_from_factor(
             &factorize_signed_symmetric(dense).map_err(|_| {
@@ -868,12 +807,10 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let x_transformed_final =
         make_reparam_operator(&x_original_for_result, transform_active.as_ref());
 
-    let finalmu = finalmu.into_shared();
     let pirls_result = PirlsResult {
         likelihood: final_likelihood,
         beta_transformed: working_summary.beta.clone(),
         penalized_hessian_transformed,
-        stabilizedhessian_transformed,
         deviance: working_summary.state.deviance,
         edf,
         stable_penalty_term: penalty_term,
@@ -881,10 +818,9 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         finalweights: finalweights.into_shared(),
         final_offset: offset.to_owned().into_shared(),
         final_eta: working_summary.state.eta.as_ref().clone().into_shared(),
-        finalmu: finalmu.clone(),
+        finalmu: finalmu.into_shared(),
         solveweights: scoreweights.into_shared(),
         solveworking_response: finalz.into_shared(),
-        solvemu: finalmu,
         solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
         solve_c_array: final_c.into_shared(),
         solve_d_array: final_d.into_shared(),
@@ -908,7 +844,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         penalized_root: None,
     };
 
-    Ok((pirls_result, working_summary))
+    Ok(pirls_result)
 }
 
 #[derive(Clone)]

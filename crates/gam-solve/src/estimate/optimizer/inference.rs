@@ -165,7 +165,7 @@ enum Factored<'f> {
 impl<'f> ModeFactors<'f> {
     pub(super) fn at(fit: &AcceptedFit<'f, '_>, dense: bool) -> Result<Self, EstimationError> {
         let bound = fit.nearest.is_some_and(|nearest| nearest.active.nrows() > 0);
-        let (factored, edf) = match &fit.pirls.stabilizedhessian_transformed {
+        let (factored, edf) = match &fit.pirls.penalized_hessian_transformed {
             SymmetricMatrix::Sparse(sparse) if !(dense || bound) => {
                 let factor = SparseFactor::of(fit)?;
                 let edf = degrees_of_freedom_by_solves(fit, &factor, sparse)?;

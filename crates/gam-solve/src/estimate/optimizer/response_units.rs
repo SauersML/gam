@@ -162,7 +162,6 @@ impl ResponseUnits {
             for row_values in [
                 &mut pirls.final_eta,
                 &mut pirls.finalmu,
-                &mut pirls.solvemu,
                 &mut pirls.solveworking_response,
             ] {
                 row_values.mapv_inplace(respond);
