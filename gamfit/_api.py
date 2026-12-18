@@ -327,14 +327,17 @@ def fit(
     )
 
     if response_geometry is not None and response_columns is not None:
-        factors = rust_module().fit_factor_columns(formula, json.dumps(payload))
+        response_columns = list(response_columns)
+        factors = rust_module().fit_factor_columns(
+            formula, json.dumps(payload), next(iter(response_columns), None)
+        )
         rows, payload["training_table_kind"] = normalize_table(data, factors=factors)
         native = rust_module().fit_response_geometry_table(
             rows,
             formula,
             json.dumps(payload),
             response_geometry,
-            list(response_columns),
+            response_columns,
             fisher_rao_w,
         )
         emit_inference_warnings(native.inference_notes)
