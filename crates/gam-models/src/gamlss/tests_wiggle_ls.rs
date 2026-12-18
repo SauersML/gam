@@ -99,7 +99,18 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
         .expect("joint gradient on the specs")
         .expect("the family carries an exact joint gradient")
         .gradient;
+    let reference_gradient = built_on_specs
+        .exact_newton_joint_gradient_evaluation(&states, &specs)
+        .expect("reference joint gradient")
+        .expect("the reference family carries an exact joint gradient")
+        .gradient;
     assert_eq!(gradient.len(), width, "#3015: the joint gradient takes the specs' width");
+    for (index, (value, reference)) in gradient.iter().zip(reference_gradient.iter()).enumerate() {
+        assert!(
+            (value - reference).abs() <= 1e-12 * (1.0 + reference.abs()),
+            "#3015: joint gradient entry {index}: {value} on the specs against {reference}"
+        );
+    }
 
     // The block working sets, contracted with the specs' designs, carry the same gradient
     // and the joint hessian's principal blocks.
