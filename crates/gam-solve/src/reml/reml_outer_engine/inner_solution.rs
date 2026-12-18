@@ -329,7 +329,7 @@ pub struct InnerSolution<'dp> {
     pub rho_ext_pair_fn: Option<HyperCoordPairFn>,
 
     /// `M_i[u] = D_β B_i[u]` for an extended coordinate and a direction, shared as above.
-    pub fixed_drift_deriv: Option<SharedFixedDriftDerivFn>,
+    pub fixed_drift_deriv: Option<FixedDriftDerivFn>,
 
     /// Direction-contracted second-order ψ hook (#740). The outer Hessian applies
     /// it once per ψ axis, which answers a column of ψψ pairs in one family row

@@ -29,10 +29,6 @@ pub enum RemlError {
     /// A scalar / vector / matrix entry that must be finite came back NaN
     /// or ±∞ (cost, gradient entry, Hessian entry, cross-trace entry).
     NonFiniteValue { reason: String },
-    /// A correction path was invoked against an operator kernel that does
-    /// not support it (scalar-only correction on a non-scalar kernel,
-    /// callback correction on a non-callback kernel).
-    InvalidKernelMode { reason: String },
     /// A caller violated the evaluator contract. These are not numerical
     /// failures; they mean an upstream solver presented an inner state with
     /// insufficient certificates for the requested derivative surface.
@@ -43,7 +39,6 @@ gam_linalg::impl_reason_error_boilerplate! {
     RemlError {
         DimensionMismatch,
         NonFiniteValue,
-        InvalidKernelMode,
         ContractViolation,
     }
 }
