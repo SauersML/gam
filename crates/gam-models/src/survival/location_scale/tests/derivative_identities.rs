@@ -17,8 +17,8 @@ use super::*;
 #[test]
 fn survival_ls_third_directional_all_axes_matches_difference_of_second_2677() {
     use crate::custom_family::CustomFamily;
-    use crate::row_kernel::row_kernel_third_directional_derivative_all_axes;
 
+    let specs = survival_outergradient_testspecs();
     let beta = [0.3, -0.4, 0.2];
     let u = array![0.7, -0.5, 0.9];
     let v = array![-0.4, 1.1, 0.6];
@@ -30,21 +30,13 @@ fn survival_ls_third_directional_all_axes_matches_difference_of_second_2677() {
         InverseLink::Standard(StandardLink::Cauchit),
     ] {
         let family = survival_exact_newton_test_familywith_inverse_link(distribution.clone());
-        assert!(
-            family.jeffreys_third_information_derivative().is_some(),
-            "{distribution:?}: a closed-form link must declare the third information derivative"
-        );
         let states = survival_exact_newton_test_states(&family, beta[0], beta[1], beta[2]);
-        let dynamic = family
-            .build_dynamic_geometry(&states)
-            .expect("dynamic geometry");
-        let kernel = family.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-        let axes = row_kernel_third_directional_derivative_all_axes(
-            &kernel,
-            u.as_slice().expect("contiguous u"),
-            v.as_slice().expect("contiguous v"),
-        )
-        .expect("third directional derivative");
+        let axes = family
+            .jeffreys_third_information_derivative()
+            .expect("a closed-form link must declare the third information derivative")
+            .third_directional_all_axes(&states, &specs, &u, &v)
+            .expect("third directional derivative")
+            .expect("the declared derivative");
         assert_eq!(axes.len(), beta.len(), "{distribution:?}: one matrix per axis");
         let second_at = |axis: usize, t: f64| {
             let mut moved = beta;

@@ -8,7 +8,9 @@ use crate::custom_family::CustomFamilyHyperLayout;
 use crate::gamlss::SharedDesign;
 use crate::gamlss::channel_rows::{ChannelRow, Channels};
 use crate::gamlss::design_motion;
-use crate::gamlss::likelihood_rows::{ChannelDesign, ChannelRowFamily, LikelihoodRows};
+use crate::gamlss::likelihood_rows::{
+    ChannelDesign, ChannelRowFamily, JeffreysInformation, LikelihoodRows, RowInformation,
+};
 use gam_runtime::resource::ResourcePolicy;
 
 /// The exit and the entry channel of the location and of log σ, where the block does not
@@ -112,6 +114,31 @@ impl SurvivalLocationScaleFamily {
             design_motion::workspace::<SLS_ROW_K, _>(
                 self, policy, block_states, specs, hyper_layout,
             )
+        }
+    }
+
+    /// The information of the Jeffreys term, for derivatives along up to `directions`
+    /// coefficient directions: the observed one in the plain scale, whatever scale the outer
+    /// Hessian is factorized in.
+    pub(super) fn jeffreys_information(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        directions: usize,
+    ) -> Result<Box<dyn JeffreysInformation>, String> {
+        self.validate_joint_specs(specs, "SurvivalLocationScaleFamily Jeffreys information")?;
+        let deepest = if self.has_wiggle() { 2 } else { 3 };
+        if directions > deepest {
+            return Err(format!("these survival rows have {deepest} derivatives of the Hessian"));
+        }
+        let dynamic = self.build_dynamic_geometry(block_states)?;
+        let parts = self.parts_at(&dynamic, 0.0);
+        if self.has_wiggle() {
+            let (channels, rows) = self.wiggle_channels_of(&dynamic, parts)?;
+            Ok(Box::new(RowInformation::<SLS_WIGGLE_K, _> { channels, rows }))
+        } else {
+            let (channels, rows) = self.plain_channels_of(&dynamic, parts)?;
+            Ok(Box::new(RowInformation::<SLS_ROW_K, _> { channels, rows }))
         }
     }
 
