@@ -378,7 +378,13 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
                         "full posterior precision H + S_λ + H_Φ + H_completion",
                     )
                 })
-                .transpose()?;
+                .transpose()
+                .map_err(|error| match improper_posterior.take() {
+                    Some(evidence) => {
+                        CustomFamilyError::ImproperPosterior { evidence, reason: error.to_string() }
+                    }
+                    None => error,
+                })?;
             (covariance, None, None)
         }
         Some(constraints) => {
@@ -981,12 +987,9 @@ mod required_covariance_tests {
             nullspace_dims: vec![nullity],
             initial_log_lambdas: array![0.0],
             initial_beta: Some(beta.clone()),
-            ..spec_from_dense("block", Array2::zeros((1, beta.len())))
+            ..spec_from_dense("block", Array2::eye(beta.len()))
         };
-        let state = ParameterBlockState {
-            beta,
-            eta: Array1::zeros(1),
-        };
+        let state = ParameterBlockState { eta: beta.clone(), beta };
         posterior_at(
             &LowerBounded(bounded),
             &[spec],
@@ -1184,8 +1187,8 @@ mod required_covariance_tests {
                 compute_covariance,
             )
         };
-        let refused = posterior(0.0, true);
-        assert!(refused.is_err(), "a singular joint posterior; got {refused:?}");
+        let refused = posterior(0.0, true).expect_err("a singular joint posterior");
+        assert!(refused.jeffreys_arming_evidence().is_some(), "{refused}");
         let unasked = posterior(0.0, false).expect("no covariance was asked for");
         assert!(unasked.covariance_conditional.is_none());
         let covariance = posterior(3.0, true)
