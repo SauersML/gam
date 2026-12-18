@@ -407,21 +407,19 @@ pub(crate) fn first_order_correction(
     })
 }
 
-/// The smoothing correction of a covariance that is averaged over every smoothing parameter whose
-/// coefficients have no constraint, on the variance scale. `None` where there is none, or one misses
-/// its precision ([`crate::strength_average`]). `scale` is the coefficients' covariance scale, and
-/// `inverse_root` a `Z` with `Z·Zᵀ = H⁻¹`.
-pub(crate) fn averaged_smoothing_correction(
+/// What `average` makes of a fit whose likelihood is replaced by its parabola at the mode
+/// ([`crate::strength_average`]). `scale` is the coefficients' covariance scale, and `step` is `H⁻¹`
+/// times the penalized gradient: the parabola has its minimum at the mode less it.
+pub(crate) fn with_parabola<T>(
     reml_state: &RemlState<'_>,
     fit: &pirls::PirlsResult,
     strengths: &Array1<f64>,
     scale: f64,
     hessian: &Array2<f64>,
-    inverse_root: &Array2<f64>,
-    rho_covariance: &Array2<f64>,
-    slopes: &Array2<f64>,
+    step: &Array1<f64>,
     walls: Option<&crate::strength_average::Walls>,
-) -> Result<Option<Array2<f64>>, EstimationError> {
+    average: impl FnOnce(&crate::strength_average::QuadraticFit<'_>) -> Result<T, String>,
+) -> Result<T, EstimationError> {
     use crate::strength_average::{NoiseVariance, QuadraticFit};
     let failed = |reason: String| {
         EstimationError::RemlOptimizationFailed(format!(
@@ -466,28 +464,26 @@ pub(crate) fn averaged_smoothing_correction(
         let rows = crate::model_types::weighted_row_count(reml_state.weights);
         // The penalized deviance is a parabola around the coefficients without the constraints. It
         // is read at the constrained mode, where the lines meet.
-        let step = inverse_root.dot(&inverse_root.t().dot(&gradient));
         let above = walls.map_or(0.0, |walls| {
-            let away = &walls.mode - &beta + &step;
+            let away = &walls.mode - &beta + step;
             away.dot(&hessian.dot(&away))
         });
         NoiseVariance::Profiled {
             estimate: scale,
-            deviance: fit.deviance + fit.stable_penalty_term - gradient.dot(&step) + above,
+            deviance: fit.deviance + fit.stable_penalty_term - gradient.dot(step) + above,
             degrees: rows as f64 - nullity as f64,
             floor: reml_state.gaussian_dp_floor_scale(),
         }
     } else {
         NoiseVariance::Known(scale)
     };
-    QuadraticFit {
+    average(&QuadraticFit {
         gram: &gram,
         response: &response,
         penalties: &penalties,
         strengths,
         noise,
-    }
-    .averaged_correction(inverse_root, rho_covariance, slopes, walls)
+    })
     .map_err(failed)
 }
 

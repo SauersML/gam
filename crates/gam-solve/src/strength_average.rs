@@ -101,7 +101,9 @@ fn stacked(upper: ArrayView2<'_, f64>, lower: ArrayView2<'_, f64>) -> Array2<f64
 
 /// What the average over one strength makes of the law `N(β̂, φ̂H⁻¹)`: its mean is `β̂ + shift` and its
 /// covariance `noise·H⁻¹ + W·(diag(within − noise·fitted) + between)·Wᵀ`.
-struct StrengthAverage {
+pub(crate) struct StrengthAverage {
+    /// The average of `ln λ` and its standard deviation.
+    log_strength: [f64; 2],
     shift: Array1<f64>,
     noise: f64,
     /// `W`, with `WᵀHW = diag(1/fitted)`.
@@ -136,6 +138,19 @@ impl Directions {
     }
 }
 
+/// The directions of one penalty and the curvature of the data along them.
+struct Seen {
+    /// `H₀`.
+    hessian: Array2<f64>,
+    /// `W`.
+    directions: Array2<f64>,
+    /// `RᵀU`.
+    forces: Array2<f64>,
+    /// The diagonal of `WᵀGW`.
+    curvature: Array1<f64>,
+    own: Directions,
+}
+
 fn column_squares(matrix: &Array2<f64>) -> Array1<f64> {
     (matrix * matrix).sum_axis(Axis(0))
 }
@@ -164,6 +179,20 @@ impl Walls {
         let (moves, _) = inverse_root.t().dot(&held).qr().map_err(|error| error.to_string())?;
         Ok(inverse_root - &inverse_root.dot(&moves).dot(&moves.t()))
     }
+}
+
+/// The strength at which a penalty is as large as the curvature `gram` on its coefficients.
+fn balance(penalty: &CanonicalPenalty, gram: &Array2<f64>) -> f64 {
+    let data: f64 = penalty.col_range.clone().map(|column| gram[[column, column]]).sum();
+    data / penalty.root.iter().map(|entry| entry * entry).sum::<f64>()
+}
+
+/// The second moment about a point that the mean of `covariance` is `away` from.
+pub(crate) fn about(mut covariance: Array2<f64>, away: &Array1<f64>) -> Array2<f64> {
+    for (mut row, &entry) in covariance.rows_mut().into_iter().zip(away) {
+        row.scaled_add(entry, away);
+    }
+    covariance
 }
 
 impl QuadraticFit<'_> {
@@ -206,6 +235,65 @@ impl QuadraticFit<'_> {
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<Array2<f64>, LineError<String>> {
+        let averages = self.averages(rho_covariance.nrows(), walls, None)?;
+        let (added, shift) = self.combined(averages, inverse_root, rho_covariance, slopes, walls)?;
+        Ok(about(added, &shift))
+    }
+
+    /// The average over each of the first `searched` strengths, the others where they are.
+    ///
+    /// The prior counts degrees of freedom of data with the curvature `information`, and with that of
+    /// the likelihood where there is none. A curved likelihood has less curvature the farther a weak
+    /// penalty lets the curve go, and a prior that follows it down has its mass wherever the fit is.
+    pub(crate) fn averages(
+        &self,
+        searched: usize,
+        walls: Option<&Walls>,
+        information: Option<&Array2<f64>>,
+    ) -> Result<Vec<Option<StrengthAverage>>, LineError<String>> {
+        let average = |(index, penalty): (usize, &CanonicalPenalty)| {
+            if walls.is_some_and(|walls| walls.act_on(penalty)) {
+                return Ok(None);
+            }
+            self.averaged_over(index, walls, information)
+        };
+        self.penalties.iter().enumerate().take(searched).map(average).collect()
+    }
+
+    /// The averages of all `ln λ`, and how far the farthest is from its `ln λ` here, in standard
+    /// deviations.
+    ///
+    /// Where the likelihood gives a strength no average, the prior alone says where it is: penalty and
+    /// `information` are as large as each other. A strength that `information` doesn't see stays.
+    pub(crate) fn centres(
+        &self,
+        averages: &[Option<StrengthAverage>],
+        information: &Array2<f64>,
+    ) -> (Array1<f64>, f64) {
+        let mut centres = self.strengths.mapv(f64::ln);
+        let mut farthest = 0.0_f64;
+        for (index, average) in averages.iter().enumerate() {
+            let [centre, deviation] = match average {
+                Some(average) => average.log_strength,
+                None => [balance(&self.penalties[index], information).ln(), 1.0],
+            };
+            if centre.is_finite() {
+                farthest = farthest.max((centre - centres[index]).abs() / deviation);
+                centres[index] = centre;
+            }
+        }
+        (centres, farthest)
+    }
+
+    /// What the `averages` add to `φ̂H⁻¹` about their own mean, and that mean less the coefficients.
+    pub(crate) fn combined(
+        &self,
+        averages: Vec<Option<StrengthAverage>>,
+        inverse_root: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+        slopes: &Array2<f64>,
+        walls: Option<&Walls>,
+    ) -> Result<(Array2<f64>, Array1<f64>), LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
         let p = inverse_root.nrows();
         let at_fit = self.noise.at_the_fit();
@@ -216,13 +304,8 @@ impl QuadraticFit<'_> {
         let mut slopes = slopes.slice(s![.., ..searched]).to_owned();
         // `M`: where directions are narrowed, the Hessian grows by `M·Mᵀ`.
         let mut images = Array2::<f64>::zeros((p, 0));
-        for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
-            let columns = penalty.col_range.clone();
-            let average = if walls.is_some_and(|walls| walls.act_on(penalty)) {
-                None
-            } else {
-                self.averaged_over(index, walls)?
-            };
+        for (index, average) in averages.into_iter().enumerate() {
+            let columns = self.penalties[index].col_range.clone();
             let Some(mut average) = average else {
                 continue;
             };
@@ -259,11 +342,8 @@ impl QuadraticFit<'_> {
             let lost = root.dot(&seen.dot(&inverse_of_upper(&grown)));
             correction.scaled_add(-noise, &lost.dot(&lost.t()));
         }
-        for (mut row, &entry) in correction.rows_mut().into_iter().zip(&shift) {
-            row.scaled_add(entry, &shift);
-        }
         gam_linalg::matrix::symmetrize_in_place(&mut correction);
-        Ok(correction)
+        Ok((correction, shift))
     }
 
     /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
@@ -273,16 +353,39 @@ impl QuadraticFit<'_> {
         &self,
         index: usize,
         walls: Option<&Walls>,
+        information: Option<&Array2<f64>>,
     ) -> Result<Option<StrengthAverage>, LineError<String>> {
-        let penalty = &self.penalties[index];
-        let block = penalty.col_range.clone();
-        let data: f64 = block.clone().map(|column| self.gram[[column, column]]).sum();
-        let reference = data / penalty.root.iter().map(|entry| entry * entry).sum::<f64>();
+        let reference = balance(&self.penalties[index], information.unwrap_or(self.gram));
         if !(reference.is_finite() && reference > 0.0) {
             return Ok(None);
         }
-        let p = self.gram.nrows();
-        let mut hessian = self.gram.clone();
+        let Some(seen) = self.seen(index, self.gram, reference, walls)? else {
+            return Ok(None);
+        };
+        let counted = match information {
+            Some(information) => self.seen(index, information, reference, walls)?,
+            None => None,
+        };
+        if information.is_some() && counted.is_none() {
+            return Ok(None);
+        }
+        self.averaged_along(index, reference, &seen, counted.as_ref().unwrap_or(&seen), walls)
+            .map(Some)
+    }
+
+    /// The directions of penalty `index` where the data have the curvature `gram`, from the Hessian
+    /// `H₀` at the strength `reference`. `None` as for [`Self::averaged_over`].
+    fn seen(
+        &self,
+        index: usize,
+        gram: &Array2<f64>,
+        reference: f64,
+        walls: Option<&Walls>,
+    ) -> Result<Option<Seen>, LineError<String>> {
+        let penalty = &self.penalties[index];
+        let block = penalty.col_range.clone();
+        let p = gram.nrows();
+        let mut hessian = gram.clone();
         for (other, penalty) in self.penalties.iter().enumerate() {
             let strength = if other == index { reference } else { self.strengths[other] };
             let columns = penalty.col_range.clone();
@@ -315,31 +418,44 @@ impl QuadraticFit<'_> {
         }
         let directions = solved.dot(&rotation);
         let forces = penalty.root.t().dot(&rotation);
-        let mut pull = directions.t().dot(self.response);
-        if let Some(Walls { mode, free, .. }) = walls {
-            let held_at = mode - &free.dot(&free.t().dot(mode));
-            pull -= &directions.t().dot(&hessian.dot(&held_at));
-        }
 
-        // `WᵀGW`, zero where it is only its own rounding.
+        // Zero where it is only its own rounding.
         let sizes = directions.mapv(f64::abs);
-        let terms = (self.gram.mapv(f64::abs).dot(&sizes) * &sizes).sum_axis(Axis(0));
-        let mut seen = (self.gram.dot(&directions) * &directions).sum_axis(Axis(0));
-        seen.zip_mut_with(&terms, |seen, &terms| {
-            if seen.abs() <= accumulation_growth(p) * terms {
-                *seen = 0.0;
+        let terms = (gram.mapv(f64::abs).dot(&sizes) * &sizes).sum_axis(Axis(0));
+        let mut curvature = (gram.dot(&directions) * &directions).sum_axis(Axis(0));
+        curvature.zip_mut_with(&terms, |curvature, &terms| {
+            if curvature.abs() <= accumulation_growth(p) * terms {
+                *curvature = 0.0;
             }
         });
-        if seen.iter().any(|&seen| seen < 0.0) || !(seen.sum() > 0.0) {
+        if curvature.iter().any(|&curvature| curvature < 0.0) || !(curvature.sum() > 0.0) {
             return Ok(None);
         }
-        let mut free = seen.clone();
+        let mut free = curvature.clone();
         for (other, penalty) in self.penalties.iter().enumerate().filter(|&(other, _)| other != index) {
             let part = penalty.root.dot(&directions.slice(s![penalty.col_range.clone(), ..]));
             free.scaled_add(self.strengths[other], &column_squares(&part));
         }
         free /= &held;
-        let own = Directions { held, free };
+        Ok(Some(Seen { hessian, directions, forces, curvature, own: Directions { held, free } }))
+    }
+
+    /// The average along the directions `seen`. The prior counts the degrees of freedom of `counted`.
+    fn averaged_along(
+        &self,
+        index: usize,
+        reference: f64,
+        seen: &Seen,
+        counted: &Seen,
+        walls: Option<&Walls>,
+    ) -> Result<StrengthAverage, LineError<String>> {
+        let Seen { hessian, directions, forces, own, .. } = seen;
+        let p = hessian.nrows();
+        let mut pull = directions.t().dot(self.response);
+        if let Some(Walls { mode, free, .. }) = walls {
+            let held_at = mode - &free.dot(&free.t().dot(mode));
+            pull -= &directions.t().dot(&hessian.dot(&held_at));
+        }
         let shared = self.shared_directions(index, reference).map_err(LineError::Point)?;
 
         // What the penalty adds to the deviance. As a sum of positive terms it falls with `d` in
@@ -376,10 +492,11 @@ impl QuadraticFit<'_> {
                     (0.5 * degrees * here.ln(), estimate * here / there)
                 }
             };
-            let density: f64 = seen
+            let density: f64 = counted
+                .curvature
                 .iter()
-                .zip(&denominators)
-                .map(|(seen, under)| 2.0 * d * seen / (under * under))
+                .zip(&counted.own.denominators(squared))
+                .map(|(curvature, under)| 2.0 * d * curvature / (under * under))
                 .sum();
             let volume = denominators.mapv(f64::ln).sum()
                 - shared.denominators(squared).mapv(f64::ln).sum();
@@ -398,15 +515,19 @@ impl QuadraticFit<'_> {
         for node in &average.nodes {
             within.scaled_add(node.weight, &node.point.variance);
         }
-        Ok(Some(StrengthAverage {
+        let logs = || average.nodes.iter().map(|node| (node.weight, -2.0 * node.place.ln()));
+        let centre: f64 = logs().map(|(weight, log)| weight * log).sum();
+        let variance: f64 = logs().map(|(weight, log)| weight * (log - centre).powi(2)).sum();
+        Ok(StrengthAverage {
+            log_strength: [centre, variance.sqrt()],
             shift: directions.dot(&average.mean),
             noise,
-            directions,
-            images: forces / (&own.held * &fitted),
+            directions: directions.clone(),
+            images: forces / &(&own.held * &fitted),
             fitted,
             within,
             between: average.covariance_of_means(),
-        }))
+        })
     }
 
     /// The directions of penalty `index` that another penalty restrains too.
