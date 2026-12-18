@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **A learned link has a sensible number of degrees of freedom.** For a link much steeper than the
+  probit the total was -26, and `summary()` refused it. The count read a curvature that can be
+  negative, both across a bound that holds the link up and through a term with the sign of the
+  residuals. It now reads the curvature that the smoothing is chosen by. In every joint fit with
+  bounds, also with a `noise_formula` or two flexible blocks, the total counts only the directions the
+  bounds leave free, as in all other fits.
 - **A B-spline smooth has the size asked for, also with fewer rows than that.** `s(x, k=20)` on 12 rows
   was built with fewer functions and `k=10` on 3 rows with a lower degree as well, without a warning.
   The penalty decides what the data can't, as for every other model with more functions than rows. Two

@@ -22,7 +22,6 @@ macro_rules! impl_reason_error_boilerplate {
     };
 }
 
-pub mod anderson;
 pub mod condition;
 pub mod curvature_resolution;
 pub mod decision;
@@ -36,12 +35,9 @@ pub mod matrix;
 pub mod packed_symmetric_spectrum;
 pub mod pairwise_reduce;
 pub mod parallel;
-pub mod pcg;
 mod products;
 pub mod roundoff;
 pub mod sparse_exact;
-#[cfg(test)]
-mod test_support;
 pub mod triangular;
 pub mod utils;
 

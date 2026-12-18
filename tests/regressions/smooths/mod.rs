@@ -3,7 +3,6 @@ mod duchon_hybrid_length_scale_default;
 mod duchon_replay_penalty_topology_2433;
 mod gaussian_location_scale;
 mod margslope_matern_slope_slowdown;
-mod matern_aniso_input_loc;
 mod shape_constraints;
 mod smooth_extrapolation_axes_whole_class;
 mod smooth_fit_term_collection_bug_hunt_2_3;

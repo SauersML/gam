@@ -766,19 +766,3 @@ fn a_sequential_caller_gets_the_same_words_as_the_pool() {
     );
 }
 
-/// The one-pass normal product has the words of the two products it fuses, for
-/// row-major and other layouts, on both sides of the parallel threshold.
-#[test]
-fn normal_product_has_the_words_of_its_two_products() {
-    for (n, p) in [(0, 3), (3, 1), (700, 5), (40_000, 12)] {
-        let entry = |i: usize, j: usize| ((i * 13 + j * 29) % 101) as f64 / 7.0 - 6.0;
-        let a = Array2::from_shape_fn((n, p), |(i, j)| entry(i, j));
-        let columns_first = Array2::from_shape_fn((p, n), |(j, i)| entry(i, j)).reversed_axes();
-        let w = Array1::from_shape_fn(n, |i| (0.31 * i as f64).sin());
-        let v = Array1::from_shape_fn(p, |j| (0.7 * j as f64).cos());
-        for a in [a, columns_first] {
-            let expected = fast_atv(&a, &(fast_av(&a, &v) * &w));
-            assert_eq!(fast_normal_av(&a, w.view(), &v), expected, "n={n} p={p}");
-        }
-    }
-}

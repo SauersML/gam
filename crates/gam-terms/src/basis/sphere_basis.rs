@@ -1,861 +1,632 @@
 use super::*;
 
+/// The smooth on the sphere that `spec` describes, at the latitudes and longitudes in `data`.
 pub fn build_spherical_spline_basis(
     data: ArrayView2<'_, f64>,
     spec: &SphericalSplineBasisSpec,
 ) -> Result<BasisBuildResult, BasisError> {
-    if matches!(spec.method, SphereMethod::Harmonic) {
-        return build_spherical_harmonic_basis(data, spec);
+    validate_sphere_request(data, spec)?;
+    match spec.method {
+        SphereMethod::Harmonic => build_spherical_harmonic_basis(data, spec),
+        SphereMethod::Wahba => build_wahba_basis(data, spec),
     }
-    validate_lat_lon_matrix(data, "spherical spline", spec.radians)?;
+}
+
+/// The partial derivatives of one `order` (0, 1 or 2) of the design of
+/// [`build_spherical_spline_basis`] in latitude and longitude, per unit of the input and with that
+/// design's columns: `(rows, columns, 2^order)`. The binary digits of the last index are the axes,
+/// 0 for the latitude.
+pub(crate) fn spherical_spline_partials(
+    data: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+    order: usize,
+) -> Result<Array3<f64>, BasisError> {
+    validate_sphere_request(data, spec)?;
+    let (degree, wahba) = match spec.method {
+        SphereMethod::Harmonic => (spherical_harmonic_degree(data.nrows(), spec)?, None),
+        SphereMethod::Wahba => {
+            let basis = WahbaBasis::new(sphere_centers(data, spec)?, spec)?;
+            let kernel = wahba_kernel_partials(data, basis.centers.view(), spec, order)?;
+            (SPHERE_UNPENALIZED_LOW_DEGREE, Some((basis, kernel)))
+        }
+    };
+    let harmonics = spherical_harmonics(data, degree, spec.radians, order);
+    let columns = match &wahba {
+        Some((basis, _)) => basis.centers.nrows(),
+        None => harmonics.len_of(Axis(1)),
+    };
+    let (transform, gauge) = sphere_chart(spec, columns)?;
+    let mut out = Array3::zeros((data.nrows(), transform.ncols(), 1 << order));
+    for (part, mut out) in out.axis_iter_mut(Axis(2)).enumerate() {
+        let harmonics = harmonics.index_axis(Axis(2), part);
+        out.assign(&gauge.restrict_design_owned(match &wahba {
+            Some((basis, kernel)) => basis.design(kernel.index_axis(Axis(2), part), harmonics),
+            None => harmonics.to_owned(),
+        }));
+    }
+    Ok(out)
+}
+
+fn validate_sphere_request(
+    data: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+) -> Result<(), BasisError> {
+    validate_lat_lon_matrix(data, "a smooth on the sphere", spec.radians)?;
     if !(1..=4).contains(&spec.penalty_order) {
         crate::bail_invalid_basis!(
-            "spherical spline penalty_order must be one of 1, 2, 3, 4; got {}",
+            "the penalty_order of a smooth on the sphere is 1, 2, 3 or 4, not {}",
             spec.penalty_order
         );
     }
-    if matches!(spec.wahba_kernel, SphereWahbaKernel::Sobolev) && spec.penalty_order == 1 {
-        // The m = 1 Sobolev kernel is K = (-ln u - 1)/4pi with u = (1 - cos g)/2:
-        // log-singular, so its Gram diagonal does not exist. Evaluating it at a
-        // coincident pair only returns a number because the closed form floors
-        // `u`, and that floor SELECTS the diagonal rather than approximating a
-        // limit -- it silently asserts a spectral resolution of ~3.8e9 (#2475).
-        // Refuse here instead, and name the kernel that asks for the resolution.
-        crate::bail_invalid_basis!(
-            "the m = 1 Sobolev sphere kernel is log-singular at coincident points, so its Gram \
-             diagonal does not exist and any finite value is a choice of resolution rather than a \
-             limit; use SobolevTruncated {{ lmax }} (the same kernel with the resolution stated, \
-             diagonal ~ ln(lmax)/2pi) or penalty_order >= 2, whose diagonals are finite closed \
-             forms (1/(4pi) at m = 2, (2*zeta3 - 2)/(4pi) at m = 3)"
-        );
+    Ok(())
+}
+
+/// The columns of the realized design in those of a method's own basis.
+///
+/// The collection takes the columns of other terms out of the smooth and keeps the composed
+/// transform in the spec, so that a prediction has the columns that were fitted (#1246). Before
+/// that every column stays: neither basis has the constant, so none has to go for it.
+fn sphere_chart(
+    spec: &SphericalSplineBasisSpec,
+    columns: usize,
+) -> Result<(Array2<f64>, gam_problem::Gauge), BasisError> {
+    let transform = match &spec.identifiability {
+        SphericalSplineIdentifiability::CenterSumToZero => Array2::<f64>::eye(columns),
+        SphericalSplineIdentifiability::FrozenTransform { transform } => {
+            if transform.nrows() != columns {
+                crate::bail_dim_basis!(
+                    "the saved transform of a smooth on the sphere has {} rows for {columns} columns",
+                    transform.nrows()
+                );
+            }
+            transform.clone()
+        }
+    };
+    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
+    Ok((transform, gauge))
+}
+
+fn build_wahba_basis(
+    data: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+) -> Result<BasisBuildResult, BasisError> {
+    let basis = WahbaBasis::new(sphere_centers(data, spec)?, spec)?;
+    let low_degree = |points: ArrayView2<'_, f64>| {
+        spherical_harmonics(points, SPHERE_UNPENALIZED_LOW_DEGREE, spec.radians, 0)
+            .index_axis_move(Axis(2), 0)
+    };
+    let kernel = spherical_wahba_kernel_matrix_with_kind(
+        data,
+        basis.centers.view(),
+        spec.penalty_order,
+        spec.radians,
+        spec.wahba_kernel,
+    )?;
+    let raw_design = basis.design(kernel.view(), low_degree(data).view());
+    let (transform, gauge) = sphere_chart(spec, raw_design.ncols())?;
+    let roughness = ConstructiveQuadratic::try_from_dense_psd(
+        symmetrize_penalty(&basis.roughness()),
+        "Wahba sphere raw roughness",
+    )?
+    .restricted(&gauge, "Wahba sphere identifiability")?;
+    let (_, scale) = normalize_penalty(roughness.dense());
+    let mut candidates = vec![PenaltyCandidate {
+        matrix: roughness.scaled(1.0 / scale, "normalized Wahba roughness")?,
+        source: PenaltySource::Primary,
+        normalization_scale: scale,
+    }];
+    if spec.double_penalty {
+        // The ridge measures the functions without roughness by their values at the centers. In
+        // coefficients it would depend on the chart.
+        let at_centers = gauge.restrict_design(&basis.design(
+            basis.center_kernel.view(),
+            low_degree(basis.centers.view()).view(),
+        ));
+        let function_gram = symmetrize_penalty(&fast_ata(&at_centers));
+        if let Some(ridge) = function_space_nullspace_shrinkage(roughness.dense(), &function_gram)? {
+            let (ridge, scale) = normalize_penalty(&ridge);
+            candidates.push(PenaltyCandidate {
+                matrix: ConstructiveQuadratic::try_from_dense_psd(
+                    ridge,
+                    "Wahba sphere null-function ridge",
+                )?,
+                source: PenaltySource::DoublePenaltyNullspace,
+                normalization_scale: scale,
+            });
+        }
     }
+    let design = gauge.restrict_design_owned(raw_design);
+    sphere_build_result(design, candidates, spec, basis.centers, None, transform)
+}
+
+fn build_spherical_harmonic_basis(
+    data: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+) -> Result<BasisBuildResult, BasisError> {
+    let degree = spherical_harmonic_degree(data.nrows(), spec)?;
+    let design =
+        spherical_harmonics(data, degree, spec.radians, 0).index_axis_move(Axis(2), 0);
+    let columns = design.ncols();
+    let (transform, gauge) = sphere_chart(spec, columns)?;
+    // The harmonics of degree `l` are eigenfunctions of the Laplacian on the sphere with one
+    // eigenvalue, `l(l+1)`, so this is `‖Δ^{m/2} f‖²`, the same in every rotation of the sphere
+    // (#1246). It isn't normalized: the functions are orthonormal, and λ belongs to that norm.
+    let eigenvalues: Array1<f64> = (1..=degree)
+        .flat_map(|l| {
+            let laplacian = l as f64 * (l as f64 + 1.0);
+            std::iter::repeat_n(laplacian.powi(spec.penalty_order as i32), 2 * l + 1)
+        })
+        .collect();
+    let mut candidates = vec![PenaltyCandidate {
+        matrix: ConstructiveQuadratic::try_from_dense_psd(
+            Array2::from_diag(&eigenvalues),
+            "spherical-harmonic raw roughness",
+        )?
+        .restricted(&gauge, "spherical-harmonic identifiability")?,
+        source: PenaltySource::Primary,
+        normalization_scale: 1.0,
+    }];
+    if spec.double_penalty {
+        // Every column has a roughness, so the second penalty is a ridge on all of them.
+        let ridge = ConstructiveQuadratic::try_from_dense_psd(
+            Array2::eye(columns),
+            "spherical-harmonic raw null ridge",
+        )?
+        .restricted(&gauge, "spherical-harmonic ridge identifiability")?;
+        let (_, scale) = normalize_penalty(ridge.dense());
+        candidates.push(PenaltyCandidate {
+            matrix: ridge.scaled(1.0 / scale, "normalized spherical-harmonic null ridge")?,
+            source: PenaltySource::DoublePenaltyNullspace,
+            normalization_scale: scale,
+        });
+    }
+    let design = gauge.restrict_design_owned(design);
+    let centers = Array2::zeros((0, 2));
+    sphere_build_result(design, candidates, spec, centers, Some(degree), transform)
+}
+
+fn sphere_build_result(
+    design: Array2<f64>,
+    candidates: Vec<PenaltyCandidate>,
+    spec: &SphericalSplineBasisSpec,
+    centers: Array2<f64>,
+    max_degree: Option<usize>,
+    transform: Array2<f64>,
+) -> Result<BasisBuildResult, BasisError> {
+    let penalties = filter_penalty_candidates(candidates)?;
+    Ok(BasisBuildResult {
+        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
+        affine_offset: None,
+        active_penalties: penalties.active,
+        dropped_penalties: penalties.dropped,
+        metadata: BasisMetadata::Sphere {
+            centers,
+            penalty_order: spec.penalty_order,
+            method: spec.method,
+            max_degree,
+            wahba_kernel: spec.wahba_kernel,
+            constraint_transform: Some(transform),
+        },
+    })
+}
+
+/// Harmonics up to this degree are in a Wahba basis without a roughness, as the straight lines are
+/// in a thin plate.
+const SPHERE_UNPENALIZED_LOW_DEGREE: usize = 1;
+
+/// The centers of a Wahba basis.
+fn sphere_centers(
+    data: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+) -> Result<Array2<f64>, BasisError> {
     let centers = match realized_center_strategy(&spec.center_strategy) {
         CenterStrategy::FarthestPoint { num_centers } => {
             select_spherical_farthest_point_centers(data, *num_centers, spec.radians)?
         }
         _ => select_centers_by_strategy(data, &spec.center_strategy)?,
     };
-    validate_lat_lon_matrix(centers.view(), "spherical spline centers", spec.radians)?;
     if centers.nrows() < 2 {
         return Err(BasisError::InsufficientColumnsForConstraint {
             found: centers.nrows(),
         });
     }
-    let center_kernel = spherical_wahba_kernel_matrix_with_kind(
-        centers.view(),
-        centers.view(),
-        spec.penalty_order,
-        spec.radians,
-        spec.wahba_kernel,
-    )?;
-    let decomposition =
-        wahba_low_degree_decomposition(centers.view(), spec.radians, center_kernel.view())?;
-
-    let raw_kernel_design = spherical_wahba_kernel_matrix_with_kind(
-        data,
-        centers.view(),
-        spec.penalty_order,
-        spec.radians,
-        spec.wahba_kernel,
-    )?;
-    let raw_design =
-        build_wahba_decomposed_design(raw_kernel_design.view(), data, spec.radians, &decomposition);
-    // The primary penalty is exactly the Wahba RKHS seminorm `c'Kc` of the
-    // fitted function — no coefficient ridge is fused into it. Raw-chart
-    // shrinkage (sparse polar center leverage) is statistically a prior on
-    // the low-degree/null directions, so it lives ONLY in the separate
-    // REML-selected double-penalty candidate below; if the evidence drives
-    // that block to zero, zero shrinkage is the correct estimate. Numerical
-    // conditioning of near-singular kernel blocks is the solver's job, not
-    // the objective's.
-    let raw_penalty = build_wahba_decomposed_penalty(center_kernel.view(), &decomposition);
-    let raw_width = raw_design.ncols();
-    // Realized-design transform. The Wahba kernels are built without the l=0
-    // spherical-harmonic mode, so an additional finite-center coefficient
-    // sum-to-zero gauge is not intrinsic to the smooth and can distort sparse
-    // polar fits. Keep the raw center coefficients here; the global
-    // identifiability pipeline still composes the realized parametric
-    // orthogonalization onto this transform and freezes it for prediction.
-    let z = match &spec.identifiability {
-        SphericalSplineIdentifiability::FrozenTransform { transform } => {
-            if transform.nrows() != raw_width {
-                crate::bail_dim_basis!(
-                    "frozen spherical identifiability transform mismatch: {} raw basis columns but transform has {} rows",
-                    raw_width,
-                    transform.nrows()
-                );
-            }
-            transform.clone()
-        }
-        SphericalSplineIdentifiability::CenterSumToZero => Array2::<f64>::eye(raw_width),
-    };
-    let gauge = gam_problem::Gauge::from_block_transforms(&[z.clone()]);
-    let raw_penalty = ConstructiveQuadratic::try_from_dense_psd(
-        symmetrize_penalty(&raw_penalty),
-        "Wahba sphere raw roughness",
-    )?;
-    let penalty = raw_penalty.restricted(&gauge, "Wahba sphere identifiability")?;
-    // The selected sphere centers are the compact domain quadrature carried by
-    // this finite-rank Wahba representation. Evaluate the exact decomposed
-    // chart `[K_CC Z - H C | H]` on those centers, then apply the FINAL active
-    // coefficient chart before forming G. This makes the null ridge a penalty
-    // on the represented low-degree function, covariant under every frozen
-    // basis reparameterization.
-    let raw_center_design = build_wahba_decomposed_design(
-        center_kernel.view(),
-        centers.view(),
-        spec.radians,
-        &decomposition,
-    );
-    let center_design = gauge.restrict_design(&raw_center_design);
-    let function_gram = symmetrize_penalty(&fast_ata(&center_design));
-    // `raw_design` is dead after this point, and the `CenterSumToZero` chart
-    // makes the section the identity, so hand the buffer over rather than paying
-    // an `n × w` copy to be told it is already the answer (#2420).
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
-        gauge.restrict_design_owned(raw_design),
-    ));
-    let (_, c_primary) = normalize_penalty(penalty.dense());
-    let penalty_norm = penalty.scaled(1.0 / c_primary, "normalized Wahba roughness")?;
-    let mut candidates = vec![PenaltyCandidate {
-        matrix: penalty_norm,
-        source: PenaltySource::Primary,
-        normalization_scale: c_primary,
-    }];
-    if spec.double_penalty {
-        if let Some(ridge) = function_space_nullspace_shrinkage(penalty.dense(), &function_gram)? {
-            let (ridge_norm, c_ridge) = normalize_penalty(&ridge);
-            candidates.push(PenaltyCandidate {
-                matrix: ConstructiveQuadratic::try_from_dense_psd(
-                    ridge_norm,
-                    "Wahba sphere null-function ridge",
-                )?,
-                source: PenaltySource::DoublePenaltyNullspace,
-                normalization_scale: c_ridge,
-            });
-        }
-    }
-    let filtered = filter_penalty_candidates(candidates)?;
-    Ok(BasisBuildResult {
-        design,
-        affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Sphere {
-            centers,
-            penalty_order: spec.penalty_order,
-            method: SphereMethod::Wahba,
-            max_degree: None,
-            wahba_kernel: spec.wahba_kernel,
-            constraint_transform: Some(z),
-        },
-    })
+    Ok(centers)
 }
 
-pub(crate) const SPHERE_UNPENALIZED_LOW_DEGREE: usize = 1;
-
-/// Refuse a harmonic truncation degree the dense harmonic engine cannot build.
-fn validate_spherical_harmonic_degree(l_max: usize) -> Result<(), BasisError> {
-    if l_max < 1 {
-        crate::bail_invalid_basis!("spherical-harmonic max_degree must be >= 1");
-    }
-    if l_max > SPHERICAL_HARMONIC_MAX_DEGREE {
-        crate::bail_invalid_basis!(
-            "spherical-harmonic max_degree {l_max} too large; cap is {SPHERICAL_HARMONIC_MAX_DEGREE}"
-        );
-    }
-    Ok(())
+/// A kernel basis on the sphere beside the low-degree harmonics `H`. Its functions are
+/// `[K Z − H C | H]`, with `K` the kernel to the centers.
+struct WahbaBasis {
+    centers: Array2<f64>,
+    /// `K` at the centers.
+    center_kernel: Array2<f64>,
+    /// `Z`, all kernel coefficients `c` with `Hᵀc = 0` at the centers. This takes out what `K c`
+    /// and `H` have in common.
+    kernel_basis: Array2<f64>,
+    /// `C`, which makes `K Z − H C` orthogonal to `H` at the centers.
+    projection: Array2<f64>,
+    /// The columns of `H` that the centers tell apart, among all harmonics of the low degrees.
+    /// Centers on one great circle have two of the three.
+    harmonics: Vec<usize>,
 }
 
-/// Column count of the basis [`build_spherical_spline_basis`] builds from `spec`
-/// on `n_rows` rows, read without evaluating it: the one width rule, so a caller
-/// that needs a static shape (the Python `Sphere.basis_size`) asks for it
-/// instead of restating it. The harmonic engine spans the `L(L+2)` harmonics of
-/// degrees `1..=L`; a Wahba center basis keeps one column per center (the
-/// section `[K Z - H C | H]` splits the centers between the kernel null-space
-/// block and the low-degree harmonics). Its center count is known before
-/// selection only for caller-supplied centers and for the farthest-point
-/// selector, which returns exactly its budget (completing from a lattice when
-/// the data hold fewer distinct directions); any other strategy is refused
-/// rather than guessed. A degree or center count the builder refuses is refused
-/// here with the same error. A frozen identifiability transform returns its
-/// active column count after validating its rows against that raw basis width.
-pub fn spherical_spline_basis_width(
-    spec: &SphericalSplineBasisSpec,
-    n_rows: usize,
-) -> Result<usize, BasisError> {
-    let degree = if matches!(spec.method, SphereMethod::Harmonic) {
-        spec.max_degree.unwrap_or_else(|| {
-            default_spherical_harmonic_degree(n_rows, spec.penalty_order)
-        })
-    } else {
-        let centers = match realized_center_strategy(&spec.center_strategy) {
-            CenterStrategy::FarthestPoint { num_centers } => *num_centers,
-            CenterStrategy::UserProvided(centers) => centers.nrows(),
-            _ => {
-                crate::bail_invalid_basis!(
-                    "a Wahba sphere basis under this center strategy has its width fixed only \
-                     by center selection; use farthest-point or explicit centers for a static \
-                     width"
-                );
-            }
-        };
-        if centers < 2 {
-            return Err(BasisError::InsufficientColumnsForConstraint { found: centers });
-        }
-        return sphere_width_after_identifiability(spec, centers);
-    };
-    validate_spherical_harmonic_degree(degree)?;
-    sphere_width_after_identifiability(spec, degree * (degree + 2))
-}
-
-/// A frozen identifiability chart changes the builder's output column count.
-fn sphere_width_after_identifiability(
-    spec: &SphericalSplineBasisSpec,
-    raw_width: usize,
-) -> Result<usize, BasisError> {
-    match &spec.identifiability {
-        SphericalSplineIdentifiability::CenterSumToZero => Ok(raw_width),
-        SphericalSplineIdentifiability::FrozenTransform { transform } => {
-            if transform.nrows() != raw_width {
-                crate::bail_dim_basis!(
-                    "frozen spherical identifiability transform mismatch: {raw_width} raw basis columns but transform has {} rows",
-                    transform.nrows()
-                );
-            }
-            Ok(transform.ncols())
-        }
-    }
-}
-
-fn real_spherical_harmonic_design_up_to_degree(
-    data: ArrayView2<'_, f64>,
-    max_degree: usize,
-    radians: bool,
-) -> Array2<f64> {
-    let p = max_degree * (max_degree + 2);
-    let to_rad = if radians {
-        1.0
-    } else {
-        std::f64::consts::PI / 180.0
-    };
-    let norms = precompute_harmonic_norms(max_degree);
-    let l_cap = max_degree + 1;
-    let mut out = Array2::<f64>::zeros((data.nrows(), p));
-    let mut p_buf = vec![0.0_f64; l_cap * l_cap];
-    for (i, mut row) in out.outer_iter_mut().enumerate() {
-        let lat_raw = data[(i, 0)] * to_rad;
-        let lat = lat_raw.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-        let lon = data[(i, 1)] * to_rad;
-        fill_real_spherical_harmonics_row(
-            lat,
-            lon,
-            max_degree,
-            p_buf.as_mut_slice(),
-            norms.as_slice(),
-            row.view_mut(),
-        );
-    }
-    out
-}
-
-pub(crate) struct WahbaLowDegreeDecomposition {
-    pub(crate) kernel_basis: Array2<f64>,
-    pub(crate) low_degree_centers: Option<Array2<f64>>,
-    pub(crate) kernel_low_projection: Option<Array2<f64>>,
-    /// Columns of the complete degree-1 harmonic design retained by canonical
-    /// RRQR. Prediction and input-location jets replay this exact selection.
-    pub(crate) low_degree_columns: Vec<usize>,
-    pub(crate) low_degree_cols: usize,
-}
-
-pub(crate) fn wahba_low_degree_decomposition(
-    centers: ArrayView2<'_, f64>,
-    radians: bool,
-    center_kernel: ArrayView2<'_, f64>,
-) -> Result<WahbaLowDegreeDecomposition, BasisError> {
-    let complete_harmonics = real_spherical_harmonic_design_up_to_degree(
-        centers,
-        SPHERE_UNPENALIZED_LOW_DEGREE,
-        radians,
-    );
-    let low_rrqr = gam_linalg::faer_ndarray::rrqr_with_permutation(&complete_harmonics)
-        .map_err(BasisError::LinalgError)?;
-    let low_degree_columns = low_rrqr.column_permutation[..low_rrqr.rank].to_vec();
-    if low_degree_columns.is_empty() {
-        return Ok(WahbaLowDegreeDecomposition {
-            kernel_basis: Array2::<f64>::eye(centers.nrows()),
-            low_degree_centers: None,
-            kernel_low_projection: None,
-            low_degree_columns,
-            low_degree_cols: 0,
-        });
-    }
-
-    let low_degree_centers = complete_harmonics.select(Axis(1), &low_degree_columns);
-    // Native-space gauge for a conditionally positive-definite spherical
-    // spline: the kernel coefficients satisfy H^T c = 0, where H is the
-    // supported low-degree harmonic block. This removes the exact overlap
-    // between Kc and H alpha without perturbing K. The previous chart solved
-    // (K + delta I) C = H with a fixed delta and then complemented C, so the
-    // realized function space changed with coefficient scaling and the fixed
-    // shift was frozen into prediction. Canonical RRQR supplies the exact,
-    // rank-adapted section instead.
-    let (kernel_basis, low_rank) =
-        gam_linalg::faer_ndarray::rrqr_nullspace_basis(&low_degree_centers)
-            .map_err(BasisError::LinalgError)?;
-    if low_rank != low_degree_centers.ncols() {
-        crate::bail_invalid_basis!(
-            "sphere Wahba low-degree RRQR selection lost rank: selected {} harmonics but resolved rank {}",
-            low_degree_centers.ncols(),
-            low_rank
-        );
-    }
-    let center_kernel_reduced = center_kernel.dot(&kernel_basis);
-    // Express the empirical projection of KZ onto H through a pivoted-QR
-    // least-squares solve. Forming (H^T H)^{-1} H^T KZ would square H's
-    // condition number and can fail precisely for a supported direction near
-    // the RRQR rank boundary. QR operates on the resolved design itself and
-    // introduces no diagonal shift.
-    let kernel_low_projection =
-        solve_least_squares_columns(low_degree_centers.view(), center_kernel_reduced.view())?;
-    let low_degree_cols = low_degree_centers.ncols();
-    Ok(WahbaLowDegreeDecomposition {
-        kernel_basis,
-        low_degree_centers: Some(low_degree_centers),
-        kernel_low_projection: Some(kernel_low_projection),
-        low_degree_columns,
-        low_degree_cols,
-    })
-}
-
-fn hstack_dense(left: ArrayView2<'_, f64>, right: ArrayView2<'_, f64>) -> Array2<f64> {
-    let n = left.nrows();
-    assert_eq!(right.nrows(), n);
-    let mut out = Array2::<f64>::zeros((n, left.ncols() + right.ncols()));
-    out.slice_mut(s![.., 0..left.ncols()]).assign(&left);
-    out.slice_mut(s![.., left.ncols()..]).assign(&right);
-    out
-}
-
-fn build_wahba_decomposed_design(
-    raw_kernel_design: ArrayView2<'_, f64>,
-    data: ArrayView2<'_, f64>,
-    radians: bool,
-    decomposition: &WahbaLowDegreeDecomposition,
-) -> Array2<f64> {
-    // `(n × m) · (m × k)` reduction of the raw finite-center kernel onto the
-    // penalized RKHS chart. At production sphere shapes (n ≳ 1e5, m ~ 200) this
-    // is the single largest host cost in the basis build — ~1 s of generic
-    // matrixmultiply — so route it through `fast_ab`, which dispatches to the
-    // cuBLAS GEMM when the workload clears the policy flop floor and otherwise
-    // falls back to the identical faer/SIMD path. Bit-for-bit identical on the
-    // CPU branch; device GEMM differs only by IEEE reduction order, well inside
-    // the documented Wahba parity tolerance.
-    let mut kernel_design = fast_ab(&raw_kernel_design, &decomposition.kernel_basis);
-    match (
-        &decomposition.low_degree_centers,
-        &decomposition.kernel_low_projection,
-    ) {
-        (Some(low_degree_centers), Some(kernel_low_projection)) => {
-            let complete_low = real_spherical_harmonic_design_up_to_degree(
-                data,
-                SPHERE_UNPENALIZED_LOW_DEGREE,
-                radians,
+impl WahbaBasis {
+    fn new(centers: Array2<f64>, spec: &SphericalSplineBasisSpec) -> Result<Self, BasisError> {
+        let center_kernel = spherical_wahba_kernel_matrix_with_kind(
+            centers.view(),
+            centers.view(),
+            spec.penalty_order,
+            spec.radians,
+            spec.wahba_kernel,
+        )?;
+        let complete =
+            spherical_harmonics(centers.view(), SPHERE_UNPENALIZED_LOW_DEGREE, spec.radians, 0)
+                .index_axis_move(Axis(2), 0);
+        let selection = rrqr_with_permutation(&complete).map_err(BasisError::LinalgError)?;
+        // Never empty: the three harmonics of degree 1 are the coordinates of a unit vector.
+        let harmonics = selection.column_permutation[..selection.rank].to_vec();
+        let at_centers = complete.select(Axis(1), &harmonics);
+        let (kernel_basis, rank) =
+            rrqr_nullspace_basis(&at_centers).map_err(BasisError::LinalgError)?;
+        if rank != harmonics.len() {
+            crate::bail_invalid_basis!(
+                "the centers on the sphere tell {} harmonics apart in one factorization and {rank} \
+                 in the other",
+                harmonics.len()
             );
-            let low_design = complete_low.select(Axis(1), &decomposition.low_degree_columns);
-            assert_eq!(low_design.ncols(), low_degree_centers.ncols());
-            // `(n × low) · (low × k)` — `low` is tiny (3 for degree 1), so this
-            // stays on the host SIMD path; `.dot` is fine here.
-            kernel_design -= &low_design.dot(kernel_low_projection);
-            hstack_dense(kernel_design.view(), low_design.view())
         }
-        _ => kernel_design,
+        let projection = least_squares(&at_centers, &center_kernel.dot(&kernel_basis))?;
+        Ok(Self {
+            centers,
+            center_kernel,
+            kernel_basis,
+            projection,
+            harmonics,
+        })
+    }
+
+    /// The basis at some points from the kernel and the complete low-degree harmonics there, or
+    /// one of its derivatives from the same derivative of both.
+    fn design(
+        &self,
+        kernel: ArrayView2<'_, f64>,
+        complete_harmonics: ArrayView2<'_, f64>,
+    ) -> Array2<f64> {
+        let low = complete_harmonics.select(Axis(1), &self.harmonics);
+        // With 200 centers and 100,000 rows this product is most of the build. `fast_ab` gives a
+        // large one to the graphics card.
+        let mut smooth = fast_ab(&kernel, &self.kernel_basis);
+        smooth -= &low.dot(&self.projection);
+        let mut out = Array2::<f64>::zeros((kernel.nrows(), smooth.ncols() + low.ncols()));
+        out.slice_mut(s![.., ..smooth.ncols()]).assign(&smooth);
+        out.slice_mut(s![.., smooth.ncols()..]).assign(&low);
+        out
+    }
+
+    /// `cᵀKc`, the squared norm of `K c` in the kernel's own space. The harmonics have none.
+    fn roughness(&self) -> Array2<f64> {
+        let kernel = self
+            .kernel_basis
+            .t()
+            .dot(&self.center_kernel.dot(&self.kernel_basis));
+        let smooth = kernel.nrows();
+        let width = smooth + self.harmonics.len();
+        let mut out = Array2::<f64>::zeros((width, width));
+        out.slice_mut(s![..smooth, ..smooth]).assign(&kernel);
+        out
     }
 }
 
-/// Build the DESIGN jet `∂Φ/∂(lat, lon)` of the Wahba decomposed design,
-/// matching the exact column layout of [`build_wahba_decomposed_design`].
-///
-/// The forward decomposed design is the linear map
-///   `[ raw_kernel·kernel_basis − low·kernel_low_projection | low ]`
-/// of the per-row evaluated kernel and low-degree harmonic functions, so its
-/// derivative w.r.t. each angular axis is the SAME linear map applied to the
-/// per-row jets:
-///   `kernel_jet = raw_kernel_jet·kernel_basis − low_jet·kernel_low_projection`,
-///   `out_jet    = [ kernel_jet | low_jet ]`.
-/// If the realized harmonic block has rank zero, the design is just
-/// `raw_kernel·kernel_basis`, so the jet is `raw_kernel_jet·kernel_basis`.
-pub(crate) fn build_wahba_decomposed_jet(
-    raw_kernel_jet: &Array3<f64>,
-    low_jet: Option<&Array3<f64>>,
-    decomposition: &WahbaLowDegreeDecomposition,
-) -> Array3<f64> {
-    let n = raw_kernel_jet.shape()[0];
-    match (
-        &decomposition.kernel_low_projection,
-        low_jet,
-        &decomposition.low_degree_centers,
-    ) {
-        (Some(kernel_low_projection), Some(low_jet), Some(_)) => {
-            let kernel_cols = decomposition.kernel_basis.ncols();
-            let low_cols = decomposition.low_degree_cols;
-            let low_jet = low_jet.select(Axis(1), &decomposition.low_degree_columns);
-            let mut out = Array3::<f64>::zeros((n, kernel_cols + low_cols, 2));
-            for axis in 0..2 {
-                let raw_axis = raw_kernel_jet.index_axis(ndarray::Axis(2), axis);
-                let low_axis = low_jet.index_axis(ndarray::Axis(2), axis);
-                let kernel_axis =
-                    raw_axis.dot(&decomposition.kernel_basis) - low_axis.dot(kernel_low_projection);
-                out.slice_mut(s![.., 0..kernel_cols, axis])
-                    .assign(&kernel_axis);
-                out.slice_mut(s![.., kernel_cols.., axis]).assign(&low_axis);
-            }
-            out
-        }
-        _ => {
-            let kernel_cols = decomposition.kernel_basis.ncols();
-            let mut out = Array3::<f64>::zeros((n, kernel_cols, 2));
-            for axis in 0..2 {
-                let raw_axis = raw_kernel_jet.index_axis(ndarray::Axis(2), axis);
-                let projected = raw_axis.dot(&decomposition.kernel_basis);
-                out.slice_mut(s![.., .., axis]).assign(&projected);
-            }
-            out
-        }
-    }
-}
-
-/// Input-location HESSIAN companion of [`build_wahba_decomposed_jet`], shape
-/// `(N, K, 2, 2)`. The decomposed design is linear in the per-row kernel and
-/// harmonic functions, so every `(a, b)` derivative slice is mapped exactly as
-/// one jet axis is.
-pub(crate) fn build_wahba_decomposed_hessian(
-    raw_kernel_hessian: &ndarray::Array4<f64>,
-    low_hessian: Option<&ndarray::Array4<f64>>,
-    decomposition: &WahbaLowDegreeDecomposition,
-) -> ndarray::Array4<f64> {
-    let n = raw_kernel_hessian.shape()[0];
-    let kernel_cols = decomposition.kernel_basis.ncols();
-    match (
-        &decomposition.kernel_low_projection,
-        low_hessian,
-        &decomposition.low_degree_centers,
-    ) {
-        (Some(kernel_low_projection), Some(low_hessian), Some(_)) => {
-            let low_cols = decomposition.low_degree_cols;
-            let low_hessian = low_hessian.select(Axis(1), &decomposition.low_degree_columns);
-            let mut out = ndarray::Array4::<f64>::zeros((n, kernel_cols + low_cols, 2, 2));
-            for a in 0..2usize {
-                for b in 0..2usize {
-                    let raw_ab: ndarray::ArrayView2<'_, f64> = raw_kernel_hessian.slice(s![.., .., a, b]);
-                    let low_ab: ndarray::ArrayView2<'_, f64> = low_hessian.slice(s![.., .., a, b]);
-                    let kernel_ab =
-                        raw_ab.dot(&decomposition.kernel_basis) - low_ab.dot(kernel_low_projection);
-                    out.slice_mut(s![.., 0..kernel_cols, a, b]).assign(&kernel_ab);
-                    out.slice_mut(s![.., kernel_cols.., a, b]).assign(&low_ab);
-                }
-            }
-            out
-        }
-        _ => {
-            let mut out = ndarray::Array4::<f64>::zeros((n, kernel_cols, 2, 2));
-            for a in 0..2usize {
-                for b in 0..2usize {
-                    let raw_ab: ndarray::ArrayView2<'_, f64> = raw_kernel_hessian.slice(s![.., .., a, b]);
-                    out.slice_mut(s![.., .., a, b])
-                        .assign(&raw_ab.dot(&decomposition.kernel_basis));
-                }
-            }
-            out
-        }
-    }
-}
-
-fn build_wahba_decomposed_penalty(
-    center_kernel: ArrayView2<'_, f64>,
-    decomposition: &WahbaLowDegreeDecomposition,
-) -> Array2<f64> {
-    let kernel_penalty = decomposition
-        .kernel_basis
-        .t()
-        .dot(&center_kernel.dot(&decomposition.kernel_basis));
-    let p = kernel_penalty.nrows() + decomposition.low_degree_cols;
-    let mut out = Array2::<f64>::zeros((p, p));
-    out.slice_mut(s![0..kernel_penalty.nrows(), 0..kernel_penalty.ncols()])
-        .assign(&kernel_penalty);
-    (&out + &out.t()) * 0.5
-}
-
-fn solve_least_squares_columns(
-    a: ArrayView2<'_, f64>,
-    b: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, BasisError> {
+/// The `C` for which `A C` is closest to `B`, by a QR factorization of `A`. `AᵀA` would square the
+/// condition number, which is large for centers close to one great circle.
+fn least_squares(a: &Array2<f64>, b: &Array2<f64>) -> Result<Array2<f64>, BasisError> {
     use gam_linalg::faer_ndarray::{FaerArrayView, col_piv_qr_solve_lstsq};
 
-    if a.nrows() == 0 || a.ncols() == 0 || a.nrows() < a.ncols() || b.nrows() != a.nrows() {
-        crate::bail_dim_basis!(
-            "least-squares solve needs a nonempty tall A and matching RHS rows, got A={}x{} and B={}x{}",
-            a.nrows(),
-            a.ncols(),
-            b.nrows(),
-            b.ncols()
-        );
-    }
+    let shape = (a.ncols(), b.ncols());
     if b.ncols() == 0 {
-        return Ok(Array2::<f64>::zeros((a.ncols(), 0)));
+        return Ok(Array2::zeros(shape));
     }
-    let a_owned = a.to_owned();
-    let b_owned = b.to_owned();
-    let a_view = FaerArrayView::new(&a_owned);
-    let b_view = FaerArrayView::new(&b_owned);
-    let solved = col_piv_qr_solve_lstsq(a_view.as_ref(), b_view.as_ref());
-    let mut out = Array2::<f64>::zeros((a.ncols(), b.ncols()));
-    for col in 0..out.ncols() {
-        for row in 0..out.nrows() {
-            out[[row, col]] = solved[(row, col)];
-        }
-    }
-    if !out.iter().all(|v| v.is_finite()) {
-        return Err(BasisError::InvalidInput(
-            "sphere Wahba low-degree QR projection produced non-finite coefficients".to_string(),
-        ));
+    let solved =
+        col_piv_qr_solve_lstsq(FaerArrayView::new(a).as_ref(), FaerArrayView::new(b).as_ref());
+    let out = Array2::from_shape_fn(shape, |(row, column)| solved[(row, column)]);
+    if !out.iter().all(|value| value.is_finite()) {
+        crate::bail_invalid_basis!(
+            "the kernel on the sphere has no finite projection onto the low-degree harmonics"
+        );
     }
     Ok(out)
 }
 
-/// Precomputed √(2)·N(l,m) coefficients for the real spherical-harmonic
-/// real-orthonormal basis (m=0 row uses N(l,0) without the √2 factor).
+/// The Wahba kernel between the rows of `data` and the centers, or its partial derivatives of one
+/// `order` in the latitude and the longitude of the row, per unit of the input:
+/// `(rows, centers, 2^order)`.
 ///
-/// Layout: index `[l * (l_cap) + m]` with l_cap = max_degree + 1; entry
-/// for m = 0 is stored without the √2 prefactor (since cos(0·φ) = 1 has
-/// no twin term to share normalization with).
-pub(crate) fn precompute_harmonic_norms(max_degree: usize) -> Vec<f64> {
-    let l_cap = max_degree + 1;
-    let sqrt2 = std::f64::consts::SQRT_2;
-    let mut out = vec![0.0_f64; l_cap * l_cap];
-    for l in 0..=max_degree {
-        let mut ratio = 1.0_f64;
-        let base = ((2 * l + 1) as f64) / (4.0 * std::f64::consts::PI);
-        out[l * l_cap] = base.sqrt(); // m = 0
-        for m in 1..=l {
-            ratio /= ((l - m + 1) * (l + m)) as f64;
-            out[l * l_cap + m] = sqrt2 * (base * ratio).sqrt();
-        }
+/// They go through `u = sin²(γ/2)`: `∂K = K'(u)·∂u` and `∂²K = K''(u)·∂u ∂uᵀ + K'(u)·∂²u`. The
+/// same product through `cos γ` is `∞ · 0` in a cusp and has no digits left close to one (#2489),
+/// and the centers are rows of the data.
+fn wahba_kernel_partials(
+    data: ArrayView2<'_, f64>,
+    centers: ArrayView2<'_, f64>,
+    spec: &SphericalSplineBasisSpec,
+    order: usize,
+) -> Result<Array3<f64>, BasisError> {
+    let (penalty_order, kernel) = (spec.penalty_order, spec.wahba_kernel);
+    if order == 0 {
+        let radians = spec.radians;
+        let values =
+            spherical_wahba_kernel_matrix_with_kind(data, centers, penalty_order, radians, kernel)?;
+        return Ok(values.insert_axis(Axis(2)));
     }
+    let degree = radians_per_unit(spec.radians);
+    let unit = degree.powi(order as i32);
+    let trig = |point: ArrayView1<'_, f64>| {
+        SphereTrig::from_radians(point[0] * degree, point[1] * degree)
+    };
+    let center_trig: Vec<SphereTrig<f64>> = centers.outer_iter().map(trig).collect();
+    let mut out = Array3::<f64>::zeros((data.nrows(), centers.nrows(), 1 << order));
+    out.axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .zip(data.axis_iter(Axis(0)))
+        .try_for_each(|(mut row, point)| -> Result<(), BasisError> {
+            let point = trig(point);
+            for (mut partials, &center) in row.outer_iter_mut().zip(&center_trig) {
+                let separation = half_angle_separation_scalar(point, center);
+                let at_center = separation.u <= 0.0;
+                if order == 1 {
+                    // At its center a kernel has a peak, where the slope is zero, or a cusp,
+                    // where zero is the one value that prefers no direction.
+                    if !at_center {
+                        let slope = wahba_sphere_kernel_derivative_dhav_kind(
+                            separation,
+                            penalty_order,
+                            kernel,
+                        );
+                        let (by_lat, by_lon) = half_angle_partials(point, center);
+                        partials[0] = slope * by_lat * unit;
+                        partials[1] = slope * by_lon * unit;
+                    }
+                    continue;
+                }
+                if at_center
+                    && !wahba_sphere_kernel_hessian_exists_at_coincidence(penalty_order, kernel)
+                {
+                    crate::bail_invalid_basis!(
+                        "a smooth on the sphere with penalty_order={penalty_order} has no second \
+                         derivative at its centers, and one of the points is a center; take \
+                         penalty_order=3 or points beside the centers"
+                    );
+                }
+                let slope =
+                    wahba_sphere_kernel_derivative_dhav_kind(separation, penalty_order, kernel);
+                let (lat_lat, lat_lon, lon_lon) = half_angle_second_partials(point, center);
+                let (bend, by_lat, by_lon) = if at_center {
+                    // `K''` can be infinite here, and `∂u` is zero.
+                    (0.0, 0.0, 0.0)
+                } else {
+                    let (by_lat, by_lon) = half_angle_partials(point, center);
+                    let bend = wahba_sphere_kernel_second_derivative_dhav_kind(
+                        separation,
+                        penalty_order,
+                        kernel,
+                    );
+                    (bend, by_lat, by_lon)
+                };
+                let mixed = bend * by_lat * by_lon + slope * lat_lon;
+                partials[0] = (bend * by_lat * by_lat + slope * lat_lat) * unit;
+                partials[1] = mixed * unit;
+                partials[2] = mixed * unit;
+                partials[3] = (bend * by_lon * by_lon + slope * lon_lon) * unit;
+            }
+            Ok(())
+        })?;
+    if !out.iter().all(|value| value.is_finite()) {
+        crate::bail_invalid_basis!("a derivative of the kernel on the sphere is not finite");
+    }
+    Ok(out)
+}
+
+fn radians_per_unit(radians: bool) -> f64 {
+    if radians { 1.0 } else { std::f64::consts::PI / 180.0 }
+}
+
+/// The real spherical harmonics of the degrees `1..=max_degree` at the latitudes and longitudes in
+/// `data`, or their partial derivatives of one `order`, per unit of the input:
+/// `(rows, L(L+2), 2^order)`. They are orthonormal on the sphere.
+fn spherical_harmonics(
+    data: ArrayView2<'_, f64>,
+    max_degree: usize,
+    radians: bool,
+    order: usize,
+) -> Array3<f64> {
+    let degree = radians_per_unit(radians);
+    let unit = degree.powi(order as i32);
+    let (columns, parts) = (max_degree * (max_degree + 2), 1 << order);
+    let mut out = Array3::<f64>::zeros((data.nrows(), columns, parts));
+    out.as_slice_mut()
+        .expect("a new array is contiguous")
+        .par_chunks_mut(columns * parts)
+        .enumerate()
+        .with_min_len(256)
+        .for_each_init(
+            || HarmonicRow::new(max_degree),
+            |harmonics, (row, out)| {
+                let lat = (data[[row, 0]] * degree)
+                    .clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+                harmonics.move_to(lat, data[[row, 1]] * degree);
+                for (partials, column) in out.chunks_exact_mut(parts).zip(harmonics.columns()) {
+                    let Harmonic { l, m, norm, turn, quarter } = column;
+                    let turns = m as f64;
+                    match order {
+                        0 => partials[0] = norm * harmonics.legendre(l, m) * turn,
+                        1 => {
+                            partials[0] = norm * turn * harmonics.slope(l, m) * unit;
+                            partials[1] = norm * turns * quarter * harmonics.legendre(l, m) * unit;
+                        }
+                        _ => {
+                            let mixed = norm * turns * quarter * harmonics.slope(l, m) * unit;
+                            partials[0] = norm * turn * harmonics.bend(l, m) * unit;
+                            partials[1] = mixed;
+                            partials[2] = mixed;
+                            partials[3] =
+                                -norm * turns * turns * turn * harmonics.legendre(l, m) * unit;
+                        }
+                    }
+                }
+            },
+        );
     out
 }
 
-/// Fill one row of the real-spherical-harmonic design at (lat, lon) in
-/// radians. `p_buf` is a scratch buffer of length `(max_degree + 1) ^ 2`
-/// owned by the caller; `norms` is the precomputed √2·N(l, m) table
-/// produced by `precompute_harmonic_norms`.
-///
-/// Column order per degree l = 1..=L is:
-///   sin(l·φ)·P_{l,l}, sin((l-1)φ)·P_{l,l-1}, …, sin(φ)·P_{l,1},
-///   P_{l,0}, cos(φ)·P_{l,1}, …, cos(l·φ)·P_{l,l}
-/// times the precomputed norm factor.
-pub(crate) fn fill_real_spherical_harmonics_row(
-    lat: f64,
-    lon: f64,
+/// One column of the harmonics at one point, `norm · P_lm(sin φ) · turn`. The turn is `sin mψ`,
+/// `1` or `cos mψ`, with the derivative `m · quarter` in `ψ`.
+struct Harmonic {
+    l: usize,
+    m: usize,
+    norm: f64,
+    turn: f64,
+    quarter: f64,
+}
+
+/// What all harmonics at one point `(φ, ψ)` are made of.
+struct HarmonicRow {
     max_degree: usize,
-    p_buf: &mut [f64],
-    norms: &[f64],
-    mut row: ndarray::ArrayViewMut1<'_, f64>,
-) {
-    let l_cap = max_degree + 1;
-    assert_eq!(p_buf.len(), l_cap * l_cap);
-    assert_eq!(norms.len(), l_cap * l_cap);
-    // Recurrence for associated Legendre P_{l,m}(sin(lat)) — standard
-    // formulation (no Condon-Shortley phase, since we apply the (-1)^m
-    // factor implicitly through cos(m·φ)/sin(m·φ) sign cancellation).
-    // `x = sin(lat)` and the sectoral recurrence's factor is `√(1 - x²)`, which
-    // IS `cos(lat)` — latitude is confined to `[-π/2, π/2]`, where the cosine is
-    // non-negative, so no branch is being chosen. Taking it as `√(1 - sin²)`
-    // instead subtracts two `O(1)` quantities to make one of size `cos²(lat)`,
-    // which costs a factor `ε/cos²(lat)` in relative accuracy near the poles and
-    // then halves the exponent through the square root: `1.7e-4` of cosine at
-    // `lat = 89.99°` (about 1.1 km out) already leaves the sectoral harmonics
-    // short by `~7e-9` relative. `sin_cos` returns both to full precision for
-    // the price of the one call, and the `.max(0.0)` guard against a negative
-    // radicand has nothing left to guard.
-    let (x, somx2) = lat.sin_cos();
-    for slot in p_buf.iter_mut() {
-        *slot = 0.0;
-    }
-    let idx = |l: usize, m: usize| l * l_cap + m;
-    p_buf[idx(0, 0)] = 1.0;
-    for m in 1..=max_degree {
-        p_buf[idx(m, m)] = -((2 * m - 1) as f64) * somx2 * p_buf[idx(m - 1, m - 1)];
-    }
-    for m in 0..max_degree {
-        p_buf[idx(m + 1, m)] = ((2 * m + 1) as f64) * x * p_buf[idx(m, m)];
-    }
-    for m in 0..=max_degree {
-        for l in (m + 2)..=max_degree {
-            p_buf[idx(l, m)] = (((2 * l - 1) as f64) * x * p_buf[idx(l - 1, m)]
-                - ((l + m - 1) as f64) * p_buf[idx(l - 2, m)])
-                / ((l - m) as f64);
+    norms: Vec<f64>,
+    /// `P_lm(sin φ)`, with `(−1)^m` as in the recurrence.
+    legendre: Vec<f64>,
+    sin: [f64; SPHERICAL_HARMONIC_MAX_DEGREE + 1],
+    cos: [f64; SPHERICAL_HARMONIC_MAX_DEGREE + 1],
+}
+
+impl HarmonicRow {
+    fn new(max_degree: usize) -> Self {
+        let width = max_degree + 1;
+        let mut norms = vec![0.0; width * width];
+        for l in 0..width {
+            let base = ((2 * l + 1) as f64) / (4.0 * std::f64::consts::PI);
+            norms[l * width] = base.sqrt();
+            let mut ratio = 1.0_f64;
+            for m in 1..=l {
+                ratio /= ((l - m + 1) * (l + m)) as f64;
+                norms[l * width + m] = std::f64::consts::SQRT_2 * (base * ratio).sqrt();
+            }
+        }
+        Self {
+            max_degree,
+            norms,
+            legendre: vec![0.0; width * width],
+            sin: [0.0; SPHERICAL_HARMONIC_MAX_DEGREE + 1],
+            cos: [0.0; SPHERICAL_HARMONIC_MAX_DEGREE + 1],
         }
     }
-    // sin(m·φ), cos(m·φ) via Chebyshev recurrence — one sin/cos call per
-    // row total, instead of 2L.
-    let (sin1, cos1) = lon.sin_cos();
-    // sin/cos buffers indexed 0..=max_degree; index 0 stores (sin0, cos0).
-    let mut sin_buf = [0.0_f64; 33];
-    let mut cos_buf = [0.0_f64; 33];
-    sin_buf[0] = 0.0;
-    cos_buf[0] = 1.0;
-    if max_degree >= 1 {
-        sin_buf[1] = sin1;
-        cos_buf[1] = cos1;
-    }
-    let two_cos1 = 2.0 * cos1;
-    for m in 2..=max_degree {
-        sin_buf[m] = two_cos1 * sin_buf[m - 1] - sin_buf[m - 2];
-        cos_buf[m] = two_cos1 * cos_buf[m - 1] - cos_buf[m - 2];
-    }
-    let mut col = 0usize;
-    for l in 1..=max_degree {
-        // sin(m·φ) factor for m = l, l-1, ..., 1
-        for m_pos in (1..=l).rev() {
-            row[col] = norms[idx(l, m_pos)] * p_buf[idx(l, m_pos)] * sin_buf[m_pos];
-            col += 1;
+
+    fn move_to(&mut self, lat: f64, lon: f64) {
+        let width = self.max_degree + 1;
+        let at = |l: usize, m: usize| l * width + m;
+        // `√(1 − sin² φ)` for the cosine would lose digits close to a pole.
+        let (x, cos_lat) = lat.sin_cos();
+        let p = &mut self.legendre;
+        p[at(0, 0)] = 1.0;
+        for m in 1..width {
+            p[at(m, m)] = -((2 * m - 1) as f64) * cos_lat * p[at(m - 1, m - 1)];
         }
-        // m = 0 (no trig factor)
-        row[col] = norms[idx(l, 0)] * p_buf[idx(l, 0)];
-        col += 1;
-        // cos(m·φ) factor for m = 1, ..., l
-        for m in 1..=l {
-            row[col] = norms[idx(l, m)] * p_buf[idx(l, m)] * cos_buf[m];
-            col += 1;
+        for m in 0..self.max_degree {
+            p[at(m + 1, m)] = ((2 * m + 1) as f64) * x * p[at(m, m)];
         }
+        for m in 0..width {
+            for l in (m + 2)..width {
+                p[at(l, m)] = (((2 * l - 1) as f64) * x * p[at(l - 1, m)]
+                    - ((l + m - 1) as f64) * p[at(l - 2, m)])
+                    / ((l - m) as f64);
+            }
+        }
+        let (sin, cos) = lon.sin_cos();
+        (self.sin[1], self.cos[0], self.cos[1]) = (sin, 1.0, cos);
+        for m in 2..width {
+            self.sin[m] = 2.0 * cos * self.sin[m - 1] - self.sin[m - 2];
+            self.cos[m] = 2.0 * cos * self.cos[m - 1] - self.cos[m - 2];
+        }
+    }
+
+    /// Each degree `l` has `sin lψ, …, sin ψ, 1, cos ψ, …, cos lψ`.
+    fn columns(&self) -> impl Iterator<Item = Harmonic> + '_ {
+        (1..=self.max_degree).flat_map(move |l| {
+            (0..=2 * l).map(move |place| {
+                let m = place.abs_diff(l);
+                let (turn, quarter) = match place.cmp(&l) {
+                    std::cmp::Ordering::Less => (self.sin[m], self.cos[m]),
+                    std::cmp::Ordering::Equal => (1.0, 0.0),
+                    std::cmp::Ordering::Greater => (self.cos[m], -self.sin[m]),
+                };
+                Harmonic { l, m, norm: self.norms[l * (self.max_degree + 1) + m], turn, quarter }
+            })
+        })
+    }
+
+    fn legendre(&self, l: usize, m: usize) -> f64 {
+        if m <= l { self.legendre[l * (self.max_degree + 1) + m] } else { 0.0 }
+    }
+
+    /// `dP_lm/dφ`. It is written without the division by `cos² φ` of the usual formula, which is
+    /// `0/0` at a pole, and `P_{l,−1} = −P_l1/(l(l+1))` is inserted for `m = 0`.
+    fn slope(&self, l: usize, m: usize) -> f64 {
+        if m == 0 {
+            return -self.legendre(l, 1);
+        }
+        let below = ((l + m) * (l - m + 1)) as f64;
+        0.5 * (below * self.legendre(l, m - 1) - self.legendre(l, m + 1))
+    }
+
+    /// `d²P_lm/dφ²`, by the same formula once more.
+    fn bend(&self, l: usize, m: usize) -> f64 {
+        if m == 0 {
+            return -self.slope(l, 1);
+        }
+        let below = ((l + m) * (l - m + 1)) as f64;
+        let above = if m < l { self.slope(l, m + 1) } else { 0.0 };
+        0.5 * (below * self.slope(l, m - 1) - above)
     }
 }
 
-/// Highest spherical-harmonic degree the dense harmonic engine evaluates.
+/// Highest degree a harmonic basis can have.
 pub(crate) const SPHERICAL_HARMONIC_MAX_DEGREE: usize = 32;
 
-/// Column target of the provisioned harmonic sphere default: mgcv's `sos`
-/// default of 50 columns (`L = 6`, `L(L+2) = 48`).
-const PROVISIONED_HARMONIC_TARGET_COLUMNS: f64 = 50.0;
-
-/// Rows per column of the provisioned harmonic sphere default at small `n`.
-const PROVISIONED_HARMONIC_ROWS_PER_COLUMN: f64 = 4.0;
-
-/// Smallest column target of the provisioned harmonic sphere default.
-const PROVISIONED_HARMONIC_MIN_COLUMNS: f64 = 3.0;
-
-/// Highest degree of the provisioned harmonic sphere default (168 columns).
-const PROVISIONED_HARMONIC_MAX_DEGREE: usize = 12;
-
-/// Lowest degree of the provisioned harmonic sphere default.
-const PROVISIONED_HARMONIC_MIN_DEGREE: usize = 2;
-
-/// Provisioned degree `L` of the harmonic sphere basis for `n_rows` rows: the
-/// formula default, which only a basis the standard workflow grows replaces
-/// with its pilot ([`default_spherical_harmonic_degree`], via
-/// `smooth::starting_resolution`); every other route keeps the basis it is
-/// given. The least `L` whose span `L(L+2)` reaches `n/4` columns, at most 50
-/// and at least 3, held to degrees 2..=12: the pre-#3191 default, restored
-/// because #3191's pilot replaced it on routes with nothing to grow it (#3149).
-pub(crate) fn provisioned_spherical_harmonic_degree(n_rows: usize) -> usize {
-    let target_cols = ((n_rows as f64) / PROVISIONED_HARMONIC_ROWS_PER_COLUMN)
-        .min(PROVISIONED_HARMONIC_TARGET_COLUMNS)
-        .max(PROVISIONED_HARMONIC_MIN_COLUMNS);
-    let mut l = 1usize;
-    while (l as f64) * (l as f64 + 2.0) < target_cols && l < PROVISIONED_HARMONIC_MAX_DEGREE {
-        l += 1;
+/// The degree a harmonic basis is built with.
+fn spherical_harmonic_degree(
+    n_rows: usize,
+    spec: &SphericalSplineBasisSpec,
+) -> Result<usize, BasisError> {
+    let degree = spec
+        .max_degree
+        .unwrap_or_else(|| default_spherical_harmonic_degree(n_rows, spec.penalty_order));
+    if !(1..=SPHERICAL_HARMONIC_MAX_DEGREE).contains(&degree) {
+        crate::bail_invalid_basis!(
+            "the max_degree of a smooth on the sphere is between 1 and \
+             {SPHERICAL_HARMONIC_MAX_DEGREE}, not {degree}"
+        );
     }
-    l.max(PROVISIONED_HARMONIC_MIN_DEGREE)
+    Ok(degree)
 }
 
-/// Pilot degree `L` of the harmonic sphere basis when the user does not set
-/// `max_degree`, for `n_rows` rows under an order-`penalty_order` Laplace–
-/// Beltrami penalty.
-///
-/// The degree-`1..=L` harmonics span `L(L+2)` functions (the constant is the
-/// identifiability constraint's), and the order-`m` penalty's eigenvalues
-/// `(ℓ(ℓ+1))^m` grow on the two-dimensional sphere like those of an order-`m`
-/// penalty in the plane, so the fit resolves
-/// `penalized_resolution_rank(n, 2, m)` penalized directions. The pilot is the
-/// least degree whose span holds them; the formula workflow refines it while
-/// the fit's own REML evidence prefers the richer basis. It is never above the
-/// engine's [`SPHERICAL_HARMONIC_MAX_DEGREE`].
+/// The degree of the formula's default on a route that never grows its basis: the least one with a
+/// quarter as many columns as there are rows, for at most 50 columns, and at least 2. Where the
+/// basis grows, [`default_spherical_harmonic_degree`] is its start (#3149).
+pub(crate) fn provisioned_spherical_harmonic_degree(n_rows: usize) -> usize {
+    let columns = (n_rows as f64 / 4.0).clamp(3.0, 50.0);
+    let mut degree = 2;
+    while columns > (degree * (degree + 2)) as f64 {
+        degree += 1;
+    }
+    degree
+}
+
+/// The degree a harmonic basis starts with when nobody chose one: the least with room for the
+/// directions that `n_rows` rows resolve under the penalty. On the sphere its eigenvalues
+/// `(l(l+1))^m` grow like those of an order-`m` penalty in the plane. The standard fit makes the
+/// basis larger while its evidence asks for it.
 pub(crate) fn default_spherical_harmonic_degree(n_rows: usize, penalty_order: usize) -> usize {
     let rank = penalized_resolution_rank(n_rows, 2, penalty_order.max(1));
     (1..=SPHERICAL_HARMONIC_MAX_DEGREE)
         .find(|&l| l * (l + 2) >= rank)
         .unwrap_or(SPHERICAL_HARMONIC_MAX_DEGREE)
-}
-
-/// Build the spherical-harmonic basis (alternative `method == Harmonic`).
-pub(crate) fn build_spherical_harmonic_basis(
-    data: ArrayView2<'_, f64>,
-    spec: &SphericalSplineBasisSpec,
-) -> Result<BasisBuildResult, BasisError> {
-    validate_lat_lon_matrix(data, "spherical-harmonic", spec.radians)?;
-    let n = data.nrows();
-    let l_max = spec
-        .max_degree
-        .unwrap_or_else(|| default_spherical_harmonic_degree(n, spec.penalty_order));
-    validate_spherical_harmonic_degree(l_max)?;
-    if !(1..=4).contains(&spec.penalty_order) {
-        crate::bail_invalid_basis!(
-            "spherical-harmonic penalty_order must be one of 1, 2, 3, 4; got {}",
-            spec.penalty_order
-        );
-    }
-    let p = l_max * (l_max + 2);
-    let to_rad = if spec.radians {
-        1.0
-    } else {
-        std::f64::consts::PI / 180.0
-    };
-    let norms = precompute_harmonic_norms(l_max);
-    let l_cap = l_max + 1;
-    let mut design = Array2::<f64>::zeros((n, p));
-    // Per-row buffer is small (≤ 33² ≈ 1KB at L=32), so per-thread allocation
-    // dominates only at tiny n. For large-scale n we want rows to fan out across
-    // threads; rayon::par_iter over a row range with thread-local scratch.
-    {
-        let mut row_blocks = design
-            .axis_chunks_iter_mut(ndarray::Axis(0), 1024)
-            .collect::<Vec<_>>();
-        let chunks_iter = row_blocks.par_iter_mut().enumerate();
-        let chunk_size = 1024usize;
-        chunks_iter.try_for_each(|(chunk_idx, block)| -> Result<(), BasisError> {
-            let mut p_buf = vec![0.0_f64; l_cap * l_cap];
-            let row_offset = chunk_idx * chunk_size;
-            for (local_i, mut out_row) in block.outer_iter_mut().enumerate() {
-                let i = row_offset + local_i;
-                let lat_raw = data[(i, 0)] * to_rad;
-                let lat = lat_raw.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
-                let lon = data[(i, 1)] * to_rad;
-                fill_real_spherical_harmonics_row(
-                    lat,
-                    lon,
-                    l_max,
-                    p_buf.as_mut_slice(),
-                    norms.as_slice(),
-                    out_row.view_mut(),
-                );
-            }
-            Ok(())
-        })?;
-    }
-    // Diagonal Laplace-Beltrami curvature penalty [l(l+1)]^order per (l, m).
-    //
-    // The real spherical harmonics diagonalize the Laplace-Beltrami operator on
-    // S²: the degree-l block is an irreducible SO(3) representation with the
-    // single eigenvalue l(l+1), constant across all 2l+1 modes in the block.
-    // Raising every mode in a degree to the SAME power therefore yields a
-    // ROTATION-INVARIANT penalty (it commutes with the SO(3) action), which is
-    // exactly the iterated Laplacian Sobolev seminorm ‖Δ^order f‖². Because the
-    // penalty is rotation-invariant and the sphere area measure is rotation-
-    // invariant, the induced smoothing is latitude-independent by construction:
-    // no pole/equator direction is privileged (#1246). Splitting the curvature
-    // penalty by mode type (e.g. routing zonal m=0 modes to a separate block)
-    // would BREAK this invariance and reintroduce a latitude-dependent error
-    // profile, so the operator is kept as one isotropic block.
-    //
-    // The basis is orthonormal on S², so X'X/n is O(1) under uniform sampling
-    // while the diagonal entries are the physical roughness eigenvalues of the
-    // fitted function. Frobenius-normalizing would divide away that meaningful
-    // spectral scale, making REML optimize against an artificially tiny physical
-    // penalty, so the raw operator is kept with normalization_scale=1 and the
-    // optimizer lambda is a physical lambda for this smooth.
-    let mut penalty = Array2::<f64>::zeros((p, p));
-    let mut col = 0usize;
-    for l in 1..=l_max {
-        let laplace = l as f64 * (l as f64 + 1.0);
-        let eig = laplace.powi(spec.penalty_order as i32);
-        for _ in 0..(2 * l + 1) {
-            penalty[[col, col]] = eig;
-            col += 1;
-        }
-    }
-    // The curvature penalty above is full-rank within this basis (every degree
-    // l >= 1 has eigenvalue l(l+1) > 0; the constant mode l=0 is not part of the
-    // harmonic basis), so it has an empty null space. A double-penalty therefore
-    // contributes a uniform isotropic ridge that shrinks all coefficients toward
-    // zero under its own smoothing parameter — the standard mgcv-style extra
-    // shrinkage term — and is only active when explicitly requested.
-    let mut ridge = Array2::<f64>::zeros((p, p));
-    for c in 0..p {
-        ridge[[c, c]] = 1.0;
-    }
-
-    // Realized-design identifiability gauge (#1246). The global smooth
-    // identifiability pipeline can residualize this harmonic term against the
-    // model intercept / overlapping parametric columns and FREEZES the resulting
-    // column transform onto `spec.identifiability` as a `FrozenTransform` so that
-    // prediction reproduces the exact fit-time basis. Unlike the Wahba path the
-    // harmonic builder used to ignore that frozen transform entirely: at predict
-    // time it rebuilt the RAW (un-residualized) harmonic design while the fitted
-    // coefficients lived in the transformed coordinate system. Applying those
-    // coefficients to the raw design produced finite-but-wrong predictions even
-    // on the training rows (observed RMSE-vs-truth ≈ 0.59 for a degree-≤2 truth
-    // that the basis recovers exactly, i.e. the coefficients were correct but the
-    // replayed design was not). Honor the frozen transform here exactly as the
-    // Wahba builder does: apply it to the design and every penalty through a
-    // `Gauge`, and re-freeze it into the metadata for the next rebuild. A
-    // `CenterSumToZero` (fresh-fit) spec carries the identity, so first-fit
-    // builds are unchanged.
-    let transform = match &spec.identifiability {
-        SphericalSplineIdentifiability::FrozenTransform { transform } => {
-            if transform.nrows() != p {
-                crate::bail_dim_basis!(
-                    "frozen spherical-harmonic identifiability transform mismatch: {p} basis columns but transform has {} rows",
-                    transform.nrows()
-                );
-            }
-            transform.clone()
-        }
-        SphericalSplineIdentifiability::CenterSumToZero => Array2::<f64>::eye(p),
-    };
-    let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
-    let design = gauge.restrict_design(&design);
-    let penalty = ConstructiveQuadratic::try_from_dense_psd(
-        symmetrize_penalty(&penalty),
-        "spherical-harmonic raw roughness",
-    )?
-    .restricted(&gauge, "spherical-harmonic identifiability")?;
-    let ridge = ConstructiveQuadratic::try_from_dense_psd(
-        symmetrize_penalty(&ridge),
-        "spherical-harmonic raw null ridge",
-    )?
-    .restricted(&gauge, "spherical-harmonic ridge identifiability")?;
-
-    let mut candidates = vec![PenaltyCandidate {
-        matrix: penalty,
-        source: PenaltySource::Primary,
-        normalization_scale: 1.0,
-    }];
-    if spec.double_penalty {
-        let (_, c_ridge) = normalize_penalty(ridge.dense());
-        let ridge_norm = ridge.scaled(1.0 / c_ridge, "normalized spherical-harmonic null ridge")?;
-        candidates.push(PenaltyCandidate {
-            matrix: ridge_norm,
-            source: PenaltySource::DoublePenaltyNullspace,
-            normalization_scale: c_ridge,
-        });
-    }
-    let filtered = filter_penalty_candidates(candidates)?;
-    Ok(BasisBuildResult {
-        design: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design)),
-        affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Sphere {
-            centers: Array2::<f64>::zeros((0, 2)),
-            penalty_order: spec.penalty_order,
-            method: SphereMethod::Harmonic,
-            max_degree: Some(l_max),
-            wahba_kernel: spec.wahba_kernel,
-            constraint_transform: Some(transform),
-        },
-    })
 }
 
 pub fn build_matern_basis(
@@ -2796,526 +2567,7 @@ pub fn build_matern_basis_log_kappa_aniso_derivatives(
 }
 
 #[cfg(test)]
-mod wahba_penalty_invariants_tests {
-    use super::*;
-    use ndarray::array;
-
-    #[test]
-    fn sobolev_m1_sphere_kernel_is_refused_rather_than_given_a_fabricated_diagonal() {
-        // `K = (-ln u - 1)/4pi` is log-singular, so the Gram diagonal does not
-        // exist. The builder must say so rather than return whichever value the
-        // epsilon floor happened to select (#2475).
-        let data = array![
-            [-1.1, 0.1],
-            [-0.7, 1.0],
-            [-0.2, 2.0],
-            [0.3, 2.8],
-            [0.8, -2.5],
-            [1.1, -1.4],
-            [0.5, -0.4],
-            [-0.4, -1.8],
-        ];
-        let spec = SphericalSplineBasisSpec {
-            center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-            penalty_order: 1,
-            double_penalty: false,
-            radians: true,
-            method: SphereMethod::Wahba,
-            max_degree: None,
-            wahba_kernel: SphereWahbaKernel::Sobolev,
-            identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-            adaptive_degree: false,
-        };
-        let error = build_spherical_spline_basis(data.view(), &spec)
-            .expect_err("m = 1 Sobolev has no Gram diagonal and must be refused");
-        let text = error.to_string();
-        assert!(
-            text.contains("log-singular") && text.contains("SobolevTruncated"),
-            "the refusal must name both the defect and the remedy; got: {text}"
-        );
-
-        // Positive control: the SAME data at m = 2 still builds. The refusal is
-        // specific to the order whose diagonal diverges, not to the kernel, so
-        // this test cannot pass by refusing everything.
-        let mut buildable = spec.clone();
-        buildable.penalty_order = 2;
-        build_spherical_spline_basis(data.view(), &buildable)
-            .expect("m = 2 Sobolev has a finite closed-form diagonal and must still build");
-    }
-
-    #[test]
-    fn wahba_primary_is_exact_function_seminorm_without_coefficient_ridge() {
-        let data = array![
-            [-1.1, 0.1],
-            [-0.7, 1.0],
-            [-0.2, 2.0],
-            [0.3, 2.8],
-            [0.8, -2.5],
-            [1.1, -1.4],
-            [0.5, -0.4],
-            [-0.4, -1.8],
-        ];
-        let spec = SphericalSplineBasisSpec {
-            center_strategy: CenterStrategy::FarthestPoint { num_centers: 8 },
-            penalty_order: 2,
-            double_penalty: false,
-            radians: true,
-            method: SphereMethod::Wahba,
-            max_degree: None,
-            wahba_kernel: SphereWahbaKernel::Sobolev,
-            identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-            adaptive_degree: false,
-        };
-        let built = build_spherical_spline_basis(data.view(), &spec).expect("Wahba basis");
-        assert_eq!(built.active_penalties.len(), 1);
-        let BasisMetadata::Sphere { centers, .. } = &built.metadata else {
-            panic!("Wahba builder must return spherical metadata");
-        };
-
-        let center_kernel = spherical_wahba_kernel_matrix_with_kind(
-            centers.view(),
-            centers.view(),
-            spec.penalty_order,
-            spec.radians,
-            spec.wahba_kernel,
-        )
-        .expect("center kernel");
-        let decomposition =
-            wahba_low_degree_decomposition(centers.view(), spec.radians, center_kernel.view())
-                .expect("low-degree decomposition");
-        let exact_raw = build_wahba_decomposed_penalty(center_kernel.view(), &decomposition);
-        let (expected, _) = normalize_penalty(&exact_raw);
-
-        let observed = &built.active_penalties[0].matrix;
-        assert_eq!(observed.dim(), expected.dim());
-        let error = observed
-            .iter()
-            .zip(expected.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            error <= 1.0e-12,
-            "primary Wahba penalty must be exactly the normalized RKHS seminorm; max error={error:.3e}"
-        );
-    }
-
-    #[test]
-    fn wahba_null_shrinkage_is_center_function_metric_and_chart_covariant() {
-        let centers = array![
-            [-1.1, 0.1],
-            [-0.7, 1.0],
-            [-0.2, 2.0],
-            [0.3, 2.8],
-            [0.8, -2.5],
-            [1.1, -1.4],
-            [0.5, -0.4],
-            [-0.4, -1.8],
-        ];
-        let kernel = spherical_wahba_kernel_matrix_with_kind(
-            centers.view(),
-            centers.view(),
-            2,
-            true,
-            SphereWahbaKernel::Sobolev,
-        )
-        .expect("center kernel");
-        let decomposition = wahba_low_degree_decomposition(centers.view(), true, kernel.view())
-            .expect("low-degree decomposition");
-        let design =
-            build_wahba_decomposed_design(kernel.view(), centers.view(), true, &decomposition);
-        let penalty = build_wahba_decomposed_penalty(kernel.view(), &decomposition);
-        let gram = symmetrize_penalty(&fast_ata(&design));
-        let ridge = function_space_nullspace_shrinkage(&penalty, &gram)
-            .expect("metric construction")
-            .expect("Wahba low-degree null space");
-
-        // The decomposed Wahba chart is `[kernel | low degree]`, and the
-        // primary RKHS seminorm has an exact zero block on the appended
-        // low-degree columns.  Exercise those structural null directions
-        // directly instead of reaching into the sibling B-spline module's
-        // private generalized-eigensolver (which is an implementation detail
-        // of the ridge constructor being tested).
-        let low_degree = decomposition.low_degree_cols;
-        assert!(low_degree > 0, "fixture must retain low-degree harmonics");
-        let mut null = Array2::<f64>::zeros((penalty.nrows(), low_degree));
-        let low_degree_start = penalty.nrows() - low_degree;
-        for column in 0..low_degree {
-            null[[low_degree_start + column, column]] = 1.0;
-        }
-        let metric_action_error = (&ridge.dot(&null) - &gram.dot(&null))
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            metric_action_error < 2.0e-9,
-            "ridge must equal the function metric on null directions; error={metric_action_error:.3e}"
-        );
-
-        let p = penalty.nrows();
-        let mut transform = Array2::<f64>::eye(p);
-        for j in 0..p {
-            transform[[j, j]] = if j % 2 == 0 { 0.2 } else { 3.0 };
-            if j + 1 < p {
-                transform[[j, j + 1]] = 0.07 * (j + 1) as f64;
-            }
-        }
-        let congruence = |matrix: &Array2<f64>| fast_atb(&transform, &fast_ab(matrix, &transform));
-        let transformed =
-            function_space_nullspace_shrinkage(&congruence(&penalty), &congruence(&gram))
-                .expect("transformed metric construction")
-                .expect("transformed null space");
-        let expected = congruence(&ridge);
-        let covariance_error = (&transformed - &expected)
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            covariance_error < 2.0e-8,
-            "Wahba null ridge changed under a harmless basis chart; error={covariance_error:.3e}"
-        );
-    }
-
-    #[test]
-    fn wahba_low_degree_chart_satisfies_exact_native_gauge() {
-        let centers = array![
-            [-1.1, 0.1],
-            [-0.7, 1.0],
-            [-0.2, 2.0],
-            [0.3, 2.8],
-            [0.8, -2.5],
-            [1.1, -1.4],
-            [0.5, -0.4],
-            [-0.4, -1.8],
-        ];
-        let center_kernel = spherical_wahba_kernel_matrix_with_kind(
-            centers.view(),
-            centers.view(),
-            2,
-            true,
-            SphereWahbaKernel::Sobolev,
-        )
-        .expect("center kernel");
-        let decomposition =
-            wahba_low_degree_decomposition(centers.view(), true, center_kernel.view())
-                .expect("low-degree decomposition");
-        let low = decomposition
-            .low_degree_centers
-            .as_ref()
-            .expect("degree-1 harmonics are supported");
-        let projection = decomposition
-            .kernel_low_projection
-            .as_ref()
-            .expect("kernel/low projection");
-
-        assert_eq!(
-            decomposition.kernel_basis.ncols() + low.ncols(),
-            centers.nrows(),
-            "native gauge must remove exactly the supported harmonic rank"
-        );
-        let gauge_residual = low.t().dot(&decomposition.kernel_basis);
-        let centered_kernel = center_kernel.dot(&decomposition.kernel_basis) - low.dot(projection);
-        let design_residual = low.t().dot(&centered_kernel);
-        let max_abs = |matrix: &Array2<f64>| {
-            matrix
-                .iter()
-                .map(|value| value.abs())
-                .fold(0.0_f64, f64::max)
-        };
-        // Derived bounds (#4045). `Z` and the projection `P` come from
-        // backward-stable Householder QR, so each is exact for data perturbed
-        // columnwise by the relative band `rel` (Higham, *ASNA* 2nd ed.,
-        // Thms 19.4 and 20.3):
-        // - The gauge: `Z` spans the exact null space of `(H + ΔH)ᵀ` and the
-        //   computed frame is within `√n·rel` of an exactly orthonormal one, so
-        //   `|HᵀẐ| ≤ rel·‖H‖_F·(1 + √n)`, plus the product's own
-        //   `γ_n·(|H|ᵀ|Ẑ|)`.
-        // - The design: `P` solves the least-squares problem for `H + ΔH` and
-        //   `B + ΔB`, where `B = KZ` was itself formed to within
-        //   `γ_n·(|K||Z|)`. So `|Hᵀr| ≤ rel·‖H‖_F·(‖r‖_F + ‖B‖_F + ‖H‖_F‖P‖_F)`,
-        //   plus `‖H‖_F` times the formation of `B` (in the solve and again
-        //   here) and of `HP`, plus the product `Hᵀr`.
-        let n = centers.nrows();
-        let q = low.ncols();
-        let frobenius = |matrix: &Array2<f64>| matrix.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let abs = |matrix: &Array2<f64>| matrix.mapv(f64::abs);
-        let rel = gam_linalg::roundoff::householder_qr_backward_band(n, q, 1.0);
-        let gamma_n = gam_linalg::roundoff::accumulation_growth(n);
-        let gamma_nq = gam_linalg::roundoff::accumulation_growth(n + q);
-        let low_fro = frobenius(low);
-        let gauge_roundoff = rel * low_fro * (1.0 + (n as f64).sqrt())
-            + gamma_n * max_abs(&abs(low).t().dot(&abs(&decomposition.kernel_basis)));
-        let kernel_z = center_kernel.dot(&decomposition.kernel_basis);
-        let formation = 2.0 * &abs(&center_kernel).dot(&abs(&decomposition.kernel_basis))
-            + abs(low).dot(&abs(projection));
-        let design_roundoff = rel
-            * low_fro
-            * (frobenius(&centered_kernel)
-                + frobenius(&kernel_z)
-                + low_fro * frobenius(projection))
-            + gamma_nq * low_fro * frobenius(&formation)
-            + gamma_n * max_abs(&abs(low).t().dot(&abs(&centered_kernel)));
-        assert!(
-            max_abs(&gauge_residual) <= gauge_roundoff,
-            "Wahba kernel chart must satisfy H^T Z = 0 without a ridge; residual={:.3e}, bound={gauge_roundoff:.3e}",
-            max_abs(&gauge_residual)
-        );
-        assert!(
-            max_abs(&design_residual) <= design_roundoff,
-            "centered kernel design must be orthogonal to H; residual={:.3e}, bound={design_roundoff:.3e}",
-            max_abs(&design_residual)
-        );
-    }
-
-    #[test]
-    fn wahba_native_gauge_rank_adapts_at_minimum_center_counts() {
-        let center_sets = vec![
-            array![[-0.6, -0.4], [0.8, 1.7]],
-            array![[-0.8, -0.2], [0.1, 2.1], [0.9, -1.3]],
-        ];
-        for centers in center_sets {
-            let center_kernel = spherical_wahba_kernel_matrix_with_kind(
-                centers.view(),
-                centers.view(),
-                2,
-                true,
-                SphereWahbaKernel::Sobolev,
-            )
-            .expect("center kernel");
-            let decomposition =
-                wahba_low_degree_decomposition(centers.view(), true, center_kernel.view())
-                    .expect("minimum-center decomposition");
-            assert_eq!(decomposition.low_degree_cols, centers.nrows());
-            assert_eq!(decomposition.kernel_basis.ncols(), 0);
-            assert_eq!(
-                decomposition
-                    .kernel_low_projection
-                    .as_ref()
-                    .expect("empty kernel projection")
-                    .dim(),
-                (centers.nrows(), 0)
-            );
-            let design = build_wahba_decomposed_design(
-                center_kernel.view(),
-                centers.view(),
-                true,
-                &decomposition,
-            );
-            assert_eq!(design.dim(), (centers.nrows(), centers.nrows()));
-            assert!(design.iter().all(|value| value.is_finite()));
-        }
-    }
-
-    #[test]
-    fn wahba_great_circle_rank_adaptation_replays_selected_jet_columns() {
-        let centers = array![[0.0, -2.4], [0.0, -1.1], [0.0, 0.2], [0.0, 1.5], [0.0, 2.8],];
-        let center_kernel = spherical_wahba_kernel_matrix_with_kind(
-            centers.view(),
-            centers.view(),
-            2,
-            true,
-            SphereWahbaKernel::Sobolev,
-        )
-        .expect("center kernel");
-        let decomposition =
-            wahba_low_degree_decomposition(centers.view(), true, center_kernel.view())
-                .expect("great-circle decomposition");
-        assert_eq!(decomposition.low_degree_cols, 2);
-        assert_eq!(decomposition.kernel_basis.ncols(), centers.nrows() - 2);
-
-        let points = array![[-0.4, -0.8], [0.7, 1.2]];
-        let raw_kernel_jet = spherical_wahba_kernel_jet_with_kind(
-            points.view(),
-            centers.view(),
-            2,
-            true,
-            SphereWahbaKernel::Sobolev,
-        )
-        .expect("raw kernel jet");
-        let complete_low_jet =
-            spherical_harmonic_jet(points.view(), SPHERE_UNPENALIZED_LOW_DEGREE, true)
-                .expect("complete harmonic jet");
-        let selected_low_jet = complete_low_jet.select(Axis(1), &decomposition.low_degree_columns);
-        let decomposed =
-            build_wahba_decomposed_jet(&raw_kernel_jet, Some(&complete_low_jet), &decomposition);
-        let kernel_cols = decomposition.kernel_basis.ncols();
-        for axis in 0..2 {
-            let observed = decomposed.slice(s![.., kernel_cols.., axis]);
-            let expected = selected_low_jet.slice(s![.., .., axis]);
-            assert_eq!(observed, expected);
-        }
-
-        let near_great_circle = array![
-            [-1.0e-10, -2.4],
-            [0.0, -1.1],
-            [1.0e-10, 0.2],
-            [-1.0e-10, 1.5],
-            [1.0e-10, 2.8],
-        ];
-        let near_kernel = spherical_wahba_kernel_matrix_with_kind(
-            near_great_circle.view(),
-            near_great_circle.view(),
-            2,
-            true,
-            SphereWahbaKernel::Sobolev,
-        )
-        .expect("near-great-circle kernel");
-        let near =
-            wahba_low_degree_decomposition(near_great_circle.view(), true, near_kernel.view())
-                .expect("QR projection must remain defined near the rank boundary");
-        assert!(
-            near.kernel_low_projection
-                .as_ref()
-                .expect("near-great-circle projection")
-                .iter()
-                .all(|value| value.is_finite())
-        );
-    }
-}
-
-#[cfg(test)]
-mod harmonic_penalty_invariants_tests {
-    use super::*;
-    use ndarray::array;
-
-    #[test]
-    fn harmonic_double_penalty_targets_primary_nullspace() {
-        let data = array![
-            [-0.9, 0.0],
-            [-0.4, 1.0],
-            [0.0, 2.0],
-            [0.4, 3.0],
-            [0.9, 4.0],
-            [0.2, 5.0],
-        ];
-        let spec = SphericalSplineBasisSpec {
-            center_strategy: CenterStrategy::FarthestPoint { num_centers: 6 },
-            penalty_order: 2,
-            double_penalty: true,
-            radians: true,
-            method: SphereMethod::Harmonic,
-            max_degree: Some(3),
-            wahba_kernel: SphereWahbaKernel::Sobolev,
-            identifiability: SphericalSplineIdentifiability::CenterSumToZero,
-            adaptive_degree: false,
-        };
-        let built = build_spherical_harmonic_basis(data.view(), &spec).expect("harmonic basis");
-        assert_eq!(built.active_penalties.len(), 2);
-        let primary = &built.active_penalties[0].matrix;
-        let shrink = &built.active_penalties[1].matrix;
-
-        // The CURRENT harmonic builder (see build_spherical_harmonic_basis) uses
-        // a FULL-RANK Laplace–Beltrami curvature penalty: the harmonic basis
-        // starts at degree l=1 (there is no degree-0/constant column), and every
-        // column carries the strictly-positive eigenvalue [l(l+1)]^order. There
-        // is therefore NO primary null space, and the double penalty is a UNIFORM
-        // isotropic ridge over ALL columns (Frobenius-normalized). The earlier
-        // expectation — that degree-≤`SPHERE_UNPENALIZED_LOW_DEGREE` columns are
-        // primary-null and shrink-penalized while higher degrees are the reverse
-        // — pinned the Wahba low-degree-nullspace structure, which this Harmonic
-        // method does not use. (`SPHERE_UNPENALIZED_LOW_DEGREE` governs the Wahba
-        // decomposition only.) Assert the real Harmonic contract instead.
-        let l_max = spec
-            .max_degree
-            .expect("the Harmonic sphere spec declares a max degree");
-        let expected_p = l_max * (l_max + 2);
-        assert_eq!(primary.ncols(), expected_p);
-
-        // Reconstruct the per-column degree (block l has 2l+1 modes, l = 1..=l_max).
-        let mut col_degree = Vec::with_capacity(expected_p);
-        for l in 1..=l_max {
-            for _ in 0..(2 * l + 1) {
-                col_degree.push(l);
-            }
-        }
-        assert_eq!(col_degree.len(), expected_p);
-
-        for col in 0..primary.ncols() {
-            let primary_diag = primary[[col, col]];
-            let shrink_diag = shrink[[col, col]];
-            // Every column carries strictly-positive curvature roughness.
-            assert!(
-                primary_diag > 0.0,
-                "column {col} (degree {}) must carry positive curvature roughness, got {primary_diag}",
-                col_degree[col]
-            );
-            // Curvature penalty equals the Laplace–Beltrami eigenvalue
-            // [l(l+1)]^order on its diagonal.
-            let l = col_degree[col] as f64;
-            let eig = (l * (l + 1.0)).powi(spec.penalty_order as i32);
-            assert!(
-                (primary_diag - eig).abs() <= 1e-9 * eig,
-                "column {col} primary diagonal must be [l(l+1)]^order={eig}, got {primary_diag}"
-            );
-            // The shrink ridge is uniform and positive on every column.
-            assert!(
-                shrink_diag > 0.0,
-                "column {col} must be shrink-penalized by the uniform ridge, got {shrink_diag}"
-            );
-        }
-
-        // The shrink ridge must be the SAME on every column (a uniform isotropic
-        // ridge, not a degree-selective one).
-        let ridge0 = shrink[[0, 0]];
-        for col in 1..shrink.ncols() {
-            assert!(
-                (shrink[[col, col]] - ridge0).abs() <= 1e-12 * ridge0.max(1.0),
-                "shrink ridge must be uniform; column {col} = {} differs from column 0 = {ridge0}",
-                shrink[[col, col]]
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod sphere_harmonic_default_degree_tests;
-
-#[cfg(test)]
-mod width_rule_tests {
-    use super::*;
-
-    #[test]
-    fn static_sphere_width_matches_raw_and_frozen_builders() {
-        let data = Array2::from_shape_fn((40, 2), |(i,j)| {
-            if j == 0 { 70.0*(i as f64*0.73).sin() } else { 170.0*(i as f64*0.41).cos() }
-        });
-        for (method,kernel,degree) in [
-            (SphereMethod::Wahba,SphereWahbaKernel::Sobolev,None),
-            (SphereMethod::Harmonic,SphereWahbaKernel::Sobolev,Some(3)),
-        ] {
-            let mut spec=SphericalSplineBasisSpec {
-                center_strategy:CenterStrategy::FarthestPoint {num_centers:20},
-                penalty_order:2,double_penalty:false,radians:false,method,
-                max_degree:degree,wahba_kernel:kernel,
-                identifiability:SphericalSplineIdentifiability::CenterSumToZero,
-                adaptive_degree:false,
-            };
-            let raw_width=spherical_spline_basis_width(&spec,data.nrows()).unwrap();
-            assert_eq!(raw_width,build_spherical_spline_basis(data.view(),&spec).unwrap().design.ncols());
-            let transform=Array2::from_shape_fn((raw_width,5),|(i,j)| if i==j {1.0}else{0.0});
-            spec.identifiability=SphericalSplineIdentifiability::FrozenTransform {transform};
-            assert_eq!(spherical_spline_basis_width(&spec,data.nrows()).unwrap(),5);
-            assert_eq!(build_spherical_spline_basis(data.view(),&spec).unwrap().design.ncols(),5);
-            spec.identifiability=SphericalSplineIdentifiability::FrozenTransform {transform:Array2::zeros((raw_width+1,5))};
-            assert!(spherical_spline_basis_width(&spec,data.nrows()).is_err());
-            assert!(build_spherical_spline_basis(data.view(),&spec).is_err());
-        }
-    }
-
-    #[test]
-    fn static_sphere_width_refuses_unsupported_degrees_and_center_counts() {
-        let mut spec=SphericalSplineBasisSpec::default();
-        spec.method=SphereMethod::Harmonic;
-        for degree in [0,33,50] {
-            spec.max_degree=Some(degree);
-            assert!(spherical_spline_basis_width(&spec,40).is_err());
-        }
-        spec.method=SphereMethod::Wahba;
-        spec.wahba_kernel=SphereWahbaKernel::Sobolev;
-        spec.max_degree=None;
-        spec.center_strategy=CenterStrategy::FarthestPoint {num_centers:1};
-        assert!(spherical_spline_basis_width(&spec,40).is_err());
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod matern_rough_kernel_log_kappa_alignment_tests {
