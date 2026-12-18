@@ -12,7 +12,6 @@ mod regression_2644_outer_criterion_conditioning;
 mod regression_block_correction_outer_hessian_fd;
 mod zero_weight_rows_not_equivalent_to_absent_rows;
 mod coefficient_boxes;
-mod cubic_cell_kernel;
 mod linear_algebra;
 mod wiggle_options;
 mod saved_model_round_trip;

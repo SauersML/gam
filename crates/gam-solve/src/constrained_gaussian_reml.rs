@@ -783,7 +783,7 @@ fn add_mode_vjp(
     out.weights += &(&xu * &state.residual).sum_axis(Axis(1));
     let s_beta = state.penalty.dot(&state.beta);
     let raw_penalty = u.dot(&state.beta.t());
-    out.penalty -= &(symmetrize(raw_penalty) * problem.lambda);
+    out.penalty -= &(symmetrize(&raw_penalty) * problem.lambda);
     out.lambda -= (&u * &s_beta).sum();
 }
 

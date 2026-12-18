@@ -595,12 +595,12 @@ impl<'a> SurvivalModel<'a, '_> {
         let threshold_offset = self.offset(config.offset_column.as_deref())?;
         let log_sigma_offset = self.offset(config.noise_offset_column.as_deref())?;
         let stack = self.time_stack(&self.rows.exit, &time_build, Some(&inverse_link), None)?;
+        let target = self.baseline.target;
         let scale = if location_scale_uses_probit_survival_baseline(Some(&inverse_link)) {
             BaselineOffsetScale::Probit
         } else {
             HazardLoading::Full.into()
         };
-        let target = self.baseline.target;
         let baseline_chart = self.baseline_chart(scale, &stack)?;
         let request = SurvivalLocationScaleFitRequest {
             data: self.data.values.view(),
