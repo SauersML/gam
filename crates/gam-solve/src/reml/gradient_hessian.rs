@@ -105,20 +105,11 @@ impl<'a> RemlState<'a> {
         let lambdas =
             Array1::from_vec(gam_problem::checked_exp_log_strengths(rho.iter().copied())?);
 
-        // Value, rank, and ρ-derivatives of `log|Σ λ_k S_k|₊` ALL come from one
-        // [`PenaltyPseudologdet`] (one eigendecomposition, one positive
-        // eigenspace) so the analytic gradient differentiates exactly the value
-        // the cost reports. A previous split — value from the structural-rank
-        // `fixed_subspace_penalty_rank_and_logdet_from_subspace` (top-`rank`
-        // eigenvalues) but derivatives from the eigenvalue-thresholded
-        // `PenaltyPseudologdet` — let the two range over different eigenspaces
-        // whenever a penalty eigenvalue sat near the noise band, which
-        // sign-/scale-corrupted the GLM ρ-gradient against FD while the cost
-        // stayed FD-consistent (#901: the canonical-empty Gaussian path was
-        // immune because there BOTH value and derivative use the same
-        // threshold). The penalty logdet is orthogonal-invariant, so the
-        // original-basis canonical penalties give the same result as
-        // transformed-basis roots.
+        // Value, rank and ρ-derivatives of `log|Σ λ_k S_k|₊` all come from one
+        // [`PenaltyPseudologdet`], so the gradient differentiates exactly the value the cost
+        // reports. Two sources would range over different eigenspaces whenever a penalty eigenvalue
+        // sits near the noise band (#901). The determinant is orthogonal-invariant, so the
+        // canonical penalties in the original basis serve.
         let (penalty_rank, log_det_s, value_error, det1, det2_full) = if !self.canonical_penalties.is_empty()
             && self.canonical_penalties.len() == rho.len()
         {
@@ -126,31 +117,11 @@ impl<'a> RemlState<'a> {
                 self.structural_penalty_logdet_value_and_derivatives_block_local(&lambdas, bundle)?;
             (rank, value, value_error, det1, det2)
         } else {
-            // No canonical penalties (or a length mismatch). This branch carries
-            // the combined penalty `log|Σ λ_k S_k|₊` value+rank from the subspace eigensystem of the
-            // assembled `E` (the eigenvalues of `EᵀE = Σ λ_k S_k`), but the
-            // per-component matrices `S_k` are NOT available here, so the exact
-            // ρ-derivatives `∂/∂ρ_k log|ΣλS|₊ = λ_k·tr((ΣλS)⁺ S_k)` (and the
-            // second derivative) cannot be formed component-wise from this
-            // object.
-            //
-            // REACHABILITY: the cost path keeps `rho.len()` in lockstep with
-            // `canonical_penalties.len()` (the smoothing-parameter coordinate is
-            // one λ per canonical penalty), so any penalized fit (`rho.len() > 0`)
-            // routes through the `canonical_penalties` branch above, where the
-            // exact derivatives ARE formed. `canonical_penalties` is empty ONLY
-            // when there are no smoothing parameters at all, i.e. `rho.len() == 0`
-            // — and then the derivative arrays are genuinely empty (`(0,)`/`(0,0)`),
-            // which is exact, not a desync. Returning identically-zero
-            // `rho.len()`-sized derivatives for a ρ-dependent cost term would be
-            // the #901 objective↔gradient desync bug class, so this branch must
-            // NEVER reach the outer optimizer with `rho.len() > 0` while reporting
-            // a zero gradient. Fail loud instead of silently mis-optimizing ρ if a
-            // future penalty configuration ever lands a penalized fit here without
-            // a per-component representation.
-            //
-            // This branch is the only consumer of the `EᵀE` eigensystem, so it
-            // is formed here rather than by the callers on every evaluation.
+            // No canonical penalties. There is one λ per canonical penalty, so this is the fit
+            // without smoothing parameters, whose derivative arrays are empty. The subspace
+            // eigensystem of `EᵀE` gives value and rank but no `S_k`, so with `rho.len() > 0` the
+            // derivatives `λ_k·tr((ΣλS)⁺ S_k)` could not be formed; zeros in their place would be a
+            // gradient that is not the cost's (#901), hence the error.
             let subspace = self.compute_penalty_subspace(e_for_logdet)?;
             let (rank, value) = self.fixed_subspace_penalty_rank_and_logdet_from_subspace(&subspace);
             if !rho.is_empty() {
@@ -433,28 +404,14 @@ impl<'a> RemlState<'a> {
         invariance.theta_directions(&lambdas, k)
     }
 
-    // Gamma(a, b) precision hyperprior identity.
+    // Gamma(a, b) prior on the precision `λ = exp(ρ)`: `p(λ) ∝ λ^(a−1) exp(−bλ)`. REML/LAML targets
+    // the mode in λ and only writes it in ρ, so no Jacobian of the change of variables is added:
     //
-    // For one penalty block, lambda = exp(rho) and
-    // p(lambda) proportional to lambda^(a-1) exp(-b lambda). REML/LAML
-    // smoothing-parameter optimization targets the mode in lambda, expressed
-    // on the rho coordinate for numerical stability. Therefore no
-    // change-of-variables Jacobian is added here; the hyperprior contributes
+    //     −log p(exp(ρ)) = b·exp(ρ) − (a − 1)·ρ + constant.
     //
-    //     -log p(exp(rho)) = b exp(rho) - (a - 1) rho + constant.
-    //
-    // The likelihood/penalty part already contributes the usual
-    // nu_p/2 log(lambda) - lambda (beta-mu_p)' S_p (beta-mu_p)/2
-    // terms through the assembled
-    // penalty coordinates. Adding the term below gives the conditional MAP
-    // score
-    //
-    //     d/dlambda: (a - 1 + nu_p/2)/lambda
-    //         - (b + (beta-mu_p)' S_p (beta-mu_p)/2) = 0,
-    //
-    // hence lambda* = (a - 1 + nu_p/2)
-    //     / (b + (beta-mu_p)' S_p (beta-mu_p)/2), reducing to the existing
-    // MacKay/Tipping fixed point when (a, b) = (1, 0).
+    // With the penalty's own `ν_p/2·log λ − λ(β−μ_p)ᵀS_p(β−μ_p)/2` the optimum is
+    // `λ* = (a − 1 + ν_p/2) / (b + (β−μ_p)ᵀS_p(β−μ_p)/2)`, the MacKay/Tipping fixed point at
+    // `(a, b) = (1, 0)`.
     /// Evaluate the configured ρ prior through the shared
     /// [`rho_prior_eval`](crate::rho_prior_eval) engine under the REML/LAML
     /// invalid-prior policy
@@ -483,24 +440,14 @@ impl<'a> RemlState<'a> {
         .expect("Saturate policy never errors")
     }
 
-    /// ½·Σᵢ log(wᵢ) over the positive-weight rows — the per-observation
-    /// Gaussian normalization constant that the log-likelihood drops.
+    /// `½·Σᵢ log wᵢ` over the rows with positive weight, the rows `n_observations` counts.
     ///
-    /// `Var(yᵢ) = φ/wᵢ` under inverse-variance prior weights, so the full
-    /// weighted-Gaussian normalization is `½ Σ log(2π φ/wᵢ) =
-    /// (n/2) log(2πφ) − ½ Σ log wᵢ`; the `calculate_loglikelihood_omitting_constants_from_eta`
-    /// helper omits the `−½ Σ log wᵢ` piece. The `ProfiledGaussian` REML cost
-    /// adds it back (`InnerSolution::gaussian_weight_log_sum_half`) so the
-    /// objective VALUE is exactly invariant to a global prior-weight rescale
-    /// `w → c·w`: the invariance-preserving `λ → c·λ` otherwise inflates the cost
-    /// value by `(n/2) log c`. This term only restores the *value*; it is a
-    /// ρ-independent constant and so cannot move the argmin. The *argmin*
-    /// invariance of the selected λ̂ — the substance of issue #877 — is restored
-    /// separately by [`rho_weight_anchor`](Self::rho_weight_anchor), which
-    /// evaluates the configured ρ-prior at the weight-anchored coordinate.
-    /// With all weights 1 this is exactly 0. Summed over the SAME positive-weight rows
-    /// counted in `n_observations` (zero-weight rows are dropped; `log(0)` is
-    /// undefined).
+    /// With `Var(yᵢ) = φ/wᵢ` the Gaussian normalization is `(n/2) log(2πφ) − ½ Σ log wᵢ`, and
+    /// `calculate_loglikelihood_omitting_constants_from_eta` omits the second part. The
+    /// `ProfiledGaussian` cost adds it back (`InnerSolution::gaussian_weight_log_sum_half`), so
+    /// that its value doesn't move under `w → c·w`, where `λ → c·λ` alone would add `(n/2) log c`.
+    /// It does not depend on ρ. The argmin is kept invariant by
+    /// [`rho_weight_anchor`](Self::rho_weight_anchor) (#877).
     pub(crate) fn gaussian_weight_log_sum_half(&self) -> f64 {
         // #1033: `½·Σ log wᵢ` is a pure function of the fit-invariant `weights`
         // view (never reassigned by `reset_surface`), so memoize the O(n)
@@ -653,52 +600,18 @@ impl<'a> RemlState<'a> {
         left.is_finite().then_some(left)
     }
 
-    /// Geometric-mean log-weight anchor `log g(w) = (1/n₊)·Σ log wᵢ` over the
-    /// positive-weight rows — **but only for a profiled-dispersion family**
-    /// (Gaussian-identity). Fixed-dispersion families return exactly `0`.
+    /// The log-weight anchor `log g(w) = (1/n₊)·Σ log wᵢ` over the rows with positive weight for a
+    /// profiled dispersion (Gaussian identity), and exactly `0` for a fixed one.
     ///
-    /// The configured outer ρ-prior is evaluated at the weight-anchored
-    /// coordinate `ρ̃ = ρ − log g(w)` so that the selected λ̂ is *exactly*
-    /// invariant to a global prior-weight rescale `w → c·w` (issue #877). Under
-    /// inverse-variance weights the penalized Hessian is `XᵀWX + λS`, so the
-    /// pure-REML optimum drifts by `ρ̂ → ρ̂ + log c` while the fit (β̂, EDF,
-    /// predictions) is unchanged. A prior on *raw* ρ (e.g. the default
-    /// `Normal{0, sd}`) would then pull the optimum back by `log(c)/sd²`,
-    /// breaking the invariance — the exact defect #877 reports (λ̂ ratio 810×
-    /// not 1000×). Anchoring removes it: `log g(c·w) = log c + log g(w)` drifts
-    /// identically to ρ̂, so the prior's view `ρ̃` — hence its cost, gradient and
-    /// curvature — is identical at the rescaled optimum. The
-    /// [`gaussian_weight_log_sum_half`](Self::gaussian_weight_log_sum_half) cost
-    /// term keeps the objective *value* invariant; this keeps its *argmin*
-    /// invariant. With all weights 1 the anchor is exactly 0, so unweighted fits
-    /// (the overwhelming majority) stay byte-identical.
+    /// The ρ-prior is evaluated at `ρ̃ = ρ − log g(w)`, which makes λ̂ invariant to `w → c·w`
+    /// (#877). With inverse-variance weights the Hessian is `XᵀWX + λS`, so the REML optimum moves
+    /// by `log c` while the fit stays; a prior on the raw ρ would pull it back, and
+    /// `log g(c·w) = log c + log g(w)` moves with it.
     ///
-    /// # Why this is gated on profiled dispersion (issue #893)
-    ///
-    /// The drift `ρ̂ → ρ̂ + log c` and the fit-invariance it compensates are a
-    /// *profiled*-dispersion phenomenon: only when the scale φ̂ absorbs the
-    /// weight magnitude (`Var = φ/w`, φ profiled) does a global rescale leave
-    /// β̂/EDF fixed, so that the only correct response is to slide λ̂ — and the
-    /// prior must slide with it. For a **fixed-dispersion** family (φ ≡ 1:
-    /// Poisson, binomial, …) the weight has a *different* meaning entirely: a
-    /// uniform prior weight `w = c` is exact `c`-fold row replication, and
-    /// genuinely more data. Two encodings of the same data — one row with
-    /// weight `c` vs `c` literal copies — share an identical penalized deviance
-    /// `D_p` and identical `XᵀWX`, hence an identical fixed-dispersion LAML
-    /// objective `V(ρ)` and an identical pure-LAML optimum `ρ̂₀` (there is no
-    /// `log c` drift; the data and Occam terms are weighted differently, but
-    /// *identically* between the two encodings). They differ only in their
-    /// per-row log-weight mean — `log c` for the weighted row, `0` for the
-    /// replicated copies. Applying the geometric-mean anchor would therefore
-    /// evaluate the regularizing prior at *different* `ρ̃` for the two encodings
-    /// (`ρ − log c` vs `ρ`), pulling λ̂ apart and making the weighted encoding
-    /// systematically over-smooth (issue #893). The encoding-invariant choice
-    /// is anchor `0`: the prior then acts identically on both encodings (it does
-    /// not need to track the optimum — being O(1) against the O(Σwᵢ) data
-    /// curvature, it is negligible either way; what matters is that it is the
-    /// *same* for the two encodings). Concretely the only weight summary that is
-    /// invariant under `w=c ↔ c-fold replication` is the total weight `Σwᵢ`, not
-    /// the per-row geometric mean `log g(w)` or the row count `n₊`.
+    /// That holds only where φ̂ absorbs the size of the weights. With a fixed dispersion (Poisson,
+    /// binomial) a weight `c` means `c` copies of the row. Both encodings have the same criterion
+    /// and the same optimum but different means of `log w`, so an anchor would put the prior at
+    /// different points and pull their λ̂ apart (#893). Anchor `0` treats them alike.
     pub(crate) fn rho_weight_anchor(&self) -> f64 {
         // Fixed-dispersion families: no profiled scale to absorb the weight
         // magnitude, so there is no `log c` optimum drift to compensate and a
@@ -751,17 +664,9 @@ impl<'a> RemlState<'a> {
             "frozen negative-binomial theta",
             |likelihood, value| likelihood.with_negbin_theta_frozen_for_search(value),
         )?;
-        // Tweedie λ-search φ freeze (#1477). The same drift mechanism as the
-        // NB θ freeze above, with a sharper failure mode: the Tweedie LAML
-        // `−ℓ(β̂)` omits the φ-dependent saddlepoint normalizer, so a φ
-        // re-estimated from each outer iterate's warm-start η does not merely
-        // make `F(ρ)` drift — it makes the criterion REWARD dispersion
-        // inflation, railing a double-penalty null-space `λ` to the box bound
-        // and shipping a boundary blow-up (#1477). Pin every λ-search inner
-        // solve to the first converged solve's Pearson φ so
-        // `F(ρ) = REML(ρ, φ_frozen)` is stationary in ρ; φ is still refreshed
-        // at the single final reported fit. No effect on non-Tweedie or
-        // user-fixed-φ specs.
+        // Tweedie φ (#1477). Its LAML `−ℓ(β̂)` omits the normalizer that depends on φ, so with φ
+        // measured again at each ρ the criterion would reward a larger dispersion and send a
+        // null-space λ to its bound. The final reported fit measures φ again.
         apply_frozen_search_scale(
             likelihood,
             matches!(
@@ -775,22 +680,10 @@ impl<'a> RemlState<'a> {
             "frozen Tweedie dispersion",
             |likelihood, value| likelihood.with_tweedie_phi_frozen_for_search(value),
         )?;
-        // Gamma λ-search shape freeze (#1074). Same drift mechanism as the NB
-        // θ and Tweedie φ freezes above: with the shape `k` estimated, the
-        // inner solver re-derives it from each outer iterate's warm-start η,
-        // so `k` — and through it BOTH the Gamma curvature `H = k·XᵀX + λS`
-        // and the data-fit `−ℓ = k·½D` (the `k`-saturated normalizer is
-        // dropped, #359) — jumps with ρ. The realized REML cost then develops
-        // deterministic spikes (a flat warm-start η at a just-rejected
-        // over-smoothed trial gives a small `k`, the fitted-surface η at the
-        // neighbor a ~2× larger one), the analytic outer gradient (which
-        // holds `k` fixed) can never match the cost's `k(ρ)` motion, the
-        // projected gradient floors well above tolerance, and the ARC descent
-        // stalls and rails λ to the over-smoothed corner (the #1074 te/Gamma
-        // tensor under-recovery). Pin every λ-search inner solve to the first
-        // converged solve's MLE `k` so `F(ρ) = REML(ρ, k_frozen)` is
-        // stationary in ρ; `k` is still refreshed at the single final
-        // reported fit. No effect on non-Gamma or user-fixed-shape specs.
+        // Gamma shape `k` (#1074). It scales the curvature `H = k·XᵀX + λS` and the data fit
+        // `−ℓ = k·½D` (the saturated normalizer is dropped, #359). Taken from each trial's
+        // warm-start η it would jump with ρ, and the gradient holds it fixed. The final reported
+        // fit measures `k` again.
         apply_frozen_search_scale(
             likelihood,
             matches!(
@@ -804,21 +697,9 @@ impl<'a> RemlState<'a> {
             "frozen Gamma shape",
             |likelihood, value| likelihood.with_gamma_shape_frozen_for_search(value),
         )?;
-        // Beta λ-search precision freeze (#2369). Same drift mechanism as the
-        // NB θ / Tweedie φ / Gamma shape freezes above, and the same
-        // stalled-outer symptom: with φ estimated, the inner solver
-        // re-derives it by the Pearson moment estimator from each outer
-        // iterate's warm-start η. The Beta precision does not factor out of
-        // the digamma mean score (`∂ℓ/∂β = φ·Σ xᵢ(y*ᵢ − μ*ᵢ)`), so a φ that
-        // swings with η moves BOTH the mean fit β̂(ρ) and the REML data-fit /
-        // log-det terms with ρ; the analytic outer gradient holds φ fixed and
-        // can never match that motion, the projected gradient floors above
-        // tolerance, and the optimizer refuses ("NOT STATIONARY") for EVERY
-        // fit — the family-unusable #2369 signature. Pin every λ-search inner
-        // solve to the first converged solve's Pearson φ so
-        // `F(ρ) = REML(ρ, φ_frozen)` is stationary in ρ; φ is still refreshed
-        // at the single final reported fit. No effect on non-Beta or
-        // user-fixed-φ specs.
+        // Beta precision φ (#2369). It doesn't factor out of the mean score
+        // `∂ℓ/∂β = φ·Σ xᵢ(y*ᵢ − μ*ᵢ)`, so a φ that follows η moves β̂(ρ), the data fit and the
+        // determinant, while the gradient holds it fixed. The final reported fit measures φ again.
         apply_frozen_search_scale(
             likelihood,
             matches!(
@@ -850,39 +731,28 @@ impl<'a> RemlState<'a> {
         Ok(())
     }
 
-    /// Returns the effective Hessian and the ridge value used (if any).
-    /// Uses the same Hessian matrix in both cost and gradient calculations.
+    /// The effective Hessian and the ridge in it, if any: the same matrix for the cost and its
+    /// gradient.
     ///
-    /// PIRLS folds any stabilization ridge directly into the penalized objective:
-    ///   l_p(beta; rho) = l(beta) - 0.5 * beta^T (S_lambda + ridge I) beta.
-    /// Therefore the curvature used in LAML is
-    ///   H_eff = X' W_H X + S_lambda + ridge I,
-    /// and adding another ridge here places the Laplace expansion on a different surface.
+    /// P-IRLS folds a stabilization ridge into its objective, `ℓ(β) − ½βᵀ(S_λ + ridge·I)β`, so the
+    /// curvature of the Laplace expansion is `H_eff = XᵀW_H X + S_λ + ridge·I` and no other ridge
+    /// may be added here.
     ///
-    /// IMPORTANT: W_H here is the **final observed-information** weight for
-    /// non-canonical links (or Fisher weight for canonical links, where the two
-    /// coincide). PIRLS may rehydrate final Laplace curvature arrays after compacting
-    /// the accepted state; reusing `stabilizedhessian_transformed` would then evaluate
-    /// log|H_eff| on the accepted-step weights while the hyper-gradient differentiates
-    /// the final curvature arrays. Rebuilding from `finalweights` keeps the REML value
-    /// and hyper-derivative on the same Hessian surface.
-    ///
+    /// `W_H` is the final observed-information weight (equal to the Fisher weight for a canonical
+    /// link). P-IRLS may rebuild the final curvature arrays after it compacts the accepted state,
+    /// so `H` is rebuilt from `finalweights`: `stabilizedhessian_transformed` would give the value
+    /// on the weights of the accepted step and the hyper-gradient on the final ones.
     pub(super) fn effectivehessian(
         &self,
         pr: &PirlsResult,
     ) -> Result<Array2<f64>, EstimationError> {
-        // Use the same H = X' W X + S that PIRLS built. W is the exact signed
-        // statistical curvature, and no stabilization ridge is added
-        // (#2901 V22).
+        // The `H = XᵀWX + S` that P-IRLS built, with the exact signed weights and no ridge (#2901
+        // V22).
         //
-        // No factorization gates it here. H at a converged mode may be singular
-        // along directions neither the design nor the penalty identifies (an
-        // intercept beside unconstrained B-spline blocks, #1575), and the
-        // criterion is built for that: its operator factors H by Cholesky and
-        // otherwise scores it on its identified subspace (#2901 V22), refusing
-        // there what it cannot score. A strict SPD factor here, whose factor was
-        // thrown away, refused exactly those fits before the criterion could
-        // decide (#3696 made it strict; it had been a vacuous LBLᵀ).
+        // No factorization gates it. At a converged mode H may be singular along directions that
+        // neither the design nor the penalty identifies (an intercept beside unconstrained
+        // B-splines, #1575). The criterion scores such an H on its identified subspace and refuses
+        // there what it can't score.
         let h = pr.stabilizedhessian_transformed.to_dense();
         if h.iter().any(|value| !value.is_finite()) {
             return Err(EstimationError::InnerSolveUnresolvedAtRho {
@@ -1150,18 +1020,10 @@ impl<'a> RemlState<'a> {
             .inner_pirls_solve_count
             .fetch_add(1, Ordering::Relaxed);
         let decision = self.select_reml_geometry(rho)?;
-        // #2569: since #2413 replaced the small-problem size heuristic, the
-        // MEASURED penalized-Hessian density is the routing authority — but the
-        // decision was observable on only one of its two outcomes. A fit that
-        // routed dense logged nothing, so `penalized_hessian_too_dense` (a
-        // density genuinely measured above the threshold) could not be told from
-        // `design_not_sparse`, `constraints_present`,
-        // `firth_bias_reduction_active` — none of
-        // which measures a density at all.
-        // "Which side of SPARSE_HESSIAN_MAX_DENSITY does this design land on"
-        // was therefore unanswerable from a log for exactly the shapes where it
-        // decides the cost. Report the decision itself, with the threshold it
-        // was compared against, on BOTH branches.
+        // The measured density of the penalized Hessian decides the route (#2413). Both outcomes
+        // are logged with the threshold: a dense route without its reason couldn't be told from
+        // `design_not_sparse`, `constraints_present` or `firth_bias_reduction_active`, which
+        // measure no density (#2569).
         log::debug!(
             "[reml-geometry] {} {}",
             match decision.geometry {
@@ -1180,19 +1042,11 @@ impl<'a> RemlState<'a> {
                 )? {
                     Some(bundle) => Ok(bundle),
                     None => {
-                        // P-IRLS routes its own linear solve and returned its
-                        // mode outside the sparse-native frame, so the sparse
-                        // exact system has no coordinates to be assembled in.
-                        // This is the only way the sparse builder declines. Every
-                        // error it raises (an inner-solve retreat, a non-SPD
-                        // factorization) propagates, so the outer loop sees it
-                        // instead of a second solve on another surface (#3636).
-                        //
-                        // The bundle records the geometry it was BUILT with,
-                        // and here that is not the routing verdict: the
-                        // structural quantities still say sparse was the right
-                        // route, so the label must carry the reason it was not
-                        // taken (#2465).
+                        // P-IRLS returned its mode outside the sparse frame, so the sparse system
+                        // has no coordinates to be assembled in. This is the only way the sparse
+                        // builder declines; its errors propagate instead of leading to a second
+                        // solve on another surface (#3636). The bundle's label carries the geometry
+                        // it was built with and the reason the sparse one was not taken (#2465).
                         let rerouted = SparseRemlDecision {
                             geometry: RemlGeometry::DenseSpectral,
                             reason: "pirls_frame_not_sparse_native",
@@ -1294,41 +1148,26 @@ impl<'a> RemlState<'a> {
         Ok(bundle.h_total.as_ref().clone())
     }
 
-    /// Whether this FIT's criterion prices the constrained Laplace term `L = ½ln|M| + C` over the
+    /// Whether this fit's criterion prices the constrained Laplace term `L = ½ln|M| + C` over the
     /// feasible cone (gam#2765) instead of a determinant over the active face's free subspace.
     ///
-    /// It prices the term whenever the model declares inequality rows — active or not, at
-    /// profiled or fixed dispersion. Which rows are active is exactly what the criterion must
-    /// stop depending on, and a term switched on at the moment a row activates would trade one
-    /// jump for another; the rows' own declaration is the only thing that decides it.
-    ///
+    /// The model's declaration of inequality rows decides it, active or not, at profiled or fixed
+    /// dispersion: a term switched on when a row activates would trade one jump for another.
     /// Coefficient lower bounds are such rows. P-IRLS merges them into the one transformed system
-    /// the criterion reads (`build_transformed_lower_bound_constraints` then
-    /// `merge_linear_constraints`, `crates/gam-solve/src/pirls/loop_driver.rs`), so a box-bounded
-    /// fit has an active face, a face determinant and the same O(1) fall at every face change as
-    /// a shape-constrained one. Reading only `linear_constraints` here left those fits on the
-    /// determinant this term replaces; the predicate reads both declarations, which is the same
-    /// pair `select_reml_geometry` reads when it routes a constrained fit to the dense backend.
+    /// (`merge_linear_constraints`), so both declarations are read, the pair `select_reml_geometry`
+    /// reads.
     ///
-    /// Firth bias reduction is NOT an exception, and the earlier claim that it was is retracted
-    /// here. The inner objective under Firth is `E = −ℓ + ½βᵀS_λβ − Φ`, and both halves of the
-    /// pair the term reads describe exactly that objective:
-    /// * P-IRLS folds the Jeffreys linear-predictor score into its working response before
-    ///   forming `XᵀW(η − z)`, so `PirlsResult::penalized_gradient_transformed` is
-    ///   `Sβ̂ − ∇ℓ(β̂) − ∇Φ(β̂) = ∇E(β̂)`, not `Sβ̂ − ∇ℓ(β̂)` as its own doc comment reads
-    ///   (`crates/gam-solve/src/pirls/gam_working_model.rs`, the `firth_bias_reduction` block);
-    ///   and
-    /// * the evaluation bundle subtracts the Jeffreys curvature, `h_total -= H_φ`, so the
-    ///   precision is `∇²E` too ([`Self::prepare_dense_eval_bundlewithkey`]).
-    /// The one Firth object that is NOT the Firth objective's is the inner-KKT envelope kernel,
-    /// which is why `inner_kkt_residual_original_basis` declines there (gam#1821), as it does at
-    /// a constrained mode.
+    /// Firth bias reduction is no exception. Its inner objective is `E = −ℓ + ½βᵀS_λβ − Φ`, and
+    /// both things the term reads belong to it: `PirlsResult::penalized_gradient_transformed` is
+    /// `Sβ̂ − ∇ℓ(β̂) − ∇Φ(β̂) = ∇E(β̂)`, because P-IRLS folds the Jeffreys score into its working
+    /// response, and the bundle subtracts the Jeffreys curvature, so the precision is `∇²E`
+    /// ([`Self::prepare_dense_eval_bundlewithkey`]). Only the inner-KKT envelope kernel is not the
+    /// Firth objective's, so `inner_kkt_residual_original_basis` declines there (gam#1821), as it
+    /// does at a constrained mode.
     ///
-    /// This is the fit-level answer, decided before any inner solve, because the outer plan needs
-    /// it: a criterion carrying the term is not an EFS fixed point. It agrees with the
-    /// per-evaluation answer on every reachable fit: `select_reml_geometry` routes a declared
-    /// constraint set to the dense backend by name (`constraints_present`) and nothing reroutes
-    /// back, so a constrained mode is never assembled where no term is priced.
+    /// The answer is needed before any inner solve, because a criterion with the term is not an EFS
+    /// fixed point. It agrees with the answer per evaluation: a declared constraint set always goes
+    /// to the dense backend.
     pub(crate) fn fit_prices_constrained_laplace(&self) -> bool {
         let declares_rows = self
             .linear_constraints
@@ -1357,29 +1196,12 @@ impl<'a> RemlState<'a> {
         let Some(kkt) = pr.constraint_kkt.as_ref() else {
             return Ok(());
         };
-        // Scale-invariant stationarity, matching the inner active-set solver's
-        // own acceptance contract: the stationarity residual `‖grad − Aᵀλ‖∞` is
-        // certified relative to the gradient's natural scale — the magnitude of
-        // the operands whose cancellation formed it, stored on the diagnostics
-        // by the solve that formed `grad` — and only relative to it. The
-        // profiled-REML / least-squares gradient is O(n) in magnitude even at a
-        // genuine constrained optimum (issue #879), so the residual bottoms out
-        // at an absolute value (≈5.8e-5 on the n=400 #989 repro) that a fixed
-        // `5e-6` bar can never meet — even though the inner solver already
-        // converged on the relative ratio. Judging the ratio alone, the outer
-        // gate stops on the same point the solver does instead of spuriously
-        // aborting a reachable constrained optimum (issue #989), and rescaling
-        // the objective by any factor leaves the verdict unchanged. `bounded()`,
-        // which solves via the exact-interval path rather than this active-set
-        // gate, was unaffected — hence the two documented ways to bound a
-        // coefficient disagreed.
-        //
-        // The dual-feasibility and complementarity channels carry the same
-        // gradient units (`λ` solves `g = Aᵀλ` on unit rows) and are judged in
-        // the same frame. Held to a bare absolute bar they made convergence
-        // depend on the response's units: `y → 1e6·y` on a monotone smooth
-        // scales `g` and `λ` by 1e6 and was refused at `comp = 9.65e-5` under
-        // `‖g‖∞ = 1.5e6` — a relative complementarity of 6e-11.
+        // The inner active-set solver's own test: the residual `‖grad − Aᵀλ‖∞` relative to the size
+        // of the operands whose cancellation formed the gradient, and only relative to it. A
+        // least-squares gradient is O(n) even at a constrained optimum, so an absolute bar would
+        // refuse points the solver converged at (#879, #989). Dual feasibility and complementarity
+        // have the gradient's units (`g = Aᵀλ` on unit rows) and are judged in the same frame, so
+        // the verdict doesn't depend on the units of the response.
         let gradient_scale = kkt.gradient_scale;
         let exceeds = |residual: f64, tolerance: f64| {
             crate::active_set::exceeds_at_gradient_scale(residual, tolerance, gradient_scale)
@@ -1405,20 +1227,13 @@ impl<'a> RemlState<'a> {
                     worstrow_msg = format!("; worstrow={} worstviolation={:.3e}", worstrow, worst);
                 }
             }
-            // A bare `stat` cannot distinguish the two ways stationarity fails,
-            // and they call for opposite responses. Split the refused residual
-            // by whether ANY multiplier could have closed it (#2601):
+            // Stationarity fails in two ways that call for opposite responses, so the refused
+            // residual is split by whether any multiplier could have closed it (#2601):
             //
-            //   unreachable — orthogonal to span(A_activeᵀ). No λ removes it;
-            //                 the inner solve has not converged in a FREE
-            //                 direction the constraints never touch.
-            //   blocked     — inside the active row space but not expressible
-            //                 with λ ≥ 0; the iterate is on the wrong side of
-            //                 the cone, i.e. the working face is wrong.
-            //
-            // Without this, `stat_rel = 1.000e0` reads as "the projector found
-            // nothing" when in fact it found multipliers that were simply
-            // dwarfed by a free-direction residual.
+            // - unreachable: orthogonal to `span(A_activeᵀ)`. No λ removes it; the inner solve has
+            //   not converged in a direction the constraints don't touch.
+            // - blocked: inside the active row space but not with `λ ≥ 0`. The working face is
+            //   wrong.
             let reachability_msg = pr
                 .linear_constraints_transformed
                 .as_ref()
@@ -1528,95 +1343,30 @@ impl<'a> RemlState<'a> {
         (penalty_subspace.rank, log_det)
     }
 
-    /// Intrinsic pseudo-logdet of the penalized Hessian `H_pen = X'WX + Sλ
-    /// (− H_φ)` over its own identified subspace `range(H_pen)`, together with
-    /// the matching trace kernel `H_pen⁺` in spectral form: `u_s` holds the
-    /// kept eigenvectors `U_H` (σ above the pseudo-determinant threshold) and
-    /// `h_proj_inverse = diag(1/σ_a)`, so the [`PenaltySubspaceTrace`]
-    /// identities reproduce exactly `tr(H_pen⁺ · A)` for ANY drift `A`.
+    /// The pseudo-logdet of the penalized Hessian `H_pen = XᵀWX + S_λ (− H_φ)` on its own
+    /// identified subspace, `½ log|H_pen|₊ = ½ Σ_{σ_a kept} log σ_a`, with its trace kernel
+    /// `H_pen⁺`: `u_s` holds the kept eigenvectors and `h_proj_inverse = diag(1/σ_a)`, so that the
+    /// [`PenaltySubspaceTrace`] identities give `tr(H_pen⁺·A)` for any drift `A`.
     ///
-    /// ## Why the identified quotient, not range(Sλ) (#901)
+    /// The subspace is `range(H_pen)` and not `range(S_λ)` (#901, #752). With
+    /// `H = [[A, B], [Bᵀ, C]]` over `range(S) ⊕ ker(S)`, a projection on `range(S_λ)` gives
+    /// `log det A` and drops the Schur term `log det(C − BᵀA⁻¹B)`: the curvature of the directions
+    /// the likelihood identifies and the penalty doesn't. For a non-Gaussian family that term moves
+    /// with θ through the weights `W(β̂(θ))`. What is dropped here is `ker(XᵀWX) ∩ ker(S_λ)`, which
+    /// `½ log|S_λ|₊` omits too.
     ///
-    /// The previous realization projected onto `range(Sλ)`: value
-    /// `log|U_Sᵀ H U_S|₊` with kernel `(U_Sᵀ H U_S)⁻¹`. That is the wrong
-    /// object. Split `H` over `range(S) ⊕ ker(S)` as `[[A, B], [Bᵀ, C]]`:
-    /// the projected logdet is `log det A`, while the determinant on the
-    /// identified quotient is `log det A + log det(C − BᵀA⁻¹B)`. The dropped
-    /// Schur term is the curvature of likelihood-identified but penalty-null
-    /// directions (the unpenalized trend/intercept block), and for non-Gaussian
-    /// families it is θ-dependent through the GLM weights `W(β̂(θ))` — so both
-    /// the projected VALUE and every ρ/ψ trace built on the projected kernel
-    /// were genuinely wrong, not numerically noisy (sign-flipped ρ-gradients
-    /// and ~1e5 κ-gradient blow-ups in the iso-κ Duchon FD drivers). Gaussian
-    /// identity passes only because `c ≡ 0` keeps this path uninstalled.
+    /// Where the rank is constant, `d log|H|₊[Ḣ] = tr(H⁺Ḣ)` for every symmetric drift: the motion
+    /// of the eigenvectors cancels by their normalization. So one kernel serves ρ and ψ, although
+    /// `range(S_λ(ψ))` turns with ψ, and it traces the part of `D_βH[v] = Xᵀdiag(c ⊙ Xv)X` that
+    /// falls on `null(S_λ)`. A change of rank is a point where the criterion is not differentiable.
     ///
-    /// The correct LAML determinant term (mgcv's generalized determinant, and
-    /// the dual of the #752 fix which moved the BMS joint path to
-    /// `range(H+Sλ)`) is the intrinsic pseudo-logdet
+    /// `penalty_rank` is `rank(S_λ)` in the basis of `H` and a lower bound on the rank kept
+    /// (#2748). Both terms of `H_pen` are positive semidefinite, so `null(H_pen) ⊆ null(S_λ)`. The
+    /// rounding band `p·ε·‖H‖₂` alone can exceed a real curvature when a λ is very large, and
+    /// dropping that direction is a jump of `½ ln σ` in the criterion.
     ///
-    /// ```text
-    ///   ½ log|H_pen|₊ = ½ Σ_{σ_a > thr} log σ_a ,
-    /// ```
-    ///
-    /// dropping only the truly unidentified directions `ker(H_pen) =
-    /// ker(X'WX) ∩ ker(Sλ)` — exactly the directions `½ log|Sλ|₊` also omits,
-    /// keeping the LAML ratio consistent.
-    ///
-    /// ## Why one spectral kernel serves ρ AND ψ (moving subspaces included)
-    ///
-    /// On a constant-rank stratum the first derivative of a pseudo-logdet
-    /// along ANY symmetric drift `Ḣ` is
-    ///
-    /// ```text
-    ///   d log|H|₊ [Ḣ] = tr(H⁺ · Ḣ)
-    /// ```
-    ///
-    /// — first-order eigenvector motion cancels (`u̇_aᵀ H u_a + u_aᵀ H u̇_a =
-    /// 2 σ_a u_aᵀ u̇_a = 0` by normalization), so there is NO moving-subspace
-    /// correction term to track. This is what kills the ψ = log κ bug class:
-    /// `range(Sλ(ψ))` rotates with ψ and the old fixed-`U_S` kernel dropped
-    /// the `dU_S/dψ` term that finite differences capture; `range(H_pen)` as
-    /// the intrinsic spectral object needs no external basis bookkeeping at
-    /// all. Likewise the GLM IFT correction `D_β H[v] = X' diag(c ⊙ X v) X`,
-    /// which leaks onto `null(Sλ)` (intercept column), is now traced against
-    /// the SAME object whose logdet the cost reports — value and gradient are
-    /// one spectral decomposition and cannot drift apart (the structural cure
-    /// for the objective↔gradient desync class, #752/#748/#808).
-    ///
-    /// Rank-change points (an eigenvalue crossing the threshold) are genuine
-    /// non-differentiability points of the criterion; the domain is a union
-    /// of constant-rank strata and FD probes are only meaningful within one.
-    /// `penalty_rank` is `rank(S_λ)` in the same basis as `h_total`, and it is
-    /// what stops this pseudo-logdet from being a discontinuous function of ρ
-    /// (#2748).
-    ///
-    /// `H_pen = XᵀWX + S_λ` with both terms PSD, so `vᵀH v ≥ vᵀS_λ v` and
-    /// therefore `null(H_pen) ⊆ null(S_λ)`: the Hessian can have AT MOST the
-    /// penalty's nullity, whatever any magnitude threshold on its spectrum
-    /// says. Dropping more directions than that is provably wrong, and it is a
-    /// jump of `ln σ` in the criterion the outer search descends.
-    ///
-    /// It was firing. On `haberman_5yr` fold 4 the model is FULL rank
-    /// (`penalty_rank = p = 34`, `nullspace_dim = 0`), the outer search railed
-    /// two penalties (`λ = 1.5e12` and `1.06e13`) so `max|σ| = 7.48e12`, and
-    /// the relative threshold `100·p·ε·max|σ|` became `5.64` — landing on a
-    /// GENUINE curvature direction at `σ ≈ 5.6`, three thousand times the
-    /// eigensolver's own noise. Crossing it moved the criterion by
-    /// `½·ln 5.6 = 0.86` for a `Δρ` of `3e-4`, against `|g| = 3.3`: the base
-    /// point sat on the low side of the jump and no trial point could beat it,
-    /// so the fit died with `StepSizeTooSmall after 50 attempt(s)`.
-    ///
-    /// The band still identifies the null space where one exists — the bound
-    /// only refuses to let it claim MORE nullity than the penalty structurally
-    /// has, which for a full-rank model means the pseudo-logdet is the full
-    /// logdet at every ρ, and `C∞` again. The band is now H's own rounding band
-    /// `p·ε·‖H‖₂` ([`DenseSpectralOperator::identified_rank`], #2901 V22), the
-    /// one the criterion's operator uses.
-    ///
-    /// It reads an eigensystem the caller already holds, so post-fit inference
-    /// summarizes the fit on the subspace the criterion scored it on.
-    ///
-    /// [`DenseSpectralOperator::identified_rank`]: super::reml_outer_engine::DenseSpectralOperator::identified_rank
+    /// It reads an eigensystem the caller already holds, so post-fit inference summarizes the fit
+    /// on the subspace the criterion scored it on.
     pub(crate) fn intrinsic_hessian_pseudo_logdet_parts_from_eigensystem(
         h_evals: &[f64],
         h_evecs: &Array2<f64>,
@@ -1651,14 +1401,9 @@ impl<'a> RemlState<'a> {
             // correct — mirrors the structurally-null-penalty contract.
             return Ok((0.0, None));
         }
-        // Rank-guarded full log|H| (#1426 part A). When EVERY eigenvalue clears
-        // the rounding band, H is full rank: there is no genuinely-null
-        // direction, so the pseudo-logdet is *identically* the full logdet
-        // `Σ_j ln μ_j`, and the LAML determinant pair `½(log|H| − log|S|₊)`
-        // never orphans a small-but-real H direction that the penalty side
-        // keeps — the #1426 Occam-pair-inversion hazard. Only in the genuinely
-        // rank-deficient case, `kept.len() < p`, is the sum restricted to the
-        // kept set, which drops the (p − rank)·ln ε divergence over true-null
+        // With every eigenvalue kept this is the full logdet, so the pair `½(log|H| − log|S|₊)`
+        // never loses a small but real direction of H that the penalty side keeps (#1426). Only a
+        // rank-deficient H is summed over the kept set, without the `(p − rank)·ln ε` of its null
         // directions (#901).
         let log_det = if kept.len() == p {
             h_evals.iter().map(|&s| s.ln()).sum()
@@ -2556,23 +2301,11 @@ impl<'a> RemlState<'a> {
             );
             let pirls_elapsed = pirls_start.elapsed();
             if let Ok((ref res, ref wm)) = result {
-                // Surface every PIRLS call at INFO so CI logs
-                // reveal exactly which inner solves dominate wall-clock at
-                // large scale — the main signal for "what's the slow path"
-                // when an outer BFGS / line-search step blows past the
-                // 2400 s job budget.
-                // #2465 instance 4: this line's `elapsed=` moved 11.4x at
-                // n=320k when the frozen-row bundle began reaching the
-                // Gaussian PLS dispatch (#2544, `156e17ac9`), and it read
-                // IDENTICALLY on both sides of that change -- same
-                // `iters=1 status=Converged` -- because the row source the
-                // cost swings on was not on it. Recovering it cost two
-                // thread-local censuses and a purpose-built counter. The
-                // source is a value already in hand here, so name it, and
-                // separate the two ways a solve can carry real rows: a
-                // derivative request needs them by contract, while a
-                // value-only request that has them found no frozen bundle to
-                // synthesize from.
+                // One line per P-IRLS call, to see which inner solves dominate the time of a large
+                // fit. It names the row source, because the cost swings on it and `iters` and
+                // `status` don't show it (#2465). A solve carries real rows for one of two reasons:
+                // a derivative request needs them by contract, and a value-only request that has
+                // them found no frozen bundle to synthesize from.
                 let row_source = match (rows, cost_only_gaussian_rows.is_some()) {
                     (_, true) => "frozen",
                     (BundleRows::SufficientStatistics, false) => "full(no-frozen-bundle)",
@@ -2725,27 +2458,15 @@ impl<'a> RemlState<'a> {
                 pirls::PirlsStatus::Converged | pirls::PirlsStatus::StalledAtValidMinimum
             )
         {
-            // Estimate the shape at this solve's CONVERGED η, not at whatever
-            // value the inner solve happened to leave on `likelihood`. The
-            // λ-search runs with `refine_dispersion_at_converged_eta = false`
-            // (deliberately — re-profiling ν against each trial λ's residuals
-            // would couple the scale to λ and reward over-smoothing), so on a
-            // COLD start the resolved value is the shape measured at the
-            // half-converged warm-start η, whose leftover spread in μ inflates
-            // the Gamma deviance and biases ν DOWN by >2× (the same cold-start
-            // contamination `loop_driver`'s converged-η refresh loop documents).
-            // Freezing THAT value pins the entire outer criterion to a
-            // mis-specified dispersion: measured on `y ~ s(x)`, n=800, true
-            // ν=4, a warm cache froze ν=3.96 and converged while a cold one
-            // froze ν=1.22 and ground to max_iter at |Pg|=16.5 (#2361).
+            // Take the shape at this solve's converged η, not the value left on `likelihood`. The
+            // λ-search runs with `refine_dispersion_at_converged_eta = false`, because a shape
+            // profiled at each trial λ would reward over-smoothing. On a cold start the value left
+            // there was measured at the half-converged warm-start η, whose leftover spread biases
+            // it low by more than a factor of 2 (#2361).
             //
-            // This is one O(n) shape evaluation at an η the solve has already
-            // produced — no re-solve, and NOT a per-λ re-profile: the value is
-            // still captured once and held fixed for every subsequent ρ, so
-            // `F(ρ) = REML(ρ, ν_frozen)` stays stationary in ρ exactly as #1074
-            // requires. It only makes the captured ν the ML shape at a
-            // converged mean instead of at a half-converged one.
-            // Plug-in (edf-free) frozen value, as for the Tweedie φ above.
+            // This is one O(n) evaluation, captured once and held for every later ρ, so
+            // `F(ρ) = REML(ρ, ν_frozen)` stays one function of ρ (#1074). It takes no effective
+            // degrees of freedom into account, as for the Tweedie φ above.
             let shape = pirls::estimate_gamma_shape_from_eta(
                 &pirls_result.likelihood.spec.link,
                 self.y,
@@ -2760,26 +2481,13 @@ impl<'a> RemlState<'a> {
                  measured at the converged η); outer REML criterion now stationary in ρ"
             );
         }
-        // Capture the data-driven Beta precision `phi` from the first converged
-        // λ-search solve and freeze it for the rest of the search
-        // (#2369), exactly as for the NB θ / Tweedie φ / Gamma shape above.
-        // Measure `phi` at this solve's CONVERGED η, not at whatever value the
-        // per-solve moment lock left on `likelihood`: the λ-search runs with
-        // `refine_dispersion_at_converged_eta = false`, so on a COLD start the
-        // resolved value is the Pearson φ measured at the half-converged
-        // warm-start η — at the null predictor (μ ≈ 0.5) the residuals capture
-        // the full MARGINAL spread of y instead of its conditional spread, so
-        // that φ is far too small (the #2369 sibling "frozen at the null
-        // predictor" mean-attenuation bug). Freezing THAT value would pin the
-        // whole outer criterion to a mis-specified dispersion. This is one O(n)
-        // Pearson evaluation at an η the solve has already produced — no
-        // re-solve, and NOT a per-λ re-profile: the value is captured once and
-        // held fixed for every subsequent ρ, so `F(ρ) = REML(ρ, φ_frozen)` stays
-        // stationary in ρ exactly as #2369 requires. The single final reported
-        // fit still Pearson-refreshes φ at its own converged η. Which solve is
-        // "first" is pinned by the canonical anchor at ρ = 0 (#2363, see the
-        // Tweedie block above) — Beta is the family where letting the cache pick
-        // it moved the reported criterion by 16%.
+        // Capture the Beta precision φ once and hold it for the rest of the search (#2369), at this
+        // solve's converged η for the same reason as the Gamma shape above: at a half-converged η
+        // the residuals hold the marginal spread of y, not the conditional one, and φ comes out far
+        // too small.
+        //
+        // Which solve is the first is fixed by the canonical anchor at ρ = 0 (#2363, see the
+        // Tweedie block above); leaving it to the cache moved the reported Beta criterion.
         if matches!(
             resolved_likelihood_scale,
             gam_problem::ResolvedLikelihoodScale::BetaPrecision {
