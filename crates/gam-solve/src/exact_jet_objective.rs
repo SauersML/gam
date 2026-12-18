@@ -126,6 +126,7 @@ impl CertifiedMinimumError {
         match self {
             Self::Solver(
                 NewtonTrustRegionError::TrustRegionRejectFloor { last_solution }
+                | NewtonTrustRegionError::NoiseFloor { last_solution }
                 | NewtonTrustRegionError::MaxIterationsReached { last_solution },
             ) => Some(&last_solution.final_point),
             Self::Solver(_) => None,

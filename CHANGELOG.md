@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **The smoothing search without second derivatives takes fewer steps.** Some models give the search for the
+  smoothing parameters only slopes. When a step reached a point where the model couldn't be fitted, that search
+  tried many more steps before it went on; now such a point only shortens the step. One of its tests for
+  convergence compared a value with itself and could end the search while the criterion was still falling. It now
+  compares the new value with the last one.
 - **Smooths that end as straight lines are found in fewer steps.** Where the data want a smoothing parameter to
   be infinite, the search went out by a factor of e per step, up to eight steps in a row, each a fit of the
   model. Once nothing else is left to gain it now goes to the end in one step. A
