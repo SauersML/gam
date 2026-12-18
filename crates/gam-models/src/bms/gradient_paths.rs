@@ -4,14 +4,6 @@ use gam_math::jet_scalar::SymmetricQuadraticCoefficients;
 use gam_math::probability::normal_logcdf_derivatives;
 use gam_row_macros::row_program;
 
-/// The weighted location and scale of a latent score, with its effective sample
-/// size `(Σw)²/Σw²`.
-pub(crate) struct WeightedLocationScale {
-    pub(crate) mean: f64,
-    pub(crate) sd: f64,
-    pub(crate) effective_n: f64,
-}
-
 /// The weighted mean and standard deviation of `z`, refused where the weights
 /// carry fewer than two effective observations or the spread is inside the
 /// weighted mean's rounding band.
@@ -19,7 +11,7 @@ pub(crate) fn weighted_location_scale(
     z: &Array1<f64>,
     weights: &Array1<f64>,
     context: &str,
-) -> Result<WeightedLocationScale, String> {
+) -> Result<(f64, f64), String> {
     if z.len() != weights.len() {
         return Err(format!(
             "{context} latent-score normalization length mismatch: z={}, weights={}",
@@ -65,109 +57,7 @@ pub(crate) fn weighted_location_scale(
             "{context} requires z with positive finite weighted standard deviation"
         ));
     }
-    Ok(WeightedLocationScale {
-        mean,
-        sd,
-        effective_n,
-    })
-}
-
-pub(crate) fn standardize_latent_z_with_policy(
-    z: &Array1<f64>,
-    weights: &Array1<f64>,
-    context: &str,
-    policy: &LatentZPolicy,
-) -> Result<(Array1<f64>, LatentZNormalization), String> {
-    let WeightedLocationScale {
-        mean,
-        sd,
-        effective_n,
-    } = weighted_location_scale(z, weights, context)?;
-    let weight_sum = weights.iter().copied().sum::<f64>();
-    let target_norm = match policy.normalization {
-        LatentZNormalizationMode::None => LatentZNormalization { mean: 0.0, sd: 1.0 },
-        LatentZNormalizationMode::FitWeighted => LatentZNormalization { mean, sd },
-        LatentZNormalizationMode::Frozen {
-            mean: frozen_mean,
-            sd: frozen_sd,
-        } => LatentZNormalization {
-            mean: frozen_mean,
-            sd: frozen_sd,
-        },
-    };
-    let mean_tol = policy.mean_tol_multiplier / effective_n.sqrt();
-    let sd_tol = policy.sd_tol_multiplier / (2.0 * (effective_n - 1.0).max(1.0)).sqrt();
-    let check_msg = || {
-        format!(
-            "{context} requires z to already be approximately latent N(0,1) before identification normalization; got mean={mean:.6e}, sd={sd:.6e}, effective_n={effective_n:.1}, allowed_mean={mean_tol:.3e}, allowed_sd={sd_tol:.3e}"
-        )
-    };
-    if mean.abs() > mean_tol || (sd - 1.0).abs() > sd_tol {
-        match policy.check_mode {
-            LatentZCheckMode::Strict => return Err(check_msg()),
-            LatentZCheckMode::WarnOnly => log::debug!("{}", check_msg()),
-            LatentZCheckMode::Off => {}
-        }
-    }
-
-    let normalization = target_norm;
-    let z_std = normalization.apply(z, context)?;
-    // Standardized moments of z_std itself. `z_std` has weighted mean 0 and
-    // variance 1 only in `FitWeighted` mode; under `None`/`Frozen` its raw
-    // third/fourth moments are NOT the named statistics (a ×3-scaled Gaussian
-    // would read "excess_kurtosis≈240"), so center and scale by z_std's own
-    // weighted moments before labeling them skewness / excess kurtosis.
-    let std_mean = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * zi)
-        .sum::<f64>()
-        / weight_sum;
-    let std_var = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean) * (zi - std_mean))
-        .sum::<f64>()
-        / weight_sum;
-    // `z` passed the spread test above, and `apply` divides by a positive finite sd.
-    // So a non-positive variance here can only come from the standardized scores
-    // underflowing, and the moments below would read 0/0.
-    if !(std_var.is_finite() && std_var > 0.0) {
-        return Err(format!(
-            "{context} latent-score standardization left no representable spread (weighted variance {std_var:e})"
-        ));
-    }
-    let skew = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean).powi(3))
-        .sum::<f64>()
-        / weight_sum
-        / std_var.powf(1.5);
-    let kurt = z_std
-        .iter()
-        .zip(weights.iter())
-        .map(|(&zi, &wi)| wi * (zi - std_mean).powi(4))
-        .sum::<f64>()
-        / weight_sum
-        / (std_var * std_var)
-        - 3.0;
-    if skew.abs() > policy.max_abs_skew || kurt.abs() > policy.max_abs_excess_kurtosis {
-        let msg = format!(
-            "{context} requires z to be approximately Gaussian after identification normalization; got skewness={skew:.3}, excess_kurtosis={kurt:.3}"
-        );
-        match policy.check_mode {
-            LatentZCheckMode::Strict => return Err(msg),
-            LatentZCheckMode::WarnOnly => log::debug!("{}", msg),
-            LatentZCheckMode::Off => {}
-        }
-    }
-    if skew.abs() > 0.75 || kurt.abs() > 2.0 {
-        log::debug!(
-            "{context}: z has skewness={skew:.3} and excess kurtosis={kurt:.3}; latent-measure auto-selection will use empirical calibration unless stricter diagnostics pass"
-        );
-    }
-    Ok((z_std, normalization))
+    Ok((mean, sd))
 }
 
 pub fn padded_deviation_seed(seed: &Array1<f64>, min_iqr: f64, pad_fraction: f64) -> Array1<f64> {

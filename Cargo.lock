@@ -1351,7 +1351,6 @@ dependencies = [
  "gam-linalg",
  "gam-linalg-test-support",
  "gam-math",
- "gam-models",
  "gam-problem",
  "gam-runtime",
  "gam-workspace-hack",
