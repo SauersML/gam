@@ -59,87 +59,14 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
 
-    fn block_linear_constraints(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        spec: &ParameterBlockSpec,
-    ) -> Result<Option<ConstraintSet>, String> {
-        validate_block_count::<GamlssError>(
-            "BinomialLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(None);
-        }
-        // The nonnegativity rows are built from the design width, and the
-        // active-set solve applies them to the block's coefficient vector, so
-        // the two widths must agree.
-        let beta_dim = block_states
-            .get(block_idx)
-            .map(|state| state.beta.len())
-            .ok_or_else(|| GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleWiggleFamily wiggle-block constraints: block index {block_idx} is out of range for {} blocks",
-                    block_states.len()
-                ),
-            })?;
-        if spec.design.ncols() != beta_dim {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleWiggleFamily wiggle-block constraints: design has {} columns but the block coefficient vector has {beta_dim}",
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        Ok(monotone_wiggle_nonnegative_constraints(spec.design.ncols()))
-    }
-
     fn post_update_block_beta(
         &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        block_spec: &ParameterBlockSpec,
+        _: &[ParameterBlockState],
+        block: usize,
+        _: &ParameterBlockSpec,
         beta: Array1<f64>,
     ) -> Result<Array1<f64>, String> {
-        assert!(!block_spec.name.is_empty());
-        validate_block_count::<GamlssError>(
-            "BinomialLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        // The post-update hook may only rewrite the block in place: the
-        // returned vector is written straight back into this block's state, so
-        // it must keep the block's coefficient dimension.
-        let beta_dim = block_states
-            .get(block_idx)
-            .map(|state| state.beta.len())
-            .ok_or_else(|| GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleWiggleFamily post-update: block index {block_idx} is out of range for {} blocks",
-                    block_states.len()
-                ),
-            })?;
-        if beta.len() != beta_dim {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "BinomialLocationScaleWiggleFamily post-update: block {block_idx} updated beta has {} entries but the block holds {beta_dim}",
-                    beta.len()
-                ),
-            }
-            .into());
-        }
-        if block_idx != Self::BLOCK_WIGGLE {
-            return Ok(beta);
-        }
-        let beta = project_monotone_wiggle_beta_nonnegative(beta);
-        validate_monotone_wiggle_beta_nonnegative(
-            &beta,
-            "BinomialLocationScaleWiggleFamily post-update",
-        )?;
-        Ok(beta)
+        if block == Self::BLOCK_WIGGLE { onto_monotone_wiggle_cone(beta) } else { Ok(beta) }
     }
 
     /// The classical binomial deviance at the wiggled location-scale fitted

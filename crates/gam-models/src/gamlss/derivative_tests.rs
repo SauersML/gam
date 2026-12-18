@@ -13,7 +13,7 @@ use crate::custom_family::{
 use crate::survival::location_scale::SurvivalLocationScaleFamily;
 use crate::test_support::design_derivative;
 use gam_problem::test_support::spec_from_dense;
-use gam_problem::{BetaLogisticState, EvalMode, PenaltyMatrix};
+use gam_problem::{BetaLogisticState, EvalMode, LinearInequalityConstraints, PenaltyMatrix};
 use gam_terms::basis::{
     ImplicitDesignPsiDerivative, PsiDerivative, initializewiggle_knots_from_seed,
 };
@@ -804,11 +804,11 @@ fn mean_wiggle_derivatives_match_differences_932() {
 }
 
 /// The criterion in one smoothing parameter for each block and the ψ of the `predictors`, with a
-/// ridge on every block. `warp` is the wiggle's basis.
+/// ridge on every block. `warp` is the wiggle's basis and the bound on its coefficients.
 fn criterion<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     predictors: &[MovingBlock],
-    warp: Option<&Array2<f64>>,
+    warp: Option<(&Array2<f64>, LinearInequalityConstraints)>,
 ) -> impl Fn(&Array1<f64>, EvalMode) -> CustomFamilyJointHyperResult {
     let options = BlockwiseFitOptions {
         inner_tol: 1e-11,
@@ -831,8 +831,11 @@ fn criterion<F: CustomFamily + Clone + Send + Sync + 'static>(
             specs.push(ridge(format!("predictor {index}"), &block.at(&own)));
             derivatives.push(block.derivatives(&own));
         }
-        if let Some(basis) = warp {
-            specs.push(ridge("wiggle".to_string(), basis));
+        if let Some((basis, bound)) = &warp {
+            specs.push(ParameterBlockSpec {
+                linear_constraints: Some(bound.clone()),
+                ..ridge("wiggle".to_string(), basis)
+            });
             derivatives.push(Vec::new());
         }
         let layout = CustomFamilyHyperLayout::new(derivatives, Vec::new(), psi.to_owned())
@@ -880,8 +883,8 @@ fn the_outer_derivatives_match_differences_3201() {
     let predictors = [MovingBlock::new(PT, 2, 0.4)];
     let basis = warp_basis(&predictors[0].base);
     let family = mean_wiggle(StandardLink::Probit, case_weights());
-    let evaluate = criterion(&family, &predictors, Some(&basis));
     let bound = family.warp.never_falling();
+    let evaluate = criterion(&family, &predictors, Some((&basis, bound.clone())));
     for (warp_strength, on_the_bound) in [(5.0, false), (-1.2, true)] {
         let theta = Array1::from_vec(vec![-0.7, warp_strength, 0.0, 0.0]);
         let point = check_criterion(&evaluate, &theta);
