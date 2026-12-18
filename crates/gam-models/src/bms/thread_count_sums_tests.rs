@@ -2,7 +2,8 @@
 //! all rows. The same state must give the same bits however many threads add
 //! them.
 
-use super::factored_link_block_3290_tests::empirical_flex_fixture;
+use super::LatentMeasureKind;
+use super::test_support::{FlexFixture, five_point_law};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
 use gam_problem::ParameterBlockState;
 use ndarray::{Array1, Array2};
@@ -14,7 +15,8 @@ const ROWS: usize = 8 * gam_linalg::pairwise_reduce::BASE_CHUNK;
 
 #[test]
 fn row_sums_of_a_flexible_fit_keep_their_bits_on_any_number_of_threads() {
-    let (mut family, fixture_states) = empirical_flex_fixture(3, 0.32);
+    let law = LatentMeasureKind::GlobalEmpirical { grid: five_point_law() };
+    let FlexFixture { mut family, beta, .. } = FlexFixture::new(law, 3).keep([false, true]);
     let unit = |row: usize, step: f64| ((row as f64 + 0.5) * step).fract();
     let design = |step: f64| {
         Array2::from_shape_fn((ROWS, 2), |(row, column)| {
@@ -35,10 +37,9 @@ fn row_sums_of_a_flexible_fit_keep_their_bits_on_any_number_of_threads() {
         },
         ParameterBlockState {
             eta: Array1::zeros(ROWS),
-            beta: fixture_states[3].beta.clone(),
+            beta: beta.slice(ndarray::s![4..]).to_owned() * 10.0,
         },
     ];
-    family.score_warp = None;
     family.y = Arc::new(Array1::from_shape_fn(ROWS, |row| {
         if unit(row, 0.732_051) < 0.4 { 1.0 } else { 0.0 }
     }));

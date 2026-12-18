@@ -1721,8 +1721,7 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
 ///   * fourth order: [`survival_ls_wiggle_second_directional_derivative_dense`],
 ///     the contracted `D_u D_v H = Σ_cd ℓ_abcd u_c v_d`,
 /// — and pins each against an INDEPENDENT Richardson-extrapolated 5-point
-/// central-difference witness built from OTHER production entry points, exactly as
-/// `flex_verify_932_tests` differences the hand path's own returned value:
+/// central-difference witness built from OTHER production entry points:
 ///   * `D_dir H` is cross-checked against a Richardson derivative of the
 ///     production joint Hessian [`survival_ls_wiggle_joint_hessian_dense`]
 ///     along the coefficient direction `dir` (the coefficient→KW-primary map is

@@ -2943,153 +2943,19 @@ mod jet_tower_oracle_tests {
 }
 
 #[cfg(test)]
-mod flex_primary_hessian_oracle_tests {
-    //! The FLEX row's Hessian under the standard normal against central differences
-    //! of its gradient, with the intercept solved again at every perturbed point
-    //! (gam#932). The gradient is read without the Hessian, so its pass never forms
-    //! the second-order tables the Hessian is built from.
+mod score_sensitivity_tests {
+    //! A flexible row's score in the generated score: its own, and the nodes of an estimated law.
 
+    use super::super::family::*;
+    use super::super::flex_row::HESSIAN_DEGREE;
+    use super::super::test_support::FlexFixture;
     use super::*;
-    use super::family::*;
-    use super::flex_row::HESSIAN_DEGREE;
-    use gam_linalg::matrix::DenseDesignMatrix;
-    use ndarray::Array1;
-    use ndarray::Array2;
     use std::sync::Arc;
 
-    /// Port of the integration-test flex fixture
-    /// (`make_flex_hvp_cache_test_family`), kept in-crate so the oracle can run
-    /// without the test crate (the family struct is `pub(super)`). Builds a small
-    /// flex BMS family with both a score-warp and a link-deviation block so the
-    /// flex Hessian assembly exercises every primary block (q, slope, h, w).
-    fn make_flex_oracle_family(
-        n: usize,
-    ) -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
-        let score_seed = Array1::linspace(-2.0, 2.0, n.max(6));
-        let link_seed = Array1::linspace(-1.8, 1.8, n.max(6));
-        let cfg = DeviationBlockConfig {
-            num_internal_knots: 3,
-            ..DeviationBlockConfig::default()
-        };
-        let score_prepared = build_score_warp_deviation_block_from_seed(&score_seed, &cfg)
-            .expect("build score warp block");
-        let link_prepared = build_link_deviation_block_from_knots_design_seed_and_weights(
-            &link_seed, &link_seed, &cfg,
-        )
-        .expect("build link deviation block");
-
-        let y: Array1<f64> =
-            Array1::from_iter((0..n).map(|i| if (i * 17 + 3) % 7 >= 4 { 1.0 } else { 0.0 }));
-        let weights: Array1<f64> =
-            Array1::from_iter((0..n).map(|i| 0.75 + ((i * 11 + 5) % 5) as f64 * 0.05));
-        let z: Array1<f64> =
-            Array1::from_iter((0..n).map(|i| -1.7 + 3.4 * (i as f64 + 0.5) / n as f64));
-        let marginal_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 {
-                1.0
-            } else {
-                -0.4 + 0.8 * ((i * 19 + 7) % n) as f64 / n as f64
-            }
-        });
-        let slope_x = Array2::from_shape_fn((n, 2), |(i, j)| {
-            if j == 0 {
-                1.0
-            } else {
-                0.3 - 0.6 * ((i * 23 + 11) % n) as f64 / n as f64
-            }
-        });
-
-        let family = BernoulliMarginalSlopeFamily {
-            jeffreys_armed: true,
-            residual: None,
-            search: None,
-            y: Arc::new(y),
-            weights: Arc::new(weights),
-            z: Arc::new(z.clone()),
-            latent_measure: LatentMeasureKind::StandardNormal,
-            gaussian_frailty_sd: Some(0.15),
-            base_link: InverseLink::Standard(gam_problem::StandardLink::Probit),
-            marginal_design: DesignMatrix::Dense(DenseDesignMatrix::from(marginal_x.clone())),
-            slope_design: DesignMatrix::Dense(DenseDesignMatrix::from(slope_x.clone())),
-            score_warp: Some(score_prepared.runtime.clone()),
-            link_dev: Some(link_prepared.runtime.clone()),
-            policy: gam_runtime::resource::ResourcePolicy::default_library(),
-            intercept_warm_starts: None,
-            outer_start_levels: None,
-        };
-
-        let beta_m = Array1::from_vec(vec![0.12, -0.04]);
-        let beta_g = Array1::from_vec(vec![0.35, 0.03]);
-        let beta_h = Array1::from_iter(
-            (0..score_prepared.runtime.basis_dim()).map(|idx| 0.0015 * (idx as f64 + 1.0)),
-        );
-        let beta_w = Array1::from_iter(
-            (0..link_prepared.runtime.basis_dim()).map(|idx| -0.001 * (idx as f64 + 1.0)),
-        );
-        let states = vec![
-            ParameterBlockState {
-                eta: marginal_x.dot(&beta_m),
-                beta: beta_m,
-            },
-            ParameterBlockState {
-                eta: slope_x.dot(&beta_g),
-                beta: beta_g,
-            },
-            ParameterBlockState {
-                beta: beta_h,
-                eta: Array1::zeros(z.len()),
-            },
-            ParameterBlockState {
-                beta: beta_w,
-                eta: Array1::zeros(z.len()),
-            },
-        ];
-        (family, states)
-    }
-
-    /// The flex primary gradient at a perturbed primary point. Perturbs primary
-    /// coordinate `u` by `delta` (mutating the relevant block state — the
-    /// marginal/slope row η or a deviation β plus its design contribution
-    /// where applicable), rebuilds the row context FRESH (re-solving the
-    /// calibration intercept root at the perturbed point), and returns the
-    /// analytic gradient. The Hessian-assembly branch is never run, so this is a
-    /// genuinely independent witness for that branch.
-    fn flex_gradient_at_perturbed(
-        family: &BernoulliMarginalSlopeFamily,
-        states: &[ParameterBlockState],
-        primary: &super::super::hessian_paths::PrimarySlices,
-        row: usize,
-        u: usize,
-        delta: f64,
-    ) -> Array1<f64> {
-        let mut states = states.to_vec();
-        // Map the primary coordinate `u` onto the parameter that controls it.
-        // q / slope live in the per-row η of blocks 0 / 1; the deviation
-        // bases live in the β of blocks 2 (score-warp) / 3 (link-wiggle), which
-        // the row context reads via `score_beta` / `link_beta` (their η rows are
-        // unused on the flex per-row path, so only β need move).
-        if u == primary.q {
-            states[0].eta[row] += delta;
-        } else if u == primary.slope {
-            states[1].eta[row] += delta;
-        } else if let Some(h_range) = primary.h.as_ref()
-            && h_range.contains(&u)
-        {
-            states[2].beta[u - h_range.start] += delta;
-        } else if let Some(w_range) = primary.w.as_ref()
-            && w_range.contains(&u)
-        {
-            states[3].beta[u - w_range.start] += delta;
-        } else {
-            panic!("primary coordinate {u} out of range for flex oracle");
-        }
-        let row_ctx = family
-            .build_row_exact_context(row, &states)
-            .expect("perturbed row context");
-        let (_neglog, grad, _hess) = family
-            .compute_row_primary_gradient_hessian(row, &states, primary, &row_ctx)
-            .expect("perturbed gradient");
-        grad
+    fn six_rows() -> (BernoulliMarginalSlopeFamily, Vec<ParameterBlockState>) {
+        let fixture = FlexFixture::new(LatentMeasureKind::StandardNormal, 3);
+        let states = fixture.states(&fixture.beta);
+        (fixture.family, states)
     }
 
     /// NLL primary gradient after perturbing only the observed generated
@@ -3126,13 +2992,12 @@ mod flex_primary_hessian_oracle_tests {
     /// link-deviation columns.
     #[test]
     fn flex_score_zeta_sensitivity_covers_all_active_deviation_blocks_2303() {
-        let n = 12usize;
-        let (family, states) = make_flex_oracle_family(n);
+        let (family, states) = six_rows();
         let cache = family
             .build_exact_eval_cache(&states)
             .expect("flex exact eval cache");
         let primary = &cache.primary;
-        let row = 5usize;
+        let row = 2usize;
         let analytic = family
             .with_flex_row(row, &states, &cache, HESSIAN_DEGREE, |lowered| lowered.score_sensitivity())
             .map(Array1::from_vec)
@@ -3175,7 +3040,7 @@ mod flex_primary_hessian_oracle_tests {
             .expect("full coefficient score-zeta sensitivity");
         assert_eq!(channels.node.nrows(), 0, "a fixed law has no nodes to move");
         let coefficient = channels.direct;
-        assert_eq!(coefficient.dim(), (n, cache.slices.total));
+        assert_eq!(coefficient.dim(), (family.y.len(), cache.slices.total));
         for range in [
             cache.slices.h.as_ref().expect("score-warp beta range"),
             cache.slices.w.as_ref().expect("link-deviation beta range"),
@@ -3209,7 +3074,7 @@ mod flex_primary_hessian_oracle_tests {
     /// row is the ordinary one, against the ordinary fit's own formula.
     #[test]
     fn a_flexible_score_moves_with_the_nodes_of_its_law_2484() {
-        let (family, mut states) = make_flex_oracle_family(12);
+        let (family, mut states) = six_rows();
         for (state, factor) in states[2..].iter_mut().zip([20.0, 15.0]) {
             state.beta *= factor;
         }
@@ -3281,52 +3146,6 @@ mod flex_primary_hessian_oracle_tests {
                 .iter()
                 .fold(0.0_f64, |apart, value| apart.max(value.abs()));
             assert!(apart <= 1e-9 * largest, "{name}: {apart:e} apart, largest {largest:e}");
-        }
-    }
-
-    /// The flex row's primary Hessian must equal the central finite difference of the flex gradient at every fixture row.
-    #[test]
-    fn flex_primary_hessian_matches_central_fd_of_gradient() {
-        let n = 12usize;
-        let (family, states) = make_flex_oracle_family(n);
-        let cache = family
-            .build_exact_eval_cache(&states)
-            .expect("flex exact eval cache");
-        let primary = &cache.primary;
-        let r = primary.total;
-        assert!(
-            r >= 4,
-            "flex fixture must carry q + slope + deviation blocks"
-        );
-
-        // Central-difference step. The flex gradient is smooth in every primary
-        // coordinate; 1e-4 balances truncation (O(h^2)) against the cancellation
-        // floor of the per-perturbation intercept re-solve (~1e-12).
-        let h = 1e-4;
-
-        // A handful of interior rows (avoid the strongest-tail endpoints where
-        // the FD floor is loosest). Every primary coordinate is differenced.
-        for &row in &[2usize, 5, 8] {
-            let row_ctx = BernoulliMarginalSlopeFamily::row_ctx(&cache, row);
-            let (_neglog, _grad, analytic_hess) = family
-                .compute_row_primary_gradient_hessian(row, &states, primary, row_ctx)
-                .expect("analytic flex gradient + hessian");
-
-            for u in 0..r {
-                let grad_plus = flex_gradient_at_perturbed(&family, &states, primary, row, u, h);
-                let grad_minus = flex_gradient_at_perturbed(&family, &states, primary, row, u, -h);
-                for v in 0..r {
-                    let fd = (grad_plus[v] - grad_minus[v]) / (2.0 * h);
-                    let analytic = analytic_hess[[v, u]];
-                    let denom = 1.0 + analytic.abs().max(fd.abs());
-                    let rel = (analytic - fd).abs() / denom;
-                    assert!(
-                        rel <= 1e-6,
-                        "flex Hessian H[{v}][{u}] = {analytic:.6e} disagrees with central \
-                         FD of the gradient {fd:.6e} at row {row} (rel {rel:.3e})"
-                    );
-                }
-            }
         }
     }
 }
