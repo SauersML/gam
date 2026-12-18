@@ -28,6 +28,7 @@ use crate::rho_optimizer::{OuterFirstOrderMeasurement, certified_optimum};
 use gam_linalg::utils::inf_norm;
 use std::sync::atomic::Ordering;
 
+mod averaged_law;
 mod identified_rank;
 pub(super) mod inference;
 mod inference_factor;
@@ -320,6 +321,7 @@ pub(crate) fn optimize_external_design_with_specs(
         .collect();
     let fit = AcceptedFit {
         state: &state,
+        config: &cfg,
         conditioning: &conditioning,
         outer: &outer,
         rho: &rho,
@@ -559,6 +561,26 @@ fn accept_fit(
     offset: ArrayView1<'_, f64>,
     rho: &Array1<f64>,
 ) -> Result<PirlsResult, EstimationError> {
+    // The search's last mode is at this ρ.
+    let mode = state
+        .warm_start_beta
+        .read()
+        .expect("warm-start beta lock poisoned")
+        .clone();
+    fit_from(state, cfg, constraints, y, w, offset, rho, mode.as_ref())
+}
+
+/// [`accept_fit`] from the coefficients `start`, or from none where they lead nowhere.
+fn fit_from(
+    state: &RemlState<'_>,
+    cfg: &RemlConfig,
+    constraints: Option<&pirls::LinearInequalityConstraints>,
+    y: ArrayView1<'_, f64>,
+    w: ArrayView1<'_, f64>,
+    offset: ArrayView1<'_, f64>,
+    rho: &Array1<f64>,
+    start: Option<&Coefficients>,
+) -> Result<PirlsResult, EstimationError> {
     let statistics = state.gaussian_fixed_cache_if_eligible();
     let mut config = cfg.as_pirls_config();
     // The outer search estimated `θ`, so every solve holds it.
@@ -600,14 +622,8 @@ fn accept_fit(
             fit
         })
     };
-    // The search's last mode is at this ρ.
-    let mode = state
-        .warm_start_beta
-        .read()
-        .expect("warm-start beta lock poisoned")
-        .clone();
-    if let Some(mode) = mode
-        && let Ok(fit) = solve(Some(&mode))
+    if let Some(start) = start
+        && let Ok(fit) = solve(Some(start))
         && fit.status.is_converged()
     {
         return Ok(fit);
