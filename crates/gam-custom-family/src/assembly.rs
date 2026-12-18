@@ -19,7 +19,7 @@ fn inner_assembly<'dp>(
     rho_curvature_scale: f64,
     hessian_logdet_correction: f64,
     options: &BlockwiseFitOptions,
-    deriv_provider: Box<dyn HessianDerivativeProvider + 'dp>,
+    deriv_provider: Arc<dyn HessianDerivativeProvider + 'dp>,
     ext_bundle: Option<ExtCoordBundle>,
 ) -> Result<(gam_solve::estimate::reml::assembly::InnerAssembly<'dp>, Vec<f64>), CustomFamilyError> {
     use gam_problem::PenaltyCoordinate;
@@ -272,8 +272,8 @@ pub(crate) fn joint_outer_evaluate(
     let criterion_rank =
         projected.then(|| kernel.as_ref().map_or(0, |kernel| kernel.h_proj_inverse.nrows()));
 
-    let provider: Box<dyn HessianDerivativeProvider> = match jeffreys.as_ref() {
-        Some(jeffreys) => Box::new(JeffreysAwareJointDerivatives {
+    let provider: Arc<dyn HessianDerivativeProvider> = match jeffreys.as_ref() {
+        Some(jeffreys) => Arc::new(JeffreysAwareJointDerivatives {
             inner: Box::new(drifts),
             jeffreys: CriterionJeffreysDrifts {
                 drifts: Arc::clone(&jeffreys.drifts),
@@ -282,7 +282,7 @@ pub(crate) fn joint_outer_evaluate(
             },
             p: total,
         }),
-        None => Box::new(drifts),
+        None => Arc::new(drifts),
     };
 
     // The scores `g_j = ∂_{ψ_j} ∇_β F` in the natural frame, where `∂β̂/∂ψ_j = −H⁻¹ g_j`: the

@@ -7,7 +7,7 @@
 use crate::custom_family::family_trait::{
     ExactNewtonJointGradientEvaluation, GradientAccumulation,
 };
-use crate::{CustomFamilyError, DenseMatrixHyperOperator, EvalMode, HyperOperator};
+use crate::{DenseMatrixHyperOperator, EvalMode, HyperOperator};
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
@@ -22,9 +22,8 @@ pub use crate::{
 
 /// Family-owned exact coefficient-Hessian workspace for joint Newton fitting.
 ///
-/// Implementations may expose dense matrices, matrix-free products, or both.
-/// `Ok(None)` means a representation is unavailable; `Err` reports failure to
-/// evaluate the family at the workspace's current coefficient state.
+/// `Ok(None)` means that the workspace doesn't hold what was asked for and the family is asked
+/// instead; `Err` reports a failure to evaluate the family at the workspace's coefficients.
 pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
     /// Pre-build any per-row jet caches the workspace will hand to the
     /// outer-eval directional-derivative path. Called once when the
@@ -97,109 +96,6 @@ pub trait ExactNewtonJointHessianWorkspace: Send + Sync {
     /// `Ok(None)` means the workspace does not measure the terms its gradient sums;
     /// `Err` reports evaluation failure.
     fn joint_gradient_accumulation(&self) -> Result<Option<GradientAccumulation>, String> {
-        Ok(None)
-    }
-
-    /// Whether `hessian_matvec` / `hessian_matvec_into` will return `Some`.
-    /// The solve builds the Hessian from products where there is no dense build.
-    /// Returning `false` is equivalent to returning `Ok(None)` from
-    /// `hessian_matvec` but avoids allocating and running a full HVP sweep
-    /// against a zero vector just to discover unavailability.
-    /// Default is `false` matching the base-trait `hessian_matvec` returning
-    /// `Ok(None)`. Concrete impls that override `hessian_matvec` must also
-    /// override this to return `true`.
-    fn hessian_matvec_available(&self) -> bool {
-        false
-    }
-
-    /// Apply the coefficient Hessian to one flattened coefficient direction.
-    ///
-    /// The input must have the workspace coefficient dimension and contain no
-    /// NaNs. `Ok(None)` means matrix-free application is unavailable; `Err`
-    /// reports a family evaluation or dimension error.
-    fn hessian_matvec(&self, arr: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        assert!(arr.iter().all(|v| !v.is_nan()));
-        Ok(None)
-    }
-
-    /// Write-into variant of `hessian_matvec`. The default implementation
-    /// delegates to the legacy owned-return form and copies the result into
-    /// `out`, providing back-compat without per-impl work. Concrete impls in
-    /// the inner-Newton large-scale hot path (Bernoulli marginal-slope and
-    /// survival marginal-slope) override this to write directly into the
-    /// caller-owned buffer, eliminating per-PCG-iter `Array1` allocations.
-    fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        match self.hessian_matvec(v)? {
-            Some(result) => {
-                if result.len() != out.len() {
-                    return Err(CustomFamilyError::DimensionMismatch {
-                        reason: format!(
-                            "hessian_matvec_into: result length {} != out length {}",
-                            result.len(),
-                            out.len()
-                        ),
-                    }
-                    .to_string());
-                }
-                out.assign(&result);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Batched multi-RHS Hessian apply: writes `H · V` into `out`, where `V`
-    /// and `out` are `(total, n_rhs)` with each column an independent
-    /// direction. Returns `Ok(true)` when the apply was performed and
-    /// `Ok(false)` when the workspace exposes no matrix-free apply (mirroring
-    /// `hessian_matvec_into`).
-    ///
-    /// The default implementation applies `hessian_matvec_into` column by
-    /// column, so every existing workspace gets a correct batched apply for
-    /// free and the batched result is, column for column, **numerically
-    /// identical** to looping the single-vector HVP. Workspaces whose Hessian
-    /// is `Σ_i Jᵢᵀ Hᵢ Jᵢ` over a streamed/tiled per-row primary Hessian `Hᵢ`
-    /// (Bernoulli marginal-slope) override this to sweep each row tile **once**
-    /// and apply its `Hᵢ` to all `n_rhs` columns in that single pass — the
-    /// per-tile `Hᵢ` read and the design-row projection are then amortised
-    /// across every RHS instead of paid once per column. This is the
-    /// representation that makes dense reconstruction of a matrix-free operator
-    /// (`H = H · [e_0 | … | e_{p-1}]`) one tile sweep wide instead of `p`.
-    fn hessian_apply_mat(
-        &self,
-        v_cols: &Array2<f64>,
-        out: &mut Array2<f64>,
-    ) -> Result<bool, String> {
-        if v_cols.nrows() != out.nrows() || v_cols.ncols() != out.ncols() {
-            return Err(CustomFamilyError::DimensionMismatch {
-                reason: format!(
-                    "hessian_apply_mat: v_cols {}x{} != out {}x{}",
-                    v_cols.nrows(),
-                    v_cols.ncols(),
-                    out.nrows(),
-                    out.ncols()
-                ),
-            }
-            .to_string());
-        }
-        let total = v_cols.nrows();
-        let mut col_in = Array1::<f64>::zeros(total);
-        let mut col_out = Array1::<f64>::zeros(total);
-        for col in 0..v_cols.ncols() {
-            col_in.assign(&v_cols.column(col));
-            if !self.hessian_matvec_into(&col_in, &mut col_out)? {
-                return Ok(false);
-            }
-            out.column_mut(col).assign(&col_out);
-        }
-        Ok(true)
-    }
-
-    /// Return the coefficient-Hessian diagonal in flattened block order.
-    ///
-    /// `Ok(None)` means the diagonal is unavailable without materialization;
-    /// `Err` reports evaluation failure.
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
         Ok(None)
     }
 

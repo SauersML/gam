@@ -106,6 +106,11 @@ impl SparseDesignMatrix {
         })
     }
 
+    /// The ascending columns and the values stored in one row.
+    pub fn stored_row(&self, row: usize) -> (&[usize], &[f64]) {
+        sparse_row(self.by_rows(), row)
+    }
+
     fn gram_pattern(&self) -> &GramPattern {
         self.gram_pattern.get_or_init(|| GramPattern::new(&self.matrix, self.by_rows()))
     }
@@ -171,7 +176,7 @@ impl SparseDesignMatrix {
         }
         out.fill(0.0);
         for (row, mut out) in rows.zip(out.rows_mut()) {
-            let (columns, values) = sparse_row(self.by_rows(), row);
+            let (columns, values) = self.stored_row(row);
             for (&column, &value) in columns.iter().zip(values) {
                 out[column] = value;
             }

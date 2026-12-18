@@ -438,6 +438,9 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
         // for column: `mul_vec(e_j)` is exactly column `j` of this matrix.
         let mut out = Array2::<f64>::zeros((self.dim, self.dim));
         for pair in &self.pair_coeffs {
+            if pair.coeff.iter().all(|&c| c == 0.0) {
+                continue;
+            }
             let (a, b) = (&self.channels[pair.a], &self.channels[pair.b]);
             let block = if pair.a == pair.b {
                 xt_diag_x_design(a.design.matrix(), &pair.coeff)
@@ -445,10 +448,13 @@ impl gam_problem::HyperOperator for RowCoeffOperator {
                 xt_diag_y_design(a.design.matrix(), &pair.coeff, b.design.matrix())
             }
             .expect("one finite coefficient per row");
+            // X_bᵀ diag(coeff) X_a is the transpose of the block. Where both channels read the
+            // same coefficients the two are added first, so that both triangles round alike.
+            let shared = pair.a != pair.b && a.range == b.range;
+            let block = if shared { &block + &block.t() } else { block };
             let mut upper = out.slice_mut(s![a.range.clone(), b.range.clone()]);
             upper += &block;
-            if pair.a != pair.b {
-                // X_bᵀ diag(coeff) X_a is the transpose of the block above.
+            if pair.a != pair.b && !shared {
                 let mut lower = out.slice_mut(s![b.range.clone(), a.range.clone()]);
                 lower += &block.t();
             }

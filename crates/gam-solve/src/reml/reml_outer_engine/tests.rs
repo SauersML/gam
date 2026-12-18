@@ -1200,8 +1200,11 @@ fn assembled_outer_hessian(
 fn outer_hessian_by_definition(solution: &InnerSolution<'_>, lambdas: &[f64]) -> Array2<f64> {
     let hop = &*solution.hessian_op;
     let response = solution.mode_response_operator();
-    let correct = |correction: Result<Option<Array2<f64>>, String>| {
-        correction.unwrap().unwrap_or_else(|| Array2::zeros((hop.dim(), hop.dim())))
+    let correct = |drifts: Result<Vec<Option<DriftDerivResult>>, String>| {
+        drifts.unwrap().pop().flatten().map_or_else(
+            || Array2::zeros((hop.dim(), hop.dim())),
+            |drift| drift.into_operator().to_dense(),
+        )
     };
     let kernel = solution
         .penalty_subspace_trace
@@ -1239,7 +1242,7 @@ fn outer_hessian_by_definition(solution: &InnerSolution<'_>, lambdas: &[f64]) ->
         .iter()
         .zip(&v)
         .map(|(frozen, v)| {
-            frozen + &correct(solution.deriv_provider.hessian_derivative_correction(v))
+            frozen + &correct(solution.deriv_provider.first(std::slice::from_ref(v)))
         })
         .collect();
 
@@ -1262,11 +1265,11 @@ fn outer_hessian_by_definition(solution: &InnerSolution<'_>, lambdas: &[f64]) ->
                 }
             };
             let rhs = moving[j].dot(&v[i]) + frozen[i].dot(&v[j]) - &pair.g;
-            let second = correct(solution.deriv_provider.hessian_second_derivative_correction(
-                &v[i],
-                &v[j],
-                &response.solve(&rhs),
-            ));
+            let second = correct(solution.deriv_provider.second(&[(
+                v[i].clone(),
+                v[j].clone(),
+                response.solve(&rhs),
+            )]));
             let second_drift = match (&pair.b_operator, pair.b_mat.nrows()) {
                 (Some(operator), _) => second + operator.to_dense(),
                 (None, 0) => second,
@@ -1514,7 +1517,7 @@ fn the_residual_correction_of_a_design_coordinate_is_exact_to_third_order() {
         solution.penalty_coords = Vec::new();
         solution.penalty_logdet =
             PenaltyLogdetDerivs { value_error: 0.0, value: 0.0, first: Array1::zeros(0), second: None };
-        solution.deriv_provider = Box::new(SinglePredictorGlmDerivatives {
+        solution.deriv_provider = Arc::new(SinglePredictorGlmDerivatives {
             c_array: slope,
             d_array: None,
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
@@ -1815,7 +1818,7 @@ pub(crate) fn outer_hessian_with_operator_drifts_and_glm_corrections_matches_its
             first: array![0.4],
             second: Some(array![[0.13]]),
         },
-        deriv_provider: Box::new(deriv_provider),
+        deriv_provider: Arc::new(deriv_provider),
         n_observations: 3,
         dispersion: DispersionHandling::Fixed {
             phi: 1.0,
@@ -1942,7 +1945,7 @@ pub(crate) fn outer_hessian_from_the_contracted_psi_hook_matches_the_pair_callba
                 first: array![0.4],
                 second: Some(array![[0.13]]),
             },
-            deriv_provider: Box::new(deriv_provider),
+            deriv_provider: Arc::new(deriv_provider),
             n_observations: 3,
             dispersion: DispersionHandling::Fixed {
                 phi: 1.0,
@@ -2073,7 +2076,7 @@ pub(crate) fn outer_hessian_on_a_rank_two_penalty_subspace_matches_its_definitio
             first: array![0.4, -0.2],
             second: Some(array![[0.13, 0.02], [0.02, 0.09]]),
         },
-        deriv_provider: Box::new(deriv_provider),
+        deriv_provider: Arc::new(deriv_provider),
         hessian_logdet_correction: logdet_h_proj - hop.logdet(),
         penalty_subspace_trace: Some(Arc::new(PenaltySubspaceTrace {
             dropped_basis: Array2::zeros((u_s.nrows(), 0)),
@@ -2125,7 +2128,7 @@ pub(crate) fn outer_hessian_on_a_penalty_subspace_with_an_extended_coordinate_ma
             first: array![0.4],
             second: Some(array![[0.13]]),
         },
-        deriv_provider: Box::new(deriv_provider),
+        deriv_provider: Arc::new(deriv_provider),
         hessian_logdet_correction: h_proj.ln() - hop.logdet(),
         penalty_subspace_trace: Some(Arc::new(PenaltySubspaceTrace {
             dropped_basis: Array2::zeros((2, 0)),
@@ -3763,7 +3766,7 @@ pub(crate) fn dense_cholesky_rejects_asymmetric_and_non_positive_definite_inputs
 /// with `c = dW/dη = W·(1−2μ)`; the FD reference is built from `W` directly, so a
 /// dropped leading minus or a wrong `c` sign fails.
 #[test]
-pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
+pub(crate) fn single_predictor_glm_first_drift_matches_fd() {
     let x = array![[1.0, 0.2], [-0.4, 1.1], [0.7, -0.8]];
     let beta0 = array![0.35, -0.2];
     let sigmoid = |z: f64| 1.0 / (1.0 + (-z).exp());
@@ -3783,9 +3786,13 @@ pub(crate) fn single_predictor_glm_hessian_derivative_correction_matches_fd() {
 
     let v_k = array![0.5, -0.3];
     let analytic = provider
-        .hessian_derivative_correction(&v_k)
-        .expect("glm correction evaluates")
-        .expect("glm provider returns a correction");
+        .first(std::slice::from_ref(&v_k))
+        .expect("glm drift evaluates")
+        .pop()
+        .flatten()
+        .expect("glm provider returns a drift")
+        .into_operator()
+        .to_dense();
 
     // Independent FD of H(β) = Xᵀ diag(W(Xβ)) X along β̂_{ρk} = −v_k, assembled
     // directly from W (no reuse of the provider's c-array path).
@@ -3949,15 +3956,17 @@ fn trace_logdet_block_root_prices_channel_b_at_root_scale() {
 struct ModeResponseLinearDrift;
 
 impl HessianDerivativeProvider for ModeResponseLinearDrift {
-    fn hessian_derivative_correction(
-        &self,
-        mode_response: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        Ok(Some(Array2::from_diag(mode_response)))
-    }
-
     fn has_corrections(&self) -> bool {
         true
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let drift = |v: &Array1<f64>| Some(DriftDerivResult::Dense(Array2::from_diag(v)));
+        Ok(responses.iter().map(drift).collect())
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        Err(format!("no second-order drift for {} pairs", pairs.len()))
     }
 }
 
@@ -3966,18 +3975,17 @@ impl HessianDerivativeProvider for ModeResponseLinearDrift {
 struct NoDrift;
 
 impl HessianDerivativeProvider for NoDrift {
-    fn hessian_derivative_correction(
-        &self,
-        mode_response: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        // Shape read off the mode response rather than hard-coded, so this
-        // stays a "no drift" provider at any coefficient width.
-        let width = mode_response.len();
-        Ok(Some(Array2::zeros((width, width))))
-    }
-
     fn has_corrections(&self) -> bool {
         true
+    }
+
+    fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        let zero = |v: &Array1<f64>| DriftDerivResult::Dense(Array2::zeros((v.len(), v.len())));
+        Ok(responses.iter().map(|v| Some(zero(v))).collect())
+    }
+
+    fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+        Err(format!("no second-order drift for {} pairs", pairs.len()))
     }
 }
 
@@ -3996,7 +4004,7 @@ fn spd(diagonal: [f64; 2]) -> Arc<dyn HessianFactorization> {
 /// drift provider vary.
 fn mode_response_solution(
     mode_response_op: Option<Arc<dyn HessianFactorization>>,
-    deriv_provider: Box<dyn HessianDerivativeProvider + 'static>,
+    deriv_provider: Arc<dyn HessianDerivativeProvider>,
 ) -> InnerSolution<'static> {
     InnerSolution {
         log_likelihood: 0.0,
@@ -4031,22 +4039,31 @@ fn mode_response_solution(
 fn a_cholesky_factor_reaches_the_row_kernel_that_contracts_it() {
     struct RowKernel;
     impl HessianDerivativeProvider for RowKernel {
-        fn hessian_derivative_correction(&self, v: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
-            Ok(Some(Array2::from_diag(v)))
+        fn has_corrections(&self) -> bool {
+            true
         }
-        fn hessian_second_derivative_correction(&self, v: &Array1<f64>, w: &Array1<f64>, u: &Array1<f64>) -> Result<Option<Array2<f64>>, String> {
-            Err(format!("a pair's drift was formed from {}, {} and {} coefficients", v.len(), w.len(), u.len()))
+
+        fn first(&self, responses: &[Array1<f64>]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+            let drift = |v: &Array1<f64>| Some(DriftDerivResult::Dense(Array2::from_diag(v)));
+            Ok(responses.iter().map(drift).collect())
         }
-        fn hessian_second_derivative_correction_traces(&self, factor: &Array2<f64>, triples: &[(Array1<f64>, Array1<f64>, Array1<f64>)]) -> Result<Option<Vec<f64>>, String> {
+
+        fn second(&self, pairs: &[PairResponse]) -> Result<Vec<Option<DriftDerivResult>>, String> {
+            Err(format!("the drifts of {} pairs were formed", pairs.len()))
+        }
+
+        fn second_traces(
+            &self,
+            factor: &Array2<f64>,
+            pairs: &[PairResponse],
+        ) -> Result<Option<Vec<f64>>, String> {
             let kernel = factor.dot(&factor.t());
-            Ok(Some(triples.iter().map(|(_, _, u)| kernel.diag().dot(u)).collect()))
+            Ok(Some(pairs.iter().map(|(_, _, u)| kernel.diag().dot(u)).collect()))
         }
-        fn has_hessian_second_derivative_correction_traces(&self) -> bool { true }
-        fn has_corrections(&self) -> bool { true }
     }
     let hessian = array![[3.0, 1.0], [1.0, 5.0]];
     let entry = |operator: Arc<dyn HessianFactorization>| {
-        let mut solution = mode_response_solution(None, Box::new(RowKernel));
+        let mut solution = mode_response_solution(None, Arc::new(RowKernel));
         solution.hessian_op = operator;
         solution.penalty_logdet.second = Some(Array2::zeros((1, 1)));
         assembled_outer_hessian(&solution, &[1.3]).unwrap()[[0, 0]]
@@ -4272,7 +4289,7 @@ pub(crate) fn a_saddle_on_the_active_face_is_refused_as_a_fold_2765() {
 /// provider (gam#2765).
 fn fold_fixture_solution(
     curvature: [f64; 2],
-    deriv_provider: Box<dyn HessianDerivativeProvider + 'static>,
+    deriv_provider: Arc<dyn HessianDerivativeProvider>,
 ) -> InnerSolution<'static> {
     InnerSolution {
         log_likelihood: 0.0,
@@ -4355,7 +4372,7 @@ pub(crate) fn a_fold_record_refuses_only_an_unresolved_curvature_2765() {
 
     for mode in [EvalMode::ValueOnly, EvalMode::ValueAndGradient] {
         let recorded = reml_laml_evaluate(
-            &fold_fixture_solution([1.0e-7, 5.0], Box::new(ModeResponseLinearDrift)),
+            &fold_fixture_solution([1.0e-7, 5.0], Arc::new(ModeResponseLinearDrift)),
             &[0.0],
             mode,
             None,
@@ -4367,7 +4384,7 @@ pub(crate) fn a_fold_record_refuses_only_an_unresolved_curvature_2765() {
     }
 
     let mut graded = reml_laml_evaluate(
-        &fold_fixture_solution([1.0e-3, 5.0], Box::new(ModeResponseLinearDrift)),
+        &fold_fixture_solution([1.0e-3, 5.0], Arc::new(ModeResponseLinearDrift)),
         &[0.0],
         EvalMode::ValueAndGradient,
         None,
@@ -4388,7 +4405,7 @@ pub(crate) fn a_fold_record_refuses_only_an_unresolved_curvature_2765() {
 pub(crate) fn a_curvature_that_does_not_move_never_refuses_above_its_rounding_band_2765() {
     for weakest in [1.0e-3, 1.0e-7, 1.0e-10] {
         let result = reml_laml_evaluate(
-            &fold_fixture_solution([weakest, 5.0], Box::new(NoDrift)),
+            &fold_fixture_solution([weakest, 5.0], Arc::new(NoDrift)),
             &[0.0],
             EvalMode::ValueOnly,
             None,
@@ -4406,7 +4423,7 @@ pub(crate) fn a_curvature_that_does_not_move_never_refuses_above_its_rounding_ba
 #[test]
 fn a_penalty_pulling_along_an_unresolved_face_direction_is_refused() {
     let evaluate = |penalty_root: Array2<f64>, mode: EvalMode| {
-        let mut solution = fold_fixture_solution([5.0, 1.0], Box::new(ModeResponseLinearDrift));
+        let mut solution = fold_fixture_solution([5.0, 1.0], Arc::new(ModeResponseLinearDrift));
         solution.hessian_op = Arc::new(
             DenseSpectralOperator::from_symmetric(&Array2::from_diag(&array![5.0, 0.0]))
                 .expect("the smoothed spectrum accepts a zero"),

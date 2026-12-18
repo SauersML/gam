@@ -35,6 +35,18 @@ impl<R: Sync> LikelihoodRows<R> {
         Ok(Channels::new(blocks, &self.basis))
     }
 
+    /// The channels of these rows where a block may bring several: each of `designs`
+    /// reads the coefficients from its block's start on, the wiggle's bases those of
+    /// the block after them.
+    pub(crate) fn reading(&self, designs: &[ChannelDesign], starts: &[usize]) -> Channels {
+        let blocks = designs.iter().map(|channel| channel.block + 1).max().unwrap_or(0);
+        let predictors = designs.iter();
+        let predictors = predictors.map(|channel| (starts[channel.block], channel.design.clone()));
+        let wiggle = self.basis.iter();
+        let wiggle = wiggle.map(|basis| (starts[blocks], SharedDesign::new(basis.clone())));
+        Channels::reading(predictors.chain(wiggle))
+    }
+
     /// The gradient of the loss.
     pub(crate) fn gradient<const K: usize>(
         &self,
@@ -393,10 +405,6 @@ macro_rules! joint_hessian_hooks {
             specs: &[ParameterBlockSpec],
         ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
             likelihood_rows::hessian_workspace(self, block_states, specs)
-        }
-
-        fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-            likelihood_rows::predictor_designs(self, specs).is_ok()
         }
     };
     (stored: $location:ident, $log_scale:ident) => {

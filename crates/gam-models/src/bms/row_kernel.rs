@@ -351,23 +351,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
             .expect("slope syr dim mismatch");
     }
 
-    fn add_diagonal_quadratic(&self, row: usize, h: &[[f64; 2]; 2], diag: &mut [f64]) {
-        {
-            let mut md = ndarray::ArrayViewMut1::from(&mut diag[self.slices.marginal.clone()]);
-            self.family
-                .marginal_design
-                .squared_axpy_row_into(row, h[0][0], &mut md)
-                .expect("marginal squared_axpy dim mismatch");
-        }
-        {
-            let mut gd = ndarray::ArrayViewMut1::from(&mut diag[self.slices.slope.clone()]);
-            self.family
-                .slope_design
-                .squared_axpy_row_into(row, h[1][1], &mut gd)
-                .expect("slope squared_axpy dim mismatch");
-        }
-    }
-
     fn row_third_contracted(&self, row: usize, dir: &[f64; 2]) -> Result<[[f64; 2]; 2], String> {
         Ok(contract_third_full(self.third_full(row)?, dir[0], dir[1]))
     }

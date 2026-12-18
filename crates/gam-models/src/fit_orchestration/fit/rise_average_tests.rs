@@ -1,9 +1,7 @@
 //! The average over the total rise against the integral it stands for (#4593).
 
 use super::*;
-use crate::survival::{
-    PenaltyBlocks, SurvivalEngineInputs, SurvivalMonotonicityPenalty, SurvivalSpec,
-};
+use crate::survival::{PenaltyBlocks, SurvivalBaselineOffsets, SurvivalTimeCovarInputs};
 use ndarray::array;
 
 /// Entry, exit and event of the six rows of #4593, in tens.
@@ -35,34 +33,49 @@ fn difference() -> PenaltyBlock {
     }
 }
 
+/// A model with the two rising curves in its time block and an intercept beside them.
+fn rising_model(
+    ages: [Array1<f64>; 2],
+    event: Array1<u8>,
+    weight: Array1<f64>,
+    [time_entry, time_exit, time_derivative]: [Array2<f64>; 3],
+) -> WorkingModelSurvival {
+    let rows = event.len();
+    let level = Array1::zeros(rows);
+    let mut model = WorkingModelSurvival::from_time_and_covariates(
+        SurvivalTimeCovarInputs {
+            age_entry: ages[0].view(),
+            age_exit: ages[1].view(),
+            event_target: event.view(),
+            sampleweight: weight.view(),
+            time_entry,
+            time_exit,
+            time_derivative,
+            covariates: std::sync::Arc::new(Array2::ones((rows, 1))),
+        },
+        SurvivalBaselineOffsets {
+            eta_entry: level.view(),
+            eta_exit: level.view(),
+            derivative_exit: level.view(),
+        },
+        PenaltyBlocks::new(vec![difference()]),
+    )
+    .expect("the rows are a valid model");
+    model.set_structural_monotonicity(2).expect("both curves rise");
+    model
+}
+
 /// Every row counts as `copies` rows.
 fn six_rows(copies: u32) -> WorkingModelSurvival {
     let entry = Array1::from_iter(ROWS.iter().map(|row| row.0));
     let exit = Array1::from_iter(ROWS.iter().map(|row| row.1));
     let event = Array1::from_iter(ROWS.iter().map(|row| row.2));
-    let design = |times: &Array1<f64>| {
-        Array2::from_shape_fn((ROWS.len(), 3), |(i, j)| if j < 2 { curves(times[i])[j] } else { 1.0 })
+    let at = |times: &Array1<f64>, values: fn(f64) -> [f64; 2]| {
+        Array2::from_shape_fn((ROWS.len(), 2), |(i, j)| values(times[i])[j])
     };
-    let derivative = Array2::from_shape_fn((ROWS.len(), 3), |(i, j)| if j < 2 { slopes(exit[i])[j] } else { 0.0 });
-    let mut model = WorkingModelSurvival::from_engine_inputswith_offsets(
-        SurvivalEngineInputs {
-            age_entry: entry.view(),
-            age_exit: exit.view(),
-            event_target: event.view(),
-            event_competing: Array1::<u8>::zeros(ROWS.len()).view(),
-            sampleweight: Array1::from_elem(ROWS.len(), f64::from(copies)).view(),
-            x_entry: design(&entry).view(),
-            x_exit: design(&exit).view(),
-            x_derivative: derivative.view(),
-        },
-        None,
-        PenaltyBlocks::new(vec![difference()]),
-        SurvivalMonotonicityPenalty { tolerance: 0.0 },
-        SurvivalSpec::Net,
-    )
-    .expect("the six rows are a valid model");
-    model.set_structural_monotonicity(2).expect("both curves rise");
-    model
+    let designs = [at(&entry, curves), at(&exit, curves), at(&exit, slopes)];
+    let weight = Array1::from_elem(ROWS.len(), f64::from(copies));
+    rising_model([entry, exit], event, weight, designs)
 }
 
 fn average(copies: u32) -> RiseAverage {
@@ -223,24 +236,15 @@ fn average_over_the_total_rise_has_its_own_derivatives_4593() {
 /// A row that enters at the origin fixes the level, and the total rise cannot run away.
 #[test]
 fn no_average_with_a_row_from_the_origin_4593() {
-    let design = array![[0.0, 0.0, 1.0], [0.5, 0.5, 1.0]];
-    let mut model = WorkingModelSurvival::from_engine_inputswith_offsets(
-        SurvivalEngineInputs {
-            age_entry: array![0.0, 1.0].view(),
-            age_exit: array![1.0, 2.0].view(),
-            event_target: array![1_u8, 1].view(),
-            event_competing: array![0_u8, 0].view(),
-            sampleweight: array![1.0, 1.0].view(),
-            x_entry: design.view(),
-            x_exit: array![[0.5, 0.5, 1.0], [1.0, 1.0, 1.0]].view(),
-            x_derivative: array![[0.5, 0.5, 0.0], [0.5, 0.5, 0.0]].view(),
-        },
-        None,
-        PenaltyBlocks::new(vec![difference()]),
-        SurvivalMonotonicityPenalty { tolerance: 0.0 },
-        SurvivalSpec::Net,
-    )
-    .expect("two rows are a valid model");
-    model.set_structural_monotonicity(2).expect("both curves rise");
+    let model = rising_model(
+        [array![0.0, 1.0], array![1.0, 2.0]],
+        array![1_u8, 1],
+        array![1.0, 1.0],
+        [
+            array![[0.0, 0.0], [0.5, 0.5]],
+            array![[0.5, 0.5], [1.0, 1.0]],
+            array![[0.5, 0.5], [0.5, 0.5]],
+        ],
+    );
     assert!(RiseAverage::of(&model, &[difference()], Some(2)).expect("no failure").is_none());
 }

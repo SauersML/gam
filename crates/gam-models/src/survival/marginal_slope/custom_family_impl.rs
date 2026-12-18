@@ -395,48 +395,6 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
         )))
     }
 
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // The workspace impl above unconditionally returns `Some(workspace)`
-        // — the rigid path produces a `RowKernelHessianWorkspace` and the
-        // flex path produces a
-        // `SurvivalMarginalSlopeExactNewtonJointHessianWorkspace`. Both
-        // route the joint Hessian through Hv operators rather than dense
-        // assembly.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn inner_joint_workspace_gradient_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // Both survival workspaces publish the gradient from the same row
-        // cache/pass that built the Hessian: rigid uses
-        // RowKernelHessianWorkspace::joint_gradient_evaluation, while flex /
-        // timewiggle stores joint_gradient in its typed workspace. Advertising
-        // this capability lets an accepted trial carry that workspace into the
-        // reload instead of streaming every row again at identical beta.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn inner_joint_workspace_log_likelihood_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // Exact twin of the gradient capability above. The first trust attempt
-        // may read the workspace's cached scalar likelihood for its acceptance
-        // test and retain the same workspace for the post-accept gradient.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn outer_hyper_hessian_dense_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        parameter_block_specs_match_rows(specs, self.n)
-    }
-
-    fn outer_hyper_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // The exact outer Hessian over θ=(ρ,ψ[,log σ]) can be applied without
-        // pairwise θθ materialization: coefficient-Hessian drift terms use the
-        // joint-Hessian workspace's directional-derivative operators, and ψ
-        // drift terms use `SurvivalMarginalSlopePsiWorkspace` to return
-        // `DriftDerivResult::Operator`. Advertising this capability lets the
-        // outer planner keep ARC/Newton curvature at large n or large ψ_dim
-        // while routing the representation through matrix-free HVPs.
-        !self.per_z_slope_active() && parameter_block_specs_match_rows(specs, self.n)
-    }
-
     fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],

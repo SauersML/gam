@@ -345,12 +345,7 @@ pub(crate) struct SurvivalDynamicGeometry {
     pub(crate) wiggle_basis_exit: Option<Array2<f64>>,
     pub(crate) wiggle_basis_entry: Option<Array2<f64>>,
     pub(crate) wiggle_qdot_basis_exit: Option<Array2<f64>>,
-    /// #932: the current link-wiggle coefficient vector βw (the last joint
-    /// block's β), captured here so the single-source wiggle RowKernel
-    /// (`SurvivalLsWiggleRowKernel`) can be built from `(q, dynamic)` alone —
-    /// without re-threading `block_states` through the workspace-friendly
-    /// `_from_parts` directional entry points that deliberately drop it.
-    /// `Some(βw)` exactly when a link-wiggle design is present.
+    /// The link wiggle's current coefficients, where the family has one.
     pub(crate) wiggle_beta: Option<Array1<f64>>,
 }
 

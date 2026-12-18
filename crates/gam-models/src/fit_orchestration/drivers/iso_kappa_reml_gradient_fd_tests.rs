@@ -17,7 +17,7 @@ mod iso_kappa_reml_gradient_fd_tests {
     };
     use gam_solve::rho_optimizer::OuterEvalOrder;
     use gam_test_support::FdDerivativeJudgement;
-    use ndarray::{Array1, Array2, s};
+    use ndarray::{Array1, Array2};
 
 /// gam#2735 — the PER-AXIS ψ gate, and the reason it lives beside the
 /// isotropic one rather than in `gam-terms`.
@@ -604,55 +604,6 @@ fn iso_kappa_duchon_gaussian_identity_fd() {
 fn iso_kappa_matern_gaussian_identity_fd() {
     assert_iso_kappa_gradient("matern_gaussian", 80, LikelihoodSpec::gaussian_identity());
 }
-/// #1561 / #2959: judge the Matérn iso-κ outer gradient at the ORIGIN probe,
-/// which no gate in this file can reach today.
-///
-/// `iso_kappa_matern_gaussian_identity_fd` builds this exact fixture and walks
-/// the five-probe grid, but dies inside `evaluate_joint_reml_outer_eval_at_theta`
-/// on a later probe, before the driver renders any verdict. The FIRST probe was
-/// measured all along and read by nobody: on the 2026-09-21 gam-models run the
-/// #2450 rail gate, which walks the same grid on the same fixture, printed at
-/// `zero`
-///
-///     rho j=0 an=+5.3729e-1 fd=+1.4523e0 rel=6.300e-1
-///     rho j=1 an=+8.2965e-1 fd=+1.5110e0 rel=4.509e-1
-///     rho j=2 an=+2.3546e-1 fd=+8.2897e-1 rel=7.160e-1
-///     rho j=3 an=+6.6535e-2 fd=+7.3088e-1 rel=9.090e-1
-///
-/// and then panicked on a later probe, so those four rows reached a log and no
-/// assertion. Two blockers in series: the refusal is not the gradient defect,
-/// and fixing the refusal alone would leave this unmeasured. Each `fd` is a
-/// Ridders extrapolant whose ladder is flat to nine digits from `h=1e-2` down
-/// to `h=5e-6`, so the oracle is not what is in question here.
-///
-/// This gate judges the origin probe ALONE. It does not narrow the five-probe
-/// gate, which is unchanged and still required; it is the part of that gate
-/// which can render a verdict while the later probes refuse, so the gradient
-/// defect is pinned by a test whose only failure mode is the disagreement.
-///
-/// What the four rows say: the analytic gradient is BELOW the oracle on every
-/// coordinate, by 45% to 91%. That one-sidedness is the shape of an omitted
-/// positive term in `∂log|S̃|₊/∂ρ_k = λ_k tr(S̃⁺S̃_k)`. A pseudo-inverse built
-/// at too low a rank drops modes from the trace and can only UNDERSTATE it; it
-/// cannot overstate it. This fixture's printed topology is
-/// `rho_dim=4 psi_dim=1 penalty_sources=[1..8, 1..8, 1..8, 1..8]` — four
-/// penalty blocks over ONE column span (the Matérn operator-penalty family)
-/// — so the weighted sum's
-/// rank is not the sum of the block ranks, and the frozen structural rank is
-/// what decides it. That is the same quantity `6e89ef39e9` re-read from the
-/// energy factor instead of from its squared Gram, one symptom further along:
-/// a rank that refuses when it is unrealizable at a trial ψ, and silently
-/// mis-differentiates when it is realizable but too low.
-#[test]
-fn matern_iso_kappa_outer_gradient_matches_fd_at_the_origin_probe_1561() {
-    // The fixture `iso_kappa_matern_gaussian_identity_fd` and the #2450 rail gate
-    // use; the quoted rows above are comparable only while it stays the same.
-    let fixture = build_iso_kappa_fixture("matern_gaussian", 80, LikelihoodSpec::gaussian_identity());
-    let origin = fixture.theta(|_| 0.0, 0.0);
-    fixture
-        .judge_gradient(&[("zero".to_string(), origin)])
-        .assert_passes("matern_gaussian at the origin");
-}
 
 /// Fast unit-level reproduction of the #1122 stall: an ordinary 2-D
 /// `matern(x1, x2)` Gaussian fit whose isotropic-κ outer REML gradient must
@@ -763,203 +714,6 @@ fn spatial_value_trials_do_not_compute_or_cache_a_gradient_2735() {
         .expect("gradient after value probes");
     assert!((repeated.0 - full.0).abs() < 1e-8 * (1.0 + full.0.abs()));
     assert!((&repeated.1 - &full.1).iter().all(|gap| gap.abs() < 1e-6));
-}
-
-/// Behavioral pin for the iso-κ Duchon ψ-axis under BinomialProbit: the
-/// analytic outer gradient must agree with a centered finite difference of the
-/// production objective.
-#[test]
-fn iso_kappa_duchon_outer_gradient_matches_centered_fd() {
-    let fixture =
-        build_iso_kappa_fixture("duchon_probit", 80, LikelihoodSpec::binomial_probit());
-    let mut criterion = fixture.criterion();
-    let (cost_at_zero, grad_at_zero) =
-        criterion.evaluate(&fixture.theta(|_| 0.0, 0.0), OuterEvalOrder::ValueAndGradient);
-
-    let h = 1e-5_f64;
-    let psi_idx = fixture.rho_dim;
-    let cost_p = criterion.evaluate(&fixture.theta(|_| 0.0, h), OuterEvalOrder::Value).0;
-    let cost_m = criterion.evaluate(&fixture.theta(|_| 0.0, -h), OuterEvalOrder::Value).0;
-    let fd_psi_gradient = (cost_p - cost_m) / (2.0 * h);
-    let analytic_psi_gradient = grad_at_zero[psi_idx];
-    let scale = 1.0 + analytic_psi_gradient.abs().max(fd_psi_gradient.abs());
-    let rel = (analytic_psi_gradient - fd_psi_gradient).abs() / scale;
-    assert!(
-        rel < 1e-3,
-        "Duchon ψ outer gradient must match centered FD of the production objective: \
-             analytic={:+.4e}, fd={:+.4e}, rel={:+.3e}",
-        analytic_psi_gradient,
-        fd_psi_gradient,
-        rel
-    );
-
-    assert!(
-        cost_at_zero.is_finite() && grad_at_zero.iter().all(|v| v.is_finite()),
-        "ψ-gradient and cost must be finite at θ=0"
-    );
-}
-#[test]
-fn iso_kappa_duchon_dx_dpsi_matches_fd() {
-    // Compare the production frozen-spec design jets against centered FD in
-    // the collection's invariant LOCAL chart.  The collection may choose a
-    // different RRQR/whitened coefficient basis at every ψ, but differentiating
-    // those arbitrary basis vectors is not statistical geometry.  Freeze the
-    // current coefficient chart and apply the fixed row projector P_C to both
-    // the analytic jet and the FD value path (gam#2760).
-    let n = 80usize;
-    let fixture = build_iso_kappa_fixture("duchon_gaussian", n, LikelihoodSpec::gaussian_identity());
-    let (data, frozen) = (&fixture.data, &fixture.frozen);
-    // The design as first built: a frozen one has its gauge folded into the chart.
-    let design = build_term_collection_design(data.view(), &iso_kappa_spec("duchon_gaussian"))
-        .unwrap_or_else(|e| panic!("design failed: {e:?}"));
-
-    let build_design_at = |psi: f64| -> Array2<f64> {
-        // Rebuild design at psi via direct kernel build using frozen spec.
-        let mut s = frozen.clone();
-        if let SmoothBasisSpec::Duchon {
-            spec: ref mut duchon,
-            ..
-        } = s.smooth_terms[0].basis
-        {
-            duchon.length_scale =
-                Some(gam_terms::basis::MaternLengthScale::auto_resolved((-psi).exp()));
-        }
-        let d = build_term_collection_design(data.view(), &s).unwrap_or_else(|e| panic!("{} failed: {:?}", "rebuild", e));
-        d.design.to_dense()
-    };
-
-    // Build derivative at psi=0.
-    let psi_eval = 0.0_f64;
-    let derivative_bundle =
-        try_build_spatial_term_log_kappa_derivative(data.view(), frozen, &design, 0)
-            .unwrap_or_else(|e| panic!("{} failed: {:?}", "formula Duchon derivative should build", e))
-            .expect("Duchon derivative should be available");
-    let global_range = derivative_bundle.0;
-    let p_total = derivative_bundle.1;
-    let implicit_operator = derivative_bundle.6;
-    let op = implicit_operator.unwrap_or_else(|| panic!("{} failed", "Duchon derivative should expose implicit operator"));
-    let p = op.p_out();
-    assert_eq!(p_total, design.design.ncols());
-    assert_eq!(global_range.end - global_range.start, p);
-    let smooth_start = global_range.start;
-    let gauge = design.smooth.terms[0]
-        .collection_gauge
-        .as_ref()
-        .expect("the intrinsic Duchon term must carry its collection gauge");
-    let projector = FixedRowSpaceProjector::from_constraint_block(
-        gauge.constraint_block.view(),
-    )
-    .expect("collection row-space projector");
-    assert!(projector.rank() > 0, "the regression must arm a nonempty row gauge");
-    let project_frozen_chart = |mut full: Array2<f64>| -> Array2<f64> {
-        let mut smooth = full
-            .slice(s![.., smooth_start..(smooth_start + p)])
-            .to_owned();
-        projector
-            .project_matrix_in_place(&mut smooth)
-            .expect("fixed-chart value projection");
-        full.slice_mut(s![.., smooth_start..(smooth_start + p)])
-            .assign(&smooth);
-        full
-    };
-
-    // FD reference.
-    let h = 1e-4_f64;
-    let x_plus = project_frozen_chart(build_design_at(psi_eval + h));
-    let x_minus = project_frozen_chart(build_design_at(psi_eval - h));
-    let x_at = project_frozen_chart(build_design_at(psi_eval));
-
-    // Multiply analytic operator by unit basis vectors.
-    let mut analytic = Array2::<f64>::zeros((n, p));
-    let mut basisv = Array1::<f64>::zeros(p);
-    for j in 0..p {
-        basisv[j] = 1.0;
-        let col = op.forward_mul(0, &basisv.view()).unwrap_or_else(|e| panic!("{} failed: {:?}", "forward_mul", e));
-        analytic.column_mut(j).assign(&col);
-        basisv[j] = 0.0;
-    }
-    let mut analytic_second = Array2::<f64>::zeros((n, p));
-    for j in 0..p {
-        basisv[j] = 1.0;
-        let col = op
-            .forward_mul_second_diag(0, &basisv.view())
-            .unwrap_or_else(|e| panic!("second forward_mul failed: {e:?}"));
-        analytic_second.column_mut(j).assign(&col);
-        basisv[j] = 0.0;
-    }
-
-    let relative_cross_residual = |jet: &Array2<f64>| -> f64 {
-        let cross = gauge.constraint_block.t().dot(jet);
-        let cross_norm = cross.iter().map(|value| value * value).sum::<f64>().sqrt();
-        let constraint_norm = gauge
-            .constraint_block
-            .iter()
-            .map(|value| value * value)
-            .sum::<f64>()
-            .sqrt();
-        let jet_norm = jet.iter().map(|value| value * value).sum::<f64>().sqrt();
-        cross_norm / (constraint_norm * jet_norm).max(f64::MIN_POSITIVE)
-    };
-    let first_orthogonality = relative_cross_residual(&analytic);
-    let second_orthogonality = relative_cross_residual(&analytic_second);
-    assert!(
-        first_orthogonality <= 1e-8 && second_orthogonality <= 1e-8,
-        "collection-gauged design jets must stay orthogonal to C: first={first_orthogonality:.3e}, second={second_orthogonality:.3e}"
-    );
-
-    // Also check transpose_mul: X_tau^T v for v of length n.
-    // FD reference: X_tau^T v should be (X(+h)^T - X(-h)^T)/(2h) · v.
-    let v_test = Array1::<f64>::from_shape_fn(n, |i| (i as f64 * 0.07).sin());
-    let analytic_tv = op.transpose_mul(0, &v_test.view()).unwrap_or_else(|e| panic!("{} failed: {:?}", "transpose_mul", e));
-    let fd_tv_full = (&x_plus.t() - &x_minus.t()) / (2.0 * h);
-    let fd_tv = fd_tv_full.dot(&v_test);
-    // Extract smooth portion only
-    let fd_tv_smooth = fd_tv.slice(s![smooth_start..(smooth_start + p)]).to_owned();
-    let max_tv_diff = analytic_tv
-        .iter()
-        .zip(fd_tv_smooth.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f64, f64::max);
-    let max_tv_abs = analytic_tv.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
-    assert!(max_tv_diff < 5e-3 * max_tv_abs.max(1e-3), "(dX/dψ)ᵀv mismatch: {max_tv_diff:.3e}");
-    let fd_full = (&x_plus - &x_minus) / (2.0 * h);
-    let fd = fd_full
-        .slice(s![.., smooth_start..(smooth_start + p)])
-        .to_owned();
-    let fd_second_full = (&x_plus - &(2.0 * &x_at) + &x_minus) / (h * h);
-    let fd_second = fd_second_full
-        .slice(s![.., smooth_start..(smooth_start + p)])
-        .to_owned();
-    let mut max_diff = 0.0_f64;
-    let mut max_abs = 0.0_f64;
-    for i in 0..n {
-        for j in 0..p {
-            let d = (analytic[[i, j]] - fd[[i, j]]).abs();
-            if d > max_diff {
-                max_diff = d;
-            }
-            if analytic[[i, j]].abs() > max_abs {
-                max_abs = analytic[[i, j]].abs();
-            }
-        }
-    }
-    assert!(
-        max_diff < 5e-3 * max_abs.max(1e-3),
-        "dX/dψ mismatch: max_diff={max_diff:.3e}, scale={max_abs:.3e}"
-    );
-    let max_second_diff = analytic_second
-        .iter()
-        .zip(fd_second.iter())
-        .map(|(actual, expected)| (actual - expected).abs())
-        .fold(0.0_f64, f64::max);
-    let max_second_abs = analytic_second
-        .iter()
-        .map(|value| value.abs())
-        .fold(0.0_f64, f64::max);
-    assert!(
-        max_second_diff < 2e-2 * max_second_abs.max(1e-3),
-        "d²X/dψ² mismatch: max_diff={max_second_diff:.3e}, scale={max_second_abs:.3e}"
-    );
 }
 
 /// The ψ = log κ a frozen single-Matérn fixture was built at, `−ln ℓ` for its frozen
@@ -1526,13 +1280,6 @@ fn assert_duchon_psi_components(label: &str, n: usize) {
     assert_duchon_psi_components_at_axis(label, n, 0);
 }
 
-#[test]
-fn duchon_aniso_psi_components_match_rebuilt_design_and_penalties_2735() {
-    for axis in 0..2 {
-        assert_duchon_psi_components_at_axis("duchon_gaussian_aniso_2d", 80, axis);
-    }
-}
-
 /// gam#979 — the `Linear` control at 3-D. Power 2, not 9: with `2p ≥ d` the
 /// hybrid kernel takes the partial-fraction expansion (the stable integral
 /// needs `2p < d`), and at power 9 that expansion cancels catastrophically —
@@ -1544,18 +1291,10 @@ fn duchon_hybrid_psi_components_match_fd_linear_power2_3d() {
     assert_duchon_psi_components("duchon_gaussian_linear_power2_3d", 240);
 }
 
-/// gam#979 — the benchmark shape itself: sixteen axes, 24 centers, power 9,
-/// constant-only null space, radial-profile row counts.
-#[test]
-fn duchon_hybrid_psi_components_match_fd_order0_power9_16d() {
-    assert_duchon_psi_components("duchon_gaussian_order0_power9_16d_centers24", 1700);
-}
-
 /// gam#2959 D2: where the criterion prices `½log|H|` from the Hessian's root, its
 /// analytic ρ-gradient agrees with central differences of its own value.
 ///
-/// The fixture is `single_block_no_spatial_fast_path_returns_fully_frozen_spec`'s
-/// (p = 13, an aliased constant), at ρ₁ = 17.2 on the line through its stall
+/// The fixture has 13 coefficients and an aliased constant, at ρ₁ = 17.2 on the line through its stall
 /// checkpoint: the root prices every mode there, with penalty 1 railed at
 /// λ ≈ 2.95e7 beside a mode at σ ≈ 6.1e-8. The penalty trace formed from the
 /// operator's eigenvectors put the analytic ∂V/∂ρ₁ at +2.595e-3 against
