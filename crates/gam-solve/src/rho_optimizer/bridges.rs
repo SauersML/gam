@@ -17,10 +17,6 @@ pub(crate) struct OuterFirstOrderBridge<'a> {
     /// log their distance from this reference so hidden backtracking work is
     /// visible in STAGE traces.
     pub(crate) last_value_grad_rho: Option<Array1<f64>>,
-    /// The last trial the objective refused, and what it said. Longer and shorter steps clipped to
-    /// the same corner of the box ask for the same point, and a refusal there stands: it isn't
-    /// worth another inner solve.
-    pub(crate) last_refusal: Option<(Array1<f64>, ObjectiveEvalError)>,
     /// Gradient-independent cost-stall convergence guard. `opt::Bfgs` only
     /// terminates on a small *projected gradient norm* (its stall exit ANDs
     /// gradient-smallness with cost-smallness), so on a fully-penalized
@@ -806,11 +802,6 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
         self.drain_accepted_steps()?;
         self.layout
             .validate_point_len(x, "outer eval_cost failed")?;
-        if let Some((refused, refusal)) = self.last_refusal.as_ref()
-            && same_outer_point(refused, x)
-        {
-            return Err(refusal.clone());
-        }
         let trial_rho_distance = trial_rho_distance(self.last_value_grad_rho.as_ref(), x);
         let stage_start = std::time::Instant::now();
         log::debug!(
@@ -850,7 +841,6 @@ impl ZerothOrderObjective for OuterFirstOrderBridge<'_> {
                 );
             }
             Err(err) if err.is_recoverable() => {
-                self.last_refusal = Some((x.clone(), err.clone()));
                 // The REASON is the whole content of an infeasible probe. A
                 // line search that halves its step forever is diagnosable only
                 // if the log says WHICH domain the trial point left; without it
