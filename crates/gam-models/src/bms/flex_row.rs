@@ -1232,29 +1232,20 @@ impl<'a> FlexRow<'a> {
 
     /// Visits `d(−∇ℓ)/dz_k` for every node `k` of a finite law, in the law's order.
     ///
-    /// The node moves the row through its intercept alone: `∂ℓ/∂z_k = c·F_k` with
-    /// `c = −ℓ′·η_a/F_a` read at the observed score and `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, the
-    /// calibration's own derivative in the node. Differentiated along the primaries with the
-    /// intercept following, `D = ∂_x + a_x·∂_a`, that is `Dc·F_k + c·DF_k`.
+    /// Moving the node by one moves the calibration's target `M(q) = Φ(q)/N` by `−F_k`,
+    /// `F_k = ω_k·φ(η_k)·η_z(z_k)/N`, so `∂ℓ/∂z_k = c·F_k` with `c = −ℓ_q/M′(q)`. Differentiated
+    /// along the primaries with the intercept following that is `Dc·F_k + c·DF_k`, and
+    /// `M″ = −q·M′` leaves `Dc = −∇ℓ_q/M′(q)`, with `q·c` more in `q` itself.
     pub(super) fn node_sensitivities(
         &self,
         mut visit: impl FnMut(usize, &[f64]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let [_, l1, l2, ..] = self.loss;
-        let (s, b, point) = (self.scale, self.b, self.at_root());
-        let calibration = self.calibration(&point, true);
-        let observed = self.observed(&point);
-        let inverse = calibration.inverse_a();
-        let a_x = self.intercept_gradient(&calibration);
-        let carried = -(l1 * observed.a * inverse);
-        let carried_x: Vec<f64> = (0..self.r)
-            .map(|i| {
-                let eta = observed.x[i] + observed.a * a_x[i];
-                let eta_a = observed.ax[i] + observed.aa * a_x[i];
-                let f_a = calibration.ax[i] + calibration.aa * a_x[i];
-                -inverse * (l2 * eta * observed.a + l1 * eta_a + carried * f_a)
-            })
-            .collect();
+        let (s, b) = (self.scale, self.b);
+        let RowDerivatives { gradient, hessian, intercept_gradient: a_x } = self.order2(true);
+        let c = -gradient[0] / self.marginal[1];
+        let mut c_x: Vec<f64> =
+            hessian[..self.r].iter().map(|by_q| -by_q / self.marginal[1]).collect();
+        c_x[0] += self.q * c;
         let (h, w) = (self.h(), self.w());
         // `Dη` and `Dη_z` at the node, then the node's row.
         let mut eta_x = vec![0.0; self.r];
@@ -1284,7 +1275,7 @@ impl<'a> FlexRow<'a> {
                 link.lift(&sigma[1].map(|power| s * b * power), &mut slope_x[w.clone()]);
                 for (i, out) in out.iter_mut().enumerate() {
                     let moved = slope_x[i] - eta * slope * eta_x[i];
-                    *out = -density * (carried_x[i] * slope + carried * moved);
+                    *out = -density * (c_x[i] * slope + c * moved);
                 }
                 visit(k, &out)?;
             }
