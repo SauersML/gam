@@ -221,6 +221,20 @@ def test_a_prediction_says_whether_the_rows_or_the_call_is_wrong():
         model.predict({"x": x}, time_grid=[1.0])
 
 
+def test_a_question_about_a_term_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    rows = {"x": x, "y": np.arange(60.0) % 5}
+    model = gamfit.fit(rows, "y ~ s(x)")
+    with pytest.raises(gamfit.errors.DataError, match="supply rows on which the predictor varies"):
+        model.variance_share({"x": [0.5, 0.5]})
+    with pytest.raises(gamfit.errors.FormulaError, match=r"s\(z\).* is not a term of this model"):
+        model.partial_dependence("s(z)")
+    with pytest.raises(gamfit.errors.FormulaError, match="confidence level"):
+        model.partial_dependence("s(x)", level=1.0)
+    with pytest.raises(gamfit.errors.FormulaError, match="unknown target"):
+        model.debiased_functional(rows, target="median")
+
+
 def test_an_unfitted_estimator_raises_not_fitted_error():
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:

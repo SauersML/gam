@@ -4,6 +4,7 @@
 use crate::training_request::standard_training_request;
 use gam_data::EncodedDataset;
 use gam_models::fit_orchestration::drivers::curvature_inference_forspec;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_models::inference::model::FittedModel;
 use gam_terms::smooth::{SmoothBasisSpec, SmoothTermSpec};
 use serde::Serialize;
@@ -46,9 +47,9 @@ pub fn term_curvatures(
     model: &FittedModel,
     training: &EncodedDataset,
     level: f64,
-) -> Result<Vec<TermCurvature>, String> {
+) -> Result<Vec<TermCurvature>, WorkflowError> {
     if !(level > 0.0 && level < 1.0) {
-        return Err(format!("curvature: the level must be between 0 and 1, got {level}"));
+        return Err(format!("curvature: the level must be between 0 and 1, got {level}").into());
     }
     let spec = model.resolved_termspec.as_ref();
     if !spec.is_some_and(|spec| spec.smooth_terms.iter().any(is_curved)) {
@@ -69,7 +70,9 @@ pub fn term_curvatures(
                 request.family.clone(),
                 level,
             )
-            .map_err(|error| format!("curvature of {}: {error}", term.name))?;
+            .map_err(|error| {
+                FitFailure::from(error).context(format!("curvature of {}", term.name))
+            })?;
             Ok(TermCurvature {
                 name: term.name.clone(),
                 term_idx,
