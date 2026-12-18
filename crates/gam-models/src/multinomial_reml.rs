@@ -1285,7 +1285,7 @@ impl MultinomialFamily {
     /// `∂log L/∂β_a = X^T (w ⊙ (y − p))_a`, laid out output-major to match
     /// [`Self::assemble_joint_hessian`]. Reused by the frozen-β workspace so the
     /// inner joint-Newton gradient load and line-search log-likelihood reads
-    /// share the same cached probabilities as the matrix-free `H·v` contraction.
+    /// share the same cached probabilities.
     ///
     /// The same loop measures the gradient's accumulation (#2976): each
     /// coordinate is one sequential sum of `N` formed products `X_{row,i} ·
@@ -1407,138 +1407,6 @@ impl MultinomialFamily {
     /// classes. The reference class column lives at index `K − 1`.
     fn row_probabilities(&self, eta: ArrayView2<'_, f64>) -> Array2<f64> {
         self.likelihood.probabilities(eta)
-    }
-
-    /// Matrix-free joint Hessian–vector product `H·v` for the softmax
-    /// curvature `H = block( X^T W(β) X )`, written into `out` in
-    /// `O(N·(K-1)·P)` without ever materialising the
-    /// `(K-1)P × (K-1)P` dense Hessian.
-    ///
-    /// Mathematically identical to
-    /// `assemble_joint_hessian(fisher_blocks(η)).dot(v)`; the result agrees with
-    /// the dense path up to floating-point reassociation of the row sums. The
-    /// contraction exploits the rank structure of the per-row Fisher block
-    /// `W_{n,a,b} = w_n (δ_ab p_{n,a} − p_{n,a} p_{n,b})` so the off-diagonal
-    /// `−p_a p_b` coupling never materialises:
-    ///
-    /// ```text
-    ///   (X v_b)_n      = Σ_j X_{n,j} v_{b·P+j}            [step 1]
-    ///   s_n            = Σ_b p_{n,b} (X v_b)_n            [step 2a]
-    ///   r_{n,a}        = w_n p_{n,a} ( (X v_a)_n − s_n )  [step 2b]
-    ///   (H v)_{a·P+i}  = Σ_n X_{n,i} r_{n,a}              [step 3]
-    /// ```
-    ///
-    /// `probs_full` is the cached `(N, K)` softmax probability matrix at the
-    /// frozen β; only the `K − 1` active columns are read (the reference
-    /// column `K − 1` contributes nothing because `η_{K-1} ≡ 0` is constant
-    /// in β). `out` must already be length `(K-1)·P`; it is overwritten.
-    fn hessian_matvec_into_with_probs(
-        &self,
-        probs_full: ArrayView2<'_, f64>,
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), String> {
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let n = self.weights.len();
-        let total = m * p;
-        if v.len() != total {
-            return Err(format!(
-                "MultinomialHessianWorkspace::hessian_matvec: v len {} != (K-1)·P = {total}",
-                v.len()
-            ));
-        }
-        if out.len() != total {
-            return Err(format!(
-                "MultinomialHessianWorkspace::hessian_matvec: out len {} != (K-1)·P = {total}",
-                out.len()
-            ));
-        }
-        out.fill(0.0);
-        let design = self.design.as_standard_layout();
-        let design_values = design
-            .as_slice()
-            .expect("standard-layout multinomial design is contiguous");
-        let probs_full = probs_full.as_standard_layout();
-        let probability_values = probs_full
-            .as_slice()
-            .expect("standard-layout multinomial probabilities are contiguous");
-        let v = v.as_standard_layout();
-        let v_values = v
-            .as_slice()
-            .expect("standard-layout Hessian direction is contiguous");
-        let out_values = out
-            .as_slice_mut()
-            .expect("standard-layout Hessian output is contiguous");
-        let mut xv = vec![0.0_f64; m];
-        for row in 0..n {
-            let w = self.weights[row];
-            if w == 0.0 {
-                continue;
-            }
-            // step 1 + 2a: per-row directional η `(X v_b)_n` and the
-            // probability-weighted scalar `s_n = Σ_b p_{n,b} (X v_b)_n`.
-            let mut s = 0.0_f64;
-            for b in 0..m {
-                let mut acc = 0.0_f64;
-                for j in 0..p {
-                    acc += design_values[row * p + j] * v_values[b * p + j];
-                }
-                xv[b] = acc;
-                s += probability_values[row * self.total_classes + b] * acc;
-            }
-            // step 2b + 3: the row residual `r_{n,a}` scattered through Xᵀ.
-            for a in 0..m {
-                let r = w * probability_values[row * self.total_classes + a] * (xv[a] - s);
-                if r == 0.0 {
-                    continue;
-                }
-                let base = a * p;
-                for i in 0..p {
-                    out_values[base + i] += design_values[row * p + i] * r;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Matrix-free diagonal of the joint softmax Hessian. The only non-zero
-    /// contribution to entry `(a·P+i, a·P+i)` is the block-diagonal Fisher
-    /// term `Σ_n w_n p_{n,a}(1 − p_{n,a}) X_{n,i}²`; the off-diagonal
-    /// `−p_a p_b` blocks never reach the diagonal.
-    fn hessian_diagonal_with_probs(&self, probs_full: ArrayView2<'_, f64>) -> Array1<f64> {
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let n = self.weights.len();
-        let dim = m * p;
-        let design = self.design.view();
-        gam_problem::outer_subsample::RowSet::All.par_reduce_fold(
-            n,
-            || Array1::<f64>::zeros(dim),
-            |mut acc, row, _| {
-                let w = self.weights[row];
-                if w == 0.0 {
-                    return acc;
-                }
-                for a in 0..m {
-                    let pa = probs_full[[row, a]];
-                    let waa = w * pa * (1.0 - pa);
-                    if waa == 0.0 {
-                        continue;
-                    }
-                    let base = a * p;
-                    for i in 0..p {
-                        let xi = design[[row, i]];
-                        acc[base + i] += waa * xi * xi;
-                    }
-                }
-                acc
-            },
-            |mut a, b| {
-                a += &b;
-                a
-            },
-        )
     }
 
     /// Every row's Fisher block differentiated along the coefficient directions `along`, so that the
@@ -2221,11 +2089,7 @@ impl CustomFamily for MultinomialFamily {
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
         self.check_spec_coefficient_width(specs, "joint Hessian workspace")?;
-        // Freeze the per-row softmax probabilities once at construction: the
-        // Fisher block H_{n,a,b} = w_n (δ_ab p_a − p_a p_b) is constant in the
-        // matvec direction v, so every PCG H·v contraction reuses these probs
-        // rather than re-running the softmax (matrix-free, O(N·K·P) per matvec
-        // with no dense (M·P)² assembly — issue #347).
+        // The gradient and every derivative operator read the probabilities frozen here.
         let eta = self.collect_eta_matrix(block_states)?;
         let probs = self.row_probabilities(eta.view());
         Ok(Some(Arc::new(MultinomialHessianWorkspace {
@@ -2299,7 +2163,7 @@ impl CustomFamily for MultinomialFamily {
 }
 
 /// Workspace holding a frozen `(family, β)` snapshot from which the outer
-/// exact-Newton driver pulls dense, matvec, and directional-derivative
+/// exact-Newton driver pulls dense and directional-derivative
 /// views of the joint penalized Hessian.
 ///
 /// Equivalent in spirit to `LatentHessianWorkspace` in
@@ -2314,9 +2178,8 @@ struct MultinomialHessianWorkspace {
     /// exact value/gradient workspace queries.
     eta: Array2<f64>,
     /// Per-row softmax probabilities `(N, K)` (including the reference column
-    /// at index `K − 1`), frozen at the construction `β`. The Fisher block is
-    /// a function of these alone, so the matrix-free `H·v` contraction reuses
-    /// them across every PCG iteration (issue #347).
+    /// at index `K − 1`), frozen at the construction `β`. The Fisher block and
+    /// its derivatives are functions of these alone.
     probs: Array2<f64>,
     /// One exact class-projected factor shared by every first- and
     /// second-directional operator built from this frozen workspace. The outer
@@ -2374,29 +2237,6 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
             accumulation_depth: accumulation.accumulation_depth,
             absolute_sums: accumulation.absolute_sums.clone(),
         }))
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let mut out = Array1::<f64>::zeros(self.family.beta_flat_dim());
-        self.family
-            .hessian_matvec_into_with_probs(self.probs.view(), v, &mut out)?;
-        Ok(Some(out))
-    }
-
-    fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        self.family
-            .hessian_matvec_into_with_probs(self.probs.view(), v, out)?;
-        Ok(true)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(
-            self.family.hessian_diagonal_with_probs(self.probs.view()),
-        ))
     }
 
     fn directional_derivative(
@@ -2902,26 +2742,20 @@ mod tests {
             std::array::from_fn(|a| std::array::from_fn(|b| j[[0, a, b]]))
         }
 
-        /// Production Hessian block at η via the LIVE `hessian_matvec_into_with_probs`
-        /// (column extraction against the `M` unit directions).
+        /// Production Hessian at η.
         fn prod_hessian<const M: usize>(
             family: &MultinomialFamily,
             eta: &[f64; M],
         ) -> [[f64; M]; M] {
-            let probs = active_probs(family, eta);
-            let mut h = [[0.0_f64; M]; M];
-            for col in 0..M {
-                let mut e = Array1::<f64>::zeros(M);
-                e[col] = 1.0;
-                let mut out = Array1::<f64>::zeros(M);
-                family
-                    .hessian_matvec_into_with_probs(probs.view(), &e, &mut out)
-                    .expect("prod hessian matvec");
-                for row in 0..M {
-                    h[row][col] = out[row];
-                }
-            }
-            h
+            let states: Vec<ParameterBlockState> = eta
+                .iter()
+                .map(|&value| ParameterBlockState { beta: array![value], eta: array![value] })
+                .collect();
+            let h = family
+                .exact_newton_joint_hessian(&states)
+                .expect("the Hessian assembles")
+                .expect("the family has a joint Hessian");
+            std::array::from_fn(|a| std::array::from_fn(|b| h[[a, b]]))
         }
 
         fn run_parity<const M: usize>(seed: u64) {
@@ -2964,7 +2798,6 @@ mod tests {
                     );
                 }
 
-                // Hessian block from the live matvec.
                 let prod_h = prod_hessian(&family, &eta);
                 for a in 0..M {
                     for b in 0..M {
@@ -3699,77 +3532,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn matrix_free_matvec_matches_dense_hessian_dot() {
-        // Issue #347: the matrix-free H·v contraction must equal the dense
-        // Hessian times v to floating tolerance, at a non-trivial β so the
-        // softmax is away from the uniform point.
-        let family = toy_family(7, 3, 4);
-        let p = family.design.ncols();
-        let m = family.active_classes();
-        let n = family.weights.len();
-        let design = family.design.view();
-        // Distinct per-class β so η, and hence the Fisher block, is non-uniform.
-        let block_states: Vec<ParameterBlockState> = (0..m)
-            .map(|a| {
-                let beta =
-                    Array1::<f64>::from_shape_fn(p, |i| 0.3 * ((a + 1) as f64) - 0.1 * (i as f64));
-                let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                    (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                });
-                ParameterBlockState { beta, eta }
-            })
-            .collect();
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&block_states, &specs)
-            .expect("workspace build must succeed")
-            .expect("workspace must be present");
-        let dense = family
-            .exact_newton_joint_hessian(&block_states)
-            .expect("dense Hessian must build")
-            .expect("dense Hessian must be present");
-        // Several probe directions, including a unit vector per coordinate.
-        for seed in 0..(m * p) {
-            let v = Array1::<f64>::from_shape_fn(m * p, |i| {
-                if i == seed {
-                    1.0
-                } else {
-                    0.07 * ((i + 1) as f64).cos()
-                }
-            });
-            let mf = ws
-                .hessian_matvec(&v)
-                .expect("matvec must succeed")
-                .expect("matvec must be present");
-            let dv = dense.dot(&v);
-            for (a, b) in mf.iter().zip(dv.iter()) {
-                assert!(
-                    (a - b).abs() < 1.0e-9,
-                    "matrix-free matvec {a} != dense {b}"
-                );
-            }
-            // hessian_matvec_into must agree with the owned form.
-            let mut into = Array1::<f64>::from_elem(m * p, f64::NAN);
-            let wrote = ws
-                .hessian_matvec_into(&v, &mut into)
-                .expect("matvec_into must succeed");
-            assert!(wrote, "matvec_into must report it wrote");
-            for (a, b) in into.iter().zip(mf.iter()) {
-                assert!((a - b).abs() < 1.0e-12, "matvec_into {a} != matvec {b}");
-            }
-        }
-        // Diagonal must equal the dense diagonal.
-        let mf_diag = ws
-            .hessian_diagonal()
-            .expect("diagonal must succeed")
-            .expect("diagonal must be present");
-        let dense_diag = dense.diag();
-        for (a, b) in mf_diag.iter().zip(dense_diag.iter()) {
-            assert!((a - b).abs() < 1.0e-9, "matrix-free diag {a} != dense {b}");
-        }
-    }
-
     /// Issue #932 ORACLE: the matrix-free directional / second-directional
     /// joint-Hessian operator must reproduce the dense
     /// `DenseMatrixHyperOperator` path to ≤1e-10 on every consumed surface —
@@ -3959,17 +3721,7 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Matrix-free joint-Hessian matvec (#347).
-    //
-    // The contract: `MultinomialHessianWorkspace::hessian_matvec` /
-    // `hessian_matvec_into` / `hessian_diagonal` must agree with the dense
-    // joint Hessian `H = block(X^T W(β) X)` that the workspace also exposes
-    // through `hessian_dense`, while never materialising the dense matrix on
-    // the matvec path. The tests below pin three independent angles:
-    //   1. matvec == dense·v across many directions and a non-trivial β;
-    //   2. diagonal == dense diagonal bit-for-bit;
-    //   3. matvec == central finite difference of the −logL gradient, an
-    //      angle that never touches the Fisher-block assembly at all.
+    // The joint Hessian and its derivatives.
     // ----------------------------------------------------------------------
 
     /// Build a `MultinomialFamily` with explicit row weights and a smooth
@@ -4056,116 +3808,6 @@ mod tests {
             .enumerate()
             .map(|(a, b)| Array1::from_shape_fn(p, |i| b[i] + factor * v[a * p + i]))
             .collect()
-    }
-
-    #[test]
-    fn matrix_free_matvec_matches_dense_across_directions() {
-        // K = 4 ⇒ M = 3 active classes with genuine off-diagonal coupling.
-        let n = 13;
-        let p = 4;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.5 + 0.5 * ((i as f64) * 0.37).cos().abs()),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.8));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-
-        for seed in 0..8usize {
-            let v = Array1::from_shape_fn(total, |idx| {
-                ((seed * 31 + idx * 17 + 5) as f64 * 0.123).cos()
-            });
-            let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-            let dv = dense.dot(&v);
-            let mut max_abs = 0.0_f64;
-            let mut scale = 1.0e-300_f64;
-            for idx in 0..total {
-                max_abs = max_abs.max((mf[idx] - dv[idx]).abs());
-                scale = scale.max(dv[idx].abs());
-            }
-            assert!(
-                max_abs <= 1.0e-10 * scale + 1.0e-13,
-                "seed {seed}: matrix-free matvec deviates from dense by {max_abs} (scale {scale})"
-            );
-        }
-    }
-
-    #[test]
-    fn matrix_free_matvec_does_not_allocate_dense_but_matches_at_extreme_eta() {
-        // Large |η| drives the softmax to near-degenerate probabilities
-        // (some p ≈ 1, the rest ≈ 0). The matvec must stay finite and still
-        // track the dense reference within tight tolerance.
-        let n = 9;
-        let p = 3;
-        let k = 5;
-        let family = family_with_weights(n, p, k, Array1::<f64>::ones(n));
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 12.0));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let v = Array1::from_shape_fn(total, |idx| ((idx as f64) * 0.91 - 1.0).sin());
-        let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        let dv = dense.dot(&v);
-        let mut max_abs = 0.0_f64;
-        let mut scale = 1.0e-300_f64;
-        for idx in 0..total {
-            assert!(mf[idx].is_finite(), "matvec entry {idx} not finite");
-            max_abs = max_abs.max((mf[idx] - dv[idx]).abs());
-            scale = scale.max(dv[idx].abs());
-        }
-        assert!(
-            max_abs <= 1.0e-10 * scale + 1.0e-13,
-            "extreme-η matvec deviates from dense by {max_abs} (scale {scale})"
-        );
-    }
-
-    #[test]
-    fn matrix_free_matvec_handles_zero_weight_rows() {
-        // Zero-weight rows must drop out of both paths identically.
-        let n = 10;
-        let p = 3;
-        let k = 3;
-        let mut w = Array1::<f64>::ones(n);
-        w[2] = 0.0;
-        w[5] = 0.0;
-        w[9] = 0.0;
-        let family = family_with_weights(n, p, k, w);
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.6));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let v = Array1::from_shape_fn(total, |idx| (idx as f64 + 0.5).cos());
-        let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        let dv = dense.dot(&v);
-        let mut max_abs = 0.0_f64;
-        let mut scale = 1.0e-300_f64;
-        for idx in 0..total {
-            max_abs = max_abs.max((mf[idx] - dv[idx]).abs());
-            scale = scale.max(dv[idx].abs());
-        }
-        assert!(
-            max_abs <= 1.0e-10 * scale + 1.0e-13,
-            "zero-weight matvec deviates from dense by {max_abs} (scale {scale})"
-        );
     }
 
     #[test]
@@ -4439,151 +4081,35 @@ mod tests {
         }
     }
 
+    /// The joint Hessian times a direction is the central difference of the gradient along it, which
+    /// reads only softmax probabilities: with one active class and with three, and with rows of
+    /// weight zero (#347).
     #[test]
-    fn matrix_free_matvec_binary_k_equals_two() {
-        // K = 2 ⇒ M = 1: no off-diagonal block, H·v reduces to the scalar
-        // logistic curvature. Guards the degenerate single-active-class arm.
-        let n = 7;
-        let p = 3;
-        let k = 2;
-        let family = family_with_weights(n, p, k, Array1::<f64>::ones(n));
-        let m = family.active_classes();
-        assert_eq!(m, 1);
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 1.1));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let v = Array1::from_shape_fn(total, |idx| (idx as f64 * 0.7 + 0.2).sin());
-        let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        let dv = dense.dot(&v);
-        for idx in 0..total {
-            assert!(
-                (mf[idx] - dv[idx]).abs() <= 1.0e-12 * (1.0 + dv[idx].abs()),
-                "binary matvec entry {idx}: {} vs {}",
-                mf[idx],
-                dv[idx]
-            );
+    fn joint_hessian_is_the_difference_quotient_of_the_gradient() {
+        let (n, p, eps) = (12, 3, 1.0e-6);
+        for k in [2, 4] {
+            let weights = Array1::from_shape_fn(n, |i| {
+                if i % 5 == 2 { 0.0 } else { 0.4 + 0.3 * ((i as f64) * 0.6).sin().abs() }
+            });
+            let family = family_with_weights(n, p, k, weights);
+            let betas = sample_betas(k - 1, p, 0.5);
+            let v = Array1::from_shape_fn((k - 1) * p, |i| 0.5 * (i as f64 * 1.3 + 0.7).sin());
+            let hessian = family
+                .exact_newton_joint_hessian(&states_at_betas(&family, &betas))
+                .expect("the Hessian assembles")
+                .expect("the family has a joint Hessian");
+            let gradient = |step: f64| {
+                neglogl_grad(&family, &states_at_betas(&family, &perturb(&betas, &v, step)))
+            };
+            let quotient = (gradient(eps) - gradient(-eps)) / (2.0 * eps);
+            let scale = quotient.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
+            for (index, (product, expected)) in hessian.dot(&v).iter().zip(&quotient).enumerate() {
+                assert!(
+                    (product - expected).abs() <= 1.0e-5 * scale + 1.0e-7,
+                    "{k} classes, coefficient {index}: H v = {product}, quotient {expected}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn matrix_free_matvec_into_matches_owned_return() {
-        let n = 8;
-        let p = 3;
-        let k = 4;
-        let family = family_with_weights(n, p, k, Array1::<f64>::ones(n));
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.9));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let v = Array1::from_shape_fn(total, |idx| (idx as f64 * 1.7 - 0.3).cos());
-        let owned = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        // Pre-fill `out` with garbage to prove the into-variant overwrites it.
-        let mut out = Array1::from_elem(total, 7.0_f64);
-        let wrote = ws.hessian_matvec_into(&v, &mut out).expect("matvec_into");
-        assert!(wrote, "matvec_into must report it wrote a result");
-        assert_eq!(out, owned, "into-variant must match owned return bitwise");
-    }
-
-    #[test]
-    fn matrix_free_diagonal_is_bit_identical_to_dense_diag() {
-        let n = 11;
-        let p = 4;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.25 + (i as f64 % 3.0)),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.7));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let diag = ws
-            .hessian_diagonal()
-            .expect("diagonal")
-            .expect("diagonal some");
-        for idx in 0..total {
-            // The matrix-free diagonal (`hessian_diagonal`) accumulates
-            // Σ_row w·p_a(1-p_a)·x_i² directly per coefficient, while the dense
-            // path builds the full XᵀWX Gram via a different (blocked)
-            // accumulation order. The two are algebraically identical but the
-            // distinct summation orders differ in the last ULP, so exact
-            // bit-for-bit equality is unachievable; assert agreement to a few
-            // ULP via a relative tolerance instead (gam#846).
-            let got = diag[idx];
-            let expected = dense[[idx, idx]];
-            let tol = 1e-12 * (1.0 + expected.abs());
-            assert!(
-                (got - expected).abs() <= tol,
-                "matrix-free diagonal entry {idx} must equal dense diagonal to a few ULP: \
-                 got={got} dense={expected} (tol={tol})"
-            );
-        }
-    }
-
-    #[test]
-    fn matrix_free_matvec_matches_gradient_finite_difference() {
-        // Independent oracle: H = ∂(−logL gradient)/∂β under the canonical
-        // logit link, so H·v equals the central difference of the −logL
-        // gradient along v. This path uses only softmax probabilities and
-        // never calls the Fisher-block assembly the matvec shares with dense.
-        let n = 12;
-        let p = 3;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.4 + 0.3 * ((i as f64) * 0.6).sin().abs()),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let betas = sample_betas(m, p, 0.5);
-        let states = states_at_betas(&family, &betas);
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-
-        let v = Array1::from_shape_fn(total, |idx| 0.5 * ((idx as f64 * 1.3 + 0.7).sin()));
-        let hv = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-
-        let eps = 1.0e-6;
-        let g_plus = neglogl_grad(
-            &family,
-            &states_at_betas(&family, &perturb(&betas, &v, eps)),
-        );
-        let g_minus = neglogl_grad(
-            &family,
-            &states_at_betas(&family, &perturb(&betas, &v, -eps)),
-        );
-        let mut max_abs = 0.0_f64;
-        let mut scale = 1.0e-300_f64;
-        for idx in 0..total {
-            let fd = (g_plus[idx] - g_minus[idx]) / (2.0 * eps);
-            max_abs = max_abs.max((hv[idx] - fd).abs());
-            scale = scale.max(fd.abs());
-        }
-        assert!(
-            max_abs <= 1.0e-5 * scale + 1.0e-7,
-            "matvec vs gradient finite-difference deviates by {max_abs} (scale {scale})"
-        );
     }
 
     /// Each derivative of the information is the central difference quotient of the one before it:
