@@ -1,9 +1,11 @@
+use super::empirical_measure_sensitivity::ScoreZetaChannels;
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::flex_index::ScoreLaw;
 use super::flex_row::{FOURTH_DEGREE, HESSIAN_DEGREE, THIRD_DEGREE};
 use super::gradient_paths::*;
 use super::hessian_paths::*;
+use super::joint_rows::fold_rows;
 use super::*;
 use crate::latent_anchor::{smaller_tail_log_target, solve_log_tail_root};
 
@@ -425,21 +427,15 @@ impl BernoulliMarginalSlopeFamily {
         Ok((neglog, grad, hess))
     }
 
-    /// Assemble the full-coefficient Murphy–Topel channel
-    /// `d(score_beta,i)/d z_i` for a flex BMS fit.
-    ///
-    /// The row kernel produces the exact sensitivity in its compact primary
-    /// coordinates `(q, slope, score_warp..., link_dev...)`. This method
-    /// applies the same pullback as the joint score/Hessian assembly: q and
-    /// slope scatter through their fitted design rows, while deviation
-    /// primaries already are coefficient coordinates and copy directly. The
-    /// returned width must exactly equal the covariance frame; a partial or
-    /// padded result is an error.
-    pub(super) fn flex_score_zeta_sensitivity(
+    /// The channels of a flexible fit's Murphy–Topel correction (gam#2303, gam#2484), over the
+    /// `width` coefficients its covariance is stated in: how each row's score moves with its own
+    /// latent score, and how the whole score moves with every node of an estimated law. A fixed law
+    /// has no nodes to move.
+    pub(super) fn flex_score_zeta_channels(
         &self,
         block_states: &[ParameterBlockState],
-        expected_beta_dim: usize,
-    ) -> Result<Array2<f64>, String> {
+        width: usize,
+    ) -> Result<ScoreZetaChannels, String> {
         if !self.effective_flex_active(block_states)? {
             return Err(
                 "BMS Murphy-Topel flex z-sensitivity requires an active score_warp or link_dev block"
@@ -448,66 +444,51 @@ impl BernoulliMarginalSlopeFamily {
         }
         let cache = self.build_or_reuse_shared_exact_cache(block_states, false)?;
         let slices = &cache.slices;
-        let primary = &cache.primary;
-        if slices.total != expected_beta_dim {
+        if slices.total != width {
             return Err(format!(
-                "BMS Murphy-Topel covariance/frame mismatch: active coefficient width {} != covariance width {expected_beta_dim}",
+                "BMS Murphy-Topel covariance/frame mismatch: active coefficient width {} != covariance width {width}",
                 slices.total
             ));
         }
-        let marginal = self
-            .marginal_design
-            .try_to_dense_arc("BMS Murphy-Topel flex marginal design")?;
-        let slope = self
-            .slope_design
-            .try_to_dense_arc("BMS Murphy-Topel flex slope design")?;
+        let nodes = match &self.latent_measure {
+            LatentMeasureKind::GlobalEmpirical { grid } => grid.nodes.len(),
+            LatentMeasureKind::StandardNormal | LatentMeasureKind::LocalEmpirical { .. } => 0,
+        };
         let n = self.y.len();
-        let mut out = Array2::<f64>::zeros((n, expected_beta_dim));
-        let out_slice = out
-            .as_slice_mut()
-            .ok_or_else(|| "BMS Murphy-Topel output matrix is not contiguous".to_string())?;
-        use rayon::iter::{IndexedParallelIterator, ParallelIterator};
-        use rayon::slice::ParallelSliceMut;
-        out_slice
-            .par_chunks_mut(expected_beta_dim)
-            .enumerate()
-            .try_for_each(|(row, dst)| -> Result<(), String> {
-                let row_primary =
+        // The first channel is the rows' own, one after the other.
+        let (direct, node) = fold_rows(
+            n,
+            1,
+            || (Vec::<f64>::new(), Array2::<f64>::zeros((nodes, width))),
+            |rows, (direct, node)| {
+                for row in rows {
+                    let mut own = Array1::<f64>::zeros(width);
                     self.with_flex_row(row, block_states, &cache, HESSIAN_DEGREE, |lowered| {
-                        lowered.score_sensitivity()
-                    })?;
-                let q_sensitivity = row_primary[primary.q];
-                for (j, &xij) in marginal.row(row).iter().enumerate() {
-                    dst[slices.marginal.start + j] = q_sensitivity * xij;
-                }
-                let g_sensitivity = row_primary[primary.slope];
-                for (j, &xij) in slope.row(row).iter().enumerate() {
-                    dst[slices.slope.start + j] = g_sensitivity * xij;
-                }
-                if let (Some(beta_range), Some(primary_range)) =
-                    (slices.h.as_ref(), primary.h.as_ref())
-                {
-                    for offset in 0..beta_range.len() {
-                        dst[beta_range.start + offset] =
-                            row_primary[primary_range.start + offset];
-                    }
-                }
-                if let (Some(beta_range), Some(primary_range)) =
-                    (slices.w.as_ref(), primary.w.as_ref())
-                {
-                    for offset in 0..beta_range.len() {
-                        dst[beta_range.start + offset] =
-                            row_primary[primary_range.start + offset];
-                    }
-                }
-                if dst.iter().any(|value| !value.is_finite()) {
-                    return Err(format!(
-                        "BMS Murphy-Topel coefficient z-sensitivity produced a non-finite value at row {row}"
-                    ));
+                        let add = |primaries: &[f64], mut out: ArrayViewMut1<'_, f64>| {
+                            let primaries = ArrayView1::from(primaries);
+                            self.pullback_primary_vector_add_into(row, slices, primaries, &mut out)
+                        };
+                        add(&lowered.score_sensitivity(), own.view_mut())?;
+                        if nodes > 0 {
+                            lowered.node_sensitivities(|k, primaries| add(primaries, node.row_mut(k)))?;
+                        }
+                        Ok::<_, String>(())
+                    })??;
+                    direct.extend(own);
                 }
                 Ok(())
-            })?;
-        Ok(out)
+            },
+            |left, right| {
+                left.0.extend(right.0);
+                left.1 += &right.1;
+            },
+        )?;
+        if !direct.iter().chain(&node).all(|value| value.is_finite()) {
+            return Err("BMS Murphy-Topel flex z-sensitivity is not finite".to_string());
+        }
+        let direct = Array2::from_shape_vec((n, width), direct)
+            .map_err(|error| format!("BMS Murphy-Topel flex z-sensitivity: {error}"))?;
+        Ok(ScoreZetaChannels { direct, node })
     }
 
     /// `T3[b, ·, ·]` of row `row` for the marginal (0) and the slope (1) primary `b`,
