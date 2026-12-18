@@ -635,19 +635,14 @@ impl BernoulliMarginalSlopePredictor {
                 .map(|i| {
                     let marginal = bernoulli_marginal_link_map(&self.base_link, marginal_eta[i])
                         .map_err(EstimationError::InvalidInput)?;
-                    let r = features.row(i);
-                    let r = r.as_slice().ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "residual feature row is not contiguous".to_string(),
-                        )
-                    })?;
+                    let r = features.row(i).to_vec();
                     let grid = self.empirical_grid_for_prediction_row(input, i)?;
                     crate::bms::residual_row_index(
                         &marginal,
                         slope_eta[i],
                         &beta_residual,
                         z[i],
-                        r,
+                        &r,
                         field.at_row(i),
                         grid.as_ref(),
                         scale,
