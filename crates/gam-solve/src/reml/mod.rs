@@ -43,276 +43,46 @@ pub(crate) enum RemlGeometry {
     SparseExactSpd,
 }
 
+/// A derivative of the design along a hyperparameter, on all coefficients.
 #[derive(Clone)]
-pub(crate) enum DerivativeMatrixStorage {
+pub struct HyperDesignDerivative {
+    source: DesignDerivativeSource,
+    token: u64,
+}
+
+#[derive(Clone)]
+enum DesignDerivativeSource {
     Dense(Array2<f64>),
-    Embedded(EmbeddedDerivativeMatrix),
-    Implicit(ImplicitDerivativeOp),
-}
-
-/// Mechanical surface every `DerivativeMatrixStorage` variant must expose so
-/// `HyperDesignDerivative` can dispatch with a single per-call
-/// `storage_dispatch!`. Each backend owns its variant's substantive math; the
-/// wrapper contains only one-line routing.
-trait DerivativeStorageBackend {
-    fn design_nrows(&self) -> usize;
-    fn design_ncols(&self) -> usize;
-    fn materialize(&self) -> Array2<f64>;
-    fn implicit_axis_count_hint(&self) -> Option<usize>;
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError>;
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError>;
-}
-
-/// Fans `expr` over the four `DerivativeMatrixStorage` variants in one place
-/// so every wrapper method is a single dispatch line — the compiler enforces
-/// exhaustiveness here, so adding a new variant produces one hard error at
-/// this site rather than a silent miss in any of the (currently 16) ladders.
-macro_rules! storage_dispatch {
-    ($scrutinee:expr, $backend:ident => $body:expr) => {
-        match $scrutinee {
-            DerivativeMatrixStorage::Dense($backend) => $body,
-            DerivativeMatrixStorage::Embedded($backend) => $body,
-            DerivativeMatrixStorage::Implicit($backend) => $body,
-        }
-    };
+    Operator(OperatorDerivative),
 }
 
 /// A derivative that an operator has: products go to it, and the dense form is made only on demand.
 #[derive(Clone)]
-pub(crate) struct ImplicitDerivativeOp {
-    pub(crate) operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
-    pub(crate) derivative: PsiDerivative,
+struct OperatorDerivative {
+    operator: Arc<dyn CustomFamilyPsiDerivativeOperator>,
+    derivative: PsiDerivative,
     /// How many coordinates the operator has.
-    pub(crate) axes: usize,
-    pub(crate) global_range: Range<usize>,
-    pub(crate) total_dim: usize,
+    axes: usize,
+    /// The columns of the operator's term. The others are zero.
+    global_range: Range<usize>,
+    total_dim: usize,
     /// The dense matrix, made when something first needs all of it. A streaming basis fills it on
     /// Rayon's threads. With a plain `OnceLock`, workers that ask at the same time would sleep in
     /// it and the first one would wait for them forever, so it is a `RayonSafeOnce`.
-    pub(crate) cached_dense: std::sync::Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
-}
-
-impl ImplicitDerivativeOp {
-    pub(crate) fn materialize_local(&self) -> Array2<f64> {
-        self.operator
-            .matrix(self.derivative)
-            .expect("radial scalar evaluation failed during implicit derivative materialization")
-    }
-
-    pub(crate) fn materialize_dense(&self) -> &Array2<f64> {
-        self.cached_dense.get_or_compute(|| {
-            let local = self.materialize_local();
-            let mut out = Array2::<f64>::zeros((local.nrows(), self.total_dim));
-            out.slice_mut(s![.., self.global_range.clone()])
-                .assign(&local);
-            out
-        })
-    }
-
-    pub(crate) fn nrows(&self) -> usize {
-        self.operator.n_data()
-    }
-
-    pub(crate) fn ncols(&self) -> usize {
-        self.total_dim
-    }
-
-    pub(crate) fn transpose_mul(&self, v: &Array1<f64>) -> Array1<f64> {
-        let local = self
-            .operator
-            .transpose(self.derivative, &v.view())
-            .expect("radial scalar evaluation failed during implicit derivative transpose_mul");
-        let mut out = Array1::<f64>::zeros(self.total_dim);
-        out.slice_mut(s![self.global_range.clone()]).assign(&local);
-        out
-    }
-
-    pub(crate) fn forward_mul(&self, u: &Array1<f64>) -> Array1<f64> {
-        self.operator
-            .forward(self.derivative, &u.slice(s![self.global_range.clone()]))
-            .expect("radial scalar evaluation failed during implicit derivative forward_mul")
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct EmbeddedDerivativeMatrix {
-    pub(crate) local: Array2<f64>,
-    pub(crate) global_range: Range<usize>,
-    pub(crate) total_dim: usize,
-}
-
-impl EmbeddedDerivativeMatrix {
-    pub(crate) fn new(local: Array2<f64>, global_range: Range<usize>, total_dim: usize) -> Self {
-        Self {
-            local,
-            global_range,
-            total_dim,
-        }
-    }
-}
-
-impl DerivativeStorageBackend for Array2<f64> {
-    fn design_nrows(&self) -> usize {
-        Array2::nrows(self)
-    }
-    fn design_ncols(&self) -> usize {
-        Array2::ncols(self)
-    }
-    fn materialize(&self) -> Array2<f64> {
-        self.clone()
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        None
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if Array2::ncols(self) != u.len() {
-            crate::bail_invalid_estim!(
-                "dense hyper design derivative forward_mul_original width mismatch: matrix={}x{}, vector={}",
-                Array2::nrows(self),
-                Array2::ncols(self),
-                u.len()
-            );
-        }
-        Ok(self.dot(u))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if Array2::nrows(self) != v.len() {
-            crate::bail_invalid_estim!(
-                "dense hyper design derivative transpose_mul_original height mismatch: matrix={}x{}, vector={}",
-                Array2::nrows(self),
-                Array2::ncols(self),
-                v.len()
-            );
-        }
-        Ok(self.t().dot(v))
-    }
-}
-
-impl DerivativeStorageBackend for EmbeddedDerivativeMatrix {
-    fn design_nrows(&self) -> usize {
-        self.local.nrows()
-    }
-    fn design_ncols(&self) -> usize {
-        self.total_dim
-    }
-    fn materialize(&self) -> Array2<f64> {
-        let mut dense = Array2::<f64>::zeros((self.local.nrows(), self.total_dim));
-        dense
-            .slice_mut(s![.., self.global_range.clone()])
-            .assign(&self.local);
-        dense
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        None
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.total_dim != u.len() {
-            crate::bail_invalid_estim!(
-                "embedded hyper design derivative forward_mul_original width mismatch: total_dim={}, vector={}",
-                self.total_dim,
-                u.len()
-            );
-        }
-        let u_local = u.slice(s![self.global_range.clone()]).to_owned();
-        Ok(self.local.dot(&u_local))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.local.nrows() != v.len() {
-            crate::bail_invalid_estim!(
-                "embedded hyper design derivative transpose_mul_original height mismatch: local_rows={}, vector={}",
-                self.local.nrows(),
-                v.len()
-            );
-        }
-        let mut out = Array1::<f64>::zeros(self.total_dim);
-        let pulled = self.local.t().dot(v);
-        out.slice_mut(s![self.global_range.clone()]).assign(&pulled);
-        Ok(out)
-    }
-}
-
-impl DerivativeStorageBackend for ImplicitDerivativeOp {
-    fn design_nrows(&self) -> usize {
-        self.nrows()
-    }
-    fn design_ncols(&self) -> usize {
-        self.ncols()
-    }
-    fn materialize(&self) -> Array2<f64> {
-        self.materialize_dense().clone()
-    }
-    fn implicit_axis_count_hint(&self) -> Option<usize> {
-        Some(self.axes)
-    }
-
-    fn design_forward_mul_original(&self, u: &Array1<f64>) -> Result<Array1<f64>, EstimationError> {
-        if self.ncols() != u.len() {
-            crate::bail_invalid_estim!(
-                "implicit hyper design derivative forward_mul_original width mismatch: operator_cols={}, vector={}",
-                self.ncols(),
-                u.len()
-            );
-        }
-        Ok(self.forward_mul(u))
-    }
-
-    fn design_transpose_mul_original(
-        &self,
-        v: &Array1<f64>,
-    ) -> Result<Array1<f64>, EstimationError> {
-        if self.nrows() != v.len() {
-            crate::bail_invalid_estim!(
-                "implicit hyper design derivative transpose_mul_original height mismatch: operator_rows={}, vector={}",
-                self.nrows(),
-                v.len()
-            );
-        }
-        Ok(self.transpose_mul(v))
-    }
-}
-
-#[derive(Clone)]
-pub struct HyperDesignDerivative {
-    pub(crate) storage: DerivativeMatrixStorage,
-    token: u64,
+    cached_dense: Arc<gam_runtime::resource::RayonSafeOnce<Array2<f64>>>,
 }
 
 impl HyperDesignDerivative {
-    fn new(storage: DerivativeMatrixStorage) -> Self {
+    fn new(source: DesignDerivativeSource) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { storage, token }
+        Self { source, token }
     }
 
     /// The name of this derivative in a cache of products with it. Its clones share it and no other
     /// derivative of the process has it, while an address comes back once its owner is dropped.
     pub(crate) fn token(&self) -> u64 {
         self.token
-    }
-
-    pub fn from_embedded(
-        local: Array2<f64>,
-        global_range: Range<usize>,
-        total_cols: usize,
-    ) -> Self {
-        Self::new(DerivativeMatrixStorage::Embedded(EmbeddedDerivativeMatrix::new(
-            local,
-            global_range,
-            total_cols,
-        )))
     }
 
     /// One of the derivatives of `operator`, which has `axes` coordinates and the columns
@@ -324,31 +94,44 @@ impl HyperDesignDerivative {
         global_range: Range<usize>,
         total_cols: usize,
     ) -> Self {
-        Self::new(DerivativeMatrixStorage::Implicit(ImplicitDerivativeOp {
+        Self::new(DesignDerivativeSource::Operator(OperatorDerivative {
             operator,
             derivative,
             axes,
             global_range,
             total_dim: total_cols,
-            cached_dense: std::sync::Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
+            cached_dense: Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
         }))
     }
 
     pub(crate) fn nrows(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.design_nrows())
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.nrows(),
+            DesignDerivativeSource::Operator(of) => of.operator.n_data(),
+        }
     }
 
     pub(crate) fn ncols(&self) -> usize {
-        storage_dispatch!(&self.storage, b => b.design_ncols())
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.ncols(),
+            DesignDerivativeSource::Operator(of) => of.total_dim,
+        }
     }
 
     /// The global columns this derivative can be nonzero in, or `None` for a
     /// dense matrix, which records no support.
     pub(crate) fn column_support(&self) -> Option<Range<usize>> {
-        match &self.storage {
-            DerivativeMatrixStorage::Dense(_) => None,
-            DerivativeMatrixStorage::Embedded(backend) => Some(backend.global_range.clone()),
-            DerivativeMatrixStorage::Implicit(backend) => Some(backend.global_range.clone()),
+        match &self.source {
+            DesignDerivativeSource::Dense(_) => None,
+            DesignDerivativeSource::Operator(of) => Some(of.global_range.clone()),
+        }
+    }
+
+    /// How many coordinates the operator behind this derivative has, if there is one.
+    pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
+        match &self.source {
+            DesignDerivativeSource::Dense(_) => None,
+            DesignDerivativeSource::Operator(of) => Some(of.axes),
         }
     }
 
@@ -359,53 +142,87 @@ impl HyperDesignDerivative {
         rows: Range<usize>,
         factor: &Array2<f64>,
     ) -> Array2<f64> {
-        match &self.storage {
-            DerivativeMatrixStorage::Dense(dense) => {
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => {
                 gam_linalg::faer_ndarray::fast_ab(&dense.slice(s![rows, ..]), factor)
             }
-            DerivativeMatrixStorage::Embedded(backend) => gam_linalg::faer_ndarray::fast_ab(
-                &backend.local.slice(s![rows, ..]),
-                &factor.slice(s![backend.global_range.clone(), ..]),
+            DesignDerivativeSource::Operator(of) => gam_linalg::faer_ndarray::fast_ab(
+                &of.operator
+                    .row_chunk(of.derivative, rows)
+                    .expect("radial scalar evaluation failed during implicit derivative row chunk"),
+                &factor.slice(s![of.global_range.clone(), ..]),
             ),
-            DerivativeMatrixStorage::Implicit(backend) => {
-                let local = backend
-                    .operator
-                    .row_chunk(backend.derivative, rows)
-                    .expect("radial scalar evaluation failed during implicit derivative row chunk");
-                gam_linalg::faer_ndarray::fast_ab(
-                    &local,
-                    &factor.slice(s![backend.global_range.clone(), ..]),
-                )
-            }
         }
     }
 
     pub(crate) fn materialize(&self) -> Array2<f64> {
-        storage_dispatch!(&self.storage, b => b.materialize())
+        match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.clone(),
+            DesignDerivativeSource::Operator(of) => {
+                let whole = of.cached_dense.get_or_compute(|| {
+                    let local = of
+                        .operator
+                        .matrix(of.derivative)
+                        .expect("radial scalar evaluation failed in a dense design derivative");
+                    let mut out = Array2::<f64>::zeros((local.nrows(), of.total_dim));
+                    out.slice_mut(s![.., of.global_range.clone()]).assign(&local);
+                    out
+                });
+                whole.clone()
+            }
+        }
     }
 
+    /// `X_τ u`.
     pub(crate) fn forward_mul_original(
         &self,
         u: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_forward_mul_original(u))
+        self.require_length("columns", self.ncols(), u)?;
+        Ok(match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.dot(u),
+            DesignDerivativeSource::Operator(of) => {
+                of.operator.forward(of.derivative, &u.slice(s![of.global_range.clone()]))?
+            }
+        })
     }
 
+    /// `X_τᵀ v`.
     pub(crate) fn transpose_mul_original(
         &self,
         v: &Array1<f64>,
     ) -> Result<Array1<f64>, EstimationError> {
-        storage_dispatch!(&self.storage, b => b.design_transpose_mul_original(v))
+        self.require_length("rows", self.nrows(), v)?;
+        Ok(match &self.source {
+            DesignDerivativeSource::Dense(dense) => dense.t().dot(v),
+            DesignDerivativeSource::Operator(of) => {
+                let mut out = Array1::<f64>::zeros(of.total_dim);
+                out.slice_mut(s![of.global_range.clone()])
+                    .assign(&of.operator.transpose(of.derivative, &v.view())?);
+                out
+            }
+        })
     }
 
-    pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
-        storage_dispatch!(&self.storage, b => b.implicit_axis_count_hint())
+    fn require_length(
+        &self,
+        side: &str,
+        length: usize,
+        vector: &Array1<f64>,
+    ) -> Result<(), EstimationError> {
+        if vector.len() != length {
+            crate::bail_invalid_estim!(
+                "a derivative of the design with {length} {side} was given a vector of {} entries",
+                vector.len()
+            );
+        }
+        Ok(())
     }
 }
 
 impl From<Array2<f64>> for HyperDesignDerivative {
     fn from(value: Array2<f64>) -> Self {
-        Self::new(DerivativeMatrixStorage::Dense(value))
+        Self::new(DesignDerivativeSource::Dense(value))
     }
 }
 
@@ -673,23 +490,11 @@ impl DirectionalHyperParam {
         self
     }
 
-    pub(crate) fn x_tau_dense(&self) -> Array2<f64> {
-        self.x_tau_original.materialize()
-    }
-
     pub(crate) fn x_tau_tau_entry_at(&self, j: usize) -> Option<HyperDesignDerivative> {
         self.x_tau_tau_original
             .as_ref()
             .and_then(|rows| rows.get(j))
             .and_then(|entry| entry.clone())
-    }
-
-    pub(crate) fn implicit_axis_count_hint(&self) -> Option<usize> {
-        self.x_tau_original.implicit_axis_count_hint()
-    }
-
-    pub(crate) fn penalty_first_components(&self) -> &[PenaltyDerivativeComponent] {
-        &self.penalty_first_components
     }
 
     pub(crate) fn penaltysecond_components_for(

@@ -429,11 +429,11 @@ impl<'a> RemlState<'a> {
             .iter()
             .map(|dir| {
                 let eta_tau = dir.x_tau_original.forward_mul_original(&beta)?;
-                let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_dense()));
+                let rows = firth.as_ref().map(|_| Arc::new(dir.x_tau_original.materialize()));
                 Ok(TauDirection {
                     x_tau: Arc::new(dir.x_tau_original.clone()),
                     s_tau: Arc::new(PenaltyMotion::of_components(
-                        dir.penalty_first_components(),
+                        &dir.penalty_first_components,
                         &lambdas,
                         p,
                     )?),
@@ -454,7 +454,7 @@ impl<'a> RemlState<'a> {
             reduced.extend(motions.map(|moved| pld.reduced_motion(moved)));
             for dir in hyper_dirs {
                 let mut partials = vec![None; lambdas.len()];
-                for component in dir.penalty_first_components() {
+                for component in &dir.penalty_first_components {
                     let k = component.penalty_index;
                     let moved = PenaltyMotion::new([(lambdas[k], component.matrix.clone())], p)?;
                     partials[k] = Some(Arc::new(moved));

@@ -16,7 +16,7 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
     }
 
     for (idx, hyper_dir) in hyper_dirs.iter().enumerate() {
-        for component in hyper_dir.penalty_first_components() {
+        for component in &hyper_dir.penalty_first_components {
             if component.penalty_index >= canonical_len {
                 crate::bail_invalid_estim!(
                     "penalty_index for dir {idx} out of bounds: {} >= {}",
@@ -35,7 +35,7 @@ pub(crate) fn validate_joint_hyper_direction_shapes(
             );
         }
         RemlState::validate_penalty_component_shapes(
-            hyper_dir.penalty_first_components(),
+            &hyper_dir.penalty_first_components,
             p,
             &format!("S_tau[{idx}]"),
         )?;
@@ -425,7 +425,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
     /// budget; below that, dense rows are the cheaper product.
     fn condition_hyper_dirs(&self, hyper_dirs: &mut [DirectionalHyperParam]) {
         let keep_implicit_first = hyper_dirs.iter().find_map(|dir| {
-            dir.implicit_axis_count_hint().map(|axes| {
+            dir.x_tau_original.implicit_axis_count_hint().map(|axes| {
                 gam_terms::basis::should_use_implicit_operators(
                     dir.x_tau_original.nrows(),
                     dir.x_tau_original.ncols(),
@@ -440,7 +440,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                     self.conditioning.leaves_matrix_supported_on(&support)
                 });
             if !first_in_frame {
-                let mut x_tau = dir.x_tau_dense();
+                let mut x_tau = dir.x_tau_original.materialize();
                 self.conditioning
                     .transform_matrix_columnswith_a_inplace(&mut x_tau);
                 dir.x_tau_original = crate::estimate::reml::HyperDesignDerivative::from(x_tau);
