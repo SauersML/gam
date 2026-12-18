@@ -259,7 +259,13 @@ pub fn expm1_minus_x(x: f64) -> f64 {
     if x.abs() > 0.5 {
         return x.exp_m1() - x;
     }
-    let mut term = 0.5 * x * x;
+    exponential_from_square(0.5 * x * x, x)
+}
+
+/// `term·(1 + x/3 + x²/(3·4) + …)` for `|x| ≤ 1/2`: the series of the exponential from its square
+/// term on, which the caller gives.
+#[inline]
+fn exponential_from_square(mut term: f64, x: f64) -> f64 {
     let mut sum = term;
     let mut k = 2.0;
     loop {
@@ -333,18 +339,7 @@ pub(crate) fn atanh_excess(z: f64) -> f64 {
 /// log_exprel can use log1p and keep the first-order term near zero.
 #[inline]
 fn exprel_minus_one_small(x: f64) -> f64 {
-    let mut term = 0.5 * x;
-    let mut sum = term;
-    let mut k = 2.0;
-    loop {
-        k += 1.0;
-        term *= x / k;
-        let next = sum + term;
-        if next == sum {
-            return next;
-        }
-        sum = next;
-    }
+    exponential_from_square(0.5 * x, x)
 }
 
 /// `ln(exprel(x))`; no exponential of a positive argument is formed.
