@@ -4133,7 +4133,7 @@ mod stacked_first_stage_sandwich_2484_tests {
 pub(crate) mod cell_moment_assembly;
 pub(crate) mod custom_family_impl;
 pub(crate) mod empirical_measure_sensitivity;
-mod flex_index;
+pub(crate) mod flex_index;
 mod flex_row;
 mod joint_rows;
 pub(crate) mod psi_rows;

@@ -770,16 +770,6 @@ impl DeviationRuntime {
         Ok(SpanRows { left, right: left + 1.0, powers })
     }
 
-    /// The deviation's own polynomial at `value`.
-    pub(crate) fn local_polynomial_at<const N: usize>(
-        &self,
-        beta: ArrayView1<'_, f64>,
-        value: f64,
-    ) -> Result<LocalPolynomial<N>, String> {
-        self.validate_beta_shape(beta, "deviation local polynomial")?;
-        Ok(self.rows_at(value)?.read(|row| row.dot(&beta)))
-    }
-
     /// Every basis function that is not zero around `value`, with its polynomial there.
     pub(crate) fn for_each_basis_polynomial_at<const N: usize>(
         &self,
@@ -954,7 +944,7 @@ mod degree_tests {
                     let t = value - local.left;
                     local.coefficients.iter().rev().fold(0.0_f64, |sum, c| sum * t + c)
                 };
-                let own = runtime.local_polynomial_at(beta.view(), value).expect("polynomial");
+                let own = runtime.rows_at(value).expect("polynomial").read(|row| row.dot(&beta));
                 let mut sum = 0.0;
                 runtime
                     .for_each_basis_polynomial_at(value, |basis, local| {
@@ -965,7 +955,7 @@ mod degree_tests {
                 assert!((at(&own) - expected).abs() <= 1e-12, "degree {degree} at {value}");
                 assert!((sum - expected).abs() <= 1e-12, "degree {degree} at {value}");
             }
-            assert_eq!(runtime.local_polynomial_at::<4>(beta.view(), 0.0).is_ok(), degree == 3);
+            assert_eq!(runtime.rows_at::<4>(0.0).is_ok(), degree == 3);
         }
     }
 
