@@ -719,6 +719,34 @@ fn numeric_valued_dictionary_column_classifies_and_decodes_as_numeric() {
     }
 }
 
+/// Two IDs that are one number in `f64` are two people, as in the same table written as CSV.
+/// Equal numbers are one level, also `-0.0` and `0.0`.
+#[test]
+fn a_parquet_factor_keeps_whole_numbers_apart_that_f64_would_merge() {
+    use arrow::array::{Float64Array, Int64Array};
+
+    let ids = [9_007_199_254_740_993_i64, 9_007_199_254_740_992, 7, 9_007_199_254_740_993];
+    let id: ArrayRef = Arc::new(Int64Array::from(ids.to_vec()));
+    let sign: ArrayRef = Arc::new(Float64Array::from(vec![-0.0, 0.0, 1.5, -0.0]));
+    let batch = RecordBatch::try_from_iter([("id", id), ("sign", sign)]).expect("record batch");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("ids.parquet");
+    write_parquet(&path, &batch);
+    let roles = HashSet::from(["id", "sign"]);
+    let read = load_dataset_projected_with_categorical_roles(&path, &[], &roles).expect("parquet");
+    assert_eq!(read.schema.columns[0].levels, ["7", "9007199254740992", "9007199254740993"]);
+    assert_eq!(read.values.column(0).to_vec(), vec![2.0, 1.0, 0.0, 2.0]);
+    assert_eq!(read.schema.columns[1].levels, ["0", "1.5"]);
+    assert_eq!(read.values.column(1).to_vec(), vec![0.0, 0.0, 1.0, 0.0]);
+
+    let csv = dir.path().join("ids.csv");
+    let rows: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    std::fs::write(&csv, format!("id\n{rows}")).expect("write csv");
+    let roles = HashSet::from(["id"]);
+    let text = load_dataset_projected_with_categorical_roles(&csv, &[], &roles).expect("csv");
+    assert_eq!(text.schema.columns[0].levels, read.schema.columns[0].levels);
+}
+
 /// Integers are a factor to the fit because of the column's role in the
 /// formula, and to a prediction because the model's schema says so.
 #[test]

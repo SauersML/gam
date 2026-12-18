@@ -2,6 +2,7 @@
 
 use crate::blocks::{BLOCK_ROWS, ColumnScan, Reads, RowBlock, TableBuilder};
 use crate::error::DataError;
+use crate::levels::canonical_level_bits;
 use crate::load::{projected_headers, resolve_requested_columns};
 use crate::table::{
     ColumnKindTag, DataSchema, EncodedDataset, UnseenCategoryPolicy, check_names,
@@ -84,6 +85,13 @@ fn encode_column<'v>(
                 *cell = encode_label(scan, i, label)?;
             }
         }
+        // A whole number's level is its digits. `f64` would make one level of IDs above 2^53.
+        whole if whole.is_integer() && matches!(reads, Reads::Labels) => {
+            let digits = cast(&column, &DataType::Utf8).map_err(undecodable)?;
+            for ((_, cell), label) in cells.zip(digits.as_string::<i32>()) {
+                *cell = label.map_or(f64::NAN, |label| scan.levels.intern(label) as f64);
+            }
+        }
         number if number.is_numeric() || *number == DataType::Boolean => {
             let numbers = cast(&column, &DataType::Float64).map_err(undecodable)?;
             let numbers = numbers.as_primitive::<Float64Type>();
@@ -91,9 +99,12 @@ fn encode_column<'v>(
                 let mut codes = HashMap::<u64, f64>::new();
                 for ((_, cell), value) in cells.zip(numbers) {
                     *cell = match value.filter(|value| value.is_finite()) {
+                        // Adding zero turns -0 into 0, which is the same level.
                         Some(value) => *codes
-                            .entry(value.to_bits())
-                            .or_insert_with(|| scan.levels.intern(&value.to_string()) as f64),
+                            .entry(canonical_level_bits(value))
+                            .or_insert_with(|| {
+                                scan.levels.intern(&(value + 0.0).to_string()) as f64
+                            }),
                         None => f64::NAN,
                     };
                 }
