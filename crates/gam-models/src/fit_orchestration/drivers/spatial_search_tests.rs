@@ -138,7 +138,7 @@ mod spatial_search_tests {
         let terms = spatial_length_scale_term_indices(&frozen);
         assert_eq!(terms, [0]);
 
-        let moved = SpatialLogKappaCoords::new_with_dims(array![0.30, -0.20], vec![2]);
+        let moved = SpatialLogKappaCoords { values: array![0.30, -0.20], dims_per_term: vec![2] };
         let mut realizer = FrozenTermCollectionIncrementalRealizer::new(
             data.view(),
             frozen.clone(),
@@ -217,7 +217,7 @@ mod spatial_search_tests {
         let terms = spatial_length_scale_term_indices(realizer.spec());
         for log_kappa in [-1.0, 0.5, 1.5] {
             let at = format!("log kappa {log_kappa}");
-            let moved = SpatialLogKappaCoords::new_with_dims(array![log_kappa], vec![1]);
+            let moved = SpatialLogKappaCoords { values: array![log_kappa], dims_per_term: vec![1] };
             realizer.apply_log_kappa(&moved, &terms).expect("another length scale");
             let moved = realizer.design();
             factors_match(moved, &at);
@@ -287,9 +287,9 @@ mod spatial_search_tests {
             let design = build_term_collection_design(data, spec).expect("design");
             let frozen = freeze_term_collection_from_design(spec, &design).expect("frozen spec");
             let terms = spatial_length_scale_term_indices(&frozen);
-            let dims = spatial_dims_per_term(&frozen, &terms);
             let rho_dim = design.penalties.len();
-            let log_kappa = SpatialLogKappaCoords::from_length_scales_aniso(&frozen, &terms);
+            let log_kappa =
+                SpatialSearchBox::new(data, &[(&frozen, &terms[..])]).expect("a box").start;
             let theta = (0..rho_dim)
                 .map(|j| 0.3 - 0.4 * j as f64)
                 .chain(log_kappa.as_array().iter().copied())
@@ -300,7 +300,7 @@ mod spatial_search_tests {
                 design.clone(),
                 terms,
                 rho_dim,
-                dims,
+                log_kappa.dims_per_term,
             )
             .expect("design cache");
             Self { data, design, cache, rho_dim, theta }
@@ -586,14 +586,12 @@ mod spatial_search_tests {
     /// goes to the nearer end, and one that isn't finite to the middle (#2902).
     #[test]
     fn a_search_starts_inside_the_range_of_its_strengths_2902() {
-        let length = |value: f64| SpatialLogKappaCoords::new_with_dims(array![value], vec![1]);
+        let start = SpatialLogKappaCoords { values: array![0.5], dims_per_term: vec![1] };
         let setup = ExactJointHyperSetup::new(
             array![f64::NEG_INFINITY, 0.25, 40.0],
             array![-30.0, -30.0, -30.0],
             array![10.0, 10.0, 10.0],
-            length(0.5),
-            length(-2.0),
-            length(2.0),
+            SpatialSearchBox { start, lower: array![-2.0], upper: array![2.0] },
         );
         assert_eq!(setup.theta0(), array![-10.0, 0.25, 10.0, 0.5]);
     }

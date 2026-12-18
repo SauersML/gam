@@ -737,8 +737,6 @@ fn fit_latent_baseline_axes(
     let theta0 = chart.initial_theta().clone();
     let axis_count = theta0.len();
     let (theta_lower, theta_upper) = chart.theta_bounds();
-    let no_kappa =
-        || gam_terms::smooth::SpatialLogKappaCoords::new_with_dims(Array1::zeros(0), Vec::new());
     // ρ is searched on the #2812 domain `fit_custom_family` gives these same seed
     // blocks, over every block that owns a ρ coordinate (#2902 item 15).
     let (rho_lower, rho_upper) =
@@ -747,9 +745,7 @@ fn fit_latent_baseline_axes(
         rho0,
         rho_lower,
         rho_upper,
-        no_kappa(),
-        no_kappa(),
-        no_kappa(),
+        gam_terms::smooth::SpatialSearchBox::default(),
     )
     .with_auxiliary(theta0, theta_lower.clone(), theta_upper.clone());
 

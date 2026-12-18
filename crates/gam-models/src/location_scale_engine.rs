@@ -10,7 +10,7 @@
 use crate::fit_orchestration::drivers::{
     ExactJointHyperSetup, spatial_length_scale_term_indices,
 };
-use gam_terms::smooth::{SpatialLogKappaCoords, TermCollectionSpec};
+use gam_terms::smooth::{SpatialSearchBox, TermCollectionSpec};
 use ndarray::{Array1, ArrayView2};
 
 /// The exact-joint hyperparameter setup of a location-scale fit: the ρ seed and
@@ -24,48 +24,12 @@ pub(crate) fn build_location_scale_exact_joint_setup(
     rho_lower: Array1<f64>,
     rho_upper: Array1<f64>,
 ) -> Result<ExactJointHyperSetup, gam_terms::basis::BasisError> {
-    let mut all_values = Vec::new();
-    let mut all_dims = Vec::new();
-    let mut lower_vals = Vec::new();
-    let mut upper_vals = Vec::new();
-
-    for spec in blocks {
-        let term_indices = spatial_length_scale_term_indices(spec);
-
-        // Re-seed psi from data geometry when the spec does not pin a
-        // length_scale.
-        let kappa = SpatialLogKappaCoords::from_length_scales_aniso(spec, &term_indices)
-            .reseed_from_data(data, spec, &term_indices)?;
-        let dims = kappa.dims_per_term().to_vec();
-
-        let lower =
-            SpatialLogKappaCoords::lower_bounds_aniso_from_data(data, spec, &term_indices, &dims)?;
-        let upper =
-            SpatialLogKappaCoords::upper_bounds_aniso_from_data(data, spec, &term_indices, &dims)?;
-
-        all_values.extend(kappa.as_array().iter());
-        lower_vals.extend(lower.as_array().iter());
-        upper_vals.extend(upper.as_array().iter());
-        all_dims.extend(dims);
-    }
-
-    let log_kappa0 =
-        SpatialLogKappaCoords::new_with_dims(Array1::from_vec(all_values), all_dims.clone());
-    let log_kappa_lower =
-        SpatialLogKappaCoords::new_with_dims(Array1::from_vec(lower_vals), all_dims.clone());
-    let log_kappa_upper =
-        SpatialLogKappaCoords::new_with_dims(Array1::from_vec(upper_vals), all_dims);
-    // Project seed onto bounds; spec.length_scale is a hint, not a constraint.
-    let log_kappa0 = log_kappa0.clamp_to_bounds(&log_kappa_lower, &log_kappa_upper);
-
-    Ok(ExactJointHyperSetup::new(
-        rho0,
-        rho_lower,
-        rho_upper,
-        log_kappa0,
-        log_kappa_lower,
-        log_kappa_upper,
-    ))
+    let terms: Vec<Vec<usize>> =
+        blocks.iter().map(|spec| spatial_length_scale_term_indices(spec)).collect();
+    let blocks: Vec<(&TermCollectionSpec, &[usize])> =
+        blocks.iter().copied().zip(terms.iter().map(Vec::as_slice)).collect();
+    let search = SpatialSearchBox::new(data, &blocks)?;
+    Ok(ExactJointHyperSetup::new(rho0, rho_lower, rho_upper, search))
 }
 
 #[cfg(test)]
@@ -108,47 +72,9 @@ mod tests {
         }
     }
 
-    /// Reference per-block κ assembly: exactly the steps the engine performs for
-    /// one block, kept independent of `build_location_scale_exact_joint_setup`
-    /// so the parity test compares two genuinely separate code paths rather than
-    /// a value against itself.
-    fn reference_block_kappa(
-        data: ArrayView2<'_, f64>,
-        spec: &TermCollectionSpec,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<usize>) {
-        let term_indices = spatial_length_scale_term_indices(spec);
-        let kappa = SpatialLogKappaCoords::from_length_scales_aniso(spec, &term_indices)
-            .reseed_from_data(data, spec, &term_indices)
-            .expect("reference isotropic-scale geometry");
-        let dims = kappa.dims_per_term().to_vec();
-        let lower = SpatialLogKappaCoords::lower_bounds_aniso_from_data(data, spec, &term_indices, &dims)
-            .expect("reference lower spatial bounds");
-        let upper = SpatialLogKappaCoords::upper_bounds_aniso_from_data(data, spec, &term_indices, &dims)
-            .expect("reference upper spatial bounds");
-        // Mirror the engine's seed projection so the reference seed is comparable
-        // post-clamp coordinate-for-coordinate.
-        let kappa = kappa.clamp_to_bounds(&lower, &upper);
-        (
-            kappa.as_array().to_vec(),
-            lower.as_array().to_vec(),
-            upper.as_array().to_vec(),
-            dims,
-        )
-    }
-
-    /// Parity test for the exact-joint Hessian matvec coordinate layout that
-    /// GAMLSS and survival location-scale both consume.
-    ///
-    /// The matvec operates over `theta = [rho | log_kappa | auxiliary]`, indexed
-    /// through [`ExactJointHyperSetup::theta0`] / `lower` / `upper`. Both
-    /// families route their two predictors through
-    /// [`build_location_scale_exact_joint_setup`] in block order — GAMLSS as
-    /// `[mean, noise]`, survival as `[threshold, log_sigma]`. This test pins the
-    /// invariant they rely on: the engine concatenates per-block κ seeds and
-    /// bounds in block order, with the rho head on the domain the caller derived, exactly
-    /// matching an independent per-block assembly. If the layout ever drifts,
-    /// every family's exact Newton ψ direction would index the wrong
-    /// coordinates; this catches it before the matvec runs.
+    /// The order in which every family with two predictors indexes its exact Hessian products:
+    /// `θ = [ρ | ψ of the first predictor | ψ of the second]`, with each ρ inside the range its
+    /// caller derived (#2902).
     #[test]
     fn exact_joint_block_layout_parity_across_families() {
         // Two distinct 1-D feature columns so each block's geometry — and hence
@@ -181,108 +107,18 @@ mod tests {
         )
         .expect("two-block isotropic-scale geometry");
 
-        let rho_dim = rho0.len();
-        assert_eq!(
-            setup.rho_dim(),
-            rho_dim,
-            "rho head must carry exactly the caller-supplied seed"
-        );
-
-        // Reference per-block assembly, independent of the engine.
-        let (seed_a, lo_a, hi_a, dims_a) = reference_block_kappa(data.view(), &block_a);
-        let (seed_b, lo_b, hi_b, dims_b) = reference_block_kappa(data.view(), &block_b);
-
-        // Each single-Matérn block contributes exactly one κ coordinate.
-        assert_eq!(dims_a, vec![1], "block A must be a single isotropic κ");
-        assert_eq!(dims_b, vec![1], "block B must be a single isotropic κ");
-
-        let expected_kappa: Vec<f64> = seed_a.iter().chain(seed_b.iter()).copied().collect();
-        let expected_lower: Vec<f64> = lo_a.iter().chain(lo_b.iter()).copied().collect();
-        let expected_upper: Vec<f64> = hi_a.iter().chain(hi_b.iter()).copied().collect();
-
-        assert_eq!(
-            setup.log_kappa_dim(),
-            expected_kappa.len(),
-            "engine κ dim must equal block-A + block-B κ dims"
-        );
-        assert_eq!(
-            setup.auxiliary_dim(),
-            0,
-            "no auxiliary axis is supplied for the two-block location-scale setup"
-        );
-
-        let theta0 = setup.theta0();
-        let lower = setup.lower();
-        let upper = setup.upper();
-
-        // Rho head: the seed projected into the domain the caller derived, and
-        // that domain as the ρ half of the joint-search box (#2902 item 15).
-        for k in 0..rho_dim {
-            let projected = rho0[k].clamp(rho_lower[k], rho_upper[k]);
-            assert!(
-                (theta0[k] - projected).abs() <= 1e-12,
-                "rho seed mismatch at {k}: {} vs {projected}",
-                theta0[k]
-            );
-            assert_eq!(lower[k], rho_lower[k], "rho lower edge {k}");
-            assert_eq!(upper[k], rho_upper[k], "rho upper edge {k}");
-        }
-
-        // κ tail: must be block A then block B, coordinate-for-coordinate equal
-        // to the independent per-block assembly. This is the matvec layout both
-        // families index.
-        for (j, &want) in expected_kappa.iter().enumerate() {
-            let got = theta0[rho_dim + j];
-            assert!(
-                (got - want).abs() <= 1e-12,
-                "κ seed mismatch at tail index {j}: {got} vs {want}"
-            );
-        }
-        for (j, &want) in expected_lower.iter().enumerate() {
-            let got = lower[rho_dim + j];
-            assert!(
-                (got - want).abs() <= 1e-12,
-                "κ lower-bound mismatch at tail index {j}: {got} vs {want}"
-            );
-        }
-        for (j, &want) in expected_upper.iter().enumerate() {
-            let got = upper[rho_dim + j];
-            assert!(
-                (got - want).abs() <= 1e-12,
-                "κ upper-bound mismatch at tail index {j}: {got} vs {want}"
-            );
-        }
-
-        // Block order must be observable: block A's κ seed differs from block
-        // B's. If the engine ever concatenated in the wrong order (or collapsed
-        // the blocks), this distinguishes it even though both are 1-D κ.
-        assert!(
-            (theta0[rho_dim] - theta0[rho_dim + 1]).abs() > 1e-9,
-            "block A and block B κ seeds must differ so block order is testable: \
-             a={}, b={}",
-            theta0[rho_dim],
-            theta0[rho_dim + 1]
-        );
-        assert!(
-            (theta0[rho_dim] - seed_a[0]).abs() <= 1e-12,
-            "first κ coordinate must be block A's, not block B's"
-        );
-        assert!(
-            (theta0[rho_dim + 1] - seed_b[0]).abs() <= 1e-12,
-            "second κ coordinate must be block B's, not block A's"
-        );
-
-        // Bounds bracket the seed in every κ coordinate (projection invariant
-        // the matvec relies on for a feasible start).
-        for j in 0..expected_kappa.len() {
-            let s = theta0[rho_dim + j];
-            assert!(
-                lower[rho_dim + j] <= s + 1e-12 && s <= upper[rho_dim + j] + 1e-12,
-                "κ seed at {j} must lie within its bounds: {} not in [{}, {}]",
-                s,
-                lower[rho_dim + j],
-                upper[rho_dim + j]
-            );
-        }
+        assert_eq!((setup.rho_dim(), setup.log_kappa_dim(), setup.auxiliary_dim()), (2, 2, 0));
+        let alone = [&block_a, &block_b].map(|block| {
+            let terms = spatial_length_scale_term_indices(block);
+            SpatialSearchBox::new(data.view(), &[(block, &terms[..])]).expect("a box")
+        });
+        let [first, second] = &alone;
+        let joined = |rho: &Array1<f64>, a: &Array1<f64>, b: &Array1<f64>| {
+            Array1::from_iter(rho.iter().chain(a).chain(b).copied())
+        };
+        assert_eq!(setup.theta0(), array![0.1, -0.7, -0.5_f64.ln(), -2.0_f64.ln()]);
+        assert_eq!(setup.lower(), joined(&rho_lower, &first.lower, &second.lower));
+        assert_eq!(setup.upper(), joined(&rho_upper, &first.upper, &second.upper));
+        assert_ne!(first.lower, second.lower, "the order of the blocks can be seen");
     }
 }
