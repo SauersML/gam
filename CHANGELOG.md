@@ -30,12 +30,11 @@
   For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
   depending on the unit; it is 0.048. Fits with shape
   constraints use the same calculation.
-- **Event histories with a latent factor are right just after an event.** When events of one person follow each
-  other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
-  that the event had moved out of its range. For a person with two events in a row the log-likelihood was off
-  by 0.05 and its curvature by a factor of twenty, and small cohorts could be refused as not converging. The
-  error is now 0.002 at the same grid and 0.000007 at the next finer one. With a loading near 9 such a
-  density could also gain mass without limit, and the search for factors went to a finer grid for nothing.
+- **Event histories with a latent factor are far more exact for people with many events.** The density of the
+  factor was held on points chosen by a person's history so far. Later events could move the person to the edge
+  of these points or past it. The points now follow the whole history. For a person with twelve events the
+  log-likelihood was off by 0.05; it is now off by 0.000004 at the same number of points. For two events in a
+  row its curvature was wrong by a factor of twenty, and small cohorts could be refused as not converging.
 - **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
   with several predictors, the rounding of a penalty near the top of its range covered the information in the
   data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
