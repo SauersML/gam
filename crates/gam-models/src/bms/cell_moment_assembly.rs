@@ -3360,10 +3360,9 @@ mod empirical_flex_jet_oracle_tests {
                              (band {band:e})",
                             tail.log_tail
                         );
-                        let slope = tail.density_slope_ratio.expect("P''/T is read");
                         for (name, got, want) in [
                             ("P'/T", tail.density_ratio, mills / s),
-                            ("P''/T", slope, -sign * h * mills / (s * s)),
+                            ("P''/T", tail.density_slope_ratio, -sign * h * mills / (s * s)),
                         ] {
                             assert!(
                                 (got - want).abs() <= band * want.abs(),
