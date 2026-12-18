@@ -865,10 +865,15 @@ fn exact_newton_block_directional_derivatives_matchfd_for_non_probit_links() {
             (SurvivalLocationScaleFamily::BLOCK_THRESHOLD, array![1.0]),
             (SurvivalLocationScaleFamily::BLOCK_LOG_SIGMA, array![1.0]),
         ] {
-            let analytic = family
-                .exact_newton_hessian_directional_derivative(&states, block_idx, &direction)
-                .expect("analytic dH")
-                .expect("expected exact dH");
+            // Each block has one coefficient. The derivative is that of the plain Hessian in the
+            // working sets, and not of the rescaled one that the outer curvature takes.
+            let mut joint_direction = Array1::<f64>::zeros(3);
+            joint_direction[block_idx] = direction[0];
+            let joint = family
+                .derivatives(&states)
+                .and_then(|derivatives| derivatives.hessian_along(&joint_direction))
+                .expect("analytic dH");
+            let analytic = array![[joint[[block_idx, block_idx]]]];
 
             let mut beta_time_plus = beta_time.clone();
             let mut beta_threshold_plus = beta_threshold.clone();

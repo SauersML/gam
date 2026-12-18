@@ -95,13 +95,12 @@ impl CustomFamily for ScaledRows {
         true
     }
 
-    fn diagonalworking_weights_directional_derivative(
+    fn exact_newton_joint_hessian_directional_derivative(
         &self,
         block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_eta: &Array1<f64>,
-    ) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(self.moved(0, &block_states[block_idx].eta, &[]) * d_eta))
+        direction: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        Ok(Some(Self::gram(&self.moved(0, &block_states[0].eta, &[direction]))))
     }
 
     fn exact_newton_joint_hessiansecond_directional_derivative(

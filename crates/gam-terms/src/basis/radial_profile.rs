@@ -319,20 +319,16 @@ impl RadialProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MaternNu, duchon_partial_fraction_coeffs};
+    use super::super::{BlendedKernel, MaternNu};
     use super::*;
 
     pub(crate) fn production_duchon_kind() -> RadialScalarKind {
         // The large-scale conditional-PGS configuration:
         // duchon(16 PCs, order=0 → p=1, power=9 → s=9, length_scale=1).
         let (p_order, s_order, dim, length_scale) = (1usize, 9usize, 16usize, 1.0_f64);
-        RadialScalarKind::Duchon {
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            coeffs: duchon_partial_fraction_coeffs(p_order, s_order, 1.0 / length_scale),
-        }
+        RadialScalarKind::Duchon(
+            BlendedKernel::new(length_scale, p_order, s_order, dim).expect("the kernel"),
+        )
     }
 
     #[test]

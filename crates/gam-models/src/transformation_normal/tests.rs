@@ -1,7 +1,6 @@
 #![cfg(test)]
 use super::*;
 use crate::test_support::design_derivative;
-use gam_problem::PsiDerivative;
 use gam_test_support::assert_matrix_derivativefd;
 use ndarray::array;
 
@@ -231,7 +230,7 @@ fn ctn_penalty_scale_seed_preserves_effective_strength_across_units() {
 }
 
 /// First-order κ-derivative of the response-roughness penalty `S_y ⊗ G_x(κ)`
-/// (assembled from the emitted `s_psi_penalty_components`) matches a central
+/// (assembled from the emitted `penalties`) matches a central
 /// finite difference of the assembled penalty, rebuilding Ψ(κ±h) per leg so the
 /// covariate mass Gram `G_x` is re-evaluated each side (no frozen cache). This
 /// is the desync guard for the moving-Ψ penalty channel (gam#2306).
@@ -253,10 +252,8 @@ pub(crate) fn ctn_response_penalty_gx_first_order_kappa_derivative_matches_fd() 
 
     let analytic_first = |derivs: &[CustomFamilyBlockPsiDerivative], a: usize| -> Array2<f64> {
         let mut s = Array2::<f64>::zeros((p_total, p_total));
-        if let Some(components) = derivs[a].s_psi_penalty_components.as_ref() {
-            for (idx, component) in components {
-                s.scaled_add(lambdas[*idx], &component.to_dense());
-            }
+        for (idx, component) in &derivs[a].penalties {
+            s.scaled_add(lambdas[*idx], &component.whole().matrix);
         }
         s
     };
@@ -286,7 +283,7 @@ pub(crate) fn ctn_response_penalty_gx_first_order_kappa_derivative_matches_fd() 
 }
 
 /// Second-order κ-derivative of `S_y ⊗ G_x(κ)` (assembled from
-/// `s_psi_psi_penalty_components`) matches a central finite difference of the
+/// `penalties_second`) matches a central finite difference of the
 /// first-order derivative, per-leg Ψ rebuild. Validates the `d²G_x/dκ²` channel
 /// — including the `(∂Ψ/∂κ_a)ᵀW(∂Ψ/∂κ_j)` cross term — used by the outer
 /// exact-Newton Hessian (gam#2306).
@@ -303,22 +300,16 @@ pub(crate) fn ctn_response_penalty_gx_second_order_kappa_derivative_matches_fd()
     let analytic_first_at = |psi_eval: &Array1<f64>, a: usize| -> Array2<f64> {
         let (_, blocks, _, _) = toy_family_and_derivatives_with_penalty_mode(psi_eval, true);
         let mut s = Array2::<f64>::zeros((p_total, p_total));
-        if let Some(components) = blocks[0][a].s_psi_penalty_components.as_ref() {
-            for (idx, component) in components {
-                s.scaled_add(lambdas[*idx], &component.to_dense());
-            }
+        for (idx, component) in &blocks[0][a].penalties {
+            s.scaled_add(lambdas[*idx], &component.whole().matrix);
         }
         s
     };
     let analytic_second = |a: usize, j: usize| -> Array2<f64> {
         let (_, blocks, _, _) = toy_family_and_derivatives_with_penalty_mode(&psi, true);
         let mut s = Array2::<f64>::zeros((p_total, p_total));
-        if let Some(rows) = blocks[0][a].s_psi_psi_penalty_components.as_ref() {
-            if let Some(pairs) = rows.get(j) {
-                for (idx, component) in pairs {
-                    s.scaled_add(lambdas[*idx], &component.to_dense());
-                }
-            }
+        for (idx, component) in &blocks[0][a].penalties_second[j] {
+            s.scaled_add(lambdas[*idx], &component.whole().matrix);
         }
         s
     };

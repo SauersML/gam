@@ -33,17 +33,8 @@ pub(crate) fn duchon_collocation(
         crate::bail_dim_basis!("collocation points dim {} != centers dim {dim}", points.ncols());
     }
     validate_duchon_collocation_orders(p_order, power, dim, highest)?;
-    let kernel = PolyharmonicBlockCoeff::new(pure_duchon_block_order(p_order, power), dim);
-    let amplification = duchon_kernel_amplification(
-        centers,
-        None,
-        p_order,
-        duchon_power_to_usize(power),
-        dim,
-        None,
-        None,
-        Some(&kernel),
-    );
+    let kernel = DuchonKernel::new(centers, None, power, nullspace_order, None)?;
+    let amplification = kernel.chart.scale;
     let mut z = kernel_constraint_nullspace(centers, nullspace_order, &mut workspace.cache)?;
     if let Some(v) = radial_reparam {
         if v.nrows() != z.ncols() {
@@ -763,7 +754,7 @@ pub(crate) fn duchon_polyharmonic_operator_block_jets(
 
 /// Refuse a distance that is negative or not finite.
 #[inline(always)]
-fn require_distance(r: f64) -> Result<(), BasisError> {
+pub(crate) fn require_distance(r: f64) -> Result<(), BasisError> {
     if !r.is_finite() || r < 0.0 {
         crate::bail_invalid_basis!("a kernel's distance must be finite and non-negative, got {r}");
     }
@@ -1069,6 +1060,22 @@ pub struct DuchonPartialFractionCoeffs {
     pub(crate) b: Vec<f64>,
 }
 
+impl DuchonPartialFractionCoeffs {
+    /// The parts `a·ρ^{−2m}` as `(m, a)`.
+    pub(crate) fn powers(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        nonzero_parts(&self.a)
+    }
+
+    /// The parts `b·(κ² + ρ²)^{−n}` as `(n, b)`.
+    pub(crate) fn materns(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        nonzero_parts(&self.b)
+    }
+}
+
+fn nonzero_parts(coefficients: &[f64]) -> impl Iterator<Item = (usize, f64)> + '_ {
+    coefficients.iter().copied().enumerate().skip(1).filter(|&(_, coefficient)| coefficient != 0.0)
+}
+
 #[inline(always)]
 pub(crate) fn duchon_partial_fraction_coeffs(
     p_order: usize,
@@ -1146,8 +1153,8 @@ pub(crate) struct DuchonHybridEvaluator {
 impl DuchonHybridEvaluator {
     /// Bind the certified profile of `(p, s, d)` and the `κ`-fixed factor.
     ///
-    /// Callers must check [`duchon_hybrid_stable_integral_applies`] first;
-    /// [`duchon_hybrid_evaluator`] does that and is the usual entry point.
+    /// Callers must check [`duchon_hybrid_stable_integral_applies`] first, as [`BlendedKernel`]
+    /// does.
     pub(crate) fn new(
         kappa: f64,
         p_order: usize,
@@ -1245,7 +1252,7 @@ impl DuchonHybridEvaluator {
     /// Radial operator scalars `(q, t, t_r, t_rr)` from the same integral as
     /// [`Self::value`], differentiated under the integral sign.
     ///
-    /// The blocks of [`duchon_regularized_operator_core`] cancel here as they do in the
+    /// The blocks of `BlendedKernel::operator_core_of_parts` cancel here as they do in the
     /// value: at `d = 16, p = 1, s = 9` they leave `q, t` two digits (gam#1453). The profile
     /// carries `G` and its first four derivatives, `φ^{(m)}(r) = pref · κ^{m−2b} ·
     /// G^{(m)}(κ r)`, and the scalars follow from
@@ -1293,30 +1300,6 @@ impl DuchonHybridEvaluator {
     }
 }
 
-/// The bound hybrid evaluator for these orders, or `None` when the orders or
-/// the missing length scale put the evaluation on the partial-fraction path.
-///
-/// One owner for the question every caller of the hybrid kernel asks before
-/// its own loop: is this shape on the cancellation-free single-integral path,
-/// and at which `κ`?
-pub(crate) fn duchon_hybrid_evaluator(
-    length_scale: Option<f64>,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-) -> Result<Option<DuchonHybridEvaluator>, BasisError> {
-    let Some(length_scale) = length_scale else {
-        return Ok(None);
-    };
-    if !duchon_hybrid_stable_integral_applies(p_order, s_order, k_dim) {
-        return Ok(None);
-    }
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon hybrid kernel")?;
-    Ok(Some(DuchonHybridEvaluator::new(
-        kappa, p_order, s_order, k_dim,
-    )?))
-}
-
 /// Whether the single integral of [`DuchonHybridEvaluator`] exists for these orders: a genuine
 /// Matérn blend (`s ≥ 1`) with an integrable `w → 0` endpoint (`2p < d`).
 ///
@@ -1330,57 +1313,6 @@ pub(crate) fn duchon_hybrid_stable_integral_applies(
     k_dim: usize,
 ) -> bool {
     p_order >= 1 && s_order >= 1 && 2 * p_order < k_dim
-}
-
-pub(crate) fn duchon_matern_kernel_general_from_distance(
-    r: f64,
-    length_scale: Option<f64>,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    coeffs: Option<&DuchonPartialFractionCoeffs>,
-) -> Result<f64, BasisError> {
-    require_distance(r)?;
-    let Some(length_scale) = length_scale else {
-        return Ok(polyharmonic_kernel(
-            r,
-            pure_duchon_block_order(p_order, s_order as f64),
-            k_dim,
-        ));
-    };
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon hybrid kernel")?;
-    if duchon_hybrid_stable_integral_applies(p_order, s_order, k_dim) {
-        return DuchonHybridEvaluator::new(kappa, p_order, s_order, k_dim)?.value(r);
-    }
-    // The blocks grow like negative powers of `r` and cancel. A kernel that is
-    // infinite at its center has no expansion there and keeps the sum.
-    if kappa * r <= 1.0 && 2 * (p_order + s_order) > k_dim {
-        let mut value = [0.0];
-        duchon_center_expansion(r, kappa, p_order, s_order, k_dim, &mut value);
-        return Ok(value[0]);
-    }
-
-    let coeffs_local;
-    let coeffs_ref = if let Some(c) = coeffs {
-        c
-    } else {
-        coeffs_local = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
-        &coeffs_local
-    };
-    let mut val = CompensatedSum::default();
-    for (m, coeff) in coeffs_ref.a.iter().enumerate().skip(1) {
-        if *coeff == 0.0 {
-            continue;
-        }
-        val.add(coeff * polyharmonic_kernel(r, (m) as f64, k_dim));
-    }
-    for (n, coeff) in coeffs_ref.b.iter().enumerate().skip(1) {
-        if *coeff == 0.0 {
-            continue;
-        }
-        val.add(coeff * duchon_matern_block(r, kappa, n, k_dim)?);
-    }
-    Ok(val.value())
 }
 
 /// `φ` and its derivatives `(1/r · d/dr)^k φ`, one for each slot of `out`, near a center.
@@ -1418,7 +1350,7 @@ pub(crate) fn duchon_center_expansion(
 }
 
 /// [`duchon_center_expansion`] without its polynomials `r^{2j}`, `j < head`.
-fn duchon_center_expansion_past(
+pub(crate) fn duchon_center_expansion_past(
     head: usize,
     r: f64,
     kappa: f64,
@@ -1522,7 +1454,7 @@ fn duchon_center_terms(
 }
 
 /// The polynomials `r^{2j}`, `j < p`, of [`duchon_center_expansion`].
-fn duchon_center_polynomial(
+pub(crate) fn duchon_center_polynomial(
     r: f64,
     kappa: f64,
     p_order: usize,
@@ -1538,62 +1470,6 @@ fn duchon_center_polynomial(
         sum += (term.pure + term.log * kappa.ln()) * (kappa * r).powi(2 * j as i32);
     }
     sum * kappa.powi(k_dim as i32 - 2 * (p_order + s_order) as i32)
-}
-
-/// The hybrid kernel without the polynomials `r^{2j}`, `j < p`, of its expansion at a center
-/// ([`duchon_center_expansion`]): what the penalty `Zᵀ K Z` reads (gam#4558).
-///
-/// `Z` is orthogonal to the polynomials of degree below `p` at the centers. Every product in
-/// `r_ij^{2j} = (|c_i|² − 2 c_i·c_j + |c_j|²)^j` has a degree of at most `j` in one of the two
-/// centers, so these powers add nothing to the penalty. `r^{2j} ln r` is no polynomial and stays.
-///
-/// They have to be left out before anything is rounded. The kernel is `κ^{−2b} G(κr)`, and at a
-/// long length scale it is a huge constant with the content of the penalty as a tiny change of
-/// it. For `d = 1`, `p = s = 2`, a length scale of 100 and centers one unit apart `φ` is `1.25e14`,
-/// one rounding of it `1.6e−2`, and what `Z` keeps `1e4`: the penalty got a negative eigenvalue.
-///
-/// Up to `κr = 6` the expansion is summed without them. Beyond that its terms cancel more than the
-/// polynomials and the kernel do, and the polynomials are taken off the value. For `p ≤ 4` and
-/// `s ≤ 3` the two forms agree to `2e−13` where they meet.
-///
-/// Orders with `2p < d` have their value from [`DuchonHybridEvaluator`], without the constant
-/// `φ(0)` alone, and do not come here.
-pub(crate) fn duchon_hybrid_kernel_nullspace_reduced(
-    r: f64,
-    length_scale: f64,
-    p_order: usize,
-    s_order: usize,
-    k_dim: usize,
-    coeffs: &DuchonPartialFractionCoeffs,
-) -> Result<f64, BasisError> {
-    require_distance(r)?;
-    let kappa = duchon_inverse_length_scale(length_scale, "Duchon center kernel")?;
-    if 2 * (p_order + s_order) <= k_dim {
-        crate::bail_invalid_basis!(
-            "a Duchon kernel has a value at its center only for 2(p+s) > d; \
-             got p={p_order}, s={s_order}, d={k_dim}"
-        );
-    }
-    let value = if kappa * r <= 6.0 {
-        let mut value = [0.0];
-        duchon_center_expansion_past(p_order, r, kappa, p_order, s_order, k_dim, &mut value);
-        value[0]
-    } else {
-        duchon_matern_kernel_general_from_distance(
-            r,
-            Some(length_scale),
-            p_order,
-            s_order,
-            k_dim,
-            Some(coeffs),
-        )? - duchon_center_polynomial(r, kappa, p_order, s_order, k_dim)
-    };
-    if !value.is_finite() {
-        crate::bail_invalid_basis!(
-            "non-finite Duchon center kernel at r={r}, p={p_order}, s={s_order}, d={k_dim}"
-        );
-    }
-    Ok(value)
 }
 
 #[inline(always)]
@@ -2129,19 +2005,10 @@ mod duchon_hybrid_psd_tests {
                             .map(|(n, b)| b * duchon_matern_block(r, kappa, n, d).expect("block")),
                     )
                     .collect();
-                let value = duchon_matern_kernel_general_from_distance(
-                    r,
-                    Some(length_scale),
-                    p,
-                    s,
-                    d,
-                    Some(&coeffs),
-                )
-                .expect("value");
+                let kernel = BlendedKernel::new(length_scale, p, s, d).expect("kernel");
+                let value = kernel.value(r).expect("value");
                 let head = duchon_center_polynomial(r, kappa, p, s, d);
-                let reduced =
-                    duchon_hybrid_kernel_nullspace_reduced(r, length_scale, p, s, d, &coeffs)
-                        .expect("reduced");
+                let reduced = kernel.reduced_value(r).expect("reduced");
                 let magnitude = blocks.iter().map(|v| v.abs()).sum::<f64>() + head.abs();
                 let terms = 2 * (blocks.len() + 2);
                 let bar = gam_linalg::roundoff::accumulation_band(terms, magnitude);
@@ -2168,14 +2035,14 @@ mod duchon_hybrid_psd_tests {
                 &mut workspace.cache,
             )
             .expect("nullspace");
-            let (kernel, _) = crate::basis::duchon_center_kernel_matrix(
+            let kernel = DuchonKernel::new(
                 centers.view(),
                 Some(length_scale),
                 1.0,
                 DuchonNullspaceOrder::Linear,
                 None,
-                crate::basis::DuchonCenterKernelForm::NullspaceReduced,
             )
+            .and_then(|kernel| kernel.between_centers_reduced())
             .expect("reduced center kernel");
             let omega = z.t().dot(&kernel).dot(&z);
             let omega = (&omega + &omega.t()) * 0.5;
@@ -2539,7 +2406,7 @@ mod duchon_hybrid_psd_tests {
     /// `ρ^{-2p}(κ²+ρ²)^{-s}` is nonnegative (so the true penalty is PSD). The
     /// kernel now routes through the cancellation-free single-integral form, so
     /// the spectrum is numerically PSD. This mirrors the production penalty path
-    /// `duchon_constrained_bending_penalty` → `normalize_penalty`.
+    /// `DuchonKernel::bending_penalty` → `normalize_penalty`.
     #[test]
     fn high_dim_hybrid_penalty_is_numerically_psd_1424() {
         let d = 16usize;
@@ -2557,11 +2424,12 @@ mod duchon_hybrid_psd_tests {
             "cubic-default power for d=16 is 7.5"
         );
         let power = 7.0_f64;
-        assert_eq!(duchon_hybrid_s_order(power).expect("integer power"), 7);
+        let s_order = duchon_hybrid_s_order(power).expect("integer power");
+        assert_eq!(s_order, 7);
         // The reroute must engage for this fixture (s = 7 ≥ 1, 2p = 4 < d = 16).
         assert!(duchon_hybrid_stable_integral_applies(
             duchon_p_from_nullspace_order(nullspace_order),
-            duchon_power_to_usize(power),
+            s_order,
             d,
         ));
         let length_scale = Some(1.0_f64);
@@ -2571,15 +2439,9 @@ mod duchon_hybrid_psd_tests {
         let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
             .expect("constraint null space");
 
-        let omega = duchon_constrained_bending_penalty(
-            centers.view(),
-            length_scale,
-            power,
-            nullspace_order,
-            None,
-            &z,
-        )
-        .expect("constrained bending penalty assembles for the hybrid fixture");
+        let omega = DuchonKernel::new(centers.view(), length_scale, power, nullspace_order, None)
+            .and_then(|kernel| kernel.bending_penalty(&z))
+            .expect("constrained bending penalty assembles for the hybrid fixture");
         let (penalty, _scale) = normalize_penalty(&omega);
 
         let lam_min = lambda_min(&penalty);
@@ -2697,14 +2559,14 @@ mod duchon_hybrid_psd_tests {
             .expect("constraint null space");
         for &power in &[2.0f64, 3.0] {
             for &length_scale in &[0.5f64, 1.0, 10.0, 100.0] {
-                let omega = duchon_constrained_bending_penalty(
+                let omega = DuchonKernel::new(
                     centers.view(),
                     Some(length_scale),
                     power,
                     nullspace_order,
                     None,
-                    &z,
                 )
+                .and_then(|kernel| kernel.bending_penalty(&z))
                 .unwrap_or_else(|e| {
                     panic!("d=1 p=2 s={power} ls={length_scale} penalty rejected: {e}")
                 });
@@ -2828,18 +2690,11 @@ mod duchon_hybrid_psd_tests {
     fn nullspace_reduced_hybrid_kernel_matches_its_closed_form_4558() {
         let (d, p_order, s_order) = (1usize, 2usize, 2usize);
         for &length_scale in &[0.5f64, 1.0, 10.0, 100.0] {
-            let kappa = 1.0 / length_scale;
-            let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+            let kernel = BlendedKernel::new(length_scale, p_order, s_order, d).expect("kernel");
             for &r in &[1.0e-8_f64, 1.0e-4, 0.01, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0] {
-                let got = duchon_hybrid_kernel_nullspace_reduced(
-                    r,
-                    length_scale,
-                    p_order,
-                    s_order,
-                    d,
-                    &coeffs,
-                )
-                .expect("the reduced hybrid kernel is defined for d=1, p=2, s=2");
+                let got = kernel
+                    .reduced_value(r)
+                    .expect("the reduced hybrid kernel is defined for d=1, p=2, s=2");
                 let want = d1_p2_s2_closed_form(r, length_scale);
                 // The error is within `KERNEL_ULPS` of the smaller of two scales:
                 // what the blocks contribute to each order of the series, or
@@ -2859,15 +2714,7 @@ mod duchon_hybrid_psd_tests {
             }
             // The head is the whole value at the origin, so the reduced
             // diagonal is exactly zero rather than a rounded difference.
-            let diagonal = duchon_hybrid_kernel_nullspace_reduced(
-                0.0,
-                length_scale,
-                p_order,
-                s_order,
-                d,
-                &coeffs,
-            )
-            .expect("the reduced diagonal is defined");
+            let diagonal = kernel.reduced_value(0.0).expect("the reduced diagonal is defined");
             assert_eq!(
                 diagonal, 0.0,
                 "reduced hybrid diagonal at ls={length_scale} is {diagonal:.3e}, not exactly zero"
@@ -2883,11 +2730,9 @@ mod duchon_hybrid_psd_tests {
                 for s in 1..=3 {
                     // `κ` and `6/κ` are exact.
                     for length_scale in [1.0, 8.0] {
-                        let coeffs = duchon_partial_fraction_coeffs(p, s, 1.0 / length_scale);
+                        let kernel = BlendedKernel::new(length_scale, p, s, d).expect("kernel");
                         let [last, next] = [6.0, 6.0 * (1.0 + f64::EPSILON)].map(|z| {
-                            let r = z * length_scale;
-                            duchon_hybrid_kernel_nullspace_reduced(r, length_scale, p, s, d, &coeffs)
-                                .expect("the reduced kernel")
+                            kernel.reduced_value(z * length_scale).expect("the reduced kernel")
                         });
                         assert!(
                             (last - next).abs() <= 1e-11 * last.abs(),
@@ -2993,26 +2838,12 @@ mod duchon_hybrid_psd_tests {
         let z = kernel_constraint_nullspace(centers.view(), nullspace_order, &mut cache)
             .expect("constraint null space");
 
-        let reduced = duchon_constrained_bending_penalty(
-            centers.view(),
-            Some(length_scale),
-            power,
-            nullspace_order,
-            None,
-            &z,
-        )
-        .expect("reduced constrained bending penalty");
-
-        let (value_kernel, amplification) = duchon_center_kernel_matrix(
-            centers.view(),
-            Some(length_scale),
-            power,
-            nullspace_order,
-            None,
-            DuchonCenterKernelForm::Value,
-        )
-        .expect("unreduced center kernel");
-        let amp2 = amplification * amplification;
+        let kernel =
+            DuchonKernel::new(centers.view(), Some(length_scale), power, nullspace_order, None)
+                .expect("kernel");
+        let reduced = kernel.bending_penalty(&z).expect("reduced constrained bending penalty");
+        let value_kernel = kernel.between_centers().expect("unreduced center kernel");
+        let amp2 = kernel.chart.scale * kernel.chart.scale;
         let unreduced = fast_ab(&fast_atb(&z, &value_kernel), &z).mapv(|value| value * amp2);
 
         // Exactly, `Zᵀ K Z = Zᵀ K̃ Z`: the two penalties can differ only by how
@@ -3060,7 +2891,7 @@ mod duchon_hybrid_psd_tests {
     /// No-regression guard: a well-conditioned low-dimensional fixture must keep
     /// the exact kernel VALUES the partial-fraction path produced before the
     /// gam#1424 fix. For d=2 the stable-integral reroute does not apply
-    /// (`2p=4 ≥ d=2`), so `duchon_matern_kernel_general_from_distance` still runs
+    /// (`2p=4 ≥ d=2`), so `BlendedKernel::value` still runs
     /// the original sum verbatim; pinning it against an independent direct
     /// evaluation of the same partial-fraction blocks proves the production
     /// routing is unchanged for low `d`.
@@ -3070,10 +2901,10 @@ mod duchon_hybrid_psd_tests {
         let p_order = 2usize; // Linear null space (m=2)
         let s_order = 2usize;
         let kappa = 1.0_f64;
-        let length_scale = Some(1.0_f64);
         // The d=2 case is NOT rerouted to the stable integral.
         assert!(!duchon_hybrid_stable_integral_applies(p_order, s_order, d));
         let coeffs = duchon_partial_fraction_coeffs(p_order, s_order, kappa);
+        let kernel = BlendedKernel::new(1.0, p_order, s_order, d).expect("kernel");
 
         for &r in &[0.25_f64, 0.75, 1.5] {
             // Independent reference: the raw partial-fraction sum
@@ -3091,15 +2922,7 @@ mod duchon_hybrid_psd_tests {
                 }
             }
 
-            let got = duchon_matern_kernel_general_from_distance(
-                r,
-                length_scale,
-                p_order,
-                s_order,
-                d,
-                Some(&coeffs),
-            )
-            .expect("low-d hybrid kernel value");
+            let got = kernel.value(r).expect("low-d hybrid kernel value");
             assert!(
                 (got - reference).abs() <= 1e-10,
                 "low-d hybrid kernel value regressed at r={r}: got {got:.15e}, reference {reference:.15e}"

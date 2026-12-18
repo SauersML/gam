@@ -2277,13 +2277,15 @@ mod anchor_tests {
     /// correctly rounded can: here `T(α) = Φ(−α)·exp(±r)`, whose residual is at
     /// least `r` on every float. Charged its bound, the solve accepts a float
     /// at the jump; with the bound dropped it bisects down to adjacent floats
-    /// and refuses the root.
+    /// and refuses the root. `r² > ε`, because Halley's step ends a solve whose
+    /// squared residual is rounding.
     #[test]
     fn a_tail_bound_above_the_logarithms_rounding_is_resolvable_3216() {
         let q = 5.0;
         let log_target = smaller_tail_log_target(q);
-        let r = 1e-10;
+        let r = 1e-7;
         assert!(r > ANCHOR_LOG_RESIDUAL_TOL.max(anchor_residual_rounding(log_target, 1)));
+        assert!(r * r > f64::EPSILON);
         let solve = |bound: f64| {
             solve_log_tail_root(
                 q + 3.0,

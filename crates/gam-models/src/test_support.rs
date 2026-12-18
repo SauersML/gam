@@ -15,17 +15,15 @@ pub(crate) fn design_derivative(
 ) -> CustomFamilyBlockPsiDerivative {
     let width = first.ncols();
     let own = second.get(axis).cloned().unwrap_or_else(|| Array2::zeros(first.dim()));
-    let penalties = (!second.is_empty()).then(|| vec![Array2::zeros((width, width)); second.len()]);
     let others = second.into_iter().enumerate().filter(|&(other, _)| other != axis).collect();
     let operator =
         build_embedded_dense_psi_operator(&first, &own, Some(&others), 0..width, width, axis)
             .expect("matrices of one shape");
-    let still = Array2::zeros((width, width));
     CustomFamilyBlockPsiDerivative {
         implicit_operator: Some(operator),
         implicit_axis: axis,
         implicit_group_id: Some(0),
-        ..CustomFamilyBlockPsiDerivative::new(None, still, None, penalties, None)
+        ..CustomFamilyBlockPsiDerivative::default()
     }
 }
 

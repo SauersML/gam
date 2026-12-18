@@ -6,13 +6,7 @@ use super::*;
 pub enum RadialScalarKind {
     Matern { length_scale: f64, nu: MaternNu },
     /// A Duchon spline with a length scale.
-    Duchon {
-        length_scale: f64,
-        p_order: usize,
-        s_order: usize,
-        dim: usize,
-        coeffs: DuchonPartialFractionCoeffs,
-    },
+    Duchon(BlendedKernel),
 }
 
 impl RadialScalarKind {
@@ -32,8 +26,8 @@ impl RadialScalarKind {
                 };
                 Ok((ladder.rung(0, 0), ratio(1), ratio(2)))
             }
-            RadialScalarKind::Duchon { length_scale, p_order, s_order, dim, coeffs } => {
-                let jets = duchon_radial_jets(r, *length_scale, *p_order, *s_order, *dim, coeffs)?;
+            RadialScalarKind::Duchon(kernel) => {
+                let jets = kernel.jets(r)?;
                 Ok((jets.phi, jets.q, jets.t))
             }
         }
@@ -72,27 +66,10 @@ impl RadialScalarKind {
         r: f64,
     ) -> Result<(f64, f64, f64, f64), BasisError> {
         let ordinary = self.eval_design_triplet(r)?;
-        let RadialScalarKind::Duchon {
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            coeffs,
-        } = self
-        else {
+        let Some(kernel) = self.inhomogeneous() else {
             return Ok((ordinary.0, ordinary.1, ordinary.2, r * r));
         };
-        if duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim) {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, r * r));
-        }
-        let (value, first, second) = duchon_partial_fraction_kernel_psi_triplet(
-            r,
-            *length_scale,
-            *p_order,
-            *s_order,
-            *dim,
-            coeffs,
-        )?;
+        let (value, first, second) = kernel.psi_triplet(r)?;
         let scale = ordinary.0.abs().max(value.abs()).max(1.0);
         if (ordinary.0 - value).abs() > 256.0 * f64::EPSILON * scale {
             crate::bail_invalid_basis!(
@@ -100,7 +77,7 @@ impl RadialScalarKind {
                 ordinary.0
             );
         }
-        let delta = duchon_scaling_exponent(*p_order, *s_order, *dim);
+        let delta = kernel.scaling_exponent();
         let carrier = 1.0;
         let q_psi = first - delta * value;
         let t_psi = (second
@@ -136,27 +113,10 @@ impl RadialScalarKind {
         r: f64,
     ) -> Result<(f64, f64, f64, bool), BasisError> {
         let ordinary = self.eval_design_triplet(r)?;
-        let RadialScalarKind::Duchon {
-            length_scale,
-            p_order,
-            s_order,
-            dim,
-            coeffs,
-        } = self
-        else {
+        let Some(kernel) = self.inhomogeneous().filter(|_| r == 0.0) else {
             return Ok((ordinary.0, ordinary.1, ordinary.2, false));
         };
-        if r != 0.0 || duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim) {
-            return Ok((ordinary.0, ordinary.1, ordinary.2, false));
-        }
-        let (value, first, second) = duchon_partial_fraction_kernel_psi_triplet(
-            r,
-            *length_scale,
-            *p_order,
-            *s_order,
-            *dim,
-            coeffs,
-        )?;
+        let (value, first, second) = kernel.psi_triplet(r)?;
         let scale = ordinary.0.abs().max(value.abs()).max(1.0);
         if (ordinary.0 - value).abs() > 256.0 * f64::EPSILON * scale {
             crate::bail_invalid_basis!(
@@ -164,8 +124,8 @@ impl RadialScalarKind {
                 ordinary.0
             );
         }
-        let inv_d = 1.0 / *dim as f64;
-        let c = duchon_scaling_exponent(*p_order, *s_order, *dim) * inv_d;
+        let inv_d = 1.0 / kernel.dim() as f64;
+        let c = kernel.scaling_exponent() * inv_d;
         // The marked evaluator computes
         //   K_a  = q + g_a K,
         //   K_ab = t + (g_a+g_b)q + (g_a g_b + Lambda_ab)K.
@@ -183,24 +143,22 @@ impl RadialScalarKind {
 
     #[inline]
     pub(crate) fn uses_algebraic_per_axis_collision_carrier(&self) -> bool {
-        matches!(
-            self,
-            RadialScalarKind::Duchon {
-                p_order,
-                s_order,
-                dim,
-                ..
-            } if !duchon_hybrid_stable_integral_applies(*p_order, *s_order, *dim)
-        )
+        self.inhomogeneous().is_some()
+    }
+
+    /// The kernel, if its derivatives by the length scale do not follow from its scaling.
+    fn inhomogeneous(&self) -> Option<&BlendedKernel> {
+        match self {
+            RadialScalarKind::Duchon(kernel) if !kernel.is_homogeneous() => Some(kernel),
+            _ => None,
+        }
     }
 
     /// `δ` of a kernel `κ^δ H(κr)`.
     pub(crate) fn scaling_exponent(&self) -> f64 {
         match self {
             RadialScalarKind::Matern { .. } => 0.0,
-            RadialScalarKind::Duchon { p_order, s_order, dim, .. } => {
-                duchon_scaling_exponent(*p_order, *s_order, *dim)
-            }
+            RadialScalarKind::Duchon(kernel) => kernel.scaling_exponent(),
         }
     }
 

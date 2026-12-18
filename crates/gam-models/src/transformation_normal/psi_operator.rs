@@ -203,24 +203,30 @@ pub fn build_tensor_psi_derivatives(
         "response",
     )?;
     let operator = Arc::new(TensorKroneckerPsiOperator::new(family, covariate_psi_derivs));
-    let on_covariate = |index: usize, rate: Array2<f64>| {
-        let left = g_resp.clone();
-        (index, PenaltyMatrix::KroneckerFactored { left, right: rate })
+    let g_resp = Arc::new(g_resp);
+    let on_covariate = |rates: &Vec<(usize, PenaltyRate)>| {
+        rates
+            .iter()
+            .map(|(index, rate)| {
+                let (left, right) = (Arc::clone(&g_resp), Arc::new(rate.whole().matrix));
+                (*index, PenaltyRate::Kronecker { left, right })
+            })
+            .collect::<Vec<_>>()
     };
     let response_penalties = family
         .tensor_penalty_layout
         .response_indices()
         .map(|index| match &family.tensor_penalties[index] {
-            PenaltyMatrix::KroneckerFactored { left, .. } => Ok((index, left)),
+            PenaltyMatrix::KroneckerFactored { left, .. } => Ok((index, Arc::new(left.clone()))),
             _ => Err(format!("CTN tensor penalty {index} is not Kronecker-factored")),
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let on_response = |rate: &Array2<f64>| {
+    let on_response = |rate: Arc<Array2<f64>>| {
         response_penalties
             .iter()
-            .map(|&(index, left)| {
-                let (left, right) = (left.clone(), rate.clone());
-                (index, PenaltyMatrix::KroneckerFactored { left, right })
+            .map(|(index, left)| {
+                let (left, right) = (Arc::clone(left), Arc::clone(&rate));
+                (*index, PenaltyRate::Kronecker { left, right })
             })
             .collect::<Vec<_>>()
     };
@@ -233,57 +239,17 @@ pub fn build_tensor_psi_derivatives(
         .iter()
         .enumerate()
         .map(|(axis, source)| {
-            let mut deriv =
-                CustomFamilyBlockPsiDerivative::new(None, Array2::zeros((0, 0)), None, None, None);
-            deriv.s_psi_penalty_components =
-                match (&source.s_psi_penalty_components, &source.s_psi_components) {
-                    (Some(rates), _) => Some(
-                        rates
-                            .iter()
-                            .map(|(index, rate)| on_covariate(*index, rate.to_dense()))
-                            .collect::<Vec<_>>(),
-                    ),
-                    (None, Some(rates)) => Some(
-                        rates
-                            .iter()
-                            .map(|(index, rate)| on_covariate(*index, rate.matrix.clone()))
-                            .collect(),
-                    ),
-                    (None, None) => None,
-                };
-            deriv.s_psi_psi_penalty_components = match (
-                &source.s_psi_psi_penalty_components,
-                &source.s_psi_psi_components,
-            ) {
-                (Some(partners), _) => Some(
-                    partners
-                        .iter()
-                        .map(|rates| {
-                            rates
-                                .iter()
-                                .map(|(index, rate)| on_covariate(*index, rate.to_dense()))
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-                (None, Some(partners)) => Some(
-                    partners
-                        .iter()
-                        .map(|rates| {
-                            rates
-                                .iter()
-                                .map(|(index, rate)| on_covariate(*index, rate.matrix.clone()))
-                                .collect()
-                        })
-                        .collect(),
-                ),
-                (None, None) => None,
-            };
             let shared: Arc<dyn CustomFamilyPsiDerivativeOperator> = operator.clone();
-            deriv.implicit_operator = Some(shared);
-            deriv.implicit_axis = axis;
-            deriv.implicit_group_id = Some(0);
-            deriv
+            let mut penalties_second: Vec<_> =
+                source.penalties_second.iter().map(on_covariate).collect();
+            penalties_second.resize_with(n_axes, Vec::new);
+            CustomFamilyBlockPsiDerivative {
+                penalties: on_covariate(&source.penalties),
+                penalties_second,
+                implicit_operator: Some(shared),
+                implicit_axis: axis,
+                implicit_group_id: Some(0),
+            }
         })
         .collect::<Vec<_>>();
     if response_penalties.is_empty() {
@@ -293,25 +259,17 @@ pub fn build_tensor_psi_derivatives(
     let base = family.covariate_rows.as_ref();
     for a in 0..n_axes {
         let moved_a = operator.covariate_first(a).map_err(|e| e.to_string())?;
-        derivs[a]
-            .s_psi_penalty_components
-            .get_or_insert_with(Vec::new)
-            .extend(on_response(&gram_rate(&moved_a, base)));
+        derivs[a].penalties.extend(on_response(Arc::new(gram_rate(&moved_a, base))));
         for j in a..n_axes {
             let moved_j = operator.covariate_first(j).map_err(|e| e.to_string())?;
             let mut rate = gram_rate(&moved_a, &moved_j);
             if let Some(mixed) = operator.covariate_second(a, j).map_err(|e| e.to_string())? {
                 rate += &gram_rate(&mixed, base);
             }
+            let rate = Arc::new(rate);
             let partners = if a == j { vec![(a, a)] } else { vec![(a, j), (j, a)] };
             for (row, partner) in partners {
-                let rates = derivs[row]
-                    .s_psi_psi_penalty_components
-                    .get_or_insert_with(Vec::new);
-                if rates.len() < n_axes {
-                    rates.resize_with(n_axes, Vec::new);
-                }
-                rates[partner].extend(on_response(&rate));
+                derivs[row].penalties_second[partner].extend(on_response(Arc::clone(&rate)));
             }
         }
     }
@@ -331,11 +289,11 @@ mod same_implicit_operator_gate_tests {
     use super::*;
 
     fn deriv(group: Option<usize>, implicit_axis: usize) -> CustomFamilyBlockPsiDerivative {
-        let still = Array2::zeros((0, 0));
-        let mut d = CustomFamilyBlockPsiDerivative::new(None, still, None, None, None);
-        d.implicit_group_id = group;
-        d.implicit_axis = implicit_axis;
-        d
+        CustomFamilyBlockPsiDerivative {
+            implicit_group_id: group,
+            implicit_axis,
+            ..CustomFamilyBlockPsiDerivative::default()
+        }
     }
 
     #[test]

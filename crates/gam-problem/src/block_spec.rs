@@ -407,14 +407,6 @@ pub struct ParameterBlockState {
     pub eta: Array1<f64>,
 }
 
-#[derive(Clone)]
-pub struct BlockGeometryDirectionalDerivative {
-    /// Derivative of the block's design along a direction in coefficient space.
-    pub d_design: Option<Array2<f64>>,
-    /// Derivative of the block's offset along the same direction.
-    pub d_offset: Array1<f64>,
-}
-
 /// The score and curvature of one block at the current β, as the family supplies them.
 ///
 /// The curvature must be the **observed** information, not the expected (Fisher) one: the `log|H|`
@@ -430,8 +422,6 @@ pub enum BlockWorkingSet {
         ///
         /// For a non-canonical link this is `W_obs = W_Fisher − (y−μ)·B`. Fisher weights would find
         /// the same mode but turn the outer criterion into a PQL-type surrogate.
-        /// `CustomFamily::diagonalworking_weights_directional_derivative` must differentiate these
-        /// same weights.
         working_weights: Array1<f64>,
     },
     /// Row score and observed curvature with respect to η, for a separable likelihood:
