@@ -52,7 +52,7 @@ use gam_math::probability::{
 use smallvec::SmallVec;
 
 /// Nodes whose `Φ` and `φ` are formed at once.
-const TOGETHER: usize = 32;
+pub(crate) const TOGETHER: usize = 32;
 
 /// `|log-residual|` at which the anchoring equation counts as solved. The
 /// residual is `log Σ_k w_k Φ(∓η_k) − log Φ(∓q)` on whichever tail is the
