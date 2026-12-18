@@ -90,6 +90,10 @@ impl LinearOperator for DesignMatrix {
 }
 
 impl DenseDesignOperator for DesignMatrix {
+    fn has_full_rows(&self) -> bool {
+        DesignMatrix::has_full_rows(self)
+    }
+
     fn sparse_factor(&self) -> Option<SparseFactor> {
         match self {
             Self::Dense(design) => design.sparse_factor(),
@@ -288,10 +292,10 @@ impl DesignMatrix {
     }
 
     /// Whether products with this design are best formed from its dense rows: it is a
-    /// dense array, or stored sparsely and nearly full.
+    /// dense array, stored sparsely and nearly full, or a row of blocks that are mostly dense.
     pub fn has_full_rows(&self) -> bool {
         match self {
-            Self::Dense(_) => self.as_dense_ref().is_some(),
+            Self::Dense(matrix) => matrix.has_full_rows(),
             Self::Sparse(matrix) => super::gram::fills_in(matrix),
         }
     }

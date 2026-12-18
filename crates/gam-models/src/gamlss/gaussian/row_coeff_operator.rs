@@ -118,8 +118,7 @@ pub(crate) struct RowCoeffOperator {
 
 impl RowCoeffOperator {
     /// The operator over `dim` coefficients from its channels, each with the
-    /// coefficients it reads, and its pairs as `(a, b, coeff)`. Pre-allocates one
-    /// scratch in the pool so the first `mul_vec` call skips allocation.
+    /// coefficients it reads, and its pairs as `(a, b, coeff)`.
     pub(crate) fn new(
         dim: usize,
         channels: Vec<(Range<usize>, SharedDesign)>,
@@ -134,17 +133,12 @@ impl RowCoeffOperator {
             .into_iter()
             .map(|(a, b, coeff)| RowCoeffPair { a, b, coeff })
             .collect();
-        let n_ch = channels.len();
-        let initial = RowCoeffScratch {
-            u: (0..n_ch).map(|_| Array1::<f64>::zeros(nrows)).collect(),
-            r: (0..n_ch).map(|_| Array1::<f64>::zeros(nrows)).collect(),
-        };
         Self {
             channels,
             dim,
             pair_coeffs,
             nrows,
-            scratch_pool: std::sync::Mutex::new(vec![initial]),
+            scratch_pool: std::sync::Mutex::new(Vec::new()),
         }
     }
 

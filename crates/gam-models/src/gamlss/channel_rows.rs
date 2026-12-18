@@ -1108,6 +1108,24 @@ impl Channels {
             .collect()
     }
 
+    /// One matrix over the primaries for every row. `fill` writes those of a few rows from their
+    /// designs, so few that they stay in cache.
+    fn row_grams<const K: usize>(
+        &self,
+        rows: usize,
+        fill: impl Fn(&[CowArray<'_, f64, Ix2>], &mut [[[f64; K]; K]]) + Sync,
+    ) -> Vec<[[f64; K]; K]> {
+        let mut grams = vec![[[0.0; K]; K]; rows];
+        let block = self.coefficient_count().max(BASE_CHUNK);
+        grams.par_chunks_mut(block).enumerate().for_each(|(at, grams)| {
+            let start = at * block;
+            gam_problem::with_nested_parallel(|| {
+                fill(&self.design_rows(&(start..start + grams.len())), grams);
+            });
+        });
+        grams
+    }
+
     /// `J W Jᵀ` of every row, with `J` its Jacobian and `W` symmetric.
     fn weighted_grams<const K: usize>(
         &self,
@@ -1116,11 +1134,8 @@ impl Channels {
     ) -> Result<Vec<[[f64; K]; K]>, String> {
         self.reads(weight.nrows())?;
         self.reads(weight.ncols())?;
-        let mut grams = vec![[[0.0; K]; K]; rows];
-        let chunk = chunk_rows(self.designs.len() * weight.ncols());
-        for (start, grams) in (0..rows).step_by(chunk).zip(grams.chunks_mut(chunk)) {
-            let designs = self.design_rows(&(start..start + grams.len()));
-            for (a, left) in self.at_primaries(&designs, weight).iter().enumerate() {
+        Ok(self.row_grams(rows, |designs, grams| {
+            for (a, left) in self.at_primaries(designs, weight).iter().enumerate() {
                 for (d, right) in designs.iter().enumerate() {
                     let left = left.slice(s![.., self.ranges[d].clone()]);
                     for (gram, (left, right)) in
@@ -1133,8 +1148,7 @@ impl Channels {
                     }
                 }
             }
-        }
-        Ok(grams)
+        }))
     }
 
     /// `(J F)(J F)ᵀ` of every row.
@@ -1144,21 +1158,17 @@ impl Channels {
         rows: usize,
     ) -> Result<Vec<[[f64; K]; K]>, String> {
         self.reads(factor.nrows())?;
-        let mut grams = vec![[[0.0; K]; K]; rows];
-        let chunk = chunk_rows(self.designs.len() * factor.ncols());
-        for (start, grams) in (0..rows).step_by(chunk).zip(grams.chunks_mut(chunk)) {
-            let designs = self.design_rows(&(start..start + grams.len()));
-            let images = self.at_primaries(&designs, factor);
-            grams.par_iter_mut().enumerate().for_each(|(i, gram)| {
+        Ok(self.row_grams(rows, |designs, grams| {
+            let images = self.at_primaries(designs, factor);
+            for (i, gram) in grams.iter_mut().enumerate() {
                 for (a, left) in images.iter().enumerate() {
                     for (b, right) in images[..=a].iter().enumerate() {
                         gram[a][b] = left.row(i).dot(&right.row(i));
                         gram[b][a] = gram[a][b];
                     }
                 }
-            });
-        }
-        Ok(grams)
+            }
+        }))
     }
 
     /// The gradient of `Σ_i ⟨G_i, H_i⟩` in the coefficients, for a fixed symmetric `G_i` over the

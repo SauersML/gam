@@ -162,6 +162,12 @@ pub trait DenseDesignOperator: LinearOperator + Send + Sync {
         quadratic_form_diag_by_rows(self, middle)
     }
 
+    /// Whether products with this design are best formed from its dense rows. An operator with a
+    /// structure of its own has better ones.
+    fn has_full_rows(&self) -> bool {
+        false
+    }
+
     /// Fill a dense row chunk without materializing the full matrix.
     /// Required: every implementor must provide row-local access here.
     fn row_chunk_into(
