@@ -184,18 +184,19 @@ impl SearchProblem<'_> {
         Ok(start)
     }
 
-    /// Search `(ρ, shape)` jointly on the LAML, with no prior on the shape, and
-    /// probe the least-penalized face as [`Self::over_rho`] does.
+    /// Search `(ρ, shape)` jointly on the LAML, the shape from this `start` and with no prior
+    /// on it, and probe the least-penalized face as [`Self::over_rho`] does.
     pub(super) fn over_rho_and_shape(
         &self,
         state: &mut RemlState<'_>,
         shape: &ShapeSearch,
+        start: Vec<f64>,
     ) -> Result<(OuterResult, Option<FaceProbe>), EstimationError> {
         let k = self.domain.lower.len();
         let problem = self.outer_problem(state, Some(shape));
         let first = problem
             .clone()
-            .with_initial_rho(joint(&self.start_rho(state, None)?, shape.start()));
+            .with_initial_rho(joint(&self.start_rho(state, None)?, start));
         let certified = self.run_over_rho_and_shape(state, &first, shape)?;
         if k == 0 {
             return Ok((certified, None));
@@ -397,7 +398,35 @@ impl ShapeSearch {
         }
     }
 
-    pub(super) fn start(&self) -> Vec<f64> {
+    /// Where the search starts: at the values of an `earlier` fit's likelihood, if it has them
+    /// ([`FitOptions::start_likelihood`]). One at the edge of its range says only that those rows
+    /// and that basis found no end there.
+    pub(super) fn start(&self, earlier: Option<&LikelihoodSpec>) -> Vec<f64> {
+        let known = earlier.and_then(|earlier| match (self, &earlier.link, &earlier.response) {
+            (Self::Mixture(spec), InverseLink::Mixture(state), _)
+                if state.components == spec.components =>
+            {
+                Some(state.rho.to_vec())
+            }
+            (Self::BetaLogistic(_), InverseLink::BetaLogistic(state), _) => {
+                Some(vec![state.epsilon(), state.log_delta()])
+            }
+            (Self::StudentT(reference), _, ResponseFamily::StudentT { sigma, nu }) => {
+                Some(vec![(sigma / reference).ln(), nu.ln()])
+            }
+            (Self::NegativeBinomial(reference), _, ResponseFamily::NegativeBinomial { theta, .. }) => {
+                Some(vec![(theta / reference).ln()])
+            }
+            _ => None,
+        });
+        let (lower, upper) = precision_box();
+        known
+            .filter(|at| at.iter().all(|&at| lower < at && at < upper))
+            .unwrap_or_else(|| self.neutral())
+    }
+
+    /// The shape of a fit that knows nothing yet. The range of the strengths is measured there.
+    pub(super) fn neutral(&self) -> Vec<f64> {
         match self {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
             Self::BetaLogistic(state) => vec![state.epsilon(), state.log_delta()],
