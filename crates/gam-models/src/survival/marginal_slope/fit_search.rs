@@ -183,14 +183,6 @@ impl<'a> SurvivalFitSearch<'a> {
         blocks: &[ParameterBlockSpec],
     ) -> Result<OuterDerivatives, FitFailure> {
         let setup = &self.problem.setup;
-        // `gpu=required` for a frame the device row jet does not compute is refused
-        // here, once, instead of at every trial point (gam#3000).
-        if !(family.flex_active() || family.flex_timewiggle_active() || family.per_z_slope_active())
-        {
-            in_slope_frame!(family, P, Frame, {
-                rigid_row_jet_decision::<P, Frame>(family.n).map_err(FitFailure::input)?;
-            });
-        }
         let (gradient, hessian) = custom_family_outer_derivatives(family, blocks, self.options);
         // The armed completion's explicit σ derivative needs the σ-mixed third
         // information derivative, which has no closed form here. Whether the member
