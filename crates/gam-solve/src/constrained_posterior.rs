@@ -101,6 +101,9 @@
 use gam_math::probability::{normal_logsf, standard_normal_quantile_from_log_cdf};
 use crate::estimate::ParametricColumnConditioning;
 use crate::strength_average::{AveragedCorrection, Walls};
+use gam_linalg::triangular::{
+    back_substitution_lower_transpose_matrix, forward_substitution_lower_matrix,
+};
 use gam_problem::LinearInequalityConstraints;
 
 /// `ln(1 − e^d)` for `d`, the log of the fraction of a half-line's mass that an
@@ -1454,8 +1457,8 @@ fn retained_face(
         let loadings = stacked(Axis(1), columns[..q].iter().map(|column| column.view()).collect())?;
         let factor = loadings.select(Axis(0), &pivots);
         let reach = stacked(Axis(0), pivots.iter().map(|&row| taken[row].2.view()).collect())?;
-        let lift =
-            gam_linalg::triangular::cholesky_solve_matrix(factor.view(), reach.view()).reversed_axes();
+        let half = forward_substitution_lower_matrix(&factor, &reach);
+        let lift = back_substitution_lower_transpose_matrix(&factor, &half).reversed_axes();
         let identity = constraints.a.select(Axis(0), &rows).dot(&lift) - Array2::<f64>::eye(q);
         if q == 1 || identity.iter().all(|off| off.abs() <= ORTHANT_MOMENT_RELATIVE_TOLERANCE) {
             let w = Array2::from_shape_fn((q, q), |(i, j)| crossed[i.min(j)][pivots[i.max(j)]]);

@@ -228,8 +228,8 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         })?;
         if self.residual_active() {
             // The residual kernel's Hessian carries the curvature of its
-            // quadratic primary, which the generic matrix-free workspace does
-            // not see; the exact dense channels serve the solver instead.
+            // quadratic primary, which the generic workspace does not
+            // see; the exact dense channels serve the solver instead.
             return Ok(None);
         }
         if !self.effective_flex_active(block_states)? {
@@ -950,7 +950,7 @@ impl BernoulliMarginalSlopeExactNewtonJointHessianWorkspace {
         block_states: Vec<ParameterBlockState>,
     ) -> Result<Self, String> {
         // Build, or reuse at a bit-identical β, the cache with the row primary
-        // Hessians, which every product at this β contracts again.
+        // Hessians, which every pass at this β reads again.
         let cache = family.build_or_reuse_shared_exact_cache(&block_states, true)?;
         Ok(Self {
             family,
@@ -995,22 +995,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
                 gradient: fused.gradient.gradient.clone(),
             })
         })
-    }
-
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, beta_flat: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        self.family
-            .joint_hessian_product(beta_flat, &self.block_states, &self.cache)
-            .map(Some)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        self.family
-            .joint_hessian_diagonal(&self.block_states, &self.cache)
-            .map(Some)
     }
 
     fn projected_second_correction_traces(

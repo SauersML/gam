@@ -30,10 +30,9 @@ pub(super) fn bms_row_primary_hessian_pinned_bytes() -> &'static AtomicU64 {
 /// enough relative to memory to be worth materializing) is derived from this
 /// monotone floor rather than the instantaneous `available_memory()` so that
 /// the same `(n, r)` shape cannot flip from `materialize` to `stream` partway
-/// through a fit just because transient available RAM dipped — a flip that
-/// sends the BMS flex inner solve off the fast dense route and onto the
-/// catastrophically slower matrix-free CG path. Live `available_memory()` is
-/// still consulted for the global-pin OOM guard, which is the actual safety
+/// through a fit just because transient available RAM dipped — a flip after
+/// which every pass over the rows rebuilds their Hessians. Live
+/// `available_memory()` is still consulted for the global-pin OOM guard, which is the actual safety
 /// valve against over-committing co-resident caches.
 pub(super) fn bms_row_primary_hessian_capacity_floor() -> &'static AtomicU64 {
     static FLOOR: OnceLock<AtomicU64> = OnceLock::new();
@@ -247,7 +246,7 @@ pub(crate) struct RowPrimaryEvalTiles {
     /// Uniform row stride the tiles were built at (every tile except possibly
     /// the last holds exactly `tile_rows` rows). Lets `tile_for_row` resolve a
     /// global row to its tile by a single division instead of a linear scan —
-    /// the lookup is on the per-row hot path of the fused gradient / dense / HVP
+    /// the lookup is on the per-row hot path of the gradient and Hessian
     /// passes, which call it once or twice for every one of the `n` rows.
     pub(super) tile_rows: usize,
     pub(super) tiles: Vec<RowPrimaryEvalTile>,
@@ -327,8 +326,7 @@ impl Drop for RowPrimaryEvalPin {
 }
 
 /// Per-fit row-primary evaluation cache: stores neglog + gradient + Hessian
-/// for every row so that downstream passes (fused gradient+dense-H, HVP,
-/// diagonal) never recompute the row kernel.
+/// for every row so that downstream passes never recompute the row kernel.
 ///
 /// Variants:
 /// - `Empty`: cache not materialized (rigid path or caller opted out).
@@ -341,9 +339,8 @@ pub enum RowPrimaryEvalCache {
     /// Bounded host-resident row-primary Hessian tiles. This is selected when
     /// the monolithic `n × (1+r+r²)` host cache is rejected by the single-cache
     /// worthwhileness gate but the full set of tiles fits under the live global
-    /// pin budget. HVP and diagonal consumers stream tile-by-tile, so peak
-    /// build scratch stays one tile wide and the inner operator never falls
-    /// back to recomputing row Hessians per probe.
+    /// pin budget. Row passes stream tile by tile, so peak build scratch stays
+    /// one tile wide.
     Tiled(RowPrimaryEvalTiles),
 }
 
@@ -435,7 +432,7 @@ impl<T> RowTensors<T> {
 
 /// Shared precomputed state plus pre-solved per-row contexts. All row
 /// intercepts are solved once during cache construction so that workspace
-/// calls (matvec, diagonal, psi, directional derivatives) never redundantly
+/// calls (joint Hessian, psi, directional derivatives) never redundantly
 /// re-solve the Newton intercept equation.
 pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     pub(super) slices: BlockSlices,
@@ -443,10 +440,9 @@ pub(super) struct BernoulliMarginalSlopeExactEvalCache {
     /// Pre-solved row contexts (intercept, M_a, observed score-warp value).
     pub(super) row_contexts: Vec<BernoulliMarginalSlopeRowExactContext>,
     /// Flexible-path per-β per-row primary Hessians (`r×r` blocks flattened
-    /// row-major into one wide `Array2`).  The matrix-free inner Newton/CG
-    /// loop contracts the same primary Hessian against many trial directions
-    /// at the same β; materializing each row's Hessian once per workspace
-    /// avoids rebuilding cell moments + reduced flex jets on every Hv product.
+    /// row-major into one wide `Array2`).  Several passes read the same primary
+    /// Hessian at the same β; materializing each row's once per workspace
+    /// avoids rebuilding cell moments + reduced flex jets in each.
     /// `None` whenever the flex path is inactive (rigid kernel) or the
     /// caller did not opt in to materialization.
     pub(super) row_primary_hessians: RowPrimaryEvalCache,
