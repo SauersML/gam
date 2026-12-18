@@ -6,7 +6,7 @@ use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod assembly;
 pub(crate) mod eval;
@@ -616,12 +616,12 @@ pub(crate) struct EvalShared {
     ///
     /// The transformed frame factorizes other penalties, which the constraints may have projected,
     /// and has its own.
-    pub(crate) penalty_pseudologdet: std::sync::OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
+    pub(crate) penalty_pseudologdet: OnceLock<Arc<penalty_logdet::PenaltyPseudologdet>>,
     /// The factorization the dense criterion is priced on where the inner solve has none
     /// ([`RemlState::penalized_root`]).
-    pub(crate) penalized_root: std::sync::OnceLock<Arc<penalized_root::PenalizedRoot>>,
+    pub(crate) penalized_root: OnceLock<Arc<penalized_root::PenalizedRoot>>,
     /// Its eigenpairs ([`RemlState::dense_rank_decision`]).
-    pub(crate) criterion_rank_decision: std::sync::OnceLock<Arc<CriterionRankDecision>>,
+    pub(crate) criterion_rank_decision: OnceLock<Arc<CriterionRankDecision>>,
     /// The penalties the criterion applies, `S̃_k = Π S_k Π`, in the original basis (#2454).
     ///
     /// `RemlState::canonical_penalties` are those the terms built. The fit is made under
@@ -633,7 +633,7 @@ pub(crate) struct EvalShared {
     /// `Π` does not depend on λ, so this is computed once per bundle. In an ordinary fit it is the
     /// list of the terms itself.
     pub(crate) applied_canonical_penalties:
-        std::sync::OnceLock<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
+        OnceLock<Arc<Vec<gam_terms::construction::CanonicalPenalty>>>,
 }
 
 /// [`EvalShared::applied_canonical_penalties`] of an inner solve under `reparam` (#2454). A
@@ -687,7 +687,7 @@ pub(crate) fn projected_canonical_penalties(
 /// that was stored first, and neither waits for the other: rayon's workers could not run what a
 /// waiting one holds up.
 pub(crate) fn kept_or_made<T>(
-    cell: &std::sync::OnceLock<Arc<T>>,
+    cell: &OnceLock<Arc<T>>,
     make: impl FnOnce() -> Result<Arc<T>, EstimationError>,
 ) -> Result<Arc<T>, EstimationError> {
     if let Some(kept) = cell.get() {
@@ -695,6 +695,11 @@ pub(crate) fn kept_or_made<T>(
     }
     let made = make()?;
     Ok(Arc::clone(cell.get_or_init(|| made)))
+}
+
+/// What `lock` guards. It is poisoned only where a holder panicked, and that has ended the fit.
+pub(crate) fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().expect("a holder of this lock panicked")
 }
 
 impl EvalShared {
@@ -954,12 +959,12 @@ const OUTER_EVALUATIONS_KEPT: usize = 8;
 /// All that is kept between evaluations: keys, shared bundles, and what makes them invalid.
 pub(crate) struct EvalCacheManager {
     /// The inner solves, compacted ([`pirls_result_cache_bytes`]).
-    pub(crate) pirls_cache: RwLock<RecentPoints<Arc<PirlsResult>>>,
-    pub(crate) current_eval_bundle: RwLock<Option<Arc<EvalShared>>>,
+    pub(crate) pirls_cache: Mutex<RecentPoints<Arc<PirlsResult>>>,
+    pub(crate) current_eval_bundle: Mutex<Option<Arc<EvalShared>>>,
     /// The last outer evaluations by their ρ (#1575). Line searches and certificates come back to
     /// earlier points, and a value and a gradient at one point share their mode (#3536). Each has
     /// the evidence it published for a certificate, if the capture was armed while it ran (#3331).
-    outer_eval_lru: RwLock<
+    outer_eval_lru: Mutex<
         RecentPoints<(OuterEval, Option<crate::estimate::outer_eval_capture::CertificateEvidence>)>,
     >,
 }
@@ -969,39 +974,25 @@ impl EvalCacheManager {
     /// derived once per fit by [`pirls_cache_byte_budget`].
     pub(crate) fn new(pirls_cache_byte_budget: usize) -> Self {
         Self {
-            pirls_cache: RwLock::new(RecentPoints::new(pirls_cache_byte_budget)),
-            current_eval_bundle: RwLock::new(None),
-            outer_eval_lru: RwLock::new(RecentPoints::new(OUTER_EVALUATIONS_KEPT)),
+            pirls_cache: Mutex::new(RecentPoints::new(pirls_cache_byte_budget)),
+            current_eval_bundle: Mutex::new(None),
+            outer_eval_lru: Mutex::new(RecentPoints::new(OUTER_EVALUATIONS_KEPT)),
         }
     }
 
     /// The cached bundle at `key`, whichever rows it carries; callers that
     /// read rows check [`EvalShared::rows`].
     pub(crate) fn cached_eval_bundle(&self, key: &Option<Vec<u64>>) -> Option<Arc<EvalShared>> {
-        self.current_eval_bundle
-            .read()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it")
-            .as_ref()
-            .filter(|bundle| bundle.matches(key))
-            .cloned()
+        held(&self.current_eval_bundle).as_ref().filter(|bundle| bundle.matches(key)).cloned()
     }
 
     pub(crate) fn store_eval_bundle(&self, bundle: Arc<EvalShared>) {
-        *self
-            .current_eval_bundle
-            .write()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it") =
-            Some(bundle);
+        *held(&self.current_eval_bundle) = Some(bundle);
     }
 
     pub(crate) fn cached_outer_eval(&self, key: &Option<Vec<u64>>) -> Option<OuterEval> {
         let key = key.as_ref()?;
-        // A write lock, because a hit is marked as used last.
-        let (eval, evidence) = self
-            .outer_eval_lru
-            .write()
-            .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .get(key)?;
+        let (eval, evidence) = held(&self.outer_eval_lru).get(key)?;
         // What a certificate armed now would have recorded is published again. Without it the
         // certificate read nothing at the last point of a search and fell back to the solver's band
         // (#3331). An entry without evidence is evaluated again instead.
@@ -1022,16 +1013,15 @@ impl EvalCacheManager {
         problem: InnerProblemIdentity,
     ) {
         if let Some(key) = key.clone() {
-            let seed_independent = self
-                .pirls_cache
-                .read()
-                .expect("PIRLS result cache lock poisoned")
-                .is_seed_independent_solve_of(&key, &problem);
+            let seed_independent =
+                held(&self.pirls_cache).is_seed_independent_solve_of(&key, &problem);
             let evidence = crate::estimate::outer_eval_capture::peek_certificate_evidence();
-            self.outer_eval_lru
-                .write()
-                .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-                .insert(key, (eval.clone(), evidence), 1, seed_independent.then_some(problem));
+            held(&self.outer_eval_lru).insert(
+                key,
+                (eval.clone(), evidence),
+                1,
+                seed_independent.then_some(problem),
+            );
         }
     }
 
@@ -1040,52 +1030,25 @@ impl EvalCacheManager {
     /// seed-independent solves of `problem`, and the current bundle when it was
     /// built on one. Everything else is dropped, as a full restart drops it.
     pub(crate) fn retain_seed_independent(&self, problem: &InnerProblemIdentity) {
-        let mut pirls = self
-            .pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned");
+        let mut pirls = held(&self.pirls_cache);
         pirls.retain_seed_independent(problem);
-        let mut bundle = self
-            .current_eval_bundle
-            .write()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it");
-        let bundle_is_seed_independent = bundle.as_ref().is_some_and(|bundle| {
-            bundle
-                .key
-                .as_ref()
-                .is_some_and(|key| pirls.is_seed_independent_solve_of(key, problem))
-        });
-        if !bundle_is_seed_independent {
-            bundle.take();
+        let mut bundle = held(&self.current_eval_bundle);
+        let stays = bundle.as_ref().and_then(|bundle| bundle.key.as_ref());
+        if !stays.is_some_and(|key| pirls.is_seed_independent_solve_of(key, problem)) {
+            *bundle = None;
         }
-        drop(bundle);
-        drop(pirls);
-        self.outer_eval_lru
-            .write()
-            .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .retain_seed_independent(problem);
+        held(&self.outer_eval_lru).retain_seed_independent(problem);
     }
 
     pub(crate) fn invalidate_eval_bundle(&self) {
-        self.current_eval_bundle
-            .write()
-            .expect("current eval bundle lock is poisoned: a writer panicked while holding it")
-            .take();
-        self.outer_eval_lru
-            .write()
-            .expect("outer-eval LRU lock is poisoned: a writer panicked while holding it")
-            .entries
-            .clear();
+        *held(&self.current_eval_bundle) = None;
+        held(&self.outer_eval_lru).entries.clear();
     }
 
     /// Forget every evaluation and every inner solve.
     pub(crate) fn clear(&self) {
         self.invalidate_eval_bundle();
-        self.pirls_cache
-            .write()
-            .expect("PIRLS result cache lock poisoned")
-            .entries
-            .clear();
+        held(&self.pirls_cache).entries.clear();
     }
 }
 
@@ -1109,6 +1072,20 @@ impl RemlArena {
     }
 }
 
+/// Where the next inner solve starts: the last converged mode, or coefficients that a caller gave.
+#[derive(Clone)]
+pub(crate) struct WarmStart {
+    /// In the conditioned original basis.
+    pub(crate) beta: Coefficients,
+    /// `XᵀWX` at `beta` in that basis, where a solve of a fit that is not Gaussian has just ended
+    /// there. The next one begins at the same `η = Xβ` with the same weights, so its first pass
+    /// over the rows is saved.
+    ///
+    /// Its bytes are charged for as long as it is kept. If they are refused it is not kept, and the
+    /// next solve forms it again.
+    gram: Option<Arc<gam_runtime::resource::Governed<Array2<f64>>>>,
+}
+
 pub(crate) struct RemlState<'a> {
     pub(crate) y: ArrayView1<'a, f64>,
     pub(crate) x: DesignMatrix,
@@ -1130,9 +1107,10 @@ pub(crate) struct RemlState<'a> {
 
     pub(crate) cache_manager: EvalCacheManager,
     pub(crate) arena: RemlArena,
-    pub(crate) warm_start_beta: RwLock<Option<Coefficients>>,
+    /// `None` for a cold start.
+    pub(crate) warm_start: Mutex<Option<WarmStart>>,
     /// The directions whose integrals the criterion has in place of Laplace's parabola (#784).
-    pub(crate) skewed_directions: std::sync::Mutex<outer_eval::SkewedDirections>,
+    pub(crate) skewed_directions: Mutex<outer_eval::SkewedDirections>,
     pub(crate) skewness_corrections: outer_eval::CorrectionStore,
     pub(crate) warm_start_enabled: AtomicBool,
     /// How the last inner solve ended: its iterations, `0` before the first one, and whether it
@@ -1152,30 +1130,21 @@ pub(crate) struct RemlState<'a> {
     /// `(XᵀWX, XᵀW(y − offset))` of a Gaussian fit with the identity link, formed once before the
     /// search where [`RemlState`] is eligible. Each inner solve then only adds `λ·S`, without a
     /// pass over the rows. Cleared with the design by `reset_surface`.
-    pub(crate) gaussian_fixed_cache: RwLock<Option<Arc<crate::pirls::GaussianFixedCache>>>,
+    pub(crate) gaussian_fixed_cache: OnceLock<Arc<crate::pirls::GaussianFixedCache>>,
     /// Placeholders for the row arrays of a Gaussian solve from its products. They depend on
     /// nothing that moves, so all points share them. A final fit never uses them and forms its rows
     /// (#2435).
-    pub(crate) gaussian_cost_only_frozen_rows:
-        RwLock<Option<Arc<crate::pirls::GaussianFrozenRows>>>,
-    /// `XᵀWX` at the last converged mode of a fit that is not Gaussian, in the conditioned original
-    /// basis, keyed to `warm_start_beta`. A solve that starts from that mode begins at the same
-    /// `η = Xβ` with the same weights, so its first pass over the rows is saved.
-    ///
-    /// Its bytes are charged to the [`MemoryGovernor`] for as long as it is kept
-    /// ([`gam_runtime::resource::Governed`]). If they are refused it is not kept.
-    pub(crate) flat_glm_first_step_gram:
-        RwLock<Option<gam_runtime::resource::Governed<Arc<ndarray::Array2<f64>>>>>,
+    pub(crate) gaussian_cost_only_frozen_rows: OnceLock<Arc<crate::pirls::GaussianFrozenRows>>,
     /// What is a sum over `(y, weights, offset)` and so never changes in the life of this state
     /// (#1033): `gaussian_weight_log_sum_half`, `gaussian_dp_floor_scale`, the number of rows with
     /// positive weight and `rho_weight_anchor`. No rayon inside `get_or_init`.
-    pub(crate) gaussian_weight_log_sum_half_cache: std::sync::OnceLock<f64>,
-    pub(crate) gaussian_dp_floor_scale_cache: std::sync::OnceLock<f64>,
+    pub(crate) gaussian_weight_log_sum_half_cache: OnceLock<f64>,
+    pub(crate) gaussian_dp_floor_scale_cache: OnceLock<f64>,
     /// The log scale `RemlState::scale_log_normalizer` was last asked at, as bits, and its value.
-    pub(crate) scale_log_normalizer_cache: std::sync::Mutex<Option<(u64, f64)>>,
-    pub(crate) positive_weight_observation_count_cache: std::sync::OnceLock<usize>,
-    pub(crate) rho_weight_anchor_cache: std::sync::OnceLock<f64>,
+    pub(crate) scale_log_normalizer_cache: Mutex<Option<(u64, f64)>>,
+    pub(crate) positive_weight_observation_count_cache: OnceLock<usize>,
+    pub(crate) rho_weight_anchor_cache: OnceLock<f64>,
     /// Each penalty block's structural rank, which every evaluation's `log|Sλ|₊`
     /// reads, for the list in `canonical_penalties`. See [`Self::penalty_unit_spectra`].
-    pub(crate) penalty_unit_spectra: RwLock<Option<Arc<penalty_logdet::PenaltyUnitSpectra>>>,
+    pub(crate) penalty_unit_spectra: OnceLock<Arc<penalty_logdet::PenaltyUnitSpectra>>,
 }
