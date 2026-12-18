@@ -16,7 +16,11 @@ use crate::fit_orchestration::{
 };
 use crate::inference::model::{random_effect_group_columns, unseen_numeric_factor_levels};
 use crate::model_types::EstimationError;
+use crate::multinomial_predictive::{
+    MultinomialPredictiveModel, MultinomialPredictiveMoments, predictive_standard_deviation,
+};
 use crate::multinomial_reml::{MultinomialFamily, multinomial_logit_probabilities_into};
+use crate::vector_response::MultinomialLogitLikelihood;
 use gam_data::{
     ColumnKindTag, DataError, DataSchema, EncodedDataset, UnseenCategoryPolicy,
     project_encoded_to_schema,
@@ -24,6 +28,7 @@ use gam_data::{
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_problem::ResponseColumnKind;
 use gam_solve::estimate::PValueUnavailable;
+use gam_solve::pirls::dense_block_xtwx;
 /// The covariance-definition axis, re-exported so a caller of this module's
 /// predict surface names the same enum `gam-predict` and the CLI do rather than
 /// reaching across crates for it.
@@ -651,20 +656,6 @@ pub struct MultinomialSavedModel {
     /// retained no ρ curvature, or every ρ coordinate is railed and so has no
     /// finite variance to propagate (#2337 Thm 2.3).
     pub smoothing_correction_flat: Option<Vec<f64>>,
-    /// The terminal posterior precision the fit certified at `β̂`, in the same raw
-    /// units and block order as [`Self::coefficient_covariance_flat`], flattened
-    /// row-major over the `(P·M)×(P·M)` matrix. It is present exactly when
-    /// [`Self::separation_evidence`] armed the Jeffreys/Firth prior, and there it
-    /// is `H + S_λ + H_Φ + completion`, the matrix `compute_joint_posterior`
-    /// assembled and then inverted into the covariance.
-    ///
-    /// The posterior-mean predictive reads the fitted prior's curvature out of this
-    /// matrix. It used to recover the matrix as the inverse of the saved covariance
-    /// instead, which is a second numerical route to one quantity (#1082). That
-    /// inversion's error grows with the covariance's condition number, which the
-    /// selected λ sets (up to 4.9e10 on the penguins real-data fit, cluster
-    /// run), and the predictive subtracts the likelihood curvature `XᵀWX` from it.
-    pub terminal_precision_flat: Option<Vec<f64>>,
     /// Joint coefficient-space influence matrix `F = H⁻¹ X'WX` (#1101),
     /// block-ordered identically to [`Self::coefficient_covariance_flat`].
     /// Its per-term diagonal block trace is the term's effective degrees of
@@ -705,6 +696,10 @@ pub struct MultinomialSavedModel {
     pub training_class_index: Vec<u32>,
     /// Training row weights, length `n`.
     pub training_weights: Vec<f64>,
+    /// How many observations the Jeffreys prior counts for on each training row, length `n`, by
+    /// which the posterior mean carries it ([`crate::multinomial_predictive`]). Zero throughout
+    /// where the fit has no such prior.
+    pub prior_row_weights: Vec<f64>,
     /// The joint penalty `S_λ` at the selected smoothing parameters, flattened
     /// row-major over `(P·M, P·M)` in the same stacked class-major order as
     /// [`Self::coefficient_covariance_flat`].
@@ -923,33 +918,11 @@ impl MultinomialSavedModel {
                 );
             }
         }
-        if let Some(precision) = self.terminal_precision_flat.as_ref() {
-            if self.separation_evidence.is_none() {
-                crate::bail_invalid_estim!(
-                    "multinomial saved model carries {} terminal-precision values but armed no \
-                     proper prior, so no fitted prior curvature belongs to it",
-                    precision.len(),
-                );
-            }
-            if precision.len() != covariance_len {
-                crate::bail_invalid_estim!(
-                    "multinomial saved model has {} terminal-precision values, expected \
-                     {covariance_len}",
-                    precision.len(),
-                );
-            }
-        } else if self.separation_evidence.is_some() {
-            crate::bail_invalid_estim!(
-                "multinomial saved model armed the Jeffreys/Firth prior but carries no terminal \
-                 precision; the payload predates it and the model must be refitted"
-            );
-        }
         if let Some((index, value)) = self
             .coefficients_flat
             .iter()
             .chain(self.coefficient_covariance_flat.iter())
             .chain(self.smoothing_correction_flat.iter().flat_map(|c| c.iter()))
-            .chain(self.terminal_precision_flat.iter().flat_map(|c| c.iter()))
             .copied()
             .enumerate()
             .find(|(_, value)| !value.is_finite())
@@ -979,12 +952,15 @@ impl MultinomialSavedModel {
         }
         if self.training_class_index.len() != self.training_rows
             || self.training_weights.len() != self.training_rows
+            || self.prior_row_weights.len() != self.training_rows
         {
             crate::bail_invalid_estim!(
-                "multinomial saved model has {} training rows, {} labels and {} weights",
+                "multinomial saved model has {} training rows, {} labels, {} weights and {} \
+                 prior weights",
                 self.training_rows,
                 self.training_class_index.len(),
                 self.training_weights.len(),
+                self.prior_row_weights.len(),
             );
         }
         let n_classes = self.class_levels.len();
@@ -1007,6 +983,7 @@ impl MultinomialSavedModel {
             .training_design_flat
             .iter()
             .chain(self.training_weights.iter())
+            .chain(self.prior_row_weights.iter())
             .chain(self.joint_penalty_flat.iter())
             .copied()
             .enumerate()
@@ -1043,25 +1020,6 @@ impl MultinomialSavedModel {
             }
         }
         Ok(())
-    }
-
-    /// The training frame, penalty and terminal precision this model carries, as
-    /// the borrowed view [`crate::multinomial_predictive`] consumes.
-    pub(crate) fn predictive_model<'a>(
-        &'a self,
-        training_design: ndarray::ArrayView2<'a, f64>,
-        training_weights: ndarray::ArrayView1<'a, f64>,
-        joint_penalty: ndarray::ArrayView2<'a, f64>,
-        terminal_precision: Option<ndarray::ArrayView2<'a, f64>>,
-    ) -> crate::multinomial_predictive::MultinomialPredictiveModel<'a> {
-        crate::multinomial_predictive::MultinomialPredictiveModel {
-            training_design,
-            training_class_index: &self.training_class_index,
-            training_weights,
-            joint_penalty,
-            n_classes: self.class_levels.len(),
-            terminal_precision,
-        }
     }
 
     /// Training design as an `(n, P)` `ndarray`.
@@ -1191,11 +1149,6 @@ impl MultinomialSavedModel {
     /// an ERROR, not a silent downgrade — the same contract
     /// `gam-predict`'s `SmoothingCorrected` mode holds.
     ///
-    /// A fit that armed a proper prior whose fitted quadratic is not certified
-    /// positive definite has no second-order spread to publish, and declines with
-    /// `EstimationError::PredictiveIntervalsDeclined`, carrying the quadratic's
-    /// inertia. `predict_multinomial_formula` still publishes the means (#1082).
-    ///
     /// Each row's standard errors come back on their own: `Ok` over the `K`
     /// classes, or `Err` carrying why that row has none. One declined row never
     /// withholds another row's standard errors (#1082).
@@ -1217,7 +1170,7 @@ impl MultinomialSavedModel {
         mode: InferenceCovarianceMode,
     ) -> Result<PredictiveSpread, EstimationError> {
         let moments = self.predictive_moments(x_new, true)?;
-        let conditional = crate::multinomial_predictive::predictive_standard_deviation(&moments)?;
+        let conditional = predictive_standard_deviation(&moments)?;
         let standard_error = match mode {
             InferenceCovarianceMode::Conditional => conditional,
             InferenceCovarianceMode::SmoothingCorrected => {
@@ -1361,60 +1314,20 @@ impl MultinomialSavedModel {
     }
 
     /// Posterior-predictive moments at fresh design rows, by the ratio of
-    /// normalising constants (#2612).
-    ///
-    /// The Smolyak accuracy/level control this method used to take is gone
-    /// rather than ignored. That control existed because the old mechanism was
-    /// a quadrature whose answer could be bought with more nodes; this one is
-    /// not, and its accuracy is a property of the expansion (`O(n⁻²)`) that no
-    /// amount of extra work changes. What replaces it is a per-row exactness
-    /// check the caller does not have to configure: `Σ_c E[p_c] = 1` is an
-    /// identity of the estimand, so the deviation of the computed sum from one
-    /// IS the approximation's error at that row. Each row publishes it beside its
-    /// mean, and the interval surface declines a row whose missing mass exceeds
-    /// the interval's `α` (#1082). See [`crate::multinomial_predictive`] for
-    /// why integrating `softmax` over `N(β̂, H⁻¹)` is not an approximation of
-    /// this estimand at all.
+    /// normalising constants (#2612, [`crate::multinomial_predictive`]).
     fn predictive_moments(
         &self,
         x_new: ArrayView2<'_, f64>,
         want_second_moments: bool,
-    ) -> Result<crate::multinomial_predictive::MultinomialPredictiveMoments, EstimationError> {
-        let design = self.training_design()?;
-        let penalty = self.joint_penalty()?;
-        let weights = Array1::from(self.training_weights.clone());
-        let mode = self.stacked_mode()?;
-        // A fit that armed a proper prior published the mode of `ℓ − ½θ'S_λθ + Φ`,
-        // and its saved covariance is the inverse of that objective's terminal
-        // precision `H + S_λ + H_Φ + completion`. The predictive integrates the same
-        // posterior, so it receives that precision (#1082).
-        let terminal_precision = match self.terminal_precision_flat.as_ref() {
-            Some(flat) => {
-                let d = self
-                    .p_per_class
-                    .checked_mul(self.n_active_classes)
-                    .ok_or_else(|| {
-                        EstimationError::InvalidInput(
-                            "multinomial saved terminal-precision dimension overflowed usize"
-                                .to_string(),
-                        )
-                    })?;
-                Some(Array2::from_shape_vec((d, d), flat.clone()).map_err(|error| {
-                    EstimationError::InvalidInput(format!(
-                        "multinomial saved terminal precision is inconsistent with (P·M)x(P·M): \
-                         {error}"
-                    ))
-                })?)
-            }
-            None => None,
-        };
-        let model = self.predictive_model(
-            design.view(),
-            weights.view(),
-            penalty.view(),
-            terminal_precision.as_ref().map(|precision| precision.view()),
-        );
-        model.predictive_moments(mode.view(), x_new, want_second_moments)
+    ) -> Result<MultinomialPredictiveMoments, EstimationError> {
+        let row_weights = self.training_weights.iter().zip(&self.prior_row_weights);
+        MultinomialPredictiveModel {
+            training_design: self.training_design()?.view(),
+            row_weights: row_weights.map(|(own, prior)| own + prior).collect::<Array1<_>>().view(),
+            joint_penalty: self.joint_penalty()?.view(),
+            mode: self.stacked_mode()?.view(),
+        }
+        .predictive_moments(x_new, want_second_moments)
     }
 
     /// The variance-component score test of every smooth term (#1101, #3569).
@@ -1467,13 +1380,18 @@ impl MultinomialSavedModel {
         let d = p * m;
         let design = self.training_design()?;
         let penalty = self.joint_penalty()?;
-        let weights = Array1::from(self.training_weights.clone());
         let theta = self.stacked_mode()?;
-        let model = self.predictive_model(design.view(), weights.view(), penalty.view(), None);
-        let theta_slice = theta.as_slice().ok_or_else(|| {
-            EstimationError::InvalidInput("multinomial stacked mode is not contiguous".to_string())
-        })?;
-        let (gradient, information) = model.likelihood_gradient_and_information(theta_slice);
+        let mut observed = Array2::<f64>::zeros((self.training_rows, k));
+        for (row, &class) in self.training_class_index.iter().enumerate() {
+            observed[[row, class as usize]] = 1.0;
+        }
+        let logits = design.dot(&self.coefficients_active()?);
+        let (_, residual, curvature) = MultinomialLogitLikelihood::with_classes(k)?
+            .with_row_weights(Array1::from(self.training_weights.clone()))?
+            .value_gradient_hessian(logits.view(), observed.view())?;
+        let information = dense_block_xtwx(design.view(), curvature.view(), None)?;
+        let scores = design.t().dot(&residual);
+        let gradient = Array1::from_shape_fn(d, |i| scores[[i % p, i / p]]);
         let hessian = &information + &penalty;
         let working_moment = information.dot(&theta) + &gradient;
         let influence = self.coefficient_influence();
@@ -2610,7 +2528,7 @@ pub fn fit_penalized_multinomial_formula(
                 "multinomial REML: arming the Jeffreys/Firth proper prior — separation evidence: \
              {evidence}"
             );
-            fit_custom_family_with_rho_prior(
+            let fit = fit_custom_family_with_rho_prior(
                 &firth_family,
                 &firth_blocks,
                 firth_refit_options,
@@ -2621,7 +2539,11 @@ pub fn fit_penalized_multinomial_formula(
                     "multinomial REML: Firth/Jeffreys-armed refit (separation evidence: \
                  {evidence}) failed: {err}"
                 ))
-            })
+            })?;
+            let prior_row_weights = firth_family
+                .jeffreys_row_weights(&firth_blocks, &fit.block_states)
+                .map_err(EstimationError::InvalidInput)?;
+            Ok((fit, prior_row_weights))
         };
 
     // The separation scans walk the full P×M logit block, so they are evaluated
@@ -2639,7 +2561,7 @@ pub fn fit_penalized_multinomial_formula(
     // two branches publish different estimands (the unbiased mode versus the
     // Firth-biased one) — so it is carried to the payload rather than living only
     // in a log line the caller never sees.
-    let (fit, separation_evidence) = match probe_attempt {
+    let ((fit, prior_row_weights), separation_evidence) = match probe_attempt {
         Ok(probe_fit) => {
             let identifiable_span = probe_fit
                 .geometry
@@ -2689,7 +2611,7 @@ pub fn fit_penalized_multinomial_formula(
                         "multinomial REML: unbiased criterion accepted (no separation evidence; \
                          Jeffreys/Firth prior disarmed)"
                     );
-                    (probe_fit, None)
+                    ((probe_fit, Array1::zeros(training_weights.len())), None)
                 }
                 Some(certificate) => {
                     let MultinomialSeparationCertificate {
@@ -3085,64 +3007,6 @@ pub fn fit_penalized_multinomial_formula(
     // is a typed absence rather than an error: the conditional definition is
     // still a correct answer to a narrower question, and the consumers say which
     // one they used.
-    // The fit's own terminal precision `H + S_λ + H_Φ + completion`, the matrix
-    // `compute_joint_posterior` certified and inverted (#1082). It is a precision,
-    // so the affine map pulls it back as `A⁻ᵀ T A⁻¹` rather than pushing it forward.
-    // `A⁻¹` is closed-form: `β_std[col] = scale·β_raw[col]`, and the intercept returns
-    // the centering mass, `β_std[i0] = β_raw[i0] + Σ_col center·β_raw[col]`.
-    let terminal_precision_flat = if separation_evidence.is_some() {
-        let geometry = fit.geometry.as_ref().ok_or_else(|| {
-            EstimationError::InvalidInput(
-                "multinomial REML armed the Jeffreys/Firth prior but the fit carries no \
-                 certified terminal geometry"
-                    .to_string(),
-            )
-        })?;
-        if !geometry.coefficient_gauge.is_identity() {
-            crate::bail_invalid_estim!(
-                "multinomial REML: the certified terminal precision sits in a reduced gauge, \
-                 but multinomial blocks are locked to raw width"
-            );
-        }
-        let precision_std = geometry.penalized_hessian.as_array();
-        if precision_std.dim() != (expected_joint, expected_joint) {
-            crate::bail_invalid_estim!(
-                "multinomial REML certified a {}x{} terminal precision, expected \
-                 {expected_joint}x{expected_joint}",
-                precision_std.nrows(),
-                precision_std.ncols(),
-            );
-        }
-        if parametric_standardization.is_empty() {
-            Some(precision_std.iter().copied().collect::<Vec<f64>>())
-        } else {
-            let mut inverse_class = Array2::<f64>::eye(p_per_class);
-            for &(col, center, scale) in &parametric_standardization {
-                if col >= p_per_class {
-                    continue;
-                }
-                inverse_class[[col, col]] = scale;
-                if let Some(i0) = intercept_col0
-                    && i0 < p_per_class
-                {
-                    inverse_class[[i0, col]] = center;
-                }
-            }
-            let mut inverse_joint = Array2::<f64>::eye(expected_joint);
-            for a in 0..m {
-                let base = a * p_per_class;
-                for i in 0..p_per_class {
-                    for j in 0..p_per_class {
-                        inverse_joint[[base + i, base + j]] = inverse_class[[i, j]];
-                    }
-                }
-            }
-            let raw = inverse_joint.t().dot(precision_std).dot(&inverse_joint);
-            Some(raw.iter().copied().collect::<Vec<f64>>())
-        }
-    } else {
-        None
-    };
     let smoothing_correction_flat = fit.inference.as_ref().and_then(|info| {
         info.smoothing_correction
             .as_ref()
@@ -3303,13 +3167,13 @@ pub fn fit_penalized_multinomial_formula(
         edf_per_penalty,
         coefficient_covariance_flat,
         smoothing_correction_flat,
-        terminal_precision_flat,
         coefficient_influence_flat,
         smooth_term_spans,
         training_design_flat,
         training_rows,
         training_class_index,
         training_weights: training_weights_flat,
+        prior_row_weights: prior_row_weights.to_vec(),
         joint_penalty_flat,
         lambda_labels,
     })
