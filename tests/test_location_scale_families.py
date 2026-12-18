@@ -78,7 +78,10 @@ def test_a_constant_noise_formula_still_asks_for_the_second_part():
 @pytest.mark.parametrize("family", ["gaussian", "gamma"])
 def test_a_constant_dispersion_changes_no_number_of_the_mean(family):
     """The same model has the same means and the same deviance. With the second formula the
-    deviance was once -2 log L, five to nine times as large."""
+    deviance was once -2 log L, five to nine times as large.
+
+    The lines are free: a penalty is weighed against the dispersion, which one fit profiles out and
+    the other has as a coefficient."""
     rng = np.random.default_rng(11)
     x, z = rng.uniform(0.0, 1.0, (2, 600))
     eta = np.sin(2.0 * np.pi * x) + 0.5 * z
@@ -87,8 +90,9 @@ def test_a_constant_dispersion_changes_no_number_of_the_mean(family):
     else:
         y = gamma(rng, np.exp(0.5 + eta), 6.0)
     data = {"x": x, "z": z, "y": y}
-    one = gamfit.fit(data, "y ~ x + z", family=family)
-    two = gamfit.fit(data, "y ~ x + z", family=family, noise_formula="1")
+    lines = "y ~ linear(x, double_penalty=false) + linear(z, double_penalty=false)"
+    one = gamfit.fit(data, lines, family=family)
+    two = gamfit.fit(data, lines, family=family, noise_formula="1")
     means = (np.asarray(model.predict(data)) for model in (two, one))
     np.testing.assert_allclose(*means, rtol=1e-6, atol=1e-6)
     assert two.summary().deviance == pytest.approx(one.summary().deviance, rel=1e-3)

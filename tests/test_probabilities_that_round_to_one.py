@@ -45,6 +45,8 @@ def test_every_column_is_a_number(kind: str, gam_program: str, tmp_path: Path) -
     table = model.predict(rows, interval=0.95, observation_interval=True, return_type="dict")
     mean = table["posterior_mean" if kind == "logit" else "mean"]
     assert mean[0] < 1e-16 and mean[2] == 1.0, mean
+    # Beside the columns, a dict holds what they were computed from, in words.
+    table = {name: values for name, values in table.items() if not isinstance(values, str)}
     for name, values in table.items():
         assert np.all(np.isfinite(values)), (name, values)
 
