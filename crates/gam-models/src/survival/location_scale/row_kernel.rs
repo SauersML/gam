@@ -2431,6 +2431,7 @@ mod fifth_order_lowering_tests {
 mod row_lowering_tests {
     use super::*;
     use gam_math::jet_scalar::Order2;
+    use gam_math::paired_timing::{SpeedGate, batched, paired_interleaved};
 
     type Channels = (f64, [f64; SLS_ROW_K], [[f64; SLS_ROW_K]; SLS_ROW_K]);
 
@@ -2488,6 +2489,128 @@ mod row_lowering_tests {
             let (p, kernel) = fixture(d);
             assert_lowerings(&p, &kernel, &dense(&p, &kernel), &format!("d={d}"));
         }
+    }
+
+    /// The value, gradient and Hessian of `sls_row_program` as one would write them by hand.
+    /// The time transform and the location enter every index with opposite signs, so one
+    /// product serves both. A part that the row doesn't have is skipped, as in the program.
+    #[inline(always)]
+    fn by_hand(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+        let mut value = 0.0;
+        let mut gradient = [0.0; SLS_ROW_K];
+        let mut hessian = [[0.0; SLS_ROW_K]; SLS_ROW_K];
+        let mut set = |i: usize, j: usize, entry: f64| {
+            hessian[i][j] = entry;
+            hessian[j][i] = entry;
+        };
+        let [part, first, second, ..] = kernel.u0;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let inv_sigma = (-p[7]).exp();
+            let index = (p[0] - p[4]) * inv_sigma;
+            let (slope, bend) = (first * inv_sigma, second * index + first);
+            let (square, mixed) = (second * inv_sigma * inv_sigma, bend * inv_sigma);
+            value += part;
+            gradient[0] = slope;
+            gradient[4] = -slope;
+            gradient[7] = -first * index;
+            set(0, 0, square);
+            set(0, 4, -square);
+            set(4, 4, square);
+            set(0, 7, -mixed);
+            set(4, 7, mixed);
+            set(7, 7, bend * index);
+        }
+        let residual = p[1] - p[3];
+        let (mut slope, mut square) = (0.0, 0.0);
+        let [part, first, second, ..] = kernel.u1;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let inv_sigma = (-p[6]).exp();
+            let index = residual * inv_sigma;
+            let bend = second * index + first;
+            let mixed = bend * inv_sigma;
+            value += part;
+            slope = first * inv_sigma;
+            square = second * inv_sigma * inv_sigma;
+            gradient[6] = -first * index;
+            set(1, 6, -mixed);
+            set(3, 6, mixed);
+            set(6, 6, bend * index);
+        }
+        let [part, first, second, ..] = kernel.g;
+        if part != 0.0 || first != 0.0 || second != 0.0 {
+            let rate = p[8];
+            let (by_rate, by_residual) = (second * rate, second * residual);
+            let mixed = by_rate * residual - first;
+            value += part;
+            slope -= first * rate;
+            square += by_rate * rate;
+            gradient[2] = first;
+            gradient[5] = -first;
+            gradient[8] = -first * residual;
+            set(1, 2, -by_rate);
+            set(2, 3, by_rate);
+            set(1, 5, by_rate);
+            set(3, 5, -by_rate);
+            set(1, 8, mixed);
+            set(3, 8, -mixed);
+            set(2, 2, second);
+            set(2, 5, -second);
+            set(5, 5, second);
+            set(2, 8, -by_residual);
+            set(5, 8, by_residual);
+            set(8, 8, by_residual * residual);
+        }
+        gradient[1] = slope;
+        gradient[3] = -slope;
+        set(1, 1, square);
+        set(1, 3, -square);
+        set(3, 3, square);
+        if kernel.log_scale != 0.0 {
+            value += kernel.log_scale * p[6];
+            gradient[6] += kernel.log_scale;
+        }
+        (value, gradient, hessian)
+    }
+
+    /// SPEC.md allows generated derivatives in the product where they are at least as fast
+    /// as hand-written ones: this row against [`by_hand`], timed in a release build.
+    #[test]
+    fn the_generated_row_is_as_fast_as_the_hand_written_one_932() {
+        for d in [0.0, 0.37, 1.0] {
+            let (p, kernel) = fixture(d);
+            assert_lowerings(&p, &kernel, &by_hand(&p, &kernel), &format!("by hand, d={d}"));
+        }
+        if cfg!(debug_assertions) {
+            return;
+        }
+        // Outlined, so that both sides are called in the same way.
+        #[inline(never)]
+        fn generated(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+            sls_row_vgh_generated(p, kernel)
+        }
+        #[inline(never)]
+        fn written(p: &[f64; SLS_ROW_K], kernel: &SurvivalExactRowKernel) -> Channels {
+            by_hand(p, kernel)
+        }
+        type Row = fn(&[f64; SLS_ROW_K], &SurvivalExactRowKernel) -> Channels;
+        const ROWS_PER_CALL: usize = 64;
+        let mut gate = SpeedGate::open("SLS-ROW-VGH-932");
+        for (seed, d) in [(0x9320_5150, 0.0), (0x9320_5151, 1.0)] {
+            let (p, kernel) = fixture(d);
+            // Every row has an entry scale of its own, and the sum reads what depends on it.
+            let rows = |row: Row| {
+                batched(ROWS_PER_CALL, move |nudge: f64| {
+                    let mut p = p;
+                    p[7] += nudge;
+                    let (value, gradient, hessian) = row(&p, &kernel);
+                    value + gradient[4] + hessian[4][4] + hessian[4][7]
+                })
+            };
+            let timing = paired_interleaved(15, 5_000, seed, rows(generated), rows(written));
+            let what = format!("rows_per_call={ROWS_PER_CALL} event={d}");
+            gate.not_slower(&what, &timing, "generated", "written by hand");
+        }
+        gate.finish();
     }
 
     /// A part that the row doesn't have must not meet its index, whose value and
