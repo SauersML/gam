@@ -47,8 +47,8 @@
 //! [`joint_anchor_into`] differentiates `G(α, q, r) = Σ_m w_m F(α + rᵀu_m) − F(q)`,
 //! `F(x) = Φ(−x)`, implicitly through every order the anchored order-two row
 //! reads: `α_q, α_r` through `α_qqq, α_qqr, α_qrr`. Every partial of `G` in `(α, r)`
-//! is a moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are the scalar
-//! anchor's (`AnchorDerivatives::at`) with the slope index promoted to a vector.
+//! is a moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are those of
+//! the scalar anchor with the slope index promoted to a vector.
 
 use super::*;
 
@@ -1253,8 +1253,8 @@ pub(crate) fn joint_anchor_into(
 
 /// The implicit derivatives of the joint anchor at an already solved root:
 /// every partial of `G(α, q, r) = Σ_m w_m F(α + rᵀu_m) − F(q)` in `(α, r)` is a
-/// moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are the scalar
-/// anchor's (`AnchorDerivatives::at`) with the slope index promoted to a vector.
+/// moment of `F^{(n)}(η_m)` against `u_m`, and the formulas are those of the
+/// scalar anchor with the slope index promoted to a vector.
 ///
 /// In `f64` this is the order-two lowering's anchor. In [`Rate`], with `alpha`,
 /// `q` and the drive carrying their derivatives along one direction, every
@@ -2559,9 +2559,9 @@ mod joint_latent_law_tests {
         let grid = skewed_grid();
         for &q in &[-1.7, -0.3, 0.4, 2.1] {
             for &b in &[-0.9, 0.2, 1.3] {
-                let alpha = solve_anchor(q, b, grid.view()).expect("scalar anchor root");
-                let scalar =
-                    AnchorDerivatives::at(alpha, q, b, grid.view()).expect("scalar anchor");
+                let scalar = AnchorTaylor::solve(q, b, grid.view())
+                    .expect("scalar anchor")
+                    .derivatives();
                 let joint = solve_joint(q, &[b], &grid.nodes, &grid.weights);
                 let close = |left: f64, right: f64, tol: f64, name: &str| {
                     assert!(
