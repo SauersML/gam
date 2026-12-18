@@ -230,9 +230,7 @@ where
             "curvature profile resolution must be finite and positive, got {resolution}"
         ));
     }
-    let z = gam_geometry::curvature_estimand::wald_half_width(1.0, level)
-        .ok_or_else(|| "curvature profile threshold is not finite".to_string())?;
-    let half_threshold = 0.5 * z * z;
+    let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
     let (value_hat, score_hat, curvature_hat) = profile(kappa_hat)?;
     // The bounded solve projects onto the box, so a railed κ̂ sits EXACTLY on
     // its face; no proximity tolerance is needed to recognise it. The rail is
@@ -475,9 +473,8 @@ mod curvature_profile_score_tests {
             f64::INFINITY,
         )
         .expect("analytic quadratic profile CI");
-        let z = gam_geometry::curvature_estimand::wald_half_width(1.0, level)
-            .expect("valid normal quantile");
-        let expected_half_width = z / curvature.sqrt();
+        let expected_half_width =
+            (gam_geometry::curvature_estimand::chi2_1_quantile(level) / curvature).sqrt();
         // The bracket stops once the residual is within the resolution, i.e.
         // within `resolution / slope` of the crossing, with the slope there
         // `curvature · half_width`; the closing Newton step only tightens it.
@@ -773,9 +770,7 @@ mod curvature_profile_score_tests {
     fn a_bound_above_the_wilks_level_brackets_the_crossing_whatever_its_slope_3509() {
         let (a, b) = (8.0_f64, 5.0_f64);
         let level = 0.95;
-        let z = gam_geometry::curvature_estimand::wald_half_width(1.0, level)
-            .expect("valid normal quantile");
-        let half_threshold = 0.5 * z * z;
+        let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
         // The fixture must actually be the awkward case: the bound is above the
         // level AND the profile is falling there.
         assert!(a - b > half_threshold && 2.0 * a - 4.0 * b < 0.0);
@@ -827,9 +822,7 @@ mod curvature_profile_score_tests {
     fn a_probe_outside_the_level_closes_the_bracket_whatever_follows_it_1464() {
         let (a, b) = (6.0_f64, 3.0_f64);
         let level = 0.95;
-        let z = gam_geometry::curvature_estimand::wald_half_width(1.0, level)
-            .expect("valid normal quantile");
-        let half_threshold = 0.5 * z * z;
+        let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
         let value = |kappa: f64| a * kappa * kappa - b * kappa.powi(4);
         // The fixture must be the awkward case: the chart bound is above the
         // level, and at the probe κ = 0.9 the profile is outside the set with an
@@ -872,10 +865,9 @@ mod curvature_profile_score_tests {
     fn a_ceiling_within_the_wilks_level_certifies_the_whole_chart_3509() {
         let (a, b) = (0.5_f64, 0.3_f64);
         let level = 0.95;
-        let z = gam_geometry::curvature_estimand::wald_half_width(1.0, level)
-            .expect("valid normal quantile");
+        let half_threshold = 0.5 * gam_geometry::curvature_estimand::chi2_1_quantile(level);
         let supremum = a * a / (4.0 * b);
-        assert!(supremum < 0.5 * z * z && 2.0 * a - 4.0 * b < 0.0);
+        assert!(supremum < half_threshold && 2.0 * a - 4.0 * b < 0.0);
         let evaluations = std::cell::Cell::new(0_usize);
         let mut profile = |kappa: f64| -> Result<(f64, f64, f64), String> {
             evaluations.set(evaluations.get() + 1);

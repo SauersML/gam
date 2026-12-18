@@ -142,19 +142,17 @@ impl std::error::Error for JointPenaltyError {}
 /// The rank is the smaller of two counts:
 /// * the eigenvalues resolved from zero
 ///   ([`gam_linalg::roundoff::resolved_eigenvalue_count`]), that is, above the eigensolver's Weyl
-///   band `p·ε·‖S‖₂` plus `formation_band`, the caller's bound, in eigenvalue units, on the error
-///   that forming the matrix left in it;
+///   band `p·ε·‖S‖₂`;
 /// * `p` minus the declared nullity, if there is one. It is a fact about the exact penalty, so its
 ///   null directions go even where the stored matrix resolves them: the link wiggle's order-3
 ///   I-spline roughness stores a structural zero at `1.687e-11` against a Weyl band of
 ///   `1.370e-11`, because the band leaves out the congruence's own error (#2921).
 ///
-/// A disagreement between the two is not refused: to judge a declaration by the spectrum needs the
-/// formation band, and every producer passes 0 for it (#2954, #3023).
+/// A disagreement between the two is not refused: to judge a declaration by the spectrum needs a
+/// bound on the error that forming the matrix left in it, and no producer has one (#2954, #3023).
 pub fn structural_penalty_root(
     matrix: &Array2<f64>,
     declared_nullity: Option<usize>,
-    formation_band: f64,
 ) -> Result<Array2<f64>, PenaltyRootError> {
     let p = matrix.nrows();
     if matrix.ncols() != p {
@@ -177,24 +175,8 @@ pub fn structural_penalty_root(
             reason: e.to_string(),
         }
     })?;
-    Ok(root_on_structural_range(
-        &eigenvalues.to_vec(),
-        &eigenvectors,
-        declared_nullity,
-        formation_band,
-    ))
-}
-
-/// [`structural_penalty_root`] from a spectrum the caller has. It must have refused a declared
-/// nullity above the dimension.
-pub(crate) fn root_on_structural_range(
-    eigenvalues: &[f64],
-    eigenvectors: &Array2<f64>,
-    declared_nullity: Option<usize>,
-    formation_band: f64,
-) -> Array2<f64> {
-    let p = eigenvalues.len();
-    let resolved = gam_linalg::roundoff::resolved_eigenvalue_count(eigenvalues, formation_band);
+    let eigenvalues = eigenvalues.to_vec();
+    let resolved = gam_linalg::roundoff::resolved_eigenvalue_count(&eigenvalues, 0.0);
     let rank = declared_nullity.map_or(resolved, |declared| resolved.min(p - declared));
     let nullity = p - rank;
     // In ascending order the structural zeros, and any negative rounding among them, come first.
@@ -208,7 +190,7 @@ pub(crate) fn root_on_structural_range(
             root[[row, column]] = scale * eigenvectors[[column, index]];
         }
     }
-    root
+    Ok(root)
 }
 
 /// Why [`structural_penalty_root`] refused a penalty.
@@ -688,13 +670,13 @@ mod tests {
     /// gam#2921: `1.687e-11` against `1.370e-11`), so only the declaration removes
     /// them. A declared range direction the spectrum cannot resolve is removed by
     /// the spectrum. A declaration that removes a resolved direction is a
-    /// structural statement the root cannot audit without the construction's
-    /// formation band.
+    /// structural statement the root cannot audit without a bound on the
+    /// construction's error.
     #[test]
     fn a_declared_nullity_and_the_spectrum_each_remove_directions_2954() {
         let exact = cross_block_spec().matrix;
         let rows = |matrix: &Array2<f64>, declared: Option<usize>| {
-            structural_penalty_root(matrix, declared, 0.0)
+            structural_penalty_root(matrix, declared)
                 .expect("a square penalty with a nullity at most its dimension roots")
                 .nrows()
         };
@@ -725,7 +707,7 @@ mod tests {
             3,
             "the spectrum resolves the formation error"
         );
-        let root = structural_penalty_root(&formed, Some(2), 0.0).expect("declared nullity 2");
+        let root = structural_penalty_root(&formed, Some(2)).expect("declared nullity 2");
         assert_eq!(root.nrows(), 2);
         let along_null = root.dot(&null).mapv(|value| value * value).sum();
         assert!(

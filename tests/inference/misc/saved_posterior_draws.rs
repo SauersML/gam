@@ -81,7 +81,8 @@ fn draws_respect_coefficient_bounds() {
 
 /// The slope is near its upper limit. The draws were once those of a normal law, with many of
 /// them above the limit (#1508), and they spread without regard to the noise (#1514). With a
-/// flat prior the law is a normal one between the limits, by default it is normal in the logit.
+/// flat prior the law is a normal one between the limits. By default it is skewed in the logit
+/// too, and a grid gives its mean and spread.
 #[test]
 fn draws_of_a_bounded_coefficient_follow_its_posterior() {
     let flat = "y ~ bounded(x, min=0, max=1, prior=uniform)";
@@ -103,15 +104,66 @@ fn draws_of_a_bounded_coefficient_follow_its_posterior() {
         if formula == default {
             // 0.031 is the error of the slope without limits.
             assert!((error / 0.031 - 1.0).abs() < 0.3, "`{formula}`: the error is {error}");
-            let logit = |p: f64| (p / (1.0 - p)).ln();
-            error /= slope * (1.0 - slope);
-            slope = logit(slope);
-            draws.mapv_inplace(logit);
+            let terms = model.resolved_termspec.as_ref().expect("saved terms");
+            let design = build_term_collection_design(data.values.view(), terms).expect("a design");
+            let ridge = fit.lambdas[0] * design.penalties[0].local[[0, 0]];
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let (level, center) = (mean(&y), mean(&x));
+            // The level is integrated out, which leaves the residuals about both means.
+            let weighted: Vec<[f64; 2]> = (-4000..=4000)
+                .map(|step| 0.01 * f64::from(step))
+                .map(|logit| {
+                    let slope = logistic(logit);
+                    let misfit = |(y, x): (&f64, &f64)| y - level - slope * (x - center);
+                    let squares: f64 = y.iter().zip(&x).map(|row| misfit(row).powi(2)).sum();
+                    let doubled = squares + ridge * logit.powi(2);
+                    [logit, doubled / (2.0 * fit.standard_deviation.powi(2))]
+                })
+                .collect();
+            let least = weighted.iter().fold(f64::INFINITY, |least, [_, at]| least.min(*at));
+            let moment = |power: i32, about: f64| -> f64 {
+                weighted.iter().map(|[t, at]| (t - about).powi(power) * (least - at).exp()).sum()
+            };
+            slope = moment(1, 0.0) / moment(0, 0.0);
+            // The draws spread wider by the uncertainty of the ridge.
+            let variance = |v: Option<&Array2<f64>>| v.expect("a covariance")[[1, 1]];
+            let wider = variance(fit.beta_covariance_corrected()) / variance(fit.beta_covariance());
+            error = (moment(2, slope) / moment(0, 0.0) * wider).sqrt();
+            draws.mapv_inplace(|p| (p / (1.0 - p)).ln());
         }
         let off = (draws.mean().expect("draws") - slope) / error;
         let spread = draws.std(1.0) / error;
         assert!(off.abs() < 0.2, "`{formula}`, {family}: the mean is off by {off} errors");
         assert!((spread - 1.0).abs() < 0.2, "`{formula}`, {family}: they spread {spread} errors");
+    }
+}
+
+/// The data pull one slope below zero and the other one has an interval. Each draw respects both,
+/// and the reported slopes are the means of the draws, the second one's in its logit.
+#[test]
+fn draws_respect_a_bound_beside_a_bounded_coefficient() {
+    let formula = "y ~ nonnegative(x) + bounded(z, min=0, max=1)";
+    for family in ["gaussian", "binomial"] {
+        let mut rng = TestRng::new(1510);
+        let [x, z] = [(); 2].map(|()| (0..300).map(|_| 2.0 * rng.unit() - 1.0).collect::<Vec<_>>());
+        let at = x.iter().zip(&z).map(|(x, z)| 0.8 * z - x);
+        let y: Vec<f64> = match family {
+            "gaussian" => at.map(|mean| mean + 0.3 * rng.normal()).collect(),
+            _ => at.map(|mean| f64::from(rng.unit() < logistic(mean))).collect(),
+        };
+        let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
+        let model = saved(formula, &data, &config(family));
+        let fit = model.unified().expect("a saved fit");
+        let draws = draws(&model, &data, data.values.view());
+        let [held, inside] = [1, 2].map(|column| draws.column(column).to_owned());
+        assert!(held.iter().all(|&d| d >= -1e-8), "{family}: a draw is below the bound");
+        let ratio = held.mean().expect("draws") / fit.beta[1];
+        assert!((ratio - 1.0).abs() < 0.25, "{family}: the mean is {ratio} of the coefficient");
+        assert!(inside.iter().all(|&d| 0.0 < d && d < 1.0), "{family}: a draw left its interval");
+        let logits = inside.mapv(|p| (p / (1.0 - p)).ln());
+        let centre = (fit.beta[2] / (1.0 - fit.beta[2])).ln();
+        let off = (logits.mean().expect("draws") - centre) / logits.std(1.0);
+        assert!(off.abs() < 0.2, "{family}: the mean is off by {off} of the spread");
     }
 }
 

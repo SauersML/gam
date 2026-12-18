@@ -351,7 +351,7 @@ pub(crate) fn in_row_chunks(
 /// Rows per chunk: as many as the library's working-memory target holds.
 pub(crate) fn chunk_rows(coefficients: usize) -> usize {
     gam_runtime::resource::rows_for_target_bytes(
-        gam_runtime::resource::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         coefficients.max(1),
     )
 }
@@ -624,7 +624,7 @@ fn residual_cascade_prediction(
 #[cfg(test)]
 mod tests {
     use super::{Prediction, chunk_rows};
-    use gam_runtime::resource::ResourcePolicy;
+    use gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES;
 
     #[test]
     fn a_missing_mean_is_noted_and_a_whole_column_is_not() {
@@ -643,7 +643,7 @@ mod tests {
     /// A dense chunk of a wide design is no larger than one of a narrow design.
     #[test]
     fn a_chunk_of_rows_stays_within_the_memory_target_at_any_width() {
-        let target = ResourcePolicy::default_library().row_chunk_target_bytes;
+        let target = LIBRARY_ROW_CHUNK_TARGET_BYTES;
         for width in [1, 100, 4_000, 100_000] {
             let bytes = chunk_rows(width) * width * size_of::<f64>();
             assert!(bytes <= target, "{width} coefficients take {bytes} bytes of {target}");

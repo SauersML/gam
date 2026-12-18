@@ -173,7 +173,7 @@ use gam_linalg::faer_ndarray::{
 use gam_math::special::{logistic as sigmoid, softplus};
 use gam_problem::types::LikelihoodSpec;
 use gam_problem::FamilySpecKind;
-use gam_runtime::resource::{ResourcePolicy, rows_for_target_bytes};
+use gam_runtime::resource::{LIBRARY_ROW_CHUNK_TARGET_BYTES, rows_for_target_bytes};
 use opt::{BacktrackConfig, backtracking_line_search};
 
 use super::full_conformal::{
@@ -992,8 +992,7 @@ impl GlmFullConformalSubstrate {
 
     /// `x_iᵀH⁻¹x_i` of every labeled row, in blocks so that a solve holds no copy of the design.
     fn leverages(&self, factor: &FaerCholeskyFactor) -> Array1<f64> {
-        let block =
-            rows_for_target_bytes(ResourcePolicy::default_library().row_chunk_target_bytes, self.p());
+        let block = rows_for_target_bytes(LIBRARY_ROW_CHUNK_TARGET_BYTES, self.p());
         let mut leverages = Array1::<f64>::zeros(self.n());
         for (rows, mut out) in self
             .x

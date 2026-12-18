@@ -56,6 +56,45 @@ def test_the_classes_are_the_sorted_labels(three) -> None:
         np.testing.assert_allclose(np.asarray(other.predict(frame[["x"]])), fitted, atol=gap)
 
 
+def test_every_class_has_a_band_and_every_smooth_a_p_value(three) -> None:
+    """This family once had neither, and no draws of new responses (#1101)."""
+    frame, _, model = three
+    band = model.predict(frame, interval=0.95)
+    lower, mean, upper = (
+        np.asarray(getattr(band, name)) for name in ("mean_lower", "mean", "mean_upper")
+    )
+    assert lower.shape == mean.shape == upper.shape == (700, 3)
+    assert np.all((0.0 <= lower) & (lower < mean) & (mean < upper) & (upper <= 1.0))
+    np.testing.assert_allclose(mean.sum(axis=1), 1.0, atol=1e-9)
+    assert np.all(np.asarray(band.std_error) > 0.0) and band.declined == [None] * 700
+    assert (band.classes, band.level) == (model.classes_, 0.95)
+    assert band.covariance_source == "smoothing-corrected"
+
+    # A row for each class but the first, and one for the smooth in all of them.
+    rows = model.smooth_significance()
+    assert [(row["contrast"], row["class"]) for row in rows] == [
+        ("class", "1"),
+        ("class", "2"),
+        ("joint", None),
+    ]
+    for row in rows:
+        assert row["p_value_unavailable"] is None and row["p_value"] < 1e-6, row
+        assert row["statistic"] > 0.0 and row["ref_df"] > 0.0
+    assert "smooth terms" in model.summary()
+
+
+def test_new_classes_come_as_often_as_predicted(three) -> None:
+    _, _, model = three
+    at = pd.DataFrame({"x": np.linspace(-2.5, 2.5, 6)})
+    drawn = model.sample_replicates(at, n_draws=4000, seed=7)
+    assert drawn.shape == (4000, 6)
+    np.testing.assert_array_equal(drawn, model.sample_replicates(at, n_draws=4000, seed=7))
+    assert not np.array_equal(drawn, model.sample_replicates(at, n_draws=4000, seed=8))
+    shares = np.stack([np.mean(drawn == label, axis=0) for label in model.classes_], axis=1)
+    # Five standard errors of a share of one half.
+    np.testing.assert_allclose(shares, np.asarray(model.predict(at)), atol=0.04)
+
+
 def test_a_measurement_is_no_class(three) -> None:
     frame = three[0].assign(y=np.linspace(0.0, 1.0, 700))
     with pytest.raises(gamfit.errors.GamfitError, match="a measurement and not a class"):

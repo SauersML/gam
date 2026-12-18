@@ -107,7 +107,7 @@ pub(crate) fn run_generate(args: GenerateArgs) -> CliResult<()> {
     let rows = spec.nobs();
     let mut table = CsvTable::create(&out, &["draw", "row", "value"])?;
     let chunk_draws = gam_runtime::resource::rows_for_target_bytes(
-        gam::ResourcePolicy::default_library().row_chunk_target_bytes,
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES,
         rows,
     );
     for start in (0..args.n_draws).step_by(chunk_draws) {

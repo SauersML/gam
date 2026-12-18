@@ -4,7 +4,7 @@ use faer::{Accum, Par};
 use gam_linalg::faer_ndarray::{fast_atv, fast_av, stream_weighted_crossprod_into};
 use gam_linalg::matrix::{DenseDesignOperator, FiniteSignedWeightsView, LinearOperator};
 use gam_problem::Gauge;
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayViewMut2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
@@ -53,9 +53,6 @@ pub(crate) struct ChunkedKernelDesignOperator<K: SpatialKernelEvaluator> {
     poly_basis: Option<Arc<Array2<f64>>>,
     /// Columns of `K·Z`.
     kernel_cols: usize,
-    /// The policy that chose streaming. Wrappers pass it on, so that no later caller stores
-    /// the whole design after all.
-    materialization_policy: MaterializationPolicy,
 }
 
 /// The same matrix with its rows contiguous.
@@ -74,7 +71,6 @@ impl<K: SpatialKernelEvaluator> ChunkedKernelDesignOperator<K> {
         kernel: K,
         kernel_gauge: Option<Arc<Gauge>>,
         poly_basis: Option<Arc<Array2<f64>>>,
-        materialization_policy: MaterializationPolicy,
     ) -> Result<Self, String> {
         let n = data.nrows();
         let k = centers.nrows();
@@ -110,7 +106,6 @@ impl<K: SpatialKernelEvaluator> ChunkedKernelDesignOperator<K> {
             kernel,
             kernel_gauge,
             poly_basis,
-            materialization_policy,
         })
     }
 
@@ -280,10 +275,6 @@ impl<K: SpatialKernelEvaluator> DenseDesignOperator for ChunkedKernelDesignOpera
         None
     }
 
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        Some(self.materialization_policy.clone())
-    }
-
     fn row_chunk_into(
         &self,
         rows: Range<usize>,
@@ -306,10 +297,6 @@ mod chunked_kernel_operator_tests {
     use ndarray::{Array1, Array2, array};
     use std::sync::Arc;
 
-    fn strict_materialization_policy() -> MaterializationPolicy {
-        gam_runtime::resource::ResourcePolicy::analytic_operator_required().material_policy()
-    }
-
     #[test]
     fn chunked_kernel_operator_uses_center_rows_for_column_count() {
         let data = Arc::new(array![[0.0, 1.0], [1.0, 0.5]]);
@@ -322,7 +309,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             None,
             None,
-            strict_materialization_policy(),
         )
         .expect("chunked kernel operator");
 
@@ -347,7 +333,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             Some(bad_gauge),
             None,
-            strict_materialization_policy(),
         ) {
             // SAFETY: test asserting validation rejects mismatched gauge raw width; Ok means the validator regressed.
             Ok(_) => panic!("gauge raw width should match centers rows"),
@@ -361,7 +346,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             None,
             Some(bad_poly),
-            strict_materialization_policy(),
         ) {
             // SAFETY: test asserting validation rejects mismatched poly rows; Ok means the validator regressed.
             Ok(_) => panic!("poly rows should match data rows"),
@@ -385,7 +369,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             None,
             None,
-            strict_materialization_policy(),
         )
         .expect("chunked kernel operator");
         let chunk = operator.row_chunk_combined(0..2);
@@ -406,7 +389,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             None,
             None,
-            strict_materialization_policy(),
         )
         .expect("chunked kernel operator");
         let expected = op.to_dense();
@@ -449,7 +431,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             Some(gauge),
             Some(poly),
-            strict_materialization_policy(),
         )
         .expect("chunked kernel operator");
         let dense = op.to_dense();
@@ -482,7 +463,6 @@ mod chunked_kernel_operator_tests {
             kernel,
             None,
             None,
-            strict_materialization_policy(),
         )
         .unwrap();
         let dense = op.to_dense();

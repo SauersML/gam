@@ -152,10 +152,9 @@ pub(crate) fn build_matern_basis_seeded(
             .map(|z| Arc::new(gam_problem::Gauge::from_block_transforms(&[z.clone()]))),
         spec.include_intercept
             .then(|| Arc::new(Array2::<f64>::ones((data.nrows(), 1)))),
-        workspace.policy().material_policy(),
     )
     .map_err(BasisError::InvalidInput)?;
-    let design = if should_use_lazy_spatial_design(data.nrows(), design_cols, workspace.policy()) {
+    let design = if should_use_lazy_spatial_design(data.nrows(), design_cols, workspace.dense_limit) {
         // log::debug! — deliberate memory-saving choice, not an anomaly.
         log::debug!(
             "Matérn basis switching to lazy chunked design: n={} p={} ({:.1} MiB dense)",

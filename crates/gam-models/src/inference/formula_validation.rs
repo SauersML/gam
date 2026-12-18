@@ -90,7 +90,7 @@ fn fitted_names(
             ("binomial-location-scale", "binomial location-scale")
         }
         FitRequest::DispersionLocationScale(request) => {
-            (request.spec.kind.family_tag(), "dispersion location-scale")
+            (request.kind.family_tag(), "dispersion location-scale")
         }
         FitRequest::SurvivalLocationScale(_) => {
             survival_names(SurvivalLikelihoodMode::LocationScale, 1)

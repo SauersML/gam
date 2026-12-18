@@ -82,6 +82,20 @@ def test_a_spelling_that_cannot_be_followed_is_refused(data, formula, options, w
     assert all(word in message for word in words), message
 
 
+# The fit once had the plain link and said nothing (#1275).
+@pytest.mark.parametrize(
+    ("family", "formula", "options"),
+    [
+        ("gaussian", "z ~ x", {"link": "flexible(identity)"}),
+        ("gaussian", "z ~ x + link(type=flexible(identity))", {}),
+        ("poisson", "y ~ x + link(type=flexible(log))", {}),
+    ],
+)
+def test_only_the_link_of_a_binomial_fit_can_be_flexible(data, family, formula, options):
+    with pytest.raises(gamfit.errors.FormulaError, match=r"flexible\(\.\.\.\).*non-binomial"):
+        gamfit.fit(data, formula, family=family, **options)
+
+
 def test_every_spelling_of_a_link_gives_the_same_fit(data):
     def fit(spelling, **options):
         model = gamfit.fit(data, f"y ~ x + link(type={spelling})", family="binomial", **options)

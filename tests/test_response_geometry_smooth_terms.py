@@ -1,122 +1,108 @@
-"""Regression for issue #381.
+"""Smooths of a response that is a point of a manifold.
 
-`response_geometry` must accept smooth RHS
-terms (`s()`, `te()`, ...). A single thin-plate `s(x)` smooth expands to two
-penalty blocks (wiggle + null-space ridge), which used to trip a single-penalty
-closed-form guard ("requires exactly one smoothing penalty; got 2"). The
-geometry tangent fit now routes through the general multi-penalty REML solver,
-so every smooth RHS is fittable and predictions land back on the manifold.
+The fit takes place in the tangent space at the mean of the responses, and every prediction is a
+point of the manifold again.
 """
+
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from pathlib import Path
 
 import numpy as np
+import pytest
 
-pytest: Any = importlib.import_module("pytest")
-pytest.importorskip("gamfit._rust")
+import gamfit
 
-import gamfit  # noqa: E402  (import after skip guard)
-
-
-def _sphere_design(n: int, seed: int) -> dict[str, list[float]]:
-    rng = np.random.default_rng(seed)
-    v = rng.normal(0.0, 1.0, (n, 3))
-    v /= np.linalg.norm(v, axis=1, keepdims=True)
-    return {
-        "u1": v[:, 0].tolist(),
-        "u2": v[:, 1].tolist(),
-        "u3": v[:, 2].tolist(),
-        "x": rng.normal(0.0, 1.0, n).tolist(),
-        "z": rng.normal(0.0, 1.0, n).tolist(),
-    }
+NORTH = np.array([1.0, 0.0, 0.0])
 
 
-def _simplex_design(n: int, seed: int) -> dict[str, list[float]]:
-    rng = np.random.default_rng(seed)
-    raw = rng.gamma(2.0, 1.0, (n, 3)) + 0.1
-    comp = raw / raw.sum(axis=1, keepdims=True)
-    return {
-        "p1": comp[:, 0].tolist(),
-        "p2": comp[:, 1].tolist(),
-        "p3": comp[:, 2].tolist(),
-        "x": rng.normal(0.0, 1.0, n).tolist(),
-        "z": rng.normal(0.0, 1.0, n).tolist(),
-    }
+def _on_sphere(directions: np.ndarray) -> np.ndarray:
+    return directions / np.linalg.norm(directions, axis=1, keepdims=True)
 
 
-def _smooth_has_two_shared_penalties(model: Any) -> None:
-    """A smooth has a penalty on its wiggles and one on its null space, and the tangent
-    coordinates share them (issue #967)."""
+def _frames(rows: np.ndarray) -> np.ndarray:
+    """The orthonormal 3 x 2 frame nearest to each row of six entries."""
+    left, _, right = np.linalg.svd(rows.reshape(-1, 3, 2), full_matrices=False)
+    return (left @ right).reshape(-1, 6)
+
+
+def _composition(logs: np.ndarray) -> np.ndarray:
+    parts = np.exp(logs)
+    return parts / parts.sum(axis=1, keepdims=True)
+
+
+CASES = {
+    "sphere": (_on_sphere, NORTH),
+    "stiefel(k=1)": (_on_sphere, NORTH),
+    # Two columns need a logarithm of their own, and every such fit was once refused (#1637).
+    "stiefel(k=2)": (_frames, np.array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
+    "simplex": (_composition, np.array([0.5, 0.0, -0.5])),
+}
+
+
+def _values(table: dict[str, object], names: list[str]) -> np.ndarray:
+    return np.column_stack([np.asarray(table[name], dtype=float) for name in names])
+
+
+@pytest.mark.parametrize("formula", ["~ s(x)", "~ s(x) + z"])
+@pytest.mark.parametrize("geometry", CASES)
+def test_a_curve_on_a_manifold_is_recovered_and_read_back(
+    geometry: str, formula: str, tmp_path: Path
+) -> None:
+    project, center = CASES[geometry]
+    rng = np.random.default_rng(381)
+    x, z = rng.uniform(-1.0, 1.0, (2, 300))
+    directions = np.linspace(-1.0, 1.0, center.size) + 0.3
+    curve = center + 0.25 * np.sin(2.5 * x)[:, None] * directions
+    truth = project(curve)
+    noisy = project(curve + 0.05 * rng.standard_normal(curve.shape))
+    names = [f"y{j}" for j in range(center.size)]
+    data = {"x": x, "z": z, **dict(zip(names, noisy.T))}
+    model = gamfit.fit(data, formula, response_geometry=geometry, response_columns=names)
+
+    fitted = _values(model.predict(data, return_type="dict"), names)
+    nearest = project(np.log(fitted) if geometry == "simplex" else fitted)
+    np.testing.assert_allclose(nearest, fitted, atol=1e-9)
+    error = np.sqrt(np.mean((fitted - truth) ** 2))
+    assert error < 0.2 * np.sqrt(np.mean((truth - truth.mean(axis=0)) ** 2)), error
+    # The wiggles of a smooth and its line have a penalty each, which all coordinates share. Two
+    # penalties were once refused here (#381, #967).
     penalties = [p for p in model.summary()["penalties"] if (p["term"] or "").startswith("s(")]
     assert len(penalties) == 2
     assert all(np.isfinite(p["lambda"]) and p["edf"] >= 0.0 for p in penalties)
 
-
-@pytest.mark.parametrize("formula", ["~ s(x)", "~ s(x) + z", "~ x + s(z)"])
-def test_spherical_response_accepts_smooth_terms(formula: str) -> None:
-    data = _sphere_design(240, seed=5)
-    model = gamfit.fit(
-        data,
-        formula,
-        response_geometry="sphere",
-        response_columns=["u1", "u2", "u3"],
-    )
-    pred = model.predict(data, return_type="dict")
-    out = np.column_stack([pred[name] for name in ("u1", "u2", "u3")])
-    # Predictions must lie on the unit sphere (the exp map renormalizes the
-    # tangent prediction back onto the manifold).
-    norms = np.linalg.norm(out, axis=1)
-    np.testing.assert_allclose(norms, np.ones(out.shape[0]), atol=1e-9)
-    _smooth_has_two_shared_penalties(model)
+    # A model of this kind once could not be saved (#2114).
+    path = tmp_path / "manifold.gam"
+    model.save(path)
+    for again in (gamfit.load(path), gamfit.loads(model.dumps())):
+        assert type(again) is gamfit.ResponseGeometryModel
+        assert again.response_geometry == model.response_geometry
+        assert again.response_columns == model.response_columns
+        assert again.summary() == model.summary()
+        same = _values(again.predict(data, return_type="dict"), names)
+        np.testing.assert_allclose(same, fitted, atol=1e-12)
 
 
-@pytest.mark.parametrize("formula", ["~ s(x)", "~ s(x) + z"])
-def test_simplex_response_accepts_smooth_terms(formula: str) -> None:
-    data = _simplex_design(240, seed=9)
-    model = gamfit.fit(
-        data,
-        formula,
-        response_geometry="simplex",
-        response_columns=["p1", "p2", "p3"],
-    )
-    pred = model.predict(data, return_type="dict")
-    out = np.column_stack([pred[name] for name in ("p1", "p2", "p3")])
-    # Compositional predictions must be positive and sum to one.
-    assert np.all(out > 0.0)
-    np.testing.assert_allclose(out.sum(axis=1), np.ones(out.shape[0]), atol=1e-9)
-    _smooth_has_two_shared_penalties(model)
+def test_a_fit_on_the_sphere_turns_with_the_sphere() -> None:
+    """Each axis once had a smoothing parameter of its own. A turn about the mean mixes a direction
+    with many waves and one without, and the curve moved by one degree."""
+    rng = np.random.default_rng(20250609)
+    x = np.sort(rng.uniform(0.0, 1.0, 900))
+    waves, line = 0.5 * np.sin(8.0 * np.pi * x), 0.6 * (x - 0.5)
+    angle = np.hypot(waves, line)
+    along = np.sinc(angle / np.pi)
+    points = np.column_stack([along * waves, along * line, np.cos(angle)])
+    points = _on_sphere(points + rng.normal(0.0, 0.03, points.shape))
+    names = ["u", "v", "w"]
 
+    def curve(directions: np.ndarray) -> np.ndarray:
+        data = {"x": x, **dict(zip(names, directions.T))}
+        model = gamfit.fit(
+            data, "~ s(x, k=24)", response_geometry="sphere", response_columns=names
+        )
+        at = {"x": np.linspace(0.02, 0.98, 40)}
+        return _values(model.predict(at, return_type="dict"), names)
 
-def test_smooth_tangent_fit_tracks_signal_better_than_intercept() -> None:
-    # A clear smooth signal in the tangent direction should be recovered: the
-    # smooth fit must reduce residual variance well below the marginal variance
-    # of the response coordinates, which a degenerate (penalty-saturated) or
-    # rejected fit could not do.
-    rng = np.random.default_rng(17)
-    n = 300
-    x = np.sort(rng.uniform(-2.0, 2.0, n))
-    angle = 0.9 * np.sin(1.5 * x) + 0.05 * rng.normal(0.0, 1.0, n)
-    u1 = np.cos(angle)
-    u2 = np.sin(angle)
-    u3 = np.full(n, 0.1)
-    norm = np.sqrt(u1 * u1 + u2 * u2 + u3 * u3)
-    data = {
-        "u1": (u1 / norm).tolist(),
-        "u2": (u2 / norm).tolist(),
-        "u3": (u3 / norm).tolist(),
-        "x": x.tolist(),
-    }
-    model = gamfit.fit(
-        data,
-        "~ s(x)",
-        response_geometry="sphere",
-        response_columns=["u1", "u2", "u3"],
-    )
-    pred = model.predict(data, return_type="dict")
-    out = np.column_stack([pred[name] for name in ("u1", "u2", "u3")])
-    observed = np.column_stack([data[name] for name in ("u1", "u2", "u3")])
-    resid_ss = float(np.sum((observed - out) ** 2))
-    total_ss = float(np.sum((observed - observed.mean(axis=0)) ** 2))
-    assert resid_ss < 0.5 * total_ss
+    half = np.sqrt(0.5)
+    turn = np.array([[half, -half, 0.0], [half, half, 0.0], [0.0, 0.0, 1.0]])
+    np.testing.assert_allclose(curve(points @ turn.T), curve(points) @ turn.T, atol=1e-3)

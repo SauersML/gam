@@ -9,7 +9,7 @@ use super::operator::{
     DenseDesignOperator, LinearOperator, compensated_matmul_into, sequential_matmul_into,
 };
 use super::sparse_factor::SparseFactor;
-use gam_runtime::resource::{MaterializationPolicy, MatrixMaterializationError};
+use gam_runtime::resource::MatrixMaterializationError;
 use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, s};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -138,10 +138,6 @@ impl DenseDesignOperator for CoefficientTransformOperator {
     /// computed again.
     fn as_dense_ref(&self) -> Option<&Array2<f64>> {
         self.materialized_combined()
-    }
-
-    fn materialization_policy(&self) -> Option<MaterializationPolicy> {
-        self.inner.materialization_policy()
     }
 
     fn row_chunk_into(

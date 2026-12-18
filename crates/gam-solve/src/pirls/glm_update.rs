@@ -16,15 +16,13 @@ pub(crate) struct WorkingRow {
     pub(crate) c: f64,
     /// `d^2W/d\eta^2`.
     pub(crate) d: f64,
-    /// `d\mu/d\eta`, `d^2\mu/d\eta^2` and `d^3\mu/d\eta^3`.
-    pub(crate) link: [f64; 3],
 }
 
 impl WorkingRow {
     /// A row that carries no information at `eta`.
     #[inline]
-    pub(crate) fn weightless(eta: f64, mu: f64, link: [f64; 3]) -> Self {
-        Self { mu, weight: 0.0, z: eta, c: 0.0, d: 0.0, link }
+    pub(crate) fn weightless(eta: f64, mu: f64) -> Self {
+        Self { mu, weight: 0.0, z: eta, c: 0.0, d: 0.0 }
     }
 }
 
@@ -111,12 +109,11 @@ impl<'a> WorkingRowRule<'a> {
             }
             Self::Identity { inv_phi } => {
                 require_finite_eta("standard identity inverse link", eta)?;
-                let link = [1.0, 0.0, 0.0];
                 if prior_weight == 0.0 {
-                    return Ok(WorkingRow::weightless(eta, eta, link));
+                    return Ok(WorkingRow::weightless(eta, eta));
                 }
                 let z = finite_row_value(row, "identity-link response", eta, y)?;
-                Ok(WorkingRow { mu: eta, weight: prior_weight * inv_phi, z, c: 0.0, d: 0.0, link })
+                Ok(WorkingRow { mu: eta, weight: prior_weight * inv_phi, z, c: 0.0, d: 0.0 })
             }
             Self::LogLink(rule) => rule.row(row, eta, y, prior_weight),
             Self::Generic { cell, phi } => cell.fisher_row(*phi, row, y, eta, prior_weight),
@@ -201,7 +198,8 @@ impl<'a> WorkingRowRule<'a> {
         super::par_certified_rows(eta.len(), |i| self.row(i, y[i], eta[i], priorweights[i]))
     }
 
-    /// Fill the working vectors. They keep their contents when a row is refused.
+    /// Fill the working vectors, and `[dW/d\eta, d^2W/d\eta^2]` where asked. They keep their
+    /// contents when a row is refused.
     pub(crate) fn fill(
         &self,
         y: ArrayView1<f64>,
@@ -210,7 +208,7 @@ impl<'a> WorkingRowRule<'a> {
         mu: &mut Array1<f64>,
         weights: &mut Array1<f64>,
         z: &mut Array1<f64>,
-        derivatives: Option<WorkingDerivativeBuffersMut<'_>>,
+        derivatives: Option<[&mut Array1<f64>; 2]>,
     ) -> Result<(), EstimationError> {
         let rows = self.rows(y, eta, priorweights)?;
         Zip::from(mu).and(weights).and(z).and(&rows).par_for_each(|mu, weight, z, row| {
@@ -218,26 +216,13 @@ impl<'a> WorkingRowRule<'a> {
             *weight = row.weight;
             *z = row.z;
         });
-        if let Some(derivatives) = derivatives {
-            derivatives.fill(&rows);
-        }
-        Ok(())
-    }
-}
-
-impl WorkingDerivativeBuffersMut<'_> {
-    fn fill(self, rows: &[WorkingRow]) {
-        Zip::from(self.c)
-            .and(self.d)
-            .and(self.dmu_deta)
-            .and(self.d2mu_deta2)
-            .and(self.d3mu_deta3)
-            .and(rows)
-            .par_for_each(|c, d, dmu, d2mu, d3mu, row| {
+        if let Some([c, d]) = derivatives {
+            Zip::from(c).and(d).and(&rows).par_for_each(|c, d, row| {
                 *c = row.c;
                 *d = row.d;
-                [*dmu, *d2mu, *d3mu] = row.link;
             });
+        }
+        Ok(())
     }
 }
 
@@ -255,8 +240,7 @@ pub fn update_glmvectors_by_family(
         .fill(y, eta, priorweights, mu, weights, z, None)
 }
 
-/// `(dW/d\eta, d^2W/d\eta^2, d\mu/d\eta, d^2\mu/d\eta^2, d^3\mu/d\eta^3)` of
-/// the working weight at `eta`.
+/// `(dW/d\eta, d^2W/d\eta^2)` of the working weight at `eta`.
 ///
 /// `dW/d\eta` enters `dH/d\rho` (outer gradient) and `d^2W/d\eta^2` enters
 /// `d^2H/d\rho^2` (outer Hessian). For a canonical link they are minus the third
@@ -267,26 +251,7 @@ pub(crate) fn computeworkingweight_derivatives_from_eta(
     y: ArrayView1<f64>,
     eta: &Array1<f64>,
     priorweights: ArrayView1<f64>,
-) -> Result<
-    (
-        Array1<f64>,
-        Array1<f64>,
-        Array1<f64>,
-        Array1<f64>,
-        Array1<f64>,
-    ),
-    EstimationError,
-> {
+) -> Result<(Array1<f64>, Array1<f64>), EstimationError> {
     let rows = WorkingRowRule::new(likelihood, inverse_link)?.rows(y, eta, priorweights)?;
-    let [mut c, mut d, mut dmu_deta, mut d2mu_deta2, mut d3mu_deta3] =
-        std::array::from_fn(|_| Array1::zeros(rows.len()));
-    WorkingDerivativeBuffersMut {
-        c: &mut c,
-        d: &mut d,
-        dmu_deta: &mut dmu_deta,
-        d2mu_deta2: &mut d2mu_deta2,
-        d3mu_deta3: &mut d3mu_deta3,
-    }
-    .fill(&rows);
-    Ok((c, d, dmu_deta, d2mu_deta2, d3mu_deta3))
+    Ok((rows.iter().map(|row| row.c).collect(), rows.iter().map(|row| row.d).collect()))
 }

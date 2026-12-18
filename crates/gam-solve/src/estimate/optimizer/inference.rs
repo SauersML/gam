@@ -24,7 +24,7 @@ use gam_linalg::curvature_resolution::MeasuredHessianError;
 use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_ata, fast_atb, inverse_of_upper};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
-use gam_runtime::resource::{MemoryGovernor, MemoryReservation, ResourcePolicy};
+use gam_runtime::resource::{MemoryGovernor, MemoryReservation};
 
 fn failed(reason: String) -> EstimationError {
     EstimationError::RemlOptimizationFailed(reason)
@@ -57,10 +57,6 @@ pub(super) fn reserve_inference_memory(p: usize) -> (bool, Option<MemoryReservat
     // Two PIRLS Hessians, the reparameterization and its copy, the factor, the
     // exported precision and the transformed penalty.
     const FACTORIZED_STATE: usize = 7;
-    let policy = ResourcePolicy::default_library();
-    if !policy.material_policy().allow_operator_materialization {
-        return (false, None);
-    }
     let reserve = |copies, label| {
         MemoryGovernor::global()
             .try_reserve_dense_f64_copies(p, p, copies, label)
@@ -1035,8 +1031,7 @@ fn published_inverse_diagonal(
     let qs = &fit.pirls.reparam_result.qs;
     // A chunk holds its right-hand side and its solution at once.
     let chunk = gam_runtime::resource::rows_for_target_bytes(
-        ResourcePolicy::default_library()
-            .row_chunk_target_bytes
+        gam_runtime::resource::LIBRARY_ROW_CHUNK_TARGET_BYTES
             .min(MemoryGovernor::global().remaining_bytes()),
         qs.ncols().saturating_mul(2),
     );

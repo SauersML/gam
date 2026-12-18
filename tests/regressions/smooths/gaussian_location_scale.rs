@@ -199,7 +199,7 @@ fn scale_smooth_basis_is_parsimonious_relative_to_mean() {
         let FitRequest::GaussianLocationScale(request) = model.expect("a model").request else {
             panic!("another kind of model");
         };
-        [&request.spec.meanspec, &request.spec.log_sigmaspec].map(|terms| {
+        [&request.spec.meanspec, &request.spec.noisespec].map(|terms| {
             build_term_collection_design(request.data, terms).expect("a design").design.ncols()
         })
     };

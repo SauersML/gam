@@ -157,7 +157,6 @@ fn with_state<T>(
         &cfg,
         Some(active_nullspace_dims),
         None,
-        None,
     )
     .expect("the REML state builds on a p > n design");
     state.set_rho_prior(ext.fit.rho_prior.clone());

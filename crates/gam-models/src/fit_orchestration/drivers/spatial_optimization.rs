@@ -1187,14 +1187,13 @@ fn prepare_exact_joint_spatial_route<'d>(
         data,
         rho_dim,
         kind,
-        cache: SingleBlockExactJointDesignCache::new_with_policy(
+        cache: SingleBlockExactJointDesignCache::new(
             data,
             resolvedspec.clone(),
             baseline_design.clone(),
             spatial_terms.to_vec(),
             rho_dim,
             dims_per_term.to_vec(),
-            &options.resource_policy,
         )
         .map_err(EstimationError::InvalidInput)?,
         evaluator: gam_solve::estimate::ExternalJointHyperEvaluator::new(
@@ -1588,16 +1587,6 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
         spec: TermCollectionSpec,
         design: TermCollectionDesign,
     ) -> Result<Self, String> {
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
-        Self::new_with_policy(data, spec, design, &policy)
-    }
-
-    fn new_with_policy(
-        data: ArrayView2<'d, f64>,
-        spec: TermCollectionSpec,
-        design: TermCollectionDesign,
-        policy: &gam_runtime::resource::ResourcePolicy,
-    ) -> Result<Self, String> {
         if spec.smooth_terms.len() != design.smooth.terms.len() {
             return Err(SmoothError::dimension_mismatch(format!(
                 "incremental realizer smooth term mismatch: spec_terms={}, design_terms={}",
@@ -1625,7 +1614,7 @@ impl<'d> FrozenTermCollectionIncrementalRealizer<'d> {
             design,
             fixed_blocks,
             penalty_ranges,
-            basisworkspace: gam_terms::basis::BasisWorkspace::with_policy(policy.clone()),
+            basisworkspace: gam_terms::basis::BasisWorkspace::new(),
             spatial_realization_geometry: vec![None; geometry_slots],
             design_revision: 0,
         })
@@ -3560,10 +3549,9 @@ pub fn fit_term_collectionwith_spatial_length_scale_optimization(
 }
 
 /// [`fit_term_collectionwith_spatial_length_scale_optimization`] handed the
-/// design an earlier stage already realized from this exact `spec`, `data` and
-/// `options.resource_policy`. A collection with no spatial coordinate to search
-/// fits on that design instead of building it a second time; every other route
-/// rebuilds its bases per κ and drops it.
+/// design an earlier stage already realized from this exact `spec` and `data`. A
+/// collection with no spatial coordinate to search fits on that design instead of
+/// building it a second time; every other route rebuilds its bases per κ and drops it.
 pub(crate) fn fit_term_collectionwith_spatial_length_scale_optimization_on_design(
     data: ArrayView2<'_, f64>,
     y: Array1<f64>,

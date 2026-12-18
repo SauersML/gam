@@ -31,7 +31,6 @@ pub(crate) fn materialize_standard<'a>(
         linkwiggle,
     } = resolve_response_model(parsed, data, col_map, config, &mut inference_notes)?;
 
-    let policy = resolved_resource_policy(config);
     // A row's weight counts that many observations only where the family reads
     // weights as frequencies; otherwise each positive-weight row counts once.
     let observations = if family.prior_weights_are_frequencies() {
@@ -150,7 +149,6 @@ pub(crate) fn materialize_standard<'a>(
             ..Default::default()
         },
     );
-    options.resource_policy = policy.clone();
     // A Gaussian identity fit is exact in its coefficients, so its evidence is
     // the fit it returns. Under constraints it is not: the moments of the
     // truncated posterior can cost more than the search. A learned link's joint

@@ -184,34 +184,16 @@ impl ParametricColumnConditioning {
         conditioned.with_sparse_factor()
     }
 
-    /// Map a constraint matrix from original (user-scale) coefficients to the
-    /// internally-conditioned coordinates the solver actually optimizes.
+    /// A constraint matrix on the original coefficients, in the coordinates the solver works in.
     ///
-    /// Constraints are authored on the *original* design-column coefficients:
-    /// `A_orig · β_orig {≥,≤} b` (e.g. a `linear(x, min, max)` box pushes rows
-    /// `β_col ≥ min` and `β_col ≤ max`). The inner solve works with the
-    /// conditioned coefficients `β_int`, where the back-transform `β_orig = M·β_int`
-    /// is exactly the one implemented by [`Self::backtransform_beta`]:
-    ///
-    /// ```text
-    ///   β_orig[j]         = β_int[j] / scale_j                         (conditioned col j)
-    ///   β_orig[intercept] = β_int[intercept] − Σ_j (mean_j / scale_j) · β_int[j]
-    /// ```
-    ///
-    /// so `M[j][j] = 1/scale_j`, `M[intercept][j] = −mean_j/scale_j`, and `M` is
-    /// the identity elsewhere. Substituting into `A_orig · β_orig` gives the
-    /// equivalent internal constraint `A_int · β_int {≥,≤} b` with `A_int = A_orig·M`.
-    /// Only the conditioned columns of `A_int` differ from `A_orig`:
+    /// With `β_orig = M·β_int` ([`Self::backtransform_beta`]) the rows `A_orig·β_orig {≥,≤} b` are
+    /// `A_int·β_int {≥,≤} b` with `A_int = A_orig·M`:
     ///
     /// ```text
     ///   A_int[:, j] = (A_orig[:, j] − mean_j · A_orig[:, intercept]) / scale_j
     /// ```
     ///
-    /// The RHS `b` is unchanged, so [`Self::transform_linear_constraints_to_internal`]
-    /// carries it through verbatim. `A_orig · M` is precisely `M` applied to the
-    /// columns of `A_orig`, which is the canonical column-conditioning primitive
-    /// [`Self::transform_matrix_columnswith_a`] — so delegate to it rather than
-    /// carry a second copy of the per-column algebra.
+    /// for each conditioned column `j`. The other columns and `b` stay as they are.
     pub(crate) fn transform_constraint_matrix_to_internal(
         &self,
         a_original: &Array2<f64>,
@@ -371,25 +353,13 @@ impl ParametricColumnConditioning {
         self.multiply_by_m_inv(mat_internal, Axis(1))
     }
 
-    /// `Cov(β_orig) = M · Cov(β_int) · Mᵀ`.
-    ///
-    /// Since `β_orig = M · β_int`, the covariance back-transform is the
-    /// congruence `M · Σ · Mᵀ`, NOT `Mᵀ · Σ · M`. The latter (the prior
-    /// implementation) silently swapped the variance of every conditioned
-    /// parametric column with the variance of the intercept, off by exactly
-    /// the basis change the intercept absorbs when columns are centered.
+    /// `Cov(β_orig) = M · Cov(β_int) · Mᵀ`, because `β_orig = M · β_int`.
     pub fn backtransform_covariance(&self, cov_internal: &Array2<f64>) -> Array2<f64> {
         let right = self.right_multiply_by_m_transpose(cov_internal);
         self.left_multiply_by_m(&right)
     }
 
-    /// `H_orig = M⁻ᵀ · H_int · M⁻¹`.
-    ///
-    /// Derived from `L_int(β_int) = L_orig(M · β_int)`: the chain rule gives
-    /// `H_int = Mᵀ · H_orig · M`, so `H_orig = M⁻ᵀ · H_int · M⁻¹`. The prior
-    /// implementation multiplied the intercept entry of `M⁻¹` by `scale_j`,
-    /// silently scaling the Hessian by `scale_j²` along every conditioned
-    /// column whenever scaling (not just centering) was active.
+    /// `H_orig = M⁻ᵀ · H_int · M⁻¹`, because `H_int = Mᵀ · H_orig · M`.
     pub fn backtransform_penalized_hessian(&self, h_internal: &Array2<f64>) -> Array2<f64> {
         let right = self.right_multiply_by_m_inv(h_internal);
         self.left_multiply_by_m_inv_transpose(&right)
@@ -447,59 +417,18 @@ impl ParametricColumnConditioning {
                 .beta_covariance_frequentist
                 .take()
                 .map(|cov| self.backtransform_covariance(&cov));
-            // The influence matrix `F = H⁻¹·X'WX` is a mixed linear operator: it
-            // transforms by SIMILARITY, not congruence. From `X_int = X_orig·M`,
-            //
-            //     H_int    = Mᵀ·H_orig·M,      (X'WX)_int = Mᵀ·(X'WX)_orig·M
-            //  ⇒  F_int    = H_int⁻¹(X'WX)_int = M⁻¹·F_orig·M
-            //  ⇒  F_orig   = M·F_int·M⁻¹,
-            //
-            // which is exactly [`Self::left_multiply_by_m`] composed with
-            // [`Self::right_multiply_by_m_inv`] — both primitives already exist on
-            // this type (they are what `backtransform_covariance` and
-            // `backtransform_penalized_hessian` are built from). This site used to
-            // drop `F` with the note "we do not carry the similarity primitive
-            // here"; that was not true, and the cost of the drop was invisible
-            // because every fixture that reads `F` back is a `y ~ s(x)` model with
-            // NO conditioned parametric column, i.e. `is_active() == false`, where
-            // this whole function returns early (#2672).
-            //
-            // What the drop cost: `F` is the sole input to Wood's
-            // smoothing-selection-corrected reference `edf1 = 2·tr(F_jj) −
-            // tr(F_jj²)`, so `wood_reference_df` returned `None` for EVERY model
-            // carrying a non-intercept parametric term and the smooth-term LR test
-            // silently fell back to the raw conditional EDF — the anti-conservative
-            // reference #1766 replaced, measured there at FPR ~0.15 against a
-            // nominal 0.05. `per_term_edf` and the smooth summary lost their
-            // primary channel the same way.
-            //
-            // The similarity map is exact, not an approximation: it preserves
-            // `tr(F) = edf` and the consistency identity `H·F = X'WX` in the
-            // original basis, because `H_orig·F_orig = M⁻ᵀH_int M⁻¹·M F_int M⁻¹ =
-            // M⁻ᵀ(H_int F_int)M⁻¹ = M⁻ᵀ(X'WX)_int M⁻¹ = (X'WX)_orig`, the same
-            // congruence the Gram gets below. `F` must NOT be symmetrized here for
-            // the reasons `optimizer.rs` records at its assembly.
+            // `F = H⁻¹·X'WX` transforms by similarity, `F_orig = M·F_int·M⁻¹`: from
+            // `X_int = X_orig·M` follow `H_int = Mᵀ·H_orig·M` and `(X'WX)_int = Mᵀ·(X'WX)_orig·M`.
+            // So `tr(F) = edf` and `H·F = X'WX` hold in the original basis too. It isn't symmetric.
+            // Without it the reference degrees of freedom `2·tr(F_jj) − tr(F_jj²)` of every model
+            // with a parametric term would be the conditional ones (#2672).
             inf.coefficient_influence = inf
                 .coefficient_influence
                 .take()
                 .map(|f_int| self.left_multiply_by_m(&self.right_multiply_by_m_inv(&f_int)));
-            // X'WX is a genuine congruence object under column-conditioning —
-            // it transforms by EXACTLY the same map as the penalized Hessian
-            // `H` (both are `Mᵀ·(·)_orig·M` internally, so `(·)_orig =
-            // M⁻ᵀ·(·)_int·M⁻¹`): from `X_int = X_orig·M` we get
-            // `X_intᵀ·W·X_int = Mᵀ·(X_orgᵀ·W·X_org)·M`. The Hessian is
-            // back-transformed two lines above; back-transform the Gram with the
-            // identical congruence so it survives in the original basis. This
-            // keeps `X'WX = H − S(λ)` consistent (both factors mapped the same
-            // way), restores the exact WPS corrected-EDF term `tr(X'WX·Σ_ρ)`
-            // for every model carrying a parametric (non-intercept) term — that
-            // trace is congruence-invariant, so it matches the internal-basis
-            // value bit-for-bit — and lets the debiased-functional Riesz engine
-            // recover `S(λ)·β` (issue #1622) instead of aborting on a missing
-            // Gram. Previously this was unconditionally nulled, silently
-            // degrading the corrected EDF to its conditional fallback and making
-            // `debiased_functional` unavailable for the entire `y ~ x` /
-            // `y ~ s(x) + z` class of Gaussian models.
+            // `X'WX` transforms as `H` does, so `X'WX = H − S(λ)` holds in the original basis. The
+            // trace `tr(X'WX·Σ_ρ)` of the corrected degrees of freedom and the debiased functionals
+            // (#1622) read it.
             inf.weighted_gram = inf
                 .weighted_gram
                 .take()

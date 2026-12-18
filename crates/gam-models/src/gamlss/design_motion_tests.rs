@@ -9,7 +9,7 @@ use super::test_support::assert_jeffreys_walks;
 use super::*;
 use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedPsiDerivatives};
 use crate::test_support::design_derivative;
-use gam_problem::EvalMode;
+use gam_problem::{EvalMode, PenaltyMatrix};
 use crate::survival::location_scale::{
     ResidualDistribution, SurvivalLocationScaleFamily, residual_distribution_inverse_link,
 };

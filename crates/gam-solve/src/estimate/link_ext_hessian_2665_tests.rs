@@ -92,7 +92,6 @@ fn state_of<'a>(
         cfg,
         Some(active_nullspace_dims),
         None,
-        None,
     )
     .expect("build the learned-link REML state");
     state.set_link_states(None, cfg.link_kind.beta_logistic_state().copied());

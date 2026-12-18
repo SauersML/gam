@@ -1,13 +1,11 @@
 use crate::model_types::{EstimationError, FittedLinkState, UnifiedFitResult};
 use crate::quadrature::{
-    QuadratureContext, cloglog_posterior_meanvariance,
-    integrated_family_moments_jet, integrated_inverse_link_jetwith_state,
-    integrated_inverse_link_mean_and_derivative, logit_posterior_meanvariance,
-    logit_posterior_meanwith_deriv,
-    normal_expectation_1d_adaptive, normal_expectation_1d_adaptive_pair,
-    probit_posterior_meanvariance, reciprocal_link_posterior_meanvariance, survival_posterior_mean, survival_posterior_meanvariance,
+    QuadratureContext, cloglog_posterior_meanvariance, link_posterior_mean, logit_posterior_mean,
+    logit_posterior_meanvariance, normal_expectation_1d_adaptive,
+    normal_expectation_1d_adaptive_pair, probit_posterior_meanvariance,
+    reciprocal_link_posterior_meanvariance, survival_posterior_mean,
+    survival_posterior_meanvariance,
 };
-use crate::survival::lognormal_kernel::latent_cloglog_inverse_link_jet;
 use gam_math::half_line_normal::{ExponentialMoments, exponential_moments};
 use gam_problem::{InverseLink, LikelihoodSpec, ResponseFamily, StandardLink};
 use gam_solve::mixture_link::{InverseLinkJet, inverse_link_jet_for_family_public};
@@ -84,44 +82,14 @@ impl ResolvedFamilyStrategy {
         eta: f64,
         se_eta: f64,
     ) -> Result<f64, EstimationError> {
-        let link_function = self.spec.link.link_function();
         match (&self.spec.response, &self.spec.link) {
             (ResponseFamily::StudentT { .. }, _) => Ok(eta),
-            (ResponseFamily::Beta { .. }, _) => {
-                logit_posterior_meanwith_deriv(eta, se_eta).map(|(mean, _)| mean)
-            }
+            (ResponseFamily::Beta { .. }, _) => logit_posterior_mean(eta, se_eta),
             (ResponseFamily::RoystonParmar, _) => Ok(survival_posterior_mean(quadctx, eta, se_eta)),
-            // An exponent past the f64 range gives +inf, the correctly rounded
-            // value of the integral.
-            _ if self.has_lognormal_mean() => Ok((eta + 0.5 * se_eta * se_eta).exp()),
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Log)) => {
                 log_probability_moments(eta, se_eta).map(|moments| moments.mean)
             }
-            (_, InverseLink::Standard(_)) => {
-                integrated_inverse_link_mean_and_derivative(quadctx, link_function, eta, se_eta)
-                    .map(|v| v.mean)
-            }
-            (_, InverseLink::LatentCLogLog(state)) => {
-                latent_cloglog_inverse_link_jet(quadctx, eta, se_eta.hypot(state.latent_sd))
-                    .map(|v| v.mean)
-            }
-            (_, InverseLink::BetaLogistic(state)) => {
-                integrated_inverse_link_jetwith_state(
-                    quadctx,
-                    link_function,
-                    eta,
-                    se_eta,
-                    None,
-                    Some(state),
-                )
-                .map(|v| v.mean)
-            }
-            (_, InverseLink::Mixture(state)) => {
-                let likelihood = gam_problem::GlmLikelihoodSpec::canonical(
-                    LikelihoodSpec::binomial_mixture(state.clone()),
-                );
-                integrated_family_moments_jet(quadctx, &likelihood, eta, se_eta).map(|v| v.mean)
-            }
+            (_, link) => link_posterior_mean(quadctx, link, eta, se_eta),
         }
     }
 
@@ -151,7 +119,7 @@ impl ResolvedFamilyStrategy {
                 InverseLink::Standard(
                     reciprocal @ (StandardLink::Inverse | StandardLink::InverseSquared),
                 ),
-            ) => reciprocal_link_posterior_meanvariance(reciprocal.as_link_function(), eta, se_eta),
+            ) => reciprocal_link_posterior_meanvariance(*reciprocal, eta, se_eta),
             (_, InverseLink::Standard(StandardLink::Logit)) => {
                 logit_posterior_meanvariance(eta, se_eta)
             }
@@ -212,7 +180,7 @@ impl ResolvedFamilyStrategy {
             // logistic of η whatever its link tag, as `posterior_mean` integrates it.
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Logit))
             | (ResponseFamily::Beta { .. }, _) => {
-                logit_posterior_meanwith_deriv(-eta, se_eta).map(|(mean, _)| mean)
+                logit_posterior_mean(-eta, se_eta)
             }
             (ResponseFamily::Binomial, InverseLink::Standard(StandardLink::Probit)) => {
                 // E[Φ(η)] = Φ(eta / √(1 + se²)), so E[1 − Φ(η)] = Φ(−eta / √(1 + se²)).
