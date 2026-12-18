@@ -319,7 +319,6 @@ fn link_param_joint_psihessian_directional_derivative_matches_finite_difference_
                 &states,
                 axis,
                 direction.as_slice().expect("contiguous direction"),
-                &crate::row_kernel::RowSet::All,
             )
             .expect("link-shape mixed drift")
             .expect("SAS link has free parameters");
@@ -413,7 +412,6 @@ fn baseline_theta_joint_psi_terms_match_offset_finite_difference_3413() {
                     &states,
                     axis,
                     direction.as_slice().expect("contiguous direction"),
-                    &crate::row_kernel::RowSet::All,
                 )
                 .expect("baseline θ mixed drift")
                 .expect("baseline θ axis");
@@ -1013,7 +1011,7 @@ fn survival_ls_joint_directional_derivative_matches_tower_time_varying() {
 }
 
 fn survival_ls_joint_directional_derivative_time_varying_body() {
-    use crate::row_kernel::{RowSet, row_kernel_directional_derivative_generic};
+    use crate::row_kernel::row_kernel_directional_derivative_generic;
 
     let primaries: Vec<[f64; SLS_ROW_K]> = vec![
         [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
@@ -1051,10 +1049,10 @@ fn survival_ls_joint_directional_derivative_time_varying_body() {
         ] {
             let dir_slice = direction.as_slice().expect("contiguous direction");
             let reference =
-                row_kernel_directional_derivative_generic(&kernel, &RowSet::All, dir_slice)
+                row_kernel_directional_derivative_generic(&kernel, dir_slice)
                     .expect("tower-certified directional derivative");
             let hand = family
-                .joint_hessian_along(&dynamic, 0.0, &RowSet::All, &direction)
+                .joint_hessian_along(&dynamic, 0.0, &direction)
                 .expect("hand directional derivative");
             assert_eq!(reference.dim(), hand.dim(), "directional dH shape");
             for ((a, b), &want) in reference.indexed_iter() {
@@ -1125,7 +1123,7 @@ fn survival_ls_time_varying_joint_hessian_matches_single_sourced_tower_932() {
 
 fn survival_ls_time_varying_joint_hessian_tower_body() {
     use crate::row_kernel::{
-        RowSet, build_row_kernel_cache, row_kernel_gradient, row_kernel_hessian_dense,
+        build_row_kernel_cache, row_kernel_gradient, row_kernel_hessian_dense,
         row_kernel_log_likelihood,
     };
 
@@ -1175,8 +1173,8 @@ fn survival_ls_time_varying_joint_hessian_tower_body() {
 
         // Single-sourced tower joint Hessian: row kernel (Order2<9> over
         // sls_row_nll) → dense block assembly.
-        let cache = build_row_kernel_cache(&kernel, &RowSet::All).expect("row kernel cache");
-        let h_tower = row_kernel_hessian_dense(&kernel, &cache, &RowSet::All)
+        let cache = build_row_kernel_cache(&kernel).expect("row kernel cache");
+        let h_tower = row_kernel_hessian_dense(&kernel, &cache)
             .expect("single-sourced tower row-kernel Hessian");
 
         let h_packed = packed_sls_dense(&family, &states, 0.0);
@@ -1198,7 +1196,7 @@ fn survival_ls_time_varying_joint_hessian_tower_body() {
         // Gradient: the single-sourced engine's ∇(nll) must assemble at the
         // joint coefficient dimension and stay finite (the gradient and Hessian
         // share the one cache, so a consistent triple).
-        let g_tower = row_kernel_gradient(&kernel, &cache, &RowSet::All);
+        let g_tower = row_kernel_gradient(&kernel, &cache);
         assert_eq!(
             g_tower.len(),
             *kernel.offsets.last().unwrap(),
@@ -1211,7 +1209,7 @@ fn survival_ls_time_varying_joint_hessian_tower_body() {
 
         // Log-likelihood consistency: the engine's ℓ = −Σ nll_i must match the
         // bespoke per-row `exact_row_kernel(row).log_likelihood()` sum.
-        let ll_tower = row_kernel_log_likelihood(&cache, &RowSet::All);
+        let ll_tower = row_kernel_log_likelihood(&cache);
         let mut ll_bespoke = 0.0;
         for i in 0..family.n {
             let state = family.row_predictor_state_at(&dynamic, i);
@@ -1261,7 +1259,7 @@ fn survival_ls_block_gradient_matches_single_sourced_tower_932() {
 }
 
 fn survival_ls_block_gradient_tower_body() {
-    use crate::row_kernel::{RowSet, build_row_kernel_cache, row_kernel_gradient};
+    use crate::row_kernel::{build_row_kernel_cache, row_kernel_gradient};
 
     let primaries: Vec<[f64; SLS_ROW_K]> = vec![
         [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
@@ -1293,8 +1291,8 @@ fn survival_ls_block_gradient_tower_body() {
             deriv_log_scale: 0.0,
             offsets: family.joint_block_offsets(),
         };
-        let cache = build_row_kernel_cache(&kernel, &RowSet::All).expect("row kernel cache");
-        let g_tower_nll = row_kernel_gradient(&kernel, &cache, &RowSet::All);
+        let cache = build_row_kernel_cache(&kernel).expect("row kernel cache");
+        let g_tower_nll = row_kernel_gradient(&kernel, &cache);
 
         // Bespoke production block gradients (∇ℓ), flattened in the joint
         // [time, threshold, log_sigma] layout.
@@ -2318,7 +2316,6 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
         survival_ls_wiggle_directional_derivative_dense, survival_ls_wiggle_joint_hessian_dense,
         survival_ls_wiggle_second_directional_derivative_dense,
     };
-    use crate::row_kernel::RowSet;
 
     let primaries: Vec<[f64; SLS_ROW_K]> = vec![
         [0.2, 0.9, 1.3, 0.6, 0.4, 0.25, 0.3, 0.1, -0.2],
@@ -2369,7 +2366,6 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
             &family,
             &dynamic,
             0.0,
-            &RowSet::All,
             &u,
         )
         .expect("a zero-weight row must not refuse the wiggle contracted third");
@@ -2377,7 +2373,6 @@ fn survival_ls_wiggle_zero_weight_row_is_a_structural_zero() {
             &family,
             &dynamic,
             0.0,
-            &RowSet::All,
             &u,
             &v,
         )
@@ -2442,7 +2437,6 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
         survival_ls_wiggle_directional_derivative_dense, survival_ls_wiggle_joint_hessian_dense,
         survival_ls_wiggle_second_directional_derivative_dense,
     };
-    use crate::row_kernel::RowSet;
 
     // Event and mixed censoring rows; moderate-tail primaries clear of the monotonicity guard,
     // matching the joint-Hessian oracle's regime so the ±h·dir stencils stay in
@@ -2537,7 +2531,6 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
                 &family,
                 &dynamic,
                 0.0,
-                &RowSet::All,
                 dir_u,
             )
             .expect("§13 dense wiggle directional")
@@ -2568,7 +2561,6 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
                 &family,
                 &dynamic0,
                 0.0,
-                &RowSet::All,
                 du,
             )
             .expect("analytic first directional");
@@ -2576,7 +2568,6 @@ fn survival_ls_wiggle_third_and_fourth_directional_match_fd_932() {
                 &family,
                 &dynamic0,
                 0.0,
-                &RowSet::All,
                 du,
                 dv,
             )

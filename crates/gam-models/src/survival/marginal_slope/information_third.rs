@@ -11,7 +11,6 @@
 
 use super::*;
 use crate::custom_family::{CustomFamilyBlockPsiDerivative, PsiDesignMap};
-use crate::row_kernel::RowSet;
 
 /// The primary-space directions a row's likelihood derivatives are contracted
 /// with: `pair` in the higher of two consecutive orders, `single` in the lower.
@@ -66,18 +65,11 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
         Ok((primaries, inputs))
     }
 
-    /// The likelihood derivatives of total order `order` of every walked row, in walk order.
-    pub(super) fn row_derivatives(
-        &self,
-        rows: &RowSet,
-        order: usize,
-    ) -> Result<Vec<G::Derivative>, String> {
-        (0..rows.walk_len(self.family.n))
+    /// The likelihood derivatives of total order `order` of every row.
+    pub(super) fn row_derivatives(&self, order: usize) -> Result<Vec<G::Derivative>, String> {
+        (0..self.family.n)
             .into_par_iter()
-            .map(|position| {
-                let row = rows.row_at(position).0;
-                self.family.row_derivative::<P, G>(row, &self.block_states, order)
-            })
+            .map(|row| self.family.row_derivative::<P, G>(row, &self.block_states, order))
             .collect()
     }
 
@@ -139,7 +131,7 @@ impl<const P: usize, G: SlopeRowGeometry<P>> SurvivalMarginalSlopeRowKernel<P, G
             .into_par_iter()
             .map(|row| self.third_information_row_tensor(row, u, v))
             .collect::<Result<Vec<_>, String>>()?;
-        self.all_axes_primary_tensor_pullback(&RowSet::All, &tensors)
+        self.all_axes_primary_tensor_pullback(&tensors)
     }
 
     /// One row of [`Self::third_information_all_axes`], out of line so that its frame is not part of
