@@ -612,7 +612,7 @@ fn spherical_harmonic_degree(
 pub(crate) fn provisioned_spherical_harmonic_degree(n_rows: usize) -> usize {
     let columns = (n_rows as f64 / 4.0).clamp(3.0, 50.0);
     let mut degree = 2;
-    while (degree * (degree + 2)) as f64 < columns {
+    while columns > (degree * (degree + 2)) as f64 {
         degree += 1;
     }
     degree
