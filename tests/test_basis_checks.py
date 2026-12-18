@@ -60,24 +60,25 @@ def test_a_basis_that_is_large_enough_has_uniform_p_values(
     assert_uniform: Callable[[str, np.ndarray, float], None],
 ) -> None:
     rng = np.random.default_rng(SEED)
-    p_values, reasons = [], collections.Counter()
-    for _ in range(draws):
+    p_values, reasons, refused = [], collections.Counter(), []
+    for draw in range(draws):
         x = rng.uniform(0.0, 1.0, 200)
         y = _draw(family, truth(x), rng)
         try:
             (row,) = gamfit.fit({"x": x, "y": y}, "y ~ s(x)", family=family).summary().basis_checks
-        except gamfit.errors.ConvergenceError:
-            reasons["no fit"] += 1
+        except gamfit.errors.ConvergenceError as error:
+            refused.append(f"draw {draw}: {error}")
             continue
         reasons[row["provenance"]] += 1
         assert (row.get("p_value") is not None) == (row["provenance"] == TESTED), row
         if row["provenance"] == TESTED:
             p_values.append(row["p_value"])
-    assert set(reasons) <= {TESTED, NOT_KNOWN, GROWN, "no fit"}, reasons
-    fits = draws - reasons["no fit"]
+    assert set(reasons) <= {TESTED, NOT_KNOWN, GROWN}, reasons
+    fits = draws - len(refused)
     assert reasons[NOT_KNOWN] <= (stats.binom.isf(1e-3, fits, not_known) if not_known else 0)
     assert reasons[GROWN] <= stats.binom.isf(1e-3, fits, 5 / 300), reasons
     assert_uniform(family, np.array(p_values), 1e-3)
+    assert not refused, "\n".join(refused)
 
 
 def test_a_basis_that_is_too_small_is_found_by_the_test() -> None:
