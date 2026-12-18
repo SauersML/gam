@@ -226,7 +226,6 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         }
     };
     let residual_dimension = residual.as_ref().map_or(0, |runtime| runtime.width());
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let family = BernoulliMarginalSlopeFamily {
         jeffreys_armed: true,
         residual,
@@ -241,7 +240,6 @@ pub(crate) fn replay_saved_bernoulli_marginal_slope_alo(
         slope_design: input.slope_design.clone(),
         score_warp,
         link_dev,
-        policy: policy.clone(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };

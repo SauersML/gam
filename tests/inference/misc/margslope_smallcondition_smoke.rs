@@ -7,7 +7,6 @@
 //! a healthy solver but tight enough to catch a slow-loop regression like the
 //! CTN exact-fn rejection cycle that once cost ≥14h of CI.
 
-use gam::ResourcePolicy;
 use gam::families::bms::{
     BernoulliMarginalSlopeTermSpec, DeviationBlockConfig, LatentMeasureSpec,
 };
@@ -136,13 +135,11 @@ fn run_one(flex: bool, label: &str, budget_s: f64) {
     let (data, spec) = build_problem(2000, flex);
     let options = BlockwiseFitOptions::default();
     let kappa_options = SpatialLengthScaleOptimizationOptions::default();
-    let policy = ResourcePolicy::default_library();
     let request = FitRequest::BernoulliMarginalSlope(BernoulliMarginalSlopeFitRequest {
         data: data.view(),
         spec,
         options,
         kappa_options,
-        policy,
     });
 
     let start = Instant::now();

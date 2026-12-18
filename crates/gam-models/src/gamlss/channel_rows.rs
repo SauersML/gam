@@ -321,9 +321,6 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
             for (slot, map) in moved.iter_mut().zip(&motion.designs) {
                 *slot = match map {
                     PsiDesignMap::Zero { .. } => None,
-                    PsiDesignMap::Dense { matrix } => {
-                        Some(matrix.slice(s![rows.clone(), ..]).into())
-                    }
                     PsiDesignMap::Operator { .. } => Some(
                         map.row_chunk(rows.clone())
                             .map_err(|error| error.to_string())?
@@ -390,14 +387,12 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
     Ok((value, score, hessian))
 }
 
-/// `V_a`, `s_a` and `H_a`. A design that moves through an implicit operator
-/// gets `H_a` as an operator too, so its derivative is never formed as a matrix.
+/// `V_a`, `s_a` and `H_a`, which is an operator as the designs' derivatives are.
 pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
     channels: &Channels,
     a: &Motion,
     rows: &[R],
 ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
-    const PAIRS: [(usize, usize); 2] = [FIXED_PAIR, (1, 0)];
     let row_terms = |i: usize| {
         let row = &rows[i];
         let (gradient, hessian) = row.gradient_hessian();
@@ -408,21 +403,6 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
             curvature: [row.curvature_along(&z), row.straight(&[]).unwrap_or(hessian)],
         })
     };
-    let implicit = a
-        .designs
-        .iter()
-        .any(|map| matches!(map, PsiDesignMap::Operator { .. }));
-    if !implicit {
-        let (objective_psi, score_psi, hessian_psi) =
-            assemble(channels, &[a], PAIRS, row_terms)?;
-        return Ok(gam_problem::ExactNewtonJointPsiTerms {
-            objective_psi,
-            score_psi,
-            hessian_psi,
-            hessian_psi_operator: None,
-        });
-    }
-
     let n = channels.designs[0].matrix().nrows();
     let total = channels.coefficient_count();
     let count = channels.designs.len();
@@ -466,12 +446,6 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
                 match map {
                     PsiDesignMap::Operator { action } => Some(action.clone()),
                     PsiDesignMap::Zero { .. } => None,
-                    PsiDesignMap::Dense { .. } => {
-                        return Err(GamlssError::UnsupportedConfiguration {
-                            reason: "one ψ moves an implicit and a dense design".to_string(),
-                        }
-                        .into());
-                    }
                 }
             }
             None => None,

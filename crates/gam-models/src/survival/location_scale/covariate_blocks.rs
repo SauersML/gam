@@ -775,11 +775,6 @@ pub(crate) fn survival_psi_derivatives_support_exact_joint_hessian(
 ) -> bool {
     let psi_dim = derivs.len();
     derivs.iter().all(|deriv| {
-        let design_ok = deriv.implicit_operator.is_some()
-            || deriv
-                .x_psi_psi
-                .as_ref()
-                .is_some_and(|rows| rows.len() == psi_dim);
         let penalty_ok = deriv
             .s_psi_psi_components
             .as_ref()
@@ -788,7 +783,7 @@ pub(crate) fn survival_psi_derivatives_support_exact_joint_hessian(
                 .s_psi_psi
                 .as_ref()
                 .is_some_and(|rows| rows.len() == psi_dim);
-        design_ok && penalty_ok
+        deriv.implicit_operator.is_some() && penalty_ok
     })
 }
 

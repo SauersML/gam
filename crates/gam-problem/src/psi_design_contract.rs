@@ -11,14 +11,13 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct CustomFamilyBlockPsiDerivative {
     pub penalty_index: Option<usize>,
-    pub x_psi: Array2<f64>,
     pub s_psi: Array2<f64>,
     pub s_psi_components: Option<Vec<(usize, PenaltyPsiDerivative)>>,
     pub s_psi_penalty_components: Option<Vec<(usize, PenaltyMatrix)>>,
-    pub x_psi_psi: Option<Vec<Array2<f64>>>,
     pub s_psi_psi: Option<Vec<Array2<f64>>>,
     pub s_psi_psi_components: Option<Vec<Vec<(usize, PenaltyPsiDerivative)>>>,
     pub s_psi_psi_penalty_components: Option<Vec<Vec<(usize, PenaltyMatrix)>>>,
+    /// The derivatives of the block's design. `None` where it stands still.
     pub implicit_operator: Option<Arc<dyn CustomFamilyPsiDerivativeOperator>>,
     pub implicit_axis: usize,
     pub implicit_group_id: Option<usize>,
@@ -190,13 +189,11 @@ impl CustomFamilyHyperLayout {
 pub type SharedCustomFamilyHyperLayout = Arc<CustomFamilyHyperLayout>;
 
 impl CustomFamilyBlockPsiDerivative {
-    /// A derivative given by dense matrices, without an implicit operator.
+    /// The derivative of a block whose penalties move and whose design stands still.
     pub fn new(
         penalty_index: Option<usize>,
-        x_psi: Array2<f64>,
         s_psi: Array2<f64>,
         s_psi_components: Option<Vec<(usize, Array2<f64>)>>,
-        x_psi_psi: Option<Vec<Array2<f64>>>,
         s_psi_psi: Option<Vec<Array2<f64>>>,
         s_psi_psi_components: Option<Vec<Vec<(usize, Array2<f64>)>>>,
     ) -> Self {
@@ -205,11 +202,9 @@ impl CustomFamilyBlockPsiDerivative {
         };
         Self {
             penalty_index,
-            x_psi,
             s_psi,
             s_psi_components: s_psi_components.map(derivatives),
             s_psi_penalty_components: None,
-            x_psi_psi,
             s_psi_psi,
             s_psi_psi_components: s_psi_psi_components
                 .map(|rows| rows.into_iter().map(derivatives).collect()),

@@ -31,7 +31,7 @@ pub(crate) fn materialize_standard<'a>(
         linkwiggle,
     } = resolve_response_model(parsed, data, col_map, config, &mut inference_notes)?;
 
-    let policy = resolved_resource_policy(config, gam_runtime::resource::ProblemHints::default());
+    let policy = resolved_resource_policy(config);
     // A row's weight counts that many observations only where the family reads
     // weights as frequencies; otherwise each positive-weight row counts once.
     let observations = if family.prior_weights_are_frequencies() {

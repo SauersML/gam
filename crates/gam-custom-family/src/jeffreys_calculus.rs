@@ -554,7 +554,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                 self.specs[block].name
             ),
         };
-        let policy = gam_runtime::resource::ResourcePolicy::default_library();
         for (block, axes) in layout.design_derivative_blocks().iter().enumerate() {
             let (start, end) = ranges[block];
             let rows = self.specs[block].design.nrows();
@@ -568,7 +567,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
                     end - start,
                     0..rows,
                     label,
-                    &policy,
                 )?;
                 for direction in directions.columns() {
                     let moved = design.forward_mul(direction);

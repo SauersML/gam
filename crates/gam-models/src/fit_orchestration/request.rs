@@ -87,7 +87,6 @@ pub struct BernoulliMarginalSlopeFitRequest<'a> {
     pub spec: BernoulliMarginalSlopeTermSpec,
     pub options: BlockwiseFitOptions,
     pub kappa_options: SpatialLengthScaleOptimizationOptions,
-    pub policy: gam_runtime::resource::ResourcePolicy,
 }
 
 pub struct SurvivalMarginalSlopeFitRequest<'a> {
