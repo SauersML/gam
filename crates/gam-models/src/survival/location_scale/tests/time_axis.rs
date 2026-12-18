@@ -61,6 +61,8 @@ fn an_update_may_miss_its_bound_by_the_solvers_tolerance_1569() {
             assert_eq!(update.is_ok(), taken, "block {block} at {value}: {update:?}");
         }
     }
+    // A row of large entries rounds by more, and the tolerance grows with it.
+    assert!(roundoff_feasible_slack_tol(1e6) > roundoff_feasible_slack_tol(1.0));
 }
 
 /// Every function of time has the bound zero, also one that rises only behind the last event, where
@@ -120,17 +122,22 @@ fn a_spline_block_declares_only_its_bounds_3037() {
 }
 
 /// A time block that brings no start gets one inside its cone, whose rates are those of `log t` as
-/// far as its functions can give them. The offsets here have no more than the least rate.
+/// far as its functions can give them. The offsets have no more than the least rate. For times as
+/// long as the second ones that is already more than the rate of `log t`.
 #[test]
-fn a_time_block_without_a_start_gets_one_that_rises() {
-    let age_exit = lognormal_times(20, |_| 1.4, 0.5, 11);
-    let spec = lognormal_spec(&age_exit, constant(20), powers(20, 1));
-    let prepared = prepare_survival_location_scale_model(&spec).expect("a model");
-    let start = prepared.blockspecs[Family::BLOCK_TIME].initial_beta.as_ref().expect("a start");
-    let rate =
-        spec.time_block.design_derivative_exit.dot(start) + &spec.time_block.derivative_offset_exit;
-    assert!(start.iter().all(|&value| value >= 0.0) && start.sum() > 0.0, "{start}");
-    assert!(rate.iter().all(|&rate| rate >= spec.derivative_guard), "{rate}");
+fn a_time_block_without_a_start_gets_one_inside_its_cone() {
+    let times = lognormal_times(20, |_| 1.4, 0.5, 11);
+    for (age_exit, rises) in [(times.clone(), true), (times * 1e10, false)] {
+        let spec = lognormal_spec(&age_exit, constant(20), powers(20, 1));
+        assert_eq!(age_exit.iter().all(|t| t.recip() > spec.derivative_guard), rises);
+        let prepared = prepare_survival_location_scale_model(&spec).expect("a model");
+        let start = prepared.blockspecs[Family::BLOCK_TIME].initial_beta.as_ref().expect("a start");
+        let rate = spec.time_block.design_derivative_exit.dot(start)
+            + &spec.time_block.derivative_offset_exit;
+        assert!(start.iter().all(|&value| value >= 0.0), "{start}");
+        assert!(!rises || start.sum() > 0.0, "{start}");
+        assert!(rate.iter().all(|&rate| rate >= spec.derivative_guard), "{rate}");
+    }
 }
 
 /// One scale for every row makes the model the parametric one whatever its time basis and penalty
