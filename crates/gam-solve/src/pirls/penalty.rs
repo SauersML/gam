@@ -1,4 +1,5 @@
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av};
+use gam_linalg::matrix::symmetrize;
 use ndarray::{Array1, Array2};
 use std::sync::Arc;
 
@@ -23,7 +24,7 @@ impl WorkingReparamTransform {
 
     pub(super) fn conjugate_matrix(&self, matrix: &Array2<f64>) -> Array2<f64> {
         let half = fast_atb(self.0.as_ref(), matrix);
-        symmetrize_dense_matrix(&fast_ab(&half, self.0.as_ref()))
+        symmetrize(&fast_ab(&half, self.0.as_ref()))
     }
 }
 
@@ -155,7 +156,3 @@ mod tests {
     }
 }
 
-#[inline]
-pub(super) fn symmetrize_dense_matrix(matrix: &Array2<f64>) -> Array2<f64> {
-    (matrix + &matrix.t().to_owned()) * 0.5
-}

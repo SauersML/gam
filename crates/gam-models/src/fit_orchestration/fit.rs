@@ -692,6 +692,7 @@ struct FittedLocationScale {
     fit: BlockwiseTermFitResult,
     wiggle_knots: Option<Array1<f64>>,
     wiggle_degree: Option<usize>,
+    wiggle_penalty_metadata: Option<WigglePenaltyMetadata>,
     beta_link_wiggle: Option<Vec<f64>>,
 }
 
@@ -722,6 +723,7 @@ fn fit_location_scale_with_optional_wiggle<S: Clone>(
             fit,
             wiggle_knots: None,
             wiggle_degree: None,
+            wiggle_penalty_metadata: None,
             beta_link_wiggle: None,
         });
     };
@@ -738,6 +740,7 @@ fn fit_location_scale_with_optional_wiggle<S: Clone>(
         fit: solved.fit,
         wiggle_knots: Some(solved.wiggle_knots),
         wiggle_degree: Some(solved.wiggle_degree),
+        wiggle_penalty_metadata: Some(solved.wiggle_penalty_metadata),
     })
 }
 
@@ -1140,6 +1143,7 @@ pub(crate) fn fit_gaussian_location_scale_model(
         fit: fitted.fit,
         wiggle_knots: fitted.wiggle_knots,
         wiggle_degree: fitted.wiggle_degree,
+        wiggle_penalty_metadata: fitted.wiggle_penalty_metadata,
         beta_link_wiggle: fitted.beta_link_wiggle,
         // Still in standardized units; the remap below sets the factor it applies.
         response_scale: 1.0,
@@ -1297,6 +1301,7 @@ pub(crate) fn fit_binomial_location_scale_model(
         fit: fitted.fit,
         wiggle_knots: fitted.wiggle_knots,
         wiggle_degree: fitted.wiggle_degree,
+        wiggle_penalty_metadata: fitted.wiggle_penalty_metadata,
         beta_link_wiggle: fitted.beta_link_wiggle,
     })
 }

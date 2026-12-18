@@ -10,9 +10,8 @@
 //! and `H_Φ + C = −∇²Φ`. The Fréchet derivatives of `d` are sums over its divided differences, so
 //! the motion of the eigenvectors is in them, repeated eigenvalues included.
 use super::spectral::DividedDifferences;
-use super::{
-    JointJeffreysExplicitMixedTraceWeights, JointJeffreysPlan, conjugate, symmetrize_contiguous,
-};
+use super::{JointJeffreysExplicitMixedTraceWeights, JointJeffreysPlan, conjugate};
+use gam_linalg::matrix::symmetrize_in_place;
 use gam_problem::custom_family::{
     jeffreys_rotated_axis_rows, jeffreys_symmetric_basis_contraction,
 };
@@ -312,7 +311,7 @@ impl JeffreysHphiDriftBase {
 
     fn closed(drift: Array2<f64>, what: &str) -> Result<Array2<f64>, String> {
         let mut drift = drift.as_standard_layout().to_owned();
-        symmetrize_contiguous(&mut drift);
+        symmetrize_in_place(&mut drift);
         finite(drift, what)
     }
 

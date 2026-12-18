@@ -75,8 +75,6 @@ const DEVICE_MIN_FLOPS: u128 = 100_000_000;
 pub enum DispatchOp {
     /// Generic matrix-matrix product with the given output dims and reduction depth.
     Gemm { m: usize, n: usize, k: usize },
-    /// Triangular matrix solve.
-    Trsm { m: usize, n: usize },
     /// `Xᵀ · diag(w) · X` reduction with n rows and p columns.
     XtDiagX { n: usize, p: usize },
     /// `Xᵀ · diag(w) · Y` reduction; px and q are the design and response widths.
@@ -175,7 +173,6 @@ impl DispatchOp {
     pub(crate) const fn flops(self) -> u128 {
         match self {
             Self::Gemm { m, n, k } => 2u128 * (m as u128) * (n as u128) * (k as u128),
-            Self::Trsm { m, n } => (m as u128) * (m as u128) * (n as u128),
             Self::XtDiagX { n, p } => 2u128 * (n as u128) * (p as u128) * (p as u128),
             Self::XtDiagY { n, px, q } => 2u128 * (n as u128) * (px as u128) * (q as u128),
             Self::JointHessian2x2 { n, pa, pb } => {
@@ -194,7 +191,6 @@ impl DispatchOp {
                 let (m, n, k) = (m as u128, n as u128, k as u128);
                 (m + n) * k + m * n
             }
-            Self::Trsm { m, n } => (m as u128) * (m as u128 + n as u128),
             Self::XtDiagX { n, p } => {
                 let (n, p) = (n as u128, p as u128);
                 n * (2 * p + 1) + p * p
@@ -556,78 +552,6 @@ pub fn try_fast_joint_hessian_2x2(
     }
 }
 
-#[inline]
-#[must_use]
-pub fn try_solve_lower_triangular_matrix(
-    lower: ArrayView2<'_, f64>,
-    rhs: ArrayView2<'_, f64>,
-) -> Option<Array2<f64>> {
-    let (m, n) = rhs.dim();
-    if lower.dim() != (m, m) {
-        invalid_gpu_request(
-            "lower-triangular solve",
-            "the triangular matrix shape does not match the right-hand side",
-        );
-    }
-    if m == 0 || n == 0 {
-        return decline_gpu(
-            "lower-triangular solve",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu(
-            "lower-triangular solve",
-            "the CUDA backend is not compiled on this platform",
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = route_through_gpu(DispatchOp::Trsm { m, n })?;
-        Some(complete_gpu_attempt(
-            "lower-triangular solve",
-            cuda_backend::trsm(runtime, lower, rhs, false),
-        ))
-    }
-}
-
-#[inline]
-#[must_use]
-pub fn try_solve_upper_triangular_matrix(
-    upper: ArrayView2<'_, f64>,
-    rhs: ArrayView2<'_, f64>,
-) -> Option<Array2<f64>> {
-    let (m, n) = rhs.dim();
-    if upper.dim() != (m, m) {
-        invalid_gpu_request(
-            "upper-triangular solve",
-            "the triangular matrix shape does not match the right-hand side",
-        );
-    }
-    if m == 0 || n == 0 {
-        return decline_gpu(
-            "upper-triangular solve",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu(
-            "upper-triangular solve",
-            "the CUDA backend is not compiled on this platform",
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = route_through_gpu(DispatchOp::Trsm { m, n })?;
-        Some(complete_gpu_attempt(
-            "upper-triangular solve",
-            cuda_backend::trsm(runtime, upper, rhs, true),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod device_threshold_tests {
     use super::DispatchOp;
@@ -651,7 +575,7 @@ mod device_threshold_tests {
         assert!(!DispatchOp::XtDiagX { n: 700_000, p: 8 }.is_worth_a_device());
         assert!(DispatchOp::XtDiagX { n: 2_000, p: 2_048 }.is_worth_a_device());
         // An empty operation never qualifies.
-        assert!(!DispatchOp::Trsm { m: 0, n: 1 << 40 }.is_worth_a_device());
+        assert!(!DispatchOp::XtDiagX { n: 0, p: 1 << 40 }.is_worth_a_device());
     }
 }
 
@@ -939,15 +863,5 @@ mod cuda_backend {
         w_bb: ArrayView1<'_, f64>,
     ) -> Option<Array2<f64>> {
         super::super::blas::joint_hessian_2x2_cuda(runtime, x_a, x_b, w_aa, w_ab, w_bb)
-    }
-
-    #[inline]
-    pub(super) fn trsm(
-        runtime: &GpuRuntime,
-        triangular: ArrayView2<'_, f64>,
-        rhs: ArrayView2<'_, f64>,
-        upper: bool,
-    ) -> Option<Array2<f64>> {
-        super::super::blas::trsm_cuda(runtime, triangular, rhs, upper)
     }
 }

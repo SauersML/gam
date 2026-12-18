@@ -27,13 +27,13 @@ pub(crate) struct SurvivalMarginalSlopeFamilyHyperState {
     /// neighbouring outer probe.
     pub(crate) family_values: Array1<f64>,
     pub(crate) baseline_geometry:
-        Option<Arc<crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry>>,
+        Option<Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>>,
 }
 
 impl SurvivalMarginalSlopeFamilyHyperState {
     pub(crate) fn new(
         baseline_geometry: Option<
-            Arc<crate::survival::construction::SurvivalMarginalSlopeOffsetGeometry>,
+            Arc<crate::survival::construction::SurvivalBaselineOffsetGeometry>,
         >,
         learned_log_sigma: Option<f64>,
     ) -> Result<Self, String> {
