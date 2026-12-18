@@ -223,6 +223,16 @@ fn wiggle_width() -> usize {
         .ncols()
 }
 
+/// The wiggle's basis and its first three derivatives at one index, a matrix of one row each.
+fn wiggle_basis_at(index: f64) -> [Array2<f64>; 4] {
+    survival_wiggle_derivatives(array![index].view(), &wiggle_knots(), WIGGLE_DEGREE)
+        .expect("a wiggle's basis")
+}
+
+fn only_rows(basis: &[Array2<f64>; 4]) -> [&[f64]; 4] {
+    basis.each_ref().map(|derivative| derivative.as_slice().expect("one row"))
+}
+
 /// Give a family of one time coefficient a time wiggle, whose columns of the time design are
 /// zero: the family evaluates the basis at the rows' own indices.
 fn with_time_wiggle(mut family: SurvivalLocationScaleFamily) -> SurvivalLocationScaleFamily {
@@ -243,7 +253,8 @@ fn with_time_wiggle(mut family: SurvivalLocationScaleFamily) -> SurvivalLocation
 /// The rows of a family with a link wiggle, a time wiggle or both are derivatives of the
 /// log-likelihood that the fit maximizes: their gradient is that of the family's own
 /// evaluation, their Hessian the slope of that gradient, and the Hessian's first and second
-/// derivative the slopes of the Hessian and of the first.
+/// derivative the slopes of the Hessian and of the first. The rows that are left out one at a
+/// time add up to the same gradient and Hessian.
 ///
 /// The Hessian of a fit with a time wiggle once was `Jᵀ·∇²·J` with the bent transform's
 /// Jacobian `J` alone, without the curvature that the bend has itself (#932).
@@ -349,6 +360,57 @@ fn the_wiggle_rows_are_derivatives_of_the_log_likelihood_932() {
             let pair = family.joint_hessian_along_pair(&geometry(&mode), 0.0, &u, &v);
             close(what("D_u H"), &along_u(&mode), &slope(&|beta| flat(hessian(beta)), &u), 1e-6);
             close(what("D_v D_u H"), &flat(pair.expect("D_v D_u H")), &slope(&along_u, &v), 1e-6);
+
+            let dynamic = geometry(&mode);
+            let ends = [
+                (time, [&dynamic.h_base_entry, &dynamic.h_base_exit]),
+                (link, [&dynamic.q_base_entry, &dynamic.q_base_exit]),
+            ];
+            let mut score = Array1::<f64>::zeros(mode.len());
+            let mut observed = Array2::<f64>::zeros((mode.len(), mode.len()));
+            for (i, p) in primaries.iter().enumerate() {
+                let bases = ends
+                    .map(|(present, ends)| present.then(|| ends.map(|end| wiggle_basis_at(end[i]))));
+                let [time_wiggle, link_wiggle] = bases.each_ref().map(|bases| {
+                    bases.as_ref().map(|[entry, exit]| SurvivalLocationScaleAloWiggleInput {
+                        beta: wiggle.as_slice().expect("contiguous coefficients"),
+                        entry: only_rows(entry),
+                        exit: only_rows(exit),
+                    })
+                });
+                let row = survival_location_scale_alo_row_geometry(SurvivalLocationScaleAloRowInput {
+                    inverse_link: &family.inverse_link,
+                    prior_weight: weight[i],
+                    event: event[i],
+                    derivative_guard: family.derivative_guard,
+                    h_entry: p[0],
+                    h_exit: p[1],
+                    hdot_exit: p[2],
+                    eta_threshold_exit: p[3],
+                    eta_threshold_entry: p[4],
+                    eta_threshold_derivative_exit: p[5],
+                    eta_log_sigma_exit: p[6],
+                    eta_log_sigma_entry: p[7],
+                    eta_log_sigma_derivative_exit: p[8],
+                    entry_active: true,
+                    time_wiggle,
+                    link_wiggle,
+                })
+                .expect("a row left out");
+                // The row's coordinates are the nine primaries, three to a block, and then
+                // the coefficients of the wiggles.
+                let mut coordinates = Array2::<f64>::zeros((row.nll_score.len(), mode.len()));
+                for (primary, &value) in p.iter().enumerate() {
+                    coordinates[[primary, offsets[primary / 3]]] = value;
+                }
+                for (k, c) in (1..offsets[1]).chain(offsets[3]..mode.len()).enumerate() {
+                    coordinates[[SLS_ROW_K + k, c]] = 1.0;
+                }
+                score += &coordinates.t().dot(&row.nll_score);
+                observed += &coordinates.t().dot(&row.observed_hessian).dot(&coordinates);
+            }
+            close(what("score of the rows left out"), &score, &gradient, 1e-11);
+            close(what("Hessian of the rows left out"), &flat(observed), &flat(at_mode), 1e-11);
         }
     }
 }
