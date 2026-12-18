@@ -191,7 +191,6 @@ pub fn debiased_functional(
         beta.view(),
         gradient.view(),
         row_scores.view(),
-        None,
         hessian.view(),
         penalty.view(),
     )
