@@ -384,9 +384,7 @@ pub fn custom_family_outer_hessian_absence<F: CustomFamily + ?Sized>(
 
     if !options.use_outer_hessian {
         Some(OuterHessianAbsence::DisabledByOptions)
-    } else if family.joint_jeffreys_term_required()
-        && family.jeffreys_third_information_derivative().is_none()
-    {
+    } else if family.joint_jeffreys_term_required() && family.jeffreys_information_order() < 3 {
         Some(OuterHessianAbsence::ArmedJeffreysWithoutThirdInformationDerivative)
     } else {
         None

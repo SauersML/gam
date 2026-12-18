@@ -100,7 +100,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
         specs: &[ParameterBlockSpec],
         term: JeffreysTerm,
     ) -> Result<Self, CustomFamilyError> {
-        let JeffreysTerm { plan, strength, rows, term, completion } = term;
+        let JeffreysTerm { plan, strength, information, rows, term, completion } = term;
         let base = JeffreysHphiDriftBase::new(&plan, rows)?;
         Ok(Self {
             value: term.value,
@@ -110,10 +110,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
                 family: family.clone(),
                 states: states.to_vec(),
                 specs: specs.to_vec(),
+                information,
                 strength,
                 total: specs.iter().map(|spec| spec.design.ncols()).sum(),
                 base,
-                trace_snapshot: OnceLock::new(),
                 kept: Mutex::new(Vec::new()),
                 kernels: Mutex::new(Vec::new()),
                 psi: OnceLock::new(),
@@ -125,7 +125,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
     /// Whether the family supplies the completion's derivatives, which a criterion that prices
     /// it reads.
     pub(crate) fn completion_is_differentiable(&self) -> bool {
-        self.calculus.family.jeffreys_completion_outer_derivatives().is_some()
+        self.calculus.family.jeffreys_information_order() >= 4
     }
 
     pub(crate) fn into_criterion(self, completion_priced: bool) -> JeffreysCriterion {
@@ -186,11 +186,11 @@ pub struct JeffreysCalculus<F> {
     family: F,
     states: Vec<ParameterBlockState>,
     specs: Vec<ParameterBlockSpec>,
+    /// The information at this mode, with its derivatives in the coefficients.
+    information: Arc<dyn Information>,
     strength: f64,
     total: usize,
     base: JeffreysHphiDriftBase,
-    /// The family's trace contraction prepared at this mode, where it has one (gam#2979).
-    trace_snapshot: OnceLock<Option<Arc<dyn ContractedTraceHessianAtSnapshot>>>,
     /// The coordinate responses a mixed drift has met (#979).
     kept: Mutex<Vec<(Array1<f64>, Arc<JeffreysDirectionFrame>)>>,
     /// `{⟨K, D³I[u, e_a, e_b]⟩}` for the coordinate responses `u` a mode response has met.
@@ -204,23 +204,6 @@ fn missing(derivative: &str) -> CustomFamilyError {
     CustomFamilyError::trial_point(format!(
         "the active Jeffreys term requires exact {derivative}, which the family does not supply"
     ))
-}
-
-/// `{Uᵀ D I[e_a] U}` as rows in the information's eigenbasis. A family that forms them itself
-/// builds no `p × p` axis matrix (#1082).
-pub(crate) fn jeffreys_first_rotated_rows<F: CustomFamily + Sync>(
-    family: &F,
-    states: &[ParameterBlockState],
-    specs: &[ParameterBlockSpec],
-    basis: ndarray::ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, CustomFamilyError> {
-    if let Some(rotated) = family.jeffreys_rotated_first_derivative() {
-        return Ok(rotated.first_directional_rotated_all_axes(states, specs, basis)?);
-    }
-    let axes = family
-        .joint_jeffreys_information_directional_derivative_all_axes_with_specs(states, specs)?
-        .ok_or_else(|| missing("first information derivatives"))?;
-    Ok(jeffreys_rotated_axis_rows(&axes, basis)?)
 }
 
 impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
@@ -248,20 +231,11 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         directions: &[Array1<f64>],
         consume: &mut dyn FnMut(usize, JeffreysRotatedAxes) -> Result<(), String>,
     ) -> Result<(), CustomFamilyError> {
-        let complete = self
-            .family
-            .joint_jeffreys_information_second_directional_rotated_all_axes_each_with_specs(
-                &self.states,
-                &self.specs,
-                directions,
-                self.base.ambient_eigenbasis(),
-                &mut |index, rows| consume(index, self.base.rotated_axes_from_rows(rows)?),
-            )?;
-        if complete {
-            Ok(())
-        } else {
-            Err(missing("second information derivatives"))
-        }
+        Ok(self.information.each_along_within(
+            directions,
+            self.base.ambient_eigenbasis().view(),
+            &mut |index, rows| consume(index, self.base.rotated_axes_from_rows(rows)?),
+        )?)
     }
 
     /// The derivatives along coefficient vectors, kept for the pairs that repeat them.
@@ -300,21 +274,10 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         d: Direction<'_>,
         v: &Array1<f64>,
     ) -> Result<JeffreysRotatedAxes, CustomFamilyError> {
-        let absent = || missing("third information derivatives (fifth likelihood derivatives)");
         let psi = match d {
             Direction::Beta(u) => {
-                let rows = self
-                    .family
-                    .jeffreys_third_information_derivative()
-                    .ok_or_else(absent)?
-                    .third_directional_rotated_all_axes(
-                        &self.states,
-                        &self.specs,
-                        u,
-                        v,
-                        self.base.ambient_eigenbasis(),
-                    )?
-                    .ok_or_else(absent)?;
+                let basis = self.base.ambient_eigenbasis();
+                let rows = self.information.along_each_within(&[u, v], basis.view())?;
                 return Ok(self.base.rotated_axes_from_rows(rows)?);
             }
             Direction::Psi(psi) => psi,
@@ -330,13 +293,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         if let Some((_, kernel)) = kernels().iter().find(|(seen, _)| seen == u) {
             return Ok(Some(Arc::clone(kernel)));
         }
-        let Some(family) = self.family.jeffreys_third_information_derivative() else {
-            return Ok(None);
-        };
         let weight = self.base.ambient_kernel();
-        let formed = family
-            .contracted_trace_hessian_directional(&self.states, &self.specs, &weight, u)?
-            .map(Arc::new);
+        let formed = self.information.trace_curvature(&weight, &[u])?.map(Arc::new);
         if let Some(kernel) = &formed {
             kernels().push((u.clone(), Arc::clone(kernel)));
         }
@@ -618,45 +576,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         Ok(drift)
     }
 
-    fn trace_snapshot(
-        &self,
-    ) -> Result<Option<&Arc<dyn ContractedTraceHessianAtSnapshot>>, String> {
-        if self.trace_snapshot.get().is_none() {
-            let prepared = self
-                .family
-                .joint_jeffreys_information_contracted_trace_hessian_at_snapshot(
-                    &self.states,
-                    &self.specs,
-                )?;
-            self.trace_snapshot.get_or_init(|| prepared);
-        }
-        Ok(self.trace_snapshot.get().and_then(Option::as_ref))
-    }
-
     /// `∇²_β tr(W·I)`.
     fn trace_hessian(&self, weight: &Array2<f64>) -> Result<Array2<f64>, String> {
-        match self.trace_snapshot()? {
-            Some(prepared) => prepared.contract(weight),
-            None => self
-                .family
-                .joint_jeffreys_information_contracted_trace_hessian_with_specs(
-                    &self.states,
-                    &self.specs,
-                    weight,
-                ),
-        }?
-        .ok_or_else(|| missing("contracted trace Hessian").to_string())
+        self.information
+            .trace_curvature(weight, &[])?
+            .ok_or_else(|| missing("contracted trace Hessian").to_string())
     }
 
     /// [`Self::trace_hessian`] differentiated along `d`.
     fn trace_along(&self, d: Direction<'_>, weight: &Array2<f64>) -> Result<Array2<f64>, String> {
         let absent = || missing("directional contracted trace Hessian").to_string();
         match d {
-            Direction::Beta(u) => self
-                .family
-                .jeffreys_third_information_derivative()
-                .ok_or_else(absent)?
-                .contracted_trace_hessian_directional(&self.states, &self.specs, weight, u)?,
+            Direction::Beta(u) => self.information.trace_curvature(weight, &[u])?,
             Direction::Psi(psi) => self
                 .psi_workspace()?
                 .contracted_trace_hessian_psi(psi, weight)?,
@@ -673,11 +604,9 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
     ) -> Result<Array2<f64>, String> {
         let absent = || missing("second directional contracted trace Hessian").to_string();
         match (d, e) {
-            (Direction::Beta(u), Direction::Beta(v)) => self
-                .family
-                .jeffreys_completion_outer_derivatives()
-                .ok_or_else(absent)?
-                .contracted_trace_hessian_second_directional(&self.states, &self.specs, weight, u, v)?,
+            (Direction::Beta(u), Direction::Beta(v)) => {
+                self.information.trace_curvature(weight, &[u, v])?
+            }
             (Direction::Psi(i), Direction::Psi(j)) => self
                 .psi_workspace()?
                 .contracted_trace_hessian_psi_pair(i, j, weight)?,
@@ -762,20 +691,16 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             drifts[index] = Some(drift * self.strength);
             Ok(())
         };
-        match self.family.jeffreys_axis_contractions() {
+        match self.information.along_each_against(deltas, &|| base.ambient_axis_kernels())? {
             // The contractions `⟨D²I[δ, e_a], K_b⟩` close the drift without forming any
             // direction's axes (#2668).
-            Some(contractor) => contractor.second_directional_axis_contractions_each(
-                &self.states,
-                &self.specs,
-                deltas,
-                &|| base.ambient_axis_kernels(),
-                &mut |index, kernel| {
+            Some(contracted) => {
+                for (index, kernel) in contracted.iter().enumerate() {
                     let drift =
-                        base.curvature_drift_from_contractions(&informations[index], &kernel)?;
-                    close(index, drift)
-                },
-            )?,
+                        base.curvature_drift_from_contractions(&informations[index], kernel)?;
+                    close(index, drift)?;
+                }
+            }
             None => self.each_rotated(deltas, &mut |index, axes| {
                 close(index, base.curvature_drift(&informations[index], &axes)?)
             })?,
@@ -810,8 +735,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
         let directions: Vec<Array1<f64>> = distinct.into_iter().cloned().collect();
         let frames = self.frames(&directions)?;
         if completion {
-            // The pairs share one snapshot, so none of them prepares it.
-            self.trace_snapshot()?;
+            // The pairs run side by side and share what this forms.
+            self.information.prepare_traces()?;
         }
         // Every pair is evaluated and the first refusal in pair order is returned (#1082).
         let drifts: Vec<Result<Array2<f64>, CustomFamilyError>> = pairs
@@ -833,9 +758,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
         factor: &Array2<f64>,
         triples: &[PairResponse],
     ) -> Result<Option<Vec<f64>>, CustomFamilyError> {
-        let Some(family) = self.family.jeffreys_third_information_derivative() else {
-            return Ok(None);
-        };
         let mut distinct = Vec::new();
         let pairs: Vec<(usize, usize)> = triples
             .iter()
@@ -848,9 +770,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             .collect();
         let directions = as_columns(self.total, distinct.iter().copied());
         let trace = self.base.curvature_trace(factor);
-        let Some((slope, curvature)) = family.traced_axis_derivatives(
-            &self.states,
-            &self.specs,
+        let Some((slope, curvature)) = self.information.traced_along_each(
             self.base.ambient_eigenbasis(),
             trace.axis_weights(),
             &directions,
@@ -892,6 +812,6 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
     }
 
     fn completion_action_is_supplied(&self) -> bool {
-        self.family.jeffreys_third_information_derivative().is_some()
+        self.family.jeffreys_information_order() >= 3
     }
 }

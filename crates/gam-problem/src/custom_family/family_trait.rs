@@ -965,6 +965,31 @@ pub trait CustomFamily {
         Ok(None)
     }
 
+    /// The information that the Jeffreys term reads at these states, with its derivatives. The term
+    /// and the outer calculus ask for it once per mode and share it.
+    fn joint_jeffreys_information(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+    ) -> Arc<dyn super::information::Information>
+    where
+        Self: Sized + Clone + Send + Sync + 'static,
+    {
+        Arc::new(super::information::InformationOfHooks::new(self, block_states, specs))
+    }
+
+    /// How many exact derivatives [`Self::joint_jeffreys_information`] has: two for the term, three
+    /// for an exact outer Hessian, four where the criterion prices the completion.
+    fn jeffreys_information_order(&self) -> usize {
+        if self.jeffreys_completion_outer_derivatives().is_some() {
+            4
+        } else if self.jeffreys_third_information_derivative().is_some() {
+            3
+        } else {
+            2
+        }
+    }
+
     /// Optional Tier-B Jeffreys information matrix.
     ///
     /// Defaults to the exact joint Newton Hessian for existing families.
