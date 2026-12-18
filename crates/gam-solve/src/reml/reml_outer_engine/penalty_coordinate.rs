@@ -381,8 +381,8 @@ impl InvertedSpan {
     }
 
     /// The active eigenpairs of an exact dense spectral operator, with the regularized eigenvalues
-    /// its `solve` divides by. An operator priced from a root resolves `σ` wherever the root
-    /// resolves `√σ`, so its band is the square of the root's. Where an LLT proved a floor under
+    /// its `solve` divides by. One read off a root resolves the softest to the root's own relative
+    /// error, as [`InverseRoot::span`] does. Where an LLT proved a floor under
     /// `H`'s smallest eigenvalue, the computed one is at most its distance to that floor too high.
     /// A computed one below the floor is off by its own size, and the kernels were built from it:
     /// it keeps the eigensolver's band.
@@ -395,13 +395,13 @@ impl InvertedSpan {
             op.eigenvectors.select(ndarray::Axis(1), &active),
             active.iter().map(|&j| op.reg_eigenvalues[j]).collect(),
         );
-        if let Some(root) = &op.root {
-            span.rounding_band = root.band * root.band;
-        }
         let softest = active
             .iter()
             .map(|&j| op.raw_eigenvalues[j])
             .fold(f64::INFINITY, f64::min);
+        if let Some(root) = &op.root {
+            span.rounding_band = softest * root.logdet_error;
+        }
         if let Some(floor) = op.softest_floor.filter(|floor| softest > *floor) {
             span.rounding_band = span.rounding_band.min(softest - floor);
         }

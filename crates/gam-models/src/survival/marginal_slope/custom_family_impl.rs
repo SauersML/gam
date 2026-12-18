@@ -360,10 +360,7 @@ impl CustomFamily for SurvivalMarginalSlopeFamily {
                 block_states.len()
             ));
         }
-        if self.per_z_slope_active() {
-            return Ok(None);
-        }
-        if !self.composed() {
+        if !self.composed() && !self.per_z_slope_active() {
             return in_slope_frame!(self, P, Frame, {
                 let kern = SurvivalMarginalSlopeRowKernel::<P, Frame>::new(
                     self.clone(),

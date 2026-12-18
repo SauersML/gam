@@ -2078,19 +2078,6 @@ impl AnchorTaylor {
         (parts[ANCHOR_TAYLOR_ORDER].abs() <= parts[1].abs()).then(|| parts.iter().rev().sum())
     }
 
-    /// `∂_q^i ∂_b^j α = i!·j!·c[i][j]` for any `i + j ≤ 5`. The table is
-    /// solved in density-normalized units, so every partial it holds stays
-    /// finite where each node's density underflows; a consumer that reads the
-    /// anchor's fifth order from here needs no linear-probability Jacobian
-    /// (gam#3639).
-    pub(crate) fn partial(&self, i: usize, j: usize) -> f64 {
-        assert!(
-            i + j <= ANCHOR_TAYLOR_ORDER,
-            "anchor Taylor table holds partials through total order {ANCHOR_TAYLOR_ORDER}, asked for ({i}, {j})"
-        );
-        FACTORIAL[i] * FACTORIAL[j] * self.coefficients[i][j]
-    }
-
     /// `α` over any carrier: the table composed with `(q − q*, b − b*)`.
     /// `delta_b` is the observed-slope carrier with its value channel zero.
     #[inline]

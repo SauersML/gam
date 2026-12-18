@@ -623,50 +623,6 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         Ok(derivative.map(|derivative| derivative.to_dense(&cache.slices)))
     }
 
-    fn exact_newton_joint_psihessian_second_directional_derivative_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if specs.len() != block_states.len()
-            || specs.iter().zip(block_states).any(|(spec, state)| spec.design.ncols() != state.beta.len())
-        {
-            return Err("BMS third information derivative: coefficient blocks disagree with their specifications".to_string());
-        }
-        self.rigid_hyper_information_third_axes(
-            block_states,
-            hyper_layout,
-            psi_index,
-            None,
-            Some(d_beta_flat),
-        )
-    }
-
-    fn exact_newton_joint_psisecond_order_hessian_directional_derivative_all_beta_axes(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        hyper_layout: &crate::custom_family::CustomFamilyHyperLayout,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if specs.len() != block_states.len()
-            || specs.iter().zip(block_states).any(|(spec, state)| spec.design.ncols() != state.beta.len())
-        {
-            return Err("BMS third information derivative: coefficient blocks disagree with their specifications".to_string());
-        }
-        self.rigid_hyper_information_third_axes(
-            block_states,
-            hyper_layout,
-            psi_i,
-            Some(psi_j),
-            None,
-        )
-    }
-
     fn exact_newton_joint_psi_workspace(
         &self,
         block_states: &[ParameterBlockState],
@@ -675,15 +631,11 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
     ) -> Result<Option<Arc<dyn ExactNewtonJointPsiWorkspace>>, String> {
         crate::custom_family::validate_blockspec_consistency(specs)
             .map_err(|err| format!("BernoulliMarginalSlopeFamily psi workspace: {err}"))?;
-        Ok(Some(Arc::new(
-            crate::marginal_slope_shared::MarginalSlopeExactNewtonPsiWorkspace::new(
-                BernoulliMarginalSlopeExactNewtonJointPsiWorkspace::new(
-                    self.clone(),
-                    block_states.to_vec(),
-                    hyper_layout.clone(),
-                )?,
-            ),
-        )))
+        Ok(Some(Arc::new(BernoulliMarginalSlopeExactNewtonJointPsiWorkspace::new(
+            self.clone(),
+            block_states.to_vec(),
+            hyper_layout.clone(),
+        )?)))
     }
 
     /// The residual repair block's coefficients are read directly by its row
@@ -928,33 +880,6 @@ impl ExactNewtonJointHessianWorkspace for BernoulliMarginalSlopeExactNewtonJoint
         Ok(derivatives.first().map(|derivative| derivative.to_dense(&self.cache.slices)))
     }
 
-    /// Every canonical axis's Hessian derivative, served from this workspace's own exact cache.
-    ///
-    /// Without it, each Jeffreys term forms its axes through the family, which for a flex
-    /// fit rebuilds the exact cache at a β this workspace already holds (#979). The rigid path
-    /// declines: its family route is one batched row-kernel pass and builds no flex cache. The
-    /// family hook's trust gate refuses only an untrusted layout whose joint Hessian is
-    /// block-diagonal. A flex layout never is, because its score-warp and link-deviation blocks
-    /// enter every row's likelihood jointly with the marginal and slope blocks. Testing coupling
-    /// here would re-form that Hessian through the family, which is the rebuild this hook exists
-    /// to avoid.
-    fn directional_derivative_all_axes(&self) -> Result<Option<Vec<Array2<f64>>>, String> {
-        if !self.family.effective_flex_active(&self.block_states)? {
-            return Ok(None);
-        }
-        let total = self.cache.slices.total;
-        let mut axes = Vec::with_capacity(total);
-        for index in 0..total {
-            let mut axis = Array1::<f64>::zeros(total);
-            axis[index] = 1.0;
-            match self.directional_derivative(&axis)? {
-                Some(derivative) => axes.push(derivative),
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(axes))
-    }
-
     fn second_directional_derivative_operator(
         &self,
         d_beta_u_flat: &Array1<f64>,
@@ -1100,95 +1025,30 @@ impl BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
     }
 }
 
-impl gam_problem::ExactNewtonJointPsiAxisContractions
-    for BernoulliMarginalSlopeExactNewtonJointPsiWorkspace
-{
-    fn hessian_all_beta_axes_contractions(
-        &self,
-        kernels: &dyn Fn() -> Vec<Array2<f64>>,
-        mixed_weights: &[Array2<f64>],
-    ) -> Result<Option<Vec<(Array2<f64>, Array1<f64>)>>, String> {
-        // The same domain as the rigid all-beta-axes sweep: every axis a design
-        // derivative, on a rigid link.
-        let total = self.hyper_layout.len();
-        if total == 0
-            || self.hyper_layout.family_axis_count() != 0
-            || self.family.effective_flex_active(&self.block_states)?
-        {
-            return Ok(None);
-        }
-        let Some(axes) =
-            self.family.psi_axes(self.hyper_layout.design_derivative_blocks(), total)?
-        else {
-            return Ok(None);
-        };
-        self.family
-            .rigid_psi_hessian_all_beta_axes_contractions(
-                &self.block_states,
-                &axes,
-                &self.cache,
-                &kernels(),
-                mixed_weights,
-            )
-            .map(Some)
+impl BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
+    /// Whether the hyperparameter is the log frailty scale, which moves no design.
+    fn is_log_frailty_scale(&self, psi_index: usize) -> bool {
+        self.hyper_layout.family_axis(psi_index) == Some(0)
     }
 }
 
-impl crate::marginal_slope_shared::MarginalSlopePsiFamily
-    for BernoulliMarginalSlopeExactNewtonJointPsiWorkspace
-{
-    fn hessian_second_directional_derivative_all_beta_axes(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family.rigid_hyper_information_third_axes(
-            &self.block_states,
-            &self.hyper_layout,
-            psi_index,
-            None,
-            Some(d_beta_flat),
-        )
-    }
-
-    fn second_order_hessian_directional_derivative_all_beta_axes(
-        &self,
-        psi_i: usize,
-        psi_j: usize,
-    ) -> Result<Option<Vec<Array2<f64>>>, String> {
-        self.family.rigid_hyper_information_third_axes(
-            &self.block_states,
-            &self.hyper_layout,
-            psi_i,
-            Some(psi_j),
-            None,
-        )
-    }
-
-    fn is_sigma_aux(&self, psi_index: usize) -> bool {
-        self.hyper_layout.family_axis(psi_index) == Some(0)
-    }
-
-    fn sigma_first_order_terms(&self) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.family.sigma_exact_joint_psi_terms(
-            &self.block_states,
-        )
-    }
-
-    fn psi_first_order_terms(
+impl ExactNewtonJointPsiWorkspace for BernoulliMarginalSlopeExactNewtonJointPsiWorkspace {
+    fn first_order_terms(
         &self,
         psi_index: usize,
     ) -> Result<Option<ExactNewtonJointPsiTerms>, String> {
-        self.family
-            .exact_newton_joint_psi_terms_from_cache(
-                &self.block_states,
-                self.hyper_layout.design_derivative_blocks(),
-                psi_index,
-                &self.cache,
-            )
+        if self.is_log_frailty_scale(psi_index) {
+            return self.family.sigma_exact_joint_psi_terms(&self.block_states);
+        }
+        self.family.exact_newton_joint_psi_terms_from_cache(
+            &self.block_states,
+            self.hyper_layout.design_derivative_blocks(),
+            psi_index,
+            &self.cache,
+        )
     }
 
-    fn psi_first_order_terms_all(&self) -> Result<Option<Vec<ExactNewtonJointPsiTerms>>, String> {
+    fn first_order_terms_all(&self) -> Result<Option<Vec<ExactNewtonJointPsiTerms>>, String> {
         let total = self.hyper_layout.len();
         if total == 0 {
             return Ok(Some(Vec::new()));
@@ -1201,131 +1061,58 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
         else {
             return Ok(None);
         };
-        let results = self.family.run_psi_row_pass_for_axes(
-            &self.block_states,
-            &self.cache,
-            &axes,
-        )?;
-        Ok(Some(results))
+        self.family.run_psi_row_pass_for_axes(&self.block_states, &self.cache, &axes).map(Some)
     }
 
-    fn psi_all_beta_axes_contractions(
-        &self,
-    ) -> Option<&dyn gam_problem::ExactNewtonJointPsiAxisContractions> {
-        Some(self)
-    }
-
-    fn both_sigma_aux_second_order(&self, psi_i: usize, psi_j: usize) -> bool {
-        self.hyper_layout.family_axis(psi_i) == Some(0)
-            && self.hyper_layout.family_axis(psi_j) == Some(0)
-    }
-
-    fn sigma_second_order_terms(
-        &self,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.family
-            .sigma_exact_joint_psisecond_order_terms(&self.block_states)
-    }
-
-    fn mixed_sigma_aux_second_order(
-        &self,
-    ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        Err("bernoulli marginal-slope mixed log-sigma/spatial psi second derivatives require cross auxiliary terms; only pure log-sigma second derivatives are supported"
-            .to_string())
-    }
-
-    fn psi_second_order_terms(
+    fn second_order_terms(
         &self,
         psi_i: usize,
         psi_j: usize,
     ) -> Result<Option<ExactNewtonJointPsiSecondOrderTerms>, String> {
-        self.family
-            .exact_newton_joint_psisecond_order_terms_from_cache(
+        match (self.is_log_frailty_scale(psi_i), self.is_log_frailty_scale(psi_j)) {
+            (true, true) => self.family.sigma_exact_joint_psisecond_order_terms(&self.block_states),
+            (false, false) => self.family.exact_newton_joint_psisecond_order_terms_from_cache(
                 &self.block_states,
                 self.hyper_layout.design_derivative_blocks(),
                 psi_i,
                 psi_j,
                 &self.cache,
-            )
+            ),
+            _ => Err("bernoulli marginal-slope mixed log-sigma/spatial psi second derivatives \
+                 require cross auxiliary terms; only pure log-sigma second derivatives are supported"
+                .to_string()),
+        }
     }
 
-    fn psi_second_order_terms_contracted(
+    /// One pass over the rows along the combined direction, for the designs' hyperparameters. The
+    /// log frailty scale has no such pass, so a direction that moves it is taken pair by pair.
+    fn second_order_terms_contracted(
         &self,
         alpha_psi: &[f64],
     ) -> Result<Option<gam_problem::ExactNewtonJointPsiSecondOrderContracted>, String> {
-        self.family
-            .exact_newton_joint_psisecond_order_terms_contracted_from_cache(
-                &self.block_states,
-                self.hyper_layout.design_derivative_blocks(),
-                alpha_psi,
-                &self.cache,
-            )
+        if (0..alpha_psi.len()).any(|j| alpha_psi[j] != 0.0 && self.is_log_frailty_scale(j)) {
+            return Ok(None);
+        }
+        self.family.exact_newton_joint_psisecond_order_terms_contracted_from_cache(
+            &self.block_states,
+            self.hyper_layout.design_derivative_blocks(),
+            alpha_psi,
+            &self.cache,
+        )
     }
 
-    fn sigma_hessian_directional_derivative(
-        &self,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        self.family
-            .sigma_exact_joint_psihessian_directional_derivative(
-                &self.block_states,
-                d_beta_flat,
-            )
-    }
-
-    fn hessian_directional_derivatives_all_beta_axes(
+    fn hessian_directional_derivative(
         &self,
         psi_index: usize,
-        total: usize,
-    ) -> Result<Option<Vec<gam_problem::DriftDerivResult>>, String> {
+        d_beta_flat: &Array1<f64>,
+    ) -> Result<Option<gam_problem::DriftDerivResult>, String> {
         use gam_problem::DriftDerivResult;
-        if total != self.cache.slices.total {
-            return Err(format!(
-                "BMS psi derivative tensor: requested {total} coefficients, expected {}",
-                self.cache.slices.total
-            ));
-        }
-        let sigma = self.is_sigma_aux(psi_index);
-        if !sigma && !self.family.effective_flex_active(&self.block_states)? {
-            return self
+        if self.is_log_frailty_scale(psi_index) {
+            let derivative = self
                 .family
-                .rigid_psi_hessian_all_beta_axes(
-                    &self.block_states,
-                    self.hyper_layout.design_derivative_blocks(),
-                    psi_index,
-                    &self.cache,
-                )
-                .map(|axes| {
-                    axes.map(|axes| axes.into_iter().map(DriftDerivResult::Dense).collect())
-                });
+                .sigma_exact_joint_psihessian_directional_derivative(&self.block_states, d_beta_flat)?;
+            return Ok(derivative.map(DriftDerivResult::Dense));
         }
-        // Auxiliary-scale and flexible-link models have additional primary
-        // directions. Their exact directional operators retain that calculus.
-        let mut axes = Vec::with_capacity(total);
-        let mut direction = Array1::zeros(total);
-        for axis in 0..total {
-            direction[axis] = 1.0;
-            let derivative = if sigma {
-                self.sigma_hessian_directional_derivative(&direction)?
-                    .map(DriftDerivResult::Dense)
-            } else {
-                self.psi_hessian_directional_derivative(psi_index, &direction)?
-                    .map(DriftDerivResult::Operator)
-            };
-            let Some(derivative) = derivative else {
-                return Ok(None);
-            };
-            axes.push(derivative);
-            direction[axis] = 0.0;
-        }
-        Ok(Some(axes))
-    }
-
-    fn psi_hessian_directional_derivative(
-        &self,
-        psi_index: usize,
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Arc<dyn HyperOperator>>, String> {
         let derivative = self.family.joint_psi_hessian_derivative(
             &self.block_states,
             self.hyper_layout.design_derivative_blocks(),
@@ -1334,7 +1121,7 @@ impl crate::marginal_slope_shared::MarginalSlopePsiFamily
             &self.cache,
         )?;
         Ok(derivative.map(|derivative| {
-            Arc::new(derivative.into_operator(&self.cache.slices)) as Arc<dyn HyperOperator>
+            DriftDerivResult::Operator(Arc::new(derivative.into_operator(&self.cache.slices)))
         }))
     }
 }

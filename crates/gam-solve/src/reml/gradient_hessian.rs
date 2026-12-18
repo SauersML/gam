@@ -876,7 +876,6 @@ impl<'a> RemlState<'a> {
             scale_log_normalizer_cache: std::sync::Mutex::new(None),
             positive_weight_observation_count_cache: std::sync::OnceLock::new(),
             rho_weight_anchor_cache: std::sync::OnceLock::new(),
-            data_root_cache: Default::default(),
             penalty_unit_spectra: RwLock::new(None),
         })
     }
@@ -960,8 +959,6 @@ impl<'a> RemlState<'a> {
             .flat_glm_first_step_gram
             .write()
             .expect("flat-GLM first-step Gram cache lock poisoned") = None;
-        // The root-scale operator's data root is keyed to the same design.
-        self.data_root_cache.clear();
         self.cache_manager.clear_eval_and_factor_caches();
         self.cache_manager
             .pirls_cache
@@ -1991,6 +1988,7 @@ impl<'a> RemlState<'a> {
             firth_dense_operator,
             expected_curvature,
             penalty_pseudologdet: std::sync::OnceLock::new(),
+            penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             applied_canonical_penalties: std::sync::OnceLock::new(),
             penalty_scores_at_mode: std::sync::OnceLock::new(),
@@ -2110,6 +2108,7 @@ impl<'a> RemlState<'a> {
             // A link with a shape takes the dense builder.
             expected_curvature: None,
             penalty_pseudologdet: std::sync::OnceLock::new(),
+            penalized_root: std::sync::OnceLock::new(),
             criterion_rank_decision: std::sync::OnceLock::new(),
             // Seeded, not left empty: this bundle's sparse system and its
             // `logdet_s_pos` / `det1_values` were already built from THESE

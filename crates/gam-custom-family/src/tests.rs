@@ -12,14 +12,13 @@ use gam_problem::test_support::spec_from_dense;
 use ndarray::array;
 
 /// The ψ coordinates of `family` on the workspace given, with its Jeffreys term where it has
-/// one, and their callbacks with `second_order`.
+/// one, and their callbacks.
 fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
     family: &F,
     states: &[ParameterBlockState],
     specs: &[ParameterBlockSpec],
     layout: CustomFamilyHyperLayout,
     likelihood: Arc<dyn ExactNewtonJointPsiWorkspace>,
-    second_order: bool,
 ) -> Result<ExtCoordBundle, CustomFamilyError> {
     let jeffreys = OuterJeffreys::at(family, states, specs)?
         .map(|jeffreys| jeffreys.calculus);
@@ -34,7 +33,7 @@ fn psi_coordinates<F: CustomFamily + Clone + Send + Sync + 'static>(
         Some(likelihood),
         jeffreys.as_ref(),
         false,
-        second_order,
+        true,
     )
 }
 
@@ -830,7 +829,7 @@ fn seeded_symmetric(seed: f64) -> Array2<f64> {
     (&raw + &raw.t()).mapv(|value| 0.5 * value)
 }
 
-/// `∂_ψ D_βH[e_a]` of the two tests below.
+/// `∂_ψ D_βH[e_a]` of [`MovingInformation`].
 fn mixed_axis_tensor(psi: usize, axis: usize) -> Array2<f64> {
     seeded_symmetric(20.0 + 3.0 * psi as f64 + 1.7 * axis as f64)
 }
@@ -855,11 +854,8 @@ fn twice_moved_information(psi_i: usize, psi_j: usize) -> Array2<f64> {
 }
 
 /// The ψ workspace of a likelihood whose value and score do not move along its two ψ axes, so the
-/// coordinates hold the Jeffreys term's motion alone. With `contracts` it contracts the tensors
-/// `{∂_ψ D_βH[e_a]}` itself and must not be asked for them.
-struct MovingInformation {
-    contracts: bool,
-}
+/// coordinates hold the Jeffreys term's motion alone.
+struct MovingInformation;
 
 impl ExactNewtonJointPsiWorkspace for MovingInformation {
     fn first_order_terms_all(&self) -> Result<Option<Vec<ExactNewtonJointPsiTerms>>, String> {
@@ -888,7 +884,6 @@ impl ExactNewtonJointPsiWorkspace for MovingInformation {
         psi_index: usize,
         direction: &Array1<f64>,
     ) -> Result<Option<DriftDerivResult>, String> {
-        assert!(!self.contracts, "a workspace that contracts the axis tensors forms none");
         let mut derivative = Array2::<f64>::zeros((3, 3));
         for (axis, &weight) in direction.iter().enumerate() {
             derivative.scaled_add(weight, &mixed_axis_tensor(psi_index, axis));
@@ -907,33 +902,9 @@ impl ExactNewtonJointPsiWorkspace for MovingInformation {
                 .collect(),
         ))
     }
-
-    fn all_beta_axes_contractions(
-        &self,
-    ) -> Option<&dyn gam_problem::ExactNewtonJointPsiAxisContractions> {
-        if self.contracts { Some(self) } else { None }
-    }
 }
 
-impl gam_problem::ExactNewtonJointPsiAxisContractions for MovingInformation {
-    fn hessian_all_beta_axes_contractions(
-        &self,
-        kernels: &dyn Fn() -> Vec<Array2<f64>>,
-        mixed_weights: &[Array2<f64>],
-    ) -> Result<Option<Vec<(Array2<f64>, Array1<f64>)>>, String> {
-        let kernels = kernels();
-        let contracted = mixed_weights.iter().enumerate().map(|(psi, weight)| {
-            let along = |axis, matrix: &Array2<f64>| (mixed_axis_tensor(psi, axis) * matrix).sum();
-            (
-                Array2::from_shape_fn((3, 3), |(a, b)| along(a, &kernels[b])),
-                Array1::from_shape_fn(3, |a| along(a, weight)),
-            )
-        });
-        Ok(Some(contracted.collect()))
-    }
-}
-
-/// The point at which the two tests below read [`MovingInformation`], and its two ψ axes.
+/// The point at which the test below reads [`MovingInformation`], and its two ψ axes.
 fn moving_information_point()
 -> (Vec<ParameterBlockSpec>, Vec<ParameterBlockState>, CustomFamilyHyperLayout) {
     let specs = vec![spec_from_dense("moving-information", array![[1.0, 0.5, -0.25]])];
@@ -946,41 +917,6 @@ fn moving_information_point()
     (specs, states, layout)
 }
 
-/// gam#979: a workspace that contracts `{∂_ψ D_βH[e_a]}` itself gives the explicit ψ motion of the
-/// Jeffreys score and curvature that the formed tensors give, and nobody forms them.
-#[test]
-pub(crate) fn contracted_explicit_jeffreys_psi_route_matches_materialized_route_979() {
-    fn largest<'v>(values: impl IntoIterator<Item = &'v f64>) -> f64 {
-        values.into_iter().fold(0.0_f64, |most, value| most.max(value.abs()))
-    }
-    let coordinates = |contracts: bool| {
-        let (specs, states, layout) = moving_information_point();
-        let workspace = Arc::new(MovingInformation { contracts });
-        psi_coordinates(&soft_information_family(), &states, &specs, layout, workspace, false)
-            .expect("explicit-psi Jeffreys coordinates")
-            .coords
-    };
-    let (formed, contracted) = (coordinates(false), coordinates(true));
-    assert_eq!((formed.len(), contracted.len()), (2, 2));
-    for (psi, (formed, contracted)) in formed.iter().zip(&contracted).enumerate() {
-        assert!(
-            (formed.a - contracted.a).abs() <= 1e-12 * formed.a.abs().max(1.0),
-            "psi axis {psi}: value {} against {}",
-            contracted.a,
-            formed.a
-        );
-        let (scale, gap) = (largest(&formed.g), largest(&(&formed.g - &contracted.g)));
-        assert!(scale > 1e-8, "psi axis {psi}: the score has no explicit motion");
-        assert!(gap <= 1e-10 * scale, "psi axis {psi}: the scores differ by {gap:e} of {scale:e}");
-        let [formed, contracted] = [formed, contracted]
-            .map(|coordinate| coordinate.drift.dense.as_ref().expect("a dense drift"));
-        let explicit = largest(&(formed - &moved_information(psi)));
-        assert!(explicit > 1e-8, "psi axis {psi}: the curvature has no explicit motion");
-        let (scale, gap) = (largest(formed), largest(&(formed - contracted)));
-        assert!(gap <= 1e-10 * scale, "psi axis {psi}: the drifts differ by {gap:e} of {scale:e}");
-    }
-}
-
 /// The explicit ψ derivatives of `−Φ`, `Φ = ½ log|Z_Jᵀ H Z_J|₊`, are the central differences of
 /// `Φ` along the information's own ψ motion, for one axis and for a pair (gam#4313).
 #[test]
@@ -989,8 +925,8 @@ pub(crate) fn jeffreys_psi_motion_is_the_derivative_of_its_log_determinant_4313(
     let family = soft_information_family();
     let information = &family.information;
     let (specs, states, layout) = moving_information_point();
-    let workspace = Arc::new(MovingInformation { contracts: false });
-    let bundle = psi_coordinates(&family, &states, &specs, layout, workspace, true)
+    let workspace = Arc::new(MovingInformation);
+    let bundle = psi_coordinates(&family, &states, &specs, layout, workspace)
         .expect("explicit-psi Jeffreys coordinates");
     let pairs = bundle.ext_ext_fn.expect("psi pairs");
 
