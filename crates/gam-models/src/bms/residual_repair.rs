@@ -31,11 +31,11 @@
 //!
 //! # Where the block lives in the row program
 //!
-//! The rigid marginal-slope kernel is a `RowKernel<2>` over the primaries
-//! `(q, g)`, each a row-linear predictor of its block. The anchor reads `β`
+//! A rigid marginal-slope row has the primaries `(q, g)`, each a row-linear
+//! predictor of its block. The anchor reads `β`
 //! beyond the row-linear read `t = r_iᵀβ`: through `u = βᵀγ` and the quadratic
 //! form `v = βᵀΣ_rrβ`. Those three are the only way `β` enters the row, so the
-//! residual kernel (`residual_repair_kernel`) is a `RowKernel<5>` over
+//! residual kernel (`residual_repair_kernel`) has the five primaries
 //! `(η_m, g, t, u, v)` whatever the width, with every primary-space channel
 //! derived by the canonical jet lowering of the ONE row program
 //! `residual_row_nll`. The coefficient-space channels are the chain rule

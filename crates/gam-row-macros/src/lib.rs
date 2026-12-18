@@ -2641,11 +2641,11 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// The order-2 function computes each nonzero gradient and packed Hessian
 /// component once and scatters Hessian symmetry only at the output seam.
 ///
-/// Two-primary programs may request `emit [fifth]` for the full symmetric
-/// fifth tensor. Such a program must supply six derivatives per leaf: either
-/// six `supplied` entries or a second builder with the sixth entry, declared as
-/// `leaf => order_four => order_five`. Lower-order emissions continue to call
-/// the order-four builder, preserving their evaluation cost.
+/// `emit [fifth_contracted]` gives the fifth derivative along three directions.
+/// Such a program must supply six derivatives per leaf: either six `supplied`
+/// entries or a second builder with the sixth entry, declared as
+/// `leaf => order_four => order_five`. The other surfaces continue to call the
+/// order-four builder, preserving their evaluation cost.
 ///
 /// A constant may be declared with the role `name: sign`, a value in
 /// `{-1, +1}`: its square is one, so a composition on `scale(x, s)` forms
@@ -2654,7 +2654,7 @@ pub fn row_atom(input: TokenStream) -> TokenStream {
 /// (`s·s` is exactly one in floating point), so every surface still agrees.
 ///
 /// A constant declared `name: stack` is a whole supplied stack: one `[f64; 5]`
-/// parameter (`[f64; 6]` with a fifth-order surface), its own leaf in
+/// parameter (`[f64; 6]` with `fifth_contracted`), its own leaf in
 /// `compose(name, x)`, and readable by entry as the scalars `name_0`, `name_1`, ….
 ///
 /// `information(leaf, q, ...)` returns the expected information `f(q)·q_a·q_b`

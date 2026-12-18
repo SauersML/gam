@@ -105,29 +105,6 @@ impl From<crate::block_layout::block_count::BlockCountMismatch> for GamlssError 
     }
 }
 
-pub(crate) const GAMLSS_PROJECTED_TRACE_TARGET_BYTES: usize = 32 * 1024 * 1024;
-
-pub(crate) const GAMLSS_PROJECTED_TRACE_MIN_CHUNK_ROWS: usize = 64;
-
-pub(crate) const GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS: usize = 8192;
-
-pub(crate) fn gamlss_projected_trace_chunk_rows(
-    rank: usize,
-    projected_channel_count: usize,
-    gram_column_count: usize,
-) -> usize {
-    let per_row_values = rank
-        .saturating_mul(projected_channel_count.max(1))
-        .saturating_add(gram_column_count.max(1))
-        .max(1);
-    let per_row_bytes = per_row_values.saturating_mul(std::mem::size_of::<f64>());
-    let rows = GAMLSS_PROJECTED_TRACE_TARGET_BYTES / per_row_bytes.max(1);
-    rows.clamp(
-        GAMLSS_PROJECTED_TRACE_MIN_CHUNK_ROWS,
-        GAMLSS_PROJECTED_TRACE_MAX_CHUNK_ROWS,
-    )
-}
-
 pub(crate) fn exact_design_row_chunks(
     n: usize,
     p: usize,

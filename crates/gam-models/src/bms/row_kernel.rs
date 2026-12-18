@@ -1,24 +1,25 @@
 use super::exact_eval_cache::*;
 use super::family::*;
 use super::gradient_paths::*;
-use super::hessian_paths::*;
 use super::joint_rows::fold_rows;
 use super::*;
 use crate::fnv1a::Fnv1a;
-use rayon::iter::IndexedParallelIterator;
+use crate::gamlss::SharedDesign;
+use crate::gamlss::channel_rows::{Channels, RowLoss, SecondOrderRow};
+use crate::gamlss::likelihood_rows::{PointRows, RowWorkspace};
 use std::sync::{Mutex, OnceLock};
 
 /// Rows summed between two looks at the early-exit threshold.
 const LINE_SEARCH_EARLY_EXIT_ROWS: usize = 10_000;
 
 // The rigid rows' third and fourth tensors at the last two coefficient points. Every
-// outer evaluation builds a fresh [`BernoulliRigidRowKernel`], and a value and a gradient
-// at one point, or a line search that returns to one, would each build the tensors of
-// every row again. The key is a fingerprint of all that a tensor reads. A kernel looks its
-// table up under the store lock, so every kernel at one point holds the same table, and
-// each row of it is built once, by its first reader (gam#3022).
-type RigidThirdRows = RowTensors<[[[f64; 2]; 2]; 2]>;
-type RigidFourthRows = RowTensors<[[[[f64; 2]; 2]; 2]; 2]>;
+// outer evaluation builds fresh [`RigidRows`], and a value and a gradient at one point,
+// or a line search that returns to one, would each build the tensors of every row again.
+// The key is a fingerprint of all that a tensor reads. A table is looked up under the
+// store lock, so all rows at one point share it, and each row of it is built once, by its
+// first reader (gam#3022).
+pub(super) type RigidThirdRows = RowTensors<[[[f64; 2]; 2]; 2]>;
+pub(super) type RigidFourthRows = RowTensors<[[[[f64; 2]; 2]; 2]; 2]>;
 
 pub(super) struct SharedRigidTensorStore {
     third: Vec<(u64, Arc<RigidThirdRows>)>,
@@ -76,39 +77,106 @@ fn rigid_tensor_store(family: &BernoulliMarginalSlopeFamily) -> &Mutex<SharedRig
     }
 }
 
-// ── RowKernel<2> implementation (rigid path only) ────────────────────
-
-pub(super) struct BernoulliRigidRowKernel {
-    pub(super) family: BernoulliMarginalSlopeFamily,
-    pub(super) block_states: Vec<ParameterBlockState>,
-    pub(super) slices: BlockSlices,
-    /// The rows' third tensors, shared by every kernel at this coefficient point.
-    pub(super) third_rows: gam_runtime::resource::RayonSafeOnce<Arc<RigidThirdRows>>,
-    /// The rows' fourth tensors, as `third_rows`.
-    pub(super) fourth_rows: gam_runtime::resource::RayonSafeOnce<Arc<RigidFourthRows>>,
+/// The third derivatives of an ordinary row's negative log-likelihood in its two primaries, the
+/// marginal index and the slope, and, for two directions, the fourth.
+pub(super) struct RigidRowTensors {
+    third: [[[f64; 2]; 2]; 2],
+    fourth: Option<[[[[f64; 2]; 2]; 2]; 2]>,
 }
 
-impl BernoulliRigidRowKernel {
+impl RowLoss<2> for RigidRowTensors {
+    fn gradient(&self) -> Result<[f64; 2], String> {
+        Err("the tensors of a rigid row do not hold its gradient".to_string())
+    }
+
+    fn curvature(&self, along: &[&[f64; 2]]) -> Result<[[f64; 2]; 2], String> {
+        match (along, &self.fourth) {
+            ([u], _) => Ok(contract_third_full(&self.third, u[0], u[1])),
+            ([u, v], Some(fourth)) => Ok(contract_fourth_full(fourth, u[0], u[1], v[0], v[1])),
+            _ => Err(format!(
+                "the tensors of a rigid row were not built for {} directions",
+                along.len()
+            )),
+        }
+    }
+}
+
+/// The rows of a model without deviations and without a residual block, at fixed block states.
+pub(super) struct RigidRows {
+    family: BernoulliMarginalSlopeFamily,
+    block_states: Vec<ParameterBlockState>,
+    /// The marginal design and the slope's.
+    designs: [SharedDesign; 2],
+}
+
+impl RigidRows {
     pub(super) fn new(
-        family: BernoulliMarginalSlopeFamily,
-        block_states: Vec<ParameterBlockState>,
+        family: &BernoulliMarginalSlopeFamily,
+        block_states: &[ParameterBlockState],
     ) -> Self {
-        let slices = block_slices(&family);
         Self {
-            family,
-            block_states,
-            slices,
-            third_rows: gam_runtime::resource::RayonSafeOnce::new(),
-            fourth_rows: gam_runtime::resource::RayonSafeOnce::new(),
+            family: family.clone(),
+            block_states: block_states.to_vec(),
+            designs: [&family.marginal_design, &family.slope_design].map(SharedDesign::new),
         }
     }
 
-    pub(super) fn row_third_full(&self, row: usize) -> Result<[[[f64; 2]; 2]; 2], String> {
+    fn reading<R: RowLoss<2>>(&self, rows: Vec<R>) -> PointRows<2, R> {
+        PointRows { channels: Channels::new(&self.designs, &[]), rows }
+    }
+
+    /// The log-likelihood, and the rows of the loss to second order.
+    pub(super) fn to_second_order(&self) -> Result<(f64, PointRows<2, SecondOrderRow<2>>), String> {
+        let rows = (0..self.family.y.len()).into_par_iter().map(|row| {
+            let marginal = self.family.marginal_link_map(self.block_states[0].eta[row])?;
+            let slope = self.block_states[1].eta[row];
+            let (value, gradient, hessian) =
+                self.family.rigid_row_kernel_eval(row, marginal, slope)?;
+            Ok((value, SecondOrderRow { gradient, hessian }))
+        });
+        let rows = rows.collect::<Result<Vec<_>, String>>()?;
+        let (values, rows): (Vec<f64>, Vec<SecondOrderRow<2>>) = rows.into_iter().unzip();
+        let log_likelihood = sum_row_log_likelihoods(values.len(), None, |row| Ok(-values[row]))?;
+        Ok((log_likelihood, self.reading(rows)))
+    }
+
+    /// The rows for derivatives of the Hessian along `directions` directions. Rows that no
+    /// earlier evaluation left in the store are built in one parallel pass.
+    pub(super) fn derivatives(
+        &self,
+        directions: usize,
+    ) -> Result<PointRows<2, RigidRowTensors>, String> {
+        let table = self.third_table();
+        let mut rows: Vec<RigidRowTensors> = table
+            .all_rows(|row| self.third(row))?
+            .into_iter()
+            .map(|&third| RigidRowTensors { third, fourth: None })
+            .collect();
+        if directions > 1 {
+            let table = self.fourth_table();
+            for (row, &fourth) in rows.iter_mut().zip(table.all_rows(|row| self.fourth(row))?) {
+                row.fourth = Some(fourth);
+            }
+        }
+        Ok(self.reading(rows))
+    }
+
+    pub(super) fn workspace(self) -> Result<RowWorkspace, String> {
+        let (log_likelihood, rows) = self.to_second_order()?;
+        Ok(RowWorkspace::new(
+            Box::new(rows),
+            Some(0),
+            move || Ok(log_likelihood),
+            move |directions| Ok(Box::new(self.derivatives(directions)?)),
+        ))
+    }
+
+    pub(super) fn third(&self, row: usize) -> Result<[[[f64; 2]; 2]; 2], String> {
         let marginal = self.family.marginal_link_map(self.block_states[0].eta[row])?;
         self.family.rigid_row_third_full(row, marginal, self.block_states[1].eta[row])
     }
 
-    pub(super) fn row_fourth_full(&self, row: usize) -> Result<[[[[f64; 2]; 2]; 2]; 2], String> {
+    pub(super) fn fourth(&self, row: usize) -> Result<[[[[f64; 2]; 2]; 2]; 2], String> {
         let marginal = self.family.marginal_link_map(self.block_states[0].eta[row])?;
         self.family.rigid_row_fourth_full(row, marginal, self.block_states[1].eta[row])
     }
@@ -116,7 +184,7 @@ impl BernoulliRigidRowKernel {
     /// A fingerprint of everything that a row's tensors read: the data and the latent
     /// law, the deviations' presence, and every block's coefficients and predictor.
     /// `domain` separates the thirds from the fourths.
-    fn rigid_tensor_fingerprint(&self, domain: u8) -> u64 {
+    fn fingerprint(&self, domain: u8) -> u64 {
         let mut hash = Fnv1a::new();
         hash.mix_byte(domain);
         self.family.mix_data_and_law(&mut hash);
@@ -144,370 +212,23 @@ impl BernoulliRigidRowKernel {
         hash.finish_nonzero()
     }
 
-    /// This β's third-tensor table. Concurrent first callers each take the
-    /// store lock and receive the same table, so no row is built twice.
-    pub(super) fn third_rows(&self) -> &RigidThirdRows {
-        self.third_rows.get_or_compute(|| {
-            let fp = self.rigid_tensor_fingerprint(0xa3);
-            rigid_tensor_store(&self.family)
-                .lock()
-                .expect("BMS rigid tensor store mutex poisoned on third read")
-                .third_table(fp, self.family.y.len())
-        })
+    /// The rows' third tensors at these states. Everybody at one point gets the same table, so
+    /// no row is built twice.
+    pub(super) fn third_table(&self) -> Arc<RigidThirdRows> {
+        let fingerprint = self.fingerprint(0xa3);
+        rigid_tensor_store(&self.family)
+            .lock()
+            .expect("BMS rigid tensor store mutex poisoned on third read")
+            .third_table(fingerprint, self.family.y.len())
     }
 
-    /// This β's fourth-tensor table, as [`Self::third_rows`].
-    pub(super) fn fourth_rows(&self) -> &RigidFourthRows {
-        self.fourth_rows.get_or_compute(|| {
-            let fp = self.rigid_tensor_fingerprint(0xa4);
-            rigid_tensor_store(&self.family)
-                .lock()
-                .expect("BMS rigid tensor store mutex poisoned on fourth read")
-                .fourth_table(fp, self.family.y.len())
-        })
-    }
-
-    /// Row `row`'s third tensor, built on its first read.
-    fn third_full(&self, row: usize) -> Result<&[[[f64; 2]; 2]; 2], String> {
-        self.third_rows().row(row, || self.row_third_full(row))
-    }
-
-    /// Row `row`'s fourth tensor, built on its first read.
-    fn fourth_full(&self, row: usize) -> Result<&[[[[f64; 2]; 2]; 2]; 2], String> {
-        self.fourth_rows().row(row, || self.row_fourth_full(row))
-    }
-
-    /// Every row's third tensor, the unbuilt rows built in one parallel pass.
-    pub(super) fn all_third_full(&self) -> Result<Vec<&[[[f64; 2]; 2]; 2]>, String> {
-        self.third_rows().all_rows(|row| self.row_third_full(row))
-    }
-
-    /// Every row's fourth tensor, the unbuilt rows built in one parallel pass.
-    pub(super) fn all_fourth_full(&self) -> Result<Vec<&[[[[f64; 2]; 2]; 2]; 2]>, String> {
-        self.fourth_rows().all_rows(|row| self.row_fourth_full(row))
-    }
-}
-
-impl gam_math::jet_tower::RowProgram<2> for BernoulliRigidRowKernel {
-    fn n_rows(&self) -> usize {
-        self.family.y.len()
-    }
-
-    fn primaries(&self, row: usize) -> Result<[f64; 2], String> {
-        if row >= self.family.y.len() {
-            return Err(format!("BernoulliRigidRowKernel: row {row} out of range"));
-        }
-        Ok([self.block_states[0].eta[row], self.block_states[1].eta[row]])
-    }
-
-    fn eval<S: gam_math::jet_scalar::JetScalar<2>>(
-        &self,
-        row: usize,
-        p: &[S; 2],
-    ) -> Result<S, String> {
-        if row >= self.family.y.len() {
-            return Err(format!("BernoulliRigidRowKernel: row {row} out of range"));
-        }
-        let marginal = self.family.marginal_link_map(self.block_states[0].eta[row])?;
-        self.family.rigid_row_jet(row, marginal, p)
-    }
-}
-
-impl RowKernel<2> for BernoulliRigidRowKernel {
-    fn n_coefficients(&self) -> usize {
-        self.slices.total
-    }
-
-    fn jacobian_action(&self, row: usize, d_beta: &[f64]) -> [f64; 2] {
-        let d_beta = ndarray::ArrayView1::from(d_beta);
-        [
-            self.family
-                .marginal_design
-                .dot_row_view(row, d_beta.slice(s![self.slices.marginal.clone()])),
-            self.family
-                .slope_design
-                .dot_row_view(row, d_beta.slice(s![self.slices.slope.clone()])),
-        ]
-    }
-
-    fn jacobian_transpose_action(&self, row: usize, v: &[f64; 2], out: &mut [f64]) {
-        {
-            let mut m = ndarray::ArrayViewMut1::from(&mut out[self.slices.marginal.clone()]);
-            self.family
-                .marginal_design
-                .axpy_row_into(row, v[0], &mut m)
-                .expect("marginal axpy dim mismatch");
-        }
-        {
-            let mut g = ndarray::ArrayViewMut1::from(&mut out[self.slices.slope.clone()]);
-            self.family
-                .slope_design
-                .axpy_row_into(row, v[1], &mut g)
-                .expect("slope axpy dim mismatch");
-        }
-    }
-
-    fn add_pullback_hessian(&self, row: usize, h: &[[f64; 2]; 2], target: &mut Array2<f64>) {
-        self.family
-            .marginal_design
-            .syr_row_into_view(
-                row,
-                h[0][0],
-                target.slice_mut(s![
-                    self.slices.marginal.clone(),
-                    self.slices.marginal.clone()
-                ]),
-            )
-            .expect("marginal syr dim mismatch");
-        if h[0][1] != 0.0 {
-            self.family
-                .marginal_design
-                .row_outer_into_view(
-                    row,
-                    &self.family.slope_design,
-                    h[0][1],
-                    target.slice_mut(s![
-                        self.slices.marginal.clone(),
-                        self.slices.slope.clone()
-                    ]),
-                )
-                .expect("marginal-slope outer dim mismatch");
-            self.family
-                .slope_design
-                .row_outer_into_view(
-                    row,
-                    &self.family.marginal_design,
-                    h[0][1],
-                    target.slice_mut(s![
-                        self.slices.slope.clone(),
-                        self.slices.marginal.clone()
-                    ]),
-                )
-                .expect("slope-marginal outer dim mismatch");
-        }
-        self.family
-            .slope_design
-            .syr_row_into_view(
-                row,
-                h[1][1],
-                target.slice_mut(s![
-                    self.slices.slope.clone(),
-                    self.slices.slope.clone()
-                ]),
-            )
-            .expect("slope syr dim mismatch");
-    }
-
-    fn row_third_contracted(&self, row: usize, dir: &[f64; 2]) -> Result<[[f64; 2]; 2], String> {
-        Ok(contract_third_full(self.third_full(row)?, dir[0], dir[1]))
-    }
-
-    /// Builds the row tensors that the evaluation about to run reads, each in one
-    /// parallel pass: an outer gradient reads the thirds, an outer Hessian the fourths
-    /// too. Left to the readers, which all sweep the rows in one order, a cold row
-    /// would hold up every reader behind the first (gam#979).
-    fn warm_up_directional_caches(&self, eval_mode: EvalMode) -> Result<(), String> {
-        match eval_mode {
-            EvalMode::ValueOnly => Ok(()),
-            EvalMode::ValueAndGradient => self.all_third_full().map(drop),
-            EvalMode::ValueGradientHessian => {
-                self.all_third_full()?;
-                self.all_fourth_full().map(drop)
-            }
-        }
-    }
-
-    fn row_fourth_contracted(
-        &self,
-        row: usize,
-        dir_u: &[f64; 2],
-        dir_v: &[f64; 2],
-    ) -> Result<[[f64; 2]; 2], String> {
-        Ok(contract_fourth_full(
-            self.fourth_full(row)?,
-            dir_u[0],
-            dir_u[1],
-            dir_v[0],
-            dir_v[1],
-        ))
-    }
-
-    fn jacobian_action_matrix_rows(
-        &self,
-        factor: ArrayView2<'_, f64>,
-        start: usize,
-        end: usize,
-    ) -> Array2<f64> {
-        let p_total = self.slices.total;
-        if factor.nrows() != p_total {
-            return crate::row_kernel::row_kernel_jacobian_action_matrix_generic_rows(
-                self, factor, start, end,
-            );
-        }
-        let b = end.saturating_sub(start);
-        let rank = factor.ncols();
-        let f_marg = factor
-            .slice(s![self.slices.marginal.clone(), ..])
-            .as_standard_layout()
-            .into_owned();
-        let f_logs = factor
-            .slice(s![self.slices.slope.clone(), ..])
-            .as_standard_layout()
-            .into_owned();
-        let jf_marg = crate::row_kernel::row_kernel_design_jf_rows(
-            &self.family.marginal_design,
-            f_marg.view(),
-            start,
-            end,
-        );
-        let jf_logs = crate::row_kernel::row_kernel_design_jf_rows(
-            &self.family.slope_design,
-            f_logs.view(),
-            start,
-            end,
-        );
-
-        crate::row_kernel::row_kernel_pack_jf_axes::<2>(b, rank, [(0, jf_marg), (1, jf_logs)])
-    }
-
-    fn directional_derivative_dense_override(
-        &self,
-        d_beta: &[f64],
-    ) -> Option<Result<Array2<f64>, String>> {
-        self.dense_pass().then(|| {
-            let thirds = self.all_third_full()?;
-            let steps = self.primary_steps(d_beta);
-            let matrices = thirds
-                .par_iter()
-                .zip(&steps)
-                .map(|(third, step)| contract_third_full(third, step[0], step[1]))
-                .collect::<Vec<_>>();
-            self.pull_back(&matrices)
-        })
-    }
-
-    fn hessian_dense_override(
-        &self,
-        row_hessians: &[[[f64; 2]; 2]],
-    ) -> Option<Result<Array2<f64>, String>> {
-        if row_hessians.len() != self.family.y.len() {
-            return Some(Err(format!(
-                "BMS rigid joint Hessian: {} row Hessians, expected {}",
-                row_hessians.len(),
-                self.family.y.len()
-            )));
-        }
-        self.dense_pass().then(|| self.pull_back(row_hessians))
-    }
-}
-
-/// Whole-design GPU dispatch for the rigid `Xᵀ diag(w) X` joint Hessian.
-///
-/// `Ok(None)` is reserved for structural or policy decisions made before CUDA
-/// execution: either design is not materialized dense, no runtime exists, or
-/// the workload is below the device floor. Once `route_through_gpu` admits the
-/// operation, a missing result from the current optional `gam-gpu` API is a
-/// contextual `Err`; it never selects the CPU algorithm.
-#[inline]
-fn rigid_joint_hessian_on_gpu(
-    marginal_design: &gam_linalg::matrix::DesignMatrix,
-    slope_design: &gam_linalg::matrix::DesignMatrix,
-    row_hessians: &[[[f64; 2]; 2]],
-) -> Result<Option<Array2<f64>>, String> {
-    let Some(x_full) = marginal_design.as_dense_ref() else {
-        return Ok(None);
-    };
-    let Some(g_full) = slope_design.as_dense_ref() else {
-        return Ok(None);
-    };
-    let rows = x_full.nrows();
-    let slope_rows = g_full.nrows();
-    if rows != slope_rows || rows != row_hessians.len() {
-        return Err(format!(
-            "BMS rigid joint-Hessian dimensions disagree: marginal_rows={rows}, \
-             slope_rows={slope_rows}, row_hessians={}",
-            row_hessians.len()
-        ));
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        Ok(None)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let marginal_cols = x_full.ncols();
-        let slope_cols = g_full.ncols();
-        let operation = gam_gpu::linalg_dispatch::DispatchOp::JointHessian2x2 {
-            n: rows,
-            pa: marginal_cols,
-            pb: slope_cols,
-        };
-        if gam_gpu::linalg_dispatch::route_through_gpu(operation).is_none() {
-            return Ok(None);
-        }
-
-        let w_mm: Array1<f64> = row_hessians.iter().map(|h| h[0][0]).collect();
-        let w_mg: Array1<f64> = row_hessians.iter().map(|h| h[0][1]).collect();
-        let w_gg: Array1<f64> = row_hessians.iter().map(|h| h[1][1]).collect();
-        require_selected_cuda_gram_result(
-            "rigid joint Hessian",
-            rows,
-            marginal_cols,
-            slope_cols,
-            gam_gpu::linalg_dispatch::try_fast_joint_hessian_2x2(
-                x_full.view(),
-                g_full.view(),
-                w_mm.view(),
-                w_mg.view(),
-                w_gg.view(),
-            ),
-        )
-        .map(Some)
-    }
-}
-
-impl BernoulliRigidRowKernel {
-    /// Whether the dense passes apply. A sparse design keeps the row by row scatter, which
-    /// reads its nonzeros alone.
-    fn dense_pass(&self) -> bool {
-        !self.family.marginal_design.is_sparse() && !self.family.slope_design.is_sparse()
-    }
-
-    /// Every row's step in its primaries along the coefficients' direction `d_beta`.
-    fn primary_steps(&self, d_beta: &[f64]) -> Vec<[f64; 2]> {
-        let direction = ArrayView1::from(d_beta);
-        let along = |design: &DesignMatrix, block: &std::ops::Range<usize>| {
-            design.apply_view(direction.slice(s![block.clone()]))
-        };
-        let marginal = along(&self.family.marginal_design, &self.slices.marginal);
-        let slope = along(&self.family.slope_design, &self.slices.slope);
-        marginal.iter().zip(&slope).map(|(&q, &b)| [q, b]).collect()
-    }
-
-    /// `Σ_i J_iᵀ·M_i·J_i` for every row's matrix `M_i`, from the device in one dispatch when
-    /// its policy admits it.
-    fn pull_back(&self, matrices: &[[[f64; 2]; 2]]) -> Result<Array2<f64>, String> {
-        let family = &self.family;
-        if let Some(joint) =
-            rigid_joint_hessian_on_gpu(&family.marginal_design, &family.slope_design, matrices)?
-        {
-            return Ok(joint);
-        }
-        let sum = fold_rows(
-            matrices.len(),
-            1,
-            || BernoulliBlockHessianAccumulator::new(&self.slices),
-            |rows, sum| {
-                let matrices = &matrices[rows.clone()];
-                let weights = [(0, 0), (0, 1), (1, 1)]
-                    .map(|(a, b)| matrices.iter().map(|matrix| matrix[a][b]).collect::<Array1<_>>());
-                sum.add_surface_grams(&family.surface_rows(rows)?, weights.each_ref());
-                Ok(())
-            },
-            |left, right| left.add(&right),
-        )?;
-        Ok(sum.to_dense(&self.slices))
+    /// The rows' fourth tensors, as [`Self::third_table`].
+    pub(super) fn fourth_table(&self) -> Arc<RigidFourthRows> {
+        let fingerprint = self.fingerprint(0xa4);
+        rigid_tensor_store(&self.family)
+            .lock()
+            .expect("BMS rigid tensor store mutex poisoned on fourth read")
+            .fourth_table(fingerprint, self.family.y.len())
     }
 }
 
@@ -656,8 +377,9 @@ mod early_exit_soundness_tests {
 }
 
 #[cfg(test)]
-mod dense_override_tests {
+mod rigid_walk_tests {
     use super::*;
+    use crate::gamlss::likelihood_rows::PointDerivatives;
     use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix};
     use gam_problem::{InverseLink, ParameterBlockState, StandardLink};
     use ndarray::{Array1, Array2};
@@ -720,20 +442,90 @@ mod dense_override_tests {
         (family, states)
     }
 
-    /// gam#3035: the four BLAS-3 dense overrides agree with the generic per-row
-    /// reductions.
+    /// Every walk over the rows is the sum of the rows' own derivatives, pulled back through
+    /// their Jacobians one row at a time (gam#3035).
     #[test]
-    fn rigid_dense_overrides_match_generic_3035() {
+    fn the_walks_over_rigid_rows_are_the_sums_of_their_pullbacks_3035() {
         for frailty_sd in [None, Some(0.6)] {
             let (family, states) = fixture(frailty_sd);
-            let kern = BernoulliRigidRowKernel::new(family, states);
-            crate::test_support::dense_overrides::assert_dense_overrides_match_generic(
-                &format!("rigid BMS frailty={frailty_sd:?}"),
-                &kern,
-                &[0.4, -0.3, 0.8, -0.6, 0.5],
-                &[-0.7, 0.2, 0.5, 0.9, -0.35],
-                1e-13,
-            );
+            let rows = RigidRows::new(&family, &states);
+            let (_, loss) = rows.to_second_order().expect("rows of second order");
+            let derivatives = rows.derivatives(2).expect("tensors of the rows");
+            let [marginal, slope] = [&family.marginal_design, &family.slope_design]
+                .map(|design| design.as_dense_ref().expect("a dense fixture"));
+            let jacobian = |row: usize| {
+                let mut jacobian = Array2::<f64>::zeros((2, 5));
+                jacobian.slice_mut(s![0, ..3]).assign(&marginal.row(row));
+                jacobian.slice_mut(s![1, 3..]).assign(&slope.row(row));
+                jacobian
+            };
+            let step = |row: usize, u: &Array1<f64>| jacobian(row).dot(u);
+            let pulled = |matrix: &dyn Fn(usize) -> [[f64; 2]; 2]| {
+                (0..family.y.len()).fold(Array2::<f64>::zeros((5, 5)), |sum, row| {
+                    let jacobian = jacobian(row);
+                    sum + jacobian.t().dot(&ndarray::arr2(&matrix(row)).dot(&jacobian))
+                })
+            };
+            let same = |what: &str, walked: &Array2<f64>, reference: &Array2<f64>| {
+                let size = reference.iter().fold(0.0_f64, |size, entry| size.max(entry.abs()));
+                let gap = (walked - reference).iter().fold(0.0_f64, |gap, x| gap.max(x.abs()));
+                assert!(size > 0.0, "frailty {frailty_sd:?}: {what} of the fixture vanishes");
+                assert!(
+                    gap <= 1e-13 * size,
+                    "frailty {frailty_sd:?}: {what} is {gap:e} from the sum of its rows, of size {size:e}"
+                );
+            };
+            let third = |row: usize, u: &Array1<f64>| {
+                let u = step(row, u);
+                contract_third_full(&rows.third(row).expect("third tensor"), u[0], u[1])
+            };
+            let fourth = |row: usize, u: &Array1<f64>, v: &Array1<f64>| {
+                let (u, v) = (step(row, u), step(row, v));
+                let tensor = rows.fourth(row).expect("fourth tensor");
+                contract_fourth_full(&tensor, u[0], u[1], v[0], v[1])
+            };
+            let u = Array1::from_vec(vec![0.4, -0.3, 0.8, -0.6, 0.5]);
+            let v = Array1::from_vec(vec![-0.7, 0.2, 0.5, 0.9, -0.35]);
+
+            same("H", &loss.hessian().expect("H"), &pulled(&|row| loss.rows[row].hessian));
+            let along = derivatives.hessian_along(&u).expect("D_u H");
+            same("D_u H", &along, &pulled(&|row| third(row, &u)));
+            let along_both = derivatives.hessian_along_both(&u, &v).expect("D_v D_u H");
+            same("D_v D_u H", &along_both, &pulled(&|row| fourth(row, &u, &v)));
+            let first = derivatives.along_each(&[]).expect("D_a H");
+            let second = derivatives.along_each(&[&u]).expect("D_a D_u H");
+            for axis in 0..5 {
+                let unit = Array1::from_shape_fn(5, |j| if j == axis { 1.0 } else { 0.0 });
+                same("D_a H", &first[axis], &pulled(&|row| third(row, &unit)));
+                same("D_a D_u H", &second[axis], &pulled(&|row| fourth(row, &u, &unit)));
+            }
+        }
+    }
+
+    /// A drift read by one column goes through the rows and one read by several through its
+    /// matrix, and both are the derivative of the Hessian.
+    #[test]
+    fn a_drift_is_the_same_through_its_rows_and_through_its_matrix() {
+        let (family, states) = fixture(Some(0.6));
+        let u = Array1::from_vec(vec![0.4, -0.3, 0.8, -0.6, 0.5]);
+        let derivatives = RigidRows::new(&family, &states).derivatives(1).expect("third tensors");
+        let expected = derivatives.hessian_along(&u).expect("D_u H");
+        let size = expected.iter().fold(0.0_f64, |size, entry| size.max(entry.abs()));
+        assert!(size > 0.0, "the drift of the fixture vanishes");
+        let workspace = RigidRows::new(&family, &states).workspace().expect("a workspace");
+        for width in [1, 5] {
+            let drift = workspace.directional_derivative_operator(&u).expect("a drift");
+            let drift = drift.expect("a rigid row has third derivatives");
+            for start in (0..5).step_by(width) {
+                let columns = expected.slice(s![.., start..start + width]);
+                let unit = Array2::from_shape_fn((5, width), |(i, j)| f64::from(i == start + j));
+                let mut written = Array2::<f64>::zeros((5, width));
+                drift.mul_basis_columns_into(start, written.view_mut());
+                for (what, read) in [("its columns", written), ("a product", drift.mul_mat(&unit))] {
+                    let gap = (&read - &columns).iter().fold(0.0_f64, |gap, x| gap.max(x.abs()));
+                    assert!(gap <= 1e-13 * size, "{what} at width {width}: {gap:e} of {size:e}");
+                }
+            }
         }
     }
 }
