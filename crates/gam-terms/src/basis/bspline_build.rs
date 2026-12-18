@@ -90,7 +90,7 @@ pub fn build_bspline_basis_1d(
 }
 
 /// [`build_bspline_basis_1d`], without penalties where `realize_penalties` is false: a prediction
-/// reads the design alone, and the penalties' spectra are most of the work.
+/// reads the design alone.
 pub(crate) fn build_bspline_basis_1d_realizing(
     data: ArrayView1<'_, f64>,
     spec: &BSplineBasisSpec,
