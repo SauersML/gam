@@ -37,7 +37,8 @@ pub enum EdfRankCertificate {
     /// The `LDLᵀ` factorization of `H − λ_k S̃_k`, shifted by its rounding band, has no
     /// negative pivot, so `λ_min(H − λ_k S̃_k) ≥ −band` ([`numerical_rank_bound`],
     /// [`sparse_numerical_rank_bound`]). `smallest_pivot` is the smallest eigenvalue of
-    /// the factor's pivot blocks.
+    /// the factor's pivot blocks. A fit that has a root `Z` of `H⁻¹` reads it off
+    /// `1 − λ_k·ZᵀS̃_kZ` instead, whose smallest eigenvalue it is then.
     Numerical { smallest_pivot: f64, band: f64 },
 }
 

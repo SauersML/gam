@@ -66,7 +66,6 @@ impl AffineFaceReml {
             response.view(),
             tangent_penalty.view(),
             Some(weights),
-            None,
         )?;
 
         // Slide the particular point to the face's least penalty. In the pencil's
@@ -77,19 +76,19 @@ impl AffineFaceReml {
             tangent_basis.view(),
             dense_ab(penalty.view(), particular.view()).view(),
         );
-        let cache = &tangent.cache;
-        let mut modal_shift = dense_atb(cache.coefficient_basis.view(), slope.view());
+        let pencil = &tangent.pencil;
+        let mut modal_shift = dense_atb(pencil.coefficient_basis.view(), slope.view());
         for (mut row, delta) in modal_shift
             .rows_mut()
             .into_iter()
-            .zip(PenaltyRangeSpectrum::of(cache).iter())
+            .zip(PenaltyRangeSpectrum::of(pencil).iter())
         {
             row.mapv_inplace(|value| if delta > 0.0 { value / delta } else { 0.0 });
         }
-        let mut slide = dense_ab(cache.coefficient_basis.view(), modal_shift.view());
-        if cache.data_null_basis.ncols() > 0 {
-            let null_slope = dense_atb(cache.data_null_basis.view(), slope.view());
-            slide += &dense_ab(cache.data_null_basis.view(), null_slope.view());
+        let mut slide = dense_ab(pencil.coefficient_basis.view(), modal_shift.view());
+        if pencil.data_null_basis.ncols() > 0 {
+            let null_slope = dense_atb(pencil.data_null_basis.view(), slope.view());
+            slide += &dense_ab(pencil.data_null_basis.view(), null_slope.view());
         }
         let anchor = &particular - &dense_ab(tangent_basis.view(), slide.view());
 
@@ -109,7 +108,7 @@ impl AffineFaceReml {
     }
 
     pub(crate) fn rho_domain(&self) -> (f64, f64) {
-        self.tangent.cache.resolvability_rho_domain()
+        self.tangent.pencil.resolvability_rho_domain()
     }
 
     /// Residual degrees of freedom `ν`.
@@ -123,7 +122,7 @@ impl AffineFaceReml {
         let fixed = lambda * self.fixed_penalty_energy;
         let deviances = self.tangent.sigma2(lambda.ln()) * nu + fixed;
         let mut fit = ModalFit::of_pencil(
-            &self.tangent.cache,
+            &self.tangent.pencil,
             lambda,
             &self.tangent.projected_rhs,
             deviances,
@@ -141,15 +140,15 @@ impl AffineFaceReml {
         if k == 0 {
             return Ok(Array2::zeros((p, p)));
         }
-        let inverse = gaussian_reml_penalty_pseudoinverse_from_cache(&self.tangent.cache)?;
+        let inverse = penalty_pseudoinverse(&self.tangent.pencil)?;
         Ok(self.tangent_basis.dot(&inverse).dot(&self.tangent_basis.t()))
     }
 
     fn evaluate(&self, rho: f64) -> ObjectiveEval {
-        let cache = &self.tangent.cache;
-        let (logdet_term, edf) = gaussian_reml_logdet_term(cache, rho, 1.0);
+        let pencil = &self.tangent.pencil;
+        let (logdet_term, edf) = gaussian_reml_logdet_term(pencil, rho, 1.0);
         let mut parts = dispersion_residual_parts(
-            cache,
+            pencil,
             self.tangent.unpenalized_residual.view(),
             self.tangent.projected_rhs_squared.view(),
             0,
@@ -173,7 +172,7 @@ impl AffineFaceReml {
         value += dispersion_term_from_parts(
             parts,
             self.tangent.ywy[0],
-            cache.penalty_eigenvalues.len() + 1,
+            pencil.penalty_eigenvalues.len() + 1,
             self.residual_df(),
         );
         value += self.tangent.observation_measure;
@@ -205,10 +204,10 @@ impl AffineFaceReml {
     /// enumeration of stationary points the unconstrained fit uses. `init_rho` is a
     /// hint for the root refinement and never a candidate.
     pub(crate) fn optimize(&self, init_rho: f64) -> Result<AffineFaceFit, EstimationError> {
-        let cache = &self.tangent.cache;
+        let pencil = &self.tangent.pencil;
         let (lower, upper) = self.rho_domain();
         validate_reml_profile_residuals(
-            cache,
+            pencil,
             self.tangent.ywy.view(),
             self.tangent.unpenalized_residual.view(),
             self.tangent.projected_rhs_squared.view(),
@@ -217,14 +216,14 @@ impl AffineFaceReml {
         )?;
         // With no penalized tangent direction and no fixed energy the score does not
         // depend on ρ.
-        if cache.penalty_rank == 0 && self.fixed_penalty_energy == 0.0 {
+        if pencil.penalty_rank == 0 && self.fixed_penalty_energy == 0.0 {
             return self.at(init_rho.clamp(lower, upper));
         }
         let selected = enumerate_and_select_rho(
             |rho| self.evaluate(rho),
             |a, b| {
                 reml_deriv_enclosure_with_fixed_energy(
-                    cache,
+                    pencil,
                     self.tangent.unpenalized_residual.view(),
                     self.tangent.projected_rhs_squared.view(),
                     1,
@@ -255,13 +254,11 @@ fn vertex_problem(
         .sum();
     let empty = || Array2::<f64>::zeros((0, 0));
     GaussianRemlPrepared {
-        cache: GaussianRemlEigenCache {
+        pencil: GaussianRemlPencil {
             penalty_eigenvalues: Array1::zeros(0),
             eigenvectors: empty(),
             coefficient_basis: empty(),
             data_null_basis: empty(),
-            xtwx_fingerprint: 0,
-            penalty_fingerprint: 0,
             logdet_xtwx: 0.0,
             logdet_penalty_positive: 0.0,
             penalty_rank: 0,
@@ -428,8 +425,8 @@ mod tests {
         let ridged = &penalty + &(Array2::<f64>::eye(3) * 1.0e-9);
         let (_, _, _, exact) = face(&penalty, 1.0);
         let (_, _, _, perturbed) = face(&ridged, 1.0);
-        assert_eq!(exact.tangent.cache.penalty_rank, 1);
-        assert_eq!(perturbed.tangent.cache.penalty_rank, 1);
+        assert_eq!(exact.tangent.pencil.penalty_rank, 1);
+        assert_eq!(perturbed.tangent.pencil.penalty_rank, 1);
         let (exact, perturbed) = (exact.optimize(0.0).unwrap(), perturbed.optimize(0.0).unwrap());
         assert!((exact.rho - perturbed.rho).abs() < 1e-6);
         assert!(

@@ -1,10 +1,9 @@
 //! Weighted REML is a density in observed response coordinates. Whitening must
-//! change its score by the Gaussian Jacobian, including on cached fit paths.
+//! change its score by the Gaussian Jacobian.
 
 use gam_solve::gaussian_reml::{
     gaussian_reml_fit_blocks_backward_analytic, gaussian_reml_fit_blocks_exact,
-    gaussian_reml_multi_closed_form, gaussian_reml_multi_closed_form_backward_from_fit,
-    gaussian_reml_multi_closed_form_with_cache,
+    gaussian_reml_multi_closed_form, gaussian_reml_multi_closed_form_backward,
 };
 use ndarray::{Array1, Array2, Axis, array};
 
@@ -63,46 +62,6 @@ fn dispersion_scores_obey_whitening_measure() {
 }
 
 #[test]
-fn equal_gram_cache_does_not_reuse_another_observation_measure() {
-    let x = Array2::ones((4, 1));
-    let y = array![[1.0], [1.0], [2.0], [2.0]];
-    let penalty = array![[1.0]];
-    let first_weights = Array1::ones(4);
-    let next_weights = array![0.5, 1.5, 0.5, 1.5];
-    // X'WX, X'Wy, y'Wy, and active count are all exactly equal. The density
-    // measure is the only quantity that changes, and is not owned by the cache.
-    let first = gaussian_reml_multi_closed_form(
-        x.view(),
-        y.view(),
-        penalty.view(),
-        Some(first_weights.view()),
-        None,
-    )
-    .expect("first measure");
-    let next = gaussian_reml_multi_closed_form_with_cache(
-        x.view(),
-        y.view(),
-        penalty.view(),
-        Some(next_weights.view()),
-        Some(first.lambda),
-        Some(&first.cache),
-    )
-    .expect("same Gram cache with different weights");
-    let fresh = gaussian_reml_multi_closed_form(
-        x.view(),
-        y.view(),
-        penalty.view(),
-        Some(next_weights.view()),
-        None,
-    )
-    .expect("fresh next measure");
-    let delta = -0.5 * next_weights.iter().map(|w| w.ln()).sum::<f64>();
-    assert_close(next.reml_score, first.reml_score + delta, 1e-12);
-    assert_close(next.reml_score, fresh.reml_score, 1e-12);
-    assert_close(next.rho, first.rho, 1e-9);
-}
-
-#[test]
 fn common_precision_scale_preserves_restricted_evidence_with_a_nullspace() {
     let (x, y, mut penalty, weights) = inputs();
     penalty[[0, 0]] = 0.0;
@@ -116,7 +75,7 @@ fn common_precision_scale_preserves_restricted_evidence_with_a_nullspace() {
         None,
     )
     .expect("fit with an unpenalized intercept");
-    assert_eq!(fit.cache.nullity, 1);
+    assert_eq!(fit.pencil.nullity, 1);
     let scale = 8.0_f64;
     let scaled_weights = &weights * scale;
     let scaled = gaussian_reml_multi_closed_form(
@@ -162,10 +121,9 @@ fn excluded_observations_match_row_deletion_and_have_no_support_tangent() {
     .expect("deleted row fit");
     assert_close(fit.reml_score, reduced.reml_score, 1e-11);
     assert_close(fit.rho, reduced.rho, 1e-8);
-    let backward = gaussian_reml_multi_closed_form_backward_from_fit(
+    let backward = gaussian_reml_multi_closed_form_backward(
         x.view(),
         y.view(),
-        penalty.view(),
         Some(weights.view()),
         &fit,
         0.0,
@@ -190,10 +148,9 @@ fn multi_output_weight_score_vjp_matches_observed_likelihood() {
         None,
     )
     .expect("base fit");
-    let backward = gaussian_reml_multi_closed_form_backward_from_fit(
+    let backward = gaussian_reml_multi_closed_form_backward(
         x.view(),
         y.view(),
-        penalty.view(),
         Some(weights.view()),
         &fit,
         0.0,

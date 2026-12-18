@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Standard errors beside a bound no longer depend on the unit of the covariate.** The corrected error of a
+  coefficient with a lower or upper limit adds what the uncertainty of the smoothing contributes. Where the
+  data leave the coefficient near its limit, that part was computed with the curvature of another coefficient.
+  For a slope three standard errors above its limit the corrected error came out between 0.045 and 0.059,
+  depending on the unit; it is 0.048. Fits with shape
+  constraints use the same calculation.
 - **Event histories with a latent factor are right just after an event.** When events of one person follow each
   other closely and a mark leans strongly on the factor, the density of the factor was read between grid points
   that the event had moved out of its range. For a person with two events in a row the log-likelihood was off

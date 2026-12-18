@@ -265,7 +265,7 @@ fn improper_penalty_null_posterior(
 /// The Gaussian of precision `ambient⁻¹` truncated to `constraints`: its covariance, geometry
 /// and mean. `gradient` is `∇F` at `mode`, so the ambient centre is the Newton point from there.
 fn truncated_posterior(
-    ambient: Array2<f64>,
+    ambient: &Array2<f64>,
     mode: Array1<f64>,
     gradient: &Array1<f64>,
     constraints: LinearInequalityConstraints,
@@ -278,14 +278,11 @@ fn truncated_posterior(
     };
     let center = &mode - &ambient.dot(gradient);
     let correction =
-        constrained_posterior_correction_from_covariance(&ambient, &center, &constraints)?;
+        constrained_posterior_correction_from_covariance(ambient, &center, &constraints)?;
     let geometry =
         ConstrainedPosteriorGeometry::with_moments(constraints, mode, center, correction);
     let mean = geometry.posterior_mean()?;
-    let covariance = match geometry.correction()? {
-        Some(correction) => correction.apply_to_covariance(&ambient),
-        None => ambient,
-    };
+    let covariance = geometry.covariance(ambient)?;
     Ok((covariance, geometry, mean))
 }
 
@@ -431,7 +428,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
             ) {
                 Ok(ambient) => {
                     let (covariance, geometry, mean) =
-                        truncated_posterior(ambient, mode, &inner.gradient, constraints)?;
+                        truncated_posterior(&ambient, mode, &inner.gradient, constraints)?;
                     (Some(covariance), geometry.with_added_curvature(added), Some(mean))
                 }
                 // The mode is honest and is kept, without a covariance.
@@ -1174,6 +1171,28 @@ mod required_covariance_tests {
                 && covariance[[0, 1]].abs() <= 1e-14,
             "Cov[β] = diag({variance:e}, 1/2), got {covariance:?}"
         );
+    }
+
+    /// A coefficient that its score presses far outside the bound keeps next to nothing of its
+    /// variance `1/h`. Taken as `1/h` less what the bound removes, one in five of these came out
+    /// below zero.
+    #[test]
+    fn a_coefficient_held_on_its_bound_has_no_negative_variance() {
+        for information in (1..=40).map(f64::from) {
+            let variance = posterior_of_block(
+                1,
+                Array2::zeros((1, 1)),
+                1,
+                array![0.0],
+                &array![[information]],
+                array![1e9],
+                true,
+            )
+            .expect("a proper posterior on the half-line")
+            .covariance_conditional
+            .expect("requested truncated covariance")[[0, 0]];
+            assert!((0.0..=1e-15).contains(&variance), "information {information}: {variance:e}");
+        }
     }
 
     /// #2299: `M` is singular along `e₃` where the likelihood carries nothing

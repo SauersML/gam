@@ -1239,6 +1239,26 @@ pub(crate) fn split_face_penalties(
     })
 }
 
+/// `XᵀWX` and `XᵀWy`, both from the rows scaled by `√w`.
+pub(crate) fn weighted_normal_equations(
+    design: ArrayView2<'_, f64>,
+    response: ArrayView1<'_, f64>,
+    weights: ArrayView1<'_, f64>,
+) -> (Array2<f64>, Array1<f64>) {
+    let weight_sqrt: Array1<f64> = weights.iter().map(|w| w.sqrt()).collect();
+    let mut x_scaled = design.to_owned();
+    for (i, mut row) in x_scaled.axis_iter_mut(Axis(0)).enumerate() {
+        let scale = weight_sqrt[i];
+        row.mapv_inplace(|v| v * scale);
+    }
+    let response_scaled: Array1<f64> = response
+        .iter()
+        .zip(weight_sqrt.iter())
+        .map(|(y, w)| y * w)
+        .collect();
+    (x_scaled.t().dot(&x_scaled), x_scaled.t().dot(&response_scaled))
+}
+
 /// Orthonormal bases of the subspace a face releases (`Q`) and the one it
 /// pins (`Z`), from the face's unit-strength penalty sum.
 pub(crate) struct FaceBases {
@@ -1598,19 +1618,7 @@ pub(crate) fn gaussian_rail_face_limit(
     let pinned = bases.z_basis.ncols();
 
     // ── weighted design cross-products ──────────────────────────────────
-    let weight_sqrt: Array1<f64> = weights.iter().map(|w| w.sqrt()).collect();
-    let mut x_scaled = design.to_owned();
-    for (i, mut row) in x_scaled.axis_iter_mut(Axis(0)).enumerate() {
-        let scale = weight_sqrt[i];
-        row.mapv_inplace(|v| v * scale);
-    }
-    let response_scaled: Array1<f64> = response
-        .iter()
-        .zip(weight_sqrt.iter())
-        .map(|(y, w)| y * w)
-        .collect();
-    let xtwx = x_scaled.t().dot(&x_scaled);
-    let xtwy = x_scaled.t().dot(&response_scaled);
+    let (xtwx, xtwy) = weighted_normal_equations(design, response, weights);
     let k_matrix = &xtwx + &split.s_rest;
 
     // ── the limit fit: the model restricted to the pinned subspace ──────

@@ -1,15 +1,13 @@
-//! Which of two coefficient matrices a value is: the covariance with the dispersion `φ`, or the
-//! penalized Hessian without it.
+//! The covariance of the coefficients holds the dispersion `φ`, `Vb = φ · H⁻¹`, and the penalized
+//! Hessian `H = XᵀW_H X + S(λ)` does not.
 //!
-//! * [`PhiScaledCovariance`] is `Vb = φ · H⁻¹`, as in `FitInference::beta_covariance`.
-//! * [`UnscaledPrecision`] is `H = XᵀW_H X + S(λ)`, as in `FitInference::penalized_hessian`.
-//!
-//! Both have the same shape, and a bare `Array2<f64>` would not show a missing or doubled `φ`. HMC
-//! whitening, Laplace sampling and the smooth tests must each apply it exactly once.
+//! Both have the same shape, so a bare matrix would not show a missing or doubled `φ`. The Hessian
+//! therefore has a type of its own, [`UnscaledPrecision`]. HMC whitening, Laplace sampling and the
+//! smooth tests must each apply `φ` exactly once.
 
 use ndarray::{Array1, Array2};
 use serde::{Deserialize, Serialize};
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use thiserror::Error;
 
 pub use crate::Dispersion;
@@ -74,56 +72,6 @@ pub fn se_from_covariance(cov: &Array2<f64>) -> Result<Array1<f64>, CovarianceSt
     Ok(standard_errors)
 }
 
-/// The posterior covariance of the coefficients, `Vb = φ · H⁻¹`. `φ` is already in it.
-///
-/// It is saved as a plain matrix (`serde(transparent)`) and derefs to `Array2<f64>`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
-#[serde(transparent)]
-pub struct PhiScaledCovariance(pub Array2<f64>);
-
-impl PhiScaledCovariance {
-    /// `cov` must already contain `φ`.
-    #[inline]
-    pub fn wrap(cov: Array2<f64>) -> Self {
-        Self(cov)
-    }
-
-    #[inline]
-    pub fn as_array(&self) -> &Array2<f64> {
-        &self.0
-    }
-
-}
-
-impl From<Array2<f64>> for PhiScaledCovariance {
-    #[inline]
-    fn from(cov: Array2<f64>) -> Self {
-        Self(cov)
-    }
-}
-
-impl From<PhiScaledCovariance> for Array2<f64> {
-    #[inline]
-    fn from(cov: PhiScaledCovariance) -> Self {
-        cov.0
-    }
-}
-
-impl Deref for PhiScaledCovariance {
-    type Target = Array2<f64>;
-    #[inline]
-    fn deref(&self) -> &Array2<f64> {
-        &self.0
-    }
-}
-
-impl DerefMut for PhiScaledCovariance {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Array2<f64> {
-        &mut self.0
-    }
-}
-
 /// The penalized Hessian `H = XᵀW_H X + S(λ)`, without the dispersion: `H = φ · Vb⁻¹`. Whitening
 /// and precision-matrix code uses it, together with a [`Dispersion`] where `φ` matters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -141,20 +89,12 @@ impl UnscaledPrecision {
     pub fn as_array(&self) -> &Array2<f64> {
         &self.0
     }
-
 }
 
 impl From<Array2<f64>> for UnscaledPrecision {
     #[inline]
     fn from(h: Array2<f64>) -> Self {
         Self(h)
-    }
-}
-
-impl From<UnscaledPrecision> for Array2<f64> {
-    #[inline]
-    fn from(h: UnscaledPrecision) -> Self {
-        h.0
     }
 }
 
@@ -166,19 +106,10 @@ impl Deref for UnscaledPrecision {
     }
 }
 
-impl DerefMut for UnscaledPrecision {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Array2<f64> {
-        &mut self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ndarray::array;
-
-    // ── se_from_covariance ────────────────────────────────────────────────────
 
     #[test]
     fn se_from_diagonal_matrix_is_sqrt_of_diagonal() {

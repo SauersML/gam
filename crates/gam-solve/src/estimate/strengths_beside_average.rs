@@ -22,7 +22,7 @@ use super::invert_identified_rho_hessian;
 use super::reml::assembly::InnerAssembly;
 use super::reml::penalty_logdet::{PenaltyPseudologdet, PenaltyUnitSpectra};
 use super::reml::reml_outer_engine::{
-    DenseCholeskyOperator, DispersionHandling, EvalMode, RemlLamlResult,
+    DenseCholeskyOperator, DispersionHandling, EvalMode, InnerSolution, RemlLamlResult,
 };
 use super::rho_domain::resolvability_domain_from_gram_blocks;
 use super::{EstimationError, PValueUnavailable, PenaltyCoordinate, PenaltySpec};
@@ -271,9 +271,9 @@ impl RandomEffects {
             charges.map(|(penalty, &strength)| penalty.quadratic(&beta, strength)).sum();
         let logdet = PenaltyPseudologdet::from_penalty_spectra(&self.spectra, &strengths, size)
             .map_err(refused)?;
-        let result = InnerAssembly {
-            nullspace_dim: Some((size - logdet.rank()) as f64),
-            ..InnerAssembly::of_mode(
+        let solution = InnerSolution {
+            nullspace_dim: (size - logdet.rank()) as f64,
+            ..InnerSolution::new(
                 -0.5 * residual,
                 charge,
                 beta.clone(),
@@ -283,9 +283,10 @@ impl RandomEffects {
                 logdet.log_strength_derivatives(&self.penalties, &strengths),
                 self.dispersion.clone(),
             )
-        }
-        .evaluate(rho.to_vec().as_slice(), mode, None)
-        .map_err(|error| refused(error.to_string()))?;
+        };
+        let result = InnerAssembly { solution, cone: None }
+            .evaluate(rho.to_vec().as_slice(), mode, None)
+            .map_err(|error| refused(error.to_string()))?;
         Ok((result, beta))
     }
 

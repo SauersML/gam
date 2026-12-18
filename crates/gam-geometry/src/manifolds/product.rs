@@ -112,20 +112,7 @@ impl RiemannianManifold for ProductManifold {
         p_from: ArrayView1<'_, f64>,
         p_to: ArrayView1<'_, f64>,
     ) -> GeometryResult<Array1<f64>> {
-        check_len("Product source", p_from.len(), self.ambient_dim())?;
-        check_len("Product target", p_to.len(), self.ambient_dim())?;
-        let mut out = Array1::<f64>::zeros(self.ambient_dim());
-        let mut off = 0usize;
-        for component in &self.components {
-            let m = component.ambient_dim();
-            let part =
-                component.log_map(p_from.slice(s![off..off + m]), p_to.slice(s![off..off + m]))?;
-            for i in 0..m {
-                out[off + i] = part[i];
-            }
-            off += m;
-        }
-        Ok(out)
+        self.blockwise("Product log_map", &[p_from, p_to], |c, p| c.log_map(p[0], p[1]))
     }
 
     fn metric_tensor(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {

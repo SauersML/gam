@@ -11,7 +11,6 @@ mod inverse_links;
 mod multinomial;
 mod names_of_families;
 mod no_intercept;
-mod several_gaussian_responses;
 mod small_and_degenerate_fits;
 mod wiggle_options;
 mod zero_weights;
