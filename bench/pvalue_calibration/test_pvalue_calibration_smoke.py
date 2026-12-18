@@ -282,6 +282,21 @@ def test_pygam_has_no_surface_without_a_counterpart() -> None:
     assert expected_surfaces("pygam_gs", "poisson", "smooth") == ("wald",)
 
 
+def test_docs_table_has_a_line_per_term_and_a_column_per_library() -> None:
+    cell = "gaussian/n=200/smooth"
+    good, bad = _records(cell, GRID), _records(cell, [1.0] * 499 + [None], "pygam.wald")
+    records = [
+        {
+            **ours,
+            "expected_surfaces": {**ours["expected_surfaces"], **theirs["expected_surfaces"]},
+            "p": {hyp: {**ours["p"][hyp], **theirs["p"][hyp]} for hyp in ("null", "alt")},
+        }
+        for ours, theirs in zip(good, bad)
+    ]
+    line = "| gaussian | `s(x2)` | 5.0 / 100 |  | **0.0 / 100**, 1 without |"
+    assert line in report.docs_block(records, {}).splitlines()
+
+
 def test_docs_table_is_generated_from_the_committed_baseline() -> None:
     records, meta = report.load([BASELINE])
     page = (REPO_ROOT / "docs" / "pvalues.md").read_text()
