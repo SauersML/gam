@@ -87,6 +87,10 @@
   draw from their own likelihood, with `method == "hmc"`. With few rows the approximation put the spread too
   low, because its center ignores what the mean took from the residuals. A fit whose outcomes are
   separated by a covariate keeps the approximation, and so does a joint expectile fit.
+- **`sample()` draws from the exact posterior of the latent survival models.** With
+  `survival_likelihood="latent"` or `"latent-binary"` the draws came from a normal approximation. They
+  now come from the model's own likelihood, with `method == "hmc"`. A fit whose events are separated by
+  a covariate keeps the approximation.
 - **`sample()` draws from the exact posterior of a transformation-normal model.** The draws came from a
   normal distribution, cut where the transformation would fall. They now come from the model's own
   likelihood inside the same bounds, with `method == "hmc"`.
