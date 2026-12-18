@@ -1848,9 +1848,10 @@ fn canonical_penalty_partition_agrees_with_declared_nullity_across_families_2469
 #[test]
 fn col_minmax_refuses_a_constant_column_and_keeps_a_tiny_real_range_2469() {
     let err = col_minmax("dose", array![2.5, 2.5, 2.5].view()).unwrap_err();
-    assert!(err.contains("`dose` is constant"), "{err}");
+    assert!(matches!(err, TermBuilderError::DegenerateData { .. }), "{err}");
+    assert!(err.to_string().contains("`dose` is constant"), "{err}");
     let tiny = array![1.0, 1.0 + 4.0e-13, 1.0 + 2.0e-13];
-    assert_eq!(col_minmax("dose", tiny.view()), Ok((1.0, 1.0 + 4.0e-13)));
+    assert_eq!(col_minmax("dose", tiny.view()).unwrap(), (1.0, 1.0 + 4.0e-13));
 }
 
 /// #2469: how many directions a penalty has is decided in one place, the spectrum's rounding band.

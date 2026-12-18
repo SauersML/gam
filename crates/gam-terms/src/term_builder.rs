@@ -50,22 +50,10 @@ pub(crate) const DEFAULT_MATERN_NU: MaternNu = MaternNu::FiveHalves;
 /// Why a formula cannot become a design.
 #[derive(Clone, Debug)]
 pub enum TermBuilderError {
-    /// The dataset has no kind for a column it maps: an internal error. A formula that
-    /// names an unknown column gets [`DataError::ColumnNotFound`].
-    MissingColumn { reason: String },
-    /// User-specified configuration is internally inconsistent (e.g. too few
-    /// variables for a smooth type, conflicting size options, requested basis
-    /// dimension below the polynomial nullspace).
-    IncompatibleConfig { reason: String },
-    /// Option parsing failure: malformed numeric expression, unknown option
-    /// key, out-of-range integer, list-length mismatch, etc.
-    InvalidOption { reason: String },
-    /// User requested a feature that is intentionally not supported (unknown
-    /// smooth type / method / kernel / identifiability, non-zero anchor,
-    /// internal-only token, etc.).
-    UnsupportedFeature { reason: String },
-    /// Input data is degenerate for the requested term (constant column,
-    /// non-finite categorical entries, ...).
+    /// A term cannot be built as it is written: an option it does not have or cannot read,
+    /// options that contradict one another, too few variables, or too small a basis.
+    InvalidTerm { reason: String },
+    /// The data say nothing about the term, such as a covariate that never changes.
     DegenerateData { reason: String },
     /// A term that needs a numeric coordinate (`s(...)`, `te(...)`, the
     /// continuous operand of `fs`/`sz`, an explicit `linear(...)`) names a
@@ -87,6 +75,9 @@ pub enum TermBuilderError {
     /// A column of the formula that the data do not have, or a cell of one that is missing,
     /// carried whole so its fields, category and text reach the front end unchanged.
     Data(DataError),
+    /// The dataset has no kind for a column it maps: an internal error. A formula that
+    /// names an unknown column gets [`DataError::ColumnNotFound`].
+    MissingColumn { reason: String },
 }
 
 /// A categorical cell whose text does not parse as a number.
@@ -101,11 +92,9 @@ pub struct NonNumericCell {
 impl std::fmt::Display for TermBuilderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TermBuilderError::MissingColumn { reason }
-            | TermBuilderError::IncompatibleConfig { reason }
-            | TermBuilderError::InvalidOption { reason }
-            | TermBuilderError::UnsupportedFeature { reason }
-            | TermBuilderError::DegenerateData { reason } => f.write_str(reason),
+            TermBuilderError::InvalidTerm { reason }
+            | TermBuilderError::DegenerateData { reason }
+            | TermBuilderError::MissingColumn { reason } => f.write_str(reason),
             TermBuilderError::Data(source) => std::fmt::Display::fmt(source, f),
             TermBuilderError::CategoricalCoordinate {
                 term,
@@ -150,10 +139,10 @@ impl From<TermBuilderError> for String {
     }
 }
 
-/// The option parsers return text.
+/// What reads the options says in words what is wrong with them.
 impl From<String> for TermBuilderError {
     fn from(reason: String) -> Self {
-        Self::IncompatibleConfig { reason }
+        Self::InvalidTerm { reason }
     }
 }
 
@@ -168,10 +157,9 @@ impl TermBuilderError {
     #[must_use]
     pub fn error_category(&self) -> ErrorCategory {
         match self {
-            Self::IncompatibleConfig { .. }
-            | Self::InvalidOption { .. }
-            | Self::UnsupportedFeature { .. }
-            | Self::CategoricalCoordinate { .. } => ErrorCategory::Formula,
+            Self::InvalidTerm { .. } | Self::CategoricalCoordinate { .. } => {
+                ErrorCategory::Formula
+            }
             Self::DegenerateData { .. } => ErrorCategory::Data,
             // The column-kind table disagreeing with the column map it was
             // built alongside.
@@ -185,9 +173,7 @@ impl TermBuilderError {
     pub fn variant_name(&self) -> &'static str {
         match self {
             Self::MissingColumn { .. } => "TermBuilderError::MissingColumn",
-            Self::IncompatibleConfig { .. } => "TermBuilderError::IncompatibleConfig",
-            Self::InvalidOption { .. } => "TermBuilderError::InvalidOption",
-            Self::UnsupportedFeature { .. } => "TermBuilderError::UnsupportedFeature",
+            Self::InvalidTerm { .. } => "TermBuilderError::InvalidTerm",
             Self::DegenerateData { .. } => "TermBuilderError::DegenerateData",
             Self::CategoricalCoordinate { .. } => "TermBuilderError::CategoricalCoordinate",
             Self::Data(source) => source.variant_name(),
@@ -206,34 +192,16 @@ impl std::error::Error for TermBuilderError {
 }
 
 impl TermBuilderError {
-    #[inline]
-    fn missing_column(reason: impl Into<String>) -> Self {
-        TermBuilderError::MissingColumn {
-            reason: reason.into(),
-        }
-    }
-    #[inline]
-    fn incompatible_config(reason: impl Into<String>) -> Self {
-        TermBuilderError::IncompatibleConfig {
-            reason: reason.into(),
-        }
-    }
-    #[inline]
-    fn invalid_option(reason: impl Into<String>) -> Self {
-        TermBuilderError::InvalidOption {
-            reason: reason.into(),
-        }
-    }
-    #[inline]
-    fn unsupported_feature(reason: impl Into<String>) -> Self {
-        TermBuilderError::UnsupportedFeature {
-            reason: reason.into(),
-        }
-    }
-    #[inline]
-    fn degenerate_data(reason: impl Into<String>) -> Self {
-        TermBuilderError::DegenerateData {
-            reason: reason.into(),
+    /// The same error with the term it is about: with several smooths in a formula,
+    /// "penalty_order=3 exceeds ..." needs it.
+    fn in_term(self, label: &str) -> Self {
+        let named = |reason: String| format!("in term {label}: {reason}");
+        match self {
+            Self::InvalidTerm { reason } => Self::InvalidTerm { reason: named(reason) },
+            Self::DegenerateData { reason } => Self::DegenerateData { reason: named(reason) },
+            other @ (Self::CategoricalCoordinate { .. }
+            | Self::Data(_)
+            | Self::MissingColumn { .. }) => other,
         }
     }
 }
@@ -351,8 +319,8 @@ pub(crate) fn marginal_slope_z_alias_is_live(
 }
 
 fn column_kind(ds: &Dataset, col: usize, name: &str) -> Result<ColumnKindTag, TermBuilderError> {
-    ds.column_kinds.get(col).copied().ok_or_else(|| {
-        TermBuilderError::missing_column(format!("internal column-kind lookup failed for '{name}'"))
+    ds.column_kinds.get(col).copied().ok_or_else(|| TermBuilderError::MissingColumn {
+        reason: format!("internal column-kind lookup failed for '{name}'"),
     })
 }
 
@@ -488,9 +456,10 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
                     let term = format!("linear({name})");
                     return Err(categorical_coordinate_error(term, name, col, self.ds));
                 } else if coefficient_min.is_some() || coefficient_max.is_some() {
-                    return Err(TermBuilderError::incompatible_config(format!(
+                    return Err(format!(
                         "coefficient constraints are not supported for categorical auto-random-effect term '{name}'; use group({name}) or an unconstrained numeric term"
-                    )));
+                    )
+                    .into());
                 } else {
                     self.push_factor(name, col, false);
                 }
@@ -498,9 +467,10 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             ParsedTerm::BoundedLinear { name, min, max, prior, double_penalty } => {
                 let (col, kind) = self.column(name)?;
                 if kind == ColumnKindTag::Categorical {
-                    return Err(TermBuilderError::incompatible_config(format!(
+                    return Err(format!(
                         "bounded() currently supports only numeric columns, got categorical '{name}'"
-                    )));
+                    )
+                    .into());
                 }
                 self.linear_terms.push(LinearTermSpec {
                     coefficient_geometry: LinearCoefficientGeometry::Bounded {
@@ -583,17 +553,15 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             center_cap,
             ..DefaultSize::of(self.ds, by.map(|(_, (col, _))| col))
         };
-        // With several smooths in a formula, "penalty_order=3 exceeds ..." needs its term.
         let mut basis =
             build_smooth_basis(kind, vars, &cols, &options, self.ds, size, &mut *self.notes)
-                .map_err(|error| format!("in term {label}: {error}"))?;
+                .map_err(|error| error.in_term(label))?;
         let shape = match shape {
             None => ShapeSpec::None,
             Some(raw) => {
                 let margins = crate::smooth::shape_tensor_margin_count(&basis);
-                crate::smooth::parse_shape_spec(&raw, margins).map_err(|error| {
-                    TermBuilderError::invalid_option(format!("in term {label}: {error}"))
-                })?
+                crate::smooth::parse_shape_spec(&raw, margins)
+                    .map_err(|error| format!("in term {label}: {error}"))?
             }
         };
         let default_centring = !options.contains_key("identifiability");
@@ -641,16 +609,16 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         let shapes_a_curve =
             |key: &&String| *key != "bs" && bases::FACTOR_SMOOTH_OPTION_KEYS.contains(&key.as_str());
         if let Some(key) = options.keys().find(shapes_a_curve) {
-            return Err(TermBuilderError::incompatible_config(format!(
+            return Err(format!(
                 "bs='re' is a random intercept and slope, the line [1, x] of each level, so {key}= \
                  has nothing to shape; bs='fs' fits a random curve and takes {key}="
-            )));
+            )
+            .into());
         }
         validate_known_options("re", options, &["bs"])?;
         let &[first, second] = cols else {
-            return Err(TermBuilderError::invalid_option(format!(
-                "in term {label}: bs=re takes one numeric variable and one factor"
-            )));
+            return Err(format!("in term {label}: bs=re takes one numeric variable and one factor")
+            .into());
         };
         let is_text =
             |col: usize| matches!(self.ds.column_kinds.get(col), Some(ColumnKindTag::Categorical));
@@ -669,12 +637,12 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             // Read as in mgcv, the first is the group, and `s(time, subject, bs="re")` with numbered
             // subjects would fit a line in `subject` for every time.
             (false, false) => vars.iter().position(is_random).ok_or_else(|| {
-                TermBuilderError::incompatible_config(format!(
+                format!(
                     "in term {label}: `{0}` and `{1}` are both columns of numbers, so it is not clear \
                      which one is the group; add group({1}) to the formula if it is `{1}`, or write \
                      its levels as text",
                     vars[0], vars[1]
-                ))
+                )
             })?,
         };
         let x = 1 - group;
@@ -708,12 +676,13 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
             _ => None,
         });
         let Some(wrapper) = written else { return Ok(()) };
-        Err(TermBuilderError::incompatible_config(format!(
+        Err(format!(
             "`{name}` is a column of numbers here, so `{term}` would multiply by them, while \
              {wrapper}({name}) has an effect for each. If `{term}` should have one for each as \
              well, add a column with the levels of `{name}` as text and use it in both terms. If \
              it should multiply, use that column in {wrapper}() only"
-        )))
+        )
+        .into())
     }
 
     /// Adds an interaction with a factor once, however many terms ask for it. Its effects are
@@ -773,20 +742,23 @@ impl<Notes: FitNoteSink> TermReader<'_, Notes> {
         }
         let mut rows = self.ds.values.outer_iter();
         if rows.all(|row| numeric_cols.iter().any(|&col| row[col] == 0.0)) {
-            return Err(TermBuilderError::degenerate_data(format!(
-                "interaction `{label}` is zero in every row, so the data say nothing about its \
-                 effect; drop the term or check the data"
-            )));
+            return Err(TermBuilderError::DegenerateData {
+                reason: format!(
+                    "interaction `{label}` is zero in every row, so the data say nothing about \
+                     its effect; drop the term or check the data"
+                ),
+            });
         }
         if factor_cols.is_empty() {
             self.linear_terms.push(linear_term(label, numeric_cols, double_penalty));
             return Ok(());
         }
         if !double_penalty {
-            return Err(TermBuilderError::incompatible_config(format!(
+            return Err(format!(
                 "`{label}` has an effect for every level of a factor, and one ridge finds out how \
                  much they differ. double_penalty=false is only for a product of numeric columns"
-            )));
+            )
+            .into());
         }
         self.push_interaction(RandomEffectTermSpec::interaction(label, factor_cols, numeric_cols));
         Ok(())
@@ -954,10 +926,9 @@ fn parse_number_rows(key: &str, raw: &str) -> Result<Array2<f64>, String> {
         Some(rows) if width > 0 && rows.iter().all(|row| row.len() == width) => {
             Ok(Array2::from_shape_fn((rows.len(), width), |(i, j)| rows[i][j]))
         }
-        _ => Err(TermBuilderError::invalid_option(format!(
+        _ => Err(format!(
             "{key}= must be a list with one list of numbers per row, such as [[0, 1], [2, 3]]"
-        ))
-        .to_string()),
+        )),
     }
 }
 
@@ -975,11 +946,10 @@ fn parse_choice<T: Clone>(
         Some((_, value)) => Ok(Some(value.clone())),
         None => {
             let names: Vec<&str> = choices.iter().map(|(choice, _)| *choice).collect();
-            Err(TermBuilderError::invalid_option(format!(
+            Err(format!(
                 "option `{key}={raw}` must be one of: {}",
                 names.join(", ")
             ))
-            .to_string())
         }
     }
 }
@@ -1018,29 +988,29 @@ fn resolve_bspline_identifiability(
         return Ok(structural_default);
     };
     if context.has_anchor && !matches!(explicit, BSplineIdentifiability::None) {
-        return Err(TermBuilderError::incompatible_config(
+        return Err(
             "an anchored endpoint already fixes the smooth's level (the global intercept is \
              suppressed), so it cannot also carry a centering identifiability constraint; \
-             drop the anchor or use identifiability='none'",
-        )
-        .to_string());
+             drop the anchor or use identifiability='none'"
+                .to_string(),
+        );
     }
     if matches!(explicit, BSplineIdentifiability::RemoveLinearTrend) {
         if context.periodic {
-            return Err(TermBuilderError::incompatible_config(
+            return Err(
                 "identifiability='linear' removes the constant and linear directions using \
                  open-knot Greville geometry, which a periodic basis does not span; use 'none' \
-                 or 'sum_tozero' on a periodic smooth",
-            )
-            .to_string());
+                 or 'sum_tozero' on a periodic smooth"
+                    .to_string(),
+            );
         }
         if context.natural_cubic_regression {
-            return Err(TermBuilderError::incompatible_config(
+            return Err(
                 "identifiability='linear' needs B-spline knot/degree geometry, which the natural \
                  cubic regression basis (bs='cr') does not carry; use 'none' or 'sum_tozero', \
-                 or switch to bs='ps'",
-            )
-            .to_string());
+                 or switch to bs='ps'"
+                    .to_string(),
+            );
         }
     }
     Ok(explicit)
@@ -1061,10 +1031,7 @@ fn parse_per_margin<T: Clone>(
     let Some(raw) = options.get(key) else {
         return Ok(vec![None; dim]);
     };
-    let refuse = |reason: String| {
-        TermBuilderError::invalid_option(format!("tensor smooth `{key}={raw}`: {reason}"))
-            .to_string()
-    };
+    let refuse = |reason: String| format!("tensor smooth `{key}={raw}`: {reason}");
     let mut values = Vec::with_capacity(dim);
     for entry in option_entries(raw) {
         values.push(if entry.eq_ignore_ascii_case("none") {
@@ -1102,18 +1069,16 @@ fn parse_endpoint_conditions(
                 value: anchor.or(option_f64(options, "anchor")?).unwrap_or(0.0),
             },
             "periodic" => {
-                return Err(TermBuilderError::invalid_option(format!(
+                return Err(format!(
                     "`{key}=` sets the condition at an end, and a smooth that wraps has none; \
                      write period=<length> instead"
-                ))
-                .to_string());
+                ));
             }
             _ => {
-                return Err(TermBuilderError::invalid_option(format!(
+                return Err(format!(
                     "option `{key}={raw}` is not an endpoint condition; use free, clamped or \
                      anchored"
-                ))
-                .to_string());
+                ));
             }
         };
         if anchor.is_some() && !matches!(condition, BSplineEndpointBoundaryCondition::Anchored { .. })
@@ -1133,11 +1098,10 @@ fn parse_endpoint_conditions(
 }
 
 fn anchor_without_an_anchored_end(anchor_key: &str, bc_key: &str) -> String {
-    TermBuilderError::invalid_option(format!(
+    format!(
         "`{anchor_key}=` is the value an anchored end is pinned to, but that end is not anchored; \
          add {bc_key}=anchored or drop it"
-    ))
-    .to_string()
+    )
 }
 
 /// The interior positions of `knots=[...]`, or `None` when `knots=` is absent or a
@@ -1376,25 +1340,30 @@ pub(crate) fn duchon_center_strategy(
 }
 
 /// The least and the greatest value of the covariate `name`.
-pub(crate) fn col_minmax(name: &str, col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
+pub(crate) fn col_minmax(
+    name: &str,
+    col: ArrayView1<'_, f64>,
+) -> Result<(f64, f64), TermBuilderError> {
     let min = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
     let max = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
     if !min.is_finite() || !max.is_finite() {
-        return Err(TermBuilderError::degenerate_data(format!(
-            "`{name}` has missing or infinite values, so a smooth of it has no range"
-        ))
-        .to_string());
+        return Err(TermBuilderError::DegenerateData {
+            reason: format!(
+                "`{name}` has missing or infinite values, so a smooth of it has no range"
+            ),
+        });
     }
     // A covariate with no spread supports no smooth: the basis builders refuse a
     // zero-width knot range, and boxing it to a made-up width would ship a smooth
     // whose every row sits at one end of its own basis. Any real spread, however
     // small in absolute units, is the covariate's range.
     if max == min {
-        return Err(TermBuilderError::degenerate_data(format!(
-            "`{name}` is constant, and a smooth needs a covariate that varies; take it out of the \
-             term or check the data"
-        ))
-        .to_string());
+        return Err(TermBuilderError::DegenerateData {
+            reason: format!(
+                "`{name}` is constant, and a smooth needs a covariate that varies; take it out of \
+                 the term or check the data"
+            ),
+        });
     }
     Ok((min, max))
 }
@@ -1687,16 +1656,13 @@ fn parse_ps_internal_knots(
         return Ok((knots.unwrap_or(default_internal_knots), !given, degree));
     };
     if given {
-        return Err(TermBuilderError::incompatible_config(
-            "give knots= or k=<basis_dim>, not both: the knots fix the size of the basis",
-        )
-        .to_string());
+        return Err(
+            "give knots= or k=<basis_dim>, not both: the knots fix the size of the basis"
+                .to_string(),
+        );
     }
     if k < 2 {
-        return Err(TermBuilderError::invalid_option(format!(
-            "k={k} too small; a B-spline basis requires k >= 2"
-        ))
-        .to_string());
+        return Err(format!("k={k} too small; a B-spline basis requires k >= 2"));
     }
     let degree = degree.min(k - 1);
     Ok((k - degree - 1, false, degree))
@@ -1714,19 +1680,15 @@ fn parse_explicit_internal_knots(
     };
     let raw = &options["knots"];
     if tokens.is_empty() {
-        return Err(TermBuilderError::invalid_option(format!(
+        return Err(format!(
             "knots={raw} is an empty list; supply at least one internal knot position \
              (e.g. knots=[0.2, 0.5, 0.8]) or a scalar count (e.g. knots=8)"
-        ))
-        .to_string());
+        ));
     }
     let mut positions = Vec::with_capacity(tokens.len());
     for tok in &tokens {
         let value = parse_numeric_expr(tok).map_err(|err| {
-            TermBuilderError::invalid_option(format!(
-                "knots list entry '{tok}' is not a numeric position: {err}"
-            ))
-            .to_string()
+            format!("knots list entry '{tok}' is not a numeric position: {err}")
         })?;
         positions.push(value);
     }
@@ -1786,11 +1748,11 @@ fn resolve_nonperiodic_bspline_knotspec(
     let knot_range = domain.unwrap_or(data_range);
     if let Some(positions) = parse_explicit_internal_knots(options)? {
         if explicit_knot_placement(options)?.is_some() {
-            return Err(TermBuilderError::incompatible_config(
+            return Err(
                 "knot_placement= generates knots and cannot be combined with explicit \
-                 knots=[...] positions",
-            )
-            .to_string());
+                 knots=[...] positions"
+                    .to_string(),
+            );
         }
         let knots = clamped_knot_vector_from_internal_positions(knot_range, &positions, degree)
             .map_err(|e| e.to_string())?;
@@ -1845,11 +1807,10 @@ pub(crate) fn validate_known_options(
     // `by=` belongs to the term and is taken off before the basis reads its own options.
     let mut valid = [known, &["by"]].concat();
     valid.sort_unstable();
-    Err(TermBuilderError::invalid_option(format!(
+    Err(format!(
         "{term_name}() does not accept option `{key}`.{hint} Valid options: [{}]",
         valid.join(", ")
     ))
-    .to_string())
 }
 
 /// Centers of a default Matern smooth. One of a single variable gets no fewer functions
@@ -1910,11 +1871,10 @@ pub(crate) fn parse_countwith_basis_alias(
     let primary = option_usize(options, primarykey)?;
     let basis_dim = option_usize(options, "k")?;
     if primary.is_some() && basis_dim.is_some() {
-        return Err(TermBuilderError::incompatible_config(format!(
+        return Err(format!(
             "specify either {}=<count> or k=<basis_dim> (not both)",
             primarykey
-        ))
-        .to_string());
+        ));
     }
     Ok(primary.or(basis_dim).unwrap_or(default_count))
 }
@@ -1939,11 +1899,10 @@ pub(crate) fn parse_penalty_order(
 /// either collapse the penalty order to 0 or be silently raised to 1.
 pub(crate) fn validate_spline_degree(option: &str, degree: usize) -> Result<(), String> {
     if degree == 0 {
-        return Err(TermBuilderError::invalid_option(format!(
+        return Err(format!(
             "{option}=0 requests a piecewise-constant spline, which has no derivative for \
              the roughness penalty to act on; use {option} >= 1"
-        ))
-        .to_string());
+        ));
     }
     Ok(())
 }
@@ -1982,11 +1941,11 @@ pub(crate) fn resolve_spline_penalty_order(
         return Ok(DEFAULT_PENALTY_ORDER.min(degree));
     };
     if order == 0 {
-        return Err(TermBuilderError::invalid_option(
+        return Err(
             "penalty_order=0 is not a roughness penalty; the penalty acts on the m-th \
-             derivative of the function, so penalty_order must be >= 1",
-        )
-        .to_string());
+             derivative of the function, so penalty_order must be >= 1"
+                .to_string(),
+        );
     }
     if order > degree {
         let cause = match reduced {
@@ -2004,11 +1963,10 @@ pub(crate) fn resolve_spline_penalty_order(
             }
             _ => format!("use penalty_order <= {degree} or raise degree"),
         };
-        return Err(TermBuilderError::invalid_option(format!(
+        return Err(format!(
             "penalty_order={order} exceeds the spline degree {degree}: the {order}-th \
              derivative of a degree-{degree} spline is identically zero ({cause})"
-        ))
-        .to_string());
+        ));
     }
     Ok(order)
 }
@@ -2024,10 +1982,7 @@ fn has_explicit_countwith_basis_alias(
 /// the error names (`domain` or `domain[axis]`).
 fn parse_domain_interval(raw: &str, key: &str) -> Result<(f64, f64), String> {
     let shape_error = || {
-        TermBuilderError::invalid_option(format!(
-            "{key}={raw} must be an interval [lower, upper], e.g. {key}=[0, 1]"
-        ))
-        .to_string()
+        format!("{key}={raw} must be an interval [lower, upper], e.g. {key}=[0, 1]")
     };
     let parts = option_list(raw).ok_or_else(shape_error)?;
     let [lower, upper] = parts.as_slice() else {
@@ -2035,18 +1990,14 @@ fn parse_domain_interval(raw: &str, key: &str) -> Result<(f64, f64), String> {
     };
     let bound = |text: &str| {
         parse_numeric_expr(text).map_err(|err| {
-            TermBuilderError::invalid_option(format!(
-                "{key}={raw}: bound '{text}' is not a number: {err}"
-            ))
-            .to_string()
+            format!("{key}={raw}: bound '{text}' is not a number: {err}")
         })
     };
     let (lower, upper) = (bound(lower)?, bound(upper)?);
     if !(lower.is_finite() && upper.is_finite() && lower < upper) {
-        return Err(TermBuilderError::invalid_option(format!(
+        return Err(format!(
             "{key}={raw} must satisfy lower < upper with finite bounds, got [{lower}, {upper}]"
-        ))
-        .to_string());
+        ));
     }
     Ok((lower, upper))
 }
@@ -2073,11 +2024,10 @@ fn parse_smooth_domain(
         return Ok(vec![Some(parse_domain_interval(raw, "domain")?)]);
     }
     let per_margin_error = |got: usize| {
-        TermBuilderError::invalid_option(format!(
+        format!(
             "domain={raw} on a {dim}-margin tensor smooth needs one [lower, upper] interval \
              (or none) per margin, got {got} entries; e.g. domain=[[0, 1], none]"
-        ))
-        .to_string()
+        )
     };
     let entries = option_list(raw).ok_or_else(|| per_margin_error(1))?;
     if entries.len() != dim || entries.iter().all(|entry| option_list(entry).is_none()) {
@@ -2109,13 +2059,12 @@ fn check_data_inside_domain(
     column: &str,
 ) -> Result<(), String> {
     if data_range.0 < domain.0 || data_range.1 > domain.1 {
-        return Err(TermBuilderError::invalid_option(format!(
+        return Err(format!(
             "domain=[{}, {}] does not contain the data: column '{column}' spans [{}, {}]. \
              Fitted rows must lie inside the declared domain; widen domain= or drop the \
              rows outside it (prediction outside the domain extrapolates linearly)",
             domain.0, domain.1, data_range.0, data_range.1
-        ))
-        .to_string());
+        ));
     }
     Ok(())
 }
@@ -2188,11 +2137,10 @@ pub(crate) fn parse_matern_nu(raw: &str) -> Result<MaternNu, String> {
     .find(|(nu, _)| value == Ok(*nu))
     .map(|(_, nu)| nu)
     .ok_or_else(|| {
-        TermBuilderError::unsupported_feature(format!(
+        format!(
             "unsupported Matern nu '{raw}'; supported half-integer values are 1/2, 3/2, 5/2, 7/2, \
              and 9/2"
-        ))
-        .to_string()
+        )
     })
 }
 
