@@ -186,33 +186,8 @@ impl CustomFamily for GaussianLocationScaleFamily {
         // Fisher weights for the inner iteration, with `a` the prior weight: `a/σ²` for the location, whose
         // link is the identity, and `2a(dσ/dη)²/σ²` for log σ. The outer criterion takes the observed
         // Hessian from `exact_newton_joint_hessian`.
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let certified: Vec<Result<GaussianDiagonalRowKernel, String>> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                gaussian_diagonal_row_kernel(
-                    i,
-                    self.y[i],
-                    etamu[i],
-                    eta_log_sigma[i],
-                    self.weights[i],
-                    self.sigma_floor,
-                    ln2pi,
-                )
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(n);
-        for row in certified {
-            rows.push(row?);
-        }
-        let mut ll = 0.0;
-        for (i, row) in rows.iter().enumerate() {
-            ll += row.log_likelihood;
-            if !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian cumulative log likelihood", eta_log_sigma[i], ll));
-            }
-        }
-        // The kernel's response is `y`, except in a row without weight, which is inert in its response too.
+        let rows = gaussian_diagonal_rows(&self.y, |i| etamu[i], eta_log_sigma, &self.weights, self.sigma_floor)?;
+        let ll = gaussian_rows_log_likelihood(&rows, eta_log_sigma)?;
         let zmu = Array1::from_iter(rows.iter().map(|row| row.location_working_response));
         let wmu = Array1::from_iter(rows.iter().map(|row| row.location_working_weight));
         let z_ls = Array1::from_iter(rows.iter().map(|row| row.log_sigma_working_response));
@@ -238,24 +213,8 @@ impl CustomFamily for GaussianLocationScaleFamily {
             }
             .into());
         }
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let mut ll = 0.0;
-        for i in 0..n {
-            ll += gaussian_diagonal_row_kernel(
-                i,
-                self.y[i],
-                etamu[i],
-                eta_log_sigma[i],
-                self.weights[i],
-                self.sigma_floor,
-                ln2pi,
-            )?
-            .log_likelihood;
-            if !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian cumulative log likelihood", eta_log_sigma[i], ll));
-            }
-        }
-        Ok(ll)
+        let rows = gaussian_diagonal_rows(&self.y, |i| etamu[i], eta_log_sigma, &self.weights, self.sigma_floor)?;
+        gaussian_rows_log_likelihood(&rows, eta_log_sigma)
     }
 
     joint_hessian_hooks!(stored: mu_design, log_sigma_design);

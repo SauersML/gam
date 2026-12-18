@@ -244,54 +244,16 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             }
             .into());
         }
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let certified: Vec<Result<(GaussianDiagonalRowKernel, f64, f64), String>> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let q = eta_mu[i] + etaw[i];
-                if !q.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian mean-plus-wiggle predictor", eta_mu[i], q));
-                }
-                // A row without weight takes its predictor `q = η_μ + η_w` for `y`. Each block's working
-                // response is then that block's own predictor, so the row is inert in the responses too.
-                let response = if self.weights[i] == 0.0 { q } else { self.y[i] };
-                let z_mu = response - etaw[i];
-                let z_wiggle = response - eta_mu[i];
-                if !z_mu.is_finite() || !z_wiggle.is_finite() {
-                    return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian wiggle working response", q, if z_mu.is_finite() { z_wiggle } else { z_mu }));
-                }
-                Ok((
-                    gaussian_diagonal_row_kernel(
-                        i,
-                        self.y[i],
-                        q,
-                        eta_ls[i],
-                        self.weights[i],
-                        self.sigma_floor,
-                        ln2pi,
-                    )?,
-                    z_mu,
-                    z_wiggle,
-                ))
-            })
-            .collect();
-        let mut rows = Vec::with_capacity(n);
-        for row in certified {
-            rows.push(row?);
-        }
-        let mut ll = 0.0;
-        for (i, row) in rows.iter().enumerate() {
-            ll += row.0.log_likelihood;
-            if !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian wiggle cumulative log likelihood", eta_ls[i], ll));
-            }
-        }
-        let zmu = Array1::from_iter(rows.iter().map(|row| row.1));
-        let zw = Array1::from_iter(rows.iter().map(|row| row.2));
-        let wmu = Array1::from_iter(rows.iter().map(|row| row.0.location_working_weight));
+        let location = |i: usize| eta_mu[i] + etaw[i];
+        let rows =
+            gaussian_diagonal_rows(&self.y, location, eta_ls, &self.weights, self.sigma_floor)?;
+        let ll = gaussian_rows_log_likelihood(&rows, eta_ls)?;
+        let zmu = Array1::from_iter((0..n).map(|i| rows[i].location_working_response - etaw[i]));
+        let zw = Array1::from_iter((0..n).map(|i| rows[i].location_working_response - eta_mu[i]));
+        let wmu = Array1::from_iter(rows.iter().map(|row| row.location_working_weight));
         let ww = wmu.clone();
-        let zls = Array1::from_iter(rows.iter().map(|row| row.0.log_sigma_working_response));
-        let wls = Array1::from_iter(rows.iter().map(|row| row.0.log_sigma_working_weight));
+        let zls = Array1::from_iter(rows.iter().map(|row| row.log_sigma_working_response));
+        let wls = Array1::from_iter(rows.iter().map(|row| row.log_sigma_working_weight));
 
         Ok(FamilyEvaluation {
             log_likelihood: ll,
@@ -322,17 +284,10 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
             }
             .into());
         }
-        let ln2pi = (2.0 * std::f64::consts::PI).ln();
-        let mut ll = 0.0;
-        for i in 0..self.y.len() {
-            let q = eta_mu[i] + etaw[i];
-            ll += gaussian_diagonal_row_kernel(i, self.y[i], q, eta_ls[i], self.weights[i], self.sigma_floor, ln2pi)?
-                .log_likelihood;
-            if !ll.is_finite() {
-                return Err(GamlssError::row_geometry_unrepresentable(i, "Gaussian wiggle cumulative log likelihood", eta_ls[i], ll));
-            }
-        }
-        Ok(ll)
+        let location = |i: usize| eta_mu[i] + etaw[i];
+        let rows =
+            gaussian_diagonal_rows(&self.y, location, eta_ls, &self.weights, self.sigma_floor)?;
+        gaussian_rows_log_likelihood(&rows, eta_ls)
     }
 
     // The joint gradient comes off the rows of the Hessian. The working sets of

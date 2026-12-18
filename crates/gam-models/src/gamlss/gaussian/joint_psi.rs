@@ -194,43 +194,12 @@ pub(crate) fn gaussian_jointrow_scalars(
         }
         .into());
     }
-    let mut obs_weight = Array1::<f64>::uninit(nobs);
-    let mut standardized_residual = Array1::<f64>::uninit(nobs);
-    let mut inv_sigma = Array1::<f64>::uninit(nobs);
-    let mut kappa = Array1::<f64>::uninit(nobs);
-    let ln2pi = (2.0 * std::f64::consts::PI).ln();
-    // Compute into an indexed temporary first. Parallel collection preserves
-    // row order; scanning the results afterward reports the smallest failing
-    // row deterministically and publishes no partially initialized scalar set.
-    let certified: Vec<Result<GaussianDiagonalRowKernel, String>> = (0..nobs)
-        .into_par_iter()
-        .map(|i| {
-            gaussian_diagonal_row_kernel(i, y[i], etamu[i], eta_ls[i], weights[i], sigma_floor, ln2pi)
-        })
-        .collect();
-    for (i, row) in certified.into_iter().enumerate() {
-        let row = row?;
-        obs_weight[i].write(weights[i]);
-        standardized_residual[i].write(row.standardized_residual);
-        inv_sigma[i].write(row.inv_sigma);
-        kappa[i].write(row.kappa);
-    }
-    // SAFETY: every `MaybeUninit` slot in each of these arrays was written
-    // exactly once in the `for i in 0..nobs` loop above; no slot is read,
-    // moved, or dropped before this point.
-    let (obs_weight, standardized_residual, inv_sigma, kappa) = unsafe {
-        (
-            obs_weight.assume_init(),
-            standardized_residual.assume_init(),
-            inv_sigma.assume_init(),
-            kappa.assume_init(),
-        )
-    };
+    let rows = gaussian_diagonal_rows(y, |i| etamu[i], eta_ls, weights, sigma_floor)?;
     Ok(GaussianJointRowScalars {
-        obs_weight,
-        standardized_residual,
-        inv_sigma,
-        kappa,
+        obs_weight: weights.clone(),
+        standardized_residual: rows.iter().map(|row| row.standardized_residual).collect(),
+        inv_sigma: rows.iter().map(|row| row.inv_sigma).collect(),
+        kappa: rows.iter().map(|row| row.kappa).collect(),
     })
 }
 
