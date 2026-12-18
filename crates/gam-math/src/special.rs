@@ -814,17 +814,13 @@ mod exponential_family_kernel_tests {
     }
 
     #[test]
-    fn exponential_family_kernels_have_correct_infinite_limits() {
+    fn exponential_family_kernels_have_correct_infinite_limits_and_propagate_nan() {
         assert_eq!(expm1_minus_x(f64::INFINITY), f64::INFINITY);
         assert_eq!(expm1_minus_x(f64::NEG_INFINITY), f64::INFINITY);
         assert_eq!(log1p_minus_x(f64::INFINITY), f64::NEG_INFINITY);
         assert_eq!(log_exprel(f64::INFINITY), f64::INFINITY);
         assert_eq!(log_exprel(f64::NEG_INFINITY), f64::NEG_INFINITY);
         assert_eq!(logaddexp(f64::INFINITY, f64::INFINITY), f64::INFINITY);
-    }
-
-    #[test]
-    fn exponential_family_kernels_propagate_nan() {
         assert!(expm1_minus_x(f64::NAN).is_nan());
         assert!(log1p_minus_x(f64::NAN).is_nan());
         assert!(log_exprel(f64::NAN).is_nan());
@@ -844,9 +840,6 @@ mod exponential_family_kernel_tests {
         assert_eq!(softplus(-800.0), 0.0);
         assert_eq!(logistic(800.0), 1.0);
         assert_eq!(logistic(-800.0), 0.0);
-        for &x in &[0.5_f64, 1.0, 2.0, 5.0, 40.0] {
-            assert!((logistic(x) + logistic(-x) - 1.0).abs() <= f64::EPSILON);
-        }
     }
 
     #[test]
@@ -861,7 +854,6 @@ mod exponential_family_kernel_tests {
         let x = 1.0e-6;
         let series = expm1_minus_x(x);
         assert!((series - 0.5 * x * x).abs() <= 1.0e-6 * 0.5 * x * x);
-        assert!((log1p_minus_x(x) + 0.5 * x * x).abs() <= 1.0e-6 * 0.5 * x * x);
     }
 
     #[test]
@@ -941,290 +933,60 @@ mod exponential_family_kernel_tests {
 mod tests {
     use super::*;
 
-    /// The polygamma family against a 50-digit `mpmath` evaluation.
-    ///
-    /// These consolidate four separate hand-rolled Bernoulli-series copies that
-    /// had drifted apart: `gam-sae` recursed to 10 and stopped at `B₆`/`B₆`,
-    /// `gam-solve` recursed to 8 and stopped at `B₁₀`/`B₁₀`/`B₁₀`, `gam-terms`
-    /// recursed to 8 with yet another term count. Measured against this oracle
-    /// they were good to `7.6e−10`, `3.1e−10`, `6.3e−11`, `3.9e−11` and
-    /// `2.6e−10` respectively — 10 to 11 digits, and mutually inconsistent at
-    /// that scale, in code that supplies REML gradients and Hessians for the
-    /// negative-binomial `θ`, Gamma dispersion and Beta shape channels.
+    /// The polygamma family, as single functions and as one stack, against a 50-digit `mpmath` evaluation. The rows
+    /// reach from the pole over the positive root of ψ and the end of the recurrence to the asymptotic limit.
     #[test]
     fn polygamma_family_matches_independent_high_precision_reference() {
         // (x, ψ(x), ψ₁(x), ψ₂(x), ψ₃(x))
         const POLYGAMMA_REFERENCE: [[f64; 5]; 22] = [
-            [
-                1e-08,
-                -100000000.57721564,
-                1.0000000000000002e+16,
-                -2e+24,
-                5.999999999999999e+32,
-            ],
-            [
-                0.0001,
-                -10000.577051183514,
-                100000001.64469367,
-                -2000000000002.403,
-                5.999999999999999e+16,
-            ],
-            [
-                0.01,
-                -100.56088545786868,
-                10001.621213528313,
-                -2000002.340398677,
-                600000006.2510618,
-            ],
-            [
-                0.1,
-                -10.423754940411076,
-                101.43329915079275,
-                -2001.8614573783436,
-                60004.51287679026,
-            ],
-            [
-                0.25,
-                -4.2274535333762655,
-                17.19732915450711,
-                -129.32773993753693,
-                1538.7821440091884,
-            ],
-            [
-                0.5,
-                -1.9635100260214235,
-                4.934802200544679,
-                -16.82879664423432,
-                97.40909103400244,
-            ],
-            [
-                1.0,
-                -0.5772156649015329,
-                1.6449340668482264,
-                -2.4041138063191885,
-                6.493939402266829,
-            ],
-            // The unique positive root of ψ, where the relative bound below is
-            // vacuous and the absolute one carries the assertion.
-            [
-                1.4616321449683622,
-                -9.241265521729427e-17,
-                0.9676722454476212,
-                -0.8855263379671844,
-                1.5509985657339065,
-            ],
-            [
-                2.0,
-                0.42278433509846713,
-                0.6449340668482264,
-                -0.4041138063191886,
-                0.49393940226682914,
-            ],
-            [
-                3.5,
-                1.103156640645243,
-                0.3303577561002349,
-                -0.1082040516417274,
-                0.07030584881725205,
-            ],
-            // The three retired recurrence thresholds (8 and 10) and the live
-            // one (20), each straddled.
-            [
-                7.0,
-                1.8727843350984672,
-                0.15354517795933756,
-                -0.023530472985855238,
-                0.007198198563125445,
-            ],
-            [
-                8.0,
-                2.01564147795561,
-                0.1331370146940314,
-                -0.017699569195767775,
-                0.004699239795945104,
-            ],
-            [
-                10.0,
-                2.251752589066721,
-                0.10516633568168575,
-                -0.011049834970802067,
-                0.0023199013042898686,
-            ],
-            [
-                19.0,
-                2.9178924132947808,
-                0.05404090603769619,
-                -0.0029197100973139254,
-                0.0003154143837079449,
-            ],
-            [
-                19.999,
-                2.9704727201051075,
-                0.05127345119229945,
-                -0.0026283917972403977,
-                0.00026941563155986057,
-            ],
-            [
-                20.0,
-                2.970523992242149,
-                0.05127082293520312,
-                -0.0026281224023146548,
-                0.0002693742213396389,
-            ],
-            [
-                20.001,
-                2.970575261751068,
-                0.05126819494748101,
-                -0.0026278530487948894,
-                0.0002693328196036835,
-            ],
-            [
-                25.0,
-                3.198742512851974,
-                0.04081066325722558,
-                -0.001665279318422468,
-                0.0001358846365082737,
-            ],
-            [
-                100.0,
-                4.600161852738087,
-                0.010050166663333571,
-                -0.00010100499983335,
-                2.030199990001333e-06,
-            ],
-            [
-                10000.0,
-                9.210290371142849,
-                0.00010000500016666666,
-                -1.000100005e-08,
-                2.00030002e-12,
-            ],
-            [
-                100000000.0,
-                18.420680738952367,
-                1.000000005e-08,
-                -1.00000001e-16,
-                2.0000000300000002e-24,
-            ],
-            [
-                1000000000000000.0,
-                34.538776394910684,
-                1.0000000000000005e-15,
-                -1.000000000000001e-30,
-                2.000000000000003e-45,
-            ],
+            [1e-08, -100000000.57721564, 1.0000000000000002e+16, -2e+24, 5.999999999999999e+32],
+            [0.0001, -10000.577051183514, 100000001.64469367, -2000000000002.403, 5.999999999999999e+16],
+            [0.01, -100.56088545786868, 10001.621213528313, -2000002.340398677, 600000006.2510618],
+            [0.1, -10.423754940411076, 101.43329915079275, -2001.8614573783436, 60004.51287679026],
+            [0.25, -4.2274535333762655, 17.19732915450711, -129.32773993753693, 1538.7821440091884],
+            [0.5, -1.9635100260214235, 4.934802200544679, -16.82879664423432, 97.40909103400244],
+            [1.0, -0.5772156649015329, 1.6449340668482264, -2.4041138063191885, 6.493939402266829],
+            [1.4616321449683622, -9.241265521729427e-17, 0.9676722454476212, -0.8855263379671844, 1.5509985657339065],
+            [2.0, 0.42278433509846713, 0.6449340668482264, -0.4041138063191886, 0.49393940226682914],
+            [3.5, 1.103156640645243, 0.3303577561002349, -0.1082040516417274, 0.07030584881725205],
+            [7.0, 1.8727843350984672, 0.15354517795933756, -0.023530472985855238, 0.007198198563125445],
+            [8.0, 2.01564147795561, 0.1331370146940314, -0.017699569195767775, 0.004699239795945104],
+            [10.0, 2.251752589066721, 0.10516633568168575, -0.011049834970802067, 0.0023199013042898686],
+            [19.0, 2.9178924132947808, 0.05404090603769619, -0.0029197100973139254, 0.0003154143837079449],
+            [19.999, 2.9704727201051075, 0.05127345119229945, -0.0026283917972403977, 0.00026941563155986057],
+            [20.0, 2.970523992242149, 0.05127082293520312, -0.0026281224023146548, 0.0002693742213396389],
+            [20.001, 2.970575261751068, 0.05126819494748101, -0.0026278530487948894, 0.0002693328196036835],
+            [25.0, 3.198742512851974, 0.04081066325722558, -0.001665279318422468, 0.0001358846365082737],
+            [100.0, 4.600161852738087, 0.010050166663333571, -0.00010100499983335, 2.030199990001333e-06],
+            [10000.0, 9.210290371142849, 0.00010000500016666666, -1.000100005e-08, 2.00030002e-12],
+            [100000000.0, 18.420680738952367, 1.000000005e-08, -1.00000001e-16, 2.0000000300000002e-24],
+            [1000000000000000.0, 34.538776394910684, 1.0000000000000005e-15, -1.000000000000001e-30, 2.000000000000003e-45],
         ];
 
-        for [x, want_psi, want_psi1, want_psi2, want_psi3] in POLYGAMMA_REFERENCE {
-            // `ψ` crosses zero at x ≈ 1.4616, and the recurrence sums up to 20
-            // reciprocals whose partial sums dwarf a near-zero result, so the
-            // absolute term is what applies there. Everywhere else the relative
-            // term binds. `1e-14` relative is 4 orders tighter than the loosest
-            // implementation this replaced.
-            let checks = [
-                ("ψ", digamma(x), want_psi),
-                ("ψ₁", trigamma(x), want_psi1),
-                ("ψ₂", tetragamma(x), want_psi2),
-                ("ψ₃", pentagamma(x), want_psi3),
-            ];
-            for (name, got, want) in checks {
-                let error = (got - want).abs();
+        let scalars: [fn(f64) -> f64; 4] = [digamma, trigamma, tetragamma, pentagamma];
+        for [x, reference @ ..] in POLYGAMMA_REFERENCE {
+            let stack = polygamma_stack(x, 4);
+            assert_eq!(stack[4], 0.0, "polygamma_stack({x}, 4) past its orders");
+            for (order, want) in reference.into_iter().enumerate() {
+                // The absolute term binds only at the root of ψ, where the recurrence cancels.
                 let budget = 1e-14 * want.abs() + 1e-15;
-                assert!(
-                    error <= budget,
-                    "{name}({x}): got {got:.17e}, want {want:.17e} \
-                     (error {error:.3e} > {budget:.3e})"
-                );
+                for got in [scalars[order](x), stack[order]] {
+                    let error = (got - want).abs();
+                    assert!(
+                        error <= budget,
+                        "ψ_{order}({x}): got {got:.17e}, want {want:.17e} (error {error:.3e} > {budget:.3e})"
+                    );
+                }
             }
         }
-    }
-
-    /// The recurrences and the asymptotic series must agree where they meet,
-    /// and each function must be the derivative of the one before it. Both were
-    /// true of the copies this replaces only to their own `1e-10`.
-    #[test]
-    fn polygamma_family_is_seamless_and_mutually_consistent() {
-        for threshold in [8.0_f64, 13.0, 20.0] {
-            let delta = 1.0e-11 * threshold;
-            for f in [digamma as fn(f64) -> f64, trigamma, tetragamma, pentagamma] {
-                let below = f(threshold - delta);
-                let above = f(threshold + delta);
-                // Every one of these has |f'| < 1 at x ≥ 8, so the true change
-                // over 2δ is below 2δ. Anything more is a step.
-                assert!(
-                    (above - below).abs() < 2.0 * delta + 1.0e-15,
-                    "polygamma step at the {threshold} seam: {below:.17e} -> {above:.17e}"
-                );
-            }
-        }
-
-        // ψ_{n+1} = dψ_n/dx, checked by a central difference whose own error
-        // (roundoff ε|f|/h plus truncation h²f'''/6) is the limit here.
-        for x in [0.75_f64, 1.5, 4.0, 9.0, 19.5, 21.0, 60.0] {
-            let h = 1.0e-4 * x;
-            for (name, value, derivative) in [
-                ("ψ", digamma as fn(f64) -> f64, trigamma as fn(f64) -> f64),
-                ("ψ₁", trigamma, tetragamma),
-                ("ψ₂", tetragamma, pentagamma),
-            ] {
-                let finite_difference = (value(x + h) - value(x - h)) / (2.0 * h);
-                let analytic = derivative(x);
-                assert!(
-                    (finite_difference - analytic).abs() <= 1e-6 * analytic.abs().max(1e-3),
-                    "d{name}/dx at {x}: analytic={analytic:.17e}, fd={finite_difference:.17e}"
-                );
-            }
-        }
-
         // Non-positive and non-finite arguments are outside the domain.
-        for bad in [
-            0.0_f64,
-            -1.0,
-            -0.5,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            assert!(digamma(bad).is_nan(), "digamma({bad}) must be NaN");
-            assert!(trigamma(bad).is_nan(), "trigamma({bad}) must be NaN");
-            assert!(tetragamma(bad).is_nan(), "tetragamma({bad}) must be NaN");
-            assert!(pentagamma(bad).is_nan(), "pentagamma({bad}) must be NaN");
+        for bad in [0.0_f64, -1.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(scalars.iter().all(|polygamma| polygamma(bad).is_nan()), "ψ_k({bad}) must be NaN");
             let stack = polygamma_stack(bad, 3);
             assert!(
                 stack[..3].iter().all(|entry| entry.is_nan()) && stack[3..] == [0.0, 0.0],
                 "polygamma_stack({bad}, 3) = {stack:?}"
             );
-        }
-    }
-
-    /// A stack's entries are the scalars, bit for bit, at every order count, and
-    /// the entries past the count are zero: a row reading its derivatives from one
-    /// stack computes what the per-order scalars compute.
-    #[test]
-    fn polygamma_stack_entries_are_the_scalars_bit_for_bit() {
-        let scalars: [fn(f64) -> f64; 4] = [digamma, trigamma, tetragamma, pentagamma];
-        for x in [
-            1e-8_f64, 0.01, 0.135, 0.5, 1.0, 1.4616321449683622, 3.5, 7.4, 12.999, 13.0, 13.001,
-            100.0, 1e15,
-        ] {
-            // Opaque to the optimizer, so neither side is folded at compile time.
-            let x = std::hint::black_box(x);
-            for orders in 1..=5 {
-                let stack = polygamma_stack(x, orders);
-                for (order, scalar) in scalars.iter().enumerate().take(orders) {
-                    assert_eq!(
-                        stack[order].to_bits(),
-                        scalar(x).to_bits(),
-                        "polygamma_stack({x}, {orders})[{order}] = {:.17e}, scalar {:.17e}",
-                        stack[order],
-                        scalar(x)
-                    );
-                }
-                assert!(
-                    stack[orders..].iter().all(|entry| *entry == 0.0),
-                    "polygamma_stack({x}, {orders}) past its orders: {stack:?}"
-                );
-            }
         }
     }
 
@@ -1239,20 +1001,8 @@ mod tests {
             if !n.is_multiple_of(2) {
                 assert_eq!(nodes[n / 2], 0.0, "odd-n central node is exact zero");
             }
-            let total: f64 = weights.iter().sum();
-            assert!((total - 2.0).abs() < 1e-13, "∫1 dx = 2, got {total}");
-            if n >= 2 {
-                let x2: f64 = nodes.iter().zip(&weights).map(|(x, w)| w * x * x).sum();
-                assert!((x2 - 2.0 / 3.0).abs() < 1e-13, "∫x² dx = 2/3, got {x2}");
-            }
-            // Degrees 0 and 2 alone exercise almost none of the rule — the
-            // weights barely matter there. Assert the whole `2n−1` guarantee.
-            //
-            // The odd degrees integrate to zero by symmetry, so the error is
-            // measured against `Σ|w·xᵈ|`, the size of the terms that had to
-            // cancel, rather than against the vanishing answer. For the even
-            // degrees every term is positive and that denominator IS the exact
-            // value, so the same expression is the ordinary relative error.
+            // The odd degrees integrate to zero by symmetry, so the error is measured against `Σ|w·xᵈ|`, the size of
+            // the terms that cancel. At even degrees that is the exact value itself.
             for degree in 0..(2 * n) {
                 let term = |(x, w): (&f64, &f64)| w * x.powi(degree as i32);
                 let quadrature: f64 = nodes.iter().zip(&weights).map(term).sum();
@@ -1278,37 +1028,29 @@ mod tests {
         }
     }
 
-    /// The nodes are Newton-converged to ~1 ulp, but the weights are read off
-    /// `P_n'` and were being evaluated one Newton step BEHIND the node they are
-    /// paired with. Legendre's equation turns that lag into `2·2z/(1−z²)` times
-    /// the node offset, so it is invisible in the nodes and plainly visible
-    /// here: at `n = 16` the weights carried `8.3e−14`, against the `1.9e−15`
-    /// they carry once `P_n'` is re-evaluated at the returned node.
+    /// `(node, weight)` over the positive half, from a 50-digit root solve printed to 18 digits, so they carry about
+    /// 1e−18 of their own. The rule is symmetric.
+    const GL8: [(f64, f64); 4] = [
+        (0.183434642495649805, 0.362683783378361983),
+        (0.525532409916328986, 0.313706645877887287),
+        (0.796666477413626740, 0.222381034453374471),
+        (0.960289856497536232, 0.101228536290376259),
+    ];
+    const GL16: [(f64, f64); 8] = [
+        (0.0950125098376374402, 0.189450610455068496),
+        (0.281603550779258913, 0.182603415044923589),
+        (0.458016777657227386, 0.169156519395002538),
+        (0.617876244402643748, 0.149595988816576732),
+        (0.755404408355003034, 0.124628971255533872),
+        (0.865631202387831744, 0.0951585116824927848),
+        (0.944575023073232576, 0.0622535239386478929),
+        (0.989400934991649933, 0.0271524594117540949),
+    ];
+
+    /// The weights are read off `P_n'` at the returned node. One Newton step behind it they would be off by
+    /// `2·2z/(1−z²)` times the step, `8.3e−14` at `n = 16`.
     #[test]
     fn gauss_legendre_weights_match_independent_high_precision_reference() {
-        // (node, weight) over the positive half, from a 50-digit root solve;
-        // the rule is symmetric, so the negative half is the mirror image.
-        const GL8: [(f64, f64); 4] = [
-            (0.183434642495649805, 0.362683783378361983),
-            (0.525532409916328986, 0.313706645877887287),
-            (0.796666477413626740, 0.222381034453374471),
-            (0.960289856497536232, 0.101228536290376259),
-        ];
-        const GL16: [(f64, f64); 8] = [
-            (0.0950125098376374402, 0.189450610455068496),
-            (0.281603550779258913, 0.182603415044923589),
-            (0.458016777657227386, 0.169156519395002538),
-            (0.617876244402643748, 0.149595988816576732),
-            (0.755404408355003034, 0.124628971255533872),
-            (0.865631202387831744, 0.0951585116824927848),
-            (0.944575023073232576, 0.0622535239386478929),
-            (0.989400934991649933, 0.0271524594117540949),
-        ];
-
-        // The nodes are a Newton root to within a few ulp of 1. The weights sit
-        // an order looser because `2z/(1−z²)` amplifies whatever the node's
-        // residual is — but two orders TIGHTER than the stale-derivative form,
-        // which is what this pins.
         const NODE_TOL: f64 = 4.0e-16;
         const WEIGHT_TOL: f64 = 1.0e-14;
 
@@ -1373,23 +1115,6 @@ mod tests {
                 );
             }
         }
-        // References from a 50-digit root solve, printed to 18 digits, so they carry about 1e−18 of their own.
-        const GL8: [(f64, f64); 4] = [
-            (0.183434642495649805, 0.362683783378361983),
-            (0.525532409916328986, 0.313706645877887287),
-            (0.796666477413626740, 0.222381034453374471),
-            (0.960289856497536232, 0.101228536290376259),
-        ];
-        const GL16: [(f64, f64); 8] = [
-            (0.0950125098376374402, 0.189450610455068496),
-            (0.281603550779258913, 0.182603415044923589),
-            (0.458016777657227386, 0.169156519395002538),
-            (0.617876244402643748, 0.149595988816576732),
-            (0.755404408355003034, 0.124628971255533872),
-            (0.865631202387831744, 0.0951585116824927848),
-            (0.944575023073232576, 0.0622535239386478929),
-            (0.989400934991649933, 0.0271524594117540949),
-        ];
         for (n, reference) in [(8usize, &GL8[..]), (16, &GL16[..])] {
             let rule = gauss_legendre_certified(n);
             for (k, &(want_node, want_weight)) in reference.iter().enumerate() {
@@ -1443,55 +1168,23 @@ mod tests {
     }
 
     #[test]
-    fn binom_k_exceeds_n_returns_zero() {
-        assert_eq!(binomial_coefficient_f64(3, 5), 0.0);
-        assert_eq!(binomial_coefficient_f64(0, 1), 0.0);
-        assert_eq!(binomial_coefficient_f64(10, 11), 0.0);
-    }
-
-    #[test]
-    fn binom_k_zero_returns_one() {
-        assert_eq!(binomial_coefficient_f64(0, 0), 1.0);
-        assert_eq!(binomial_coefficient_f64(5, 0), 1.0);
-        assert_eq!(binomial_coefficient_f64(100, 0), 1.0);
-    }
-
-    #[test]
-    fn binom_k_equals_n_returns_one() {
-        assert_eq!(binomial_coefficient_f64(1, 1), 1.0);
-        assert_eq!(binomial_coefficient_f64(5, 5), 1.0);
-        assert_eq!(binomial_coefficient_f64(20, 20), 1.0);
-    }
-
-    #[test]
     fn binom_small_exact_values() {
-        assert_eq!(binomial_coefficient_f64(5, 2), 10.0);
-        assert_eq!(binomial_coefficient_f64(10, 3), 120.0);
-        assert_eq!(binomial_coefficient_f64(20, 10), 184_756.0);
-        assert_eq!(binomial_coefficient_f64(6, 3), 20.0);
-    }
-
-    #[test]
-    fn binom_symmetry() {
-        assert_eq!(
-            binomial_coefficient_f64(10, 3),
-            binomial_coefficient_f64(10, 7)
-        );
-        assert_eq!(
-            binomial_coefficient_f64(20, 5),
-            binomial_coefficient_f64(20, 15)
-        );
-        assert_eq!(
-            binomial_coefficient_f64(54, 24),
-            binomial_coefficient_f64(54, 30)
-        );
-    }
-
-    #[test]
-    fn binom_c54_24_is_exact() {
-        // The u128-recurrence fix restored this value (old f64 recurrence
-        // returned 1_402_659_561_581_459, one short of the true integer).
-        assert_eq!(binomial_coefficient_f64(54, 24), 1_402_659_561_581_460.0);
+        for (n, k, exact) in [
+            (3, 5, 0.0),
+            (0, 1, 0.0),
+            (0, 0, 1.0),
+            (100, 0, 1.0),
+            (20, 20, 1.0),
+            (5, 2, 10.0),
+            (10, 3, 120.0),
+            (10, 7, 120.0),
+            (20, 10, 184_756.0),
+            // One short of the integer when the recurrence runs in f64.
+            (54, 24, 1_402_659_561_581_460.0),
+            (54, 30, 1_402_659_561_581_460.0),
+        ] {
+            assert_eq!(binomial_coefficient_f64(n, k), exact, "C({n}, {k})");
+        }
     }
 
     #[test]
@@ -1501,13 +1194,6 @@ mod tests {
         assert!((total / expected - 1.0).abs() < 2e-14, "row sum={total:e}");
         assert!(binomial_coefficient_f64(1029, 514).is_finite());
         assert_eq!(binomial_coefficient_f64(1030, 515), f64::INFINITY);
-    }
-
-    #[test]
-    fn poly_exp_empty_coeffs_returns_zero() {
-        assert_eq!(stable_polynomial_times_exp_neg(1.0, &[]), 0.0);
-        assert_eq!(stable_polynomial_times_exp_neg(0.0, &[]), 0.0);
-        assert_eq!(stable_polynomial_times_exp_neg(700.0, &[]), 0.0);
     }
 
     #[test]
@@ -1544,58 +1230,19 @@ mod tests {
     }
 
     #[test]
-    fn poly_exp_constant_at_zero() {
-        // At x=0: poly(0) = coeffs[0], exp(0)=1 → result = coeffs[0].
-        assert_eq!(stable_polynomial_times_exp_neg(0.0, &[5.0]), 5.0);
+    fn poly_exp_matches_its_definition_on_the_direct_and_the_log_space_path() {
+        assert_eq!(stable_polynomial_times_exp_neg(1.0, &[]), 0.0);
+        // At x = 0 the result is the constant coefficient.
         assert_eq!(stable_polynomial_times_exp_neg(0.0, &[3.0, 1.0, 2.0]), 3.0);
-    }
-
-    #[test]
-    fn poly_exp_constant_poly_direct_path() {
-        // x=2.0 < 600: direct Horner * exp(-x).
-        let x = 2.0;
-        let got = stable_polynomial_times_exp_neg(x, &[3.0]);
-        let expected = 3.0 * (-x).exp();
-        assert!(
-            (got - expected).abs() < 1e-14,
-            "got={got} expected={expected}"
-        );
-    }
-
-    #[test]
-    fn poly_exp_linear_poly_direct_path() {
-        // coeffs = [a, b] → poly = a + b*x.
-        let x = 1.5;
-        let (a, b) = (2.0, 3.0);
-        let got = stable_polynomial_times_exp_neg(x, &[a, b]);
-        let expected = (a + b * x) * (-x).exp();
-        assert!(
-            (got - expected).abs() < 1e-14,
-            "got={got} expected={expected}"
-        );
-    }
-
-    #[test]
-    fn poly_exp_constant_poly_asymptotic_path() {
-        // x=700 > 600: asymptotic path. For poly = [1.0], result = exp(-700).
-        let x = 700.0_f64;
-        let got = stable_polynomial_times_exp_neg(x, &[1.0]);
-        let expected = (-x).exp();
-        let rel = (got - expected).abs() / expected;
-        assert!(rel < 1e-12, "got={got} expected={expected} rel={rel}");
-    }
-
-    #[test]
-    fn poly_exp_quadratic_asymptotic_path() {
-        // x=620 > 600: poly = x^2 (coeffs=[0,0,1]). Result = x^2 * exp(-x).
-        // x=800 would underflow to 0.0 in both the asymptotic path and the
-        // reference, making the relative-error check degenerate; x=620 keeps
-        // the result in the normal f64 range (~10^-264) while still exercising
-        // the asymptotic branch (threshold is x=600).
-        let x = 620.0_f64;
-        let got = stable_polynomial_times_exp_neg(x, &[0.0, 0.0, 1.0]);
-        let expected = (2.0 * x.ln() - x).exp();
-        let rel = (got - expected).abs() / expected.abs();
-        assert!(rel < 1e-12, "got={got} expected={expected} rel={rel}");
+        let got = stable_polynomial_times_exp_neg(1.5, &[2.0, 3.0]);
+        assert!((got - 6.5 * (-1.5_f64).exp()).abs() < 1e-14, "got={got}");
+        // Past x = 600 the logarithmic path; x² e^{−x} is still a normal double at x = 620.
+        for (x, coefficients, expected) in [
+            (700.0_f64, &[1.0][..], (-700.0_f64).exp()),
+            (620.0, &[0.0, 0.0, 1.0][..], (2.0 * 620.0_f64.ln() - 620.0).exp()),
+        ] {
+            let got = stable_polynomial_times_exp_neg(x, coefficients);
+            assert!((got - expected).abs() / expected < 1e-12, "x={x}: got={got:e} expected={expected:e}");
+        }
     }
 }

@@ -561,92 +561,27 @@ mod mode_selection_value_tests {
     /// the fit. A payload of the wrong shape is wrong at every θ, and is the control.
     #[test]
     fn a_payload_the_mode_cannot_produce_here_refuses_the_trial_not_the_fit_3173() {
-        let one_by_one = Some(Array2::from_elem((1, 1), 1.0));
-        let steppable = |gradient: Array1<f64>,
-                         hessian: Option<Array2<f64>>,
-                         inner_converged: bool,
-                         eval_mode: EvalMode| {
-            let error = validate_requested_best_mode_derivatives(
-                &requested_payload(gradient, hessian, inner_converged),
-                eval_mode,
-                1,
-                0,
-            )
-            .expect_err("this payload is not one the caller can use");
-            assert!(
-                error.is_trial_point_infeasible(),
-                "the outer search must be able to step away from this θ: {error}"
+        use EvalMode::{ValueAndGradient, ValueGradientHessian};
+        let square = |order: usize| Some(Array2::from_elem((order, order), 1.0));
+        // `None` is a payload the caller can use, `Some(true)` a refused trial.
+        for (gradient, hessian, inner_converged, eval_mode, refused) in [
+            // A mode with indefinite curvature has no analytic outer Hessian here.
+            (vec![0.25], None, true, ValueGradientHessian, Some(true)),
+            (vec![0.25], square(1), false, ValueAndGradient, Some(true)),
+            (vec![f64::NAN], square(1), true, ValueAndGradient, Some(true)),
+            (vec![0.25, 0.5], square(1), true, ValueAndGradient, Some(false)),
+            (vec![0.25], square(2), true, ValueGradientHessian, Some(false)),
+            (vec![0.25], None, true, ValueAndGradient, None),
+            (vec![0.25], square(1), true, ValueGradientHessian, None),
+        ] {
+            let payload = requested_payload(Array1::from_vec(gradient), hessian, inner_converged);
+            let verdict = validate_requested_best_mode_derivatives(&payload, eval_mode, 1, 0);
+            assert_eq!(
+                verdict.as_ref().err().map(CustomFamilyError::is_trial_point_infeasible),
+                refused,
+                "{verdict:?}"
             );
-        };
-        // A mode whose curvature is indefinite exposes no analytic outer Hessian here.
-        steppable(
-            Array1::from_vec(vec![0.25]),
-            None,
-            true,
-            EvalMode::ValueGradientHessian,
-        );
-        // An inner solve that missed its condition at this θ, and a gradient that is not finite.
-        steppable(
-            Array1::from_vec(vec![0.25]),
-            one_by_one.clone(),
-            false,
-            EvalMode::ValueAndGradient,
-        );
-        steppable(
-            Array1::from_vec(vec![f64::NAN]),
-            one_by_one.clone(),
-            true,
-            EvalMode::ValueAndGradient,
-        );
-
-        // The control: shape. Neither a gradient of the wrong length nor a Hessian of the wrong
-        // order becomes right by moving θ.
-        let structural = |gradient: Array1<f64>,
-                          hessian: Option<Array2<f64>>,
-                          eval_mode: EvalMode| {
-            let error = validate_requested_best_mode_derivatives(
-                &requested_payload(gradient, hessian, true),
-                eval_mode,
-                1,
-                0,
-            )
-            .expect_err("this payload does not describe a one-coordinate outer point");
-            assert!(
-                !error.is_trial_point_infeasible(),
-                "no θ repairs a payload of the wrong shape: {error}"
-            );
-        };
-        structural(
-            Array1::from_vec(vec![0.25, 0.5]),
-            one_by_one.clone(),
-            EvalMode::ValueAndGradient,
-        );
-        structural(
-            Array1::from_vec(vec![0.25]),
-            Some(Array2::zeros((2, 2))),
-            EvalMode::ValueGradientHessian,
-        );
-
-        // A gradient request owes no curvature, and a complete payload is refused at neither
-        // order: the refusals above are the two failures and not the fixture.
-        validate_requested_best_mode_derivatives(
-            &requested_payload(
-                Array1::from_vec(vec![0.25]),
-                None,
-                true,
-            ),
-            EvalMode::ValueAndGradient,
-            1,
-            0,
-        )
-        .expect("a gradient request owes no outer Hessian");
-        validate_requested_best_mode_derivatives(
-            &requested_payload(Array1::from_vec(vec![0.25]), one_by_one, true),
-            EvalMode::ValueGradientHessian,
-            1,
-            0,
-        )
-        .expect("a finite analytic 1x1 Hessian completes a one-coordinate payload");
+        }
     }
 }
 

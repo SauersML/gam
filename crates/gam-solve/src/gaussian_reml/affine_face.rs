@@ -113,37 +113,36 @@ impl AffineFaceReml {
     }
 
     /// Residual degrees of freedom `ν`.
-    pub(crate) fn residual_df(&self) -> f64 {
+    fn residual_df(&self) -> f64 {
         self.tangent.nu()
     }
 
-    /// The rank of `ZᵀSZ`. The pencil counts the directions the data see; the
-    /// data-null modes are penalized as well.
-    pub(crate) fn penalty_rank(&self) -> usize {
-        self.tangent.cache.penalty_rank + self.tangent.cache.data_null_basis.ncols()
-    }
-
-    /// `Z(ZᵀHZ)⁻¹Zᵀ`, the response kernel of the face.
-    pub(crate) fn response_kernel(&self, lambda: f64) -> Result<Array2<f64>, EstimationError> {
-        self.lift(|cache| gaussian_reml_inverse_hessian_from_cache(cache, lambda))
+    /// The face at `lambda`, in the pencil's modes of its tangent space. The anchor adds its penalty.
+    pub(crate) fn modal_fit(&self, lambda: f64) -> ModalFit {
+        let nu = self.residual_df();
+        let fixed = lambda * self.fixed_penalty_energy;
+        let deviances = self.tangent.sigma2(lambda.ln()) * nu + fixed;
+        let mut fit = ModalFit::of_pencil(
+            &self.tangent.cache,
+            lambda,
+            &self.tangent.projected_rhs,
+            deviances,
+            nu,
+        );
+        fit.modes = self.tangent_basis.dot(&fit.modes);
+        fit.blocks[0].coefficients = 0..self.tangent_basis.nrows();
+        fit.energies += fixed;
+        fit
     }
 
     /// `Z(ZᵀSZ)⁺Zᵀ`.
     pub(crate) fn penalty_pseudoinverse(&self) -> Result<Array2<f64>, EstimationError> {
-        self.lift(gaussian_reml_penalty_pseudoinverse_from_cache)
-    }
-
-    fn lift(
-        &self,
-        tangent_matrix: impl FnOnce(&GaussianRemlEigenCache) -> Result<Array2<f64>, EstimationError>,
-    ) -> Result<Array2<f64>, EstimationError> {
         let (p, k) = self.tangent_basis.dim();
         if k == 0 {
             return Ok(Array2::zeros((p, p)));
         }
-        let matrix = tangent_matrix(&self.tangent.cache)?;
-        let half = dense_ab(self.tangent_basis.view(), matrix.view());
-        Ok(dense_ab(half.view(), self.tangent_basis.t()))
+        let inverse = gaussian_reml_penalty_pseudoinverse_from_cache(&self.tangent.cache)?;
+        Ok(self.tangent_basis.dot(&inverse).dot(&self.tangent_basis.t()))
     }
 
     fn evaluate(&self, rho: f64) -> ObjectiveEval {
@@ -237,9 +236,8 @@ impl AffineFaceReml {
             },
             Some(init_rho),
             (lower, upper),
-            None,
         )?;
-        self.at(selected.rho)
+        self.at(selected)
     }
 }
 
@@ -430,8 +428,8 @@ mod tests {
         let ridged = &penalty + &(Array2::<f64>::eye(3) * 1.0e-9);
         let (_, _, _, exact) = face(&penalty, 1.0);
         let (_, _, _, perturbed) = face(&ridged, 1.0);
-        assert_eq!(exact.penalty_rank(), 1);
-        assert_eq!(perturbed.penalty_rank(), 1);
+        assert_eq!(exact.tangent.cache.penalty_rank, 1);
+        assert_eq!(perturbed.tangent.cache.penalty_rank, 1);
         let (exact, perturbed) = (exact.optimize(0.0).unwrap(), perturbed.optimize(0.0).unwrap());
         assert!((exact.rho - perturbed.rho).abs() < 1e-6);
         assert!(
@@ -470,6 +468,6 @@ mod tests {
         assert_eq!(fit.coefficients, point);
         assert_eq!(fit.edf, 0.0);
         assert!(fit.score.is_finite());
-        assert_eq!(vertex.response_kernel(fit.lambda).unwrap(), Array2::<f64>::zeros((2, 2)));
+        assert_eq!(vertex.modal_fit(fit.lambda).response_kernel(), Array2::<f64>::zeros((2, 2)));
     }
 }

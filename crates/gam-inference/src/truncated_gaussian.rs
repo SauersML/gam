@@ -34,7 +34,7 @@ use std::collections::HashSet;
 
 use ndarray::linalg::general_mat_vec_mul;
 use ndarray::parallel::prelude::*;
-use ndarray::{Array1, Array2, Array3, ArrayViewMut3, Axis, s};
+use ndarray::{Array1, Array2, Array3, ArrayViewMut3, Axis};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 

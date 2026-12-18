@@ -1,33 +1,21 @@
-//! Analytic active-face adjoint for constrained Gaussian REML.
+//! Gaussian REML under linear inequality constraints, and its reverse mode.
 //!
-//! At a locally constant active set, `A_a beta = b_a`, every coefficient
-//! perturbation lies in `null(A_a)`.  If `Z` is an orthonormal basis of that
-//! tangent space and
-//!
-//! ```text
-//! H = X' W X + lambda S,
-//! P = Z (Z' H Z)^-1 Z',
-//! Q = Z (Z' S Z)^+ Z',
-//! ```
-//!
-//! then `P` is the response kernel for the constrained KKT system and `Q` is
-//! the penalty pseudo-inverse on the same face.  Crucially, the formulas below
-//! retain the *full affine coefficient* `beta`; replacing it by `Z' beta`
-//! loses the penalty cross and constant terms whenever `b_a != 0`.
+//! Where the constraints bind, `A_aβ = b_a`, the fit is the closed form on that affine face
+//! ([`AffineFaceReml`]), and its reverse mode is that of every closed-form fit
+//! (`gaussian_reml/modal_fit.rs`). This module finds the face, and certifies before a derivative is
+//! taken that a small change of the inputs leaves it where it is.
 
 use crate::active_set::{
     feasible_point_for_linear_constraints, solve_quadratic_with_linear_constraints,
 };
 use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
-    AffineFaceReml, GaussianRemlBackwardResult, GaussianRemlEigenCache,
-    finish_gaussian_reml_weight_vjp, gaussian_reml_multi_closed_form_with_cache,
-    rho_is_box_active,
+    AffineFaceReml, FittedData, GaussianRemlBackwardResult, GaussianRemlEigenCache,
+    OutputCotangents, gaussian_reml_multi_closed_form_with_cache, rho_is_box_active,
 };
 use faer::Side;
-use gam_linalg::dense::trace_product;
 use gam_linalg::faer_ndarray::{FaerCholesky, rrqr_nullspace_basis, rrqr_with_permutation};
-use gam_linalg::matrix::{symmetrize, symmetrize_in_place};
+use gam_linalg::matrix::symmetrize;
 use gam_problem::LinearInequalityConstraints;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
@@ -91,32 +79,7 @@ struct FaceState {
     weights: Array1<f64>,
     beta: Array2<f64>,
     residual: Array2<f64>,
-    gram: Array2<f64>,
-    p_response: Array2<f64>,
-    q_penalty: Array2<f64>,
-    penalty_rank: usize,
-    residual_df: f64,
-    rho_domain: (f64, f64),
-}
-
-struct VjpAccumulator {
-    x: Array2<f64>,
-    y: Array2<f64>,
-    penalty: Array2<f64>,
-    weights: Array1<f64>,
-    lambda: f64,
-}
-
-impl VjpAccumulator {
-    fn zeros(n: usize, p: usize, d: usize) -> Self {
-        Self {
-            x: Array2::zeros((n, p)),
-            y: Array2::zeros((n, d)),
-            penalty: Array2::zeros((p, p)),
-            weights: Array1::zeros(n),
-            lambda: 0.0,
-        }
-    }
+    reml: AffineFaceReml,
 }
 
 /// Fit the pure single-penalty Gaussian REML criterion on the accepted affine
@@ -457,63 +420,52 @@ pub fn constrained_gaussian_reml_backward(
     let state = face_state(&problem, &face)?;
     certify_strict_complementarity(&problem, &state, &face, &constraints)?;
 
-    let n = problem.x.nrows();
-    let p = problem.x.ncols();
-    let d = problem.y.ncols();
-    let mut out = VjpAccumulator::zeros(n, p, d);
-
-    // Coefficient and fitted-value outputs share the KKT mode-response channel.
-    let mut mode_seed = Array2::<f64>::zeros((p, d));
-    if let Some(seed) = problem.grad_coefficients {
-        mode_seed += &seed;
-    }
-    if let Some(seed) = problem.grad_fitted {
-        mode_seed += &problem.x.t().dot(&seed);
-        out.x += &seed.dot(&state.beta.t());
-    }
-    add_mode_vjp(&problem, &state, mode_seed.view(), 1.0, &mut out);
-
-    out.lambda += problem.grad_lambda;
-    out.lambda += problem.grad_log_lambda / problem.lambda;
-
-    if problem.grad_reml_score != 0.0 {
-        add_score_vjp(&problem, &state, problem.grad_reml_score, &mut out);
-    }
-    if problem.grad_edf != 0.0 {
-        add_face_edf_vjp(&problem, &state, problem.grad_edf, &mut out);
-    }
-
-    // Every output other than the optimized score itself can pull through the
-    // stationary smoothing root.  At an optimizer box face rho is locally
-    // constant, so that root channel is exactly absent.
-    if out.lambda != 0.0 && !rho_is_box_active(problem.lambda.ln(), state.rho_domain) {
-        let curvature = rho_score_curvature(&problem, &state);
-        let scale = rho_curvature_scale(&problem, &state);
-        let resolution = f64::EPSILON.sqrt() * ((n + p + d).max(1) as f64).sqrt() * scale.max(1.0);
-        if !curvature.is_finite() || curvature <= resolution {
-            return Err(EstimationError::GradientUnavailable {
-                context: "constrained Gaussian REML backward",
-                mode: "active-face smoothing root has unresolved curvature",
-            });
-        }
-        let root_seed = -problem.lambda * out.lambda / curvature;
-        // The explicit lambda cotangent has now been consumed by the implicit
-        // root.  The public result has no lambda-gradient field.
-        add_rho_score_vjp(&problem, &state, root_seed, &mut out);
-    }
-
-    finish_gaussian_reml_weight_vjp(
-        state.weights.view(),
-        d,
-        problem.grad_reml_score,
-        &mut out.weights,
-    );
-    symmetrize_in_place(&mut out.penalty);
+    let fit = state.reml.modal_fit(problem.lambda);
+    let mut inputs = fit.reverse(
+        &FittedData {
+            design: problem.x,
+            weights: state.weights.view(),
+            coefficients: state.beta.view(),
+            residual: state.residual.view(),
+            strengths: ArrayView1::from(&[problem.lambda]),
+        },
+        &OutputCotangents {
+            coefficients: problem.grad_coefficients,
+            fitted: problem.grad_fitted,
+            log_strengths: Array1::from_elem(
+                1,
+                problem.grad_lambda * problem.lambda + problem.grad_log_lambda,
+            ),
+            reml_score: problem.grad_reml_score,
+            edf: Array1::from_elem(1, problem.grad_edf),
+        },
+        |alpha| {
+            // At an optimizer box face rho is locally constant.
+            if alpha[0] == 0.0
+                || rho_is_box_active(problem.lambda.ln(), state.reml.rho_domain())
+            {
+                return Ok(Array1::zeros(1));
+            }
+            let (curvature, magnitude) = fit.hessian();
+            let (curvature, magnitude) = (curvature[[0, 0]], magnitude[[0, 0]]);
+            let count = problem.x.nrows() + problem.x.ncols() + 1;
+            let resolution =
+                f64::EPSILON.sqrt() * (count as f64).sqrt() * (2.0 * magnitude).max(1.0);
+            if !curvature.is_finite() || curvature <= resolution {
+                return Err(EstimationError::GradientUnavailable {
+                    context: "constrained Gaussian REML backward",
+                    mode: "active-face smoothing root has unresolved curvature",
+                });
+            }
+            Ok(alpha * -curvature.recip())
+        },
+        |_| state.reml.penalty_pseudoinverse(),
+    )?;
     Ok(GaussianRemlBackwardResult {
-        grad_x: out.x,
-        grad_y: out.y,
-        grad_penalty: out.penalty,
-        grad_weights: out.weights,
+        grad_x: inputs.design,
+        grad_y: inputs.response,
+        grad_penalty: inputs.penalties.swap_remove(0),
+        grad_weights: inputs.weights,
     })
 }
 
@@ -658,22 +610,8 @@ fn face_state(
     let beta = problem.coefficients.to_owned();
     let fitted = problem.x.dot(&beta);
     let residual = problem.y.to_owned() - &fitted;
-    let weighted_x = &problem.x.to_owned() * &weights.view().insert_axis(Axis(1));
-    let gram = problem.x.t().dot(&weighted_x);
-
     let reml = affine_face_reml(problem.x, problem.y, penalty.view(), weights.view(), face)?;
-    Ok(FaceState {
-        p_response: reml.response_kernel(problem.lambda)?,
-        q_penalty: reml.penalty_pseudoinverse()?,
-        penalty_rank: reml.penalty_rank(),
-        residual_df: reml.residual_df(),
-        rho_domain: reml.rho_domain(),
-        penalty,
-        weights,
-        beta,
-        residual,
-        gram,
-    })
+    Ok(FaceState { penalty, weights, beta, residual, reml })
 }
 
 fn certify_strict_complementarity(
@@ -761,194 +699,6 @@ fn certify_strict_complementarity(
         });
     }
     Ok(())
-}
-
-fn add_mode_vjp(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
-    seed: ArrayView2<'_, f64>,
-    scale: f64,
-    out: &mut VjpAccumulator,
-) {
-    if scale == 0.0 || seed.iter().all(|&value| value == 0.0) {
-        return;
-    }
-    let u = state.p_response.dot(&seed) * scale;
-    let xu = problem.x.dot(&u);
-    let weighted_residual = &state.residual * &state.weights.view().insert_axis(Axis(1));
-    let weighted_xu = &xu * &state.weights.view().insert_axis(Axis(1));
-    out.y += &weighted_xu;
-    out.x += &weighted_residual.dot(&u.t());
-    out.x -= &weighted_xu.dot(&state.beta.t());
-    out.weights += &(&xu * &state.residual).sum_axis(Axis(1));
-    let s_beta = state.penalty.dot(&state.beta);
-    let raw_penalty = u.dot(&state.beta.t());
-    out.penalty -= &(symmetrize(&raw_penalty) * problem.lambda);
-    out.lambda -= (&u * &s_beta).sum();
-}
-
-fn add_score_vjp(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
-    seed: f64,
-    out: &mut VjpAccumulator,
-) {
-    let d = problem.y.ncols() as f64;
-    let wxp =
-        (&problem.x.to_owned() * &state.weights.view().insert_axis(Axis(1))).dot(&state.p_response);
-    out.x += &(wxp * (seed * d));
-    out.weights += &(row_quadratic(problem.x, &state.p_response) * (0.5 * seed * d));
-    out.penalty += &((&state.p_response * problem.lambda - &state.q_penalty) * (0.5 * seed * d));
-    let trace_ps = trace_product(&state.p_response, &state.penalty);
-    out.lambda += seed * 0.5 * d * (trace_ps - state.penalty_rank as f64 / problem.lambda);
-
-    for output in 0..problem.y.ncols() {
-        let residual = state.residual.column(output);
-        let beta = state.beta.column(output);
-        let weighted_rss = residual.dot(&(&residual * &state.weights));
-        let s_beta = state.penalty.dot(&beta);
-        let energy = beta.dot(&s_beta);
-        let deviance = weighted_rss + problem.lambda * energy;
-        let tau = state.residual_df / deviance;
-        let weighted_residual = &residual * &state.weights;
-        out.y
-            .column_mut(output)
-            .scaled_add(seed * tau, &weighted_residual);
-        let x_term = weighted_residual
-            .insert_axis(Axis(1))
-            .dot(&beta.insert_axis(Axis(0)));
-        out.x -= &(x_term * (seed * tau));
-        out.weights += &(&residual * &residual * (0.5 * seed * tau));
-        let beta_outer = beta.insert_axis(Axis(1)).dot(&beta.insert_axis(Axis(0)));
-        out.penalty += &(beta_outer * (0.5 * seed * tau * problem.lambda));
-        out.lambda += 0.5 * seed * tau * energy;
-    }
-}
-
-fn add_face_edf_vjp(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
-    seed: f64,
-    out: &mut VjpAccumulator,
-) {
-    let pgp = state.p_response.dot(&state.gram).dot(&state.p_response);
-    let gram_seed = &state.p_response - &pgp;
-    add_gram_vjp(problem.x, &state.weights, &gram_seed, seed, out);
-    out.penalty -= &(pgp.clone() * (seed * problem.lambda));
-    out.lambda -= seed * trace_product(&pgp, &state.penalty);
-}
-
-fn add_rho_score_vjp(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
-    seed: f64,
-    out: &mut VjpAccumulator,
-) {
-    if seed == 0.0 {
-        return;
-    }
-    let psp = state.p_response.dot(&state.penalty).dot(&state.p_response);
-    let gram_seed = psp.clone() * (-0.5 * seed * problem.lambda * problem.y.ncols() as f64);
-    add_gram_vjp(problem.x, &state.weights, &gram_seed, 1.0, out);
-    out.penalty += &((&state.p_response - &(psp * problem.lambda))
-        * (0.5 * seed * problem.lambda * problem.y.ncols() as f64));
-
-    for output in 0..problem.y.ncols() {
-        let beta = state.beta.column(output);
-        let residual = state.residual.column(output);
-        let s_beta = state.penalty.dot(&beta);
-        let energy = beta.dot(&s_beta);
-        let weighted_rss = residual.dot(&(&residual * &state.weights));
-        let deviance = weighted_rss + problem.lambda * energy;
-        let energy_seed = 0.5 * seed * state.residual_df * problem.lambda / deviance;
-        let beta_seed = s_beta.insert_axis(Axis(1)) * (2.0 * energy_seed);
-        add_mode_vjp(problem, state, beta_seed.view(), 1.0, out);
-        let beta_outer = beta.insert_axis(Axis(1)).dot(&beta.insert_axis(Axis(0)));
-        out.penalty += &(&beta_outer * energy_seed);
-
-        let deviance_seed =
-            -0.5 * seed * state.residual_df * problem.lambda * energy / (deviance * deviance);
-        let weighted_residual = &residual * &state.weights;
-        out.y
-            .column_mut(output)
-            .scaled_add(2.0 * deviance_seed, &weighted_residual);
-        let x_term = weighted_residual
-            .insert_axis(Axis(1))
-            .dot(&beta.insert_axis(Axis(0)));
-        out.x -= &(x_term * (2.0 * deviance_seed));
-        out.weights += &(&residual * &residual * deviance_seed);
-        out.penalty += &(beta_outer * (deviance_seed * problem.lambda));
-    }
-}
-
-fn rho_score_curvature(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
-) -> f64 {
-    let ps = state.p_response.dot(&state.penalty);
-    let trace_ps = trace(&ps);
-    let trace_psps = trace(&ps.dot(&ps));
-    let mut value = 0.5
-        * problem.y.ncols() as f64
-        * (problem.lambda * trace_ps - problem.lambda * problem.lambda * trace_psps);
-    for output in 0..problem.y.ncols() {
-        let beta = state.beta.column(output);
-        let residual = state.residual.column(output);
-        let s_beta = state.penalty.dot(&beta);
-        let energy = beta.dot(&s_beta);
-        let curvature_energy = s_beta.dot(&state.p_response.dot(&s_beta));
-        let deviance = residual.dot(&(&residual * &state.weights)) + problem.lambda * energy;
-        let first = problem.lambda * energy;
-        value += 0.5
-            * state.residual_df
-            * ((first - 2.0 * problem.lambda * problem.lambda * curvature_energy) / deviance
-                - (first / deviance).powi(2));
-    }
-    value
-}
-
-fn rho_curvature_scale(
-    problem: &ConstrainedGaussianRemlBackwardProblem<'_>,
-    state: &FaceState,
-) -> f64 {
-    let ps = state.p_response.dot(&state.penalty);
-    let mut scale = problem.y.ncols() as f64 * (problem.lambda * trace(&ps)).abs()
-        + problem.y.ncols() as f64 * (problem.lambda * problem.lambda * trace(&ps.dot(&ps))).abs();
-    for output in 0..problem.y.ncols() {
-        let beta = state.beta.column(output);
-        let residual = state.residual.column(output);
-        let s_beta = state.penalty.dot(&beta);
-        let energy = beta.dot(&s_beta);
-        let curvature_energy = s_beta.dot(&state.p_response.dot(&s_beta));
-        let deviance = residual.dot(&(&residual * &state.weights)) + problem.lambda * energy;
-        scale += state.residual_df
-            * ((problem.lambda * energy / deviance).abs()
-                + (2.0 * problem.lambda * problem.lambda * curvature_energy / deviance).abs()
-                + (problem.lambda * energy / deviance).powi(2));
-    }
-    scale
-}
-
-fn add_gram_vjp(
-    x: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    gram_seed: &Array2<f64>,
-    scale: f64,
-    out: &mut VjpAccumulator,
-) {
-    let symmetric = symmetrize(gram_seed);
-    let x_seed = x.dot(&symmetric) * (2.0 * scale);
-    out.x += &(&x_seed * &weights.view().insert_axis(Axis(1)));
-    out.weights += &(row_quadratic(x, &symmetric) * scale);
-}
-
-fn row_quadratic(x: ArrayView2<'_, f64>, matrix: &Array2<f64>) -> Array1<f64> {
-    let xm = x.dot(matrix);
-    (&xm * &x).sum_axis(Axis(1))
-}
-
-fn trace(matrix: &Array2<f64>) -> f64 {
-    matrix.diag().sum()
 }
 
 #[cfg(test)]

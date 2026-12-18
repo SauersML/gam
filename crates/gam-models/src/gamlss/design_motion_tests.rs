@@ -1,9 +1,8 @@
 #![cfg(test)]
 //! The design-motion terms of every family with likelihood rows against
 //! Richardson differences of the quantity one order below, starting from the
-//! log-likelihood; a row subsample against reweighted rows; an implicit design
-//! against its dense matrix; and the outer Hessian they enter against
-//! differences of its gradient.
+//! log-likelihood; an implicit design against its dense matrix; and the outer
+//! Hessian they enter against differences of its gradient.
 
 use super::*;
 use crate::custom_family::{CustomFamilyHyperLayout, EmbeddedImplicitPsiDerivativeOperator};
@@ -168,7 +167,6 @@ impl<F: CustomFamily> Case<'_, F> {
         family: &F,
         psi: &[f64],
         beta: &Array1<f64>,
-        options: &BlockwiseFitOptions,
     ) -> Arc<dyn ExactNewtonJointPsiWorkspace> {
         let designs = self.designs(psi);
         let states = self.states(family, &designs, beta);
@@ -184,7 +182,7 @@ impl<F: CustomFamily> Case<'_, F> {
         let layout = CustomFamilyHyperLayout::new(derivatives, Vec::new(), Array1::zeros(psi.len()))
             .expect("layout");
         family
-            .exact_newton_joint_psi_workspace_with_options(&states, &specs, &layout, options)
+            .exact_newton_joint_psi_workspace(&states, &specs, &layout)
             .expect("design-motion workspace")
             .expect("the family has design motion")
     }
@@ -198,16 +196,9 @@ impl<F: CustomFamily> Case<'_, F> {
     }
 
     fn check(&self) {
-        self.check_against_differences();
-        self.check_subsample();
-    }
-
-    fn check_against_differences(&self) {
-        let full = BlockwiseFitOptions::default();
         let family_at = |psi: &[f64]| (self.build)(case_weights(), &self.designs(psi));
-        let workspace_at = |psi: &[f64], beta: &Array1<f64>| {
-            self.workspace(&family_at(psi), psi, beta, &full)
-        };
+        let workspace_at =
+            |psi: &[f64], beta: &Array1<f64>| self.workspace(&family_at(psi), psi, beta);
         let first = |a: usize, psi: &[f64], beta: &Array1<f64>| {
             workspace_at(psi, beta)
                 .first_order_terms(a)
@@ -314,55 +305,6 @@ impl<F: CustomFamily> Case<'_, F> {
                     );
                 }
             }
-        }
-    }
-
-    /// The likelihood is linear in the case weights, so a sampled row counts as
-    /// one whose case weight is multiplied by its sampling weight.
-    fn check_subsample(&self) {
-        let sampling = [(1_usize, 2.5), (3, 1.25), (6, 4.0), (7, 1.0), (10, 3.0)];
-        let mut reweighted = Array1::<f64>::zeros(N);
-        for (row, factor) in sampling {
-            reweighted[row] = factor * case_weights()[row];
-        }
-        let sampled = BlockwiseFitOptions {
-            outer_score_subsample: Some(Arc::new(
-                crate::outer_subsample::OuterScoreSubsample::from_weighted_rows(
-                    sampling
-                        .map(|(index, weight)| crate::outer_subsample::WeightedOuterRow {
-                            index,
-                            weight,
-                            stratum: 0,
-                        })
-                        .to_vec(),
-                    N,
-                    932,
-                ),
-            )),
-            ..BlockwiseFitOptions::default()
-        };
-        let origin = vec![0.0; self.axes()];
-        let [got, want] = [(case_weights(), sampled), (reweighted, BlockwiseFitOptions::default())]
-            .map(|(weights, options)| {
-                let family = (self.build)(weights, &self.designs(&origin));
-                self.workspace(&family, &origin, &self.beta, &options)
-            });
-        let last = self.axes() - 1;
-        let terms = |workspace: &dyn ExactNewtonJointPsiWorkspace| {
-            let first = workspace
-                .first_order_terms(0)
-                .expect("first order")
-                .expect("the ψ moves a design");
-            [
-                scalar(first.objective_psi),
-                column(&first.score_psi),
-                first.hessian_psi,
-                second_order(workspace, 0, last).hessian_psi_psi,
-                drift(workspace, last, &self.direction()),
-            ]
-        };
-        for (term, (got, want)) in terms(&*got).iter().zip(&terms(&*want)).enumerate() {
-            assert_close(got, want, 1e-12, &format!("sampled term {term}"));
         }
     }
 }

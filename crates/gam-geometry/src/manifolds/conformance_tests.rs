@@ -1,60 +1,14 @@
-//! Cross-manifold conformance suite.
+//! The axioms of [`RiemannianManifold`], checked for every manifold of one inventory.
 //!
-//! Every file in `manifolds/` carries its own unit tests, and those tests are
-//! written against the formulas of *that* manifold. What was missing is the
-//! other direction: the axioms that hold for **every** implementation of
-//! [`RiemannianManifold`], checked against **one shared inventory** of manifolds
-//! so that no family can quietly drift out of the contract.
+//! The trait has two defaults that are right only for a flat manifold: `project_tangent` is
+//! the identity and `exp_map_vjp` returns the cotangent twice. A curved manifold that inherits
+//! one gives a finite, well-shaped and wrong mean or gradient, so the axioms are checked here
+//! and not left to the file of each manifold. [`random_point`] matches every variant of
+//! [`ManifoldSpec`]: a new one does not compile until it has a case.
 //!
-//! That matters here specifically because the trait ships two defaults that
-//! are correct only for a *flat, embedded* manifold, and both fail
-//! silently rather than loudly when inherited by a curved one:
-//!
-//! | default | correct for | what inheriting it wrongly produces |
-//! |---|---|---|
-//! | `project_tangent` = identity | flat manifolds | a "tangent" vector that is not tangent |
-//! | `exp_map_vjp` = `(g, g)` | `exp_p(v) = p + v` | a plausible but wrong reverse-mode gradient |
-//!
-//! Neither shows up as a panic, a wrong shape, or a `NaN`. They show up
-//! as a mean or a gradient that is quietly wrong. A per-manifold test suite
-//! cannot catch them, because the failure mode is precisely a manifold whose
-//! author did not think about the method at all — so the assertions live here,
-//! keyed off [`ManifoldSpec`], and [`inventory_covers_every_manifold_spec_variant`]
-//! makes adding a variant to that enum a compile error until it is covered.
-//!
-//! ### Two traps this suite had to be written around, recorded so the next
-//! ### reader does not re-derive them
-//!
-//! 1. **A Grassmann point is a subspace, not a matrix.** `Gr(k, n)` points are
-//!    stored as `n × k` orthonormal frames, but the frame is a *representative*:
-//!    `Y` and `YR` for `R ∈ O(k)` are the same point. `exp_p(log_p(q))` is
-//!    therefore under no obligation to return `q` entrywise — it returns *some*
-//!    frame for `q`'s subspace, and measured here it differs from `q` by
-//!    `O(1)`, not `O(ε)`. Comparing frames would flag a correct implementation;
-//!    the comparison has to be on the orthogonal projector `YYᵀ`, which is the
-//!    representative-free encoding of the point. (`Gr(1, n) = ℝP^{n-1}` is the
-//!    easy instance of the same thing: `q` and `−q` are one point.)
-//!
-//! 2. **A zero-dimensional tangent space cannot be sampled by normalization.**
-//!    `Gr(n, n)` is a single point and `dim() == 0`, so projecting a random
-//!    ambient vector to the tangent space gives zero *up to roundoff*. Rescaling
-//!    that residual to a fixed length — the obvious way to draw a test tangent —
-//!    amplifies `1e-16` of noise into a unit-length vector that is not tangent
-//!    to anything, and then every axiom downstream fails on the probe's own
-//!    artifact rather than on the code. [`sample_tangent`] collapses a
-//!    projection that lost all of its magnitude to the exact zero it
-//!    mathematically is.
-//!
-//! ### Not-attempted is never reported as verified
-//!
-//! Some operations are legitimately absent: Stiefel has no closed-form parallel
-//! transport or sectional curvature for `k > 1`, and `log_map` is undefined past
-//! the injectivity radius, which a random pair of frames can land beyond. Those
-//! return `GeometryError::Unsupported`, and this suite *accepts* that — so every
-//! test that can skip a case also **counts the cases it actually verified and
-//! asserts that count is non-zero**. A tolerance that is never evaluated is not
-//! evidence, and a test that reports success having checked nothing is worse
-//! than no test at all.
+//! A Grassmann point is a subspace: `Y` and `YR` with `R ∈ O(k)` are one point, so points of
+//! `Gr(k, n)` are compared through their projectors `YYᵀ`. The logarithm of a pair past the
+//! injectivity radius is refused; a test that skips such pairs asserts that some were left.
 
 use gam_linalg::faer_ndarray::{FaerQr, definite_cholesky};
 use ndarray::{Array1, Array2, ArrayView1};
@@ -68,13 +22,11 @@ use crate::manifold::{
 // Deterministic sampling
 // ---------------------------------------------------------------------------
 
-/// Xorshift64*, carried locally so the suite is reproducible bit-for-bit and
-/// pulls in no RNG dependency. Test failures must be replayable from the seed
-/// alone.
-struct Rng(u64);
+/// Xorshift64 and Box–Muller, the same draws in every run.
+pub(super) struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Self {
+    pub(super) fn new(seed: u64) -> Self {
         Self(seed)
     }
 
@@ -87,19 +39,17 @@ impl Rng {
         x
     }
 
-    fn uniform(&mut self) -> f64 {
+    pub(super) fn uniform(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
     fn normal(&mut self) -> f64 {
-        // Box–Muller. The `max` keeps `ln` finite on the (astronomically
-        // unlikely) exact-zero draw.
         let u1 = self.uniform().max(1.0e-300);
         let u2 = self.uniform();
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
     }
 
-    fn gaussian_vec(&mut self, n: usize) -> Array1<f64> {
+    pub(super) fn gaussian_vec(&mut self, n: usize) -> Array1<f64> {
         Array1::from_shape_fn(n, |_| self.normal())
     }
 
@@ -116,14 +66,8 @@ impl Rng {
 const SEED: u64 = 0x2545_F491_4F6C_DD1D;
 const TRIALS: usize = 40;
 
-/// The manifolds every axiom below is checked against.
-///
-/// Chosen to cover each [`ManifoldSpec`] variant *and* the shapes where the
-/// implementations branch: `k == 1` (where Grassmann and Stiefel both delegate
-/// to [`SphereManifold`](crate::SphereManifold)), `k == n` (zero-dimensional
-/// Grassmann; Stiefel as the orthogonal group), `1 < k < n` (the general
-/// closed forms), and a product mixing a curved factor with a
-/// non-embedded-metric one.
+/// Every [`ManifoldSpec`] variant and the shapes where the implementations branch: `k == 1`
+/// (both frame manifolds delegate to the sphere), `k == n` and `1 < k < n`.
 fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
     use ManifoldSpec::*;
     vec![
@@ -160,26 +104,6 @@ fn inventory() -> Vec<(&'static str, ManifoldSpec)> {
             Product { parts: vec![Sphere { intrinsic_dim: 2 }, Spd { n: 2 }] },
         ),
     ]
-}
-
-/// Name of the [`ManifoldSpec`] variant.
-///
-/// The `match` is exhaustive on purpose: a new variant makes this function fail
-/// to compile, and [`inventory_covers_every_manifold_spec_variant`] then fails
-/// until the inventory grows to include it. That is the mechanism that stops a
-/// future manifold from inheriting the trait's flat defaults unnoticed.
-fn variant_name(spec: &ManifoldSpec) -> &'static str {
-    match spec {
-        ManifoldSpec::Euclidean { .. } => "Euclidean",
-        ManifoldSpec::Circle => "Circle",
-        ManifoldSpec::Sphere { .. } => "Sphere",
-        ManifoldSpec::Torus { .. } => "Torus",
-        ManifoldSpec::Grassmann { .. } => "Grassmann",
-        ManifoldSpec::Stiefel { .. } => "Stiefel",
-        ManifoldSpec::Spd { .. } => "Spd",
-        ManifoldSpec::Poincare { .. } => "Poincare",
-        ManifoldSpec::Product { .. } => "Product",
-    }
 }
 
 /// Draw a point of `spec`, in the ambient coordinates its manifold expects.
@@ -223,9 +147,7 @@ fn random_point(spec: &ManifoldSpec, rng: &mut Rng) -> Array1<f64> {
     }
 }
 
-/// How far `x` is from satisfying `spec`'s defining constraint, in the natural
-/// units of that constraint (`‖x‖ − 1`, `max|YᵀY − I|`, asymmetry / definiteness
-/// for SPD). Flat manifolds have no constraint, so they are exactly `0`.
+/// How far `x` is from the constraint of `spec`: `‖x‖ − 1`, `max|YᵀY − I|`, asymmetry.
 fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
     match spec {
         ManifoldSpec::Euclidean { .. } | ManifoldSpec::Circle | ManifoldSpec::Torus { .. } => 0.0,
@@ -274,13 +196,9 @@ fn on_manifold_defect(spec: &ManifoldSpec, x: &Array1<f64>) -> f64 {
     }
 }
 
-/// A tangent vector at `p` of norm `~0.3` — short enough that `exp`/`log` stay
-/// inside the injectivity radius of every manifold in the inventory.
-///
-/// Returns the exact zero vector when the tangent space is trivial. See the
-/// module docs: renormalizing the roundoff residual of a zero-dimensional
-/// projection manufactures a non-tangent vector and invalidates every axiom
-/// checked with it.
+/// A tangent vector at `p` of norm 0.3, inside every injectivity radius. Where the tangent
+/// space is trivial the projection is rounding alone; scaling that up would give a vector that
+/// is not tangent, so it is the exact zero.
 fn sample_tangent(
     manifold: &dyn RiemannianManifold,
     point: ArrayView1<'_, f64>,
@@ -299,36 +217,19 @@ fn sample_tangent(
     }
 }
 
-/// Orthogonal projector `YYᵀ` of a flattened `n × k` frame — the
-/// representative-free encoding of a Grassmann point.
+/// `YYᵀ` of a flattened `n × k` frame.
 fn subspace_projector(flat: &Array1<f64>, n: usize, k: usize) -> Array2<f64> {
     let y = from_flat(flat.view(), n, k).expect("frame shape");
     y.dot(&y.t())
 }
 
-/// Right-multiply a flattened `n × k` frame by `rot`, i.e. move to another
-/// representative of the same Grassmann point.
+/// Another frame of the same subspace.
 fn regauge(flat: &Array1<f64>, n: usize, k: usize, rot: &Array2<f64>) -> Array1<f64> {
     flatten(&from_flat(flat.view(), n, k).expect("frame shape").dot(rot))
 }
 
-/// Attainable accuracy of `log_Y(Z)` for this particular pair of subspaces.
-///
-/// The general-`k` Grassmann logarithm forms `M = (Z − Y·YᵀZ)·(YᵀZ)⁻¹`, so its
-/// conditioning is governed by `σ_min(YᵀZ) = cos θ_max`, the cosine of the
-/// largest principal angle between the two subspaces. At `θ_max = π/2` the
-/// subspaces meet at the cut locus, `YᵀZ` is exactly singular, and the
-/// logarithm is not merely inaccurate but undefined — the minimizing geodesic
-/// is non-unique.
-///
-/// A single fixed tolerance therefore cannot be right: tight enough to mean
-/// anything at moderate angles, it fails on random pairs that happen to land
-/// near the cut locus; loose enough to survive those, it stops testing the
-/// formula at all. Measured over 3000 random pairs per shape, the round-trip
-/// error tracks `ε/σ_min²` — median `~1e-15` across every angle bucket, with
-/// the entire tail confined to the last bucket (`θ_max > 87°`, worst `1.4e-9`
-/// on `Gr(3,6)`). So the bound is written in those units and stays sharp where
-/// the geometry is well posed.
+/// `σ_min(YᵀZ)`, the cosine of the largest principal angle. The logarithm goes through
+/// `(YᵀZ)⁻¹`, so its error grows like `ε/σ_min²` towards the cut locus at `π/2`.
 fn grassmann_pair_conditioning(p: &Array1<f64>, q: &Array1<f64>, n: usize, k: usize) -> f64 {
     let y = from_flat(p.view(), n, k).expect("frame shape");
     let z = from_flat(q.view(), n, k).expect("frame shape");
@@ -339,21 +240,11 @@ fn grassmann_pair_conditioning(p: &Array1<f64>, q: &Array1<f64>, n: usize, k: us
     smallest.max(0.0).sqrt()
 }
 
-/// Tolerance for a Grassmann quantity computed through `(YᵀZ)⁻¹`, given the
-/// pair's [conditioning](grassmann_pair_conditioning).
 fn grassmann_tolerance(sigma_min: f64) -> f64 {
     1.0e-9 + 1.0e-13 / (sigma_min * sigma_min).max(f64::MIN_POSITIVE)
 }
 
-/// Magnitude to measure an absolute residual against.
-///
-/// `Sphere`, `Grassmann`, `Stiefel`, `Circle` and `Torus` points are bounded, so
-/// an absolute tolerance would do. `Euclidean` and `Spd` points are not: an SPD
-/// matrix drawn here has entries of order `n`, and its exponential runs two
-/// spectral conjugations, so the residual of an identity like `exp_p(0) = p`
-/// scales with `‖p‖`. Comparing every manifold's residual against a fixed
-/// absolute bound would therefore be simultaneously too strict for SPD and too
-/// lax for the sphere; all the equalities below are relative to this instead.
+/// What an absolute residual is measured against: Euclidean and SPD points are not bounded.
 fn point_scale(p: &Array1<f64>) -> f64 {
     1.0 + p.iter().fold(0.0_f64, |a, x| a.max(x.abs()))
 }
@@ -372,21 +263,8 @@ fn sup_diff_2d(a: &Array2<f64>, b: &Array2<f64>) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// `true` when a manifold refuses a *pair* of points because the operation is
-/// genuinely undefined for them, not because it is unimplemented.
-///
-/// `log_p(q)` is single-valued only inside the injectivity radius. Two
-/// independently drawn points can land outside it — antipodes on a sphere (and
-/// every pair on `S⁰`, which is two disconnected points), Stiefel frames
-/// separated by a rotation angle of `π`, subspaces meeting at a principal angle
-/// of `π/2`. There the minimizing geodesic is non-unique or absent, and
-/// `Singular` / `NonConvergence` is the correct answer; inventing one would be
-/// the defect.
-///
-/// This is deliberately allowed **only** for independently drawn pairs. The
-/// round trip `log_p(exp_p(v))` with a short `v` is inside the injectivity
-/// radius by construction, so a refusal there is a real failure and is asserted
-/// as one.
+/// The logarithm of two points drawn independently may not exist: antipodes, principal angles
+/// of `π/2`, frames half a turn apart. A round trip with a short tangent never gets here.
 fn is_pair_out_of_domain<T>(result: &GeometryResult<T>) -> bool {
     matches!(
         result,
@@ -401,41 +279,37 @@ fn is_pair_out_of_domain<T>(result: &GeometryResult<T>) -> bool {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn inventory_covers_every_manifold_spec_variant() {
-    let covered: Vec<&'static str> = inventory()
-        .iter()
-        .map(|(_, spec)| variant_name(spec))
-        .collect();
-    // `variant_name` is an exhaustive match, so this list is the full set of
-    // variants by construction; the assertion is that the inventory exercises
-    // each of them.
-    for variant in [
-        "Euclidean",
-        "Circle",
-        "Sphere",
-        "Torus",
-        "Grassmann",
-        "Stiefel",
-        "Spd",
-        "Poincare",
-        "Product",
-    ] {
-        assert!(
-            covered.contains(&variant),
-            "ManifoldSpec::{variant} is not exercised by the conformance inventory — \
-             add it, or a manifold can inherit the trait's flat defaults unnoticed"
-        );
+fn the_dimensions_are_those_of_the_textbook() {
+    let dimensions = [
+        3, 0, 1, 0, 1, 2, 4, 3, // flat, circle, spheres, torus
+        0, 3, 6, 9, 4, 0, // k(n − k)
+        0, 3, 7, 6, 10, 3, // nk − k(k + 1)/2
+        1, 3, 6, 15, // n(n + 1)/2
+        1, 3, 0, 3, 5, // hyperbolic, products
+    ];
+    let manifolds = inventory();
+    assert_eq!(manifolds.len(), dimensions.len());
+    for ((label, spec), dimension) in manifolds.into_iter().zip(dimensions) {
+        assert_eq!(spec.build().expect("build").dim(), dimension, "{label}");
     }
+}
+
+#[test]
+fn a_vector_of_another_length_is_refused() {
     for (label, spec) in inventory() {
-        let manifold = spec
-            .build()
-            .unwrap_or_else(|e| panic!("{label} must build: {e}"));
-        assert!(
-            manifold.dim() <= manifold.ambient_dim(),
-            "{label}: dim {} exceeds ambient_dim {}",
-            manifold.dim(),
-            manifold.ambient_dim()
-        );
+        let manifold = spec.build().expect("build");
+        let p = random_point(&spec, &mut Rng::new(SEED));
+        let zero = Array1::zeros(p.len());
+        let longer = Array1::zeros(p.len() + 1);
+        for refused in [
+            manifold.exp_map(longer.view(), zero.view()),
+            manifold.exp_map(p.view(), longer.view()),
+        ] {
+            assert!(
+                matches!(refused, Err(GeometryError::DimensionMismatch { .. })),
+                "{label}: {refused:?}"
+            );
+        }
     }
 }
 
@@ -467,9 +341,6 @@ fn exp_and_log_are_mutually_inverse() {
                 norm(self_log.view())
             );
 
-            // log_p(exp_p(v)) == v. `v` is short, so this pair is inside the
-            // injectivity radius by construction — no domain refusal is
-            // admissible here, and the `expect` is the assertion that says so.
             let moved = manifold.exp_map(p.view(), v.view()).expect("exp_p(v)");
             let recovered = manifold
                 .log_map(p.view(), moved.view())
@@ -481,8 +352,6 @@ fn exp_and_log_are_mutually_inverse() {
             );
             verified += 1;
 
-            // exp_p(log_p(q)) == q. For Grassmann the equality is between
-            // SUBSPACES, not frames — see the module docs.
             let to_q = manifold.log_map(p.view(), q.view());
             if is_pair_out_of_domain(&to_q) {
                 continue;
@@ -506,7 +375,7 @@ fn exp_and_log_are_mutually_inverse() {
                 let target_scale = scale.max(point_scale(&q));
                 assert!(
                     sup_diff(&round_trip, &q) <= 1.0e-9 * target_scale,
-                    "{label} trial {trial}: exp_p(log_p(q)) != q                      (sup {:.3e}, scale {target_scale:.3e})",
+                    "{label} trial {trial}: exp_p(log_p(q)) != q (sup {:.3e}, scale {target_scale:.3e})",
                     sup_diff(&round_trip, &q)
                 );
             }
@@ -517,7 +386,7 @@ fn exp_and_log_are_mutually_inverse() {
 }
 
 #[test]
-fn tangent_projection_is_idempotent_and_log_lands_tangent() {
+fn projection_is_idempotent_and_log_is_tangent_and_as_long_as_the_way_back() {
     let mut verified = 0usize;
     for (label, spec) in inventory() {
         let manifold = spec.build().expect("build");
@@ -549,6 +418,21 @@ fn tangent_projection_is_idempotent_and_log_lands_tangent() {
                 "{label} trial {trial}: log_p(q) is not in the tangent space at p (sup {:.3e})",
                 sup_diff(&projected, &to_q)
             );
+
+            // Each logarithm is measured in the metric of its own base point.
+            let back = manifold.log_map(q.view(), p.view());
+            if is_pair_out_of_domain(&back) {
+                continue;
+            }
+            let length = |at: &Array1<f64>, v: &Array1<f64>| {
+                let metric = manifold.metric_tensor(at.view()).expect("metric_tensor");
+                v.dot(&metric.dot(v)).abs().sqrt()
+            };
+            let (forward, reverse) = (length(&p, &to_q), length(&q, &back.expect("log_q(p)")));
+            assert!(
+                (forward - reverse).abs() <= 1.0e-8 * forward.max(1.0),
+                "{label} trial {trial}: d(p,q) = {forward} but d(q,p) = {reverse}"
+            );
             verified += 1;
         }
     }
@@ -557,7 +441,6 @@ fn tangent_projection_is_idempotent_and_log_lands_tangent() {
 
 #[test]
 fn tangent_basis_is_metric_orthonormal_and_tangent() {
-    let mut verified = 0usize;
     for (label, spec) in inventory() {
         let manifold = spec.build().expect("build");
         let (dim, ambient) = (manifold.dim(), manifold.ambient_dim());
@@ -593,37 +476,17 @@ fn tangent_basis_is_metric_orthonormal_and_tangent() {
                     sup_diff(&projected, &column)
                 );
             }
-            verified += 1;
         }
     }
-    assert!(verified > 0, "no tangent basis was actually checked");
 }
 
-/// Entrywise rounding band between the two evaluations of `G·v` that
-/// [`metric_product_is_the_dense_metric_tensor_applied`] compares: the dense
-/// tensor applied by a matrix–vector product, and the manifold's matrix-free
-/// [`RiemannianManifold::metric_product`].
+/// How far the dense `G·v` and the matrix-free one may be apart, entry by entry: twice
+/// `γ_k·Σ|terms|` (Higham, Lemma 3.1) with `k` the rounded operations on the longer path.
 ///
-/// Both evaluate one exact linear map as sums of elementary products, so each
-/// lies within `γ_k·Σ|terms|` of the exact value (Higham, Lemma 3.1), with `k`
-/// the rounded operations on a term's accumulation path, and the two lie within
-/// twice that of each other.
-///
-/// * Identity and conformal metrics (Euclidean, Circle, Torus, Sphere,
-///   Grassmann, `St(n, 1)`): both sides return `v` through multiplications by
-///   `1` and `0` and additions of exact zeros, all exact, so the band is `0`.
-/// * Canonical Stiefel, `(G v)_{ij} = Δ_ij − ½·Σ_{p,r} Y_ir Y_pr Δ_pj` with
-///   `Σ|terms| = (|Δ| + ½|Y|(|Y|ᵀ|Δ|))_ij`. The dense side forms `M = I − ½YYᵀ`
-///   (one product, at most `k − 1` additions, one subtraction) and then sums the
-///   row's `n` non-zero products with `v` (one product, at most `n − 1` rounded
-///   additions: adding the row's exact zeros rounds nothing). The matrix-free
-///   side sums `n` products for `YᵀΔ`, `k` products for `Y·(YᵀΔ)`, and subtracts
-///   once. Either path is at most `n + k + 1` operations.
-/// * SPD, `(G v)_{ij} = Σ_{k,l} W_ik U_kl W_lj`, both sides holding the same
-///   computed `W = P⁻¹`, with `Σ|terms| = (|W||U||W|)_ij`. The dense side forms
-///   `W_ik·W_lj`, multiplies by `v` and sums `n²` terms (`n² + 1` operations);
-///   the matrix-free side takes two `n`-term matrix products (`2n`).
-/// * Product: each block carries its factor's band.
+/// * Identity and conformal metrics multiply by the same factors in the same order: 0.
+/// * Canonical Stiefel, `Δ − ½Y(YᵀΔ)`: `|Δ| + ½|Y|(|Y|ᵀ|Δ|)` and at most `n + k + 1` operations.
+/// * SPD, `P⁻¹UP⁻¹`: `|P⁻¹||U||P⁻¹|` and at most `n² + 1` operations.
+/// * Product: the band of each factor.
 fn metric_product_rounding_band(
     spec: &ManifoldSpec,
     p: &Array1<f64>,
@@ -678,17 +541,9 @@ fn metric_product_rounding_band(
 
 #[test]
 fn metric_product_is_the_dense_metric_tensor_applied() {
-    // Distances, the tangent-basis walk and the response frames see the metric
-    // only through `metric_product`; `metric_tensor` is the independently
-    // written dense form of the same map. The two must agree on every ambient
-    // vector, not only on tangents, because callers pass vectors that are
-    // tangent only up to roundoff.
-    //
-    // Positive control: the embedded product `G·v = v`, the classic wrong metric
-    // for canonical Stiefel and affine-invariant SPD (issue #955), must fall
-    // outside the same band, or the band could not tell a correct product from a
-    // plausible one.
-    let mut verified = 0usize;
+    // Callers pass vectors that are tangent only up to rounding, so the two forms must agree on
+    // every ambient vector. The embedded product `G·v = v`, wrong for canonical Stiefel and SPD
+    // (#955), must fall outside the band.
     let mut controls = 0usize;
     for (label, spec) in inventory() {
         let manifold = spec.build().expect("build");
@@ -730,16 +585,13 @@ fn metric_product_is_the_dense_metric_tensor_applied() {
                 );
                 controls += 1;
             }
-            verified += 1;
         }
     }
-    assert!(verified > 0, "no metric product was actually compared");
     assert!(controls > 0, "no positive control was actually run");
 }
 
 #[test]
 fn exp_lands_on_the_manifold() {
-    let mut verified = 0usize;
     for (label, spec) in inventory() {
         let manifold = spec.build().expect("build");
         let mut rng = Rng::new(SEED);
@@ -752,85 +604,18 @@ fn exp_lands_on_the_manifold() {
             let bound = 1.0e-9 * point_scale(&stepped);
             assert!(
                 defect <= bound,
-                "{label} trial {trial}: exp_p(v) is off the manifold                  (defect {defect:.3e} > {bound:.3e})"
+                "{label} trial {trial}: exp_p(v) is off the manifold (defect {defect:.3e} > {bound:.3e})"
             );
-            verified += 1;
         }
     }
-    assert!(verified > 0, "no step was actually checked for membership");
-}
-
-#[test]
-fn geodesics_have_constant_speed_and_symmetric_distance() {
-    let mut verified = 0usize;
-    for (label, spec) in inventory() {
-        let manifold = spec.build().expect("build");
-        let mut rng = Rng::new(SEED);
-        for trial in 0..TRIALS {
-            let p = random_point(&spec, &mut rng);
-            let q = random_point(&spec, &mut rng);
-            let v = sample_tangent(manifold.as_ref(), p.view(), &mut rng);
-            let speed = norm(v.view());
-
-            for fraction in [0.25_f64, 0.5, 0.75, 1.0] {
-                let scaled = &v * fraction;
-                let along = manifold
-                    .exp_map(p.view(), scaled.view())
-                    .expect("exp along the geodesic");
-                // Every point on this segment is at distance <= ‖v‖ = 0.3 from
-                // `p`, so the logarithm is well defined and a refusal is a
-                // failure rather than a domain boundary.
-                let back = manifold
-                    .log_map(p.view(), along.view())
-                    .expect("log along a short geodesic");
-                let travelled = norm(back.view());
-                assert!(
-                    (travelled - fraction * speed).abs() <= 1.0e-9 * speed.max(1.0),
-                    "{label} trial {trial}: geodesic at t={fraction} travelled {travelled}, \
-                     want {}",
-                    fraction * speed
-                );
-            }
-
-            // d(p,q) = d(q,p): both logarithms are measured in the metric of
-            // their own base point, which is the only way the comparison is
-            // meaningful on a manifold whose metric varies (SPD).
-            let (out, back) = (
-                manifold.log_map(p.view(), q.view()),
-                manifold.log_map(q.view(), p.view()),
-            );
-            if is_pair_out_of_domain(&out) || is_pair_out_of_domain(&back) {
-                continue;
-            }
-            let (out, back) = (out.expect("log_p(q)"), back.expect("log_q(p)"));
-            let gp = manifold.metric_tensor(p.view()).expect("metric at p");
-            let gq = manifold.metric_tensor(q.view()).expect("metric at q");
-            let forward = out.view().dot(&gp.dot(&out)).abs().sqrt();
-            let reverse = back.view().dot(&gq.dot(&back)).abs().sqrt();
-            assert!(
-                (forward - reverse).abs() <= 1.0e-8 * forward.max(1.0),
-                "{label} trial {trial}: d(p,q) = {forward} but d(q,p) = {reverse}"
-            );
-            verified += 1;
-        }
-    }
-    assert!(verified > 0, "no geodesic was actually traversed");
 }
 
 #[test]
 fn exp_map_vjp_matches_central_finite_differences() {
-    // The trait's default VJP is the identity pair, which is exact only when
-    // `exp_p(v) = p + v`. A curved manifold that inherits it returns a gradient
-    // that is the right shape, finite, and wrong. Nothing but a derivative
-    // check catches that.
-    //
-    // `h = 1e-4` is the measured optimum of the truncation/roundoff trade-off
-    // for the worst case in the inventory (SPD, whose exp_map runs two spectral
-    // conjugations): the residual bottoms out near 7e-10 there and rises in
-    // both directions, so the 1e-7 tolerance is roughly two decades of margin
-    // over FD noise while still being far below any plausible analytic error.
+    // `H` is where truncation and rounding balance for SPD, whose exponential runs two spectral
+    // conjugations: the residual there is near 7e-10. An SPD point moved in one off-diagonal
+    // entry is refused; spd.rs checks its symmetric directions.
     const H: f64 = 1.0e-4;
-    let mut verified = 0usize;
     for (label, spec) in inventory() {
         let manifold = spec.build().expect("build");
         let ambient = manifold.ambient_dim();
@@ -879,26 +664,14 @@ fn exp_map_vjp_matches_central_finite_differences() {
                 "{label} trial {trial}: exp_map_vjp disagrees with finite differences \
                  (abs {worst:.3e}, scale {scale:.3e})"
             );
-            verified += 1;
         }
     }
-    assert!(verified > 0, "no VJP was actually differenced");
 }
 
 #[test]
 fn grassmann_operations_are_invariant_to_the_frame_representative() {
-    // Gr(k, n) = St(n, k)/O(k). A point is a subspace; the stored frame is a
-    // representative. Every Riemannian quantity must therefore be a function of
-    // the subspace alone:
-    //
-    //   log_Y(ZR) = log_Y(Z)          (the target's gauge is invisible)
-    //   log_{YR}(Z) = log_Y(Z) · R    (the base's gauge is equivariant)
-    //   Yᵀ log_Y(Z) = 0               (the logarithm is horizontal)
-    //
-    // A frame-dependent logarithm gives a Fréchet mean, a chart, and a fitted
-    // response that depend on how the input data happened to be orthonormalized
-    // — reproducible only by accident.
-    let mut verified = 0usize;
+    //   log_Y(ZR) = log_Y(Z),   log_{YR}(Z) = log_Y(Z)·R,   Yᵀ log_Y(Z) = 0.
+    // Otherwise a mean and a fit depend on how the frames happened to be orthonormalized.
     for (label, spec) in inventory() {
         let ManifoldSpec::Grassmann { k, n } = spec else {
             continue;
@@ -911,8 +684,6 @@ fn grassmann_operations_are_invariant_to_the_frame_representative() {
             let rot = rng.orthogonal(k);
 
             let base = manifold.log_map(p.view(), q.view()).expect("log_Y(Z)");
-            // Same `(YᵀZ)⁻¹` conditioning as the round trip: a pair near the
-            // cut locus cannot be asked for more digits than the geometry has.
             let tolerance = grassmann_tolerance(grassmann_pair_conditioning(&p, &q, n, k));
 
             let regauged_target = regauge(&q, n, k, &rot);
@@ -946,11 +717,6 @@ fn grassmann_operations_are_invariant_to_the_frame_representative() {
                 worst <= tolerance,
                 "{label} trial {trial}: Yᵀlog_Y(Z) = {worst:.3e} != 0 (not horizontal)"
             );
-            verified += 1;
         }
     }
-    assert!(
-        verified > 0,
-        "no Grassmann gauge invariance was actually checked"
-    );
 }

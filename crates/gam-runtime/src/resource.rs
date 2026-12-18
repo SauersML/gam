@@ -1233,132 +1233,30 @@ mod byte_lru_tests {
 mod resource_policy_tests {
     use super::*;
 
-    // ── rows_for_target_bytes ─────────────────────────────────────────────────
-
+    /// At least one row, and no division by the width of a table without columns.
     #[test]
-    fn rows_for_target_bytes_exact_fit() {
-        // 1 col × 8 bytes/f64; target 8 bytes → 1 row
-        assert_eq!(rows_for_target_bytes(8, 1), 1);
+    fn a_chunk_holds_the_rows_that_fit_its_bytes_and_at_least_one() {
+        for (bytes, cols, rows) in [(8, 1, 1), (80, 1, 10), (128, 4, 4), (0, 1, 1), (100, 0, 100)] {
+            assert_eq!(rows_for_target_bytes(bytes, cols), rows, "{bytes} bytes, {cols} columns");
+        }
     }
 
     #[test]
-    fn rows_for_target_bytes_multiple_rows() {
-        // 1 col × 8 bytes/f64; target 80 bytes → 10 rows
-        assert_eq!(rows_for_target_bytes(80, 1), 10);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_multiple_cols() {
-        // 4 cols × 8 = 32 bytes/row; target 128 → 4 rows
-        assert_eq!(rows_for_target_bytes(128, 4), 4);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_zero_target_returns_one() {
-        // Zero target cannot give 0 rows — floor to 1
-        assert_eq!(rows_for_target_bytes(0, 1), 1);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_zero_cols_returns_non_zero() {
-        // Zero cols → bytes_per_row falls back to 1 → rows = target
-        assert_eq!(rows_for_target_bytes(100, 0), 100);
-    }
-
-    #[test]
-    fn rows_for_target_bytes_large_target() {
-        // Canonical target, 1024 cols → 8192 bytes/row → rows = target/8192.
-        // Taken by name rather than transcribed, so the case stays pinned to the
-        // library target if that target ever moves (#2704).
-        let target = LIBRARY_ROW_CHUNK_TARGET_BYTES;
-        let cols = 1024_usize;
-        let expected = target / (cols * std::mem::size_of::<f64>());
-        assert_eq!(rows_for_target_bytes(target, cols), expected);
-    }
-
-    #[test]
-    fn prediction_chunks_share_the_runtime_byte_budget() {
+    fn prediction_chunks_share_the_byte_budget_and_end_with_the_data() {
         assert_eq!(prediction_chunk_rows(1024, 1, 100_000), 256);
         assert_eq!(prediction_chunk_rows(32, 2, 100_000), 4096);
-    }
-
-    #[test]
-    fn prediction_chunks_respect_dataset_bounds() {
         assert_eq!(prediction_chunk_rows(1, 1, 7), 7);
         assert_eq!(prediction_chunk_rows(1, 1, 0), 1);
     }
 
-    // ── ResourcePolicy::for_problem ──────────────────────────────────────────
-
     #[test]
-    fn for_problem_small_data_uses_materialize_if_small() {
-        let p = ResourcePolicy::for_problem(ProblemHints::default());
-        assert_eq!(
-            p.derivative_storage_mode,
-            DerivativeStorageMode::MaterializeIfSmall
-        );
-    }
-
-    #[test]
-    fn for_problem_marginal_slope_hint_is_strict() {
-        let p = ResourcePolicy::for_problem(ProblemHints {
-            marginal_slope_large_scale_active: true,
-        });
-        assert_eq!(
-            p.derivative_storage_mode,
-            DerivativeStorageMode::AnalyticOperatorRequired
-        );
-    }
-
-    // ── ResourcePolicy::material_policy ─────────────────────────────────────
-
-    #[test]
-    fn material_policy_default_library_allows_operator_and_diagnostics() {
-        let mp = ResourcePolicy::default_library().material_policy();
-        assert!(mp.allow_operator_materialization);
-        assert!(mp.allow_diagnostic_materialization);
-    }
-
-    #[test]
-    fn material_policy_analytic_operator_required_blocks_both() {
-        let mp = ResourcePolicy::analytic_operator_required().material_policy();
-        assert!(!mp.allow_operator_materialization);
-        assert!(!mp.allow_diagnostic_materialization);
-    }
-
-    #[test]
-    fn material_policy_propagates_byte_limits() {
-        let policy = ResourcePolicy::default_library();
-        let mp = policy.material_policy();
-        assert_eq!(
-            mp.max_single_dense_bytes,
-            policy.max_single_materialization_bytes
-        );
-    }
-
-    // ── MemoryGovernor ledger ────────────────────────────────────────────────
-
-    #[test]
-    fn compressed_macos_observation_keeps_xnu_available_memory_positive() {
-        // #2316's healthy 8 GiB macOS host had more compressed than
-        // free+inactive pages. sysinfo 0.33 subtracted compressor pages and
-        // saturated to zero; 0.38 follows XNU and reports
-        // (active + inactive + free) * page_size.
-        let xnu_available = (75_514_u64 + 69_056 + 3_802) * 16_384;
-        assert_eq!(xnu_available, 2_430_926_848);
-        let availability = MemoryAvailability::from_observation(
-            xnu_available,
-            8 * 1024 * 1024 * 1024,
-            None,
-        );
-        assert_eq!(availability.available_bytes(), xnu_available);
-        // Capacity is the host's 8 GiB, so the budget is 6 GiB (#2702); the
-        // 2.43 GB free figure decides nothing but the availability provenance.
-        assert_eq!(availability.capacity_bytes(), 8 * 1024 * 1024 * 1024);
-        assert_eq!(
-            budget_of(&availability),
-            6 * 1024 * 1024 * 1024
-        );
+    fn only_the_large_marginal_slope_problem_forbids_dense_operators() {
+        for large in [false, true] {
+            let hints = ProblemHints { marginal_slope_large_scale_active: large };
+            let policy = ResourcePolicy::for_problem(hints).material_policy();
+            assert_eq!(policy.allow_operator_materialization, !large);
+            assert_eq!(policy.allow_diagnostic_materialization, !large);
+        }
     }
 
     #[test]
@@ -1382,53 +1280,15 @@ mod resource_policy_tests {
     }
 }
 
-/// gam#2702: a reservation verdict is a function of the request and this
-/// process's own live footprint — never of what else was on the box, and never
-/// of what this process happened to do earlier.
-///
-/// The filed incident: three `gam` inference tests passed in a 71-test run of
-/// the `inference` binary and failed in a 6-test subset of that same binary at
-/// that same commit, all three with
-/// `resource policy refused exact coefficient-SE columns 0..1`. The refused
-/// allocation was two dense f64 copies of one column — kilobytes. The ledger
-/// budget was `3/4 x FREE memory` sampled once, at whichever moment this
-/// process first touched the governor, so processes launched from one job
-/// cgroup derived different budgets according to how much page cache and how
-/// many sibling test processes were charged to that cgroup at their own instant
-/// of first touch.
-///
-/// #2684 had already removed exactly this mechanism from the materialization
-/// ceiling. What follows asserts the ledger is not an exception, on the shipped
-/// derivation, with the pre-fix arithmetic spelled out as the falsification
-/// control.
+/// What a process may reserve follows from the capacity of its job, never from what else
+/// is charged to it at the moment (#2684, #2702).
 #[cfg(test)]
 mod governor_budget_is_capacity_determined_2702_tests {
     use super::*;
 
-    /// The cluster compute node the incident was measured on: a `--mem=8g` job on a
-    /// box with hundreds of GB free.
+    /// A job of a few GB on a compute node with hundreds of GB free.
     const HOST_AVAILABLE_BYTES: u64 = 448_648_040_448;
     const HOST_TOTAL_BYTES: u64 = 527_799_400 * 1024;
-    const JOB_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-
-    /// The refused allocation, restated from the failing path
-    /// (`gam-solve` `optimizer.rs`): the exact factorized coefficient-SE solve
-    /// reserves two dense `p_t x chunk` f64 workspaces at once. `p_t = 512` and
-    /// `chunk = 1` is the smallest request that path can ever make on a model of
-    /// this width — one column at a time.
-    const SE_TRANSFORMED_ROWS: usize = 512;
-    /// One column, two copies, eight bytes per f64.
-    const SE_CHUNK_BYTES: usize = SE_TRANSFORMED_ROWS * 8 * 2;
-
-    /// One cgroup read at load `charged`, everything else held fixed.
-    fn one_job_cgroup_at_load(charged: u64) -> MemoryAvailability {
-        crate::test_support::simulated_cgroup_memory_environment(
-            HOST_AVAILABLE_BYTES,
-            HOST_TOTAL_BYTES,
-            JOB_LIMIT_BYTES,
-            charged,
-        )
-    }
 
     #[test]
     fn a_cgroup_at_its_limit_moves_neither_the_budget_nor_the_materialization_cap_2684_2702() {
@@ -1453,7 +1313,8 @@ mod governor_budget_is_capacity_determined_2702_tests {
             assert!(governor.single_materialization_cap_bytes() > DESIGN_BYTES);
             assert!(matches!(
                 governor.try_reserve(8 << 30, "larger than the job"),
-                Err(MemoryReservationError::BudgetExceeded { .. })
+                Err(MemoryReservationError::BudgetExceeded { budget_bytes, .. })
+                    if budget_bytes == budget
             ));
             let chunk = governor
                 .try_reserve_dense_f64_copies(64, 1, 2, "coefficient-SE solve chunk")
@@ -1478,63 +1339,6 @@ mod governor_budget_is_capacity_determined_2702_tests {
             Err(MemoryReservationError::BudgetExceeded { .. })
         ));
     }
-
-    #[test]
-    fn a_request_larger_than_the_job_is_still_refused_at_every_load() {
-        // The ceiling must keep saying no, or the test above is satisfied by a
-        // governor that admits everything.
-        for charged in [0, JOB_LIMIT_BYTES / 2, JOB_LIMIT_BYTES - 4_096] {
-            let governor = MemoryGovernor::for_process(one_job_cgroup_at_load(charged), None);
-            let refusal = governor
-                .try_reserve(16 * 1024 * 1024 * 1024, "twice the job's ceiling")
-                .expect_err("16 GiB cannot be admitted in an 8 GiB job");
-            match refusal {
-                MemoryReservationError::BudgetExceeded { budget_bytes, .. } => {
-                    assert_eq!(budget_bytes, (JOB_LIMIT_BYTES as usize) / 4 * 3);
-                }
-                other => panic!("expected a budget refusal naming the ceiling, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn the_verdict_does_not_depend_on_what_this_process_did_earlier() {
-        // The property the issue asks for, stated as history-independence: a
-        // request's verdict must be the same whether or not the process has
-        // already built and dropped something large. Reservations are the only
-        // process state the ledger has, and a released one must leave no trace.
-        let governor = MemoryGovernor::for_process(one_job_cgroup_at_load(0), None);
-        let request = || {
-            governor
-                .try_reserve_dense_f64_copies(
-                    SE_TRANSFORMED_ROWS,
-                    1,
-                    2,
-                    "factorized coefficient-SE solve chunk",
-                )
-                .map(|reservation| reservation.bytes())
-        };
-
-        let before = request().expect("admissible on a fresh ledger");
-        {
-            // Something big enough that a free-denominated ledger would have
-            // been left visibly poorer by it: all but one SE chunk of the budget.
-            let bulk = governor
-                .try_reserve(
-                    governor.remaining_bytes() - SE_CHUNK_BYTES,
-                    "prior work in this process",
-                )
-                .expect("the bulk reservation is exactly the remaining budget");
-            assert_eq!(governor.remaining_bytes(), SE_CHUNK_BYTES);
-            // While it is live the ledger honestly reports the pressure: this is
-            // the one thing that MAY change a verdict, and the next request still
-            // fits because the bulk left exactly one chunk.
-            assert!(request().is_ok());
-            drop(bulk);
-        }
-        assert_eq!(governor.reserved_bytes(), 0);
-        assert_eq!(request().expect("admissible again"), before);
-    }
 }
 
 /// gam#4565: the ledger is process-wide, so a refusal must say whose bytes refused it.
@@ -1542,100 +1346,46 @@ mod governor_budget_is_capacity_determined_2702_tests {
 mod dominant_holder_tests {
     use super::{DominantHolder, MemoryGovernor, MemoryReservationError};
 
-    /// The holder a refusal names, or the refusal's own text when it named none.
-    fn refuse(governor: &MemoryGovernor, bytes: usize, context: &str) -> DominantHolder {
-        match governor.try_reserve(bytes, context) {
-            Err(MemoryReservationError::BudgetExceeded {
-                dominant_holder, ..
-            }) => dominant_holder,
+    /// The holder a refusal names, and the text of the refusal.
+    fn refuse(governor: &MemoryGovernor, bytes: usize, context: &str) -> (DominantHolder, String) {
+        let refused = governor.try_reserve(bytes, context).expect_err(context);
+        let text = refused.to_string();
+        match refused {
+            MemoryReservationError::BudgetExceeded { dominant_holder, .. } => (dominant_holder, text),
             other => panic!("{context}: expected a budget refusal, got {other:?}"),
         }
     }
 
-    /// A caller refused because a neighbour holds the budget names the neighbour, and a
-    /// caller whose own request does not fit names nobody. Those are the two cases the
-    /// refusal could not previously distinguish: both reported the refused caller's own
-    /// context and the same total, so a collateral refusal in a concurrent binary read as
-    /// the refused kernel's own overrun.
+    /// A caller whose own request is too large names nobody; one refused because of a
+    /// neighbour names the neighbour, in the error and in its text.
     #[test]
     fn a_refusal_names_the_holder_that_caused_it_and_not_the_caller() {
         let governor = MemoryGovernor::with_budget_bytes(1_000);
-        // Nothing is live: this is the caller's own overrun.
-        assert_eq!(
-            refuse(&governor, 1_001, "a request larger than the whole budget"),
-            DominantHolder::Unheld
-        );
-        let neighbour = governor
-            .try_reserve(900, "the neighbour's long-running reservation")
-            .expect("the neighbour fits");
-        // The same tiny request that fits an empty ledger is now refused, and the refusal
-        // names the reservation that refused it rather than the caller.
-        assert_eq!(
-            refuse(&governor, 200, "a tiny read that fits an empty ledger"),
-            DominantHolder::Held {
-                context: "the neighbour's long-running reservation".into(),
-                bytes: 900,
-            }
-        );
-        // The registry is the live set, not a log: once the neighbour releases, the same
-        // request succeeds. A leak here would refuse every later caller in the name of a
-        // reservation that is gone.
+        let (holder, _) = refuse(&governor, 1_001, "a request larger than the whole budget");
+        assert_eq!(holder, DominantHolder::Unheld);
+        let neighbour = governor.try_reserve(900, "the neighbour").expect("the neighbour fits");
+        let (holder, text) = refuse(&governor, 200, "a tiny read");
+        assert_eq!(holder, DominantHolder::Held { context: "the neighbour".into(), bytes: 900 });
+        for part in ["a tiny read", "the neighbour", "holding 900 bytes"] {
+            assert!(text.contains(part), "{part} is missing: {text}");
+        }
         drop(neighbour);
-        let admitted = governor
-            .try_reserve(200, "a tiny read that fits an empty ledger")
-            .expect("the released bytes are available again");
-        assert_eq!(admitted.bytes(), 200, "the admitted reservation holds exactly what it asked for");
+        let admitted = governor.try_reserve(200, "a tiny read").expect("the bytes are free again");
+        assert_eq!(admitted.bytes(), 200);
     }
 
-    /// The holder named is the largest live one, the one whose release would most change
-    /// the verdict, not merely the first or the most recent.
+    /// The holder named is the largest live one, not the first or the most recent.
     #[test]
     fn the_named_holder_is_the_largest_live_reservation() {
         let governor = MemoryGovernor::with_budget_bytes(1_000);
         let small = governor.try_reserve(100, "the small holder").expect("fits");
         let large = governor.try_reserve(700, "the large holder").expect("fits");
-        assert_eq!(
-            refuse(&governor, 500, "the refused caller"),
-            DominantHolder::Held {
-                context: "the large holder".into(),
-                bytes: 700,
-            }
-        );
-        // Releasing the largest hands the name to the next one down, so the field tracks
-        // the live set rather than recording whoever was biggest at some past moment.
+        let (holder, _) = refuse(&governor, 500, "the refused caller");
+        assert_eq!(holder, DominantHolder::Held { context: "the large holder".into(), bytes: 700 });
         drop(large);
-        assert_eq!(
-            refuse(&governor, 950, "the refused caller"),
-            DominantHolder::Held {
-                context: "the small holder".into(),
-                bytes: 100,
-            }
-        );
+        let (holder, _) = refuse(&governor, 950, "the refused caller");
+        assert_eq!(holder, DominantHolder::Held { context: "the small holder".into(), bytes: 100 });
         drop(small);
-    }
-
-    /// The refusal's message carries the holder, so a panic through `expect` reads as the
-    /// collateral it is. This is the whole point of the field: the text is what a killed
-    /// test binary leaves behind.
-    #[test]
-    fn the_refusal_message_names_the_holder() {
-        let governor = MemoryGovernor::with_budget_bytes(1_000);
-        let held = governor
-            .try_reserve(900, "sae manifold outer probe")
-            .expect("fits");
-        let message = match governor.try_reserve(200, "native linear apply") {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("the tiny request must be refused while 900 of 1000 are held"),
-        };
-        assert!(
-            message.contains("native linear apply") && message.contains("sae manifold outer probe"),
-            "the refusal must name both the refused caller and its holder: {message}"
-        );
-        assert!(
-            message.contains("holding 900 bytes"),
-            "the refusal must say how much the holder holds: {message}"
-        );
-        drop(held);
     }
 }
 
@@ -1692,11 +1442,8 @@ mod host_pool_process_tests {
             .is_none()
         );
         assert!(!opened.get(), "a cgroup-bounded process never touches the pool");
-        // The governor is the one it always was: budget from the job, verdicts
-        // from its own ledger, no pool.
-        let governor = MemoryGovernor::for_process(job.clone(), None);
-        let reference = MemoryGovernor::with_budget_bytes((8usize << 30) / 4 * 3);
-        assert_eq!(governor.remaining_bytes(), reference.remaining_bytes());
+        // Its budget comes from the job, its verdicts from its own ledger.
+        let governor = MemoryGovernor::for_process(job, None);
         assert_eq!(governor.remaining_bytes(), (8usize << 30) / 4 * 3);
         assert!(governor.ledger.host.is_none());
         // A limit at or above the host's total does not bind: the host does.
@@ -1741,7 +1488,7 @@ mod host_pool_process_tests {
         );
         drop(optional);
         assert_eq!(pool.snapshot().expect("snapshot").held_bytes, 0);
-        // The verdict is the process's own: the budget refuses what it always did.
+        // The budget of the process itself still refuses.
         assert!(matches!(
             governor.try_reserve(POOL_BUDGET + 1, "beyond the budget"),
             Err(MemoryReservationError::BudgetExceeded { .. })

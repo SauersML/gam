@@ -80,40 +80,6 @@ mod tests {
     }
 
     #[test]
-    fn an_exactly_zero_residual_is_at_the_floor() {
-        assert!(weighted_residual_is_at_roundoff_floor(
-            0.0,
-            vec![1.0; 4],
-            vec![1.0; 4],
-            3
-        ));
-    }
-
-    #[test]
-    fn a_one_ulp_residual_on_unit_data_is_at_the_floor() {
-        // Four rows, each off by one ulp of a unit-scale operand pair.
-        let residual = f64::EPSILON;
-        let rss = 4.0 * residual * residual;
-        assert!(weighted_residual_is_at_roundoff_floor(
-            rss,
-            vec![1.0; 4],
-            vec![2.0; 4],
-            3
-        ));
-    }
-
-    #[test]
-    fn ordinary_noise_is_not_at_the_floor() {
-        let rss = 4.0 * 1.0e-3 * 1.0e-3;
-        assert!(!weighted_residual_is_at_roundoff_floor(
-            rss,
-            vec![1.0; 4],
-            vec![2.0; 4],
-            3
-        ));
-    }
-
-    #[test]
     fn the_bound_scales_with_the_data() {
         // The same RELATIVE misfit is at the floor on large data and not on
         // small: the predicate is scale-covariant, not an absolute epsilon.

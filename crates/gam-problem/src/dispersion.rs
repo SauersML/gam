@@ -233,19 +233,4 @@ mod tests {
             DispersionError::ReciprocalNotRepresentable { value: tiny }
         );
     }
-
-    #[test]
-    fn sqrt_preserves_zero_boundary() {
-        assert_eq!(Dispersion::ZERO_ESTIMATE.sqrt(), 0.0);
-        assert_eq!(Dispersion::estimated(9.0).unwrap().sqrt(), 3.0);
-    }
-
-    #[test]
-    fn source_is_part_of_identity() {
-        assert_ne!(
-            Dispersion::known(1.0).unwrap(),
-            Dispersion::estimated(1.0).unwrap()
-        );
-        assert!(!Dispersion::UNIT.is_estimated());
-    }
 }

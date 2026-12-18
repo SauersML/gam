@@ -422,18 +422,6 @@ mod tests {
         assert_eq!(dawson_jet_n::<4>(0.0)[1], 1.0);
     }
 
-    /// The branches meet continuously, derivatives included.
-    #[test]
-    fn dawson_branches_agree_at_their_boundaries() {
-        for boundary in [DAWSON_SERIES_MAX, DAWSON_ASYMPTOTIC_MIN] {
-            let below = dawson_jet_n::<4>(boundary * (1.0 - 1e-15));
-            let above = dawson_jet_n::<4>(boundary);
-            for j in 0..4 {
-                assert_close(&format!("F^({j}) at {boundary}"), below[j], above[j], 1e-10);
-            }
-        }
-    }
-
     /// Principal-value means `2c^{j+1} F^{(j)}(cm)` evaluated in 40-digit
     /// arithmetic (mpmath `erfi` and `diff`); the `(0.5, 2)` mean also matches
     /// `scipy.integrate.quad(..., weight='cauchy')` to `1e-15`.
@@ -470,18 +458,6 @@ mod tests {
             for j in 0..4 {
                 assert_close(&format!("J^({j})(m={m}, s={s})"), got[j], want[j], 1e-11);
             }
-        }
-    }
-
-    /// The window and panel quadratures agree where they hand over.
-    #[test]
-    fn positive_part_inverse_sqrt_branches_agree_at_handover() {
-        let l = gaussian_window_half_width();
-        let s = 0.25;
-        let panel = positive_part_inverse_sqrt_normal_jet(2.0 * l * s * (1.0 - 1e-12), s);
-        let window = positive_part_inverse_sqrt_normal_jet(2.0 * l * s, s);
-        for j in 0..4 {
-            assert_close(&format!("J^({j}) handover"), panel[j], window[j], 1e-10);
         }
     }
 

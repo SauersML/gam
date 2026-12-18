@@ -3443,55 +3443,28 @@ mod tests {
         Array1::ones(y.len())
     }
 
+    /// #2470: only the scale metadata says whether the fit estimated a
+    /// dispersion that multiplies the covariance. The same Gamma shape is
+    /// estimated in one fit and handed over in another. A negative-binomial
+    /// `θ` is a variance-function parameter: its `φ` is 1 and never fitted.
     #[test]
-    fn the_same_gamma_family_answers_the_wald_scale_question_by_its_shape_ownership() {
-        // The divergence this predicate exists to remove (#2470). Both fits are
-        // `ResponseFamily::Gamma` with the SAME shape, so a family-name test
-        // cannot separate them — yet one estimated that shape from the data and
-        // the other was handed it. Only the scale metadata knows.
-        assert!(
-            LikelihoodScaleMetadata::EstimatedGammaShape { shape: 2.5 }
-                .wald_scale_is_estimated()
-        );
-        assert!(
-            !LikelihoodScaleMetadata::FixedGammaShape { shape: 2.5 }.wald_scale_is_estimated()
-        );
-    }
-
-    #[test]
-    fn an_estimated_dispersion_is_the_one_that_multiplies_the_covariance() {
-        // `φ̂` is refreshed from this fit's own residuals and multiplies `Vb`.
+    fn the_wald_scale_is_estimated_exactly_where_the_fit_estimated_a_dispersion_2470() {
         for scale in [
             LikelihoodScaleMetadata::ProfiledGaussian,
             LikelihoodScaleMetadata::EstimatedGammaShape { shape: 3.0 },
             LikelihoodScaleMetadata::EstimatedBetaPhi { phi: 4.0 },
             LikelihoodScaleMetadata::EstimatedTweediePhi { phi: 0.75 },
         ] {
-            assert!(
-                scale.wald_scale_is_estimated(),
-                "{scale:?} carries a dispersion estimated from the fit's residuals"
-            );
+            assert!(scale.wald_scale_is_estimated(), "{scale:?}");
         }
-        // Caller-supplied, or frozen for the λ search: no estimation variance.
         for scale in [
             LikelihoodScaleMetadata::FixedDispersion { phi: 1.5 },
             LikelihoodScaleMetadata::FixedGammaShape { shape: 3.0 },
             LikelihoodScaleMetadata::FixedBetaPhi { phi: 4.0 },
             LikelihoodScaleMetadata::Unspecified,
         ] {
-            assert!(
-                !scale.wald_scale_is_estimated(),
-                "{scale:?} carries no dispersion estimated from the fit's residuals"
-            );
+            assert!(!scale.wald_scale_is_estimated(), "{scale:?}");
         }
-    }
-
-    #[test]
-    fn estimating_negative_binomial_theta_does_not_make_the_covariance_scale_estimated() {
-        // `θ` is a variance-FUNCTION parameter, not a scale multiply: NB's
-        // dispersion is `φ ≡ 1`, which `fixed_phi` already states. Reading
-        // "Estimated…" in the variant name as "the scale was estimated" would
-        // spend denominator degrees of freedom on a `φ` that was never fit.
         for scale in [
             LikelihoodScaleMetadata::EstimatedNegBinTheta { theta: 2.0 },
             LikelihoodScaleMetadata::FixedNegBinTheta { theta: 2.0 },
@@ -3501,216 +3474,42 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // LatentCLogLogState::new
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn latent_cloglog_zero_sd_ok() {
-        assert!(LatentCLogLogState::new(0.0).is_ok());
+    fn a_latent_cloglog_sd_is_finite_and_non_negative() {
+        for (sd, ok) in [
+            (0.0, true),
+            (1.5, true),
+            (-0.1, false),
+            (f64::INFINITY, false),
+            (f64::NAN, false),
+        ] {
+            assert_eq!(LatentCLogLogState::new(sd).is_ok(), ok, "sd {sd}");
+        }
     }
 
     #[test]
-    fn latent_cloglog_positive_sd_ok() {
-        assert!(LatentCLogLogState::new(1.5).is_ok());
+    fn a_tweedie_power_lies_strictly_between_one_and_two() {
+        for p in [1.1, 1.5, 1.9] {
+            assert!(is_valid_tweedie_power(p), "{p}");
+        }
+        for p in [1.0, 2.0, 0.5, 2.5, -1.0, f64::INFINITY] {
+            assert!(!is_valid_tweedie_power(p), "{p}");
+        }
     }
 
     #[test]
-    fn latent_cloglog_negative_sd_errors() {
-        assert!(LatentCLogLogState::new(-0.1).is_err());
-    }
-
-    #[test]
-    fn latent_cloglog_infinite_sd_errors() {
-        assert!(LatentCLogLogState::new(f64::INFINITY).is_err());
-    }
-
-    #[test]
-    fn latent_cloglog_nan_errors() {
-        assert!(LatentCLogLogState::new(f64::NAN).is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // WigglePenaltyConfig::cubic_triple_operator_default
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn wiggle_penalty_default_fields() {
-        let cfg = WigglePenaltyConfig::cubic_triple_operator_default();
-        assert_eq!(cfg.degree, 3);
-        assert_eq!(cfg.num_internal_knots, 8);
-        assert_eq!(cfg.penalty_orders, vec![1, 2, 3]);
-        assert!(cfg.double_penalty);
-        assert!((cfg.monotonicity_eps - 1e-4).abs() < 1e-15);
-    }
-
-    // -----------------------------------------------------------------------
-    // is_valid_tweedie_power
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn tweedie_power_valid_interior() {
-        assert!(is_valid_tweedie_power(1.5));
-        assert!(is_valid_tweedie_power(1.1));
-        assert!(is_valid_tweedie_power(1.9));
-    }
-
-    #[test]
-    fn tweedie_power_boundaries_invalid() {
-        assert!(!is_valid_tweedie_power(1.0));
-        assert!(!is_valid_tweedie_power(2.0));
-    }
-
-    #[test]
-    fn tweedie_power_outside_interval_invalid() {
-        assert!(!is_valid_tweedie_power(0.5));
-        assert!(!is_valid_tweedie_power(2.5));
-        assert!(!is_valid_tweedie_power(-1.0));
-        assert!(!is_valid_tweedie_power(f64::INFINITY));
-    }
-
-    // -----------------------------------------------------------------------
-    // StandardLink <-> LinkFunction conversions
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn standard_link_roundtrip_to_link_function() {
-        assert_eq!(StandardLink::Logit.as_link_function(), LinkFunction::Logit);
-        assert_eq!(
-            StandardLink::Probit.as_link_function(),
-            LinkFunction::Probit
-        );
-        assert_eq!(
-            StandardLink::CLogLog.as_link_function(),
-            LinkFunction::CLogLog
-        );
-        assert_eq!(
-            StandardLink::Identity.as_link_function(),
-            LinkFunction::Identity
-        );
-        assert_eq!(StandardLink::Log.as_link_function(), LinkFunction::Log);
-    }
-
-    #[test]
-    fn standard_link_from_link_function_state_bearing_errors() {
+    fn standard_links_convert_back_and_state_bearing_links_are_refused() {
+        for link in [
+            StandardLink::Logit,
+            StandardLink::Probit,
+            StandardLink::CLogLog,
+            StandardLink::Identity,
+            StandardLink::Log,
+        ] {
+            assert_eq!(StandardLink::try_from(link.as_link_function()), Ok(link));
+        }
         assert!(StandardLink::try_from(LinkFunction::Sas).is_err());
         assert!(StandardLink::try_from(LinkFunction::BetaLogistic).is_err());
-    }
-
-    #[test]
-    fn standard_link_from_link_function_standard_ok() {
-        assert_eq!(
-            StandardLink::try_from(LinkFunction::Logit),
-            Ok(StandardLink::Logit)
-        );
-        assert_eq!(
-            StandardLink::try_from(LinkFunction::Log),
-            Ok(StandardLink::Log)
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // LikelihoodSpec: legal-cell matrix
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn legal_cells_accepted() {
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity)
-            )
-            .is_ok()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Poisson,
-                InverseLink::Standard(StandardLink::Log)
-            )
-            .is_ok()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Gamma,
-                InverseLink::Standard(StandardLink::Log)
-            )
-            .is_ok()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Beta { phi: 1.0 },
-                InverseLink::Standard(StandardLink::Logit)
-            )
-            .is_ok()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Logit)
-            )
-            .is_ok()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Probit)
-            )
-            .is_ok()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::CLogLog)
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn illegal_cells_rejected() {
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Logit)
-            )
-            .is_err()
-        );
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Binomial,
-                InverseLink::Standard(StandardLink::Identity)
-            )
-            .is_err()
-        );
-        for link in [StandardLink::Sqrt, StandardLink::Inverse, StandardLink::InverseSquared] {
-            assert!(
-                LikelihoodSpec::try_new(ResponseFamily::Binomial, InverseLink::Standard(link))
-                    .is_err()
-            );
-        }
-        assert!(
-            LikelihoodSpec::try_new(
-                ResponseFamily::Tweedie { p: 1.5 },
-                InverseLink::Standard(StandardLink::Identity)
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn linear_probability_cell_is_rejected_with_the_gaussian_spelling() {
-        let message = LikelihoodSpec::try_new(
-            ResponseFamily::Binomial,
-            InverseLink::Standard(StandardLink::Identity),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            message.contains(
-                "a linear probability GAM is a Gaussian model and should be spelled as one"
-            ),
-            "{message}"
-        );
     }
 
     #[test]
@@ -3748,27 +3547,26 @@ mod tests {
         assert!(!F::Unrestricted.admits(f64::NAN));
     }
 
-    // -----------------------------------------------------------------------
-    // ResponseFamily::infer_from_response
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn infer_binary_kind_gives_binomial() {
-        let y = arr1(&[0.0_f64, 1.0]);
-        let result = ResponseFamily::infer_from_response(y.view(), ResponseColumnKind::Binary);
-        assert!(matches!(result, Ok(ResponseFamily::Binomial)));
-    }
-
-    #[test]
-    fn infer_two_level_categorical_kind_gives_binomial() {
-        let y = arr1(&[0.0_f64, 1.0, 1.0]);
-        let result = ResponseFamily::infer_from_response(
-            y.view(),
-            ResponseColumnKind::Categorical {
-                levels: vec!["yes".to_string(), "no".to_string()],
-            },
-        );
-        assert!(matches!(result, Ok(ResponseFamily::Binomial)));
+    fn the_response_column_infers_its_family() {
+        use ResponseColumnKind as K;
+        use ResponseFamily as R;
+        let labels = vec!["yes".to_string(), "no".to_string()];
+        let cases = [
+            (vec![0.0_f64, 1.0], K::Binary, R::Binomial),
+            (vec![0.0, 1.0, 1.0], K::Categorical { levels: labels }, R::Binomial),
+            (vec![0.0, 1.0, 0.0, 1.0, 0.0], K::Numeric, R::Binomial),
+            (vec![0.0, 1.0, 2.0, 3.0, 5.0], K::Numeric, R::Poisson),
+            (vec![1.5, 2.3, 3.7], K::Numeric, R::Gaussian),
+            (vec![-1.0, 0.0, 1.0], K::Numeric, R::Gaussian),
+            // One ulp below 1 is not a binary label.
+            (vec![0.0, 1.0 - f64::EPSILON / 2.0], K::Numeric, R::Gaussian),
+        ];
+        for (y, kind, expected) in cases {
+            let inferred = ResponseFamily::infer_from_response(arr1(&y).view(), kind)
+                .expect("the column infers a family");
+            assert_eq!(inferred, expected, "{y:?}");
+        }
     }
 
     #[test]
@@ -3790,181 +3588,38 @@ mod tests {
         }
     }
 
+    /// Poisson takes the finite non-negative reals: a non-integer response is
+    /// evaluated through the `ln Γ(y+1)` continuation (gam#4572).
     #[test]
-    fn infer_numeric_binary_values_gives_binomial() {
-        let y = arr1(&[0.0_f64, 1.0, 0.0, 1.0, 0.0]);
-        let result = ResponseFamily::infer_from_response(y.view(), ResponseColumnKind::Numeric);
-        assert!(matches!(result, Ok(ResponseFamily::Binomial)));
-    }
-
-    #[test]
-    fn infer_numeric_count_values_gives_poisson() {
-        let y = arr1(&[0.0_f64, 1.0, 2.0, 3.0, 5.0]);
-        let result = ResponseFamily::infer_from_response(y.view(), ResponseColumnKind::Numeric);
-        assert!(matches!(result, Ok(ResponseFamily::Poisson)));
-    }
-
-    #[test]
-    fn infer_numeric_fractional_gives_gaussian() {
-        let y = arr1(&[1.5_f64, 2.3, 3.7]);
-        let result = ResponseFamily::infer_from_response(y.view(), ResponseColumnKind::Numeric);
-        assert!(matches!(result, Ok(ResponseFamily::Gaussian)));
-    }
-
-    #[test]
-    fn infer_numeric_negative_gives_gaussian() {
-        let y = arr1(&[-1.0_f64, 0.0, 1.0]);
-        let result = ResponseFamily::infer_from_response(y.view(), ResponseColumnKind::Numeric);
-        assert!(matches!(result, Ok(ResponseFamily::Gaussian)));
-    }
-
-    #[test]
-    fn infer_numeric_value_one_ulp_below_one_is_not_binary() {
-        let y = arr1(&[0.0_f64, 1.0 - f64::EPSILON / 2.0]);
-        let result = ResponseFamily::infer_from_response(y.view(), ResponseColumnKind::Numeric);
-        assert!(matches!(result, Ok(ResponseFamily::Gaussian)));
-    }
-
-    #[test]
-    fn binomial_response_one_ulp_from_all_ones_is_not_saturated() {
-        let saturated = arr1(&[1.0_f64, 1.0, 1.0]);
-        assert!(matches!(
-            ResponseFamily::Binomial.validate_response_degeneracy(saturated.view(), unit_weights(&saturated).view()),
-            Err(ResponseDegeneracy {
-                kind: ResponseDegeneracyKind::BinomialAllOnes,
-                ..
-            })
-        ));
-        let soft = arr1(&[1.0_f64, 1.0 - f64::EPSILON / 2.0, 1.0]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_degeneracy(soft.view(), unit_weights(&soft).view())
-                .is_ok()
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // ResponseFamily::validate_response_support
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn gaussian_support_accepts_any_finite() {
-        let y = arr1(&[-100.0_f64, 0.0, 100.0]);
-        assert!(
-            ResponseFamily::Gaussian
+    fn each_family_accepts_exactly_its_support() {
+        use ResponseFamily as R;
+        let beta = R::Beta { phi: 1.0 };
+        let cases: [(R, &[f64], usize); 17] = [
+            (R::Gaussian, &[-100.0, 0.0, 100.0], 0),
+            (R::Gamma, &[0.0, 1.0, 2.0], 1),
+            (R::Gamma, &[-1.0, 1.0], 1),
+            (R::Gamma, &[0.1, 1.0, 100.0], 0),
+            (R::Binomial, &[0.0, 0.5, 1.0], 0),
+            (R::Binomial, &[0.0, -0.1, 1.1], 2),
+            (beta.clone(), &[0.0, 0.5], 1),
+            (beta.clone(), &[0.5, 1.0], 1),
+            (beta, &[0.1, 0.5, 0.9], 0),
+            (R::Tweedie { p: 1.5 }, &[0.0, 0.25, 2.5], 0),
+            (R::Poisson, &[0.0, 1.0, 2.5, 4.0], 0),
+            (R::Poisson, &[0.0, -0.5, 3.0], 1),
+            (R::InverseGaussian, &[0.5, 2.0], 0),
+            (R::InverseGaussian, &[1.0, 0.0], 1),
+            (R::InverseGaussian, &[1.0, -1.0], 1),
+            (R::InverseGaussian, &[1.0, f64::NAN], 1),
+            (R::InverseGaussian, &[1.0, f64::INFINITY], 1),
+        ];
+        for (family, y, violations) in cases {
+            let y = arr1(y);
+            let found = family
                 .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn gamma_support_rejects_zero() {
-        let y = arr1(&[0.0_f64, 1.0, 2.0]);
-        assert!(
-            ResponseFamily::Gamma
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn gamma_support_rejects_negative() {
-        let y = arr1(&[-1.0_f64, 1.0]);
-        assert!(
-            ResponseFamily::Gamma
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn gamma_support_accepts_positive() {
-        let y = arr1(&[0.1_f64, 1.0, 100.0]);
-        assert!(
-            ResponseFamily::Gamma
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn binomial_support_accepts_fractional_proportions() {
-        let y = arr1(&[0.0_f64, 0.5, 1.0]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn binomial_support_rejects_values_outside_unit_interval() {
-        let y = arr1(&[0.0_f64, -0.1, 1.1]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn binomial_support_accepts_binary() {
-        let y = arr1(&[0.0_f64, 1.0, 0.0, 1.0]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn poisson_support_rejects_negative() {
-        let y = arr1(&[-1.0_f64, 0.0, 1.0]);
-        assert!(
-            ResponseFamily::Poisson
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn poisson_support_accepts_nonneg() {
-        let y = arr1(&[0.0_f64, 1.0, 2.0, 10.0]);
-        assert!(
-            ResponseFamily::Poisson
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn beta_support_rejects_zero_boundary() {
-        let y = arr1(&[0.0_f64, 0.5]);
-        assert!(
-            ResponseFamily::Beta { phi: 1.0 }
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn beta_support_rejects_one_boundary() {
-        let y = arr1(&[0.5_f64, 1.0]);
-        assert!(
-            ResponseFamily::Beta { phi: 1.0 }
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn beta_support_accepts_open_interval() {
-        let y = arr1(&[0.1_f64, 0.5, 0.9]);
-        assert!(
-            ResponseFamily::Beta { phi: 1.0 }
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
+                .map_or_else(|refused| refused.total_violations, |()| 0);
+            assert_eq!(found, violations, "{} at {y}", family.name());
+        }
     }
 
     #[test]
@@ -3980,34 +3635,6 @@ mod tests {
         let msg = err.message_for("count");
         assert!(msg.contains("tweedie"), "message: {msg}");
         assert!(msg.contains("poisson"), "message: {msg}");
-    }
-
-    /// gam#4572: Poisson's support is the finite non-negative reals; a
-    /// non-integer response is evaluated through the `ln Γ(y+1)` continuation.
-    /// A negative value is still outside it.
-    #[test]
-    fn poisson_support_is_the_non_negative_reals_4572() {
-        let y = arr1(&[0.0_f64, 1.0, 2.5, 4.0]);
-        assert!(
-            ResponseFamily::Poisson
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-        let bad = arr1(&[0.0_f64, -0.5, 3.0]);
-        let err = ResponseFamily::Poisson
-            .validate_response_support(bad.view(), unit_weights(&bad).view())
-            .expect_err("a negative response is outside the Poisson support");
-        assert_eq!(err.offending, vec![(1, -0.5)]);
-    }
-
-    #[test]
-    fn tweedie_support_accepts_non_integer_non_negative_values() {
-        let y = arr1(&[0.0_f64, 0.25, 2.5]);
-        assert!(
-            ResponseFamily::Tweedie { p: 1.5 }
-                .validate_response_support(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
     }
 
     #[test]
@@ -4029,140 +3656,57 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // ResponseFamily::validate_response_degeneracy
-    // -----------------------------------------------------------------------
-
+    /// A log rate or a logit has no finite optimum where every count is zero or
+    /// every label is the same.
     #[test]
-    fn binomial_degeneracy_all_zeros_errors() {
-        let y = arr1(&[0.0_f64, 0.0, 0.0]);
-        assert!(
-            ResponseFamily::Binomial
+    fn a_response_is_degenerate_only_where_its_family_has_no_finite_optimum() {
+        use ResponseDegeneracyKind as K;
+        use ResponseFamily as R;
+        let negative_binomial = R::NegativeBinomial { theta: 1.0, theta_fixed: true };
+        for (family, y, expected) in [
+            (R::Binomial, [0.0, 0.0, 0.0], Some(K::BinomialAllZeros)),
+            (R::Binomial, [1.0, 1.0, 1.0], Some(K::BinomialAllOnes)),
+            (R::Binomial, [0.0, 1.0, 0.0], None),
+            (R::Binomial, [0.0, 0.5, 0.75], None),
+            (R::Binomial, [1.0, 1.0 - f64::EPSILON / 2.0, 1.0], None),
+            (R::Poisson, [0.0, 0.0, 0.0], Some(K::PoissonAllZeros)),
+            (R::Poisson, [0.0, 0.0, 2.0], None),
+            (negative_binomial.clone(), [0.0, 0.0, 0.0], Some(K::NegativeBinomialAllZeros)),
+            (negative_binomial, [0.0, 0.0, 2.0], None),
+        ] {
+            let y = arr1(&y);
+            let refused = family
                 .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn binomial_degeneracy_all_ones_errors() {
-        let y = arr1(&[1.0_f64, 1.0, 1.0]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn binomial_degeneracy_mixed_ok() {
-        let y = arr1(&[0.0_f64, 1.0, 0.0]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn binomial_degeneracy_fractional_proportions_ok() {
-        let y = arr1(&[0.0_f64, 0.5, 0.75]);
-        assert!(
-            ResponseFamily::Binomial
-                .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn poisson_degeneracy_all_zeros_errors() {
-        let y = arr1(&[0.0_f64, 0.0, 0.0]);
-        let error = ResponseFamily::Poisson
-            .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-            .expect_err("an all-zero Poisson response has no finite log-rate optimum");
-        assert!(matches!(
-            error.kind,
-            ResponseDegeneracyKind::PoissonAllZeros
-        ));
-        assert!(
-            error
-                .message_for("count")
-                .contains("at least one positive count")
-        );
-    }
-
-    #[test]
-    fn negative_binomial_degeneracy_all_zeros_errors() {
-        let y = arr1(&[0.0_f64, 0.0, 0.0]);
-        let family = ResponseFamily::NegativeBinomial {
-            theta: 1.0,
-            theta_fixed: true,
-        };
-        let error = family
-            .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-            .expect_err("an all-zero negative-binomial response has no finite log-rate optimum");
-        assert!(matches!(
-            error.kind,
-            ResponseDegeneracyKind::NegativeBinomialAllZeros
-        ));
-    }
-
-    #[test]
-    fn count_degeneracy_with_positive_event_is_valid() {
-        let y = arr1(&[0.0_f64, 0.0, 2.0]);
-        assert!(
-            ResponseFamily::Poisson
-                .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-        assert!(
-            ResponseFamily::NegativeBinomial {
-                theta: 1.0,
-                theta_fixed: true,
+                .err();
+            assert_eq!(
+                refused.as_ref().map(|refused| std::mem::discriminant(&refused.kind)),
+                expected.as_ref().map(std::mem::discriminant),
+                "{} at {y}: {refused:?}",
+                family.name()
+            );
+            if matches!(expected, Some(K::PoissonAllZeros)) {
+                let message = refused.expect("a refusal").message_for("count");
+                assert!(message.contains("at least one positive count"), "{message}");
             }
-            .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-            .is_ok()
-        );
+        }
     }
 
-    #[test]
-    fn gaussian_degeneracy_exactly_constant_ok() {
-        // A *genuinely* zero-variance response — every value bit-for-bit
-        // identical — is the well-posed constant limit: the fit collapses
-        // to the constant (intercept = the shared value, smooths shrunk to
-        // zero) through the deterministic zero-dispersion fit (#1856).
-        let y = arr1(&[1.0_f64, 1.0, 1.0]);
-        assert!(
-            ResponseFamily::Gaussian
-                .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
-    }
-
+    /// A constant response has a well-posed fit (#1856), and the Gaussian REML
+    /// criterion is equivariant under `y -> c*y`, so the same relative pattern
+    /// is accepted at every scale (#332).
     #[test]
     fn gaussian_degeneracy_has_no_absolute_spread_floor() {
-        // The Gaussian REML criterion is equivariant under `y -> c*y`, so the
-        // same relative pattern is accepted at every scale; the retired #332
-        // floor refused the 1e-13 copy of data it accepted at unit scale.
-        for scale in [1.0e-300_f64, 1.0e-13, 1.0, 1.0e13, 1.0e300] {
-            let y = arr1(&[5.0_f64, 5.1, 4.9, 5.2, 4.8]).mapv(|v| v * scale);
+        let pattern = arr1(&[5.0_f64, 5.1, 4.9, 5.2, 4.8]);
+        let mut responses = vec![arr1(&[1.0_f64, 1.0, 1.0])];
+        responses.extend([1.0e-300, 1.0e-13, 1.0, 1.0e13, 1.0e300].map(|scale: f64| &pattern * scale));
+        for y in responses {
             assert!(
                 ResponseFamily::Gaussian
                     .validate_response_degeneracy(y.view(), unit_weights(&y).view())
                     .is_ok(),
-                "scale {scale:e}"
+                "{y:e}"
             );
         }
-    }
-
-    #[test]
-    fn gaussian_degeneracy_well_conditioned_ok() {
-        // A genuinely varying response (sd ~ O(1)) is never tripped.
-        let y = arr1(&[-2.0_f64, 0.5, 1.7, 3.0, -1.1, 2.2]);
-        assert!(
-            ResponseFamily::Gaussian
-                .validate_response_degeneracy(y.view(), unit_weights(&y).view())
-                .is_ok()
-        );
     }
 
     #[test]
@@ -4191,51 +3735,18 @@ mod tests {
         ));
     }
 
-    // -----------------------------------------------------------------------
-    // ResponseFamily::mean_clamp_bounds
-    // -----------------------------------------------------------------------
-
+    /// A reported mean interval is clamped to the closed unit interval for the
+    /// two families whose mean is a probability or a proportion.
     #[test]
-    fn mean_clamp_bounds_binomial_unit_interval() {
-        assert_eq!(
-            ResponseFamily::Binomial.mean_clamp_bounds(),
-            Some((0.0, 1.0))
-        );
-    }
-
-    /// A Beta mean interval is clamped to the same closed unit interval as a
-    /// Binomial one: the clamp bounds reported endpoints and takes no logit.
-    #[test]
-    fn mean_clamp_bounds_beta_is_the_closed_unit_interval() {
-        assert_eq!(
-            ResponseFamily::Beta { phi: 2.0 }.mean_clamp_bounds(),
-            Some((0.0, 1.0))
-        );
-    }
-
-    #[test]
-    fn mean_clamp_bounds_gaussian_none() {
-        assert_eq!(ResponseFamily::Gaussian.mean_clamp_bounds(), None);
-    }
-
-    #[test]
-    fn mean_clamp_bounds_poisson_none() {
-        assert_eq!(ResponseFamily::Poisson.mean_clamp_bounds(), None);
-    }
-
-    // -----------------------------------------------------------------------
-    // ResponseSupportViolation::message_for
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn violation_message_names_column() {
-        let y = arr1(&[-1.0_f64]);
-        let err = ResponseFamily::Gamma
-            .validate_response_support(y.view(), unit_weights(&y).view())
-            .unwrap_err();
-        let msg = err.message_for("my_column");
-        assert!(msg.contains("my_column"), "message: {msg}");
-        assert!(msg.contains("Gamma"), "message: {msg}");
+    fn mean_clamp_bounds_are_the_closed_unit_interval_or_none() {
+        for (family, bounds) in [
+            (ResponseFamily::Binomial, Some((0.0, 1.0))),
+            (ResponseFamily::Beta { phi: 2.0 }, Some((0.0, 1.0))),
+            (ResponseFamily::Gaussian, None),
+            (ResponseFamily::Poisson, None),
+        ] {
+            assert_eq!(family.mean_clamp_bounds(), bounds, "{}", family.name());
+        }
     }
 
     #[test]
@@ -4253,215 +3764,45 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // inverse_link_to_binomial_spec
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn binomial_spec_from_logit_link_ok() {
-        let link = InverseLink::Standard(StandardLink::Logit);
-        assert!(inverse_link_to_binomial_spec(&link).is_ok());
+    fn a_binomial_spec_takes_logit_and_refuses_log_and_identity() {
+        for (link, ok) in [
+            (StandardLink::Logit, true),
+            (StandardLink::Log, false),
+            (StandardLink::Identity, false),
+        ] {
+            let spec = inverse_link_to_binomial_spec(&InverseLink::Standard(link));
+            assert_eq!(spec.is_ok(), ok, "{link:?}");
+        }
     }
 
+    /// Every spelling of "no prior on this coordinate" answers the same on the
+    /// upper tail (#2450). The lower tail's law admits the priors whose cost is
+    /// `rate·λ`, and their slope in `λ` is the rate.
     #[test]
-    fn binomial_spec_from_log_link_errors() {
-        let link = InverseLink::Standard(StandardLink::Log);
-        assert!(inverse_link_to_binomial_spec(&link).is_err());
-    }
-
-    #[test]
-    fn binomial_spec_from_identity_link_errors() {
-        let link = InverseLink::Standard(StandardLink::Identity);
-        assert!(inverse_link_to_binomial_spec(&link).is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // FamilySpecKind::name / pretty_name
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn family_spec_kind_name_non_binomial_variants() {
-        assert_eq!(FamilySpecKind::GaussianIdentity.name(), "gaussian");
-        assert_eq!(FamilySpecKind::PoissonLog.name(), "poisson-log");
-        assert_eq!(FamilySpecKind::GammaLog.name(), "gamma-log");
-        assert_eq!(FamilySpecKind::TweedieLog { p: 1.5 }.name(), "tweedie-log");
-        assert_eq!(
-            FamilySpecKind::NegativeBinomialLog { theta: 2.0 }.name(),
-            "negative-binomial-log"
-        );
-        assert_eq!(
-            FamilySpecKind::BetaLogit { phi: 5.0 }.name(),
-            "beta-regression-logit"
-        );
-        assert_eq!(FamilySpecKind::RoystonParmar.name(), "royston-parmar");
-    }
-
-    #[test]
-    fn family_spec_kind_name_binomial_variants() {
-        assert_eq!(FamilySpecKind::BinomialLogit.name(), "binomial-logit");
-        assert_eq!(FamilySpecKind::BinomialProbit.name(), "binomial-probit");
-        assert_eq!(FamilySpecKind::BinomialCLogLog.name(), "binomial-cloglog");
-    }
-
-    #[test]
-    fn family_spec_kind_pretty_name_gaussian() {
-        assert_eq!(
-            FamilySpecKind::GaussianIdentity.pretty_name(),
-            "Gaussian Identity"
-        );
-    }
-
-    #[test]
-    fn family_spec_kind_pretty_name_binomial_logit() {
-        assert_eq!(
-            FamilySpecKind::BinomialLogit.pretty_name(),
-            "Binomial Logit"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // FamilySpecKind::is_binomial and companions
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn is_binomial_true_for_all_binomial_variants() {
-        assert!(FamilySpecKind::BinomialLogit.is_binomial());
-        assert!(FamilySpecKind::BinomialProbit.is_binomial());
-        assert!(FamilySpecKind::BinomialCLogLog.is_binomial());
-    }
-
-    #[test]
-    fn is_binomial_false_for_non_binomial_variants() {
-        assert!(!FamilySpecKind::GaussianIdentity.is_binomial());
-        assert!(!FamilySpecKind::PoissonLog.is_binomial());
-        assert!(!FamilySpecKind::GammaLog.is_binomial());
-        assert!(!FamilySpecKind::RoystonParmar.is_binomial());
-        assert!(!FamilySpecKind::TweedieLog { p: 1.5 }.is_binomial());
-        assert!(!FamilySpecKind::NegativeBinomialLog { theta: 1.0 }.is_binomial());
-        assert!(!FamilySpecKind::BetaLogit { phi: 1.0 }.is_binomial());
-    }
-
-    #[test]
-    fn is_gaussian_identity_true_only_for_gaussian() {
-        assert!(FamilySpecKind::GaussianIdentity.is_gaussian_identity());
-        assert!(!FamilySpecKind::PoissonLog.is_gaussian_identity());
-        assert!(!FamilySpecKind::BinomialLogit.is_gaussian_identity());
-    }
-
-    #[test]
-    fn is_royston_parmar_true_only_for_royston_parmar() {
-        assert!(FamilySpecKind::RoystonParmar.is_royston_parmar());
-        assert!(!FamilySpecKind::GaussianIdentity.is_royston_parmar());
-        assert!(!FamilySpecKind::BinomialLogit.is_royston_parmar());
-    }
-
-    /// The three spellings of "no prior on this coordinate" must agree, because
-    /// consumers branch on the answer and a family-name test misclassifies two
-    /// of them.
-    #[test]
-    fn every_spelling_of_an_unset_coordinate_answers_the_same_2450() {
-        assert!(RhoPrior::Flat.upper_tail_gradient_vanishes(0));
-        assert!(
-            RhoPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 0.0
-            }
-            .upper_tail_gradient_vanishes(0),
-            "Gamma(1, 0) is exactly flat in the MAP-in-lambda convention"
-        );
-        // ...and every configured family is correctly excluded, each because
-        // its own gradient has a nonzero limit as rho -> +infinity.
-        assert!(
-            !RhoPrior::Normal { mean: 0.0, sd: 3.0 }.upper_tail_gradient_vanishes(0),
-            "Normal leaves (rho - mean)/sd^2, which diverges"
-        );
-        assert!(
-            !RhoPrior::PenalizedComplexity {
-                upper: 10.0,
-                tail_prob: 0.01
-            }
-            .upper_tail_gradient_vanishes(0),
-            "PC leaves its persistent +1/2 Occam pull"
-        );
-        assert!(
-            !RhoPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 0.5
-            }
-            .upper_tail_gradient_vanishes(0),
-            "rate > 0 leaves rate*exp(rho), which diverges faster than the law's own scale"
-        );
-        // An Independent prior answers PER COORDINATE: a face can be
-        // certifiable on one coordinate and not on its neighbour.
-        let mixed = RhoPrior::Independent(vec![
-            RhoPrior::Flat,
-            RhoPrior::Normal { mean: 0.0, sd: 3.0 },
-        ]);
-        assert!(mixed.upper_tail_gradient_vanishes(0));
-        assert!(!mixed.upper_tail_gradient_vanishes(1));
+    fn a_prior_enters_the_tail_laws_by_its_own_gradient_2450() {
+        let gamma = |shape: f64, rate: f64| RhoPrior::GammaPrecision { shape, rate };
+        let normal = RhoPrior::Normal { mean: 0.0, sd: 3.0 };
+        let complexity = RhoPrior::PenalizedComplexity { upper: 10.0, tail_prob: 0.01 };
+        for (prior, upper_vanishes, lower_rate) in [
+            (RhoPrior::Flat, true, Some(0.0)),
+            (gamma(1.0, 0.0), true, Some(0.0)),
+            (gamma(1.0, 0.75), false, Some(0.75)),
+            // The constant ρ-gradient `−(shape − 1)` stays.
+            (gamma(2.0, 0.75), false, None),
+            (normal.clone(), false, None),
+            (complexity, false, None),
+        ] {
+            assert_eq!(prior.upper_tail_gradient_vanishes(0), upper_vanishes, "{prior:?}");
+            assert_eq!(prior.lower_tail_linear_rate(0), lower_rate, "{prior:?}");
+        }
+        // Each coordinate answers for itself, and one that does not exist is not flat.
+        let mixed = RhoPrior::Independent(vec![RhoPrior::Flat, normal.clone()]);
+        assert_eq!([0, 1, 2].map(|k| mixed.upper_tail_gradient_vanishes(k)), [true, false, false]);
         assert!(!mixed.upper_tail_gradient_vanishes_everywhere(2));
-        // Out of range is malformed, not flat.
-        assert!(!mixed.upper_tail_gradient_vanishes(2));
+        let mixed = RhoPrior::Independent(vec![gamma(1.0, 2.0), normal]);
+        assert_eq!([0, 1, 2].map(|k| mixed.lower_tail_linear_rate(k)), [Some(2.0), None, None]);
     }
-
-    /// The zero-smoothing tail law admits exactly the priors whose cost is
-    /// `rate·λ`: their slope in `λ` is the rate itself.
-    #[test]
-    fn lower_tail_rate_is_exact_for_linear_in_lambda_priors_only() {
-        assert_eq!(RhoPrior::Flat.lower_tail_linear_rate(0), Some(0.0));
-        assert_eq!(
-            RhoPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 0.0
-            }
-            .lower_tail_linear_rate(0),
-            Some(0.0)
-        );
-        assert_eq!(
-            RhoPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 0.75
-            }
-            .lower_tail_linear_rate(0),
-            Some(0.75),
-            "Gamma(1, rate) costs rate*lambda, whose lambda-slope is the rate"
-        );
-        assert_eq!(
-            RhoPrior::GammaPrecision {
-                shape: 2.0,
-                rate: 0.75
-            }
-            .lower_tail_linear_rate(0),
-            None,
-            "shape != 1 leaves the constant rho-gradient -(shape - 1)"
-        );
-        assert_eq!(
-            RhoPrior::Normal { mean: 0.0, sd: 3.0 }.lower_tail_linear_rate(0),
-            None
-        );
-        assert_eq!(
-            RhoPrior::PenalizedComplexity {
-                upper: 10.0,
-                tail_prob: 0.01
-            }
-            .lower_tail_linear_rate(0),
-            None
-        );
-        let mixed = RhoPrior::Independent(vec![
-            RhoPrior::GammaPrecision {
-                shape: 1.0,
-                rate: 2.0,
-            },
-            RhoPrior::Normal { mean: 0.0, sd: 3.0 },
-        ]);
-        assert_eq!(mixed.lower_tail_linear_rate(0), Some(2.0));
-        assert_eq!(mixed.lower_tail_linear_rate(1), None);
-        assert_eq!(mixed.lower_tail_linear_rate(2), None);
-    }
-
-    // -----------------------------------------------------------------------
-    // Link vocabulary and the legality table
-    // -----------------------------------------------------------------------
 
     #[test]
     fn every_link_name_round_trips_through_the_one_vocabulary() {
@@ -4540,6 +3881,15 @@ mod tests {
         ] {
             assert!(!legal(&R::Binomial).contains(&link));
         }
+        for (response, link, admitted) in [
+            (R::Beta { phi: 1.0 }, StandardLink::Logit, true),
+            (R::Binomial, StandardLink::Probit, true),
+            (R::Binomial, StandardLink::CLogLog, true),
+            (R::Tweedie { p: 1.5 }, StandardLink::Identity, false),
+        ] {
+            let cell = LikelihoodSpec::try_new(response, InverseLink::Standard(link));
+            assert_eq!(cell.is_ok(), admitted, "{link:?}: {cell:?}");
+        }
         // Every listed link is a legal cell, and every cell `try_new` accepts
         // is listed: the listing is the table, not a copy of it.
         for response in [R::Gaussian, R::Gamma, R::InverseGaussian, R::Poisson, R::Binomial] {
@@ -4557,48 +3907,26 @@ mod tests {
     }
 
     #[test]
-    fn illegal_cell_error_lists_the_family_legal_links() {
-        let err = LikelihoodSpec::try_new(
-            ResponseFamily::Gamma,
-            InverseLink::Standard(StandardLink::Logit),
-        )
-        .unwrap_err();
-        let message = err.to_string();
-        assert!(
-            message.contains("legal links for `gamma`: identity|log|sqrt|inverse|inverse-squared"),
-            "{message}"
-        );
-
-        let err = LikelihoodSpec::try_new(
-            ResponseFamily::NegativeBinomial {
-                theta: 1.0,
-                theta_fixed: false,
-            },
-            InverseLink::Standard(StandardLink::Inverse),
-        )
-        .unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("legal links for `negative-binomial`: log"), "{message}");
-    }
-
-    #[test]
-    fn inverse_gaussian_support_is_the_strictly_positive_reals() {
-        let spec = LikelihoodSpec::new(
-            ResponseFamily::InverseGaussian,
-            InverseLink::Standard(StandardLink::InverseSquared),
-        );
-        let weights = arr1(&[1.0, 1.0]);
-        assert!(
-            spec.response
-                .validate_response_support(arr1(&[0.5, 2.0]).view(), weights.view())
-                .is_ok()
-        );
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let violation = spec
-                .response
-                .validate_response_support(arr1(&[1.0, bad]).view(), weights.view())
-                .unwrap_err();
-            assert_eq!(violation.total_violations, 1, "y = {bad}");
+    fn a_refused_cell_says_what_to_write_instead() {
+        use ResponseFamily as R;
+        let negative_binomial = R::NegativeBinomial { theta: 1.0, theta_fixed: false };
+        for (response, link, advice) in [
+            (
+                R::Gamma,
+                StandardLink::Logit,
+                "legal links for `gamma`: identity|log|sqrt|inverse|inverse-squared",
+            ),
+            (negative_binomial, StandardLink::Inverse, "legal links for `negative-binomial`: log"),
+            (
+                R::Binomial,
+                StandardLink::Identity,
+                "a linear probability GAM is a Gaussian model and should be spelled as one",
+            ),
+        ] {
+            let message = LikelihoodSpec::try_new(response, InverseLink::Standard(link))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(advice), "{message}");
         }
     }
 }

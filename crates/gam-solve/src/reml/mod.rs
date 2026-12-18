@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 
 pub mod assembly;
 pub(crate) mod eval;
+mod expected_curvature;
 mod firth;
 mod firth_laplace;
 #[cfg(test)]
@@ -2147,13 +2148,13 @@ mod tests {
 
     impl MovingDesign {
         fn new(
-            link: StandardLink,
+            link: InverseLink,
             firth: bool,
             constraints: Option<crate::pirls::LinearInequalityConstraints>,
         ) -> Self {
             let likelihood = GlmLikelihoodSpec::canonical(LikelihoodSpec::new(
                 ResponseFamily::Binomial,
-                InverseLink::Standard(link),
+                link,
             ));
             let n = 12;
             let row = |i: usize| i as f64 / (n - 1) as f64 * 2.0 - 1.0;
@@ -2285,11 +2286,25 @@ mod tests {
     #[test]
     fn firth_moving_design_curvature_matches_central_differences() {
         for link in [StandardLink::Logit, StandardLink::Probit, StandardLink::CLogLog] {
-            MovingDesign::new(link, true, None).assert_derivatives_match_central_differences(
+            let design = MovingDesign::new(InverseLink::Standard(link), true, None);
+            design.assert_derivatives_match_central_differences(
                 [0.4, 0.3, -0.2],
                 &format!("Firth {link:?}"),
             );
         }
+    }
+
+    /// The criterion of a link with a shape is priced on the expected weight, while its mode moves by
+    /// the observed one, and both follow the design.
+    #[test]
+    fn learned_link_moving_design_curvature_matches_central_differences() {
+        let shape = crate::mixture_link::state_from_sasspec(gam_problem::SasLinkSpec {
+            initial_epsilon: 0.4,
+            initial_log_delta: -0.3,
+        })
+        .expect("a SAS state");
+        MovingDesign::new(InverseLink::Sas(shape), false, None)
+            .assert_derivatives_match_central_differences([0.4, 0.3, -0.2], "SAS link");
     }
 
     /// A declared constraint, slack or active, keeps the mode, Hessian,
@@ -2299,7 +2314,7 @@ mod tests {
     fn constrained_moving_design_derivatives_match_central_differences() {
         for (bound, label) in [(-40.0, "slack bound"), (2.5, "active bound")] {
             MovingDesign::new(
-                StandardLink::Logit,
+                InverseLink::Standard(StandardLink::Logit),
                 false,
                 Some(crate::pirls::LinearInequalityConstraints {
                     a: array![[0.0, 1.0, 0.0]],
@@ -2315,7 +2330,7 @@ mod tests {
     #[test]
     fn every_evaluation_order_prices_one_criterion_2457() {
         use super::reml_outer_engine::EvalMode;
-        let design = MovingDesign::new(StandardLink::Logit, false, None);
+        let design = MovingDesign::new(InverseLink::Standard(StandardLink::Logit), false, None);
         let state = build_logit_state(
             &design.y,
             &design.w,
@@ -4235,6 +4250,8 @@ pub(crate) struct EvalShared {
     /// The Jeffreys operator on the original design, present exactly when the
     /// criterion carries the Jeffreys term.
     pub(crate) firth_dense_operator: Option<Arc<FirthDenseOperator>>,
+    /// The curvature the criterion prices instead of the observed one, for a link with a shape.
+    pub(crate) expected_curvature: Option<Arc<expected_curvature::ExpectedCurvature>>,
     /// The ONE original-frame penalty pseudo-logdet factorization for this
     /// evaluation point (#931 atom discipline). `log|Σ λ_k S_k|₊`'s VALUE,
     /// ρ-derivatives, τ/ψ components, and ρ×τ cross blocks are all
@@ -4342,10 +4359,11 @@ pub(crate) fn projected_canonical_penalties(
 }
 
 impl EvalShared {
-    /// The factor of the inner solve, where the criterion is priced on it. With the Jeffreys term it
-    /// is priced on eigenpairs.
+    /// The factor of the inner solve, where the criterion is priced on it. With the Jeffreys term or
+    /// a learned link it is priced on eigenpairs.
     pub(crate) fn penalized_root(&self) -> Option<&Arc<penalized_root::PenalizedRoot>> {
-        self.pirls_result.penalized_root.as_ref().filter(|_| self.firth_dense_operator.is_none())
+        let own_curvature = self.firth_dense_operator.is_none() && self.expected_curvature.is_none();
+        self.pirls_result.penalized_root.as_ref().filter(|_| own_curvature)
     }
 
     pub(crate) fn matches(&self, key: &Option<Vec<u64>>) -> bool {

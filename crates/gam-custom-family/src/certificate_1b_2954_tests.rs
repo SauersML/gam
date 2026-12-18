@@ -1,87 +1,53 @@
-//! #2954 stage 1b on custom-family routes: the ρ domain declares which of its
-//! faces are the terms' limit models.
+//! The ρ domain of a custom family declares which of its faces are the terms' limit models (#2954).
 
 use super::*;
+use crate::test_support::label_layout;
+use gam_problem::test_support::spec_from_dense;
 use ndarray::array;
 
 /// One block whose design is `diag(√γ₁, √γ₂)` under an identity penalty, so its
 /// penalty-range spectrum is exactly `{γ₁, γ₂}`.
 fn diagonal_term(gammas: [f64; 2]) -> (Vec<ParameterBlockSpec>, PenaltyLabelLayout) {
-    let design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(array![
-        [gammas[0].sqrt(), 0.0],
-        [0.0, gammas[1].sqrt()]
-    ]));
-    let spec = ParameterBlockSpec {
-        name: "wiggle".to_string(),
-        design,
-        offset: array![0.0, 0.0],
-        penalties: vec![PenaltyMatrix::Dense(array![[1.0, 0.0], [0.0, 1.0]])],
+    let specs = vec![ParameterBlockSpec {
+        penalties: vec![PenaltyMatrix::Dense(Array2::eye(2))],
         nullspace_dims: vec![0],
         initial_log_lambdas: array![0.0],
         initial_beta: Some(array![0.0, 0.0]),
-        ..ParameterBlockSpec::defaults()
+        ..spec_from_dense("wiggle", Array2::from_diag(&array![gammas[0].sqrt(), gammas[1].sqrt()]))
+    }];
+    let layout = label_layout(&specs);
+    (specs, layout)
+}
+
+#[test]
+fn an_edge_is_a_limit_face_where_the_term_s_own_curvature_sets_it_2954() {
+    let domain = |gammas: [f64; 2], floor: Option<f64>| {
+        let (specs, layout) = diagonal_term(gammas);
+        resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, floor, None)
+            .expect("domain construction")
     };
-    let layout = PenaltyLabelLayout {
-        penalty_counts: vec![1],
-        physical_to_outer: vec![Some(0)],
-        fixed_log_lambdas: vec![None],
-        initial_rho: array![0.0],
-        family_parameters: 0,
-        joint_specs: std::sync::Arc::new(Vec::new()),
-        joint_roots: std::sync::Arc::new(Vec::new()),
-        joint_to_outer: Vec::new(),
+    let faces = |domain: &ResolvabilityRhoDomain| {
+        (domain.lower_is_limit.clone(), domain.upper_is_limit.clone())
     };
-    (vec![spec], layout)
-}
+    assert_eq!(faces(&domain([1.0, 4.0], None)), (vec![true], vec![true]));
 
-#[test]
-fn a_terms_own_resolvability_edges_are_its_limit_faces_2954() {
-    let (specs, layout) = diagonal_term([1.0, 4.0]);
-    let domain = resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, None)
-        .expect("domain construction");
-    let (lower, upper) =
-        resolvability_rho_domain(&specs, &layout, 1, None).expect("domain construction");
-    assert_eq!((domain.lower.clone(), domain.upper.clone()), (lower, upper));
-    assert_eq!(domain.lower_is_limit, vec![true]);
-    assert_eq!(domain.upper_is_limit, vec![true]);
-}
+    // The representable log strengths end before the λ → ∞ edge. The λ → 0 edge is the term's own,
+    // although `Σγ²` overflows unscaled.
+    let cut = domain([1.0e300, 1.0e300], None);
+    assert_eq!(cut.upper[0], gam_problem::LOG_STRENGTH_MAX);
+    assert_eq!(faces(&cut), (vec![true], vec![false]));
 
-#[test]
-fn a_literal_edge_is_not_a_limit_face_2954() {
-    // The representable log-strength range cuts the λ → ∞ edge.
-    let (specs, layout) = diagonal_term([1.0e300, 1.0e300]);
-    let domain = resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, None)
-        .expect("domain construction");
-    assert_eq!(domain.upper[0], gam_problem::LOG_STRENGTH_MAX);
-    assert_eq!(domain.upper_is_limit, vec![false]);
-    // The λ → 0 edge is the term's own, and `γ = 1e300` identifies its
-    // unpenalized fit although `Σγ²` overflows unscaled.
-    assert_eq!(domain.lower_is_limit, vec![true]);
-    // A family floor raises the λ → 0 edge above the term's own.
-    let (specs, layout) = diagonal_term([1.0, 4.0]);
-    let floor = 0.0;
-    let domain = resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, Some(floor), None)
-        .expect("domain construction");
-    assert_eq!(domain.lower[0], floor);
-    assert_eq!(domain.lower_is_limit, vec![false]);
-    assert_eq!(domain.upper_is_limit, vec![true]);
-    // No design curvature: the precision box stands, and neither edge is a limit.
-    let (specs, layout) = diagonal_term([0.0, 0.0]);
-    let domain = resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, None)
-        .expect("domain construction");
-    assert_eq!(domain.lower_is_limit, vec![false]);
-    assert_eq!(domain.upper_is_limit, vec![false]);
-}
+    // A family's floor lies above the term's own λ → 0 edge.
+    let floored = domain([1.0, 4.0], Some(0.0));
+    assert_eq!(floored.lower[0], 0.0);
+    assert_eq!(faces(&floored), (vec![false], vec![true]));
 
-#[test]
-fn an_unpenalized_fit_its_data_do_not_identify_leaves_the_lower_edge_literal_2954() {
-    // `γ₂ = 1e-20` is inside the band `p·ε·‖B‖_F ≈ 4.4e-16` its Gram carries, so
-    // the penalty is what keeps the term's `H_β` definite as `λ → 0`.
-    let (specs, layout) = diagonal_term([1.0, 1.0e-20]);
-    let domain = resolvability_rho_domain_and_limit_faces(&specs, &layout, 1, None, None)
-        .expect("domain construction");
-    assert_eq!(domain.lower_is_limit, vec![false]);
-    assert_eq!(domain.upper_is_limit, vec![true]);
+    // Without curvature in the design the precision box stands.
+    assert_eq!(faces(&domain([0.0, 0.0], None)), (vec![false], vec![false]));
+
+    // `γ₂ = 1e-20` is inside the rounding of its Gram, about 4.4e-16, so only the penalty identifies
+    // that coefficient as `λ → 0`.
+    assert_eq!(faces(&domain([1.0, 1.0e-20], None)), (vec![false], vec![true]));
 }
 
 /// A family that moves the likelihood's curvature widens a strength's range at both ends, so that

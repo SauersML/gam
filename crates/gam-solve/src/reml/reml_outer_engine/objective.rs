@@ -16,10 +16,12 @@ use std::borrow::Cow;
 ///   V = D/(2φ̂) + ½log|H| − ½log|S|₊ + ½ν log(2πφ̂)       with φ̂ = D/ν profiled, ν = n − dim null(S)
 /// ```
 ///
-/// beside the prior on `ρ`, the Firth term and the constrained Laplace term where a fit has them.
+/// beside the prior on `ρ`, the Firth term, the constrained Laplace term and the determinant of the
+/// free coefficients ([`FreeCurvature`]) where a fit has them.
 ///
-/// `H` must be the **observed** Hessian `∇²F(β̂)`. The Laplace approximation expands `F` at its mode,
-/// and with the expected information in its place the criterion is a PQL-type surrogate. The inner
+/// `H` must be the **observed** Hessian `∇²F(β̂)`, but for the exceptions that
+/// [`InnerSolution::hessian_op`] names. The Laplace approximation expands `F` at its mode, and with
+/// the expected information in its place the criterion is a PQL-type surrogate. The inner
 /// solver may iterate with either, since both reach the same mode. For a canonical link the two are
 /// equal; otherwise the working weight carries `−(y−μ)·(h''V − h'²V')/(φV²)`, and so do its
 /// derivatives.
@@ -251,6 +253,7 @@ fn priced_logdet_h(solution: &InnerSolution<'_>) -> f64 {
     solution.hessian_op.logdet()
         + solution.hessian_logdet_correction
         + kernel.map_or(0.0, |kernel| kernel.logdet_correction)
+        - solution.free_curvature.as_ref().map_or(0.0, |free| free.logdet())
 }
 
 /// Give an armed audit both spellings of `β̂ᵀSβ̂`: the inner solve's, which the value reads, and the
@@ -394,6 +397,10 @@ fn record_certificate_inputs(
     let forward_error = match kernel {
         Some(kernel) => kernel.determinant_forward_error(operator_error),
         None => operator_error,
+    };
+    let forward_error = match &solution.free_curvature {
+        Some(free) => forward_error.zip(free.forward_error()).map(|(whole, free)| whole + free),
+        None => forward_error,
     };
     if let Some(logdet_forward_error) = forward_error {
         record_certificate_inner_factor(InnerFactorCondition {

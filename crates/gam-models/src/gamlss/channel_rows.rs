@@ -81,35 +81,34 @@ pub(crate) trait ChannelRow<const K: usize> {
 }
 
 /// The designs of the first channels and the coefficients each one reads. A
-/// channel without a design stands still.
-pub(crate) struct Channels<'a> {
-    designs: Vec<&'a Array2<f64>>,
+/// channel without a design stands still. All operators over these channels
+/// share the designs' identities, so they share one pair-gram table per
+/// projection factor (#2940).
+pub(crate) struct Channels {
+    designs: Vec<SharedDesign>,
     ranges: Vec<Range<usize>>,
 }
 
-impl<'a> Channels<'a> {
+impl Channels {
     /// Each of `blocks` reads its own coefficients, all of `wiggle` the block
     /// after them.
-    pub(crate) fn new(
-        blocks: &[&'a Array2<f64>],
-        wiggle: impl IntoIterator<Item = &'a Array2<f64>>,
-    ) -> Self {
+    pub(crate) fn new(blocks: &[SharedDesign], wiggle: &[Arc<Array2<f64>>]) -> Self {
         let mut end = 0;
-        let mut channels = Vec::with_capacity(blocks.len());
-        for &design in blocks {
-            channels.push((end, design));
-            end += design.ncols();
+        let mut channels = Vec::with_capacity(blocks.len() + wiggle.len());
+        for design in blocks {
+            channels.push((end, design.clone()));
+            end += design.matrix().ncols();
         }
-        channels.extend(wiggle.into_iter().map(|design| (end, design)));
+        channels.extend(wiggle.iter().map(|design| (end, SharedDesign::new(design.clone()))));
         Self::reading(channels)
     }
 
     /// Each channel reads the coefficients from its start on. The starts do not
     /// decrease, and several channels may read one block.
-    pub(crate) fn reading(channels: impl IntoIterator<Item = (usize, &'a Array2<f64>)>) -> Self {
-        let (designs, ranges) = channels
+    pub(crate) fn reading(channels: impl IntoIterator<Item = (usize, SharedDesign)>) -> Self {
+        let (ranges, designs) = channels
             .into_iter()
-            .map(|(start, design)| (design, start..start + design.ncols()))
+            .map(|(start, design)| (start..start + design.matrix().ncols(), design))
             .unzip();
         Self { designs, ranges }
     }
@@ -133,12 +132,8 @@ impl<'a> Channels<'a> {
     /// `X_c u` for every channel.
     fn along(&self, u: &Array1<f64>) -> Result<Vec<Array1<f64>>, String> {
         self.reads(u.len())?;
-        Ok(self
-            .designs
-            .iter()
-            .zip(&self.ranges)
-            .map(|(design, range)| fast_av(*design, &u.slice(s![range.clone()])))
-            .collect())
+        let channels = self.designs.iter().zip(&self.ranges);
+        Ok(channels.map(|(design, range)| design.times(u.slice(s![range.clone()]))).collect())
     }
 
     /// `X_c u` for every channel, one column for each `u` of `directions`.
@@ -148,19 +143,29 @@ impl<'a> Channels<'a> {
             self.reads(u.len())?;
             column.assign(u);
         }
-        Ok(self.on_rows(&(0..self.designs[0].nrows()), &columns))
+        let channels = self.designs.iter().zip(&self.ranges);
+        Ok(channels
+            .map(|(design, range)| design.times_each(columns.slice(s![range.clone(), ..])))
+            .collect())
     }
 
-    /// `X_c F` on `rows`, for every channel.
-    fn on_rows(&self, rows: &Range<usize>, factor: &Array2<f64>) -> Vec<Array2<f64>> {
-        self.designs
-            .iter()
-            .zip(&self.ranges)
-            .map(|(design, range)| {
-                fast_ab(&design.slice(s![rows.clone(), ..]), &factor.slice(s![range.clone(), ..]))
-            })
+    /// The rows `rows` of every design.
+    fn design_rows(&self, rows: &Range<usize>) -> Vec<CowArray<'_, f64, Ix2>> {
+        self.designs.iter().map(|design| design.rows(rows.clone())).collect()
+    }
+
+    /// `X_c F` for every channel, on the rows that `designs` holds.
+    fn on_rows(&self, designs: &[CowArray<'_, f64, Ix2>], factor: &Array2<f64>) -> Vec<Array2<f64>> {
+        let channels = designs.iter().zip(&self.ranges);
+        channels
+            .map(|(design, range)| fast_ab(design, &factor.slice(s![range.clone(), ..])))
             .collect()
     }
+}
+
+/// Channel `c` moves by one, the others stand still.
+fn unit<const K: usize>(c: usize) -> [f64; K] {
+    std::array::from_fn(|d| if c == d { 1.0 } else { 0.0 })
 }
 
 /// One row of channel values.
@@ -204,7 +209,7 @@ impl Motion {
     }
 
     /// `X_a u`.
-    fn along(&self, channels: &Channels<'_>, u: &Array1<f64>) -> Result<Vec<Array1<f64>>, String> {
+    fn along(&self, channels: &Channels, u: &Array1<f64>) -> Result<Vec<Array1<f64>>, String> {
         let ranges = channels.ranges.iter();
         applied(&self.designs, ranges.map(|range| u.slice(s![range.clone()])))
     }
@@ -232,25 +237,16 @@ struct RowTerms<const K: usize, const F: usize, const P: usize> {
 }
 
 impl<const K: usize, const F: usize, const P: usize> RowTerms<K, F, P> {
-    const ZERO: Self = Self {
-        value: 0.0,
-        score: [[0.0; K]; F],
-        curvature: [[[0.0; K]; K]; P],
-    };
-
-    fn entries_mut(&mut self) -> impl Iterator<Item = &mut f64> {
-        std::iter::once(&mut self.value)
-            .chain(self.score.iter_mut().flatten())
-            .chain(self.curvature.iter_mut().flatten().flatten())
+    fn entries(&self) -> impl Iterator<Item = &f64> {
+        std::iter::once(&self.value)
+            .chain(self.score.iter().flatten())
+            .chain(self.curvature.iter().flatten().flatten())
     }
 }
 
 /// The pair `(X, X)`. Its weights are symmetric, every other pair is
 /// symmetrized by the assembly.
 const FIXED_PAIR: (usize, usize) = (0, 0);
-
-/// No design moves along the coefficients.
-const STILL: &[&Motion] = &[];
 
 fn times<const K: usize>(matrix: &[[f64; K]; K], vector: &[f64; K]) -> [f64; K] {
     std::array::from_fn(|c| dot(&matrix[c], vector))
@@ -273,39 +269,20 @@ fn finite(row: usize, value: f64) -> Result<f64, GamlssError> {
     })
 }
 
-/// Evaluate `rows`, each multiplied by its sampling weight. A row outside the
-/// sample is not evaluated.
-fn weighted_rows<const K: usize, const F: usize, const P: usize>(
+/// The terms of `rows`, all of them finite.
+fn finite_rows<const K: usize, const F: usize, const P: usize>(
     rows: Range<usize>,
-    weights: Option<&[f64]>,
     row_terms: &(impl Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync),
 ) -> Result<Vec<RowTerms<K, F, P>>, String> {
     rows.into_par_iter()
         .map(|row| {
-            let weight = weights.map_or(1.0, |weights| weights[row]);
-            if weight == 0.0 {
-                return Ok(RowTerms::ZERO);
-            }
-            let mut terms = row_terms(row)?;
-            for entry in terms.entries_mut() {
-                *entry = finite(row, *entry * weight)?;
+            let terms = row_terms(row)?;
+            for entry in terms.entries() {
+                finite(row, *entry)?;
             }
             Ok(terms)
         })
         .collect()
-}
-
-fn sampling_weights(
-    n: usize,
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-) -> Option<Vec<f64>> {
-    subsample.map(|rows| {
-        let mut weights = vec![0.0; n];
-        for row in rows {
-            weights[row.index] = row.weight;
-        }
-        weights
-    })
 }
 
 /// Rows to hold at once when each takes `entries` numbers.
@@ -322,31 +299,23 @@ fn chunk_rows(entries: usize) -> usize {
 /// before one matrix product is taken, and only half of the symmetric Hessian
 /// is accumulated: the result is that half plus its transpose.
 fn assemble<const K: usize, const F: usize, const P: usize>(
-    channels: &Channels<'_>,
+    channels: &Channels,
     motions: &[&Motion],
     pairs: [(usize, usize); P],
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
     row_terms: impl Fn(usize) -> Result<RowTerms<K, F, P>, String> + Sync,
 ) -> Result<(f64, Array1<f64>, Array2<f64>), String> {
-    let n = channels.designs[0].nrows();
+    let n = channels.designs[0].matrix().nrows();
     let total = channels.coefficient_count();
-    let weights = sampling_weights(n, subsample);
     let chunk = chunk_rows(F * total);
     let mut value = 0.0;
     let mut score = Array1::<f64>::zeros(total);
     let mut half = Array2::<f64>::zeros((total, total));
     for start in (0..n).step_by(chunk) {
         let rows = start..(start + chunk).min(n);
-        let terms = weighted_rows(rows.clone(), weights.as_deref(), &row_terms)?;
+        let terms = finite_rows(rows.clone(), &row_terms)?;
         value += terms.iter().map(|row| row.value).sum::<f64>();
         let mut factors: Vec<Vec<Option<CowArray<'_, f64, Ix2>>>> = Vec::with_capacity(F);
-        factors.push(
-            channels
-                .designs
-                .iter()
-                .map(|design| Some(design.slice(s![rows.clone(), ..]).into()))
-                .collect(),
-        );
+        factors.push(channels.design_rows(&rows).into_iter().map(Some).collect());
         for motion in motions {
             let mut moved: Vec<Option<CowArray<'_, f64, Ix2>>> =
                 channels.designs.iter().map(|_| None).collect();
@@ -422,85 +391,16 @@ fn assemble<const K: usize, const F: usize, const P: usize>(
     Ok((value, score, hessian))
 }
 
-/// `s`.
-pub(crate) fn gradient<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
-) -> Result<Array1<f64>, String> {
-    let (_, gradient, _) = assemble(channels, STILL, [], None, |i| {
-        Ok(RowTerms::<K, 1, 0> {
-            score: [row(i)?.gradient_hessian().0],
-            ..RowTerms::ZERO
-        })
-    })?;
-    Ok(gradient)
-}
-
-/// `s` and `H`.
-pub(crate) fn gradient_hessian<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
-) -> Result<(Array1<f64>, Array2<f64>), String> {
-    let (_, gradient, hessian) = assemble(channels, STILL, [FIXED_PAIR], None, |i| {
-        let row = row(i)?;
-        let (gradient, hessian) = row.gradient_hessian();
-        Ok(RowTerms::<K, 1, 1> {
-            value: 0.0,
-            score: [gradient],
-            curvature: [row.straight(&[]).unwrap_or(hessian)],
-        })
-    })?;
-    Ok((gradient, hessian))
-}
-
-/// `Xᵀ M X` for symmetric row weights `M`.
-fn congruence<const K: usize>(
-    channels: &Channels<'_>,
-    weights: impl Fn(usize) -> Result<[[f64; K]; K], String> + Sync,
-) -> Result<Array2<f64>, String> {
-    let (_, _, matrix) = assemble(channels, STILL, [FIXED_PAIR], None, |i| {
-        Ok(RowTerms::<K, 1, 1> {
-            curvature: [weights(i)?],
-            ..RowTerms::ZERO
-        })
-    })?;
-    Ok(matrix)
-}
-
-/// `D_u H`.
-pub(crate) fn hessian_along<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
-    u: &Array1<f64>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
-) -> Result<Array2<f64>, String> {
-    let w = channels.along(u)?;
-    congruence(channels, |i| Ok(row(i)?.curvature_along(&at(&w, i))))
-}
-
-/// `D_v D_u H`.
-pub(crate) fn hessian_along_both<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
-    u: &Array1<f64>,
-    v: &Array1<f64>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
-) -> Result<Array2<f64>, String> {
-    let (along_u, along_v) = (channels.along(u)?, channels.along(v)?);
-    congruence(channels, |i| {
-        Ok(row(i)?.curvature_along_both(&at(&along_u, i), &at(&along_v, i)))
-    })
-}
-
 /// `V_a`, `s_a` and `H_a`. A design that moves through an implicit operator
 /// gets `H_a` as an operator too, so its derivative is never formed as a matrix.
-pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
+pub(crate) fn first_order<const K: usize, R: ChannelRow<K> + Sync>(
+    channels: &Channels,
     a: &Motion,
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
+    rows: &[R],
 ) -> Result<gam_problem::ExactNewtonJointPsiTerms, String> {
     const PAIRS: [(usize, usize); 2] = [FIXED_PAIR, (1, 0)];
     let row_terms = |i: usize| {
-        let row = row(i)?;
+        let row = &rows[i];
         let (gradient, hessian) = row.gradient_hessian();
         let z = at(&a.values, i);
         Ok(RowTerms::<K, 2, 2> {
@@ -515,7 +415,7 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
         .any(|map| matches!(map, PsiDesignMap::First { .. }));
     if !implicit {
         let (objective_psi, score_psi, hessian_psi) =
-            assemble(channels, &[a], PAIRS, subsample, row_terms)?;
+            assemble(channels, &[a], PAIRS, row_terms)?;
         return Ok(gam_problem::ExactNewtonJointPsiTerms {
             objective_psi,
             score_psi,
@@ -524,10 +424,9 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
         });
     }
 
-    let n = channels.designs[0].nrows();
+    let n = channels.designs[0].matrix().nrows();
     let total = channels.coefficient_count();
     let count = channels.designs.len();
-    let weights = sampling_weights(n, subsample);
     let chunk = chunk_rows(size_of::<RowTerms<K, 2, 2>>() / size_of::<f64>());
     let mut objective_psi = 0.0;
     let mut scores = [(); 2].map(|()| vec![Array1::<f64>::zeros(n); count]);
@@ -535,7 +434,7 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
     let mut curvatures = [(); 2].map(|()| vec![None::<Array1<f64>>; count * count]);
     for start in (0..n).step_by(chunk) {
         let rows = start..(start + chunk).min(n);
-        let terms = weighted_rows(rows.clone(), weights.as_deref(), &row_terms)?;
+        let terms = finite_rows(rows.clone(), &row_terms)?;
         objective_psi += terms.iter().map(|row| row.value).sum::<f64>();
         let write = |column: &mut Array1<f64>, entry: &dyn Fn(&RowTerms<K, 2, 2>) -> f64| {
             for (slot, row) in column.slice_mut(s![rows.clone()]).iter_mut().zip(&terms) {
@@ -561,7 +460,7 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
     for c in 0..count {
         let range = channels.ranges[c].clone();
         let mut score_c = score_psi.slice_mut(s![range.clone()]);
-        score_c += &fast_atv(channels.designs[c], &scores[0][c]);
+        score_c += &channels.designs[c].transpose_times(&scores[0][c]);
         let action = match a.designs.get(c) {
             Some(map) => {
                 score_c += &map
@@ -582,7 +481,7 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
         };
         operator_channels.push(CustomFamilyJointDesignChannel::new(
             range,
-            shared_dense_arc(channels.designs[c]),
+            channels.designs[c].matrix(),
             action,
         ));
         for d in 0..count {
@@ -613,17 +512,16 @@ pub(crate) fn first_order<const K: usize, R: ChannelRow<K>>(
 const SECOND_ORDER_PAIRS: [(usize, usize); 5] = [FIXED_PAIR, (1, 0), (2, 0), (1, 2), (3, 0)];
 
 /// `V_ab`, `s_ab` and `H_ab`.
-pub(crate) fn second_order<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
+pub(crate) fn second_order<const K: usize, R: ChannelRow<K> + Sync>(
+    channels: &Channels,
     a: &Motion,
     b: &Motion,
     ab: &Motion,
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
+    rows: &[R],
 ) -> Result<ExactNewtonJointPsiSecondOrderTerms, String> {
     let (objective_psi_psi, score_psi_psi, hessian_psi_psi) =
-        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, subsample, |i| {
-            let row = row(i)?;
+        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
+            let row = &rows[i];
             let (gradient, hessian) = row.gradient_hessian();
             let [z_a, z_b, z_ab] = [a, b, ab].map(|motion| at(&motion.values, i));
             let third_a = row.third(&z_a);
@@ -657,17 +555,16 @@ pub(crate) fn second_order<const K: usize, R: ChannelRow<K>>(
 }
 
 /// `D_u H_a`, the change of `H_a` as the coefficients move along `u`.
-pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
+pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K> + Sync>(
+    channels: &Channels,
     a: &Motion,
     u: &Array1<f64>,
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
+    rows: &[R],
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
     let moved = a.along(channels, u)?;
-    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], subsample, |i| {
-        let row = row(i)?;
+    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
+        let row = &rows[i];
         let w_i = at(&w, i);
         Ok(RowTerms::<K, 2, 2> {
             value: 0.0,
@@ -685,18 +582,17 @@ pub(crate) fn hessian_drift<const K: usize, R: ChannelRow<K>>(
 }
 
 /// `D_v D_u H_a`.
-pub(crate) fn hessian_second_drift<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
+pub(crate) fn hessian_second_drift<const K: usize, R: ChannelRow<K> + Sync>(
+    channels: &Channels,
     a: &Motion,
     u: &Array1<f64>,
     v: &Array1<f64>,
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
+    rows: &[R],
 ) -> Result<Array2<f64>, String> {
     let (along_u, along_v) = (channels.along(u)?, channels.along(v)?);
     let (moved_u, moved_v) = (a.along(channels, u)?, a.along(channels, v)?);
-    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], subsample, |i| {
-        let row = row(i)?;
+    let (_, _, hessian) = assemble(channels, &[a], [FIXED_PAIR, (1, 0)], |i| {
+        let row = &rows[i];
         let [z, w_u, w_v, m_u, m_v] =
             [&a.values, &along_u, &along_v, &moved_u, &moved_v].map(|values| at(values, i));
         Ok(RowTerms::<K, 2, 2> {
@@ -716,20 +612,19 @@ pub(crate) fn hessian_second_drift<const K: usize, R: ChannelRow<K>>(
 }
 
 /// `D_u H_ab`.
-pub(crate) fn second_order_drift<const K: usize, R: ChannelRow<K>>(
-    channels: &Channels<'_>,
+pub(crate) fn second_order_drift<const K: usize, R: ChannelRow<K> + Sync>(
+    channels: &Channels,
     [a, b, ab]: [&Motion; 3],
     u: &Array1<f64>,
-    subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    row: impl Fn(usize) -> Result<R, String> + Sync,
+    rows: &[R],
 ) -> Result<Array2<f64>, String> {
     let w = channels.along(u)?;
     let moved_a = a.along(channels, u)?;
     let moved_b = b.along(channels, u)?;
     let moved_ab = ab.along(channels, u)?;
     let (_, _, hessian) =
-        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, subsample, |i| {
-            let row = row(i)?;
+        assemble(channels, &[a, b, ab], SECOND_ORDER_PAIRS, |i| {
+            let row = &rows[i];
             let [w, z_a, z_b, z_ab] =
                 [&w, &a.values, &b.values, &ab.values].map(|values| at(values, i));
             let [m_a, m_b, m_ab] = [&moved_a, &moved_b, &moved_ab].map(|values| at(values, i));
@@ -755,29 +650,41 @@ pub(crate) fn second_order_drift<const K: usize, R: ChannelRow<K>>(
     Ok(hessian)
 }
 
-/// The channels with designs that operators can keep: the same three matrices
-/// without forming them. All operators of one workspace share the designs'
-/// identities, so they share one pair-gram table per projection factor (#2940).
-pub(crate) struct SharedChannels {
-    blocks: Vec<SharedDesign>,
-    wiggle: Vec<SharedDesign>,
-}
-
-impl SharedChannels {
-    pub(crate) fn new(blocks: Vec<SharedDesign>, wiggle: Vec<Array2<f64>>) -> Self {
-        Self {
-            blocks,
-            wiggle: wiggle.into_iter().map(SharedDesign::new).collect(),
+impl Channels {
+    /// `s`.
+    pub(crate) fn gradient<const K: usize, R: ChannelRow<K> + Sync>(
+        &self,
+        rows: &[R],
+    ) -> Result<Array1<f64>, String> {
+        let scores: Vec<[f64; K]> = rows.par_iter().map(|row| row.gradient_hessian().0).collect();
+        let mut gradient = Array1::<f64>::zeros(self.coefficient_count());
+        for (c, (design, range)) in self.designs.iter().zip(&self.ranges).enumerate() {
+            let scores = scores.iter().enumerate().map(|(i, score)| finite(i, score[c]));
+            let scores = scores.collect::<Result<Array1<f64>, GamlssError>>()?;
+            let mut gradient_c = gradient.slice_mut(s![range.clone()]);
+            gradient_c += &design.transpose_times(&scores);
         }
+        Ok(gradient)
     }
 
-    fn channels(&self) -> Channels<'_> {
-        let blocks: Vec<&Array2<f64>> = self
-            .blocks
-            .iter()
-            .map(|design| design.matrix().as_ref())
-            .collect();
-        Channels::new(&blocks, self.wiggle.iter().map(|design| design.matrix().as_ref()))
+    /// `Σᵢ |X_ij g_i|` for every coefficient `j`: the size of the terms whose sum `s`
+    /// vanishes at a mode.
+    pub(crate) fn score_term_sums<const K: usize, R: ChannelRow<K> + Sync>(
+        &self,
+        rows: &[R],
+    ) -> Array1<f64> {
+        let scores: Vec<[f64; K]> = rows.par_iter().map(|row| row.gradient_hessian().0).collect();
+        let mut sums = Array1::<f64>::zeros(self.coefficient_count());
+        for start in (0..rows.len()).step_by(chunk_rows(self.coefficient_count())) {
+            let chunk = start..(start + chunk_rows(self.coefficient_count())).min(rows.len());
+            for (c, design) in self.design_rows(&chunk).iter().enumerate() {
+                let sizes: Array1<f64> =
+                    scores[chunk.clone()].iter().map(|score| score[c].abs()).collect();
+                let mut sums_c = sums.slice_mut(s![self.ranges[c].clone()]);
+                sums_c += &fast_atv(&design.mapv(f64::abs), &sizes);
+            }
+        }
+        sums
     }
 
     /// `Xᵀ M X`, where `M` is a derivative of the Hessian of rows `R` along
@@ -785,66 +692,58 @@ impl SharedChannels {
     fn congruence<const K: usize, R: ChannelRow<K>>(
         &self,
         directions: i32,
-        row_factor: Option<&Array1<f64>>,
-        weights: impl Fn(usize) -> Result<[[f64; K]; K], String> + Sync,
+        weights: impl Fn(usize) -> [[f64; K]; K] + Sync,
     ) -> Result<RowCoeffOperator, String> {
-        let mut channels: Vec<(usize, SharedDesign)> = self.blocks.iter().cloned().enumerate().collect();
-        channels.extend(self.wiggle.iter().map(|design| (self.blocks.len(), design.clone())));
-        let count = channels.len();
+        let count = self.designs.len();
         let pairs: Vec<(usize, usize)> = (0..count)
             .flat_map(|c| (c..count).map(move |d| (c, d)))
             .filter(|&(c, d)| R::TAYLOR_ORDER[c] + R::TAYLOR_ORDER[d] <= directions)
             .collect();
-        channels.truncate(pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0));
-        let widths = self.blocks.iter().chain(self.wiggle.first());
-        let widths = widths.map(|design| design.matrix().ncols()).collect();
-        let n = self.blocks[0].matrix().nrows();
+        let used = pairs.iter().map(|&(_, d)| d + 1).max().unwrap_or(0);
+        let channels = self.ranges.iter().cloned().zip(self.designs.iter().cloned());
+        let n = self.designs[0].matrix().nrows();
         let mut coefficients = Array2::<f64>::zeros((n, pairs.len()));
         coefficients
             .axis_iter_mut(Axis(0))
             .into_par_iter()
             .enumerate()
             .try_for_each(|(i, mut out)| {
-                let weights = weights(i)?;
+                let weights = weights(i);
                 for (slot, &(c, d)) in out.iter_mut().zip(&pairs) {
                     *slot = finite(i, weights[c][d])?;
                 }
-                Ok::<_, String>(())
+                Ok::<_, GamlssError>(())
             })?;
         let coefficients = coefficients.columns().into_iter().map(|c| c.to_owned());
         let pairs = pairs.into_iter().zip(coefficients);
-        Ok(RowCoeffOperator::from_directions(
-            widths,
-            channels,
+        Ok(RowCoeffOperator::new(
+            self.coefficient_count(),
+            channels.take(used).collect(),
             pairs.map(|((c, d), weights)| (c, d, weights)).collect(),
             n,
-        )
-        .with_row_factor(row_factor))
+        ))
     }
 
     /// `H`.
-    pub(crate) fn hessian<const K: usize, R: ChannelRow<K>>(
+    pub(crate) fn hessian<const K: usize, R: ChannelRow<K> + Sync>(
         &self,
-        row_factor: Option<&Array1<f64>>,
-        row: impl Fn(usize) -> Result<R, String> + Sync,
+        rows: &[R],
     ) -> Result<RowCoeffOperator, String> {
-        self.congruence::<K, R>(0, row_factor, |i| {
-            let row = row(i)?;
-            Ok(row.straight(&[]).unwrap_or_else(|| row.gradient_hessian().1))
+        self.congruence::<K, R>(0, |i| {
+            rows[i].straight(&[]).unwrap_or_else(|| rows[i].gradient_hessian().1)
         })
     }
 
     /// `D_u H` for every `u` of `directions`.
-    pub(crate) fn hessians_along<const K: usize, R: ChannelRow<K>>(
+    pub(crate) fn hessians_along<const K: usize, R: ChannelRow<K> + Sync>(
         &self,
         directions: &[Array1<f64>],
-        row_factor: Option<&Array1<f64>>,
-        row: impl Fn(usize) -> Result<R, String> + Sync,
+        rows: &[R],
     ) -> Result<Vec<RowCoeffOperator>, String> {
-        let moved = self.channels().along_each(&directions.iter().collect::<Vec<_>>())?;
+        let moved = self.along_each(&directions.iter().collect::<Vec<_>>())?;
         let operator = |u: usize| {
-            self.congruence::<K, R>(1, row_factor, |i| {
-                Ok(row(i)?.curvature_along(&at_direction(&moved, i, u)))
+            self.congruence::<K, R>(1, |i| {
+                rows[i].curvature_along(&at_direction(&moved, i, u))
             })
         };
         (0..directions.len()).map(operator).collect()
@@ -852,25 +751,89 @@ impl SharedChannels {
 
     /// `D_v D_u H` for every pair `(u, v)`. A direction that several pairs share is applied to the
     /// rows once.
-    pub(crate) fn hessians_along_both<const K: usize, R: ChannelRow<K>>(
+    pub(crate) fn hessians_along_both<const K: usize, R: ChannelRow<K> + Sync>(
         &self,
         pairs: &[(Array1<f64>, Array1<f64>)],
-        row_factor: Option<&Array1<f64>>,
-        row: impl Fn(usize) -> Result<R, String> + Sync,
+        rows: &[R],
     ) -> Result<Vec<RowCoeffOperator>, String> {
         let mut directions = Vec::new();
         let places: Vec<(usize, usize)> = pairs
             .iter()
             .map(|(u, v)| (place(&mut directions, u), place(&mut directions, v)))
             .collect();
-        let moved = self.channels().along_each(&directions)?;
+        let moved = self.along_each(&directions)?;
         let operator = |(u, v): (usize, usize)| {
-            self.congruence::<K, R>(2, row_factor, |i| {
+            self.congruence::<K, R>(2, |i| {
                 let (along_u, along_v) = (at_direction(&moved, i, u), at_direction(&moved, i, v));
-                Ok(row(i)?.curvature_along_both(&along_u, &along_v))
+                rows[i].curvature_along_both(&along_u, &along_v)
             })
         };
         places.into_iter().map(operator).collect()
+    }
+
+    /// `D_a D_v D_u H` for every coefficient `a`, where each channel reads coefficients of its own.
+    /// The third direction enters linearly: a row is differentiated once along each channel, and
+    /// `a` weights that by its column of the channel's design (#2677).
+    pub(crate) fn hessians_along_both_and_each<const K: usize, R: ChannelRow<K> + Sync>(
+        &self,
+        u: &Array1<f64>,
+        v: &Array1<f64>,
+        rows: &[R],
+    ) -> Result<Vec<RowCoeffOperator>, String> {
+        let (along_u, along_v) = (self.along(u)?, self.along(v)?);
+        let mut operators = Vec::with_capacity(self.coefficient_count());
+        for (c, design) in self.designs.iter().enumerate() {
+            let fifth = rows.par_iter().enumerate().map(|(i, row)| {
+                row.fifth([&at(&along_u, i), &at(&along_v, i), &unit(c)])
+            });
+            let fifth = fifth.collect::<Result<Vec<_>, String>>()?;
+            for column in design.rows(0..rows.len()).columns() {
+                operators.push(self.congruence::<K, R>(3, |i| {
+                    fifth[i].map(|line| line.map(|entry| column[i] * entry))
+                })?);
+            }
+        }
+        Ok(operators)
+    }
+
+    /// The second derivative of `tr(W H)` in the coefficients, for a fixed `W`.
+    ///
+    /// At one row `tr(W Xᵀ M X)` is the product of `M` with `G = X W Xᵀ`, and the second
+    /// derivative of `M` along the channels `c` and `d` is `F[e_c, e_d]`.
+    pub(crate) fn trace_curvature<const K: usize, R: ChannelRow<K> + Sync>(
+        &self,
+        weight: &Array2<f64>,
+        rows: &[R],
+    ) -> Result<RowCoeffOperator, String> {
+        self.reads(weight.nrows())?;
+        self.reads(weight.ncols())?;
+        let mut grams = vec![[[0.0; K]; K]; rows.len()];
+        let chunk = chunk_rows(self.designs.len() * weight.ncols());
+        for (start, grams) in (0..rows.len()).step_by(chunk).zip(grams.chunks_mut(chunk)) {
+            let designs = self.design_rows(&(start..start + grams.len()));
+            for (c, left) in self.on_rows(&designs, weight).iter().enumerate() {
+                for (d, right) in designs.iter().enumerate() {
+                    let left = left.slice(s![.., self.ranges[d].clone()]);
+                    for (gram, (left, right)) in
+                        grams.iter_mut().zip(left.rows().into_iter().zip(right.rows()))
+                    {
+                        gram[c][d] = left.dot(&right);
+                    }
+                }
+            }
+        }
+        self.congruence::<K, R>(2, |i| {
+            std::array::from_fn(|c| {
+                std::array::from_fn(|d| {
+                    // The assembly reads the entries from the diagonal on.
+                    if d < c {
+                        return 0.0;
+                    }
+                    let fourth = rows[i].curvature_along_both(&unit(c), &unit(d));
+                    grams[i].iter().zip(&fourth).map(|(gram, line)| dot(gram, line)).sum()
+                })
+            })
+        })
     }
 
     /// `tr(Fᵀ (D_u H + D_b D_a H) F)` for every pair `(a, b)` of columns of `directions`, where `u`
@@ -881,52 +844,46 @@ impl SharedChannels {
     /// `G` with `T[e_c]` and `F[e_c, e_d]` serve every pair. One walk over the rows leaves a vector
     /// over the coefficients and a matrix over the directions, where an operator for each pair
     /// walks them twice.
-    pub(crate) fn second_correction_traces<const K: usize, R: ChannelRow<K>>(
+    pub(crate) fn second_correction_traces<const K: usize, R: ChannelRow<K> + Sync>(
         &self,
         factor: &Array2<f64>,
         second_modes: &Array2<f64>,
         directions: &Array2<f64>,
         pairs: &[(usize, usize)],
-        row_factor: Option<&Array1<f64>>,
-        row: impl Fn(usize) -> Result<R, String> + Sync,
+        rows: &[R],
     ) -> Result<Array1<f64>, String> {
-        let channels = self.channels();
-        let total = channels.coefficient_count();
+        let total = self.coefficient_count();
         for matrix in [factor, second_modes, directions] {
-            channels.reads(matrix.nrows())?;
+            self.reads(matrix.nrows())?;
         }
         // The two slots that `G` fills supply at most one derivative in `q0` each.
         let counts = |order: i32| order <= 2;
-        let unit = |c: usize| -> [f64; K] { std::array::from_fn(|d| f64::from(u8::from(c == d))) };
-        let n = channels.designs[0].nrows();
+        let n = self.designs[0].matrix().nrows();
         let width = directions.ncols();
-        let chunk = chunk_rows(channels.designs.len() * (factor.ncols() + 2 * width));
+        let chunk = chunk_rows(self.designs.len() * (factor.ncols() + 2 * width));
         let mut slope = Array1::<f64>::zeros(total);
         let mut curvature = Array2::<f64>::zeros((width, width));
         for start in (0..n).step_by(chunk) {
-            let rows = start..(start + chunk).min(n);
-            let projected = channels.on_rows(&rows, factor);
-            let moved = channels.on_rows(&rows, directions);
-            let contracted = rows
+            let chunk = start..(start + chunk).min(n);
+            let designs = self.design_rows(&chunk);
+            let projected = self.on_rows(&designs, factor);
+            let moved = self.on_rows(&designs, directions);
+            let contracted = chunk
                 .clone()
                 .into_par_iter()
                 .map(|i| {
                     let (mut third, mut fourth) = ([0.0; K], [[0.0; K]; K]);
-                    let weight = row_factor.map_or(1.0, |row_factor| row_factor[i]);
-                    if weight == 0.0 {
-                        return Ok((third, fourth));
-                    }
                     let mut gram = [[0.0; K]; K];
                     for (c, left) in projected.iter().enumerate() {
                         for (d, right) in projected[..=c].iter().enumerate() {
-                            gram[c][d] = weight * left.row(i - start).dot(&right.row(i - start));
+                            gram[c][d] = left.row(i - start).dot(&right.row(i - start));
                             gram[d][c] = gram[c][d];
                         }
                     }
                     let against = |matrix: [[f64; K]; K]| {
                         finite(i, gram.iter().zip(&matrix).map(|(g, m)| dot(g, m)).sum())
                     };
-                    let row = row(i)?;
+                    let row = &rows[i];
                     for c in 0..projected.len() {
                         if counts(R::TAYLOR_ORDER[c]) {
                             third[c] = against(row.curvature_along(&unit(c)))?;
@@ -941,12 +898,12 @@ impl SharedChannels {
                     }
                     Ok((third, fourth))
                 })
-                .collect::<Result<Vec<_>, String>>()?;
-            for (c, design) in channels.designs.iter().enumerate() {
+                .collect::<Result<Vec<_>, GamlssError>>()?;
+            for (c, design) in designs.iter().enumerate() {
                 let third: Array1<f64> = contracted.iter().map(|(third, _)| third[c]).collect();
-                let mut slope_c = slope.slice_mut(s![channels.ranges[c].clone()]);
-                slope_c += &fast_atv(&design.slice(s![rows.clone(), ..]), &third);
-                let mut weighted = Array2::<f64>::zeros((rows.len(), width));
+                let mut slope_c = slope.slice_mut(s![self.ranges[c].clone()]);
+                slope_c += &fast_atv(design, &third);
+                let mut weighted = Array2::<f64>::zeros((chunk.len(), width));
                 for (d, moved) in moved.iter().enumerate() {
                     let lines = weighted.rows_mut().into_iter().zip(moved.rows());
                     for ((mut line, moved), (_, fourth)) in lines.zip(&contracted) {
