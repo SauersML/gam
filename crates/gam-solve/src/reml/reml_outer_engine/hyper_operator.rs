@@ -363,7 +363,7 @@ fn shared_projection(
 
 /// Visit `(X · F)[rows, ·]` one row chunk at a time, through [`shared_projection`] where it is
 /// kept.
-fn for_each_shared_projected_row_chunk(
+pub(crate) fn for_each_shared_projected_row_chunk(
     x_design: &DesignMatrix,
     factor: &Array2<f64>,
     cache: Option<&ProjectedFactorCache>,

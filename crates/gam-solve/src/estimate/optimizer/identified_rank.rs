@@ -92,7 +92,7 @@ pub(super) fn identified_subspace(
     let rows = state.x().nrows();
     let not_evaluated = if fit.rho.is_empty() {
         Some(RankConstancyNotEvaluated::NoSmoothingParameters)
-    } else if fit.outer.rho.len() > fit.rho.len() {
+    } else if fit.outer.rho.len() > fit.rho.len() || state.link_has_shape() {
         Some(RankConstancyNotEvaluated::LinkCoordinates)
     } else if a_constraint_binds(priced)? {
         Some(RankConstancyNotEvaluated::ActiveConstraintFace)
