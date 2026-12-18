@@ -1,5 +1,4 @@
 use super::*;
-use gam_linalg::matrix::DenseDesignOperator;
 
 // ════ The Hessian as its eigenpairs
 
