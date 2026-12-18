@@ -121,7 +121,7 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
 use serde::{Deserialize, Serialize};
 
 mod orthant_rule;
-use orthant_rule::{OrthantRule, holding_walls, truncated_moments};
+use orthant_rule::{CandidateWalls, OrthantRule, holding_walls, truncated_moments};
 mod projection;
 pub use projection::ConstrainedProjectionLaw;
 mod projection_mixture;
@@ -1321,16 +1321,16 @@ pub fn constrained_posterior_correction(
 ///
 /// With `c = a·G` a row is `a·β − b = c·u − t + r·(β − β_unc)`, where `r = a − c·A` is
 /// uncorrelated with `u` and all but free of spread. The row is taken at the mean of that part.
-fn walls_on_face(
-    face: &RetainedFace,
+fn walls_on_face<'a>(
+    face: &'a RetainedFace,
     taken: &[RowNearFace],
     center: &Array1<f64>,
     constraints: &LinearInequalityConstraints,
-) -> Result<LinearInequalityConstraints, String> {
+) -> Result<CandidateWalls<'a>, String> {
     let rows = constraints.a.select(Axis(0), &face.rows);
     let bounds = constraints.b.select(Axis(0), &face.rows);
     let sizes = rows.mapv(f64::abs);
-    let (mut slopes, mut heights) = (Vec::new(), Vec::new());
+    let (mut slopes, mut heights, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     for (index, _, _) in taken.iter().filter(|(index, _, _)| !face.rows.contains(index)) {
         let row = constraints.a.row(*index);
         let slope = row.dot(&face.lift);
@@ -1348,11 +1348,16 @@ fn walls_on_face(
         if height > 0.0 || slope.iter().any(|&slope| slope < 0.0) {
             slopes.extend(slope);
             heights.push(height);
+            sources.push(*index);
         }
     }
     let slopes = Array2::from_shape_vec((heights.len(), face.rows.len()), slopes)
         .map_err(|error| error.to_string())?;
-    LinearInequalityConstraints::new(slopes, Array1::from_vec(heights))
+    Ok(CandidateWalls {
+        walls: LinearInequalityConstraints::new(slopes, Array1::from_vec(heights))?,
+        rows: constraints.a.select(Axis(0), &sources),
+        lift: &face.lift,
+    })
 }
 
 /// Measure `rows` from the mode under all of them, the feasible point nearest to `center` in

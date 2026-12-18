@@ -365,3 +365,35 @@ fn the_truncated_standard_normal_matches_its_closed_forms() {
     // Crossed walls carry no mass.
     assert!(truncated_standard_normal(1.0, 0.5).is_none());
 }
+
+/// Walls whose rows read few coefficients are asked through them, and the furthest one of every
+/// node is the one that the slopes on the face name.
+#[test]
+fn a_wall_is_asked_through_the_coefficients_its_row_reads() {
+    let (coefficients, coordinates, count, nodes) = (24, 9, 160, 40);
+    let wave = |at: usize| (1.0 + at as f64).sin();
+    let lift = ndarray::Array2::from_shape_fn((coefficients, coordinates), |(a, j)| wave(7 * a + 3 * j));
+    let rows = ndarray::Array2::from_shape_fn((count, coefficients), |(i, a)| {
+        if a / 3 == i % 8 { wave(5 * i + a) } else { 0.0 }
+    });
+    let slopes = rows.dot(&lift);
+    let heights = ndarray::Array1::from_shape_fn(count, |i| wave(11 * i));
+    let candidates = super::CandidateWalls {
+        walls: gam_problem::LinearInequalityConstraints { a: slopes.clone(), b: heights.clone() },
+        rows,
+        lift: &lift,
+    };
+    let walls = super::StandardizedWalls::new(&candidates, &ndarray::Array2::eye(coordinates));
+    assert!(walls.lift.is_some() && walls.groups.len() == 8);
+    let point = ndarray::Array2::from_shape_fn((coordinates, nodes), |(j, node)| wave(13 * node + j));
+    let (furthest, places) = walls.furthest(point.view());
+    for node in 0..nodes {
+        let beyond = |wall: usize| {
+            let slope = slopes.row(wall);
+            (heights[wall] - slope.dot(&point.column(node))) / slope.dot(&slope).sqrt()
+        };
+        let most = (0..count).map(beyond).fold(0.0, f64::max);
+        assert!((furthest[node] - most).abs() < 1e-12, "node {node}: {} and {most}", furthest[node]);
+        assert!(most == 0.0 || (beyond(places[node]) - most).abs() < 1e-12, "node {node}");
+    }
+}
