@@ -1663,6 +1663,7 @@ fn survival_unified_fit_result(
                     mode: beta.clone(),
                     response: weighted_gram.dot(&beta) - &data_gradient,
                     gram: weighted_gram.clone(),
+                    rows: spec.age_exit.len(),
                     criterion_gram: None,
                 },
                 &gam_custom_family::OuterOptimum {

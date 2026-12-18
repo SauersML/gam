@@ -422,6 +422,7 @@ pub(crate) fn with_parabola<T>(
     };
     average(&QuadraticFit {
         gram: &gram,
+        rows: reml_state.x().nrows(),
         response: &response,
         penalties: &penalties,
         strengths,
