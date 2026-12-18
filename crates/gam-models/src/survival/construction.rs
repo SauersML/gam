@@ -29,10 +29,10 @@ use gam_problem::{InverseLink, StandardLink};
 use gam_solve::mixture_link::state_fromspec;
 use gam_terms::basis::{
     BSplineBasisSpec, BSplineBoundaryConditions, BSplineIdentifiability, BSplineKnotSpec,
-    BasisMetadata, BasisOptions, Dense, ISplineBoundary, KnotSource, OneDimensionalBoundary,
+    BasisMetadata, BasisOptions, Dense, KnotSource, OneDimensionalBoundary,
     bspline_derivative_penalty_matrix, build_bspline_basis_1d, create_basis,
     generate_full_knot_vector_quantile, ispline_columns_varying_on, ispline_modelling_interval,
-    ispline_value, ispline_value_and_first_derivative, quantile_knot_support,
+    ispline_value_and_first_derivative, quantile_knot_support,
 };
 use gam_terms::inference::formula_dsl::{LinkWiggleFormulaSpec, parse_link_choice};
 use ndarray::{Array1, Array2, Array3, array, s};
@@ -1364,9 +1364,8 @@ pub fn build_survival_time_basis(
             // would say that the hazard is zero after the last exit, and that `Λ(t)` stays positive
             // as `t → 0`. Value and derivative come from one evaluator, so that `h = dΛ/dt` holds
             // out there too (#2705).
-            let tails = ISplineBoundary::LinearTails;
             let (x_exit_full, log_time_derivative) =
-                ispline_value_and_first_derivative(log_exit.view(), knots.view(), degree, tails)
+                ispline_value_and_first_derivative(log_exit.view(), knots.view(), degree)
                     .map_err(|e| {
                         format!("failed to build ispline exit basis and derivative: {e}")
                     })?;
@@ -1397,7 +1396,7 @@ pub fn build_survival_time_basis(
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| {
                         (lo.min(x), hi.max(x))
                     });
-                let varies = ispline_columns_varying_on(knots.view(), degree, lo, hi, tails)
+                let varies = ispline_columns_varying_on(knots.view(), degree, lo, hi)
                     .map_err(|e| format!("failed to resolve varying ispline time columns: {e}"))?;
                 (0..p_full).filter(|&column| varies[column]).collect()
             } else {
@@ -1417,11 +1416,11 @@ pub fn build_survival_time_basis(
 
             let x_exit_time = dense(x_exit_full.select(ndarray::Axis(1), &keep_cols));
             drop(x_exit_full);
-            let x_entry_time = dense(
-                ispline_value(log_entry_for_basis.view(), knots.view(), degree, tails)
-                    .map_err(|e| format!("failed to build ispline entry basis: {e}"))?
-                    .select(ndarray::Axis(1), &keep_cols),
-            );
+            let (x_entry_full, _) =
+                ispline_value_and_first_derivative(log_entry_for_basis.view(), knots.view(), degree)
+                    .map_err(|e| format!("failed to build ispline entry basis: {e}"))?;
+            let x_entry_time = dense(x_entry_full.select(ndarray::Axis(1), &keep_cols));
+            drop(x_entry_full);
             let x_derivative_time =
                 ispline_time_derivative_design(age_exit, &log_time_derivative, &keep_cols)?;
             let penalties = ispline_time_penalties(&log_exit, &knots, bspline_degree, &keep_cols)?;
