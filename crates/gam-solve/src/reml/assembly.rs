@@ -94,6 +94,45 @@ pub struct InnerAssembly<'dp> {
 }
 
 impl<'dp> InnerAssembly<'dp> {
+    /// The parts that every mode has and nothing optional, as [`InnerSolution::new`].
+    pub(crate) fn of_mode(
+        log_likelihood: f64,
+        penalty_quadratic: f64,
+        beta: Array1<f64>,
+        n_observations: usize,
+        hessian_op: Arc<dyn HessianFactorization>,
+        penalty_coords: Vec<PenaltyCoordinate>,
+        penalty_logdet: PenaltyLogdetDerivs,
+        dispersion: DispersionHandling,
+    ) -> Self {
+        Self {
+            log_likelihood,
+            penalty_quadratic,
+            beta,
+            n_observations,
+            hessian_op,
+            mode_response_op: None,
+            penalty_coords,
+            penalty_logdet,
+            dispersion,
+            rho_curvature_scale: 1.0,
+            rho_prior: gam_problem::RhoPrior::Flat,
+            hessian_logdet_correction: 0.0,
+            penalty_subspace_trace: None,
+            deriv_provider: None,
+            firth: None,
+            nullspace_dim: None,
+            kkt_residual: None,
+            active_constraints: None,
+            cone_normalizer: None,
+            ext_coords: Vec::new(),
+            ext_coord_pair_fn: None,
+            rho_ext_pair_fn: None,
+            fixed_drift_deriv: None,
+            contracted_psi_second_order: None,
+        }
+    }
+
     /// Price the constrained Laplace term at this mode and install the precision the criterion's
     /// log-determinant is taken on (gam#2765).
     ///

@@ -13,7 +13,6 @@ use super::materialize::{
 };
 use super::operator::{
     DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
-    weighted_normal_product,
 };
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
@@ -70,19 +69,6 @@ impl LinearOperator for DesignMatrix {
         match self {
             Self::Dense(matrix) => matrix.apply(vector),
             Self::Sparse(matrix) => sparse_matvec(matrix, vector),
-        }
-    }
-
-    fn apply_weighted_normal(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-        vector: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-        ridge: f64,
-    ) -> Array1<f64> {
-        match self {
-            Self::Dense(matrix) => matrix.apply_weighted_normal(weights, vector, penalty, ridge),
-            Self::Sparse(_) => weighted_normal_product(self, weights, vector, penalty, ridge),
         }
     }
 
@@ -1262,20 +1248,42 @@ impl DesignMatrix {
         <Self as DenseDesignOperator>::quadratic_form_diag(self, middle)
     }
 
+    /// `β` with `(XᵀWX + penalty + ridge·I)·β = rhs`, the start of a fit.
+    ///
+    /// Unpenalized columns that repeat each other leave a direction the rows do not see. A start
+    /// may take any value there, so such a system is solved like any other.
     pub fn solve_system_with_ridge_floor(
         &self,
         weights: &Array1<f64>,
         rhs: &Array1<f64>,
         penalty: Option<&Array2<f64>>,
-        ridge_floor: f64,
+        ridge: f64,
     ) -> Result<Array1<f64>, String> {
-        <Self as LinearOperator>::solve_system_with_ridge_floor(
-            self,
-            weights,
-            rhs,
-            penalty,
-            ridge_floor,
-        )
+        let p = self.ncols();
+        if rhs.len() != p || penalty.is_some_and(|penalty| penalty.dim() != (p, p)) {
+            return Err(format!(
+                "normal equations of {p} columns: the right-hand side has {} entries and the penalty is {:?}",
+                rhs.len(),
+                penalty.map(Array2::dim)
+            ));
+        }
+        if !(ridge.is_finite() && ridge >= 0.0) {
+            return Err(format!("the ridge must be finite and non-negative, got {ridge:?}"));
+        }
+        let mut system = self.diag_xtw_x(weights)?;
+        if let Some(penalty) = penalty {
+            system += penalty;
+        }
+        system.diag_mut().map_inplace(|entry| *entry += ridge);
+        let factor = crate::faer_ndarray::factorize_signed_symmetric(&system)
+            .map_err(|error| format!("normal equations with the ridge {ridge:.3e}: {error}"))?;
+        let mut solution = rhs.clone();
+        factor.solve_in_place(crate::faer_ndarray::array1_to_col_matmut(&mut solution).as_mut());
+        if solution.iter().all(|value| value.is_finite()) {
+            Ok(solution)
+        } else {
+            Err("the normal equations have no finite solution".to_string())
+        }
     }
 }
 

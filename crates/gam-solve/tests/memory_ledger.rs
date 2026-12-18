@@ -1,6 +1,8 @@
 //! What a fit publishes when the memory ledger refuses its larger matrices. The ledger belongs to
 //! the process, so these tests are a program of their own and take turns.
 
+use faer::Side;
+use gam_linalg::faer_ndarray::FaerCholesky;
 use gam_problem::{LikelihoodSpec, se_from_covariance};
 use gam_runtime::resource::MemoryGovernor;
 use gam_solve::estimate::{
@@ -64,7 +66,7 @@ fn dense_and_factorized(rows: usize, columns: usize, free: usize) -> [ExternalOp
         )
         .expect("a fit")
     };
-    // The factors and the correction take fifteen square matrices, the covariances fifty-two.
+    // The factors and the correction take twenty-three square matrices, the covariances thirty.
     let room = 26 * columns * columns * size_of::<f64>();
     let [dense, factorized] = [fit(), with_room_for(room, fit)];
     assert!(dense.covariance_conditional.is_some() && dense.covariance_corrected.is_some());
@@ -119,40 +121,39 @@ fn factorized_standard_errors_agree_with_the_dense_fit_on_a_conditioned_design_2
     drop(turn);
 }
 
-/// It keeps the correction as a factor with one row per coefficient. The dense fit keeps the same
-/// one beside its average over the strengths. This branch once published neither a correction nor
-/// a reason.
+/// It averages over the strength as the dense fit does, and keeps what that narrows and what it
+/// widens beside the Hessian. This branch once published neither a correction nor a reason, and then
+/// only the first-order correction.
 #[test]
-fn factorized_fit_publishes_the_first_order_correction_of_the_dense_fit_3283() {
+fn factorized_fit_publishes_the_averaged_correction_of_the_dense_fit_3283() {
     let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let [dense, factorized] = dense_and_factorized(96, 21, 1);
     let bits = |fit: &ExternalOptimResult| fit.log_lambdas.mapv(f64::to_bits);
     assert_eq!(bits(&dense), bits(&factorized), "another optimum");
-    let inference = factorized.inference.expect("the inference");
+    let scale = factorized.standard_deviation.powi(2);
+    let [inference, expected] = [factorized.inference, dense.inference]
+        .map(|inference| inference.expect("the inference"));
     assert_eq!(inference.smoothing_correction_absence, None);
     let method = inference.smoothing_correction_method;
-    let first_order =
-        matches!(method, Some(SmoothingCorrectionMethod::FirstOrderIdentifiedSubspace { .. }));
-    assert!(first_order, "{method:?}");
-    let published = inference.smoothing_correction_factorized.expect("the correction");
-    let errors = inference.factorized_standard_errors.expect("the standard errors");
-    assert_eq!((published.factor.nrows(), published.standard_errors.len()), (21, 21));
+    let averaged = matches!(method, Some(SmoothingCorrectionMethod::AveragedOverStrengths { .. }));
+    assert!(averaged, "{method:?}");
+    assert_eq!(method, expected.smoothing_correction_method);
 
-    let conditional = dense.covariance_conditional.expect("the covariance");
-    let correction =
-        dense.inference.and_then(|inference| inference.smoothing_correction_first_order);
-    let correction = correction.expect("the correction of the dense fit");
-    for i in 0..21 {
-        let row = published.factor.row(i);
-        assert_eq!(row.dot(&row).to_bits(), correction[[i, i]].to_bits(), "coefficient {i}");
-        // Both variances of a fit hold the same solved diagonal, so the two fits differ by the
-        // same amount in each. Reading them back rounds a root, a square and two sums.
-        let corrected = conditional[[i, i]] + correction[[i, i]];
-        let [with, without] = [published.standard_errors[i], errors[i]].map(|error| error * error);
-        let gaps = [with - corrected, without - conditional[[i, i]]];
-        let rounding = 4.0 * with.max(corrected) + gaps.iter().map(|gap| gap.abs()).sum::<f64>();
-        let difference = (gaps[0] - gaps[1]).abs();
-        assert!(difference <= f64::EPSILON * rounding, "coefficient {i}: {gaps:?}");
+    let published = inference.smoothing_correction_factorized.expect("the correction");
+    let grown = published.factors.grown(inference.penalized_hessian.as_array());
+    let mut covariance = Array2::<f64>::eye(21);
+    let factor = grown.cholesky(Side::Lower).expect("a positive definite Hessian");
+    factor.solve_mat_in_place(&mut covariance);
+    let spread = &published.factors.spread;
+    let covariance = covariance * (scale * published.factors.noise) + spread.dot(&spread.t());
+    let corrected = dense.covariance_corrected.expect("the corrected covariance");
+    let errors = se_from_covariance(&corrected).expect("the standard errors");
+    for ((row, column), &value) in covariance.indexed_iter() {
+        let gap = (value - corrected[[row, column]]).abs() / (errors[row] * errors[column]);
+        assert!(gap <= 1e-8, "entry {row}, {column} is off by {gap:e}");
+    }
+    for (error, expected) in published.standard_errors.iter().zip(&errors) {
+        assert!((error - expected).abs() <= 1e-8 * expected, "{error} is not {expected}");
     }
     drop(turn);
 }

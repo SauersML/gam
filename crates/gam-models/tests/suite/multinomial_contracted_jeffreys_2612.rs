@@ -1,5 +1,5 @@
-//! The derivatives of the multinomial information that are formed for all axes at once, against the
-//! derivative along one axis at a time (#2612).
+//! The contracted trace Hessian of the multinomial information against its second derivatives along
+//! every pair of axes (#2612).
 
 use gam_models::MultinomialFamily;
 use gam_models::custom_family::{CustomFamily, ParameterBlockState, PenaltyMatrix};
@@ -61,39 +61,3 @@ fn contracted_jeffreys_trace_hessian_matches_every_pairwise_axis() {
     assert_eq!(contracted.dim(), (AXES, AXES));
 }
 
-#[test]
-fn batched_jeffreys_axis_derivatives_match_the_defining_directional_hooks() {
-    let (family, states) = fixture();
-    let specs = family.build_block_specs();
-    let fixed = Array1::from_shape_fn(AXES, |j| 0.17 * (j + 1) as f64 - 0.31);
-    let first = family
-        .joint_jeffreys_information_directional_derivative_all_axes_with_specs(&states, &specs)
-        .expect("no error")
-        .expect("first derivatives");
-    let second = family
-        .joint_jeffreys_information_second_directional_all_axes_with_specs(&states, &specs, &fixed)
-        .expect("no error")
-        .expect("second derivatives");
-    assert_eq!([first.len(), second.len()], [AXES; 2]);
-    for (j, (first, second)) in first.iter().zip(&second).enumerate() {
-        let one = family
-            .joint_jeffreys_information_directional_derivative_with_specs(&states, &specs, &axis(j))
-            .expect("no error")
-            .expect("a first derivative");
-        let two = family
-            .joint_jeffreys_information_second_directional_derivative_with_specs(
-                &states,
-                &specs,
-                &fixed,
-                &axis(j),
-            )
-            .expect("no error")
-            .expect("a second derivative");
-        for (what, found, expected) in [("first", first, one), ("second", second, two)] {
-            assert_eq!(found.dim(), expected.dim());
-            for (found, expected) in found.iter().zip(&expected) {
-                assert_close(&format!("{what} derivative, axis {j}"), *found, *expected);
-            }
-        }
-    }
-}

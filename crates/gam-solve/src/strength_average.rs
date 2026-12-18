@@ -45,7 +45,7 @@
 use crate::estimate::reml::reml_outer_engine::positive_eigenvalue_threshold;
 use crate::estimate::smooth_floor_dp;
 use crate::line_average::{Line, LineError, LinePoint, average_over_line};
-use crate::model_types::SmoothingCorrectionMethod;
+use crate::model_types::{SmoothingCorrectionMethod, SmoothingFactors};
 use faer::Side;
 use gam_linalg::faer_ndarray::{
     FaerCholesky, FaerEigh, FaerQr, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, householder_r,
@@ -108,19 +108,87 @@ impl AveragedCorrection {
     /// `noise·Z(1 + ZᵀM·MᵀZ)⁻¹Zᵀ`. No difference is left in it, so the root keeps the digits that
     /// `φ̂H⁻¹` and `matrix` lose when they are added.
     pub fn covariance_root(&self, inverse_root: &Array2<f64>) -> Array2<f64> {
-        if self.narrowing.is_empty() {
-            return root_of_the_sum(inverse_root * self.noise.sqrt(), &self.spread);
-        }
-        let identity = Array2::<f64>::eye(inverse_root.ncols());
-        let grown = householder_r(stacked(identity.view(), fast_atb(&self.narrowing, inverse_root).view()));
-        let narrowed = fast_ab(inverse_root, &inverse_of_upper(&grown));
+        let narrowed = narrowed_root(inverse_root, &fast_atb(&self.narrowing, inverse_root));
         root_of_the_sum(narrowed * self.noise.sqrt(), &self.spread)
+    }
+}
+
+/// `R·(1 + SᵀS)^(−1/2)` up to a rotation: with `R = Z`, `Z·Zᵀ = H⁻¹` and `S = MᵀZ` a root of
+/// `(H + M·Mᵀ)⁻¹`.
+pub(crate) fn narrowed_root(root: &Array2<f64>, seen: &Array2<f64>) -> Array2<f64> {
+    if seen.is_empty() {
+        return root.clone();
+    }
+    let grown = householder_r(stacked(Array2::eye(root.ncols()).view(), seen.view()));
+    fast_ab(root, &inverse_of_upper(&grown))
+}
+
+/// What the average over every strength makes of the law `N(β̂, φ̂H⁻¹)`, without `H⁻¹` itself.
+pub(crate) struct AveragedLaw {
+    pub(crate) method: SmoothingCorrectionMethod,
+    noise: f64,
+    at_fit: f64,
+    /// `M`: where directions are narrowed, the Hessian grows by `M·Mᵀ`.
+    narrowing: Array2<f64>,
+    /// `H⁻¹·M`, along the directions that the constraints leave free.
+    narrowed: Array2<f64>,
+    /// `B`.
+    spread: Array2<f64>,
+}
+
+impl AveragedLaw {
+    /// The averaged covariance as `hessian` and factors, for a fit without `H⁻¹`. Behind `walls` the
+    /// directions move along the free space alone, and the Hessian takes those moves to its own `M`.
+    pub(crate) fn factors(self, hessian: &Array2<f64>, walls: Option<&Walls>) -> SmoothingFactors {
+        let narrowing = match walls {
+            Some(_) => fast_ab(hessian, &self.narrowed),
+            None => self.narrowing,
+        };
+        SmoothingFactors {
+            noise: self.noise / self.at_fit,
+            narrowing: no_wider_than_high(narrowing),
+            spread: no_wider_than_high(self.spread),
+        }
+    }
+
+    /// What it adds to the covariance as a matrix, from a `Z` with `Z·Zᵀ = H⁻¹`.
+    fn correction(
+        self,
+        inverse_root: &Array2<f64>,
+        walls: Option<&Walls>,
+    ) -> Result<AveragedCorrection, String> {
+        let Self { method, noise, at_fit, narrowing, spread, .. } = self;
+        let mut matrix = fast_ata(&spread.t());
+        matrix.scaled_add(noise - at_fit, &fast_ata(&inverse_root.t()));
+        if narrowing.ncols() > 0 {
+            // `H⁻¹ − (H + M·Mᵀ)⁻¹ = Z·S(1 + SᵀS)⁻¹Sᵀ·Zᵀ` with `S = ZᵀM`, as a square. The directions of
+            // several penalties depend on each other, and `1 + MᵀH⁻¹M` as a sum loses its 1.
+            let root = match walls {
+                Some(walls) => walls.root_along(inverse_root)?,
+                None => inverse_root.clone(),
+            };
+            let seen = fast_atb(&root, &narrowing);
+            let grown = householder_r(stacked(Array2::eye(narrowing.ncols()).view(), seen.view()));
+            let lost = fast_ab(&root, &fast_ab(&seen, &inverse_of_upper(&grown)));
+            matrix.scaled_add(-noise, &fast_ata(&lost.t()));
+        }
+        gam_linalg::matrix::symmetrize_in_place(&mut matrix);
+        Ok(AveragedCorrection { matrix, method, noise, narrowing, spread })
     }
 }
 
 /// `R`, no wider than it is high, with `R·Rᵀ = A·Aᵀ + B·Bᵀ`.
 pub(crate) fn root_of_the_sum(a: Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
     householder_r(stacked(a.t(), b.t())).reversed_axes()
+}
+
+/// A matrix with the same product with its transpose, and with no more columns than rows.
+fn no_wider_than_high(part: Array2<f64>) -> Array2<f64> {
+    if part.ncols() <= part.nrows() {
+        return part;
+    }
+    let nothing = Array2::zeros((part.nrows(), 0));
+    root_of_the_sum(part, &nothing)
 }
 
 /// The rows of `upper` above those of `lower`, stored by columns.
@@ -217,24 +285,33 @@ impl QuadraticFit<'_> {
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
     ) -> Result<Option<AveragedCorrection>, String> {
+        self.averaged_law(rho_covariance, slopes, walls)?
+            .map(|law| law.correction(inverse_root, walls))
+            .transpose()
+    }
+
+    /// [`Self::averaged_correction`] for a fit whose `H⁻¹` is too large to form.
+    pub(crate) fn averaged_law(
+        &self,
+        rho_covariance: &Array2<f64>,
+        slopes: &Array2<f64>,
+        walls: Option<&Walls>,
+    ) -> Result<Option<AveragedLaw>, String> {
         let mut searched = self.penalties.iter().take(rho_covariance.nrows());
         if walls.is_some_and(|walls| searched.all(|penalty| walls.act_on(penalty))) {
             return Ok(None);
         }
-        self.smoothing_correction(inverse_root, rho_covariance, slopes, walls)
-            .map(Some)
-            .map_err(|error| error.to_string())
+        self.law(rho_covariance, slopes, walls).map(Some).map_err(|error| error.to_string())
     }
 
-    fn smoothing_correction(
+    fn law(
         &self,
-        inverse_root: &Array2<f64>,
         rho_covariance: &Array2<f64>,
         slopes: &Array2<f64>,
         walls: Option<&Walls>,
-    ) -> Result<AveragedCorrection, LineError<String>> {
+    ) -> Result<AveragedLaw, LineError<String>> {
         let refused = |error: ndarray::ShapeError| LineError::Point(error.to_string());
-        let p = inverse_root.nrows();
+        let p = self.gram.nrows();
         let at_fit = self.noise.at_the_fit();
         let mut noise = at_fit;
         let mut spread = Array2::<f64>::zeros((p, 0));
@@ -242,8 +319,8 @@ impl QuadraticFit<'_> {
         let searched = rho_covariance.nrows();
         let mut slopes = slopes.slice(s![.., ..searched]).to_owned();
         let mut first_order = 0;
-        // `M`: where directions are narrowed, the Hessian grows by `M·Mᵀ`.
-        let mut images = Array2::<f64>::zeros((p, 0));
+        let mut narrowing = Array2::<f64>::zeros((p, 0));
+        let mut narrowed = Array2::<f64>::zeros((p, 0));
         for (index, penalty) in self.penalties.iter().enumerate().take(searched) {
             let columns = penalty.col_range.clone();
             let average = if walls.is_some_and(|walls| walls.act_on(penalty)) {
@@ -271,7 +348,9 @@ impl QuadraticFit<'_> {
                 image
                     .slice_mut(s![columns.clone()])
                     .scaled_add(scale, &average.images.column(direction));
-                images.push_column(image.view()).map_err(refused)?;
+                narrowing.push_column(image.view()).map_err(refused)?;
+                let solution = &average.directions.column(direction) * scale;
+                narrowed.push_column(solution.view()).map_err(refused)?;
             }
             noise *= average.noise / at_fit;
             shift += &average.shift;
@@ -284,23 +363,8 @@ impl QuadraticFit<'_> {
             spread.append(Axis(1), slopes.dot(&axes).view()).map_err(refused)?;
         }
         spread.push_column(shift.view()).map_err(refused)?;
-        let mut correction = fast_ata(&spread.t());
-        correction.scaled_add(noise - at_fit, &fast_ata(&inverse_root.t()));
-        if images.ncols() > 0 {
-            // `H⁻¹ − (H + M·Mᵀ)⁻¹ = Z·S(1 + SᵀS)⁻¹Sᵀ·Zᵀ` with `S = ZᵀM`, as a square. The directions of
-            // several penalties depend on each other, and `1 + MᵀH⁻¹M` as a sum loses its 1.
-            let root = match walls {
-                Some(walls) => walls.root_along(inverse_root).map_err(LineError::Point)?,
-                None => inverse_root.clone(),
-            };
-            let seen = fast_atb(&root, &images);
-            let grown = householder_r(stacked(Array2::eye(images.ncols()).view(), seen.view()));
-            let lost = fast_ab(&root, &fast_ab(&seen, &inverse_of_upper(&grown)));
-            correction.scaled_add(-noise, &fast_ata(&lost.t()));
-        }
-        gam_linalg::matrix::symmetrize_in_place(&mut correction);
         let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: searched, first_order };
-        Ok(AveragedCorrection { matrix: correction, method, noise, narrowing: images, spread })
+        Ok(AveragedLaw { method, noise, at_fit, narrowing, narrowed, spread })
     }
 
     /// The average over the strength of penalty `index`. `None` where it doesn't exist: the data
@@ -337,6 +401,7 @@ impl QuadraticFit<'_> {
             solved = fast_atb(&walls.free, &solved);
         }
         factor.solve_mat_in_place(&mut solved);
+        drop(factor);
         if let Some(walls) = walls {
             solved = fast_ab(&walls.free, &solved);
         }
@@ -351,12 +416,14 @@ impl QuadraticFit<'_> {
             return Ok(None);
         }
         let directions = fast_ab(&solved, &rotation);
+        drop(solved);
         let forces = fast_atb(&penalty.root, &rotation);
         let mut pull = directions.t().dot(self.response);
         if let Some(Walls { mode, free, .. }) = walls {
             let held_at = mode - &free.dot(&free.t().dot(mode));
             pull -= &directions.t().dot(&hessian.dot(&held_at));
         }
+        drop(hessian);
 
         // `WᵀGW`, zero where it is only its own rounding.
         let sizes = directions.mapv(f64::abs);

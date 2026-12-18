@@ -322,7 +322,7 @@ impl<'a> OuterFirstOrder<'a> {
                 RhoGradientParts {
                     index,
                     lambda: self.lambdas[index],
-                    block_quadratic: coord.shifted_quadratic(&self.solution.beta, 1.0),
+                    block_quadratic: coord.quadratic(&self.solution.beta, 1.0),
                     rank: coord.rank(),
                     penalty_share: incl_logdet_s
                         .then(|| self.solution.penalty_logdet.first[index]),

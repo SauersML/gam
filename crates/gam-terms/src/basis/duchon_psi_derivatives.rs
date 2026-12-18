@@ -30,7 +30,6 @@ pub(crate) struct DuchonRadialJets {
     pub(crate) phi: f64,
     pub(crate) phi_r: f64,
     pub(crate) phi_rr: f64,
-    pub(crate) phi_rrr: f64,
     pub(crate) q: f64,
     pub(crate) q_r: f64,
     pub(crate) q_rr: f64,
@@ -83,7 +82,6 @@ pub(crate) fn duchon_operator_jets_from_primary_core(
     out.lap_rr = (d + 2.0) * out.t + (d + 4.0) * r * out.t_r + r2 * out.t_rr;
     out.phi_r = r * out.q;
     out.phi_rr = out.q + r2 * out.t;
-    out.phi_rrr = 3.0 * r * out.t + r2 * out.t_r;
 
     out
 }
@@ -530,7 +528,6 @@ pub(crate) fn duchon_radial_jets(
     };
     if !out.phi_r.is_finite()
         || !out.phi_rr.is_finite()
-        || !out.phi_rrr.is_finite()
         || !out.q.is_finite()
         || !out.q_r.is_finite()
         || !out.q_rr.is_finite()

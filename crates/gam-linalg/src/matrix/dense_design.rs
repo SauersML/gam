@@ -3,19 +3,16 @@
 use crate::faer_ndarray::{
     fast_ab, fast_atv, fast_av, fast_xt_diag_x_with_parallelism, pool_parallelism,
 };
-use crate::products::fast_normal_av;
 use super::gram::{certify_signed_weights, dense_diag_gram};
 use super::materialize::{
     dense_operator_to_dense_by_chunks, enforce_operator_materialization_policy,
     panic_or_error_if_large_scale_mode_and_to_dense_called_with_policy,
 };
 use super::operator::{
-    DenseDesignOperator, LinearOperator, add_penalty, certified_quadratic_form_diag,
-    sequential_matmul_into,
+    DenseDesignOperator, LinearOperator, certified_quadratic_form_diag, sequential_matmul_into,
 };
 use super::sparse_design::SparseDesignMatrix;
 use super::sparse_factor::SparseFactor;
-use super::weights::FiniteSignedWeightsView;
 use gam_runtime::resource::{
     Governed, MaterializationPolicy, MatrixMaterializationError, MemoryGovernor, ResourcePolicy,
 };
@@ -406,21 +403,6 @@ impl LinearOperator for DenseDesignMatrix {
         match self {
             Self::Materialized(matrix) => Ok(dense_diag_gram(matrix, weights.view())),
             Self::Lazy(op) => op.diag_gram(weights),
-        }
-    }
-
-    fn apply_weighted_normal(
-        &self,
-        weights: FiniteSignedWeightsView<'_>,
-        vector: &Array1<f64>,
-        penalty: Option<&Array2<f64>>,
-        ridge: f64,
-    ) -> Array1<f64> {
-        match self {
-            Self::Materialized(matrix) => {
-                add_penalty(fast_normal_av(matrix, weights.view(), vector), vector, penalty, ridge)
-            }
-            Self::Lazy(op) => op.apply_weighted_normal(weights, vector, penalty, ridge),
         }
     }
 }

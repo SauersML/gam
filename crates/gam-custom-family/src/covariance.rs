@@ -398,8 +398,8 @@ fn cone_evidence(
     Ok(evidence)
 }
 
-/// The posterior of a certified mode, which reporting, prediction, sampling, EDF and saved
-/// models all read: its precision `H + S_λ − ∇²Φ`, its covariance, and under inequality
+/// The posterior of a certified mode, which reporting, prediction, sampling and saved models all
+/// read, and the degrees of freedom where the criterion has no curvature of its own: its precision `H + S_λ − ∇²Φ`, its covariance, and under inequality
 /// constraints the law truncated to them. A posterior mean that is not the mode is
 /// `reported_beta`.
 pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 'static>(

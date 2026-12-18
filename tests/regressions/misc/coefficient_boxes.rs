@@ -89,6 +89,55 @@ fn limits_truncate_the_law_of_the_free_fit_2705() {
     }
 }
 
+/// With counts that fall, a slope that may not has the law of its own likelihood on what the limit
+/// leaves, not that of a normal distribution cut there. The intercept has a flat prior and
+/// integrates out, which leaves `exp(b Σxy)·(Σ exp(bx))^(−Σy)` for the slope `b`.
+#[test]
+fn draws_of_a_limited_count_model_follow_its_likelihood() {
+    let x = from_minus_one_to_one(12);
+    let y = vec![3.0, 1.0, 4.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    let data = dataset(&[("x", &x), ("y", &y)]);
+    let formula = "y ~ linear(x, min=0, double_penalty=false)".to_string();
+    let model = fit_formula_to_payload(formula, &data, &config("poisson")).expect("a fit");
+    let model = FittedModel::from_payload(model);
+    let config = SamplingConfig { n_samples: 4000, seed: 1507 };
+    let headers = model.training_headers.as_ref();
+    let sample =
+        sample_saved_model(&model, data.values.view(), &data.column_map(), headers, &config)
+            .expect("posterior draws");
+    assert_eq!(sample.sampler.label(), "hmc");
+    let slopes = sample.samples.column(1);
+    assert!(slopes.iter().all(|&slope| slope > -1e-6), "a draw is below the limit");
+
+    let events: f64 = y.iter().sum();
+    let along: f64 = x.iter().zip(&y).map(|(x, y)| x * y).sum();
+    let density = |slope: f64| {
+        let total: f64 = x.iter().map(|x| (slope * x).exp()).sum();
+        (slope * along - events * total.ln()).exp()
+    };
+    let cells: Vec<(f64, f64)> = (0..20_000)
+        .map(|cell| (cell as f64 + 0.5) * 1e-3)
+        .map(|slope| (slope, density(slope)))
+        .collect();
+    let mass: f64 = cells.iter().map(|cell| cell.1).sum();
+    let average = |of: &dyn Fn(f64) -> f64| -> f64 {
+        cells.iter().map(|&(slope, weight)| weight * of(slope)).sum::<f64>() / mass
+    };
+    let mean = average(&|slope| slope);
+    let variance = average(&|slope| (slope - mean).powi(2));
+    let far = mean + 2.0 * variance.sqrt();
+    let beyond = |slope: f64| f64::from(u8::from(slope > far));
+    let tail = average(&beyond);
+    for (what, drawn, exact, spread) in [
+        ("mean", slopes.sum(), mean, variance),
+        ("mass two deviations above it", slopes.mapv(beyond).sum(), tail, tail * (1.0 - tail)),
+    ] {
+        let drawn = drawn / slopes.len() as f64;
+        let off = (drawn - exact).abs() / (spread / sample.ess).sqrt();
+        assert!(off < 5.0, "{what}: {drawn} in the draws, {exact} in the posterior, {off} errors");
+    }
+}
+
 /// A covariate in base pairs has coefficients of about 1e-9. Five standard errors above its limit
 /// such a coefficient is free, and one that the data put three below it is on it, as in any other
 /// unit. The error of the slope is 0.05, and what is left of it on the limit has no more digits than

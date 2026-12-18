@@ -2416,7 +2416,7 @@ pub(crate) fn per_penalty_edf_uses_realized_penalty_rank_2288() {
         penalty_trace,
         rank_bound,
     } =
-        custom_family_blockwise_edf(&h, &specs, &lambdas.view(), None).expect("exact composed EDF");
+        custom_family_blockwise_edf(&h, &specs, &lambdas.view(), None, None).expect("exact composed EDF");
     // #2901: every `H − λ_k S_k` is diagonal and nonnegative here, so each penalty
     // is certified and the oracle below reads clamped, in-range traces.
     assert!(

@@ -50,7 +50,6 @@ mod invariant_tie_break;
 pub mod matern_gradient;
 mod matern_kernel;
 mod periodic_duchon;
-mod radial_jets_nd;
 mod sphere_basis;
 mod spline_eval_scalar;
 mod streaming_design;
@@ -61,7 +60,9 @@ pub mod radial_profile;
 
 // ---- Flat re-exports: preserve the external `basis::X` path surface ----
 
-pub use internal::{generate_full_knot_vector, quantile_knot_support, quantile_knots};
+pub use internal::{
+    generate_full_knot_vector, generate_full_knot_vector_quantile, quantile_knot_support, quantile_knots,
+};
 
 pub use constant_curvature_smooth::{
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, ConstantCurvatureKernelPsiJets,
@@ -122,7 +123,6 @@ pub use ispline_boundary::*;
 pub use ispline_ramp::*;
 pub use matern_kernel::*;
 pub use periodic_duchon::*;
-pub use radial_jets_nd::*;
 pub use sphere_basis::*;
 pub use spline_eval_scalar::*;
 pub use streaming_design::*;
@@ -140,9 +140,6 @@ mod zz_measure_2475_tests;
 
 #[cfg(test)]
 mod zz_measure_2489_tests;
-
-#[cfg(test)]
-mod zz_measure_polar_harmonic_jet_tests;
 
 #[cfg(test)]
 mod zz_basis_is_capacity_determined_2684_tests;

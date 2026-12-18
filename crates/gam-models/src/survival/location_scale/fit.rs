@@ -55,7 +55,13 @@ pub(crate) fn fit_reduced_parametric_aft(
     };
 
     let log_lambdas = Array1::<f64>::zeros(0);
-    let edf = crate::custom_family::custom_family_blockwise_edf(&h, specs, &log_lambdas.view(), None)?;
+    let edf = crate::custom_family::custom_family_blockwise_edf(
+        &h,
+        specs,
+        &log_lambdas.view(),
+        None,
+        None,
+    )?;
     let likelihood_curvature = h.clone();
     let geometry = FitGeometry {
         coefficient_gauge: gam_problem::gauge::Gauge::identity(

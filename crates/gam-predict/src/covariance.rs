@@ -5,7 +5,7 @@ use crate::InferenceCovarianceMode;
 use crate::linalg::PredictionCovarianceBackend;
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::EstimationError;
-use gam_solve::model_types::{CovarianceDeclined, UnifiedFitResult, reduced_factor};
+use gam_solve::model_types::{CovarianceDeclined, UnifiedFitResult};
 use ndarray::{Array2, ArrayView2};
 
 /// What the posterior-mean point is conditional on when the fit withheld its coefficient covariance
@@ -192,11 +192,11 @@ pub fn reported_covariance<'a>(
     ))
 }
 
-/// The smoothing-corrected law `Vp = Vb + B·Bᵀ` of a fit whose inference stayed factorized
-/// (#3283), applied through the saved penalized Hessian's factor with the correction's factor `B`
-/// beside it. A constrained fit's law is truncated at `Vp` about the centre `ĉ + B·Bᵀ·g`, `g` its
-/// slope at the mode, as the fit published its corrected standard errors. `None` when the fit
-/// carries no factorized correction.
+/// The smoothing-corrected law `Vp` of a fit whose inference stayed factorized (#3283), applied
+/// through a factor of the saved penalized Hessian and what the correction adds to it
+/// ([`gam_solve::model_types::SmoothingFactors`]). A constrained fit's law is truncated at `Vp` about
+/// the centre `ĉ + (Vp − Vb)·g`, `g` its slope at the mode, as the fit published its corrected
+/// standard errors. `None` when the fit carries no factorized correction.
 fn smoothing_corrected_factorized_backend<'a>(
     fit: &'a UnifiedFitResult,
     expected_dim: usize,
@@ -214,9 +214,9 @@ fn smoothing_corrected_factorized_backend<'a>(
             ))
         })?;
     let gauge = fit.geometry.as_ref().map(|geometry| &geometry.coefficient_gauge);
-    let active_factor = match gauge {
-        Some(gauge) => reduced_factor(gauge, &factorized.factor)?,
-        None => factorized.factor.clone(),
+    let factors = match gauge {
+        Some(gauge) => factorized.factors.reduced(gauge)?,
+        None => factorized.factors.clone(),
     };
     let posterior = fit
         .geometry
@@ -224,15 +224,18 @@ fn smoothing_corrected_factorized_backend<'a>(
         .and_then(|geometry| geometry.constrained_posterior.as_ref());
     let scale = fit.coefficient_covariance_scale()?;
     let backend = PredictionCovarianceBackend::from_factorized_hessian_scaled(
-        SymmetricMatrix::Dense(hessian.clone()),
-        scale,
+        SymmetricMatrix::Dense(factors.grown(hessian)),
+        scale * factors.noise,
     )
     .and_then(|backend| {
-        let slope = posterior
-            .map(|posterior| posterior.slope_at_mode(hessian, scale))
+        let shift = posterior
+            .map(|posterior| {
+                let slope = posterior.slope_at_mode(hessian, scale)?;
+                let moved = posterior.unconstrained_center()? - &posterior.mode;
+                factors.along(&slope, &moved, scale, |rhs| backend.apply_columns(rhs))
+            })
             .transpose()?;
-        let shift = slope.map(|slope| active_factor.dot(&active_factor.t().dot(&slope)));
-        backend.with_smoothing_correction(active_factor, |ambient| match posterior.zip(shift) {
+        backend.with_smoothing_correction(factors.spread, |ambient| match posterior.zip(shift) {
             Some((posterior, shift)) => {
                 let normals = ambient.apply_columns(&posterior.constraints.a.t().to_owned())?;
                 Ok(posterior.under(normals.view(), &shift)?.correction()?.cloned())
@@ -261,7 +264,7 @@ mod tests {
     use gam_solve::constrained_posterior::{
         ConePosteriorMomentDecline, ConePropernessEvidence, ConstrainedPosteriorGeometry,
     };
-    use gam_solve::model_types::FactorizedSmoothingCorrection;
+    use gam_solve::model_types::{FactorizedSmoothingCorrection, SmoothingFactors};
     use ndarray::array;
 
     fn refusal<T>(result: Result<T, EstimationError>) -> String {
@@ -271,8 +274,8 @@ mod tests {
         }
     }
 
-    /// gam#3283, gam#3229: a fit whose inference stayed factorized applies `Vb + B·Bᵀ`, which a
-    /// constraint truncates once.
+    /// gam#3283, gam#3229: a fit whose inference stayed factorized applies the corrected law, which a
+    /// constraint truncates once. A quarter more noise and a Hessian a quarter larger leave the same.
     #[test]
     fn a_factorized_fit_applies_the_corrected_law_it_carries_3229() {
         let mut fit = corrected_half_normal_fit(0.5625);
@@ -283,26 +286,34 @@ mod tests {
         let inference = fit.inference.as_mut().expect("fit inference");
         inference.smoothing_correction = None;
         inference.factorized_standard_errors = Some(conditional);
-        inference.smoothing_correction_factorized = Some(FactorizedSmoothingCorrection {
-            factor: array![[0.75]],
-            standard_errors: array![published.sqrt()],
-        });
         let applied = |fit: &UnifiedFitResult| {
             reported_covariance(fit, 1, SmoothingCorrected, "factorized")
                 .expect("the corrected covariance")
                 .apply_columns(&array![[1.0]])
                 .expect("Vp")[[0, 0]]
         };
-        let constrained = applied(&fit);
-        assert!(
-            (constrained - published).abs() <= accumulation_band(8, 1.5625),
-            "the factorized law applies {constrained:e}, the dense one published {published:e}"
-        );
-        fit.geometry
-            .as_mut()
-            .expect("fit geometry")
-            .constrained_posterior = None;
-        assert_eq!(applied(&fit), 1.5625);
+        let widened = SmoothingFactors::first_order(array![[0.75]]);
+        let narrowed =
+            SmoothingFactors { noise: 1.25, narrowing: array![[0.5]], ..widened.clone() };
+        for factors in [widened, narrowed] {
+            let mut fit = fit.clone();
+            let inference = fit.inference.as_mut().expect("fit inference");
+            inference.smoothing_correction_factorized = Some(FactorizedSmoothingCorrection {
+                factors,
+                standard_errors: array![published.sqrt()],
+            });
+            let constrained = applied(&fit);
+            assert!(
+                (constrained - published).abs() <= accumulation_band(8, 1.5625),
+                "the factorized law applies {constrained:e}, the dense one published {published:e}"
+            );
+            fit.geometry
+                .as_mut()
+                .expect("fit geometry")
+                .constrained_posterior = None;
+            let free = applied(&fit);
+            assert!((free - 1.5625).abs() <= accumulation_band(8, 1.5625), "{free:e}");
+        }
     }
 
     #[test]

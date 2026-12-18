@@ -126,6 +126,7 @@ mod covariance;
 mod face_model;
 mod fit;
 mod fit_result;
+pub mod identifiability;
 mod inner_blockwise_fit;
 mod jeffreys;
 mod jeffreys_arming;

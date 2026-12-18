@@ -69,6 +69,58 @@ def arms(rng, n, p):
     return np.stack([x, g]), np.choose(g, [unit(curve(j, x), curve(j, GRID)) for j in range(ARMS)]) + g / ARMS
 
 
+# Slow truths, after the tables of the issues: covariates, mean and response.
+
+
+def group_curves(rng, n, p):
+    """Fifty groups, each with a level, a slope and four waves of its own."""
+    x, g, turn = rng.random(n), rng.integers(0, 50, n), 2 * np.pi
+    level, slope, phase = rng.normal(0, 0.5, 50), rng.normal(0, 0.5, 50), rng.random(50)
+    f = 2 * np.sin(turn * x / 2) + level[g] + slope[g] * (x - 0.5) + 0.5 * np.sin(turn * (4 * x + phase[g]))
+    return np.stack([x, g]), f, f + rng.normal(0, 0.4, n)
+
+
+def cycle_line_sphere(rng, n, p):
+    """Hour, a line, latitude and longitude, with very little noise."""
+    hour, x, lon = rng.uniform(0, 24, n), rng.uniform(0, 1, n), rng.uniform(-180, 180, n)
+    lat, day = np.degrees(np.arcsin(rng.uniform(-1, 1, n))), np.pi * hour / 12
+    f = np.sin(day) + 0.4 * np.cos(2 * day) + np.sin(5 * x) + np.sin(np.radians(lat)) * np.cos(np.radians(lon))
+    return np.stack([hour, x, lat, lon]), f, f + rng.normal(0, 0.01, n)
+
+
+def waiting_times(rng, n, p):
+    """Age, two skewed times, sex and a score; about 7% have the outcome."""
+    age, a, b = rng.uniform(40, 80, n).round(2), rng.exponential(8, n).round(2), (12 * rng.beta(2, 3, n)).round(2)
+    sex, z = rng.integers(0, 2, n), rng.normal(size=n)
+    eta = -1.9 + 0.02 * (age - 60) + 0.15 * np.sin(age / 6) + 0.2 * np.log1p(a) - 0.1 * np.cos(b) + 0.1 * sex + 0.15 * z
+    at = np.linspace(-9, 9, 20_001)
+    risk = np.interp(eta, at, [NormalDist().cdf(v) for v in at])
+    return np.stack([age, a, b, sex, z]), risk, (rng.uniform(size=n) < risk).astype(float)
+
+
+def solid(rng, n, p):
+    x = rng.uniform(size=(p, n))
+    f = surface(x[0], x[1]) * (1 + x[2])
+    f = (f - f.mean()) / f.std()
+    return x, f, f + rng.normal(size=n)
+
+
+def skewed_response(rng, n, p):
+    """The mean and the spread move with the covariates."""
+    x = rng.normal(size=(p, n))
+    f = 0.6 * x[0] - 0.4 * x[1] + 0.3 * np.sin(x[2])
+    return x, f, f + np.exp(0.25 * x[0]) * rng.normal(size=n)
+
+
+def late_entry(rng, n, p):
+    """Entry between 40 and 60, exit, a score, sex, two components; the event has a constant hazard for each person."""
+    entry, score, sex, pcs = rng.uniform(40, 60, n), rng.normal(size=n), rng.integers(0, 2, n), rng.normal(size=(2, n))
+    hazard = 0.03 * np.exp(0.4 * (-0.5 + 0.2 * sex + 0.3 * pcs[0] + (0.5 + 0.15 * pcs[1]) * score))
+    event = entry + rng.exponential(1 / hazard)
+    leave = np.minimum(event, entry + np.minimum(rng.exponential(100, n), rng.uniform(5, 25, n)))
+    return np.stack([entry, leave, score, sex, *pcs]), np.exp(-20 * hazard), (leave == event).astype(float)
+
+
 # Hard truths: covariates and log odds, or for the last ones covariates, mean and response.
 
 
@@ -203,7 +255,9 @@ TRUTHS = {
     "by longitude": by_longitude, "five groups": five_groups, "fractional": line(fractional, 0.2),
     "random walk": line(lambda rng, x: rng.normal(size=x.size).cumsum(), 0.3),
     "sine": line(lambda rng, x: 1.4 * np.sin(2 * np.pi * (x + 0.1)) + 0.8 * np.cos(np.pi / 2 * (x - 0.2)), 0.03),
-    "demand, 5 days": demand("five_day.csv"), "demand, 31 days": demand("31_day.csv"),
+    "demand, 5 days": demand("five_day.csv"), "demand, 31 days": demand("31_day.csv"), "group curves": group_curves,
+    "cycle, line and sphere": cycle_line_sphere, "waiting times": waiting_times, "solid": solid,
+    "skewed response": skewed_response, "late entry": late_entry,
 }  # fmt: skip
 
 
@@ -238,7 +292,7 @@ def make(model: Model, rows: int, seed: int, out: Path) -> None:
         # Choosing the number of events shifts everyone's log odds by the same amount.
         shift = np.log(y[pick].mean() / (1 - y[pick].mean())) - np.log(y.mean() / (1 - y.mean()))
         x, mean, y = x[:, pick], 1 / (1 + np.exp(-eta[pick] - shift)), y[pick]
-    if model.rows and model.covariates > 1:
+    if model.last and model.covariates > 1:
         x = (x - x[:, ::2].mean(1, keepdims=True)) / x[:, ::2].std(1, keepdims=True)
     # Every other row trains. Column-major doubles: numpy and R both read them without a parser.
     np.concatenate([x, y[None]])[:, ::2].tofile(out / "train.bin")
