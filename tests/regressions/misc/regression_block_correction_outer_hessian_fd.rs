@@ -373,7 +373,7 @@ fn rare_event_binomial_block_hessian_matches_differences_at_its_optimum() {
 }
 
 /// The Poisson speed cell's generator (see
-/// `regression_poisson_te_block_axis_split`), whose optimum admits a block of
+/// `a_tensor_product_of_counts_certifies`), whose optimum admits a block of
 /// three axes.
 fn tensor_poisson_dataset(seed: u64, n: usize) -> gam::data::EncodedDataset {
     let mut rng = StdRng::seed_from_u64(seed);

@@ -304,24 +304,61 @@ fn a_cubic_spline_of_three_values_recovers_their_means() {
     assert_recovery(&["x", "z"], &rows(500), &rows(60), 0.3, &cases);
 }
 
-/// Each axis has a penalty of its own, which removes a covariate without effect.
+/// Each axis has a scale of its own, which removes a covariate without effect. The search for
+/// them once followed a wrong gradient (#1376).
 #[test]
-fn a_duchon_spline_with_scaled_axes_is_flat_along_an_irrelevant_axis() {
+fn a_smooth_with_scaled_axes_is_flat_along_an_irrelevant_axis() {
     let rows = cube(400, 2);
     let mut rng = TestRng::new(2024);
     let [x, z] = [0, 1].map(|j| rows.iter().map(|row| row[j]).collect::<Vec<f64>>());
     let y: Vec<f64> = x.iter().map(|x| (TAU * x).sin() + 0.05 * rng.normal()).collect();
     let data = dataset(&[("x", &x), ("z", &z), ("y", &y)]);
-    let formula = "y ~ duchon(x, z, k=24, scale_dims=true)";
-    let fit = fit_standard(formula, &data, &config("gaussian"));
-    let along = |axis: usize| {
-        let values = eta_at(&fit, 3, &[(axis, &grid(101)), (1 - axis, &[0.5; 101])]);
-        let mean = values.iter().sum::<f64>() / 101.0;
-        (values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / 101.0).sqrt()
+    for smooth in ["duchon(x, z, k=24", "matern(x, z, centers=30"] {
+        let formula = format!("y ~ {smooth}, scale_dims=true)");
+        let fit = fit_standard(&formula, &data, &config("gaussian"));
+        let along = |axis: usize| {
+            let values = eta_at(&fit, 3, &[(axis, &grid(101)), (1 - axis, &[0.5; 101])]);
+            let mean = values.iter().sum::<f64>() / 101.0;
+            (values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / 101.0).sqrt()
+        };
+        let [relevant, irrelevant] = [along(0), along(1)];
+        assert!((relevant - 0.707).abs() < 0.1, "{formula}: the deviation along x is {relevant}");
+        assert!(irrelevant < 0.05, "{formula}: the deviation along z is {irrelevant}");
+    }
+}
+
+/// `b` and `c` have no effect, and may be nearly the same as `a`. Every default basis once had 24
+/// functions, too many for 120 rows, and the error was four times that of mgcv, with or without
+/// that likeness (#1680).
+#[test]
+fn four_smooths_find_the_two_effects_1680() {
+    let truth = |a: &[f64], d: &[f64]| -> Vec<f64> {
+        a.iter().zip(d).map(|(a, d)| (1.5 * a).sin() + 0.25 * d * d).collect()
     };
-    let [relevant, irrelevant] = [along(0), along(1)];
-    assert!((relevant - 0.707).abs() < 0.1, "the deviation along x is {relevant}");
-    assert!(irrelevant < 0.05, "the deviation along z is {irrelevant}");
+    for (likeness, n, most) in [(0.985_f64, 120, 0.18), (0.0, 120, 0.18), (0.985, 400, 0.09)] {
+        let rest = (1.0 - likeness * likeness).sqrt();
+        let mut error = 0.0;
+        for seed in 0..4 {
+            let mut rng = TestRng::new(seed);
+            let mut sample = |n: usize| {
+                let mut columns = [const { Vec::new() }; 4];
+                for _ in 0..n {
+                    let [a, b, c, d] = [(); 4].map(|()| 4.0 * rng.unit() - 2.0);
+                    let row = [a, likeness * a + rest * b, likeness * a + rest * c, d];
+                    columns.iter_mut().zip(row).for_each(|(column, value)| column.push(value));
+                }
+                columns
+            };
+            let ([a, b, c, d], new) = (sample(n), sample(600));
+            let y: Vec<f64> =
+                truth(&a, &d).iter().map(|mean| mean + 0.3 * rng.normal()).collect();
+            let data = dataset(&[("a", &a), ("b", &b), ("c", &c), ("d", &d), ("y", &y)]);
+            let fit = fit_standard("y ~ s(a) + s(b) + s(c) + s(d)", &data, &config("gaussian"));
+            let at: Vec<(usize, &[f64])> = new.iter().map(Vec::as_slice).enumerate().collect();
+            error += rmse(&eta_at(&fit, 5, &at), &truth(&new[0], &new[3])) / 4.0;
+        }
+        assert!(error <= most, "likeness {likeness}, {n} rows: the error is {error}");
+    }
 }
 
 /// The null space stays linear, and the kernel is the cube of the distance: 2 (2 + s) - d = 3.
