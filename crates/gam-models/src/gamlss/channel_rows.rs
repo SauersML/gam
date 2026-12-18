@@ -946,20 +946,17 @@ impl Channels {
             .collect()
     }
 
-    /// The second derivative of `tr(W H)` in the coefficients, for a fixed `W`.
-    ///
-    /// At one row `tr(W Xᵀ M X)` is the product of `M` with `G = X W Xᵀ`, and the second
-    /// derivative of `M` along the channels `c` and `d` is `F[e_c, e_d]`.
-    pub(crate) fn trace_curvature<const K: usize, R: RowLoss<K> + Sync>(
+    /// `G = X W Xᵀ` at each of `n` rows. There `tr(W Xᵀ M X)` is the product of `M` with `G`.
+    fn grams<const K: usize>(
         &self,
         weight: &Array2<f64>,
-        rows: &[R],
-    ) -> Result<RowCoeffOperator, String> {
+        n: usize,
+    ) -> Result<Vec<[[f64; K]; K]>, String> {
         self.reads(weight.nrows())?;
         self.reads(weight.ncols())?;
-        let mut grams = vec![[[0.0; K]; K]; rows.len()];
+        let mut grams = vec![[[0.0; K]; K]; n];
         let chunk = chunk_rows(self.designs.len() * weight.ncols());
-        for (start, grams) in (0..rows.len()).step_by(chunk).zip(grams.chunks_mut(chunk)) {
+        for (start, grams) in (0..n).step_by(chunk).zip(grams.chunks_mut(chunk)) {
             let designs = self.design_rows(&(start..start + grams.len()));
             for (c, left) in self.on_rows(&designs, weight).iter().enumerate() {
                 for (d, right) in designs.iter().enumerate() {
@@ -972,6 +969,42 @@ impl Channels {
                 }
             }
         }
+        Ok(grams)
+    }
+
+    /// The slope of `tr(W H)` in the coefficients, for a fixed `W`.
+    pub(crate) fn trace_slope<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        weight: &Array2<f64>,
+        rows: &[R],
+    ) -> Result<Array1<f64>, String> {
+        let grams = self.grams::<K>(weight, rows.len())?;
+        let mut slope = Array1::<f64>::zeros(self.coefficient_count());
+        for c in self.reading_channels() {
+            // The two slots that `G` fills supply at most one derivative in `q0` each.
+            if R::ORDERS[c] > 2 {
+                continue;
+            }
+            let along = rows.par_iter().zip(&grams).enumerate().map(|(i, (row, gram))| {
+                let third = row.curvature(&[&unit(c)])?;
+                let product = gram.iter().zip(&third).map(|(gram, line)| dot(gram, line)).sum();
+                Ok::<_, String>(finite(i, product)?)
+            });
+            let along = Array1::from(along.collect::<Result<Vec<_>, String>>()?);
+            let mut slope_c = slope.slice_mut(s![self.ranges[c].clone()]);
+            slope_c += &self.designs[c].transpose_times(&along);
+        }
+        Ok(slope)
+    }
+
+    /// The second derivative of `tr(W H)` in the coefficients, for a fixed `W`. That of `M` along
+    /// the channels `c` and `d` is `F[e_c, e_d]`.
+    pub(crate) fn trace_curvature<const K: usize, R: RowLoss<K> + Sync>(
+        &self,
+        weight: &Array2<f64>,
+        rows: &[R],
+    ) -> Result<RowCoeffOperator, String> {
+        let grams = self.grams::<K>(weight, rows.len())?;
         let pairs = self.pairs::<K, R>(2);
         self.congruence::<K, R>(2, |i| {
             let mut curvature = [[0.0; K]; K];

@@ -474,22 +474,15 @@ where
         match err {
             EstimationError::LinearSystemSolveFailed(_)
             | EstimationError::HessianNotPositiveDefinite { .. } => true,
-            // A trial outside the link's domain is infeasible: it is damped, and neither projected
-            // nor the end of the fit.
-            EstimationError::InverseLinkDomainViolation { .. }
-            | EstimationError::PirlsRowGeometryUnrepresentable { .. } => true,
             EstimationError::InvalidInput(message) => {
                 let message = message.to_ascii_lowercase();
                 message.contains("nan")
                     || message.contains("non-finite")
                     || message.contains("infinite")
                     || message.contains("overflow")
-                    || message.contains("exceeds f64 range")
             }
-            // A trial at which the likelihood does not exist, such as a cumulative hazard that
-            // falls. More damping leads back.
-            EstimationError::ParameterConstraintViolation(_) => true,
-            _ => false,
+            // More damping leads back to where the likelihood has a value.
+            _ => err.is_outside_the_likelihood(),
         }
     }
     /// Where the trial left the link's domain, or `None` for any other failure.

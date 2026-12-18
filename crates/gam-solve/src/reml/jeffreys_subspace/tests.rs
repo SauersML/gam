@@ -387,6 +387,21 @@ fn the_term_is_silent_where_the_data_suffice() {
     assert!(!plan.reduced_information_is_singular());
 }
 
+/// A posterior has the prior of the fit where the data say something, and none of it where they
+/// say nothing about a direction.
+#[test]
+fn a_density_ends_where_a_direction_has_no_information() {
+    let information = array![[0.5, 0.2], [0.2, 40.0]];
+    let plan = JointJeffreysPlan::prepare(information.view(), Array2::eye(2).view()).unwrap();
+    let (value, weight) = plan.density().expect("a density");
+    assert!((value - plan.value()).abs() < 1e-6);
+    let apart = weight - plan.contracted_trace_weight();
+    assert!(apart.iter().all(|gap| gap.abs() < 1e-6), "{apart}");
+    let silent = array![[1e-30, 0.0], [0.0, 40.0]];
+    let plan = JointJeffreysPlan::prepare(silent.view(), Array2::eye(2).view()).unwrap();
+    assert!(plan.value().is_finite() && plan.density().is_none());
+}
+
 /// #3345: on one direction the score moves with the information as `½·a·d'(λ)`.
 #[test]
 fn the_score_band_is_the_information_band_through_the_slope() {

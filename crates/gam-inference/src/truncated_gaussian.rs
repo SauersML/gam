@@ -74,9 +74,10 @@ const TRAVEL_JITTER: f64 = 0.2;
 const FEWEST_KICKS: usize = 2;
 
 /// One chain's `log π(β)` up to a constant. It writes the gradient and returns
-/// `None` outside the support.
+/// `None` outside the support. An error ends the draws: a point that is taken for
+/// one outside, although its density is only unknown, is missing from them.
 pub(crate) type LogDensity<'a> =
-    Box<dyn FnMut(&Array1<f64>, &mut Array1<f64>) -> Option<f64> + Send + 'a>;
+    Box<dyn FnMut(&Array1<f64>, &mut Array1<f64>) -> Result<Option<f64>, String> + Send + 'a>;
 
 /// The Gaussian `N(center, scale²·H⁻¹)`.
 pub(crate) struct GaussianReference<'a> {
@@ -438,18 +439,21 @@ struct Residual<'a> {
 
 impl Residual<'_> {
     /// `log π` at whitened position `z`, with the force there left in
-    /// `proposal_force`.
+    /// `proposal_force`. `None` outside the support and where `f64` holds no value.
     fn evaluate(
         &mut self,
         kernel: &Kernel,
         z: &Array1<f64>,
         beta: &mut Array1<f64>,
-    ) -> Option<f64> {
+    ) -> Result<Option<f64>, String> {
         kernel.frame.coefficients(z, beta);
-        let value = (self.log_density)(beta, &mut self.beta_gradient)?;
+        let Some(value) = (self.log_density)(beta, &mut self.beta_gradient)? else {
+            return Ok(None);
+        };
         fast_av_into(&kernel.frame.coloring_t, &self.beta_gradient, &mut self.proposal_force);
         self.proposal_force += z;
-        (value.is_finite() && self.proposal_force.iter().all(|f| f.is_finite())).then_some(value)
+        let finite = value.is_finite() && self.proposal_force.iter().all(|f| f.is_finite());
+        Ok(finite.then_some(value))
     }
 }
 
@@ -480,7 +484,7 @@ impl<'a> Chain<'a> {
         };
         if let Some(residual) = chain.residual.as_mut() {
             residual.value = residual
-                .evaluate(kernel, &chain.position, &mut chain.beta)
+                .evaluate(kernel, &chain.position, &mut chain.beta)?
                 .ok_or("reflective HMC: the log posterior is not finite at the fitted coefficients")?;
             residual.force.assign(&residual.proposal_force);
         }
@@ -492,7 +496,7 @@ impl<'a> Chain<'a> {
         self.position = kernel.frame.whiten(&self.beta);
         if let Some(residual) = self.residual.as_mut() {
             residual.value = residual
-                .evaluate(kernel, &self.position, &mut self.beta)
+                .evaluate(kernel, &self.position, &mut self.beta)?
                 .ok_or("reflective HMC: the log posterior is not finite at a chain's own state")?;
             residual.force.assign(&residual.proposal_force);
         }
@@ -564,7 +568,7 @@ impl Kernel {
             let evaluated = residual.evaluate(self, &proposal, beta);
             residual.proposal = proposal;
             // A path that leaves the support is rejected whole, as is its reverse.
-            let Some(evaluated) = evaluated else {
+            let Some(evaluated) = evaluated? else {
                 return Ok(false);
             };
             value = evaluated;
@@ -1255,7 +1259,7 @@ mod tests {
                 let u = unmix.dot(beta);
                 let force = &shapes - &u.mapv(f64::exp);
                 gradient.assign(&unmix.t().dot(&force));
-                Some(shapes.dot(&u) - u.mapv(f64::exp).sum())
+                Ok(Some(shapes.dot(&u) - u.mapv(f64::exp).sum()))
             })
         };
         let draws = sample_reflective_hmc(
@@ -1353,7 +1357,7 @@ mod tests {
             Box::new(move |beta, gradient| {
                 let x = beta[0];
                 gradient[0] = 2.0 / x - 1.0;
-                support(x).then(|| 2.0 * x.ln() - x)
+                Ok(support(x).then(|| 2.0 * x.ln() - x))
             })
         };
         sample_reflective_hmc(
@@ -1388,6 +1392,30 @@ mod tests {
         assert!(error.contains("R-hat inf"), "{error}");
     }
 
+    /// Draws without the points at which the density could not be computed would be those of
+    /// another posterior.
+    #[test]
+    fn a_failed_evaluation_ends_the_draws_with_its_reason() {
+        let evaluator = || -> LogDensity<'_> {
+            Box::new(|beta, gradient| {
+                if beta[0] > 1.0 {
+                    return Err("no value above one".to_string());
+                }
+                gradient[0] = -beta[0];
+                Ok(Some(-0.5 * beta[0].powi(2)))
+            })
+        };
+        let reference = GaussianReference {
+            center: &array![0.0],
+            penalized_hessian: &array![[1.0]],
+            sqrt_scale: 1.0,
+        };
+        let error =
+            sample_reflective_hmc(&reference, &array![0.0], None, Some(&evaluator), 1000, 15)
+                .expect_err("a chain got there");
+        assert_eq!(error, "no value above one");
+    }
+
     /// Every variance of a Gaussian whose scales differ by `10⁴` is recovered from a
     /// reference that has four of the five wrong by four times, so the draws come from
     /// a refitted metric far from the identity.
@@ -1401,7 +1429,7 @@ mod tests {
             let precision = precision.clone();
             Box::new(move |beta, gradient| {
                 gradient.assign(&-(beta * &precision));
-                Some(0.5 * beta.dot(gradient))
+                Ok(Some(0.5 * beta.dot(gradient)))
             })
         };
         let draws = sample_reflective_hmc(

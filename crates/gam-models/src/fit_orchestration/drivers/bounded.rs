@@ -213,23 +213,23 @@ impl BoundedTangent {
 
     /// The log prior of the bounded coefficients at `coordinates`, with its slopes added to
     /// `gradient`. The default prior is the ridge `½·ridges[column]·t²` on the fitted coordinate
-    /// `t`. `None` where a prior cannot be represented.
+    /// `t`.
     pub fn log_prior(
         &self,
         coordinates: &Array1<f64>,
         ridges: &Array1<f64>,
         gradient: &mut Array1<f64>,
-    ) -> Option<f64> {
+    ) -> Result<f64, String> {
         let mut sum = 0.0;
         for column in &self.0 {
             let index = column.term.col_idx;
             let logit = column.logit_at(coordinates[index]);
-            let [value, slope, ..] = bounded_log_prior(logit, &column.term.prior).ok()?;
+            let [value, slope, ..] = bounded_log_prior(logit, &column.term.prior)?;
             let from_center = logit - column.term.latent_center;
             sum += value - 0.5 * ridges[index] * from_center.powi(2);
             gradient[index] += (slope - ridges[index] * from_center) / column.slope;
         }
-        Some(sum)
+        Ok(sum)
     }
 }
 

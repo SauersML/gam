@@ -269,10 +269,7 @@ impl JointJeffreysPlan {
         z_j: ArrayView2<'_, f64>,
         assembly_band: Option<ArrayView2<'_, f64>>,
     ) -> Result<Self, String> {
-        let mut plan = Self::diagnose(h_joint, z_j)?;
-        if let Some(band) = assembly_band {
-            plan.add_assembly_band(band)?;
-        }
+        let plan = Self::diagnose_with_assembly_band(h_joint, z_j, assembly_band)?;
         let band = plan.information_rounding_band;
         if !plan.evals.is_empty() && plan.evals.iter().all(|lambda| lambda.abs() <= band) {
             let (lambda_min, lambda_max) = plan.information_extrema();
@@ -283,6 +280,19 @@ impl JointJeffreysPlan {
                  eigensolve), so the term has no information to price",
                 plan.evals.len(),
             ));
+        }
+        Ok(plan)
+    }
+
+    /// [`Self::prepare_with_assembly_band`] without its refusal.
+    pub fn diagnose_with_assembly_band(
+        h_joint: ArrayView2<'_, f64>,
+        z_j: ArrayView2<'_, f64>,
+        assembly_band: Option<ArrayView2<'_, f64>>,
+    ) -> Result<Self, String> {
+        let mut plan = Self::diagnose(h_joint, z_j)?;
+        if let Some(band) = assembly_band {
+            plan.add_assembly_band(band)?;
         }
         Ok(plan)
     }
@@ -355,6 +365,23 @@ impl JointJeffreysPlan {
     /// `Φ`.
     pub fn value(&self) -> f64 {
         0.5 * self.evals.iter().map(|&lambda| spectral::value(lambda)).sum::<f64>()
+    }
+
+    /// `Φ` and the `K` of its slope ([`Self::contracted_trace_weight`]) without the smoothing at
+    /// `spectral::RESOLVED_INFORMATION`, for a density of the coefficients.
+    ///
+    /// The smoothing gives a fit its derivatives everywhere, and levels `Φ` off where a direction
+    /// loses its information. The likelihood of separated data is level there too, so with the
+    /// smoothed prior their posterior has no finite mass. `None` where the information of some
+    /// direction is not told from zero: Jeffreys' density goes to zero with it.
+    pub fn density(&self) -> Option<(f64, Array2<f64>)> {
+        if self.evals.iter().any(|&lambda| lambda <= self.information_rounding_band) {
+            return None;
+        }
+        let (values, slopes): (Vec<f64>, Vec<f64>) =
+            self.evals.iter().map(|&lambda| spectral::unsmoothed(lambda)).unzip();
+        let weight = conjugate(self.basis.view(), &Array2::from_diag(&Array1::from(slopes)));
+        Some((0.5 * values.iter().sum::<f64>(), weight))
     }
 
     /// The rounding one evaluation of [`Self::value`] carries (gam#2718): the eigensolve returns

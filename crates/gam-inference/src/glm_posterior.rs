@@ -4,10 +4,10 @@
 use gam_linalg::faer_ndarray::{fast_atv, fast_av_into};
 use gam_models::wiggle::CentredWarp;
 use gam_problem::types::{
-    GlmLikelihoodSpec, InverseLink, LikelihoodScaleMetadata, LikelihoodSpec,
-    ResolvedLikelihoodScale, ResponseFamily,
+    GlmLikelihoodSpec, LikelihoodScaleMetadata, LikelihoodSpec, ResolvedLikelihoodScale,
+    ResponseFamily,
 };
-use gam_solve::estimate::reml::FirthDenseOperator;
+use gam_solve::estimate::reml::JeffreysHalfLogDet;
 use gam_solve::estimate::{UnifiedFitResult, validate_explicit_dense_hessian_for_whitening};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 
@@ -61,6 +61,8 @@ pub struct GlmPosterior<'a> {
     glm: GlmFlatInputs<'a>,
     likelihood: GlmLikelihoodSpec,
     cov_scale: f64,
+    /// Of a Firth fit.
+    jeffreys: Option<JeffreysHalfLogDet>,
 }
 
 impl<'a> GlmPosterior<'a> {
@@ -102,12 +104,17 @@ impl<'a> GlmPosterior<'a> {
         {
             return Err(format!("GLM posterior: the offset must hold {n} finite values"));
         }
-        Ok(Self { glm, likelihood, cov_scale })
+        let jeffreys = glm
+            .firth_bias_reduction
+            .then(|| JeffreysHalfLogDet::new(&likelihood.spec.link, glm.x, Some(glm.weights)))
+            .transpose()
+            .map_err(|error| format!("the Jeffreys prior of the design: {error}"))?;
+        Ok(Self { glm, likelihood, cov_scale, jeffreys })
     }
 
     /// An evaluator with buffers of its own.
     pub(crate) fn log_density(&self) -> LogDensity<'_> {
-        let Self { glm, likelihood, cov_scale } = self;
+        let Self { glm, likelihood, cov_scale, jeffreys } = self;
         let (n, columns) = glm.x.dim();
         let [mut eta, mut score] = [(); 2].map(|()| Array1::<f64>::zeros(n));
         let mut penalty_gradient = Array1::<f64>::zeros(glm.penalty_matrix.nrows());
@@ -118,41 +125,39 @@ impl<'a> GlmPosterior<'a> {
                 eta += offset;
             }
             let bases = match glm.warp {
-                Some(warp) => {
-                    Some([warp.basis(eta.view(), 0).ok()?, warp.basis(eta.view(), 1).ok()?])
-                }
+                Some(warp) => Some([warp.basis(eta.view(), 0)?, warp.basis(eta.view(), 1)?]),
                 None => None,
             };
             if let Some([bends, _]) = &bases {
                 eta += &bends.dot(&warp_beta);
             }
-            let mut value = gam_solve::pirls::eta_log_likelihood_value_and_score_into(
+            let mut value = match gam_solve::pirls::eta_log_likelihood_value_and_score_into(
                 glm.y,
                 &eta,
                 likelihood,
                 glm.weights,
                 &mut score,
-            )
-            .ok()?;
+            ) {
+                Err(error) if error.is_outside_the_likelihood() => return Ok(None),
+                value => value.map_err(|error| error.to_string())?,
+            };
             if let Some([bends, slopes]) = &bases {
                 gradient.slice_mut(s![columns..]).assign(&fast_atv(bends, &score));
                 score *= &(slopes.dot(&warp_beta) + 1.0);
             }
             gradient.slice_mut(s![..columns]).assign(&fast_atv(glm.x, &score));
-            if glm.firth_bias_reduction {
-                let (half_log_det, jeffreys_gradient) = jeffreys_log_density_and_gradient(
-                    &likelihood.spec.link,
-                    glm.x,
-                    glm.weights,
-                    &eta,
-                )
-                .ok()?;
+            if let Some(jeffreys) = jeffreys {
+                let Some((half_log_det, slopes)) =
+                    jeffreys.with_slopes(&eta).map_err(|error| error.to_string())?
+                else {
+                    return Ok(None);
+                };
                 value += half_log_det;
-                *gradient += &jeffreys_gradient;
+                *gradient += &slopes;
             }
             fast_av_into(&glm.penalty_matrix, beta, &mut penalty_gradient);
             gradient.scaled_add(-cov_scale.recip(), &penalty_gradient);
-            Some(value - 0.5 * beta.dot(&penalty_gradient) / cov_scale)
+            Ok(Some(value - 0.5 * beta.dot(&penalty_gradient) / cov_scale))
         })
     }
 }
@@ -267,27 +272,6 @@ fn validate_hmc_arrays(
         }
     }
     Ok(())
-}
-
-/// `½ log|I(β)|` over the identifiable subspace and its gradient, from the
-/// operator the REML path differentiates. The Fisher weights are those of the
-/// fitted inverse link: at `η = 0` the logit's is `1/4` and the probit's `2/π`.
-fn jeffreys_log_density_and_gradient(
-    link: &InverseLink,
-    x: &Array2<f64>,
-    weights: ArrayView1<'_, f64>,
-    eta: &Array1<f64>,
-) -> Result<(f64, Array1<f64>), String> {
-    if x.is_empty() || weights.iter().all(|w| *w == 0.0) {
-        return Ok((0.0, Array1::zeros(x.ncols())));
-    }
-    if weights.iter().all(|&w| w == 1.0) {
-        FirthDenseOperator::build_for_link(link, x, eta)
-    } else {
-        FirthDenseOperator::build_with_observation_weights_for_link(link, x, eta, weights)
-    }
-    .map(|op| op.jeffreys_logdet_and_beta_gradient())
-    .map_err(|error| format!("Jeffreys operator failed: {error}"))
 }
 
 #[cfg(test)]
