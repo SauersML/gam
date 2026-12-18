@@ -66,7 +66,6 @@ impl AffineFaceReml {
             response.view(),
             tangent_penalty.view(),
             Some(weights),
-            None,
         )?;
 
         // Slide the particular point to the face's least penalty. In the pencil's
@@ -260,8 +259,6 @@ fn vertex_problem(
             eigenvectors: empty(),
             coefficient_basis: empty(),
             data_null_basis: empty(),
-            xtwx_fingerprint: 0,
-            penalty_fingerprint: 0,
             logdet_xtwx: 0.0,
             logdet_penalty_positive: 0.0,
             penalty_rank: 0,

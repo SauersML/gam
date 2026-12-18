@@ -220,6 +220,24 @@ impl ModalFit {
         penalty_inverse: impl Fn(usize) -> Result<Array2<f64>, EstimationError>,
     ) -> Result<InputCotangents, EstimationError> {
         let responses = self.deviances.len();
+        let (n, p) = data.design.dim();
+        if let Some(seed) = &outputs.coefficients {
+            require_finite_shape("grad_coefficients", seed, &[p, responses])?;
+        }
+        if let Some(seed) = &outputs.fitted {
+            require_finite_shape("grad_fitted", seed, &[n, responses])?;
+        }
+        for (name, seed) in
+            [("grad_log_lambdas", &outputs.log_strengths), ("grad_edf", &outputs.edf)]
+        {
+            require_finite_shape(name, seed, &[self.blocks.len()])?;
+        }
+        if !outputs.reml_score.is_finite() {
+            crate::bail_invalid_estim!(
+                "grad_reml_score must be finite; got {}",
+                outputs.reml_score
+            );
+        }
         let precisions = self.precisions();
         let of_logdets = 0.5 * outputs.reml_score * responses as f64;
         let pull = &self.modal * &self.penalty.view().insert_axis(Axis(1));

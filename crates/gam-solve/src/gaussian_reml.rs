@@ -6,7 +6,6 @@ use gam_linalg::faer_ndarray::{
     FaerArrayView, FaerCholesky, FaerEigh, FaerSvd, fast_ab, fast_atb, fast_xt_diag_x,
     fast_xt_diag_y, rrqr_with_permutation,
 };
-use gam_linalg::matrix::array2_bits_fingerprint;
 
 use gam_linalg::roundoff::{UNIT_ROUNDOFF, accumulation_growth};
 use gam_linalg::triangular::{
@@ -574,7 +573,7 @@ pub fn gaussian_reml_fit_blocks_exact(
             y,
             penalties[0].view(),
             Some(profile.weights.view()),
-            init_rhos.map(|rhos| rhos[0]),
+            init_rhos.map(|rhos| rhos[0].exp().ln()),
         )?;
         let lambdas = Array1::from_elem(1, one.lambda);
         profile.require_identified(lambdas.view())?;
@@ -682,8 +681,6 @@ pub struct GaussianRemlEigenCache {
     pub eigenvectors: Array2<f64>,
     pub coefficient_basis: Array2<f64>,
     pub data_null_basis: Array2<f64>,
-    pub xtwx_fingerprint: u64,
-    pub penalty_fingerprint: u64,
     pub logdet_xtwx: f64,
     pub logdet_penalty_positive: f64,
     pub penalty_rank: usize,
@@ -753,8 +750,7 @@ struct GaussianRemlPrepared {
     /// with weight `0` are excluded (see [`weighted_row_count`]).
     n_effective: usize,
     n_outputs: usize,
-    /// Observation-density measure, rebuilt from this fit's weights. It is not
-    /// a property of the reusable X'WX/penalty eigensystem.
+    /// The weights' share in the density of the observations.
     observation_measure: TermDerivs,
 }
 
@@ -1142,23 +1138,7 @@ pub fn gaussian_reml_multi_closed_form(
     weights: Option<ArrayView1<'_, f64>>,
     init_rho: Option<f64>,
 ) -> Result<GaussianRemlMultiResult, EstimationError> {
-    let init_lambda = init_rho.map(f64::exp);
-    gaussian_reml_multi_closed_form_with_cache(x, y, penalty, weights, init_lambda, None)
-}
-
-pub fn gaussian_reml_multi_closed_form_with_cache(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    eigen_cache: Option<&GaussianRemlEigenCache>,
-) -> Result<GaussianRemlMultiResult, EstimationError> {
-    let prepared = prepare_gaussian_reml(x, y, penalty, weights, eigen_cache)?;
-    let init_rho = init_lambda
-        .map(validate_initial_lambda)
-        .transpose()?
-        .map(f64::ln);
+    let prepared = prepare_gaussian_reml(x, y, penalty, weights)?;
     let (rho, rho_domain) = optimize_rho(&prepared, init_rho)?;
     let eval = prepared.evaluate(rho);
     let lambda = gam_problem::checked_exp_log_strength(rho)
@@ -1182,35 +1162,9 @@ pub fn gaussian_reml_multi_closed_form_with_cache(
     })
 }
 
+/// The derivative of a loss by the inputs of [`gaussian_reml_multi_closed_form`], from its
+/// derivatives by the outputs of `fit`, which is the fit of these inputs.
 pub fn gaussian_reml_multi_closed_form_backward(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    init_lambda: Option<f64>,
-    upstream_lambda: f64,
-    upstream_coefficients: Option<ArrayView2<'_, f64>>,
-    upstream_fitted: Option<ArrayView2<'_, f64>>,
-    upstream_reml_score: f64,
-    upstream_edf: f64,
-) -> Result<GaussianRemlBackwardResult, EstimationError> {
-    let fit =
-        gaussian_reml_multi_closed_form_with_cache(x, y, penalty, weights, init_lambda, None)?;
-    gaussian_reml_multi_closed_form_backward_from_fit(
-        x,
-        y,
-        penalty,
-        weights,
-        &fit,
-        upstream_lambda,
-        upstream_coefficients,
-        upstream_fitted,
-        upstream_reml_score,
-        upstream_edf,
-    )
-}
-
-pub fn gaussian_reml_multi_closed_form_backward_from_fit(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
     penalty: ArrayView2<'_, f64>,
@@ -1222,17 +1176,6 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
     upstream_reml_score: f64,
     upstream_edf: f64,
 ) -> Result<GaussianRemlBackwardResult, EstimationError> {
-    validate_gaussian_reml_backward_upstreams(
-        x,
-        y,
-        penalty,
-        upstream_lambda,
-        upstream_coefficients,
-        upstream_fitted,
-        upstream_reml_score,
-        upstream_edf,
-    )?;
-    validate_gaussian_reml_forward_fit(x, y, penalty, weights, fit)?;
     // The implicit-function channel dλ̂/d(inputs) = −V_ρθ/V_ρρ is the derivative of an INTERIOR
     // stationary root only. Two selections break its premise:
     //
@@ -1291,109 +1234,6 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
         grad_penalty: inputs.penalties.swap_remove(0),
         grad_weights: inputs.weights,
     })
-}
-
-pub(crate) fn validate_gaussian_reml_backward_upstreams(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    upstream_lambda: f64,
-    upstream_coefficients: Option<ArrayView2<'_, f64>>,
-    upstream_fitted: Option<ArrayView2<'_, f64>>,
-    upstream_reml_score: f64,
-    upstream_edf: f64,
-) -> Result<(), EstimationError> {
-    if !(upstream_lambda.is_finite() && upstream_reml_score.is_finite() && upstream_edf.is_finite())
-    {
-        crate::bail_invalid_estim!("Gaussian REML backward upstream scalars must be finite");
-    }
-    if let Some(upstream_coefficients) = upstream_coefficients {
-        if upstream_coefficients.dim() != (x.ncols(), y.ncols()) {
-            crate::bail_invalid_estim!(
-                "Gaussian REML backward coefficient upstream shape mismatch: expected {}x{}, got {}x{}",
-                x.ncols(),
-                y.ncols(),
-                upstream_coefficients.nrows(),
-                upstream_coefficients.ncols()
-            );
-        }
-        if upstream_coefficients.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!(
-                "Gaussian REML backward coefficient upstream must be finite"
-            );
-        }
-    }
-    if let Some(upstream_fitted) = upstream_fitted {
-        if upstream_fitted.dim() != y.dim() {
-            crate::bail_invalid_estim!(
-                "Gaussian REML backward fitted upstream shape mismatch: expected {}x{}, got {}x{}",
-                y.nrows(),
-                y.ncols(),
-                upstream_fitted.nrows(),
-                upstream_fitted.ncols()
-            );
-        }
-        if upstream_fitted.iter().any(|value| !value.is_finite()) {
-            crate::bail_invalid_estim!("Gaussian REML backward fitted upstream must be finite");
-        }
-    }
-    validate_gaussian_reml_design(x, penalty, None)?;
-    Ok(())
-}
-
-fn validate_gaussian_reml_forward_fit(
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-    fit: &GaussianRemlMultiResult,
-) -> Result<(), EstimationError> {
-    // Fingerprint the canonicalized penalty: caches are keyed on the
-    // symmetric average, and the caller may hand us a raw input (e.g. a
-    // single-entry-perturbed matrix produced by ``torch.autograd.gradcheck``).
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let n = x.nrows();
-    let p = x.ncols();
-    let d = y.ncols();
-    validate_gaussian_reml_design(x, penalty, weights)?;
-    validate_gaussian_reml_eigen_cache(&fit.cache, p)?;
-    if y.nrows() != n
-        || fit.coefficients.dim() != (p, d)
-        || fit.fitted.dim() != (n, d)
-        || fit.sigma2.len() != d
-    {
-        crate::bail_invalid_estim!(
-            "Gaussian REML backward forward-state shape mismatch: expected coefficients=({p},{d}), fitted=({n},{d}), sigma2={d}"
-        );
-    }
-    if !(fit.lambda.is_finite()
-        && fit.lambda > 0.0
-        && fit.rho.is_finite()
-        && fit.reml_score.is_finite()
-        && fit.reml_hess_rho.is_finite()
-        && fit.edf.is_finite())
-        || fit.coefficients.iter().any(|value| !value.is_finite())
-        || fit.fitted.iter().any(|value| !value.is_finite())
-        || fit
-            .sigma2
-            .iter()
-            .any(|value| !value.is_finite() || *value <= 0.0)
-    {
-        crate::bail_invalid_estim!(
-            "Gaussian REML backward requires a finite forward state with positive profiled scales"
-        );
-    }
-    let penalty_fingerprint = array2_bits_fingerprint(&penalty);
-    if fit.cache.penalty_fingerprint != penalty_fingerprint {
-        crate::bail_invalid_estim!("Gaussian REML backward forward-state penalty mismatch");
-    }
-    let weight = gaussian_reml_weights(n, weights)?;
-    let xtwx = dense_xt_diag_x(x, weight.view());
-    if fit.cache.xtwx_fingerprint != array2_bits_fingerprint(&xtwx) {
-        crate::bail_invalid_estim!("Gaussian REML backward forward-state X'WX mismatch");
-    }
-    Ok(())
 }
 
 /// Relative rank tolerance in the supplied penalty's coefficient frame.
@@ -1467,11 +1307,6 @@ impl<'a> PenaltyRangeSpectrum<'a> {
     fn iter(&self) -> impl Iterator<Item = f64> + '_ {
         (0..self.len()).map(move |index| self.get(index))
     }
-
-    /// Check that every direction of the declared range has positive curvature.
-    fn rank(&self) -> usize {
-        self.iter().filter(|&delta| delta > 0.0).count()
-    }
 }
 
 /// The Moore–Penrose inverse `S⁺`, the matrix with `d log|S|₊ = tr(S⁺·dS)`.
@@ -1544,26 +1379,12 @@ pub(crate) fn rho_is_box_active(rho: f64, (lower, upper): (f64, f64)) -> bool {
         || rho >= upper - f64::EPSILON * upper.abs().max(1.0)
 }
 
-fn validate_initial_lambda(lambda: f64) -> Result<f64, EstimationError> {
-    if lambda.is_finite() && lambda > 0.0 {
-        Ok(lambda)
-    } else {
-        Err(EstimationError::InvalidInput(format!(
-            "Gaussian REML initial lambda must be finite and positive; got {lambda}"
-        )))
-    }
-}
-
 fn dense_ab(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Array2<f64> {
     fast_ab(&a, &b)
 }
 
 fn dense_atb(a: ArrayView2<'_, f64>, b: ArrayView2<'_, f64>) -> Array2<f64> {
     fast_atb(&a, &b)
-}
-
-fn dense_xt_diag_x(x: ArrayView2<'_, f64>, w: ArrayView1<'_, f64>) -> Array2<f64> {
-    fast_xt_diag_x(&x, &w)
 }
 
 /// Householder QR `W½X = Q·R` of the weighted design, with the row signs `D` that give
@@ -1727,11 +1548,10 @@ fn weighted_design_range(
 fn gaussian_reml_eigen_cache_from_design_range(
     range: &WeightedDesignRange,
     penalty: ArrayView2<'_, f64>,
-    xtwx_fingerprint: u64,
 ) -> Result<GaussianRemlEigenCache, EstimationError> {
     let lower = range.factor.upper.t().to_owned();
     let Some(range_basis) = range.range_basis.as_ref() else {
-        return gaussian_reml_eigen_cache_from_lower(lower, penalty, xtwx_fingerprint);
+        return gaussian_reml_eigen_cache_from_lower(lower, penalty);
     };
     let null_basis = &range.null_basis;
     let unidentified = || EstimationError::ModelIsUnidentified {
@@ -1771,8 +1591,7 @@ fn gaussian_reml_eigen_cache_from_design_range(
         column.mapv_inplace(|entry| entry / value.sqrt());
     }
 
-    let mut cache =
-        gaussian_reml_eigen_cache_from_lower(lower, schur.view(), xtwx_fingerprint)?;
+    let mut cache = gaussian_reml_eigen_cache_from_lower(lower, schur.view())?;
     let natural_rank = natural_eigenvalues
         .iter()
         .filter(|&&value| value > natural_tolerance)
@@ -1788,7 +1607,6 @@ fn gaussian_reml_eigen_cache_from_design_range(
         - null_eigenvalues.iter().map(|value| value.ln()).sum::<f64>();
     cache.coefficient_basis = dense_ab(transform.view(), cache.coefficient_basis.view());
     cache.data_null_basis = data_null_basis;
-    cache.penalty_fingerprint = array2_bits_fingerprint(&penalty);
     Ok(cache)
 }
 
@@ -1829,27 +1647,6 @@ fn rotated_weighted_response(
     (head, unpenalized_residual)
 }
 
-fn validate_gaussian_reml_design(
-    x: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: Option<ArrayView1<'_, f64>>,
-) -> Result<(), EstimationError> {
-    let n = x.nrows();
-    let p = x.ncols();
-    if penalty.nrows() != p || penalty.ncols() != p {
-        crate::bail_invalid_estim!(
-            "Gaussian REML penalty shape mismatch: expected {p}x{p}, got {}x{}",
-            penalty.nrows(),
-            penalty.ncols()
-        );
-    }
-    if x.iter().chain(penalty.iter()).any(|v| !v.is_finite()) {
-        crate::bail_invalid_estim!("Gaussian REML inputs must be finite");
-    }
-    gaussian_reml_weights(n, weights)?;
-    Ok(())
-}
-
 /// `ν = rows − dim null(S)`. Without a residual degree of freedom the unpenalized
 /// directions reproduce the response at every `λ`, and there is no scale to profile.
 fn residual_degrees_of_freedom(rows: usize, nullity: usize) -> Result<f64, EstimationError> {
@@ -1886,13 +1683,11 @@ pub(crate) fn gaussian_reml_weights(
 pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     lower: Array2<f64>,
     penalty: ArrayView2<'_, f64>,
-    xtwx_fingerprint: u64,
 ) -> Result<GaussianRemlEigenCache, EstimationError> {
     let p = lower.nrows();
     if lower.ncols() != p {
         crate::bail_invalid_estim!("Gaussian REML Cholesky factor must be square");
     }
-    let penalty_fingerprint = array2_bits_fingerprint(&penalty);
     let logdet_xtwx = 2.0 * lower.diag().iter().map(|v| v.ln()).sum::<f64>();
     // Congruence preserves rank. Determine it in the supplied penalty's frame:
     // data whitening can give even S=I a 1e12 spectral spread (#2833).
@@ -1960,8 +1755,6 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
         eigenvectors,
         coefficient_basis,
         data_null_basis: Array2::zeros((p, 0)),
-        xtwx_fingerprint,
-        penalty_fingerprint,
         logdet_xtwx,
         logdet_penalty_positive,
         penalty_rank,
@@ -1969,96 +1762,19 @@ pub(crate) fn gaussian_reml_eigen_cache_from_lower(
     })
 }
 
-fn validate_gaussian_reml_eigen_cache(
-    cache: &GaussianRemlEigenCache,
-    p: usize,
-) -> Result<(), EstimationError> {
-    let data_rank = cache.coefficient_basis.ncols();
-    if data_rank > p
-        || cache.penalty_eigenvalues.len() != data_rank
-        || cache.eigenvectors.dim() != (data_rank, data_rank)
-        || cache.coefficient_basis.dim() != (p, data_rank)
-        || cache.data_null_basis.dim() != (p, p - data_rank)
-    {
-        crate::bail_invalid_estim!(
-            "Gaussian REML eigen cache dimension mismatch: expected {p} coefficients"
-        );
-    }
-    if cache.penalty_rank > data_rank
-        || cache.nullity > data_rank
-        || cache.penalty_rank + cache.nullity != data_rank
-    {
-        crate::bail_invalid_estim!(
-            "Gaussian REML eigen cache rank/nullity mismatch: rank={}, nullity={}, data rank={data_rank}",
-            cache.penalty_rank,
-            cache.nullity
-        );
-    }
-    if !(cache.logdet_xtwx.is_finite() && cache.logdet_penalty_positive.is_finite()) {
-        crate::bail_invalid_estim!("Gaussian REML eigen cache log-determinants must be finite");
-    }
-    if cache
-        .penalty_eigenvalues
-        .iter()
-        .any(|value| !value.is_finite() || *value < 0.0)
-        || cache.eigenvectors.iter().any(|value| !value.is_finite())
-        || cache
-            .coefficient_basis
-            .iter()
-            .chain(cache.data_null_basis.iter())
-            .any(|value| !value.is_finite())
-    {
-        crate::bail_invalid_estim!(
-            "Gaussian REML eigen cache entries must be finite with non-negative eigenvalues"
-                .to_string(),
-        );
-    }
-    if cache.penalty_eigenvalues.windows(2).into_iter().any(|pair| pair[0] > pair[1]) {
-        crate::bail_invalid_estim!("Gaussian REML eigen cache spectrum must be ascending");
-    }
-    if cache.penalty_eigenvalues.iter().take(cache.nullity).any(|&value| value != 0.0) {
-        crate::bail_invalid_estim!("Gaussian REML eigen cache null modes must be exactly zero");
-    }
-    // All declared range directions must remain positive after whitening.
-    let spectrum = PenaltyRangeSpectrum::of(cache);
-    let classified_rank = spectrum.rank();
-    if classified_rank != cache.penalty_rank {
-        crate::bail_invalid_estim!(
-            "Gaussian REML eigen cache reports penalty_rank={} but {classified_rank} of its {data_rank} \
-             eigenvalues in its declared range are positive; the log-determinant sums run over the \
-             directions that clear it while log|S|₊ and the gradient offset are denominated in \
-             penalty_rank, so the two must be the same count",
-            cache.penalty_rank
-        );
-    }
-    Ok::<(), _>(())
-}
-
 fn prepare_gaussian_reml(
     x: ArrayView2<'_, f64>,
     y: ArrayView2<'_, f64>,
     penalty: ArrayView2<'_, f64>,
     weights: Option<ArrayView1<'_, f64>>,
-    eigen_cache: Option<&GaussianRemlEigenCache>,
 ) -> Result<GaussianRemlPrepared, EstimationError> {
-    // Enforce the symmetric-S contract once at the central forward chokepoint;
-    // every closed-form forward path funnels through here.
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let n = x.nrows();
-    let p = x.ncols();
+    let (n, p) = x.dim();
     let d = y.ncols();
-    validate_gaussian_reml_design(x, penalty, weights)?;
-    if y.nrows() != n {
-        crate::bail_invalid_estim!(
-            "Gaussian REML row mismatch: X has {n} rows but Y has {}",
-            y.nrows()
-        );
-    }
-    if y.iter().any(|v| !v.is_finite()) {
-        crate::bail_invalid_estim!("Gaussian REML inputs must be finite");
-    }
+    require_finite_shape("x", &x, &[n, p])?;
+    require_finite_shape("y", &y, &[n, d])?;
+    require_finite_shape("penalty", &penalty, &[p, p])?;
     let weight = gaussian_reml_weights(n, weights)?;
+    let penalty = canonicalize_penalty(penalty);
     let n_effective = weighted_row_count(weight.view());
 
     let ywy = Array1::from_iter((0..d).map(|j| {
@@ -2068,41 +1784,12 @@ fn prepare_gaussian_reml(
         }
         value
     }));
-    let xtwx = dense_xt_diag_x(x, weight.view());
-
-    // A supplied cache and a built one read the response through the same Householder
-    // factor of `W½X` (see [`rotated_weighted_response`]). A supplied cache built from
-    // `XᵀWX` holds that factor's `D·R` as its Cholesky factor. On a rank-deficient
-    // design the factor is of `W½X·Z₁` (see [`WeightedDesignRange`]).
     let range = weighted_design_range(x, weight.view())?;
-    let cache = match eigen_cache {
-        Some(cache) => {
-            validate_gaussian_reml_eigen_cache(cache, p)?;
-            let data_rank = range.factor.upper.ncols();
-            if cache.coefficient_basis.ncols() != data_rank {
-                crate::bail_invalid_estim!(
-                    "Gaussian REML eigen cache design rank mismatch: cache has {}, design has {data_rank}",
-                    cache.coefficient_basis.ncols()
-                );
-            }
-            let xtwx_fingerprint = array2_bits_fingerprint(&xtwx);
-            if cache.xtwx_fingerprint != xtwx_fingerprint {
-                crate::bail_invalid_estim!("Gaussian REML eigen cache X'WX mismatch");
-            }
-            let penalty_fingerprint = array2_bits_fingerprint(&penalty);
-            if cache.penalty_fingerprint != penalty_fingerprint {
-                crate::bail_invalid_estim!("Gaussian REML eigen cache penalty mismatch");
-            }
-            cache.clone()
-        }
-        None => gaussian_reml_eigen_cache_from_design_range(
-            &range, penalty, array2_bits_fingerprint(&xtwx),
-        )?,
-    };
-    let factor = range.factor;
+    let cache = gaussian_reml_eigen_cache_from_design_range(&range, penalty.view())?;
     residual_degrees_of_freedom(n_effective, cache.nullity)?;
     // `c = Vᵀ·(D·R)⁻ᵀ·XᵀWy`, read off the rotated response rather than solved for.
-    let (rotated_head, unpenalized_residual) = rotated_weighted_response(&factor, weight.view(), y);
+    let (rotated_head, unpenalized_residual) =
+        rotated_weighted_response(&range.factor, weight.view(), y);
     let projected_rhs = dense_atb(cache.eigenvectors.view(), rotated_head.view());
     let projected_rhs_squared = projected_rhs.mapv(|value| value * value);
 
@@ -3186,8 +2873,6 @@ pub(crate) fn reml_log_lambda_of_spectrum(
                 eigenvectors: no_basis.clone(),
                 coefficient_basis: no_basis.clone(),
                 data_null_basis: no_basis.clone(),
-                xtwx_fingerprint: 0,
-                penalty_fingerprint: 0,
                 logdet_xtwx: 0.0,
                 logdet_penalty_positive: 0.0,
                 penalty_rank: modes.len(),
@@ -3278,15 +2963,7 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
 ) -> Result<GaussianRemlBlocksBackwardAnalytic, EstimationError> {
     let profile = GaussianRemlBlocksProfile::new(designs, penalties, y, Some(weights))?;
     let blocks = profile.blocks();
-    let (n, p) = profile.design.dim();
-    let responses = y.ncols();
     require_finite_shape("log_lambdas", &ArrayView1::from(rhos), &[blocks.len()])?;
-    if let Some(seed) = grad_coefficients {
-        require_finite_shape("grad_coefficients", &seed, &[p, responses])?;
-    }
-    if let Some(seed) = grad_fitted {
-        require_finite_shape("grad_fitted", &seed, &[n, responses])?;
-    }
     for (name, seed) in [
         ("grad_lambdas", grad_lambdas),
         ("grad_log_lambdas", grad_log_lambdas),
@@ -3295,9 +2972,6 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
         if let Some(seed) = seed {
             require_finite_shape(name, &seed, &[blocks.len()])?;
         }
-    }
-    if !grad_reml_score.is_finite() {
-        crate::bail_invalid_estim!("grad_reml_score must be finite; got {grad_reml_score}");
     }
 
     // The one-block forward is an exact algebraic reduction through the scalar closed-form
@@ -3308,15 +2982,14 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
             .map_err(|error| EstimationError::InvalidInput(error.to_string()))?;
         let upstream_lambda = grad_lambdas.map_or(0.0, |gradient| gradient[0])
             + grad_log_lambdas.map_or(0.0, |gradient| gradient[0] / lambda);
-        let fit = gaussian_reml_multi_closed_form_with_cache(
+        let fit = gaussian_reml_multi_closed_form(
             profile.design.view(),
             y,
             penalties[0].view(),
             Some(weights),
-            Some(lambda),
-            None,
+            Some(lambda.ln()),
         )?;
-        let backward = gaussian_reml_multi_closed_form_backward_from_fit(
+        let backward = gaussian_reml_multi_closed_form_backward(
             profile.design.view(),
             y,
             penalties[0].view(),
@@ -3464,7 +3137,7 @@ mod tests {
                 self.y.view(),
                 self.penalty.view(),
                 Some(self.weights.view()),
-                None,
+                &self.fit(),
                 lambda,
                 Some(coefficients.view()),
                 Some(fitted.view()),
@@ -3584,7 +3257,7 @@ mod tests {
     }
 
     fn prepared(x: &Array2<f64>, y: &Array2<f64>, penalty: &Array2<f64>) -> GaussianRemlPrepared {
-        prepare_gaussian_reml(x.view(), y.view(), penalty.view(), None, None)
+        prepare_gaussian_reml(x.view(), y.view(), penalty.view(), None)
             .expect("a finite design of full rank")
     }
 
@@ -3607,8 +3280,6 @@ mod tests {
                 eigenvectors: Array2::eye(p),
                 coefficient_basis: Array2::eye(p),
                 data_null_basis: Array2::zeros((p, 0)),
-                xtwx_fingerprint: 0,
-                penalty_fingerprint: 0,
                 logdet_xtwx: 0.0,
                 logdet_penalty_positive: range().map(|delta| delta.ln()).sum(),
                 penalty_rank: range().count(),
@@ -3993,40 +3664,7 @@ mod tests {
         }
     }
 
-    /// Negating a column changes the Gram by an even number of sign bits only. Coefficients are
-    /// read through the basis in the cache, so the cache of the other design has to be refused.
-    #[test]
-    fn a_cache_is_refused_for_the_design_with_a_negated_column() {
-        let x = array![
-            [1.0, 0.3, -0.2],
-            [1.0, 1.1, 0.5],
-            [1.0, -0.7, 1.3],
-            [1.0, 2.0, -0.4],
-            [1.0, 0.4, 0.9],
-            [1.0, -1.5, -1.1],
-        ];
-        let y = array![[0.2], [1.4], [-0.3], [2.2], [0.9], [-1.0]];
-        let penalty = array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.3], [0.0, 0.3, 1.0]];
-        let fit = |x: &Array2<f64>, cache: Option<&GaussianRemlEigenCache>| {
-            gaussian_reml_multi_closed_form_with_cache(
-                x.view(),
-                y.view(),
-                penalty.view(),
-                None,
-                None,
-                cache,
-            )
-        };
-        let cache = fit(&x, None).expect("a design of full rank").cache;
-        fit(&x, Some(&cache)).expect("the cache's own design");
-        let mut negated = x.clone();
-        negated.column_mut(1).mapv_inplace(|value| -value);
-        let error = fit(&negated, Some(&cache)).expect_err("the cache of another design");
-        assert!(error.to_string().contains("X'WX mismatch"), "{error}");
-    }
-
-    /// A penalty of full rank keeps it on a design of any condition, at any scale (#2833), and a
-    /// supplied cache may not count one mode less.
+    /// A penalty of full rank keeps it on a design of any condition, at any scale (#2833).
     #[test]
     fn identity_penalty_keeps_every_mode_on_an_ill_conditioned_design_2833() {
         let x = Array2::from_shape_fn((12, 5), |(row, col)| {
@@ -4036,21 +3674,12 @@ mod tests {
         let range = weighted_design_range(x.view(), Array1::ones(12).view()).unwrap();
         for scale in [1e-8, 1.0, 1e8] {
             let penalty = Array2::eye(5) * scale;
-            let cache = gaussian_reml_eigen_cache_from_design_range(
-                &range,
-                penalty.view(),
-                array2_bits_fingerprint(&x.t().dot(&x)),
-            )
-            .expect("a penalty of full rank");
+            let cache = gaussian_reml_eigen_cache_from_design_range(&range, penalty.view())
+                .expect("a penalty of full rank");
             assert_eq!((cache.penalty_rank, cache.nullity), (5, 0));
             // Read off the pencil, the smallest mode would be taken for a rounding.
             let spectrum = cache.penalty_eigenvalues.view();
             assert!(spectrum[0] < penalty_range_tolerance(spectrum));
-            validate_gaussian_reml_eigen_cache(&cache, 5).unwrap();
-            let mut short = cache.clone();
-            short.penalty_rank = 4;
-            short.nullity = 1;
-            assert!(validate_gaussian_reml_eigen_cache(&short, 5).is_err());
             let inverse = gaussian_reml_penalty_pseudoinverse_from_cache(&cache).unwrap();
             for ((row, col), &value) in inverse.indexed_iter() {
                 let expected = if row == col { 1.0 } else { 0.0 };
@@ -4062,22 +3691,6 @@ mod tests {
     /// The eigensolver returns a null direction as a small positive number. Such a spectrum has
     /// two directions, and three that are none.
     const NULL_BY_ROUNDING: [f64; 5] = [0.0, 3.2e-18, 5.0e-11, 1.0, 4.0];
-
-    /// A supplied cache is refused when a null mode is not exactly zero, which a
-    /// pseudoinverse would read as `1/roundoff`, and when its rank is not its own
-    /// spectrum's (#2730, #2739).
-    #[test]
-    fn a_supplied_cache_must_agree_with_its_own_spectrum() {
-        let mut cache = spectral_fit(&NULL_BY_ROUNDING, &[1.0; 5], 1.0, 20).cache;
-        let refusal = |cache: &GaussianRemlEigenCache| {
-            validate_gaussian_reml_eigen_cache(cache, 5).unwrap_err().to_string()
-        };
-        assert!(refusal(&cache).contains("null modes must be exactly zero"));
-        cache.penalty_eigenvalues.slice_mut(s![..3]).fill(0.0);
-        validate_gaussian_reml_eigen_cache(&cache, 5).unwrap();
-        cache.penalty_eigenvalues[3] = 0.0;
-        assert!(refusal(&cache).contains("reports penalty_rank"));
-    }
 
     /// `½(Σ t/(1+t) − rank)` runs over the directions that the rank counts, so it ends at zero as
     /// `λ → ∞`. A sum over `δ > 0` would keep half a mode for every direction of rounding (#2740).
@@ -4186,7 +3799,7 @@ mod tests {
         let Table { x, y, penalty, weights } = table;
         let y = y.column(0);
         let lambda = rho.exp();
-        let gram = dense_xt_diag_x(x.view(), weights.view());
+        let gram = fast_xt_diag_x(x, weights);
         let hessian = &gram + &(penalty * lambda);
         let (spectrum, vectors) = hessian.eigh(Side::Lower).expect("eigenvalues of H");
         assert!(spectrum.iter().all(|&value| value > 0.0), "{spectrum}");
@@ -4352,7 +3965,7 @@ mod tests {
         let table = tall_table(1);
         let mut fit = table.fit();
         fit.reml_hess_rho = 0.0;
-        let adjoint = gaussian_reml_multi_closed_form_backward_from_fit(
+        let adjoint = gaussian_reml_multi_closed_form_backward(
             table.x.view(),
             table.y.view(),
             table.penalty.view(),

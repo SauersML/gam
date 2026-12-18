@@ -11,9 +11,8 @@ use crate::active_set::{
 use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
     AffineFaceReml, FittedData, GaussianRemlBackwardResult, GaussianRemlEigenCache,
-    OutputCotangents, gaussian_reml_multi_closed_form_backward,
-    gaussian_reml_multi_closed_form_with_cache, gaussian_reml_weights, rho_is_box_active,
-    validate_gaussian_reml_backward_upstreams,
+    OutputCotangents, gaussian_reml_multi_closed_form, gaussian_reml_multi_closed_form_backward,
+    gaussian_reml_weights, rho_is_box_active,
 };
 use faer::Side;
 use gam_linalg::faer_ndarray::{FaerCholesky, rrqr_nullspace_basis, rrqr_with_permutation};
@@ -70,8 +69,7 @@ pub fn constrained_gaussian_reml_forward(
         );
     }
     let constraints = constraints.canonicalized().map_err(EstimationError::InvalidInput)?;
-    let unconstrained =
-        gaussian_reml_multi_closed_form_with_cache(x, y, penalty, weights, None, None)?;
+    let unconstrained = gaussian_reml_multi_closed_form(x, y, penalty, weights, None)?;
     // The active set is decided in units of the largest coefficient or bound. Its
     // tolerances are absolute, so in the response's own units a response of size
     // `1e-9` would hold every row active and one of size `1e9` none.
@@ -342,12 +340,13 @@ pub fn constrained_gaussian_reml_backward(
     if fit.active_indices.is_empty() {
         // The unconstrained optimum satisfies the constraints strictly, and so does that of every
         // nearby problem.
+        let start = Some(fit.lambda.ln());
         return gaussian_reml_multi_closed_form_backward(
             x,
             y,
             penalty,
             weights,
-            Some(fit.lambda),
+            &gaussian_reml_multi_closed_form(x, y, penalty, weights, start)?,
             grad_lambda,
             grad_coefficients,
             grad_fitted,
@@ -355,16 +354,6 @@ pub fn constrained_gaussian_reml_backward(
             grad_edf,
         );
     }
-    validate_gaussian_reml_backward_upstreams(
-        x,
-        y,
-        penalty,
-        grad_lambda,
-        grad_coefficients,
-        grad_fitted,
-        grad_reml_score,
-        grad_edf,
-    )?;
     let constraints = constraints.canonicalized().map_err(EstimationError::InvalidInput)?;
     let face = ActiveFace::new(&constraints, fit.active_indices.view())?;
     let penalty = symmetrize(&penalty);
@@ -672,7 +661,7 @@ mod tests {
         // cache directly so this oracle also covers classification of its raw
         // penalty spectrum, independently of the affine-profile machinery.
         let cache = crate::gaussian_reml::gaussian_reml_eigen_cache_from_lower(
-            gram.clone(), penalty.view(), 0,
+            gram.clone(), penalty.view(),
         )
         .unwrap();
         let constraints =

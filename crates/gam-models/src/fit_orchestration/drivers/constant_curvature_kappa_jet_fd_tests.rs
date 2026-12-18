@@ -276,7 +276,7 @@ mod constant_curvature_kappa_jet_fd_tests {
 
     /// The jet's `∇V` against the INDEPENDENT reverse-mode adjoint contraction
     /// the route used to ship — `∂V/∂X · dX/dψ + ∂V/∂S · dS/dψ` through
-    /// `gaussian_reml_multi_closed_form_backward_from_fit`, now for BOTH
+    /// `gaussian_reml_multi_closed_form_backward`, now for BOTH
     /// coordinates.
     ///
     /// Two derivations of one quantity through disjoint code (an explicit
@@ -318,7 +318,7 @@ mod constant_curvature_kappa_jet_fd_tests {
                 )
                 .expect("the profile fit converges on the fixture");
                 let backward =
-                    gam_solve::gaussian_reml::gaussian_reml_multi_closed_form_backward_from_fit(
+                    gam_solve::gaussian_reml::gaussian_reml_multi_closed_form_backward(
                         design.view(),
                         response_2d.view(),
                         penalty.view(),
