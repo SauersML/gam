@@ -159,11 +159,6 @@ impl PenaltySubspaceTrace {
         gam_linalg::faer_ndarray::fast_ab(&u_s_t_a, &self.u_s)
     }
 
-    /// Compute `tr(H_proj⁻¹ · R)` given an already-reduced `R = U_Sᵀ A U_S`.
-    pub(crate) fn trace_projected_logdet_reduced(&self, r_mat: &Array2<f64>) -> f64 {
-        gam_terms::construction::trace_reduced_penalty_covariance(r_mat, &self.h_proj_inverse)
-    }
-
     /// Cross-trace given pre-reduced blocks `R_A = U_Sᵀ A U_S`, `R_B = U_Sᵀ B U_S`.
     pub(crate) fn trace_projected_logdet_cross_reduced(&self, ra: &Array2<f64>, rb: &Array2<f64>) -> f64 {
         // left = H_proj⁻¹ · R_A ;  right = H_proj⁻¹ · R_B ;  tr(left · right).
@@ -185,7 +180,10 @@ impl PenaltySubspaceTrace {
     where
         O: HyperOperator + ?Sized,
     {
-        self.trace_projected_logdet_reduced(&self.reduce_operator(a))
+        gam_terms::construction::trace_reduced_penalty_covariance(
+            &self.reduce_operator(a),
+            &self.h_proj_inverse,
+        )
     }
 
     /// `xᵢᵀ·K·xᵢ` for every row of `x`, read in chunks, so that a design that is an operator is

@@ -305,10 +305,6 @@ fn scale_estimator_resolution(n: usize) -> f64 {
     gam_linalg::roundoff::accumulation_growth(n)
 }
 
-pub(crate) fn exact_lambdas_from_rho(rho: LogSmoothingParamsView<'_>) -> Array1<f64> {
-    rho.exact_exp()
-}
-
 pub struct PirlsProblem<'a, X> {
     pub x: X,
     pub offset: ArrayView1<'a, f64>,
@@ -387,7 +383,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         gaussian_fixed_cache,
         glm_first_step_gram,
     } = problem;
-    let lambdas = exact_lambdas_from_rho(rho);
+    let lambdas = rho.exact_exp();
     let lambdas_slice = lambdas.as_slice_memory_order().ok_or_else(|| {
         EstimationError::InvalidInput("non-contiguous lambda storage".to_string())
     })?;
