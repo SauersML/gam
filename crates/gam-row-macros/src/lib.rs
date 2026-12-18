@@ -2,17 +2,16 @@
 //!
 //! [`row_atom`] accepts one scalar expression and emits two backends from that
 //! single source: a generic `JetScalar` evaluator for arbitrary derivative
-//! order, and a straight-line scalar value/gradient/packed-Hessian schedule.
-//! Symbolic zeros are removed before Rust/LLVM see the generated schedule, so
-//! it carries neither runtime dependency masks nor the `0*x` work that ordinary
-//! forward jets must preserve for IEEE-754 semantics.
-//!
-//! Local-coordinate programs can request `order2_at_zero`, `third_at_zero`,
-//! `fourth_at_zero`, and `fifth_at_zero`. Those surfaces differentiate the same
-//! expression, substitute zero for every primary, canonicalize the remaining
-//! parameter polynomial, and rebuild it as a multivariate Horner schedule. Their
-//! emitted functions consequently accept only the runtime constants and
-//! directions.
+//! order, and straight-line functions for the value, gradient and
+//! packed Hessian and for the contracted higher derivatives where every primary
+//! is zero. A row is written in local coordinates, so that is its production
+//! expansion point. Those functions differentiate the same expression,
+//! substitute zero for every primary, canonicalize the remaining parameter
+//! polynomial, and rebuild it as a multivariate Horner schedule. They
+//! consequently accept only the runtime constants and directions. Symbolic zeros
+//! are removed before Rust/LLVM see the schedule, so it carries neither runtime
+//! dependency masks nor the `0*x` work that ordinary forward jets must preserve
+//! for IEEE-754 semantics.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Literal, Span, TokenStream as TokenStream2};
@@ -31,9 +30,6 @@ mod row_program;
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Lowering {
     Generic,
-    Order2,
-    Third,
-    Fourth,
     Order2AtZero,
     ThirdAtZero,
     FourthAtZero,
@@ -50,8 +46,6 @@ struct RowAtomInput {
     /// The primaries the contracted surfaces' directions move.
     motion_axes: Range<usize>,
     constants: Vec<Ident>,
-    activity_constants: HashSet<usize>,
-    scale_constants: HashSet<usize>,
     expression: Expr,
 }
 
@@ -80,9 +74,6 @@ impl Parse for RowAtomInput {
         for lowering in Punctuated::<Ident, Token![,]>::parse_terminated(&lowering_tokens)? {
             let lowering = match lowering.to_string().as_str() {
                 "generic" => Lowering::Generic,
-                "order2" => Lowering::Order2,
-                "third" => Lowering::Third,
-                "fourth" => Lowering::Fourth,
                 "order2_at_zero" => Lowering::Order2AtZero,
                 "third_at_zero" => Lowering::ThirdAtZero,
                 "fourth_at_zero" => Lowering::FourthAtZero,
@@ -90,8 +81,8 @@ impl Parse for RowAtomInput {
                 _ => {
                     return Err(syn::Error::new_spanned(
                         lowering,
-                        "row_atom lowerings are generic, order2, third, fourth, \
-                         order2_at_zero, third_at_zero, fourth_at_zero, and fifth_at_zero",
+                        "row_atom lowerings are generic, order2_at_zero, third_at_zero, \
+                         fourth_at_zero, and fifth_at_zero",
                     ));
                 }
             };
@@ -116,29 +107,17 @@ impl Parse for RowAtomInput {
             }
         }
         let mut constants = Vec::new();
-        let mut activity_constants = HashSet::new();
-        let mut scale_constants = HashSet::new();
         if arguments.peek(Token![;]) {
             arguments.parse::<Token![;]>()?;
             while !arguments.is_empty() {
                 let constant = arguments.parse::<Ident>()?;
                 arguments.parse::<Token![:]>()?;
                 let kind = arguments.parse::<Ident>()?;
-                let index = constants.len();
-                match kind.to_string().as_str() {
-                    "f64" => {}
-                    "scale" => {
-                        scale_constants.insert(index);
-                    }
-                    "bool" => {
-                        activity_constants.insert(index);
-                    }
-                    _ => {
-                        return Err(syn::Error::new_spanned(
-                            kind,
-                            "row_atom constants must be explicitly typed `f64`, `scale`, or `bool`",
-                        ));
-                    }
+                if kind != "f64" {
+                    return Err(syn::Error::new_spanned(
+                        kind,
+                        "row_atom constants have the type `f64`",
+                    ));
                 }
                 constants.push(constant);
                 if arguments.peek(Token![,]) {
@@ -177,8 +156,6 @@ impl Parse for RowAtomInput {
             matrix_axes,
             motion_axes,
             constants,
-            activity_constants,
-            scale_constants,
             expression,
         })
     }
@@ -198,7 +175,6 @@ enum Node {
     Ln(usize),
     Sqrt(usize),
     Recip(usize),
-    Select(usize, usize, usize),
 }
 
 #[derive(Clone)]
@@ -333,12 +309,6 @@ impl Coefficient {
     fn to_f64(self) -> f64 {
         self.numerator as f64 / self.denominator as f64
     }
-}
-
-#[derive(Clone, Copy)]
-enum ScaleDistribution {
-    Value,
-    Derivative,
 }
 
 /// Advance `values` to the next permutation in lexicographic order; `false`
@@ -535,24 +505,6 @@ impl Graph {
         if let Node::Neg(inner) = self.nodes[value] {
             return inner;
         }
-        // A negation crosses an activity gate only when it CANCELS one inside
-        // (the Hessian of a reciprocal is `-(...)` and the channel that reads
-        // it negates again: pushed through, the two annihilate and the gate
-        // carries `w·r·r` with no sign flip at all). A fresh negation stays
-        // OUTSIDE. Pushed in, it would make the gate's positive value -- which
-        // the value channel subtracts -- and its negated twin two distinct
-        // gated quantities, two `phi`s and two sign flips; kept outside, one
-        // value crosses the gate, `x - Select` stays a subtraction that pairs
-        // with the gradient's, and the derivative channels share one negation.
-        // Measured on the cause-specific order-2 row: the hand kernel executes
-        // two sign flips; pushing every negation through executed six.
-        if let Node::Select(activity, when_true, when_false) = self.nodes[value]
-            && matches!(self.nodes[when_true], Node::Neg(_))
-        {
-            let when_true = self.neg(when_true);
-            let when_false = self.neg(when_false);
-            return self.select(activity, when_true, when_false);
-        }
         self.intern(Node::Neg(value))
     }
 
@@ -585,210 +537,6 @@ impl Graph {
             return inner;
         }
         self.intern(Node::Recip(value))
-    }
-
-    fn select(&mut self, activity: usize, when_true: usize, when_false: usize) -> usize {
-        if when_true == when_false {
-            return when_true;
-        }
-        self.intern(Node::Select(activity, when_true, when_false))
-    }
-
-    fn guard_activities(
-        &mut self,
-        id: usize,
-        activity_constants: &HashSet<usize>,
-        memo: &mut HashMap<usize, usize>,
-    ) -> usize {
-        if let Some(&guarded) = memo.get(&id) {
-            return guarded;
-        }
-        let node = self.nodes[id].clone();
-        let guarded = match node {
-            Node::Constant(_) | Node::Variable(_) | Node::Parameter(_) => id,
-            Node::Add(left, right) => {
-                let left = self.guard_activities(left, activity_constants, memo);
-                let right = self.guard_activities(right, activity_constants, memo);
-                self.add(left, right)
-            }
-            Node::Sub(left, right) => {
-                let left = self.guard_activities(left, activity_constants, memo);
-                let right = self.guard_activities(right, activity_constants, memo);
-                self.sub(left, right)
-            }
-            Node::Mul(left, right) => {
-                let left = self.guard_activities(left, activity_constants, memo);
-                let right = self.guard_activities(right, activity_constants, memo);
-                let activity_side = match (self.nodes[left].clone(), self.nodes[right].clone()) {
-                    (Node::Parameter(index), _) if activity_constants.contains(&index) => {
-                        Some((index, right))
-                    }
-                    (_, Node::Parameter(index)) if activity_constants.contains(&index) => {
-                        Some((index, left))
-                    }
-                    _ => None,
-                };
-                if let Some((activity, value)) = activity_side {
-                    let zero = self.constant(0.0);
-                    self.select(activity, value, zero)
-                } else {
-                    self.mul(left, right)
-                }
-            }
-            Node::Div(left, right) => {
-                let left = self.guard_activities(left, activity_constants, memo);
-                let right = self.guard_activities(right, activity_constants, memo);
-                self.div(left, right)
-            }
-            Node::Neg(value) => {
-                let value = self.guard_activities(value, activity_constants, memo);
-                self.neg(value)
-            }
-            Node::Exp(value) => {
-                let value = self.guard_activities(value, activity_constants, memo);
-                self.exp(value)
-            }
-            Node::Ln(value) => {
-                let value = self.guard_activities(value, activity_constants, memo);
-                self.ln(value)
-            }
-            Node::Sqrt(value) => {
-                let value = self.guard_activities(value, activity_constants, memo);
-                self.sqrt(value)
-            }
-            Node::Recip(value) => {
-                let value = self.guard_activities(value, activity_constants, memo);
-                self.recip(value)
-            }
-            Node::Select(activity, when_true, when_false) => {
-                let when_true = self.guard_activities(when_true, activity_constants, memo);
-                let when_false = self.guard_activities(when_false, activity_constants, memo);
-                self.select(activity, when_true, when_false)
-            }
-        };
-        memo.insert(id, guarded);
-        guarded
-    }
-
-    fn push_scale(&mut self, scale: usize, value: usize, distribution: ScaleDistribution) -> usize {
-        match self.nodes[value].clone() {
-            Node::Add(left, right) => {
-                let left = self.push_scale(scale, left, distribution);
-                let right = self.push_scale(scale, right, distribution);
-                self.add(left, right)
-            }
-            Node::Sub(left, right) => {
-                let left = self.push_scale(scale, left, distribution);
-                let right = self.push_scale(scale, right, distribution);
-                self.sub(left, right)
-            }
-            Node::Neg(value) => {
-                let value = self.push_scale(scale, value, distribution);
-                self.neg(value)
-            }
-            Node::Select(activity, when_true, when_false) => {
-                let (when_true, when_false) = match distribution {
-                    ScaleDistribution::Value => {
-                        (self.mul(scale, when_true), self.mul(scale, when_false))
-                    }
-                    ScaleDistribution::Derivative => (
-                        self.push_scale(scale, when_true, distribution),
-                        self.push_scale(scale, when_false, distribution),
-                    ),
-                };
-                self.select(activity, when_true, when_false)
-            }
-            Node::Mul(left, right) => {
-                let (coefficient, remainder) = if matches!(self.nodes[left], Node::Parameter(_)) {
-                    (left, right)
-                } else if matches!(self.nodes[right], Node::Parameter(_)) {
-                    (right, left)
-                } else {
-                    (left, right)
-                };
-                let scaled_coefficient = self.mul(scale, coefficient);
-                self.mul(scaled_coefficient, remainder)
-            }
-            _ => self.mul(scale, value),
-        }
-    }
-
-    fn distribute_scales(
-        &mut self,
-        id: usize,
-        scale_constants: &HashSet<usize>,
-        distribution: ScaleDistribution,
-        memo: &mut HashMap<usize, usize>,
-    ) -> usize {
-        if let Some(&normalized) = memo.get(&id) {
-            return normalized;
-        }
-        let node = self.nodes[id].clone();
-        let normalized = match node {
-            Node::Constant(_) | Node::Variable(_) | Node::Parameter(_) => id,
-            Node::Add(left, right) => {
-                let left = self.distribute_scales(left, scale_constants, distribution, memo);
-                let right = self.distribute_scales(right, scale_constants, distribution, memo);
-                self.add(left, right)
-            }
-            Node::Sub(left, right) => {
-                let left = self.distribute_scales(left, scale_constants, distribution, memo);
-                let right = self.distribute_scales(right, scale_constants, distribution, memo);
-                self.sub(left, right)
-            }
-            Node::Mul(left, right) => {
-                let left = self.distribute_scales(left, scale_constants, distribution, memo);
-                let right = self.distribute_scales(right, scale_constants, distribution, memo);
-                let scale_side = match (self.nodes[left].clone(), self.nodes[right].clone()) {
-                    (Node::Parameter(index), _) if scale_constants.contains(&index) => {
-                        Some((left, right))
-                    }
-                    (_, Node::Parameter(index)) if scale_constants.contains(&index) => {
-                        Some((right, left))
-                    }
-                    _ => None,
-                };
-                if let Some((scale, value)) = scale_side {
-                    self.push_scale(scale, value, distribution)
-                } else {
-                    self.mul(left, right)
-                }
-            }
-            Node::Div(left, right) => {
-                let left = self.distribute_scales(left, scale_constants, distribution, memo);
-                let right = self.distribute_scales(right, scale_constants, distribution, memo);
-                self.div(left, right)
-            }
-            Node::Neg(value) => {
-                let value = self.distribute_scales(value, scale_constants, distribution, memo);
-                self.neg(value)
-            }
-            Node::Exp(value) => {
-                let value = self.distribute_scales(value, scale_constants, distribution, memo);
-                self.exp(value)
-            }
-            Node::Ln(value) => {
-                let value = self.distribute_scales(value, scale_constants, distribution, memo);
-                self.ln(value)
-            }
-            Node::Sqrt(value) => {
-                let value = self.distribute_scales(value, scale_constants, distribution, memo);
-                self.sqrt(value)
-            }
-            Node::Recip(value) => {
-                let value = self.distribute_scales(value, scale_constants, distribution, memo);
-                self.recip(value)
-            }
-            Node::Select(activity, when_true, when_false) => {
-                let when_true =
-                    self.distribute_scales(when_true, scale_constants, distribution, memo);
-                let when_false =
-                    self.distribute_scales(when_false, scale_constants, distribution, memo);
-                self.select(activity, when_true, when_false)
-            }
-        };
-        memo.insert(id, normalized);
-        normalized
     }
 
     fn substitute_zero_primaries(&mut self, id: usize, memo: &mut HashMap<usize, usize>) -> usize {
@@ -839,11 +587,6 @@ impl Graph {
                 let value = self.substitute_zero_primaries(value, memo);
                 self.recip(value)
             }
-            Node::Select(activity, when_true, when_false) => {
-                let when_true = self.substitute_zero_primaries(when_true, memo);
-                let when_false = self.substitute_zero_primaries(when_false, memo);
-                self.select(activity, when_true, when_false)
-            }
         };
         memo.insert(id, specialized);
         specialized
@@ -873,12 +616,7 @@ impl Graph {
                 exponents[parameter] = 1;
                 Some([(exponents, Coefficient::ONE)].into_iter().collect())
             }
-            Node::Variable(_)
-            | Node::Exp(_)
-            | Node::Ln(_)
-            | Node::Sqrt(_)
-            | Node::Recip(_)
-            | Node::Select(_, _, _) => None,
+            Node::Variable(_) | Node::Exp(_) | Node::Ln(_) | Node::Sqrt(_) | Node::Recip(_) => None,
             Node::Neg(value) => self
                 .polynomial(value, parameter_count, memo)
                 .map(|mut value| {
@@ -1346,10 +1084,6 @@ impl Graph {
                 | Node::Ln(value)
                 | Node::Sqrt(value)
                 | Node::Recip(value) => stack.push(value),
-                Node::Select(_, when_true, when_false) => {
-                    stack.push(when_true);
-                    stack.push(when_false);
-                }
                 Node::Constant(_) | Node::Variable(_) | Node::Parameter(_) => {}
             }
         }
@@ -1409,9 +1143,6 @@ impl Graph {
                 product.retain(|_, coefficient| *coefficient != 0.0);
                 product
             }
-            Node::Select(_, _, _) => {
-                return [(vec![id], 1.0)].into_iter().collect();
-            }
             Node::Variable(_)
             | Node::Parameter(_)
             | Node::Div(_, _)
@@ -1425,21 +1156,6 @@ impl Graph {
     }
 
     fn normalize_ring(&mut self, id: usize) -> usize {
-        let node = self.nodes[id].clone();
-        if let Node::Select(activity, when_true, when_false) = node {
-            let when_true = self.normalize_ring(when_true);
-            let when_false = self.normalize_ring(when_false);
-            return self.select(activity, when_true, when_false);
-        }
-        if let Node::Neg(value) = node
-            && let Node::Select(activity, when_true, when_false) = self.nodes[value].clone()
-        {
-            let when_true = self.neg(when_true);
-            let when_false = self.neg(when_false);
-            let when_true = self.normalize_ring(when_true);
-            let when_false = self.normalize_ring(when_false);
-            return self.select(activity, when_true, when_false);
-        }
         let polynomial = self.ring_polynomial(id, &mut HashMap::new());
         let mut sum = self.constant(0.0);
         for (factors, coefficient) in polynomial {
@@ -1548,11 +1264,6 @@ impl Graph {
                 let reciprocal_squared = self.mul(reciprocal, reciprocal);
                 let product = self.mul(derivative, reciprocal_squared);
                 self.neg(product)
-            }
-            Node::Select(activity, when_true, when_false) => {
-                let when_true = self.derivative(when_true, variable);
-                let when_false = self.derivative(when_false, variable);
-                self.select(activity, when_true, when_false)
             }
         };
         self.derivatives.insert((id, variable), derivative);
@@ -1772,8 +1483,8 @@ fn node_reference(
     }
 }
 
-/// Rust expression defining one plain (non-leaf, non-`Select`) node from the
-/// references of its children.
+/// Rust expression defining one node that is no leaf from the references of its
+/// children.
 fn node_expression(
     id: usize,
     graph: &Graph,
@@ -1818,11 +1529,6 @@ fn node_expression(
             let value = reference(value);
             Ok(quote!(#value.recip()))
         }
-        Node::Select(..) => Err(syn::Error::new(
-            Span::call_site(),
-            "row_atom internal schedule error: a Select is defined by its activity group, not as \
-             a plain node",
-        )),
         Node::Constant(_) | Node::Variable(_) | Node::Parameter(_) => Err(syn::Error::new(
             Span::call_site(),
             "row_atom internal schedule error: a leaf node has no temporary definition",
@@ -1849,272 +1555,6 @@ fn children(graph: &Graph, id: usize) -> Vec<usize> {
         | Node::Sub(left, right)
         | Node::Mul(left, right)
         | Node::Div(left, right) => vec![left, right],
-        Node::Select(_, when_true, when_false) => vec![when_true, when_false],
-    }
-}
-
-/// One lexical level of the generated schedule: the function body, or the
-/// inside of one `if activity { ... }` branch.
-///
-/// Every node `roots` need is defined exactly once at the innermost level that
-/// may evaluate it. A `Select` is an activity gate — its branch may only be
-/// evaluated when the flag is set, because an inactive row's guarded term may
-/// be non-finite and `0 * NaN` is `NaN` — so its branch work is defined inside
-/// the branch. Every `Select` on ONE activity that is ready at the same point
-/// is lowered into ONE `if` block binding every selected value at once, so
-/// work shared by several channels of that activity is done once.
-///
-/// Before this, each `Select` scheduled its branch from a fresh visited set
-/// inside its own `if`, so a subexpression shared by two channels of one
-/// activity was defined once per channel. Measured on the cause-specific
-/// Royston–Parmar row (release profile, EPYC Milan): the event branch carried
-/// two `divsd` — the spline-derivative reciprocal once for the gradient and
-/// once, negated, for the Hessian — against the hand kernel's one, and the
-/// generated order-2 kernel lost to the hand kernel unanimously over fifteen
-/// paired repetitions (`median_ratio=0.9787`, `resolution=0.0031`) while the
-/// third and fourth channels, which share nothing across a gate, won.
-struct Scheduler<'a> {
-    graph: &'a Graph,
-    primaries: &'a [Ident],
-    constants: &'a [Ident],
-    /// Nodes already bound to a name at this level or an enclosing one.
-    defined: HashSet<usize>,
-    /// Nodes reachable from this level's roots without crossing a `Select`
-    /// branch: evaluated unconditionally here, so a branch that also needs one
-    /// of them references it instead of recomputing it inside the gate.
-    unconditional: HashSet<usize>,
-    /// The `Select`s this level lowers, in first-visit order.
-    selects: Vec<usize>,
-    /// Activities whose group is currently being assembled.
-    groups_in_progress: HashSet<usize>,
-    /// Plain nodes currently being visited; a re-entry would be a cycle.
-    nodes_in_progress: HashSet<usize>,
-    out: Vec<TokenStream2>,
-}
-
-impl<'a> Scheduler<'a> {
-    fn new(
-        graph: &'a Graph,
-        primaries: &'a [Ident],
-        constants: &'a [Ident],
-        defined: HashSet<usize>,
-    ) -> Self {
-        Self {
-            graph,
-            primaries,
-            constants,
-            defined,
-            unconditional: HashSet::new(),
-            selects: Vec::new(),
-            groups_in_progress: HashSet::new(),
-            nodes_in_progress: HashSet::new(),
-            out: Vec::new(),
-        }
-    }
-
-    fn run(mut self, roots: &[usize]) -> Result<Vec<TokenStream2>> {
-        for &root in roots {
-            self.survey(root);
-        }
-        // A divide independent of a transcendental call can overlap that
-        // call's instruction stream. In particular, schedule the derivative
-        // reciprocal before ln(value), rather than serializing it afterward.
-        // Survey stops at activity gates, so this never hoists guarded work
-        // out of the lexical branch in which it is valid.
-        fn call_free(graph: &Graph, id: usize, memo: &mut HashMap<usize, bool>) -> bool {
-            if let Some(&result) = memo.get(&id) {
-                return result;
-            }
-            let result = !matches!(
-                graph.nodes[id],
-                Node::Exp(_) | Node::Ln(_) | Node::Select(..)
-            ) && children(graph, id)
-                .into_iter()
-                .all(|child| call_free(graph, child, memo));
-            memo.insert(id, result);
-            result
-        }
-        let mut divisions = self
-            .unconditional
-            .iter()
-            .copied()
-            .filter(|&id| matches!(self.graph.nodes[id], Node::Div(..) | Node::Recip(_)))
-            .collect::<Vec<_>>();
-        divisions.sort_unstable();
-        let mut memo = HashMap::new();
-        for id in divisions {
-            if call_free(self.graph, id, &mut memo) {
-                self.visit(id)?;
-            }
-        }
-        for &root in roots {
-            self.visit(root)?;
-        }
-        Ok(self.out)
-    }
-
-    fn gate(&self, select: usize) -> Result<(usize, usize, usize)> {
-        match self.graph.nodes[select] {
-            Node::Select(activity, when_true, when_false) => Ok((activity, when_true, when_false)),
-            _ => Err(syn::Error::new(
-                Span::call_site(),
-                "row_atom internal schedule error: only a Select has an activity gate",
-            )),
-        }
-    }
-
-    /// Record what this level evaluates unconditionally, stopping at every
-    /// `Select` (whose branches belong to the level inside the gate).
-    fn survey(&mut self, id: usize) {
-        if self.defined.contains(&id) || !self.unconditional.insert(id) {
-            return;
-        }
-        if matches!(self.graph.nodes[id], Node::Select(..)) {
-            self.selects.push(id);
-            return;
-        }
-        for child in children(self.graph, id) {
-            self.survey(child);
-        }
-    }
-
-    fn visit(&mut self, id: usize) -> Result<()> {
-        if self.defined.contains(&id) || is_leaf(self.graph, id) {
-            return Ok(());
-        }
-        if matches!(self.graph.nodes[id], Node::Select(..)) {
-            let (activity, _, _) = self.gate(id)?;
-            return self.emit_group(activity, id);
-        }
-        if !self.nodes_in_progress.insert(id) {
-            return Err(syn::Error::new(
-                Span::call_site(),
-                "row_atom internal schedule error: the expression graph has a cycle",
-            ));
-        }
-        for child in children(self.graph, id) {
-            self.visit(child)?;
-        }
-        self.nodes_in_progress.remove(&id);
-        // A child's activity group may already have defined this node while
-        // resolving a dependency of a sibling gate.
-        if self.defined.contains(&id) {
-            return Ok(());
-        }
-        let temporary = format_ident!("__row_atom_{id}");
-        let expression = node_expression(id, self.graph, self.primaries, self.constants)?;
-        self.out.push(quote!(let #temporary: f64 = #expression;));
-        self.defined.insert(id);
-        Ok(())
-    }
-
-    /// Define, at this level, every unconditional node a gate's branch reads,
-    /// so the branch references it rather than recomputing it inside the gate.
-    fn visit_outside_dependencies(&mut self, id: usize, seen: &mut HashSet<usize>) -> Result<()> {
-        if !seen.insert(id) || is_leaf(self.graph, id) {
-            return Ok(());
-        }
-        if self.defined.contains(&id) || self.unconditional.contains(&id) {
-            return self.visit(id);
-        }
-        for child in children(self.graph, id) {
-            self.visit_outside_dependencies(child, seen)?;
-        }
-        Ok(())
-    }
-
-    /// Lower every pending `Select` on `activity` as one `if` block. `first`
-    /// is the gate whose visit requested the group; if the group is already
-    /// being assembled further up the stack, that gate is on a dependency path
-    /// of its own group and is lowered alone.
-    fn emit_group(&mut self, activity: usize, first: usize) -> Result<()> {
-        if !self.groups_in_progress.insert(activity) {
-            return self.emit_selects(activity, vec![first]);
-        }
-        let mut members = Vec::new();
-        for &select in &self.selects {
-            if !self.defined.contains(&select) && self.gate(select)?.0 == activity {
-                members.push(select);
-            }
-        }
-        if !members.contains(&first) {
-            members.push(first);
-        }
-        let mut seen = HashSet::new();
-        for &select in &members {
-            let (_, when_true, when_false) = self.gate(select)?;
-            self.visit_outside_dependencies(when_true, &mut seen)?;
-            self.visit_outside_dependencies(when_false, &mut seen)?;
-        }
-        // A member lowered alone while its dependencies were resolved is
-        // already bound.
-        members.retain(|select| !self.defined.contains(select));
-        let result = self.emit_selects(activity, members);
-        self.groups_in_progress.remove(&activity);
-        result
-    }
-
-    fn emit_selects(&mut self, activity: usize, members: Vec<usize>) -> Result<()> {
-        if members.is_empty() {
-            return Ok(());
-        }
-        let mut true_roots = Vec::with_capacity(members.len());
-        let mut false_roots = Vec::with_capacity(members.len());
-        for &select in &members {
-            let (_, when_true, when_false) = self.gate(select)?;
-            true_roots.push(when_true);
-            false_roots.push(when_false);
-        }
-        let true_definitions = Scheduler::new(
-            self.graph,
-            self.primaries,
-            self.constants,
-            self.defined.clone(),
-        )
-        .run(&true_roots)?;
-        let false_definitions = Scheduler::new(
-            self.graph,
-            self.primaries,
-            self.constants,
-            self.defined.clone(),
-        )
-        .run(&false_roots)?;
-        let reference = |id| node_reference(id, self.graph, self.primaries, self.constants);
-        let true_values: Vec<TokenStream2> = true_roots.iter().map(|&id| reference(id)).collect();
-        let false_values: Vec<TokenStream2> = false_roots.iter().map(|&id| reference(id)).collect();
-        let names: Vec<Ident> = members
-            .iter()
-            .map(|select| format_ident!("__row_atom_{select}"))
-            .collect();
-        let flag = &self.constants[activity];
-        let binding = if members.len() == 1 {
-            let name = &names[0];
-            let true_value = &true_values[0];
-            let false_value = &false_values[0];
-            quote! {
-                let #name: f64 = if #flag {
-                    #(#true_definitions)*
-                    #true_value
-                } else {
-                    #(#false_definitions)*
-                    #false_value
-                };
-            }
-        } else {
-            let types = std::iter::repeat_n(quote!(f64), members.len());
-            quote! {
-                let (#(#names),*): (#(#types),*) = if #flag {
-                    #(#true_definitions)*
-                    (#(#true_values),*)
-                } else {
-                    #(#false_definitions)*
-                    (#(#false_values),*)
-                };
-            }
-        };
-        self.out.push(binding);
-        self.defined.extend(members);
-        Ok(())
     }
 }
 
@@ -2254,47 +1694,48 @@ fn contracted_sums(
     (roots, definitions, sums)
 }
 
+/// Define every node that `roots` need once, each after what it reads.
 fn schedule_definitions(
     roots: impl IntoIterator<Item = usize>,
     graph: &Graph,
     primaries: &[Ident],
     constants: &[Ident],
 ) -> Result<Vec<TokenStream2>> {
-    let roots = roots.into_iter().collect::<Vec<_>>();
-    Scheduler::new(graph, primaries, constants, HashSet::new()).run(&roots)
-}
-
-fn constant_parameters(
-    constants: &[Ident],
-    activity_constants: &HashSet<usize>,
-) -> Vec<TokenStream2> {
-    constants
-        .iter()
-        .enumerate()
-        .map(|(index, constant)| {
-            if activity_constants.contains(&index) {
-                quote!(#constant: bool)
-            } else {
-                quote!(#constant: f64)
-            }
-        })
-        .collect()
+    fn visit(
+        id: usize,
+        graph: &Graph,
+        names: [&[Ident]; 2],
+        defined: &mut HashSet<usize>,
+        definitions: &mut Vec<TokenStream2>,
+    ) -> Result<()> {
+        if is_leaf(graph, id) || !defined.insert(id) {
+            return Ok(());
+        }
+        for child in children(graph, id) {
+            visit(child, graph, names, defined, definitions)?;
+        }
+        let temporary = format_ident!("__row_atom_{id}");
+        let expression = node_expression(id, graph, names[0], names[1])?;
+        definitions.push(quote!(let #temporary: f64 = #expression;));
+        Ok(())
+    }
+    let mut defined = HashSet::new();
+    let mut definitions = Vec::new();
+    for root in roots {
+        visit(root, graph, [primaries, constants], &mut defined, &mut definitions)?;
+    }
+    Ok(definitions)
 }
 
 /// The constant parameters of one emitted surface. A constant the surface's body
 /// never reads keeps its place in the signature as `_name`, so every surface of
 /// one atom takes the same arguments: once coefficients cancel exactly, a
 /// lower-order surface need not read a higher loss-stack entry at all (#932).
-fn surface_constant_parameters(
-    constants: &[Ident],
-    activity_constants: &HashSet<usize>,
-    body: &TokenStream2,
-) -> Vec<TokenStream2> {
+fn surface_constant_parameters(constants: &[Ident], body: &TokenStream2) -> Vec<TokenStream2> {
     let text = body.to_string();
     constants
         .iter()
-        .enumerate()
-        .map(|(index, constant)| {
+        .map(|constant| {
             let name = constant.to_string();
             let read = text
                 .split(|character: char| !(character.is_alphanumeric() || character == '_'))
@@ -2304,11 +1745,7 @@ fn surface_constant_parameters(
             } else {
                 format_ident!("_{name}")
             };
-            if activity_constants.contains(&index) {
-                quote!(#parameter: bool)
-            } else {
-                quote!(#parameter: f64)
-            }
+            quote!(#parameter: f64)
         })
         .collect()
 }
@@ -2322,39 +1759,14 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
         matrix_axes,
         motion_axes,
         constants,
-        activity_constants,
-        scale_constants,
         expression,
     } = input;
     let mut graph = Graph::new();
-    let mut value = graph_expression(&expression, &primaries, &constants, &mut graph)?;
-    if !activity_constants.is_empty() {
-        value = graph.guard_activities(value, &activity_constants, &mut HashMap::new());
-    }
-    let differentiated_value = if scale_constants.is_empty() {
-        value
-    } else {
-        graph.distribute_scales(
-            value,
-            &scale_constants,
-            ScaleDistribution::Derivative,
-            &mut HashMap::new(),
-        )
-    };
-    value = if scale_constants.is_empty() {
-        value
-    } else {
-        graph.distribute_scales(
-            value,
-            &scale_constants,
-            ScaleDistribution::Value,
-            &mut HashMap::new(),
-        )
-    };
+    let value = graph_expression(&expression, &primaries, &constants, &mut graph)?;
     let dimension = matrix_axes.len();
     let mut gradient = Vec::with_capacity(dimension);
     for axis in 0..dimension {
-        gradient.push(graph.derivative(differentiated_value, axis));
+        gradient.push(graph.derivative(value, axis));
     }
     let mut hessian = vec![vec![0usize; dimension]; dimension];
     for row in 0..dimension {
@@ -2363,91 +1775,35 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
         }
     }
     let mut output = Vec::new();
-    let constant_parameters = constant_parameters(&constants, &activity_constants);
-    let generic_activity_bindings = constants
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| activity_constants.contains(index))
-        .map(|(_, activity)| quote!(let #activity: f64 = f64::from(#activity);))
-        .collect::<Vec<_>>();
-
     if lowerings.contains(&Lowering::Generic) {
         let generic_expression = jet_expression(&expression, &primaries, &constants)?;
         output.push(quote! {
             #[inline(always)]
             #visibility fn #name<const K: usize, S: ::gam_math::jet_scalar::JetScalar<K>>(
                 #(#primaries: &S,)*
-                #(#constant_parameters),*
+                #(#constants: f64),*
             ) -> S {
-                #(#generic_activity_bindings)*
                 #generic_expression
             }
         });
     }
 
-    for (lowering, suffix, at_zero) in [
-        (Lowering::Order2, "order2", false),
-        (Lowering::Order2AtZero, "order2_at_zero", true),
-    ] {
-        if !lowerings.contains(&lowering) {
-            continue;
-        }
-        let order2_name = format_ident!("{name}_{suffix}");
-        let (value, gradient, hessian) = if at_zero {
-            let mut memo = HashMap::new();
-            let mut channels = vec![graph.substitute_zero_primaries(value, &mut memo)];
-            channels.extend(
-                gradient
-                    .iter()
-                    .map(|&id| graph.substitute_zero_primaries(id, &mut memo)),
-            );
-            channels.extend(
-                hessian
-                    .iter()
-                    .flatten()
-                    .map(|&id| graph.substitute_zero_primaries(id, &mut memo)),
-            );
-            let normalized = graph.normalize_polynomials(&channels, constants.len());
-            let value = normalized[0];
-            let gradient = normalized[1..1 + dimension].to_vec();
-            let hessian = normalized[1 + dimension..]
-                .chunks(dimension)
-                .map(<[usize]>::to_vec)
-                .collect::<Vec<_>>();
-            (value, gradient, hessian)
-        } else {
-            // The Hessian must expose the same weighted products as the
-            // gradient. For example, w*r*r shares w*r with d[-w ln(x)]/dx;
-            // retaining w*(r*r) computes an extra multiply for the pair.
-            let hessian = hessian
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&id| {
-                            // Keep an outer sign outside its gate, so value, gradient
-                            // and Hessian can still share one selected contribution.
-                            if let Node::Neg(value) = graph.nodes[id] {
-                                let value = graph.normalize_ring(value);
-                                graph.neg(value)
-                            } else {
-                                graph.normalize_ring(id)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            (value, gradient.clone(), hessian)
-        };
+    if lowerings.contains(&Lowering::Order2AtZero) {
+        let order2_name = format_ident!("{name}_order2_at_zero");
+        let mut memo = HashMap::new();
+        let channels = std::iter::once(value)
+            .chain(gradient)
+            .chain(hessian.iter().flatten().copied())
+            .map(|id| graph.substitute_zero_primaries(id, &mut memo))
+            .collect::<Vec<_>>();
+        let normalized = graph.normalize_polynomials(&channels, constants.len());
+        let value = normalized[0];
+        let (gradient, hessian) = normalized[1..].split_at(dimension);
         let mut packed_hessian = Vec::with_capacity(dimension * (dimension + 1) / 2);
-        for (row, channels) in hessian.iter().enumerate() {
+        for (row, channels) in hessian.chunks(dimension).enumerate() {
             packed_hessian.extend_from_slice(&channels[row..]);
         }
         let packed = dimension * (dimension + 1) / 2;
-        let primary_parameters = if at_zero {
-            quote!()
-        } else {
-            quote!(#(#primaries: f64,)*)
-        };
         let definitions = schedule_definitions(
             std::iter::once(value)
                 .chain(gradient.iter().copied())
@@ -2471,12 +1827,10 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
                 [#(#hessian_refs),*],
             )
         };
-        let surface_parameters =
-            surface_constant_parameters(&constants, &activity_constants, &body);
+        let surface_parameters = surface_constant_parameters(&constants, &body);
         output.push(quote! {
             #[inline(always)]
             #visibility fn #order2_name(
-                #primary_parameters
                 #(#surface_parameters),*
             ) -> ::gam_math::jet_scalar::StaticOrder2Atom<#dimension, #packed> {
                 #body
@@ -2484,19 +1838,16 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
         });
     }
 
-    for (lowering, order, at_zero) in [
-        (Lowering::Third, 1, false),
-        (Lowering::ThirdAtZero, 1, true),
-        (Lowering::Fourth, 2, false),
-        (Lowering::FourthAtZero, 2, true),
-        (Lowering::FifthAtZero, 3, true),
+    for (lowering, order) in [
+        (Lowering::ThirdAtZero, 1),
+        (Lowering::FourthAtZero, 2),
+        (Lowering::FifthAtZero, 3),
     ] {
         if !lowerings.contains(&lowering) {
             continue;
         }
         let ordinal = ["third", "fourth", "fifth"][order - 1];
-        let suffix = if at_zero { "_at_zero" } else { "" };
-        let surface_name = format_ident!("{name}_{ordinal}_contracted{suffix}");
+        let surface_name = format_ident!("{name}_{ordinal}_contracted_at_zero");
         let directions = if order == 1 {
             vec![format_ident!("direction")]
         } else {
@@ -2530,25 +1881,21 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
                     }
                     terms = raised;
                 }
-                if at_zero {
-                    for term in &mut terms {
-                        term.channel = graph.substitute_zero_primaries(term.channel, &mut memo);
-                    }
+                for term in &mut terms {
+                    term.channel = graph.substitute_zero_primaries(term.channel, &mut memo);
                 }
                 cells.push((row, column));
                 cell_terms.push(terms);
             }
         }
-        if at_zero {
-            let channels = cell_terms
-                .iter()
-                .flatten()
-                .map(|term| term.channel)
-                .collect::<Vec<_>>();
-            let normalized = graph.normalize_polynomials(&channels, constants.len());
-            for (term, channel) in cell_terms.iter_mut().flatten().zip(normalized) {
-                term.channel = channel;
-            }
+        let channels = cell_terms
+            .iter()
+            .flatten()
+            .map(|term| term.channel)
+            .collect::<Vec<_>>();
+        let normalized = graph.normalize_polynomials(&channels, constants.len());
+        for (term, channel) in cell_terms.iter_mut().flatten().zip(normalized) {
+            term.channel = channel;
         }
         for terms in &mut cell_terms {
             terms.retain(|term| !graph.is_zero(term.channel));
@@ -2566,29 +1913,22 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
             entries[column][row] = quote!(#temporary);
         }
         let definitions = schedule_definitions(roots, &graph, &primaries, &constants)?;
-        let primary_parameters = if at_zero {
-            quote!()
-        } else {
-            quote!(#(#primaries: f64,)*)
-        };
         // The result is a literal, not a zero-filled array overwritten cell
         // by cell: the literal's stores are disjoint, where a zero fill
         // followed by the diagonal's stores overlaps two of them in flight.
-        // On the cause-specific fourth channel that overlap was the only
-        // difference from the hand kernel's assembly (#932).
+        // On a separable fourth channel that overlap was the only difference
+        // from the hand kernel's assembly (#932).
         let rows = entries.iter().map(|row| quote!([#(#row),*]));
         let body = quote! {
             #(#definitions)*
             #(#assignments)*
             [#(#rows),*]
         };
-        let surface_parameters =
-            surface_constant_parameters(&constants, &activity_constants, &body);
+        let surface_parameters = surface_constant_parameters(&constants, &body);
         let motion_dimension = motion_axes.len();
         output.push(quote! {
             #[inline(always)]
             #visibility fn #surface_name(
-                #primary_parameters
                 #(#surface_parameters,)*
                 #(#directions: &[f64; #motion_dimension],)*
             ) -> [[f64; #dimension]; #dimension] {
@@ -2604,18 +1944,19 @@ fn expand(input: RowAtomInput) -> Result<TokenStream2> {
 ///
 /// ```text
 /// row_atom! {
-///     pub(crate) fn row [generic, order2, third, fourth](
-///         eta, deriv;
-///         weight: scale, event: bool
+///     pub(crate) fn row [generic, order2_at_zero, third_at_zero](
+///         delta_mean, delta_log_sigma;
+///         weight: f64, residual: f64
 ///     ) {
-///         weight * (exp(eta) - event * (eta + ln(deriv)))
+///         weight * (delta_log_sigma
+///             + 0.5 * (residual - delta_mean) * (residual - delta_mean)
+///                 * exp(-2.0 * delta_log_sigma))
 ///     }
 /// }
 /// ```
 ///
-/// A normalized local-coordinate atom whose production expansion point is
-/// identically zero can instead request the `_at_zero` lowerings. This is
-/// exact partial evaluation, not a separate derivative expression.
+/// The `_at_zero` lowerings are exact partial evaluation where every primary is
+/// zero, not a separate derivative expression.
 ///
 /// `row(a, b | s, t; ...)` separates the axes of the emitted matrices from the
 /// axes the contracted surfaces' directions move. An expected information
@@ -2674,54 +2015,6 @@ pub fn row_program(input: TokenStream) -> TokenStream {
 mod row_atom_tests {
     use super::RowAtomInput;
 
-    #[test]
-    fn activity_parameters_are_not_arithmetic_graph_nodes() {
-        let mut graph = super::Graph::new();
-        let x = graph.intern(super::Node::Variable(0));
-        let square = graph.mul(x, x);
-        let zero = graph.constant(0.0);
-        // Parameter numbering is independent of graph-node numbering.
-        let selected = graph.select(100, square, zero);
-        assert_eq!(graph.polynomial_schedule_cost(&[selected]), (1, 0, 2, 2));
-    }
-
-    /// The activity-gate schedule the cause-specific row was measured into
-    /// (#932): every gate on one activity is ONE `if` block per lowering, the
-    /// work shared by that activity's channels (the reciprocal of the spline
-    /// derivative that feeds both the gradient and the Hessian of
-    /// `ln(derivative)`) is defined once, the unconditional exponentials are
-    /// defined once, and no inactive zero is negative. Each of these was a
-    /// measured deficit against the hand kernel before it was fixed, and each
-    /// is a property of the emitted TEXT, so this pins the text.
-    #[test]
-    fn activity_gates_are_grouped_and_define_shared_work_once() {
-        let input = syn::parse_str::<RowAtomInput>(
-            "fn atom [order2, third](
-                eta_exit, eta_entry, derivative;
-                weight: scale, entry_active: bool, event: bool
-            ) {
-                weight
-                    * (exp(eta_exit)
-                        - entry_active * exp(eta_entry)
-                        - event * (eta_exit + ln(derivative)))
-            }",
-        )
-        .expect("cause-specific row atom");
-        let expanded = super::expand(input)
-            .expect("expand row atom")
-            .to_string()
-            .replace(' ', "");
-        // Two lowerings (order2, third): one gate block per activity in each.
-        assert_eq!(expanded.matches("ifevent{").count(), 2, "{expanded}");
-        assert_eq!(expanded.matches("ifentry_active{").count(), 2, "{expanded}");
-        // The reciprocal is defined once per lowering, never once per channel.
-        assert_eq!(expanded.matches(".recip()").count(), 2, "{expanded}");
-        // Both exponentials once per lowering.
-        assert_eq!(expanded.matches(".exp()").count(), 4, "{expanded}");
-        // An inactive contribution is `0.0`, never `-0.0`.
-        assert!(!expanded.contains("-0.0"), "{expanded}");
-    }
-
     /// The at-zero lowering of the Gaussian joint row (#932) shares products
     /// across the entire output, so the
     /// residual's square is one shared node and the weight's products are
@@ -2763,70 +2056,35 @@ mod row_atom_tests {
     /// A contracted third or fourth derivative is returned as a literal with
     /// the absent cells written `0.0`, never as a zero-filled array
     /// overwritten cell by cell (whose diagonal stores overlap the fill's in
-    /// flight). The cause-specific atom is separable, so both matrices are
-    /// diagonal.
+    /// flight). The atom is separable, so both matrices are diagonal.
     #[test]
     fn contracted_matrices_are_emitted_as_literals() {
         let input = syn::parse_str::<RowAtomInput>(
-            "fn cause_specific [third, fourth](
-                eta_exit, eta_entry, derivative;
-                weight: scale, entry_active: bool, event: bool
-            ) {
-                weight
-                    * (exp(eta_exit)
-                        - entry_active * exp(eta_entry)
-                        - event * (eta_exit + ln(derivative)))
+            "fn separable [third_at_zero, fourth_at_zero](a, b; w: f64) {
+                w * (exp(a) + exp(2.0 * b))
             }",
         )
-        .expect("cause-specific row atom");
+        .expect("a separable row atom");
         let expanded = super::expand(input).expect("expand row atom").to_string();
-        for (surface, literal) in [
-            (
-                "fn cause_specific_third_contracted",
-                "[[__row_atom_third_0_0 , 0.0 , 0.0] , [0.0 , __row_atom_third_1_1 , 0.0] , [0.0 , 0.0 , __row_atom_third_2_2]]",
-            ),
-            (
-                "fn cause_specific_fourth_contracted",
-                "[[__row_atom_fourth_0_0 , 0.0 , 0.0] , [0.0 , __row_atom_fourth_1_1 , 0.0] , [0.0 , 0.0 , __row_atom_fourth_2_2]]",
-            ),
-        ] {
-            let start = expanded.find(surface).expect(surface);
+        for ordinal in ["third", "fourth"] {
+            let start = expanded
+                .find(&format!("fn separable_{ordinal}_contracted_at_zero"))
+                .expect("the surface");
             let body = &expanded[start..];
             let body = &body[..body.find("# [inline").unwrap_or(body.len())];
             assert!(!body.contains("let mut out"), "{body}");
-            assert!(body.contains(literal), "{body}");
+            let cell = |axis: usize| format!("__row_atom_{ordinal}_{axis}_{axis}");
+            let literal = format!("[[{} , 0.0] , [0.0 , {}]]", cell(0), cell(1));
+            assert!(body.contains(&literal), "{body}");
         }
     }
 
     #[test]
-    fn constant_roles_are_explicit_and_structural() {
-        let input = syn::parse_str::<RowAtomInput>(
-            "fn atom [order2](x; ordinary: f64, weight: scale, active: bool) {
-                weight * (x + ordinary) * active
-            }",
-        )
-        .expect("typed row atom");
-        assert_eq!(input.constants.len(), 3);
-        assert_eq!(input.scale_constants, [1].into_iter().collect());
-        assert_eq!(input.activity_constants, [2].into_iter().collect());
-    }
-
-    #[test]
-    fn untyped_or_unknown_constant_roles_are_rejected() {
-        assert!(
-            syn::parse_str::<RowAtomInput>("fn atom [order2](x; weight) { weight * x }",).is_err()
-        );
-        let error = match syn::parse_str::<RowAtomInput>(
-            "fn atom [order2](x; weight: coefficient) { weight * x }",
-        ) {
-            Ok(_) => panic!("unknown role must fail"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("explicitly typed `f64`, `scale`, or `bool`")
-        );
+    fn a_constant_without_the_type_f64_is_refused() {
+        for constant in ["weight", "weight: coefficient"] {
+            let source = format!("fn atom [order2_at_zero](x; {constant}) {{ weight * x }}");
+            assert!(syn::parse_str::<RowAtomInput>(&source).is_err(), "{constant}");
+        }
     }
 
     /// Polynomial coefficients are exact rationals (#932). The binomial
