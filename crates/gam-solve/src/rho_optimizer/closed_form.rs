@@ -256,10 +256,8 @@ pub(crate) fn guarded_bridge<'a>(
 
 /// Report the trial just evaluated as accepted, as [`OuterAcceptObserver`] does (#3017), by a step
 /// whose model predicted no decrease (#3018).
-pub(crate) fn report_accepted_trial_3017(ledger: &AcceptedStepLedger, iter: usize) {
+pub(crate) fn report_accepted_trial_3017(ledger: &AcceptedStepLedger) {
     ledger.push(AcceptedOuterStep {
-        iter,
-        step_norm: 0.0,
         actual_decrease: 0.0,
         predicted_decrease: 0.0,
     });
@@ -271,10 +269,9 @@ pub(crate) fn eval_accepted_hessian_3017(
     bridge: &mut OuterSecondOrderBridge<'_>,
     ledger: &AcceptedStepLedger,
     x: &Array1<f64>,
-    iter: usize,
 ) -> Result<SecondOrderSample, ObjectiveEvalError> {
     let sample = SecondOrderObjective::eval_hessian(bridge, x)?;
-    report_accepted_trial_3017(ledger, iter);
+    report_accepted_trial_3017(ledger);
     bridge.settle_pending_trial().map_or(Ok(sample), Err)
 }
 

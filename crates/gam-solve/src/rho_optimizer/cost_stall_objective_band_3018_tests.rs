@@ -91,10 +91,8 @@ fn by_slope(config: &OuterConfig, step: f64, off: Option<f64>, at_once: usize) -
             break;
         }
         if taken % at_once == 0 {
-            for iter in taken - at_once..taken {
+            for _ in 0..at_once {
                 ledger.push(AcceptedOuterStep {
-                    iter,
-                    step_norm: step,
                     actual_decrease: step,
                     predicted_decrease: step,
                 });
@@ -114,7 +112,7 @@ fn by_curvature(config: &OuterConfig, step: f64, off: Option<f64>) -> Option<Str
     guard.observe_second_order_seed(&array![0.0], START, resolution, 1.0, Some(true));
     let stop = (0..12_usize).find_map(|iter| {
         let rho = array![(iter + 1) as f64 * step];
-        eval_accepted_hessian_3017(&mut bridge, &ledger, &rho, iter).err()
+        eval_accepted_hessian_3017(&mut bridge, &ledger, &rho).err()
     });
     let stalls = bridge.cost_stall.as_ref().map_or(0, CostStallGuard::stuck_escapes);
     assert!(stop.is_some() || stalls == 0, "{stalls} stalls");

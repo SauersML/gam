@@ -90,7 +90,7 @@ fn an_accepted_step_forgets_the_refusals_before_it() {
     ledger.note_refusal("a saddle");
     let last_reason = "a saddle".to_string();
     assert_eq!(ledger.refused_since_accepted(), Some(RefusedTrials { count: 2, last_reason }));
-    report_accepted_trial_3017(&ledger, 0);
+    report_accepted_trial_3017(&ledger);
     assert_eq!(ledger.refused_since_accepted(), None);
 }
 

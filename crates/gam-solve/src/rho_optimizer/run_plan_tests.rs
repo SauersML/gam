@@ -643,7 +643,7 @@ fn a_finite_stall_hands_its_hessian_on_and_claims_nothing_1237() {
         let (mut bridge, ledger, exit) =
             guarded_bridge(&mut objective, &claim_band_config(1.0e-3), (array![-10.0], array![10.0]));
         for step in 0..steps {
-            let sample = eval_accepted_hessian_3017(&mut bridge, &ledger, &array![at], step)
+            let sample = eval_accepted_hessian_3017(&mut bridge, &ledger, &array![at])
                 .unwrap_or_else(|stop| panic!("step {step}: {}", stop.message()));
             assert_eq!(sample.hessian, Some(array![[bend]]));
         }
@@ -664,9 +664,9 @@ fn the_checkpoint_follows_accepted_steps_beside_bound_pinned_coordinates() {
     let bounds = (Array1::from_elem(3, -10.0), Array1::from_elem(3, 10.0));
     let (mut bridge, ledger, exit) =
         guarded_bridge(&mut objective, &claim_band_config(1.0e-3), bounds);
-    for (step, last) in [4.0, 2.0, 1.0].into_iter().enumerate() {
+    for last in [4.0, 2.0, 1.0] {
         let point = array![-10.0, -10.0, last];
-        eval_accepted_hessian_3017(&mut bridge, &ledger, &point, step).expect("an accepted step");
+        eval_accepted_hessian_3017(&mut bridge, &ledger, &point).expect("an accepted step");
         let published = exit.lock().unwrap().clone().expect("a checkpoint");
         assert_eq!((published.rho, published.value), (point, 0.5 * last * last));
     }
@@ -692,7 +692,7 @@ fn a_run_of_refused_trials_ends_at_the_feasible_point_1237() {
         let (mut bridge, ledger, exit) =
             guarded_bridge(&mut objective, &claim_band_config(1.0e-3), (array![-10.0], array![10.0]));
         SecondOrderObjective::eval_hessian(&mut bridge, &array![0.0]).expect("the feasible point");
-        report_accepted_trial_3017(&ledger, 0);
+        report_accepted_trial_3017(&ledger);
         let mut refused = || {
             SecondOrderObjective::eval_hessian(&mut bridge, &array![-10.0])
                 .expect_err("no sample of a refused trial")

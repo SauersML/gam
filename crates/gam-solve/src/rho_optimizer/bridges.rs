@@ -1097,9 +1097,6 @@ impl FirstOrderObjective for OuterFirstOrderBridge<'_> {
                 gradient: gradient.clone(),
                 projected_grad_norm,
             };
-            if self.pending_first_order.len() >= PENDING_FIRST_ORDER_CAPACITY {
-                self.pending_first_order.remove(0);
-            }
             self.pending_first_order.push(sample);
         }
         Ok(FirstOrderSample {
@@ -1185,83 +1182,25 @@ impl OuterFirstOrderBridge<'_> {
             return Ok(());
         }
         for step in &steps {
-            match self.resolve_accepted_iterate(step) {
-                Some(sample) => {
-                    self.incumbent = Some(OuterIncumbent::at(&sample));
-                    self.fold_accepted_iterate(&sample, step.predicted_decrease)?;
-                }
-                None => log::trace!(
-                    "[OUTER] accepted outer step {} (step_norm={:.3e}, actual_decrease={:.3e}) \
-                     matched none of the {} first-order evaluations since the last accept; \
-                     the cost-stall guard skips it rather than fold a point opt did not accept",
-                    step.iter,
-                    step.step_norm,
-                    step.actual_decrease,
-                    self.pending_first_order.len(),
-                ),
+            if let Some(sample) = self.accepted_evaluation(step) {
+                self.incumbent = Some(OuterIncumbent::at(&sample));
+                self.fold_accepted_iterate(&sample, step.predicted_decrease)?;
             }
         }
         self.pending_first_order.clear();
         Ok(())
     }
 
-    /// Decide WHICH pending first-order evaluation is the iterate `opt`
-    /// accepted.
+    /// The evaluation behind a step `opt` accepted.
     ///
-    /// `opt::StepInfo` carries no point: only `actual_decrease = f_k − f_next`
-    /// and `step_norm = ‖x_next − x_k‖`. Both are reconcilable against the
-    /// bridge's own incumbent, and the cost is the sharper of the two (an f64
-    /// criterion value pins an iterate; a step LENGTH does not distinguish two
-    /// trials equidistant from `x_k`). So match on the reconstructed cost
-    /// first, newest candidate wins, and fall back to the step length only when
-    /// no cost matches — which happens when `opt` moved the incumbent through
-    /// one of its rescue paths (global-best salvage, trust-region dogleg), none
-    /// of which fire the observer, leaving this bridge's incumbent stale.
-    fn resolve_accepted_iterate(&self, step: &AcceptedOuterStep) -> Option<PendingOuterEval> {
-        if self.pending_first_order.is_empty() {
-            return None;
-        }
-        let target = self
-            .incumbent
-            .as_ref()
-            .map(|incumbent| incumbent.cost - step.actual_decrease)
-            .filter(|target| target.is_finite());
-        if let Some(target) = target {
-            let slack = ACCEPTED_STEP_COST_MATCH_ULPS * f64::EPSILON * (1.0 + target.abs());
-            if let Some(found) = self
-                .pending_first_order
-                .iter()
-                .rev()
-                .find(|entry| (entry.cost - target).abs() <= slack)
-            {
-                return Some(found.clone());
-            }
-        }
-        // Step-length fallback. Without a usable incumbent ρ there is nothing
-        // to measure a length against, so take the most recent evaluation —
-        // the line search returns the trial it evaluated last on every path
-        // that does not go through a rescue.
-        let Some(incumbent_rho) = self.incumbent.as_ref().map(|incumbent| &incumbent.rho) else {
-            return self.pending_first_order.last().cloned();
-        };
-        if !step.step_norm.is_finite() {
-            return self.pending_first_order.last().cloned();
-        }
-        self.pending_first_order
-            .iter()
-            .rev()
-            .map(|entry| {
-                let moved = entry
-                    .rho
-                    .iter()
-                    .zip(incumbent_rho.iter())
-                    .map(|(a, b)| (a - b) * (a - b))
-                    .sum::<f64>()
-                    .sqrt();
-                (entry, (moved - step.step_norm).abs())
-            })
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(entry, _)| entry.clone())
+    /// `opt` accepts a trial only after asking for its gradient, but it reports how far the value
+    /// fell and not where to. So it is the evaluation whose value lies nearest to that, and the
+    /// newest of several. A step's length would not tell apart two trials on either side.
+    fn accepted_evaluation(&self, step: &AcceptedOuterStep) -> Option<PendingOuterEval> {
+        let value = self.incumbent.as_ref()?.cost - step.actual_decrease;
+        let off = |entry: &PendingOuterEval| (entry.cost - value).abs();
+        let newest_first = self.pending_first_order.iter().rev();
+        newest_first.min_by(|a, b| off(a).total_cmp(&off(b))).cloned()
     }
 
     /// Fold one ACCEPTED outer iterate into the cost-stall guard and act on the
@@ -2431,8 +2370,6 @@ impl OptimizerObserver for OuterAcceptObserver {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         self.accepted_steps.push(AcceptedOuterStep {
-            iter: info.iter,
-            step_norm: info.step_norm,
             actual_decrease: info.actual_decrease,
             predicted_decrease: info.predicted_decrease,
         });
@@ -2468,15 +2405,10 @@ impl OptimizerObserver for OuterAcceptObserver {
 /// One accepted outer step as `opt` reports it through
 /// [`opt::OptimizerObserver::on_step_accepted`].
 ///
-/// `StepInfo` carries no point, cost or gradient — only the two scalars below
-/// plus the iteration index — so the bridge identifies WHICH of its own
-/// evaluations was accepted by reconciling them against its incumbent. See
-/// [`OuterFirstOrderBridge::drain_accepted_steps`].
+/// `StepInfo` carries no point, cost or gradient, so the bridge finds out which of
+/// its own evaluations was accepted. See [`OuterFirstOrderBridge::accepted_evaluation`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AcceptedOuterStep {
-    pub(crate) iter: usize,
-    /// `‖x_next − x_k‖`.
-    pub(crate) step_norm: f64,
     /// `f_k − f_next`.
     pub(crate) actual_decrease: f64,
     /// The decrease the step's own model predicted (`opt::StepInfo::predicted_decrease`):
@@ -2773,24 +2705,6 @@ fn better_stratum_probe(
         (None, None) => offered_cost < held.cost,
     }
 }
-
-/// Cap on [`OuterFirstOrderBridge::pending_first_order`]. One BFGS iteration
-/// spends at most a bracketing phase plus a 15-attempt zoom plus a
-/// backtracking fallback plus a coordinate rescue; 256 is far above that and
-/// bounds the memory a pathological direction can pin.
-pub(crate) const PENDING_FIRST_ORDER_CAPACITY: usize = 256;
-
-/// Relative slack when matching a pending evaluation's cost against the cost
-/// reconstructed from `StepInfo.actual_decrease`.
-///
-/// `actual_decrease = f_k − f_next` is one subtraction of two f64s, and the
-/// bridge reconstructs `f_next = incumbent − actual_decrease` with one more.
-/// Each rounds at most a half-ulp of the larger operand, so eight ulps is a
-/// generous two-sided envelope that still cannot collide two genuinely
-/// different iterates: consecutive line-search trials on a criterion flat
-/// enough to sit inside eight ulps of each other are the same point for every
-/// purpose the guard has.
-pub(crate) const ACCEPTED_STEP_COST_MATCH_ULPS: f64 = 8.0;
 
 /// Euclidean norm of the bound-PROJECTED gradient at `x` under box bounds
 /// `(lower, upper)` — the KKT residual of a box-constrained minimization.
