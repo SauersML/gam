@@ -8,7 +8,6 @@ use super::install_flex::validate_spec;
 use super::pilot_total_jacobian::{BmsCalibratedPilot, BmsPilotInputs};
 use super::*;
 use crate::fit_orchestration::FitFailure;
-use crate::inference::model::SavedLatentZNormalization;
 use crate::inference::predict_io::{FittedLatentScoreMap, LatentConditioningSpan};
 use crate::survival::lognormal_kernel::{FrailtyIdentification, frailty_identification};
 use faer::Side;
@@ -2389,16 +2388,12 @@ fn fit_bernoulli_marginal_slope_terms_under(
             let kind = LatentMeasureKind::GlobalEmpirical { grid: grid.clone() };
             kind.validate("bernoulli marginal-slope declared latent law")
                 .map_err(|reason| FitFailure::raised(FailureCategory::Input, reason))?;
-            LatentMeasureDecision {
+            LatentMeasureDecision::uncalibrated(
                 kind,
-                calibration: LatentMeasureCalibration::None,
-                empirical_build: None,
-                certificate_law: None,
-                moving_law: None,
-                consumed: LatentLawConsumed::DeclaredFiniteLaw {
+                LatentLawConsumed::DeclaredFiniteLaw {
                     nodes: grid.nodes.len(),
                 },
-            }
+            )
         }
         (None, None) => build_latent_measure_decision(
             &spec.z,
@@ -2425,7 +2420,7 @@ fn fit_bernoulli_marginal_slope_terms_under(
     let (latent_measure, fit_units) =
         finite_law_in_standard_units(latent_measure, &latent_z_calibration, standard_units)
             .map_err(|reason| FitFailure::raised(FailureCategory::Invariant, reason))?;
-    let z_normalization = LatentZNormalization {
+    let z_normalization = SavedLatentZNormalization {
         mean: fit_units.0,
         sd: fit_units.1,
     };
@@ -2446,17 +2441,13 @@ fn fit_bernoulli_marginal_slope_terms_under(
         LatentMeasureCalibration::None => None,
         LatentMeasureCalibration::ConditionalLocationScale(cal) => Some(cal),
     };
-    let saved_normalization = SavedLatentZNormalization {
-        mean: z_normalization.mean,
-        sd: z_normalization.sd,
-    };
     // The slope offset is a slope on the score as given; on the fit's score
     // `(z − mean)/sd` the same slope is `sd` times it (prediction applies the
     // identical factor).
-    spec.slope_offset *= saved_normalization.sd;
+    spec.slope_offset *= z_normalization.sd;
     let z = Arc::new(
         FittedLatentScoreMap {
-            normalization: &saved_normalization,
+            normalization: &z_normalization,
             conditional: conditional_calibration,
             span: LatentConditioningSpan::PrimaryDesign,
         }
@@ -3398,18 +3389,14 @@ fn fit_bernoulli_marginal_slope_terms_under(
                     certificate.summary()
                 );
                 return Ok(CertifiedFit::ReSolve(ClosedFormFallback {
-                    decision: LatentMeasureDecision {
-                        kind: LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
-                        calibration: LatentMeasureCalibration::None,
-                        empirical_build: None,
-                        certificate_law: None,
-                        consumed: LatentLawConsumed::EstimatedGlobalByResidual {
+                    decision: LatentMeasureDecision::uncalibrated(
+                        LatentMeasureKind::GlobalEmpirical { grid: law.clone() },
+                        LatentLawConsumed::EstimatedGlobalByResidual {
                             evidence: evidence.clone(),
                             adequacy: adequacy.clone(),
                             residual: certificate,
                         },
-                        moving_law: None,
-                    },
+                    ),
                     // The closed form reads the score as given; the finite law
                     // is solved in its standard units.
                     hints: hints_across_score_axes(

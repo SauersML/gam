@@ -12,8 +12,7 @@ use crate::inference::model::{
 };
 use crate::survival::predict::{fit_result_from_saved_model_for_prediction, saved_fit_result};
 use crate::report::{
-    AnisotropicScalesRow, AsymptoteRailRow, BasisCheckRow, CoefficientRow, CriterionCertificateRow,
-    CriterionStationarityRow, EdfBlockRow, ReportInput,
+    AnisotropicScalesRow, BasisCheckRow, CoefficientRow, EdfBlockRow, ReportInput,
 };
 use gam_solve::estimate::{
     EstimationError, PValueUnavailable, UnifiedFitResult,
@@ -1536,55 +1535,6 @@ pub fn saved_model_report_input(
             crate::report::format_significant(fit.standard_deviation)
         ),
     ];
-    let criterion_certificate = fit.artifacts.criterion_certificate.as_ref().map(|cert| {
-        use gam_solve::model_types::OuterStationarityCertificate;
-        let stationarity = match &cert.stationarity {
-            OuterStationarityCertificate::AnalyticGradient {
-                grad_norm,
-                projected_grad_norm,
-                bound,
-                rung,
-            } => CriterionStationarityRow::AnalyticGradient {
-                grad_norm: *grad_norm,
-                projected_grad_norm: *projected_grad_norm,
-                bound: *bound,
-                rung: (rung.label.clone(), rung.derived_standard),
-            },
-            OuterStationarityCertificate::AsymptoteRail {
-                interior_projected_grad_norm,
-                bound,
-                rung,
-                rails,
-            } => CriterionStationarityRow::AsymptoteRail {
-                interior_projected_grad_norm: *interior_projected_grad_norm,
-                bound: *bound,
-                rung: (rung.label.clone(), rung.derived_standard),
-                rails: rails
-                    .iter()
-                    .map(|rail| AsymptoteRailRow {
-                        index: rail.index,
-                        upper: rail.side
-                            == gam_solve::rho_optimizer::asymptote_certificate::AsymptoteSide::Upper,
-                        tail_constant: rail.tail_constant,
-                        value_gap: rail.value_gap,
-                        estimand_travel_bound: rail.estimand_travel_bound,
-                    })
-                    .collect(),
-            },
-        };
-        CriterionCertificateRow {
-            stationarity,
-            hessian_psd: cert.hessian_psd(),
-            lambdas_railed: cert.lambdas_railed.clone(),
-            railed_facts: cert
-                .railed_facts
-                .iter()
-                .map(|fact| (fact.index, fact.theta, fact.lower, fact.upper, fact.margin))
-                .collect(),
-            stationary: cert.is_stationary(),
-            clean: cert.is_clean(),
-        }
-    });
     let termspec = model.payload().resolved_termspec.as_ref();
     Ok(ReportInput {
         model_path,
@@ -1604,7 +1554,7 @@ pub fn saved_model_report_input(
             .label()
             .to_string(),
         outer_gradient_norm: fit.outer_gradient_norm,
-        criterion_certificate,
+        criterion_certificate: fit.artifacts.criterion_certificate.clone(),
         edf_total,
         r_squared: None,
         coefficients,
