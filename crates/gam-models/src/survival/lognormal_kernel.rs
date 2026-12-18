@@ -160,6 +160,17 @@ impl FrailtySpec {
         }
     }
 
+    /// The frailty of a fitted model: with the scale `sigma` of the fit, which it may have learned,
+    /// and not the one it started from.
+    pub(crate) fn as_fitted(mut self, sigma: Option<f64>) -> Self {
+        if let (Self::GaussianShift { scale } | Self::HazardMultiplier { scale, .. }, Some(sigma)) =
+            (&mut self, sigma)
+        {
+            *scale = FrailtyScale::Fixed { sigma };
+        }
+        self
+    }
+
     /// Validate the frailty scale domain independently of a model family.
     pub fn validate(&self) -> Result<(), LognormalKernelError> {
         let (kind, scale) = match self {
