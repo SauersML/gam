@@ -210,13 +210,7 @@ impl crate::custom_family::JeffreysRotatedFirstDerivative for LatentSurvivalFami
         specs: &[ParameterBlockSpec],
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
-        if specs.len() != block_states.len() {
-            return Err(format!(
-                "first_directional_rotated_all_axes: {} parameter-block specs for {} block states",
-                specs.len(),
-                block_states.len()
-            ));
-        }
+        require_one_spec_per_state("first_directional_rotated_all_axes", specs, block_states)?;
         self.first_directional_rotated_axis_rows(block_states, basis)
     }
 }

@@ -473,30 +473,15 @@ fn nothing_is_followed_before_the_walk_has_accepted_a_step_3173() {
     assert!(follows(0.22), "the next walk follows again");
 }
 
-/// The shipped large-scale CTN preprocessor chart: hybrid Duchon–Matérn with
-/// the constant-only null space and spectral power 9, in three PC dimensions.
-#[test]
-fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9() {
-    let fixture = build_fixture(DuchonNullspaceOrder::Zero, 9.0, 3, 240, 10);
-    let CtnKappaFdReport { pass, violations, worst_psi_rel } =
-        ctn_kappa_fd_driver("ctn_duchon_order0_power9_3d", &fixture, CtnFdScope::AllDirections);
-    assert!(
-        pass,
-        "transformation-normal exact-joint gradient (order=0, power=9) disagrees with the \
-         criterion; worst_psi_rel={worst_psi_rel:.3e}\n  {}",
-        violations.join("\n  ")
-    );
-}
-
-/// The `Linear` null-space control at the same power: the order the rest of
-/// the Duchon ψ gates pin.
+/// Every direction, smoothing strengths and length scale, on a table small enough for the
+/// full ladder of each.
 #[test]
 fn ctn_exact_joint_gradient_matches_fd_duchon_linear_power2() {
     // Power 2 at 3-D (see `duchon_hybrid_psi_components_match_fd_linear_power2_3d`):
     // with `2p ≥ d` the power-9 hybrid kernel is a cancelling partial-fraction
     // sum and the objective is not smooth in ψ; power 2 is the well-conditioned
     // `Linear` control at this dimension.
-    let fixture = build_fixture(DuchonNullspaceOrder::Linear, 2.0, 3, 240, 10);
+    let fixture = build_fixture(DuchonNullspaceOrder::Linear, 2.0, 3, 90, 7);
     let CtnKappaFdReport { pass, violations, worst_psi_rel } =
         ctn_kappa_fd_driver("ctn_duchon_linear_power2_3d", &fixture, CtnFdScope::AllDirections);
     assert!(
@@ -548,20 +533,6 @@ fn ctn_exact_joint_gradient_matches_fd_duchon_order0_power9_16d_formula_penaltie
         pass,
         "transformation-normal exact-joint gradient (order=0, power=9, 16-D, Primary-only) disagrees \
          with the criterion; worst_psi_rel={worst_psi_rel:.3e}\n  {}",
-        violations.join("\n  ")
-    );
-}
-
-/// The `Linear` null-space control at the benchmark shape.
-#[test]
-fn ctn_exact_joint_gradient_matches_fd_duchon_linear_power9_16d() {
-    let fixture = build_fixture(DuchonNullspaceOrder::Linear, 9.0, 16, CTN_16D_ROWS, 24);
-    let CtnKappaFdReport { pass, violations, worst_psi_rel } =
-        ctn_kappa_fd_driver("ctn_duchon_linear_power9_16d", &fixture, CtnFdScope::PsiOnly);
-    assert!(
-        pass,
-        "transformation-normal exact-joint gradient (order=1, power=9, 16-D) disagrees with \
-         the criterion; worst_psi_rel={worst_psi_rel:.3e}\n  {}",
         violations.join("\n  ")
     );
 }

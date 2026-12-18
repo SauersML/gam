@@ -722,6 +722,14 @@ impl OuterObjective for ReleasableSeed<'_> {
         self.inner.rail_face_limit(rho, face)
     }
 
+    fn zero_smoothing_face(
+        &mut self,
+        rho: &Array1<f64>,
+        face: &[usize],
+    ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
+        self.inner.zero_smoothing_face(rho, face)
+    }
+
     fn criterion_invariant_directions(&mut self, theta: &Array1<f64>) -> Option<Array2<f64>> {
         self.inner.criterion_invariant_directions(theta)
     }

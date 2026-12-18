@@ -193,27 +193,14 @@ impl SurvivalLocationScaleFamily {
             }
             .into());
         }
-        let mut pseudo_axis = vec![0.0; p_augmented];
+        let mut pseudo_axis = Array1::<f64>::zeros(p_augmented);
         pseudo_axis[0] = 1.0;
-        let mut direction = vec![0.0; p_augmented];
-        direction[1..].copy_from_slice(d_beta_flat);
+        let mut direction = Array1::<f64>::zeros(p_augmented);
+        direction
+            .slice_mut(s![1..])
+            .assign(&ndarray::ArrayView1::from(d_beta_flat));
         let dynamic = augmented.build_dynamic_geometry(&states)?;
-        let second = if augmented.x_link_wiggle.is_some() {
-            super::row_kernel::survival_ls_wiggle_second_directional_derivative_dense(
-                &augmented,
-                &dynamic,
-                0.0,
-                &pseudo_axis,
-                &direction,
-            )?
-        } else {
-            let kernel = augmented.survival_ls_row_kernel_rescaled(&dynamic, 0.0);
-            crate::row_kernel::row_kernel_second_directional_derivative(
-                &kernel,
-                &pseudo_axis,
-                &direction,
-            )?
-        };
+        let second = augmented.joint_hessian_along_pair(&dynamic, 0.0, &pseudo_axis, &direction)?;
         Ok(Some(second.slice(s![1.., 1..]).to_owned()))
     }
 }

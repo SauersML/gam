@@ -1,105 +1,49 @@
-//! The hybrid Duchon–Matérn radial profile, built once per `(p, s, d)` and
-//! certified against its own reference integral.
+//! The hybrid Duchon–Matérn kernel as one function of one variable.
 //!
-//! ## The one function behind every hybrid kernel value
-//!
-//! The hybrid kernel with spectrum `|ω|^{-2p} (κ² + |ω|²)^{-s}` in `d`
-//! dimensions has the single-integral form (gam#1424)
+//! The kernel with the spectrum `|ω|^{-2p} (κ² + |ω|²)^{-s}` in `d` dimensions is (#1424)
 //!
 //! ```text
-//! φ(r; κ) = pref · ∫₀¹ (1−w)^{p−1} w^{s−1} · 2 (r/(2κ√w))^b K_b(κ r √w) dw,
-//! b = p + s − d/2,   pref = (4π)^{-d/2} / (Γ(p) Γ(s)).
+//! φ(r; κ) = pref · κ^{-2b} · G(κ r),   b = p + s − d/2,   pref = (4π)^{-d/2} / (Γ(p) Γ(s)),
+//! G(ρ)    = ∫₀¹ (1−w)^{p−1} w^{s−1} · 2 (ρ/(2√w))^b K_b(ρ √w) dw.
 //! ```
 //!
-//! Substituting `ρ = κ r` moves every `κ` out of the integrand:
+//! Every length scale and every radial derivative, `φ^{(m)}(r) = pref κ^{m−2b} G^{(m)}(κ r)`, comes
+//! from `G … G⁗`. They are tabulated once per `(p, s, d)` and process, and every pair of points
+//! reads the table. No fixed quadrature rule per pair does: for half-integer `b` the integrand has
+//! a fractional power of `w` at 0, and for a large `ρ` all of it lies in a peak of width `1/ρ²`
+//! there, while the kernel still has its polyharmonic tail `ρ^{-(d−2p)}`.
+//!
+//! ## The integral
+//!
+//! In `v = √w` it is
 //!
 //! ```text
-//! φ(r; κ) = pref · κ^{-2b} · G(κ r),
-//! G(ρ)    = ∫₀¹ (1−w)^{p−1} w^{s−1} · 2 (ρ/(2√w))^b K_b(ρ √w) dw,
+//! G^{(m)}(ρ) = 2^{2−b} ∫₀¹ v^{d−2p−1+m} (1−v²)^{p−1} T_m(ρ v) dv,   T_m(z) = ∂_z^m [z^b K_b(z)],
 //! ```
 //!
-//! so the whole family of length scales, and every radial derivative the
-//! operator penalties consume (`φ^{(m)}(r) = pref κ^{m−2b} G^{(m)}(κ r)`), is
-//! ONE univariate function per `(p, s, d)` and its first four derivatives.
-//! This module represents `G, G′, …, G⁗` once per process and answers every
-//! evaluation from that representation.
+//! with an integer power of `v` at 0. The tanh–sinh rule resolves that end and the `z^{2b} ln z`
+//! of an integer `b`. It halves its step until two levels agree to [`REFERENCE_RTOL`] of the
+//! absolute sum. A panel where they don't is bisected, and one that stays unresolved is an error.
 //!
-//! ## Why a fixed generic quadrature per point was wrong
+//! ## The table
 //!
-//! The previous evaluator applied a 64-node Gauss–Legendre rule on
-//! `w ∈ [0, 1]` to every `(row, center)` pair. Measured against an adaptive
-//! reference (2026-09-04): for half-integer `b` the integrand carries the
-//! endpoint factor `w^{s−1−b}` with a fractional exponent (`w^{-1/2}` for
-//! `d = 5, p = 2, s = 2`), on which the rule converges only algebraically —
-//! the kernel VALUE was 1.0 % off at every distance (0.7 % for `d = 3, p = 1,
-//! s = 2`). For large `κ r` the integrand is a peak of width `~1/ρ²` at
-//! `w → 0` that the rule cannot resolve: the relative error was `2e-5` at
-//! `ρ = 30`, `1e-2` at `ρ = 100`, `7e-1` at `ρ = 300` and `100 %` at
-//! `ρ = 1000`, while the true kernel decays only algebraically there
-//! (`G(ρ) → 2^{d−2p} Γ(s−b) Γ(s) · ρ^{-(d−2p)}`, the polyharmonic tail that
-//! IS the model at long range). It also cost 64 Bessel evaluations per kernel
-//! value and `64 · (3 + 9 + 27 + 81)` per operator jet, per pair, on a design
-//! that is streamed (re-evaluated on every product).
+//! `S_m(u) = G^{(m)}(e^u) · (1 + e^{2u})^{(d−2p+m)/2}` goes to a constant for large `ρ`. All five are
+//! interpolated in `u = ln ρ` on the same Chebyshev panels, which are bisected until
+//! 1. the last two coefficients of each are below [`chebyshev_tail_tolerance`] of its largest (the
+//!    nearest singularity is at `Im u = ±π`, so they fall geometrically), and
+//! 2. `S_0`, which is positive, spans at most a factor `e` on a panel. Its absolute bound there is
+//!    then a relative one. The derivatives cross zero, where no relative bound can hold.
 //!
-//! ## Reference integral
+//! One more point in each panel is compared with the integral, and
+//! [`DuchonRadialProfile::resolution`] says how far the two may be apart.
 //!
-//! In `v = √w` the profile reads
-//!
-//! ```text
-//! G^{(m)}(ρ) = 2^{2−b} ∫₀¹ v^{d−2p−1+m} (1−v²)^{p−1} T_m(ρ v) dv,
-//! T_m(z)     = ∂_z^m [ z^b K_b(z) ],
-//! ```
-//!
-//! (`∂_ρ = v ∂_z` at fixed `v`, and `2 (ρ/(2√w))^b K_b = 2^{1−b} v^{-2b} z^b
-//! K_b(z)`), with an INTEGER power `d − 2p − 1 + m ≥ 0` of `v` at the left
-//! endpoint. `T_m` is a short term list `Σ c · z^a · K_{b+j}(z)` obtained by
-//! differentiating `z^a K_ν(z)` symbolically; the Bessel orders `b−4 … b+4`
-//! come from two seeds and the upward recurrence, which is stable for `K`. The
-//! integral is taken by the tanh–sinh (double-exponential) rule, split at
-//! `v* = min(1, T/ρ)` with `T = ln(2/ε) + 3a` for the largest endpoint power
-//! `a = d − 2p + 3`, so the `z^a e^{-z}` peak (`z = ρ v`) at large
-//! `ρ` always owns a panel of its own scale (the remainder past `v*` is
-//! integrated too, not argued away); the rule halves its step until two
-//! successive levels agree to [`REFERENCE_RTOL`] of the absolute sum, and
-//! refuses if they never do. The double-exponential clustering at `v = 0`
-//! resolves the algebraic endpoint and the `z^{2b} ln z` terms of
-//! integer-order `K_b` alike; a panel whose levels do not agree is bisected,
-//! its halves judged on the parent's scale.
-//!
-//! ## Representation and certificate
-//!
-//! For each `m` the scaled channel `S_m(u) = G^{(m)}(e^u) · (1 + e^{2u})^{α_m/2}`,
-//! `α_m = d − 2p + m`, is interpolated by Chebyshev panels in `u = ln ρ`,
-//! shared by the five channels. The envelope removes the algebraic tail, so
-//! every channel tends to a constant at large `ρ`. Panels are bisected until,
-//! for every channel, BOTH
-//! 1. the last two Chebyshev coefficients are below
-//!    [`chebyshev_tail_tolerance`] of the largest — the geometric-decay
-//!    certificate of an interpoland that is analytic in `u` (`K_b(e^u)`'s
-//!    nearest singularity sits at `Im u = ±π`), and
-//! 2. for the (positive) value channel, the panel's values span at most a
-//!    factor `e` — so its per-panel absolute bound is a RELATIVE bound at
-//!    every point of the panel, not only at its largest. A derivative channel
-//!    crosses zero, where a relative bound is not a meaningful demand; its
-//!    certificate is the absolute bound on the panel's scale.
-//!
-//! Outside the covered range the profile is its own closed-form limit: `G(0)
-//! = Γ(b) B(s−b, p)` below [`rho_value_floor`] (the deviation is `O(ρ²)`,
-//! below `ε` there), and the last panel's value times the exact envelope above
-//! [`rho_ceiling`], which is the polyharmonic law with an `O(ρ_hi^{-2})`
-//! relative remainder that is `ε` at `ρ_hi`. The derivative channels are
-//! covered down to [`rho_derivative_floor`], two decades under the collision
-//! floor every operator consumer applies.
-//!
-//! [`DuchonRadialProfile::resolution`] states the absolute error the
-//! certificate guarantees at a point, so a consumer can test against the
-//! profile's own bar instead of an invented one.
+//! Below [`rho_value_floor`] the value is `G(0) = Γ(b) B(s−b, p)`, and above [`rho_ceiling`] the
+//! last panel's value times the exact envelope, both to `ε`. The derivatives go down to
+//! [`rho_derivative_floor`].
 
 use super::*;
 use gam_math::sparse_grid::CompensatedSum;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 /// Chebyshev coefficients per panel. A panel narrower than one e-fold whose
 /// interpoland is analytic in a strip of half-width `π` converges faster than
@@ -294,47 +238,22 @@ impl TermTable {
 /// recurrence `K_{ν+1} = K_{ν−1} + (2ν/z) K_ν` (stable for `K`), for integer
 /// or half-integer `b > 0`.
 fn bessel_k_ladder(b: f64, z: f64) -> [f64; ORDER_SHIFTS] {
-    let two_b = (2.0 * b).round() as i64;
-    let half_integer = two_b % 2 != 0;
-    let top = (b - MAX_DERIVATIVE_ORDER as f64)
-        .abs()
-        .max((b + MAX_DERIVATIVE_ORDER as f64).abs());
-    let count = if half_integer {
-        (top - 0.5).round() as usize + 1
+    let half_integer = (2.0 * b).round() as i64 % 2 != 0;
+    let lowest = if half_integer { 0.5 } else { 0.0 };
+    let orders: [f64; ORDER_SHIFTS] =
+        std::array::from_fn(|j| (b + j as f64 - MAX_DERIVATIVE_ORDER as f64).abs());
+    let index = |order: f64| (order - lowest).round() as usize;
+    let mut ladder = if half_integer {
+        let first = bessel_k_half_integer_order(0, z);
+        vec![first, first * (1.0 + 1.0 / z)]
     } else {
-        top.round() as usize + 1
+        vec![bessel_k_integer_order(0, z), bessel_k_integer_order(1, z)]
     };
-    let mut ladder = vec![0.0_f64; count];
-    if half_integer {
-        ladder[0] = bessel_k_half_integer_order(0, z);
-        if count > 1 {
-            ladder[1] = ladder[0] * (1.0 + 1.0 / z);
-        }
-        for idx in 2..count {
-            let nu = (idx - 1) as f64 + 0.5;
-            ladder[idx] = ladder[idx - 2] + 2.0 * nu * ladder[idx - 1] / z;
-        }
-    } else {
-        ladder[0] = bessel_k_integer_order(0, z);
-        if count > 1 {
-            ladder[1] = bessel_k_integer_order(1, z);
-        }
-        for idx in 2..count {
-            let nu = (idx - 1) as f64;
-            ladder[idx] = ladder[idx - 2] + 2.0 * nu * ladder[idx - 1] / z;
-        }
+    for idx in 2..=index(orders.iter().copied().fold(0.0, f64::max)) {
+        let nu = (idx - 1) as f64 + lowest;
+        ladder.push(ladder[idx - 2] + 2.0 * nu * ladder[idx - 1] / z);
     }
-    let mut out = [0.0_f64; ORDER_SHIFTS];
-    for (j, slot) in out.iter_mut().enumerate() {
-        let order = (b + j as f64 - MAX_DERIVATIVE_ORDER as f64).abs();
-        let idx = if half_integer {
-            (order - 0.5).round() as usize
-        } else {
-            order.round() as usize
-        };
-        *slot = ladder[idx];
-    }
-    out
+    orders.map(|order| ladder[index(order)])
 }
 
 /// tanh–sinh nodes of one refinement level on `(-1, 1)`: the abscissae NEW to
@@ -677,6 +596,11 @@ struct ProfileShape {
 }
 
 impl ProfileShape {
+    /// `(1 + ρ²)^{(d−2p+m)/2}`, which turns `G^{(m)}` into a bounded channel.
+    fn envelope(&self, m: usize, rho: f64) -> f64 {
+        (1.0 + rho * rho).sqrt().powi(self.d as i32 - 2 * self.p as i32 + m as i32)
+    }
+
     /// `f_m(v)` for the first `channels` orders at once:
     /// `2^{2−b} v^{d−2p−1+m} (1−v²)^{p−1} T_m(ρ v)`.
     fn integrand(&self, rho: f64, v: f64) -> [f64; CHANNELS] {
@@ -853,12 +777,9 @@ pub(crate) struct DuchonRadialProfile {
     /// evaluating the kernel does not repeat two `Γ` evaluations and a `powf`
     /// at every pair of a design build.
     prefactor: f64,
-    /// `G(0) = Γ(b) B(s − b, p)` when `b > 0`; `None` for a kernel singular
-    /// at the origin.
-    g0: Option<f64>,
-    /// `G(ρ) − G(0) = Σ c · ρ^q · ln(ρ/2)^{0|1}` for `ρ ≤` [`SERIES_CROSSOVER_Z`]
-    /// ([`integrated_origin_series`]); `None` exactly when `g0` is.
-    origin_series: Option<Vec<Monomial>>,
+    /// `G(0) = Γ(b) B(s − b, p)` and [`integrated_origin_series`]; `None` for `b ≤ 0`, where the
+    /// kernel is singular at the origin.
+    origin: Option<(f64, Vec<Monomial>)>,
     u_value_lo: f64,
     u_lo: f64,
     u_hi: f64,
@@ -868,22 +789,11 @@ pub(crate) struct DuchonRadialProfile {
     main: Vec<Panel>,
 }
 
-/// `(1 + ρ²)^{α/2}`, the envelope that turns `G^{(m)}` into a bounded channel.
-fn envelope(alpha: i32, rho: f64) -> f64 {
-    (1.0 + rho * rho).sqrt().powi(alpha)
-}
-
 impl DuchonRadialProfile {
-    fn alpha(&self, m: usize) -> i32 {
-        self.shape.d as i32 - 2 * self.shape.p as i32 + m as i32
-    }
-
     /// Build and certify the profile for `(p, s, d)`.
     pub(crate) fn build(p: usize, s: usize, d: usize) -> Result<Self, BasisError> {
         if !(p >= 1 && s >= 1 && 2 * p < d) {
-            // `p = 0` is a bare Matérn block: the Schwinger parametrization
-            // that produces the single integral carries `1/Γ(p)`, which is not a
-            // number there (the previous evaluator returned exactly `0` for it).
+            // `p = 0` is a bare Matérn kernel, and the integral has a factor `1/Γ(p)`.
             crate::bail_invalid_basis!(
                 "Duchon radial profile requires p ≥ 1, s ≥ 1 and 2p < d; got p={p}, s={s}, d={d}"
             );
@@ -896,22 +806,11 @@ impl DuchonRadialProfile {
             b,
             terms: TermEvaluator::new(b),
         };
-        // `G(0) = Γ(b) B(s−b, p)` exists only for `b > 0`; a pure Matérn
-        // block (`2(p+s) ≤ d`) is singular at the origin and its value channel
-        // is answered from the covered range down to the floor.
-        let g0 = if b > 0.0 {
-            Some(
-                gamma_lanczos(b) * gamma_lanczos(s as f64 - b) * gamma_lanczos(p as f64)
-                    / gamma_lanczos(s as f64 - b + p as f64),
-            )
-        } else {
-            None
-        };
-        let origin_series = if g0.is_some() {
-            Some(integrated_origin_series(&shape))
-        } else {
-            None
-        };
+        let origin = (b > 0.0).then(|| {
+            let at_origin = gamma_lanczos(b) * gamma_lanczos(s as f64 - b) * gamma_lanczos(p as f64)
+                / gamma_lanczos(s as f64 - b + p as f64);
+            (at_origin, integrated_origin_series(&shape))
+        });
         let prefactor = (4.0 * std::f64::consts::PI).powf(-0.5 * d as f64)
             / (gamma_lanczos(p as f64) * gamma_lanczos(s as f64));
         let u_value_lo = rho_value_floor(d, p).ln();
@@ -923,8 +822,7 @@ impl DuchonRadialProfile {
         let profile = Self {
             shape,
             prefactor,
-            g0,
-            origin_series,
+            origin,
             u_value_lo,
             u_lo,
             u_hi,
@@ -932,10 +830,11 @@ impl DuchonRadialProfile {
             main,
         };
         profile.spot_check()?;
-        let (low_count, main_count) = profile.panel_counts();
         log::debug!(
-            "[duchon-profile] (p={p}, s={s}, d={d}): {low_count} value-only + {main_count} all-channel \
-             panels certified in {:.3}s",
+            "[duchon-profile] (p={p}, s={s}, d={d}): {} value-only + {} all-channel panels \
+             certified in {:.3}s",
+            profile.low.len(),
+            profile.main.len(),
             build_start.elapsed().as_secs_f64()
         );
         Ok(profile)
@@ -953,11 +852,7 @@ impl DuchonRadialProfile {
             for panel in set {
                 let u = panel.u_lo + 0.37 * (panel.u_hi - panel.u_lo);
                 let rho = u.exp();
-                let reference = if channels == CHANNELS {
-                    self.reference(rho)?
-                } else {
-                    self.shape.reference(rho, channels)?
-                };
+                let reference = self.shape.reference(rho, channels)?;
                 for m in 0..channels {
                     let got = self.derivative(m, rho);
                     let bar = self.resolution(m, rho);
@@ -981,7 +876,7 @@ impl DuchonRadialProfile {
     /// `G(0)`, the closed-form origin value, or an error for a kernel that
     /// is singular there (`2(p+s) ≤ d`).
     pub(crate) fn origin_value(&self) -> Result<f64, BasisError> {
-        self.g0.ok_or_else(|| {
+        self.origin.as_ref().map(|(at_origin, _)| *at_origin).ok_or_else(|| {
             BasisError::InvalidInput(format!(
                 "the hybrid Duchon kernel is singular at the origin for 2(p+s) ≤ d (p={}, s={}, d={})",
                 self.shape.p, self.shape.s, self.shape.d
@@ -1001,15 +896,12 @@ impl DuchonRadialProfile {
     /// is a large fraction of `G(0)`, and the certified profile's absolute bound
     /// is a relative bound on the difference.
     pub(crate) fn origin_reduced_value(&self, rho: f64) -> f64 {
-        match (self.origin_series.as_deref(), self.g0) {
-            (Some(series), Some(g0)) => {
-                if rho <= SERIES_CROSSOVER_Z {
-                    evaluate_monomials(series, rho, (0.5 * rho).ln())
-                } else {
-                    self.value(rho) - g0
-                }
+        match &self.origin {
+            Some((_, series)) if rho <= SERIES_CROSSOVER_Z => {
+                evaluate_monomials(series, rho, (0.5 * rho).ln())
             }
-            _ => self.value(rho),
+            Some((at_origin, _)) => self.value(rho) - at_origin,
+            None => self.value(rho),
         }
     }
 
@@ -1033,12 +925,12 @@ impl DuchonRadialProfile {
     fn channel(&self, m: usize, rho: f64, u: f64) -> f64 {
         if m == 0
             && u < self.u_value_lo
-            && let Some(g0) = self.g0
+            && let Some((at_origin, _)) = &self.origin
         {
-            return g0;
+            return *at_origin;
         }
         let (panel, u_eval) = self.locate(m, u);
-        panel.eval(m, u_eval) / envelope(self.alpha(m), rho)
+        panel.eval(m, u_eval) / self.shape.envelope(m, rho)
     }
 
     /// `G^{(m)}(ρ)` for `ρ > 0`.
@@ -1076,7 +968,7 @@ impl DuchonRadialProfile {
             if m == 0 {
                 self.channel(0, rho, u)
             } else {
-                panel.eval(m, u_eval) / envelope(self.alpha(m), rho)
+                panel.eval(m, u_eval) / self.shape.envelope(m, rho)
             }
         })
     }
@@ -1095,19 +987,7 @@ impl DuchonRadialProfile {
     pub(crate) fn resolution(&self, m: usize, rho: f64) -> f64 {
         let (panel, _) = self.locate(m, rho.ln());
         2.0 * (chebyshev_tail_tolerance() + REFERENCE_RTOL) * panel.scale[m]
-            / envelope(self.alpha(m), rho)
-    }
-
-    /// The reference integral itself (all channels), for certification and
-    /// tests.
-    pub(crate) fn reference(&self, rho: f64) -> Result<[f64; CHANNELS], BasisError> {
-        self.shape.reference(rho, CHANNELS)
-    }
-
-    /// Panel counts of the value-only and the all-channel sets (a build-size
-    /// diagnostic).
-    pub(crate) fn panel_counts(&self) -> (usize, usize) {
-        (self.low.len(), self.main.len())
+            / self.shape.envelope(m, rho)
     }
 }
 
@@ -1146,7 +1026,6 @@ fn sample_panel(
     u_lo: f64,
     u_hi: f64,
 ) -> Result<PanelVerdict, BasisError> {
-    use rayon::prelude::*;
     // The 32 reference integrals of a panel are independent: sample them
     // across the pool (the first bisection rounds have few panels to spread).
     let sampled: Vec<Result<[f64; CHANNELS], BasisError>> = chebyshev_nodes()
@@ -1155,10 +1034,7 @@ fn sample_panel(
             let u = 0.5 * (u_lo + u_hi) + 0.5 * (u_hi - u_lo) * x;
             let rho = u.exp();
             let g = shape.reference(rho, channels)?;
-            Ok(std::array::from_fn(|m| {
-                let alpha = shape.d as i32 - 2 * shape.p as i32 + m as i32;
-                g[m] * envelope(alpha, rho)
-            }))
+            Ok(std::array::from_fn(|m| g[m] * shape.envelope(m, rho)))
         })
         .collect();
     let mut values = [[0.0_f64; PANEL_ORDER]; CHANNELS];
@@ -1230,7 +1106,6 @@ fn build_panels(
     u_lo: f64,
     u_hi: f64,
 ) -> Result<Vec<Panel>, BasisError> {
-    use rayon::prelude::*;
     // A panel narrower than this has been bisected far past what any analytic
     // interpoland needs (a width under one e-fold already converges faster
     // than `4^{-k}`): the certificate is then failing on something else, which
@@ -1282,851 +1157,40 @@ fn build_panels(
     Ok(certified)
 }
 
-/// How many distinct shapes a process interns. A fit uses one shape per Duchon
-/// term, so a process reaching this bound is combining more than sixty distinct
-/// `(p, s, d)` smooths.
-///
-/// The bound is what makes the `&'static` profile reference honest. A profile
-/// is built at run time, and a run-time value can only be borrowed for the
-/// process's life if it LIVES for the process's life, so the profiles are
-/// stored in a static array of cells rather than in leaked boxes. Exceeding the
-/// bound is refused rather than silently degraded: the unbounded alternative is
-/// a reference-counted profile handed out on a path that a design build takes
-/// once per `(point, centre)` pair, which is the cost this cache exists to
-/// remove.
-const PROFILE_INDEX_SLOTS: usize = 64;
-
-/// The interned profiles themselves, published for the process's life. A slot
-/// is written exactly once, under the interning lock, before any shape maps to
-/// it, so `get` on a mapped slot always observes the published profile.
-static PROFILE_STORE: [OnceLock<DuchonRadialProfile>; PROFILE_INDEX_SLOTS] =
-    [const { OnceLock::new() }; PROFILE_INDEX_SLOTS];
-
-/// The lock-free index: `(shape, profile)` pairs published in slot order, so
-/// the first empty slot ends the occupied prefix and a miss is a scan of what
-/// is there, never a lock.
-static PROFILE_INDEX: [OnceLock<((usize, usize, usize), &'static DuchonRadialProfile)>;
-    PROFILE_INDEX_SLOTS] = [const { OnceLock::new() }; PROFILE_INDEX_SLOTS];
-
-/// Build `(p, s, d)` at most once per process and keep it for the process's
-/// life, handing back a shared reference.
-/// How many times the read path has missed the lock-free index and taken the
-/// interning map's lock. The index exists to keep that lock off a path a design
-/// build takes once per `(point, centre)` pair, and a counter is the only form
-/// of that claim a test can assert on — a lookup that silently starts locking
-/// again looks exactly like one that does not.
-static PROFILE_INTERN_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-fn intern_duchon_radial_profile(
-    shape: (usize, usize, usize),
-) -> Result<&'static DuchonRadialProfile, BasisError> {
-    PROFILE_INTERN_CALLS.fetch_add(1, Ordering::Relaxed);
-    // Shape to the slot of `PROFILE_STORE` holding its profile. The map
-    // serializes BUILDS -- a profile is an adaptive quadrature construction,
-    // not something to race two threads through -- while the store owns the
-    // values.
-    static PROFILE_SLOTS: OnceLock<Mutex<HashMap<(usize, usize, usize), usize>>> = OnceLock::new();
-    let slots = PROFILE_SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&slot) = slots
-        .lock()
-        .expect("Duchon radial profile cache poisoned")
-        .get(&shape)
-    {
-        return published_profile(slot);
-    }
-    let (p, s, d) = shape;
-    let built = DuchonRadialProfile::build(p, s, d)?;
-    let mut guard = slots.lock().expect("Duchon radial profile cache poisoned");
-    // Another thread may have interned this shape while this one was building
-    // it. A profile is a pure function of its shape, so the published one is
-    // the same object; this build is dropped rather than given a second slot.
-    if let Some(&slot) = guard.get(&shape) {
-        return published_profile(slot);
-    }
-    // Slots are handed out in insertion order and never released, so the map's
-    // length IS the next free slot.
-    let slot = guard.len();
-    let cell = PROFILE_STORE.get(slot).ok_or_else(|| {
-        BasisError::InvalidInput(format!(
-            "this process has already interned {PROFILE_INDEX_SLOTS} distinct Duchon radial \
-             shapes and (p={p}, s={s}, d={d}) is one more; the profile store is fixed for the \
-             process's life"
-        ))
-    })?;
-    let profile = cell.get_or_init(|| built);
-    guard.insert(shape, slot);
-    Ok(profile)
-}
-
-/// The profile in an already-mapped slot. A shape is entered in the map only
-/// after its slot is initialized, so an empty cell here would mean the map and
-/// the store had disagreed.
-fn published_profile(slot: usize) -> Result<&'static DuchonRadialProfile, BasisError> {
-    PROFILE_STORE
-        .get(slot)
-        .and_then(OnceLock::get)
-        .ok_or_else(|| {
-            BasisError::InvalidInput(format!(
-                "Duchon radial profile slot {slot} is mapped but carries no published profile"
-            ))
-        })
-}
+/// The profiles of this process, in the order they were built. They are lent out for its whole
+/// life, once per pair of points of a design, so a lookup takes no lock and counts no reference
+/// (#2735: a lock here was 37 % of a fit in six dimensions). A fit has one shape per Duchon term.
+static PROFILES: [OnceLock<DuchonRadialProfile>; 64] = [const { OnceLock::new() }; 64];
 
 /// The process-wide profile for `(p, s, d)`, built on first use.
-///
-/// A profile is a pure function of its shape and is never evicted, so the read
-/// path hands out a `&'static` reference found by scanning a lock-free index:
-/// no lock, no hash and no reference count on a path that a design build takes
-/// once per `(point, centre)` pair. Behind a mutex — which is what this used to
-/// be — that lookup measured 37 % of a 6-D `n = 50 000`, `k = 100` fit, more
-/// than the kernel arithmetic it was fetching (gam#2735).
 pub(crate) fn duchon_radial_profile(
     p: usize,
     s: usize,
     d: usize,
 ) -> Result<&'static DuchonRadialProfile, BasisError> {
-    let shape = (p, s, d);
-    for slot in PROFILE_INDEX.iter() {
-        match slot.get() {
-            Some(&(indexed, profile)) if indexed == shape => return Ok(profile),
-            Some(_) => continue,
-            None => break,
+    let is_wanted = |profile: &DuchonRadialProfile| {
+        let shape = &profile.shape;
+        (shape.p, shape.s, shape.d) == (p, s, d)
+    };
+    let mut built = PROFILES.iter().map_while(OnceLock::get);
+    if let Some(profile) = built.find(|profile| is_wanted(profile)) {
+        return Ok(profile);
+    }
+    // Two threads may build the same profile. Both then look at the places in the same order, so
+    // the second one finds the profile of the first and drops its own.
+    let mut new = Some(DuchonRadialProfile::build(p, s, d)?);
+    for place in &PROFILES {
+        let profile = place.get_or_init(|| new.take().expect("only one place takes the profile"));
+        if is_wanted(profile) {
+            return Ok(profile);
         }
     }
-    let profile = intern_duchon_radial_profile(shape)?;
-    for slot in PROFILE_INDEX.iter() {
-        if slot.get().is_some() {
-            continue;
-        }
-        // A slot lost to another shape leaves this one for the next lookup to
-        // publish; the profile itself is already interned either way.
-        if slot.set((shape, profile)).is_ok() {
-            break;
-        }
-    }
-    Ok(profile)
+    crate::bail_invalid_basis!(
+        "this process already has {} different Duchon kernels, and (p={p}, s={s}, d={d}) is one \
+         more; start a new process for it",
+        PROFILES.len()
+    )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `(d, p, s)` shapes spanning integer and half-integer `b`, the
-    /// production 16-D CTN order, and the low-dimensional cases whose
-    /// `w^{-1/2}` endpoint defeated the old rule.
-    const SHAPES: [(usize, usize, usize); 13] = [
-        (6, 1, 3),
-        (6, 2, 2),
-        (5, 1, 3),
-        (5, 2, 2),
-        (3, 1, 2),
-        (4, 1, 3),
-        (16, 1, 9),
-        (10, 2, 5),
-        (9, 3, 4),
-        // b = ½, and the #979 3-D order-0 power-9 gate (b = 8.5).
-        (3, 1, 1),
-        (3, 1, 9),
-        // Kernels singular at the origin (2(p+s) ≤ d): b = 0 and −2.
-        (10, 1, 4),
-        (16, 2, 4),
-    ];
-
-    /// Log-uniform probe radii across the derivative range, off the panel
-    /// nodes.
-    fn probe_radii() -> Vec<f64> {
-        let lo = rho_derivative_floor().ln();
-        let hi = rho_ceiling().ln();
-        (0..40)
-            .map(|i| (lo + (i as f64 + 0.37) / 40.0 * (hi - lo)).exp())
-            .collect()
-    }
-
-    #[test]
-    fn every_channel_matches_its_reference_integral_within_the_certificate() {
-        for &(d, p, s) in &SHAPES {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            let (low, main) = profile.panel_counts();
-            assert!(
-                low >= 1 && main >= 4,
-                "(d={d}, p={p}, s={s}) panel counts {low}/{main}"
-            );
-            for rho in probe_radii() {
-                let reference = profile.reference(rho).expect("reference converges");
-                for m in 0..CHANNELS {
-                    let got = profile.derivative(m, rho);
-                    let bar = profile.resolution(m, rho);
-                    assert!(
-                        (got - reference[m]).abs() <= bar,
-                        "(d={d}, p={p}, s={s}) m={m} rho={rho:.3e}: profile {got:.16e} vs reference \
-                         {:.16e}, |Δ|={:.3e} > resolution {bar:.3e}",
-                        reference[m],
-                        (got - reference[m]).abs()
-                    );
-                }
-            }
-        }
-    }
-
-    /// gam#2735: the origin-reduced value is `G(ρ) − G(0)` on the series side and
-    /// on the profile side of the crossover, and the two sides meet to the
-    /// profile's own certificate.
-    #[test]
-    fn the_origin_reduced_value_is_the_deviation_from_the_origin_value() {
-        for &(d, p, s) in SHAPES.iter().filter(|(d, p, s)| 2 * (p + s) > *d) {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            let g0 = profile.origin_value().expect("b > 0 has an origin value");
-            for rho in [0.05_f64, 0.3, 1.0, SERIES_CROSSOVER_Z, 1.5 * SERIES_CROSSOVER_Z] {
-                let reference = profile.reference(rho).expect("reference converges")[0];
-                let got = profile.origin_reduced_value(rho);
-                // The reference integral carries REFERENCE_RTOL of |G(ρ)|, and the
-                // closed-form origin value its own rounding.
-                let bar = profile.resolution(0, rho)
-                    + REFERENCE_RTOL * reference.abs()
-                    + 8.0 * f64::EPSILON * g0;
-                assert!(
-                    (got - (reference - g0)).abs() <= bar,
-                    "(d={d}, p={p}, s={s}) rho={rho:.3e}: reduced {got:.16e} vs reference − G(0) \
-                     {:.16e}, |Δ|={:.3e} > {bar:.3e}",
-                    reference - g0,
-                    (got - (reference - g0)).abs()
-                );
-            }
-            let series_side = profile.origin_reduced_value(SERIES_CROSSOVER_Z);
-            let profile_side = profile.value(SERIES_CROSSOVER_Z) - g0;
-            let bar = profile.resolution(0, SERIES_CROSSOVER_Z) + 8.0 * f64::EPSILON * g0;
-            assert!(
-                (series_side - profile_side).abs() <= bar,
-                "(d={d}, p={p}, s={s}): the reduced value jumps at the series crossover: \
-                 {series_side:.16e} vs {profile_side:.16e} (bar {bar:.2e})"
-            );
-        }
-    }
-
-    #[test]
-    fn the_value_channel_below_the_derivative_floor_matches_its_reference() {
-        for &(d, p, s) in &SHAPES {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            for rho in [2.0e-9_f64, 1.0e-8, 3.0e-8, 2.0e-7]
-                .into_iter()
-                .filter(|&rho| rho > rho_value_floor(d, p))
-            {
-                let reference = profile.reference(rho).expect("reference converges")[0];
-                let got = profile.value(rho);
-                let bar = profile.resolution(0, rho);
-                assert!(
-                    (got - reference).abs() <= bar,
-                    "(d={d}, p={p}, s={s}) rho={rho:.1e}: {got:.16e} vs {reference:.16e} (bar {bar:.2e})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_origin_value_is_the_closed_form_and_the_profile_reaches_it() {
-        for &(d, p, s) in SHAPES.iter().filter(|(d, p, s)| 2 * (p + s) > *d) {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            let g0 = profile.origin_value().expect("b > 0 has an origin value");
-            let rho = 1.5 * rho_value_floor(d, p);
-            let near = profile.value(rho);
-            let bar = profile.resolution(0, rho) + 8.0 * f64::EPSILON * g0;
-            assert!(
-                (near - g0).abs() <= bar,
-                "(d={d}, p={p}, s={s}): G(ρ_lo) = {near:.16e} vs G(0) = {g0:.16e} (bar {bar:.2e})"
-            );
-            let below = profile.value(0.5 * rho_value_floor(d, p));
-            assert_eq!(
-                below.to_bits(),
-                g0.to_bits(),
-                "below the value floor the profile is G(0)"
-            );
-        }
-    }
-
-    /// The long-range law is the polyharmonic tail `C ρ^{-(d−2p)}` with
-    /// `C = 2^{d−2p} Γ(s−b) Γ(s)` (the `t = ρ v` substitution with
-    /// `∫₀^∞ t^{μ−1} K_b(t) dt = 2^{μ−2} Γ((μ−b)/2) Γ((μ+b)/2)`); for `p = 1`
-    /// the only remainder is
-    /// exponentially small, so at `ρ = 10³` the profile must sit on it.
-    #[test]
-    fn the_large_radius_profile_is_the_polyharmonic_tail() {
-        for &(d, p, s) in SHAPES.iter().filter(|(_, p, _)| *p == 1) {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            let b = p as f64 + s as f64 - 0.5 * d as f64;
-            let tail_constant = 2.0_f64.powi(d as i32 - 2 * p as i32)
-                * gamma_lanczos(s as f64 - b)
-                * gamma_lanczos(s as f64);
-            for rho in [1.0e3_f64, 1.0e5, 1.0e9] {
-                let law = tail_constant * rho.powi(-(d as i32 - 2 * p as i32));
-                let got = profile.value(rho);
-                assert!(
-                    ((got - law) / law).abs() <= 1e-12,
-                    "(d={d}, p={p}, s={s}): G({rho:.0e}) = {got:.16e} vs tail law {law:.16e}"
-                );
-            }
-        }
-    }
-
-    /// Independent oracle: `scipy.integrate.quad` (QUADPACK, `epsrel=1e-13`,
-    /// split at `v = 40/ρ`) on the same integrand with the derivative term
-    /// lists coded separately in Python (`duchon_oracle.py`, 2026-09-04; its
-    /// `dw = 2v dv` Jacobian was written as `4v`, so its rows are halved here
-    /// — the closed-form `G(0) = Γ(b) B(s−b, p)` and the 64-node rule's own
-    /// small-ρ values fix the normalization independently).
-    /// Rows are `(d, p, s, ρ, G, G′, G″, G‴, G⁗)`; only rows whose quad error
-    /// estimate was under `1e-12` of the value in every channel are kept,
-    /// and the bar is ten times that estimate.
-    #[test]
-    fn the_profile_agrees_with_an_independent_quadpack_oracle() {
-        let rows: [(usize, usize, usize, f64, [f64; 5]); 27] = [
-            (
-                6,
-                1,
-                3,
-                3.0e-01,
-                [
-                    4.6985918744347777e-01,
-                    -1.5280509899838315e-01,
-                    -1.9816847111553884e-01,
-                    9.2561975226344528e-01,
-                    -3.9694341175201573e+00,
-                ],
-            ),
-            (
-                6,
-                1,
-                3,
-                3.0e+00,
-                [
-                    1.0914697710866623e-01,
-                    -6.5216440555166594e-02,
-                    3.9215058819385841e-02,
-                    -2.1276924973236151e-02,
-                    6.9381035837886417e-03,
-                ],
-            ),
-            (
-                6,
-                1,
-                3,
-                3.0e+01,
-                [
-                    3.9506172790671214e-05,
-                    -5.2674896620681878e-06,
-                    8.7791490102848121e-07,
-                    -1.7558293827270790e-07,
-                    4.0969311059236578e-08,
-                ],
-            ),
-            (
-                6,
-                1,
-                3,
-                3.0e+02,
-                [
-                    3.9506172839506188e-09,
-                    -5.2674897119341561e-11,
-                    8.7791495198902613e-13,
-                    -1.7558299039780523e-14,
-                    4.0969364426154538e-16,
-                ],
-            ),
-            (
-                6,
-                2,
-                2,
-                1.0e+00,
-                [
-                    4.0505129895177810e-01,
-                    -1.1956079034782202e-01,
-                    4.1440616094682572e-03,
-                    7.2017547769282639e-02,
-                    -1.6811933626324055e-01,
-                ],
-            ),
-            (
-                6,
-                2,
-                2,
-                1.0e+01,
-                [
-                    3.6810901080102675e-02,
-                    -6.7329643588438281e-03,
-                    1.7756624741639996e-03,
-                    -5.9526359784749206e-04,
-                    2.3537927072176507e-04,
-                ],
-            ),
-            (
-                6,
-                2,
-                2,
-                3.0e+02,
-                [
-                    4.4440493827160507e-05,
-                    -2.9624362139917695e-07,
-                    2.9620850480109740e-09,
-                    -3.9488614540466389e-11,
-                    6.5802652034750789e-13,
-                ],
-            ),
-            (
-                6,
-                2,
-                2,
-                1.0e+04,
-                [
-                    3.9999996800000020e-08,
-                    -7.9999987200000017e-12,
-                    2.3999993600000012e-15,
-                    -9.5999961600000003e-19,
-                    4.7999973120000002e-22,
-                ],
-            ),
-            (
-                5,
-                1,
-                3,
-                3.0e-01,
-                [
-                    5.7728516709470501e-01,
-                    -8.2898535984488389e-02,
-                    -2.0775229494176811e-01,
-                    3.9871733020347994e-01,
-                    -5.3363865834983748e-01,
-                ],
-            ),
-            (
-                5,
-                1,
-                3,
-                1.0e+01,
-                [
-                    1.4059892518100654e-02,
-                    -4.1294515470580041e-03,
-                    1.5713113384848453e-03,
-                    -7.1323331693790200e-04,
-                    3.6356456589205617e-04,
-                ],
-            ),
-            (
-                5,
-                1,
-                3,
-                1.0e+03,
-                [
-                    1.4179630807244130e-08,
-                    -4.2538892421732390e-11,
-                    1.7015556968692956e-13,
-                    -8.5077784843464781e-16,
-                    5.1046670906078874e-18,
-                ],
-            ),
-            (
-                5,
-                2,
-                2,
-                1.0e+00,
-                [
-                    1.1021648736861631e+00,
-                    -1.2897521047617824e-01,
-                    -5.3421239984428652e-02,
-                    1.0165169935384380e-01,
-                    -1.1354669441816742e-01,
-                ],
-            ),
-            (
-                5,
-                2,
-                2,
-                3.0e+01,
-                [
-                    1.1763841854900088e-01,
-                    -3.8862691842207011e-03,
-                    2.5558346888487324e-04,
-                    -2.5091527780010377e-05,
-                    3.2677338632772836e-06,
-                ],
-            ),
-            (
-                5,
-                2,
-                2,
-                3.0e+02,
-                [
-                    1.1815833834525396e-02,
-                    -3.9382611638342123e-05,
-                    2.6251573282152214e-07,
-                    -2.6246905090939952e-09,
-                    3.4988093135899478e-11,
-                ],
-            ),
-            (
-                3,
-                1,
-                2,
-                3.0e-01,
-                [
-                    1.7495188441799354e+00,
-                    -1.4177634563722352e-01,
-                    -3.6789047048678736e-01,
-                    6.1508378604185920e-01,
-                    -7.6040920150538838e-01,
-                ],
-            ),
-            (
-                3,
-                1,
-                2,
-                3.0e+00,
-                [
-                    1.0345604321804829e+00,
-                    -2.2719310265493881e-01,
-                    6.3216787382709264e-02,
-                    -4.3866000134315120e-03,
-                    -2.3566293666730211e-02,
-                ],
-            ),
-            (
-                3,
-                1,
-                2,
-                1.0e+02,
-                [
-                    3.5449077018110321e-02,
-                    -3.5449077018110320e-04,
-                    7.0898154036220673e-06,
-                    -2.1269446210866188e-07,
-                    8.5077784843464801e-09,
-                ],
-            ),
-            (
-                4,
-                1,
-                3,
-                1.0e+00,
-                [
-                    8.9873717526205488e-01,
-                    -1.7263545188893351e-01,
-                    -8.4000874530434450e-02,
-                    1.5512070616520965e-01,
-                    -1.1443744630115851e-01,
-                ],
-            ),
-            (
-                4,
-                1,
-                3,
-                3.0e+01,
-                [
-                    8.8888888881474906e-03,
-                    -5.9259259186006819e-04,
-                    5.9259258535687199e-05,
-                    -7.9012338533590316e-06,
-                    1.3168717225478964e-06,
-                ],
-            ),
-            (
-                8,
-                1,
-                4,
-                3.0e+00,
-                [
-                    6.0953872337774703e-02,
-                    -4.1594882419161060e-02,
-                    2.7575716872150619e-02,
-                    -1.6382052326866139e-02,
-                    6.4381022935026989e-03,
-                ],
-            ),
-            (
-                8,
-                1,
-                4,
-                1.0e+02,
-                [
-                    7.6800000000000004e-10,
-                    -4.6079999999999998e-11,
-                    3.2255999999999995e-12,
-                    -2.5804799999999990e-13,
-                    2.3224319999999999e-14,
-                ],
-            ),
-            (
-                16,
-                1,
-                9,
-                1.0e+00,
-                [
-                    1.1886003289332642e-01,
-                    -3.9201561871392100e-02,
-                    -1.3883802126352989e-02,
-                    4.1258042065121049e-02,
-                    -4.0220630582165504e-02,
-                ],
-            ),
-            (
-                16,
-                1,
-                9,
-                1.0e+01,
-                [
-                    3.3036650726599696e-04,
-                    -2.4741494010306798e-04,
-                    1.8463467561634622e-04,
-                    -1.3626363127830295e-04,
-                    9.8500625583362153e-05,
-                ],
-            ),
-            (
-                16,
-                1,
-                9,
-                3.0e+02,
-                [
-                    9.9443269149350568e-24,
-                    -4.6406858936363596e-25,
-                    2.3203429468181794e-26,
-                    -1.2375162383030290e-27,
-                    7.0125920170504993e-29,
-                ],
-            ),
-            (
-                10,
-                2,
-                5,
-                3.0e+00,
-                [
-                    3.6612100958410623e-02,
-                    -1.5401471911417455e-02,
-                    4.7637380557147158e-03,
-                    5.0292547448374211e-04,
-                    -2.8214782576543706e-03,
-                ],
-            ),
-            (
-                10,
-                2,
-                5,
-                1.0e+03,
-                [
-                    3.0718156800000003e-15,
-                    -1.8430525439999997e-17,
-                    1.2901072896000000e-19,
-                    -1.0320592895999999e-21,
-                    9.2882681855999984e-24,
-                ],
-            ),
-            (
-                9,
-                3,
-                4,
-                1.0e+01,
-                [
-                    2.7040056431742739e-02,
-                    -5.8916911171334472e-03,
-                    1.5341464221588009e-03,
-                    -4.3208855617272632e-04,
-                    1.1618407984814464e-04,
-                ],
-            ),
-        ];
-        for &(d, p, s, rho, want) in &rows {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            let got = profile.derivatives(rho);
-            for m in 0..CHANNELS {
-                let rel = ((got[m] - want[m]) / want[m]).abs();
-                assert!(
-                    rel <= 1e-11,
-                    "(d={d}, p={p}, s={s}) rho={rho}: m={m} profile {:.16e} vs QUADPACK {:.16e} (rel {rel:.2e})",
-                    got[m],
-                    want[m]
-                );
-            }
-        }
-    }
-
-    /// The derivative channels are the derivatives of the value channel: a
-    /// central difference of `G^{(m)}` at the step `ρ ε^{1/3}` agrees with
-    /// `G^{(m+1)}` to the difference's own truncation-plus-rounding error,
-    /// which needs `G^{(m+3)}` and so is stated for `m ≤ 1`.
-    #[test]
-    fn derivative_channels_are_finite_differences_of_the_lower_channel() {
-        for &(d, p, s) in &SHAPES {
-            let profile = duchon_radial_profile(p, s, d).expect("profile builds");
-            for rho in [0.3_f64, 1.0, 4.0, 20.0, 200.0] {
-                for m in 0..2 {
-                    let h = rho * f64::EPSILON.cbrt();
-                    let fd = (profile.derivative(m, rho + h) - profile.derivative(m, rho - h))
-                        / (2.0 * h);
-                    let exact = profile.derivative(m + 1, rho);
-                    let truncation = h * h / 6.0 * profile.derivative(m + 3, rho).abs();
-                    let rounding = 2.0 * profile.resolution(m, rho) / h
-                        + 4.0 * f64::EPSILON * profile.derivative(m, rho).abs() / h;
-                    let bar = 2.0 * (truncation + rounding) + profile.resolution(m + 1, rho);
-                    assert!(
-                        (fd - exact).abs() <= bar,
-                        "(d={d}, p={p}, s={s}) m={m} rho={rho}: FD {fd:.10e} vs channel {exact:.10e}, \
-                         |Δ|={:.3e} > {bar:.3e}",
-                        (fd - exact).abs()
-                    );
-                }
-            }
-        }
-    }
-
-    /// The two evaluation forms of `T_m` agree where they meet: the integer
-    /// series against the Bessel recurrence at the crossover, and the
-    /// half-integer closed form against the recurrence at a moderate `z`
-    /// where the recurrence has no cancellation to speak of.
-    #[test]
-    fn term_evaluator_forms_agree_where_they_meet() {
-        for b in [1.0_f64, 2.0, 3.0] {
-            let evaluator = TermEvaluator::new(b);
-            let z = SERIES_CROSSOVER_Z;
-            let series = evaluator.evaluate(z);
-            let ladder = bessel_k_ladder(b, z);
-            let recurrence = evaluator.recurrence.evaluate(z, pow_b(z, b), &ladder);
-            for m in 0..CHANNELS {
-                let scale = recurrence[m].abs().max(1e-300);
-                assert!(
-                    ((series[m] - recurrence[m]) / scale).abs() <= 1e-11,
-                    "b={b} m={m}: series {:.16e} vs recurrence {:.16e}",
-                    series[m],
-                    recurrence[m]
-                );
-            }
-        }
-        for b in [0.5_f64, 1.5, 2.5] {
-            let evaluator = TermEvaluator::new(b);
-            let z = 6.0;
-            let closed = evaluator.evaluate(z);
-            let ladder = bessel_k_ladder(b, z);
-            let recurrence = evaluator.recurrence.evaluate(z, pow_b(z, b), &ladder);
-            for m in 0..CHANNELS {
-                let scale = recurrence[m].abs().max(1e-300);
-                assert!(
-                    ((closed[m] - recurrence[m]) / scale).abs() <= 1e-12,
-                    "b={b} m={m}: closed form {:.16e} vs recurrence {:.16e}",
-                    closed[m],
-                    recurrence[m]
-                );
-            }
-        }
-    }
-
-    /// Build size and time per shape, printed so a slow or refused build is
-    /// read from the numbers rather than inferred from a timeout.
-    #[test]
-    fn profile_builds_report_their_panel_counts_and_build_time() {
-        for &(d, p, s) in &SHAPES {
-            let start = std::time::Instant::now();
-            let built = DuchonRadialProfile::build(p, s, d);
-            let elapsed = start.elapsed().as_secs_f64();
-            match built {
-                Ok(profile) => {
-                    let (low, main) = profile.panel_counts();
-                    eprintln!(
-                        "[profile-build] (d={d}, p={p}, s={s}): low={low} main={main} in {elapsed:.3}s"
-                    );
-                }
-                Err(error) => {
-                    eprintln!(
-                        "[profile-build] (d={d}, p={p}, s={s}): REFUSED after {elapsed:.3}s: {error}"
-                    );
-                    panic!("(d={d}, p={p}, s={s}) must build: {error}");
-                }
-            }
-        }
-    }
-
-    /// Every reader of one shape gets the same interned profile, whichever
-    /// thread it asks from and whether it wins or loses the publication race —
-    /// and, after the shape is published, WITHOUT taking the interning lock,
-    /// which is the whole point of the index.
-    #[test]
-    fn the_profile_index_hands_every_thread_one_interned_profile_per_shape() {
-        let shapes = [(1_usize, 3_usize, 6_usize), (2, 2, 6), (1, 2, 3)];
-        let first: Vec<&'static DuchonRadialProfile> = shapes
-            .iter()
-            .map(|&(p, s, d)| duchon_radial_profile(p, s, d).expect("profile builds"))
-            .collect();
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    shapes
-                        .iter()
-                        .map(|&(p, s, d)| duchon_radial_profile(p, s, d).expect("profile builds"))
-                        .collect::<Vec<&'static DuchonRadialProfile>>()
-                })
-            })
-            .collect();
-        for handle in handles {
-            let seen = handle.join().expect("lookup thread joins");
-            for (got, want) in seen.iter().zip(first.iter()) {
-                assert!(
-                    std::ptr::eq(*got, *want),
-                    "a second thread got a different profile for the same shape"
-                );
-            }
-        }
-        // The read path stops entering the interning map once a shape is
-        // published: 4 threads × 3 shapes × 64 lookups add nothing to the
-        // count. Without the index every one of those would take the lock.
-        let interned_before = PROFILE_INTERN_CALLS.load(Ordering::Relaxed);
-        let hammer: Vec<_> = (0..4)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    for _ in 0..64 {
-                        for &(p, s, d) in shapes.iter() {
-                            duchon_radial_profile(p, s, d).expect("profile builds");
-                        }
-                    }
-                })
-            })
-            .collect();
-        for handle in hammer {
-            handle.join().expect("lookup thread joins");
-        }
-        // Other tests in this process intern their own shapes concurrently,
-        // so the bound is the module's whole shape inventory rather than zero:
-        // 768 lookups of published shapes may add at most the shapes that
-        // exist. Without the index every one of the 768 would add one.
-        let interned_after = PROFILE_INTERN_CALLS.load(Ordering::Relaxed);
-        assert!(
-            interned_after - interned_before <= SHAPES.len() + shapes.len(),
-            "a published shape must be answered from the lock-free index, not the interning              map: {} interns across {} lookups of already-published shapes",
-            interned_after - interned_before,
-            4 * 64 * shapes.len()
-        );
-
-        // The bound factor is the closed-form prefactor at κ = 1.
-        for (&(p, s, d), profile) in shapes.iter().zip(first.iter()) {
-            let want = (4.0 * std::f64::consts::PI).powf(-0.5 * d as f64)
-                / (gamma_lanczos(p as f64) * gamma_lanczos(s as f64));
-            assert_eq!(profile.kappa_scale(1.0), want);
-        }
-    }
-
-    #[test]
-    fn shapes_outside_the_single_integral_regime_are_refused() {
-        assert!(
-            DuchonRadialProfile::build(3, 1, 6).is_err(),
-            "2p = d is the partial-fraction regime"
-        );
-        assert!(
-            DuchonRadialProfile::build(1, 0, 6).is_err(),
-            "s = 0 is pure polyharmonic"
-        );
-        let singular = duchon_radial_profile(1, 1, 6)
-            .expect("2(p + s) ≤ d builds: finite away from the origin");
-        assert!(
-            singular.origin_value().is_err(),
-            "but it has no origin value"
-        );
-        assert!(
-            DuchonRadialProfile::build(0, 1, 16).is_err(),
-            "p = 0 is a bare Matérn block, outside the single-integral reduction"
-        );
-    }
-}
+mod tests;

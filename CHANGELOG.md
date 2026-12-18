@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **`sample()` draws from the exact posterior of a competing-risks model.** The default and the Weibull
+  survival models did so with one event type and drew from a normal approximation with several. The
+  types are independent given the smoothing, so each now has its own run of the same sampler, and
+  `method` is `"hmc"`. A fit whose events are separated by a covariate keeps the approximation. An event
+  code the model was not fitted to is refused.
 - **`sample()` draws from the exact posterior of a GLM with constraints.** A model with a shape constraint
   or a slope kept in a range by `min=` or `max=` drew from a normal distribution cut at the constraint,
   unless it was Gaussian, where that is exact. All of them now draw from their own likelihood and

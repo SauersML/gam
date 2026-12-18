@@ -114,8 +114,7 @@ impl LocalSpanCubic {
 
 const INV_TWO_PI: f64 = 1.0 / std::f64::consts::TAU;
 
-/// The largest Gauss–Legendre rule a cell is integrated with, and the one the GPU cubic-cell kernel
-/// embeds.
+/// The largest Gauss–Legendre rule a cell is integrated with.
 pub const TERMINAL_GL_ORDER: usize = 384;
 
 /// Nodes of a rule taken at a time. Every rule has a multiple of them.
@@ -130,19 +129,6 @@ fn gl_rule(order: usize) -> &'static CertifiedGaussLegendreRule {
     static RULES: [std::sync::OnceLock<CertifiedGaussLegendreRule>; TERMINAL_GL_ORDER / GL_LANES] =
         [const { std::sync::OnceLock::new() }; TERMINAL_GL_ORDER / GL_LANES];
     RULES[order / GL_LANES - 1].get_or_init(|| gauss_legendre_certified(order))
-}
-
-/// Terminal Gauss–Legendre nodes, for the GPU cubic-cell kernel
-/// (`gpu_kernels/cubic_cell/kernel_src.rs`) to embed as `__constant__` device
-/// memory. Linux-only because the kernel emitter is Linux-only.
-#[cfg(target_os = "linux")]
-pub fn gl_nodes_for_gpu_kernel() -> &'static [f64] {
-    &gl_rule(TERMINAL_GL_ORDER).nodes
-}
-/// Companion weights to [`gl_nodes_for_gpu_kernel`].
-#[cfg(target_os = "linux")]
-pub fn gl_weights_for_gpu_kernel() -> &'static [f64] {
-    &gl_rule(TERMINAL_GL_ORDER).weights
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

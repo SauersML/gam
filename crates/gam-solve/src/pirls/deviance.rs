@@ -274,24 +274,10 @@ pub fn stable_finite_signed_sum(
     if normalized == 0.0 {
         return Ok(0.0);
     }
-    // Rescale by multiplying, not by a log/exp round-trip. `normalized` is the
-    // sum expressed in units of `max_abs`, so the answer is `normalized *
-    // max_abs` with a SINGLE rounding.
-    //
-    // The previous reconstruction computed `exp(ln(max_abs) + ln|normalized|)`,
-    // which pays two transcendental roundings to recover a magnitude the
-    // scaling above already knows exactly. It bought nothing: dividing by
-    // `max_abs` is what prevents intermediate overflow, and the final magnitude
-    // has to be materialized either way. It also cost real accuracy — on the
-    // `[MAX, MAX, -MAX]` witness, whose exact sum IS representable as
-    // `f64::MAX`, the round-trip returned a value **213 ulps short**, because
-    // `exp(ln(x))` does not round-trip at the top of the range.
-    //
-    // Overflow is still reported, and now for the right reason: `normalized`
-    // is the true sum divided by `max_abs`, so a non-finite product means the
-    // true sum is genuinely outside f64 range — which is exactly what the
-    // error below says. The old form could not distinguish that from its own
-    // transcendental error.
+    // Rescale by multiplying: `normalized` is the sum in units of `max_abs`, so the product has one
+    // rounding, where `exp(ln(max_abs) + ln|normalized|)` has two transcendental ones and misses
+    // `f64::MAX` by hundreds of ulps. A product that is not finite means that the true sum is
+    // outside the range of f64, which is what the error below says.
     let result = normalized * max_abs;
     if result.is_finite() {
         Ok(result)
@@ -533,25 +519,18 @@ fn beta_log_normalizer_from_log_shapes(log_a: f64, log_b: f64, log_phi: f64) -> 
     }
 }
 
-/// Half the Beta unit deviance `ℓ(y; η_sat) − ℓ(y; η)` formed from the
-/// DIFFERENCES of the two shape pairs, never from the two log-likelihoods.
+/// Half the Beta unit deviance `ℓ(y; η_sat) − ℓ(y; η)`, formed from the differences of the two
+/// shape pairs and not from the two log-likelihoods.
 ///
-/// With `a = μφ`, `b = (1−μ)φ` and the saturated pair `a_s`, `b_s` at the same
-/// `φ`, the two log-normalizers are each `O(φ·H(μ))` — 1.7e5 at φ = 2.8e5 —
-/// while their difference is the O(1) unit deviance. Subtracting them costs
-/// `φ·ε` per row (≈2e-11 here), and summed over the rows the penalized
-/// objective carried ≈4e-11 RELATIVE noise: the undamped Newton refinement
-/// then measured its 1e-12 non-increase guard against that noise, refused
-/// steps that cut the gradient 500-fold, and every beta fit whose precision
-/// refresh reached a large φ was refused at assembly as
-/// `StalledAtValidMinimum` (measured at φ ≈ 2.8e5 and 1.5e5 on the two samples of
-/// `a_rising_proportion_is_not_two_separated_classes_499`).
+/// With `a = μφ`, `b = (1−μ)φ` and the saturated pair `a_s`, `b_s` at the same `φ`, the two
+/// log-normalizers are `O(φ·H(μ))` while their difference is O(1). Subtracting them costs `φ·ε` per
+/// row, and at a large φ that noise is above the bar of `1e-12` the Newton refinement holds a
+/// non-increase to, so it would refuse good steps.
 ///
-/// Writing `δ = a − a_s` (so `b − b_s = −δ`), `lnΓ(a) − lnΓ(a_s)` in Stirling
-/// form is `δ·ln a_s + (a − ½)·ln1p(δ/a_s) − δ + C(a) − C(a_s)`; the same for
-/// `b`; and the `y` terms contribute `−δ·ln y + δ·ln(1−y)`. The `δ·ln φ`,
-/// `∓δ` and `a_s·(δ/a_s)` pieces cancel EXACTLY between the two shapes, so
-/// they are removed algebraically rather than numerically:
+/// With `δ = a − a_s` (so `b − b_s = −δ`), `lnΓ(a) − lnΓ(a_s)` in Stirling form is
+/// `δ·ln a_s + (a − ½)·ln1p(δ/a_s) − δ + C(a) − C(a_s)`; the same for `b`; and the `y` terms
+/// contribute `−δ·ln y + δ·ln(1−y)`. The `δ·ln φ`, `∓δ` and `a_s·(δ/a_s)` pieces cancel exactly
+/// between the two shapes, so they are removed algebraically:
 ///
 /// ```text
 ///   ½d = δ·[ln(μ_s/y) − ln((1−μ_s)/(1−y))]
@@ -560,11 +539,10 @@ fn beta_log_normalizer_from_log_shapes(log_a: f64, log_b: f64, log_phi: f64) -> 
 ///      + C(a) − C(a_s) + C(b) − C(b_s)
 /// ```
 ///
-/// with `ln1pmx(u) = ln(1+u) − u` and `C` the Stirling tail. Every term is
-/// `O(δ²/a)` or `O(δ·(μ_s − y))`, the size of the answer. The Stirling form
-/// needs every shape at or above the `log_gamma_large_ratio` threshold; below
-/// it the two log-likelihoods carry no large magnitude to cancel and the
-/// caller's direct difference is exact enough.
+/// with `ln1pmx(u) = ln(1+u) − u` and `C` the Stirling tail. Every term is `O(δ²/a)` or
+/// `O(δ·(μ_s − y))`, the size of the answer. The Stirling form needs every shape at or above the
+/// `log_gamma_large_ratio` threshold; below it the two log-likelihoods carry no large magnitude to
+/// cancel and the caller's direct difference is exact enough.
 ///
 /// Returns `None` outside the Stirling regime or on a non-finite input.
 pub(crate) fn beta_half_unit_deviance_from_shape_differences(
@@ -2319,22 +2297,16 @@ pub(crate) fn tweedie_exact_series_loglik_from_eta(
         let components = [poisson_log_mass, gamma_log_density];
         let value = stable_finite_signed_sum(&components, "exact Tweedie series term")?;
         let absolute_sum: f64 = components.iter().map(|component| component.abs()).sum();
-        // `value` is a LOG density, so an absolute error `β` in it is a RELATIVE
-        // error `expm1(β)` in the term `exp(value)` that the series actually
-        // sums. Its own magnitude is therefore not what `β` must be measured
-        // against — a term with `value ≈ 0` is `exp(0) = 1`, perfectly
-        // determined, and the former bar refused exactly there until a `max(…,
-        // 1)` was put under it. What `β` must stay below is `1`: at a log
-        // uncertain by a factor of `e` the term it stands for has no digits at
-        // all, and below that it has `−log β` of them.
+        // `value` is a log density, so an absolute error `β` in it is a relative error `expm1(β)`
+        // in the term `exp(value)` that the series sums. `β` is therefore held below `1` and not
+        // against the size of `value`: a term with `value ≈ 0` is `exp(0) = 1` and perfectly
+        // determined.
         //
-        // `β` itself is the two-term Kahan-Babuska-Neumaier sum's forward error,
-        // `(2 + k)·u·Σ|components|` with no dependence on the term count
-        // (Higham, *ASNA* 2nd ed., §4.3). Each component costs at most eight
-        // rounded operations to form — above the Stirling threshold a `bd0`, a
-        // logarithm, the `2π` addition, the halving, two subtractions and the
-        // Binet remainder; below it a three-term compensated sum of equally
-        // short terms.
+        // `β` is the forward error of the two-term Kahan-Babuska-Neumaier sum,
+        // `(2 + k)·u·Σ|components|` with no dependence on the term count (Higham, *ASNA* 2nd ed.,
+        // §4.3). Each component costs at most eight rounded operations to form: above the Stirling
+        // threshold a `bd0`, a logarithm, the `2π` addition, the halving, two subtractions and the
+        // Binet remainder; below it a three-term compensated sum of equally short terms.
         let input_roundoff_bound = gam_linalg::roundoff::compensated_band(8, absolute_sum);
         if !absolute_sum.is_finite() || input_roundoff_bound >= 1.0 {
             return Err(EstimationError::pirls_row_geometry_unrepresentable(

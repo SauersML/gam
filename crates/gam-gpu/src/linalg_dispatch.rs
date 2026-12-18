@@ -19,7 +19,7 @@
 //! assemblers can stay backend-agnostic: they call `gam_linalg::faer_ndarray::fast_*`
 //! and get GPU acceleration automatically whenever it is profitable.
 
-use ndarray::{Array1, Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
 use super::device_runtime::GpuRuntime;
 use super::GpuPolicy;
@@ -62,18 +62,6 @@ impl gam_linalg::gpu_hook::GpuGemmDispatch for CudaGemmDispatch {
     ) -> Option<Array2<f64>> {
         try_fast_joint_hessian_2x2(x_a, x_b, w_aa, w_ab, w_bb)
     }
-
-    fn multi_gpu_batch_floor(&self) -> Option<usize> {
-        multi_gpu_batch_floor()
-    }
-
-    fn try_fast_ab_broadcast_b_batched(
-        &self,
-        a3: ArrayView3<'_, f64>,
-        b: ArrayView2<'_, f64>,
-    ) -> Option<Array3<f64>> {
-        try_fast_ab_broadcast_b_batched(a3, b)
-    }
 }
 
 /// Work from which `auto` sends a dense operation to the device, in
@@ -87,13 +75,6 @@ const DEVICE_MIN_FLOPS: u128 = 100_000_000;
 pub enum DispatchOp {
     /// Generic matrix-matrix product with the given output dims and reduction depth.
     Gemm { m: usize, n: usize, k: usize },
-    /// Batch of independent matrix-matrix products.
-    BatchedGemm {
-        batch: usize,
-        m: usize,
-        n: usize,
-        k: usize,
-    },
     /// Triangular matrix solve.
     Trsm { m: usize, n: usize },
     /// `Xᵀ · diag(w) · X` reduction with n rows and p columns.
@@ -194,9 +175,6 @@ impl DispatchOp {
     pub(crate) const fn flops(self) -> u128 {
         match self {
             Self::Gemm { m, n, k } => 2u128 * (m as u128) * (n as u128) * (k as u128),
-            Self::BatchedGemm { batch, m, n, k } => {
-                2u128 * (batch as u128) * (m as u128) * (n as u128) * (k as u128)
-            }
             Self::Trsm { m, n } => (m as u128) * (m as u128) * (n as u128),
             Self::XtDiagX { n, p } => 2u128 * (n as u128) * (p as u128) * (p as u128),
             Self::XtDiagY { n, px, q } => 2u128 * (n as u128) * (px as u128) * (q as u128),
@@ -215,10 +193,6 @@ impl DispatchOp {
             Self::Gemm { m, n, k } => {
                 let (m, n, k) = (m as u128, n as u128, k as u128);
                 (m + n) * k + m * n
-            }
-            Self::BatchedGemm { batch, m, n, k } => {
-                let (m, n, k) = (m as u128, n as u128, k as u128);
-                (batch as u128) * ((m + n) * k + m * n)
             }
             Self::Trsm { m, n } => (m as u128) * (m as u128 + n as u128),
             Self::XtDiagX { n, p } => {
@@ -239,10 +213,10 @@ impl DispatchOp {
 
     /// Whether `auto` sends this operation to a device it has. Asked before the
     /// probe, which creates a CUDA context on every GPU, so a CPU-sized problem
-    /// never pays for one. A batch of one is left to the single-matrix entries.
+    /// never pays for one.
     #[must_use]
     pub const fn is_worth_a_device(self) -> bool {
-        !matches!(self, Self::BatchedGemm { batch: 0 | 1, .. }) && self.flops() >= DEVICE_MIN_FLOPS
+        self.flops() >= DEVICE_MIN_FLOPS
     }
 }
 
@@ -290,137 +264,6 @@ fn route_whole_to_device(
         );
     }
     Some(runtime)
-}
-
-/// Minimum batch size before a batched kernel is worth splitting across more
-/// than one device. Below this the per-tile launch + extra H2D/D2H staging on a
-/// second device costs more than the GEMM time it saves, so a small batch stays
-/// on the single primary device. This is a fixed, conservatively-large constant
-/// (magic-by-default; no flag) — multi-GPU only kicks in for genuinely large
-/// batches such as large-scale Stage-3 blocks.
-#[cfg(target_os = "linux")]
-const MULTI_GPU_BATCH_FLOOR: usize = 64;
-
-/// [`MULTI_GPU_BATCH_FLOOR`] when the pool has more than one usable device, the
-/// batch length from which [`should_split_batch`] splits; `None` when no split
-/// can happen.
-#[cfg(target_os = "linux")]
-fn multi_gpu_batch_floor() -> Option<usize> {
-    let policy = super::global_policy();
-    runtime_for_dispatch(policy)
-        .is_some_and(|rt| rt.device_count() > 1)
-        .then_some(MULTI_GPU_BATCH_FLOOR)
-}
-
-/// Without the CUDA backend no batch is ever split.
-#[cfg(not(target_os = "linux"))]
-fn multi_gpu_batch_floor() -> Option<usize> {
-    None
-}
-
-/// True when the pool has >1 usable device and `batch` is large enough that
-/// splitting the batch dimension across devices is worthwhile.
-#[cfg(target_os = "linux")]
-#[inline]
-fn should_split_batch(batch: usize) -> bool {
-    multi_gpu_batch_floor().is_some_and(|floor| batch >= floor)
-}
-
-#[inline]
-#[must_use]
-pub fn try_fast_ab_broadcast_b_batched(
-    a: ArrayView3<'_, f64>,
-    b: ArrayView2<'_, f64>,
-) -> Option<Array3<f64>> {
-    let (batch, m, k) = a.dim();
-    let (bk, n) = b.dim();
-    if k != bk {
-        invalid_gpu_request("batched A·B", "the reduction dimensions differ");
-    }
-    if batch == 0 || m == 0 || n == 0 || k == 0 {
-        return decline_gpu(
-            "batched A·B",
-            "the workload has an empty dimension",
-        );
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        return decline_gpu("batched A·B", "the CUDA backend is not compiled on this platform");
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let runtime = route_through_gpu(DispatchOp::BatchedGemm { batch, m, n, k })?;
-        if should_split_batch(batch) {
-            return Some(scatter_broadcast_b_batched(runtime, a, b, m, n));
-        }
-        Some(complete_gpu_attempt(
-            "batched A·B",
-            cuda_backend::gemm_broadcast_b_batched(runtime.device.ordinal, a, b),
-        ))
-    }
-}
-
-/// Multi-GPU broadcast-B batched GEMM: split the batch dimension across all
-/// devices via [`scatter_batched`], running one cuBLAS strided-batched GEMM per
-/// device tile (each on its own bound ordinal). `b` is shared (broadcast) across
-/// every tile. The split runs after admission, so a tile failure is an
-/// execution fault and panics like every other post-admission failure.
-#[cfg(target_os = "linux")]
-fn scatter_broadcast_b_batched(
-    runtime: &GpuRuntime,
-    a: ArrayView3<'_, f64>,
-    b: ArrayView2<'_, f64>,
-    m: usize,
-    n: usize,
-) -> Array3<f64> {
-    let batch = a.dim().0;
-    // One slot per batch item; the slot carries its own input matrix so the
-    // per-tile closure is range-agnostic and owns disjoint memory.
-    let mut items: Vec<(Array2<f64>, Option<Array2<f64>>)> = (0..batch)
-        .map(|i| (a.index_axis(ndarray::Axis(0), i).to_owned(), None))
-        .collect();
-    let scattered = super::pool::scatter_batched(runtime, &mut items, |ordinal, tile| {
-        let tile_batch = tile.len();
-        if tile_batch == 0 {
-            return Some(());
-        }
-        let k = b.dim().0;
-        let mut a_tile = Array3::<f64>::zeros((tile_batch, m, k));
-        for (idx, (a_i, _)) in tile.iter().enumerate() {
-            a_tile.index_axis_mut(ndarray::Axis(0), idx).assign(a_i);
-        }
-        let out = cuda_backend::gemm_broadcast_b_batched(ordinal, a_tile.view(), b)?;
-        for (idx, (_, slot)) in tile.iter_mut().enumerate() {
-            *slot = Some(out.index_axis(ndarray::Axis(0), idx).to_owned());
-        }
-        Some(())
-    });
-    complete_gpu_attempt("batched A·B scatter", scattered);
-    stitch_batched("batched A·B scatter", items, m, n)
-}
-
-/// Reassemble per-batch output slots (filled by the device tiles) into a single
-/// `batch × m × n` array. An empty slot (a tile skipped its item) or a
-/// wrong-shaped block is malformed device output and panics.
-#[cfg(target_os = "linux")]
-fn stitch_batched<L>(
-    operation: &'static str,
-    items: Vec<(L, Option<Array2<f64>>)>,
-    m: usize,
-    n: usize,
-) -> Array3<f64> {
-    let batch = items.len();
-    let mut out = Array3::<f64>::zeros((batch, m, n));
-    for (idx, (_, slot)) in items.into_iter().enumerate() {
-        let Some(block) = slot else {
-            invalid_gpu_result(operation, "a device tile left a batch item unfilled");
-        };
-        if block.dim() != (m, n) {
-            invalid_gpu_result(operation, "a device tile produced a block of the wrong shape");
-        }
-        out.index_axis_mut(ndarray::Axis(0), idx).assign(&block);
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -807,11 +650,8 @@ mod device_threshold_tests {
         // The row count alone does not decide.
         assert!(!DispatchOp::XtDiagX { n: 700_000, p: 8 }.is_worth_a_device());
         assert!(DispatchOp::XtDiagX { n: 2_000, p: 2_048 }.is_worth_a_device());
-        // An empty operation and a batch of one never qualify.
+        // An empty operation never qualifies.
         assert!(!DispatchOp::Trsm { m: 0, n: 1 << 40 }.is_worth_a_device());
-        let batch = |batch| DispatchOp::BatchedGemm { batch, m: 512, n: 512, k: 512 };
-        assert!(!batch(1).is_worth_a_device());
-        assert!(batch(2).is_worth_a_device());
     }
 }
 
@@ -1044,7 +884,7 @@ mod cuda_backend {
     //! Successful numerical results match the CPU code modulo IEEE-754
     //! reduction order.
 
-    use ndarray::{Array2, Array3, ArrayView1, ArrayView2, ArrayView3};
+    use ndarray::{Array2, ArrayView1, ArrayView2};
 
     use super::super::device_runtime::GpuRuntime;
 
@@ -1068,15 +908,6 @@ mod cuda_backend {
         trans_b: bool,
     ) -> Option<Array2<f64>> {
         super::super::blas::gemm_on_ordinal_cuda(ordinal, a, b, trans_a, trans_b)
-    }
-
-    #[inline]
-    pub(super) fn gemm_broadcast_b_batched(
-        ordinal: usize,
-        a: ArrayView3<'_, f64>,
-        b: ArrayView2<'_, f64>,
-    ) -> Option<Array3<f64>> {
-        super::super::blas::gemm_broadcast_b_batched_cuda(ordinal, a, b)
     }
 
     #[inline]

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -391,81 +391,6 @@ pub(crate) fn dot(a: ArrayView1<'_, f64>, b: ArrayView1<'_, f64>) -> f64 {
         out += a[i] * b[i];
     }
     out
-}
-
-/// Multi-GPU row-tiled matrix product `A·B`, fanned across **all** usable
-/// devices.
-///
-/// `A` is `m×k` and `B` is `k×n`; the result is `m×n`. The single-device
-/// `fast_ab` shim already offloads this GEMM, but it pins the launch to the
-/// primary device. For a tall `A` (many independent output rows — the common
-/// case when a manifold operation is applied to a large batch of points/atoms),
-/// the rows split cleanly across the pool: we reshape `A` into a
-/// `tiles × rows_per_tile × k` batch and call the broadcast-`B` strided-batched
-/// GEMM, which [`crate::gpu::pool::scatter_batched`]es one cuBLAS call per device
-/// on its own bound context (`b` is shared across every tile). The output tiles
-/// are stitched back into the `m×n` result. Any leftover rows that don't fill a
-/// whole tile, and the entire batch when the pool has one device / the workload
-/// is below the multi-GPU floor / the runtime is unavailable, fall through to the
-/// auto-dispatch `fast_ab` (single-device GPU or faer). f64 throughout, so the
-/// result is identical regardless of which path produced it.
-///
-/// Choosing the tiling: the dispatch layer splits a batch across devices once
-/// the batch reaches its multi-GPU batch floor
-/// ([`GpuGemmDispatch::multi_gpu_batch_floor`](gam_linalg::gpu_hook::GpuGemmDispatch::multi_gpu_batch_floor)),
-/// so the rows are cut into equal tiles of `⌊m/floor⌋` rows, at least `floor`
-/// of them. Whether a batch of that shape is worth the GPU at all is the
-/// dispatch policy's own decision.
-pub(crate) fn fast_ab_rows_multi_gpu(
-    a: ArrayView2<'_, f64>,
-    b: ArrayView2<'_, f64>,
-) -> Array2<f64> {
-    use gam_linalg::faer_ndarray::fast_ab;
-    let (m, k) = a.dim();
-    let (kb, n) = b.dim();
-    assert_eq!(k, kb, "fast_ab_rows_multi_gpu inner dimension mismatch");
-
-    // Only worth the reshape/stitch overhead when the pool can split a batch at
-    // all (more than one device) and there are at least as many rows as the
-    // split needs tiles; otherwise the plain single-device shim is strictly
-    // better.
-    let floor = gam_linalg::gpu_hook::gpu_dispatch().and_then(|d| d.multi_gpu_batch_floor());
-    if let Some(floor) = floor
-        && floor > 0
-        && m >= floor
-        && n > 0
-    {
-        let rows_per_tile = m / floor;
-        let tiles = m / rows_per_tile;
-        let covered = tiles * rows_per_tile;
-        // Reshape the first `covered` rows into a tiles×rows_per_tile×k batch
-        // (row-major reshape is exactly the row-block tiling we want).
-        let a3 = a
-            .slice(ndarray::s![0..covered, ..])
-            .to_owned()
-            .into_shape_with_order((tiles, rows_per_tile, k));
-        if let Ok(a3) = a3 {
-            if let Some(result3) = gam_linalg::gpu_hook::gpu_dispatch()
-                .and_then(|d| d.try_fast_ab_broadcast_b_batched(a3.view(), b.view()))
-            {
-                let mut out = Array2::<f64>::zeros((m, n));
-                for t in 0..tiles {
-                    let block = result3.index_axis(ndarray::Axis(0), t);
-                    out.slice_mut(ndarray::s![t * rows_per_tile..(t + 1) * rows_per_tile, ..])
-                        .assign(&block);
-                }
-                // Tail rows that didn't fill a whole tile finish on the
-                // single-device shim; the result is bit-identical f64.
-                if covered < m {
-                    let tail = fast_ab(&a.slice(ndarray::s![covered..m, ..]), &b);
-                    out.slice_mut(ndarray::s![covered..m, ..]).assign(&tail);
-                }
-                return out;
-            }
-        }
-    }
-    // Single device / small batch / no runtime: plain auto-dispatch GEMM.
-    fast_ab(&a, &b)
 }
 
 pub(crate) fn norm(a: ArrayView1<'_, f64>) -> f64 {

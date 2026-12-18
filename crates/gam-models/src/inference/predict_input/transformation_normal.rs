@@ -614,4 +614,41 @@ mod tests {
             assert!((level(z, 0.3).1 - central).abs() <= 1e-8 * central.abs());
         }
     }
+
+    /// `h(y) = y` with the variance `10(y − 2)²`. Between the levels 1 and 2 the predictive level
+    /// falls while the level rises, so there is no quantile. Every other level is still answered.
+    #[test]
+    fn a_level_without_a_quantile_leaves_the_others_as_they_are() {
+        let mut knots = vec![-1.0; 5];
+        knots.extend([-0.4, 0.1, 0.3]);
+        knots.resize(13, 2.0);
+        let chart = CtnResponseChart::new(Array1::from_vec(knots), 3, 0.0).expect("response chart");
+        // The coordinates of `y − from`.
+        let straight = |from: f64| {
+            let (knots, order) = (chart.knots(), chart.degree() + 1);
+            Array1::from_shape_fn(chart.p_resp(), |k| match k {
+                0 => knots[0] - from,
+                _ => (knots[k + order] - knots[k]) / order as f64,
+            })
+        };
+        let offset = Array1::zeros(1);
+        let rows = CtnRows {
+            chart: &chart,
+            covariate_rows: Array2::ones((1, 1)),
+            alpha: straight(0.0).insert_axis(Axis(0)),
+            offset: offset.view(),
+        };
+        let away = straight(2.0).insert_axis(Axis(1));
+        let covariance = away.dot(&away.t()) * 10.0;
+        let levels = [-1.0, 0.0, 0.123, 1.5, 2.0, 3.77];
+        let mut found = Array1::<f64>::zeros(levels.len());
+        let table = rows.transform_table().expect("table");
+        rows.quantiles(0, &covariance, &table, &levels, found.view_mut()).expect("quantiles");
+        assert!(found[3].is_nan(), "{found}");
+        for (&z, &quantile) in levels.iter().zip(&found).filter(|&(&z, _)| z != 1.5) {
+            let wider = |at: f64| z * (1.0 + 10.0 * (at - 2.0).powi(2)).sqrt();
+            let expected = wider(wider(z));
+            assert!((quantile - expected).abs() <= 1e-5 * (1.0 + expected.abs()), "{z}: {quantile}, {expected}");
+        }
+    }
 }
