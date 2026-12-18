@@ -1401,13 +1401,14 @@ pub(crate) fn duchon_center_strategy(
     }
 }
 
-pub(crate) fn col_minmax(col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
+/// The least and the greatest value of the covariate `name`.
+pub(crate) fn col_minmax(name: &str, col: ArrayView1<'_, f64>) -> Result<(f64, f64), String> {
     let min = col.iter().fold(f64::INFINITY, |a, &b| a.min(b));
     let max = col.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
     if !min.is_finite() || !max.is_finite() {
-        return Err(TermBuilderError::degenerate_data(
-            "non-finite data encountered while inferring knot range",
-        )
+        return Err(TermBuilderError::degenerate_data(format!(
+            "`{name}` has missing or infinite values, so a smooth of it has no range"
+        ))
         .to_string());
     }
     // A covariate with no spread supports no smooth: the basis builders refuse a
@@ -1415,9 +1416,10 @@ pub(crate) fn col_minmax(col: ArrayView1<'_, f64>) -> Result<(f64, f64), String>
     // whose every row sits at one end of its own basis. Any real spread, however
     // small in absolute units, is the covariate's range.
     if max == min {
-        return Err(TermBuilderError::degenerate_data(
-            "a smooth needs a covariate with spread, but this column is constant",
-        )
+        return Err(TermBuilderError::degenerate_data(format!(
+            "`{name}` is constant, and a smooth needs a covariate that varies; take it out of the \
+             term or check the data"
+        ))
         .to_string());
     }
     Ok((min, max))
