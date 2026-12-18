@@ -360,11 +360,9 @@ pub(crate) fn build_block_spatial_psi_derivatives_with_transform(
             }
             Ok(CustomFamilyBlockPsiDerivative {
                 penalty_index: Some(info.penalty_index),
-                x_psi: Array2::<f64>::zeros((0, 0)),
                 s_psi: Array2::<f64>::zeros((0, 0)),
                 s_psi_components: Some(s_components),
                 s_psi_penalty_components: None,
-                x_psi_psi: None,
                 s_psi_psi: None,
                 s_psi_psi_components: Some(s_psi_psi_comp_rows),
                 s_psi_psi_penalty_components: None,

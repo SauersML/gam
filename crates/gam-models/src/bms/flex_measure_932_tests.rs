@@ -146,7 +146,6 @@ fn mfixture(is_score_warp: bool) -> MFixture {
     let grid = mgrid();
     let runtime = mruntime();
     let basis_dim = runtime.basis_dim();
-    let policy = gam_runtime::resource::ResourcePolicy::default_library();
     let dummy = || {
         DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
             ndarray::Array2::zeros((1, 1)),
@@ -170,7 +169,6 @@ fn mfixture(is_score_warp: bool) -> MFixture {
             None
         },
         link_dev: if is_score_warp { None } else { Some(runtime) },
-        policy: policy.clone(),
         intercept_warm_starts: None,
         outer_start_levels: None,
     };

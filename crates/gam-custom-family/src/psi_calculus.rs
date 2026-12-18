@@ -47,12 +47,9 @@ pub struct PsiCalculus<F> {
 /// Whether the axis moves its block's design. The likelihood does not depend on a design axis
 /// that moves only the penalty.
 fn moves_design(layout: &CustomFamilyHyperLayout, psi: usize) -> bool {
-    layout.design_derivative(psi).is_some_and(|(_, _, derivative)| {
-        derivative.implicit_operator.is_some()
-            || std::iter::once(&derivative.x_psi)
-                .chain(derivative.x_psi_psi.iter().flatten())
-                .any(|matrix| matrix.iter().any(|&value| value != 0.0))
-    })
+    layout
+        .design_derivative(psi)
+        .is_some_and(|(_, _, derivative)| derivative.implicit_operator.is_some())
 }
 
 /// A likelihood ψ curvature as one matrix.

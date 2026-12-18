@@ -2175,7 +2175,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_terms(
     spec: BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
 ) -> Result<BernoulliMarginalSlopeFitResult, FitFailure> {
     // #3164: the Jeffreys/Firth arming lifecycle runs over the whole route, so
     // the fast path and the exact joint search solve one objective. Each run
@@ -2191,7 +2190,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_terms(
             &spec,
             options,
             kappa_options,
-            policy,
             armed,
             &search_refusal,
         )
@@ -2214,7 +2212,6 @@ fn fit_bernoulli_marginal_slope_route(
     spec: &BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
     armed: bool,
     search_refusal: &RefCell<Option<JeffreysArmingEvidence>>,
 ) -> Result<BernoulliMarginalSlopeFitResult, FitFailure> {
@@ -2227,7 +2224,6 @@ fn fit_bernoulli_marginal_slope_route(
         spec.clone(),
         options,
         kappa_options,
-        policy,
         None,
         armed,
         search_refusal,
@@ -2239,7 +2235,6 @@ fn fit_bernoulli_marginal_slope_route(
                 spec.clone(),
                 options,
                 kappa_options,
-                policy,
                 Some(fallback),
                 armed,
                 search_refusal,
@@ -2260,7 +2255,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
     spec: BernoulliMarginalSlopeTermSpec,
     options: &BlockwiseFitOptions,
     kappa_options: &SpatialLengthScaleOptimizationOptions,
-    policy: &gam_runtime::resource::ResourcePolicy,
     fallback: Option<ClosedFormFallback>,
     armed: bool,
     search_refusal: &RefCell<Option<JeffreysArmingEvidence>>,
@@ -2857,7 +2851,6 @@ fn fit_bernoulli_marginal_slope_terms_under(
             slope_design: kernel_slope_design,
             score_warp: score_warp_runtime.clone(),
             link_dev: link_dev_runtime.clone(),
-            policy: policy.clone(),
             intercept_warm_starts: Some(Arc::clone(&intercept_warm_starts)),
             outer_start_levels: spec.outer_start_levels.clone(),
         }

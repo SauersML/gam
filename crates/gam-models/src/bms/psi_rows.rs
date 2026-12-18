@@ -134,7 +134,6 @@ impl BernoulliMarginalSlopeFamily {
             width,
             0..self.y.len(),
             label,
-            &self.policy,
         )
         .map_err(|error| error.to_string())?;
         Ok(Some(PsiAxisSpec { block_idx, local_idx, psi_map }))
@@ -166,12 +165,10 @@ impl BernoulliMarginalSlopeFamily {
         gam_custom_family::resolve_custom_family_x_psi_psi_map(
             &block[first.local_idx],
             &block[second.local_idx],
-            second.local_idx,
             self.y.len(),
             first.psi_map.ncols(),
             0..self.y.len(),
             "BernoulliMarginalSlopeFamily second design",
-            &self.policy,
         )
         .map(Some)
         .map_err(|error| error.to_string())

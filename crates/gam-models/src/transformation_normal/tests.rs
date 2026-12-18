@@ -1,5 +1,7 @@
 #![cfg(test)]
 use super::*;
+use crate::test_support::design_derivative;
+use gam_problem::PsiDerivative;
 use gam_test_support::assert_matrix_derivativefd;
 use ndarray::array;
 
@@ -357,24 +359,8 @@ pub(crate) fn toy_covariate_design_and_derivs(
         + &(x_bb.clone() * (0.5 * psi[1] * psi[1]));
     let d_a = &x_a + &(x_aa.clone() * psi[0]) + &(x_ab.clone() * psi[1]);
     let d_b = &x_b + &(x_ab.clone() * psi[0]) + &(x_bb.clone() * psi[1]);
-    let deriv_a = CustomFamilyBlockPsiDerivative::new(
-        None,
-        d_a,
-        Array2::zeros((0, 0)),
-        None,
-        Some(vec![x_aa.clone(), x_ab.clone()]),
-        None,
-        None,
-    );
-    let deriv_b = CustomFamilyBlockPsiDerivative::new(
-        None,
-        d_b,
-        Array2::zeros((0, 0)),
-        None,
-        Some(vec![x_ab, x_bb]),
-        None,
-        None,
-    );
+    let deriv_a = design_derivative(0, d_a, vec![x_aa.clone(), x_ab.clone()]);
+    let deriv_b = design_derivative(1, d_b, vec![x_ab, x_bb]);
     (design, vec![deriv_a, deriv_b])
 }
 
@@ -1347,6 +1333,12 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
 
     // ψ: the design moves, `C(s, t) = C + s C_i + t C_j + s t C_ij`.
     let (_, moved) = toy_covariate_design_and_derivs(&psi);
+    let design_moves = |derivative: PsiDerivative| {
+        let (PsiDerivative::First(axis) | PsiDerivative::Second(axis, _)) = derivative;
+        let operator = moved[axis].implicit_operator.as_ref().expect("the design moves");
+        operator.matrix(derivative).expect("a stored matrix")
+    };
+    let first_moves = [0, 1].map(|axis| design_moves(PsiDerivative::First(axis)));
     let layout = test_design_hyper_layout(&derivative_blocks);
     let assert_not_flat = |label: &str, value: f64, score: &Array1<f64>, hessian: &Array2<f64>| {
         assert!(
@@ -1361,10 +1353,10 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
     assert_not_flat("d2H[u,v]", exact.value[3], &exact.score[3], hessian_uv);
     for i in 0..moved.len() {
         for j in 0..moved.len() {
-            let mixed = &moved[i].x_psi_psi.as_ref().expect("second design derivatives")[j];
+            let mixed = &design_moves(PsiDerivative::Second(i, j));
             let exact = LikelihoodJet::new(
                 &family,
-                [cov, &moved[i].x_psi, &moved[j].x_psi, mixed],
+                [cov, &first_moves[i], &first_moves[j], mixed],
                 [&beta, &still, &still],
             );
             assert_not_flat("psi", exact.value[1], &exact.score[1], &exact.hessian[1]);
@@ -1386,7 +1378,7 @@ pub(crate) fn ctn_scop_curvature_producers_match_exact_derivatives_of_the_likeli
         }
         let exact = LikelihoodJet::new(
             &family,
-            [cov, &moved[i].x_psi, &still_rows, &still_rows],
+            [cov, &first_moves[i], &still_rows, &still_rows],
             [&beta, &still, &u],
         );
         assert_not_flat("psi drift", exact.value[3], &exact.score[3], &exact.hessian[3]);

@@ -1096,21 +1096,14 @@ fn duchon_psi_component_report(label: &str, n: usize, axis: usize) -> DuchonPsiC
     .expect("spatial psi derivatives present");
     assert_eq!(derivs.len(), fixture.psi_dim, "{label}: one block per ψ axis");
     let deriv = &derivs[axis];
-    let x_psi_an: Array2<f64> = if deriv.x_psi.nrows() == n && deriv.x_psi.ncols() == p_total {
-        deriv.x_psi.clone()
-    } else {
-        let op = deriv
-            .implicit_operator
-            .as_ref()
-            .expect("dense x_psi placeholder implies an implicit operator");
-        op.matrix(PsiDerivative::First(deriv.implicit_axis)).expect("∂X/∂ψ")
-    };
+    let op = deriv.implicit_operator.as_ref().expect("the ψ axis moves the design");
+    let first = PsiDerivative::First(deriv.implicit_axis);
+    let x_psi_an: Array2<f64> = op.matrix(first).expect("∂X/∂ψ");
     assert_eq!(x_psi_an.dim(), (n, p_total), "{label}: ∂X/∂ψ shape");
     // The criterion never materializes ∂X/∂ψ: it drives the operator's
     // streaming products. Pin them to the materialized block here so a defect
     // in one streaming branch cannot hide behind a passing materialized gate.
-    if let Some(op) = deriv.implicit_operator.as_ref() {
-        let first = PsiDerivative::First(deriv.implicit_axis);
+    {
         let u = Array1::from_shape_fn(p_total, |j| ((j as f64) * 0.731 + 0.2).sin());
         let v = Array1::from_shape_fn(n, |i| ((i as f64) * 0.377 - 0.1).cos());
         let fwd = op.forward(first, &u.view()).expect("operator forward");

@@ -5,6 +5,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::test_support::design_derivative;
 use gam_solve::estimate::reml::jeffreys_subspace::{JeffreysHphiDriftBase, JointJeffreysPlan};
 use gam_terms::basis::initializewiggle_knots_from_seed;
 
@@ -581,20 +582,7 @@ pub(crate) fn binomial_location_scale_observed_psi_motion_is_not_the_expected_in
     let beta_ls = Array1::from_iter((0..x_ls.ncols()).map(|j| -0.15 + 0.02 * j as f64));
     let x_psi = Array2::from_shape_fn((n, x_t.ncols()), |(i, j)| 0.4 * ((i + 3 * j) as f64 * 0.53).sin());
     let derivative_blocks = vec![
-        vec![CustomFamilyBlockPsiDerivative {
-            penalty_index: None,
-            x_psi: x_psi.clone(),
-            s_psi: Array2::zeros((x_t.ncols(), x_t.ncols())),
-            s_psi_components: None,
-            s_psi_penalty_components: None,
-            x_psi_psi: None,
-            s_psi_psi: None,
-            s_psi_psi_components: None,
-            s_psi_psi_penalty_components: None,
-            implicit_operator: None,
-            implicit_axis: 0,
-            implicit_group_id: None,
-        }],
+        vec![design_derivative(0, x_psi.clone(), Vec::new())],
         Vec::new(),
     ];
     let states_at = |design_t: &Array2<f64>| {
@@ -1608,20 +1596,7 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             0.07 * ((i as f64) * 0.19 + (j as f64) * 0.23).cos()
         });
         let derivative_blocks = vec![
-            vec![CustomFamilyBlockPsiDerivative {
-                penalty_index: None,
-                x_psi: x_mu_psi.clone(),
-                s_psi: Array2::zeros((p_mu, p_mu)),
-                s_psi_components: None,
-                s_psi_penalty_components: None,
-                x_psi_psi: Some(vec![x_mu_psi_psi.clone()]),
-                s_psi_psi: Some(vec![Array2::zeros((p_mu, p_mu))]),
-                s_psi_psi_components: None,
-                s_psi_psi_penalty_components: None,
-                implicit_operator: None,
-                implicit_axis: 0,
-                implicit_group_id: None,
-            }],
+            vec![design_derivative(0, x_mu_psi.clone(), vec![x_mu_psi_psi.clone()])],
             Vec::new(),
         ];
 
@@ -1793,20 +1768,7 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
             0.06 * ((i as f64) * 0.17 + (j as f64) * 0.31).cos()
         });
         let derivative_blocks = vec![
-            vec![CustomFamilyBlockPsiDerivative {
-                penalty_index: None,
-                x_psi: x_mu_psi.clone(),
-                s_psi: Array2::zeros((p_mu, p_mu)),
-                s_psi_components: None,
-                s_psi_penalty_components: None,
-                x_psi_psi: Some(vec![x_mu_psi_psi.clone()]),
-                s_psi_psi: Some(vec![Array2::zeros((p_mu, p_mu))]),
-                s_psi_psi_components: None,
-                s_psi_psi_penalty_components: None,
-                implicit_operator: None,
-                implicit_axis: 0,
-                implicit_group_id: None,
-            }],
+            vec![design_derivative(0, x_mu_psi.clone(), vec![x_mu_psi_psi.clone()])],
             Vec::new(),
             Vec::new(),
         ];

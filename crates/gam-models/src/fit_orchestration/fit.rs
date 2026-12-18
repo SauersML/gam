@@ -3031,7 +3031,6 @@ pub(crate) fn fit_bernoulli_marginal_slope_model(
         request.spec,
         &request.options,
         &request.kappa_options,
-        &request.policy,
     )
     .map_err(FitFailure::from)
 }
