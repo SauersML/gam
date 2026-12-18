@@ -1,4 +1,5 @@
 pub mod curvature_estimand;
+pub mod fisher_rao;
 pub mod manifold;
 pub mod manifolds;
 pub mod response_curvature;

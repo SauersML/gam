@@ -241,7 +241,7 @@ pub fn fit_response_geometry(
                 ));
             }
             let rows = all_weights.map_or(kept.len(), |weights| weights.len());
-            let forms = gam_problem::fisher_rao::normalize_fisher_rao_blocks(form.view(), rows, columns)?;
+            let forms = gam_geometry::fisher_rao::residual_forms(form.view(), rows, columns)?;
             let mut on_coordinates =
                 ndarray::Array3::zeros((kept.len(), frame.dimension(), frame.dimension()));
             for (&row, mut block) in kept.iter().zip(on_coordinates.outer_iter_mut()) {

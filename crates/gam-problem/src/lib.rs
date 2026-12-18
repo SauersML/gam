@@ -28,7 +28,6 @@ mod error_category;
 pub mod estimation_error;
 pub mod failure_category;
 pub mod finite_validation;
-pub mod fisher_rao;
 pub mod gauge;
 pub mod identifiability_audit;
 pub mod jeffreys_arming;
@@ -113,7 +112,6 @@ pub use finite_validation::{
     validate_all_finite_trial_point,
 };
 pub use serde_finite::{NonFiniteFloat, ensure_serialized_floats_are_finite};
-pub use fisher_rao::normalize_fisher_rao_blocks;
 pub use roundoff::weighted_residual_is_at_roundoff_floor;
 use gam_linalg::dense;
 pub use gam_linalg::faer_ndarray::{in_nested_parallel_region, with_nested_parallel};
