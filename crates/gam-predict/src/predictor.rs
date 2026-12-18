@@ -31,6 +31,7 @@ pub struct EtaPosterior<'a> {
     /// The rows.
     pub input: &'a PredictInput,
     pub eta: &'a Array1<f64>,
+    /// Not a number without a band, where [`Predictor::mean_reads_standard_error`] says no.
     pub standard_error: Array1<f64>,
     pub covariance: &'a PredictionCovarianceBackend<'a>,
     /// The law of `η` in a constrained fit, of which `eta` and `standard_error` are the moments.
@@ -136,6 +137,11 @@ pub trait Predictor: Sync {
         posterior: &EtaPosterior<'_>,
     ) -> Result<(Array1<f64>, Option<ScoreDerivative>), EstimationError> {
         Ok((law_mean(&self.law(), posterior)?, None))
+    }
+
+    /// Whether [`Self::posterior_mean`] reads the standard error of `η`.
+    fn mean_reads_standard_error(&self) -> bool {
+        true
     }
 
     /// The posterior moments of `μ` behind a band.
@@ -437,30 +443,35 @@ impl Posterior<'_> {
             .iter()
             .map(|(covariance, _)| covariance)
             .collect();
-        let mut posteriors: Vec<_> = rowwise_covariances(&covariances, eta.len(), |rows| {
-            Ok([self.predictor.gradient(input, rows)?])
-        })?
-        .into_iter()
-        .zip(&self.covariances)
-        .map(|([[variance]], (covariance, law))| EtaPosterior {
-            input,
-            eta: center,
-            standard_error: match (terms.extrapolation_variance, law) {
-                (Some(extra), None) => (variance + extra).mapv_into(f64::sqrt),
-                _ => variance.mapv_into(f64::sqrt),
-            },
-            covariance,
-            truncated: law.as_ref().zip(self.fit.geometry.as_ref()).map(|(law, geometry)| {
-                TruncatedEta {
-                    predictor: self.predictor,
-                    law,
-                    gauge: &geometry.coefficient_gauge,
-                    fitted: &self.fit.beta,
-                    curved: self.integrates,
-                }
-            }),
-        })
-        .collect();
+        let variances = if self.bands.is_some() || self.predictor.mean_reads_standard_error() {
+            rowwise_covariances(&covariances, eta.len(), |rows| {
+                Ok([self.predictor.gradient(input, rows)?])
+            })?
+        } else {
+            vec![[[Array1::from_elem(eta.len(), f64::NAN)]]; covariances.len()]
+        };
+        let mut posteriors: Vec<_> = variances
+            .into_iter()
+            .zip(&self.covariances)
+            .map(|([[variance]], (covariance, law))| EtaPosterior {
+                input,
+                eta: center,
+                standard_error: match (terms.extrapolation_variance, law) {
+                    (Some(extra), None) => (variance + extra).mapv_into(f64::sqrt),
+                    _ => variance.mapv_into(f64::sqrt),
+                },
+                covariance,
+                truncated: law.as_ref().zip(self.fit.geometry.as_ref()).map(|(law, geometry)| {
+                    TruncatedEta {
+                        predictor: self.predictor,
+                        law,
+                        gauge: &geometry.coefficient_gauge,
+                        fitted: &self.fit.beta,
+                        curved: self.integrates,
+                    }
+                }),
+            })
+            .collect();
         // A row whose variance is past the range of `f64` has no mean. It passes the averages as if
         // it were certain, and is blanked behind them.
         let unknown: Vec<usize> = posteriors.first().map_or_else(Vec::new, |posterior| {

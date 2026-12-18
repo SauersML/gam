@@ -57,6 +57,7 @@ fn predictors(degree: usize) -> Vec<(String, BernoulliMarginalSlopePredictor)> {
                 gaussian_frailty_sd: Some(0.6),
                 latent_z_conditional_calibration: None,
                 latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+                prepared_law: Default::default(),
                 residual_repair: None,
                 beta_residual: None,
             };

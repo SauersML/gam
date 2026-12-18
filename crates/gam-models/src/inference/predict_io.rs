@@ -5,7 +5,8 @@ use crate::bms::{
 };
 use crate::inference::model::SavedLatentZNormalization;
 use crate::latent_anchor::{
-    AnchorGridOwned, anchor_first_derivatives, gaussian_anchor, solve_anchor_from,
+    AnchorGrid, AnchorGridOwned, AnchorRootCache, AnchorRowContext, anchor_derivatives_in_slot,
+    anchor_first_derivatives, gaussian_anchor, solve_anchor_from, solve_anchor_in_slot,
 };
 use crate::marginal_slope_shared::probit_frailty_scale as marginal_slope_probit_frailty_scale;
 use crate::probability::signed_probit_logcdf_and_mills_ratio;
@@ -14,10 +15,11 @@ use crate::bms::flex_index::{CalibrationLaw, Deviations, FlexIndex};
 use crate::survival::marginal_slope::timepoint_exact::flex_row::TERMS;
 use gam_linalg::matrix::DesignMatrix;
 use gam_problem::types::{InverseLink, LikelihoodSpec};
-use gam_runtime::resource::prediction_chunk_rows;
+use gam_runtime::resource::{RayonSafeOnce, prediction_chunk_rows};
 use gam_solve::estimate::{EstimationError, UnifiedFitResult};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct PredictResult {
@@ -195,6 +197,80 @@ impl FittedLatentScoreMap<'_> {
     }
 }
 
+/// The finite law every row of a prediction shares, with the charts its anchors are read from.
+struct SharedLaw {
+    grid: AnchorGridOwned,
+    /// No slots: hardly two nodes of a posterior average ask the same equation.
+    roots: AnchorRootCache,
+}
+
+impl SharedLaw {
+    fn context(&self) -> AnchorRowContext<'_> {
+        AnchorRowContext { grid: self.grid.view(), roots: Some(&self.roots) }
+    }
+}
+
+/// The law a predictor's rows share, prepared by the first row that asks for it.
+#[derive(Default)]
+pub struct PreparedLaw(RayonSafeOnce<Arc<SharedLaw>>);
+
+/// The declared finite law of one prediction row.
+enum RowLaw {
+    Shared(Arc<SharedLaw>),
+    /// The row's own mixture of the local laws.
+    Own {
+        grid: AnchorGridOwned,
+        /// The last root solved on it, as `f64` bits (`NaN` before the first), where the next
+        /// solve starts: the nodes of a posterior average lie a few standard deviations apart. A
+        /// root is a function of its equation alone, whatever the start
+        /// ([`crate::latent_anchor::solve_log_tail_root`]), so a stale one costs iterations and
+        /// changes no value.
+        last_root: AtomicU64,
+    },
+}
+
+impl RowLaw {
+    fn grid(&self) -> AnchorGrid<'_> {
+        match self {
+            Self::Shared(law) => law.grid.view(),
+            Self::Own { grid, .. } => grid.view(),
+        }
+    }
+
+    /// The anchor `a(q, b)` at the probit marginal `q` and the observed slope `s·b`.
+    fn anchor(&self, q: f64, observed_slope: f64) -> Result<f64, EstimationError> {
+        match self {
+            Self::Shared(law) => {
+                solve_anchor_in_slot(q, observed_slope, law.context(), 0, 0).map(|root| root.alpha)
+            }
+            Self::Own { grid, last_root } => {
+                let last = f64::from_bits(last_root.load(Ordering::Relaxed));
+                let start = if last.is_finite() { last } else { gaussian_anchor(q, observed_slope) };
+                solve_anchor_from(q, observed_slope, grid.view(), start)
+                    .inspect(|root| last_root.store(root.to_bits(), Ordering::Relaxed))
+            }
+        }
+        .map_err(EstimationError::InvalidInput)
+    }
+
+    /// [`Self::anchor`] with its partials in `q` and in the observed slope.
+    fn anchor_and_partials(
+        &self,
+        q: f64,
+        observed_slope: f64,
+    ) -> Result<(f64, f64, f64), EstimationError> {
+        if let Self::Shared(law) = self {
+            return anchor_derivatives_in_slot(q, observed_slope, law.context(), 0, 0)
+                .map(|anchor| (anchor.alpha, anchor.a_q, anchor.a_b))
+                .map_err(EstimationError::InvalidInput);
+        }
+        let alpha = self.anchor(q, observed_slope)?;
+        anchor_first_derivatives(alpha, q, observed_slope, self.grid())
+            .map(|(by_q, by_slope)| (alpha, by_q, by_slope))
+            .map_err(EstimationError::InvalidInput)
+    }
+}
+
 /// One prediction row's anchored marginal-slope kernel: everything the rigid
 /// (standard-normal) or declared-law (empirical) intercept calibration needs
 /// besides the two primaries `(q, b)` it is anchored on.
@@ -209,20 +285,8 @@ pub struct AnchoredRowKernel {
     z_per_raw_score: f64,
     probit_scale: f64,
     base_link: InverseLink,
-    /// `None` is the rigid standard-normal law; `Some` is the declared
-    /// empirical law (global, or this row's local mixture), prepared once for
-    /// every root this kernel solves.
-    grid: Option<AnchorGridOwned>,
-    /// The last root solved on this kernel, as `f64` bits (`NaN` before the
-    /// first), the seed of the next solve. A posterior rule visits nodes a
-    /// few standard deviations apart, so the previous root is within a Halley
-    /// step or two of the next; the Gaussian closed form is several. The root
-    /// is a function of the equation alone, whatever the seed
-    /// ([`crate::latent_anchor::solve_log_tail_root`]), so the seed changes
-    /// the work and not the value. Atomic so the kernel stays `Sync` for the
-    /// row-parallel callers; a stale seed under contention costs iterations,
-    /// never correctness.
-    warm_root: AtomicU64,
+    /// `None` is the rigid standard-normal law.
+    law: Option<RowLaw>,
 }
 
 impl AnchoredRowKernel {
@@ -236,17 +300,6 @@ impl AnchoredRowKernel {
         self.probit_scale
     }
 
-    /// The empirical anchor `a(q, b)` at the probit marginal `q` and observed
-    /// slope `s·b`, solved from the last root this kernel found.
-    fn empirical_anchor(&self, grid: &AnchorGridOwned, q: f64, observed_slope: f64) -> Result<f64, EstimationError> {
-        let warm = f64::from_bits(self.warm_root.load(Ordering::Relaxed));
-        let seed = if warm.is_finite() { warm } else { gaussian_anchor(q, observed_slope) };
-        let root = solve_anchor_from(q, observed_slope, grid.view(), seed)
-            .map_err(EstimationError::InvalidInput)?;
-        self.warm_root.store(root.to_bits(), Ordering::Relaxed);
-        Ok(root)
-    }
-
     /// The base-scale linear predictor at primaries `(q, b)`, with the anchor
     /// re-solved there: `η = c(b)·q + s·b·z` under the standard-normal law and
     /// `η = a(q, b) + s·b·z` under an empirical law, `a` being the root of
@@ -257,12 +310,12 @@ impl AnchoredRowKernel {
     /// it resolves there like anywhere else (gam#2978).
     pub fn eta(&self, q: f64, b: f64) -> Result<f64, EstimationError> {
         let sb = self.probit_scale * b;
-        match &self.grid {
+        match &self.law {
             None => Ok((1.0 + sb * sb).sqrt() * q + sb * self.z),
-            Some(grid) => {
+            Some(law) => {
                 let marginal = bernoulli_marginal_link_map(&self.base_link, q)
                     .map_err(EstimationError::InvalidInput)?;
-                let intercept = self.empirical_anchor(grid, marginal.q, sb)?;
+                let intercept = law.anchor(marginal.q, sb)?;
                 Ok(intercept + sb * self.z)
             }
         }
@@ -284,7 +337,7 @@ impl AnchoredRowKernel {
     pub fn eta_and_partials(&self, q: f64, b: f64) -> Result<(f64, f64, f64), EstimationError> {
         let scale = self.probit_scale;
         let sb = scale * b;
-        match &self.grid {
+        match &self.law {
             None => {
                 let c = (1.0 + sb * sb).sqrt();
                 Ok((
@@ -293,39 +346,14 @@ impl AnchoredRowKernel {
                     scale * scale * b * q / c + scale * self.z,
                 ))
             }
-            Some(grid) => {
+            Some(law) => {
                 let marginal = bernoulli_marginal_link_map(&self.base_link, q)
                     .map_err(EstimationError::InvalidInput)?;
-                let intercept = self.empirical_anchor(grid, marginal.q, sb)?;
-                let (a_q, a_b) = anchor_first_derivatives(intercept, marginal.q, sb, grid.view())
-                    .map_err(EstimationError::InvalidInput)?;
+                let (intercept, a_q, a_b) = law.anchor_and_partials(marginal.q, sb)?;
                 Ok((intercept + sb * self.z, a_q * marginal.q1, a_b * scale + scale * self.z))
             }
         }
     }
-}
-
-/// The empirical-law intercept `a`, the root of `Σ wᵢ Φ(a + s·b·zᵢ) = Φ(q)`,
-/// with its partials `(∂a/∂η, ∂a/∂b)` in the marginal index `η` (through
-/// `q′(η) = marginal_q1`) and the slope `b`. The root is the latent anchor's
-/// log-space solve at the observed slope `s·b`; the partials are its implicit
-/// derivatives there ([`anchor_first_derivatives`]), normalized by the grid
-/// density, so a tail index keeps its exact partials (gam#2978).
-fn empirical_intercept_and_partials(
-    q: f64,
-    marginal_q1: f64,
-    slope: f64,
-    probit_scale: f64,
-    nodes: &[f64],
-    weights: &[f64],
-) -> Result<(f64, f64, f64), EstimationError> {
-    let observed_slope = probit_scale * slope;
-    let grid = AnchorGridOwned::new(nodes.to_vec(), weights.to_vec());
-    let alpha = crate::latent_anchor::solve_anchor(q, observed_slope, grid.view())
-        .map_err(EstimationError::InvalidInput)?;
-    let (a_q, a_b) = anchor_first_derivatives(alpha, q, observed_slope, grid.view())
-        .map_err(EstimationError::InvalidInput)?;
-    Ok((alpha, a_q * marginal_q1, a_b * probit_scale))
 }
 
 pub struct BernoulliMarginalSlopePredictor {
@@ -337,6 +365,8 @@ pub struct BernoulliMarginalSlopePredictor {
     pub z_column: String,
     pub latent_z_normalization: SavedLatentZNormalization,
     pub latent_measure: LatentMeasureKind,
+    /// `latent_measure`, where all rows share it.
+    pub prepared_law: PreparedLaw,
     pub baseline_marginal: f64,
     pub baseline_slope: f64,
     pub score_warp_runtime: Option<DeviationRuntime>,
@@ -367,7 +397,7 @@ struct BernoulliMarginalSlopeSavedAloAffineState {
 /// ([`BernoulliMarginalSlopePredictor::flexible_rows`]).
 pub(crate) struct FlexibleRows {
     score: Array1<f64>,
-    laws: Vec<Option<AnchorGridOwned>>,
+    laws: Vec<Option<RowLaw>>,
 }
 
 /// A row's index under a score warp or a link deviation, with its derivatives in the primaries and
@@ -547,19 +577,6 @@ impl BernoulliMarginalSlopePredictor {
             conditional: self.latent_z_conditional_calibration.as_ref(),
             span: self.latent_conditioning_span,
         }
-    }
-
-    fn empirical_rigid_intercept_and_gradient(
-        &self,
-        marginal_eta: f64,
-        slope: f64,
-        nodes: &[f64],
-        weights: &[f64],
-    ) -> Result<(f64, f64, f64), EstimationError> {
-        let marginal = bernoulli_marginal_link_map(&self.base_link, marginal_eta)
-            .map_err(EstimationError::InvalidInput)?;
-        let scale = self.probit_frailty_scale();
-        empirical_intercept_and_partials(marginal.q, marginal.q1, slope, scale, nodes, weights)
     }
 
     fn empirical_grid_for_prediction_row(
@@ -897,6 +914,7 @@ impl BernoulliMarginalSlopePredictor {
             z_column,
             latent_z_normalization,
             latent_measure,
+            prepared_law: PreparedLaw::default(),
             baseline_marginal,
             baseline_slope,
             score_warp_runtime,
@@ -1116,66 +1134,18 @@ impl BernoulliMarginalSlopePredictor {
         let slope_dim = self.beta_slope.len();
         let slope_offset = marginal_dim;
         let chunk_size = prediction_chunk_rows(theta.len(), 1, n);
-        let scale = self.probit_frailty_scale();
         for &eta in &marginal_eta {
             bernoulli_marginal_link_map(&self.base_link, eta)
                 .map_err(EstimationError::InvalidInput)?;
         }
 
         if !flex_active {
-            let (final_eta_internal, marginal_scales, slope_scales) = match &self.latent_measure
-            {
-                LatentMeasureKind::StandardNormal => {
-                    let sb_vec = slope_eta.mapv(|b| scale * b);
-                    let c_vec = sb_vec.mapv(|sb| (1.0 + sb * sb).sqrt());
-                    let final_eta_internal = Array1::from_iter(
-                        (0..n).map(|i| c_vec[i] * marginal_eta[i] + sb_vec[i] * z[i]),
-                    );
-                    let marginal_scales = c_vec;
-                    let slope_scales = Array1::from_iter((0..n).map(|i| {
-                        marginal_eta[i] * (scale * scale) * slope_eta[i] / marginal_scales[i]
-                            + scale * z[i]
-                    }));
-                    (final_eta_internal, marginal_scales, slope_scales)
-                }
-                LatentMeasureKind::GlobalEmpirical { .. } | LatentMeasureKind::LocalEmpirical { .. } => {
-                    // Each row takes its own law and solves its own anchor with no
-                    // warm start shared across rows, so the rows run in parallel and
-                    // every value is the one the serial loop computed.
-                    let rows = (0..n)
-                        .into_par_iter()
-                        .map(|i| {
-                            let grid = self
-                                .empirical_grid_for_prediction_row(input, i)?
-                                .ok_or_else(|| {
-                                    EstimationError::InvalidInput(
-                                        "empirical latent prediction did not produce a row grid"
-                                            .to_string(),
-                                    )
-                                })?;
-                            self.empirical_rigid_intercept_and_gradient(
-                                marginal_eta[i],
-                                slope_eta[i],
-                                &grid.nodes,
-                                &grid.weights,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let final_eta = Array1::from_iter(
-                        rows.iter()
-                            .enumerate()
-                            .map(|(i, &(intercept, _, _))| intercept + scale * slope_eta[i] * z[i]),
-                    );
-                    let marginal_scales = Array1::from_iter(rows.iter().map(|&(_, a_marginal, _)| a_marginal));
-                    let slope_scales = Array1::from_iter(
-                        rows.iter()
-                            .enumerate()
-                            .map(|(i, &(_, _, a_slope))| a_slope + scale * z[i]),
-                    );
-                    (final_eta, marginal_scales, slope_scales)
-                }
-            };
-
+            let kernels = self.anchored_row_kernels(input)?;
+            let rows = (0..n)
+                .into_par_iter()
+                .map(|i| kernels[i].eta_and_partials(marginal_eta[i], slope_eta[i]))
+                .collect::<Result<Vec<_>, _>>()?;
+            let final_eta_internal = rows.iter().map(|&(eta, _, _)| eta).collect();
             if !need_gradient {
                 return Ok((final_eta_internal, None));
             }
@@ -1195,8 +1165,7 @@ impl BernoulliMarginalSlopePredictor {
 
                 for li in 0..(end - start) {
                     let i = start + li;
-                    let c = marginal_scales[i];
-                    let g_scale = slope_scales[i];
+                    let (_, c, g_scale) = rows[i];
                     let mut row = grad_internal.row_mut(i);
                     for j in 0..marginal_dim {
                         row[j] = c * mc[[li, j]];
@@ -1222,8 +1191,8 @@ impl BernoulliMarginalSlopePredictor {
             let eta = (0..n)
                 .into_par_iter()
                 .map(|i| {
-                    let grid = self.prediction_row_law(input, i)?;
-                    let law = CalibrationLaw::declared(grid.as_ref().map(AnchorGridOwned::view));
+                    let law = self.prediction_row_law(input, i)?;
+                    let law = CalibrationLaw::declared(law.as_ref().map(RowLaw::grid));
                     let index = deviations.at_slope(slope_eta[i]);
                     self.flexible_intercept(&index, law, marginal_eta[i])
                         .map(|intercept| index.at(intercept, z[i])[0])
@@ -1252,8 +1221,8 @@ impl BernoulliMarginalSlopePredictor {
                 let (marginal, slope) = (marginal?, slope?);
                 let mut eta = Vec::with_capacity(rows.len());
                 for (local, i) in rows.enumerate() {
-                    let grid = self.prediction_row_law(input, i)?;
-                    let law = CalibrationLaw::declared(grid.as_ref().map(AnchorGridOwned::view));
+                    let law = self.prediction_row_law(input, i)?;
+                    let law = CalibrationLaw::declared(law.as_ref().map(RowLaw::grid));
                     let index = deviations.at_slope(slope_eta[i]);
                     let row = self
                         .flexible_row(&index, law, marginal_eta[i], z[i], true)
@@ -1410,14 +1379,14 @@ impl BernoulliMarginalSlopePredictor {
             .raw_score_derivative(&input.design)?;
         let probit_scale = self.probit_frailty_scale();
         (0..z.len())
+            .into_par_iter()
             .map(|row| {
                 Ok(AnchoredRowKernel {
                     z: z[row],
                     z_per_raw_score: z_per_raw_score[row],
                     probit_scale,
                     base_link: self.base_link.clone(),
-                    grid: self.prediction_row_law(input, row)?,
-                    warm_root: AtomicU64::new(f64::NAN.to_bits()),
+                    law: self.prediction_row_law(input, row)?,
                 })
             })
             .collect()
@@ -1428,9 +1397,21 @@ impl BernoulliMarginalSlopePredictor {
         &self,
         input: &PredictInput,
         row: usize,
-    ) -> Result<Option<AnchorGridOwned>, EstimationError> {
-        let grid = self.empirical_grid_for_prediction_row(input, row)?;
-        Ok(grid.as_ref().map(AnchorGridOwned::from_grid))
+    ) -> Result<Option<RowLaw>, EstimationError> {
+        if let LatentMeasureKind::GlobalEmpirical { grid } = &self.latent_measure {
+            let law = self.prepared_law.0.get_or_compute(|| {
+                Arc::new(SharedLaw {
+                    grid: AnchorGridOwned::from_grid(grid),
+                    roots: AnchorRootCache::new(0, 0, true),
+                })
+            });
+            return Ok(Some(RowLaw::Shared(Arc::clone(law))));
+        }
+        let own = self.empirical_grid_for_prediction_row(input, row)?;
+        Ok(own.map(|grid| RowLaw::Own {
+            grid: AnchorGridOwned::new(grid.nodes, grid.weights),
+            last_root: AtomicU64::new(f64::NAN.to_bits()),
+        }))
     }
 
     /// What a score warp or a link deviation reads of the rows of `input`.
@@ -1455,7 +1436,7 @@ impl BernoulliMarginalSlopePredictor {
         let rows = (0..rows.score.len())
             .into_par_iter()
             .map(|row| {
-                let law = rows.laws[row].as_ref().map(AnchorGridOwned::view);
+                let law = rows.laws[row].as_ref().map(RowLaw::grid);
                 let index = deviations.at_slope(b[row]);
                 let law = CalibrationLaw::declared(law);
                 self.flexible_row(&index, law, q[row], rows.score[row], false)

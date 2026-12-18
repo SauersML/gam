@@ -110,6 +110,7 @@ fn saved_marginal_slope_hazard_replay_differentiates_moving_slope_2767() {
         gaussian_frailty_sd: None,
         latent_z_conditional_calibration: None,
         latent_conditioning_span: LatentConditioningSpan::PrimaryDesign,
+        prepared_law: Default::default(),
         residual_repair: None,
         beta_residual: None,
     };
