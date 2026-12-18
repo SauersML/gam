@@ -1545,7 +1545,7 @@ impl MultinomialSavedModel {
             });
             let joint_structural: Vec<Array2<f64>> = structural
                 .iter()
-                .map(|local| kronecker(&class_contrast, local))
+                .map(|local| gam_problem::penalty_matrix::kronecker_product(&class_contrast, local))
                 .collect();
             let joint_moment = permute_vector(&working_moment);
             out.push(MultinomialSmoothSignificance {
@@ -1778,15 +1778,6 @@ pub struct MultinomialSmoothSignificance {
     pub edf: Option<f64>,
     /// The score test, or why this row has none.
     pub test: Result<SmoothTestResult, PValueUnavailable>,
-}
-
-/// `A ⊗ B` for dense matrices.
-fn kronecker(a: &Array2<f64>, b: &Array2<f64>) -> Array2<f64> {
-    let (ar, ac) = a.dim();
-    let (br, bc) = b.dim();
-    Array2::from_shape_fn((ar * br, ac * bc), |(r, c)| {
-        a[[r / br, c / bc]] * b[[r % br, c % bc]]
-    })
 }
 
 /// One-hot-encode the categorical response column and return both the
