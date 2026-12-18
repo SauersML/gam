@@ -632,19 +632,14 @@ mod unread_firth_and_family_refusal_tests {
 #[cfg(test)]
 mod required_device_tests {
     use super::*;
-    use csv::StringRecord;
-    use gam_data::encode_recordswith_inferred_schema;
 
     /// `gpu="required"` on a host without a device is refused before anything is
     /// fitted, on every route.
     #[test]
     fn a_required_device_that_is_absent_refuses_the_fit() {
         use gam_gpu::{GpuPolicy, device_runtime::GpuRuntime};
-        let headers = ["x", "y"].map(String::from).to_vec();
-        let rows = (0..60)
-            .map(|i| StringRecord::from(vec![i.to_string(), (i * 37 % 11).to_string()]))
-            .collect();
-        let data = encode_recordswith_inferred_schema(headers, rows).expect("encode");
+        let rows = (0..60).map(|i| [f64::from(i), f64::from(i * 37 % 11)]);
+        let data = gam_data::EncodedDataset::from_rows(["x", "y"], rows);
         if GpuRuntime::resolve(GpuPolicy::Auto).expect("device probe").is_none() {
             let config = FitConfig { gpu_policy: GpuPolicy::Required, ..FitConfig::default() };
             let refusal = materialize("y ~ s(x)", &data, &config).err().expect("no device");
