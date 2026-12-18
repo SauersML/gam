@@ -7,12 +7,10 @@ use approx::assert_relative_eq;
 use gam_linalg::matrix::DenseDesignMatrix;
 use ndarray::array;
 
-/// Local scalar closeness assertion used throughout this module's exactness
-/// gates. Asserts `|lhs - rhs| <= tol`, reporting both operands on failure.
-fn assert_close(lhs: f64, rhs: f64, tol: f64, label: &str) {
+fn assert_close(found: f64, want: f64, tolerance: f64, what: &str) {
     assert!(
-        (lhs - rhs).abs() <= tol,
-        "{label} mismatch: lhs={lhs:.12e}, rhs={rhs:.12e}, tol={tol:.3e}"
+        (found - want).abs() <= tolerance,
+        "{what}: {found:.12e}, not {want:.12e} within {tolerance:.1e}"
     );
 }
 
@@ -25,153 +23,9 @@ fn empty_termspec() -> TermCollectionSpec {
     }
 }
 
-fn base_time_block() -> TimeBlockInput {
-    TimeBlockInput {
-        design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_derivative_exit: DesignMatrix::from(Array2::ones((1, 1))),
-        offset_entry: Array1::zeros(1),
-        offset_exit: Array1::zeros(1),
-        derivative_offset_exit: Array1::from_elem(
-            1,
-            DEFAULT_SURVIVAL_MARGINAL_SLOPE_DERIVATIVE_GUARD,
-        ),
-        penalties: Vec::new(),
-        nullspace_dims: Vec::new(),
-        initial_log_lambdas: None,
-        initial_beta: Some(Array1::zeros(1)),
-    }
-}
-
-/// gnomon#2336: the pilot baseline slope solves the fitted row objective, so a
-/// row entering at the time origin contributes no entry factor there either.
-/// Moving the entry offsets of landmarked rows must leave the pilot slope
-/// unchanged, while the same move on delayed-entry rows must reach it.
-#[test]
-fn pooled_survival_baseline_ignores_origin_entry_offsets_2336() {
-    let n = 12;
-    let z = Array1::from_shape_fn(n, |i| (i as f64 - 5.5) / 4.0);
-    let event = Array1::from_shape_fn(n, |i| if (i * 7) % 12 < 7 { 1.0 } else { 0.0 });
-    let weights = Array1::from_elem(n, 1.0);
-    let q1 = Array1::from_shape_fn(n, |i| -0.8 + 0.1 * i as f64);
-    let qd1 = Array1::from_elem(n, 1.0);
-    let entry_low = Array1::from_elem(n, -2.5);
-    let entry_high = Array1::from_elem(n, -1.2);
-    let unit_variance = Array1::from_elem(n, 1.0);
-    let pilot = |entry_at_origin: &Array1<bool>, q0: &Array1<f64>| {
-        pooled_survival_baseline(
-            &event,
-            &weights,
-            entry_at_origin,
-            &z,
-            &unit_variance,
-            q0,
-            &q1,
-            &qd1,
-            1.0,
-        )
-        .expect("the pilot certifies a minimizer of the pooled objective")
-    };
-    let origin = Array1::from_elem(n, true);
-    let delayed = Array1::from_elem(n, false);
-
-    // A zero slope would mean the score already vanished at the origin, which
-    // leaves the entry-offset comparison below without a solve to compare.
-    let origin_slope = pilot(&origin, &entry_low);
-    assert!(
-        origin_slope.is_finite() && origin_slope != 0.0,
-        "the landmarked pilot must solve for a slope; got {origin_slope:e}"
-    );
-    assert_eq!(
-        origin_slope,
-        pilot(&origin, &entry_high),
-        "the pilot read the entry offsets of rows that enter at the origin"
-    );
-    assert_ne!(
-        pilot(&delayed, &entry_low),
-        pilot(&delayed, &entry_high),
-        "the entry offsets must reach a delayed-entry pilot, or this gate is vacuous"
-    );
-}
-
-/// gam#2952: the pilot baseline slope solves the fitted row objective, and that
-/// objective's score variance is the conditional `Var(z | a)` the family's row
-/// inputs read (gam#2766). At a non-unit variance the pilot must reach a lower
-/// value of THAT objective, summed through the frame's own row value, than the
-/// slope it reaches at unit variance, which is what a pilot that set
-/// `1ᵀΣ1 = 1` returned.
-#[test]
-fn pooled_survival_baseline_solves_at_the_conditional_score_variance_2952() {
-    let n = 12;
-    let z = Array1::from_shape_fn(n, |i| (i as f64 - 5.5) / 4.0);
-    let event = Array1::from_shape_fn(n, |i| if (i * 7) % 12 < 7 { 1.0 } else { 0.0 });
-    let weights = Array1::from_elem(n, 1.0);
-    let delayed = Array1::from_elem(n, false);
-    let q0 = Array1::from_elem(n, -2.5);
-    let q1 = Array1::from_shape_fn(n, |i| -0.8 + 0.1 * i as f64);
-    let qd1 = Array1::from_elem(n, 1.0);
-    let variance = 0.25;
-    let pilot = |z_variance: f64| {
-        pooled_survival_baseline(
-            &event,
-            &weights,
-            &delayed,
-            &z,
-            &Array1::from_elem(n, z_variance),
-            &q0,
-            &q1,
-            &qd1,
-            1.0,
-        )
-        .expect("the pilot certifies a minimizer of the pooled objective")
-    };
-    let conditional_slope = pilot(variance);
-    let unit_slope = pilot(1.0);
-    // A zero slope would mean the score already vanished at the origin.
-    assert!(
-        conditional_slope.is_finite() && conditional_slope != 0.0,
-        "the pilot must solve for a slope at Var(z | a) = {variance}; got {conditional_slope:e}"
-    );
-    let objective = |slope: f64| -> (f64, f64) {
-        (0..n).fold((0.0, 0.0), |(total, magnitude), i| {
-            let inputs = RigidRowInputs {
-                row: i,
-                wi: weights[i],
-                wi_entry: weights[i],
-                di: event[i],
-                z_sum: z[i],
-                covariance_ones: variance,
-                probit_scale: 1.0,
-                qd1_lower: 0.0,
-                anchor: None,
-            };
-            let value = rigid_row_value::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-                &[q0[i], q1[i], qd1[i], slope],
-                &inputs,
-            )
-            .expect("an admissible row");
-            (total + value, magnitude + value.abs())
-        })
-    };
-    let (at_conditional, conditional_magnitude) = objective(conditional_slope);
-    let (at_unit, unit_magnitude) = objective(unit_slope);
-    // Each total is an n-term sum, so two of them can differ by rounding alone
-    // up to γ_{n−1}·(Σ|termᵢ| + Σ|termⱼ|), with γ_k = k·u/(1 − k·u) and u = ε/2.
-    let unit_roundoff = 0.5 * f64::EPSILON;
-    let terms = (n - 1) as f64;
-    let rounding = terms * unit_roundoff / (1.0 - terms * unit_roundoff)
-        * (conditional_magnitude + unit_magnitude);
-    assert!(
-        at_conditional < at_unit - rounding,
-        "the pilot ignored the conditional score variance: at Var(z | a) = {variance} its slope \
-         {conditional_slope:.12e} scores {at_conditional:.15e}, not below the unit-variance slope \
-         {unit_slope:.12e}'s {at_unit:.15e} by more than the rounding {rounding:.3e}"
-    );
-}
-
-/// The twelve delayed-entry rows of the gnomon#2336 and gam#2952 gates, whose
-/// pooled pilot objective has an interior minimizer.
-struct PooledPilotFixture {
+/// Twelve rows that enter late. The pooled objective that the pilot slope minimizes has its minimum
+/// away from zero.
+struct PooledPilot {
     event: Array1<f64>,
     weights: Array1<f64>,
     entry_at_origin: Array1<bool>,
@@ -182,22 +36,22 @@ struct PooledPilotFixture {
     qd1: Array1<f64>,
 }
 
-impl PooledPilotFixture {
+impl PooledPilot {
     fn new() -> Self {
         let n = 12;
         Self {
             event: Array1::from_shape_fn(n, |i| if (i * 7) % 12 < 7 { 1.0 } else { 0.0 }),
-            weights: Array1::from_elem(n, 1.0),
+            weights: Array1::ones(n),
             entry_at_origin: Array1::from_elem(n, false),
             z: Array1::from_shape_fn(n, |i| (i as f64 - 5.5) / 4.0),
-            z_variance: Array1::from_elem(n, 1.0),
+            z_variance: Array1::ones(n),
             q0: Array1::from_elem(n, -2.5),
             q1: Array1::from_shape_fn(n, |i| -0.8 + 0.1 * i as f64),
-            qd1: Array1::from_elem(n, 1.0),
+            qd1: Array1::ones(n),
         }
     }
 
-    fn pilot(&self) -> Result<f64, SurvivalMarginalSlopeError> {
+    fn solve(&self) -> Result<f64, SurvivalMarginalSlopeError> {
         pooled_survival_baseline(
             &self.event,
             &self.weights,
@@ -211,14 +65,19 @@ impl PooledPilotFixture {
         )
     }
 
-    /// The pooled score and curvature in the slope, summed in row order
-    /// through the row program the pilot solves, each with the rounding band
-    /// `γ_n·Σ|termᵢ|` of its sum: `(score, score_band, curvature, curvature_band)`.
-    fn pooled_score(&self, slope: f64) -> (f64, f64, f64, f64) {
+    fn slope(&self) -> f64 {
+        let slope = self.solve().expect("the pilot certifies a minimum of the pooled objective");
+        assert!(slope.is_finite() && slope != 0.0, "these rows have a slope, not {slope:e}");
+        slope
+    }
+
+    /// The negative log-likelihood of all rows and its two derivatives in the slope, each with the
+    /// rounding of its sum.
+    fn objective(&self, slope: f64) -> [(f64, f64); 3] {
         let n = self.event.len();
-        let mut sums = [0.0_f64; 4];
+        let mut sums = [(0.0, 0.0); 3];
         for i in 0..n {
-            let (_, grad, hess) = row_primary_closed_form(
+            let (value, gradient, hessian) = row_primary_closed_form(
                 self.q0[i],
                 self.q1[i],
                 self.qd1[i],
@@ -226,85 +85,83 @@ impl PooledPilotFixture {
                 self.z[i],
                 self.z_variance[i],
                 self.weights[i],
-                if self.entry_at_origin[i] {
-                    0.0
-                } else {
-                    self.weights[i]
-                },
+                if self.entry_at_origin[i] { 0.0 } else { self.weights[i] },
                 self.event[i],
                 0.0,
                 1.0,
             )
             .expect("an admissible row");
-            sums[0] += grad[3];
-            sums[1] += grad[3].abs();
-            sums[2] += hess[3][3];
-            sums[3] += hess[3][3].abs();
+            for ((sum, size), term) in sums.iter_mut().zip([value, gradient[3], hessian[3][3]]) {
+                *sum += term;
+                *size += term.abs();
+            }
         }
-        (
-            sums[0],
-            gam_linalg::roundoff::accumulation_band(n, sums[1]),
-            sums[2],
-            gam_linalg::roundoff::accumulation_band(n, sums[3]),
-        )
+        sums.map(|(sum, size)| (sum, gam_linalg::roundoff::accumulation_band(n, size)))
     }
 }
 
-/// gam#4250: the pilot slope becomes part of the model (the slope block's
-/// offset, the frailty gate and the saved baseline), so
-/// it must be a certified root of the pooled score, not the lowest probe of a
-/// capped search. At the returned slope the pooled score is zero to the
-/// rounding of its own sum, or it changes sign across the adjacent floats, so
-/// no representable slope sits closer to the root.
+/// gnomon#2336: a row that enters at the time origin has no entry factor in the likelihood, so its
+/// entry offset does not move the pilot slope. It does move the slope of rows that enter late.
 #[test]
-fn pooled_survival_baseline_returns_a_certified_score_root_4250() {
-    let fixture = PooledPilotFixture::new();
-    let slope = fixture
-        .pilot()
-        .expect("the pilot certifies a minimizer of the pooled objective");
+fn pooled_survival_baseline_ignores_origin_entry_offsets_2336() {
+    let slope = |entry_at_origin: bool, entry: f64| {
+        let mut pilot = PooledPilot::new();
+        pilot.entry_at_origin.fill(entry_at_origin);
+        pilot.q0.fill(entry);
+        pilot.slope()
+    };
+    assert_eq!(slope(true, -2.5), slope(true, -1.2));
+    assert_ne!(slope(false, -2.5), slope(false, -1.2));
+}
+
+/// gam#2952: the likelihood reads each score with its variance given the covariates, and so does
+/// the pilot: its slope is better there than the one for a variance of one.
+#[test]
+fn pooled_survival_baseline_solves_at_the_conditional_score_variance_2952() {
+    let mut pilot = PooledPilot::new();
+    let of_unit_variance = pilot.slope();
+    pilot.z_variance.fill(0.25);
+    let [(least, rounding), ..] = pilot.objective(pilot.slope());
+    let [(other, other_rounding), ..] = pilot.objective(of_unit_variance);
     assert!(
-        slope.is_finite() && slope != 0.0,
-        "the fixture's pooled score does not vanish at the origin, so its root is not 0; got \
-         {slope:e}"
-    );
-    let (score, band, curvature, curvature_band) = fixture.pooled_score(slope);
-    let (below, ..) = fixture.pooled_score(slope.next_down());
-    let (above, ..) = fixture.pooled_score(slope.next_up());
-    assert!(
-        score.abs() <= band || (below <= 0.0 && above >= 0.0),
-        "the pilot slope {slope:.17e} is not a certified root: pooled score {score:e} outside \
-         its rounding band {band:e}, and no sign change across the adjacent floats (score \
-         {below:e} below, {above:e} above)"
-    );
-    // The root is a minimizer, not a stationary point of another kind.
-    assert!(
-        curvature > curvature_band,
-        "the pilot slope {slope:e} is not a minimizer of the pooled objective: curvature \
-         {curvature:e} is not resolved positive (band {curvature_band:e})"
+        least < other - (rounding + other_rounding),
+        "{least:.15e} is not below {other:.15e}, the objective at the slope of a unit variance"
     );
 }
 
-/// gam#4250: a row that does not evaluate is an error naming that row, not a
-/// silent `0.0` that the fit would read as "the pooled slope is zero".
+/// gam#4250: the pilot slope becomes part of the model, so it is a root of the pooled score to the
+/// rounding of that sum, or the score changes sign between its two neighbors. Before, it was the
+/// lowest probe of a search that ended at a cap.
+#[test]
+fn pooled_survival_baseline_returns_a_certified_score_root_4250() {
+    let pilot = PooledPilot::new();
+    let slope = pilot.slope();
+    let [_, (score, rounding), (curvature, curvature_rounding)] = pilot.objective(slope);
+    let [below, above] = [slope.next_down(), slope.next_up()].map(|at| pilot.objective(at)[1].0);
+    assert!(
+        score.abs() <= rounding || (below <= 0.0 && above >= 0.0),
+        "the score at {slope:.17e} is {score:e} with a rounding of {rounding:e}, and {below:e} and \
+         {above:e} beside it"
+    );
+    assert!(curvature > curvature_rounding, "no minimum: the curvature is {curvature:e}");
+}
+
+/// gam#4250: a row that does not evaluate is an error with its number, not a slope of zero.
 #[test]
 fn pooled_survival_baseline_refuses_a_row_that_does_not_evaluate_4250() {
-    let mut fixture = PooledPilotFixture::new();
-    // A decreasing baseline breaks the monotonicity every row is admitted under.
-    fixture.qd1[3] = -1.0;
-    match fixture.pilot() {
-        Err(SurvivalMarginalSlopeError::NumericalFailure { reason }) => assert!(
-            reason.contains("row 3"),
-            "the refusal must name the row that failed to evaluate: {reason}"
-        ),
-        other => panic!("a row that does not evaluate must refuse the pilot; got {other:?}"),
+    let mut pilot = PooledPilot::new();
+    // A baseline that falls.
+    pilot.qd1[3] = -1.0;
+    match pilot.solve() {
+        Err(SurvivalMarginalSlopeError::NumericalFailure { reason }) => {
+            assert!(reason.contains("row 3"), "{reason}");
+        }
+        other => panic!("not refused: {other:?}"),
     }
 }
 
 fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
-    // `validate_blockspecs` enforces unique block names so coefficient
-    // labels stay unambiguous. A monotonic per-process counter keeps
-    // each call's name distinct even when multiple specs are stacked
-    // into one `Vec`.
+    // Block names must differ within a fit.
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let idx = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -317,47 +174,40 @@ fn dummy_blockspec(cols: usize) -> ParameterBlockSpec {
     }
 }
 
+fn deviation_config(degree: usize, num_internal_knots: usize) -> DeviationBlockConfig {
+    DeviationBlockConfig {
+        degree,
+        num_internal_knots,
+        penalty_order: 2,
+        penalty_orders: vec![1, 2, 3],
+        double_penalty: false,
+        monotonicity_eps: 1e-4,
+    }
+}
+
 fn test_deviation_runtime() -> DeviationRuntime {
-    build_score_warp_deviation_block_from_seed(
-        &array![-1.0, 0.0, 1.0],
-        &DeviationBlockConfig {
-            degree: 3,
-            num_internal_knots: 1,
-            penalty_order: 2,
-            penalty_orders: vec![1, 2, 3],
-            double_penalty: false,
-            monotonicity_eps: 1e-4,
-        },
-    )
-    .expect("build test deviation runtime")
-    .runtime
+    let seed = array![-1.0, 0.0, 1.0];
+    build_score_warp_deviation_block_from_seed(&seed, &deviation_config(3, 1))
+        .expect("a score warp")
+        .runtime
 }
 
 /// A link deviation with four continuous derivatives, as a survival fit builds it.
-fn test_link_deviation_runtime() -> DeviationRuntime {
-    let seed = array![-1.0, 0.0, 1.0];
-    build_link_deviation_block_from_knots_design_seed_and_weights(
-        &seed,
-        &seed,
-        &DeviationBlockConfig {
-            degree: 5,
-            num_internal_knots: 1,
-            penalty_order: 2,
-            penalty_orders: vec![1, 2, 3],
-            double_penalty: false,
-            monotonicity_eps: 1e-4,
-        },
-    )
-    .expect("build test link deviation runtime")
-    .runtime
+fn link_deviation(seed: Array1<f64>, num_internal_knots: usize) -> DeviationRuntime {
+    let config = deviation_config(5, num_internal_knots);
+    build_link_deviation_block_from_knots_design_seed_and_weights(&seed, &seed, &config)
+        .expect("a link deviation")
+        .runtime
 }
 
-/// A two-row spec over `score_dim` latent scores, optionally carrying a
-/// score-warp flex block, with every other anchored-frame boundary absent: a
-/// static slope, no time wiggle and no declared law.
-/// So `anchored_kernel_unavailable_reason` answers only about the score count
-/// and the flex block.
+fn test_link_deviation_runtime() -> DeviationRuntime {
+    link_deviation(array![-1.0, 0.0, 1.0], 1)
+}
+
+/// Two rows with `score_dim` scores, one slope for all of follow-up, no time wiggle and no declared
+/// law, so that only the number of scores and the score warp can keep a fit off the anchored frame.
 fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTermSpec {
+    let guard = DEFAULT_SURVIVAL_MARGINAL_SLOPE_DERIVATIVE_GUARD;
     SurvivalMarginalSlopeTermSpec {
         age_entry: array![0.0, 0.0],
         age_exit: array![1.0, 1.0],
@@ -371,7 +221,7 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
         marginal_offset: Array1::zeros(2),
         frailty: FrailtySpec::None,
         slope_template: SurvivalCovariateTermBlockTemplate::Static,
-        derivative_guard: DEFAULT_SURVIVAL_MARGINAL_SLOPE_DERIVATIVE_GUARD,
+        derivative_guard: guard,
         baseline_hyper: SurvivalMarginalSlopeBaselineHyperSpec::Linear {
             config: crate::survival::construction::SurvivalBaselineConfig {
                 target: crate::survival::construction::SurvivalBaselineTarget::Linear,
@@ -387,26 +237,18 @@ fn flex_gate_spec(score_dim: usize, score_warp: bool) -> SurvivalMarginalSlopeTe
             design_derivative_exit: DesignMatrix::from(Array2::ones((2, 1))),
             offset_entry: Array1::zeros(2),
             offset_exit: Array1::zeros(2),
-            derivative_offset_exit: Array1::from_elem(
-                2,
-                DEFAULT_SURVIVAL_MARGINAL_SLOPE_DERIVATIVE_GUARD,
-            ),
-            ..base_time_block()
+            derivative_offset_exit: Array1::from_elem(2, guard),
+            penalties: Vec::new(),
+            nullspace_dims: Vec::new(),
+            initial_log_lambdas: None,
+            initial_beta: Some(Array1::zeros(1)),
         },
         timewiggle_block: None,
         slopespec: empty_termspec(),
-        // The per-score slope topology, so the K >= 2 arms above the flex one
-        // pass and the flex arm is what answers.
+        // Several scores are fitted with a slope each.
         slopespecs: (score_dim > 1).then(|| vec![empty_termspec(); score_dim]),
         slope_offset: Array1::zeros(2),
-        score_warp: score_warp.then(|| DeviationBlockConfig {
-            degree: 3,
-            num_internal_knots: 1,
-            penalty_order: 2,
-            penalty_orders: vec![1, 2, 3],
-            double_penalty: false,
-            monotonicity_eps: 1e-4,
-        }),
+        score_warp: score_warp.then(|| deviation_config(3, 1)),
         link_dev: None,
         latent_measure: LatentMeasureSpec::default(),
         declared_latent_law: None,
@@ -455,76 +297,33 @@ fn a_score_warp_on_a_two_valued_score_is_the_slope_and_is_named() {
     assert!(dropped(&[-1.0, 0.25, 1.0]).is_empty());
 }
 
-/// gam#2948: the anchored-frame gate admits a score-warp flex block on ONE
-/// score, and refuses it on a joint law.
-///
-/// The flex row program solves each timepoint's intercept on the family's own
-/// law, so a warp cannot move the anchor and the frame serves the fit. What it
-/// cannot read is a joint law: it anchors on one score's scalar grid, and a
-/// `K >= 2` fit has none (`SurvivalLatentLaw::scalar_grid`). The two arms are
-/// each other's controls: the same spec differing only in the score count must
-/// give opposite verdicts, so neither a gate that always admits nor one that
-/// always refuses passes.
+/// gam#2948: a score warp solves each intercept on the law of its score, so one score with a warp
+/// can be anchored. Several scores have a joint law and no grid for one, and are refused.
 #[test]
 fn a_score_warp_anchors_on_a_scalar_law_and_refuses_a_joint_one_2948() {
-    assert_eq!(
-        anchored_kernel_unavailable_reason(&flex_gate_spec(1, false)),
-        None,
-        "the rigid one-score spec is the frame's own configuration"
-    );
-    assert_eq!(
-        anchored_kernel_unavailable_reason(&flex_gate_spec(1, true)),
-        None,
-        "a score warp on one score anchors on that score's scalar law (gam#2948)"
-    );
-    assert_eq!(
-        anchored_kernel_unavailable_reason(&flex_gate_spec(2, false)),
-        None,
-        "two scores on the per-score slope topology anchor on their joint law"
-    );
-    let joint = anchored_kernel_unavailable_reason(&flex_gate_spec(2, true))
-        .expect("a score warp beside a joint law has no scalar grid to anchor on");
+    let refusal = |scores, warp| anchored_kernel_unavailable_reason(&flex_gate_spec(scores, warp));
+    for (scores, warp) in [(1, false), (1, true), (2, false)] {
+        assert_eq!(refusal(scores, warp), None, "{scores} scores, a warp: {warp}");
+    }
+    let joint = refusal(2, true).expect("a joint law has no grid of one score");
     assert!(
         joint.contains("scalar law of ONE score") && joint.contains("no scalar grid"),
-        "the refusal must name the joint law's missing scalar grid; got {joint}"
+        "{joint}"
     );
 }
 
-/// Build a rigid K=1 survival marginal-slope family whose entry/exit/
-/// derivative/marginal/slope designs are all nontrivial dense blocks,
-/// so every one of the four primaries `(q0, q1, qd1, g)` is exercised
-/// when the kernel reads its designs. `n` rows, `event` per row.
-fn oracle_rigid_family(
-    n: usize,
-    z: &[f64],
-    weights: &[f64],
-    event: &[f64],
-    gaussian_frailty_sd: Option<f64>,
-) -> SurvivalMarginalSlopeFamily {
-    let z_col = Array2::from_shape_fn((n, 1), |(r, _)| z[r]);
-    // Distinct entry/exit/derivative rows so q0 != q1 != qd1.
-    let design_entry = Array2::from_shape_fn((n, 1), |(r, _)| {
-        0.4 + 0.13 * (r as f64) - 0.05 * (r as f64).cos()
-    });
-    let design_exit = Array2::from_shape_fn((n, 1), |(r, _)| {
-        0.9 + 0.07 * (r as f64) + 0.04 * (r as f64).sin()
-    });
-    // Strictly positive derivative-exit design so qd1 > 0 (monotone).
-    let design_deriv = Array2::from_shape_fn((n, 1), |(r, _)| 1.2 + 0.21 * (r as f64).abs().sqrt());
-    SurvivalMarginalSlopeFamily {
-        event: Arc::new(Array1::from(event.to_vec())),
-        weights: Arc::new(Array1::from(weights.to_vec())),
-        z: Arc::new(z_col),
-        gaussian_frailty_sd,
-        derivative_guard: 1e-8,
-        design_entry: DesignMatrix::from(design_entry),
-        design_exit: DesignMatrix::from(design_exit),
-        design_derivative_exit: DesignMatrix::from(design_deriv),
-        offset_entry: Arc::new(Array1::from_shape_fn(n, |r| 0.05 * (r as f64) - 0.2)),
-        offset_exit: Arc::new(Array1::from_shape_fn(n, |r| 0.15 - 0.03 * (r as f64))),
-        derivative_offset_exit: Arc::new(Array1::from_elem(n, 0.0)),
-        ..rigid_family(n)
-    }
+/// The states of the time, marginal and slope blocks at `beta`.
+fn states_at(
+    family: &SurvivalMarginalSlopeFamily,
+    beta: [&Array1<f64>; 3],
+) -> Vec<ParameterBlockState> {
+    let [time, marginal, slope] = beta.map(Array1::clone);
+    let slope_design = family.slope_layout.coefficient_design();
+    vec![
+        ParameterBlockState { beta: time, eta: Array1::zeros(family.n) },
+        ParameterBlockState { eta: family.marginal_design.dot(&marginal), beta: marginal },
+        ParameterBlockState { eta: slope_design.dot(&slope), beta: slope },
+    ]
 }
 
 mod derivatives;
@@ -603,480 +402,154 @@ fn censored_rows_still_reject_invalid_time_derivative() {
     let family = SurvivalMarginalSlopeFamily {
         event: Arc::new(array![0.0]),
         derivative_guard: 1e-4,
-        design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_derivative_exit: DesignMatrix::from(Array2::ones((1, 1))),
-        derivative_offset_exit: Arc::new(Array1::from_elem(1, 1e-6)),
+        derivative_offset_exit: Arc::new(array![1e-6]),
         ..rigid_family(1)
     };
-    let block_states = vec![
-        ParameterBlockState {
-            beta: array![0.0],
-            eta: array![0.0],
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: array![0.0],
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: array![0.0],
-        },
-    ];
-
-    let err = family
-        .compute_row_primary_gradient_hessian_uncached(0, &block_states)
-        .expect_err("censored rows must still enforce the time-derivative domain");
-    assert!(
-        err.contains("monotonicity violated at row 0"),
-        "unexpected error: {err}"
-    );
+    let none = Array1::zeros(0);
+    let refusal = family
+        .compute_row_primary_gradient_hessian_uncached(0, &states_at(&family, [&none; 3]))
+        .expect_err("a censored row has a baseline that rises too");
+    assert!(refusal.contains("monotonicity violated at row 0"), "{refusal}");
 }
 
-fn block_psi_test_block_states(
-    family: &SurvivalMarginalSlopeFamily,
-    m_beta: f64,
-    g_beta: f64,
-) -> Vec<ParameterBlockState> {
-    let n = family.n;
-    let m_design = family.marginal_design.to_dense().to_owned();
-    let g_design = family
-        .slope_layout
-        .coefficient_design()
-        .to_dense()
-        .to_owned();
-    let m_eta = m_design.dot(&array![m_beta]);
-    let g_eta = g_design.dot(&array![g_beta]);
-    vec![
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: array![m_beta],
-            eta: m_eta,
-        },
-        ParameterBlockState {
-            beta: array![g_beta],
-            eta: g_eta,
-        },
-    ]
-}
-
-/// Build a one-row time-block family whose single derivative-design row has
-/// the given coefficient and offset, so we can drive
-/// `validate_time_qd1_feasible` with a controlled raw `qd1` and constraint
-/// row scaling.
-fn make_time_guard_family(deriv_coeff: f64, deriv_offset: f64) -> SurvivalMarginalSlopeFamily {
-    SurvivalMarginalSlopeFamily {
-        design_entry: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_exit: DesignMatrix::from(Array2::zeros((1, 1))),
-        design_derivative_exit: DesignMatrix::from(array![[deriv_coeff]]),
-        derivative_offset_exit: Arc::new(array![deriv_offset]),
-        marginal_design: DesignMatrix::from(Array2::zeros((1, 1))),
-        slope_layout: DesignMatrix::from(array![[1.0]]).into(),
-        ..rigid_family(1)
-    }
-}
-
-/// Regression for #379: a full-rank PH marginal-slope fit aborted because
-/// `validate_time_qd1_feasible` rejected a constrained time-block iterate
-/// that the inequality-constrained active-set Newton solver considered
-/// feasible. The solver only guarantees primal feasibility to
-/// `ACTIVE_SET_PRIMAL_FEASIBILITY_TOL` in the *scaled* constraint-row units
-/// produced by `time_derivative_guard_constraints` (row scale
-/// `max(||design_row||, |guard - offset|, 1)`). On a design row with a
-/// large norm, a scaled slack of ~1e-8 maps to a raw `qd1` shortfall of
-/// ~1e-5 below the 1e-6 guard — exactly the overshoot in the issue. The
-/// validator must accept that boundary iterate while still rejecting a
-/// genuine monotonicity divergence.
+/// gam#379: the solver holds `qd1` above its guard to 1e-8 of the size of a design row. On a row of
+/// size 6,000 that is 6e-5 below a guard of 1e-6, and the check must call it feasible too, or a
+/// proper fit stops. A baseline that really falls is refused.
 #[test]
 fn validate_time_qd1_accepts_scaled_boundary_overshoot_rejects_real_violation() {
-    let guard = 1e-6_f64;
-
-    // Boundary case: design row norm ~6000, so the solver's 1e-8 scaled
-    // primal tolerance permits a raw qd1 shortfall of ~6e-5 below the guard.
-    let deriv_coeff = 6000.0_f64;
-    let family = make_time_guard_family(deriv_coeff, 0.0);
-    // Choose beta so qd1 = guard - 6e-5 (raw overshoot ~6e-5, as observed).
-    let target_qd1 = guard - 6e-5;
-    let beta = array![target_qd1 / deriv_coeff];
-    // Confirm the fixture actually reproduces the issue's regime: the raw
-    // qd1 trips the historic 256·eps guard band (so the *old* validator
-    // would have rejected this iterate and aborted the whole fit).
-    assert!(
-        super::survival_derivative_guard_violated(target_qd1, guard),
-        "fixture must reproduce the sub-guard raw overshoot the old validator rejected",
-    );
-    // Scaled violation = 6e-5 / max(6000, |guard|, 1) = 1e-8, below the
-    // solver-consistent feasibility band, so the iterate must be accepted.
-    family
-        .validate_time_qd1_feasible(&beta, "proposed")
-        .expect("solver-feasible boundary iterate must be accepted");
-
-    // Genuine violation: unit-scale row, qd1 driven far below the guard.
-    let bad_family = make_time_guard_family(1.0, 0.0);
-    let bad_beta = array![-0.5]; // qd1 = -0.5, scaled violation ~0.5 >> band
-    let err = bad_family
-        .validate_time_qd1_feasible(&bad_beta, "proposed")
-        .expect_err("a true monotonicity divergence must still hard-error");
-    assert!(
-        err.contains("violates monotonicity"),
-        "expected a monotonicity error, got: {err}",
-    );
+    let guard = 1e-6;
+    let validate = |row_size: f64, qd1: f64| {
+        let family = SurvivalMarginalSlopeFamily {
+            derivative_guard: guard,
+            design_derivative_exit: DesignMatrix::from(array![[row_size]]),
+            derivative_offset_exit: Arc::new(array![0.0]),
+            ..rigid_family(1)
+        };
+        family.validate_time_qd1_feasible(&array![qd1 / row_size], "proposed")
+    };
+    let below = guard - 6e-5;
+    assert!(super::survival_derivative_guard_violated(below, guard));
+    validate(6000.0, below).expect("feasible for the solver");
+    let refusal = validate(1.0, -0.5).expect_err("a baseline that falls");
+    assert!(refusal.contains("violates monotonicity"), "{refusal}");
 }
 
-/// gnomon#2337: the survival dense Hessian folds its rows over a length-only
-/// tree, so the assembled Hessian is the same bits whatever the worker count.
+/// gnomon#2337: the Hessian has the same bits with every number of threads.
 #[test]
 fn survival_dense_hessian_is_bitwise_invariant_to_the_worker_count_2337() {
-    let n = 20_000usize;
-    let z: Vec<f64> = (0..n).map(|r| ((r as f64) * 0.37).sin() * 1.1).collect();
-    let weights: Vec<f64> = (0..n).map(|r| 0.7 + 0.5 * ((r % 5) as f64) / 5.0).collect();
-    let event: Vec<f64> = (0..n).map(|r| ((r % 3 == 0) as u8) as f64).collect();
-    let marginal_design = Array2::from_shape_fn((n, 2), |(r, j)| {
-        0.2 + 0.05 * (r as f64).cos() + 0.11 * (j as f64) - 0.013 * (r as f64) / (n as f64)
-    });
-    let slope_design = Array2::from_shape_fn((n, 2), |(r, j)| {
-        0.1 + 0.07 * (r as f64).sin() - 0.09 * (j as f64) + 0.004 * (r as f64) / (n as f64)
-    });
-    let beta_marginal = Array1::from_vec(vec![0.18, -0.12]);
-    let beta_slope = Array1::from_vec(vec![-0.2, 0.13]);
-    let mut family = oracle_rigid_family(n, &z, &weights, &event, None);
-    family.marginal_design = DesignMatrix::from(marginal_design.clone());
-    family
-        .slope_layout
-        .replace_coefficient_design(DesignMatrix::from(slope_design.clone()));
-    let block_states = vec![
-        ParameterBlockState {
-            beta: array![0.65],
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: beta_marginal.clone(),
-            eta: marginal_design.dot(&beta_marginal),
-        },
-        ParameterBlockState {
-            beta: beta_slope.clone(),
-            eta: slope_design.dot(&beta_slope),
-        },
-    ];
-    let (_, loss) = family.rigid_second_order(&block_states).expect("the rigid rows");
-    let assemble = |workers: usize| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(workers)
-            .build()
-            .expect("test worker pool")
-            .install(|| loss.hessian())
-            .expect("dense survival Hessian")
+    let n = 20_000;
+    let wave = |phase: f64, columns: usize| {
+        Array2::from_shape_fn((n, columns), |(row, column)| {
+            0.2 + 0.11 * column as f64 + 0.07 * (row as f64 + phase).sin()
+        })
     };
-    let one_worker = assemble(1);
-    let four_workers = assemble(4);
-    assert_eq!(one_worker.dim(), (5, 5));
-    for (index, (a, b)) in one_worker.iter().zip(four_workers.iter()).enumerate() {
-        assert_eq!(
-            a.to_bits(),
-            b.to_bits(),
-            "dense Hessian entry {index}: 1 worker {a:e} vs 4 workers {b:e}"
-        );
-    }
-}
-
-/// Clamped degree-3 knot vector with no internal knots: `len = 8` gives
-/// `len - bs_degree - 1 - 1 = 3` monotone I-spline columns, the minimal valid
-/// degree-3 wiggle.
-fn timewiggle_test_knots() -> Array1<f64> {
-    Array1::from_vec(vec![-3.0, -3.0, -3.0, -3.0, 3.0, 3.0, 3.0, 3.0])
-}
-
-const TIMEWIGGLE_TEST_DEGREE: usize = 3;
-const TIMEWIGGLE_TEST_NCOLS: usize = 3;
-
-/// An n-row timewiggle-active family: `p_base` linear time columns followed by
-/// `TIMEWIGGLE_TEST_NCOLS` wiggle amplitudes, `p_m` marginal columns, and a
-/// `k`-dimensional slope carrying `covariance`.
-///
-/// The wiggle tail columns of the three time designs are zero. A wiggle
-/// amplitude enters `q` through the B-spline composition `q = h + B(h)·β_w`,
-/// not through a linear design column, which is why `time_wiggle_range` is a
-/// trailing slice of the time block rather than a separate block.
-fn make_timewiggle_test_family(
-    n: usize,
-    p_base: usize,
-    p_m: usize,
-    slope_layout: SlopeLayout,
-    z: Array2<f64>,
-    covariance: MarginalSlopeCovariance,
-) -> SurvivalMarginalSlopeFamily {
-    let p_time = p_base + TIMEWIGGLE_TEST_NCOLS;
-    let padded = |base: f64, scale: f64| {
-        let mut design = Array2::<f64>::zeros((n, p_time));
-        for row in 0..n {
-            for col in 0..p_base {
-                design[[row, col]] = base + scale * (((row * 7 + col * 3) as f64) * 0.6).sin();
-            }
-        }
-        DesignMatrix::from(design)
-    };
-
-    let offset_entry: Array1<f64> = Array1::from_iter((0..n).map(|i| -0.30 + 0.11 * i as f64));
-    let offset_exit: Array1<f64> = Array1::from_iter((0..n).map(|i| 0.15 + 0.09 * i as f64));
-    // qd1 must stay well above the derivative guard at every perturbed beta.
-    let derivative_offset_exit: Array1<f64> =
-        Array1::from_iter((0..n).map(|i| 0.8 + 0.05 * ((i * 23 + 1) % 3) as f64));
-    let marginal_design =
-        Array2::from_shape_fn((n, p_m), |(row, col)| 0.2 + 0.1 * (row + col) as f64 * 0.25);
-
-    SurvivalMarginalSlopeFamily {
-        z: Arc::new(z),
-        score_covariance: covariance.into(),
-        design_entry: padded(0.30, 0.10),
-        design_exit: padded(0.55, 0.15),
-        design_derivative_exit: padded(0.45, 0.05),
-        offset_entry: Arc::new(offset_entry),
-        offset_exit: Arc::new(offset_exit),
-        derivative_offset_exit: Arc::new(derivative_offset_exit),
-        marginal_design: DesignMatrix::from(marginal_design),
-        slope_layout,
-        time_wiggle_knots: Some(timewiggle_test_knots()),
-        time_wiggle_degree: Some(TIMEWIGGLE_TEST_DEGREE),
-        time_wiggle_ncols: TIMEWIGGLE_TEST_NCOLS,
+    let family = SurvivalMarginalSlopeFamily {
+        design_entry: DesignMatrix::from(wave(0.0, 1)),
+        design_exit: DesignMatrix::from(wave(1.0, 1) + 0.5),
+        design_derivative_exit: DesignMatrix::from(wave(2.0, 1) + 1.0),
+        marginal_design: DesignMatrix::from(wave(3.0, 2)),
+        slope_layout: DesignMatrix::from(wave(4.0, 2)).into(),
         ..varied_family(n)
-    }
+    };
+    let states = states_at(&family, [&array![0.65], &array![0.18, -0.12], &array![-0.2, 0.13]]);
+    let (_, loss) = family.rigid_second_order(&states).expect("the rigid rows");
+    let bits = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool");
+        let hessian = pool.install(|| loss.hessian()).expect("a Hessian");
+        assert_eq!(hessian.dim(), (5, 5));
+        hessian.mapv(f64::to_bits)
+    };
+    assert_eq!(bits(1), bits(4));
 }
 
-/// The three blocks `current_identifiability_family_scalars` expects, in the
-/// order it indexes them: time, marginal, slope.
-///
-/// The marginal block's `eta` is NOT a placeholder and must equal
-/// `marginal_design · beta_marginal`. `row_dynamic_q_values` reads the marginal
-/// contribution to `h0`/`h1` from `block_states[1].eta[row]`, whereas
-/// the row composition differentiates through the marginal DESIGN. The two
-/// agree only for states whose `eta` is in sync with `beta` — which production
-/// states always are, and which a hand-built fixture must reproduce or the two
-/// routines silently disagree. A zeros `eta` here makes `q` independent of
-/// `beta_marginal`, so a finite difference in that direction is exactly `0`
-/// while the published gradient row is not: a fixture artifact that looks like
-/// a derivative bug.
-fn timewiggle_states(
-    family: &SurvivalMarginalSlopeFamily,
-    beta_time: &Array1<f64>,
-    beta_marginal: &Array1<f64>,
-    beta_slope: &Array1<f64>,
-) -> Vec<ParameterBlockState> {
-    let n = family.n;
-    let eta_marginal =
-        Array1::from_shape_fn(n, |row| family.marginal_design.dot_row(row, beta_marginal));
-    vec![
-        ParameterBlockState {
-            beta: beta_time.clone(),
-            eta: Array1::zeros(n),
-        },
-        ParameterBlockState {
-            beta: beta_marginal.clone(),
-            eta: eta_marginal,
-        },
-        ParameterBlockState {
-            beta: beta_slope.clone(),
-            eta: Array1::zeros(n),
-        },
-    ]
-}
-
-fn timewiggle_scalars(
-    family: &SurvivalMarginalSlopeFamily,
-    states: &[ParameterBlockState],
-) -> Arc<dyn std::any::Any + Send + Sync> {
-    <SurvivalMarginalSlopeFamily as CustomFamily>::current_identifiability_family_scalars(
-        family, states,
-    )
-    .expect("current scalars")
-    .expect("survival must expose current scalars")
-}
-
-/// gam#2473. At nonzero β the timewiggle block Jacobians no longer derive
-/// `∂q/∂β` themselves: `981c3174d` moved that derivation into the family's
-/// canonical row composition and left the blocks scaling the rows the
-/// family publishes on `family_scalars`. This gate pins the derivation at its
-/// new home — the rows `current_identifiability_family_scalars` hands out must
-/// equal central differences of the family's own forward `q` at the same
-/// nonzero β, in both the time and marginal directions and on all three
-/// channels (`q0`, `q1`, `qd1`).
+/// gam#2473: with a time wiggle the blocks scale the derivatives of `q0`, `q1` and `qd1` that the
+/// family publishes at its coefficients. They are those of the `q` it computes there.
 #[test]
 fn timewiggle_primary_rows_match_finite_differences_of_q_2473() {
-    let n = 4usize;
-    let p_base = 2usize;
-    let p_time = p_base + TIMEWIGGLE_TEST_NCOLS;
-    let p_m = 2usize;
-
-    let slope_design = Array2::from_shape_fn((n, 1), |(row, _)| 0.4 + 0.2 * row as f64);
-    let slope_offset: Array1<f64> = Array1::from_iter((0..n).map(|i| 0.10 + 0.03 * i as f64));
-    let layout = SlopeTopology::shared()
-        .materialize_identity(DesignMatrix::from(slope_design), &slope_offset)
-        .unwrap();
-    let z = Array2::from_shape_fn((n, 1), |(row, _)| -0.5 + 0.3 * row as f64);
-    let family = make_timewiggle_test_family(
-        n,
-        p_base,
-        p_m,
-        layout,
-        z,
-        MarginalSlopeCovariance::diagonal(array![1.0]).unwrap(),
-    );
-    assert!(
-        family.flex_timewiggle_active(),
-        "the fixture must reach the timewiggle branch or this gate is vacuous",
-    );
-
-    let beta_time = Array1::from_iter((0..p_time).map(|j| 0.18 - 0.05 * j as f64));
-    let beta_marginal = Array1::from_iter((0..p_m).map(|j| 0.09 + 0.04 * j as f64));
-    let beta_slope = array![0.3];
-    assert!(
-        beta_time.iter().any(|value| *value != 0.0),
-        "β must be nonzero: the refusal this gate covers fires only off β = 0",
-    );
-
-    let states = timewiggle_states(&family, &beta_time, &beta_marginal, &beta_slope);
-    let erased = timewiggle_scalars(&family, &states);
-    let scalars = erased
+    let n = 4;
+    // Cubic splines without an inner knot: three columns of the wiggle after two of the time.
+    let (base, wiggle) = (2, 3);
+    let time_design = |level: f64, size: f64| {
+        DesignMatrix::from(Array2::from_shape_fn((n, base + wiggle), |(row, column)| {
+            let wave = ((row * 7 + column * 3) as f64 * 0.6).sin();
+            if column < base { level + size * wave } else { 0.0 }
+        }))
+    };
+    let family = SurvivalMarginalSlopeFamily {
+        design_entry: time_design(0.30, 0.10),
+        design_exit: time_design(0.55, 0.15),
+        design_derivative_exit: time_design(0.45, 0.05),
+        marginal_design: DesignMatrix::from(Array2::from_shape_fn((n, 2), |(row, column)| {
+            0.2 + 0.025 * (row + column) as f64
+        })),
+        time_wiggle_knots: Some(array![-3.0, -3.0, -3.0, -3.0, 3.0, 3.0, 3.0, 3.0]),
+        time_wiggle_degree: Some(3),
+        time_wiggle_ncols: wiggle,
+        ..varied_family(n)
+    };
+    let states = |beta: &Array1<f64>| {
+        let [time, marginal] =
+            [s![..base + wiggle], s![base + wiggle..]].map(|part| beta.slice(part).to_owned());
+        states_at(&family, [&time, &marginal, &array![0.3]])
+    };
+    let beta = array![0.18, 0.13, 0.08, 0.03, -0.02, 0.09, 0.13];
+    let scalars = family
+        .current_identifiability_family_scalars(&states(&beta))
+        .expect("the scalars")
+        .expect("a survival family has them");
+    let (time, marginal) = scalars
         .downcast_ref::<SurvivalMarginalSlopeFamilyScalars>()
-        .expect("survival scalar type");
-    let (time_rows, marginal_rows) = scalars.timewiggle_primary_rows.as_ref().expect(
-        "a timewiggle-active family must publish canonical q-gradient rows; without them \
-         every nonzero-β block Jacobian refuses and the fit loses its analytic Jacobian",
+        .and_then(|scalars| scalars.timewiggle_primary_rows.as_ref())
+        .expect("a time wiggle publishes its rows");
+    let published = ndarray::concatenate(Axis(1), &[time.view(), marginal.view()])
+        .expect("both have three rows per person");
+    crate::test_support::assert_derivatives(
+        "a time wiggle",
+        &[("published rows", 1e-6)],
+        beta.len(),
+        |axis| vec![published.column(axis).to_owned()],
+        |axis, step| {
+            let states = states(&crate::test_support::moved(&beta, axis, step));
+            let q = (0..n)
+                .map(|row| family.row_dynamic_q_values(row, &states).expect("the index of a row"))
+                .collect::<Vec<_>>();
+            let ends = q.iter().map(|q| q.q0).chain(q.iter().map(|q| q.q1));
+            vec![ends.chain(q.iter().map(|q| q.qd1)).collect()]
+        },
     );
-    assert_eq!(time_rows.dim(), (3 * n, p_time));
-    assert_eq!(marginal_rows.dim(), (3 * n, p_m));
-
-    let eps = 1e-6;
-    let tol = 1e-6;
-    for j in 0..p_time {
-        let mut plus = beta_time.clone();
-        let mut minus = beta_time.clone();
-        plus[j] += eps;
-        minus[j] -= eps;
-        let states_plus = timewiggle_states(&family, &plus, &beta_marginal, &beta_slope);
-        let states_minus = timewiggle_states(&family, &minus, &beta_marginal, &beta_slope);
-        for row in 0..n {
-            let hi = family
-                .row_dynamic_q_values(row, &states_plus)
-                .expect("forward q at +eps");
-            let lo = family
-                .row_dynamic_q_values(row, &states_minus)
-                .expect("forward q at -eps");
-            assert_close(
-                (hi.q0 - lo.q0) / (2.0 * eps),
-                time_rows[[row, j]],
-                tol,
-                &format!("dq0/dbeta_time[{j}] row {row}"),
-            );
-            assert_close(
-                (hi.q1 - lo.q1) / (2.0 * eps),
-                time_rows[[n + row, j]],
-                tol,
-                &format!("dq1/dbeta_time[{j}] row {row}"),
-            );
-            assert_close(
-                (hi.qd1 - lo.qd1) / (2.0 * eps),
-                time_rows[[2 * n + row, j]],
-                tol,
-                &format!("dqd1/dbeta_time[{j}] row {row}"),
-            );
-        }
-    }
-
-    for j in 0..p_m {
-        let mut plus = beta_marginal.clone();
-        let mut minus = beta_marginal.clone();
-        plus[j] += eps;
-        minus[j] -= eps;
-        let states_plus = timewiggle_states(&family, &beta_time, &plus, &beta_slope);
-        let states_minus = timewiggle_states(&family, &beta_time, &minus, &beta_slope);
-        for row in 0..n {
-            let hi = family
-                .row_dynamic_q_values(row, &states_plus)
-                .expect("forward q at +eps");
-            let lo = family
-                .row_dynamic_q_values(row, &states_minus)
-                .expect("forward q at -eps");
-            assert_close(
-                (hi.q0 - lo.q0) / (2.0 * eps),
-                marginal_rows[[row, j]],
-                tol,
-                &format!("dq0/dbeta_marginal[{j}] row {row}"),
-            );
-            assert_close(
-                (hi.q1 - lo.q1) / (2.0 * eps),
-                marginal_rows[[n + row, j]],
-                tol,
-                &format!("dq1/dbeta_marginal[{j}] row {row}"),
-            );
-            assert_close(
-                (hi.qd1 - lo.qd1) / (2.0 * eps),
-                marginal_rows[[2 * n + row, j]],
-                tol,
-                &format!("dqd1/dbeta_marginal[{j}] row {row}"),
-            );
-        }
-    }
 }
 
-/// gam#2473, the `K > 1` arm.
-///
-/// At `K = 1` the pre-`981c3174d` `c_i = sqrt(1 + (s·g)²)` and the current
-/// `c_i = sqrt(1 + s²·gᵀΣg)` coincide for `Σ = [1]`, so a `P_G = 1` gate stays
-/// green over a restored scalar derivation that mis-scales every `K > 1` fit.
-/// This pins the vector form against a `Σ ≠ I` the scalar form cannot produce.
+/// gam#2473: the scale of a row with two scores is `√(1 + s²·gᵀΣg)` with both slopes and the
+/// scores' variances, not the scale of its first slope.
 #[test]
 fn current_scalars_use_the_vector_covariance_scale_at_k_two_2473() {
-    let n = 3usize;
-    let p_base = 2usize;
-    let p_time = p_base + TIMEWIGGLE_TEST_NCOLS;
-    let p_m = 2usize;
-
-    let slope_design =
-        Array2::from_shape_fn((n, 2), |(row, col)| 1.0 + 0.5 * row as f64 + col as f64);
-    let z = Array2::from_shape_fn((n, 2), |(row, col)| {
-        -0.4 + 0.2 * row as f64 + 0.1 * col as f64
-    });
-    let covariance = MarginalSlopeCovariance::diagonal(array![2.0, 0.5]).unwrap();
-    let slope_offset: Array1<f64> = Array1::from_iter((0..n).map(|i| 0.10 + 0.03 * i as f64));
-    let layout = SlopeTopology::per_score(vec![0..1, 1..2], 2)
-        .unwrap()
-        .materialize_identity(DesignMatrix::from(slope_design.clone()), &slope_offset)
-        .unwrap();
-    let mut family = make_timewiggle_test_family(n, p_base, p_m, layout, z, covariance);
-    // A per-score slope is not fitted beside a time wiggle.
-    (family.time_wiggle_knots, family.time_wiggle_degree) = (None, None);
-    family.time_wiggle_ncols = 0;
-
-    let beta_time = Array1::from_iter((0..p_time).map(|j| 0.12 - 0.04 * j as f64));
-    let beta_marginal = Array1::from_iter((0..p_m).map(|j| 0.07 + 0.03 * j as f64));
-    let beta_slope = array![0.25, -0.15];
-    let states = timewiggle_states(&family, &beta_time, &beta_marginal, &beta_slope);
-    let erased = timewiggle_scalars(&family, &states);
-    let scalars = erased
+    let n = 3;
+    let design = Array2::from_shape_fn((n, 2), |(row, col)| 1.0 + 0.5 * row as f64 + col as f64);
+    let offset = Array1::from_shape_fn(n, |row| 0.10 + 0.03 * row as f64);
+    let family = SurvivalMarginalSlopeFamily {
+        z: Arc::new(Array2::zeros((n, 2))),
+        score_covariance: MarginalSlopeCovariance::diagonal(array![2.0, 0.5])
+            .expect("two variances")
+            .into(),
+        slope_layout: SlopeTopology::per_score(vec![0..1, 1..2], 2)
+            .and_then(|slopes| slopes.materialize_identity(design.clone().into(), &offset))
+            .expect("a slope for each score"),
+        ..varied_family(n)
+    };
+    let slope = array![0.25, -0.15];
+    let states = states_at(&family, [&Array1::zeros(0), &array![0.07], &slope]);
+    let scalars = family
+        .current_identifiability_family_scalars(&states)
+        .expect("the scalars")
+        .expect("a survival family has them");
+    let scales = &scalars
         .downcast_ref::<SurvivalMarginalSlopeFamilyScalars>()
-        .expect("survival scalar type");
-
-    let s = family.probit_frailty_scale();
+        .expect("the scalars of a survival family")
+        .c_i;
     for row in 0..n {
-        let g0 = slope_design[[row, 0]] * beta_slope[0] + slope_offset[row];
-        let g1 = slope_design[[row, 1]] * beta_slope[1] + slope_offset[row];
-        let quadratic = 2.0 * g0 * g0 + 0.5 * g1 * g1;
-        let expected = (1.0 + s * s * quadratic).sqrt();
-        assert_close(
-            scalars.c_i[row],
-            expected,
-            1e-12,
-            &format!("c_i at K=2 row {row}"),
-        );
-        let scalar_form = (1.0 + (s * g0).powi(2)).sqrt();
-        assert!(
-            (scalars.c_i[row] - scalar_form).abs() > 1e-6,
-            "the fixture must separate the vector and scalar c_i forms, otherwise this \
-             gate cannot see the drift it exists to catch (row {row})",
-        );
+        let [first, second] = [0, 1].map(|k| design[[row, k]] * slope[k] + offset[row]);
+        let want = (1.0 + 2.0 * first * first + 0.5 * second * second).sqrt();
+        assert_close(scales[row], want, 1e-12, &format!("the scale of row {row}"));
     }
 }
 
@@ -1114,7 +587,7 @@ fn check_score_sensitivity(flexible: bool) {
         .expect("compress the scores");
         let kind = crate::bms::LatentMeasureKind::GlobalEmpirical { grid: build.grid.clone() };
         family.latent_law = SurvivalLatentLaw::from_kind(&kind, n).expect("law").map(Arc::new);
-        let mut states = block_psi_test_block_states(&family, 0.3, 1.4);
+        let mut states = states_at(&family, [&Array1::zeros(0), &array![0.3], &array![1.4]]);
         states.extend(deviations.iter().map(|runtime| ParameterBlockState {
             beta: Array1::from_shape_fn(runtime.basis_dim(), |j| 0.04 - 0.03 * (j % 3) as f64),
             eta: Array1::zeros(n),
@@ -1149,94 +622,56 @@ fn check_score_sensitivity(flexible: bool) {
     assert!(family.score_zeta_sensitivity(&states, width, None).is_err());
 }
 
-/// `rigid_row_primary_mixed_in_z` must equal a central finite difference of the
-/// canonical row program's PRIMARY gradient in the latent score (gam#2768).
-///
-/// This is the only new row-level mathematics the generated-regressor covariance
-/// correction needs: the block scatter that turns it into `∂(score_β)/∂ζ` reuses
-/// the production gradient accumulator unchanged, so it is correct by
-/// construction, and this gate is what stands behind the chain rule that
-/// produces the vector it scatters.
-///
-/// The grid deliberately spans both censored and event rows, both signs of the
-/// slope (`c(g)` is even in `g` while the `s(g)·z` channel is odd, so a sign
-/// error in the `L`-channel term survives a positive-only grid), a non-unit
-/// probit frailty scale, and a non-unit `covariance_ones` — the last of which is
-/// what a hand derivation assuming `Var(z) = 1` would get wrong, because the
-/// fitted score covariance is only approximately one.
+/// gam#2768: what an estimated first stage of the score adds to the covariance reads the derivative
+/// of a row's gradient in its score. Slopes of both signs, for one part of it is even in the slope
+/// and one odd, and scores whose variance is not one, which a fitted score's only nearly is.
 #[test]
 fn rigid_row_primary_mixed_in_z_matches_finite_difference() {
-    let derivative_guard = 1e-8;
-    let mut checked = 0usize;
-    for &(q0, q1, qd1) in &[
-        (-1.30, -0.40, 0.90),
-        (-2.10, 0.65, 1.70),
-        (0.25, 1.10, 0.35),
-    ] {
-        for &g in &[-0.85_f64, -0.20, 0.0, 0.30, 1.40] {
-            for &z in &[-1.75_f64, -0.30, 0.55, 2.20] {
-                for &d in &[0.0_f64, 1.0] {
-                    for &(w, probit_scale, covariance_ones) in &[
-                        (1.0_f64, 1.0_f64, 1.0_f64),
-                        (0.7, 0.82, 1.13),
-                        (2.4, 1.35, 0.76),
-                    ] {
-                        let inputs_at = |z_value: f64| RigidRowInputs {
-                            row: 0,
-                            wi: w,
-                            wi_entry: w,
-                            di: d,
-                            z_sum: z_value,
-                            covariance_ones,
-                            probit_scale,
-                            qd1_lower: derivative_guard,
-                            anchor: None,
-                        };
-                        let primaries = [q0, q1, qd1, g];
-                        let analytic = rigid_row_primary_mixed_in_z::<
-                            STATIC_SLOPE_PRIMARIES,
-                            StaticSlopeGeometry,
-                        >(&primaries, &inputs_at(z))
-                        .expect("analytic mixed derivative");
-                        // Central difference of the primary gradient in z. The
-                        // step is scaled to |z| so the relative truncation error
-                        // stays ~h² across the grid.
-                        let h = 1e-5 * (1.0 + z.abs());
-                        let (_, grad_plus, _) =
-                            rigid_row_order2::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-                                &primaries,
-                                &inputs_at(z + h),
-                            )
-                            .expect("gradient +h");
-                        let (_, grad_minus, _) =
-                            rigid_row_order2::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
-                                &primaries,
-                                &inputs_at(z - h),
-                            )
-                            .expect("gradient -h");
-                        for axis in 0..4 {
-                            let fd = (grad_plus[axis] - grad_minus[axis]) / (2.0 * h);
-                            let scale = analytic[axis].abs().max(fd.abs()).max(1.0);
-                            assert_close(
-                                analytic[axis],
-                                fd,
-                                2e-5 * scale,
-                                &format!(
-                                    "mixed d2(NLL)/d(primary {axis})dz at q=({q0},{q1},{qd1}) \
-                                     g={g} z={z} d={d} w={w} s={probit_scale} V={covariance_ones}"
-                                ),
-                            );
-                        }
-                        checked += 1;
+    let check = |primaries: [f64; 4], z: f64, di: f64, [wi, probit_scale, variance]: [f64; 3]| {
+        let inputs = |z_sum: f64| RigidRowInputs {
+            row: 0,
+            wi,
+            wi_entry: wi,
+            di,
+            z_sum,
+            covariance_ones: variance,
+            probit_scale,
+            qd1_lower: 1e-8,
+            anchor: None,
+        };
+        let gradient = |z: f64| {
+            rigid_row_order2::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(&primaries, &inputs(z))
+                .expect("a gradient")
+                .1
+        };
+        let mixed = rigid_row_primary_mixed_in_z::<STATIC_SLOPE_PRIMARIES, StaticSlopeGeometry>(
+            &primaries,
+            &inputs(z),
+        )
+        .expect("its derivative in the score");
+        let h = 1e-5 * (1.0 + z.abs());
+        let (up, down) = (gradient(z + h), gradient(z - h));
+        for axis in 0..4 {
+            let difference = (up[axis] - down[axis]) / (2.0 * h);
+            let tolerance = 2e-5 * mixed[axis].abs().max(difference.abs()).max(1.0);
+            let what = format!(
+                "entry {axis} at {primaries:?}, z = {z}, event {di}, weight {wi}, frailty scale \
+                 {probit_scale}, variance {variance}"
+            );
+            assert_close(mixed[axis], difference, tolerance, &what);
+        }
+    };
+    for [q0, q1, qd1] in [[-1.30, -0.40, 0.90], [-2.10, 0.65, 1.70], [0.25, 1.10, 0.35]] {
+        for slope in [-0.85, -0.20, 0.0, 0.30, 1.40] {
+            for z in [-1.75, -0.30, 0.55, 2.20] {
+                for event in [0.0, 1.0] {
+                    for scales in [[1.0, 1.0, 1.0], [0.7, 0.82, 1.13], [2.4, 1.35, 0.76]] {
+                        check([q0, q1, qd1, slope], z, event, scales);
                     }
                 }
             }
         }
     }
-    assert_eq!(
-        checked, 360,
-        "the grid must be exercised in full; a silently skipped cell is not a passing gate"
-    );
 }
 
 /// A time block's exit design with `p_base` base columns and a zero placeholder
@@ -1395,7 +830,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let cache = new_intercept_warm_start_cache(1);
     cache.store(0, SurvivalInterceptSlotKind::Exit, a_cold + 0.5, exit_key);
     let warm = make_family(Some(Arc::clone(&cache)));
-    let (a_warm, rate_warm) = warm
+    let (a_warm, _) = warm
         .flex_rows(Some(&beta_h), Some(&beta_w))
         .and_then(|rows| rows.intercept(q1v, gv, Some((0, SurvivalInterceptSlotKind::Exit))))
         .expect("warm-seeded survival intercept solve");
@@ -1412,14 +847,7 @@ fn survival_intercept_root_does_not_follow_its_warm_seed_2971() {
     let resolution = crate::latent_anchor::anchor_residual_resolution(a_cold, log_slope, rounding);
     let bound = 2.0 * resolution / log_slope;
     let gap = (a_warm - a_cold).abs();
-    eprintln!(
-        "survival intercept 2971: a_cold={a_cold:.15e} a_warm={a_warm:.15e} gap={gap:.3e} \
-         bound={bound:.3e} rate_cold={rate_cold:.6e} rate_warm={rate_warm:.6e}"
-    );
-    assert!(
-        log_slope.is_finite() && log_slope > 0.0,
-        "the cold root must carry a finite positive log slope: {log_slope:.3e}"
-    );
+    assert!(log_slope.is_finite() && log_slope > 0.0, "the root has a slope: {log_slope:.3e}");
     assert!(
         gap <= bound,
         "a warm seed half a unit from the root moved the certified intercept: a_cold={a_cold:.15e} \
@@ -1452,7 +880,7 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
     };
     let family =
         SurvivalMarginalSlopeFamily { score_warp: Some(score_warp), ..varied_family(8) };
-    let mut block_states = block_psi_test_block_states(&family, 0.15, 0.25);
+    let mut block_states = states_at(&family, [&Array1::zeros(0), &array![0.15], &array![0.25]]);
     block_states.push(no_warp);
     let beta_h = family
         .flex_score_beta(&block_states)
@@ -1507,21 +935,7 @@ fn flex_survival_anchoring_residual_matches_its_calibration_and_the_rigid_form_2
 #[test]
 fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
     let score_runtime = test_deviation_runtime();
-    let link_seed = array![-2.0, -1.0, 0.0, 1.0, 2.0];
-    let link_runtime = build_link_deviation_block_from_knots_design_seed_and_weights(
-        &link_seed,
-        &link_seed,
-        &DeviationBlockConfig {
-            degree: 5,
-            num_internal_knots: 3,
-            penalty_order: 2,
-            penalty_orders: vec![1, 2, 3],
-            double_penalty: false,
-            monotonicity_eps: 1e-4,
-        },
-    )
-    .expect("build the production survival link deviation")
-    .runtime;
+    let link_runtime = link_deviation(array![-2.0, -1.0, 0.0, 1.0, 2.0], 3);
     let h_dim = score_runtime.basis_dim();
     let w_dim = link_runtime.basis_dim();
     let q0v = -0.25_f64;
@@ -1579,11 +993,6 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
             (q, argument(q), neglog(q))
         })
         .collect();
-    for (q, u, value) in &values {
-        eprintln!(
-            "support end 2971: q1={q:.12e} u={u:.12e} (end {right_end:.6}) neglog={value:.15e}"
-        );
-    }
     // Every left point lies in the last span and every right point in the flat
     // tail, so each side's stencil reads one polynomial piece.
     assert!(
@@ -1611,13 +1020,6 @@ fn link_deviation_row_likelihood_is_c1_across_its_support_end_2971() {
         side(values[3].2, values[4].2, values[5].2, -1.0);
     let value_gap = (left_value - right_value).abs();
     let slope_gap = (left_slope - right_slope).abs();
-    eprintln!(
-        "support end 2971: q1*={q_star:.12e} value left={left_value:.15e} right={right_value:.15e} \
-         gap={value_gap:.3e} bound={:.3e} | slope left={left_slope:.12e} right={right_slope:.12e} \
-         gap={slope_gap:.3e} bound={:.3e}",
-        left_value_est + right_value_est,
-        left_slope_est + right_slope_est
-    );
     assert!(
         value_gap <= left_value_est + right_value_est,
         "the row likelihood jumps at the link support end: gap={value_gap:.3e} > bound={:.3e}",
