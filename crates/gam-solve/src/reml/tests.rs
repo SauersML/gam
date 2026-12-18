@@ -718,11 +718,11 @@ fn a_changed_inner_problem_is_not_replayed_across_a_reset_4595() {
         inner_solves(&state)
     };
     let before = evaluate();
-    state.frozen_dispersion_phi.store(1.5_f64.to_bits(), Ordering::Relaxed);
+    state.frozen_scale.store(1.5_f64.to_bits(), Ordering::Relaxed);
     state.reset_outer_seed_state();
     let kept = state.cache_manager.pirls_cache.read().expect("no writer panicked").map.len();
     assert_eq!(kept, 0, "a solve of the previous problem must not survive the reset");
-    state.frozen_dispersion_phi.store(0, Ordering::Relaxed);
+    state.frozen_scale.store(0, Ordering::Relaxed);
     assert_eq!(evaluate(), before + 1);
 }
 
@@ -734,7 +734,7 @@ fn a_reset_keeps_the_pinned_negative_binomial_theta_1448() {
     let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
     let state = build_logit_state(&y, &w, &x, &s0, &cfg);
     let theta = 2.5_f64.to_bits();
-    state.frozen_negbin_theta.store(theta, Ordering::Relaxed);
+    state.frozen_scale.store(theta, Ordering::Relaxed);
     state.reset_outer_seed_state();
-    assert_eq!(state.frozen_negbin_theta.load(Ordering::Relaxed), theta);
+    assert_eq!(state.frozen_scale.load(Ordering::Relaxed), theta);
 }

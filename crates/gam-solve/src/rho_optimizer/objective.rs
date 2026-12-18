@@ -1,6 +1,17 @@
 use super::*;
-use super::rail_face::RailFaceLimitOutcome;
+use super::rail_face::{FaceOutcome, RailFaceLimitOutcome};
 use super::zero_smoothing_face::ZeroSmoothingFaceOutcome;
+
+/// A face names ρ-coordinates of the point it is asked at.
+fn require_face_in_layout(rho: &Array1<f64>, face: &[usize]) -> Result<(), EstimationError> {
+    if face.iter().any(|&k| k >= rho.len()) {
+        return Err(EstimationError::RemlOptimizationFailed(format!(
+            "rail face {face:?} is outside the rho layout of dimension {}",
+            rho.len()
+        )));
+    }
+    Ok(())
+}
 
 /// Outcome of [`OuterObjective::seed_inner_state`] when it is not an error.
 ///
@@ -160,12 +171,7 @@ pub trait OuterObjective {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         Ok(RailFaceLimitOutcome::OutsideClosedForm {
             reason: "this objective has no analytic face limit".to_string(),
         })
@@ -184,12 +190,7 @@ pub trait OuterObjective {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
             reason: "this objective has no analytic zero-smoothing face law".to_string(),
         })
@@ -434,12 +435,7 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         match self.rail_face_limit_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, face),
             None => Ok(RailFaceLimitOutcome::OutsideClosedForm {
@@ -453,12 +449,7 @@ where
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        if face.iter().any(|&k| k >= rho.len()) {
-            return Err(EstimationError::RemlOptimizationFailed(format!(
-                "rail face {face:?} is outside the rho layout of dimension {}",
-                rho.len()
-            )));
-        }
+        require_face_in_layout(rho, face)?;
         match self.zero_smoothing_face_fn.as_mut() {
             Some(f) => f(&mut self.state, rho, face),
             None => Ok(ZeroSmoothingFaceOutcome::OutsideClosedForm {
@@ -1031,6 +1022,50 @@ impl<'a> CanonicalizedObjective<'a> {
         // order), so it is forwarded unchanged.
         eval
     }
+
+    /// Asks the inner objective about `face` in its own order of the ρ-coordinates. The face it
+    /// reports, which it may have reordered, is named in this order again, and stays aligned with
+    /// the arrays beside it.
+    fn ask_about_face<T>(
+        &mut self,
+        rho: &Array1<f64>,
+        face: &[usize],
+        ask: impl FnOnce(
+            &mut dyn OuterObjective,
+            &Array1<f64>,
+            &[usize],
+        ) -> Result<FaceOutcome<T>, EstimationError>,
+        face_of: impl FnOnce(&mut T) -> &mut Vec<usize>,
+    ) -> Result<FaceOutcome<T>, EstimationError> {
+        let mut native_face = Vec::with_capacity(face.len());
+        for &canonical in face {
+            let Some(&native) = self.perm.get(canonical) else {
+                return Ok(FaceOutcome::FaceUnavailable {
+                    reason: format!(
+                        "face coordinate {canonical} is outside the canonical permutation"
+                    ),
+                });
+            };
+            native_face.push(native);
+        }
+        let native_rho = self.to_native(rho);
+        let mut formed = match ask(&mut *self.inner, &native_rho, &native_face)? {
+            FaceOutcome::Available(formed) => formed,
+            declined => return Ok(declined),
+        };
+        for coordinate in face_of(&mut *formed).iter_mut() {
+            let Some(canonical) = self.perm.iter().position(|native| *native == *coordinate) else {
+                return Ok(FaceOutcome::FaceUnavailable {
+                    reason: format!(
+                        "the reported face names native coordinate {coordinate}, which the \
+                         permutation does not cover"
+                    ),
+                });
+            };
+            *coordinate = canonical;
+        }
+        Ok(FaceOutcome::Available(formed))
+    }
 }
 
 /// Reorder a native-layout dense Hessian into canonical order:
@@ -1100,48 +1135,12 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<RailFaceLimitOutcome, EstimationError> {
-        // The face is a set of ρ-coordinates, so it permutes exactly like ρ.
-        let native_rho = self.to_native(rho);
-        let mut native_face = Vec::with_capacity(face.len());
-        for &canonical in face.iter() {
-            match self.perm.get(canonical).copied() {
-                Some(native) => native_face.push(native),
-                None => {
-                    return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                        reason: format!(
-                            "face coordinate {canonical} is outside the canonical permutation"
-                        ),
-                    });
-                }
-            }
-        }
-        let mut limit = match self.inner.rail_face_limit(&native_rho, &native_face)? {
-            RailFaceLimitOutcome::Available(limit) => limit,
-            declined => return Ok(declined),
-        };
-        // The inner objective reports its face in NATIVE indices (and may have
-        // reordered it); map back so the certificate names canonical
-        // coordinates, keeping every per-coordinate array aligned with it.
-        let mut canonical_of_native = vec![usize::MAX; self.perm.len()];
-        for (canonical, &native) in self.perm.iter().enumerate() {
-            canonical_of_native[native] = canonical;
-        }
-        let mut canonical_face = Vec::with_capacity(limit.face.len());
-        for &native in limit.face.iter() {
-            match canonical_of_native.get(native).copied() {
-                Some(canonical) if canonical != usize::MAX => canonical_face.push(canonical),
-                _ => {
-                    return Ok(RailFaceLimitOutcome::FaceUnavailable {
-                        reason: format!(
-                            "the reported face names native coordinate {native}, which the \
-                             permutation does not cover"
-                        ),
-                    });
-                }
-            }
-        }
-        limit.face = canonical_face;
-        Ok(RailFaceLimitOutcome::Available(limit))
+        self.ask_about_face(
+            rho,
+            face,
+            |inner, rho, face| inner.rail_face_limit(rho, face),
+            |limit| &mut limit.face,
+        )
     }
 
     fn zero_smoothing_face(
@@ -1149,47 +1148,12 @@ impl<'a> OuterObjective for CanonicalizedObjective<'a> {
         rho: &Array1<f64>,
         face: &[usize],
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
-        // Same index discipline as `rail_face_limit`: permute the face in,
-        // and map the reported face back so every per-coordinate array stays
-        // aligned with canonical names.
-        let native_rho = self.to_native(rho);
-        let mut native_face = Vec::with_capacity(face.len());
-        for &canonical in face.iter() {
-            match self.perm.get(canonical).copied() {
-                Some(native) => native_face.push(native),
-                None => {
-                    return Ok(ZeroSmoothingFaceOutcome::FaceUnavailable {
-                        reason: format!(
-                            "face coordinate {canonical} is outside the canonical permutation"
-                        ),
-                    });
-                }
-            }
-        }
-        let mut law = match self.inner.zero_smoothing_face(&native_rho, &native_face)? {
-            ZeroSmoothingFaceOutcome::Available(law) => law,
-            declined => return Ok(declined),
-        };
-        let mut canonical_of_native = vec![usize::MAX; self.perm.len()];
-        for (canonical, &native) in self.perm.iter().enumerate() {
-            canonical_of_native[native] = canonical;
-        }
-        let mut canonical_face = Vec::with_capacity(law.face.len());
-        for &native in law.face.iter() {
-            match canonical_of_native.get(native).copied() {
-                Some(canonical) if canonical != usize::MAX => canonical_face.push(canonical),
-                _ => {
-                    return Ok(ZeroSmoothingFaceOutcome::FaceUnavailable {
-                        reason: format!(
-                            "the reported face names native coordinate {native}, which the \
-                             permutation does not cover"
-                        ),
-                    });
-                }
-            }
-        }
-        law.face = canonical_face;
-        Ok(ZeroSmoothingFaceOutcome::Available(law))
+        self.ask_about_face(
+            rho,
+            face,
+            |inner, rho, face| inner.zero_smoothing_face(rho, face),
+            |law| &mut law.face,
+        )
     }
 
     fn criterion_rank(&self) -> Option<CriterionRank> {

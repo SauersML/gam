@@ -980,79 +980,6 @@ pub(crate) enum EigenbasisDrift<'a> {
     },
 }
 
-/// Coalesce repeated identical `[STAGE]` log lines from `DenseSpectralOperator`
-/// methods. First occurrence of a (method, dims, implicit-flags) signature
-/// logs immediately; identical consecutive repeats are silenced and accrue
-/// into a counter, emitting heartbeat summaries at doubling cadence
-/// (2, 4, 8, 16, …) and a final summary when the signature changes.
-pub(crate) fn dense_spectral_stage_log(signature: &str, elapsed_s: f64) {
-    use std::sync::Mutex;
-    struct Repeat {
-        pub(crate) signature: String,
-        pub(crate) count: u64,
-        pub(crate) total: f64,
-        pub(crate) min: f64,
-        pub(crate) max: f64,
-        pub(crate) next_heartbeat: u64,
-    }
-    static REPEAT: Mutex<Option<Repeat>> = Mutex::new(None);
-
-    let mut guard = match REPEAT.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-
-    if let Some(state) = guard.as_mut() {
-        if state.signature == signature {
-            state.count += 1;
-            state.total += elapsed_s;
-            if elapsed_s < state.min {
-                state.min = elapsed_s;
-            }
-            if elapsed_s > state.max {
-                state.max = elapsed_s;
-            }
-            if state.count >= state.next_heartbeat {
-                log::debug!(
-                    "[STAGE] {} (×{} so far, total={:.3}s min={:.3}s max={:.3}s avg={:.3}s)",
-                    state.signature,
-                    state.count,
-                    state.total,
-                    state.min,
-                    state.max,
-                    state.total / state.count as f64,
-                );
-                state.next_heartbeat = state.next_heartbeat.saturating_mul(2);
-            }
-            return;
-        }
-        // Signature changed — flush a final summary for the previous one
-        // when it ran more than once (the first occurrence already logged
-        // its own line, so a count of 1 needs no follow-up).
-        if state.count > 1 {
-            log::debug!(
-                "[STAGE] {} final ×{} total={:.3}s min={:.3}s max={:.3}s avg={:.3}s",
-                state.signature,
-                state.count,
-                state.total,
-                state.min,
-                state.max,
-                state.total / state.count as f64,
-            );
-        }
-    }
-
-    log::debug!("[STAGE] {} elapsed={:.3}s", signature, elapsed_s);
-    *guard = Some(Repeat {
-        signature: signature.to_string(),
-        count: 1,
-        total: elapsed_s,
-        min: elapsed_s,
-        max: elapsed_s,
-        next_heartbeat: 2,
-    });
-}
-
 impl DenseSpectralOperator {
     /// Raw eigenvalues in eigenpair order.
     pub(crate) fn raw_spectrum(&self) -> &[f64] {
@@ -1144,21 +1071,7 @@ impl HessianFactorization for DenseSpectralOperator {
     }
 
     fn trace_hinv_operator(&self, op: &dyn HyperOperator) -> f64 {
-        if log::log_enabled!(log::Level::Debug) {
-            let start = std::time::Instant::now();
-            let result =
-                op.trace_projected_factor_cached(&self.w_factor, &self.projected_factor_cache);
-            let signature = format!(
-                "DenseSpectralOperator::trace_hinv_operator dim={} rank={} implicit={}",
-                self.n_dim,
-                self.w_factor.ncols(),
-                op.is_implicit(),
-            );
-            dense_spectral_stage_log(&signature, start.elapsed().as_secs_f64());
-            result
-        } else {
-            op.trace_projected_factor_cached(&self.w_factor, &self.projected_factor_cache)
-        }
+        op.trace_projected_factor_cached(&self.w_factor, &self.projected_factor_cache)
     }
 
     fn trace_logdet_gradient(&self, a: &Array2<f64>) -> f64 {
@@ -1202,27 +1115,11 @@ impl HessianFactorization for DenseSpectralOperator {
         if let Some(energy) = x.structured_row_energy(self.g_factor.view()) {
             return energy;
         }
-        let chunk_rows = byte_balanced_row_chunk(p + rank, n);
-        let mut start = 0usize;
-        while start < n {
-            let end = (start + chunk_rows).min(n);
-            let rows = x.try_row_chunk(start..end).unwrap_or_else(|err| {
-                // SAFETY: `try_row_chunk` only fails on operator implementation
-                // bugs — the `start..end` range is constructed from
-                // `0..n = 0..x.nrows()` with `end = (start+block).min(n)`,
-                // so it is always a valid sub-range of `x`. A failure here
-                // means the operator violated its row-chunk contract.
-                // SAFETY: row range built from 0..x.nrows(); failure means operator broke its contract.
-                reml_contract_panic(format!(
-                    "xt_logdet_kernel_x_diagonal: row chunk failed: {err}"
-                ))
-            });
-            let xg = gam_linalg::faer_ndarray::fast_ab(&rows, &self.g_factor);
+        for_each_projected_row_chunk(x, &self.g_factor, |_, xg, start| {
             for (local, row) in xg.outer_iter().enumerate() {
                 h[start + local] = row.iter().map(|v| v * v).sum();
             }
-            start = end;
-        }
+        });
         h
     }
 
@@ -1258,21 +1155,7 @@ impl HessianFactorization for DenseSpectralOperator {
     }
 
     fn trace_logdet_operator(&self, op: &dyn HyperOperator) -> f64 {
-        if log::log_enabled!(log::Level::Debug) {
-            let start = std::time::Instant::now();
-            let result =
-                op.trace_projected_factor_cached(&self.g_factor, &self.projected_factor_cache);
-            let signature = format!(
-                "DenseSpectralOperator::trace_logdet_operator dim={} rank={} implicit={}",
-                self.n_dim,
-                self.g_factor.ncols(),
-                op.is_implicit(),
-            );
-            dense_spectral_stage_log(&signature, start.elapsed().as_secs_f64());
-            result
-        } else {
-            op.trace_projected_factor_cached(&self.g_factor, &self.projected_factor_cache)
-        }
+        op.trace_projected_factor_cached(&self.g_factor, &self.projected_factor_cache)
     }
 
     fn trace_logdet_hessian_cross(&self, h_i: &Array2<f64>, h_j: &Array2<f64>) -> f64 {
