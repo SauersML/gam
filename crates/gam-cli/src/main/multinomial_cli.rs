@@ -71,8 +71,7 @@ pub(crate) fn run_predict_multinomial(
 ) -> CliResult<()> {
     // New data need not have the response, so it is not among these.
     let columns: Vec<_> = saved.prediction_required_columns()?.into_iter().collect();
-    let factors = schema_factor_columns(&saved.training_schema);
-    let ds = load_dataset_with_factors(&args.new_data, &columns, &factors)?;
+    let ds = load_new_rows_by_label(&args.new_data, &saved.training_schema, &columns)?;
 
     let ids = IdColumn::read(&args.new_data, args.id_column.as_deref(), ds.values.nrows())?;
 

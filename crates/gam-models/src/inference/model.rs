@@ -2287,7 +2287,7 @@ impl FittedModel {
         let saved = saved.ok_or_else(|| {
             FittedModelError::missing("a beta-logistic model is missing its link state; refit")
         })?;
-        BetaLogisticState::new(saved.epsilon, saved.log_delta)
+        BetaLogisticState::new(saved.epsilon(), saved.log_delta())
             .map(Some)
             .map_err(FittedModelError::corrupt)
     }

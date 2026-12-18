@@ -49,6 +49,8 @@
   splines, survival predictions and several likelihoods, so the last digits of many fits can change.
 - **Rust: `ResourcePolicy` is gone, and with it `resource_policy` in `FitConfig` and `FitOptions`.** Its limits
   were the memory budget of the process, which now refuses a matrix that is too large by itself.
+- **Rust: `EuclideanManifold`, `CircleManifold` and `TorusManifold` are one type, `FlatManifold`.** Write
+  `FlatManifold::euclidean(dim)` and `FlatManifold::torus(dim)`; the circle is `FlatManifold::torus(1)`.
 - **Rust: the crate `gam-predict` is now the module `gam_inference::predict`.** Its paths through `gam` stay
   the same.
 - **A smooth whose columns are nearly dependent shows its real degrees of freedom.** They were read

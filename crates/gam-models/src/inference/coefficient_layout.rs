@@ -8,6 +8,7 @@
 
 use super::model::FittedModel;
 use super::saved_summary::{summary_predictor_blocks, summary_training_ranges};
+use crate::fit_orchestration::{FitFailure, WorkflowError};
 use crate::survival::predict::saved_fit_result;
 use gam_data::DataSchema;
 use gam_solve::estimate::{FittedBlock, UnifiedFitResult};
@@ -36,7 +37,7 @@ pub struct CoefficientLayout {
 }
 
 /// The coefficient layout of a saved model.
-pub fn coefficient_layout(model: &FittedModel) -> Result<CoefficientLayout, String> {
+pub fn coefficient_layout(model: &FittedModel) -> Result<CoefficientLayout, WorkflowError> {
     layout_in_fit(model, saved_fit_result(model)?)
 }
 
@@ -76,30 +77,35 @@ fn block_names(fit: &UnifiedFitResult) -> Vec<String> {
 }
 
 /// [`coefficient_names`] for the columns of `count` posterior draws of `model`.
-pub fn draw_names(model: &FittedModel, count: usize) -> Result<Vec<String>, String> {
+pub fn draw_names(model: &FittedModel, count: usize) -> Result<Vec<String>, WorkflowError> {
     let names = coefficient_names(model, saved_fit_result(model)?);
     if names.len() != count {
-        return Err(format!("the draws have {count} coefficients and the fit has {}", names.len()));
+        let fitted = names.len();
+        let reason = format!("the draws have {count} coefficients and the fit has {fitted}");
+        return Err(FitFailure::invariant(reason).into());
     }
     Ok(names)
 }
 
-fn layout_in_fit(model: &FittedModel, fit: &UnifiedFitResult) -> Result<CoefficientLayout, String> {
-    let ranges = summary_training_ranges(model)?;
+fn layout_in_fit(
+    model: &FittedModel,
+    fit: &UnifiedFitResult,
+) -> Result<CoefficientLayout, WorkflowError> {
+    let ranges = summary_training_ranges(model).map_err(FitFailure::input)?;
     let schema = model.payload().data_schema.as_ref();
     let mut names = block_names(fit);
     let mut term_blocks = Vec::new();
     for predictor in summary_predictor_blocks(model, fit)? {
         let columns = frozen_term_collection_layout(predictor.spec, ranges)
-            .map_err(|error| format!("{}: {error}", predictor.label()))?;
-        let start = predictor.first_coefficient(columns.ncols())?;
+            .map_err(|error| FitFailure::from(error).context(predictor.label()))?;
+        let start = predictor.first_coefficient(columns.ncols()).map_err(FitFailure::input)?;
         let end = start + columns.ncols();
         if end > names.len() {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "{}: the terms span the coefficients {start}..{end} of a fit with {}",
                 predictor.label(),
                 names.len()
-            ));
+            )).into());
         }
         for (mut block, labels) in labelled_terms(predictor.spec, &columns, schema) {
             block.columns = start + block.columns.start..start + block.columns.end;

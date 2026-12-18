@@ -400,7 +400,7 @@ impl ShapeSearch {
     pub(super) fn start(&self) -> Vec<f64> {
         match self {
             Self::Mixture(spec) => spec.initial_rho.to_vec(),
-            Self::BetaLogistic(state) => vec![state.epsilon, state.log_delta],
+            Self::BetaLogistic(state) => vec![state.epsilon(), state.log_delta()],
             Self::StudentT(_) => vec![0.0, 0.0],
             Self::NegativeBinomial(_) => vec![0.0],
         }
@@ -441,7 +441,7 @@ impl ShapeSearch {
                 cfg.link_kind = link(Some(&spec), None)?;
             }
             Self::BetaLogistic(_) => {
-                let shape = BetaLogisticState { epsilon: at[0], log_delta: at[1] };
+                let shape = BetaLogisticState::at(at[0], at[1]);
                 cfg.link_kind = link(None, Some(shape))?;
             }
             Self::StudentT(reference) => {
@@ -701,14 +701,9 @@ mod certified_shape_tests {
             let t = 2.0 * (i as f64 + 0.5) / n as f64 - 1.0;
             [1.0, 2.0 * t, (5.0 * t).sin()][j]
         });
-        let truth = BetaLogisticState { epsilon: 0.3, log_delta: -0.25 };
+        let truth = BetaLogisticState::at(0.3, -0.25);
         let y = x.dot(&array![-0.2, 1.1, 0.5]).mapv(|eta| {
-            let mean = crate::mixture_link::beta_logistic_inverse_link_jet(
-                eta,
-                truth.log_delta,
-                truth.epsilon,
-            )
-            .mu;
+            let mean = crate::mixture_link::beta_logistic_inverse_link_jet(eta, &truth).mu;
             (trials * mean).round() / trials
         });
         let w = Array1::from_elem(n, trials);
