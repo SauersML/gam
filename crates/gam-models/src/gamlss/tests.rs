@@ -18,6 +18,7 @@ use super::dispersion_family::dispersion_row_kernel;
 use super::test_support::{binomial_location_scale_nll_tower, dispersion_tweedie_nll_generic};
 use crate::custom_family::CustomFamilyHyperLayout;
 use crate::fit_orchestration::{FitConfig, FitResult, fit_from_formula};
+use crate::sigma_link::logb_sigma_from_eta_scalar;
 
 /// Dense `Tower4<2>` Tweedie row NLL oracle: the #932 all-channels instantiation
 /// of the single-source [`dispersion_tweedie_nll_generic`] that production runs
@@ -145,21 +146,15 @@ pub(crate) fn assert_rel_close(label: &str, actual: f64, expected: f64, tol: f64
 /// #932: the production binomial location-scale JOINT Hessian assembler must
 /// equal the independent `binomial_location_scale_nll_tower`.
 ///
-/// `binomial_nonwiggle_tower_matches_hand_witness_channels` pins the *tower*
-/// against a *test* hand witness, and the operator-workspace tests pin the
-/// lazy operator against the dense `exact_newton_joint_hessian_from_designs`.
-/// This pins the production assembler's own row coefficients
-/// (`exact_newton_joint_hessian_row_coefficients`, the order-2 surface of
-/// `binomial_ls_row`, which writes the q-map `q = −η_t·e^{−η_ls}` in
-/// local coordinates around the row) to the tower, which spells the row NLL
-/// separately in predictor coordinates. A wrong coefficient (a dropped `q m2`,
-/// a sign in the cross block — the #736 cross-term genus) would slip past both
-/// other oracles.
+/// The row's order-2 surface writes the q-map `q = −η_t·e^{−η_ls}` in local
+/// coordinates around the row; the tower spells the row NLL separately in
+/// predictor coordinates. A wrong entry (a dropped `q m2`, a sign in the cross
+/// block — the #736 cross-term genus) would slip past the tests that compare the
+/// workspace with the dense Hessian, because both read the same row.
 ///
-/// For a multi-column non-wiggle fixture, the production
-/// `exact_newton_joint_hessian_from_designs` joint matrix is compared, at
-/// ~1e-9, to the joint Hessian assembled by pulling the per-row `Tower4<2>`
-/// curvature `tower.h` (in (η_t, η_ls)) through the same designs:
+/// For a multi-column non-wiggle fixture, the production joint matrix is
+/// compared, at ~1e-9, to the joint Hessian assembled by pulling the per-row
+/// `Tower4<2>` curvature `tower.h` (in (η_t, η_ls)) through the same designs:
 /// `H = Σ_i [X_t; X_ls]_iᵀ · tower.h_i · [X_t; X_ls]_i`, across probit /
 /// logit / cloglog.
 #[test]
@@ -206,9 +201,9 @@ pub(crate) fn binomial_location_scale_joint_hessian_matches_single_sourced_tower
 
         // Production joint Hessian (the path under audit).
         let h_prod = family
-            .exact_newton_joint_hessian_from_designs(&states, &xt, &xls)
-            .expect("production joint Hessian")
-            .expect("production joint Hessian present");
+            .likelihood_rows(&states, 0)
+            .and_then(|rows| rows.hessian(&[SharedDesign::new(&xt), SharedDesign::new(&xls)]))
+            .expect("production joint Hessian");
         assert_eq!(h_prod.dim(), (total, total));
 
         // Single-sourced reference: per-row Tower4<2> curvature in (η_t, η_ls),
@@ -256,7 +251,7 @@ pub(crate) fn binomial_location_scale_joint_hessian_matches_single_sourced_tower
             let want = h_tower[[a, b]];
             assert!(
                 (prod - want).abs() <= 1e-9 * (1.0 + want.abs()),
-                "{link:?}: joint Hessian [{a}][{b}] hand-assembler {prod:.9e} != \
+                "{link:?}: joint Hessian [{a}][{b}] of the rows {prod:.9e} != \
                  single-sourced tower {want:.9e}"
             );
         }
@@ -521,7 +516,7 @@ pub(crate) fn gaussian_row_score_ls_carries_logb_chain_rule_factor() {
     let rows =
         gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
     let score_ls = rows.row(0).gradient_hessian().0[1];
-    let sigma = crate::sigma_link::logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls[0]);
+    let sigma = logb_sigma_from_eta_scalar(TEST_SIGMA_FLOOR, eta_ls[0]);
     let kappa = 1.0 - TEST_SIGMA_FLOOR / sigma;
     let standardized_residual = (y[0] - etamu[0]) / sigma;
     let expected = kappa * (weights[0] - weights[0] * standardized_residual.powi(2));
@@ -871,7 +866,7 @@ pub(crate) fn gaussian_location_scale_workspace_matvec_matches_dense() {
     // Patch 7 mirror of the CTN matrix-free reference test: the matrix-
     // free `Hv` and `diag(H)` operators must reconstruct the dense joint
     // Hessian element-wise. This pins the cross-block coefficient
-    // (`coeff_ml` in GaussianLocationScaleHessianWorkspace) against any
+    // (`2κm` of the Gaussian row) against any
     // future regression of the t↔ℓ coupling.
     let (family, states, specs) = gls_workspace_fixture();
     let p = states[0].beta.len() + states[1].beta.len();
@@ -1154,10 +1149,9 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
     ];
     assert!(family.inner_coefficient_hessian_hvp_available(&specs));
 
-    let dense_h = family
-        .exact_newton_joint_hessian_from_designs(&states, &xt, &xls)
-        .expect("dense reference Hessian")
-        .expect("dense Hessian present");
+    let dense = [SharedDesign::new(&xt), SharedDesign::new(&xls)];
+    let rows = family.likelihood_rows(&states, 2).expect("likelihood rows");
+    let dense_h = rows.hessian(&dense).expect("dense reference Hessian");
     let workspace = family
         .exact_newton_joint_hessian_workspace(&states, &specs)
         .expect("operator workspace build")
@@ -1209,11 +1203,19 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
         );
     }
 
-    let dense_xt = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xt.clone()));
-    let dense_xls = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(xls.clone()));
+    let dense_specs: Vec<ParameterBlockSpec> = [("threshold", &xt), ("log_sigma", &xls)]
+        .into_iter()
+        .map(|(name, design)| ParameterBlockSpec {
+            name: name.to_string(),
+            design: DesignMatrix::from(design),
+            offset: Array1::zeros(n),
+            ..ParameterBlockSpec::defaults()
+        })
+        .collect();
     let want_grad = family
-        .exact_newton_joint_gradient_from_designs(&states, &dense_xt, &dense_xls)
-        .expect("dense reference gradient");
+        .exact_newton_joint_gradient_evaluation(&states, &dense_specs)
+        .expect("dense reference gradient")
+        .expect("dense reference gradient present");
     let got_grad = family
         .exact_newton_joint_gradient_evaluation(&states, &specs)
         .expect("operator gradient")
@@ -1235,10 +1237,7 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
     }
 
     let d_beta = array![0.07, -0.04, 0.21, 0.08, -0.13];
-    let dense_dh = family
-        .exact_newton_joint_hessian_directional_derivative_from_designs(&states, &xt, &xls, &d_beta)
-        .expect("dense dH")
-        .expect("dense dH present");
+    let dense_dh = rows.hessian_along(&dense, &d_beta).expect("dense dH");
     let got_dh_v = workspace
         .directional_derivative_operator(&d_beta)
         .expect("operator dH")
@@ -1256,12 +1255,8 @@ pub(crate) fn binomial_location_scale_operator_workspace_never_densifies_specs()
     }
 
     let d_beta_v = array![-0.11, 0.13, -0.05, -0.22, 0.09];
-    let dense_d2h = family
-        .exact_newton_joint_hessiansecond_directional_derivative_from_designs(
-            &states, &xt, &xls, &d_beta, &d_beta_v,
-        )
-        .expect("dense d2H")
-        .expect("dense d2H present");
+    let dense_d2h =
+        rows.hessian_along_both(&dense, &d_beta, &d_beta_v).expect("dense d2H");
     let got_d2h_v = workspace
         .second_directional_derivative_operator(&d_beta, &d_beta_v)
         .expect("operator d2H")
@@ -1664,106 +1659,6 @@ pub(crate) fn zeroweightrows_stay_inactive_in_builtin_diagonal_families() {
             panic!("expected diagonal Gaussian log-sigma block")
         }
     }
-}
-
-#[test]
-pub(crate) fn gaussian_log_sigmaweight_directional_derivative_iszero_on_active_floor_branch() {
-    let family = GaussianLocationScaleFamily {
-        y: Array1::from_vec(vec![0.3]),
-        weights: Array1::from_vec(vec![1.0]),
-        mu_design: None,
-        log_sigma_design: None,
-        sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cached_row_scalars: std::sync::RwLock::new(None),
-    };
-    let states = vec![
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: Array1::from_vec(vec![0.0]),
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: Array1::from_vec(vec![35.0]),
-        },
-    ];
-    let d_eta = Array1::from_vec(vec![1.0]);
-
-    let dw = family
-        .diagonalworking_weights_directional_derivative(
-            &states,
-            GaussianLocationScaleFamily::BLOCK_LOG_SIGMA,
-            &d_eta,
-        )
-        .expect("gaussian directional derivative")
-        .expect("gaussian log-sigma derivative");
-    assert_eq!(dw[0], 0.0);
-}
-
-#[test]
-pub(crate) fn gaussian_log_sigmaweight_directional_derivative_matches_finite_difference() {
-    let family = GaussianLocationScaleFamily {
-        y: Array1::from_vec(vec![1.2]),
-        weights: Array1::from_vec(vec![1.0]),
-        mu_design: None,
-        log_sigma_design: None,
-        sigma_floor: TEST_SIGMA_FLOOR,
-        policy: gam_runtime::resource::ResourcePolicy::default_library(),
-        cached_row_scalars: std::sync::RwLock::new(None),
-    };
-    let etamu = Array1::from_vec(vec![0.1]);
-    let eta_ls = Array1::from_vec(vec![0.4]);
-    let states = vec![
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: etamu.clone(),
-        },
-        ParameterBlockState {
-            beta: Array1::zeros(0),
-            eta: eta_ls.clone(),
-        },
-    ];
-    let d_eta = Array1::from_vec(vec![1.0]);
-
-    let dw = family
-        .diagonalworking_weights_directional_derivative(
-            &states,
-            GaussianLocationScaleFamily::BLOCK_LOG_SIGMA,
-            &d_eta,
-        )
-        .expect("gaussian directional derivative")
-        .expect("gaussian log-sigma derivative");
-
-    let eps = 1e-6;
-    let mut states_plus = states.clone();
-    states_plus[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA].eta[0] += eps;
-    let eval_plus = family.evaluate(&states_plus).expect("gaussian eval plus");
-    let w_plus = match &eval_plus.blockworking_sets[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA] {
-        BlockWorkingSet::Diagonal {
-            working_response: _,
-            working_weights,
-        } => working_weights[0],
-        BlockWorkingSet::ExactNewton { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected diagonal Gaussian log-sigma block")
-        }
-    };
-
-    let mut states_minus = states;
-    states_minus[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA].eta[0] -= eps;
-    let eval_minus = family.evaluate(&states_minus).expect("gaussian eval minus");
-    let w_minus = match &eval_minus.blockworking_sets[GaussianLocationScaleFamily::BLOCK_LOG_SIGMA]
-    {
-        BlockWorkingSet::Diagonal {
-            working_response: _,
-            working_weights,
-        } => working_weights[0],
-        BlockWorkingSet::ExactNewton { .. } | BlockWorkingSet::NaturalDiagonal { .. } => {
-            panic!("expected diagonal Gaussian log-sigma block")
-        }
-    };
-
-    let fd = (w_plus - w_minus) / (2.0 * eps);
-    assert!((dw[0] - fd).abs() < 1e-6, "dw={} fd={}", dw[0], fd);
 }
 
 #[test]
@@ -2232,7 +2127,7 @@ pub(crate) fn binomial_location_scale_term_builder_requires_exact_spatial_joint_
     let noise_design =
         build_term_collection_design(data.view(), builder.noisespec()).expect("noise design");
     let family = builder.build_family(&mean_design, &noise_design);
-    assert!(family.exact_joint_supported());
+    assert!(family.threshold_design.is_some() && family.log_sigma_design.is_some());
 }
 
 #[test]
@@ -3331,25 +3226,31 @@ pub(crate) fn gaussian_logb_design_test_data() -> (
     (y, weights, xmu, x_ls, beta_mu, beta_ls)
 }
 
+/// The likelihood rows of a Gaussian location-scale fit at the given predictors.
+fn gaussian_rows(
+    y: &Array1<f64>,
+    weights: &Array1<f64>,
+    etamu: &Array1<f64>,
+    eta_ls: &Array1<f64>,
+) -> LikelihoodRows<GaussianLsRow> {
+    let scalars = gaussian_jointrow_scalars(y, etamu, eta_ls, weights, TEST_SIGMA_FLOOR)
+        .expect("gaussian row scalars");
+    LikelihoodRows {
+        rows: (0..y.len()).map(|i| scalars.row(i)).collect(),
+        basis: Vec::new(),
+    }
+}
+
 #[test]
 pub(crate) fn gaussian_joint_static_hessian_matches_autodiff() {
     let (y, weights, xmu, x_ls, beta_mu, beta_ls) = gaussian_logb_design_test_data();
     let etamu = xmu.dot(&beta_mu);
     let eta_ls = x_ls.dot(&beta_ls);
 
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let (hmumu, hmu_ls, h_ls_ls) = gaussian_locscale_observed_joint_row_coeffs(&rows);
-    let xmu_dense = DenseOrOperator::Borrowed(&xmu);
-    let xls_dense = DenseOrOperator::Borrowed(&x_ls);
-    let analytic = gaussian_joint_hessian_from_designs(
-        &xmu_dense,
-        &xls_dense,
-        &hmumu,
-        &hmu_ls,
-        &h_ls_ls,
-    )
-    .expect("gaussian joint static hessian from designs");
+    let designs = [SharedDesign::new(&xmu), SharedDesign::new(&x_ls)];
+    let analytic = gaussian_rows(&y, &weights, &etamu, &eta_ls)
+        .hessian(&designs)
+        .expect("gaussian joint static hessian");
 
     // AD ground truth: full p×p Hessian via second_partial_derivative,
     // packing β_full = (β_μ, β_ls) and stepping (i, j) pairs.
@@ -3462,19 +3363,11 @@ pub(crate) fn gaussian_joint_first_directional_hessian_matches_autodiff() {
     let total = pmu + p_ls;
     // Direction v over the joint β = (β_μ, β_ls).
     let v: Array1<f64> = Array1::from_shape_fn(total, |k| 0.13 + 0.07 * (k as f64));
-    let v_mu = v.slice(s![0..pmu]).to_owned();
-    let v_ls = v.slice(s![pmu..total]).to_owned();
-    let ximu = xmu.dot(&v_mu);
-    let xi_ls = x_ls.dot(&v_ls);
 
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let (dhmumu, dhmu_ls, dh_ls_ls) = gaussian_joint_first_directionalweights(&rows, &ximu, &xi_ls);
-    let xmu_dense = DenseOrOperator::Borrowed(&xmu);
-    let xls_dense = DenseOrOperator::Borrowed(&x_ls);
-    let analytic =
-        gaussian_joint_hessian_from_designs(&xmu_dense, &xls_dense, &dhmumu, &dhmu_ls, &dh_ls_ls)
-            .expect("gaussian joint first-directional H from designs");
+    let designs = [SharedDesign::new(&xmu), SharedDesign::new(&x_ls)];
+    let analytic = gaussian_rows(&y, &weights, &etamu, &eta_ls)
+        .hessian_along(&designs, &v)
+        .expect("gaussian joint first-directional H");
 
     // AD: differentiate N along (β + ε·v), evaluating ∂³N/∂β_i ∂β_j ∂ε at ε=0
     // via third_partial_derivative_vec on the augmented vector
@@ -3513,8 +3406,8 @@ pub(crate) fn gaussian_joint_first_directional_hessian_matches_autodiff() {
         }
     }
 
-    // OBSERVED curvature contract (#1561): `gaussian_joint_first_directionalweights`
-    // returns the directional derivative of the OBSERVED joint Hessian at every
+    // OBSERVED curvature contract (#1561): the rows give the directional
+    // derivative of the OBSERVED joint Hessian at every
     // block — the (ls,ls) drift differentiates `κ'(a−n)+2κ²n` and the cross
     // drift `2κm`, exactly what the AD `∂³N` differentiates. So the analytic
     // first-directional dH equals the AD dH on every block directly, with no
@@ -3572,8 +3465,6 @@ pub(crate) fn gaussian_row_scalar_cache_is_exact_and_eliminates_recompute() {
             eta: eta_ls.clone(),
         },
     ];
-    let xmu_d = DenseOrOperator::Borrowed(&xmu);
-    let xls_d = DenseOrOperator::Borrowed(&x_ls);
 
     // Independent (un-cached) reference scalars computed straight from the free
     // function: a cache HIT must return bit-identical contents.
@@ -3586,7 +3477,7 @@ pub(crate) fn gaussian_row_scalar_cache_is_exact_and_eliminates_recompute() {
     let v: Array1<f64> = Array1::from_shape_fn(total, |k| -0.07 + 0.05 * (k as f64));
 
     let h0 = family
-        .exact_newton_joint_hessian_from_designs(&states, &xmu_d, &xls_d)
+        .exact_newton_joint_hessian(&states)
         .expect("H")
         .expect("H present");
     // After the first consumer, the cache must be populated; grab the stored Arc.
@@ -3596,13 +3487,11 @@ pub(crate) fn gaussian_row_scalar_cache_is_exact_and_eliminates_recompute() {
         std::sync::Arc::clone(rows)
     };
     let d1 = family
-        .exact_newton_joint_hessian_directional_derivative_from_designs(&states, &xmu_d, &xls_d, &u)
+        .exact_newton_joint_hessian_directional_derivative(&states, &u)
         .expect("dH")
         .expect("dH present");
     let d2 = family
-        .exact_newton_joint_hessiansecond_directional_derivative_from_designs(
-            &states, &xmu_d, &xls_d, &u, &v,
-        )
+        .exact_newton_joint_hessiansecond_directional_derivative(&states, &u, &v)
         .expect("d2H")
         .expect("d2H present");
 
@@ -3687,7 +3576,7 @@ pub(crate) fn gaussian_row_scalar_cache_is_exact_and_eliminates_recompute() {
     // run (proves the cache changes nothing numerically).
     family.cached_row_scalars.write().expect("lock").take();
     let h0b = family
-        .exact_newton_joint_hessian_from_designs(&states, &xmu_d, &xls_d)
+        .exact_newton_joint_hessian(&states)
         .expect("H2")
         .expect("H2 present");
     for (a, b) in h0.iter().zip(h0b.iter()) {
@@ -3713,25 +3602,11 @@ pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
     let total = pmu + p_ls;
     let u: Array1<f64> = Array1::from_shape_fn(total, |k| 0.18 - 0.05 * (k as f64));
     let v: Array1<f64> = Array1::from_shape_fn(total, |k| -0.11 + 0.09 * (k as f64));
-    let u_mu = u.slice(s![0..pmu]).to_owned();
-    let u_ls = u.slice(s![pmu..total]).to_owned();
-    let v_mu = v.slice(s![0..pmu]).to_owned();
-    let v_ls = v.slice(s![pmu..total]).to_owned();
-    let ximu_u = xmu.dot(&u_mu);
-    let xi_ls_u = x_ls.dot(&u_ls);
-    let ximuv = xmu.dot(&v_mu);
-    let xi_lsv = x_ls.dot(&v_ls);
 
-    let rows =
-        gaussian_jointrow_scalars(&y, &etamu, &eta_ls, &weights, TEST_SIGMA_FLOOR).expect("gaussian row scalars");
-    let (d2hmumu, d2hmu_ls, d2h_ls_ls) =
-        gaussian_jointsecond_directionalweights(&rows, &ximu_u, &xi_ls_u, &ximuv, &xi_lsv);
-    let xmu_dense = DenseOrOperator::Borrowed(&xmu);
-    let xls_dense = DenseOrOperator::Borrowed(&x_ls);
-    let analytic = gaussian_joint_hessian_from_designs(
-        &xmu_dense, &xls_dense, &d2hmumu, &d2hmu_ls, &d2h_ls_ls,
-    )
-    .expect("gaussian joint second-directional H from designs");
+    let designs = [SharedDesign::new(&xmu), SharedDesign::new(&x_ls)];
+    let analytic = gaussian_rows(&y, &weights, &etamu, &eta_ls)
+        .hessian_along_both(&designs, &u, &v)
+        .expect("gaussian joint second-directional H");
 
     // AD ground truth for ∂⁴N/∂β_i ∂β_j ∂ε_u ∂ε_v at (ε_u, ε_v) = (0, 0).
     // num-dual ships native AD up to third order; the fourth order is
@@ -3797,8 +3672,8 @@ pub(crate) fn gaussian_joint_second_directional_hessian_matches_autodiff() {
     // AD third partial, so we relax from 1e-10 to a value compatible with
     // the central-difference truncation (O(h²) ≈ 1e-8) and the rounding
     // floor of the AD third partial (≈ 1e-10 / h ≈ 1e-6).
-    // OBSERVED curvature contract (#1561): `gaussian_jointsecond_directionalweights`
-    // returns the second directional derivative of the OBSERVED joint Hessian at
+    // OBSERVED curvature contract (#1561): the rows give the second
+    // directional derivative of the OBSERVED joint Hessian at
     // every block (the (ls,ls) second drift differentiates `κ'(a−n)+2κ²n`, the
     // cross `2κm`), exactly what the AD `∂⁴N` ground truth differentiates. So the
     // analytic d²H equals the AD d²H on every block directly, with no
@@ -3974,6 +3849,7 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
         ..ParameterBlockSpec::defaults()
     };
     let specs = vec![dense_spec("threshold", &xt), dense_spec("log_sigma", &xls)];
+    let designs = [SharedDesign::new(&xt), SharedDesign::new(&xls)];
     let step = 1.0e-3;
     for link in [
         InverseLink::Standard(StandardLink::Probit),
@@ -3992,30 +3868,16 @@ pub(crate) fn binomial_location_scale_expected_information_third_directional_mat
         };
         let states = states_at(&beta);
         let axes = family
-            .expected_joint_information_third_directional_all_axes_from_designs(
-                &states, &xt, &xls, &u, &v,
-            )
-            .expect("third information derivative");
-        assert_eq!(axes.len(), total);
-        let served = family
             .jeffreys_third_information_derivative()
             .expect("binomial location-scale must declare its third information derivative")
             .third_directional_all_axes(&states, &specs, &u, &v)
             .expect("capability evaluation")
             .expect("the capability must serve the derivative through the block specs");
-        assert_eq!(
-            served, axes,
-            "{link:?}: the capability and the design producer must agree bitwise"
-        );
+        assert_eq!(axes.len(), total);
         let second_at = |coefficients: &Array1<f64>| {
             family
-                .expected_joint_information_second_directional_from_designs(
-                    &states_at(coefficients),
-                    &xt,
-                    &xls,
-                    &u,
-                    &v,
-                )
+                .information_rows(&states_at(coefficients), 2)
+                .and_then(|rows| rows.hessian_along_both(&designs, &u, &v))
                 .expect("second information derivative")
         };
         let mut scale = 0.0_f64;

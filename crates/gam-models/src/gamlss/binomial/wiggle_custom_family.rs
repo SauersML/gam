@@ -249,105 +249,19 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         Ok(ll.unwrap_or(0.0))
     }
 
-    fn exact_newton_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        block_idx: usize,
-        d_beta: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        validate_block_count::<GamlssError>(
-            "BinomialLocationScaleWiggleFamily",
-            3,
-            block_states.len(),
-        )?;
-        let (x_t, x_ls) = self.dense_block_designs()?;
-        let pt = x_t.ncols();
-        let pls = x_ls.ncols();
-        let eta_t = &block_states[Self::BLOCK_T].eta;
-        let eta_ls = &block_states[Self::BLOCK_LOG_SIGMA].eta;
-        let core0 = binomial_location_scale_core(
-            &self.y,
-            &self.weights,
-            eta_t,
-            eta_ls,
-            None,
-            &self.link_kind,
-        )?;
-        let b0 = self.wiggle_design(core0.q0.view())?;
-        let pw = b0.ncols();
-        let total = pt + pls + pw;
-
-        let (range_start, range_end) = match block_idx {
-            Self::BLOCK_T => (0usize, pt),
-            Self::BLOCK_LOG_SIGMA => (pt, pt + pls),
-            Self::BLOCK_WIGGLE => (pt + pls, total),
-            _ => return Ok(None),
-        };
-        if d_beta.len() != (range_end - range_start) {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "block {block_idx} d_beta length mismatch: got {}, expected {}",
-                    d_beta.len(),
-                    range_end - range_start
-                ),
-            }
-            .into());
-        }
-
-        // Block-local exact Newton directional derivative is extracted from the
-        // full joint directional Hessian.
-        //
-        // For the 3-block wiggle model with beta=(beta_t,beta_ls,betaw),
-        // define the full negative-loglik Hessian H(beta) in flattened block
-        // coordinates. For a direction that moves only one block,
-        //
-        //   u = [u_t, 0,   0]   or
-        //   u = [0,   u_ls,0]   or
-        //   u = [0,   0,   uw],
-        //
-        // the exact blockwise directional Hessian required by the trait is just
-        // the corresponding principal block of D H[u]:
-        //
-        //   D H_block[u_block]
-        //   = (D H_joint[u])_{block,block}.
-        //
-        // This avoids maintaining a second, partially duplicated derivation for
-        // the block-local case and keeps the exact-newton block callback aligned
-        // with the already-validated joint formulas.
-        // `range_start..range_end` is the block's own slice of the flattened
-        // joint coefficient vector, so embedding `d_beta` there is the same
-        // per-block placement for all three blocks.
-        let mut d_beta_flat = Array1::<f64>::zeros(total);
-        d_beta_flat
-            .slice_mut(s![range_start..range_end])
-            .assign(d_beta);
-        let d_joint = self
-            .exact_newton_joint_hessian_directional_derivative(block_states, &d_beta_flat)?
-            .ok_or_else(|| "missing exact wiggle joint dH".to_string())?;
-        let out = d_joint
-            .slice(s![range_start..range_end, range_start..range_end])
-            .to_owned();
-        Ok(Some(out))
+    fn has_explicit_joint_hessian(&self) -> bool {
+        true
     }
 
-    fn exact_newton_joint_hessian(
-        &self,
-        block_states: &[ParameterBlockState],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(None)? else {
-            return Ok(None);
-        };
-        let rows = self.likelihood_rows(block_states, 0)?;
-        let (_, hessian) = rows.gradient_hessian(&[&x_t, &x_ls])?;
-        Ok(Some(hessian))
-    }
+    joint_hessian_hooks!(stored: threshold_design, log_sigma_design);
 
     fn joint_jeffreys_information_with_specs(
         &self,
         block_states: &[ParameterBlockState],
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_wiggle_information_with_specs(block_states, specs)
+        let designs = likelihood_rows::predictor_designs(self, specs)?;
+        self.information_rows(block_states, 0)?.hessian(&designs).map(Some)
     }
 
     fn joint_jeffreys_information_directional_derivative_with_specs(
@@ -356,7 +270,8 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         specs: &[ParameterBlockSpec],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_wiggle_information_directional_with_specs(block_states, specs, d_beta_flat)
+        let designs = likelihood_rows::predictor_designs(self, specs)?;
+        self.information_rows(block_states, 1)?.hessian_along(&designs, d_beta_flat).map(Some)
     }
 
     fn joint_jeffreys_information_second_directional_derivative_with_specs(
@@ -366,89 +281,16 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
         d_beta_u_flat: &Array1<f64>,
         d_betav_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        self.expected_wiggle_information_second_directional_with_specs(
-            block_states,
-            specs,
-            d_beta_u_flat,
-            d_betav_flat,
-        )
+        let designs = likelihood_rows::predictor_designs(self, specs)?;
+        self.information_rows(block_states, 2)?
+            .hessian_along_both(&designs, d_beta_u_flat, d_betav_flat)
+            .map(Some)
     }
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
         // Expected Fisher information override (gam#1020): observed-Hessian
         // conditioning pre-checks must not skip the expected-information gate.
         false
-    }
-
-    fn has_explicit_joint_hessian(&self) -> bool {
-        true
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(None)? else {
-            return Ok(None);
-        };
-        self.likelihood_rows(block_states, 1)?
-            .hessian_along(&[&x_t, &x_ls], d_beta_flat)
-            .map(Some)
-    }
-
-    fn exact_newton_joint_hessiansecond_directional_derivative(
-        &self,
-        block_states: &[ParameterBlockState],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(None)? else {
-            return Ok(None);
-        };
-        self.likelihood_rows(block_states, 2)?
-            .hessian_along_both(&[&x_t, &x_ls], d_beta_u_flat, d_betav_flat)
-            .map(Some)
-    }
-
-    fn exact_newton_joint_hessian_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some(shadow) = self.shadow_with_exact_joint_designs(specs)? else {
-            return Ok(None);
-        };
-        shadow.exact_newton_joint_hessian(block_states)
-    }
-
-    fn exact_newton_joint_hessian_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some(shadow) = self.shadow_with_exact_joint_designs(specs)? else {
-            return Ok(None);
-        };
-        shadow.exact_newton_joint_hessian_directional_derivative(block_states, d_beta_flat)
-    }
-
-    fn exact_newton_joint_hessian_second_directional_derivative_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_betav_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some(shadow) = self.shadow_with_exact_joint_designs(specs)? else {
-            return Ok(None);
-        };
-        shadow.exact_newton_joint_hessiansecond_directional_derivative(
-            block_states,
-            d_beta_u_flat,
-            d_betav_flat,
-        )
     }
 
     design_motion_hooks!();
@@ -500,38 +342,5 @@ impl CustomFamily for BinomialLocationScaleWiggleFamily {
 
     fn block_geometry_is_dynamic(&self) -> bool {
         true
-    }
-
-    fn exact_newton_joint_hessian_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        self.hessian_workspace(block_states, specs, None)
-    }
-
-    /// The workspace over the outer row subsample, when `options` carries one.
-    /// Every row's weights are multiplied by its inverse inclusion probability,
-    /// so the joint Hessian is an unbiased estimate of the full-data one. The
-    /// inner solve never installs a subsample.
-    fn exact_newton_joint_hessian_workspace_with_options(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        options: &BlockwiseFitOptions,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let subsample = options.outer_score_subsample.as_ref();
-        self.hessian_workspace(block_states, specs, subsample.map(|sample| sample.rows.as_slice()))
-    }
-
-    fn inner_coefficient_hessian_hvp_available(&self, specs: &[ParameterBlockSpec]) -> bool {
-        // Same gating as the workspace impl: matrix-free path is available
-        // when both threshold and log-σ block designs are present. This
-        // advertises β-space representation support only.
-        self.exact_joint_supported()
-            && matches!(
-                self.exact_joint_dense_block_designs(Some(specs)),
-                Ok(Some(_))
-            )
     }
 }

@@ -187,21 +187,7 @@ pub(crate) fn the_binomial_location_scale_family_computes_on_the_specs_it_is_han
         .expect("joint gradient on the specs")
         .expect("the family carries an exact joint gradient")
         .gradient;
-    let reference_gradient = built_on_specs
-        .exact_newton_joint_gradient_from_designs(
-            &states,
-            &dense(&threshold_dense),
-            &dense(&reduced_log_sigma_dense),
-        )
-        .expect("reference joint gradient")
-        .gradient;
     assert_eq!(gradient.len(), width, "#3015: the joint gradient takes the specs' width");
-    for (index, (value, reference)) in gradient.iter().zip(reference_gradient.iter()).enumerate() {
-        assert!(
-            (value - reference).abs() <= 1e-12 * (1.0 + reference.abs()),
-            "#3015: joint gradient entry {index}: {value} on the specs against {reference}"
-        );
-    }
 
     // The block working sets, contracted with the specs' designs, carry the same gradient
     // and the joint hessian's principal blocks.
@@ -2115,9 +2101,8 @@ pub(crate) fn binomial_location_scalewiggle_optimum_is_budget_independent_2647()
 /// `q = q0` and the wiggle base coefficients collapse to the non-wiggle ones
 /// (`coeff_tt = hessian_coeff(m1, m2, q0_t, q0_t, 0)`, etc.). Therefore the
 /// wiggle joint Hessian's top-left `(pt+pls)` block must equal the non-wiggle
-/// `exact_newton_joint_hessian_from_designs` joint matrix built from the SAME
-/// data — two INDEPENDENT hand assemblers (the non-wiggle one is itself pinned
-/// to the single-source tower by
+/// joint matrix built from the SAME data — two INDEPENDENT row programs (the
+/// non-wiggle one is itself pinned to the single-source tower by
 /// `binomial_location_scale_joint_hessian_matches_single_sourced_tower_932`),
 /// so agreement transitively pins the wiggle base block to the tower and would
 /// catch a typo in the wiggle base chain. Across probit / logit / cloglog.
@@ -2217,9 +2202,9 @@ pub(crate) fn binomial_wiggle_joint_hessian_reduces_to_nonwiggle_at_zero_betaw_9
             },
         ];
         let h_nonwiggle = nonwiggle_family
-            .exact_newton_joint_hessian_from_designs(&nonwiggle_states, &xt, &xls)
-            .expect("non-wiggle joint Hessian")
-            .expect("non-wiggle joint Hessian present");
+            .likelihood_rows(&nonwiggle_states, 0)
+            .and_then(|rows| rows.hessian(&[SharedDesign::new(&xt), SharedDesign::new(&xls)]))
+            .expect("non-wiggle joint Hessian");
         assert_eq!(h_nonwiggle.dim(), (pt + pls, pt + pls));
 
         // The wiggle (η_t, η_ls) top-left block must equal the non-wiggle joint
@@ -2240,8 +2225,8 @@ pub(crate) fn binomial_wiggle_joint_hessian_reduces_to_nonwiggle_at_zero_betaw_9
 
 /// #2387 contract for the observed joint Hessian and its ψ tower (supersedes
 /// the #684 Fisher-cross-zero pin). Production deliberately builds the
-/// OBSERVED Wood–Pya–Säfken LAML curvature (`gaussian_locscale_observed_joint_
-/// row_coeffs`: `mm = w`, `ml = 2κm`, `ll = κ′(a−n) + 2κ²n`; see #1561 — the
+/// OBSERVED Wood–Pya–Säfken LAML curvature (the Gaussian row's Hessian:
+/// `mm = w`, `ml = 2κm`, `ll = κ′(a−n) + 2κ²n`; see #1561 — the
 /// old block-Fisher object zeroed `ml`, dropped the cross-block Schur deficit
 /// and biased λ̂_σ upward). The fixtures carry NONZERO residuals, so the
 /// observed `2κm` cross is genuinely nonzero here and a Fisher-zero pin is
@@ -2367,22 +2352,22 @@ pub(crate) fn gaussian_location_scale_joint_hessian_is_observed_and_psi_layers_m
         let rows = family
             .get_or_compute_row_scalars(&states[0].eta, &states[1].eta)
             .expect("row scalars");
-        let (mm, ml, ll) = gaussian_locscale_observed_joint_row_coeffs(&rows);
         let mut expected = Array2::<f64>::zeros((total, total));
         for i in 0..n {
+            let [[mm, ml], [_, ll]] = rows.row(i).gradient_hessian().1;
             for a in 0..p_mu {
                 for b in 0..p_mu {
-                    expected[[a, b]] += xmu[[i, a]] * mm[i] * xmu[[i, b]];
+                    expected[[a, b]] += xmu[[i, a]] * mm * xmu[[i, b]];
                 }
                 for b in 0..p_ls {
-                    let v = xmu[[i, a]] * ml[i] * xls[[i, b]];
+                    let v = xmu[[i, a]] * ml * xls[[i, b]];
                     expected[[a, p_mu + b]] += v;
                     expected[[p_mu + b, a]] += v;
                 }
             }
             for a in 0..p_ls {
                 for b in 0..p_ls {
-                    expected[[p_mu + a, p_mu + b]] += xls[[i, a]] * ll[i] * xls[[i, b]];
+                    expected[[p_mu + a, p_mu + b]] += xls[[i, a]] * ll * xls[[i, b]];
                 }
             }
         }

@@ -220,10 +220,6 @@ impl BinomialLocationScaleWiggleFamily {
     pub const BLOCK_LOG_SIGMA: usize = 1;
     pub const BLOCK_WIGGLE: usize = 2;
 
-    pub(crate) fn exact_joint_supported(&self) -> bool {
-        self.threshold_design.is_some() && self.log_sigma_design.is_some()
-    }
-
     /// Validate that `block_states` carries exactly the three BLS-wiggle blocks
     /// (threshold, log-sigma, wiggle) with `η` slices all sized to `n = y.len()`
     /// and matching `weights`, then return `(n, η_t, η_ls, η_w)`.
@@ -303,7 +299,7 @@ impl BinomialLocationScaleWiggleFamily {
 
     /// The expected information in the rows' coordinates, deep enough for its
     /// derivatives along up to `directions` directions.
-    fn information_rows(
+    pub(super) fn information_rows(
         &self,
         block_states: &[ParameterBlockState],
         directions: usize,
@@ -336,122 +332,6 @@ impl BinomialLocationScaleWiggleFamily {
             rows: rows.collect::<Result<_, String>>()?,
             basis,
         })
-    }
-
-    pub(crate) fn dense_block_designs(
-        &self,
-    ) -> Result<(Cow<'_, Array2<f64>>, Cow<'_, Array2<f64>>), String> {
-        dense_locscale_block_designs_cached(
-            self.threshold_design.as_ref(),
-            self.log_sigma_design.as_ref(),
-            "BinomialLocationScaleWiggleFamily",
-            "BinomialLocationScaleWiggle",
-            "threshold",
-            &self.policy.material_policy(),
-        )
-    }
-
-    pub(crate) fn exact_joint_dense_block_designs<'a>(
-        &'a self,
-        specs: Option<&'a [ParameterBlockSpec]>,
-    ) -> Result<Option<(Cow<'a, Array2<f64>>, Cow<'a, Array2<f64>>)>, String> {
-        exact_joint_locscale_block_designs(
-            (self.threshold_design.as_ref(), self.log_sigma_design.as_ref()),
-            specs,
-            3,
-            "BinomialLocationScaleWiggleFamily",
-            "BinomialLocationScaleWiggle",
-            Self::BLOCK_T,
-            Self::BLOCK_LOG_SIGMA,
-            "threshold",
-            &self.policy.material_policy(),
-        )
-    }
-
-    pub(crate) fn shadow_with_exact_joint_designs(
-        &self,
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Self>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            y: self.y.clone(),
-            weights: self.weights.clone(),
-            link_kind: self.link_kind.clone(),
-            threshold_design: Some(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(x_t.into_owned()),
-            )),
-            log_sigma_design: Some(DesignMatrix::Dense(
-                gam_linalg::matrix::DenseDesignMatrix::from(x_ls.into_owned()),
-            )),
-            wiggle_knots: self.wiggle_knots.clone(),
-            wiggle_degree: self.wiggle_degree,
-            policy: self.policy.clone(),
-            jeffreys_armed: self.jeffreys_armed,
-        }))
-    }
-
-    pub(crate) fn expected_wiggle_information_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        let rows = self.information_rows(block_states, 0)?;
-        let (_, information) = rows.gradient_hessian(&[&x_t, &x_ls])?;
-        Ok(Some(information))
-    }
-
-    pub(crate) fn expected_wiggle_information_directional_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.information_rows(block_states, 1)?
-            .hessian_along(&[&x_t, &x_ls], d_beta_flat)
-            .map(Some)
-    }
-
-    pub(crate) fn expected_wiggle_information_second_directional_with_specs(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        d_beta_u_flat: &Array1<f64>,
-        d_beta_v_flat: &Array1<f64>,
-    ) -> Result<Option<Array2<f64>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        self.information_rows(block_states, 2)?
-            .hessian_along_both(&[&x_t, &x_ls], d_beta_u_flat, d_beta_v_flat)
-            .map(Some)
-    }
-}
-
-impl BinomialLocationScaleWiggleFamily {
-    pub(super) fn hessian_workspace(
-        &self,
-        block_states: &[ParameterBlockState],
-        specs: &[ParameterBlockSpec],
-        subsample: Option<&[crate::outer_subsample::WeightedOuterRow]>,
-    ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
-        let Some((x_t, x_ls)) = self.exact_joint_dense_block_designs(Some(specs))? else {
-            return Ok(None);
-        };
-        Ok(Some(Arc::new(WiggleHessianWorkspace::<6, _>::new(
-            self.clone(),
-            block_states,
-            specs,
-            vec![x_t.into_owned(), x_ls.into_owned()],
-            subsample,
-        )?)))
     }
 }
 
