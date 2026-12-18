@@ -860,11 +860,6 @@ impl<'a> RemlState<'a> {
             penalty_logdet,
             dispersion: ctx.dispersion,
             rho_curvature_scale: 1.0,
-            // EFS must see the prior the deterministic criterion actually
-            // evaluates. In particular, an unset `Flat` coordinate stays flat;
-            // the proper PC prior derived for posterior sampling must never
-            // leak into a fitting update.
-            rho_prior: self.rho_prior.clone(),
             // `log|H|₊`, its traces and the `H⁺` solves are projections of the one
             // operator above, exact on H's identified subspace (#901, #2901 V22).
             hessian_logdet_correction: 0.0,

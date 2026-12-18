@@ -1478,7 +1478,6 @@ pub(crate) fn try_tangent_projected_evaluate(
         penalty_subspace_trace: solution.penalty_subspace_trace.clone(),
         free_curvature: solution.free_curvature.clone(),
         rho_curvature_scale: solution.rho_curvature_scale,
-        rho_prior: solution.rho_prior.clone(),
         n_observations: solution.n_observations,
         nullspace_dim: solution.nullspace_dim,
         gaussian_weight_log_sum_half: solution.gaussian_weight_log_sum_half,

@@ -22,7 +22,6 @@ pub(crate) fn outerobjectivegradienthessian<F: CustomFamily + Clone + Send + Syn
         penalty_counts,
         rho,
         warm_start,
-        gam_problem::RhoPrior::Flat,
         eval_mode,
     )
     .map_err(|error| error.to_string())?;
@@ -46,7 +45,6 @@ pub(crate) fn outerobjectivegradienthessian_internal<
     penalty_counts: &[usize],
     rho: &Array1<f64>,
     warm_start: Option<&ConstrainedWarmStart>,
-    rho_prior: gam_problem::RhoPrior,
     eval_mode: EvalMode,
 ) -> Result<OuterObjectiveEvalResult, CustomFamilyError> {
     let hyper_layout = CustomFamilyHyperLayout::new(
@@ -62,7 +60,6 @@ pub(crate) fn outerobjectivegradienthessian_internal<
         rho,
         &hyper_layout,
         warm_start,
-        rho_prior,
         eval_mode,
     )
 }
@@ -91,7 +88,6 @@ pub(crate) fn outerobjectivegradienthessian_labeled<
         &layout.penalty_counts,
         &physical_rho,
         warm_start,
-        gam_problem::RhoPrior::Flat,
         eval_mode,
     )?;
     pullback_labeled_outer_eval(base, rho, layout, rho_prior, eval_mode)

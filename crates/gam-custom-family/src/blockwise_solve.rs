@@ -218,7 +218,6 @@ pub(crate) fn outerobjective_from_coefficient_mode_labeled<
         &layout.penalty_counts,
         &physical_rho,
         layout.parameters_of(rho),
-        gam_problem::RhoPrior::Flat,
         inner,
         eval_mode,
     )?;
