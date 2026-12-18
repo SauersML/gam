@@ -1,34 +1,32 @@
 //! The saved-model payload of each fitted family.
 //!
-//! Each `payload_for_*` adapter turns one family's fit result into the resolved
-//! inputs of its `assemble_*` function, which decides what that model kind
-//! stores. [`fit_formula_to_payload`] calls them for every front end.
+//! One function per family decides what is stored of its fit. [`fit_formula_to_payload`] calls them
+//! for every front end.
 
-use crate::bms::{
-    BernoulliMarginalSlopeFitResult, DeviationRuntime, LatentLawConsumed, LatentMeasureKind, LatentZConditionalCalibration,
-};
+use crate::bms::{BernoulliMarginalSlopeFitResult, LatentZConditionalCalibration};
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
 pub use crate::fit_orchestration::fit_formula_to_payload;
 use crate::fit_orchestration::{
     DispersionLocationScaleFitResult, ExpectileLocationScaleFitResult, FitConfig, FitNotes,
     StandardFitResult, expectile_levels_for_config,
 };
-use crate::gamlss::{BinomialLocationScaleFitResult, GaussianLocationScaleFitResult};
+use crate::gamlss::{
+    BinomialLocationScaleFitResult, BlockwiseTermFitResult, GaussianLocationScaleFitResult,
+};
 use crate::inference::model::{
     FittedEstimator, FittedFamily, FittedModelPayload, JOINT_EXPECTILE_FAMILY_TAG,
     SavedLatentZNormalization,
     SavedResidualCascade, SavedSurvivalLocationScaleStructure,
 };
 use crate::survival::construction::{
-    SavedSurvivalTimeBasis, SurvivalBaselineConfig, survival_baseline_targetname,
+    SavedSurvivalTimeBasis, SurvivalBaselineConfig, SurvivalLikelihoodMode,
+    parse_survival_baseline_config, survival_baseline_targetname, survival_likelihood_modename,
 };
+use crate::survival::lognormal_kernel::{FrailtyScale, FrailtySpec};
 use crate::survival::marginal_slope::SurvivalMarginalSlopeFitResult;
 use crate::survival::predict::apply_inverse_link_state_to_fit_result;
-use crate::survival::location_scale::{
-    ResidualDistribution, SurvivalCovariateTimeBasis, SurvivalLocationScaleTimeParameterization,
-    residual_distribution_from_inverse_link,
-};
-use crate::transformation_normal::{TransformationNormalFamily, TransformationNormalFitResult};
+use crate::survival::location_scale::{ResidualDistribution, residual_distribution_from_inverse_link};
+use crate::transformation_normal::TransformationNormalFitResult;
 use crate::wiggle::{CentredWarp, WigglePenaltyMetadata};
 use gam_data::{DataSchema, EncodedDataset};
 use gam_linalg::matrix::LinearOperator;
@@ -45,35 +43,103 @@ use gam_terms::inference::formula_dsl::{
 use gam_terms::smooth::{BlockwisePenalty, TermCollectionDesign, TermCollectionSpec};
 use ndarray::{Array1, Array2};
 
-/// Family tag persisted for Bernoulli marginal-slope saved models.
-const FAMILY_BERNOULLI_MARGINAL_SLOPE: &str = "bernoulli-marginal-slope";
-
-/// Family tag persisted for transformation-normal saved models.
-const FAMILY_TRANSFORMATION_NORMAL: &str = "transformation-normal";
-
-/// Source-specific metadata that the CLI and FFI populate differently but that
-/// every saved payload carries.
-///
-/// `training_feature_ranges` is the only field the FFI path cannot currently
-/// supply (it persists headers without per-feature ranges); modeling it as
-/// `Option` keeps that distinction explicit instead of silently encoding an
-/// empty vector as if ranges were known.
-pub struct SavedModelSourceMetadata {
-    pub training_headers: Vec<String>,
-    pub training_feature_ranges: Option<Vec<(f64, f64)>>,
-    pub offset_column: Option<String>,
-    pub noise_offset_column: Option<String>,
+/// What every saved model holds: the fit, and the columns it was made on.
+fn new_payload(
+    formula: String,
+    family: FittedFamily,
+    label: &str,
+    fit: UnifiedFitResult,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+) -> FittedModelPayload {
+    let mut payload = FittedModelPayload::new(formula, family, label.to_string());
+    payload.fit_result = Some(fit);
+    payload.data_schema = Some(dataset.schema.clone());
+    payload.set_training_feature_metadata(dataset.headers.clone(), dataset.feature_ranges());
+    payload.offset_column = fit_config.offset_column.clone();
+    payload.noise_offset_column = fit_config.noise_offset_column.clone();
+    payload
 }
 
-impl SavedModelSourceMetadata {
-    fn apply_to(self, payload: &mut FittedModelPayload) {
-        match self.training_feature_ranges {
-            Some(ranges) => payload.set_training_feature_metadata(self.training_headers, ranges),
-            None => payload.training_headers = Some(self.training_headers),
-        }
-        payload.offset_column = self.offset_column;
-        payload.noise_offset_column = self.noise_offset_column;
+/// What every saved survival model holds: beside [`new_payload`] the columns of its response, its
+/// baseline and the basis of its time axis.
+///
+/// The baseline and the basis are those of the fit, never read again from the configuration. That
+/// holds only where the search of the baseline started (#2714), and the anchor of the basis depends
+/// on the data: with late entries it is an interior exit time, and a model saved with another
+/// anchor would predict in a frame its coefficients were not fitted in (#2470).
+///
+/// A fit whose constrained posterior has no moments is saved with its mode and the reason. Plug-in
+/// predictions read the mode, and whoever needs a moment is refused with that reason (#979).
+fn new_survival_payload(
+    formula: String,
+    family: FittedFamily,
+    label: &str,
+    fit: UnifiedFitResult,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+    baseline: &SurvivalBaselineConfig,
+    time_basis: &SavedSurvivalTimeBasis,
+) -> Result<FittedModelPayload, String> {
+    if let Some(decline) = fit.posterior_moment_decline() {
+        log::debug!(
+            "saving the mode of a survival fit without posterior moments: {}",
+            decline.summary()
+        );
     }
+    let response = parse_formula(&formula)
+        .map_err(|err| format!("failed to parse the survival formula again: {err}"))?
+        .response;
+    let (entry, exit, event) = match parse_surv_response(&response)? {
+        Some(columns) => columns,
+        // `SurvInterval(L, R, event)` is fitted with `L` as its exit, without an entry.
+        None => parse_surv_interval_response(&response)?
+            .map(|(left, _, event)| (None, left, event))
+            .ok_or_else(|| {
+                format!("a survival model needs a Surv(...) or SurvInterval(...) response, got {response}")
+            })?,
+    };
+    let mut payload = new_payload(formula, family, label, fit, dataset, fit_config);
+    payload.survival_entry = entry;
+    payload.survival_exit = Some(exit);
+    payload.survival_event = Some(event);
+    payload.survivalspec = Some("net".to_string());
+    payload.survival_baseline_target =
+        Some(survival_baseline_targetname(baseline.target).to_string());
+    payload.survival_baseline_scale = baseline.scale;
+    payload.survival_baseline_shape = baseline.shape;
+    payload.survival_baseline_rate = baseline.rate;
+    payload.survival_baseline_makeham = baseline.makeham;
+    payload.apply_survival_time_basis(time_basis);
+    Ok(payload)
+}
+
+fn royston_parmar(
+    mode: SurvivalLikelihoodMode,
+    survival_distribution: Option<ResidualDistribution>,
+    frailty: FrailtySpec,
+) -> FittedFamily {
+    FittedFamily::Survival {
+        likelihood: LikelihoodSpec::royston_parmar(),
+        survival_likelihood: Some(survival_likelihood_modename(mode).to_string()),
+        survival_distribution,
+        frailty,
+    }
+}
+
+/// The terms of `design` as prediction builds them again.
+fn frozen(
+    spec: &TermCollectionSpec,
+    design: &TermCollectionDesign,
+    part: &str,
+) -> Result<TermCollectionSpec, String> {
+    freeze_term_collection_from_design(spec, design)
+        .map_err(|err| format!("failed to freeze the {part} terms: {err}"))
+}
+
+/// A setting that this family cannot be fitted without.
+fn setting(value: &Option<String>, name: &str) -> Result<String, String> {
+    value.clone().ok_or_else(|| format!("this model cannot be saved without its {name}"))
 }
 
 /// Complete semantic input for persisting a standard formula fit.
@@ -448,40 +514,8 @@ pub fn assemble_standard_payload(
     Ok(payload)
 }
 
-/// The resolved, source-agnostic semantic content of a Bernoulli
-/// marginal-slope saved model.
-///
-/// The CLI threads these in directly from its fit pipeline; the FFI produces
-/// them by freezing its term collections and reading the [`FitConfig`]. Either
-/// way, the assembler below turns them into the canonical payload.
-pub struct BernoulliMarginalSlopeInputs<'a> {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    pub slope_formula: String,
-    pub z_column: String,
-    pub resolved_marginalspec: TermCollectionSpec,
-    pub resolved_slopespec: TermCollectionSpec,
-    pub fit_result: UnifiedFitResult,
-    pub baseline_marginal: f64,
-    pub baseline_slope: f64,
-    pub latent_z_normalization: SavedLatentZNormalization,
-    pub latent_measure: LatentMeasureKind,
-    pub latent_law_consumed: LatentLawConsumed,
-    pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    pub score_warp_runtime: Option<&'a DeviationRuntime>,
-    pub link_dev_runtime: Option<&'a DeviationRuntime>,
-    pub base_link: InverseLink,
-    pub frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    /// The residual genetic repair geometry (gam#2924) when the fit carried a
-    /// residual block; its coefficients are block 2 of `fit_result`.
-    pub residual_repair: Option<crate::bms::ResidualRepairGeometry>,
-}
-
-/// Assemble the canonical residual-cascade payload (#1032).
-///
-/// The CLI and FFI save paths both route through here so the cascade on-disk
-/// contract cannot diverge between sources. The state is the Wendland multilevel
-/// frame over d ∈ {2,3} scattered coordinates.
+/// The saved model of a residual cascade (#1032): its state is the multilevel Wendland frame over
+/// two or three scattered coordinates.
 pub fn assemble_residual_cascade_payload(
     formula: String,
     feature_columns: Vec<String>,
@@ -510,610 +544,6 @@ pub fn assemble_residual_cascade_payload(
     payload
 }
 
-/// Assemble the canonical Bernoulli marginal-slope payload.
-///
-/// The CLI and FFI both save through here, so their models are byte-equivalent for
-/// identical semantic content.
-pub fn assemble_bernoulli_marginal_slope_payload(
-    inputs: BernoulliMarginalSlopeInputs<'_>,
-    source: SavedModelSourceMetadata,
-) -> Result<FittedModelPayload, String> {
-    let BernoulliMarginalSlopeInputs {
-        formula,
-        data_schema,
-        slope_formula,
-        z_column,
-        resolved_marginalspec,
-        resolved_slopespec,
-        fit_result,
-        baseline_marginal,
-        baseline_slope,
-        latent_z_normalization,
-        latent_measure,
-        latent_law_consumed,
-        latent_z_conditional_calibration,
-        score_warp_runtime,
-        link_dev_runtime,
-        base_link,
-        frailty,
-        residual_repair,
-    } = inputs;
-
-    let marginal_likelihood_spec =
-        inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?;
-
-    let mut payload = FittedModelPayload::new(
-        formula,
-        FittedFamily::MarginalSlope {
-            likelihood: marginal_likelihood_spec,
-            base_link: base_link.clone(),
-            frailty,
-        },
-        FAMILY_BERNOULLI_MARGINAL_SLOPE.to_string(),
-    );
-    payload.fit_result = Some(fit_result);
-    payload.data_schema = Some(data_schema);
-    payload.slope_formula = Some(slope_formula);
-    payload.z_columns = vec![z_column];
-    payload.latent_z_normalization = Some(latent_z_normalization);
-    payload.latent_measure = Some(latent_measure);
-    latent_law_consumed.require_recorded("bernoulli marginal-slope payload")?;
-    payload.latent_law_consumed = Some(latent_law_consumed);
-    payload.latent_z_conditional_calibration = latent_z_conditional_calibration;
-    payload.marginal_baseline = Some(baseline_marginal);
-    payload.baseline_slope = Some(baseline_slope);
-    payload.link = Some(base_link);
-    payload.resolved_termspec = Some(resolved_marginalspec);
-    payload.resolved_slopespecs = vec![resolved_slopespec];
-    payload.score_warp_runtime = score_warp_runtime.cloned();
-    payload.link_deviation_runtime = link_dev_runtime.cloned();
-    payload.residual_repair = residual_repair;
-    source.apply_to(&mut payload);
-    Ok(payload)
-}
-
-/// The resolved, source-agnostic semantic content of a transformation-normal
-/// saved model.
-///
-/// As with the marginal-slope inputs, the CLI threads the family and resolved
-/// covariate spec straight from its fit pipeline while the FFI reads them off
-/// its fit-result struct (freezing the covariate spec from its design first).
-pub struct TransformationNormalInputs<'a> {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    pub resolved_covariate_spec: TermCollectionSpec,
-    pub fit_result: UnifiedFitResult,
-    pub family: &'a TransformationNormalFamily,
-}
-
-/// Assemble the canonical transformation-normal payload.
-///
-/// The CLI and FFI both save a transformation-normal model through here, so they
-/// cannot encode it two different ways.
-pub fn assemble_transformation_normal_payload(
-    inputs: TransformationNormalInputs<'_>,
-    source: SavedModelSourceMetadata,
-) -> Result<FittedModelPayload, String> {
-    let TransformationNormalInputs {
-        formula,
-        data_schema,
-        resolved_covariate_spec,
-        fit_result,
-        family,
-    } = inputs;
-
-    fit_result.require_posterior_mean("transformation-normal saved-model assembly")
-        .map_err(|error| error.to_string())?;
-
-    let mut payload = FittedModelPayload::new(
-        formula,
-        FittedFamily::TransformationNormal {
-            likelihood: LikelihoodSpec::new(
-                ResponseFamily::Gaussian,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-        },
-        FAMILY_TRANSFORMATION_NORMAL.to_string(),
-    );
-    payload.fit_result = Some(fit_result);
-    payload.data_schema = Some(data_schema);
-    payload.resolved_termspec = Some(resolved_covariate_spec);
-    payload.transformation_chart = Some(family.response_chart().clone());
-    source.apply_to(&mut payload);
-    Ok(payload)
-}
-
-/// Which likelihood a (non-survival) location-scale model carries: Gaussian
-/// (residual response scale) or binomial (likelihood resolved from the inverse
-/// link). The assembler resolves the `FittedFamily` from this once, rather than
-/// each save path stamping a (potentially wrong) likelihood and patching it
-/// afterwards.
-pub enum LocationScaleResponse {
-    /// Gaussian identity; `base_link` is the optional resolved base link the CLI
-    /// may pass through from `link(...)` (the FFI leaves it `None`).
-    Gaussian {
-        response_scale: f64,
-        /// σ floor in standardized response units
-        /// (`GaussianLocationScaleFitResult::sigma_floor`).
-        sigma_floor: f64,
-        base_link: Option<InverseLink>,
-    },
-    /// Binomial under `link`.
-    Binomial { link: InverseLink },
-    /// A genuine-dispersion mean family (NegativeBinomial / Gamma / Beta /
-    /// Tweedie) whose log-precision channel carries `noise_formula` (#913). The
-    /// `likelihood` is the family's own [`LikelihoodSpec`]; `base_link` is the
-    /// mean inverse link (log, or logit for Beta). The log-precision block
-    /// coefficients are the fit's `BlockRole::Scale` block.
-    Dispersion {
-        likelihood: LikelihoodSpec,
-        base_link: InverseLink,
-        family_tag: &'static str,
-    },
-}
-
-/// Optional link-wiggle basis metadata persisted alongside a location-scale
-/// model. The knots are already in raw response units — the Gaussian
-/// standardization and its inverse remap live inside
-/// `fit_gaussian_location_scale_model`, so the save path persists them verbatim.
-/// The wiggle coefficients are the fit's `LinkWiggle` block; they are not
-/// stored a second time.
-pub struct LocationScaleWiggle {
-    pub knots: Vec<f64>,
-    pub degree: usize,
-    pub penalty_metadata: WigglePenaltyMetadata,
-}
-
-/// Source-agnostic semantic content of a (non-survival) location-scale saved
-/// model — the shared core behind the CLI's Gaussian/binomial save paths and
-/// the FFI's two location-scale builders.
-pub struct LocationScaleInputs {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    pub noise_formula: String,
-    pub resolved_termspec: TermCollectionSpec,
-    pub resolved_termspec_noise: TermCollectionSpec,
-    pub fit_result: UnifiedFitResult,
-    pub wiggle: Option<LocationScaleWiggle>,
-}
-
-/// Assemble the canonical (non-survival) location-scale payload — single source
-/// of truth for that on-disk contract. The family/likelihood is resolved from
-/// the [`LocationScaleResponse`] so the binomial branch never persists a wrong
-/// probit likelihood that a caller must patch afterwards.
-pub fn assemble_location_scale_payload(
-    inputs: LocationScaleInputs,
-    response: LocationScaleResponse,
-    source: SavedModelSourceMetadata,
-) -> Result<FittedModelPayload, String> {
-    inputs
-        .fit_result
-        .require_posterior_mean("location-scale saved-model assembly")
-        .map_err(|error| error.to_string())?;
-    let (family_tag, likelihood, base_link, link, gaussian_scales) = match response {
-        LocationScaleResponse::Gaussian {
-            response_scale,
-            sigma_floor,
-            base_link,
-        } => (
-            "gaussian-location-scale".to_string(),
-            LikelihoodSpec::gaussian_identity(),
-            // Gaussian location-scale does not carry a base link in its family
-            // state; the resolved link is persisted in `payload.link` below so
-            // prediction can recover it.
-            None,
-            Some(base_link.unwrap_or(InverseLink::Standard(StandardLink::Identity))),
-            Some((response_scale, sigma_floor)),
-        ),
-        LocationScaleResponse::Binomial { link } => {
-            let likelihood = inverse_link_to_binomial_spec(&link).map_err(|e| {
-                format!("failed to resolve LikelihoodSpec for binomial location-scale link {link:?}: {e}")
-            })?;
-            (
-                "binomial-location-scale".to_string(),
-                likelihood,
-                Some(link.clone()),
-                Some(link),
-                None,
-            )
-        }
-        LocationScaleResponse::Dispersion {
-            likelihood,
-            base_link,
-            family_tag,
-        } => (
-            family_tag.to_string(),
-            likelihood,
-            Some(base_link.clone()),
-            Some(base_link),
-            None,
-        ),
-    };
-
-    let mut payload = FittedModelPayload::new(
-        inputs.formula,
-        FittedFamily::LocationScale {
-            likelihood,
-            base_link,
-        },
-        family_tag,
-    );
-    payload.fit_result = Some(inputs.fit_result);
-    payload.data_schema = Some(inputs.data_schema);
-    payload.link = link;
-    payload.formula_noise = Some(inputs.noise_formula);
-    payload.gaussian_response_scale = gaussian_scales.map(|(response_scale, _)| response_scale);
-    payload.gaussian_sigma_floor = gaussian_scales.map(|(_, sigma_floor)| sigma_floor);
-    payload.resolved_termspec = Some(inputs.resolved_termspec);
-    payload.resolved_termspec_noise = Some(inputs.resolved_termspec_noise);
-    if let Some(wiggle) = inputs.wiggle {
-        payload.linkwiggle_knots = Some(wiggle.knots);
-        payload.linkwiggle_degree = Some(wiggle.degree);
-        payload.linkwiggle_penalty_metadata = Some(wiggle.penalty_metadata);
-    }
-    source.apply_to(&mut payload);
-    Ok(payload)
-}
-
-/// Source-agnostic semantic content of a survival marginal-slope
-/// (Royston-Parmar net) saved model. Centralizing assembly also fixes the
-/// FFI's prior omission of the `*_columns` vector mirrors the CLI wrote.
-pub struct SurvivalMarginalSlopeInputs<'a> {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    pub fit_result: UnifiedFitResult,
-    pub frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    pub survival_entry: Option<String>,
-    pub survival_exit: String,
-    pub survival_event: String,
-    pub survivalspec: String,
-    pub baseline_cfg: SurvivalBaselineConfig,
-    pub time_basis: SavedSurvivalTimeBasis,
-    pub survival_likelihood_label: String,
-    pub resolved_marginalspec: TermCollectionSpec,
-    pub resolved_slopespec: TermCollectionSpec,
-    /// The fit's resolved slope follow-up time margin (gam#2765, gam#2767),
-    /// or `None` for a slope that is constant within a person.
-    ///
-    /// `resolved_slopespec` names the covariate factor only; with a margin
-    /// present the fitted coefficients live against `X_cov ⊗ᵣ B(log t)`, so this
-    /// is the half of the block's authority the term spec cannot carry.
-    pub slope_time_basis: Option<SurvivalCovariateTimeBasis>,
-    pub slope_formula: String,
-    pub z_column: String,
-    pub latent_z_normalization: SavedLatentZNormalization,
-    /// The automatic latent-measure gate's decision for the persisted score
-    /// surface (gam#2768), split by
-    /// [`SurvivalMarginalSlopeFitResult::persisted_latent_z_calibrations`].
-    /// `None` unless the declared conditional location-scale law calibrated the
-    /// score.
-    pub latent_z_conditional_calibration: Option<LatentZConditionalCalibration>,
-    /// Which latent law the fit consumed (gam#2926).
-    pub latent_law_consumed: LatentLawConsumed,
-    /// The latent measure the fit's row program integrated against
-    /// (gam#2923): the standard-normal law of the closed form, or the declared
-    /// finite law the index was anchored on. Replayed by the shared
-    /// marginal-slope predictor through the same anchoring equation.
-    pub latent_measure: LatentMeasureKind,
-    /// The declared atoms a compressed fit was certified against, and the
-    /// compression's ledger (gam#2928); both `None` for a law anchored as
-    /// declared.
-    pub declared_latent_law: Option<crate::bms::EmpiricalZGrid>,
-    pub declared_latent_law_compression: Option<crate::inference::model::SavedDeclaredLawCompression>,
-    pub baseline_slope: f64,
-    /// Frozen nonlinear time-wiggle authority, including the raw fitted tail.
-    pub timewiggle: Option<SurvivalTimewiggle>,
-    pub score_warp_runtime: Option<&'a DeviationRuntime>,
-    pub link_dev_runtime: Option<&'a DeviationRuntime>,
-    pub score_covariance: &'a Array2<f64>,
-}
-
-/// Construct a Royston-Parmar survival [`FittedModelPayload`] through the
-/// canonical `Survival` family scaffold shared by every RP on-disk contract
-/// (marginal-slope, transformation, location-scale): the identity-link
-/// `RoystonParmar` likelihood, the persisted likelihood label, and the
-/// `fit_result` / `data_schema` install. Callers supply the two variants that
-/// differ — `survival_distribution` and `frailty` — and then set their own
-/// family-specific fields on the returned payload.
-///
-/// A fit whose constrained posterior declined its moments keeps its optimizer
-/// mode under that typed decline, which records why the moments are unavailable
-/// at the boundary and, when a boundary-mode approximation was measured, its
-/// certificate and overturn tail mass. The model is saved with the mode: plug-in
-/// predictions read it, and every consumer of posterior moments refuses by the
-/// decline's summary (#979, gnomon#2336).
-fn new_royston_parmar_survival_payload(
-    formula: String,
-    fit_result: UnifiedFitResult,
-    data_schema: DataSchema,
-    survival_likelihood_label: &str,
-    survival_distribution: Option<ResidualDistribution>,
-    frailty: crate::survival::lognormal_kernel::FrailtySpec,
-) -> Result<FittedModelPayload, String> {
-    if let Some(decline) = fit_result.posterior_moment_decline() {
-        log::debug!(
-            "[survival saved-model assembly] saving the converged constrained mode; posterior \
-             moments are unavailable at the boundary: {}",
-            decline.summary()
-        );
-    }
-    let mut payload = FittedModelPayload::new(
-        formula,
-        FittedFamily::Survival {
-            likelihood: LikelihoodSpec::new(
-                ResponseFamily::RoystonParmar,
-                InverseLink::Standard(StandardLink::Identity),
-            ),
-            survival_likelihood: Some(survival_likelihood_label.to_string()),
-            survival_distribution,
-            frailty,
-        },
-        ResponseFamily::RoystonParmar.name().to_string(),
-    );
-    payload.fit_result = Some(fit_result);
-    payload.data_schema = Some(data_schema);
-    Ok(payload)
-}
-
-/// Assemble the canonical survival marginal-slope payload — single source of
-/// truth for that Royston-Parmar / Gaussian-residual on-disk contract.
-pub fn assemble_survival_marginal_slope_payload(
-    inputs: SurvivalMarginalSlopeInputs<'_>,
-    source: SavedModelSourceMetadata,
-) -> Result<FittedModelPayload, String> {
-    let mut payload = new_royston_parmar_survival_payload(
-        inputs.formula,
-        inputs.fit_result,
-        inputs.data_schema,
-        &inputs.survival_likelihood_label,
-        Some(ResidualDistribution::Gaussian),
-        inputs.frailty,
-    )?;
-    payload.survival_entry = inputs.survival_entry;
-    payload.survival_exit = Some(inputs.survival_exit);
-    payload.survival_event = Some(inputs.survival_event);
-    payload.survivalspec = Some(inputs.survivalspec);
-    payload.survival_baseline_target =
-        Some(survival_baseline_targetname(inputs.baseline_cfg.target).to_string());
-    payload.survival_baseline_scale = inputs.baseline_cfg.scale;
-    payload.survival_baseline_shape = inputs.baseline_cfg.shape;
-    payload.survival_baseline_rate = inputs.baseline_cfg.rate;
-    payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
-    payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.link = Some(InverseLink::Standard(StandardLink::Probit));
-    payload.resolved_termspec = Some(inputs.resolved_marginalspec);
-    payload.resolved_slopespecs = vec![inputs.resolved_slopespec];
-    payload.slope_time_basis = inputs.slope_time_basis;
-    payload.slope_formula = Some(inputs.slope_formula);
-    payload.z_columns = vec![inputs.z_column];
-    payload.latent_z_normalization = Some(inputs.latent_z_normalization);
-    // The measure the fit integrated against (gam#2923): the closed form's
-    // standard-normal law, or the declared finite law the anchored frame solved
-    // the marginal identity on. The pair below is the pre-transform applied to z
-    // before either kernel.
-    payload.latent_measure = Some(inputs.latent_measure);
-    payload.declared_latent_law = inputs.declared_latent_law;
-    payload.declared_latent_law_compression = inputs.declared_latent_law_compression;
-    inputs
-        .latent_law_consumed
-        .require_recorded("survival marginal-slope payload")?;
-    payload.latent_law_consumed = Some(inputs.latent_law_consumed);
-    payload.latent_z_conditional_calibration = inputs.latent_z_conditional_calibration;
-    payload.baseline_slope = Some(inputs.baseline_slope);
-    if let Some(timewiggle) = inputs.timewiggle {
-        timewiggle.apply_to(&mut payload);
-    }
-    payload.score_warp_runtime = inputs.score_warp_runtime.cloned();
-    payload.link_deviation_runtime = inputs.link_dev_runtime.cloned();
-    payload.survival_marginal_slope_score_covariance = Some(
-        inputs
-            .score_covariance
-            .rows()
-            .into_iter()
-            .map(|row| row.to_vec())
-            .collect(),
-    );
-    source.apply_to(&mut payload);
-    Ok(payload)
-}
-
-/// Snapshot of the baseline-timewiggle block persisted with a survival model.
-pub struct SurvivalTimewiggle {
-    pub degree: usize,
-    pub knots: Vec<f64>,
-    pub penalty_orders: Option<Vec<usize>>,
-    pub double_penalty: Option<bool>,
-    pub beta: Vec<f64>,
-}
-
-impl SurvivalTimewiggle {
-    fn apply_to(self, payload: &mut FittedModelPayload) {
-        payload.baseline_timewiggle_degree = Some(self.degree);
-        payload.baseline_timewiggle_knots = Some(self.knots);
-        payload.baseline_timewiggle_penalty_orders = self.penalty_orders;
-        payload.baseline_timewiggle_double_penalty = self.double_penalty;
-        payload.beta_baseline_timewiggle = Some(self.beta);
-    }
-}
-
-/// Source-agnostic semantic content of a survival transformation
-/// (Royston-Parmar) saved model — net single-cause or joint cause-specific.
-pub struct SurvivalTransformationInputs {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    pub fit_result: UnifiedFitResult,
-    pub survival_entry: Option<String>,
-    pub survival_exit: String,
-    pub survival_event: String,
-    pub survivalspec: String,
-    /// `None` = net single-cause; `Some(n)` persists `survival_cause_count` and
-    /// `cause_1..cause_n` endpoint names.
-    pub cause_count: Option<usize>,
-    pub baseline_cfg: SurvivalBaselineConfig,
-    pub time_basis: SavedSurvivalTimeBasis,
-    pub survival_likelihood_label: String,
-    pub resolved_termspec: TermCollectionSpec,
-}
-
-/// Assemble the canonical survival transformation payload — single source of
-/// truth for the Royston-Parmar transformation on-disk contract.
-pub fn assemble_survival_transformation_payload(
-    inputs: SurvivalTransformationInputs,
-    source: SavedModelSourceMetadata,
-) -> Result<FittedModelPayload, String> {
-    let mut payload = new_royston_parmar_survival_payload(
-        inputs.formula,
-        inputs.fit_result,
-        inputs.data_schema,
-        &inputs.survival_likelihood_label,
-        None,
-        crate::survival::lognormal_kernel::FrailtySpec::None,
-    )?;
-    payload.survival_entry = inputs.survival_entry;
-    payload.survival_exit = Some(inputs.survival_exit);
-    payload.survival_event = Some(inputs.survival_event);
-    payload.survivalspec = Some(inputs.survivalspec);
-    if let Some(cause_count) = inputs.cause_count {
-        payload.survival_cause_count = Some(cause_count);
-        payload.survival_endpoint_names = Some(
-            (1..=cause_count)
-                .map(|idx| format!("cause_{idx}"))
-                .collect(),
-        );
-    }
-    payload.survival_baseline_target =
-        Some(survival_baseline_targetname(inputs.baseline_cfg.target).to_string());
-    payload.survival_baseline_scale = inputs.baseline_cfg.scale;
-    payload.survival_baseline_shape = inputs.baseline_cfg.shape;
-    payload.survival_baseline_rate = inputs.baseline_cfg.rate;
-    payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
-    payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.resolved_termspec = Some(inputs.resolved_termspec);
-    source.apply_to(&mut payload);
-    Ok(payload)
-}
-
-/// Source-agnostic semantic content of a survival location-scale
-/// (Royston-Parmar with a learned residual link) saved model. Centralizing
-/// fixes the drift where CLI and FFI disagreed on `formula_noise`,
-/// `baseline_timewiggle_*`, and exact location-scale replay topology.
-pub struct SurvivalLocationScaleInputs {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    /// Fit result with the fitted inverse-link state and link-wiggle artifacts
-    /// already applied by the caller.
-    pub fit_result: UnifiedFitResult,
-    pub fitted_inverse_link: InverseLink,
-    // Independent `Option`s (not an all-or-nothing group) so the assembler
-    // reproduces exactly what the CLI and FFI each persist independently.
-    pub linkwiggle_degree: Option<usize>,
-    pub linkwiggle_knots: Option<Vec<f64>>,
-    pub baseline_timewiggle: Option<SurvivalTimewiggle>,
-    pub survival_entry: Option<String>,
-    pub survival_exit: String,
-    pub survival_event: String,
-    pub survivalspec: String,
-    pub baseline_cfg: SurvivalBaselineConfig,
-    pub time_basis: SavedSurvivalTimeBasis,
-    pub survival_likelihood_label: String,
-    pub time_parameterization: SurvivalLocationScaleTimeParameterization,
-    pub threshold_time_basis: Option<SurvivalCovariateTimeBasis>,
-    pub log_sigma_time_basis: Option<SurvivalCovariateTimeBasis>,
-    pub formula_noise: Option<String>,
-    pub resolved_thresholdspec: TermCollectionSpec,
-    pub resolved_log_sigmaspec: TermCollectionSpec,
-}
-
-/// Assemble the canonical survival location-scale payload (the single source of
-/// truth for that on-disk contract).
-pub fn assemble_survival_location_scale_payload(
-    inputs: SurvivalLocationScaleInputs,
-    source: SavedModelSourceMetadata,
-) -> Result<FittedModelPayload, String> {
-    let survival_distribution =
-        residual_distribution_from_inverse_link(&inputs.fitted_inverse_link);
-    let mut payload = new_royston_parmar_survival_payload(
-        inputs.formula,
-        inputs.fit_result,
-        inputs.data_schema,
-        &inputs.survival_likelihood_label,
-        survival_distribution,
-        crate::survival::lognormal_kernel::FrailtySpec::None,
-    )?;
-    payload.link = Some(inputs.fitted_inverse_link);
-    payload.linkwiggle_degree = inputs.linkwiggle_degree;
-    payload.linkwiggle_knots = inputs.linkwiggle_knots;
-    if let Some(timewiggle) = inputs.baseline_timewiggle {
-        timewiggle.apply_to(&mut payload);
-    }
-    payload.survival_entry = inputs.survival_entry;
-    payload.survival_exit = Some(inputs.survival_exit);
-    payload.survival_event = Some(inputs.survival_event);
-    payload.survivalspec = Some(inputs.survivalspec);
-    payload.survival_baseline_target =
-        Some(survival_baseline_targetname(inputs.baseline_cfg.target).to_string());
-    payload.survival_baseline_scale = inputs.baseline_cfg.scale;
-    payload.survival_baseline_shape = inputs.baseline_cfg.shape;
-    payload.survival_baseline_rate = inputs.baseline_cfg.rate;
-    payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
-    payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
-        time_parameterization: inputs.time_parameterization,
-        threshold_time_basis: inputs.threshold_time_basis,
-        log_sigma_time_basis: inputs.log_sigma_time_basis,
-    });
-    payload.formula_noise = inputs.formula_noise;
-    payload.resolved_termspec = Some(inputs.resolved_thresholdspec);
-    payload.resolved_termspec_noise = Some(inputs.resolved_log_sigmaspec);
-    source.apply_to(&mut payload);
-    Ok(payload)
-}
-
-/// Source-agnostic semantic content of a latent survival / latent binary saved
-/// model. The caller resolves the family (splicing the learned latent SD into
-/// the persisted frailty for survival) and the model-class label.
-pub struct LatentWindowInputs {
-    pub formula: String,
-    pub data_schema: DataSchema,
-    pub fit_result: UnifiedFitResult,
-    pub family: FittedFamily,
-    pub model_class_label: String,
-    pub survival_entry: Option<String>,
-    pub survival_exit: String,
-    pub survival_event: String,
-    pub baseline_cfg: SurvivalBaselineConfig,
-    pub time_basis: SavedSurvivalTimeBasis,
-    pub resolved_termspec: TermCollectionSpec,
-}
-
-/// Assemble the canonical latent survival / latent binary payload.
-pub fn assemble_latent_window_payload(
-    inputs: LatentWindowInputs,
-    source: SavedModelSourceMetadata,
-) -> FittedModelPayload {
-    let mut payload = FittedModelPayload::new(
-        inputs.formula,
-        inputs.family,
-        inputs.model_class_label,
-    );
-    payload.fit_result = Some(inputs.fit_result);
-    payload.data_schema = Some(inputs.data_schema);
-    payload.survival_entry = inputs.survival_entry;
-    payload.survival_exit = Some(inputs.survival_exit);
-    payload.survival_event = Some(inputs.survival_event);
-    payload.survivalspec = Some("net".to_string());
-    payload.survival_baseline_target =
-        Some(survival_baseline_targetname(inputs.baseline_cfg.target).to_string());
-    payload.survival_baseline_scale = inputs.baseline_cfg.scale;
-    payload.survival_baseline_shape = inputs.baseline_cfg.shape;
-    payload.survival_baseline_rate = inputs.baseline_cfg.rate;
-    payload.survival_baseline_makeham = inputs.baseline_cfg.makeham;
-    payload.apply_survival_time_basis(&inputs.time_basis);
-    payload.resolved_termspec = Some(inputs.resolved_termspec);
-    source.apply_to(&mut payload);
-    payload
-}
-
 /// Copy the frontend-neutral request metadata onto a freshly assembled payload.
 ///
 /// Nothing in the fitted result can reconstruct these fields, so every save
@@ -1137,302 +567,353 @@ pub fn apply_request_metadata(
     }
 }
 
+/// The saved model of a transformation-normal fit.
 pub(crate) fn payload_for_transformation_normal(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    tn_result: TransformationNormalFitResult,
+    result: TransformationNormalFitResult,
 ) -> Result<FittedModelPayload, String> {
-    let frozen_covariate = freeze_term_collection_from_design(
-        &tn_result.covariate_spec_resolved,
-        &tn_result.covariate_design,
-    )
-    .map_err(|err| format!("failed to freeze transformation-normal covariate spec: {err}"))?;
-
-    // Thin adapter over the shared core assembler; the FFI freezes the
-    // covariate spec from its design and reads the offset column from the
-    // FitConfig. See `assemble_transformation_normal_payload`.
-    assemble_transformation_normal_payload(
-        TransformationNormalInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            resolved_covariate_spec: frozen_covariate,
-            fit_result: tn_result.fit.clone(),
-            family: &tn_result.family,
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: None,
-        },
-    )
+    result
+        .fit
+        .require_posterior_mean("saving a transformation-normal model")
+        .map_err(|error| error.to_string())?;
+    let covariates =
+        frozen(&result.covariate_spec_resolved, &result.covariate_design, "covariate")?;
+    let family =
+        FittedFamily::TransformationNormal { likelihood: LikelihoodSpec::gaussian_identity() };
+    let label = "transformation-normal";
+    let mut payload = new_payload(formula, family, label, result.fit, dataset, fit_config);
+    // This model has one surface.
+    payload.noise_offset_column = None;
+    payload.resolved_termspec = Some(covariates);
+    payload.transformation_chart = Some(result.family.response_chart().clone());
+    Ok(payload)
 }
 
+/// The saved model of a Bernoulli marginal-slope fit. A residual genetic repair (#2924) stores its
+/// geometry; its coefficients are block 2 of the fit.
 pub(crate) fn payload_for_bernoulli_marginal_slope(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
     base_link: InverseLink,
-    frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    ms_result: BernoulliMarginalSlopeFitResult,
+    frailty: FrailtySpec,
+    result: BernoulliMarginalSlopeFitResult,
 ) -> Result<FittedModelPayload, String> {
-    let frozen_marginal = freeze_term_collection_from_design(
-        &ms_result.marginalspec_resolved,
-        &ms_result.marginal_design,
-    )
-    .map_err(|err| format!("failed to freeze marginal spec: {err}"))?;
-    let frozen_slope = freeze_term_collection_from_design(
-        &ms_result.slopespec_resolved,
-        &ms_result.slope_design,
-    )
-    .map_err(|err| format!("failed to freeze slope spec: {err}"))?;
+    let marginal = frozen(&result.marginalspec_resolved, &result.marginal_design, "marginal")?;
+    let slope = frozen(&result.slopespec_resolved, &result.slope_design, "slope")?;
+    let slope_formula = setting(&fit_config.slope_formula, "slope_formula")?;
+    let z_column = setting(&fit_config.z_column, "z_column")?;
+    result.latent_law_consumed.require_recorded("bernoulli marginal-slope payload")?;
+    let family = FittedFamily::MarginalSlope {
+        likelihood: inverse_link_to_binomial_spec(&base_link).map_err(|e| e.to_string())?,
+        base_link: base_link.clone(),
+        frailty,
+    };
+    let label = "bernoulli-marginal-slope";
+    let mut payload = new_payload(formula, family, label, result.fit, dataset, fit_config);
+    payload.slope_formula = Some(slope_formula);
+    payload.z_columns = vec![z_column];
+    payload.latent_z_normalization = Some(SavedLatentZNormalization {
+        mean: result.z_normalization.mean,
+        sd: result.z_normalization.sd,
+    });
+    payload.latent_measure = Some(result.latent_measure);
+    payload.latent_law_consumed = Some(result.latent_law_consumed);
+    payload.latent_z_conditional_calibration = result.latent_z_conditional_calibration;
+    payload.marginal_baseline = Some(result.baseline_marginal);
+    payload.baseline_slope = Some(result.baseline_slope);
+    payload.link = Some(base_link);
+    payload.resolved_termspec = Some(marginal);
+    payload.resolved_slopespecs = vec![slope];
+    payload.score_warp_runtime = result.score_warp_runtime;
+    payload.link_deviation_runtime = result.link_dev_runtime;
+    payload.residual_repair = result.residual_repair;
+    Ok(payload)
+}
 
-    let slope_formula = fit_config
-        .slope_formula
-        .clone()
-        .ok_or_else(|| "bernoulli marginal-slope requires slope_formula".to_string())?;
-    let z_column = fit_config
-        .z_column
-        .clone()
-        .ok_or_else(|| "bernoulli marginal-slope requires z_column".to_string())?;
+/// The saved model of a location-scale fit. A family without `base_link` has the identity link.
+///
+/// A link wiggle is saved with its knots, in the units of the response, and the record of its
+/// penalties. They are there together or not at all; its coefficients are the fit's `LinkWiggle`
+/// block and are not stored twice.
+fn location_scale_payload(
+    formula: String,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+    label: &str,
+    likelihood: LikelihoodSpec,
+    base_link: Option<InverseLink>,
+    result: BlockwiseTermFitResult,
+    wiggle: (Option<Array1<f64>>, Option<usize>, Option<WigglePenaltyMetadata>),
+) -> Result<FittedModelPayload, String> {
+    result
+        .fit
+        .require_posterior_mean("saving a location-scale model")
+        .map_err(|error| error.to_string())?;
+    let mean = frozen(&result.meanspec_resolved, &result.mean_design, "location")?;
+    let noise = frozen(&result.noisespec_resolved, &result.noise_design, "noise")?;
+    let noise_formula = setting(&fit_config.noise_formula, "noise_formula")?;
+    let link = base_link.clone().unwrap_or(InverseLink::Standard(StandardLink::Identity));
+    let family = FittedFamily::LocationScale { likelihood, base_link };
+    let mut payload = new_payload(formula, family, label, result.fit, dataset, fit_config);
+    payload.link = Some(link);
+    payload.formula_noise = Some(noise_formula);
+    payload.resolved_termspec = Some(mean);
+    payload.resolved_termspec_noise = Some(noise);
+    if let (Some(knots), Some(degree), Some(penalties)) = wiggle {
+        payload.linkwiggle_knots = Some(knots.to_vec());
+        payload.linkwiggle_degree = Some(degree);
+        payload.linkwiggle_penalty_metadata = Some(penalties);
+    }
+    Ok(payload)
+}
 
-    // Thin adapter over the shared core assembler. The FFI's source-specific
-    // work is freezing term collections from their designs, reading the
-    // slope formula / z column / offset columns from the FitConfig, and
-    // persisting headers without per-feature ranges; the semantic payload is
-    // assembled by the same core path the CLI uses, so the two save routes
-    // produce identical contracts.
-    assemble_bernoulli_marginal_slope_payload(
-        BernoulliMarginalSlopeInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            slope_formula,
-            z_column,
-            resolved_marginalspec: frozen_marginal,
-            resolved_slopespec: frozen_slope,
-            fit_result: ms_result.fit.clone(),
-            baseline_marginal: ms_result.baseline_marginal,
-            baseline_slope: ms_result.baseline_slope,
-            latent_z_normalization: SavedLatentZNormalization {
-                mean: ms_result.z_normalization.mean,
-                sd: ms_result.z_normalization.sd,
-            },
-            latent_measure: ms_result.latent_measure.clone(),
-            latent_law_consumed: ms_result.latent_law_consumed.clone(),
-            latent_z_conditional_calibration: ms_result.latent_z_conditional_calibration.clone(),
-            score_warp_runtime: ms_result.score_warp_runtime.as_ref(),
-            link_dev_runtime: ms_result.link_dev_runtime.as_ref(),
-            base_link,
-            frailty,
-            residual_repair: ms_result.residual_repair.clone(),
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            // Every other adapter persists per-feature ranges; this arm alone
-            // passed `None`, so Python-saved Bernoulli marginal-slope models
-            // were the only ones that could not clip out-of-hull predict rows
-            // (#2470).
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
-        },
+/// The saved model of a Gaussian location-scale fit, with the scale its response was standardized
+/// by and the σ floor in those units.
+///
+/// Public for callers that keep the fit result and save it by the same way (#3001).
+pub fn payload_for_gaussian_location_scale(
+    formula: String,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+    result: GaussianLocationScaleFitResult,
+) -> Result<FittedModelPayload, String> {
+    let mut payload = location_scale_payload(
+        formula,
+        dataset,
+        fit_config,
+        "gaussian-location-scale",
+        LikelihoodSpec::gaussian_identity(),
+        None,
+        result.fit,
+        (result.wiggle_knots, result.wiggle_degree, result.wiggle_penalty_metadata),
+    )?;
+    payload.gaussian_response_scale = Some(result.response_scale);
+    payload.gaussian_sigma_floor = Some(result.sigma_floor);
+    Ok(payload)
+}
+
+/// The saved model of a joint fit of several expectiles: the Gaussian location-scale model of its
+/// `μ` and `σ` surfaces, with the estimator that makes one curve per level of them, none crossing
+/// another.
+pub(crate) fn payload_for_joint_expectile(
+    formula: String,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+    joint: ExpectileLocationScaleFitResult,
+) -> Result<FittedModelPayload, String> {
+    let noise_formula = crate::fit_orchestration::expectile_noise_formula(&formula, fit_config)
+        .map_err(|error| error.to_string())?;
+    let config = FitConfig { noise_formula: Some(noise_formula), ..fit_config.clone() };
+    let mut payload =
+        payload_for_gaussian_location_scale(formula, dataset, &config, joint.location_scale)?;
+    payload.family = JOINT_EXPECTILE_FAMILY_TAG.to_string();
+    payload.estimator = FittedEstimator::ExpectileLocationScale {
+        levels: joint.levels,
+        standardized_expectiles: joint.standardized_expectiles,
+    };
+    Ok(payload)
+}
+
+/// The saved model of a binomial location-scale fit under `link`.
+pub(crate) fn payload_for_binomial_location_scale(
+    formula: String,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+    link: InverseLink,
+    result: BinomialLocationScaleFitResult,
+) -> Result<FittedModelPayload, String> {
+    let likelihood = inverse_link_to_binomial_spec(&link)
+        .map_err(|err| format!("no binomial likelihood has the link {link:?}: {err}"))?;
+    location_scale_payload(
+        formula,
+        dataset,
+        fit_config,
+        "binomial-location-scale",
+        likelihood,
+        Some(link),
+        result.fit,
+        (result.wiggle_knots, result.wiggle_degree, result.wiggle_penalty_metadata),
     )
 }
 
+/// The saved model of a negative binomial, gamma, beta or Tweedie fit whose log-precision has terms
+/// of its own (#913).
+pub(crate) fn payload_for_dispersion_location_scale(
+    formula: String,
+    dataset: &EncodedDataset,
+    fit_config: &FitConfig,
+    result: DispersionLocationScaleFitResult,
+) -> Result<FittedModelPayload, String> {
+    let kind = result.kind;
+    location_scale_payload(
+        formula,
+        dataset,
+        fit_config,
+        kind.family_tag(),
+        kind.likelihood_spec(),
+        Some(kind.base_link()),
+        result.fit,
+        (None, None, None),
+    )
+}
+
+/// The saved model of a survival marginal-slope fit.
+///
+/// `resolved_slopespecs` names the covariates of the slope only. With a slope that changes in
+/// follow-up its coefficients stand on `X ⊗ᵣ B(log t)`, and `slope_time_basis` is the other factor
+/// (#2765, #2767).
 pub(crate) fn payload_for_survival_marginal_slope(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    ms_result: SurvivalMarginalSlopeFitResult,
+    frailty: FrailtySpec,
+    result: SurvivalMarginalSlopeFitResult,
     time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    use crate::survival::construction::{SurvivalLikelihoodMode, survival_likelihood_modename};
-
-    let frozen_marginal = freeze_term_collection_from_design(
-        &ms_result.marginalspec_resolved,
-        &ms_result.marginal_design,
-    )
-    .map_err(|err| format!("failed to freeze survival marginal spec: {err}"))?;
-    let frozen_slope = freeze_term_collection_from_design(
-        &ms_result.slopespec_resolved,
-        &ms_result.slope_design,
-    )
-    .map_err(|err| format!("failed to freeze survival slope spec: {err}"))?;
-
-    let slope_formula = fit_config
-        .slope_formula
-        .clone()
-        .unwrap_or_else(|| "same-as-main".to_string());
-    let z_column = fit_config
-        .z_column
-        .clone()
-        .ok_or_else(|| "survival marginal-slope requires z_column".to_string())?;
-    let parsed = parse_formula(&formula)
-        .map_err(|err| format!("failed to re-parse survival marginal formula: {err}"))?;
-    let (entryname, exitname, eventname) = parse_surv_response(&parsed.response)?
-        .ok_or_else(|| "survival marginal-slope FFI requires Surv(...) response".to_string())?;
-    // The request may leave baseline parameters to estimation. Replaying its
-    // initial values here would save a different time chart from the one the
-    // returned coefficients use; persist the certified fitted chart instead.
-    let baseline_cfg = ms_result.baseline_config.clone();
-    let timewiggle = match (
-        ms_result.time_wiggle_knots.as_ref(),
-        ms_result.time_wiggle_degree,
-        ms_result.time_wiggle_ncols,
-    ) {
-        (None, None, 0) => None,
+    let marginal = frozen(&result.marginalspec_resolved, &result.marginal_design, "marginal")?;
+    let slope = frozen(&result.slopespec_resolved, &result.slope_design, "slope")?;
+    let slope_formula =
+        fit_config.slope_formula.clone().unwrap_or_else(|| "same-as-main".to_string());
+    let z_column = setting(&fit_config.z_column, "z_column")?;
+    result.latent_law_consumed.require_recorded("survival marginal-slope payload")?;
+    let conditional = result.persisted_latent_z_calibrations()?;
+    let score_covariance = result.persistable_score_covariance()?;
+    let score_covariance = score_covariance.rows().into_iter().map(|row| row.to_vec()).collect();
+    let mut payload = new_survival_payload(
+        formula,
+        royston_parmar(
+            SurvivalLikelihoodMode::MarginalSlope,
+            Some(ResidualDistribution::Gaussian),
+            frailty,
+        ),
+        ResponseFamily::RoystonParmar.name(),
+        result.fit.clone(),
+        dataset,
+        fit_config,
+        &result.baseline_config,
+        &time_basis,
+    )?;
+    let parsed = parse_formula(&payload.formula)
+        .map_err(|err| format!("failed to parse the survival formula again: {err}"))?;
+    match (&result.time_wiggle_knots, result.time_wiggle_degree, result.time_wiggle_ncols) {
+        (None, None, 0) => {}
         (Some(knots), Some(degree), ncols) if ncols > 0 => {
-            let beta_time = &ms_result
+            // A timewiggle replaces the base time basis, so it is the whole block.
+            let time = result
                 .fit
                 .blocks
                 .first()
+                .map(|block| &block.beta)
+                .filter(|beta| beta.len() == ncols)
                 .ok_or_else(|| {
-                    "survival marginal-slope FFI fit is missing its time block".to_string()
-                })?
-                .beta;
-            // A timewiggle replaces the base time basis, so it is the whole block.
-            if beta_time.len() != ncols {
-                return Err(format!(
-                    "survival marginal-slope timewiggle width mismatch: time beta={}, wiggle={ncols}",
-                    beta_time.len(),
-                ));
+                    format!("the time block does not hold the {ncols} coefficients of its timewiggle")
+                })?;
+            payload.baseline_timewiggle_degree = Some(degree);
+            payload.baseline_timewiggle_knots = Some(knots.to_vec());
+            payload.beta_baseline_timewiggle = Some(time.to_vec());
+            if let Some(config) = parsed.timewiggle.as_ref() {
+                payload.baseline_timewiggle_penalty_orders = Some(config.penalty_orders.clone());
+                payload.baseline_timewiggle_double_penalty = Some(config.double_penalty);
             }
-            Some(SurvivalTimewiggle {
-                degree,
-                knots: knots.to_vec(),
-                penalty_orders: parsed
-                    .timewiggle
-                    .as_ref()
-                    .map(|config| config.penalty_orders.clone()),
-                double_penalty: parsed
-                    .timewiggle
-                    .as_ref()
-                    .map(|config| config.double_penalty),
-                beta: beta_time.to_vec(),
-            })
         }
         _ => {
-            return Err(
-                "survival marginal-slope FFI fit has incomplete timewiggle authority".to_string(),
-            );
+            return Err("survival marginal-slope fit has incomplete timewiggle authority".to_string());
         }
-    };
-    let persisted_conditional = ms_result.persisted_latent_z_calibrations()?;
-    // gam#2929: a K ≥ 2 per-score fit anchored on the joint law of its score
-    // vector persists that law, one score column and one slope surface per
-    // coordinate; the law carries each coordinate's unit map (gam#4331). What
-    // the single-score contract cannot carry is refused here.
-    let joint_state = match ms_result.joint_latent_law.as_ref() {
-        None => None,
-        Some(law) => {
-            let k = law.score_dim;
-            let surface_specs = ms_result
-                .slope_surface_specs
-                .as_ref()
-                .filter(|specs| specs.len() == k)
-                .ok_or_else(|| {
-                    format!(
-                        "survival marginal-slope joint latent law is K={k} but the fit carries no \
-                         per-score slope surface specs to rebuild its surfaces"
-                    )
-                })?;
-            if let Some(reason) = joint_latent_law_calibration_save_refusal(
-                persisted_conditional.as_ref(),
-                &ms_result.latent_z_calibrations,
-                law,
-            ) {
-                return Err(reason);
-            }
-            if law.conditional.is_some() && !ms_result.latent_conditioning_reproducible {
-                return Err(
-                    "survival marginal-slope joint latent law transports its law by a conditional \
-                     covariance fitted on the marginal design frozen before the spatial \
-                     length-scale search, and that search then moved the design: prediction \
-                     would rebuild a different span. Pin the marginal formula's spatial \
-                     length_scale= if this model must be saved"
-                        .to_string(),
-                );
-            }
-            let (_, parsed_slope) = gam_terms::inference::formula_dsl::parse_matching_auxiliary_formula(
-                &slope_formula,
-                &parsed.response,
-                "slope_formula",
-            )
-            .map_err(|err| format!("failed to re-parse survival slope formula: {err}"))?;
-            let surfaces =
-                gam_terms::inference::formula_dsl::marginal_slope_surfaces(&parsed_slope, &z_column)?;
-            if surfaces.len() != k {
-                return Err(format!(
-                    "survival marginal-slope joint latent law is K={k} but the slope formula \
-                     declares {} surfaces",
-                    surfaces.len()
-                ));
-            }
-            Some((
-                law.clone(),
-                surfaces
-                    .into_iter()
-                    .map(|surface| surface.z_column)
-                    .collect::<Vec<_>>(),
-                surface_specs.clone(),
-            ))
-        }
-    };
+    }
+    payload.link = Some(InverseLink::Standard(StandardLink::Probit));
+    payload.resolved_termspec = Some(marginal);
+    if let Some(law) = result.joint_latent_law.as_ref() {
+        let (z_columns, surfaces) = joint_latent_law_surfaces(
+            &result,
+            law,
+            conditional.as_ref(),
+            &slope_formula,
+            &parsed.response,
+            &z_column,
+        )?;
+        payload.z_columns = z_columns;
+        payload.resolved_slopespecs = surfaces;
+        payload.survival_marginal_slope_joint_latent_law = Some(law.clone());
+    } else {
+        payload.z_columns = vec![z_column];
+        payload.resolved_slopespecs = vec![slope];
+    }
+    payload.slope_time_basis = result.slope_time_basis;
+    payload.slope_formula = Some(slope_formula);
+    payload.latent_z_normalization = Some(SavedLatentZNormalization {
+        mean: result.z_normalization.mean,
+        sd: result.z_normalization.sd,
+    });
+    // The law the rows were integrated against (gam#2923): the standard normal of the closed form,
+    // or the declared finite law, with the atoms it was compressed from (gam#2928). The two maps of
+    // the score are applied before either.
+    payload.latent_measure = Some(result.latent_measure);
+    payload.declared_latent_law = result.declared_latent_law;
+    payload.declared_latent_law_compression = result
+        .latent_law_compression
+        .as_ref()
+        .map(crate::inference::model::SavedDeclaredLawCompression::from);
+    payload.latent_law_consumed = Some(result.latent_law_consumed);
+    payload.latent_z_conditional_calibration = conditional;
+    payload.baseline_slope = Some(result.baseline_slope);
+    payload.score_warp_runtime = result.score_warp_runtime;
+    payload.link_deviation_runtime = result.link_dev_runtime;
+    payload.survival_marginal_slope_score_covariance = Some(score_covariance);
+    Ok(payload)
+}
 
-    let mut payload = assemble_survival_marginal_slope_payload(
-        SurvivalMarginalSlopeInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            fit_result: ms_result.fit.clone(),
-            frailty,
-            survival_entry: entryname,
-            survival_exit: exitname,
-            survival_event: eventname,
-            survivalspec: "net".to_string(),
-            baseline_cfg,
-            time_basis,
-            survival_likelihood_label: survival_likelihood_modename(
-                SurvivalLikelihoodMode::MarginalSlope,
+/// The score columns and slope surfaces of a fit anchored on the joint law of its `K ≥ 2` scores,
+/// one of each per coordinate (gam#2929). The law carries each coordinate's unit map (gam#4331).
+/// What such a saved model could not predict with is refused here.
+fn joint_latent_law_surfaces(
+    result: &SurvivalMarginalSlopeFitResult,
+    law: &crate::survival::marginal_slope::SurvivalJointLatentLaw,
+    conditional: Option<&LatentZConditionalCalibration>,
+    slope_formula: &str,
+    response: &str,
+    z_column: &str,
+) -> Result<(Vec<String>, Vec<TermCollectionSpec>), String> {
+    use gam_terms::inference::formula_dsl::{
+        marginal_slope_surfaces, parse_matching_auxiliary_formula,
+    };
+    let k = law.score_dim;
+    let specs = result.slope_surface_specs.as_ref().filter(|specs| specs.len() == k).ok_or_else(
+        || {
+            format!(
+                "survival marginal-slope joint latent law is K={k} but the fit carries no \
+                 per-score slope surface specs to rebuild its surfaces"
             )
-            .to_string(),
-            resolved_marginalspec: frozen_marginal,
-            resolved_slopespec: frozen_slope,
-            slope_time_basis: ms_result.slope_time_basis.clone(),
-            slope_formula,
-            z_column,
-            latent_z_normalization: SavedLatentZNormalization {
-                mean: ms_result.z_normalization.mean,
-                sd: ms_result.z_normalization.sd,
-            },
-            latent_law_consumed: ms_result.latent_law_consumed.clone(),
-            latent_z_conditional_calibration: persisted_conditional,
-            latent_measure: ms_result.latent_measure.clone(),
-            declared_latent_law: ms_result.declared_latent_law.clone(),
-            declared_latent_law_compression: ms_result
-                .latent_law_compression
-                .as_ref()
-                .map(crate::inference::model::SavedDeclaredLawCompression::from),
-            baseline_slope: ms_result.baseline_slope,
-            timewiggle,
-            score_warp_runtime: ms_result.score_warp_runtime.as_ref(),
-            link_dev_runtime: ms_result.link_dev_runtime.as_ref(),
-            score_covariance: ms_result.persistable_score_covariance()?,
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
         },
     )?;
-    if let Some((law, z_columns, surface_specs)) = joint_state {
-        payload.z_columns = z_columns;
-        payload.resolved_slopespecs = surface_specs;
-        payload.survival_marginal_slope_joint_latent_law = Some(law);
+    if let Some(reason) =
+        joint_latent_law_calibration_save_refusal(conditional, &result.latent_z_calibrations, law)
+    {
+        return Err(reason);
     }
-    Ok(payload)
+    if law.conditional.is_some() && !result.latent_conditioning_reproducible {
+        return Err("survival marginal-slope joint latent law transports its law by a conditional \
+                    covariance fitted on the marginal design frozen before the spatial \
+                    length-scale search, and that search then moved the design: prediction \
+                    would rebuild a different span. Pin the marginal formula's spatial \
+                    length_scale= if this model must be saved"
+            .to_string());
+    }
+    let (_, parsed_slope) =
+        parse_matching_auxiliary_formula(slope_formula, response, "slope_formula")
+            .map_err(|err| format!("failed to parse the slope formula again: {err}"))?;
+    let surfaces = marginal_slope_surfaces(&parsed_slope, z_column)?;
+    if surfaces.len() != k {
+        return Err(format!(
+            "survival marginal-slope joint latent law is K={k} but the slope formula declares {} \
+             surfaces",
+            surfaces.len()
+        ));
+    }
+    let columns = surfaces.into_iter().map(|surface| surface.z_column).collect();
+    Ok((columns, specs.clone()))
 }
 
 /// Why a fit anchored on the joint latent law of `K ≥ 2` scores cannot be saved
@@ -1489,298 +970,52 @@ fn joint_latent_law_calibration_save_refusal(
     None
 }
 
+/// The saved model of a transformation or Weibull survival fit. A fit with one block per cause is a
+/// cause-specific model.
 pub(crate) fn payload_for_survival_transformation(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    rp_result: crate::fit_orchestration::SurvivalTransformationFitResult,
+    result: crate::fit_orchestration::SurvivalTransformationFitResult,
 ) -> Result<FittedModelPayload, String> {
-    use crate::survival::construction::survival_likelihood_modename;
-
-    let parsed = parse_formula(&formula)
-        .map_err(|err| format!("failed to re-parse survival transformation formula: {err}"))?;
-    let (entryname, exitname, eventname) = parse_surv_response(&parsed.response)?
-        .ok_or_else(|| "survival transformation FFI requires Surv(...) response".to_string())?;
-    let likelihood_label = survival_likelihood_modename(rp_result.likelihood_mode).to_string();
-
-    let cause_count = rp_result.fit.blocks.len().max(1);
-    let is_joint_cause_specific = cause_count > 1;
-
-    let mut payload = assemble_survival_transformation_payload(
-        SurvivalTransformationInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            fit_result: rp_result.fit.clone(),
-            survival_entry: entryname,
-            survival_exit: exitname,
-            survival_event: eventname,
-            survivalspec: if is_joint_cause_specific {
-                "cause-specific".to_string()
-            } else {
-                "net".to_string()
-            },
-            cause_count: is_joint_cause_specific.then_some(cause_count),
-            baseline_cfg: rp_result.baseline_cfg.clone(),
-            time_basis: rp_result.time_basis.clone(),
-            survival_likelihood_label: likelihood_label,
-            resolved_termspec: rp_result.resolvedspec,
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: None,
-        },
-    )?;
-    payload.weight_column = fit_config.weight_column.clone();
-    Ok(payload)
-}
-
-/// The saved model of a Gaussian location-scale fit: the builder
-/// `fit_formula_to_payload` uses. It is public so a caller that keeps the fit
-/// result, and with it the fitted block states the payload does not persist,
-/// saves that fit through the same route (#3001).
-pub fn payload_for_gaussian_location_scale(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-    ls_result: GaussianLocationScaleFitResult,
-) -> Result<FittedModelPayload, String> {
-    let response_scale = ls_result.response_scale;
-    let sigma_floor = ls_result.sigma_floor;
-    let frozen_meanspec = freeze_term_collection_from_design(
-        &ls_result.fit.meanspec_resolved,
-        &ls_result.fit.mean_design,
-    )
-    .map_err(|err| format!("failed to freeze gaussian location-scale mean spec: {err}"))?;
-    let frozen_noisespec = freeze_term_collection_from_design(
-        &ls_result.fit.noisespec_resolved,
-        &ls_result.fit.noise_design,
-    )
-    .map_err(|err| format!("failed to freeze gaussian location-scale noise spec: {err}"))?;
-
-    let noise_formula = fit_config
-        .noise_formula
-        .clone()
-        .ok_or_else(|| "gaussian location-scale requires noise_formula".to_string())?;
-
-    let fit = ls_result.fit.fit;
-    let wiggle = location_scale_wiggle_from_parts(
-        ls_result.wiggle_knots,
-        ls_result.wiggle_degree,
-        ls_result.wiggle_penalty_metadata,
-    );
-
-    // Thin adapter over the shared core assembler; the FFI freezes the mean and
-    // noise specs from their designs and reads offset columns from the
-    // FitConfig. See `assemble_location_scale_payload`.
-    assemble_location_scale_payload(
-        LocationScaleInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            noise_formula,
-            resolved_termspec: frozen_meanspec,
-            resolved_termspec_noise: frozen_noisespec,
-            fit_result: fit,
-            wiggle,
-        },
-        LocationScaleResponse::Gaussian {
-            response_scale,
-            sigma_floor,
-            base_link: None,
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
-        },
-    )
-}
-
-/// Saved payload of a joint multi-level expectile fit: the Gaussian
-/// location-scale payload of its `μ`/`σ` surfaces, tagged with the joint
-/// estimator that turns them into one non-crossing curve per level.
-pub(crate) fn payload_for_joint_expectile(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-    joint: ExpectileLocationScaleFitResult,
-) -> Result<FittedModelPayload, String> {
-    let noise_formula = crate::fit_orchestration::expectile_noise_formula(&formula, fit_config)
-        .map_err(|error| error.to_string())?;
-    let location_scale_config = FitConfig {
-        noise_formula: Some(noise_formula),
-        ..fit_config.clone()
-    };
-    let mut payload = payload_for_gaussian_location_scale(
+    let causes = result.fit.blocks.len();
+    let mut payload = new_survival_payload(
         formula,
+        royston_parmar(result.likelihood_mode, None, FrailtySpec::None),
+        ResponseFamily::RoystonParmar.name(),
+        result.fit,
         dataset,
-        &location_scale_config,
-        joint.location_scale,
+        fit_config,
+        &result.baseline_cfg,
+        &result.time_basis,
     )?;
-    payload.family = JOINT_EXPECTILE_FAMILY_TAG.to_string();
-    payload.estimator = FittedEstimator::ExpectileLocationScale {
-        levels: joint.levels,
-        standardized_expectiles: joint.standardized_expectiles,
-    };
+    if causes > 1 {
+        payload.survivalspec = Some("cause-specific".to_string());
+        payload.survival_cause_count = Some(causes);
+        payload.survival_endpoint_names =
+            Some((1..=causes).map(|cause| format!("cause_{cause}")).collect());
+    }
+    payload.resolved_termspec = Some(result.resolvedspec);
     Ok(payload)
 }
 
-/// Map the optional link-wiggle basis a location-scale fit may produce, and the
-/// record of its penalties, into the shared [`LocationScaleWiggle`] form. They
-/// are present together or not at all; the coefficients stay in the fit's
-/// `LinkWiggle` block.
-fn location_scale_wiggle_from_parts(
-    knots: Option<Array1<f64>>,
-    degree: Option<usize>,
-    penalty_metadata: Option<WigglePenaltyMetadata>,
-) -> Option<LocationScaleWiggle> {
-    Some(LocationScaleWiggle {
-        knots: knots?.to_vec(),
-        degree: degree?,
-        penalty_metadata: penalty_metadata?,
-    })
-}
-
-pub(crate) fn payload_for_binomial_location_scale(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-    link_kind: InverseLink,
-    ls_result: BinomialLocationScaleFitResult,
-) -> Result<FittedModelPayload, String> {
-    let frozen_meanspec = freeze_term_collection_from_design(
-        &ls_result.fit.meanspec_resolved,
-        &ls_result.fit.mean_design,
-    )
-    .map_err(|err| format!("failed to freeze binomial location-scale threshold spec: {err}"))?;
-    let frozen_noisespec = freeze_term_collection_from_design(
-        &ls_result.fit.noisespec_resolved,
-        &ls_result.fit.noise_design,
-    )
-    .map_err(|err| format!("failed to freeze binomial location-scale noise spec: {err}"))?;
-
-    let noise_formula = fit_config
-        .noise_formula
-        .clone()
-        .ok_or_else(|| "binomial location-scale requires noise_formula".to_string())?;
-
-    let fit = ls_result.fit.fit;
-    let wiggle = location_scale_wiggle_from_parts(
-        ls_result.wiggle_knots,
-        ls_result.wiggle_degree,
-        ls_result.wiggle_penalty_metadata,
-    );
-
-    // Thin adapter over the shared core assembler; the FFI freezes the threshold
-    // and noise specs from their designs and reads offset columns from the
-    // FitConfig. See `assemble_location_scale_payload`.
-    assemble_location_scale_payload(
-        LocationScaleInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            noise_formula,
-            resolved_termspec: frozen_meanspec,
-            resolved_termspec_noise: frozen_noisespec,
-            fit_result: fit,
-            wiggle,
-        },
-        LocationScaleResponse::Binomial { link: link_kind },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
-        },
-    )
-}
-
-/// Assemble the saved-model payload for a genuine-dispersion location-scale fit
-/// (#913): NegativeBinomial / Gamma / Beta / Tweedie with a `noise_formula` on
-/// the overdispersion channel. Mirrors the CLI dispersion save path
-/// (`assemble_location_scale_payload` + `LocationScaleResponse::Dispersion`),
-/// deriving the persisted likelihood and mean base-link from the single
-/// source of truth on [`DispersionFamilyKind`](crate::gamlss::DispersionFamilyKind). The log-precision block
-/// coefficients are the fit's `BlockRole::Scale` block; there is no
-/// link-wiggle and no response standardization for these families.
-pub(crate) fn payload_for_dispersion_location_scale(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-    ls_result: DispersionLocationScaleFitResult,
-) -> Result<FittedModelPayload, String> {
-    let kind = ls_result.kind;
-    let frozen_meanspec = freeze_term_collection_from_design(
-        &ls_result.fit.meanspec_resolved,
-        &ls_result.fit.mean_design,
-    )
-    .map_err(|err| format!("failed to freeze dispersion location-scale mean spec: {err}"))?;
-    let frozen_noisespec = freeze_term_collection_from_design(
-        &ls_result.fit.noisespec_resolved,
-        &ls_result.fit.noise_design,
-    )
-    .map_err(|err| format!("failed to freeze dispersion location-scale noise spec: {err}"))?;
-
-    let noise_formula = fit_config
-        .noise_formula
-        .clone()
-        .ok_or_else(|| "dispersion location-scale requires noise_formula".to_string())?;
-
-    let fit = ls_result.fit.fit;
-
-    assemble_location_scale_payload(
-        LocationScaleInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            noise_formula,
-            resolved_termspec: frozen_meanspec,
-            resolved_termspec_noise: frozen_noisespec,
-            fit_result: fit,
-            wiggle: None,
-        },
-        LocationScaleResponse::Dispersion {
-            likelihood: kind.likelihood_spec(),
-            base_link: kind.base_link(),
-            family_tag: kind.family_tag(),
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
-        },
-    )
-}
-
+/// The saved model of a survival location-scale fit. It is one whatever likelihood the configuration
+/// named: a noise formula or `linkwiggle(...)` selects it under the default `transformation`.
 pub(crate) fn payload_for_survival_location_scale(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    ls_result: crate::fit_orchestration::SurvivalLocationScaleFitResult,
-    time_basis: Option<SavedSurvivalTimeBasis>,
+    result: crate::fit_orchestration::SurvivalLocationScaleFitResult,
+    time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    use crate::survival::construction::{
-        SurvivalLikelihoodMode, parse_survival_baseline_config, survival_likelihood_modename,
-    };
-    // The time basis is CARRIED from the materialization that produced this fit
-    // (#2470). It is not re-derived here: `materialize_survival` switches the
-    // time anchor to the robust interior exit time whenever the data is left
-    // truncated, and the re-derivation this replaced always took the
-    // earliest-entry anchor — so a left-truncated model persisted an anchor its
-    // own fit never centered at, and predict then re-centered the design in a
-    // different affine frame than the coefficients were fitted in.
-    let time_basis = time_basis.ok_or_else(|| {
-        "survival location-scale payload requires the materialized survival time basis".to_string()
-    })?;
-    let parsed = parse_formula(&formula)
-        .map_err(|err| format!("failed to re-parse survival formula for FFI payload: {err}"))?;
-    let (entryname, exitname, eventname) = parse_surv_response(&parsed.response)?
-        .ok_or_else(|| "survival location-scale FFI requires Surv(...) response".to_string())?;
-    // A nonlinear baseline's shape is selected by the fit together with ρ
-    // (#3413), so the saved baseline is the fitted one; a linear baseline has
-    // no coordinates and is the configured one.
-    let baseline_cfg = match ls_result.fit.baseline_config.clone() {
+    let link = result.inverse_link;
+    let term_fit = result.fit;
+    let threshold =
+        frozen(&term_fit.resolved_thresholdspec, &term_fit.threshold_design, "threshold")?;
+    let log_sigma =
+        frozen(&term_fit.resolved_log_sigmaspec, &term_fit.log_sigma_design, "log-sigma")?;
+    // A linear baseline has no parameters that a fit could move (#3413).
+    let baseline = match term_fit.baseline_config {
         Some(fitted) => fitted,
         None => parse_survival_baseline_config(
             &fit_config.baseline_target,
@@ -1790,208 +1025,93 @@ pub(crate) fn payload_for_survival_location_scale(
             fit_config.baseline_makeham,
         )?,
     };
-
-    let fitted_inverse_link = ls_result.inverse_link.clone();
-    // Compact the inner UnifiedFitResult and apply the fitted link state so
-    // downstream prediction can recover the inverse-link parameters from the
-    // saved fit_result. Mirrors the CLI's
-    // compact_saved_survival_location_scale_fit_result helper.
-    let mut fit_result = ls_result.fit.fit.clone();
-    apply_inverse_link_state_to_fit_result(&mut fit_result, &fitted_inverse_link);
-    fit_result.artifacts.survival_link_wiggle_knots = ls_result.wiggle_knots.clone();
-    fit_result.artifacts.survival_link_wiggle_degree = ls_result.wiggle_degree;
-
-    let resolved_thresholdspec = freeze_term_collection_from_design(
-        &ls_result.fit.resolved_thresholdspec,
-        &ls_result.fit.threshold_design,
-    )
-    .map_err(|err| err.to_string())?;
-    let resolved_log_sigmaspec = freeze_term_collection_from_design(
-        &ls_result.fit.resolved_log_sigmaspec,
-        &ls_result.fit.log_sigma_design,
-    )
-    .map_err(|err| err.to_string())?;
-
-    // Thin adapter over the shared core assembler. The FFI's source-specific
-    // work above re-derives the survival metadata and compacts the fit result
-    // with the fitted link state; the canonical payload is assembled by the
-    // same path the CLI uses.
-    assemble_survival_location_scale_payload(
-        SurvivalLocationScaleInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            fit_result,
-            fitted_inverse_link: fitted_inverse_link.clone(),
-            linkwiggle_degree: ls_result.wiggle_degree,
-            linkwiggle_knots: ls_result.wiggle_knots.as_ref().map(|k| k.to_vec()),
-            baseline_timewiggle: None,
-            survival_entry: entryname,
-            survival_exit: exitname,
-            survival_event: eventname,
-            survivalspec: "net".to_string(),
-            baseline_cfg,
-            time_basis,
-            // A location-scale fit result is one whatever the configuration named:
-            // a noise formula or `linkwiggle(...)` selects this model under the
-            // default `transformation` likelihood.
-            survival_likelihood_label: survival_likelihood_modename(
-                SurvivalLikelihoodMode::LocationScale,
-            )
-            .to_string(),
-            time_parameterization: ls_result.fit.time_parameterization,
-            threshold_time_basis: ls_result.fit.threshold_time_basis.clone(),
-            log_sigma_time_basis: ls_result.fit.log_sigma_time_basis.clone(),
-            formula_noise: fit_config.noise_formula.clone(),
-            resolved_thresholdspec,
-            resolved_log_sigmaspec,
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
-        },
-    )
+    // Prediction reads the fitted parameters of the link from the fit.
+    let mut fit = term_fit.fit;
+    apply_inverse_link_state_to_fit_result(&mut fit, &link);
+    fit.artifacts.survival_link_wiggle_knots = result.wiggle_knots.clone();
+    fit.artifacts.survival_link_wiggle_degree = result.wiggle_degree;
+    let mut payload = new_survival_payload(
+        formula,
+        royston_parmar(
+            SurvivalLikelihoodMode::LocationScale,
+            residual_distribution_from_inverse_link(&link),
+            FrailtySpec::None,
+        ),
+        ResponseFamily::RoystonParmar.name(),
+        fit,
+        dataset,
+        fit_config,
+        &baseline,
+        &time_basis,
+    )?;
+    payload.link = Some(link);
+    payload.linkwiggle_degree = result.wiggle_degree;
+    payload.linkwiggle_knots = result.wiggle_knots.map(|knots| knots.to_vec());
+    payload.survival_location_scale_structure = Some(SavedSurvivalLocationScaleStructure {
+        time_parameterization: term_fit.time_parameterization,
+        threshold_time_basis: term_fit.threshold_time_basis,
+        log_sigma_time_basis: term_fit.log_sigma_time_basis,
+    });
+    payload.formula_noise = fit_config.noise_formula.clone();
+    payload.resolved_termspec = Some(threshold);
+    payload.resolved_termspec_noise = Some(log_sigma);
+    Ok(payload)
 }
 
+/// The saved model of a latent survival fit. A frailty whose scale was learned is saved with the
+/// scale it learned.
 pub(crate) fn payload_for_latent_survival(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    request_frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    lat_result: crate::survival::latent::LatentSurvivalTermFitResult,
-    time_basis: Option<SavedSurvivalTimeBasis>,
+    frailty: FrailtySpec,
+    result: crate::survival::latent::LatentSurvivalTermFitResult,
+    time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    payload_for_latent_window(
+    let frailty = match frailty {
+        FrailtySpec::HazardMultiplier { scale: FrailtyScale::Learned { .. }, loading } => {
+            let scale = FrailtyScale::Fixed { sigma: result.latent_sd };
+            FrailtySpec::HazardMultiplier { scale, loading }
+        }
+        known => known,
+    };
+    let terms = frozen(&result.resolvedspec, &result.design, "covariate")?;
+    let mut payload = new_survival_payload(
         formula,
+        FittedFamily::LatentSurvival { frailty },
+        "latent-survival",
+        result.fit,
         dataset,
         fit_config,
-        request_frailty,
-        lat_result.fit,
-        lat_result.resolvedspec,
-        lat_result.design,
-        Some(lat_result.latent_sd),
-        lat_result.baseline_config,
-        true,
-        time_basis,
-    )
+        &result.baseline_config,
+        &time_basis,
+    )?;
+    payload.resolved_termspec = Some(terms);
+    Ok(payload)
 }
 
+/// The saved model of a latent binary fit.
 pub(crate) fn payload_for_latent_binary(
     formula: String,
     dataset: &EncodedDataset,
     fit_config: &FitConfig,
-    request_frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    lat_result: crate::survival::latent::LatentBinaryTermFitResult,
-    time_basis: Option<SavedSurvivalTimeBasis>,
+    frailty: FrailtySpec,
+    result: crate::survival::latent::LatentBinaryTermFitResult,
+    time_basis: SavedSurvivalTimeBasis,
 ) -> Result<FittedModelPayload, String> {
-    payload_for_latent_window(
+    let terms = frozen(&result.resolvedspec, &result.design, "covariate")?;
+    let mut payload = new_survival_payload(
         formula,
+        FittedFamily::LatentBinary { frailty },
+        "latent-binary",
+        result.fit,
         dataset,
         fit_config,
-        request_frailty,
-        lat_result.fit,
-        lat_result.resolvedspec,
-        lat_result.design,
-        None,
-        lat_result.baseline_config,
-        false,
-        time_basis,
-    )
-}
-
-fn payload_for_latent_window(
-    formula: String,
-    dataset: &EncodedDataset,
-    fit_config: &FitConfig,
-    request_frailty: crate::survival::lognormal_kernel::FrailtySpec,
-    fit: UnifiedFitResult,
-    resolvedspec: TermCollectionSpec,
-    cov_design: TermCollectionDesign,
-    learned_latent_sd: Option<f64>,
-    // The baseline the fit's time offsets were realized from, carried on the
-    // fit result. Re-parsing `FitConfig` here saved the user's seed instead of
-    // the fitted baseline, and failed outright when scale/shape were unset
-    // (#2714).
-    baseline_cfg: crate::survival::construction::SurvivalBaselineConfig,
-    is_survival: bool,
-    time_basis: Option<SavedSurvivalTimeBasis>,
-) -> Result<FittedModelPayload, String> {
-    // Carried from the materialization that produced this fit, not re-derived
-    // (#2470) — see `payload_for_survival_location_scale` for the anchor
-    // divergence this closes.
-    let time_basis = time_basis.ok_or_else(|| {
-        "latent survival/binary payload requires the materialized survival time basis".to_string()
-    })?;
-    let parsed = parse_formula(&formula).map_err(|err| {
-        format!("failed to re-parse latent survival formula for FFI payload: {err}")
-    })?;
-    // An interval-censored `SurvInterval(L, R, event)` fit materializes L as its
-    // exit column with no entry column (`materialize/survival.rs`), and every saved
-    // model reader already resolves that response with `parse_surv_interval_response`
-    // (`FittedModel::prediction_required_columns`). The save path must accept it too.
-    let (entryname, exitname, eventname) = match parse_surv_response(&parsed.response)? {
-        Some(names) => names,
-        None => parse_surv_interval_response(&parsed.response)?
-            .map(|names| (None, names.0, names.2))
-            .ok_or_else(|| {
-                "latent survival/binary FFI requires a Surv(...) or SurvInterval(...) response"
-                    .to_string()
-            })?,
-    };
-
-    // For latent survival, splice the fitted latent_sd into the persisted
-    // HazardMultiplier frailty (mirrors CLI behaviour at main.rs:5541).
-    let saved_family = if is_survival {
-        let frailty = match (&request_frailty, learned_latent_sd) {
-            (
-                crate::survival::lognormal_kernel::FrailtySpec::HazardMultiplier {
-                    scale: crate::survival::lognormal_kernel::FrailtyScale::Learned { .. },
-                    loading,
-                },
-                Some(sigma),
-            ) => crate::survival::lognormal_kernel::FrailtySpec::HazardMultiplier {
-                scale: crate::survival::lognormal_kernel::FrailtyScale::Fixed { sigma },
-                loading: *loading,
-            },
-            _ => request_frailty.clone(),
-        };
-        FittedFamily::LatentSurvival { frailty }
-    } else {
-        FittedFamily::LatentBinary {
-            frailty: request_frailty.clone(),
-        }
-    };
-    let model_class_label = if is_survival {
-        "latent-survival".to_string()
-    } else {
-        "latent-binary".to_string()
-    };
-
-    let resolved_termspec = freeze_term_collection_from_design(&resolvedspec, &cov_design)
-        .map_err(|err| err.to_string())?;
-
-    Ok(assemble_latent_window_payload(
-        LatentWindowInputs {
-            formula,
-            data_schema: dataset.schema.clone(),
-            fit_result: fit,
-            family: saved_family,
-            model_class_label,
-            survival_entry: entryname,
-            survival_exit: exitname,
-            survival_event: eventname,
-            baseline_cfg,
-            time_basis,
-            resolved_termspec,
-        },
-        SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
-            offset_column: fit_config.offset_column.clone(),
-            noise_offset_column: fit_config.noise_offset_column.clone(),
-        },
-    ))
+        &result.baseline_config,
+        &time_basis,
+    )?;
+    payload.resolved_termspec = Some(terms);
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -2456,7 +1576,10 @@ mod latent_saved_baseline_tests {
 
         let materialized =
             materialize(formula, &data, &config).expect("latent survival formula must materialize");
-        let survival_time_basis = materialized.survival_time_basis.clone();
+        let survival_time_basis = materialized
+            .survival_time_basis
+            .clone()
+            .expect("a materialized survival fit has its time basis");
         let FitRequest::LatentSurvival(request) = materialized.request else {
             panic!("survival_likelihood=latent must materialize a latent survival request");
         };
@@ -2632,7 +1755,8 @@ mod latent_saved_baseline_tests {
 #[cfg(test)]
 mod survival_payload_decline_tests {
     use super::*;
-    use crate::survival::lognormal_kernel::FrailtySpec;
+    use crate::fit_orchestration::SurvivalTransformationFitResult;
+    use csv::StringRecord;
     use gam_problem::BlockRole;
     use gam_problem::LinearInequalityConstraints;
     use gam_problem::types::{LikelihoodScaleMetadata, LogLikelihoodNormalization};
@@ -2713,16 +1837,39 @@ mod survival_payload_decline_tests {
     /// the same fit with reportable moments, which must still assemble.
     #[test]
     fn a_declined_survival_fit_is_saved_with_its_mode_and_its_decline_979() {
-        let schema = DataSchema { columns: Vec::new() };
-        let payload = new_royston_parmar_survival_payload(
-            "Surv(time, status) ~ x".to_string(),
-            survival_fit(true),
-            schema.clone(),
-            "royston-parmar",
-            None,
-            FrailtySpec::None,
+        let data = gam_data::encode_recordswith_inferred_schema(
+            ["time", "status", "x"].map(String::from).to_vec(),
+            [["1.0", "1", "0.5"], ["2.0", "0", "-0.5"]].map(|row| StringRecord::from(row.to_vec())).to_vec(),
         )
-        .expect("a declined fit saves its converged mode");
+        .expect("two survival rows must encode");
+        let save = |declined: bool| {
+            payload_for_survival_transformation(
+                "Surv(time, status) ~ x".to_string(),
+                &data,
+                &FitConfig::default(),
+                SurvivalTransformationFitResult {
+                    fit: survival_fit(declined),
+                    resolvedspec: TermCollectionSpec {
+                        linear_terms: Vec::new(),
+                        random_effect_terms: Vec::new(),
+                        smooth_terms: Vec::new(),
+                        level: Default::default(),
+                    },
+                    baseline_cfg: parse_survival_baseline_config("linear", None, None, None, None)
+                        .expect("a linear baseline has no parameters"),
+                    likelihood_mode: SurvivalLikelihoodMode::Transformation,
+                    time_basis: SavedSurvivalTimeBasis {
+                        basisname: "linear".to_string(),
+                        degree: None,
+                        knots: None,
+                        keep_cols: None,
+                        anchor: 0.0,
+                    },
+                    time_base_ncols: 2,
+                },
+            )
+        };
+        let payload = save(true).expect("a declined fit saves its converged mode");
         let saved = payload
             .fit_result
             .as_ref()
@@ -2745,15 +1892,8 @@ mod survival_payload_decline_tests {
                 "the refusal must name {needle:?}, got: {refusal}"
             );
         }
-        let payload = new_royston_parmar_survival_payload(
-            "Surv(time, status) ~ x".to_string(),
-            survival_fit(false),
-            schema,
-            "royston-parmar",
-            None,
-            FrailtySpec::None,
-        )
-        .expect("a fit with reportable posterior moments must assemble");
+        let payload =
+            save(false).expect("a fit with reportable posterior moments must assemble");
         assert!(payload.fit_result.is_some(), "the control payload must carry its fit");
     }
 }
