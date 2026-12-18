@@ -81,7 +81,7 @@ where
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
         (self.seen)(target, None);
         no_correction(target, &[1])
@@ -98,7 +98,7 @@ where
                 axis: 0,
                 axis_orders: vec![1],
                 paired_error: f64::INFINITY,
-                resolution_target: next_order_remainder,
+                resolution_target,
                 cause,
             })
     }
