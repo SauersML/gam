@@ -1,5 +1,6 @@
 use super::exact_eval_cache::*;
 use super::family::*;
+use super::flex_index::ScoreLaw;
 use super::flex_row::{FOURTH_DEGREE, HESSIAN_DEGREE, THIRD_DEGREE};
 use super::gradient_paths::*;
 use super::hessian_paths::*;
@@ -71,11 +72,9 @@ impl BernoulliMarginalSlopeFamily {
     }
 
     /// The row's calibrated intercept `a(β)`, the root of `P(a) = Φ(q)` with
-    /// `P(a) = E[Φ(η(a, Z))]` over the row's latent law, and `P′(a)` there in
-    /// the row's calibration unit: `P′/N` with `N = Φ(−|q|)` on a finite-law
-    /// row, whose program writes its constraint in that unit
-    /// ([`CalibrationUnit`], gam#3639), and `P′` itself on the
-    /// standard-normal cells route.
+    /// `P(a) = E[Φ(η(a, Z))]` over the row's latent law, and `P′(a)/N` there, in the
+    /// calibration's unit `N = Φ(−|q|)`
+    /// ([`CalibrationUnit`](crate::latent_anchor::CalibrationUnit), gam#3639).
     ///
     /// The root is solved on the smaller marginal tail in log units,
     /// `log E[Φ(∓η)] = log Φ(∓q)` (gam#3216), by the safeguarded solve the
@@ -126,24 +125,15 @@ impl BernoulliMarginalSlopeFamily {
         let survival_side = marginal.q >= 0.0;
         let log_target = smaller_tail_log_target(marginal.q);
         let grid = self.training_row_grid(row)?;
+        let law = ScoreLaw::declared(grid.as_deref());
         let mut density = f64::NAN;
-        let log_unit = if grid.is_some() { log_target } else { 0.0 };
         let (a, _) = solve_log_tail_root(
             a_init,
             survival_side,
             |a| {
-                let tail = match grid.as_deref() {
-                    None => self.evaluate_denested_calibration_tail(
-                        a,
-                        slope,
-                        beta_h,
-                        beta_w,
-                        survival_side,
-                    )?,
-                    Some(grid) => index.grid_tail(a, slope, grid, survival_side),
-                };
+                let tail = index.tail(a, slope, law, survival_side)?;
                 let residual = tail.log_residual(survival_side, log_target)?;
-                density = tail.density_in_unit(log_unit);
+                density = tail.density_in_unit(log_target);
                 Ok(residual)
             },
             "bernoulli marginal-slope intercept",
