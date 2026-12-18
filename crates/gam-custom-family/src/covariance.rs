@@ -215,6 +215,8 @@ pub(crate) struct JointPosteriorAssembly {
 pub struct LikelihoodQuadratic {
     pub mode: Array1<f64>,
     pub gram: Array2<f64>,
+    /// How many rows `gram` is a sum over.
+    pub rows: usize,
     pub response: Array1<f64>,
     /// The curvature the criterion reads, where the family has another for it
     /// ([`CustomFamily::criterion_curvature_family`]).
@@ -358,6 +360,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
         response: gram.dot(&mode) + penalty_gradient - &inner.gradient,
         mode: mode.clone(),
         gram,
+        rows: specs.iter().map(|spec| spec.design.nrows()).max().unwrap_or(0),
         criterion_gram,
     };
 
@@ -696,7 +699,7 @@ pub fn smoothing_corrected(
             ));
         }
     };
-    let LikelihoodQuadratic { mode, gram, response, criterion_gram } = likelihood;
+    let LikelihoodQuadratic { mode, gram, rows, response, criterion_gram } = likelihood;
     let OuterOptimum { strengths, penalties, .. } = outer;
     let (p, count) = (mode.len(), outer.searched);
     let no_scores = Array2::<f64>::zeros((p, 0));
@@ -777,6 +780,7 @@ pub fn smoothing_corrected(
     let average = |walls: Option<&Walls>| {
         QuadraticFit {
             gram: &gram,
+            rows,
             response: &response,
             penalties,
             strengths,

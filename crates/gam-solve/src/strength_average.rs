@@ -85,6 +85,8 @@ impl NoiseVariance {
 /// after all others.
 pub struct QuadraticFit<'a> {
     pub gram: &'a Array2<f64>,
+    /// How many rows `gram` is a sum over.
+    pub rows: usize,
     pub response: &'a Array1<f64>,
     pub penalties: &'a [CanonicalPenalty],
     pub strengths: &'a Array1<f64>,
@@ -358,8 +360,8 @@ impl QuadraticFit<'_> {
             Some(walls) => walls.root_along(inverse_root)?,
             None => inverse_root.clone(),
         };
-        let Self { gram, penalties, strengths, .. } = *self;
-        Ok(Whitened { gram, penalties, strengths, root })
+        let Self { gram, rows, penalties, strengths, .. } = *self;
+        Ok(Whitened { gram, rows, penalties, strengths, root })
     }
 
     /// The force on the coefficients at the place where the `walls` hold them, or at zero.
