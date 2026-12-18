@@ -901,10 +901,6 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
     let fd = (&h_plus - &h_minus) / (2.0 * eps);
     let (plan, rows, _) = hphi_at(&states);
     let base = JeffreysHphiDriftBase::new(&plan, rows).expect("the drift base");
-    let moved = family
-        .joint_jeffreys_information_directional_derivative_with_specs(&states, &specs, &direction)
-        .expect("Hdot[delta]")
-        .expect("Hdot[delta] present");
     let moved_axes = family
         .joint_jeffreys_information_second_directional_all_axes_with_specs(
             &states, &specs, &direction,
@@ -912,7 +908,7 @@ pub(crate) fn binomial_location_scale_expected_hphi_drift_matches_finite_differe
         .expect("H2dot[delta, .]")
         .expect("H2dot[delta, .] present");
     let moved_axes = base.rotate_axes(&moved_axes).expect("rotated second derivatives");
-    let analytic = base.curvature_drift(&moved, &moved_axes).expect("hphi drift");
+    let analytic = base.curvature_drift(&base.information(&direction), &moved_axes).expect("hphi drift");
     assert_close_matrix(&analytic, &fd, 1e-7, "expected H_phi drift");
 }
 
