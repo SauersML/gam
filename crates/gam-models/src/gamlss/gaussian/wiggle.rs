@@ -412,35 +412,13 @@ impl CustomFamily for GaussianLocationScaleWiggleFamily {
         if spec.name != "wiggle" {
             return Ok((spec.design.clone(), spec.offset.clone()));
         }
-        if block_states.is_empty() {
+        let Some(state) = block_states.get(Self::BLOCK_MU) else {
             return Err(GamlssError::UnsupportedConfiguration {
                 reason: "Gaussian wiggle geometry requires mean block".to_string(),
             }
             .into());
-        }
-        let eta_mu = &block_states[Self::BLOCK_MU].eta;
-        if eta_mu.len() != self.y.len() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: "Gaussian wiggle geometry input size mismatch".to_string(),
-            }
-            .into());
-        }
-        let x = self.wiggle_design(eta_mu.view())?;
-        if x.ncols() != spec.design.ncols() {
-            return Err(GamlssError::DimensionMismatch {
-                reason: format!(
-                    "Gaussian dynamic wiggle design col mismatch: got {}, expected {}",
-                    x.ncols(),
-                    spec.design.ncols()
-                ),
-            }
-            .into());
-        }
-        let nrows = x.nrows();
-        Ok((
-            DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(x)),
-            Array1::zeros(nrows),
-        ))
+        };
+        self.warp_geometry(spec, state.eta.view())
     }
 
     fn block_geometry_is_dynamic(&self) -> bool {
