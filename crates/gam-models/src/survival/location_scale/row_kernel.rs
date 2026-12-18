@@ -2920,7 +2920,7 @@ impl SurvivalLocationScaleFamily {
         }
 
         let products = groups
-            .par_iter()
+            .into_par_iter()
             .enumerate()
             .map(|(slot, group)| {
                 let left =
