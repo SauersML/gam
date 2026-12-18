@@ -60,9 +60,8 @@ use super::conditional_score_covariance::ConditionalScoreCovariance;
 use super::family::*;
 use super::gradient_paths::*;
 use super::*;
-use gam_math::jet_scalar::{JetScalar, SymmetricQuadraticCoefficients};
+use gam_math::jet_scalar::{JetField, JetScalar, SymmetricQuadraticCoefficients};
 use gam_math::jet_tower::Tower4;
-use gam_math::nested_dual::JetField;
 use crate::latent_anchor::{
     AnchorDensity, AnchorGridOwned, AnchorRoot, AnchorTaylor, solve_anchor_root,
 };

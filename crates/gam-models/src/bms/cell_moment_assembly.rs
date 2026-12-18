@@ -198,7 +198,7 @@ impl BernoulliMarginalSlopeFamily {
         grid: &EmpiricalZGrid,
     ) -> Result<S, String> {
         let observed_slope = p[1].scale(self.probit_frailty_scale());
-        let observed_slope_value = gam_math::nested_dual::JetField::value(&observed_slope);
+        let observed_slope_value = gam_math::jet_scalar::JetField::value(&observed_slope);
         let taylor = match self
             .intercept_warm_starts
             .as_ref()
@@ -234,7 +234,7 @@ impl BernoulliMarginalSlopeFamily {
         let observed_slope = p[1].scale(self.probit_frailty_scale());
         let eta = a_jet.add(&observed_slope.scale(self.z[row]));
         let signed = eta.scale(2.0 * self.y[row] - 1.0);
-        let m_signed = gam_math::nested_dual::JetField::value(&signed);
+        let m_signed = gam_math::jet_scalar::JetField::value(&signed);
         if !(m_signed.is_finite() || m_signed == f64::INFINITY) {
             return Err(format!(
                 "empirical rigid jet: non-finite signed margin {m_signed} at row {row}"

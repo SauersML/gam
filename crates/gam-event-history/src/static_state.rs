@@ -18,7 +18,7 @@ use crate::cohort::EventHistoryError;
 use crate::marginal::{FilteredNode, Spell, SubjectInputs, centred_baseline, condition};
 use crate::scalar::{add_real, div, exp, ln, sqrt};
 use gam_linalg::roundoff::accumulation_growth;
-use gam_math::nested_dual::{JET_ORDER_CAP, JetField};
+use gam_math::jet_scalar::{JET_ORDER_CAP, JetField};
 use std::sync::Arc;
 
 /// Newton steps that carry every derivative order a jet holds from a converged

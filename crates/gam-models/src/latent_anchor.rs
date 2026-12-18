@@ -45,7 +45,7 @@
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use gam_linalg::utils::splitmix64_hash;
-use gam_math::nested_dual::JetField;
+use gam_math::jet_scalar::JetField;
 use gam_math::probability::{
     normal_cdf_and_pdf, normal_logcdf, normal_logcdf_derivatives,
     normal_logcdf_derivatives_through_sixth, signed_probit_logcdf_and_mills_ratio,

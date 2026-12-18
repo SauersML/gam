@@ -6,7 +6,6 @@ pub mod gaussian_reciprocal;
 pub mod half_line_normal;
 pub mod jet_scalar;
 pub mod jet_tower;
-pub mod nested_dual;
 /// The speed-gate harness (#932): paired, interleaved, order-randomised timing, so that a gate can
 /// tell a regression from a busy machine. The integration tests of other crates measure with it,
 /// and a `#[cfg(test)]` item cannot cross a crate boundary.
