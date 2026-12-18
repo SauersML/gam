@@ -347,14 +347,16 @@ fn every_derivative_is_that_of_the_value() {
         [-0.3, 0.4, 0.9],
     ];
     let w = array![0.5, -0.3, 0.8, 0.1, -0.6, 0.4];
-    for (name, c) in [
-        ("sparse", array![0.1, 0.2, 0.1, 0.15, 0.05, 0.08]),
-        ("fading", array![5.0, 8.0, 6.0, 9.0, 4.0, 3.0]),
-        ("half silent", array![400.0, 300.0, 500.0, 200.0, 0.5, 0.2]),
+    for (name, c, span) in [
+        ("sparse", array![0.1, 0.2, 0.1, 0.15, 0.05, 0.08], &whole),
+        ("sparse, narrow", array![0.1, 0.2, 0.1, 0.15, 0.05, 0.08], &narrow),
+        ("fading", array![5.0, 8.0, 6.0, 9.0, 4.0, 3.0], &whole),
+        ("fading, narrow", array![5.0, 8.0, 6.0, 9.0, 4.0, 3.0], &narrow),
+        ("half silent", array![400.0, 300.0, 500.0, 200.0, 0.5, 0.2], &whole),
+        // Those rows silence both directions of the narrow span. These leave one of them open.
+        ("half silent, narrow", array![5.0, 300.0, 2.0, 3.0, 0.5, 0.2], &narrow),
     ] {
-        let rows = Rows { x: x.clone(), c, w: w.clone() };
-        check_every_derivative(name, &rows, &whole);
-        check_every_derivative(&format!("{name}, narrow"), &rows, &narrow);
+        check_every_derivative(name, &Rows { x: x.clone(), c, w: w.clone() }, span);
     }
     // The third direction carries a few ten-thousandths of an observation.
     let mut barely = x.clone();
