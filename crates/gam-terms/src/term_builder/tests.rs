@@ -1030,8 +1030,8 @@ fn shaped_tensor_defaults_every_margin_to_a_bspline_and_refuses_cr() {
 }
 
 /// The notes on terms that share variables say what the fit does. `ti()` leaves nothing to the
-/// curves beside it, a smooth with a shape keeps everything, and all levels of a `by=` have the
-/// same variable.
+/// curves beside it, a smooth with a shape keeps everything, all levels of a `by=` have the same
+/// variable, and `x:z` is no function of `x`.
 #[test]
 fn notes_on_shared_variables_say_what_the_fit_does() {
     let notes = |formula: &str, ds: &Dataset| {
@@ -1045,11 +1045,17 @@ fn notes_on_shared_variables_say_what_the_fit_does() {
     assert!(!anova.contains("has the variables of"), "{anova}");
     let nested = notes("y ~ s(x) + te(x, z)", &plane);
     assert!(nested.contains("only the rest of the effect of its variables"), "{nested}");
+    let line = notes("y ~ x + matern(x, z)", &plane);
+    assert!(line.contains("leaves `x` to the linear terms"), "{line}");
+    let product = notes("y ~ x:z + s(x)", &plane);
+    assert!(!product.contains("the linear"), "{product}");
     let shaped = notes("y ~ x + s(x, shape=monotone_increasing)", &plane);
     assert!(shaped.contains("leave out the linear `x`"), "{shaped}");
     assert!(!shaped.contains("leaves `x`"), "{shaped}");
     let curves = notes("y ~ s(x, bs=tps) + s(z, bs=tps)", &plane);
     assert!(curves.contains("write `tps(x, z)`"), "{curves}");
+    let surface = notes("y ~ matern(x, z)", &plane);
+    assert!(!surface.contains("one curve for each variable"), "{surface}");
     let by_level = notes("y ~ s(x, by=g, bs=tps)", &factor_dataset());
     assert!(!by_level.contains("one curve for each variable"), "{by_level}");
 }

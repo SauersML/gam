@@ -258,7 +258,9 @@ fn smoothing_corrected_factorized_backend<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::predict::test_support::{corrected_half_normal_fit, mean_fit, profiled_fit};
+    use crate::predict::test_support::{
+        corrected_half_normal_fit, half_normal_fit, mean_fit, profiled_fit,
+    };
     use InferenceCovarianceMode::{Conditional, SmoothingCorrected};
     use gam_linalg::roundoff::accumulation_band;
     use gam_solve::constrained_posterior::{
@@ -314,6 +316,20 @@ mod tests {
             let free = applied(&fit);
             assert!((free - 1.5625).abs() <= accumulation_band(8, 1.5625), "{free:e}");
         }
+    }
+
+    /// gam#2385: without a stored covariance the Hessian and the bound together give that of the
+    /// truncated law, `1 − 2/π` for a half-normal, and not the 1 of the Hessian alone.
+    #[test]
+    fn a_bound_narrows_the_covariance_that_the_hessian_gives_2385() {
+        let mut fit = half_normal_fit();
+        fit.covariance_conditional = None;
+        let found = reported_covariance(&fit, 1, Conditional, "band")
+            .expect("a covariance")
+            .apply_columns(&array![[1.0]])
+            .expect("V")[[0, 0]];
+        let truncated = 1.0 - std::f64::consts::FRAC_2_PI;
+        assert!((found - truncated).abs() <= accumulation_band(8, 1.0), "{found}, not {truncated}");
     }
 
     #[test]

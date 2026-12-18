@@ -11,7 +11,8 @@ use crate::rho_optimizer::{
     InnerProgressFeedback, OuterEvalOrder, OuterProblem, OuterResult, SeedOutcome,
     probe_face_for_a_lower_basin,
 };
-use gam_problem::{Derivative, OrderedRhoBounds, OuterEval};
+use crate::seeding::OrderedRhoBounds;
+use gam_problem::{Derivative, OuterEval};
 use std::sync::atomic::AtomicUsize;
 
 /// What every search of one fit reads.
@@ -533,7 +534,7 @@ pub(crate) fn freeze_lambda_search_nuisance_at_canonical_anchor(
             &reml_state.canonical_penalties,
         )
         .map_err(EstimationError::LayoutError)?;
-    let envelope = gam_problem::OrderedRhoBounds::envelope(
+    let envelope = OrderedRhoBounds::envelope(
         domain_lower.iter().copied(),
         domain_upper.iter().copied(),
     )?;

@@ -3,10 +3,10 @@
 
 use crate::predict::FittedModelPredictExt;
 use crate::predict::table::{
-    PredictOptions, Prediction, RowInputs, chunk_rows, in_row_chunks, predict_table,
+    PredictOptions, Prediction, RowInputs, chunk_rows, in_row_chunks, predict_table, saved_weights,
 };
 use gam_data::EncodedDataset;
-use gam_models::fit_orchestration::resolve_weight_column;
+use gam_models::fit_orchestration::{FitFailure, WorkflowError};
 use gam_models::inference::generative::{
     GenerativeSpec, NoiseModel, family_noise_parameter, generativespec_from_predict,
 };
@@ -28,7 +28,7 @@ use std::collections::HashMap;
 pub fn generative_spec_for_saved_model(
     model: &FittedModel,
     table: &EncodedDataset,
-) -> Result<GenerativeSpec, String> {
+) -> Result<GenerativeSpec, WorkflowError> {
     let class = model.predict_model_class();
     // An expectile target names asymmetric least-squares surfaces, not a law of the response.
     if !matches!(model.estimator(), FittedEstimator::Likelihood) {
@@ -36,10 +36,13 @@ pub fn generative_spec_for_saved_model(
             "{} family {:?} defines no observation-replicate sampler",
             class.name(),
             model.family
-        ));
+        )
+        .into());
     }
     let col_map = &table.column_map();
-    let missing = |channel: &str| format!("the saved {} model has no {channel}", class.name());
+    let missing = |channel: &str| {
+        FitFailure::input(format!("the saved {} model has no {channel}", class.name()))
+    };
     match class {
         PredictModelClass::Survival => window_law(model, table, col_map),
         PredictModelClass::TransformationNormal => {
@@ -62,8 +65,7 @@ pub fn generative_spec_for_saved_model(
             let (mean, dispersion) = plugin_law(model, table, col_map)?;
             let dispersion = dispersion.ok_or_else(|| missing("dispersion"))?;
             let noise =
-                NoiseModel::from_likelihood_with_per_row_dispersion(&model.likelihood(), dispersion)
-                    .map_err(|error| error.to_string())?;
+                NoiseModel::from_likelihood_with_per_row_dispersion(&model.likelihood(), dispersion)?;
             Ok(GenerativeSpec { mean, noise })
         }
         PredictModelClass::Standard
@@ -80,20 +82,18 @@ fn pooled_scale_law(
     table: &EncodedDataset,
     col_map: &HashMap<String, usize>,
     class: PredictModelClass,
-) -> Result<GenerativeSpec, String> {
-    let weights = model
-        .weight_column
-        .as_deref()
-        .map(|column| resolve_weight_column(table, col_map, Some(column)))
-        .transpose()?;
+) -> Result<GenerativeSpec, WorkflowError> {
+    let weights = saved_weights(model, table, col_map)?;
     let likelihood = model.likelihood();
-    let cascade = model.saved_residual_cascade().map_err(String::from)?;
+    let cascade = model.saved_residual_cascade()?;
     let (mean, scale, trial_weights) = match cascade {
         Some((_, cascade)) => {
             let prediction = predict_table(model, table, &PredictOptions::default())?;
             let mean = prediction.column("mean_plugin");
-            let mean = mean.ok_or("a residual cascade publishes no plug-in mean")?.to_vec();
-            (Array1::from_vec(mean), Some(cascade.sigma2.sqrt()), false)
+            let mean = mean.ok_or_else(|| {
+                FitFailure::invariant("a residual cascade publishes no plug-in mean")
+            })?;
+            (Array1::from_vec(mean.to_vec()), Some(cascade.sigma2.sqrt()), false)
         }
         None => {
             let fit = saved_fit_result(model)?;
@@ -102,8 +102,7 @@ fn pooled_scale_law(
                     fit.likelihood_scale,
                     fit.standard_deviation,
                     &likelihood,
-                )
-                .map_err(|error| error.to_string())?,
+                )?,
                 _ => None,
             };
             let (mean, _) = plugin_law(model, table, col_map)?;
@@ -114,8 +113,8 @@ fn pooled_scale_law(
         eta: mean.clone(),
         mean,
     };
-    generativespec_from_predict(prediction, likelihood, scale, weights.as_ref(), trial_weights)
-        .map_err(|error| error.to_string())
+    let weights = weights.as_ref();
+    Ok(generativespec_from_predict(prediction, likelihood, scale, weights, trial_weights)?)
 }
 
 /// Each row's plug-in mean, and its fitted scale where the class has one.
@@ -123,25 +122,21 @@ fn plugin_law(
     model: &FittedModel,
     table: &EncodedDataset,
     col_map: &HashMap<String, usize>,
-) -> Result<(Array1<f64>, Option<Array1<f64>>), String> {
-    let predictor = model.predictor()?;
+) -> Result<(Array1<f64>, Option<Array1<f64>>), WorkflowError> {
+    let predictor = model.predictor().map_err(FitFailure::input)?;
     let inputs = RowInputs::new(model, table, col_map, &PredictOptions::default())?;
     let chunk = chunk_rows(saved_fit_result(model)?.beta.len());
     let law = in_row_chunks(table.values.nrows(), chunk, |rows| {
         let input = inputs.of(rows)?;
-        let mean = predictor
-            .predict_plugin_response(&input)
-            .map_err(|error| error.to_string())?
-            .mean;
-        let scale = predictor
-            .fitted_scale()
-            .map(|scale| scale.family_scale(&input))
-            .transpose()
-            .map_err(|error| error.to_string())?;
+        let mean = predictor.predict_plugin_response(&input)?.mean;
+        let scale =
+            predictor.fitted_scale().map(|scale| scale.family_scale(&input)).transpose()?;
         Ok(columns([Some(mean), scale].into_iter().flatten()))
     })?;
     let mut columns = law.columns.into_iter().map(|(_, values)| Array1::from_vec(values));
-    let mean = columns.next().ok_or("the plug-in law of a table has no mean")?;
+    let mean = columns
+        .next()
+        .ok_or_else(|| FitFailure::invariant("the plug-in law of a table has no mean"))?;
     Ok((mean, columns.next()))
 }
 
@@ -157,7 +152,7 @@ fn window_law(
     model: &FittedModel,
     table: &EncodedDataset,
     col_map: &HashMap<String, usize>,
-) -> Result<GenerativeSpec, String> {
+) -> Result<GenerativeSpec, WorkflowError> {
     let (offset, noise_offset) = PredictOptions::default().offsets(model, table, col_map)?;
     let rows = table.values.nrows();
     let law = in_row_chunks(rows, chunk_rows(saved_fit_result(model)?.beta.len()), |rows| {
@@ -214,7 +209,7 @@ impl Windows<'_> {
 
     /// The survival of every row to its exit time, then the incidence of each cause by then where
     /// the model has several.
-    fn occupancy(&self) -> Result<Vec<Array1<f64>>, String> {
+    fn occupancy(&self) -> Result<Vec<Array1<f64>>, WorkflowError> {
         let conditional = InferenceCovarianceMode::Conditional;
         let of_exit = |surface: &Array2<f64>| surface.column(0).to_owned();
         if self.model.survival_cause_count.is_some_and(|causes| causes > 1) {
@@ -225,7 +220,7 @@ impl Windows<'_> {
     }
 
     /// The probability of each event code, one column per code.
-    fn code_probabilities(&self) -> Result<Vec<Array1<f64>>, String> {
+    fn code_probabilities(&self) -> Result<Vec<Array1<f64>>, WorkflowError> {
         let likelihood = require_saved_survival_likelihood_mode(self.model)?;
         if matches!(
             likelihood,
@@ -237,7 +232,8 @@ impl Windows<'_> {
         }
         let at_exit = self.occupancy()?;
         // Every row is event-free at the time origin, so only a later entry conditions its window.
-        let times = resolve_saved_survival_time_columns(self.model, self.col_map)?;
+        let times = resolve_saved_survival_time_columns(self.model, self.col_map)
+            .map_err(FitFailure::input)?;
         let entry = |row: usize| times.row_entry_time(self.data, row);
         let late: Vec<usize> = (0..self.data.nrows()).filter(|&row| entry(row) > 0.0).collect();
         let mut at_entry: Vec<Array1<f64>> =
@@ -270,7 +266,9 @@ impl Windows<'_> {
                 columns.iter().map(|column| column[row]).collect()
             };
             let window = window_code_probabilities(&of_row(&at_entry), &of_row(&at_exit))
-                .map_err(|error| format!("the follow-up window of row {row}: {error}"))?;
+                .map_err(|reason| {
+                    FitFailure::numerical(format!("the follow-up window of row {row}: {reason}"))
+                })?;
             for (column, probability) in codes.iter_mut().zip(window) {
                 column[row] = probability;
             }
@@ -365,6 +363,7 @@ mod tests {
         let model = FittedModel::from_payload(payload);
         let error = generative_spec_for_saved_model(&model, &table(&[], Array2::zeros((1, 0))))
             .expect_err("an expectile estimator alone does not define an observation sampler");
+        let error = error.to_string();
         assert!(error.contains("expectile(0.9)") && error.contains("no observation-replicate"));
     }
 

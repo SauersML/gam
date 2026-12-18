@@ -5,9 +5,10 @@ use super::*;
 use crate::estimate::evaluation::with_external_reml_state;
 use crate::estimate::ExternalOptimOptions;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::laplace_sampler_contract::{
-    AxisBreakpoint, BlockQuadratureMarginal, BlockQuadratureMoments, BlockQuadratureOrderRefusal,
-    BlockQuadratureOrderStep, BlockQuadratureRefusal, CompositeAxisMarginal, CompositeNode,
+use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
+use crate::estimate::reml::block_quadrature_contract::{
+    AxisBreakpoint, BlockQuadratureMarginal, BlockQuadratureMoments, BlockQuadratureOrderStep,
+    CompositeAxisMarginal, CompositeNode,
 };
 use gam_terms::smooth::BlockwisePenalty;
 use std::sync::Mutex;

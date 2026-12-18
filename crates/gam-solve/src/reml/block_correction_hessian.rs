@@ -89,7 +89,7 @@ pub(super) enum PieceRule<'r> {
     /// The composite Gauss–Kronrod rule on the latched partition: fixed nodes in
     /// the oriented standardized axis, never truncated.
     Composite {
-        nodes: &'r [gam_problem::laplace_sampler_contract::CompositeNode],
+        nodes: &'r [crate::estimate::reml::block_quadrature_contract::CompositeNode],
     },
 }
 
@@ -372,7 +372,7 @@ impl AxisEnd {
         value: f64,
         log_mass_gradient: f64,
         side: usize,
-        cut: gam_problem::laplace_sampler_contract::BlockAxisCut,
+        cut: crate::estimate::reml::block_quadrature_contract::BlockAxisCut,
         axis: &AxisMotion,
         mode: &ModeMotion,
         pairs: &[(usize, usize)],
@@ -690,7 +690,7 @@ fn piece_second_order(
         );
     }
     let transport = if cuts.iter().any(Option::is_some) {
-        let end = |cut: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>, open: f64| {
+        let end = |cut: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>, open: f64| {
             cut.map_or(open, |cut| sqrt_lambda * cut.t)
         };
         Some(

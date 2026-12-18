@@ -9,6 +9,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pytest
+from scipy import stats
 
 import gamfit
 
@@ -178,7 +179,6 @@ def test_a_smooth_by_a_number_is_linear_in_it_beyond_the_data(gaussian):
 
 
 def test_the_level_and_the_estimated_scale_set_the_width(gaussian):
-    stats = pytest.importorskip("scipy.stats")
     effects = [gaussian.partial_dependence("s(x, by=z, k=8)", 20 * [0.5], level=0.95)] + [
         gaussian.partial_dependence("s(x, by=z, k=8)", n_points=30, level=level)
         for level in (0.95, 0.95, 0.99)

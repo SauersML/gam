@@ -2,18 +2,19 @@
 //! designs and synthetic responses.
 
 use crate::errors::{
-    DataError, FormulaError, detach_py_result, detach_typed_py_result, frame_error_to_pyerr,
-    py_value_error,
+    DataError, FormulaError, detach_py_result, detach_typed_py_result, py_value_error,
+    workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use crate::survival::survival_surfaces_into_py;
 use crate::table::PyEncodedTable;
 use gam::data::EncodedDataset;
+use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::families::inference::saved_summary::prediction_model_class_label;
 use gam::inference::model::{FittedFamily, FittedModel, PredictModelClass};
 use gam_inference::predict::model_frame::{
-    ModelFrameError, project_columns_to_model_schema, project_to_model_schema,
+    project_columns_to_model_schema, project_to_model_schema,
 };
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
@@ -110,7 +111,7 @@ fn predict_table(
         py,
         "predict_table",
         move || predict_encoded_table_impl(&predicting, dataset, options),
-        frame_error_to_pyerr,
+        workflow_error_to_pyerr,
     )?
     .into_py(py, &model)
 }
@@ -119,24 +120,19 @@ fn predict_encoded_table_impl(
     model: &FittedModel,
     source: &EncodedDataset,
     mut options: PyPredictOptions,
-) -> Result<TablePrediction, ModelFrameError> {
+) -> Result<TablePrediction, WorkflowError> {
     let model_class = model.predict_model_class();
     // A survival prediction evaluates every row at the caller's own times when it
     // supplies them (a study reads each row's own follow-up window, not the
     // whole training range) and at the model's default grid otherwise.
     options.time_grid = match options.time_grid {
-        None => default_survival_time_grid_from_model(model, source)
-            .map_err(ModelFrameError::Other)?,
+        None => default_survival_time_grid_from_model(model, source)?,
         Some(times) => {
             if !matches!(model_class, PredictModelClass::Survival) {
-                return Err(ModelFrameError::Other(
-                    "time_grid applies to survival models only".to_string(),
-                ));
+                return Err("time_grid applies to survival models only".into());
             }
             if times.is_empty() || times.iter().any(|t| !t.is_finite()) {
-                return Err(ModelFrameError::Other(
-                    "time_grid needs at least one finite time".to_string(),
-                ));
+                return Err("time_grid needs at least one time, and finite ones only".into());
             }
             Some(times)
         }
@@ -150,7 +146,6 @@ fn predict_encoded_table_impl(
             gam_inference::predict::predict_table(model, &dataset, &table_options).map(TablePrediction::Point)
         }
     }
-    .map_err(ModelFrameError::Other)
 }
 
 /// The times a survival model's surfaces are evaluated at when the caller names none; `None` for a
@@ -158,7 +153,7 @@ fn predict_encoded_table_impl(
 fn default_survival_time_grid_from_model(
     model: &FittedModel,
     dataset: &EncodedDataset,
-) -> Result<Option<Vec<f64>>, String> {
+) -> Result<Option<Vec<f64>>, WorkflowError> {
     if model.predict_model_class() != PredictModelClass::Survival || predicts_own_window(model) {
         return Ok(None);
     }
@@ -347,7 +342,7 @@ fn transformation_score_table<'py>(
         py,
         "transformation_score_table",
         move || gam_inference::predict::model_frame::transformation_scores(&model, dataset),
-        frame_error_to_pyerr,
+        workflow_error_to_pyerr,
     )?;
     Ok(scores.into_pyarray(py).unbind())
 }
@@ -369,17 +364,14 @@ fn latent_conditional_residual_table<'py>(
         py,
         "latent_conditional_residual_table",
         move || {
-            let columns = model
-                .latent_conditional_residual_columns()
-                .map_err(ModelFrameError::Other)?;
+            let columns =
+                model.latent_conditional_residual_columns().map_err(FitFailure::input)?;
             let dataset = project_columns_to_model_schema(
                 &model, source, &columns,
             )?;
-            model
-                .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
-                .map_err(|error| ModelFrameError::Other(error.to_string()))
+            Ok(model.latent_conditional_residual(dataset.values.view(), &dataset.column_map())?)
         },
-        frame_error_to_pyerr,
+        workflow_error_to_pyerr,
     )?;
     Ok(residual.map(|values| values.into_pyarray(py).unbind()))
 }
@@ -399,9 +391,14 @@ fn residuals_table<'py>(
         .map_err(py_value_error)?;
     let model = Arc::clone(&model.model);
     let dataset = rows.training_rows(py, &model)?;
-    let residuals = detach_py_result(py, "residuals_table", move || {
-        gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
-    })?;
+    let residuals = detach_typed_py_result(
+        py,
+        "residuals_table",
+        move || {
+            gam::families::inference::saved_residuals::saved_model_residuals(&model, &dataset, kind)
+        },
+        workflow_error_to_pyerr,
+    )?;
     Ok(residuals.into_pyarray(py).unbind())
 }
 
@@ -456,13 +453,13 @@ fn generative_replicates<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let draws = detach_py_result(py, "generative_replicates", move || {
+    let draw = move || {
         let spec = gam_inference::predict::generative_spec_for_saved_model(&model, &dataset)?;
-        gam::inference::generative::sampleobservation_seeded_replicates(
+        Ok(gam::inference::generative::sampleobservation_seeded_replicates(
             &spec, first_draw, n_draws, seed,
-        )
-        .map_err(|error| error.to_string())
-    })?;
+        )?)
+    };
+    let draws = detach_typed_py_result(py, "generative_replicates", draw, workflow_error_to_pyerr)?;
     Ok(draws.into_pyarray(py))
 }
 

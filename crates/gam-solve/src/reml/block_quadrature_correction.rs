@@ -6,7 +6,7 @@ use super::block_axes::BlockAxes;
 use super::block_quadrature::{BlockQuadrature, hermite_axis_marginal_correction};
 use super::*;
 use gam_problem::estimation_error::BlockQuadratureCorrectionStage;
-use gam_problem::laplace_sampler_contract::{
+use crate::estimate::reml::block_quadrature_contract::{
     LaplaceMarginalCorrector, select_block_quadrature_orders,
 };
 use ndarray::ShapeBuilder;
@@ -235,7 +235,7 @@ impl<'a> RemlState<'a> {
         own_value_band: f64,
         corrector: &dyn LaplaceMarginalCorrector,
     ) -> Result<(CriterionCorrection, f64), EstimationError> {
-        use gam_problem::laplace_sampler_contract::laplace_trustworthiness_from_skewness;
+        use crate::estimate::reml::block_quadrature_contract::laplace_trustworthiness_from_skewness;
 
         let n_rho = self.canonical_penalties.len();
         let zero = || CriterionCorrection {
@@ -646,7 +646,7 @@ impl<'a> RemlState<'a> {
             let piece_target = &block_axis_target(&target, k);
             // Name a refused search's axis and orders in the block's frame.
             let order_search_refused =
-                |mut refusal: gam_problem::laplace_sampler_contract::BlockQuadratureOrderRefusal| {
+                |mut refusal: gam_problem::block_quadrature_refusal::BlockQuadratureOrderRefusal| {
                     refusal.axis += k;
                     let mut block_orders = axis_orders.clone();
                     block_orders.extend_from_slice(&refusal.axis_orders);
@@ -1107,11 +1107,11 @@ fn order_block_axes_by_curvature(block_cols: &mut [usize], evals: &Array1<f64>) 
 /// One integrated piece of the block marginal: the whole block under a tensor
 /// rule, or one axis of it under the split, with its gradient channels.
 struct BlockPieceQuadrature {
-    quadrature: gam_problem::laplace_sampler_contract::BlockQuadratureMarginal,
+    quadrature: crate::estimate::reml::block_quadrature_contract::BlockQuadratureMarginal,
     channels: BlockTargetChannels,
     /// A composite piece's nodes, which its second-order pass differentiates;
     /// `None` for a Gauss–Hermite piece, whose rule is its order.
-    composite_nodes: Option<Vec<gam_problem::laplace_sampler_contract::CompositeNode>>,
+    composite_nodes: Option<Vec<crate::estimate::reml::block_quadrature_contract::CompositeNode>>,
 }
 
 /// The cost-side gradient-channel moments of one block target, over that
@@ -1128,7 +1128,7 @@ struct BlockTargetChannels {
 /// a constant of the nodes, reads it.
 fn block_target_channel_moments(
     target: &Gam784BlockTarget<'_>,
-    moments: &gam_problem::laplace_sampler_contract::BlockQuadratureMoments,
+    moments: &crate::estimate::reml::block_quadrature_contract::BlockQuadratureMoments,
     c_weights: &Array1<f64>,
     mass: f64,
 ) -> Result<BlockTargetChannels, EstimationError> {
@@ -1720,7 +1720,7 @@ fn mixed_axis_term(
         });
         Ok(())
     })?;
-    let moments = gam_problem::laplace_sampler_contract::BlockQuadratureMoments {
+    let moments = crate::estimate::reml::block_quadrature_contract::BlockQuadratureMoments {
         e_t,
         e_tt,
         e_neg_score,

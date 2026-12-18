@@ -1505,7 +1505,7 @@ fn unidentified_eigenvalue_motion(largest: Option<f64>, reachable: Option<f64>) 
 #[derive(Clone, Debug)]
 pub enum BlockQuadratureCorrectionStage {
     /// The order search could not resolve every block axis at this rho.
-    OrderSearchRefused(crate::laplace_sampler_contract::BlockQuadratureOrderRefusal),
+    OrderSearchRefused(crate::block_quadrature_refusal::BlockQuadratureOrderRefusal),
     /// The corrector returned no gradient moments for a non-empty block. Its contract allows
     /// that only for an empty one, so this is a defect at every rho.
     CorrectorReturnedNoMoments { block_dim: usize },

@@ -9,7 +9,8 @@
 //! and this Rust entry — goes through [`saved_model_residuals`].
 
 use crate::fit_orchestration::{
-    resolve_continuous_column, resolve_offset_column, resolve_weight_column,
+    FitFailure, WorkflowError, resolve_continuous_column, resolve_offset_column,
+    resolve_weight_column,
 };
 use crate::inference::model::{FittedModel, PredictModelClass};
 use crate::inference::predict_input::build_predict_input_for_model;
@@ -30,31 +31,33 @@ pub fn saved_model_residuals(
     model: &FittedModel,
     data: &EncodedDataset,
     kind: ResidualKind,
-) -> Result<Array1<f64>, String> {
+) -> Result<Array1<f64>, WorkflowError> {
     if model.residual_cascade.is_some() {
         return Err(
             "residuals are defined for coefficient-basis fits; this model was fit by the \
              residual cascade, which carries no coefficient vector to evaluate the linear \
              predictor at"
-                .to_string(),
+                .into(),
         );
     }
     if model.predict_model_class() != PredictModelClass::Standard {
         return Err(format!(
             "residuals are defined for standard single-predictor models; this is a {:?} model",
             model.predict_model_class()
-        ));
+        )
+        .into());
     }
     let fit = model
         .payload()
         .fit_result
         .as_ref()
-        .ok_or_else(|| "saved model has no fitted coefficient state".to_string())?;
+        .ok_or_else(|| FitFailure::input("saved model has no fitted coefficient state"))?;
     if fit.blocks.len() != 1 {
         return Err(format!(
             "residuals require exactly one coefficient block; this model has {}",
             fit.blocks.len()
-        ));
+        )
+        .into());
     }
     let beta = &fit.blocks[0].beta;
     let response = formula_response_column(&model.payload().formula).ok_or_else(|| {
@@ -77,15 +80,27 @@ pub fn saved_model_residuals(
         false,
     )?;
     if input.design.ncols() != beta.len() {
-        return Err(format!(
+        return Err(FitFailure::invariant(format!(
             "residual design has {} columns; the fitted coefficient block has {}",
             input.design.ncols(),
             beta.len()
-        ));
+        ))
+        .into());
     }
     let eta = input.design.dot(beta) + &input.offset;
     let likelihood = GlmLikelihoodSpec::try_new(model.likelihood(), fit.likelihood_scale.clone())
-        .map_err(|err| format!("saved likelihood scale: {err}"))?;
+        .map_err(|err| FitFailure::input(format!("saved likelihood scale: {err}")))?;
+    // The deviance is that of the likelihood, which has none outside the support of the response.
+    if kind == ResidualKind::Deviance {
+        likelihood
+            .spec
+            .response
+            .validate_response_support(y.view(), prior_weights.view())
+            .map_err(|violation| WorkflowError::InvalidData {
+                column: response.clone(),
+                problem: violation.problem(),
+            })?;
+    }
     let inverse_link = likelihood.spec.link.clone();
     glm_residuals(
         y.view(),
@@ -95,5 +110,7 @@ pub fn saved_model_residuals(
         &inverse_link,
         kind,
     )
-    .map_err(|err| format!("failed to evaluate {kind} residuals: {err}"))
+    .map_err(|err| {
+        FitFailure::from(err).context(format!("failed to evaluate {kind} residuals")).into()
+    })
 }

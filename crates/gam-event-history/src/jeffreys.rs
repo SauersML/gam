@@ -127,9 +127,7 @@ impl JeffreysThirdInformationDerivative for EventHistoryFamily {
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
-}
 
-impl JeffreysCompletionOuterDerivatives for EventHistoryFamily {
     fn contracted_trace_hessian_directional(
         &self,
         block_states: &[ParameterBlockState],
@@ -139,7 +137,9 @@ impl JeffreysCompletionOuterDerivatives for EventHistoryFamily {
     ) -> Result<Option<Array2<f64>>, String> {
         self.mark_information(block_states, specs.len(), Some(weight), &[d_beta_u_flat]).map(Some)
     }
+}
 
+impl JeffreysCompletionOuterDerivatives for EventHistoryFamily {
     fn contracted_trace_hessian_second_directional(
         &self,
         block_states: &[ParameterBlockState],

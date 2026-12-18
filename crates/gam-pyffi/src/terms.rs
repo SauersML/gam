@@ -1,7 +1,7 @@
 //! What a fitted model says about its terms.
 
 use crate::convert::detach_to_py;
-use crate::errors::{detach_py_result, frame_error_to_pyerr, py_value_error};
+use crate::errors::{detach_py_result, py_value_error, workflow_error_to_pyerr};
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
@@ -175,7 +175,7 @@ fn difference_smooth_rows(
 ) -> PyResult<PyObject> {
     let model = Arc::clone(&model.model);
     let template = match template {
-        Some(rows) => rows.first_row(&model).map_err(frame_error_to_pyerr)?,
+        Some(rows) => rows.first_row(&model).map_err(workflow_error_to_pyerr)?,
         None => BTreeMap::new(),
     };
     let request = gam::inference::difference_smooth::DifferenceSmoothRequest {

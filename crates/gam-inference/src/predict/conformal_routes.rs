@@ -200,7 +200,7 @@ pub fn full_conformal_prediction(
     let y_labeled = labeled_response(model, labeled).map_err(FullConformalError::Unsupported)?;
     let (x_labeled, offset_labeled) =
         DesignRows::new(model, labeled, offset_column)?.build(0..labeled.values.nrows())?;
-    let fit = saved_fit_result(model)?;
+    let fit = saved_fit_result(model).map_err(String::from)?;
     let width = penalty.p();
     if x_labeled.ncols() != width || fit.beta.len() != width {
         return Err(FullConformalError::Failed(format!(
@@ -268,7 +268,8 @@ pub fn full_conformal_prediction(
             offset_column: options.offset_column,
             ..PredictOptions::default()
         },
-    )?;
+    )
+    .map_err(String::from)?;
     // A randomized set may be empty: no candidate conforms, so its envelope is undefined.
     let of_sets = |value: &dyn Fn(&RowSet) -> f64| sets.iter().map(value).collect::<Vec<f64>>();
     for (name, values) in [

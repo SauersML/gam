@@ -1,7 +1,7 @@
 use super::closed_rows::ClosedRows;
 use super::*;
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
-use gam_problem::laplace_sampler_contract::BlockNodeEvaluation;
+use crate::estimate::reml::block_quadrature_contract::BlockNodeEvaluation;
 use ndarray::ShapeBuilder;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -840,9 +840,9 @@ impl BlockExcessTarget for Gam784BlockTarget<'_> {
     /// `t = 0` because the mode is feasible.
     fn axis_truncation(
         &self,
-    ) -> Option<Box<dyn gam_problem::laplace_sampler_contract::BlockAxisTruncation + '_>> {
+    ) -> Option<Box<dyn crate::estimate::reml::block_quadrature_contract::BlockAxisTruncation + '_>> {
         use gam_problem::EtaFeasibility;
-        use gam_problem::laplace_sampler_contract::BlockAxisCut;
+        use crate::estimate::reml::block_quadrature_contract::BlockAxisCut;
         let domain = crate::pirls::linear_predictor_domain(&self.likelihood, &self.inverse_link);
         if self.block_dim() != 1 || domain == EtaFeasibility::Unrestricted {
             return None;
@@ -894,16 +894,16 @@ struct BoundedDomainAxis<'a> {
     /// `Σ_i W_i xv_i²`, the curvature the Taylor remainder subtracts.
     curvature: f64,
     base_neg_score: &'a Array1<f64>,
-    lower: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>,
-    upper: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>,
+    lower: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>,
+    upper: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>,
 }
 
-impl gam_problem::laplace_sampler_contract::BlockAxisTruncation for BoundedDomainAxis<'_> {
-    fn lower(&self) -> Option<gam_problem::laplace_sampler_contract::BlockAxisCut> {
+impl crate::estimate::reml::block_quadrature_contract::BlockAxisTruncation for BoundedDomainAxis<'_> {
+    fn lower(&self) -> Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut> {
         self.lower
     }
 
-    fn upper(&self) -> Option<gam_problem::laplace_sampler_contract::BlockAxisCut> {
+    fn upper(&self) -> Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut> {
         self.upper
     }
 
