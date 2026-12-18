@@ -3,7 +3,7 @@
 //! Joint rho coordinates travel in the penalty bundle; block-local rho is empty.
 
 use gam_custom_family::{
-    BlockwiseFitOptions, CustomFamilyHyperLayout, evaluate_custom_family_joint_hyper,
+    BlockwiseFitOptions, CustomFamily, CustomFamilyHyperLayout, evaluate_custom_family_joint_hyper,
     fit_custom_family_with_rho_prior,
 };
 use gam_models::MultinomialFamily;
@@ -39,9 +39,12 @@ fn quasi_separated_family(armed: bool) -> MultinomialFamily {
         PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
         PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
     ];
-    MultinomialFamily::new(response, Array1::ones(n), 3, Arc::new(design), Arc::new(penalties))
-        .expect("finite three-class polynomial design")
-        .with_joint_jeffreys_term(armed)
+    let family = MultinomialFamily::new(response, Array1::ones(n), 3, Arc::new(design), Arc::new(penalties))
+        .expect("finite three-class polynomial design");
+    if armed {
+        return family;
+    }
+    family.coefficient_mode_homotopy_member(0.0).expect("a start").expect("the prior is on")
 }
 
 fn laplace_options() -> BlockwiseFitOptions {

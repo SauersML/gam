@@ -21,7 +21,7 @@ use crate::custom_family::{
     ExactNewtonJointGradientEvaluation, ExactNewtonJointHessianWorkspace, FamilyEvaluation,
     FamilyLinearizationState, GradientAccumulation, JeffreysRotatedFirstDerivative,
     JeffreysThirdInformationDerivative, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
-    build_joint_jeffreys_subspace,
+    build_joint_jeffreys_subspace, unpenalized_directions,
 };
 use crate::vector_response::{
     MultinomialLogitLikelihood, validate_multinomial_simplex,
@@ -30,7 +30,9 @@ use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_xt_diag_x};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
 use gam_problem::penalty_matrix::kronecker_product;
 use gam_problem::{HyperOperator, PseudoLogdetMode};
-use gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan;
+use gam_solve::estimate::reml::jeffreys_subspace::{
+    JointJeffreysPlan, jeffreys_subspace_from_penalty,
+};
 use gam_solve::pirls::dense_block_xtwx;
 use gam_solve::seeding::commensurate_curvature_rho;
 use ndarray::{Array1, Array2, Array3, ArrayView2};
@@ -357,97 +359,11 @@ impl TracedFisher {
     }
 }
 
-/// Numerical rank of a symmetric PSD penalty matrix, using the SAME relative
-/// zero classification as [`gam_problem::JointPenaltySpec::validate`]
-/// (`tol = 100·p·ε·max|eig|`), so the `nullspace_dim` a joint-spec builder
-/// declares from this rank always agrees with the spectrum the validator
-/// measures. A caller-declared structural nullity cannot be used for that
-/// purpose: identifiability-absorbed smooth penalties carry more
-/// numerical-zero directions than their structural claim (which is why the
-/// family no longer carries one).
+/// The rank of a penalty, by the rule with which [`gam_problem::JointPenaltySpec::validate`] checks the
+/// null dimension that a spec declares. The constraints on a smooth leave its penalty more null
+/// directions than its structure says, so the structure can't declare it.
 pub(crate) fn measured_penalty_rank(s: &Array2<f64>) -> Result<usize, String> {
-    Ok(s.nrows() - measured_penalty_nullspace(s)?.ncols())
-}
-
-/// An orthonormal basis of the numerical NULL SPACE of a PSD penalty operator —
-/// the directions no smoothing parameter reaches, because `S v = 0` implies
-/// `(H + S_λ)v = Hv` for every `λ` (#715's derivation, gam#2612).
-///
-/// This is the same measurement [`measured_penalty_rank`] reports as a count,
-/// and the two share one classification rule so a caller that needs the
-/// SUBSPACE and a caller that needs its DIMENSION can never disagree about
-/// which directions are penalized. The rule is the relative one a PSD Gram
-/// admits: an eigenvalue at or below `100·p·ε·λ_max` is zero at the precision
-/// its own assembly carries.
-///
-/// Returns a `p × k` matrix whose columns span `ker(S)`; `k = 0` means every
-/// direction is penalized, and `k = p` (the zero operator) means none is.
-pub(crate) fn measured_penalty_nullspace(s: &Array2<f64>) -> Result<Array2<f64>, String> {
-    // The Jeffreys geometry owns this classification, because the same subspace
-    // is what the term's own `Z_J` is built from; asking there keeps one rule
-    // for "which directions does this penalty reach" across both crates.
-    gam_solve::estimate::reml::jeffreys_subspace::jeffreys_subspace_from_penalty(s.view())
-}
-
-/// The directions a symmetric PSD curvature `A` fails to bound: an orthonormal
-/// basis of the span of `A`'s eigenvectors whose eigenvalue is below ONE
-/// observation-equivalent of curvature (gam#2612).
-///
-/// One observation contributes at most `O(1)` curvature to a unit-scale
-/// direction: a binomial Fisher weight `p(1−p) ≤ ¼`, a Gaussian unit weight `1`.
-/// A direction holding less than that is not determined by the model, whether
-/// the missing curvature is the likelihood's or the penalty's. The separation
-/// certificate asks the same question of the directions no penalty reaches.
-///
-/// `A` is expected in the reduced (identifiable) coordinates, so the returned
-/// columns are too; the caller lifts them through the same identifiable span it
-/// reduced with.
-pub(crate) fn under_identified_subspace(
-    a: &Array2<f64>,
-    metric: &Array2<f64>,
-) -> Result<Array2<f64>, String> {
-    gam_solve::estimate::reml::jeffreys_subspace::under_identified_subspace_in_metric(
-        a.view(),
-        metric.view(),
-    )
-}
-
-/// The reference-symmetric metric on the raw joint coefficient space,
-/// `M ⊗ I_P` in the class-major layout `θ[a·P + i] = β[i, a]` (gam#2612).
-///
-/// This is the CLR whitening factor of the softmax gauge — the same `M` the
-/// reference-symmetric penalty `M ⊗ S_t` is built from (gam#1587) — and it is
-/// what makes a curvature THRESHOLD a statement about the model rather than
-/// about which class happens to be the arbitrary baseline. Relabelling classes
-/// acts on `θ` by a non-orthogonal contrast change `R`, so `H + S_λ` transforms
-/// by congruence and its eigenvalues move; `M ⊗ I_P` transforms the same way, so
-/// generalized eigenvalues against it do not. See
-/// `under_identified_subspace_in_metric`.
-pub(crate) fn centered_class_coefficient_metric(m: usize, k: usize, p: usize) -> Array2<f64> {
-    // Scaled by `1/K`, and the scale is DERIVED rather than chosen.
-    //
-    // Any positive multiple of `M` is equally gauge-covariant, and the multiple
-    // moves every generalized eigenvalue — so it decides what the threshold
-    // MEANS, and picking it by what makes a fixture pass would be choosing an
-    // estimand on a curve. The derivation of one observation-equivalent names
-    // the multiple: "one observation contributes at most `O(1)` curvature to a
-    // unit-scale direction (a binomial Fisher weight `p(1−p) ≤ ¼`, a Gaussian
-    // unit weight `1`)". The softmax's version of that quantity is exact. One
-    // observation's Fisher block in the ALR active frame is
-    // `W_ab = p_a(δ_ab − p_b)`, which at the most-informative point `p_c = 1/K`
-    // is
-    //
-    // ```text
-    //     W_ab = (1/K)(δ_ab − 1/K) = (1/K) · M_ab
-    // ```
-    //
-    // so `M/K` IS one maximally-informative observation's curvature per unit of
-    // design, and a generalized eigenvalue against it is literally "how many
-    // such observations does this direction hold". That is the constant's own
-    // sentence, transported into this family's geometry instead of borrowed from
-    // a binomial's.
-    let class_metric = centered_class_metric(m, k).mapv(|value| value / k as f64);
-    kronecker_product(&class_metric, &Array2::eye(p))
+    Ok(s.nrows() - jeffreys_subspace_from_penalty(s.view())?.ncols())
 }
 
 /// `I − J/K` on the active classes: the squared length of a class function about its mean, whichever
@@ -513,41 +429,11 @@ pub struct MultinomialFamily {
     pub penalties: Arc<Vec<PenaltyMatrix>>,
     /// With the weights of the rows.
     likelihood: MultinomialLogitLikelihood,
-    /// Whether this family instance contributes the full-span Jeffreys/Firth
-    /// correction to the coupled custom-family solve.
-    ///
-    /// The formula REML entry (`fit_penalized_multinomial_formula`) arms this
-    /// CONDITIONALLY (#715/#753): attempt 1 fits with it disarmed (the unbiased
-    /// criterion — no Firth shrinkage toward the uniform simplex on interior
-    /// data); on separation evidence (failed solve, non-finite or saturated
-    /// logits) the fit is re-run once with it armed, because a penalty-null
-    /// direction `v` (`Sv = 0`) under softmax saturation has `(H + S_λ)v → 0`
-    /// for EVERY ρ — only a proper prior on that quotient-null subspace can
-    /// bound it, never a smoothing parameter.
+    /// The share of the Jeffreys prior in the objective: one in a fit, and less on the way there
+    /// from the convex objective without it ([`CustomFamily::coefficient_mode_homotopy_member`]).
     joint_jeffreys_term_strength: f64,
-    /// Where the search for each smoothing parameter starts, as `log λ`: one
-    /// entry per joint spec, in the builders' term-major spec order, or all at
-    /// zero. This is how a caller follows the
-    /// outer refusal's "resume by seeding the outer search at rho_checkpoint"
-    /// hint for a joint-penalty family — the checkpoint is a PER-SPEC ρ vector
-    /// a single shared seed cannot express — and how fixed-ρ diagnostics pin
-    /// the joint λs when probing the criterion surface (#2349).
-    joint_initial_log_lambdas: Option<Vec<f64>>,
-    /// The MEASURED directions the model fails to bound at the smoothing it
-    /// selected, as an orthonormal `(K−1)P × m` basis in the raw joint
-    /// coefficient order — the span the Jeffreys/Firth term acts on (gam#2612).
-    ///
-    /// `None` (the default) falls back to `jeffreys_span_aggregate_penalty`,
-    /// i.e. `ker(S_λ)`. The formula REML driver sets this from the separation
-    /// certificate, which measures it ONCE at the unbiased probe's certified
-    /// mode and at the λ that probe selected, so it is constant for the lifetime
-    /// of the armed refit — the constancy every `Φ` derivative formula needs.
-    /// See `CustomFamily::jeffreys_span_basis` for why a penalty kernel is the
-    /// wrong object to derive this from.
-    ///
-    /// `Arc` because the family is cloned per homotopy waypoint and per outer
-    /// evaluation, and this basis never changes within a fit.
-    joint_jeffreys_span: Option<Arc<Array2<f64>>>,
+    /// Where the search for the strengths of each term starts, as `log λ`.
+    initial_log_lambdas: Vec<f64>,
 }
 
 /// `X·F_a` for each class' block `F_a` of a stacked factor, one class under the other, `(M·N, rank)`.
@@ -596,23 +482,6 @@ impl MultinomialFamily {
         self.total_classes - 1
     }
 
-    /// Install the MEASURED Jeffreys/Firth span (gam#2612).
-    ///
-    /// The caller is promising the basis is orthonormal, is expressed in the raw
-    /// joint coefficient order, and does not change for the lifetime of the fit.
-    /// See `Self::joint_jeffreys_span` and `CustomFamily::jeffreys_span_basis`.
-    pub(crate) fn with_joint_jeffreys_span(mut self, span: Option<Arc<Array2<f64>>>) -> Self {
-        self.joint_jeffreys_span = span;
-        self
-    }
-
-    /// Select whether this multinomial adapter instance contributes the
-    /// full-span Jeffreys/Firth correction.
-    pub fn with_joint_jeffreys_term(mut self, enabled: bool) -> Self {
-        self.joint_jeffreys_term_strength = f64::from(enabled);
-        self
-    }
-
     /// Start the search for every smoothing parameter at `multiple` of the strength at which its
     /// penalty weighs as much as the rows do.
     ///
@@ -621,24 +490,17 @@ impl MultinomialFamily {
     /// ([`Self::class_penalty_specs`]). So that strength is `tr(Xᵀdiag(w)X)/(K·tr S_t)` over the
     /// columns that `S_t` reaches. The unit of a penalty does not move the start, nor does a weight
     /// in place of repeated rows (gam#4639).
-    pub(crate) fn starting_in_balance(self, multiple: f64) -> Self {
+    pub(crate) fn starting_in_balance(mut self, multiple: f64) -> Self {
         let squares = self.design.mapv(|x| x * x).t().dot(&self.weights);
-        let classes = if self.total_classes == 2 { 1 } else { self.total_classes };
-        let mut starts = Vec::with_capacity(self.penalties.len() * classes);
-        for penalty in self.penalties.iter() {
+        let start = |penalty: &PenaltyMatrix| {
             let diagonal = penalty.to_dense().into_diag();
             let reached = (0..diagonal.len()).filter(|&column| diagonal[column] > 0.0);
             let trace = self.total_classes as f64 * diagonal.sum();
             // A penalty that reaches no data has no balance, and any start serves it.
             let balance = commensurate_curvature_rho(squares.view(), reached, trace).unwrap_or(0.0);
-            starts.extend(std::iter::repeat_n(balance + multiple.ln(), classes));
-        }
-        self.with_joint_initial_log_lambdas(starts)
-    }
-
-    /// Seed each smoothing parameter on its own, in the order of [`Self::class_penalty_specs`].
-    pub(crate) fn with_joint_initial_log_lambdas(mut self, seeds: Vec<f64>) -> Self {
-        self.joint_initial_log_lambdas = Some(seeds);
+            balance + multiple.ln()
+        };
+        self.initial_log_lambdas = self.penalties.iter().map(start).collect();
         self
     }
 
@@ -727,11 +589,7 @@ impl MultinomialFamily {
         } else {
             (0..k).map(|c| (format!("_class_{c}"), contrast(c))).collect()
         };
-        let count = self.penalties.len() * classes.len();
-        if self.joint_initial_log_lambdas.as_ref().is_some_and(|seeds| seeds.len() != count) {
-            return Err(format!("{count} smoothing parameters need as many starting values"));
-        }
-        let mut specs = Vec::with_capacity(count);
+        let mut specs = Vec::with_capacity(self.penalties.len() * classes.len());
         for (t, penalty) in self.penalties.iter().enumerate() {
             let s_t = penalty.to_dense();
             // Measured by the validator's own rule: the constraints leave a smooth more null
@@ -739,11 +597,10 @@ impl MultinomialFamily {
             let rank = measured_penalty_rank(&s_t)
                 .map_err(|e| format!("multinomial penalty of term {t}: {e}"))?;
             for (class, contrast) in &classes {
-                let (seeds, own) = (self.joint_initial_log_lambdas.as_ref(), specs.len());
                 specs.push(gam_problem::JointPenaltySpec {
                     label: Some(format!("multinomial_term_{t}{class}")),
                     matrix: kronecker_product(contrast, &s_t),
-                    initial_log_lambda: seeds.map_or(0.0, |s| s[own]),
+                    initial_log_lambda: self.initial_log_lambdas[t],
                     nullspace_dim: self.beta_flat_dim() - rank,
                     // The penalties of one term are one term seen through its contrasts. What is to
                     // be reference-invariant per term is summed over this group (#2579).
@@ -1221,6 +1078,7 @@ impl MultinomialFamily {
             .with_row_weights(weights.clone())
             .map_err(|e| format!("MultinomialFamily: {e}"))?;
 
+        let initial_log_lambdas = vec![0.0; penalties.len()];
         Ok(Self {
             y_one_hot,
             weights,
@@ -1229,8 +1087,7 @@ impl MultinomialFamily {
             penalties,
             likelihood,
             joint_jeffreys_term_strength: 1.0,
-            joint_initial_log_lambdas: None,
-            joint_jeffreys_span: None,
+            initial_log_lambdas,
         })
     }
 }
@@ -1367,18 +1224,25 @@ impl CustomFamily for MultinomialFamily {
         self.joint_jeffreys_term_strength
     }
 
+    /// The coefficients that no smoothing reaches, in every class: `L ⊗ Z`, with `Z` those of one
+    /// class ([`unpenalized_directions`]) in units of observations.
+    ///
+    /// `L` makes the same unit of the classes. An observation at equal probabilities informs the
+    /// logits by `M/K` with `M = I − 𝟙𝟙ᵀ/K`, and a logit of two classes by a quarter of that of a
+    /// Gaussian unit weight, so `L = (2M)^{−1/2}`: with two classes the prior is the binomial
+    /// one, and which class is the reference makes no difference, because `LLᵀ` follows the
+    /// change of contrasts.
     fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
-        let Some(span) = self.joint_jeffreys_span.as_ref() else {
-            return Ok(None);
-        };
-        let expected = self.beta_flat_dim();
-        if span.nrows() != expected {
-            return Err(format!(
-                "multinomial measured Jeffreys span is {:?}, expected ({expected}, m)",
-                span.dim()
-            ));
-        }
-        Ok(Some(span.as_ref().clone()))
+        let (m, k) = (self.active_classes(), self.total_classes as f64);
+        let mut class = self.build_block_specs().swap_remove(0);
+        class.penalties = self.penalties.to_vec();
+        let of_class = unpenalized_directions(&[class])?;
+        // `M` is `1/K` along the mean of the active classes and one across it.
+        let (along, across) = ((0.5 * k).sqrt(), 0.5_f64.sqrt());
+        let contrasts = Array2::from_shape_fn((m, m), |(a, b)| {
+            f64::from(a == b) * across + (along - across) / m as f64
+        });
+        Ok(Some(kronecker_product(&contrasts, &of_class)))
     }
 
     fn coefficient_mode_homotopy_member(&self, progress: f64) -> Result<Option<Self>, String> {
@@ -1399,41 +1263,13 @@ impl CustomFamily for MultinomialFamily {
         self.class_penalty_specs()
     }
 
-    /// The penalties are `r_c r_cᵀ ⊗ S_t`, and `Σ_c r_c r_cᵀ` is [`centered_class_metric`]. That is
-    /// positive definite, so `M ⊗ Σ_t S_t` has the kernel of every positive combination of them. It
-    /// is built from the terms: the specs hold `K·T` dense matrices over all coefficients (#2612).
-    fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
-        if self.penalties.is_empty() {
-            return Ok(None);
-        }
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let mut term_sum = Array2::<f64>::zeros((p, p));
-        for penalty in self.penalties.iter() {
-            let dense = penalty.to_dense();
-            if dense.dim() != (p, p) {
-                return Err(format!(
-                    "multinomial Jeffreys span aggregate: penalty component is {:?}, expected \
-                     ({p}, {p})",
-                    dense.dim()
-                ));
-            }
-            term_sum += &dense;
-        }
-        let metric = centered_class_metric(m, self.total_classes);
-        Ok(Some(kronecker_product(&metric, &term_sum)))
-    }
-
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }
 
     fn inner_coefficient_objective_is_globally_convex(&self) -> bool {
-        // The ordinary multinomial negative log-likelihood has Fisher Hessian
-        // Xᵀ(diag(p) - ppᵀ)X ≽ 0, and every smoothing penalty is PSD. The
-        // Jeffreys prior is not covered by that convexity proof, so armed Firth
-        // fits retain the anchored continuation while the unbiased separation
-        // probe bypasses it.
+        // The negative log likelihood has the Hessian Xᵀ(diag(p) − ppᵀ)X ⪰ 0 and every smoothing
+        // penalty is positive semidefinite. The prior has no such proof.
         self.joint_jeffreys_term_strength == 0.0
     }
 
@@ -2251,8 +2087,12 @@ mod tests {
         }
     }
 
-    /// The likelihood and the penalties are convex and the Jeffreys prior isn't, so a fit with it
-    /// starts at the prior's strength zero.
+    fn without_the_prior(family: &MultinomialFamily) -> MultinomialFamily {
+        family.coefficient_mode_homotopy_member(0.0).expect("a start").expect("the prior is on")
+    }
+
+    /// The likelihood and the penalties are convex and the Jeffreys prior isn't, so a fit starts at
+    /// the prior's strength zero.
     #[test]
     fn only_the_prior_makes_the_objective_nonconvex() {
         let prior = family(8, 3, 4, 1);
@@ -2265,8 +2105,7 @@ mod tests {
             assert_eq!(member.joint_jeffreys_term_strength(), progress);
             assert_eq!(member.inner_coefficient_objective_is_globally_convex(), convex);
         }
-        let plain = prior.with_joint_jeffreys_term(false);
-        assert!(plain.inner_coefficient_objective_is_globally_convex());
+        let plain = without_the_prior(&prior);
         assert!(plain.coefficient_mode_homotopy_member(0.5).expect("a share of the way").is_none());
     }
 
@@ -2433,8 +2272,8 @@ mod tests {
             Arc::new(Array2::ones((rows, 1))),
             Arc::new(Vec::new()),
         )
-        .expect("a valid family")
-        .with_joint_jeffreys_term(false);
+        .map(|family| without_the_prior(&family))
+        .expect("a valid family");
         let specs = family.build_block_specs();
         let solve = |inner_max_cycles: usize| {
             let options = BlockwiseFitOptions {

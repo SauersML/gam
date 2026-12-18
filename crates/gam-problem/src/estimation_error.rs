@@ -326,19 +326,6 @@ pub enum EstimationError {
         column_indices: Vec<usize>,
     },
 
-    #[error(
-        "Perfect or quasi-perfect separation detected during multinomial fitting at iteration {iteration}. \
-        The active class-{active_class_index} logit against the reference class is saturated at training row {row_index}, \
-        so the unpenalized softmax MLE is not finite in that direction. \
-        (Diagnostic: max|eta| = {max_abs_eta:.2e})."
-    )]
-    MultinomialSeparationDetected {
-        iteration: usize,
-        max_abs_eta: f64,
-        active_class_index: usize,
-        row_index: usize,
-    },
-
     #[error("{}", hessian_not_positive_definite_message(*min_eigenvalue))]
     HessianNotPositiveDefinite { min_eigenvalue: f64 },
 
@@ -749,7 +736,7 @@ impl EstimationError {
             Self::CustomFamily(CustomFamilyError::OuterSmoothingFailed { outer_error, .. }) => {
                 outer_error.advice()
             }
-            Self::PerfectSeparationDetected { .. } | Self::MultinomialSeparationDetected { .. } => {
+            Self::PerfectSeparationDetected { .. } => {
                 Some(format!("Detected (quasi-)separation. {SEPARATION}"))
             }
             Self::PrefitPerfectSeparationDetected { column_index, .. } => Some(format!(
@@ -804,7 +791,6 @@ impl EstimationError {
             // The inner problem at this rho is too hard to evaluate (#2593).
             Self::InnerSolveUnresolvedAtRho { .. }
             | Self::PerfectSeparationDetected { .. }
-            | Self::MultinomialSeparationDetected { .. }
             | Self::PirlsDidNotConverge { .. } => true,
             // A heavier penalty can pull the maximum inside the feasible set, as it can pull a
             // quasi-separated fit back from infinity.
@@ -990,7 +976,6 @@ impl EstimationError {
             | Self::PrefitLatentScoreSeparationDetected { .. }
             | Self::PrefitUnpenalizedSpaceExceedsObservations { .. }
             | Self::PrefitRankDeficientDesignDetected { .. }
-            | Self::MultinomialSeparationDetected { .. }
             | Self::ModelIsUnidentified { .. }
             | Self::InvalidInput(_)
             | Self::ProfiledResidualUnresolved { .. }
@@ -1062,9 +1047,6 @@ impl EstimationError {
             }
             Self::PrefitRankDeficientDesignDetected { .. } => {
                 "EstimationError::PrefitRankDeficientDesignDetected"
-            }
-            Self::MultinomialSeparationDetected { .. } => {
-                "EstimationError::MultinomialSeparationDetected"
             }
             Self::HessianNotPositiveDefinite { .. } => {
                 "EstimationError::HessianNotPositiveDefinite"
@@ -1190,12 +1172,6 @@ mod trial_point_classification_tests {
             EstimationError::PerfectSeparationDetected {
                 iteration: 3,
                 max_abs_eta: 1.0e3,
-            },
-            EstimationError::MultinomialSeparationDetected {
-                iteration: 3,
-                max_abs_eta: 1.0e3,
-                active_class_index: 1,
-                row_index: 2,
             },
             EstimationError::PirlsDidNotConverge {
                 iterations: 40,

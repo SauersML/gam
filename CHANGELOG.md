@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **A multinomial fit has one objective for all data.** It was fitted once without a prior, and a second time
+  with the Jeffreys prior where the first fit failed or one of its directions was weakly determined. The
+  prior is now part of every fit, on the coefficients that no smoothing reaches, and fades where the data say
+  enough. `firth=True` is refused, because there is nothing to switch on. Saved multinomial models have
+  to be fitted again.
 - **`scale_dimensions=` of `gamfit.fit` and `--scale-dimensions` of `gam fit` are gone.** Ask for one length scale
   per axis in the term: `gamfit.fit(data, "y ~ matern(x, z, scale_dims=true)")` instead of
   `gamfit.fit(data, "y ~ matern(x, z)", scale_dimensions=True)`. Thin plates of several covariates take it too, as in

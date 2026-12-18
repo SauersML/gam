@@ -7,7 +7,7 @@
 //! by REML/LAML; `init_lambda` is only where that search starts.
 
 use crate::custom_family::{
-    BlockwiseFitOptions, CustomFamily, ParameterBlockSpec, ParameterBlockState, PenaltyMatrix,
+    BlockwiseFitOptions, ParameterBlockSpec, PenaltyMatrix,
     fit_custom_family_with_rho_prior,
 };
 use crate::fit_orchestration::drivers::freeze_term_collection_from_design;
@@ -58,441 +58,6 @@ fn multinomial_formula_penalty_scale(n_classes: usize) -> f64 {
     2.0 * (k - 1.0) / (k * k)
 }
 
-/// Separation gate for the REML/LAML **formula** path.
-///
-/// The formula path can return a finite saturated mode after the coupled outer
-/// optimizer has selected smoothing parameters, so a logit-magnitude gate would
-/// be wrong here: the penguins arm can legitimately have large fitted logits
-/// while still producing finite probabilities and a usable REML mode.
-///
-/// Only a genuinely NON-FINITE `η` (a NaN/Inf blow-up in the inner linear
-/// algebra) is a real formula-path failure. A finite, even saturated, `η` is
-/// accepted so the truth-recovery / match-or-beat bars are evaluated against the
-/// actual fitted surface instead of an adapter diagnostic.
-fn multinomial_formula_separation_diagnostic(
-    inner_cycles: usize,
-    outer_iterations: usize,
-    block_states: &[ParameterBlockState],
-) -> Option<EstimationError> {
-    let mut nonfinite: Option<(f64, usize, usize)> = None;
-    for (active_class, state) in block_states.iter().enumerate() {
-        for (row, &value) in state.eta.iter().enumerate() {
-            if !value.is_finite() {
-                nonfinite = Some((value, row, active_class));
-                break;
-            }
-        }
-        if nonfinite.is_some() {
-            break;
-        }
-    }
-    nonfinite.map(|(value, row_index, active_class_index)| {
-        EstimationError::MultinomialSeparationDetected {
-            iteration: inner_cycles.max(outer_iterations),
-            max_abs_eta: value.abs(),
-            active_class_index,
-            row_index,
-        }
-    })
-}
-
-/// Separation EVIDENCE gate for the conditional Firth/Jeffreys engagement on
-/// the formula REML path (#715 / #753).
-///
-/// The structural mathematics (#715 issue thread): for any coefficient
-/// direction `v` with `S v = 0` (a penalty-null direction — intercept, a
-/// smooth's polynomial null component, an unpenalized parametric term), the
-/// penalized joint Hessian satisfies `(H + S_λ) v = H v` for EVERY smoothing
-/// parameter ρ. When the data (quasi-)separate, the softmax Fisher weight
-/// `W = diag(p) − p pᵀ → 0` on the saturated rows, so `H v = JᵀWJ v → 0` along
-/// the penalty-null directions those rows support: `(H + S_λ) v ≈ 0` for every
-/// ρ — NO λ can repair it, the inner Newton can never certify a KKT point
-/// there, and every outer REML startup seed is rejected (the penguins
-/// real-data arm). The only principled cure is a PROPER prior on that
-/// quotient-null subspace — the Jeffreys/Firth term `Φ = ½ log|ZᵀHZ|`, whose
-/// Gauss–Newton curvature supplies the missing `O(1)` bound.
-///
-/// But the Firth prior is not free on interior data: unconditionally armed, it
-/// shrinks fitted class probabilities toward the uniform simplex `1/K`
-/// (an `O(1/n)` pull that the synthetic match-or-beat arm of #715 measured as
-/// a real truth-RMSE loss vs the unbiased criterion). So the formula path
-/// engages it ONLY on separation evidence, mirroring the #753 "diagnose, then
-/// arm" split:
-///
-/// * a NON-FINITE logit — the inner linear algebra blew up along an unbounded
-///   direction.
-///
-/// Returns `Some(description)` naming the witnessing logit when evidence is
-/// found, `None` for a finite fit (which is then accepted as-is, with zero
-/// Firth bias). A FAILED unbiased solve (`Err` from the rho-prior driver, e.g.
-/// "no startup seed passed") is the second evidence form and is handled
-/// directly at the call site in [`fit_penalized_multinomial_formula`].
-fn multinomial_formula_separation_evidence(block_states: &[ParameterBlockState]) -> Option<String> {
-    for (active_class, state) in block_states.iter().enumerate() {
-        for (row, &value) in state.eta.iter().enumerate() {
-            if !value.is_finite() {
-                return Some(format!(
-                    "non-finite logit eta[row {row}, active class {active_class}] = {value}"
-                ));
-            }
-        }
-    }
-    None
-}
-
-/// Certify (quasi-)separation at a converged multinomial mode from the curvature
-/// the fit ACTUALLY has — the exact Fisher information PLUS the selected joint
-/// penalty — on the fit's certified identifiable tangent span.
-///
-/// Finiteness is not an identification certificate: a tiny smoothing floor can
-/// keep every logit finite while the likelihood contributes less than one
-/// observation-equivalent of curvature along a separating direction. The
-/// Jeffreys objective already decomposes the information for precisely that
-/// geometry. Preparing its plan here makes the conditional-refit decision use
-/// the same reduced spectrum and coefficient gauge as the term that will bound
-/// the refit. Passing the fit's
-/// saved gauge is essential: an aliased raw column is not separation evidence,
-/// because it is absent from the active statistical model.
-///
-/// # Why `H + S_λ` and not `H` (#2612)
-///
-/// The verdict is `λ_min < 1`: the worst-determined direction holds less than
-/// **one observation-equivalent** of curvature, so the data do not identify it.
-/// The premise that makes it conservative is that a well-conditioned large-`n`
-/// fit has `λ_min = O(n) ≫ 1`.
-///
-/// That premise is false for **every penalized smooth basis**, and this call site
-/// used to hand it the bare Fisher information `H`. A `k`-dimensional
-/// spline basis has high-frequency directions the data barely resolve — that is
-/// the entire reason they are penalized — so `λ_min(H)` sits well below one
-/// observation-equivalent on ordinary, well-behaved, nowhere-separating data.
-/// Measured on labels DRAWN from a smooth softmax truth (`y ~ s(x1,k=6) +
-/// s(x2,k=6)`, `n = 600`, every class keeping appreciable probability
-/// everywhere):
-///
-/// ```text
-///   lambda_min = 4.051e-1   lambda_max = 1.575e2   ratio = 2.572e-3
-///   =>  "separation evidence"  =>  Firth/Jeffreys refit
-/// ```
-///
-/// The verdict reads a *penalized* direction as if nothing were holding it. So the "#715 arm ONLY on separation evidence" design
-/// was unconditional in practice on any multinomial GAM carrying a smooth.
-///
-/// The distinction the verdict has to make is exactly the one #715 derives: a
-/// direction `v` is beyond `λ`'s reach only when `S v = 0`, because
-/// `(H + S_λ)v = Hv + λSv`. Where `Sv ≠ 0` the smoothing parameter supplies the
-/// missing curvature and the direction is identified — by the prior the model
-/// already has. Reading `H` alone cannot tell those apart; reading the penalized
-/// curvature `H + S_λ` at the selected `λ` is the same question asked of the
-/// objective that was actually optimized, and its units are unchanged (the
-/// Frobenius-normalized `S` makes `λS` directly comparable to data Fisher
-/// information — see [`MULTINOMIAL_FORMULA_FISHER_INFO_PER_OBS`]).
-///
-/// The unpenalized spectrum is reported alongside the deciding one whenever the
-/// certificate fires, because "the data do not determine this direction" and
-/// "and no `λ` repairs it" are two different statements and the verdict rests on
-/// the second. That costs one extra reduced eigendecomposition, paid only on the
-/// branch that arms.
-///
-/// # And the SUBSPACE, not only the verdict (#2612)
-///
-/// Reading `H + S_λ` fixed which matrix the verdict is taken on. It did not fix
-/// which directions the verdict is taken *over*, and that is the second half of
-/// the same sentence: `(H + S_λ)v = Hv + λSv`, so a direction is beyond every
-/// `λ`'s reach **exactly when `S_λ v = 0`**. Where `S_λ v ≠ 0` the model already
-/// carries a proper prior on `v`; the posterior there is proper, and
-/// [`crate::multinomial_predictive`] integrates it EXACTLY — the published
-/// probability is a ratio of normalising constants with a per-row measured error,
-/// not a Gaussian approximation — so a diffuse penalized direction already shows
-/// up in the published probability as the width it is. Arming a second, much
-/// stronger prior there is not stabilisation; it is a different model.
-///
-/// That distinction is not cosmetic, because the term this certificate arms does
-/// not act only on the direction that armed it. Below a few observation-
-/// equivalents a direction earns the full `1/λ` prior push, far above them none. The full-span choice was justified by "the Jeffreys score is
-/// `O(1)` against the data's `O(n)` Fisher information, so on a data-identified
-/// direction its only effect is the `O(1/n)` Firth bias correction". **On a
-/// quasi-separated multinomial the data's information is not `O(n)` in ANY
-/// direction**: the softmax Fisher weight `W = diag(p) − p pᵀ` collapses to
-/// `≈ 0.005` per row on a confident fit, so measured at the penguins witness's
-/// certified unbiased mode,
-///
-/// ```text
-///   likelihood alone:  lambda_min = -8.8e-19   lambda_max =    1.4423
-///   H + S_lambda:      lambda_min =  1.92e-4   lambda_max = 2298.5
-/// ```
-///
-/// — `λ_max(H) = 1.44` over a **74-dimensional** span at `n = 228`, i.e. every
-/// direction of the basis sits inside the window where the prior acts at full
-/// strength, while the fit's own penalty already bounds most of them up to
-/// `2298`. The armed fit then publishes mean argmax probability `0.828` against
-/// held-out accuracy `0.965`: a 13.7-point calibration deficit, in the MODE
-/// (plug-in `0.20755` against posterior-mean `0.20917`), which is the
-/// under-confidence #2612 is named for.
-///
-/// So the certificate is taken on the subspace no `λ` reaches. With NO penalised
-/// component that subspace is the whole identifiable span and this is byte-for-
-/// byte the previous decision — which is why a quasi-separated design carrying no
-/// penalty still arms, and must. `ker(S_λ)` is measured by the same relative rule
-/// [`crate::multinomial_reml::measured_penalty_rank`] reports as a count, so the
-/// dimension and the basis can never disagree.
-///
-/// REJECTED: handing the Jeffreys TERM `H + S_λ` instead of `H` (the honest
-/// completion, and the right long-run answer) — the term's information would then
-/// depend explicitly on `ρ`, and the outer hypergradient carries no explicit-`ρ`
-/// channel for it, so the analytic gradient would silently stop matching its own
-/// value; that is a larger change than this issue can verify. Reading the
-/// deficient subspace of `H + S_λ` itself (it moves with `β` and `ρ`, so the
-/// Jeffreys derivative tower would no longer be differentiating a fixed span).
-fn multinomial_formula_penalized_separation_evidence(
-    family: &MultinomialFamily,
-    specs: &[ParameterBlockSpec],
-    block_states: &[ParameterBlockState],
-    identifiable_span: ArrayView2<'_, f64>,
-    joint_specs: &[gam_problem::JointPenaltySpec],
-    joint_log_lambdas: Option<&Array1<f64>>,
-) -> Result<Option<MultinomialSeparationCertificate>, String> {
-    if let Some(evidence) = multinomial_formula_separation_evidence(block_states) {
-        // A saturated or non-finite mode: there is no certified curvature to
-        // measure a span from, so the term keeps its derived `ker(S_lambda)`
-        // span and only the verdict travels.
-        return Ok(Some(MultinomialSeparationCertificate {
-            evidence,
-            measured_span: None,
-        }));
-    }
-    let information = family
-        .joint_jeffreys_information_with_specs(block_states, specs)?
-        .ok_or_else(|| {
-            "multinomial separation certificate requires exact joint Fisher information".to_string()
-        })?;
-    let coefficient_dim = information.nrows();
-    if information.ncols() != coefficient_dim {
-        return Err(format!(
-            "multinomial separation certificate received non-square Fisher information {}x{}",
-            information.nrows(),
-            information.ncols()
-        ));
-    }
-    // The curvature the certified mode actually sits in.
-    let s_lambda = selected_joint_penalty(joint_specs, joint_log_lambdas, coefficient_dim).map_err(|error| {
-        format!(
-            "multinomial separation certificate could not assemble the selected joint \
-             penalty: {error}"
-        )
-    })?;
-    let penalized = &information + &s_lambda;
-    // The subspace no `λ` reaches. `S_λ` is PSD, so `ker(S_λ)` is exactly the
-    // eigenvectors at (relative) zero, classified by the same rule
-    // `measured_penalty_rank` reports as a count. With no penalised component
-    // `S_λ` is the zero operator and this is the whole identifiable span, which
-    // is what makes the unpenalised quasi-separated design's verdict unchanged.
-    let reduced_penalty = identifiable_span.t().dot(&s_lambda.dot(&identifiable_span));
-    let unreached =
-        crate::multinomial_reml::measured_penalty_nullspace(&reduced_penalty).map_err(|error| {
-            format!("multinomial separation certificate could not measure ker(S_lambda): {error}")
-        })?;
-    log::debug!(
-        "multinomial separation certificate: {}/{} identifiable direction(s) are unreached by \
-         any smoothing parameter (S_lambda v = 0)",
-        unreached.ncols(),
-        reduced_penalty.nrows(),
-    );
-    // Every direction is penalised: the model's own prior is proper everywhere,
-    // and whatever width is left belongs to the posterior the predictive
-    // integrates exactly.
-    if unreached.ncols() == 0 {
-        return Ok(None);
-    }
-    let unreached_span = identifiable_span.dot(&unreached);
-    let plan = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::diagnose(
-        penalized.view(),
-        unreached_span.view(),
-    )?;
-    // The decision, not the contribution: `is_under_identified` asks for one
-    // observation-equivalent, while `is_active` says yes wherever the fading prior is
-    // above rounding. The synthetic softmax-drawn fixture lands at
-    // `λ_min(H + S_λ) = 5.508`, comfortably identified, and the term is still active.
-    let (unreached_min, unreached_max) = plan.information_extrema();
-    log::debug!(
-        "multinomial separation certificate: on the unreached subspace H+S_lambda lies in \
-         [{unreached_min:e}, {unreached_max:e}], under_identified={}, singular={}",
-        plan.is_under_identified(),
-        plan.reduced_information_is_singular(),
-    );
-    // UNDER-IDENTIFIED, not merely singular (#2612). "Improper" is the
-    // mathematically minimal reason to add a prior, and it was measured here and
-    // rejected: with the certificate keyed on singularity instead, penguins
-    // disarms and produces a beautiful MODE — held-out plug-in log-loss 0.02481
-    // against nnet::multinom's 0.09494, calibration gap +0.010, in 4.0 s — and
-    // then cannot publish a probability at all, because
-    // `predict_multinomial_formula` is the posterior MEAN and that posterior is
-    // not describable:
-    //
-    // ```text
-    //   penguins stride-3: row 24 predictive mass 0.944  (defect 5.6e-2)
-    //   penguins stride-4: row 20 predictive mass 0.517  (defect 4.8e-1)
-    //   banded n_train=360, 720: augmented mode did not converge in 100 Newton
-    //                            iterations
-    // ```
-    //
-    // A posterior that is proper only because a direction carries 2.9e-3
-    // observation-equivalents is proper in name: the mode exists, and nothing
-    // else about it does. The mass-defect identity refuses rather than lying,
-    // which is the right behaviour and also the proof — the estimand this path
-    // publishes cannot be computed there. So the criterion stays
-    // at ONE observation-equivalent, and what #2612 changes is
-    // WHERE it is asked (the directions no lambda reaches) and where the term it
-    // arms is allowed to act (the same subspace).
-    if !plan.is_under_identified() {
-        return Ok(None);
-    }
-    let (lambda_min, lambda_max) = plan.information_extrema();
-    let relative = if lambda_max > 0.0 {
-        lambda_min / lambda_max
-    } else {
-        f64::NEG_INFINITY
-    };
-    // Both wider readings, so the refusal shows what it did NOT decide on: the
-    // whole penalized span (which the model's own prior bounds) and the
-    // likelihood alone (which is not the curvature the fit has).
-    let whole_penalized = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::diagnose(
-        penalized.view(),
-        identifiable_span,
-    )?;
-    let (span_min, span_max) = whole_penalized.information_extrema();
-    let unpenalized = gam_solve::estimate::reml::jeffreys_subspace::JointJeffreysPlan::diagnose(
-        information.view(),
-        identifiable_span,
-    )?;
-    let (data_min, data_max) = unpenalized.information_extrema();
-    // ── The verdict has fired. WHERE the prior belongs is a second question ──
-    //
-    // The two are not the same question and this lane measured what happens when
-    // one object answers both.
-    //
-    // **The verdict** — *is there evidence this model needs a proper prior?* — is
-    // a statement about the model's STRUCTURE: a direction no smoothing parameter
-    // can ever reach, which the data does not determine either. That is
-    // `ker(S_λ)` and the gate's predicate on it, exactly as above, and it is what
-    // keeps a fit on non-separating data byte-unchanged (arm 1) and a genuinely
-    // separated design armed (arm 2).
-    //
-    // **The span** — *where does that prior belong?* — is a statement about the
-    // fit's ARITHMETIC at the smoothing it selected. Measured at the penguins
-    // stride-4 unbiased mode (#2612), while the formula path still carried a λ
-    // floor:
-    //
-    // ```text
-    //   ker(S_lambda):            2 of 74 directions, lambda_min(H+S_lambda) = 1.9e-3
-    //   whole identifiable span:                      lambda_min(H+S_lambda) = 5.1e-5
-    // ```
-    //
-    // The worst-bounded direction — five orders below one observation-equivalent
-    // — is NOT in the kernel. It is a `range(S)` direction whose selected λ railed
-    // at the floor the formula path then carried (8e-4 pseudo-observations; the
-    // floor and its constant were deleted in 14e1ce6d8), so the
-    // claim that backs the kernel ("on `range(S)` the model already carries a
-    // proper prior") is true in name and false in magnitude. Left unarmed the
-    // coefficient runs to `|η|∞ ≈ 45` and the posterior-mean predictive refuses to
-    // publish. Arming the measured set instead takes the same fixture to
-    // `acc = 0.9767`, `log-loss 0.07420` and a publishable posterior.
-    //
-    // Trying to make ONE object answer both was measured and rejected: at every
-    // scale of the metric below, either `genuine_separation_still_arms_the_prior`
-    // disarmed (the verdict got stricter) or
-    // `a_quasi_separated_smooth_fit_is_calibrated` broke at `-0.0525` against a
-    // `0.05` bar (the span got wider). Threading that needle by choosing the
-    // scale is choosing an estimand on a curve, which is the objection #2615
-    // raised against choosing `EFFECTIVE_DF_FLOOR_RELATIVE_FRACTION`.
-    //
-    // The span is measured in the CLR METRIC, not in the raw ALR coordinates.
-    // Relabelling classes acts on θ by a non-orthogonal contrast change, so a
-    // threshold on the raw spectrum selects a different PHYSICAL subspace for each
-    // choice of reference class; a kernel is congruence-invariant and never had
-    // that problem. Measured cost of taking it raw, on
-    // `multinomial_fit_is_invariant_to_reference_class_1587`: predicted-probability
-    // drift `4.093e-3` across three labelings of one dataset against a `1e-3` bar,
-    // with refit noise exactly `0`.
-    let coefficient_metric = crate::multinomial_reml::centered_class_coefficient_metric(
-        family.active_classes(),
-        family.total_classes,
-        family.design.ncols(),
-    );
-    let reduced_penalized = identifiable_span
-        .t()
-        .dot(&penalized.dot(&identifiable_span));
-    let reduced_metric = identifiable_span
-        .t()
-        .dot(&coefficient_metric.dot(&identifiable_span));
-    let measured =
-        crate::multinomial_reml::under_identified_subspace(&reduced_penalized, &reduced_metric)
-            .map_err(|error| {
-                format!(
-                    "multinomial separation certificate could not measure the under-identified \
-                     subspace of H+S_lambda: {error}"
-                )
-            })?;
-    log::debug!(
-        "multinomial separation certificate: the armed term acts on {}/{} identifiable \
-         direction(s) holding under one observation-equivalent of curvature in H+S_lambda at \
-         the certified mode, of which {} are unreached by any smoothing parameter",
-        measured.ncols(),
-        reduced_penalized.nrows(),
-        unreached.ncols(),
-    );
-    // A measured span that came out EMPTY leaves the derived `ker(S_λ)` route in
-    // place rather than disarming a term the verdict just armed: the verdict is
-    // the decision, and a span this measurement cannot produce is a reason to
-    // fall back, not to overrule it.
-    let measured_span = if measured.ncols() == 0 {
-        None
-    } else {
-        Some(std::sync::Arc::new(identifiable_span.dot(&measured)))
-    };
-    Ok(Some(MultinomialSeparationCertificate {
-        evidence: format!(
-            "no smoothing parameter reaches {}/{} identifiable direction(s), and on that \
-             subspace the penalized curvature H+S_lambda is under-identified at the certified \
-             mode: lambda_min={lambda_min:e}, lambda_max={lambda_max:e}, \
-             lambda_min/lambda_max={relative:e}; the armed term acts on the {} direction(s) the model fails to bound at the selected lambda \
-             (whole identifiable span: H+S_lambda in [{span_min:e}, {span_max:e}], likelihood \
-             alone in [{data_min:e}, {data_max:e}])",
-            unreached.ncols(),
-            reduced_penalty.nrows(),
-            measured.ncols(),
-        ),
-        measured_span,
-    }))
-}
-
-/// The separation certificate's two answers (#2612): whether the Jeffreys/Firth
-/// prior is armed, and — separately — where it acts.
-#[derive(Debug, Clone)]
-pub(crate) struct MultinomialSeparationCertificate {
-    /// Human-readable evidence, carried to the payload as
-    /// `MultinomialSavedModel::separation_evidence`.
-    pub(crate) evidence: String,
-    /// Orthonormal basis, in raw joint coefficient order, of the directions the
-    /// model fails to bound at the smoothing it selected — the span the armed
-    /// term acts on. `None` when there is none to measure (a saturated or
-    /// non-finite solve) or when the measurement came out empty, in which case
-    /// the term keeps its derived `ker(S_lambda)` span.
-    pub(crate) measured_span: Option<std::sync::Arc<Array2<f64>>>,
-}
-
-impl MultinomialSeparationCertificate {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.evidence
-    }
-}
-
-impl std::fmt::Display for MultinomialSeparationCertificate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// A fitted multinomial model: what its predictions, tests and summary read, without a refit.
 ///
 /// Coefficients, covariances and penalties over all classes are stacked class after class,
@@ -534,24 +99,6 @@ pub struct MultinomialSavedModel {
     pub lambdas_per_block: Vec<usize>,
     /// Newton iterations of the fit.
     pub iterations: usize,
-    /// The separation evidence that armed the Jeffreys/Firth proper prior on
-    /// this fit, or `None` when the unbiased penalized-REML criterion was
-    /// accepted with the prior disarmed (#2612).
-    ///
-    /// The two branches publish **different estimands**. Disarmed, the
-    /// coefficients are the exact penalized-REML mode with zero Firth bias;
-    /// armed, they are the mode of that objective plus the proper prior
-    /// `Φ = ½ log|ZᵀHZ|`, which pulls fitted class probabilities toward the
-    /// uniform simplex `1/K` by an `O(1/n)` amount that #715 measured as a real
-    /// truth-RMSE cost on interior data. A consumer scoring calibration, a
-    /// reader comparing two fits, and the CLI summary all need to know which
-    /// objective produced the numbers in front of them, and until #2612 the
-    /// decision existed only in a `log::debug!` line the caller never sees.
-    ///
-    /// The string is the certificate itself, not a flag: a verdict that carries
-    /// the spectrum it was taken on can be checked, and one that carries only a
-    /// boolean cannot.
-    pub separation_evidence: Option<String>,
     /// Penalized negative log-likelihood at the returned `β̂`.
     pub penalized_neg_log_likelihood: f64,
     /// Unpenalized deviance `−2 log L(β̂)`.
@@ -1088,9 +635,8 @@ impl MultinomialSavedModel {
         Ok(out)
     }
 
-    /// The human-readable multinomial summary: convergence, classes, which
-    /// estimand the separation decision published (#2612), the per-class slope
-    /// norm with its REML λ and edf, and the Wood smooth-significance table.
+    /// The human-readable multinomial summary: convergence, classes, the per-class slope norm with
+    /// its REML λ and edf, and the table of the smooths' tests.
     pub fn summary_text(&self) -> Result<String, EstimationError> {
         self.validate()?;
         let p = self.p_per_class;
@@ -1110,15 +656,6 @@ impl MultinomialSavedModel {
                 "  penalized -log L: {}",
                 format_g(self.penalized_neg_log_likelihood, 6)
             ),
-            match &self.separation_evidence {
-                None => "  separation: none detected; Jeffreys/Firth prior disarmed \
-                         (unbiased penalized-REML mode)"
-                    .to_string(),
-                Some(evidence) => format!(
-                    "  separation: Jeffreys/Firth proper prior ARMED (coefficients carry \
-                     the Firth bias correction) — {evidence}"
-                ),
-            },
         ];
         // Coefficients are row-major `(P, K-1)`, so column `a` is every `m`-th
         // entry starting at `a`.
@@ -1220,7 +757,7 @@ fn format_g(value: f64, significant: usize) -> String {
 /// The kind of a saved multinomial model.
 pub const SAVED_MULTINOMIAL_KIND: &str = "multinomial";
 /// The version of its saved form. Every change of [`MultinomialSavedModel`] raises it.
-const SAVED_MULTINOMIAL_VERSION: u64 = 7;
+const SAVED_MULTINOMIAL_VERSION: u64 = 8;
 
 impl MultinomialSavedModel {
     /// The columns a prediction reads.
@@ -1495,8 +1032,8 @@ fn reject_unsupported_multinomial_config(config: &FitConfig) -> Result<(), Estim
     }
     if config.firth {
         crate::bail_invalid_estim!(
-            "manual firth is not accepted for the multinomial family: the Firth/Jeffreys \
-             separation stabilizer is armed automatically on separation evidence"
+            "firth is not an option of the multinomial family: the Jeffreys prior is part of every \
+             fit, on the coefficients that no smoothing reaches"
         );
     }
     if !matches!(
@@ -1640,10 +1177,6 @@ pub(crate) fn penalized_multinomial_formula_parts(
         .into_iter()
         .map(|penalty| scale_multinomial_formula_penalty(penalty, penalty_scale))
         .collect();
-    // First attempt runs the UNBIASED penalized-REML criterion (no Firth
-    // shrinkage toward the uniform simplex); the Jeffreys/Firth proper prior is
-    // armed conditionally below, only on separation evidence (#715/#753 — see
-    // `multinomial_formula_separation_evidence`).
     let family = MultinomialFamily::new(
         one_hot(&training_class_index, k),
         resolve_multinomial_row_weights(data, config)?,
@@ -1652,7 +1185,6 @@ pub(crate) fn penalized_multinomial_formula_parts(
         Arc::new(penalties),
     )
     .map_err(EstimationError::InvalidInput)?
-    .with_joint_jeffreys_term(false)
     .starting_in_balance(init_lambda);
     let blocks = family.build_block_specs();
 
@@ -1739,10 +1271,11 @@ fn selected_joint_penalty(
 
 /// Fits the formula and returns the model that predicts, saves and summarises.
 ///
-/// The penalized-REML criterion is solved without the Jeffreys prior first. Only evidence of
-/// separation (a refused solve that carries it, a logit that is not finite, or curvature that leaves
-/// a direction open; see [`multinomial_formula_penalized_separation_evidence`]) solves it once more
-/// with the prior, which bounds the directions that no smoothing parameter reaches (#715).
+/// There is one objective for all data: the likelihood, the smoothing, and the Jeffreys prior on the
+/// coefficients that no smoothing reaches
+/// ([`crate::custom_family::CustomFamily::jeffreys_span_basis`]). Where a covariate separates the classes the likelihood
+/// alone has no maximum along such a coefficient, whatever the smoothing parameters are, and the
+/// prior gives it one (#715, #2612). Elsewhere the prior weighs half an observation of each class.
 pub fn fit_penalized_multinomial_formula(
     request: &MultinomialFitRequest<'_>,
 ) -> Result<MultinomialSavedModel, EstimationError> {
@@ -1780,245 +1313,18 @@ pub fn fit_penalized_multinomial_formula(
         ..
     } = *request;
     let m = family.active_classes();
-    // ── Conditional Firth/Jeffreys engagement (#715 arm (b) / #753) ──────────
-    // Attempt 1: the unbiased criterion (Jeffreys disarmed above). If the
-    // returned mode is converged, finite, and interior, it is the exact penalized-REML
-    // optimum with zero Firth bias — accept it (this is the synthetic-arm /
-    // interior-data path, #715 arm (a)). If the solve FAILS (e.g. the
-    // (quasi-)separated penguins geometry where `(H + S_λ)v ≈ 0` along
-    // penalty-null directions for EVERY ρ rejects every REML startup seed) or
-    // returns a non-finite artifact, that is direct separation evidence:
-    // re-solve once with the full-span Jeffreys/Firth proper prior armed, which
-    // supplies the O(1) curvature on the quotient-null subspace that smoothing
-    // parameters mathematically cannot (`Sv = 0` ⇒ λ never touches `v`). The
-    // Firth refit is the accepted result only when the unbiased formula solve
-    // failed, did not converge on its full budget, or blew up; finite
-    // formula-path logits can be large on valid near-separated optima and
-    // should not be shrunk toward the uniform simplex once the unbiased outer
-    // solve has actually certified.
-    //
-    // BOTH solves run on the caller's own `outer_max_iter` (#2612). The probe
-    // used to run under `outer_max_iter.min(MULTINOMIAL_UNBIASED_PROBE_OUTER_MAX_ITER)`
-    // — a 20-iteration ceiling introduced as a bare one-line `perf(#1082)` change
-    // (`8d9a7b53b`, no test, no measurement) — while EVERY `Err` from it was
-    // routed below as separation evidence. Those two decisions are not
-    // independent: SPEC forbids minting a fit from an exhausted budget, so an
-    // outer search stopped by that ceiling returns `RemlDidNotConverge`, and the
-    // ceiling could therefore convert "this probe was still descending when I
-    // stopped it" into "the data separate" — and from there into a proper prior
-    // that shrinks the published probabilities toward the uniform simplex `1/K`.
-    //
-    // Nor was the ceiling saving work where it was honest. If the probe certifies
-    // within its budget the ceiling is a no-op: the search stops on its own
-    // certificate either way. The ONLY runs it shortened are the ones where it
-    // stopped a still-descending search — exactly the runs whose verdict it
-    // changed. Its entire benefit was co-extensive with the misdecision. SPEC:
-    // "Wall-clock time budgets and deadlines are never allowed, except in tests.
-    // In general, do not paper over solver issues."
-    //
-    // The FINAL accepted Firth/Jeffreys refit likewise runs to the caller's full
-    // outer budget: it is the result we ship, so it must reach the genuine REML
-    // optimum, not a truncated iterate. The near-separable penguin refit that
-    // motivated #1082's wall-clock concern is halted honestly at its true bound
-    // optimum by the KKT-stationary-at-bound guard (`CostStallGuard`, #1082 /
-    // 64711ed82) and the Newton-decrement residual certificate (363af9b56 /
-    // 2c9580b1f): on separable data the outer ARC certifies and stops early on
-    // its own, so no artificial iteration cap is needed to land in budget. On
-    // non-separable data (e.g. the `vgam_smooth_by_factor` double-penalty arm)
-    // the refit needs the caller's full budget to converge, which a `.min(20)`
-    // cap would cut off — accepting a non-converged fit, which is dishonest.
-    let unbiased_probe_options = &options;
-    let firth_refit_options = &options;
-
-    // The coupled penalty specs, built ONCE. They depend only on the family's
-    // term structure, not on λ, so the same list serves the separation
-    // certificate below (at the probe's selected λ) and the published `S_λ` at
-    // the shipped fit's λ — the two cannot describe different penalty families.
     let n_penalty_components = family.penalties.len();
     let joint_specs = family.class_penalty_specs().map_err(EstimationError::InvalidInput)?;
-
-    let run_firth_refit =
-        |evidence: String,
-         measured_span: Option<std::sync::Arc<Array2<f64>>>,
-         warm_start: Option<(&[ParameterBlockState], Option<&Array1<f64>>)>| {
-            // The span the certificate MEASURED travels into the refit with the
-            // verdict it justified (#2612). `None` leaves the derived
-            // `ker(S_lambda)` route in place, which is what a degenerate mode gets.
-            let mut firth_family = family
-                .clone()
-                .with_joint_jeffreys_term(true)
-                .with_joint_jeffreys_span(measured_span);
-            let mut firth_blocks = blocks.clone();
-            if let Some((states, log_lambdas)) = warm_start {
-                if states.len() != firth_blocks.len() {
-                    return Err(EstimationError::InvalidInput(format!(
-                        "multinomial Firth warm start has {} coefficient blocks, expected {}",
-                        states.len(),
-                        firth_blocks.len()
-                    )));
-                }
-                for (block, state) in firth_blocks.iter_mut().zip(states) {
-                    if state.beta.len() != block.design.ncols() {
-                        return Err(EstimationError::InvalidInput(format!(
-                            "multinomial Firth warm-start block '{}' has {} coefficients, expected {}",
-                            block.name,
-                            state.beta.len(),
-                            block.design.ncols()
-                        )));
-                    }
-                    if state.beta.iter().any(|value| !value.is_finite()) {
-                        return Err(EstimationError::InvalidInput(format!(
-                            "multinomial Firth warm-start block '{}' contains non-finite coefficients",
-                            block.name
-                        )));
-                    }
-                    block.initial_beta = Some(state.beta.clone());
-                }
-                if let Some(log_lambdas) = log_lambdas {
-                    if log_lambdas.iter().any(|value| !value.is_finite()) {
-                        return Err(EstimationError::InvalidInput(
-                            "multinomial Firth warm start contains non-finite log-lambdas"
-                                .to_string(),
-                        ));
-                    }
-                    firth_family =
-                        firth_family.with_joint_initial_log_lambdas(log_lambdas.to_vec());
-                }
-            }
-            log::debug!(
-                "multinomial REML: arming the Jeffreys/Firth proper prior — separation evidence: \
-             {evidence}"
-            );
-            let fit = fit_custom_family_with_rho_prior(
-                &firth_family,
-                &firth_blocks,
-                firth_refit_options,
-                gam_problem::RhoPrior::Flat,
-            )
-            .map_err(|err| {
-                EstimationError::InvalidInput(format!(
-                    "multinomial REML: Firth/Jeffreys-armed refit (separation evidence: \
-                 {evidence}) failed: {err}"
-                ))
-            })?;
-            let prior_row_weights = firth_family
-                .jeffreys_row_weights(&firth_blocks, &fit.block_states)
-                .map_err(EstimationError::InvalidInput)?;
-            Ok((fit, prior_row_weights))
-        };
-
-    // The separation scans walk the full P×M logit block, so they are evaluated
-    // ONCE into a binding and branched on, rather than recomputed in both a match
-    // guard and its arm (three to four full logit walks per fit on the hot
-    // near-separable path).
-    let probe_attempt = fit_custom_family_with_rho_prior(
+    let fit = fit_custom_family_with_rho_prior(
         &family,
         &blocks,
-        unbiased_probe_options,
+        &options,
         gam_problem::RhoPrior::Flat,
-    );
-    // The evidence that armed the proper prior, or `None` when the unbiased
-    // penalized-REML criterion was accepted. This is a FACT ABOUT THE FIT — the
-    // two branches publish different estimands (the unbiased mode versus the
-    // Firth-biased one) — so it is carried to the payload rather than living only
-    // in a log line the caller never sees.
-    let ((fit, prior_row_weights), separation_evidence) = match probe_attempt {
-        Ok(probe_fit) => {
-            let identifiable_span = probe_fit
-                .geometry
-                .as_ref()
-                .ok_or_else(|| {
-                    EstimationError::InvalidInput(
-                        "multinomial unbiased fit omitted its certified coefficient geometry"
-                            .to_string(),
-                    )
-                })?
-                .coefficient_gauge
-                .t_full
-                .view();
-            // #2612: a model with NO penalty component selects no smoothing
-            // parameter, so `joint_log_lambdas` is legitimately absent — the same
-            // "no penalty is a value, not an absence" the joint-penalty operator
-            // carries. Only a PENALIZED probe that reached a certified optimum
-            // without surfacing its own selected λ is a broken fit, and only that
-            // is refused. The certificate below needs those λ to form the
-            // curvature the mode actually sits in, so the check comes first.
-            let joint_log_lambdas = probe_fit.artifacts.joint_log_lambdas.as_ref();
-            if joint_log_lambdas.is_none() && n_penalty_components != 0 {
-                return Err(EstimationError::InvalidInput(format!(
-                    "multinomial unbiased fit carries {n_penalty_components} penalty \
-                     component(s) but omitted its converged joint log-lambdas"
-                )));
-            }
-            let separation = multinomial_formula_penalized_separation_evidence(
-                &family,
-                &blocks,
-                &probe_fit.block_states,
-                identifiable_span,
-                &joint_specs,
-                joint_log_lambdas,
-            )
-            .map_err(|error| {
-                EstimationError::InvalidInput(format!(
-                    "multinomial REML separation certification failed: {error}"
-                ))
-            })?;
-            match separation {
-                None => {
-                    // Fit existence proves both optimization layers certified; no
-                    // post-hoc convergence flag is needed.
-                    log::debug!(
-                        "multinomial REML: unbiased criterion accepted (no separation evidence; \
-                         Jeffreys/Firth prior disarmed)"
-                    );
-                    ((probe_fit, Array1::zeros(family.weights.len())), None)
-                }
-                Some(certificate) => {
-                    let MultinomialSeparationCertificate {
-                        evidence,
-                        measured_span,
-                    } = certificate;
-                    // A certified unbiased optimum can still exhibit separation;
-                    // use the already-computed mode and rho as the exact Firth
-                    // continuation seed. The objectives differ only by the smooth
-                    // Jeffreys term, so restarting from zero would discard the
-                    // strongest available local information and repeat the whole
-                    // unbiased path.
-                    let refit = run_firth_refit(
-                        evidence.clone(),
-                        measured_span,
-                        Some((&probe_fit.block_states, joint_log_lambdas)),
-                    )?;
-                    (refit, Some(evidence))
-                }
-            }
-        }
-        Err(err) => {
-            // Ruling (b) (#979): a refusal arms the proper prior only when it carries
-            // typed evidence that the unbiased objective has no finite stationary point
-            // with positive-definite information on the identified span. A search that
-            // ended on its budget, or on any other refusal, proves nothing about
-            // separation, and arming on it would ship the Firth-biased estimand for a
-            // solver outcome (#1082 #29).
-            let Some(typed) = err.jeffreys_arming_evidence() else {
-                return Err(EstimationError::CustomFamily(err));
-            };
-            let evidence = format!(
-                "the unbiased criterion refused with typed arming evidence {typed:?}: {err}"
-            );
-            // No certified mode, so no measured span: the derived
-            // `ker(S_lambda)` route stands.
-            let refit = run_firth_refit(evidence.clone(), None, None)?;
-            (refit, Some(evidence))
-        }
-    };
-    if let Some(err) = multinomial_formula_separation_diagnostic(
-        fit.inner_cycles,
-        fit.outer_iterations,
-        &fit.block_states,
-    ) {
-        return Err(err);
-    }
+    )
+    .map_err(EstimationError::CustomFamily)?;
+    let prior_row_weights = family
+        .jeffreys_row_weights(&blocks, &fit.block_states)
+        .map_err(EstimationError::InvalidInput)?;
 
     // ── Repack coefficients (P, K-1) from per-block β vectors ─────────────
     if fit.blocks.len() != m {
@@ -2181,7 +1487,6 @@ pub fn fit_penalized_multinomial_formula(
         lambdas,
         lambdas_per_block: vec![n_penalty_components; m],
         iterations: fit.inner_cycles,
-        separation_evidence,
         penalized_neg_log_likelihood: -fit.log_likelihood + 0.5 * fit.stable_penalty_term,
         deviance: -2.0 * fit.log_likelihood,
         edf_per_class,
@@ -2537,300 +1842,6 @@ mod formula_fit_tests {
         assert!(
             multinomial_formula_penalty_scale(5) < multinomial_formula_penalty_scale(3),
             "active-class Fisher curvature decreases as the simplex gains classes"
-        );
-    }
-
-    #[test]
-    fn formula_multinomial_accepts_finite_saturated_logits() {
-        // A saturated-but-FINITE logit surface can be a valid formula REML mode
-        // (the #715 penguins regime: bill/flipper cleanly separate the species,
-        // so fitted logits can legitimately exceed ±25). It is no separation
-        // artifact (gam#860): the adapter must accept it, never raise
-        // `MultinomialSeparationDetected`.
-        let saturated_states = vec![
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![1.0, 2.0]),
-                eta: Array1::from_vec(vec![0.2, 4.0, -7.0]),
-            },
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![-1.0, 3.0]),
-                eta: Array1::from_vec(vec![1.0, 25.5, -0.1]),
-            },
-        ];
-        assert!(
-            multinomial_formula_separation_diagnostic(17, 9, &saturated_states).is_none(),
-            "a finite (even saturated, |eta|>25) formula optimum is a valid fit, \
-             not a separation diagnostic"
-        );
-
-        // Only a genuinely NON-FINITE logit — a NaN/Inf blow-up in the inner
-        // linear algebra with no finite mode to sample about — is a real
-        // formula-path failure.
-        let blown_up = vec![
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![1.0, 2.0]),
-                eta: Array1::from_vec(vec![0.2, 4.0, -7.0]),
-            },
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![-1.0, 3.0]),
-                eta: Array1::from_vec(vec![1.0, f64::INFINITY, -0.1]),
-            },
-        ];
-        let err = multinomial_formula_separation_diagnostic(17, 9, &blown_up)
-            .expect("a non-finite formula logit must raise the separation diagnostic");
-        assert!(
-            matches!(
-                err,
-                EstimationError::MultinomialSeparationDetected {
-                    iteration: 17,
-                    max_abs_eta,
-                    active_class_index: 1,
-                    row_index: 1,
-                } if !max_abs_eta.is_finite()
-            ),
-            "expected typed multinomial separation diagnostic at the non-finite channel, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn separation_evidence_gate_arms_firth_only_on_blowup() {
-        // Interior fit: finite logits well inside the saturation threshold ⇒ NO
-        // separation evidence ⇒ the unbiased criterion's mode is accepted as-is
-        // and the Firth/Jeffreys prior stays disarmed (#715 arm (a): no 1/K
-        // shrinkage on well-identified data).
-        let interior = vec![
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![1.0, 2.0]),
-                eta: Array1::from_vec(vec![0.2, 4.0, -7.0]),
-            },
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![-1.0, 3.0]),
-                eta: Array1::from_vec(vec![1.0, -3.5, -0.1]),
-            },
-        ];
-        assert!(
-            multinomial_formula_separation_evidence(&interior).is_none(),
-            "an interior finite mode must not arm the Firth refit"
-        );
-
-        // Saturated but finite logits are valid formula-path modes on
-        // near-separated real data. They must not arm the Firth refit because
-        // the Jeffreys pull can over-regularize the held-out probabilities.
-        let saturated = vec![
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![1.0, 2.0]),
-                eta: Array1::from_vec(vec![0.2, 4.0, -7.0]),
-            },
-            ParameterBlockState {
-                beta: Array1::from_vec(vec![-1.0, 3.0]),
-                eta: Array1::from_vec(vec![1.0, 25.5, -0.1]),
-            },
-        ];
-        assert!(
-            multinomial_formula_separation_evidence(&saturated).is_none(),
-            "a finite saturated formula-mode logit must not arm the Firth refit"
-        );
-
-        // Non-finite logit ⇒ inner blow-up along an unbounded direction ⇒
-        // separation evidence.
-        let blown_up = vec![ParameterBlockState {
-            beta: Array1::from_vec(vec![1.0, 2.0]),
-            eta: Array1::from_vec(vec![0.2, f64::NAN, -7.0]),
-        }];
-        let evidence = multinomial_formula_separation_evidence(&blown_up)
-            .expect("a non-finite logit is separation evidence");
-        assert!(
-            evidence.contains("non-finite logit") && evidence.contains("row 1"),
-            "evidence must name the non-finite logit, got {evidence}"
-        );
-
-        // Large finite logits below the fixed-lambda diagnostic threshold are
-        // likewise accepted on the formula path.
-        let near = vec![ParameterBlockState {
-            beta: Array1::from_vec(vec![1.0, 2.0]),
-            eta: Array1::from_vec(vec![0.2, 24.9, -24.9]),
-        }];
-        assert!(
-            multinomial_formula_separation_evidence(&near).is_none(),
-            "logits below the saturation threshold must not arm the Firth refit"
-        );
-    }
-
-    #[test]
-    fn fisher_certificate_distinguishes_finite_quasi_separation_2612() {
-        fn fixture(rows: usize, separated: bool) -> (MultinomialFamily, Vec<ParameterBlockState>) {
-            let design = Arc::new(Array2::<f64>::from_shape_fn((rows, 2), |(row, column)| {
-                if column == 0 {
-                    1.0
-                } else {
-                    let side = if row % 2 == 0 { -1.0 } else { 1.0 };
-                    side * (1.0 + row as f64 / rows as f64)
-                }
-            }));
-            let mut response = Array2::<f64>::zeros((rows, 3));
-            for row in 0..rows {
-                response[[row, row % 3]] = 1.0;
-            }
-            let family = MultinomialFamily::new(
-                response,
-                Array1::ones(rows),
-                3,
-                Arc::clone(&design),
-                Arc::new(vec![PenaltyMatrix::Dense(Array2::eye(2))]),
-            )
-            .expect("finite three-class fixture");
-            let slopes = if separated { [30.0, -30.0] } else { [0.0, 0.0] };
-            let states = slopes
-                .into_iter()
-                .map(|slope| {
-                    let beta = Array1::from_vec(vec![0.0, slope]);
-                    let eta = design.dot(&beta);
-                    ParameterBlockState { beta, eta }
-                })
-                .collect();
-            (family, states)
-        }
-
-        let (separated_family, separated_states) = fixture(60, true);
-        assert!(
-            multinomial_formula_separation_evidence(&separated_states).is_none(),
-            "finite logits alone deliberately carry no separation evidence"
-        );
-        let separated_specs = separated_family.build_block_specs();
-        let separated_span = Array2::<f64>::eye(4);
-        let evidence = multinomial_formula_penalized_separation_evidence(
-            &separated_family,
-            &separated_specs,
-            &separated_states,
-            separated_span.view(),
-            &[],
-            None,
-        )
-        .expect("exact Fisher certification")
-        .expect("finite quasi-separation must arm the Firth refit");
-        let evidence = evidence.evidence;
-        assert!(
-            evidence.contains("under-identified")
-                && evidence.contains("lambda_min")
-                && evidence.contains("likelihood alone in ["),
-            "the certificate must report its authoritative spectrum, got {evidence}"
-        );
-
-        let (identified_family, identified_states) = fixture(600, false);
-        let identified_specs = identified_family.build_block_specs();
-        let identified_span = Array2::<f64>::eye(4);
-        assert!(
-            multinomial_formula_penalized_separation_evidence(
-                &identified_family,
-                &identified_specs,
-                &identified_states,
-                identified_span.view(),
-                &[],
-                None,
-            )
-            .expect("exact Fisher certification")
-            .is_none(),
-            "a finite, well-identified Fisher geometry must keep Firth disarmed"
-        );
-    }
-
-    /// #2612: the certificate must judge the curvature the FIT HAS, not the
-    /// curvature the likelihood alone supplies.
-    ///
-    /// The verdict asks whether the worst-determined direction holds less than
-    /// one observation-equivalent (`λ_min < 1`). A penalized
-    /// direction routinely sits there — that is *why* it is penalized — so a
-    /// certificate reading the bare Fisher information `H` calls every penalized
-    /// smooth "separated". The discriminator: hold the data, the mode and the
-    /// span fixed and supply ONLY the penalty the fit actually selected. If the
-    /// verdict is unchanged the certificate is ignoring `S_λ`; if it flips to
-    /// disarmed, `λ` was reaching that direction all along.
-    ///
-    /// This is a unit statement about the certificate, independent of any fit or
-    /// optimizer, so it holds even if every end-to-end fixture changes shape.
-    #[test]
-    fn the_separation_certificate_counts_the_penalty_the_fit_selected_2612() {
-        let rows = 400usize;
-        // Column 1 is a deliberately weak direction: `s` scales its contribution
-        // to `X'WX` by `s²`, so `λ_min(H)` lands well under one
-        // observation-equivalent while the intercept stays strongly determined.
-        let weak_scale = 2.0e-2_f64;
-        let design = Arc::new(Array2::<f64>::from_shape_fn((rows, 2), |(row, column)| {
-            if column == 0 {
-                1.0
-            } else {
-                weak_scale * ((row as f64 / rows as f64) - 0.5)
-            }
-        }));
-        let mut response = Array2::<f64>::zeros((rows, 3));
-        for row in 0..rows {
-            response[[row, row % 3]] = 1.0;
-        }
-        let family = MultinomialFamily::new(
-            response,
-            Array1::ones(rows),
-            3,
-            Arc::clone(&design),
-            Arc::new(vec![PenaltyMatrix::Dense(Array2::eye(2))]),
-        )
-        .expect("weak-direction three-class fixture");
-        let specs = family.build_block_specs();
-        let states: Vec<ParameterBlockState> = (0..2)
-            .map(|_| {
-                let beta = Array1::from_vec(vec![0.0, 0.0]);
-                let eta = design.dot(&beta);
-                ParameterBlockState { beta, eta }
-            })
-            .collect();
-        let span = Array2::<f64>::eye(4);
-
-        // Without the penalty the weak direction reads as separation.
-        let unpenalized = multinomial_formula_penalized_separation_evidence(
-            &family,
-            &specs,
-            &states,
-            span.view(),
-            &[],
-            None,
-        )
-        .expect("certification")
-        .expect(
-            "the fixture must be one the LIKELIHOOD alone cannot identify, or this test proves \
-             nothing",
-        );
-        let unpenalized = unpenalized.evidence;
-        assert!(
-            unpenalized.contains("lambda_min"),
-            "the certificate must report the spectrum it decided on, got {unpenalized}"
-        );
-
-        // The same mode, with a penalty on the weak direction worth many
-        // observation-equivalents. `S_λ` is what the fit's own inner solve adds
-        // to `H`, so the direction is determined and nothing is separated.
-        let mut penalty = Array2::<f64>::zeros((4, 4));
-        penalty[[1, 1]] = 1.0;
-        penalty[[3, 3]] = 1.0;
-        let spec = gam_problem::JointPenaltySpec {
-            matrix: penalty,
-            initial_log_lambda: 0.0,
-            nullspace_dim: 2,
-            label: None,
-            group: None,
-        };
-        let selected = Array1::from_vec(vec![(1.0e3_f64).ln()]);
-        let penalized = multinomial_formula_penalized_separation_evidence(
-            &family,
-            &specs,
-            &states,
-            span.view(),
-            std::slice::from_ref(&spec),
-            Some(&selected),
-        )
-        .expect("certification");
-        assert!(
-            penalized.is_none(),
-            "a direction the selected smoothing parameter determines is not separation \
-             evidence; the certificate still armed with S_lambda supplied: {penalized:?}"
         );
     }
 

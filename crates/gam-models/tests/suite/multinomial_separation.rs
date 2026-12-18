@@ -1,13 +1,12 @@
-//! A multinomial fit takes the Jeffreys prior only where the classes separate, because the prior
-//! pulls every probability towards `1/K` (#2612). A direction of a smooth about which the rows say
-//! little is no separation: its penalty holds it. That was once read as one, for every smooth.
+//! A multinomial fit has the Jeffreys prior on the coefficients that no smoothing reaches. The prior
+//! costs nothing where the classes overlap, and where a covariate separates them the fit still exists
+//! and its probabilities are as sure as they are right (#715, #2612).
 
 use csv::StringRecord;
 use gam_data::{EncodedDataset, encode_recordswith_inferred_schema};
 use gam_models::fit_orchestration::FitConfig;
 use gam_models::multinomial::{
-    MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
-    predict_multinomial_formula,
+    MultinomialFitRequest, fit_penalized_multinomial_formula, predict_multinomial_formula,
 };
 use ndarray::{Array2, Axis};
 
@@ -24,8 +23,8 @@ fn table(rows: &[Row]) -> EncodedDataset {
     encode_recordswith_inferred_schema(names, records.collect()).expect("a table")
 }
 
-/// The fit of `y ~ terms` to `rows`, and its probabilities of the three classes at `places`.
-fn fit(terms: &str, rows: &[Row], places: &[Row]) -> (MultinomialSavedModel, Array2<f64>) {
+/// The probabilities of the three classes at `places`, by the fit of `y ~ terms` to `rows`.
+fn fit(terms: &str, rows: &[Row], places: &[Row]) -> Array2<f64> {
     let (data, config) = (table(rows), FitConfig::default());
     let formula = format!("y ~ {terms}");
     let request = MultinomialFitRequest::new(&data, &formula, &config);
@@ -40,7 +39,7 @@ fn fit(terms: &str, rows: &[Row], places: &[Row]) -> (MultinomialSavedModel, Arr
         assert!((row.sum() - 1.0).abs() <= 1e-6, "{formula}: probabilities {row}");
         assert!(row.iter().all(|&p| 0.0 < p && p < 1.0), "{formula}: probabilities {row}");
     }
-    (model, predicted)
+    predicted
 }
 
 /// The likeliest class and its probability.
@@ -60,11 +59,11 @@ fn right_and_claimed(predicted: &Array2<f64>, rows: &[Row]) -> [f64; 2] {
     [right, claimed]
 }
 
-/// The classes are drawn from probabilities between about 0.15 and 0.6. A prior here would take
-/// from the likeliest class in every row, which the average of its error shows: that has a standard
-/// error of 0.002, and the prior costs about 0.1 where it is taken.
+/// The classes are drawn from probabilities between about 0.15 and 0.6. A prior on every coefficient
+/// would take from the likeliest class in every row, which the average of its error shows: that has a
+/// standard error of 0.002, and such a prior costs about 0.1.
 #[test]
-fn classes_that_do_not_separate_are_fitted_without_a_prior_2612() {
+fn classes_that_overlap_keep_their_probabilities_2612() {
     let truth = |[x1, x2]: [f64; 2]| -> [f64; 3] {
         let size = [
             0.6 * x1 - 0.3 * x2,
@@ -93,8 +92,7 @@ fn classes_that_do_not_separate_are_fitted_without_a_prior_2612() {
         })
         .collect();
     let places: Vec<Row> = (0..600).map(|index| (place(index + 100_000), 0)).collect();
-    let (model, predicted) = fit("s(x1, k=6) + s(x2, k=6)", &rows, &places);
-    assert_eq!(model.separation_evidence, None);
+    let predicted = fit("s(x1, k=6) + s(x2, k=6)", &rows, &places);
 
     let (mut squares, mut taken) = (0.0, 0.0);
     for (found, (x, _)) in predicted.rows().into_iter().zip(&places) {
@@ -112,7 +110,7 @@ fn classes_that_do_not_separate_are_fitted_without_a_prior_2612() {
 /// The class is a step of `x1`, but for one row in 23, so the coefficients have a maximum and it is
 /// far out. Neither line has a penalty here, so nothing but the prior holds them.
 #[test]
-fn classes_that_nearly_separate_are_fitted_with_a_prior_2612() {
+fn classes_that_nearly_separate_have_a_fit_2612() {
     let rows: Vec<Row> = (0..300)
         .map(|index| {
             let x1 = -3.0 + 6.0 * index as f64 / 299.0;
@@ -121,15 +119,13 @@ fn classes_that_nearly_separate_are_fitted_with_a_prior_2612() {
         })
         .collect();
     let lines = "linear(x1, double_penalty=false) + linear(x2, double_penalty=false)";
-    let (model, predicted) = fit(lines, &rows, &rows);
-    assert!(model.lambdas.is_empty(), "a penalty: {}", model.lambdas.len());
-    assert!(model.separation_evidence.is_some(), "no prior");
+    let predicted = fit(lines, &rows, &rows);
     // The 13 rows on the wrong side can't be right.
     let [right, _] = right_and_claimed(&predicted, &rows);
     assert!(right >= 0.9, "{right} of the rows are right");
 }
 
-/// Three bands of `x1` whose edges overlap by a little. The prior once acted on the whole smooth,
+/// Three bands of `x1` whose edges overlap by a little. A prior once acted on the whole smooth,
 /// and the fit was sure of 90 % and right in 98 % of new rows. With 120 of them the share has a
 /// standard error of 0.013.
 #[test]
@@ -153,7 +149,7 @@ fn a_smooth_of_classes_that_nearly_separate_is_as_right_as_it_claims_2612() {
         })
         .collect();
     let (fitted, new) = rows.split_at(180);
-    let (_, predicted) = fit("s(x1, k=8)", fitted, new);
+    let predicted = fit("s(x1, k=8)", fitted, new);
     let [right, claimed] = right_and_claimed(&predicted, new);
     eprintln!("{right:.4} of the new rows are right, and {claimed:.4} is claimed");
     assert!(right >= 0.9, "{right} of the new rows are right");

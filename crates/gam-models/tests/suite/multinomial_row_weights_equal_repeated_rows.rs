@@ -9,7 +9,7 @@
 //! `check_sample_weight_equivalence_on_dense_data`.
 
 use gam_custom_family::{
-    BlockwiseFitOptions, CustomFamilyHyperLayout, CustomFamilyJointHyperResult,
+    BlockwiseFitOptions, CustomFamily, CustomFamilyHyperLayout, CustomFamilyJointHyperResult,
     evaluate_custom_family_joint_hyper,
 };
 use gam_data::encode_recordswith_inferred_schema;
@@ -48,9 +48,12 @@ fn family(rows: &[usize], weights: Array1<f64>, armed: bool) -> MultinomialFamil
         PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
         PenaltyMatrix::Dense(array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]),
     ];
-    MultinomialFamily::new(response, weights, 3, Arc::new(design), Arc::new(penalties))
-        .expect("finite three-class linear design")
-        .with_joint_jeffreys_term(armed)
+    let family = MultinomialFamily::new(response, weights, 3, Arc::new(design), Arc::new(penalties))
+        .expect("finite three-class linear design");
+    if armed {
+        return family;
+    }
+    family.coefficient_mode_homotopy_member(0.0).expect("a start").expect("the prior is on")
 }
 
 fn weighted_family(armed: bool) -> MultinomialFamily {

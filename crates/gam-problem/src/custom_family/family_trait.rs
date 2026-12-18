@@ -933,34 +933,16 @@ pub trait CustomFamily {
         Ok(Vec::new())
     }
 
-    /// A penalty whose kernel is the span of the Jeffreys term: the directions that no smoothing
-    /// strength reaches (gam#2612).
+    /// A `total_p × m` basis of the coefficients the Jeffreys prior acts on, for a family whose blocks
+    /// don't show them.
     ///
-    /// The span is otherwise built from the blocks' own penalties. A family that smooths through
-    /// [`Self::joint_penalty_specs`] leaves those empty, and the term would act on the whole
-    /// identifiable span, including what the joint penalty already bounds. Where the data carry
-    /// little information in every direction, as in a nearly separated softmax, that distorts the
-    /// fit.
+    /// They are otherwise read from the blocks' own penalties, as the directions that none reaches. A
+    /// family that smooths through [`Self::joint_penalty_specs`] leaves those empty, and the prior
+    /// would act on every coefficient, including those with a smoothing prior of their own (gam#2612).
     ///
-    /// Return `Σ_t M_t` over the family's joint penalties, in the raw joint width. Any positive
-    /// combination has the same kernel, so the matrix is free of `λ` and fixed during the fit, as
-    /// the derivatives of `Φ` require. [`Self::jeffreys_span_basis`] takes precedence once a family
-    /// has measured the span.
-    fn jeffreys_span_aggregate_penalty(&self) -> Result<Option<Array2<f64>>, String> {
-        Ok(None)
-    }
-
-    /// The span of the Jeffreys term as an orthonormal `total_p × m` basis, for a family that has
-    /// measured it (gam#2612). It takes precedence over [`Self::jeffreys_span_aggregate_penalty`].
-    ///
-    /// The term should act where the model, at the smoothing it selected, does not bound a
-    /// direction: on `{v : vᵀ(H + S_λ)v < 1 observation-equivalent}`. The full span includes
-    /// directions that the penalty bounds. The kernel of the penalty leaves out a penalized
-    /// direction whose strength ended at its lower limit.
-    ///
-    /// The derivatives of `Φ` hold the span fixed, so the basis must not move during a fit. Measure
-    /// it once, at the certified mode of the fit without the term, and hand it to the refit. A
-    /// family that cannot promise that returns `None`.
+    /// The derivatives of `Φ` hold the span fixed, so it may depend neither on the coefficients nor
+    /// on a smoothing strength. The prior reads the information on it in observations, so a unit
+    /// vector is a direction along which one observation of the Gaussian model counts one.
     fn jeffreys_span_basis(&self) -> Result<Option<Array2<f64>>, String> {
         Ok(None)
     }

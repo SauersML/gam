@@ -9,8 +9,7 @@
 //!
 //! `Z_J` is constant in `β` and in the smoothing parameters; the functions here that measure it
 //! are plain linear algebra. A penalized direction already has a proper prior, so the span is
-//! `ker(S)` ([`jeffreys_subspace_from_penalty`]) or what a family has measured
-//! ([`under_identified_subspace_in_metric`]).
+//! `ker(S)` ([`jeffreys_subspace_from_penalty`]).
 
 use super::reml_outer_engine::DenseCholeskyOperator;
 use faer::Side;
@@ -79,122 +78,6 @@ pub fn jeffreys_subspace_from_penalty(
         }
     }
     Ok(columns)
-}
-
-/// The same measurement, taken in a METRIC rather than in the raw coordinates:
-/// the span of generalized eigenvectors of `A v = μ G v` with `μ` below one
-/// observation-equivalent, returned as an orthonormal basis.
-///
-/// # Why a metric is not optional for a gauge-carrying family
-///
-/// An eigenvalue threshold is a statement about coordinates. When the model's
-/// own parameterization is a GAUGE CHOICE, the same physical direction has
-/// different curvature in different gauges, and a threshold on the raw spectrum
-/// selects a different physical subspace in each — which is a fit that depends on
-/// an arbitrary convention.
-///
-/// The multinomial is exactly that case. Its coefficients live in the ALR frame
-/// anchored at an arbitrary reference class; relabelling classes acts on `θ` by a
-/// NON-orthogonal contrast change `R`, so the likelihood information transforms
-/// by congruence `H ↦ R⁻ᵀ H R⁻¹` and its eigenvalues move. `ker(S_λ)` survives
-/// that (a kernel is congruence-invariant) which is why the derived span never
-/// had this problem; a threshold does not. Measured on
-/// `multinomial_fit_is_invariant_to_reference_class_1587`, three labelings of one
-/// dataset: predicted-probability drift `4.093e-3` against a `1e-3` bar, with
-/// refit noise `0.0` — structural, not numerical.
-///
-/// The repair is the metric gam#1587 already owns. `G` must transform the same
-/// way as `A` (`G ↦ R⁻ᵀ G R⁻¹`); then `G^{-1/2} A G^{-1/2}` is orthogonally
-/// similar across gauges, so its spectrum — and the subspace this selects — is a
-/// property of the model rather than of the labelling. For the multinomial that
-/// `G` is the centered class metric `M ⊗ I_P`, the closed-form CLR whitening
-/// factor of the softmax gauge and the same `M` the reference-symmetric penalty
-/// `M ⊗ S_t` is built from.
-///
-/// The returned basis is orthonormalized in the ORDINARY inner product, because
-/// that is what `Z_JᵀHZ_J` is defined against. Orthonormalising a fixed span is a
-/// within-span rotation, so it changes `log|Z_JᵀHZ_J|` only by a `β`-independent
-/// constant — it moves no mode and no gradient.
-pub fn under_identified_subspace_in_metric(
-    a: ArrayView2<'_, f64>,
-    g: ArrayView2<'_, f64>,
-) -> Result<Array2<f64>, String> {
-    let p = a.nrows();
-    if a.ncols() != p {
-        return Err(format!(
-            "under_identified_subspace_in_metric: curvature must be square, got {}x{}",
-            a.nrows(),
-            a.ncols()
-        ));
-    }
-    if g.nrows() != p || g.ncols() != p {
-        return Err(format!(
-            "under_identified_subspace_in_metric: metric is {}x{}, expected {p}x{p}",
-            g.nrows(),
-            g.ncols()
-        ));
-    }
-    if p == 0 {
-        return Ok(Array2::zeros((0, 0)));
-    }
-    let mut metric = g.to_owned();
-    symmetrize_in_place(&mut metric);
-    let metric = DenseCholeskyOperator::from_positive_definite(&metric).map_err(|e| {
-        format!(
-            "under_identified_subspace_in_metric: the metric is not positive definite ({e}); a \
-             gauge metric that is singular does not define which directions are unit-scale"
-        )
-    })?;
-    let mut symmetric = a.to_owned();
-    symmetrize_in_place(&mut symmetric);
-    // `W = L⁻¹ A L⁻ᵀ` for the metric `L Lᵀ`.
-    let mut whitened = metric.inverse_root.projected(&symmetric);
-    symmetrize_in_place(&mut whitened);
-    let (eigenvalues, eigenvectors) = whitened.eigh(Side::Lower).map_err(|e| {
-        format!("under_identified_subspace_in_metric: whitened eigendecomposition failed: {e}")
-    })?;
-    let selected = select_under_identified_columns(&eigenvalues, &eigenvectors);
-    if selected.ncols() == 0 {
-        return Ok(selected);
-    }
-    // Back to the model's own coordinates: `v = L⁻ᵀ w`.
-    orthonormalize_columns(&metric.inverse_root.factor.dot(&selected))
-}
-
-/// Columns of `eigenvectors` whose eigenvalue is below one observation-equivalent.
-///
-/// Written as the NEGATION of "is bounded" rather than as `< threshold` so a
-/// non-finite eigenvalue lands in the span rather than out of it. A curvature
-/// this function cannot read is not a curvature that bounds anything, and the
-/// safe direction for a prior's support is to include the direction it cannot
-/// vouch for.
-fn select_under_identified_columns(
-    eigenvalues: &Array1<f64>,
-    eigenvectors: &Array2<f64>,
-) -> Array2<f64> {
-    let p = eigenvectors.nrows();
-    let columns_wanted: Vec<usize> = (0..eigenvalues.len())
-        .filter(|&i| !(eigenvalues[i] >= ONE_OBSERVATION))
-        .collect();
-    let mut columns = Array2::<f64>::zeros((p, columns_wanted.len()));
-    for (target, &source) in columns_wanted.iter().enumerate() {
-        for row in 0..p {
-            columns[[row, target]] = eigenvectors[[row, source]];
-        }
-    }
-    columns
-}
-
-/// Modified Gram-Schmidt, twice, so the returned columns are orthonormal to
-/// working precision even when the input is ill-conditioned. Columns that
-/// collapse to round-off are dropped rather than kept as noise: a span is what
-/// this returns, and a numerically dependent column is not part of it. The one
-/// implementation is [`crate::penalty_invariance::orthonormalize_columns`],
-/// whose drop tolerance is the projections' own rounding bound; an input with
-/// nothing surviving returns the empty basis.
-fn orthonormalize_columns(columns: &Array2<f64>) -> Result<Array2<f64>, String> {
-    Ok(crate::penalty_invariance::orthonormalize_columns(columns)
-        .unwrap_or_else(|| Array2::<f64>::zeros((columns.nrows(), 0))))
 }
 
 /// `U·M·Uᵀ`.
@@ -389,12 +272,6 @@ impl JointJeffreysPlan {
         let largest = self.evals.iter().fold(0.0_f64, |largest, value| largest.max(value.abs()));
         let motion = self.evals.len() as f64 * f64::EPSILON * largest + self.assembly_band;
         0.5 * motion * self.differences.slopes().sum()
-    }
-
-    /// Whether some direction of the span has less than one observation's information: a unit
-    /// design entry at a Gaussian unit weight gives one.
-    pub fn is_under_identified(&self) -> bool {
-        !self.evals.is_empty() && !(self.information_extrema().0 >= ONE_OBSERVATION)
     }
 
     /// Whether the information is singular at [`Self::numerical_zero`]: the likelihood then has

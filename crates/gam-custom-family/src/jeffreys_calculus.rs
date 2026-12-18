@@ -356,9 +356,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         layout: &CustomFamilyHyperLayout,
         penalties: impl Iterator<Item = (usize, &'a Array2<f64>)>,
     ) -> Result<(), CustomFamilyError> {
-        if self.family.jeffreys_span_basis()?.is_some()
-            || self.family.jeffreys_span_aggregate_penalty()?.is_some()
-        {
+        if self.family.jeffreys_span_basis()?.is_some() {
             return Ok(());
         }
         let still = f64::EPSILON.sqrt();

@@ -403,11 +403,10 @@ fn the_term_is_silent_where_the_data_suffice() {
     let plan = JointJeffreysPlan::prepare(information.view(), Array2::eye(2).view()).unwrap();
     assert!(!plan.is_active());
     assert!(plan.value().abs() < f64::EPSILON);
-    assert!(!plan.is_under_identified() && !plan.reduced_information_is_singular());
+    assert!(!plan.reduced_information_is_singular());
     let scarce = array![[400.0, 0.0], [0.0, 0.5]];
     let plan = JointJeffreysPlan::prepare(scarce.view(), Array2::eye(2).view()).unwrap();
-    assert!(plan.is_active() && plan.is_under_identified());
-    assert!(!plan.reduced_information_is_singular());
+    assert!(plan.is_active() && !plan.reduced_information_is_singular());
 }
 
 /// A posterior has the prior of the fit where the data say something, and none of it where they
@@ -479,7 +478,7 @@ fn an_unresolved_information_is_refused() {
         let reason = JointJeffreysPlan::prepare(h.view(), z.view()).err().expect("refused");
         assert!(reason.contains("no eigenvalue resolved from zero"), "{reason}");
         let diagnosed = JointJeffreysPlan::diagnose(h.view(), z.view()).unwrap();
-        assert!(diagnosed.reduced_information_is_singular() && diagnosed.is_under_identified());
+        assert!(diagnosed.reduced_information_is_singular());
     }
     let mut informative = cancelling;
     informative[[0, 0]] += 2.0e-3;

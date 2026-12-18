@@ -8,7 +8,6 @@ mod constrained_terminal_decrement_2668;
 #[cfg(test)]
 mod firth_nonuniform_prior_weights;
 #[cfg(test)]
-mod measured_span_2612;
 #[cfg(test)]
 mod penalty_logdet_fixed_geometry_2612;
 #[cfg(test)]

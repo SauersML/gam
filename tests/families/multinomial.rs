@@ -140,8 +140,8 @@ fn classes_have_degrees_of_freedom_and_strengths_have_names() {
     assert_eq!(of_penalties.len(), model.lambdas.len());
     assert!(of_penalties.iter().all(|edf| (0.0..=p as f64).contains(edf)), "{of_penalties:?}");
 
-    // The covariance times the information of the data, one block of `p` for each class.
-    assert_eq!(model.separation_evidence, None, "a prior adds to the information");
+    // The covariance times the information of the data, one block of `p` for each class. The rows say
+    // enough about the intercepts, so the prior on them adds nothing.
     let coefficients = model.coefficients_active().expect("coefficients");
     let design = model.training_design().expect("the design");
     let mut information = Array2::<f64>::zeros((2 * p, 2 * p));

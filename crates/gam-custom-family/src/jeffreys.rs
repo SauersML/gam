@@ -17,10 +17,8 @@ pub(crate) fn block_param_ranges(specs: &[ParameterBlockSpec]) -> Vec<(usize, us
 /// those that no smoothing strength reaches. A penalized direction has a proper prior already,
 /// whose strength the outer search chooses.
 ///
-/// A family that measured the directions it fails to bound states them
-/// ([`CustomFamily::jeffreys_span_basis`]). One whose smoothing rides on joint penalties states
-/// their sum, and the span is its kernel ([`CustomFamily::jeffreys_span_aggregate_penalty`]).
-/// Every other one has the kernels of its blocks' penalties ([`unpenalized_directions`]). All are
+/// A family whose smoothing isn't in its blocks states them ([`CustomFamily::jeffreys_span_basis`]).
+/// Every other one has the kernels of its blocks' penalties ([`unpenalized_directions`]). Both are
 /// constant in `β` and `ρ`, so every derivative of `Φ` holds `Z_J` fixed (gam#2612).
 pub fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
     family: &F,
@@ -28,12 +26,9 @@ pub fn build_joint_jeffreys_subspace<F: CustomFamily + ?Sized>(
 ) -> Result<Option<Array2<f64>>, CustomFamilyError> {
     let refuse = |reason: String| CustomFamilyError::DimensionMismatch { reason };
     let total_p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-    let basis = if let Some(measured) = family.jeffreys_span_basis().map_err(refuse)? {
-        measured
-    } else if let Some(penalty) = family.jeffreys_span_aggregate_penalty().map_err(refuse)? {
-        jeffreys_subspace_from_penalty(penalty.view()).map_err(refuse)?
-    } else {
-        unpenalized_directions(specs).map_err(refuse)?
+    let basis = match family.jeffreys_span_basis().map_err(refuse)? {
+        Some(stated) => stated,
+        None => unpenalized_directions(specs).map_err(refuse)?,
     };
     if basis.nrows() != total_p {
         return Err(refuse(format!(

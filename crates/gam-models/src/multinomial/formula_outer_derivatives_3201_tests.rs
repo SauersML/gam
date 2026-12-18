@@ -14,7 +14,7 @@ use super::{
     MultinomialFitRequest, PenalizedMultinomialFormulaParts, penalized_multinomial_formula_parts,
 };
 use crate::custom_family::{
-    BlockwiseFitOptions, CustomFamilyHyperLayout, CustomFamilyWarmStart,
+    BlockwiseFitOptions, CustomFamily, CustomFamilyHyperLayout, CustomFamilyWarmStart,
     custom_family_outer_hessian_absence, evaluate_custom_family_joint_hyper,
 };
 use crate::fit_orchestration::FitConfig;
@@ -142,21 +142,13 @@ fn tensor_parts() -> PenalizedMultinomialFormulaParts {
 
 /// Under the options the formula fit hands the custom-family driver, both
 /// designs declare the family's own capability: an analytic gradient and an
-/// exact Hessian, with the Jeffreys term disarmed (the probe every fit starts
-/// with) and armed (the refit under separation evidence).
+/// exact Hessian.
 #[test]
 fn formula_fits_declare_their_exact_outer_hessian_at_27_coordinates() {
     for parts in [smooth_by_factor_parts(), tensor_parts()] {
         let penalties = parts.family.class_penalty_specs().expect("penalties");
         assert_eq!(penalties.len(), OUTER_COORDINATES);
-        for armed in [false, true] {
-            let family = parts.family.clone().with_joint_jeffreys_term(armed);
-            assert_eq!(
-                custom_family_outer_hessian_absence(&family, &parts.options),
-                None,
-                "Jeffreys armed={armed}: the fit has an exact outer Hessian"
-            );
-        }
+        assert_eq!(custom_family_outer_hessian_absence(&parts.family, &parts.options), None);
     }
 }
 
@@ -183,8 +175,12 @@ fn dense(hessian: &Option<Array2<f64>>) -> &Array2<f64> {
 /// the interior Hessian past the grading bar: below it, the check would grade
 /// only the unarmed criterion.
 fn check_outer_derivatives(parts: PenalizedMultinomialFormulaParts, armed: bool) {
-    let unarmed_family = parts.family.clone().with_joint_jeffreys_term(false);
-    let family = parts.family.clone().with_joint_jeffreys_term(armed);
+    let unarmed_family = parts
+        .family
+        .coefficient_mode_homotopy_member(0.0)
+        .expect("the start of the way")
+        .expect("the prior is on");
+    let family = if armed { parts.family.clone() } else { unarmed_family.clone() };
     let specs = &parts.blocks;
     let options = BlockwiseFitOptions {
         inner_tol: 1e-10,
