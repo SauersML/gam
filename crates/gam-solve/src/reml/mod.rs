@@ -1033,16 +1033,14 @@ pub(crate) struct PirlsLruCache {
 /// on it, read and that can change while one `RemlState` lives (#4595).
 ///
 /// The design, response, prior weights, offset, bounds and constraints are fixed
-/// for a state's life, and a penalty surface is replaced only through
-/// `reset_surface`, which clears every cache itself; the penalty list is still
-/// held by identity so an entry can never outlive the surface it was solved on.
+/// for a state's life. The penalty list is held by identity, so an entry can never
+/// outlive the surface it was solved on.
 /// What remains mutable is listed here and compared exactly (`PartialEq`, bits
 /// for the scalars), never hashed, so two equal identities are the same problem.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InnerProblemIdentity {
-    /// The frozen λ-search nuisance scalars (negative-binomial θ, Tweedie φ,
-    /// Gamma shape, Beta precision, dispersion), as bits; zero is "not frozen".
-    pub(crate) frozen_scales: [u64; 5],
+    /// [`RemlState::frozen_scale`], as bits.
+    pub(crate) frozen_scale: u64,
     pub(crate) mixture_link: Option<gam_problem::MixtureLinkState>,
     pub(crate) beta_logistic: Option<BetaLogisticState>,
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
@@ -1715,44 +1713,13 @@ pub(crate) struct RemlState<'a> {
     pub(crate) last_inner_iters: Arc<AtomicUsize>,
     pub(crate) last_inner_converged: Arc<AtomicBool>,
 
-    /// The negative-binomial `θ` every inner solve holds, bit-packed `f64`
-    /// (`f64::to_bits`), `0` before it is set: the inner solve must not move a `θ`
-    /// the criterion is a function of (#1082). The standard fit's search over
-    /// `(ρ, ln θ)` sets it at each trial point; a caller that searches ρ alone
-    /// gets the maximum-likelihood `θ` at its first converged solve. Reset on
-    /// `reset_surface`.
-    pub(crate) frozen_negbin_theta: Arc<AtomicU64>,
-
-    /// The Tweedie `φ` of the λ search, as bits, `0` before it is set (#1477): Pearson's estimate
-    /// at the first converged predictor, applied with
-    /// `GlmLikelihoodSpec::with_tweedie_phi_frozen_for_search`. The criterion leaves out the
-    /// normalizer that depends on `φ`, so a `φ` that moved with each start rewarded a larger
-    /// dispersion and drove a λ to its bound. The reported fit estimates `φ` again. Cleared by
-    /// `reset_surface`.
-    pub(crate) frozen_tweedie_phi: Arc<AtomicU64>,
-
-    /// The gamma shape `k = 1/φ` of the λ search, as bits, `0` before it is set (#1074): the
-    /// maximum-likelihood estimate at the first converged predictor, applied with
-    /// `GlmLikelihoodSpec::with_gamma_shape_frozen_for_search`. It scales both the curvature
-    /// `H = k·XᵀX + λS` and the data fit `k·½D`; moving with each start it put spikes into the
-    /// criterion and drove λ to the oversmoothed corner. The reported fit estimates `k` again.
-    /// Cleared by `reset_surface`.
-    pub(crate) frozen_gamma_shape: Arc<AtomicU64>,
-
-    /// The beta precision `φ` of the λ search, as bits, `0` before it is set (#2369): Pearson's
-    /// estimate at the first converged predictor, applied with
-    /// `GlmLikelihoodSpec::with_beta_phi_frozen_for_search`. It does not factor out of the score
-    /// `φ·Σ xᵢ(y*ᵢ − μ*ᵢ)`; moving with each start it changed `β̂(ρ)` and the criterion while the
-    /// gradient held it fixed, and no fit was accepted. The reported fit estimates `φ` again.
-    /// Cleared by `reset_surface`.
-    pub(crate) frozen_beta_phi: Arc<AtomicU64>,
-
-    /// Gaussian (non-identity link) / inverse Gaussian dispersion `phi` frozen
-    /// for the λ search, bit-packed `f64`; `0` means "not yet frozen". Captured
-    /// once as the converged-η MLE `Σwd/Σw` and applied via
-    /// `GlmLikelihoodSpec::with_dispersion_phi_frozen_for_search`, exactly like
-    /// [`Self::frozen_tweedie_phi`]; the final reported fit refreshes it.
-    pub(crate) frozen_dispersion_phi: Arc<AtomicU64>,
+    /// The estimated scale every inner solve of the λ search holds, as bits, `0` before it is set:
+    /// the negative-binomial `θ`, the gamma shape, the beta precision, or the `φ` of a Tweedie,
+    /// inverse Gaussian or non-identity Gaussian. The criterion is a function of it, and one that
+    /// moved with each start is none of ρ alone (#1074, #1082, #1477, #2369); see
+    /// `GlmLikelihoodSpec::with_scale_held`. It is the estimate at the first converged predictor.
+    /// The search over `(ρ, ln θ)` sets `θ` at each trial point instead.
+    pub(crate) frozen_scale: Arc<AtomicU64>,
 
     /// `(XᵀWX, XᵀW(y − offset))` of a Gaussian fit with the identity link, formed once before the
     /// search where [`RemlState`] is eligible. Each inner solve then only adds `λ·S`, without a

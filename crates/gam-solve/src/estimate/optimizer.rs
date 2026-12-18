@@ -579,7 +579,7 @@ fn fit_from(
     // The outer search estimated `θ`, so every solve holds it.
     let held = match cfg.likelihood.scale {
         LikelihoodScaleMetadata::EstimatedNegBinTheta { theta } => {
-            config.likelihood = cfg.likelihood.clone().with_negbin_theta_frozen_for_search(theta);
+            config.likelihood = cfg.likelihood.clone().with_scale_held(theta);
             true
         }
         _ => false,
