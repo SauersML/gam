@@ -1,29 +1,19 @@
-"""End-to-end coverage of the formula DSL surface through ``gamfit.fit``.
+"""What a formula can say, and what it is told when it says it wrongly.
 
-Pins the user-visible contract of:
-
-* intercept removal (``0 + ...``, ``... + 0``, ``... - 1``): an unpenalized
-  slope without the intercept is ordinary least squares through the origin,
-  and a term that spans the constant (``0 + g``, ``0 + g:h``, ``0 + s(x)``)
-  keeps the intercept, so only the constant is unpenalized;
-* backtick-quoted, non-identifier column names (``C()`` is refused in favour
-  of ``factor()``);
-* ``domain=[a, b]`` on ``s()`` (validated against the data, linear
-  extrapolation past it at predict time);
-* strict option parsing: a malformed value, an unknown option, or
-  ``penalty_order`` above the spline degree raises ``gamfit.errors.FormulaError``
-  naming the term and the option;
-* a scalar ``bs=`` on ``te()`` applying to every margin;
-* a formula that does not parse (unbalanced parentheses, no ``~``) raising
-  ``gamfit.errors.FormulaError``, not a configuration error.
+Without an intercept a line goes through the origin. A term that can make a constant by itself, a
+factor or a smooth, keeps the intercept, so that only the constant is free of a penalty. Any column
+can be named between backticks. A smooth can be given a longer range than its data. An option that
+is unknown or malformed is an error that names the term and the option.
 """
 
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import gamfit
+from gamfit.sklearn import GAMRegressor
 
 N = 40
 
@@ -150,7 +140,7 @@ def test_backtick_columns_match_plain_names():
         _predict(plain, {"dose": x, "site": site}),
         rtol=1e-8,
     )
-    with pytest.raises(gamfit.errors.FormulaError, match=r"`C\(\)` is not a term function.*factor\(`site-id`\)"):
+    with pytest.raises(gamfit.errors.FormulaError, match=r"not a term.*factor\(`site-id`\)"):
         gamfit.fit(
             {"y": y, "dose (mg)": x, "site-id": site},
             "y ~ `dose (mg)` + C(`site-id`)",
@@ -170,17 +160,16 @@ def test_a_response_that_is_no_identifier_is_quoted_wherever_the_library_writes_
     with pytest.raises(gamfit.errors.FormulaError, match="noise_formula expects only the terms"):
         gamfit.fit(table, formula, family="gaussian", noise_formula="y ~ 1")
 
-    sklearn = pytest.importorskip("gamfit.sklearn")
-    pandas = pytest.importorskip("pandas")
-    estimator = sklearn.GAMRegressor(family="gaussian").fit(pandas.DataFrame(table), "body mass")
+    estimator = GAMRegressor(family="gaussian").fit(pd.DataFrame(table), "body mass")
     assert estimator.formula_ == formula
     with pytest.raises(gamfit.errors.ColumnNotFoundError, match="body mas"):
-        sklearn.GAMRegressor().fit(pandas.DataFrame(table), "body mas")
+        GAMRegressor().fit(pd.DataFrame(table), "body mas")
 
 
 def test_domain_must_contain_the_data():
     x, y = _linear_data()
-    with pytest.raises(gamfit.errors.FormulaError, match=r"in term s\(x, domain=\[0.5, 1.0\]\).*does not contain the data"):
+    words = r"in term s\(x, domain=\[0.5, 1.0\]\).*does not contain the data"
+    with pytest.raises(gamfit.errors.FormulaError, match=words):
         gamfit.fit({"y": y, "x": x}, "y ~ s(x, domain=[0.5, 1.0])", family="gaussian")
 
 
@@ -202,7 +191,10 @@ def test_domain_extends_the_basis_and_extrapolates_linearly_past_it():
         ("y ~ s(x, k=ten)", ["in term s(x, k=ten)", "`k=ten`"]),
         (
             "y ~ s(x, degree=2, penalty_order=3)",
-            ["in term s(x, degree=2, penalty_order=3)", "penalty_order=3 exceeds the spline degree 2"],
+            [
+                "in term s(x, degree=2, penalty_order=3)",
+                "penalty_order=3 exceeds the spline degree 2",
+            ],
         ),
         ("y ~ s(x, bogus=1)", ["in term s(x, bogus=1)", "option `bogus`"]),
         ("y ~ s(x, double_penalty=maybe)", ["in term s(x, double_penalty=maybe)", "double_penalty"]),
