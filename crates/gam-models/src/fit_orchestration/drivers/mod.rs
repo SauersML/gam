@@ -11,7 +11,7 @@ use gam_terms::basis::{
 use gam_custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions, CustomFamily, FamilyEvaluation,
     FamilyLinearizationState, JeffreysArming, ParameterBlockSpec, ParameterBlockState,
-    fit_custom_family_arming_on_evidence,
+    fit_custom_family, fit_custom_family_arming_on_evidence,
 };
 
 use gam_solve::estimate::{
