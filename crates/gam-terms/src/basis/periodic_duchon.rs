@@ -806,229 +806,136 @@ pub(crate) fn collapse_periodic_endpoint(
     trimmed
 }
 
-pub(crate) fn build_periodic_duchon_basis_1d(
+/// A Duchon spline with closed axes: `periods[a]` is the length of the circle that axis `a` is,
+/// and `None` on an open axis.
+///
+/// The free polynomials are those of degree below `m` in the open axes alone. With a length scale
+/// there is one closed axis, the kernel has `m = 1` and the constant is free.
+pub(crate) fn build_closed_duchon_basis(
     data: ArrayView2<'_, f64>,
     spec: &DuchonBasisSpec,
     centers: Array2<f64>,
-    workspace: &mut BasisWorkspace,
+    periods: &[Option<f64>],
 ) -> Result<BasisBuildResult, BasisError> {
-    let hybrid_length_scale = spec.hybrid_length_scale()?;
-    if data.ncols() != 1 {
-        crate::bail_invalid_basis!(
-            "periodic Duchon smooths currently require exactly one covariate"
+    let dim = data.ncols();
+    if periods.len() != dim || centers.ncols() != dim {
+        crate::bail_dim_basis!(
+            "a Duchon spline of {dim} covariates got {} periods and centers with {} coordinates",
+            periods.len(),
+            centers.ncols()
         );
     }
-    // ``left + period`` is the same circle point as ``left``. If the user
-    // supplied centers spanning ``[left, left+period]`` (the natural way to
-    // describe a closed periodic lattice and what the position-API validator
-    // requires) the rightmost point is a duplicate of the leftmost under
-    // periodic identification. Two identical kernel columns make the design
-    // ``rank K−1`` instead of ``K``; ``X'X`` becomes singular (cond ~10¹⁷)
-    // and the REML whitening transform amplifies machine noise into a ~10⁻⁶
-    // negative eigenvalue, tripping the solver's PSD check.
-    //
-    // ``prepare_periodic_duchon_centers_1d_with_period`` validates the center
-    // matrix, computes ``(left, period)`` and drops the periodically duplicate
-    // center, in one place that every periodic Duchon code path shares. When
-    // ``spec.periodic`` carries an explicit per-axis period (the position-API
-    // half-open lattice path — gam#580), honor it as the domain wrap; otherwise
-    // derive it from the center span (the closed lattice the formula DSL emits).
-    let explicit_period = spec
-        .periodic
-        .as_ref()
-        .and_then(|axes| axes.first().copied().flatten());
-    let (centers, left, period) =
-        prepare_periodic_duchon_centers_1d_with_period(centers, explicit_period)?;
-    // The user encodes the Duchon order ``m`` in ``spec.nullspace_order``
-    // (``Zero → m=1``, ``Linear → m=2``, ``Degree(d) → m=d+1``). Periodicity
-    // forces the *constraint* nullspace to ``{constants}`` (the only
-    // polynomial that is itself periodic), but the *kernel* must still
-    // encode full ``m``-th-order smoothness. The right kernel for that is
-    // the periodic Green's function of ``(d²/dx²)^m`` — the Bernoulli
-    // polynomial ``B_{2m}(r/period)`` — not the polyharmonic kernel
-    // ``r^{2p+2s-d}`` evaluated at wrapped distance (which collapses to the
-    // triangle wave ``r^1`` after the periodic constraint forces ``p=1`` and
-    // produces zero singular values on even-K uniform lattices).
-    let user_m = duchon_p_from_nullspace_order(spec.nullspace_order);
-    let effective_nullspace_order = DuchonNullspaceOrder::Zero;
-    let p_order = duchon_p_from_nullspace_order(effective_nullspace_order);
-    // The hybrid kernel takes an integer `s` and refuses a fractional one
-    // (#3541). The scale-free periodic kernel is the Bernoulli Green's function
-    // of order `user_m` below and does not read `s`.
-    let s_order = match spec.length_scale {
-        Some(_) => spec.hybrid_s_order()?,
-        None => duchon_power_to_usize(spec.power),
+    if let Some(period) = periods.iter().flatten().find(|p| !(p.is_finite() && **p > 0.0)) {
+        crate::bail_invalid_basis!("a Duchon period must be finite and positive; got {period}");
+    }
+    let length_scale = spec.hybrid_length_scale()?;
+    if length_scale.is_some() && dim > 1 {
+        crate::bail_invalid_basis!(
+            "a Duchon spline of several covariates with a closed axis takes no length_scale"
+        );
+    }
+    if length_scale.is_none() && spec.power != 0.0 {
+        crate::bail_invalid_basis!(
+            "a Duchon spline with a closed axis takes no power without a length_scale; got power={}",
+            spec.power
+        );
+    }
+    // The two ends of a closed grid on one circle are one center.
+    let (centers, start) = if dim == 1 {
+        let (centers, start, _) =
+            prepare_periodic_duchon_centers_1d_with_period(centers, periods[0])?;
+        (centers, start)
+    } else {
+        (centers, 0.0)
     };
-    validate_duchon_kernel_orders(hybrid_length_scale, p_order, s_order as f64, 1)?;
-    let z = kernel_constraint_nullspace(
-        centers.view(),
-        effective_nullspace_order,
-        &mut workspace.cache,
-    )?;
-    let kernel_cols = z.ncols();
-    let mut basis = Array2::<f64>::zeros((data.nrows(), kernel_cols + 1));
-    let coeffs = hybrid_length_scale
-        .map(|ls| {
-            duchon_inverse_length_scale(ls, "periodic Duchon basis")
-                .map(|kappa| duchon_partial_fraction_coeffs(p_order, s_order, kappa))
+    let nullspace_order =
+        if length_scale.is_some() { DuchonNullspaceOrder::Zero } else { spec.nullspace_order };
+    let order = duchon_p_from_nullspace_order(nullspace_order);
+    let power = if length_scale.is_some() { spec.hybrid_s_order()? } else { 0 };
+    validate_duchon_kernel_orders(length_scale, order, power as f64, dim)?;
+
+    let closed: Vec<bool> = periods.iter().map(Option::is_some).collect();
+    let lengths: Vec<f64> = periods.iter().map(|period| period.unwrap_or(1.0)).collect();
+    let bounds = mixed_periodicity_axis_bounds(centers.view(), &closed);
+    let blend = length_scale
+        .map(|length_scale| -> Result<(f64, f64), BasisError> {
+            let kappa = duchon_inverse_length_scale(length_scale, "closed Duchon spline")?;
+            let coefficients = duchon_partial_fraction_coeffs(order, power, kappa);
+            let amplification = duchon_kernel_amplification(
+                centers.view(),
+                Some(length_scale),
+                order,
+                power,
+                1,
+                None,
+                Some(&coefficients),
+                None,
+            );
+            Ok((kappa, amplification))
         })
         .transpose()?;
-    let pure_poly_coeff = if hybrid_length_scale.is_none() {
-        Some(PolyharmonicBlockCoeff::new(
-            (pure_duchon_block_order(p_order, s_order as f64)) as f64,
-            1,
-        ))
-    } else {
-        None
+    let kernel = |x: ArrayView1<'_, f64>, center: ArrayView1<'_, f64>| -> Result<f64, BasisError> {
+        let Some((kappa, amplification)) = blend else {
+            return mixed_periodicity_additive_kernel(
+                x, center, order, &closed, &lengths, &bounds,
+            );
+        };
+        let r = periodic_distance_1d(x[0], center[0], lengths[0]);
+        let value = periodic_hybrid_duchon_kernel_value(r, kappa, order, power, lengths[0])?;
+        Ok(value * amplification)
     };
-    let kernel_amp = duchon_kernel_amplification(
-        centers.view(),
-        hybrid_length_scale,
-        p_order,
-        s_order,
-        1,
-        None,
-        coeffs.as_ref(),
-        pure_poly_coeff.as_ref(),
-    );
-    // Step 1: build the N×K raw kernel matrix in parallel (each row is
-    // independent; no shared writes). Step 2: design[:, :kernel_cols] =
-    // K @ z via fast_ab (BLAS), which beats a hand-rolled per-row matvec
-    // loop both at small K (compiler vectorizes the inner loop) and at
-    // large K (one big matmul vs. many small ones).
-    let centers_col0: Vec<f64> = centers.column(0).to_vec();
-    let n_data = data.nrows();
-    let k_centers = centers_col0.len();
-    let len_scale = hybrid_length_scale;
-    let mut raw_kernel = Array2::<f64>::zeros((n_data, k_centers));
-    let err_flag = std::sync::atomic::AtomicBool::new(false);
-    // Hoist the kernel-form choice out of the inner row × center loop. The
-    // pure-Duchon vs. hybrid-Matern branch is the same for every row, so a
-    // single-time dispatch saves N·K conditional branches at large scale.
-    let amp = kernel_amp;
-    if pure_poly_coeff.is_some() {
-        // Pure polyharmonic case (no Matern length-scale). Use the periodic
-        // Green's function — Bernoulli ``B_{2m}(r/period)`` — directly. This
-        // is the actual Green's function of ``(d²/dx²)^m`` on the circle
-        // modulo constants. Every Fourier mode contributes with weight
-        // ``∝ 1/n^{2m}``, so the kernel matrix is full rank (modulo the
-        // constant direction) on any K-point lattice — uniform or not, even
-        // or odd K. The triangle-wave kernel ``r`` that the polyharmonic
-        // dispatch would emit here only has odd Fourier modes and collapses
-        // on even-K uniform lattices.
-        raw_kernel
-            .axis_chunks_iter_mut(ndarray::Axis(0), 1024)
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(chunk_idx, mut block)| {
-                let row_offset = chunk_idx * 1024;
-                for (local_i, mut out_row) in block.outer_iter_mut().enumerate() {
-                    let i = row_offset + local_i;
-                    let x = wrap_to_period(data[[i, 0]], left, period);
-                    for j in 0..k_centers {
-                        let r = periodic_distance_1d(x, centers_col0[j], period);
-                        match periodic_duchon_kernel_bernoulli(r, user_m, period) {
-                            Ok(v) => out_row[j] = v,
-                            Err(_) => {
-                                err_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-    } else {
-        // Hybrid Matérn-blended case. The line-space kernel evaluated at wrapped
-        // distance is NOT positive-definite on the circle (gam#2372); use the
-        // exact Fourier-series periodization of the spectral density, which is
-        // PSD by construction. `kappa` is well defined here because this branch
-        // runs iff `length_scale` is `Some`.
-        let kappa = duchon_inverse_length_scale(
-            len_scale.expect("hybrid branch requires length_scale"),
-            "periodic hybrid Duchon basis",
-        )?;
-        raw_kernel
-            .axis_chunks_iter_mut(ndarray::Axis(0), 1024)
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(chunk_idx, mut block)| {
-                let row_offset = chunk_idx * 1024;
-                for (local_i, mut out_row) in block.outer_iter_mut().enumerate() {
-                    let i = row_offset + local_i;
-                    let x = wrap_to_period(data[[i, 0]], left, period);
-                    for j in 0..k_centers {
-                        let r = periodic_distance_1d(x, centers_col0[j], period);
-                        match periodic_hybrid_duchon_kernel_value(
-                            r, kappa, p_order, s_order, period,
-                        ) {
-                            Ok(v) => out_row[j] = v * amp,
-                            Err(_) => {
-                                err_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-    }
-    if err_flag.load(std::sync::atomic::Ordering::Relaxed) {
-        crate::bail_invalid_basis!("periodic Duchon kernel evaluation produced a non-finite value");
-    }
-    // design[:, :kernel_cols] = raw_kernel @ z; design[:, kernel_cols] = 1
-    let design_kernel = fast_ab(&raw_kernel, &z);
-    basis
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&design_kernel);
-    basis.column_mut(kernel_cols).fill(1.0);
-    let mut center_kernel = Array2::<f64>::zeros((centers.nrows(), centers.nrows()));
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        let r = periodic_distance_1d(centers[[i, 0]], centers[[j, 0]], period);
-        if pure_poly_coeff.is_some() {
-            // Same Bernoulli Green's function the design uses — keeps the
-            // penalty ``ω = z' K_centers z`` exactly the Gram matrix of the
-            // smoother in its native basis, with no scale mismatch.
-            periodic_duchon_kernel_bernoulli(r, user_m, period)
-        } else {
-            // Same exact circular periodization the design uses, so
-            // ``ω = z' K_centers z`` is the PSD Gram of the periodic smoother.
-            let kappa = duchon_inverse_length_scale(
-                hybrid_length_scale.expect("hybrid branch requires length_scale"),
-                "periodic hybrid Duchon center kernel",
-            )?;
-            Ok(
-                periodic_hybrid_duchon_kernel_value(r, kappa, p_order, s_order, period)?
-                    * kernel_amp,
-            )
-        }
-    })?;
-    let omega = fast_ab(&fast_atb(&z, &center_kernel), &z);
-    let mut penalty = Array2::<f64>::zeros((basis.ncols(), basis.ncols()));
+
+    let polynomials = mixed_periodicity_nullspace_poly_block(centers.view(), order, &closed);
+    let z = kernel_constraint_nullspace_from_matrix(polynomials.view())?;
+    let kernel_columns = z.ncols();
+    let points = match periods {
+        [Some(period)] => data.mapv(|x| wrap_to_period(x, start, *period)),
+        _ => data.to_owned(),
+    };
+    let mut at_data = Array2::<f64>::zeros((data.nrows(), centers.nrows()));
+    at_data
+        .axis_iter_mut(Axis(0))
+        .into_par_iter()
+        .zip(points.axis_iter(Axis(0)).into_par_iter())
+        .try_for_each(|(mut row, x)| -> Result<(), BasisError> {
+            for (value, center) in row.iter_mut().zip(centers.rows()) {
+                *value = kernel(x, center)?;
+            }
+            Ok(())
+        })?;
+    let columns = kernel_columns + polynomials.ncols();
+    let mut design = Array2::<f64>::zeros((data.nrows(), columns));
+    design.slice_mut(s![.., ..kernel_columns]).assign(&fast_ab(&at_data, &z));
+    design
+        .slice_mut(s![.., kernel_columns..])
+        .assign(&mixed_periodicity_nullspace_poly_block(data, order, &closed));
+
+    // The norm of the kernel's space: `Zᵀ K Z` on the kernel columns, nothing on the polynomials.
+    let mut at_centers = Array2::<f64>::zeros((centers.nrows(), centers.nrows()));
+    fill_symmetric_from_row_kernel(&mut at_centers, |i, j| kernel(centers.row(i), centers.row(j)))?;
+    let mut penalty = Array2::<f64>::zeros((columns, columns));
     penalty
-        .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-        .assign(&omega);
-    let raw_primary =
-        ConstructiveQuadratic::try_from_dense_psd(penalty, "periodic Duchon raw primary penalty")?;
-    let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(basis));
+        .slice_mut(s![..kernel_columns, ..kernel_columns])
+        .assign(&fast_ab(&fast_atb(&z, &at_centers), &z));
+
+    let mut design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(design));
+    let mut primary =
+        ConstructiveQuadratic::try_from_dense_psd(penalty, "penalty of a closed Duchon spline")?;
     let identifiability_transform = spatial_identifiability_transform_from_design_matrix(
         data,
-        &base_design,
+        &design,
         &spec.identifiability,
-        "periodic Duchon",
+        "closed Duchon spline",
     )?;
-    let (design, primary) = if let Some(transform) = identifiability_transform.as_ref() {
-        let design = wrap_dense_design_with_transform(base_design, transform, "periodic Duchon")?;
+    if let Some(transform) = &identifiability_transform {
+        design = wrap_dense_design_with_transform(design, transform, "closed Duchon spline")?;
         let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
-        let transformed =
-            raw_primary.restricted(&gauge, "periodic Duchon identified primary penalty")?;
-        (design, transformed)
-    } else {
-        (base_design, raw_primary)
-    };
-    let candidates = vec![normalize_constructive_penalty_candidate(
+        primary = primary.restricted(&gauge, "penalty of a closed Duchon spline")?;
+    }
+    let filtered = filter_penalty_candidates(vec![normalize_constructive_penalty_candidate(
         primary,
         PenaltySource::Primary,
-    )?];
-    let filtered = filter_penalty_candidates(candidates)?;
+    )?])?;
     Ok(BasisBuildResult {
         design,
         affine_offset: None,
@@ -1036,265 +943,12 @@ pub(crate) fn build_periodic_duchon_basis_1d(
         dropped_penalties: filtered.dropped,
         metadata: BasisMetadata::Duchon {
             centers,
-            // `input_scale: ONE` below; see the Duchon builder in
-            // `duchon_thinplate.rs` for why that makes this original units.
-            length_scale: hybrid_length_scale.map(crate::OriginalUnits::new),
-            periodic: Some(vec![Some(period)]),
+            // With `input_scale: ONE` this is in the units of the data, as in the open builder.
+            length_scale: length_scale.map(crate::OriginalUnits::new),
+            periodic: Some(periods.to_vec()),
             power: spec.power,
-            // The order the kernel was built with, because a frozen spec takes its
-            // order from here. The Bernoulli kernel reads the requested order, so
-            // recording the constraint's `Zero` for it made every replay evaluate
-            // `B_2` under coefficients fitted on `B_{2m}`. The hybrid kernel reads
-            // the constraint order.
-            nullspace_order: if hybrid_length_scale.is_some() {
-                effective_nullspace_order
-            } else {
-                spec.nullspace_order
-            },
-            identifiability_transform,
-            input_scale: crate::IsotropicScale::ONE,
-            aniso_log_scales: None,
-            operator_collocation_points: None,
-            radial_reparam: None,
-            spectral_basis: None,
-        },
-    })
-}
-
-/// Build a multi-dimensional Duchon basis with per-axis periodicity
-/// (cylinder ``(True, False)``, torus ``(True, True)``, …).
-///
-/// ## Construction (gam#1422 / gam#1423)
-///
-/// The penalty is built from an **additive tensor (ANOVA) reproducing
-/// kernel** — the sum of per-axis positive-semidefinite 1-D reproducing
-/// kernels — NOT the polyharmonic kernel evaluated at the cylinder/torus
-/// chord distance. The chord-polyharmonic kernel is only *conditionally*
-/// positive-definite (PD orthogonal to the chord-embedding linear span), so
-/// projecting out only the constants leaves indefinite linear modes and the
-/// center Gram ``Ω = Zᵀ K Z`` carries large negative eigenvalues (gam#1422).
-///
-///   * **periodic** axis (period ``P_j``): the periodic Bernoulli Green's
-///     function ``(−1)^{m+1} B_{2m}(Δ/P_j)`` ([`periodic_duchon_kernel_bernoulli`]),
-///     which is PSD (every Fourier coefficient ``∝ 1/n^{2m} > 0``) with null
-///     space ``{constants}``.
-///   * **non-periodic** axis: the 1-D Sobolev smoothing-spline reproducing
-///     kernel ([`nonperiodic_sobolev_kernel_1d`]), which is PSD with null
-///     space the polynomials of degree ``< m``.
-///
-/// The total center kernel ``K_CC = Σ_j R_j`` is PSD (sum of PSD), and its
-/// null space is the polynomials of total degree ``< m`` in the **non-periodic
-/// coordinates only** (periodic coordinates contribute only constants) — the
-/// correct cylinder/torus Duchon null space (gam#1423). We build
-/// ``Z = null(Pᵀ)`` from that polynomial block ([`mixed_periodicity_nullspace_poly_block`]),
-/// append the matching unpenalised polynomial columns to the design, and form
-/// the single Primary penalty ``Ω = Zᵀ K_CC Z``, which is PSD by congruence.
-/// The per-axis kernels are evaluated on each axis's own coordinate, so the
-/// design wraps cleanly at every periodic seam.
-pub(crate) fn build_duchon_basis_mixed_periodicity(
-    data: ArrayView2<'_, f64>,
-    spec: &DuchonBasisSpec,
-    centers: Array2<f64>,
-    periodic_per_axis: &[bool],
-    periods: &[f64],
-) -> Result<BasisBuildResult, BasisError> {
-    let d = data.ncols();
-    if d == 0 {
-        crate::bail_invalid_basis!("Duchon basis requires at least one covariate dimension");
-    }
-    if periodic_per_axis.len() != d {
-        crate::bail_invalid_basis!(
-            "periodic_per_axis must have length d={d}, got {}",
-            periodic_per_axis.len()
-        );
-    }
-    if periods.len() != d {
-        crate::bail_invalid_basis!("periods must have length d={d}, got {}", periods.len());
-    }
-    for (j, (&per, &period)) in periodic_per_axis.iter().zip(periods.iter()).enumerate() {
-        if per && !(period.is_finite() && period > 0.0) {
-            crate::bail_invalid_basis!(
-                "axis {j} is periodic but period={period} is not finite & positive"
-            );
-        }
-    }
-    if centers.ncols() != d {
-        crate::bail_invalid_basis!(
-            "centers ncols={} does not match data ncols={d}",
-            centers.ncols()
-        );
-    }
-
-    // Hybrid Matérn (length_scale = Some) is not supported on the
-    // cylinder/torus path yet; the generalized chord distance plus the
-    // partial-fraction Matérn chain has not been validated for periodic
-    // axes. Surface a clear error instead of silently producing nonsense.
-    if spec.length_scale.is_some() {
-        crate::bail_invalid_basis!(
-            "mixed-periodicity Duchon basis currently only supports the pure polyharmonic spectrum (length_scale=None)"
-        );
-    }
-    // s_order > 0 (the Sobolev tail) is similarly unvalidated for periodic
-    // axes — gate to s = 0 (pure polyharmonic).
-    if spec.power != 0.0 {
-        crate::bail_invalid_basis!(
-            "mixed-periodicity Duchon basis currently requires power = 0 (pure polyharmonic); got power={}",
-            spec.power
-        );
-    }
-
-    let user_m = duchon_p_from_nullspace_order(spec.nullspace_order);
-    let s_order_int = 0usize;
-    validate_duchon_kernel_orders(None, user_m, s_order_int as f64, d)?;
-
-    // gam#1422 / gam#1423 — PSD mixed-periodicity Duchon via an ADDITIVE
-    // tensor (ANOVA) reproducing kernel, NOT the conditionally-PD
-    // polyharmonic-of-chord-distance kernel. The center Gram is the sum of
-    // per-axis positive-semidefinite reproducing kernels: the periodic
-    // Bernoulli Green's function on periodic axes (PSD, null = constants) and
-    // the 1-D Sobolev kernel on non-periodic axes (PSD, null = polynomials of
-    // degree < m). The sum is PSD (sum of PSD), and its null space is the
-    // polynomials of degree < m in the NON-periodic coordinates only — exactly
-    // the cylinder/torus Duchon null space. We build `Z` from that null space
-    // (`{1, y, …}` on the cylinder), append the matching polynomial columns to
-    // the design (so `a + b·y` is representable AND unpenalised), and form
-    // `Ω = Zᵀ K_CC Z`, which is PSD by congruence.
-    let axis_bounds = mixed_periodicity_axis_bounds(centers.view(), periodic_per_axis);
-
-    let centers_owned = centers.clone();
-    let k_centers = centers_owned.nrows();
-    let n_data = data.nrows();
-
-    // Non-periodic-only polynomial side condition → translation-aware null
-    // space `Z = null(Pᵀ)`. For the cylinder (m=2) `P = [1, y]`.
-    let poly_block_centers =
-        mixed_periodicity_nullspace_poly_block(centers_owned.view(), user_m, periodic_per_axis);
-    let z = kernel_constraint_nullspace_from_matrix(poly_block_centers.view())?;
-    let kernel_cols = z.ncols();
-    let n_poly = poly_block_centers.ncols();
-
-    // Row-parallel additive kernel: K[i, j] = Σ_a R_a(x_i[a], c_j[a]).
-    let mut raw_kernel = Array2::<f64>::zeros((n_data, k_centers));
-    let kernel_err: std::sync::Mutex<Option<BasisError>> = std::sync::Mutex::new(None);
-    raw_kernel
-        .axis_chunks_iter_mut(ndarray::Axis(0), 1024)
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(chunk_idx, mut block)| {
-            let row_offset = chunk_idx * 1024;
-            for (local_i, mut out_row) in block.outer_iter_mut().enumerate() {
-                let i = row_offset + local_i;
-                let x_row = data.row(i);
-                for j in 0..k_centers {
-                    match mixed_periodicity_additive_kernel(
-                        x_row,
-                        centers_owned.row(j),
-                        user_m,
-                        periodic_per_axis,
-                        periods,
-                        &axis_bounds,
-                    ) {
-                        Ok(v) => out_row[j] = v,
-                        Err(e) => {
-                            *kernel_err.lock().expect(
-                                "kernel-error slot is poisoned: a worker panicked \
-                                         while recording a kernel failure",
-                            ) = Some(e);
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-    if let Some(e) = kernel_err.into_inner().expect(
-        "kernel-error slot is poisoned: a worker panicked while recording a \
-                 kernel failure",
-    ) {
-        return Err(e);
-    }
-
-    // Design = [K @ Z, P(data)] — the kernel columns plus the explicit
-    // unpenalised polynomial columns (in the non-periodic coordinates only).
-    let design_kernel = fast_ab(&raw_kernel, &z);
-    let poly_block_data = mixed_periodicity_nullspace_poly_block(data, user_m, periodic_per_axis);
-    let mut basis = Array2::<f64>::zeros((n_data, kernel_cols + n_poly));
-    basis
-        .slice_mut(s![.., 0..kernel_cols])
-        .assign(&design_kernel);
-    basis
-        .slice_mut(s![.., kernel_cols..kernel_cols + n_poly])
-        .assign(&poly_block_data);
-
-    // Penalty: Ω = Zᵀ K_CC Z (kernel-Gram identity in the projected basis),
-    // padded with zero rows/cols for the unpenalised polynomial columns. PSD
-    // because K_CC is PSD and Z is real (congruence preserves PSD).
-    let mut center_kernel = Array2::<f64>::zeros((k_centers, k_centers));
-    fill_symmetric_from_row_kernel(&mut center_kernel, |i, j| {
-        mixed_periodicity_additive_kernel(
-            centers_owned.row(i),
-            centers_owned.row(j),
-            user_m,
-            periodic_per_axis,
-            periods,
-            &axis_bounds,
-        )
-    })?;
-    let omega = fast_ab(&fast_atb(&z, &center_kernel), &z);
-    let mut penalty = Array2::<f64>::zeros((basis.ncols(), basis.ncols()));
-    penalty
-        .slice_mut(s![0..kernel_cols, 0..kernel_cols])
-        .assign(&omega);
-    let raw_primary = ConstructiveQuadratic::try_from_dense_psd(
-        penalty,
-        "mixed-periodicity Duchon raw primary penalty",
-    )?;
-
-    let base_design = DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(basis));
-    let identifiability_transform = spatial_identifiability_transform_from_design_matrix(
-        data,
-        &base_design,
-        &spec.identifiability,
-        "mixed-periodicity Duchon",
-    )?;
-    let (design, primary) = if let Some(transform) = identifiability_transform.as_ref() {
-        let design =
-            wrap_dense_design_with_transform(base_design, transform, "mixed-periodicity Duchon")?;
-        let gauge = gam_problem::Gauge::from_block_transforms(&[transform.clone()]);
-        let transformed = raw_primary.restricted(
-            &gauge,
-            "mixed-periodicity Duchon identified primary penalty",
-        )?;
-        (design, transformed)
-    } else {
-        (base_design, raw_primary)
-    };
-    let candidates = vec![normalize_constructive_penalty_candidate(
-        primary,
-        PenaltySource::Primary,
-    )?];
-    let filtered = filter_penalty_candidates(candidates)?;
-    Ok(BasisBuildResult {
-        design,
-        affine_offset: None,
-        active_penalties: filtered.active,
-        dropped_penalties: filtered.dropped,
-        metadata: BasisMetadata::Duchon {
-            centers: centers_owned,
-            length_scale: None,
-            // `periods[j]` is always present; the metadata convention is
-            // `Some(period)` only for axes the caller marked periodic.
-            periodic: Some(
-                periodic_per_axis
-                    .iter()
-                    .zip(periods.iter())
-                    .map(|(&is_periodic, &period)| if is_periodic { Some(period) } else { None })
-                    .collect(),
-            ),
-            power: spec.power,
-            // Record the user's requested order so the prediction/jet replay
-            // rebuilds the SAME non-periodic-only polynomial null space and the
-            // SAME order-`m` additive kernel (gam#1423).
-            nullspace_order: spec.nullspace_order,
+            // A saved model takes the order of its kernel from here.
+            nullspace_order,
             identifiability_transform,
             input_scale: crate::IsotropicScale::ONE,
             aniso_log_scales: None,
