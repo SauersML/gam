@@ -96,8 +96,8 @@ fn an_accepted_step_forgets_the_refusals_before_it() {
 
 /// A well at 1 and a step up to a plateau at 6, `10⁸` high. At −0.5 the slope leads towards the
 /// step and the curvature is negative, so the first trial goes as far as the box lets it. There
-/// the criterion is level, and the solver claims an optimum before it compares the two values.
-/// The search doesn't end above its start (#3279).
+/// the criterion is level, as at an optimum, and higher than at the start. The search doesn't end
+/// above its start (#3279).
 #[test]
 fn a_level_trial_above_the_start_is_not_where_a_search_ends_3279() {
     let start = array![-0.5];
