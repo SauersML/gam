@@ -7,7 +7,7 @@ pub(crate) use clap::{Args, Parser, Subcommand, ValueEnum};
 
 pub(crate) use comfy_table::{Cell, ContentArrangement, Row, Table, presets::UTF8_FULL};
 
-pub(crate) use gam::sample::NutsConfig;
+pub(crate) use gam::sample::SamplingConfig;
 
 pub(crate) use gam::data::{
     EncodedDataset as Dataset, UnseenCategoryPolicy,

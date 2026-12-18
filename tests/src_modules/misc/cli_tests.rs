@@ -154,7 +154,7 @@ pub(crate) fn core_saved_fit_result(
         let lambdas = log_lambdas.mapv(f64::exp);
         // Do not export a synthetic/placeholder Hessian here. Saved fits built
         // from externally supplied summary/covariance data may provide covariance
-        // for prediction, but HMC/NUTS whitening requires an explicit upstream
+        // for prediction, but HMC whitening requires an explicit upstream
         // penalized Hessian from the fitter itself.
         let covariance_conditional = beta_covariance;
         let covariance_corrected = beta_covariance_corrected;
@@ -975,7 +975,7 @@ fn cli_sample_bounded_model_reaches_sampler_config_validation() {
     // persistable model requires a canonical fit_result + training headers, so
     // build a single Mean block with a well-conditioned user-scale penalized
     // Hessian; this lets `run_sample` load the model and reach the unified
-    // sampler dispatch (which validates the NUTS config before drawing).
+    // sampler dispatch (which validates the draw count before drawing).
     let fit_result = compact_saved_multiblock_fit_result(
         vec![FittedBlock {
             beta: array![0.1, 0.2],

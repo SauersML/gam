@@ -13,7 +13,7 @@ use gam::families::multinomial::{
     MultinomialFitRequest, MultinomialSavedModel, fit_penalized_multinomial_formula,
     predict_multinomial_formula_with_intervals, predict_multinomial_formula_with_intervals_in_mode,
 };
-use gam::hmc::NutsConfig;
+use gam::sample::SamplingConfig;
 use gam::matrix::DesignMatrix;
 use gam::sample::sample_saved_model;
 use gam::test_support::calibration::{CalibrationRng, standard_normal_quantile};
@@ -219,9 +219,9 @@ fn the_bands_of_a_marginal_slope_model_cover_the_probability() {
         };
 
         let headers = model.training_headers.as_ref();
-        let nuts = NutsConfig { n_samples: 999, seed: 1049 };
+        let config = SamplingConfig { n_samples: 999, seed: 1049 };
         let rows = data.values.view();
-        let draws = sample_saved_model(&model, rows, &data.column_map(), headers, &nuts)
+        let draws = sample_saved_model(&model, rows, &data.column_map(), headers, &config)
             .expect("draws")
             .samples;
         let drawn = predict_posterior_draws(&model, &point, draws.view()).expect("predictions");
