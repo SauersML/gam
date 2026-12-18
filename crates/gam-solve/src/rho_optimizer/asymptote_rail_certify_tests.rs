@@ -195,6 +195,18 @@ fn an_exact_tail_certifies_in_every_unit_3565() {
     }
 }
 
+/// On the same tail further in, more is left on the way to the rail than the criterion resolves.
+/// The tail is found, and the point is not its end.
+#[test]
+fn a_tail_ends_where_the_criterion_resolves_no_more() {
+    let fall = |rho: f64| 6723.0 * (-rho).exp();
+    assert!(fall(5.0) > outer_criterion_resolution(&declared()));
+    let (verdict, probes) = measured(|rho| (fall(rho), -fall(rho)), 1.0, 5.0, (-30.0, 30.0));
+    let refusal = verdict.expect_err("much is left");
+    assert!(refusal.contains("still leaves a value gap"), "{refusal}");
+    assert_eq!(probes.len(), 3);
+}
+
 /// `V = c·e^{−ρ} + d/2·e^{−2ρ}`: what the second term adds to the constant shrinks by `1/e` a
 /// step, so its sum bounds the way to `c`, and a box with few steps in it is enough (#2358). A
 /// constant that moves by the same amount every step has no limit, and is refused once the

@@ -7,8 +7,7 @@ use super::*;
 use gam_problem::{DominanceRefusalKind, StationarityRung, StationarityStandard};
 
 use super::asymptote_certificate::{
-    AsymptoteSample, AsymptoteSide, AsymptoteVerdict, AsymptoteWindow, MIN_TAIL_SAMPLES,
-    assess_coordinate,
+    AsymptoteSample, AsymptoteSide, MIN_TAIL_SAMPLES, assess_coordinate,
 };
 use super::rail_face::{RailFaceProof, certify_rail_face};
 use super::zero_smoothing_face::{ZeroSmoothingProof, certify_zero_smoothing_face};
@@ -3861,27 +3860,21 @@ fn probe_rail_gradient(
     })
 }
 
-/// The probes of one run, which come nearest the rail first, as a window that runs toward the rail.
-/// Each sample carries the coefficients' move since the next deeper probe; the deepest has none.
-fn rail_tail_window(run: &[RailProbe]) -> AsymptoteWindow {
-    let mut window = AsymptoteWindow::with_capacity(run.len());
-    let mut deeper: Option<&RailProbe> = None;
-    for probe in run.iter().rev() {
-        let coef_step_norm = match (probe.beta.as_ref(), deeper.and_then(|d| d.beta.as_ref())) {
+/// The probes of one run, which come nearest the rail first, as samples that run toward the rail.
+/// Each carries the coefficients' move since the next deeper probe; the deepest has none.
+fn rail_tail_samples(run: &[RailProbe]) -> Vec<AsymptoteSample> {
+    let sample = |k: usize| {
+        let RailProbe { rho, grad, grad_band, ref beta } = run[k];
+        let deeper = run.get(k + 1).and_then(|deeper| deeper.beta.as_ref());
+        let coef_step_norm = match (beta, deeper) {
             (Some(here), Some(before)) if here.len() == before.len() => {
                 (here - before).iter().map(|v| v * v).sum::<f64>().sqrt()
             }
             _ => 0.0,
         };
-        window.push(AsymptoteSample {
-            rho: probe.rho,
-            grad: probe.grad,
-            grad_band: probe.grad_band,
-            coef_step_norm,
-        });
-        deeper = Some(probe);
-    }
-    window
+        AsymptoteSample { rho, grad, grad_band, coef_step_norm }
+    };
+    (0..run.len()).rev().map(sample).collect()
 }
 
 /// `(ρ, ∂V/∂ρ, ε, ĉ)` for every probe, for decline messages.
@@ -3951,44 +3944,35 @@ fn build_and_assess_rail_coordinate(
         if probes.len() - run_start < MIN_TAIL_SAMPLES {
             continue;
         }
-        let window = rail_tail_window(&probes[probes.len() - MIN_TAIL_SAMPLES..]);
-        match assess_coordinate(&window, side, rho[coord], value_gap_tol) {
-            AsymptoteVerdict::CertifiedAtAsymptote {
-                side,
-                tail_constant,
-                extrapolation_radius,
-                gradient_band,
-                value_gap,
-                estimand_travel_bound,
-            } => {
-                return Ok(Ok(RailCoordinate {
-                    index: coord,
-                    side,
-                    tail_constant,
-                    value_gap,
-                    estimand_travel_bound,
-                    evidence: RailTailEvidence::ProbedTail {
-                        gradient_band,
-                        extrapolation_radius,
-                    },
-                }));
+        let samples = rail_tail_samples(&probes[probes.len() - MIN_TAIL_SAMPLES..]);
+        let tail = match assess_coordinate(&samples, side, rho[coord]) {
+            Ok(tail) => tail,
+            Err(reason) => {
+                last_reason = reason;
+                continue;
             }
-            AsymptoteVerdict::OnTailNotYetEquivalent {
-                side,
-                tail_constant,
-                extrapolation_radius,
-                value_gap,
-                value_gap_tol,
-            } => {
-                return Ok(Err(format!(
-                    "k={native}: settled {side:?} tail ĉ={tail_constant:.3e} ± \
-                     {extrapolation_radius:.3e} still leaves a value gap {value_gap:.3e} > \
-                     criterion resolution {value_gap_tol:.3e}; probes {}",
-                    rail_probe_rows(side, &probes)
-                )));
-            }
-            AsymptoteVerdict::NoAsymptote { reason } => last_reason = reason,
+        };
+        if !(tail.value_gap <= value_gap_tol) {
+            return Ok(Err(format!(
+                "k={native}: settled {side:?} tail ĉ={:.3e} ± {:.3e} still leaves a value gap \
+                 {:.3e} > criterion resolution {value_gap_tol:.3e}; probes {}",
+                tail.tail_constant,
+                tail.extrapolation_radius,
+                tail.value_gap,
+                rail_probe_rows(side, &probes)
+            )));
         }
+        return Ok(Ok(RailCoordinate {
+            index: coord,
+            side,
+            tail_constant: tail.tail_constant,
+            value_gap: tail.value_gap,
+            estimand_travel_bound: tail.estimand_travel_bound,
+            evidence: RailTailEvidence::ProbedTail {
+                gradient_band: tail.gradient_band,
+                extrapolation_radius: tail.extrapolation_radius,
+            },
+        }));
     }
     Ok(Err(format!(
         "k={native}: no settled tail window ({last_reason}); probes {}",
