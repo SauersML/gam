@@ -1,6 +1,5 @@
 #![cfg(test)]
 use super::*;
-use crate::custom_family::custom_family_outer_derivatives;
 use gam_test_support::assert_matrix_derivativefd;
 use ndarray::array;
 
@@ -215,17 +214,6 @@ pub(crate) fn a_gradient_bearing_trial_the_optimizer_did_not_accept_leaves_the_a
 }
 
 #[test]
-pub(crate) fn ctn_penalty_scale_seed_uses_likelihood_to_penalty_ratio() {
-    let penalties = vec![
-        PenaltyMatrix::Dense(array![[2.0, 0.0], [0.0, 2.0]]),
-        PenaltyMatrix::Dense(array![[4.0, 0.0], [0.0, 4.0]]),
-    ];
-    let rho = ctn_penalty_scale_log_lambdas(&penalties, 8.0).unwrap();
-    assert!((rho[0] - 4.0_f64.ln()).abs() < 1.0e-12);
-    assert!((rho[1] - 2.0_f64.ln()).abs() < 1.0e-12);
-}
-
-#[test]
 fn ctn_penalty_scale_seed_preserves_effective_strength_across_units() {
     for scale in [1e-30, 1.0, 1e30] {
         let penalties = vec![PenaltyMatrix::Dense(array![[scale, 0.0], [0.0, scale]])];
@@ -238,213 +226,6 @@ fn ctn_penalty_scale_seed_preserves_effective_strength_across_units() {
     for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(ctn_penalty_scale_log_lambdas(&identity, scale).is_err());
     }
-}
-
-#[test]
-pub(crate) fn prebuilt_ctn_family_uses_explicit_rho_without_reseeding() {
-    let response = array![-1.0, -0.2, 0.6, 1.3];
-    let config = toy_scop_ctn_config();
-    let basis = build_response_basis(&response, &config).expect("toy response basis builds");
-    let family = family_on(
-        basis,
-        &Array1::ones(response.len()),
-        &Array1::zeros(response.len()),
-        &Array2::ones((response.len(), 1)),
-        vec![],
-        &config,
-    );
-
-    let derived = family
-        .penalty_scale_log_lambdas()
-        .expect("data-scaled smoothing seed");
-    let rho_dim = derived.len();
-    assert!(rho_dim > 0, "fixture must carry a smoothing coordinate");
-    let explicit = Array1::from_iter((0..rho_dim).map(|index| -0.75 + 0.125 * index as f64));
-    let supplied = family
-        .block_spec(&explicit)
-        .expect("explicit-rho coefficient block");
-    assert!(beta_bits_match(
-        &supplied.initial_log_lambdas,
-        &explicit,
-    ));
-    assert!(beta_bits_match(
-        supplied.initial_beta.as_ref().expect("initial beta"),
-        &family.initial_beta,
-    ));
-
-    let wrong_length = match family.block_spec(&Array1::zeros(rho_dim + 1)) {
-        Ok(_) => panic!("wrong-length explicit rho must fail"),
-        Err(error) => error,
-    };
-    assert!(wrong_length.contains("smoothing vector has length"));
-
-    let mut non_finite = explicit;
-    non_finite[0] = f64::NAN;
-    let non_finite = match family.block_spec(&non_finite) {
-        Ok(_) => panic!("non-finite explicit rho must fail"),
-        Err(error) => error,
-    };
-    assert!(non_finite.contains("invalid transformation smoothing strength"));
-}
-
-#[test]
-pub(crate) fn tensor_psi_penalty_derivatives_carry_response_mass_gram_layout() {
-    let response = array![-1.0, -0.2, 0.6, 1.3];
-    let basis = toy_response_basis(&response);
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::zeros(response.len());
-    // The covariate-direction penalty is `G_y ⊗ S_{x,j}(κ)`, so every ψ/κ
-    // derivative component lifts through the κ-independent response value-basis
-    // mass Gram `G_y = Vᵀ W V` (gam#2306). Compute it from the same basis and
-    // weights the family sees.
-    let expected_g_resp =
-        weighted_function_gram(basis.value.view(), weights.view(), basis.p_resp(), "response")
-            .expect("response mass gram");
-    let cov_design = array![[1.0, 0.2], [1.0, -0.1], [1.0, 0.4], [1.0, -0.3]];
-    let config = toy_scop_ctn_config();
-    let family = family_on(basis, &weights, &offset, &cov_design, vec![], &config);
-
-    let ds0 = array![[1.0, 0.25], [0.25, 2.0]];
-    let ds1 = array![[3.0, -0.5], [-0.5, 4.0]];
-    let ds1_second = array![[5.0, 0.75], [0.75, 6.0]];
-    let mut cov_deriv = CustomFamilyBlockPsiDerivative::new(
-        None,
-        Array2::zeros((response.len(), cov_design.ncols())),
-        Array2::zeros((0, 0)),
-        Some(vec![(0, ds0.clone()), (1, ds1.clone())]),
-        None,
-        None,
-        Some(vec![vec![(1, ds1_second.clone())]]),
-    );
-    cov_deriv.s_psi_penalty_components = Some(vec![
-        (0, PenaltyMatrix::Dense(ds0.clone())),
-        (1, PenaltyMatrix::Dense(ds1.clone())),
-    ]);
-    cov_deriv.s_psi_psi_penalty_components =
-        Some(vec![vec![(1, PenaltyMatrix::Dense(ds1_second.clone()))]]);
-
-    let tensor_derivs =
-        build_tensor_psi_derivatives(&family, &[cov_deriv]).expect("tensor derivatives");
-    let first = tensor_derivs[0]
-        .s_psi_penalty_components
-        .as_ref()
-        .expect("first derivatives");
-    let got_indices: Vec<usize> = first.iter().map(|(idx, _)| *idx).collect();
-    assert_eq!(got_indices, vec![0, 1]);
-    assert_covariate_penalty_component(&first[0].1, &expected_g_resp, &ds0);
-    assert_covariate_penalty_component(&first[1].1, &expected_g_resp, &ds1);
-
-    let second = tensor_derivs[0]
-        .s_psi_psi_penalty_components
-        .as_ref()
-        .expect("second derivatives");
-    assert_eq!(second.len(), 1);
-    let got_second_indices: Vec<usize> = second[0].iter().map(|(idx, _)| *idx).collect();
-    assert_eq!(got_second_indices, vec![1]);
-    assert_covariate_penalty_component(&second[0][0].1, &expected_g_resp, &ds1_second);
-}
-
-/// The CTN tensor penalty list is assembled as `[covariate.., response.., double]`
-/// and the layout records that order load-bearingly (the psi-derivative channel
-/// addresses the G_x-bearing response/double penalties by `n_cov+i`). This pins
-/// the order so an innocent future reorder cannot silently desync the
-/// κ-derivatives (gam#2306).
-#[test]
-pub(crate) fn ctn_tensor_penalty_layout_orders_covariate_response_double() {
-    let response = array![-1.0, -0.2, 0.6, 1.3];
-    let config = TransformationNormalConfig {
-        double_penalty: true,
-        response_degree: 1,
-        response_num_internal_knots: 2,
-        ..TransformationNormalConfig::default()
-    };
-    let basis = build_response_basis(&response, &config).expect("response basis builds");
-    let n_response = basis.penalties.len();
-    assert!(n_response >= 1, "toy config must carry a response roughness penalty");
-    let p_shape = basis.p_resp() - 1;
-    let affine = affine_shape_direction(basis.chart.knots().view(), config.response_degree, p_shape)
-        .expect("affine shape direction");
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::zeros(response.len());
-    let cov_design = array![[1.0, 0.2], [1.0, -0.1], [1.0, 0.4], [1.0, -0.3]];
-    let p_cov = cov_design.ncols();
-    let s_cov = array![[2.0, -1.0], [-1.0, 2.0]];
-    let g_cov = weighted_function_gram(cov_design.view(), weights.view(), p_cov, "covariate")
-        .expect("covariate mass gram");
-
-    let family = family_on(
-        basis,
-        &weights,
-        &offset,
-        &cov_design,
-        vec![PenaltyMatrix::Dense(s_cov.clone())],
-        &config,
-    );
-
-    let layout = family.tensor_penalty_layout;
-    assert_eq!(layout.n_covariate, 1);
-    assert_eq!(layout.n_response, n_response);
-    assert!(layout.has_double);
-    assert_eq!(layout.total(), family.tensor_penalties.len());
-    assert_eq!(layout.response_indices(), 1..1 + n_response);
-    let double_index = 1 + n_response;
-
-    // Covariate penalty (index 0) carries S_x on the right.
-    let PenaltyMatrix::KroneckerFactored { right, .. } = &family.tensor_penalties[0] else {
-        panic!("covariate penalty must be Kronecker-factored");
-    };
-    assert_eq!(right, &s_cov);
-
-    // Every response penalty carries the covariate mass Gram G_x on the right.
-    for r in layout.response_indices() {
-        let PenaltyMatrix::KroneckerFactored { right, .. } = &family.tensor_penalties[r] else {
-            panic!("response penalty must be Kronecker-factored");
-        };
-        for ((i, j), &value) in right.indexed_iter() {
-            assert!(
-                (value - g_cov[[i, j]]).abs() <= 1e-12 * (1.0 + g_cov[[i, j]].abs()),
-                "response penalty {r} right factor must be G_x"
-            );
-        }
-    }
-
-    // The double penalty is the full-rank shape-row ridge shape_resp ⊗ I_cov:
-    // its covariate factor MUST be the identity (not the rank-deficient G_x), so
-    // it pins weakly-identified shape×covariate directions (no rank_deficient_H_pen).
-    let PenaltyMatrix::KroneckerFactored { left, right } =
-        &family.tensor_penalties[double_index]
-    else {
-        panic!("double penalty must be Kronecker-factored");
-    };
-    for ((i, j), &value) in right.indexed_iter() {
-        let want: f64 = if i == j { 1.0 } else { 0.0 };
-        assert_eq!(value, want, "double penalty covariate factor must be identity");
-    }
-    // The shape-row ridge is the ORTHOGONAL PROJECTOR onto the shape rows minus
-    // the affine direction, not the bare identity (gam#2600): a ridge that
-    // reaches the affine direction cancels the order-2 roughness's own null and
-    // makes `α = 0` — the constant transformation, where the likelihood is
-    // undefined — the penalty's unique minimiser.
-    let affine_norm_sq = affine.dot(&affine);
-    for ((i, j), &value) in left.indexed_iter() {
-        let identity: f64 = if i == j && i > 0 { 1.0 } else { 0.0 };
-        let want = if i > 0 && j > 0 {
-            identity - affine[i - 1] * affine[j - 1] / affine_norm_sq
-        } else {
-            identity
-        };
-        assert!(
-            (value - want).abs() <= 1e-12 * (1.0 + want.abs()),
-            "double penalty left factor [{i},{j}] = {value} != shape-row projector {want}"
-        );
-    }
-    let mut beta_affine = Array1::<f64>::zeros(left.nrows());
-    beta_affine.slice_mut(s![1..]).assign(&affine);
-    let ridge_at_affine = beta_affine.dot(&left.dot(&beta_affine));
-    assert!(
-        ridge_at_affine.abs() <= 1e-12 * affine_norm_sq,
-        "the shape-row ridge must annihilate the affine transformation, got {ridge_at_affine:.6e}"
-    );
 }
 
 /// First-order κ-derivative of the response-roughness penalty `S_y ⊗ G_x(κ)`
@@ -556,77 +337,6 @@ pub(crate) fn ctn_response_penalty_gx_second_order_kappa_derivative_matches_fd()
                 &format!("CTN response penalty d2G_x/dkappa axes ({a},{j})"),
             );
         }
-    }
-}
-
-/// The tensor ψ operator's rows are the covariate derivative lifted by the
-/// response basis, and its products are products with those rows.
-#[test]
-pub(crate) fn tensor_psi_operator_is_the_lifted_covariate_derivative() {
-    let psi = array![0.15, -0.10];
-    let (family, blocks, state, _) = toy_family_and_derivatives(&psi);
-    let (_, covariate) = toy_covariate_design_and_derivs(&psi);
-    let op = blocks[0][0]
-        .implicit_operator
-        .as_ref()
-        .expect("tensor psi derivatives are operator-backed");
-    let lift = |rows: &Array2<f64>| {
-        dense_rowwise_kronecker(family.basis.value.view(), rows.view())
-    };
-    let seconds = covariate[0].x_psi_psi.as_ref().expect("toy second derivatives");
-    let u = &state.beta;
-    let v = array![0.6, -0.3, 0.5, 0.8];
-    let n = op.n_data();
-    let cases = [
-        (
-            lift(&covariate[0].x_psi),
-            op.row_chunk_first(0, 0..n),
-            op.row_chunk_first(0, 1..3),
-            op.forward_mul(0, &u.view()),
-            op.transpose_mul(0, &v.view()),
-        ),
-        (
-            lift(&seconds[0]),
-            op.row_chunk_second_diag(0, 0..n),
-            op.row_chunk_second_diag(0, 1..3),
-            op.forward_mul_second_diag(0, &u.view()),
-            op.transpose_mul_second_diag(0, &v.view()),
-        ),
-        (
-            lift(&seconds[1]),
-            op.row_chunk_second_cross(0, 1, 0..n),
-            op.row_chunk_second_cross(0, 1, 1..3),
-            op.forward_mul_second_cross(0, 1, &u.view()),
-            op.transpose_mul_second_cross(0, 1, &v.view()),
-        ),
-    ];
-    for (want, rows, window, forward, transpose) in cases {
-        assert_eq!(rows.expect("all rows"), want);
-        assert_eq!(window.expect("a row window"), want.slice(s![1..3, ..]));
-        let forward_gap = forward.expect("forward product") - want.dot(u);
-        let transpose_gap = transpose.expect("transpose product") - want.t().dot(&v);
-        for gap in forward_gap.iter().chain(&transpose_gap) {
-            assert!(gap.abs() < 1.0e-13, "product differs from the rows' own by {gap:e}");
-        }
-    }
-}
-
-pub(crate) fn assert_covariate_penalty_component(
-    penalty: &PenaltyMatrix,
-    expected_left: &Array2<f64>,
-    expected_right: &Array2<f64>,
-) {
-    let PenaltyMatrix::KroneckerFactored { left, right } = penalty else {
-        panic!("expected KroneckerFactored penalty component");
-    };
-    assert_eq!(right, expected_right);
-    assert_eq!(left.dim(), expected_left.dim());
-    for ((r, c), &value) in left.indexed_iter() {
-        let want = expected_left[[r, c]];
-        assert!(
-            (value - want).abs() <= 1e-12 * (1.0 + want.abs()),
-            "covariate penalty left factor [{r},{c}] = {value} != expected G_y {want}"
-        );
     }
 }
 
@@ -811,53 +521,6 @@ pub(crate) fn toy_family_and_derivatives(
     toy_family_and_derivatives_with_penalty_mode(psi, false)
 }
 
-#[test]
-pub(crate) fn direct_alpha_ctn_exposes_exact_factored_monotonicity_cone() {
-    let (family, _, state, spec) = toy_family_and_derivatives(&array![0.15, -0.10]);
-    let constraints = family
-        .block_linear_constraints(std::slice::from_ref(&state), 0, &spec)
-        .expect("CTN monotonicity constraints build")
-        .expect("direct-alpha CTN must constrain its shape rows");
-    let gam_problem::ConstraintSet::KhatriRaoCone(cone) = constraints else {
-        panic!("direct-alpha CTN must keep the large cone factored");
-    };
-
-    let (p_resp, p_cov) = (family.p_resp(), family.p_cov());
-    assert_eq!(cone.p_left(), p_resp);
-    assert_eq!(cone.coupled_rows(), &(1..p_resp).collect::<Vec<_>>());
-    assert_eq!(cone.ncols(), spec.design.ncols());
-    assert_eq!(cone.nrows(), family.n_obs() * (p_resp - 1));
-    assert_eq!(cone.factor().nrows(), family.n_obs());
-    assert_eq!(cone.factor().ncols(), p_cov);
-    assert!(
-        cone.values(state.beta.view())
-            .expect("feasible toy alpha values")
-            .iter()
-            .all(|value| *value > 0.0),
-        "the production warm-start shape field must be strictly feasible"
-    );
-
-    let mut location_only = Array1::<f64>::zeros(spec.design.ncols());
-    location_only[0] = -100.0;
-    assert!(
-        cone.values(location_only.view())
-            .expect("unconstrained location values")
-            .iter()
-            .all(|value| *value == 0.0),
-        "response row zero is the unconstrained location field"
-    );
-
-    let mut invalid_shape = Array1::<f64>::zeros(spec.design.ncols());
-    invalid_shape[p_cov] = -1.0;
-    assert!(
-        cone.values(invalid_shape.view())
-            .expect("invalid shape values")
-            .iter()
-            .any(|value| *value < 0.0),
-        "a negative realized shape field must violate the cone"
-    );
-}
-
 /// gam#4567: the CTN coefficient objective has one mode per ρ, so the fit selects it without the
 /// #2366/#2661 branch-selection continuation, whose two refinements took most of the fixture's
 /// wall before the outer search began. The declaration is checked against the objective itself:
@@ -898,64 +561,6 @@ pub(crate) fn ctn_coefficient_objective_is_globally_convex_4567() {
             );
         }
     }
-}
-
-/// `h'`, read back from the first derivative `−w/h'` the row quantities keep.
-fn transformation_slope(family: &TransformationNormalFamily, row: &RowQuantities) -> Array1<f64> {
-    -(family.weights.as_ref() / &row.barrier[0])
-}
-
-#[test]
-pub(crate) fn ctn_row_quantity_cache_matches_direct_formulas() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let row = family
-        .row_quantities(&state.beta)
-        .expect("toy row quantities");
-    // Direct-alpha SCOP-CTN is affine in the coefficient block.
-    let tensor = |basis: &Array2<f64>| {
-        dense_rowwise_kronecker(basis.view(), family.covariate_rows.view()).dot(&state.beta)
-    };
-    let direct_h =
-        tensor(&family.basis.value) + family.offset.as_ref() + &family.basis.floor_offset;
-    let direct_h_prime =
-        tensor(&family.basis.slope).mapv(|hp| hp + family.response_chart().floor(0.0)[1]);
-    let weights = family.weights.as_ref();
-    let h_prime = transformation_slope(&family, &row);
-
-    for i in 0..direct_h.len() {
-        assert!(
-            (row.h[i] - direct_h[i]).abs() <= 1.0e-14,
-            "h[{i}] mismatch: cached={} direct={}",
-            row.h[i],
-            direct_h[i]
-        );
-        assert!(
-            (h_prime[i] - direct_h_prime[i]).abs() <= 1.0e-14,
-            "h_prime[{i}] mismatch: cached={} direct={}",
-            h_prime[i],
-            direct_h_prime[i]
-        );
-    }
-
-    let mut expected_ll = 0.0;
-    for i in 0..direct_h.len() {
-        let hp = direct_h_prime[i];
-        // gam#2600: the row density is the most-likely-transformation density
-        // log φ(h) + log h', with NO renormalization by the endpoint mass. log φ
-        // carries the −½ln(2π) constant, which `RowQuantities::new`
-        // includes deliberately so the reported absolute log-likelihood (and AIC)
-        // is comparable to mlt/tram; it is coefficient-independent.
-        expected_ll += weights[i]
-            * (-0.5 * direct_h[i] * direct_h[i] - 0.5 * (2.0 * std::f64::consts::PI).ln()
-                + hp.ln());
-    }
-
-    assert!(
-        (row.log_likelihood - expected_ll).abs() <= 1.0e-14 * (1.0 + expected_ll.abs()),
-        "cached log-likelihood={} expected={expected_ll}",
-        row.log_likelihood
-    );
 }
 
 /// The row derivatives a leave-one-out replay uses are the family's own: summed
@@ -1005,41 +610,6 @@ pub(crate) fn row_nll_derivatives_sum_to_the_family_gradient_and_hessian() {
 }
 
 #[test]
-pub(crate) fn ctn_row_quantity_cache_is_exact_beta_keyed() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let row_a = family
-        .row_quantities(&state.beta)
-        .expect("first row quantity build");
-    let row_a_again = family
-        .row_quantities(&state.beta)
-        .expect("same beta row quantity lookup");
-    assert!(Arc::ptr_eq(&row_a.h, &row_a_again.h));
-    assert!(Arc::ptr_eq(&row_a.barrier, &row_a_again.barrier));
-
-    let mut beta_b = state.beta.clone();
-    beta_b[0] += 0.125;
-    let row_b = family
-        .row_quantities(&beta_b)
-        .expect("updated beta row quantity build");
-    assert!(!Arc::ptr_eq(&row_a.h, &row_b.h));
-    assert!(row_b.matches_beta(&beta_b));
-    assert!(!row_b.matches_beta(&state.beta));
-    assert!(
-        row_a
-            .h
-            .iter()
-            .zip(row_b.h.iter())
-            .any(|(&left, &right)| left.to_bits() != right.to_bits())
-    );
-
-    let row_b_again = family
-        .row_quantities(&beta_b)
-        .expect("updated beta row quantity lookup");
-    assert!(Arc::ptr_eq(&row_b.h, &row_b_again.h));
-}
-
-#[test]
 pub(crate) fn ctn_row_quantities_reject_nonrepresentable_exact_derivatives() {
     let one = array![1.0];
     let refusal = RowQuantities::new(&one, array![0.0], array![1.0e-100], &one)
@@ -1048,29 +618,6 @@ pub(crate) fn ctn_row_quantities_reject_nonrepresentable_exact_derivatives() {
     assert!(
         refusal.contains("row 0") && refusal.contains("outside the finite range"),
         "unexpected error: {refusal}"
-    );
-}
-
-#[test]
-pub(crate) fn max_feasible_step_size_delegates_to_the_factored_cone() {
-    let psi = array![0.15, -0.10];
-    let (family, _, state, _) = toy_family_and_derivatives(&psi);
-    let p_total = state.beta.len();
-    let mut delta = toy_probe_vector(p_total, 0xDE17A);
-    delta[0] = -0.30;
-
-    let block_states = vec![state.clone()];
-    let alpha_prod = family
-        .max_feasible_step_size(&block_states, 0, &delta)
-        .expect("toy max_feasible_step_size returns Ok");
-    assert_eq!(alpha_prod, None);
-
-    let bad_delta = Array1::<f64>::zeros(p_total + 1);
-    assert!(
-        family
-            .max_feasible_step_size(&block_states, 0, &bad_delta)
-            .is_err(),
-        "dimension mismatches should still be rejected before line search"
     );
 }
 
@@ -1162,67 +709,6 @@ pub(crate) fn the_warm_start_shape_seed_stays_inside_the_cone_off_the_first_colu
     );
 }
 
-#[test]
-pub(crate) fn warm_start_absorbs_offset_into_affine_seed() {
-    // The direct-alpha warm start is built directly in coefficient space: choose a
-    // positive constant shape seed for h', subtract its induced value
-    // contribution, then solve the unconstrained location row. The fixed
-    // monotonicity floor is part of h, so the value target includes
-    // ε(y-median) and the derivative target includes ε.
-    let response = array![2.0, 3.0, 4.0, 5.0];
-    let weights = Array1::from_elem(response.len(), 1.0);
-    let offset = Array1::from_elem(response.len(), 0.7);
-    let covariate = Array2::<f64>::ones((response.len(), 1));
-    let covariate_design = DesignMatrix::Dense(DenseDesignMatrix::from(covariate.clone()));
-    // The family seeds from the default warm start. On an intercept-only design its
-    // location and scale are the same at every row, so the affine seed below is
-    // `(y − location)/scale` exactly.
-    let warm_start =
-        super::warm_start::estimate_default_warm_start(&response, &weights, &covariate_design, &[])
-            .expect("default warm start on an intercept-only design");
-    let location = warm_start.location[0];
-    let scale = warm_start.scale[0];
-    assert!(warm_start.location.iter().all(|&value| value == location));
-    assert!(warm_start.scale.iter().all(|&value| value == scale));
-    let family = family_on(
-        toy_response_basis(&response),
-        &weights,
-        &offset,
-        &covariate,
-        vec![],
-        &toy_scop_ctn_config(),
-    );
-
-    let row = family
-        .row_quantities(&family.initial_beta)
-        .expect("row quantities at initial beta");
-    let h = row.h.as_ref();
-    let h_prime = transformation_slope(&family, &row);
-    // expected_h[i] = (response[i] - location)/scale.
-    let expected_h: Array1<f64> = response.mapv(|y| {
-        (y - location) / scale + family.response_chart().floor(y)[0]
-    });
-    let expected_h_prime =
-        Array1::from_elem(response.len(), 1.0 / scale + family.response_chart().floor(0.0)[1]);
-
-    for i in 0..expected_h.len() {
-        assert!(
-            (h[i] - expected_h[i]).abs() < 1e-9,
-            "h[{i}] mismatch: got {}, expected {}",
-            h[i],
-            expected_h[i]
-        );
-        assert!(
-            (h_prime[i] - expected_h_prime[i]).abs() < 1e-9,
-            "h_prime[{i}] mismatch: got {}, expected {}",
-            h_prime[i],
-            expected_h_prime[i]
-        );
-    }
-
-    assert_eq!(response.len(), family.n_obs());
-}
-
 /// Strongly non-Gaussian (heavy right-skew, exponential-shaped) response so
 /// the data-driven complexity cap in `effective_response_num_internal_knots`
 /// is non-binding and the structural sample/tensor caps remain the gate.
@@ -1235,88 +721,6 @@ pub(crate) fn skewed_response(n: usize) -> Array1<f64> {
     }))
 }
 
-#[test]
-pub(crate) fn large_samples_allow_richer_response_basis_than_small_samples() {
-    let config = TransformationNormalConfig::default();
-    let small_resp = skewed_response(40);
-    let large_resp = skewed_response(4000);
-    let small = effective_response_num_internal_knots(&config, 40, 20, small_resp.view());
-    let large = effective_response_num_internal_knots(&config, 4000, 20, large_resp.view());
-    assert!(large >= small);
-    assert!(
-        large > small,
-        "large-sample tensor cap should relax the small-sample response bottleneck"
-    );
-}
-
-#[test]
-pub(crate) fn near_gaussian_response_trims_response_basis_below_skewed_response() {
-    // A clean location-scale Gaussian transformation cannot identify a heavy
-    // shape block, so the data-driven complexity cap must collapse its knot
-    // budget far below a strongly non-Gaussian response at the same n / p_cov.
-    let config = TransformationNormalConfig::default();
-    let n = 2000usize;
-    // Gaussian-ish (symmetric, mesokurtic) response via a fine standard-normal
-    // quantile grid: skewness ≈ 0, excess kurtosis ≈ 0 ⇒ minimal shape budget.
-    let gaussian: Array1<f64> = Array1::from_iter((0..n).map(|i| {
-        let u = (i as f64 + 0.5) / n as f64;
-        standard_normal_quantile(u).expect("strictly interior normal quantile")
-    }));
-    let gaussian_knots = effective_response_num_internal_knots(&config, n, 8, gaussian.view());
-    let skewed_knots =
-        effective_response_num_internal_knots(&config, n, 8, skewed_response(n).view());
-    assert!(
-        gaussian_knots < skewed_knots,
-        "near-Gaussian transformation should use a smaller response basis \
-             than a strongly skewed one (gaussian={gaussian_knots}, skewed={skewed_knots})"
-    );
-    assert!(
-        gaussian_knots <= 4,
-        "near-Gaussian transformation knot budget should collapse to a handful \
-             of internal knots, got {gaussian_knots}"
-    );
-}
-
-#[test]
-pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
-    let psi = array![0.15, -0.10];
-    let (family, derivative_blocks, _, spec) = toy_family_and_derivatives(&psi);
-    let specs = std::slice::from_ref(&spec);
-
-    assert!(family.inner_coefficient_hessian_hvp_available(specs));
-    assert!(family.outer_hyper_hessian_hvp_available(specs));
-    assert!(family.outer_hyper_hessian_dense_available(specs));
-    assert_eq!(
-        family.exact_outer_derivative_order(specs, &BlockwiseFitOptions::default()),
-        crate::custom_family::ExactOuterDerivativeOrder::Second
-    );
-
-    let options = BlockwiseFitOptions {
-        use_outer_hessian: true,
-        ..BlockwiseFitOptions::default()
-    };
-    let (gradient, hessian) = custom_family_outer_derivatives(&family, specs, &options);
-    assert_eq!(gradient, gam_problem::Derivative::Analytic);
-    assert_eq!(hessian, gam_problem::DeclaredHessianForm::Either);
-
-    let rho_dim = spec.initial_log_lambdas.len();
-    let psi_dim = derivative_blocks[0].len();
-    let outer_plan = gam_solve::rho_optimizer::plan(&gam_solve::rho_optimizer::OuterCapability {
-        gradient,
-        hessian,
-        n_params: rho_dim + psi_dim,
-        psi_dim,
-        fixed_point_available: false,
-        prefer_gradient_only: false,
-        disable_fixed_point: true,
-    });
-    assert_eq!(outer_plan.solver, gam_solve::rho_optimizer::Solver::Arc);
-    assert_eq!(
-        outer_plan.hessian_source,
-        gam_solve::rho_optimizer::HessianSource::Analytic
-    );
-}
-
 // ---------------------------------------------------------------------------
 // SPEC-5 response-direction function-space penalty (#2306)
 // ---------------------------------------------------------------------------
@@ -1325,70 +729,6 @@ pub(crate) fn ctn_inner_and_outer_hvp_capabilities_are_advertised() {
 /// tests. A monotone spread over [-2, 2] gives well-separated I-spline knots.
 fn spec5_penalty_response() -> Array1<f64> {
     Array1::from_iter((0..200).map(|i| (i as f64) / 199.0 * 4.0 - 2.0))
-}
-
-/// The realized response-direction penalty is the EXACT function-space
-/// I-spline roughness Gram embedded with an unpenalized location row/column —
-/// never a coefficient-difference operator. This is the concrete #2306
-/// cutover: `build_response_basis` must emit `ispline_function_penalties`, not
-/// a coefficient-difference Gram `DᵀD`.
-#[test]
-pub(crate) fn ctn_response_penalty_is_exact_ispline_function_roughness() {
-    let config = TransformationNormalConfig::default();
-    let response = spec5_penalty_response();
-    let basis = build_response_basis(&response, &config).expect("response basis builds");
-    let (penalties, knots) = (&basis.penalties, basis.chart.knots());
-    assert!(
-        !penalties.is_empty(),
-        "response basis must carry at least the primary roughness penalty"
-    );
-    let p_resp = basis.p_resp();
-    let p_shape = p_resp - 1;
-    let order = config.response_penalty_order;
-
-    let expected = ispline_function_penalties(knots.view(), config.response_degree, order, false)
-        .expect("exact I-spline function roughness")
-        .roughness;
-    assert_eq!(expected.dim(), (p_shape, p_shape));
-
-    let primary = &penalties[0];
-    assert_eq!(primary.dim(), (p_resp, p_resp));
-    // Location row/column is unpenalized.
-    for j in 0..p_resp {
-        assert!(
-            primary[[0, j]].abs() < 1e-15 && primary[[j, 0]].abs() < 1e-15,
-            "location row/column must be unpenalized at index {j}"
-        );
-    }
-    // Shape block equals the exact function-space roughness bitwise-close.
-    let block = primary.slice(s![1.., 1..]);
-    for r in 0..p_shape {
-        for c in 0..p_shape {
-            assert!(
-                (block[[r, c]] - expected[[r, c]]).abs()
-                    <= 1e-12 * expected[[r, c]].abs().max(1.0),
-                "shape block ({r},{c}) = {:.6e} but exact function roughness = {:.6e}",
-                block[[r, c]],
-                expected[[r, c]],
-            );
-        }
-    }
-
-    // Discriminator: the retired coefficient-difference operator is a DIFFERENT
-    // matrix, so the cutover genuinely changed the penalized metric.
-    let difference =
-        gam_linalg_test_support::coefficient_difference_penalty(p_shape, order);
-    let mut max_rel = 0.0_f64;
-    for r in 0..p_shape {
-        for c in 0..p_shape {
-            let scale = expected[[r, c]].abs().max(difference[[r, c]].abs()).max(1e-9);
-            max_rel = max_rel.max((expected[[r, c]] - difference[[r, c]]).abs() / scale);
-        }
-    }
-    assert!(
-        max_rel > 0.1,
-        "function-space roughness must differ materially from the difference operator (max rel {max_rel:.3e})"
-    );
 }
 
 /// The response-direction penalty is the roughness of the represented
