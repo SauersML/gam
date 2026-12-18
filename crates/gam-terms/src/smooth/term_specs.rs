@@ -2,7 +2,7 @@ pub use error::SmoothError;
 
 use input_standardization::estimate_isotropic_scale;
 
-use shape_constraints::{shape_constraint_rows, validate_shape_request};
+use shape_constraints::validate_shape_request;
 pub use shape_constraints::{ShapeSet, ShapeSpec, parse_shape_spec, shape_tensor_margin_count};
 
 pub(crate) fn describe_thin_plate_center_request(strategy: &CenterStrategy) -> String {
@@ -2821,18 +2821,6 @@ pub(crate) fn standardized_spatial_term_data(
     Ok(x)
 }
 
-#[derive(Clone)]
-pub struct LocalSmoothTermBuild {
-    pub dim: usize,
-    pub design: DesignMatrix,
-    /// See [`BasisBuildResult::affine_offset`].
-    pub affine_offset: Option<Array1<f64>>,
-    pub active_penalties: Vec<ActivePenalty>,
-    pub dropped_penalties: Vec<DroppedPenaltyInfo>,
-    pub metadata: BasisMetadata,
-    pub linear_constraints: Option<LinearInequalityConstraints>,
-}
-
 /// The mean square of the function on the data, `βᵀSβ = mean((Zβ)ᵢ²)`, from the Gram matrix `ZᵀZ`
 /// of the design. Redundant components are refused.
 fn pca_function_mass_penalty(
@@ -2995,12 +2983,12 @@ pub(crate) fn keep_constant_in_numeric_by_smooth(basis: &mut SmoothBasisSpec) {
 }
 
 pub(crate) fn apply_by_variable_to_local_build(
-    mut built: LocalSmoothTermBuild,
+    mut built: BasisBuildResult,
     data: ArrayView2<'_, f64>,
     by_col: usize,
     by: &ByVariableSpec,
     term_name: &str,
-) -> Result<LocalSmoothTermBuild, BasisError> {
+) -> Result<BasisBuildResult, BasisError> {
     if by_col >= data.ncols() {
         crate::bail_dim_basis!(
             "by-variable smooth term '{term_name}' references column {by_col}, but data has {} columns",
@@ -3169,7 +3157,7 @@ pub(crate) fn build_factor_smooth(
     term_name: &str,
     workspace: &mut crate::basis::BasisWorkspace,
     realize_penalties: bool,
-) -> Result<LocalSmoothTermBuild, BasisError> {
+) -> Result<BasisBuildResult, BasisError> {
     use FactorSmoothFlavour::{Fs, Sz};
     let FactorSmoothSpec { feature_col, group_col, .. } = *spec;
     if feature_col >= data.ncols() || group_col >= data.ncols() {
@@ -3308,14 +3296,12 @@ pub(crate) fn build_factor_smooth(
     let filtered = crate::basis::filter_penalty_candidates(candidates)?;
     dropped_penalties.extend(filtered.dropped);
 
-    Ok(LocalSmoothTermBuild {
-        dim: design.ncols(),
+    Ok(BasisBuildResult {
         design,
         affine_offset: marginal.affine_offset,
         active_penalties: filtered.active,
         dropped_penalties,
         metadata,
-        linear_constraints: None,
     })
 }
 
@@ -3356,7 +3342,7 @@ pub fn build_single_local_smooth_term(
     data: ArrayView2<'_, f64>,
     term: &SmoothTermSpec,
     workspace: &mut crate::basis::BasisWorkspace,
-) -> Result<LocalSmoothTermBuild, BasisError> {
+) -> Result<BasisBuildResult, BasisError> {
     build_single_local_smooth_term_for(data, term, workspace, SmoothPenaltyDemand::Realize)
 }
 
@@ -3371,7 +3357,7 @@ pub(crate) fn build_single_local_smooth_term_for(
     term: &SmoothTermSpec,
     workspace: &mut crate::basis::BasisWorkspace,
     demand: SmoothPenaltyDemand,
-) -> Result<LocalSmoothTermBuild, BasisError> {
+) -> Result<BasisBuildResult, BasisError> {
     term.basis.validate_axes()?;
     validate_shape_request(term)?;
     if let SmoothBasisSpec::ByVariable {
@@ -3574,31 +3560,19 @@ pub(crate) fn build_single_local_smooth_term_for(
             term.name
         );
     }
-    let dim = built.design.ncols();
     if matches!(
         spatial_identifiability_policy(term),
         Some(SpatialIdentifiability::OrthogonalToParametric)
     ) && let Some(chart) = chart_slot(&mut built.metadata)
         && chart.is_none()
     {
-        *chart = Some(Array2::eye(dim));
+        *chart = Some(Array2::eye(built.design.ncols()));
     }
-    let linear_constraints = shape_constraint_rows(term, &built.metadata, dim)?;
-    Ok(LocalSmoothTermBuild {
-        dim,
-        design: built.design,
-        affine_offset: built.affine_offset,
-        // PCA, constant curvature and spherical harmonics leave the scale of their penalties
-        // to this place.
-        active_penalties: built
-            .active_penalties
-            .into_iter()
-            .map(ActivePenalty::normalized)
-            .collect(),
-        dropped_penalties: built.dropped_penalties,
-        metadata: built.metadata,
-        linear_constraints,
-    })
+    // PCA, constant curvature and spherical harmonics leave the scale of their penalties to this
+    // place.
+    built.active_penalties =
+        built.active_penalties.into_iter().map(ActivePenalty::normalized).collect();
+    Ok(built)
 }
 
 include!("term_specs_tests.rs");

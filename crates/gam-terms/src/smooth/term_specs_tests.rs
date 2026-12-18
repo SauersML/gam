@@ -816,7 +816,7 @@ mod factor_smooth_null_component_tests {
         })
     }
 
-    fn build(flavour: FactorSmoothFlavour, n_levels: usize) -> LocalSmoothTermBuild {
+    fn build(flavour: FactorSmoothFlavour, n_levels: usize) -> BasisBuildResult {
         let spec = FactorSmoothSpec {
             feature_col: 0,
             group_col: 1,

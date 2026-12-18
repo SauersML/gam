@@ -22,7 +22,7 @@ use ndarray::{array, s};
 type Numbering = Vec<(usize, PenaltySource)>;
 
 /// A build's active and dropped blocks as `(original_index, source)`.
-fn numbering(build: &LocalSmoothTermBuild) -> (Numbering, Numbering) {
+fn numbering(build: &BasisBuildResult) -> (Numbering, Numbering) {
     let active = build
         .active_penalties
         .iter()
