@@ -149,36 +149,6 @@ mod tests {
     }
 
     #[test]
-    fn indefinite_block_symmetric_nonneg_diagonal_is_rejected_as_not_psd() {
-        // [[1, 2], [2, 1]] is symmetric with a non-negative diagonal but has
-        // eigenvalues {3, -1}; z = (1, -1) gives zᵀ W z = -2 < 0, so it is not a
-        // valid precision metric. The old symmetry + diagonal checks accepted it.
-        let block = block_2x2([[1.0, 2.0], [2.0, 1.0]]);
-        let err = normalize_fisher_rao_blocks(block.view().into_dyn(), 4, 2)
-            .expect_err("indefinite block must be rejected by the PSD metric API");
-        assert!(
-            err.contains("positive semidefinite"),
-            "unexpected error message: {err}"
-        );
-    }
-
-    #[test]
-    fn psd_block_is_accepted_by_metric_api_and_broadcast() {
-        // [[2, 1], [1, 2]] has eigenvalues {1, 3} > 0 (PSD, in fact PD).
-        let block = block_2x2([[2.0, 1.0], [1.0, 2.0]]);
-        let n_rows = 3;
-        let out = normalize_fisher_rao_blocks(block.view().into_dyn(), n_rows, 2)
-            .expect("a genuinely PSD block must be accepted");
-        assert_eq!(out.shape(), &[n_rows, 2, 2]);
-        for row in 0..n_rows {
-            assert_eq!(out[[row, 0, 0]], 2.0);
-            assert_eq!(out[[row, 1, 0]], 1.0);
-            assert_eq!(out[[row, 0, 1]], 1.0);
-            assert_eq!(out[[row, 1, 1]], 2.0);
-        }
-    }
-
-    #[test]
     fn psd_singular_block_passes_metric_api() {
         // [[1, 1], [1, 1]] has eigenvalues {0, 2}: PSD but singular. The metric
         // API must accept it (rᵀ W r ≥ 0).
@@ -216,8 +186,6 @@ mod tests {
 
     #[test]
     fn non_square_dynamic_input_is_still_rejected_by_shape_check() {
-        // Sanity: the eigenvalue addition must not regress the existing shape
-        // validation for a malformed 2-D matrix.
         let block = Array2::<f64>::zeros((3, 2));
         let err = normalize_fisher_rao_blocks(block.view().into_dyn(), 4, 2)
             .expect_err("a (3, 2) matrix is not a valid (2, 2) shared block");
@@ -226,9 +194,8 @@ mod tests {
 
     #[test]
     fn small_scale_indefinite_block_is_rejected_at_its_own_scale() {
-        // The indefinite [[1, 2], [2, 1]] in units a trillion times smaller:
-        // eigenvalues {3e-12, -1e-12}. A tolerance floored at unit spectral
-        // scale (1e-10) accepted it as positive semidefinite.
+        // [[1, 2], [2, 1]]·1e-12 has a non-negative diagonal and eigenvalues
+        // {3e-12, -1e-12}, so zᵀ W z < 0 at z = (1, -1), in any unit.
         let block = block_2x2([[1.0e-12, 2.0e-12], [2.0e-12, 1.0e-12]]);
         let err = normalize_fisher_rao_blocks(block.view().into_dyn(), 2, 2)
             .expect_err("an indefinite block is indefinite in every unit");

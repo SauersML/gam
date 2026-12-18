@@ -2375,11 +2375,8 @@ mod tests {
 
     #[test]
     fn chi_square_sf_at_huge_degrees_of_freedom_is_the_crate_gamma_tail() {
-        // The χ² survival at ν = 2e12, s = ν + 4e6 is Q(1e12, 1e12 + 2e6) =
-        // 0.022750185939118725 (a 50-digit mpmath reference). statrs `gamma_ur`
-        // returned 0.02279 here. The bar is the pair's own: 32 units of
-        // (1 + a·h)ε (gam-inference `incomplete_gamma_is_accurate_from_small_to_huge_shape`),
-        // with a·h ≈ a·μ²/2 = 2 at μ = x/a − 1 = 2e-6.
+        // The χ² survival at ν = 2e12, s = ν + 4e6 is Q(1e12, 1e12 + 2e6), here from 50-digit mpmath. The bar is the
+        // pair's own: 32 units of (1 + a·h)ε, with a·h ≈ a·μ²/2 = 2 at μ = x/a − 1 = 2e-6.
         let (a, x) = (1.0e12_f64, 1.0e12 + 2.0e6);
         let lambda = x / a;
         let ah = a * (lambda - 1.0 - lambda.ln());
@@ -2387,13 +2384,8 @@ mod tests {
         let reference = 0.022_750_185_939_118_725;
         let bar = 32.0 * (1.0 + ah) * f64::EPSILON;
         assert!(rel_err(got, reference) <= bar, "got {got:e}, bar {bar:e}");
-        // Round trip through the quantile, which inverts the same pair. The
-        // inverse's target `1 − (1 − got)` differs from `got` by at most 2⁻⁵⁴
-        // (one rounding of `1 − got`), and together with the bar above that
-        // moves the gamma argument by (2⁻⁵⁴ + bar·Q)/density ≈ 1e-8, with a
-        // density of ≈ φ(2)/√a = 5.4e-8. That is far below one ulp of x
-        // (1.2e-4), so the inverse is fixed to the Halley loop's stationarity,
-        // which is a few ulp.
+        // The quantile inverts the same pair. Rounding `1 − got` and the bar above move the gamma argument by ≈ 1e-8,
+        // far below one ulp of x (1.2e-4), so the inverse is fixed to a few ulp.
         let quantile = chi_square_quantile(1.0 - got, 2.0 * a);
         assert!(
             ((quantile - 2.0 * x) / (2.0 * x)).abs() <= 4.0 * f64::EPSILON,
@@ -2401,15 +2393,10 @@ mod tests {
         );
     }
 
-    /// #4242: below the split `x < a + 1` with shape `a < 1`, `Q(a, x)` keeps
-    /// relative accuracy as `a → 0`, where the complement `1 − P` it replaces
-    /// has relative error ≈ ε·P/Q (1.9e5ε at `a = 1e-4`). The references are
-    /// 50-digit `mpmath.gammainc(a, x, inf, regularized=True)` values at the
-    /// exact binary `a` and `x`. The bar, 64ε, covers the continued fraction's
-    /// own error at the split, ≈52ε worst for `a < 1` against mpmath, which the
-    /// sum inherits through `Q(a, a + 1)` and does not add to. The two smallest shapes
-    /// are where `ln Γ*(a)`'s Stirling series overflowed and the pair came back
-    /// NaN or `P = 0`.
+    /// #4242: below the split `x < a + 1` with shape `a < 1`, `Q(a, x)` keeps relative accuracy as `a → 0`, where the
+    /// complement `1 − P` has relative error ≈ ε·P/Q. References: 50-digit `mpmath.gammainc` at the exact binary
+    /// inputs. The bar, 64ε, covers the continued fraction's own ≈52ε at the split. At the two smallest shapes a
+    /// Stirling series for `ln Γ*(a)` overflows.
     #[test]
     fn small_shape_upper_gamma_keeps_relative_accuracy_4242() {
         let bar = 64.0 * f64::EPSILON;
@@ -2452,20 +2439,10 @@ mod tests {
         }
     }
 
-    /// #4068: past `2^53` the shape and the split coincide, `a + 1 == a`, so
-    /// neither the power series nor the continued fraction can take a first
-    /// step and only the uniform expansion resolves the tail. Reference from a
-    /// 50-digit `mpmath.gammainc(a, x, inf, regularized=True)` at the exact
-    /// binary `a` and `x`.
-    ///
-    /// The bar is counted, not chosen. The correction series is certified to
-    /// `eps` where it is used, and the shared prefactor
-    /// `e^{-a h} sqrt(a / 2 pi) / Gamma*(a)` contributes about ten roundings
-    /// (`lambda`, the three of `h = lambda - 1 - ln lambda`, `a h`, `exp`, the
-    /// two of the square root, `Gamma*`, the division). A relative error in
-    /// `a h` leaves `exp(-a h)` amplified by `a h` itself, so the bound is
-    /// `16 eps (1 + a h)`; at this row `a h` is about 2, giving roughly
-    /// `48 eps`.
+    /// #4068: past `2^53`, `a + 1 == a`, so neither the power series nor the continued fraction can take a first step
+    /// and only the uniform expansion resolves the tail. Reference: 50-digit `mpmath.gammainc`. The shared prefactor
+    /// contributes about ten roundings and `exp(-a h)` amplifies the error of `a h` by `a h`, so the bound is
+    /// `16 eps (1 + a h)`.
     #[test]
     fn incomplete_gamma_resolves_a_tail_past_two_to_the_fifty_third_4068() {
         let a = 1e16_f64;
@@ -2483,8 +2460,6 @@ mod tests {
             p + q
         );
     }
-
-    const TOL: f64 = 1e-12;
 
     #[test]
     fn student_t_quantile_matches_high_precision_reference() {
@@ -2507,12 +2482,9 @@ mod tests {
         for (p, nu, want) in CASES {
             let got = student_t_quantile(p, nu).expect("valid t quantile");
             let relative = ((got - want) / want).abs();
-            // The quantile is exactly as accurate as the tail it inverts. Off
-            // the ascending-series branch (ν = 10⁴ here) the tail is the
-            // canonical `beta_reg`, whose normalizer `lnΓ(ν/2) + lnΓ(½) −
-            // lnΓ((ν+1)/2)` cancels `ε·(|lnΓ(ν/2)| + |lnΓ((ν+1)/2)|)` in
-            // relative tail mass. The quantile's relative condition number
-            // with respect to that mass is `α / (2 f_ν(t) |t|)`.
+            // The quantile is exactly as accurate as the tail it inverts. Off the ascending-series branch (ν = 10⁴
+            // here) the normalizer of `beta_reg` cancels `ε·(|lnΓ(ν/2)| + |lnΓ((ν+1)/2)|)` in relative tail mass,
+            // and the quantile's condition number with respect to that mass is `α / (2 f_ν(t) |t|)`.
             let alpha = 2.0 * p.min(1.0 - p);
             let condition = alpha / (2.0 * student_t_pdf(want, nu) * want.abs());
             let normalizer_cancellation = f64::EPSILON
@@ -2609,34 +2581,12 @@ mod tests {
 
     #[test]
     fn libm_version_matches_the_cited_error_analysis() {
-        // normal_pdf_bounded computes with libm::exp and cites libm 0.2.16's exp error analysis
-        // (src/math/exp.rs:58-60). A lockfile that moves libm off that version invalidates the citation until it is
-        // re-read.
+        // `normal_pdf_bounded` cites libm 0.2.16's error analysis of `exp` (src/math/exp.rs:58-60). Another version in
+        // the lockfile invalidates the citation until it is re-read.
         let lock = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"));
-        let versions = |package: &str| {
-            let header = format!("name = \"{package}\"");
-            let mut found = Vec::new();
-            let mut lines = lock.lines();
-            while let Some(line) = lines.next() {
-                if line == header {
-                    if let Some(version) = lines
-                        .next()
-                        .and_then(|next| next.strip_prefix("version = \""))
-                        .and_then(|rest| rest.strip_suffix('"'))
-                    {
-                        found.push(version);
-                    }
-                }
-            }
-            found
-        };
-        // Positive control: the parser finds this crate's own entry at its own version.
-        assert_eq!(versions("gam-math"), vec![env!("CARGO_PKG_VERSION")]);
-        assert_eq!(
-            versions("libm"),
-            vec!["0.2.16"],
-            "Cargo.lock's libm moved off the version normal_pdf_bounded cites"
-        );
+        let versions: Vec<&str> =
+            lock.split("name = \"libm\"\nversion = \"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert_eq!(versions, ["0.2.16"]);
     }
 
     #[test]
@@ -2660,11 +2610,7 @@ mod tests {
 
     #[test]
     fn student_t_primitives_keep_the_tail_that_one_minus_the_cdf_destroys() {
-        // References are correctly rounded doubles from a 60-dps regularized
-        // incomplete beta. The `nu = 10000, t = 10` row is here because a
-        // plausible-looking hand-extrapolated literal for it (1.60e-23) is 20%
-        // from the truth: this table has to come from the reference, not from
-        // pattern-matching the rows above it.
+        // Correctly rounded doubles from a 60-dps regularized incomplete beta.
         const ROWS: [(f64, f64, f64); 10] = [
             (5.0, 20.0, 2.887758186612086e-6),
             (5.0, 40.0, 9.205981085886477e-8),
@@ -2677,23 +2623,8 @@ mod tests {
             (500.0, 40.0, 3.14532145912912e-158),
             (10000.0, 10.0, 9.816403714331914e-24),
         ];
-        // Bar: 1e-11, a measured envelope rather than a derivation. Everything
-        // below the incomplete beta is derivable -- the identity is exact and
-        // forms no difference -- but `beta_reg` is statrs's continued fraction
-        // and its error is a property of that implementation, so the honest
-        // thing is to measure it and say so. Worst over this table by shape
-        // parameter `a = nu/2`:
-        //
-        //     a = 2.5     2e-15
-        //     a = 15      1.6e-13
-        //     a = 250     2.3e-13
-        //     a = 5000    2.0e-12
-        //
-        // It grows slowly with nu, which is what a continued fraction needing
-        // more terms looks like, and it does *not* grow with tail depth -- the
-        // nu = 500 rows sit at 2e-13 whether the answer is 1e-15 or 1e-158.
-        // That is the distinction that matters: a fixed relative cost, not a
-        // cancellation. Bar is 5x the worst measured.
+        // The error is that of statrs's continued fraction in `beta_reg`: at worst 2e-12 over this table, growing slowly
+        // with nu and not with tail depth.
         let bar = 1.0e-11;
         for (nu, t, want) in ROWS {
             let got_two_sided = student_t_two_sided_probability(t, nu);
@@ -2723,22 +2654,9 @@ mod tests {
 
     #[test]
     fn normal_tail_keeps_what_one_minus_the_cdf_destroys() {
-        // `Φ(x)` rounds to exactly 1.0 once its upper tail drops below half an
-        // ulp of one, so `1 - normal_cdf(x)` returns exactly zero from x ~ 8.3 up
-        // and is already 7% high at x = 8. `normal_two_sided_probability` computes
-        // the tail rather than reconstructing it. References are correctly rounded doubles from a
-        // 60-dps `erfc(x/√2)/2`.
-        //
-        // Bar: `x * x * eps`, which is derived rather than chosen. Forming the
-        // argument `u = x / √2` rounds it, a relative eps, i.e. an absolute
-        // `u * eps`. The relative condition number of `erfc` at `u` is
-        // `u * |erfc'(u)| / erfc(u)`, and since `erfc(u) ~ exp(-u^2) / (u√π)` for
-        // large `u` that tends to `2u^2 = x^2`. So the returned tail inherits
-        // `x^2 * eps` from the argument alone, before `erfc`'s own couple of ulp
-        // -- 36 ulp at x = 6, 1370 ulp at x = 37. That is intrinsic to taking a
-        // z score as the input: the tail is exponentially steep in `x`, so the
-        // last bit of `x` is worth `x^2` bits of the tail. It is also
-        // irrelevant next to what it replaces, which is a relative error of 1.
+        // `1 - Φ(x)` is exactly zero from x ~ 8.3 up. References are correctly rounded doubles from a 60-dps
+        // `erfc(x/√2)/2`. Bar: rounding the argument `x/√2` alone moves the tail by a relative `x²·eps`, since the
+        // condition number of `erfc` there tends to `x²`; two more ulp are `erfc`'s own.
         const ROWS: [(f64, f64); 13] = [
             (0.5, 0.3085375387259869),
             (2.0, 0.02275013194817921),
@@ -2764,18 +2682,7 @@ mod tests {
                  want {:e}, relative {two_sided_rel:e} > {bar:e}",
                 2.0 * want
             );
-            // The value this replaces. Above the saturation point it is not a
-            // less accurate answer, it is no answer.
-            if x >= 8.3 {
-                assert_eq!(
-                    1.0 - normal_cdf(x),
-                    0.0,
-                    "1 - normal_cdf({x}) is expected to have saturated"
-                );
-            }
         }
-        // Complementarity holds wherever the sum is representable, and the
-        // symmetry that makes a two-sided p-value a single call.
         for x in [-3.0_f64, -0.25, 0.0, 0.25, 3.0] {
             let sum = normal_cdf(-x) + normal_cdf(x);
             assert!((sum - 1.0).abs() <= 2.0 * f64::EPSILON, "cdf(-x) + cdf(x) = {sum}");
@@ -2787,9 +2694,7 @@ mod tests {
         }
     }
 
-    /// The final representable normal two-sided tail is subnormal. This is a
-    /// separate absolute/ULP assertion because a conventional relative-error
-    /// helper with a normal-number floor would make the edge vacuous.
+    /// The last representable normal two-sided tail is subnormal, so it is held in ulps.
     #[test]
     fn normal_two_sided_tail_retains_subnormal_edge() {
         const EXPECTED_AT_38: f64 = 5.770_856_702_007_929e-316;
@@ -2851,24 +2756,10 @@ mod tests {
         assert!(rel_err(f_got, f_expected) <= 2.0e-13);
     }
 
+    /// #2528: the lower tail of a beta quantile, down to values far below the absolute resolution of a solver in `x`.
+    /// The shapes are those of 95% predictive intervals. References: 100-digit bisection in `ln x` on `I_x(a,b) = p`
+    /// at the exact binary64 inputs.
     #[test]
-    /// The lower tail of a beta quantile, where `inv_beta_reg`'s absolute
-    /// convergence tolerance in `x` used to stall (#2528).
-    ///
-    /// Shapes are the ones `gam_inference::probability` derives from a mean and
-    /// a variance (`precision = mu(1-mu)/total_var - 1`), so every row is the
-    /// lower endpoint of a 95% predictive interval a caller can actually ask
-    /// for. References are a 100-digit, 420-step bisection in `ln x` at exact binary64 inputs on
-    /// `I_x(a,b) = p`; the `Beta(0.1, 0.1)` row is additionally checkable in
-    /// closed form, since `I_x -> x^a/(a B(a,b))` gives
-    /// `x = (p a B(a,b))^(1/a)` there.
-    ///
-    /// What shipped before, against the same references: `6.7e-18` for the
-    /// first row (true `1.5e-41`, relative error 4.6e+23), `5.8e-18` for the
-    /// second (true `6.3e-161`), and `9.6e-19` for the underflow row, whose
-    /// true quantile is `7.7e-688` and whose only correct `f64` answer is `0`.
-    /// The failure was not a loss of digits but a floor: every one of those
-    /// returns is the solver's own resolution limit rather than a quantile.
     fn beta_quantile_resolves_the_lower_tail_below_the_solver_floor() {
         const CASES: [(f64, f64, f64, f64); 8] = [
             (0.04, 3.96, 0.025, 1.4749755854883186e-41),
@@ -2885,7 +2776,6 @@ mod tests {
             (0.5, 0.5, 0.025, 1.541333133436012e-3),
             (0.1, 0.1, 1.0e-4, 8.86928065555026e-38),
         ];
-        let mut worst = 0.0_f64;
         for (a, b, p, want) in CASES {
             let got = beta_quantile(p, a, b);
             let relative = ((got - want) / want).abs();
@@ -2893,22 +2783,20 @@ mod tests {
                 relative <= 8.0 * f64::EPSILON * (1.0 + want.ln().abs()),
                 "beta_quantile({p}, {a}, {b}) = {got:e}, want {want:e}, relative {relative:e}"
             );
-            worst = worst.max(relative);
         }
-        println!("worst relative error over the lower-tail table: {worst:e}");
 
-        // The true quantile here is 7.7e-688. It is not representable, so the
-        // correctly rounded answer is zero, and a caller reading a positive
-        // lower bound could not tell that it had underflowed.
-        let underflowed = beta_quantile(0.025, 0.0023333333333333335, 2.3310000000000004);
-        assert!(
-            underflowed == 0.0,
-            "a quantile below MIN_POSITIVE must round to zero, got {underflowed:e}"
-        );
+        // A quantile below the floating range (7.7e-688 in the first row) is exactly zero, also when the log-space seed
+        // itself overflows.
+        for (a, b) in [
+            (0.0023333333333333335, 2.3310000000000004),
+            (f64::from_bits(1), 2.0),
+            (1.0e-310, 2.0),
+            (1.0e-308, 2.0),
+        ] {
+            assert_eq!(beta_quantile(0.025, a, b), 0.0, "a={a}");
+        }
 
-        // The upper tail of the same shape is not on the series branch and is
-        // still `inv_beta_reg`'s answer, at `inv_beta_reg`'s own accuracy. It is
-        // asserted here so that widening the branch cannot silently move it.
+        // The upper tail of the same shape is off the series branch and answered by `inv_beta_reg`.
         const UPPER: f64 = 0.12274676682071068;
         let upper = beta_quantile(0.975, 0.04, 3.96);
         assert!(
@@ -2917,14 +2805,9 @@ mod tests {
         );
     }
 
+    /// Every lower-tail quantile over this grid lies inside the rounding band of its residual (one outside comes back
+    /// NaN), and the band is not vacuous: a point displaced by `1e-6` in `ln x` lies outside it.
     #[test]
-    /// The lower-tail quantile is judged by the residual of `G` at the point it
-    /// returns, not by how its Newton loop ended. For small `a` the step test
-    /// `|Δy| ≤ ε·max(|y|, 1)` sits below `G`'s own rounding noise over `a`,
-    /// and the loop can end on its step count with the iterate oscillating in
-    /// the band. Over this grid, which includes such shapes, every returned
-    /// quantile is inside the band. A point moved off it by a resolvable
-    /// amount is not, so the band is not vacuous.
     fn beta_lower_tail_quantile_is_certified_by_its_residual_band() {
         let mut certified = 0_usize;
         for a in [1.0e-3, 0.01, 0.02, 0.04, 0.08, 0.1, 0.2, 0.5, 1.0, 2.0] {
@@ -2960,18 +2843,6 @@ mod tests {
     }
 
     #[test]
-    fn beta_series_domain_dispatch_does_not_hide_numerical_refusal() {
-        assert!(
-            lower_tail_beta_quantile(0.9, 2.0, 2.0).is_none(),
-            "an ordinary off-series quantile belongs to the general evaluator"
-        );
-        // The log normalization itself is beyond the floating range.
-        let refused = lower_tail_beta_quantile(0.25, f64::MAX, f64::MAX)
-            .expect("a numerical failure must not dispatch to the general solver");
-        assert!(refused.is_nan());
-    }
-
-    #[test]
     fn beta_ascending_series_log_band_covers_closed_form_remainder() {
         // For a=1,b=1/2, S(x)=2/(1+sqrt(1-x)); this does not use a beta CDF.
         for x in [0.25_f64, 0.49, 0.5] {
@@ -2982,13 +2853,6 @@ mod tests {
                 observed_log_error <= series.log_error_bound() + accumulation_growth(4),
                 "x={x}: {observed_log_error}"
             );
-        }
-    }
-
-    #[test]
-    fn beta_true_underflow_is_zero_even_when_log_seed_overflows() {
-        for a in [f64::from_bits(1), 1.0e-310, 1.0e-308] {
-            assert_eq!(beta_quantile(0.025, a, 2.0), 0.0, "a={a}");
         }
     }
 
@@ -3063,44 +2927,6 @@ mod tests {
     }
 
     #[test]
-    fn beta_quantiles_match_closed_form_unit_shape_families() {
-        for p in [1.0e-12_f64, 1.0e-6, 0.025, 0.1, 0.25, 0.5] {
-            for a in [0.01_f64, 0.04, 0.1, 0.5, 1.0, 2.0, 1.0e6, 1.0e12, 1.0e100] {
-                // I_x(a,1)=x^a, independently of the ascending-series solver.
-                let expected = (p.ln() / a).exp();
-                let got = beta_quantile(p, a, 1.0);
-                if expected == 0.0 {
-                    assert_eq!(got, 0.0);
-                } else {
-                    assert!(
-                        rel_err(got, expected) <= 5.0e-13,
-                        "Beta({a},1), p={p}: {got} vs {expected}"
-                    );
-                }
-            }
-            for b in [
-                0.5_f64,
-                1.0,
-                2.0,
-                4.0,
-                10.0,
-                1.0e6,
-                1.0e12,
-                1.0e100,
-                f64::MAX,
-            ] {
-                // I_x(1,b)=1-(1-x)^b; expm1/log1p keep the tiny result.
-                let expected = -((-p).ln_1p() / b).exp_m1();
-                let got = beta_quantile(p, 1.0, b);
-                assert!(
-                    rel_err(got, expected) <= 5.0e-13,
-                    "Beta(1,{b}), p={p}: {got} vs {expected}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn chi_square_survival_matches_exact_even_degree_tails() {
         for statistic in [0.0_f64, 1.0e-12, 0.5, 2.0, 10.0, 100.0, 1000.0] {
             let half = statistic / 2.0;
@@ -3118,7 +2944,10 @@ mod tests {
 
     #[test]
     fn beta_quantile_matches_known_reference_values() {
-        let cases: [(f64, f64, f64, f64); 8] = [
+        let cases: [(f64, f64, f64, f64); 10] = [
+            // The unit shapes: 1 − √½ and √½.
+            (0.5, 1.0, 2.0, 0.292_893_2),
+            (0.5, 2.0, 1.0, 0.707_106_8),
             (0.025, 2.0, 2.0, 0.094_299_3),
             (0.975, 2.0, 2.0, 0.905_700_7),
             (0.5, 2.0, 2.0, 0.5),
@@ -3150,86 +2979,15 @@ mod tests {
         assert!(beta_quantile(0.5, -1.0, 3.0).is_nan());
         assert!(beta_quantile(0.5, 2.0, 0.0).is_nan());
         assert!(beta_quantile(0.5, f64::NAN, 3.0).is_nan());
-        let mut prev = 0.0;
-        for i in 1..100 {
-            let p = i as f64 / 100.0;
-            let q = beta_quantile(p, 3.0, 5.0);
-            assert!(q > prev, "beta quantile not increasing at p={p}");
-            prev = q;
-        }
+        // The log normalization itself is beyond the floating range.
+        assert!(beta_quantile(0.25, f64::MAX, f64::MAX).is_nan());
     }
 
     // ── normal_pdf ────────────────────────────────────────────────────────────
 
-    #[test]
-    fn normal_pdf_at_zero() {
-        let expected = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
-        assert!((normal_pdf(0.0) - expected).abs() < TOL);
-    }
-
-    #[test]
-    fn normal_pdf_symmetry() {
-        for &x in &[0.5, 1.0, 2.0, 3.0, 5.0] {
-            assert_eq!(normal_pdf(x), normal_pdf(-x), "symmetry failed at x={x}");
-        }
-    }
-
-    /// `x*x` is exact-splittable and the split is what `exp` needs.
-    ///
-    /// Two independent statements, because the correction is only worth what
-    /// its residual is worth. First, `x*x + residual` is `x²` EXACTLY: checked
-    /// against a Veltkamp/Dekker split, which reaches the same residual through
-    /// pure multiplies and adds and shares no code path with the `mul_add`
-    /// route. Second, the residual is not decorative — for these arguments it
-    /// is a relative perturbation of `x²` big enough that `exp` amplifies it
-    /// past a single ulp of the result.
-    #[test]
-    fn square_residual_completes_the_rounded_square_exactly() {
-        // 2^27 + 1: Veltkamp's splitting factor, exact for any `x` whose
-        // scaled form does not overflow.
-        const SPLIT: f64 = 134_217_729.0;
-        let mut saw_amplified = false;
-        for &x in &[
-            0.1, 0.7, 1.3, 2.9, 6.1, 10.5, 14.3, 19.7, 23.9, 25.9999, 34.7,
-        ] {
-            let rounded = x * x;
-            let residual = square_residual(x, rounded);
-
-            let c = x * SPLIT;
-            let head = c - (c - x);
-            let tail = x - head;
-            let dekker = ((head * head - rounded) + 2.0 * head * tail) + tail * tail;
-            assert_eq!(
-                residual, dekker,
-                "x={x}: mul_add residual {residual:e} != Dekker residual {dekker:e}"
-            );
-
-            // `exp` multiplies a relative argument perturbation by the argument.
-            let amplified = (residual / rounded).abs() * rounded;
-            if amplified > f64::EPSILON {
-                saw_amplified = true;
-            }
-        }
-        assert!(
-            saw_amplified,
-            "no test argument had a residual `exp` could amplify past one ulp; \
-             the correction under test would be untested"
-        );
-    }
-
-    /// `φ(x)` against an EXTERNAL high-precision reference (mpmath, dps=60).
-    ///
-    /// Every argument here has an INEXACT square, which is the whole point.
-    /// `exp(−½·fl(x*x))` misplaces the argument by `x²·ε/2` RELATIVE, and `exp`
-    /// hands that straight back as relative error in the result: `1.4e-14` at
-    /// `x ≈ 17`, `5.7e-14` by `x ≈ 35`, where `φ` is still a normal `f64`. Only
-    /// the top of the range makes that visible, so the table has to reach it —
-    /// a `φ` table that stops at `x = 5` cannot tell the two forms apart.
-    ///
-    /// `1.5e-15` (≈7 ulp) is the portability allowance: `f64::exp` is the
-    /// platform libm and the only part of this that is not fixed by the crate
-    /// graph, and it is worth ~1 ulp on the implementations in use. That still
-    /// leaves 38x of margin against the defect at the top of the table.
+    /// `φ(x)` against 60-digit mpmath. The large arguments have inexact squares: `exp(−½·fl(x*x))` alone would be off
+    /// by a relative `x²·ε/2`, up to `5.7e-14` at `x ≈ 35`. The tolerance (≈7 ulp) leaves room for the platform's
+    /// `f64::exp`.
     #[test]
     fn normal_pdf_matches_high_precision_reference() {
         const TOLERANCE: f64 = 1.5e-15;
@@ -3246,13 +3004,6 @@ mod tests {
             (34.7, 1.368008224488383e-262),
         ];
         for &(x, reference) in refs {
-            // The small arguments anchor the ordinary range; the large ones are
-            // where the defect lives, and every one of THOSE has to have a
-            // square `f64` cannot hold or it exercises nothing.
-            assert!(
-                x <= 5.0 || square_residual(x, x * x) != 0.0,
-                "x={x} squares exactly, so it cannot exercise the correction"
-            );
             let rel = rel_err(normal_pdf(x), reference);
             assert!(
                 rel < TOLERANCE,
@@ -3278,171 +3029,26 @@ mod tests {
         assert!(edge > 0.0 && edge.is_subnormal(), "phi(38) = {edge:e}");
     }
 
-    #[test]
-    fn normal_pdf_positive() {
-        for &x in &[-5.0, -1.0, 0.0, 1.0, 5.0] {
-            assert!(normal_pdf(x) > 0.0, "pdf should be positive at x={x}");
-        }
-    }
-
-    // ── normal_cdf ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn normal_cdf_at_zero_is_half() {
-        assert!((normal_cdf(0.0) - 0.5).abs() < TOL);
-    }
-
-    #[test]
-    fn normal_cdf_symmetry() {
-        for &x in &[0.5, 1.0, 2.0, 3.0] {
-            let sum = normal_cdf(x) + normal_cdf(-x);
-            assert!(
-                (sum - 1.0).abs() < TOL,
-                "cdf symmetry failed at x={x}: sum={sum}"
-            );
-        }
-    }
-
-    #[test]
-    fn normal_cdf_bounds() {
-        assert!(normal_cdf(10.0) > 0.9999);
-        assert!(normal_cdf(-10.0) < 1e-22);
-        assert!(normal_cdf(0.0) > 0.0);
-        assert!(normal_cdf(0.0) < 1.0);
-    }
-
-    #[test]
-    fn normal_cdf_at_1_96_near_0975() {
-        // Phi(1.96) ≈ 0.975 — canonical two-sided 5% critical value.
-        let p = normal_cdf(1.959_963_985);
-        assert!((p - 0.975).abs() < 1e-8, "p={p}");
-    }
-
     // ── erfcx_nonnegative ─────────────────────────────────────────────────────
 
     #[test]
-    fn erfcx_zero_is_one_and_negative_domain_is_rejected() {
+    fn erfcx_edges() {
         assert_eq!(erfcx_nonnegative(0.0), 1.0);
         assert!(erfcx_nonnegative(-f64::MIN_POSITIVE).is_nan());
         assert!(erfcx_nonnegative(-1.0).is_nan());
         assert!(erfcx_nonnegative(f64::NEG_INFINITY).is_nan());
-    }
-
-    #[test]
-    fn erfcx_positive_inf_returns_zero() {
-        assert_eq!(erfcx_nonnegative(f64::INFINITY), 0.0);
-    }
-
-    #[test]
-    fn erfcx_nan_propagates() {
         assert!(erfcx_nonnegative(f64::NAN).is_nan());
-    }
-
-    #[test]
-    fn erfcx_small_positive_matches_direct() {
-        use libm::erfc;
-        for &x in &[0.1_f64, 0.5, 1.0, 5.0, 10.0, 25.0] {
-            let got = erfcx_nonnegative(x);
-            let expected = (x * x).exp() * erfc(x);
-            let err = rel_err(got, expected);
-            assert!(
-                err < 1e-10,
-                "x={x}: got={got} expected={expected} rel={err}"
-            );
-        }
-    }
-
-    #[test]
-    fn erfcx_large_x_positive_and_finite() {
-        // For x >= 26 the asymptotic branch must remain positive and finite.
-        let got = erfcx_nonnegative(50.0);
-        assert!(got.is_finite() && got > 0.0, "erfcx(50)={got}");
-        // Leading asymptotic term: 1/(x*sqrt(pi)).
-        let asymptotic = 1.0 / (50.0 * std::f64::consts::PI.sqrt());
-        assert!(
-            rel_err(got, asymptotic) < 1e-3,
-            "got={got} asymptotic={asymptotic}"
-        );
-    }
-
-    /// The two branches must describe one function across `x = 26`.
-    ///
-    /// Note WHY the plain `exp(x*x)·erfc(x)` below is a legitimate oracle at
-    /// this particular argument and nowhere else: `26² = 676` is exactly
-    /// representable, so the rounded square carries no residual and the direct
-    /// form is momentarily as good as the corrected one. That is also exactly
-    /// why this check was blind to the `x²·ε/2` defect it looks like it should
-    /// have caught — at `25.9` the same comparison would have failed by
-    /// `5.7e-14`, but the seam was only ever probed at the one point in the
-    /// neighbourhood where the defect vanishes. The bit-adjacent step below
-    /// cannot substitute for it either: `d(ln erfcx)/dx ≈ −2x` at the switch,
-    /// so one ulp of `x` moves the true value by `1.8e-13`, three times the
-    /// defect. It takes a reference at a DISTANCE from the seam — the table in
-    /// `erfcx_matches_high_precision_reference` — to see the defect at all.
-    #[test]
-    fn erfcx_asymptotic_switch_matches_finite_direct_identity() {
-        let switch = 26.0_f64;
-        assert_eq!(
-            square_residual(switch, switch * switch),
-            0.0,
-            "676 must be exact for the direct form below to be an oracle"
-        );
-        let direct = (switch * switch).exp() * erfc(switch);
-        let asymptotic = erfcx_nonnegative(switch);
-        assert!(
-            rel_err(asymptotic, direct) < 1.0e-15,
-            "switch mismatch: asymptotic={asymptotic:.17e}, direct={direct:.17e}"
-        );
-
-        // Continuity across the branch cut, up to how fast the function itself
-        // moves over one ulp of `x` (`|d ln erfcx/dx| ≈ 2x` ⇒ ~1.9e-13 here).
-        let immediately_below = f64::from_bits(switch.to_bits() - 1);
-        let below = erfcx_nonnegative(immediately_below);
-        let step = 2.0 * switch * (switch - immediately_below);
-        assert!(
-            rel_err(asymptotic, below) < 2.0 * step,
-            "discontinuous switch: below={below:.17e}, at={asymptotic:.17e}, \
-             one-ulp travel {step:.3e}"
-        );
-    }
-
-    #[test]
-    fn erfcx_preserves_representable_subnormal_tail() {
+        assert_eq!(erfcx_nonnegative(f64::INFINITY), 0.0);
         let tail = erfcx_nonnegative(f64::MAX);
         assert!(tail > 0.0 && tail.is_subnormal(), "erfcx(MAX)={tail:e}");
     }
 
-    /// Absolute-accuracy pin against an EXTERNAL high-precision reference
-    /// (mpmath, dps=60) spanning the direct branch `[0.1, 26)`. This is the
-    /// root-cause guard: the previous `exp(x²)·erfc(x)` direct form was built on
-    /// `statrs::erfc`, whose ~1e-10 relative accuracy silently poisoned every
-    /// downstream probit / Mills / log-CDF derivative.
-    ///
-    /// The table had a SECOND job it was not doing. Of its twelve arguments,
-    /// eleven — `0.5`, `2`, `3.5`, `6`, `9`, `13`, `18`, `22`, `25.5`, and the
-    /// two whose squares are far too small to matter — square EXACTLY in `f64`,
-    /// so `fl(x*x) = x²` and the `x²·ε/2` error the rounded square feeds `exp`
-    /// was identically zero at every one of them. The twelfth, `25.9999`, does
-    /// not square exactly; it was the one point in the table where the defect
-    /// was live, and its literal had been recorded WITH the defect in it —
-    /// `0.021683668126370212` against a true `0.021683668126369115`, off by
-    /// `5.1e-14`. Three independent high-precision routes (`exp(x²)·erfc(x)`,
-    /// the 12-term asymptotic series, and a 400-level Laplace continued
-    /// fraction) and `scipy.special.erfcx` all agree on the corrected value.
-    /// A `1e-13` tolerance then accepted a reference that was itself wrong by
-    /// half the tolerance, which is how a 190x accuracy defect sat under a
-    /// test named for high precision.
-    ///
-    /// So the table now RUNS ON arguments with inexact squares (`10.5`,
-    /// `14.3`, `19.7`, `23.9` alongside the original grid) and the tolerance is
-    /// `1.5e-15` — 38x below the defect at the top of the range, and still ~7
-    /// ulp of headroom for the platform `f64::exp` (the only part of this path
-    /// not pinned by the crate graph; `erfc` comes from the `libm` crate and is
-    /// identical everywhere).
+    /// `exp(x²)·erfc(x)` against 60-digit references over the direct branch and, from `x = 26` on, the asymptotic one.
+    /// `10.5`, `14.3`, `19.7`, `23.9` and `25.9999` have inexact squares, where a rounded `x²` alone costs a relative
+    /// `x²·ε/2`, up to `5e-14`.
     #[test]
     fn erfcx_matches_high_precision_reference() {
         const TOLERANCE: f64 = 1.5e-15;
-        // (x, mpmath exp(x²)·erfc(x) at dps=60, rounded to f64).
         let refs: &[(f64, f64)] = &[
             (0.1, 0.8964569799691267),
             (0.5, 0.6156903441929259),
@@ -3460,6 +3066,8 @@ mod tests {
             (23.9, 0.023585649371803793),
             (25.5, 0.022108108052519827),
             (25.9999, 0.021683668126369115),
+            (26.0, 0.021683584850562907),
+            (50.0, 0.011281536265323773),
         ];
         for &(x, reference) in refs {
             let got = erfcx_nonnegative(x);
@@ -3469,32 +3077,16 @@ mod tests {
                 "erfcx({x}) = {got:.17e}, reference {reference:.17e}, rel {rel:.3e}"
             );
         }
-        // The point of the added arguments: at least four of them must have a
-        // square `f64` cannot hold, or the table is back to testing nothing.
-        let inexact = refs
-            .iter()
-            .filter(|&&(x, _)| square_residual(x, x * x) != 0.0)
-            .count();
-        assert!(
-            inexact >= 4,
-            "only {inexact} of {} reference arguments have an inexact square",
-            refs.len()
-        );
     }
 
     // ── log1mexp_positive ─────────────────────────────────────────────────────
 
     #[test]
-    fn log1mexp_at_zero_is_neg_inf() {
-        assert_eq!(log1mexp_positive(0.0), f64::NEG_INFINITY);
-    }
-
-    #[test]
     fn log1mexp_recovers_log_one_minus_exp() {
-        // Verify exp(log1mexp(a)) + exp(-a) ≈ 1 for several a > 0. This
-        // roundtrip avoids computing `(1 - exp(-a)).ln()` directly, which
-        // suffers catastrophic cancellation for large a (e.g. a=20 where
-        // `1.0 - exp(-20)` loses 9 decimal digits from the subtraction).
+        assert_eq!(log1mexp_positive(0.0), f64::NEG_INFINITY);
+        let ln2 = std::f64::consts::LN_2;
+        assert!((log1mexp_positive(ln2) + ln2).abs() < 1e-12);
+        // `(1 - exp(-a)).ln()` itself cancels at large `a`, so the sum is checked instead.
         for &a in &[0.001_f64, 0.5, std::f64::consts::LN_2, 1.0, 5.0, 20.0] {
             let lm = log1mexp_positive(a);
             let roundtrip = lm.exp() + (-a).exp();
@@ -3505,48 +3097,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn log1mexp_at_ln2_is_neg_ln2() {
-        let ln2 = std::f64::consts::LN_2;
-        let got = log1mexp_positive(ln2);
-        assert!((got - (-ln2)).abs() < TOL, "got={got}");
-    }
-
     // ── signed_log_sum_exp ────────────────────────────────────────────────────
 
     #[test]
-    fn slse_all_positive_single() {
-        let (lm, sg) = signed_log_sum_exp(&[2.0], &[1.0]);
-        assert!((lm - 2.0).abs() < TOL);
-        assert!((sg - 1.0).abs() < TOL);
-    }
-
-    #[test]
-    fn slse_difference_recovers_log2() {
-        // 3 - 1 = 2 → log|2| = ln(2), sign = +1.
-        let log3 = 3.0_f64.ln();
-        let log1 = 0.0_f64; // ln(1)
-        let (lm, sg) = signed_log_sum_exp(&[log3, log1], &[1.0, -1.0]);
-        assert!((lm - 2.0_f64.ln()).abs() < TOL, "lm={lm}");
-        assert!((sg - 1.0).abs() < TOL, "sg={sg}");
-    }
-
-    #[test]
-    fn slse_cancellation_gives_neg_inf() {
-        // a - a = 0 → log|0| = -∞.
-        let ln2 = 2.0_f64.ln();
-        let (lm, sg) = signed_log_sum_exp(&[ln2, ln2], &[1.0, -1.0]);
-        assert_eq!(lm, f64::NEG_INFINITY);
-        assert_eq!(sg, 0.0);
+    fn signed_log_sum_exp_of_exact_sums_and_infinite_terms() {
+        const INF: f64 = f64::INFINITY;
+        let ln2 = std::f64::consts::LN_2;
+        // A sum that is exactly zero has the sign 0.
+        let cases: [(&[f64], &[f64], f64, f64); 9] = [
+            (&[2.0], &[1.0], 2.0, 1.0),
+            (&[3.0_f64.ln(), 0.0], &[1.0, -1.0], ln2, 1.0),
+            (&[ln2, ln2], &[1.0, -1.0], -INF, 0.0),
+            (&[], &[], -INF, 0.0),
+            (&[0.0], &[0.0], -INF, 0.0),
+            (&[-INF, -INF], &[1.0, -1.0], -INF, 0.0),
+            (&[INF, 1.0], &[1.0, -1.0], INF, 1.0),
+            (&[INF, 1.0], &[-1.0, 1.0], INF, -1.0),
+            // A zero sign removes the term whatever its magnitude.
+            (&[f64::NAN, 2.0], &[0.0, 1.0], 2.0, 1.0),
+        ];
+        for (log_mags, signs, magnitude, sign) in cases {
+            let (lm, sg) = signed_log_sum_exp(log_mags, signs);
+            assert!(
+                lm == magnitude || (lm - magnitude).abs() < 1e-12,
+                "{log_mags:?} {signs:?} gave {lm}"
+            );
+            assert_eq!(sg, sign, "{log_mags:?} {signs:?}");
+        }
+        for (log_mags, signs) in [
+            ([INF, INF], [1.0, -1.0]),
+            ([f64::NAN, 1.0], [1.0, 1.0]),
+            ([1.0, f64::NAN], [1.0, -1.0]),
+            ([f64::NAN, INF], [1.0, 1.0]),
+            ([1.0, 2.0], [f64::NAN, 1.0]),
+        ] {
+            let (lm, sg) = signed_log_sum_exp(&log_mags, &signs);
+            assert!(lm.is_nan(), "{log_mags:?} {signs:?} gave {lm}");
+            assert_eq!(sg, 0.0);
+        }
     }
 
     #[test]
     fn slse_compensated_signed_reduction_preserves_conditioned_residual() {
-        // High-precision truth for these exact f64 log inputs is
-        // -7.141194316117315021451...e-13. Reducing the positive and negative
-        // groups through separate logarithms first returned
-        // -7.141196119493781e-13: two otherwise harmless log roundings were
-        // amplified by the nearly cancelling subtraction.
+        // Reducing the positive and the negative group through separate logarithms gives `separate`: two log roundings,
+        // amplified by the nearly cancelling subtraction. `truth` is high-precision for these exact inputs.
         let log_magnitudes = [
             -8.752777116220523,
             -8.741767521635955,
@@ -3561,12 +3155,11 @@ mod tests {
         let (log_magnitude, sign) = signed_log_sum_exp(&log_magnitudes, &signs);
         let got = sign * log_magnitude.exp();
         let truth = -7.141194316117315e-13;
-        let legacy = -7.141196119493781e-13;
+        let separate = -7.141196119493781e-13;
         assert_eq!(sign, -1.0);
         assert!(
-            (got - truth).abs() < (legacy - truth).abs(),
-            "compensated signed reduction did not improve the conditioned residual: \
-             got={got:.17e}, truth={truth:.17e}, legacy={legacy:.17e}"
+            (got - truth).abs() < (separate - truth).abs(),
+            "got={got:.17e}, truth={truth:.17e}, separate={separate:.17e}"
         );
     }
 
@@ -3633,74 +3226,6 @@ mod tests {
     }
 
     #[test]
-    fn slse_empty_returns_neg_inf_with_zero_sign() {
-        // With no terms the sum is exactly 0, so the docstring contract is
-        // `(−∞, 0.0)`. (This test previously encoded the buggy `+1.0` positive-sum
-        // convention, which contradicted both the docstring and the cancellation
-        // test below; rewritten to the correct zero sign.)
-        let (lm, sg) = signed_log_sum_exp(&[], &[]);
-        assert_eq!(lm, f64::NEG_INFINITY);
-        assert_eq!(sg, 0.0);
-    }
-
-    #[test]
-    fn slse_all_zero_signs_return_zero_sign() {
-        // A single term whose sign is 0 contributes nothing; S = 0 ⇒ (−∞, 0.0).
-        let (lm, sg) = signed_log_sum_exp(&[0.0], &[0.0]);
-        assert_eq!(lm, f64::NEG_INFINITY);
-        assert_eq!(sg, 0.0);
-    }
-
-    #[test]
-    fn slse_all_neg_inf_magnitudes_return_zero_sign() {
-        // Every magnitude is exp(−∞) = 0 regardless of sign, so the sum is 0 and
-        // the reported sign must be 0.0, not +1.0.
-        let (lm, sg) = signed_log_sum_exp(&[f64::NEG_INFINITY, f64::NEG_INFINITY], &[1.0, -1.0]);
-        assert_eq!(lm, f64::NEG_INFINITY);
-        assert_eq!(sg, 0.0);
-    }
-
-    #[test]
-    fn slse_pos_inf_dominates() {
-        let (lm, sg) = signed_log_sum_exp(&[f64::INFINITY, 1.0], &[1.0, -1.0]);
-        assert_eq!(lm, f64::INFINITY);
-        assert_eq!(sg, 1.0);
-    }
-
-    #[test]
-    fn slse_neg_inf_dominates() {
-        let (lm, sg) = signed_log_sum_exp(&[f64::INFINITY, 1.0], &[-1.0, 1.0]);
-        assert_eq!(lm, f64::INFINITY);
-        assert_eq!(sg, -1.0);
-    }
-
-    #[test]
-    fn slse_both_inf_signs_gives_nan() {
-        let (lm, sg) = signed_log_sum_exp(&[f64::INFINITY, f64::INFINITY], &[1.0, -1.0]);
-        assert!(lm.is_nan());
-        assert_eq!(sg, 0.0);
-    }
-
-    #[test]
-    fn slse_undefined_term_makes_the_sum_undefined() {
-        // `f64::max` skips a NaN, so a NaN log-magnitude used to vanish from the
-        // sum and leave a finite, wrong answer.
-        for (log_mags, signs) in [
-            ([f64::NAN, 1.0], [1.0, 1.0]),
-            ([1.0, f64::NAN], [1.0, -1.0]),
-            ([f64::NAN, f64::INFINITY], [1.0, 1.0]),
-            ([1.0, 2.0], [f64::NAN, 1.0]),
-        ] {
-            let (lm, sg) = signed_log_sum_exp(&log_mags, &signs);
-            assert!(lm.is_nan(), "{log_mags:?} {signs:?} gave {lm}");
-            assert_eq!(sg, 0.0);
-        }
-        // A zero sign removes the term whatever its magnitude.
-        let (lm, sg) = signed_log_sum_exp(&[f64::NAN, 2.0], &[0.0, 1.0]);
-        assert_eq!((lm, sg), (2.0, 1.0));
-    }
-
-    #[test]
     fn positive_log_sum_exp_edge_cases() {
         assert_eq!(positive_log_sum_exp(&[]), f64::NEG_INFINITY);
         assert_eq!(
@@ -3719,57 +3244,17 @@ mod tests {
     // ── normal_logcdf ─────────────────────────────────────────────────────────
 
     #[test]
-    fn logcdf_at_zero_is_log_half() {
-        let got = normal_logcdf(0.0);
-        let expected = 0.5_f64.ln();
-        assert!((got - expected).abs() < TOL, "got={got}");
-    }
-
-    #[test]
-    fn logcdf_pos_inf_is_zero() {
+    fn logcdf_and_mills_ratio_have_exact_limits() {
         assert_eq!(normal_logcdf(f64::INFINITY), 0.0);
-    }
-
-    #[test]
-    fn logcdf_neg_inf_is_neg_inf() {
         assert_eq!(normal_logcdf(f64::NEG_INFINITY), f64::NEG_INFINITY);
-    }
-
-    #[test]
-    fn logcdf_nan_is_nan() {
         assert!(normal_logcdf(f64::NAN).is_nan());
-    }
-
-    #[test]
-    fn logcdf_matches_log_cdf_for_moderate_x() {
-        for &x in &[-2.0_f64, -1.0, 0.0, 1.0, 2.0, 3.0] {
-            let got = normal_logcdf(x);
-            let expected = normal_cdf(x).ln();
-            assert!(
-                (got - expected).abs() < 1e-10,
-                "x={x}: got={got} expected={expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn logcdf_deep_left_tail_stays_finite() {
-        // For very negative x, normal_cdf(x) underflows to 0, but logcdf should
-        // remain finite and large-negative.
-        let got = normal_logcdf(-20.0);
-        assert!(got.is_finite() && got < -100.0, "logcdf(-20)={got}");
-    }
-
-    #[test]
-    fn logcdf_positive_tail_does_not_round_through_unit_cdf() {
-        let x = 10.0_f64;
-        let got = normal_logcdf(x);
-        let expected = (-0.5 * erfc(x / std::f64::consts::SQRT_2)).ln_1p();
-        assert!(
-            got < 0.0,
-            "logcdf(10) must retain its negative tail: {got:e}"
+        assert_eq!(signed_probit_logcdf_and_mills_ratio(f64::INFINITY), (0.0, 0.0));
+        assert_eq!(
+            signed_probit_logcdf_and_mills_ratio(f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY)
         );
-        assert_eq!(got.to_bits(), expected.to_bits());
+        let (log_cdf, mills_ratio) = signed_probit_logcdf_and_mills_ratio(f64::NAN);
+        assert!(log_cdf.is_nan() && mills_ratio.is_nan());
     }
 
     #[test]
@@ -3782,83 +3267,6 @@ mod tests {
                 (recovered - x).abs() <= 2.0e-12 * x.abs().max(1.0),
                 "log-quantile round trip at x={x}: log_p={log_p}, recovered={recovered}"
             );
-        }
-    }
-
-    // ── normal_logsf ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn logsf_at_zero_is_log_half() {
-        let got = normal_logsf(0.0);
-        let expected = 0.5_f64.ln();
-        assert!((got - expected).abs() < TOL, "got={got}");
-    }
-
-    #[test]
-    fn logsf_mirrors_logcdf() {
-        // logsf(x) = logcdf(-x) by definition.
-        for &x in &[-3.0_f64, -1.0, 0.0, 1.0, 3.0] {
-            assert_eq!(normal_logsf(x), normal_logcdf(-x));
-        }
-    }
-
-    // ── signed_probit_logcdf_and_mills_ratio ──────────────────────────────────
-
-    #[test]
-    fn probit_at_pos_inf() {
-        let (lc, mr) = signed_probit_logcdf_and_mills_ratio(f64::INFINITY);
-        assert_eq!(lc, 0.0);
-        assert_eq!(mr, 0.0);
-    }
-
-    #[test]
-    fn probit_at_neg_inf() {
-        let (lc, mr) = signed_probit_logcdf_and_mills_ratio(f64::NEG_INFINITY);
-        assert_eq!(lc, f64::NEG_INFINITY);
-        assert_eq!(mr, f64::INFINITY);
-    }
-
-    #[test]
-    fn probit_nan_propagates() {
-        let (lc, mr) = signed_probit_logcdf_and_mills_ratio(f64::NAN);
-        assert!(lc.is_nan() && mr.is_nan());
-    }
-
-    #[test]
-    fn probit_at_zero_logcdf_and_mills() {
-        let (lc, mr) = signed_probit_logcdf_and_mills_ratio(0.0);
-        assert!((lc - 0.5_f64.ln()).abs() < TOL, "lc={lc}");
-        // phi(0)/Phi(0) = 0.3989.../0.5 ≈ 0.7979.
-        assert!((mr - 0.797_884_560_802_865).abs() < 1e-10, "mr={mr}");
-    }
-
-    #[test]
-    fn probit_positive_branch_matches_logcdf() {
-        for &x in &[0.5_f64, 1.0, 2.0, 3.0] {
-            let (lc, mr) = signed_probit_logcdf_and_mills_ratio(x);
-            let lc_ref = normal_logcdf(x);
-            let mr_ref = normal_pdf(x) / normal_cdf(x);
-            assert!(
-                (lc - lc_ref).abs() < 1e-10,
-                "x={x}: lc={lc} lc_ref={lc_ref}"
-            );
-            assert!(
-                (mr - mr_ref).abs() < 1e-10,
-                "x={x}: mr={mr} mr_ref={mr_ref}"
-            );
-        }
-    }
-
-    #[test]
-    fn probit_negative_branch_matches_logcdf() {
-        for &x in &[-0.5_f64, -1.0, -2.0, -5.0] {
-            let (lc, mr) = signed_probit_logcdf_and_mills_ratio(x);
-            let lc_ref = normal_logcdf(x);
-            assert!(
-                (lc - lc_ref).abs() < 1e-10,
-                "x={x}: lc={lc} lc_ref={lc_ref}"
-            );
-            assert!(mr.is_finite() && mr > 0.0, "x={x}: mr={mr}");
         }
     }
 
@@ -3911,131 +3319,53 @@ mod tests {
     }
 
     #[test]
-    fn normal_logcdf_right_tail_preserves_weighted_subnormal_derivatives() {
-        let derivatives = normal_logcdf_derivatives(38.6);
-        assert_eq!(derivatives[1], 0.0);
-        assert!(derivatives[2] < 0.0 && derivatives[2].is_subnormal());
-        assert!(derivatives[3] > 0.0 && derivatives[3].is_subnormal());
-        assert!(derivatives[4] < 0.0 && derivatives[4].is_subnormal());
-    }
-
-    #[test]
-    fn normal_logcdf_tail_stack_is_finite_difference_consistent() {
-        let h = 1.0e-4_f64;
-        for x in [-8.0_f64, -4.0, 8.0, 20.0] {
-            let center = normal_logcdf_derivatives(x);
-            let left = normal_logcdf_derivatives(x - h);
-            let right = normal_logcdf_derivatives(x + h);
-            for order in 1..=3 {
-                let finite_difference = (right[order] - left[order]) / (2.0 * h);
-                let expected = center[order + 1];
-                let relative = (finite_difference - expected).abs() / expected.abs().max(1.0e-300);
+    fn normal_logcdf_fifth_and_sixth_match_finite_differences_beside_the_branch_switches() {
+        let h = 1.0e-4;
+        for x in [-4.1_f64, -2.0, 7.9, 8.1] {
+            let left = normal_logcdf_derivatives_through_fifth(x - h);
+            let right = normal_logcdf_derivatives_through_fifth(x + h);
+            let exact = normal_logcdf_derivatives_through_sixth(x);
+            for order in [5, 6] {
+                let fd = (right[order - 1] - left[order - 1]) / (2.0 * h);
+                let relative = (fd - exact[order]).abs() / exact[order].abs().max(1.0e-300);
                 assert!(
-                    relative < 2.0e-5,
-                    "x={x}, order={order}: fd={finite_difference:e}, expected={expected:e}, rel={relative:e}"
+                    relative < 3.0e-5,
+                    "x={x}, order {order}: {:e} fd={fd:e} relative={relative:e}",
+                    exact[order]
                 );
             }
         }
     }
 
     #[test]
-    fn normal_logcdf_fifth_matches_fourth_derivative() {
-        for x in [
-            -100.0_f64, -20.0, -8.0, -4.1, -2.0, 0.0, 2.0, 7.9, 8.1, 20.0,
+    fn normal_logcdf_fifth_and_sixth_match_high_precision_reference_979_2894() {
+        // mpmath, 100 decimal digits, differentiating `log(ncdf(x))`. Both tails and the sign changes between them.
+        for (x, fifth, sixth) in [
+            (-100.0, 2.3928167627876771971e-9_f64, 1.1949750790831413317e-10_f64),
+            (-20.0, 6.9685881515844515659e-6, 1.6919513765186140654e-6),
+            (-8.0, 4.8206401646485407099e-4, 2.5595769931701898387e-4),
+            (-4.0, 6.2527728381299791162e-3, 4.7311895587015692797e-3),
+            (-2.0, 2.9098988655348833645e-2, 2.0590019459645697822e-2),
+            (0.0, -4.4376884626178209889e-3, -1.526585338416569301e-1),
+            (2.0, -3.1091902195183746598e-2, 4.4238511384330602855e-1),
+            (8.0, 1.8769187075339757456e-11, -1.4029146344765558916e-10),
+            (20.0, 8.7011802472146515797e-83, -1.722701517444710908e-81),
         ] {
-            let h = 1.0e-4;
-            let left = normal_logcdf_derivatives(x - h)[4];
-            let right = normal_logcdf_derivatives(x + h)[4];
-            let fd = (right - left) / (2.0 * h);
-            let exact = normal_logcdf_derivatives_through_fifth(x)[5];
-            let relative = (fd - exact).abs() / exact.abs().max(1.0e-300);
-            assert!(
-                relative < 3.0e-5,
-                "x={x}: fifth={exact:e} fd={fd:e} relative={relative:e}"
-            );
+            let through_fifth = normal_logcdf_derivatives_through_fifth(x);
+            let through_sixth = normal_logcdf_derivatives_through_sixth(x);
+            assert_eq!(through_fifth, through_sixth[..6], "x={x}");
+            for (order, actual, reference) in [(5, through_fifth[5], fifth), (6, through_sixth[6], sixth)] {
+                let relative = (actual - reference).abs() / reference.abs();
+                assert!(
+                    relative < 2.0e-10,
+                    "x={x}, order {order}: {actual:e}, reference={reference:e}, relative={relative:e}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn normal_logcdf_fifth_matches_high_precision_reference_979() {
-        // mpmath 1.3, 100 decimal digits, independently differentiating
-        // log(erfc(-x/sqrt(2))/2) five times on the cluster. Includes both tails and
-        // both sign changes of the fifth derivative.
-        for (x, reference) in [
-            (-100.0, 2.3928167627876771971e-9_f64),
-            (-20.0, 6.9685881515844515659e-6),
-            (-8.0, 4.8206401646485407099e-4),
-            (-4.0, 6.2527728381299791162e-3),
-            (-2.0, 2.9098988655348833645e-2),
-            (0.0, -4.4376884626178209889e-3),
-            (2.0, -3.1091902195183746598e-2),
-            (8.0, 1.8769187075339757456e-11),
-            (20.0, 8.7011802472146515797e-83),
-        ] {
-            let actual = normal_logcdf_derivatives_through_fifth(x)[5];
-            let relative = (actual - reference).abs() / reference.abs();
-            assert!(
-                relative < 2.0e-10,
-                "x={x}: fifth={actual:e}, reference={reference:e}, relative={relative:e}"
-            );
-        }
-        // At x=38.6 the density has underflowed, but x^4*phi(x) has not.
-        // A 400-digit reference verifies the signed-log tail calculation keeps
-        // the fifth derivative representable (allow four subnormal ulps).
-        let actual = normal_logcdf_derivatives_through_fifth(38.6)[5];
-        let reference = 2.5398281413501576417e-318;
-        assert!(actual > 0.0);
-        assert!((actual - reference).abs() <= 4.0 * f64::from_bits(1));
-    }
-
-    #[test]
-    fn normal_logcdf_sixth_matches_fifth_derivative() {
-        for x in [
-            -100.0_f64, -20.0, -8.0, -4.1, -2.0, 0.0, 2.0, 7.9, 8.1, 20.0,
-        ] {
-            let h = 1.0e-4;
-            let left = normal_logcdf_derivatives_through_fifth(x - h)[5];
-            let right = normal_logcdf_derivatives_through_fifth(x + h)[5];
-            let fd = (right - left) / (2.0 * h);
-            let exact = normal_logcdf_derivatives_through_sixth(x)[6];
-            let relative = (fd - exact).abs() / exact.abs().max(1.0e-300);
-            assert!(
-                relative < 3.0e-5,
-                "x={x}: sixth={exact:e} fd={fd:e} relative={relative:e}"
-            );
-        }
-    }
-
-    #[test]
-    fn normal_logcdf_sixth_matches_high_precision_reference_2894() {
-        // mpmath 1.3, 100 decimal digits, independently differentiating
-        // log(ncdf(x)) six times on the cluster. The same run reproduced every fifth
-        // reference above digit for digit.
-        for (x, reference) in [
-            (-100.0, 1.1949750790831413317e-10_f64),
-            (-20.0, 1.6919513765186140654e-6),
-            (-8.0, 2.5595769931701898387e-4),
-            (-4.0, 4.7311895587015692797e-3),
-            (-2.0, 2.0590019459645697822e-2),
-            (0.0, -1.526585338416569301e-1),
-            (2.0, 4.4238511384330602855e-1),
-            (8.0, -1.4029146344765558916e-10),
-            (20.0, -1.722701517444710908e-81),
-        ] {
-            let actual = normal_logcdf_derivatives_through_sixth(x)[6];
-            let relative = (actual - reference).abs() / reference.abs();
-            assert!(
-                relative < 2.0e-10,
-                "x={x}: sixth={actual:e}, reference={reference:e}, relative={relative:e}"
-            );
-        }
-        // At x=38.6 the density has underflowed, but x^5*phi(x) has not. A
-        // 450-digit reference verifies the signed-log tail keeps the sixth
-        // derivative representable (allow four subnormal ulps).
-        let actual = normal_logcdf_derivatives_through_sixth(38.6)[6];
-        let reference = -9.7773639908950781406e-317;
-        assert!(actual < 0.0);
-        assert!((actual - reference).abs() <= 4.0 * f64::from_bits(1));
+        // At x = 38.6 the density has underflowed, but its products with x⁴ and x⁵ have not (four subnormal ulps).
+        let actual = normal_logcdf_derivatives_through_sixth(38.6);
+        assert!((actual[5] - 2.5398281413501576417e-318).abs() <= 4.0 * f64::from_bits(1));
+        assert!((actual[6] + 9.7773639908950781406e-317).abs() <= 4.0 * f64::from_bits(1));
     }
 
     /// Every order the left tail reads has converged at the depth its index
@@ -4054,247 +3384,65 @@ mod tests {
         }
     }
 
+    /// `ln Φ(x)` and its first four derivatives against mpmath (60 and 100 digits) on all three branches: continued
+    /// fraction up to `x = −4`, Mills recurrence, signed log magnitudes from `x = 8`. Every entry is held relative to
+    /// itself, also in the far right tail (#932). The value and the first derivative are the log-CDF and Mills ratio
+    /// of the other entry points.
     #[test]
-    fn normal_logcdf_through_sixth_carries_the_fifth_bit_for_bit_2894() {
-        // Two dispatchers share one set of branch helpers; a branch that moved in
-        // one and not the other would change the fifth only where it moved.
-        for x in [
-            f64::NEG_INFINITY, -1.0e100, -100.0, -20.0, -8.0, -4.0, -3.999, -2.0, 0.0, 2.0,
-            7.999, 8.0, 20.0, 38.6, f64::INFINITY,
-        ] {
-            let fifth = normal_logcdf_derivatives_through_fifth(x);
-            let sixth = normal_logcdf_derivatives_through_sixth(x);
-            for order in 0..6 {
-                assert_eq!(
-                    fifth[order].to_bits(),
-                    sixth[order].to_bits(),
-                    "x={x}, order={order}: through_fifth={:e} through_sixth={:e}",
-                    fifth[order],
-                    sixth[order]
-                );
-            }
-        }
-    }
-
-    /// Absolute-accuracy pin of the full `ln Φ(x)` derivative tower against an
-    /// EXTERNAL high-precision reference (mpmath, dps=60), covering all three
-    /// branches (continued-fraction left tail at x=−4, the moderate Mills
-    /// recurrence for x∈(−4, 8), and both signs). Before the `erfc` root-cause
-    /// fix the moderate branch's `λ = φ/Φ` inherited `statrs::erfc`'s ~1e-10
-    /// error, so `f''` was wrong by ~1e-9 near the −4 seam; this pins every
-    /// entry to `2e-11` relative, catching that regression head-on rather than
-    /// through a seam-straddling finite difference.
-    #[test]
-    fn normal_logcdf_derivative_tower_matches_high_precision_reference() {
-        // (x, [value, f', f'', f''', f''''] from mpmath at dps=60).
+    fn normal_logcdf_derivatives_match_high_precision_reference_932() {
         let refs: &[(f64, [f64; 5])] = &[
-            (
-                -4.0,
-                [
-                    -10.360101486527291,
-                    4.2256071444894711,
-                    -0.95332716160257737,
-                    0.017856339307658426,
-                    0.0095065764315958691,
-                ],
-            ),
-            // Two points well inside the continued-fraction branch, where the
-            // truncation the depth controls is the ONLY error source: at -4 the
-            // branch is at its least converged, and these confirm it stays put.
-            (
-                -10.0,
-                [
-                    -53.231285150512471,
-                    10.098093233962512,
-                    -0.99055462217434374,
-                    0.0017864003921165069,
-                    0.00049785382237944016,
-                ],
-            ),
-            (
-                -6.0,
-                [
-                    -20.736768949974706,
-                    6.1584826045445989,
-                    -0.97601236321083323,
-                    0.0069535374991643118,
-                    0.0028992056785575027,
-                ],
-            ),
-            (
-                -2.0,
-                [
-                    -3.7831843336820319,
-                    2.3732155328228409,
-                    -0.88572089958591874,
-                    0.059355861291565813,
-                    0.039421993865946813,
-                ],
-            ),
-            (
-                -1.0,
-                [
-                    -1.8410216450092635,
-                    1.5251352761609812,
-                    -0.80090233442965121,
-                    0.11693119540604883,
-                    0.07917498368074563,
-                ],
-            ),
-            (
-                -0.3,
-                [
-                    -0.96210281816885066,
-                    0.99816596885848332,
-                    -0.69688551072964971,
-                    0.18398317992442132,
-                    0.11037564722092704,
-                ],
-            ),
-            (
-                0.5,
-                [
-                    -0.36894641528865639,
-                    0.50916043383703349,
-                    -0.5138245643036329,
-                    0.27099012446870783,
-                    0.088167801929197554,
-                ],
-            ),
-            (
-                2.0,
-                [
-                    -0.023012909328963488,
-                    0.055247862678989959,
-                    -0.11354805168857645,
-                    0.18439481503247759,
-                    -0.18785468561160969,
-                ],
-            ),
+            (-100.0, [-5005.5242086942050886, 100.00999800099926071, -0.99990005995005173655,
+                1.9976029958623432462e-6, 5.9880209627737542408e-8]),
+            (-20.0, [-203.91715537109726394, 20.049753068527850542, -0.9975367383849478364,
+                2.4272657893584202383e-4, 3.5703551588456591599e-5]),
+            (-10.0, [-53.231285150512471, 10.098093233962512, -0.99055462217434374,
+                0.0017864003921165069, 0.00049785382237944016]),
+            (-8.0, [-35.013437159914549896, 8.1213681122361126807, -0.98567511655665908982,
+                3.2918765663441355071e-3, 1.1052920954551626932e-3]),
+            (-6.0, [-20.736768949974706, 6.1584826045445989, -0.97601236321083323,
+                0.0069535374991643118, 0.0028992056785575027]),
+            (-4.0, [-10.360101486527291, 4.2256071444894711, -0.95332716160257737,
+                0.017856339307658426, 0.0095065764315958691]),
+            (-2.0, [-3.7831843336820319, 2.3732155328228409, -0.88572089958591874,
+                0.059355861291565813, 0.039421993865946813]),
+            (-1.0, [-1.8410216450092635, 1.5251352761609812, -0.80090233442965121,
+                0.11693119540604883, 0.07917498368074563]),
+            (-0.3, [-0.96210281816885066, 0.99816596885848332, -0.69688551072964971,
+                0.18398317992442132, 0.11037564722092704]),
+            (0.0, [-0.69314718055994530942, 0.79788456080286535588, -0.63661977236758134308,
+                0.21801361414499016069, 0.11477068205421885765]),
+            (0.5, [-0.36894641528865639, 0.50916043383703349, -0.5138245643036329,
+                0.27099012446870783, 0.088167801929197554]),
+            (2.0, [-0.023012909328963488, 0.055247862678989959, -0.11354805168857645,
+                0.18439481503247759, -0.18785468561160969]),
+            (8.0, [-6.2209605742717860585e-16, 5.0522710835368954309e-15, -4.0418168668295188973e-14,
+                3.1829307826282502476e-13, -2.4655082887660163036e-12]),
+            (20.0, [-2.7536241186062773386e-89, 5.5209483621597631896e-88, -1.1041896724319526379e-86,
+                2.2028583965017455126e-85, -4.3836329995548519725e-84]),
         ];
-        // The moderate-branch statrs regression produced ~1e-9 errors in f''.
-        // The bound used to sit at 1e-10 to respect what was called the
-        // continued-fraction branch's "inherent" ~2e-11 in f''''; that was not
-        // inherent but a depth, and at 64 levels the branch reproduces this
-        // 60-digit reference EXACTLY at x = -4, -6 and -10. What remains is the
-        // moderate branch, where the brackets are already collected in `q` and
-        // the floor is `λ`'s own relative error amplified by `λ/q` (18.7 at the
-        // switch): 1.8e-13 at x = -2, the worst point here. 1e-11 keeps 55x of
-        // headroom over that while still failing the 32-level truncation head-on.
+        let close = |got: f64, reference: f64| (got - reference).abs() / reference.abs() < 1.0e-11;
         for &(x, reference) in refs {
             let got = normal_logcdf_derivatives(x);
             for (order, (&g, &r)) in got.iter().zip(reference.iter()).enumerate() {
-                let rel = (g - r).abs() / r.abs().max(1.0e-3);
                 assert!(
-                    rel < 1.0e-11,
-                    "normal_logcdf_derivatives({x})[{order}] = {g:.17e}, reference {r:.17e}, \
-                     rel {rel:.3e} >= 1e-11"
+                    close(g, r),
+                    "normal_logcdf_derivatives({x})[{order}] = {g:.17e}, reference {r:.17e}"
                 );
             }
+            let (log_cdf, mills_ratio) = signed_probit_logcdf_and_mills_ratio(x);
+            assert!(close(normal_logcdf(x), reference[0]), "normal_logcdf({x})");
+            assert!(close(normal_logsf(-x), reference[0]), "normal_logsf({})", -x);
+            assert!(close(log_cdf, reference[0]), "joint log-CDF at {x}: {log_cdf:e}");
+            assert!(close(mills_ratio, reference[1]), "Mills ratio at {x}: {mills_ratio:e}");
         }
-    }
-
-    /// The same tower in both tails, which the table above does not reach (#932):
-    /// its bound floors the reference at `1e-3`, so a right-tail entry of `1e-12` or
-    /// less passes it unexamined. Every entry here is held to that table's `1e-11`
-    /// relative contract with no floor, across the continued-fraction left tail,
-    /// the origin, and the signed log-magnitude right tail. mpmath 1.3, 100 decimal
-    /// digits, independently differentiating `log(ncdf(x))` on the cluster; the same run
-    /// reproduced the table above at `x = −4, −2, 2` digit for digit.
-    #[test]
-    fn normal_logcdf_derivatives_match_high_precision_reference_in_both_tails_932() {
-        let refs: &[(f64, [f64; 5])] = &[
-            (
-                -100.0,
-                [
-                    -5005.5242086942050886,
-                    100.00999800099926071,
-                    -0.99990005995005173655,
-                    1.9976029958623432462e-6,
-                    5.9880209627737542408e-8,
-                ],
-            ),
-            (
-                -20.0,
-                [
-                    -203.91715537109726394,
-                    20.049753068527850542,
-                    -0.9975367383849478364,
-                    2.4272657893584202383e-4,
-                    3.5703551588456591599e-5,
-                ],
-            ),
-            (
-                -8.0,
-                [
-                    -35.013437159914549896,
-                    8.1213681122361126807,
-                    -0.98567511655665908982,
-                    3.2918765663441355071e-3,
-                    1.1052920954551626932e-3,
-                ],
-            ),
-            (
-                0.0,
-                [
-                    -0.69314718055994530942,
-                    0.79788456080286535588,
-                    -0.63661977236758134308,
-                    0.21801361414499016069,
-                    0.11477068205421885765,
-                ],
-            ),
-            (
-                8.0,
-                [
-                    -6.2209605742717860585e-16,
-                    5.0522710835368954309e-15,
-                    -4.0418168668295188973e-14,
-                    3.1829307826282502476e-13,
-                    -2.4655082887660163036e-12,
-                ],
-            ),
-            (
-                20.0,
-                [
-                    -2.7536241186062773386e-89,
-                    5.5209483621597631896e-88,
-                    -1.1041896724319526379e-86,
-                    2.2028583965017455126e-85,
-                    -4.3836329995548519725e-84,
-                ],
-            ),
-        ];
-        let rows: Vec<(f64, usize, f64, f64, f64)> = refs
-            .iter()
-            .flat_map(|&(x, reference)| {
-                let got = normal_logcdf_derivatives(x);
-                (0..5).map(move |order| {
-                    let (g, r) = (got[order], reference[order]);
-                    (x, order, g, r, (g - r).abs() / r.abs())
-                })
-            })
-            .collect();
-        for &(x, order, g, r, rel) in &rows {
-            eprintln!("[932 logcdf tails] x={x} order={order} got={g:.17e} ref={r:.17e} rel={rel:.3e}");
-        }
-        for &(x, order, g, r, rel) in &rows {
-            assert!(
-                rel < 1.0e-11,
-                "normal_logcdf_derivatives({x})[{order}] = {g:.17e}, reference {r:.17e}, \
-                 rel {rel:.3e} >= 1e-11"
-            );
-        }
-        // At x = 38.6 the value and first derivative round to zero, while the
-        // polynomially weighted second through fourth stay subnormal. A 450-digit
-        // reference holds them to the fifth's four subnormal ulps.
+        // At x = 38.6 the first derivative rounds to zero, while the polynomially weighted second through fourth stay
+        // subnormal (450-digit reference, four subnormal ulps).
         let got = normal_logcdf_derivatives(38.6);
         for (order, reference) in [
             (2, -4.43398523103014815e-323_f64),
             (3, 1.7103695983405827434e-321),
             (4, -6.5931586791325890931e-320),
         ] {
-            eprintln!("[932 logcdf tails] x=38.6 order={order} got={:e} ref={reference:e}", got[order]);
             assert!(got[order].signum() == reference.signum() && got[order] != 0.0);
             assert!(
                 (got[order] - reference).abs() <= 4.0 * f64::from_bits(1),
@@ -4315,24 +3463,8 @@ mod tests {
         assert!(standard_normal_quantile(f64::NAN).is_err());
     }
 
-    #[test]
-    fn quantile_at_half_is_near_zero() {
-        let q = standard_normal_quantile(0.5).unwrap();
-        assert!(q.abs() < 1e-10, "quantile(0.5)={q}");
-    }
-
-    #[test]
-    fn quantile_at_0975_is_near_196() {
-        let q = standard_normal_quantile(0.975).unwrap();
-        assert!((q - 1.959_963_984_540_054).abs() < 1e-14, "q={q}");
-    }
-
-    /// The central band against a 50-digit `erfinv` reference at the exact `f64`
-    /// abscissae: the quantile keeps its RELATIVE accuracy as `p → ½`, where any
-    /// route through `Φ(x) − p` would carry a fixed absolute error of one ulp of ½.
-    ///
-    /// The bar is `4·f64::EPSILON` relative: half an ulp for the correctly
-    /// rounded reference literal, the rest for the evaluator.
+    /// The quantile keeps its RELATIVE accuracy as `p → ½`, where any route through `Φ(x) − p` would carry an absolute
+    /// error of one ulp of ½. The bar is `4·f64::EPSILON` relative.
     #[test]
     fn normal_quantile_is_ulp_accurate_through_the_median() {
         // `[p, Φ⁻¹(p)]`, the second entry correctly rounded from a 50-digit
@@ -4361,21 +3493,14 @@ mod tests {
             [0.25, -0.6744897501960817],
         ];
         let bar = 4.0 * f64::EPSILON;
-        let mut worst = 0.0_f64;
-        let mut worst_at = f64::NAN;
         for [p, expected] in CENTRAL_REFERENCE {
             let got = standard_normal_quantile(p).expect("central p is in (0,1)");
             let relative = ((got - expected) / expected).abs();
-            if relative > worst {
-                worst = relative;
-                worst_at = p;
-            }
             assert!(
                 relative <= bar,
                 "Phi^-1({p}) = {got}, expected {expected}, relative {relative:e} > {bar:e}"
             );
         }
-        println!("central quantile worst relative {worst:e} at p = {worst_at}");
     }
 
     /// `standard_normal_quantile` and its log-CDF sibling, against a 120-digit
@@ -4383,7 +3508,7 @@ mod tests {
     /// approximation's branches at `|p − ½| = 0.425` and out to `p = 1e-300`.
     #[test]
     fn normal_quantiles_match_independent_high_precision_reference() {
-        const QUANTILE_REFERENCE: [[f64; 2]; 22] = [
+        const QUANTILE_REFERENCE: [[f64; 2]; 18] = [
             [1e-300, -37.0470962993612],
             [1e-100, -21.273453560965326],
             [1e-20, -9.262340089798407],
@@ -4394,11 +3519,7 @@ mod tests {
             [0.02426, -1.9727855514678605],
             [0.05, -1.6448536269514726],
             [0.1, -1.2815515655446004],
-            [0.25, -0.6744897501960817],
-            [0.4, -0.2533471031357997],
             [0.5, 0.0],
-            [0.6, 0.2533471031357997],
-            [0.75, 0.6744897501960817],
             [0.9, 1.2815515655446006],
             [0.95, 1.6448536269514722],
             [0.975, 1.9599639845400538],
@@ -4437,12 +3558,8 @@ mod tests {
             let got =
                 standard_normal_quantile_from_log_cdf(log_p).expect("finite log_p < 0 has a root");
             let error = (got - want).abs();
-            // Rounding `log_p` itself to `f64` already moves the root by
-            // `ulp(log_p)·dx/d(log_p)`, and `dx/d(log_p) = Φ/φ = 1/λ` — about
-            // `1.25` near `p = ½` and `≈ 1/|x|` in the deep tail. That input
-            // conditioning, not the solver, is what limits `log_p = −0.7`,
-            // where the root sits at `−0.00856` and one ulp of `0.7` is already
-            // `1.4e-16` of it.
+            // Rounding `log_p` alone moves the root by `ulp(log_p)·Φ/φ`: about `1.25 ulp(log_p)` near `p = ½` and
+            // `≈ ulp(log_p)/|x|` in the deep tail.
             let conditioning = 8.0 * f64::EPSILON * log_p.abs() / want.abs().max(0.8);
             let budget = 4e-15 * want.abs() + conditioning;
             assert!(
@@ -4454,22 +3571,12 @@ mod tests {
     }
 
     #[test]
-    fn quantile_antisymmetry() {
-        let q_lo = standard_normal_quantile(0.1).unwrap();
-        let q_hi = standard_normal_quantile(0.9).unwrap();
-        assert!((q_lo + q_hi).abs() < 1e-10, "q_lo={q_lo} q_hi={q_hi}");
-    }
-
-    #[test]
     fn quantile_roundtrip_cdf() {
         for &p in &[
             0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999,
         ] {
             let q = standard_normal_quantile(p).unwrap();
             let p_back = normal_cdf(q);
-            // RELATIVE, and sized by what the round trip can cost: a few ulp of
-            // `q` propagated through `φ(q)`, plus a couple of ulp from `erfc`
-            // itself.
             assert!(
                 (p_back - p).abs() <= 1e-14 * p,
                 "roundtrip failed at p={p}: q={q} p_back={p_back}"

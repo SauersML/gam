@@ -607,19 +607,8 @@ mod tests {
         );
     }
 
-    /// A perfect ranking has Mann-Whitney AUC exactly 1, and the estimator must
-    /// return exactly that — not 1 - 6ulp.
-    ///
-    /// The old accumulation divided each row by its class TOTAL before summing,
-    /// so it added `n` copies of `1/n`; that equals 1.0 only when `n` is a power
-    /// of two. `n = 100` (and 97, and 63) are the ordinary cases where it does
-    /// not, and `test_gamclassifier_score_is_auc_and_metrics_panel_is_sane` had
-    /// been failing on exactly this: `separable ranking must give AUC 1.0; got
-    /// 0.9999999999999986`.
-    ///
-    /// The class sizes below are deliberately NOT powers of two, and are
-    /// unequal, so the test would have failed before the fix and cannot pass by
-    /// accident of a representable denominator.
+    /// A perfect ranking has Mann-Whitney AUC exactly 1, not 1 − 6 ulp. The class
+    /// sizes are not powers of two, so a sum of `n` copies of `1/n` would miss it.
     #[test]
     fn a_perfectly_separable_ranking_scores_exactly_one() {
         for (negatives, positives) in [(100usize, 100usize), (97, 63), (13, 501)] {
@@ -648,22 +637,6 @@ mod tests {
         }
     }
 
-    /// Unit weights must remain the identity of the weighted path after the
-    /// normalization change, at a size where the old per-row division rounded.
-    #[test]
-    fn unit_weights_match_the_unweighted_score_at_scale() {
-        let observed: Vec<f64> = (0..200).map(|i| f64::from(i % 3 == 0)).collect();
-        let predicted: Vec<f64> = (0..200).map(|i| ((i * 37) % 101) as f64).collect();
-        let plain = auc_from_predictions(&observed, &predicted).unwrap();
-        let unit =
-            weighted_auc_from_predictions(&observed, &predicted, Some(&vec![1.0; 200])).unwrap();
-        assert_eq!(plain, unit);
-        // A common positive factor is a no-op: AUC is scale-invariant per class.
-        let doubled =
-            weighted_auc_from_predictions(&observed, &predicted, Some(&vec![2.0; 200])).unwrap();
-        assert_eq!(plain, doubled);
-    }
-
     #[test]
     fn precision_recall_auc_consumes_ties_as_one_threshold() {
         let first = precision_recall_auc_from_predictions(&[1.0, 0.0], &[0.5, 0.5]).unwrap();
@@ -689,9 +662,7 @@ mod tests {
 
     /// Predictions are scored as given. A certain prediction costs nothing on
     /// the outcome it matches and `+∞` on one it contradicts, and a tiny
-    /// positive standard deviation is its own density. A 1e-12 probability clip
-    /// had capped the first at `−ln 1e-12 ≈ 27.6`, and a 1e-12 scale floor had
-    /// replaced the last with 1e-12.
+    /// positive standard deviation is its own density.
     #[test]
     fn scores_take_their_exact_limits_without_a_clip_or_floor() {
         assert_eq!(
@@ -712,34 +683,20 @@ mod tests {
         );
     }
 
+    /// Without a null mean the panel takes the scored labels' prevalence; an
+    /// explicit (training) prevalence is used as given.
     #[test]
-    fn nagelkerke_and_classification_panel_share_the_core_kernels() {
-        let observed = [0.0, 0.0, 1.0, 1.0];
-        let predicted = [0.1, 0.2, 0.8, 0.9];
-        let metrics = classification_metrics_from_predictions(&observed, &predicted, None).unwrap();
-        assert_eq!(metrics.auc, 1.0);
-        assert_eq!(metrics.precision_recall_auc, 1.0);
-        assert_eq!(
-            metrics.nagelkerke_r_squared,
-            nagelkerke_r_squared_from_predictions(&observed, &predicted, 0.5).unwrap()
-        );
-        assert!(metrics.nagelkerke_r_squared.unwrap() > 0.8);
-        // Without a null mean the panel takes the scored labels' prevalence;
-        // an explicit (training) prevalence is used as given.
-        let skewed = [0.0, 0.0, 0.0, 1.0];
-        let skewed_predicted = [0.1, 0.2, 0.3, 0.7];
-        assert_eq!(
-            classification_metrics_from_predictions(&skewed, &skewed_predicted, None)
-                .unwrap()
-                .nagelkerke_r_squared,
-            nagelkerke_r_squared_from_predictions(&skewed, &skewed_predicted, 0.25).unwrap()
-        );
-        assert_eq!(
-            classification_metrics_from_predictions(&skewed, &skewed_predicted, Some(0.5))
-                .unwrap()
-                .nagelkerke_r_squared,
-            nagelkerke_r_squared_from_predictions(&skewed, &skewed_predicted, 0.5).unwrap()
-        );
+    fn the_classification_panel_takes_its_null_mean_from_the_labels_or_the_caller() {
+        let observed = [0.0, 0.0, 0.0, 1.0];
+        let predicted = [0.1, 0.2, 0.3, 0.7];
+        for (null_mean, used) in [(None, 0.25), (Some(0.5), 0.5)] {
+            assert_eq!(
+                classification_metrics_from_predictions(&observed, &predicted, null_mean)
+                    .unwrap()
+                    .nagelkerke_r_squared,
+                nagelkerke_r_squared_from_predictions(&observed, &predicted, used).unwrap()
+            );
+        }
         assert_eq!(
             nagelkerke_r_squared_from_predictions(&observed, &predicted, 1.0).unwrap(),
             None

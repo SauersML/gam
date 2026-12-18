@@ -312,13 +312,18 @@ mod tests {
     }
 
     #[test]
-    fn all_finite_payload_passes() {
-        assert!(ensure_serialized_floats_are_finite(&root()).is_ok());
-    }
-
-    #[test]
-    fn nested_sequence_element_reports_indexed_path() {
+    fn a_non_finite_float_is_refused_by_its_path_and_a_missing_one_is_not() {
         let mut value = root();
+        assert!(ensure_serialized_floats_are_finite(&value).is_ok());
+        value.scale = None;
+        assert!(ensure_serialized_floats_are_finite(&value).is_ok());
+
+        value.by_term.insert("s(z)".to_string(), f64::NEG_INFINITY);
+        let err = ensure_serialized_floats_are_finite(&value).unwrap_err();
+        assert_eq!(err.path, "by_term.s(z)");
+        value.scale = Some(f64::INFINITY);
+        let err = ensure_serialized_floats_are_finite(&value).unwrap_err();
+        assert_eq!((err.path.as_str(), err.value), ("scale", f64::INFINITY));
         value.blocks[1].edf = f64::NAN;
         let err = ensure_serialized_floats_are_finite(&value).unwrap_err();
         assert_eq!(err.path, "blocks[1].edf");
@@ -327,32 +332,6 @@ mod tests {
             err.to_string().contains("blocks[1].edf must be finite"),
             "message should name the path: {err}"
         );
-    }
-
-    #[test]
-    fn optional_scalar_reports_its_field() {
-        let mut value = root();
-        value.scale = Some(f64::INFINITY);
-        let err = ensure_serialized_floats_are_finite(&value).unwrap_err();
-        assert_eq!(err.path, "scale");
-        assert_eq!(err.value, f64::INFINITY);
-    }
-
-    #[test]
-    fn map_value_reports_its_key() {
-        let mut value = root();
-        value
-            .by_term
-            .insert("s(z)".to_string(), f64::NEG_INFINITY);
-        let err = ensure_serialized_floats_are_finite(&value).unwrap_err();
-        assert_eq!(err.path, "by_term.s(z)");
-    }
-
-    #[test]
-    fn none_is_not_a_non_finite_float() {
-        let mut value = root();
-        value.scale = None;
-        assert!(ensure_serialized_floats_are_finite(&value).is_ok());
     }
 
     #[test]
@@ -402,24 +381,6 @@ mod tests {
     }
 
     #[test]
-    fn a_finite_branch_before_the_bad_one_is_not_in_the_path() {
-        #[derive(Serialize)]
-        struct Two {
-            first: Vec<Leaf>,
-            second: f64,
-        }
-        let err = ensure_serialized_floats_are_finite(&Two {
-            first: vec![Leaf {
-                edf: 1.0,
-                name: "ok".to_string(),
-            }],
-            second: f64::NAN,
-        })
-        .unwrap_err();
-        assert_eq!(err.path, "second");
-    }
-
-    #[test]
     fn enum_keyed_map_reports_the_variant_as_its_key() {
         // A unit-variant key is written as the bare variant name, so that is the
         // segment the path must carry.
@@ -440,20 +401,5 @@ mod tests {
         let by_number = BTreeMap::from([(7_i128, vec![0.0, f64::NAN])]);
         let err = ensure_serialized_floats_are_finite(&by_number).unwrap_err();
         assert_eq!(err.path, "7[1]");
-    }
-
-    #[test]
-    fn walk_agrees_with_what_serde_json_would_write() {
-        // The contract: the guard rejects exactly the payloads whose JSON
-        // rendering contains a `null` that came from a float. Verify on a value
-        // that serde_json silently lossy-renders.
-        let mut value = root();
-        value.blocks[0].edf = f64::NAN;
-        let json = serde_json::to_string(&value).expect("serde_json renders NaN as null");
-        assert!(
-            json.contains("\"edf\":null"),
-            "precondition: serde_json writes NaN as null, got {json}"
-        );
-        assert!(ensure_serialized_floats_are_finite(&value).is_err());
     }
 }

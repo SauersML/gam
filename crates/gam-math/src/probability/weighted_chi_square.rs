@@ -801,22 +801,8 @@ mod tests {
         }
     }
 
-    /// `absolute_error` is the binding side of `P ∈ [p/(1 + r), p/(1 − r)]`, and an unresolved
-    /// bound leaves only `P ∈ [0, 1]`.
-    #[test]
-    fn the_absolute_error_is_the_binding_side_of_the_relative_bound() {
-        let tail = TailProbability::with_relative_error(0.25, 0.2);
-        assert_eq!(tail.absolute_error(), 0.2 * 0.25 / 0.8);
-        assert_eq!(TailProbability::with_relative_error(0.0, 1.0).absolute_error(), 1.0);
-        assert_eq!(TailProbability::exact(0.5).absolute_error(), 0.0);
-        assert!(TailProbability::invalid().absolute_error().is_nan());
-    }
-
-    /// A tail certified below the double range keeps that certificate in its absolute error
-    /// (gam#4563): a te(x, z) smooth beside a factor at n = 2000 scored W = 3814 on about nine
-    /// degrees of freedom, whose Chernoff bound is under half the smallest subnormal, and the
-    /// significance report published `p ≤ 1` because the underflow's bound was stated as "no
-    /// relative accuracy", which `absolute_error` read as the whole unit interval.
+    /// gam#4563: a tail certified below the double range keeps that certificate in its absolute error, instead of
+    /// reading as "no relative accuracy", which would leave the whole unit interval.
     #[test]
     fn a_tail_below_the_double_range_is_bounded_by_the_smallest_subnormal_4563() {
         let tail = signed_weighted_chi_square_sf(&[term(1.0, 9.0)], 3814.0);

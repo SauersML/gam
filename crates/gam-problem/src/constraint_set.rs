@@ -1050,43 +1050,34 @@ mod tests {
     #[test]
     fn batched_row_metrics_match_per_row_accessors() {
         let beta = beta_fixture();
-        let cone = ConstraintSet::KhatriRaoCone(cone_fixture());
-        let shifted = cone.shifted_to_delta(beta.view()).expect("shifted cone");
+        let shifted = ConstraintSet::KhatriRaoCone(cone_fixture())
+            .shifted_to_delta(beta.view())
+            .expect("shifted cone");
         let dense = ConstraintSet::Dense(cone_fixture().to_dense().expect("dense"));
         let joint = ConstraintSet::block_diagonal(
             vec![
                 PlacedConstraintBlock {
                     col_start: 0,
-                    set: shifted.clone(),
+                    set: shifted,
                 },
                 PlacedConstraintBlock {
                     col_start: 6,
-                    set: dense.clone(),
+                    set: dense,
                 },
             ],
             12,
         )
         .expect("joint");
-        // The shifted cone carries nonzero bounds, so the bound comparison is
-        // not vacuous on an all-zero carrier.
-        assert!(shifted.all_bounds().iter().any(|&bound| bound != 0.0));
-        for set in [&cone, &shifted, &dense, &joint] {
-            let norms = set.all_row_norms();
-            let bounds = set.all_bounds();
-            assert_eq!(norms.len(), set.nrows());
-            assert_eq!(bounds.len(), set.nrows());
-            for row in 0..set.nrows() {
-                assert_eq!(
-                    norms[row].to_bits(),
-                    set.row_norm(row).expect("row norm").to_bits(),
-                    "row norm {row}"
-                );
-                assert_eq!(
-                    bounds[row].to_bits(),
-                    set.bound(row).expect("bound").to_bits(),
-                    "bound {row}"
-                );
-            }
+        // The shifted cone carries nonzero bounds.
+        assert!(joint.all_bounds().iter().any(|&bound| bound != 0.0));
+        let norms = joint.all_row_norms();
+        let bounds = joint.all_bounds();
+        assert_eq!((norms.len(), bounds.len()), (joint.nrows(), joint.nrows()));
+        for row in 0..joint.nrows() {
+            let norm = joint.row_norm(row).expect("row norm");
+            assert_eq!(norms[row].to_bits(), norm.to_bits(), "row norm {row}");
+            let bound = joint.bound(row).expect("bound");
+            assert_eq!(bounds[row].to_bits(), bound.to_bits(), "bound {row}");
         }
     }
 

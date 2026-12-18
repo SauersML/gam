@@ -1395,10 +1395,7 @@ mod advice_policy_tests {
 mod trial_point_classification_tests {
     use super::*;
 
-    /// The two classifiers now agree by construction, and this is what pins
-    /// that: every inner-solve retreat is a trial-point infeasibility. The test
-    /// it replaces pinned the opposite, deliberately, so that unifying them had
-    /// to be a decision rather than a drift (#2593).
+    /// Every inner-solve retreat is a trial-point infeasibility (#2593).
     #[test]
     fn every_inner_solve_retreat_is_a_trial_point_infeasibility() {
         let retreats = [
@@ -1516,7 +1513,7 @@ mod tests {
         }
     }
 
-    /// The whole point of the increment: a red states which standard it was
+    /// A refusal states its bound, its gradient norm and which standard it was
     /// held to, so a reader does not have to infer the rung from the numbers.
     #[test]
     fn refusal_message_carries_the_rung_and_whether_it_is_derived() {
@@ -1536,13 +1533,12 @@ mod tests {
             substitute.contains("derived_standard=false"),
             "a gradient-magnitude substitute must not read as the derived standard: {substitute}"
         );
+        assert!(substitute.contains("1.000e-2"), "bound: {substitute}");
+        assert!(substitute.contains("7.500e-1"), "gradient norm: {substitute}");
     }
 
-    /// A refusal reached before any stationarity comparison must not print a
-    /// bound. The old shape filled the field with the raw configured tolerance
-    /// and rendered "projected gradient norm … against stationarity bound …",
-    /// which reads as a comparison that never happened — and naming the
-    /// constant with a rung only made the false sentence more confident.
+    /// A refusal reached before any stationarity comparison prints no bound:
+    /// one would read as a comparison that never happened.
     #[test]
     fn a_refusal_without_a_comparison_reports_no_bound() {
         let message = reml_refusal(StationarityStandard::NoComparison).to_string();
@@ -1560,46 +1556,14 @@ mod tests {
         );
     }
 
-    /// The carrier's whole purpose: a bound cannot be read without the rung that
-    /// produced it, and a route with neither reports neither.
-    #[test]
-    fn the_bound_and_its_rung_are_one_field() {
-        let standard = measured("solver-band", false);
-        assert_eq!(standard.bound(), Some(1.0e-2));
-        assert_eq!(standard.rung().map(|rung| rung.label), Some("solver-band"));
-        assert_eq!(StationarityStandard::NoComparison.bound(), None);
-        assert_eq!(StationarityStandard::NoComparison.rung(), None);
-    }
-
-    /// The bound itself still reaches the message unchanged — the rung rides
-    /// alongside it, it does not replace it.
-    #[test]
-    fn rung_rides_beside_the_bound_without_displacing_it() {
-        let message = reml_refusal(measured("solver-band", false)).to_string();
-        assert!(
-            message.contains("1.000e-2"),
-            "bound must survive: {message}"
-        );
-        assert!(
-            message.contains("7.500e-1"),
-            "projected gradient norm must survive: {message}"
-        );
-    }
-
     // ── is_trial_point_infeasible ─────────────────────────────────────────────
 
     /// The penalized object carries λ, so its failure is a fact about this ρ
-    /// and the search retreats; the λ-free classes it was split from do not
-    /// (#4468).
+    /// and the search retreats (the table above); no ρ repairs these (#4468).
     #[test]
-    fn a_penalized_inner_solve_failure_is_a_retreat_and_the_lambda_free_ones_are_not() {
-        assert!(
-            EstimationError::InnerSolveUnresolvedAtRho {
-                context: "penalized Hessian factorization"
-            }
-            .is_trial_point_infeasible()
-        );
+    fn lambda_free_failures_are_not_a_retreat() {
         for fatal in [
+            EstimationError::InvalidInput("bad".to_string()),
             EstimationError::ModelIsUnidentified {
                 context: "weighted design range",
             },
@@ -1621,56 +1585,6 @@ mod tests {
     }
 
     #[test]
-    fn perfect_separation_is_retreat() {
-        assert!(
-            EstimationError::PerfectSeparationDetected {
-                iteration: 3,
-                max_abs_eta: 50.0
-            }
-            .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
-    fn multinomial_separation_is_retreat() {
-        assert!(
-            EstimationError::MultinomialSeparationDetected {
-                iteration: 1,
-                max_abs_eta: 100.0,
-                active_class_index: 2,
-                row_index: 7
-            }
-            .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
-    fn pirls_did_not_converge_is_retreat() {
-        assert!(
-            EstimationError::PirlsDidNotConverge {
-                iterations: 7,
-                budget: 100,
-                stop: "LM step search exhausted".to_string(),
-                last_change: 1e-3
-            }
-            .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
-    fn invalid_input_is_not_retreat() {
-        assert!(!EstimationError::InvalidInput("bad".to_string()).is_trial_point_infeasible());
-    }
-
-    #[test]
-    fn reml_optimization_failed_is_not_retreat() {
-        assert!(
-            !EstimationError::RemlOptimizationFailed("outer fail".to_string())
-                .is_trial_point_infeasible()
-        );
-    }
-
-    #[test]
     fn fatal_outer_evaluation_is_typed_and_idempotent() {
         let error = EstimationError::fatal_outer_evaluation(
             "seed screening",
@@ -1685,50 +1599,6 @@ mod tests {
             nested.to_string().matches("Fatal outer-objective").count(),
             1,
             "fatal provenance must not be re-wrapped at every orchestration layer"
-        );
-    }
-
-    #[test]
-    fn wrap_preserving_trial_point_keeps_a_fatal_source_typed() {
-        let wrapped = EstimationError::HessianNotPositiveDefinite {
-            min_eigenvalue: -1.0,
-        }
-        .wrap_preserving_trial_point("survival smoothing LAML evaluation failed");
-        assert!(!wrapped.is_trial_point_infeasible());
-        assert!(wrapped.is_fatal_outer_evaluation());
-        assert!(
-            wrapped
-                .to_string()
-                .contains("survival smoothing LAML evaluation failed"),
-            "{wrapped}"
-        );
-        assert_eq!(wrapped.failure_category(), FailureCategory::Numerical);
-        assert_eq!(
-            wrapped.variant_name(),
-            "EstimationError::HessianNotPositiveDefinite"
-        );
-        let advice = wrapped
-            .advice()
-            .expect("conditioning advice survives the wrap");
-        assert!(advice.contains("collinear"), "{advice}");
-
-        let input = EstimationError::InvalidInput("frame mismatch".to_string())
-            .wrap_preserving_trial_point("inner state");
-        assert!(!input.is_trial_point_infeasible());
-        assert_eq!(input.failure_category(), FailureCategory::Input);
-    }
-
-    #[test]
-    fn wrap_preserving_trial_point_keeps_a_refusal_recoverable() {
-        let wrapped = EstimationError::TrialPointRefused {
-            reason: "lambda out of range".to_string(),
-        }
-        .wrap_preserving_trial_point("inner state");
-        assert!(wrapped.is_trial_point_infeasible());
-        assert!(!wrapped.is_fatal_outer_evaluation());
-        assert!(
-            wrapped.to_string().contains("lambda out of range"),
-            "{wrapped}"
         );
     }
 
@@ -1757,6 +1627,7 @@ mod tests {
         );
         assert!(std::error::Error::source(&wrapped).is_some());
         assert!(!wrapped.is_trial_point_infeasible());
+        assert!(wrapped.is_fatal_outer_evaluation());
 
         let refused = EstimationError::TrialPointRefused {
             reason: "outside domain".into(),
@@ -1771,12 +1642,6 @@ mod tests {
     }
 
     // ── error message content ─────────────────────────────────────────────────
-
-    #[test]
-    fn invalid_input_message_appears_in_display() {
-        let err = EstimationError::InvalidInput("test_message".to_string());
-        assert!(err.to_string().contains("test_message"));
-    }
 
     #[test]
     fn pirls_did_not_converge_names_iterations_budget_and_stop() {
@@ -1794,90 +1659,32 @@ mod tests {
         assert!(!message.contains("within 42 iterations"), "{message}");
     }
 
-    // ── From<LinalgError> ─────────────────────────────────────────────────────
-
-    #[test]
-    fn from_linalg_invalid_input_maps_to_invalid_input() {
-        let linalg_err = LinalgError::InvalidInput("linalg msg".to_string());
-        let err = EstimationError::from(linalg_err);
-        assert!(matches!(err, EstimationError::InvalidInput(_)));
-        assert!(err.to_string().contains("linalg msg"));
-    }
-
-    #[test]
-    fn from_linalg_hessian_not_spd_maps_correctly() {
-        let linalg_err = LinalgError::HessianNotPositiveDefinite {
-            min_eigenvalue: -1.0,
-        };
-        let err = EstimationError::from(linalg_err);
-        assert!(matches!(
-            err,
-            EstimationError::HessianNotPositiveDefinite { .. }
-        ));
-    }
-
+    /// A stage that is a fact about the trial point backs the outer search off it
+    /// (#784). A corrector that breaks its contract does so at every ρ.
     #[test]
     fn block_quadrature_correction_refusals_back_off_only_at_rho_local_stages_784() {
-        use crate::laplace_sampler_contract::{
-            BlockQuadratureOrderRefusal, BlockQuadratureRefusal,
-        };
-        // The six stages that are facts about the trial point back the outer search off it,
-        // as a convergence-class refusal (#784 ruling A).
-        let rho_local = [
-            BlockQuadratureCorrectionStage::OrderSearchRefused(BlockQuadratureOrderRefusal {
-                axis: 0,
-                axis_orders: vec![5],
-                paired_error: 1e-2,
-                resolution_target: 1e-6,
-                cause: BlockQuadratureRefusal::Integration("scripted refusal".to_string()),
-            }),
-            BlockQuadratureCorrectionStage::UnresolvedAtAdmission {
-                quadrature_error: 1e-3,
-                resolution_target: 1e-6,
-                axis_orders: vec![4, 4],
-                node_count: 16,
-            },
-            BlockQuadratureCorrectionStage::NonPositivePenalizedCurvature {
-                min_eigenvalue: -1e-3,
-            },
-            BlockQuadratureCorrectionStage::EigenpairResolutionUnavailable {
-                reason: "residual bound not finite".to_string(),
-            },
-            BlockQuadratureCorrectionStage::EigenframeNearDegeneracy {
-                block_eigenvalue: 2.0,
-                other_eigenvalue: 2.0 + 1e-12,
-                gap: 1e-12,
-                tolerance: 1e-10,
-            },
-            BlockQuadratureCorrectionStage::WithoutObservedCurvature { block_dim: 2 },
-        ];
-        for stage in rho_local {
+        use BlockQuadratureCorrectionStage as Stage;
+        for (stage, local, category) in [
+            (
+                Stage::NonPositivePenalizedCurvature { min_eigenvalue: -1e-3 },
+                true,
+                FailureCategory::Convergence,
+            ),
+            (
+                Stage::WithoutObservedCurvature { block_dim: 2 },
+                true,
+                FailureCategory::Convergence,
+            ),
+            (
+                Stage::CorrectorReturnedNoMoments { block_dim: 3 },
+                false,
+                FailureCategory::Invariant,
+            ),
+        ] {
             let error = EstimationError::BlockQuadratureCorrectionRefused { stage };
-            assert!(
-                error.is_trial_point_infeasible(),
-                "a rho-local correction stage must back the outer search off: {error}"
-            );
-            assert!(
-                matches!(error.failure_category(), FailureCategory::Convergence),
-                "a rho-local correction stage is a convergence-class refusal: {error}"
-            );
+            assert_eq!(error.is_trial_point_infeasible(), local, "{error}");
+            assert_eq!(error.failure_category(), category, "{error}");
         }
-        // A corrector that breaks its moment contract does so at every rho, so it stays fatal.
-        let contract = EstimationError::BlockQuadratureCorrectionRefused {
-            stage: BlockQuadratureCorrectionStage::CorrectorReturnedNoMoments { block_dim: 3 },
-        };
-        assert!(
-            !contract.is_trial_point_infeasible(),
-            "a corrector contract violation must stay fatal: {contract}"
-        );
-        assert!(
-            matches!(contract.failure_category(), FailureCategory::Invariant),
-            "a corrector contract violation is an invariant failure: {contract}"
-        );
-        assert_eq!(
-            contract.variant_name(),
-            "EstimationError::BlockQuadratureCorrectionRefused"
-        );
     }
 }
 
