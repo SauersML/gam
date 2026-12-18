@@ -2605,18 +2605,30 @@ impl std::fmt::Display for SmoothingCorrectionAbsence {
     }
 }
 
+/// The smoothing-corrected covariance `Vp = noise·φ(H + M·Mᵀ)⁻¹ + B·Bᵀ` of a fit whose conditional
+/// one is `φH⁻¹`, in what it needs beside the penalized Hessian `H`.
+///
+/// The average over a smoothing parameter narrows some directions and widens others. As a growing
+/// Hessian the narrower ones take no difference of two covariances.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SmoothingFactors {
+    /// The averaged noise variance over the one at the fit.
+    pub noise: f64,
+    /// `M`, in the frame of [`FitInference::penalized_hessian`].
+    pub narrowing: Array2<f64>,
+    /// `B`, in the frame of the published coefficients.
+    pub spread: Array2<f64>,
+}
+
 /// The smoothing-parameter correction of a fit whose inference stayed factorized (#3283).
 ///
 /// When the resource governor refuses the dense covariance bundle, the standard optimizer
-/// publishes standard errors without a covariance (#2960). The correction `C = J·V_ρ·Jᵀ` is then
-/// kept as the square-root factor it is assembled from, `C = B·Bᵀ` with `B` of shape `p × r`
-/// (`r` the identified rank of `V_ρ`), so no `p × p` matrix is formed. A consumer applies
-/// `Vp·x = Vb·x + B·(Bᵀ·x)` through the Hessian factor; a constrained fit's corrected law is the
-/// truncation at `Vp`'s own lift, `Vp·Aᵀ = Vb·Aᵀ + B·(Bᵀ·Aᵀ)`, as the dense branch builds it.
+/// publishes standard errors without a covariance (#2960). It averages over the smoothing
+/// parameters as every other fit does, and keeps the average as factors. A constrained fit's
+/// corrected law is the truncation at `Vp·Aᵀ`, as the dense branch builds it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FactorizedSmoothingCorrection {
-    /// `B` in the frame of the published coefficients, `C = B·Bᵀ`.
-    pub factor: Array2<f64>,
+    pub factors: SmoothingFactors,
     /// `sqrt(diag(Vp))` of the published coefficients, truncated to the feasible set on a
     /// constrained fit, solved beside [`FitInference::factorized_standard_errors`].
     pub standard_errors: Array1<f64>,
@@ -2642,7 +2654,7 @@ pub struct FitInference {
     pub edf_rank_bound: Vec<crate::estimate::EdfRankBound>,
     pub edf_total: f64,
     pub smoothing_correction: Option<Array2<f64>>,
-    /// Method that produced `smoothing_correction`, or the factor in
+    /// Method that produced `smoothing_correction`, or the factors in
     /// `smoothing_correction_factorized`. Required whenever either is present;
     /// `None` means no correction was retained.
     pub smoothing_correction_method: Option<SmoothingCorrectionMethod>,
@@ -3776,7 +3788,7 @@ mod assembly_inner_status_gate_tests {
         let standard_errors = Array1::from_vec(vec![1.0, 2.0]);
         let corrected = Array1::from_vec(vec![3.0, 4.0]);
         let factorized = FactorizedSmoothingCorrection {
-            factor: Array2::from_shape_vec((2, 1), vec![0.5, -1.5]).expect("2x1"),
+            factors: SmoothingFactors::first_order(ndarray::array![[0.5], [-1.5]]),
             standard_errors: corrected.clone(),
         };
         let mut alone = parts_with_inner_status(PirlsStatus::Converged);
@@ -3807,7 +3819,7 @@ mod assembly_inner_status_gate_tests {
         if let Some(inference) = short.inference.as_mut() {
             inference.factorized_standard_errors = Some(standard_errors);
             inference.smoothing_correction_factorized = Some(FactorizedSmoothingCorrection {
-                factor: Array2::from_shape_vec((1, 1), vec![0.5]).expect("1x1"),
+                factors: SmoothingFactors::first_order(ndarray::array![[0.5]]),
                 standard_errors: corrected,
             });
         }
@@ -4680,9 +4692,10 @@ impl FitInference {
             )?;
         }
         if let Some(factorized) = self.smoothing_correction_factorized.as_ref() {
+            let SmoothingFactors { noise, narrowing, spread } = &factorized.factors;
             validate_all_finite_estimation(
-                "fit_result.smoothing_correction_factorized.factor",
-                factorized.factor.iter().copied(),
+                "fit_result.smoothing_correction_factorized.factors",
+                narrowing.iter().chain(spread).copied().chain([*noise]),
             )?;
             validate_all_finite_estimation(
                 "fit_result.smoothing_correction_factorized.standard_errors",
@@ -5486,14 +5499,24 @@ impl UnifiedFitResult {
                          published covariance; it exists only beside factorized standard errors"
                     );
                 }
-                if factorized.factor.nrows() != p || factorized.standard_errors.len() != p {
+                let SmoothingFactors { noise, narrowing, spread } = &factorized.factors;
+                if spread.nrows() != p
+                    || factorized.standard_errors.len() != p
+                    || narrowing.nrows() != penalized_hessian_dim
+                {
                     bail_fit_result_invariant!(
-                        "UnifiedFitResult factorized smoothing correction shape mismatch: factor \
-                         {}x{}, standard errors {}, expected {} coefficients",
-                        factorized.factor.nrows(),
-                        factorized.factor.ncols(),
+                        "UnifiedFitResult factorized smoothing correction shape mismatch: spread \
+                         {:?}, standard errors {}, expected {p} coefficients; narrowing {:?}, \
+                         expected {penalized_hessian_dim} rows",
+                        spread.dim(),
                         factorized.standard_errors.len(),
-                        p
+                        narrowing.dim()
+                    );
+                }
+                if !(*noise > 0.0) {
+                    bail_fit_result_invariant!(
+                        "UnifiedFitResult factorized smoothing correction scales the noise by \
+                         {noise:?}"
                     );
                 }
                 if let Some((index, value)) = factorized
@@ -5976,9 +5999,8 @@ impl UnifiedFitResult {
         }
     }
 
-    /// The smoothing correction of a fit whose inference stayed factorized:
-    /// its square-root factor `B` (`C = B·Bᵀ`) in the frame of the published
-    /// coefficients, and the corrected standard errors (#3283). A fit that
+    /// The smoothing correction of a fit whose inference stayed factorized, as
+    /// factors, and the corrected standard errors (#3283). A fit that
     /// publishes a covariance returns `None` here and carries
     /// [`Self::beta_covariance_corrected`] instead.
     pub fn smoothing_correction_factorized(&self) -> Option<&FactorizedSmoothingCorrection> {

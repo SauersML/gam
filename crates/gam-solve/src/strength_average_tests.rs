@@ -15,6 +15,19 @@ fn penalty(root: Array2<f64>, first: usize, total_dim: usize) -> CanonicalPenalt
     }
 }
 
+impl QuadraticFit<'_> {
+    fn smoothing_correction(
+        &self,
+        inverse_root: &Array2<f64>,
+        rho_covariance: &Array2<f64>,
+        slopes: &Array2<f64>,
+        walls: Option<&Walls>,
+    ) -> Result<AveragedCorrection, String> {
+        let law = self.law(rho_covariance, slopes, walls).map_err(|error| error.to_string())?;
+        law.correction(inverse_root, walls)
+    }
+}
+
 /// `ln det` of a symmetric positive definite matrix.
 fn log_determinant(matrix: &Array2<f64>) -> f64 {
     let (values, _) = matrix.eigh(Side::Lower).expect("a symmetric matrix");
@@ -656,6 +669,48 @@ fn a_held_coefficient_takes_no_part_in_what_the_others_lose() {
     let expected = lost(without, [0.0, 1e-3, 0.0], None);
     assert!(held.row(1).mapv(f64::abs).sum() <= 1e-15, "{held}");
     assert_close(&part(&held), &expected, 1e-10);
+}
+
+/// A fit without a dense covariance keeps `M` and `B`, and solves with `H + M·Mᵀ`. Its covariance is
+/// that of the matrix, with a row that holds a coefficient and without.
+#[test]
+fn the_factors_give_the_same_covariance_as_the_matrix() {
+    let gram = array![[8.0, 1.5, 2.0], [1.5, 6.0, 2.5], [2.0, 2.5, 7.0]];
+    let strengths = array![1e-3, 1.7];
+    let fit = QuadraticFit {
+        gram: &gram,
+        response: &array![3.0, -4.0, 5.0],
+        penalties: &[penalty(array![[1.0]], 2, 3), penalty(array![[1.0]], 1, 3)],
+        strengths: &strengths,
+        noise: NoiseVariance::Known(1.0),
+    };
+    let hessian = &gram + &Array2::from_diag(&array![0.0, strengths[1], strengths[0]]);
+    let inverse = |hessian: &Array2<f64>| {
+        let mut inverse = Array2::<f64>::eye(3);
+        let factor = hessian.cholesky(Side::Lower).expect("a positive definite Hessian");
+        factor.solve_mat_in_place(&mut inverse);
+        inverse
+    };
+    let conditional = inverse(&hessian);
+    let rho_covariance = array![[0.5, 0.1], [0.1, 0.3]];
+    let slopes = array![[0.1, 0.0], [0.2, -0.3], [0.0, 0.4]];
+    let held = Walls {
+        mode: Array1::zeros(3),
+        constrained: vec![false, true, false],
+        free: array![[1.0, 0.0], [0.0, 0.0], [0.0, 1.0]],
+    };
+    for walls in [None, Some(&held)] {
+        let averaged = fit
+            .averaged_correction(&root_of(&conditional), &rho_covariance, &slopes, walls)
+            .expect("no failure")
+            .expect("an average");
+        let law = fit.averaged_law(&rho_covariance, &slopes, walls);
+        let factors = law.expect("no failure").expect("an average").factors(&hessian, walls);
+        assert!(!factors.narrowing.is_empty(), "no direction lost variance");
+        let covariance = inverse(&factors.grown(&hessian)) * factors.noise
+            + factors.spread.dot(&factors.spread.t());
+        assert_close(&covariance, &(&conditional + &averaged.matrix), 1e-10);
+    }
 }
 
 /// The powers of `x` between 1 and 1.01 are almost the same column, and two penalties hold every

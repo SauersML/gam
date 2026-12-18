@@ -148,7 +148,7 @@ impl ResponseUnits {
                 *standard_errors *= scale;
             }
             if let Some(correction) = inference.smoothing_correction_factorized.as_mut() {
-                correction.factor *= scale;
+                correction.factors.spread *= scale;
                 correction.standard_errors *= scale;
             }
         }
