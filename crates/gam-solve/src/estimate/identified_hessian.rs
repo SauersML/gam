@@ -82,9 +82,9 @@ impl IdentifiedHessianInverse {
         &self.basis * &self.reduced_inverse.diag().mapv(f64::sqrt)
     }
 
-    /// The IFT sensitivity operator `U·M⁻¹·Uᵀ`.
-    pub(crate) fn sensitivity(&self) -> crate::sensitivity::FitSensitivity<'_> {
-        crate::sensitivity::FitSensitivity::from_projected(&self.basis, &self.reduced_inverse)
+    /// `H⁺·B`.
+    pub(crate) fn apply(&self, rhs: &Array2<f64>) -> Array2<f64> {
+        self.apply_and_project(rhs).0
     }
 
     /// `(H⁺·B, U·Uᵀ·B)` from one set of coordinates `C = Uᵀ·B`: the solve is

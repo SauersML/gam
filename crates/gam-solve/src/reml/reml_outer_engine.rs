@@ -106,7 +106,7 @@ pub use gam_problem::{
     ContractedPsiSecondOrderFn, DenseMatrixHyperOperator, DriftDerivResult, EvalMode,
     FixedDriftDerivFn, HyperCoord, HyperCoordDrift, HyperCoordPair, HyperCoordPairFn,
     HyperCoordPairResult, HyperOperator, ProjectedFactorCache, ProjectedFactorKey,
-    PseudoLogdetMode, SharedFixedDriftDerivFn,
+    PseudoLogdetMode,
 };
 
 // ─────────────────────────────────────────────────────────────────────────

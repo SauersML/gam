@@ -224,7 +224,7 @@ pub fn wps_correction_term(
     let normalized =
         crate::pirls::stable_finite_signed_sum(&normalized_terms, "WPS normalized trace")?;
     let absolute_sum: f64 = normalized_terms.iter().map(|value| value.abs()).sum();
-    // `stable_finite_signed_sum` is Neumaier-compensated, so its forward error
+    // `stable_finite_signed_sum` is a compensated sum, so its forward error
     // is `2u·Σ|x|` regardless of how many terms it was given; scaling the band
     // by the term count applies the naive-summation model to the very algorithm
     // chosen to defeat it, and was `k²/5` too wide (4000× at k = 100). Each

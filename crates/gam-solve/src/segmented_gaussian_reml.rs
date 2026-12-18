@@ -7,7 +7,7 @@
 use crate::estimate::EstimationError;
 use crate::gaussian_reml::{
     GaussianRemlBackwardResult, GaussianRemlMultiResult,
-    gaussian_reml_multi_closed_form_backward_from_fit, gaussian_reml_multi_closed_form_with_cache,
+    gaussian_reml_multi_closed_form, gaussian_reml_multi_closed_form_backward,
 };
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2, ArrayView3, s};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -140,12 +140,11 @@ impl SegmentedGaussianReml {
 
     pub fn fit(&self, segment: usize) -> Result<GaussianRemlMultiResult, EstimationError> {
         let rows = self.rows(segment);
-        gaussian_reml_multi_closed_form_with_cache(
+        gaussian_reml_multi_closed_form(
             self.design.slice(s![rows.clone(), ..]),
             self.response.slice(s![rows.clone(), ..]),
             self.penalty.view(),
             self.weights.as_ref().map(|weights| weights.slice(s![rows])),
-            None,
             None,
         )
     }
@@ -248,10 +247,9 @@ impl SegmentedGaussianReml {
     ) -> Result<GaussianRemlBackwardResult, EstimationError> {
         let rows = self.rows(segment);
         let scalar = |values: Option<ArrayView1<'_, f64>>| values.map_or(0.0, |v| v[segment]);
-        gaussian_reml_multi_closed_form_backward_from_fit(
+        gaussian_reml_multi_closed_form_backward(
             self.design.slice(s![rows.clone(), ..]),
             self.response.slice(s![rows.clone(), ..]),
-            self.penalty.view(),
             self.weights
                 .as_ref()
                 .map(|weights| weights.slice(s![rows.clone()])),
@@ -353,12 +351,11 @@ mod tests {
         let (x, y, penalty, weights) = (design(), response(), penalty(), weights());
         for segment in [0, 2] {
             let rows = OFFSETS[segment]..OFFSETS[segment + 1];
-            let alone = gaussian_reml_multi_closed_form_with_cache(
+            let alone = gaussian_reml_multi_closed_form(
                 x.slice(s![rows.clone(), ..]),
                 y.slice(s![rows.clone(), ..]),
                 penalty.view(),
                 Some(weights.slice(s![rows])),
-                None,
                 None,
             )
             .expect("the fit of the segment's rows");
