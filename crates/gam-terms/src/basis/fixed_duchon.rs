@@ -134,7 +134,7 @@ impl FixedDuchonBasis {
                 if let Some(length) = axes.circle() {
                     kernel /= length.powi(2 * self.order as i32 - 1);
                 }
-                symmetrize_penalty(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
+                symmetrize(&fast_ab(&fast_atb(&self.z, &kernel), &self.z))
             }
             Kernel::Radial(kernel) => kernel.bending_penalty(&self.z)?,
         };

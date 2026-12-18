@@ -940,8 +940,6 @@ fn run_exact_joint_spatial_optimization(
         rho_dim,
     )?;
 
-    // Priming is part of search, so it must stop at the order-three gradient
-    // lane. The only `ValueGradientHessian` request belongs to the mint audit.
     // The priming eval is the joint criterion AT THE SEED, and it is the only
     // number that can tell a solver regression apart from a cross-route
     // criterion disagreement at the acceptance gate downstream: that gate grades
@@ -1019,9 +1017,7 @@ fn run_exact_joint_spatial_optimization(
             eval_outer(
                 ctx,
                 theta,
-                // The legacy gradient bridge is first-order by definition.
-                // Exact curvature is reachable only through the order-aware hook
-                // below, which terminal certification invokes once.
+                // Exact curvature is asked for through the order-aware hook below.
                 OuterEvalOrder::ValueAndGradient,
             )
         },
@@ -2884,13 +2880,6 @@ pub(crate) fn exact_joint_outer_problem(
     let mut problem = gam_solve::rho_optimizer::OuterProblem::new(n_params)
         .with_gradient(Derivative::Analytic)
         .with_hessian(if has_hessian { Derivative::Analytic } else { Derivative::Unavailable })
-        // Exact REML/LAML curvature consumes the fourth-order family tower,
-        // while BFGS search needs only exact gradients. Hessian availability is
-        // a terminal-certification capability, not a warrant to rebuild that
-        // tower at every accepted iterate (#979). Keep the Hessian declared so
-        // the mint still requires exact curvature, but reserve it for that one
-        // terminal evaluation.
-        .with_prefer_gradient_only(true)
         // Exact joint spatial callers publish a selected coefficient mode as a
         // certified local minimum. Declare that second-order requirement here,
         // at the actual outer-problem construction boundary, so a raw-negative
@@ -3209,7 +3198,12 @@ where
         // n-scaled profiled-criterion calibration for every family (#1053 /
         // #1066 / #1069 iso-κ non-convergence cure).
         Some((n_total, joint_p_cols)),
-    )?;
+    )?
+    // The exact curvature of several predictors consumes the fourth-order family tower, and a search
+    // by gradients doesn't need it. It stays declared for the certificate, which evaluates it once
+    // (#979). The search of one model above follows the exact curvature: over 19 Gaussian Matérn fits
+    // it took 1,310 evaluations where gradients alone took 4,704, to the same scores.
+    .with_prefer_gradient_only(true);
     let problem =
         crate::exact_mode_branch::OuterWalkSignals::subscribe(walk_signals.as_ref(), problem);
 

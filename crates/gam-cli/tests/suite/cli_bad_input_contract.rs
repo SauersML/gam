@@ -149,6 +149,51 @@ fn post_fit_commands_keep_the_data_refusal_category_and_remedy() {
     }
 }
 
+/// The labeled rows of `--conformal` and the rows for a multinomial model have readers of their own.
+/// They keep category and remedy as well, and a table without rows is the data's fault everywhere.
+#[test]
+fn every_way_to_predict_keeps_the_data_refusal_category_and_remedy() {
+    let scratch = Scratch::new();
+    let mut draw = crate::support::normal_draws(7);
+    let mut rows = String::from("y,x,kind\n");
+    for i in 0..90 {
+        let x = f64::from(i) / 90.0;
+        let kind = ["a", "b", "c"][(3.0 * x + 0.8 * draw()).clamp(0.0, 2.0) as usize];
+        rows.push_str(&format!("{},{x},{kind}\n", x + 0.1 * draw()));
+    }
+    scratch.write("training.csv", &rows);
+    scratch.write("nan.csv", "y,x\n1.0,0.5\n2.0,NaN\n");
+    scratch.write("new.csv", "x\n0.5\n");
+    scratch.write("empty.csv", "y,x\n");
+    let fit = |formula: &str, family: &str, model: &str| {
+        scratch.gam(&["fit", "training.csv", formula, "--family", family, "--out", model]);
+    };
+    fit("y ~ x", "gaussian", "line.gam");
+    fit("kind ~ x", "multinomial", "kinds.gam");
+    let out = ["--out", "out.csv"];
+    for labeled in ["--training-data", "--calibration"] {
+        let args = ["predict", "line.gam", "new.csv", "--conformal", labeled, "nan.csv"];
+        let error = scratch.refusal(&[&args[..], &out].concat(), Data);
+        assert!(error.contains("non-finite value at row 2, column 'x'"), "{labeled}: {error}");
+        assert!(error.contains("help: Drop or impute"), "{labeled}: {error}");
+    }
+    for model in ["line.gam", "kinds.gam"] {
+        let error = scratch.refusal(&[&["predict", model, "empty.csv"][..], &out].concat(), Data);
+        assert!(error.contains("no rows"), "{model}: {error}");
+    }
+}
+
+/// The tables of `gam fit-events` have their own reader, with the same categories.
+#[test]
+fn an_event_table_that_cannot_be_read_is_a_data_refusal() {
+    let scratch = Scratch::new();
+    scratch.write("subjects.csv", "id,entry,exit\na,0,4\nb,0,soon\n");
+    scratch.write("events.csv", "id,time,mark\na,1,visit\n");
+    let tables = ["fit-events", "--subjects", "subjects.csv", "--events", "events.csv"];
+    let error = scratch.refusal(&[&tables[..], &["--formula", "1"]].concat(), Data);
+    assert!(error.contains("subjects.csv: exit \"soon\" is not a number"), "{error}");
+}
+
 #[test]
 fn expectile_tau_is_held_to_the_expectile_family_and_the_open_unit_interval() {
     let scratch = Scratch::new();

@@ -58,8 +58,7 @@ pub(crate) use gam_problem::{
     ExactNewtonJointPsiSecondOrderTerms, ExactNewtonJointPsiTerms, ExactNewtonJointPsiWorkspace,
 };
 pub(crate) use gam_terms::basis::{
-    ISplineBoundary, ispline_function_penalties, ispline_modelling_interval,
-    ispline_value_and_first_derivative,
+    ispline_function_penalties, ispline_modelling_interval, ispline_value_and_first_derivative,
 };
 pub(crate) use gam_terms::smooth::{
     SpatialLengthScaleOptimizationOptions, SpatialLogKappaCoords, TermCollectionDesign,

@@ -311,6 +311,12 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         self.reml_state.current_original_basis_beta()
     }
 
+    /// Put the state on the surface of the design as realized at the trial point. Where
+    /// `design_revision` says that neither the design nor its penalties have changed since the last
+    /// one, its canonical penalties and caches stay.
+    ///
+    /// `hyper_dirs` are carried into the conditioned frame. A value has none, which is what makes
+    /// the probes of a line search cheap.
     fn prepare_eval_state(
         &mut self,
         x: &DesignMatrix,
@@ -319,35 +325,21 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         theta: &Array1<f64>,
         rho_dim: usize,
-        mut hyper_dirs: Vec<DirectionalHyperParam>,
+        hyper_dirs: Option<&mut [DirectionalHyperParam]>,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
         context: &str,
         design_revision: Option<u64>,
-    ) -> Result<Vec<DirectionalHyperParam>, EstimationError> {
-        let p = x.ncols();
-        // Design-revision fast path: when the caller asserts that the
-        // realizer-side design (X + s_list) has not changed since the last
-        // `reset_surface`, we skip the canonical-penalty rebuild and the
-        // `reset_surface` work entirely. Hyper-direction conditioning still
-        // runs (hyper_dirs are freshly constructed per call) and the
-        // warm-start beta still needs refreshing.
-        let fast_path =
-            design_revision.is_some() && design_revision == self.last_canonical_revision;
-
-        if fast_path {
-            validate_joint_hyper_direction_shapes(x, s_list.len(), theta, rho_dim, &hyper_dirs)?;
-
+    ) -> Result<(), EstimationError> {
+        if design_revision.is_some() && design_revision == self.last_canonical_revision {
+            if let Some(dirs) = hyper_dirs {
+                validate_joint_hyper_direction_shapes(x, s_list.len(), theta, rho_dim, dirs)?;
+                self.condition_hyper_dirs(dirs);
+            }
             self.reml_state.setwarm_start_original_beta(warm_start_beta);
-            let t_condition = std::time::Instant::now();
-            self.condition_hyper_dirs(&mut hyper_dirs);
-            log::debug!(
-                "[STAGE] joint hyper conditioning (design-revision fast path, {} directions): {:.3}s",
-                hyper_dirs.len(),
-                t_condition.elapsed().as_secs_f64(),
-            );
-            return Ok(hyper_dirs);
+            return Ok(());
         }
 
+        let p = x.ncols();
         let mut specs: Vec<PenaltySpec> =
             s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
         validate_penalty_specs(&specs, p, context)?;
@@ -360,12 +352,13 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
                 p,
                 context,
             )?;
-        validate_joint_hyper_direction_shapes(x, canonical.len(), theta, rho_dim, &hyper_dirs)?;
+        if let Some(dirs) = hyper_dirs {
+            validate_joint_hyper_direction_shapes(x, canonical.len(), theta, rho_dim, dirs)?;
+            self.condition_hyper_dirs(dirs);
+        }
 
         let x_fit = self.conditioning.apply_to_design(x);
         let constraints = self.search_constraints(linear_constraints)?;
-
-        self.condition_hyper_dirs(&mut hyper_dirs);
 
         crate::estimate::reml::RemlState::reset_surface(
             &mut self.reml_state,
@@ -378,7 +371,7 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         )?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);
         self.last_canonical_revision = design_revision;
-        Ok(hyper_dirs)
+        Ok(())
     }
 
     /// The constraints of a design at a trial point, in the coordinates and the units the
@@ -497,21 +490,21 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
         linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
         theta: &Array1<f64>,
         rho_dim: usize,
-        hyper_dirs: Vec<DirectionalHyperParam>,
+        mut hyper_dirs: Vec<DirectionalHyperParam>,
         warm_start_beta: Option<ArrayView1<'_, f64>>,
         context: &str,
         order: crate::rho_optimizer::OuterEvalOrder,
         design_revision: Option<u64>,
     ) -> Result<(f64, Array1<f64>, Option<Array2<f64>>), EstimationError> {
         self.anchor_fit_nuisance(theta.len() - rho_dim)?;
-        let hyper_dirs = self.prepare_eval_state(
+        self.prepare_eval_state(
             x,
             s_list,
             nullspace_dims,
             linear_constraints,
             theta,
             rho_dim,
-            hyper_dirs,
+            Some(&mut hyper_dirs),
             warm_start_beta,
             context,
             design_revision,
@@ -523,65 +516,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             &hyper_dirs,
             order,
         )
-    }
-
-    /// Reset the inner surface for a value-only evaluation. This is the
-    /// hyper-dir-free counterpart of [`prepare_eval_state`]: it accepts the
-    /// fact that the spatial design has been re-realized at the current κ
-    /// (the caller guarantees this via the realizer cache), so no directional
-    /// hyper-derivatives are required to produce a correct cost. Skipping
-    /// the hyper_dir validation and the per-direction conditioning loop is
-    /// what makes line-search probes cheap in the iso/aniso joint paths.
-    fn prepare_eval_state_cost_only(
-        &mut self,
-        x: &DesignMatrix,
-        s_list: &[BlockwisePenalty],
-        nullspace_dims: &[usize],
-        linear_constraints: Option<&crate::pirls::LinearInequalityConstraints>,
-        warm_start_beta: Option<ArrayView1<'_, f64>>,
-        context: &str,
-        design_revision: Option<u64>,
-    ) -> Result<(), EstimationError> {
-        // Design-revision fast path: when ψ hasn't moved since the last
-        // full `reset_surface`, the cached surface's X, canonical penalties,
-        // gaussian-fixed cache, and PIRLS cache are all still keyed to the
-        // exact same (X, y, w, offset) — skip the eigendecomp + cache wipe.
-        if design_revision.is_some() && design_revision == self.last_canonical_revision {
-            self.reml_state.setwarm_start_original_beta(warm_start_beta);
-            return Ok(());
-        }
-
-        let p = x.ncols();
-        let mut specs: Vec<PenaltySpec> =
-            s_list.iter().map(PenaltySpec::from_blockwise_ref).collect();
-        validate_penalty_specs(&specs, p, context)?;
-        self.conditioning.scale_penalties(&mut specs);
-        let (canonical, active_nullspace_dims) =
-            gam_terms::construction::canonicalize_penalty_specs_at_frozen_ranks(
-                &specs,
-                nullspace_dims,
-                &self.frozen_penalty_ranks,
-                p,
-                context,
-            )?;
-
-        let x_fit = self.conditioning.apply_to_design(x);
-        let constraints = self.search_constraints(linear_constraints)?;
-
-        // Cost-only paths do not introduce design drift via hyper_dirs, so
-        // the directional-hyper-support check is unnecessary here.
-        crate::estimate::reml::RemlState::reset_surface(
-            &mut self.reml_state,
-            x_fit,
-            Arc::new(canonical),
-            p,
-            active_nullspace_dims,
-            None,
-            constraints,
-        )?;
-        self.reml_state.setwarm_start_original_beta(warm_start_beta);
-        self.last_canonical_revision = design_revision;
-        Ok(())
     }
 
     /// Cost-only evaluation at the current κ-realized design. Used by the
@@ -617,11 +551,14 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             );
         }
         self.anchor_fit_nuisance(theta.len() - rho_dim)?;
-        self.prepare_eval_state_cost_only(
+        self.prepare_eval_state(
             x,
             s_list,
             nullspace_dims,
             linear_constraints,
+            theta,
+            rho_dim,
+            None,
             warm_start_beta,
             context,
             design_revision,
@@ -631,6 +568,3 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             .compute_cost_with_ext_count(&rho, theta.len() - rho_dim)
     }
 }
-
-// canonicalize_active_penalties removed — replaced by
-// gam_terms::construction::canonicalize_penalty_specs.

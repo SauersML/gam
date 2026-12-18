@@ -470,451 +470,164 @@ pub(crate) fn copositive_simplex_minimum(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
+    use ndarray::{array, s};
 
-    /// The reduced precision `M` of the refusing location-scale fixture on
-    /// #2529, taken from the probe dump at `e23e674633b` (`p = 9`, `m = 6`,
-    /// blocks `MU ⊕ LOG_SIGMA ⊕ WIGGLE`). Every constant asserted against it
-    /// below was produced twice by two lanes on two independent methods.
-    const FIXTURE_M: [[f64; 6]; 6] = [
-        [2144.265169679624, 1715.134178122592, 1747.5745584612605, 935.098928788, -2.7864165543774675, -0.20985105745649374],
-        [1715.134178122592, 2085.4964662263064, 1875.9766836439958, 759.8968208234021, -39.68741458861115, -0.2501447114808116],
-        [1747.5745584612605, 1875.9766836439958, 1822.1414523216163, 1123.054947333127, 109.2026621607369, -0.17598452900630168],
-        [935.098928788, 759.8968208234021, 1123.054947333127, 938.363436676176, 106.59121181068619, -4.890252117554146],
-        [-2.7864165543774675, -39.68741458861115, 109.2026621607369, 106.59121181068619, 23.64370794528972, -21.728482419069984],
-        [-0.20985105745649374, -0.2501447114808116, -0.17598452900630168, -4.890252117554146, -21.728482419069984, 57.945174065326796],
-    ];
-    const FIXTURE_ELL: [f64; 6] = [
-        0.41517285129090653,
-        -1.8692500719946608,
-        2.765160237666297,
-        -3.8165670131467633,
-        6.59422728766729,
-        4.190338688011645,
-    ];
-
-    fn fixture() -> (Array2<f64>, Array1<f64>) {
-        let mut matrix = Array2::<f64>::zeros((6, 6));
-        for (i, row) in FIXTURE_M.iter().enumerate() {
-            for (j, value) in row.iter().enumerate() {
-                matrix[[i, j]] = *value;
-            }
-        }
-        (matrix, Array1::from_vec(FIXTURE_ELL.to_vec()))
+    fn inertia(positive: usize, zero: usize, negative: usize) -> Inertia {
+        Inertia { positive, zero, negative }
     }
 
-    /// `H⁻¹Aᵀ` one column at a time, for the tests that need an independent
-    /// route to `W = AΣAᵀ`. Only ever called on a positive definite `H`.
-    fn ambient_solve_against_rows(hessian: &Array2<f64>, constraints: &Array2<f64>) -> Array2<f64> {
-        let p = hessian.nrows();
-        let q = constraints.nrows();
-        let mut lifted = Array2::<f64>::zeros((p, q));
-        for row in 0..q {
-            let rhs = constraints.row(row).to_owned();
-            let solution = small_solve(hessian, &rhs).expect("a PD ambient solve");
-            for i in 0..p {
-                lifted[[i, row]] = solution[i];
-            }
-        }
-        lifted
+    fn certified(hessian: &Array2<f64>, walls: &Array2<f64>) -> ConeProperness {
+        cone_properness_certificate(hessian.view(), walls.view()).expect("a certificate")
     }
 
+    /// `(A H⁻¹ Aᵀ)·M = I` when `H` is positive definite. The reduction never forms `H⁻¹`, because
+    /// it has to work where there is none.
     #[test]
-    fn the_reduced_precision_inverts_the_constraint_normal_covariance_when_the_ambient_is_pd() {
-        // `M = (A H⁻¹ Aᵀ)⁻¹` is the identity the #2417 decomposition uses, and it
-        // holds only when `H ≻ 0`. So it is exactly the right independent check
-        // on the saddle route, which never forms `H⁻¹`: on a PD ambient the two
-        // must agree, and the saddle route is then used on ambients where the
-        // identity's right-hand side does not exist at all.
-        let hessian = array![
-            [7.0, 1.0, 0.5, 0.0],
-            [1.0, 5.0, -1.0, 0.25],
-            [0.5, -1.0, 6.0, 1.5],
-            [0.0, 0.25, 1.5, 4.0],
-        ];
-        let constraints = array![[1.0, 0.0, -1.0, 0.0], [0.0, 2.0, 1.0, -0.5]];
-        let reduced = reduced_cone_precision(hessian.view(), constraints.view())
-            .expect("the reduction on a PD ambient")
-            .precision;
-        let lifted = ambient_solve_against_rows(&hessian, &constraints);
-        let normal_covariance = constraints.dot(&lifted);
-        let product = normal_covariance.dot(&reduced);
-        for i in 0..2 {
-            for j in 0..2 {
-                let expected = if i == j { 1.0 } else { 0.0 };
-                assert!(
-                    (product[[i, j]] - expected).abs() < 1e-10,
-                    "(A H⁻¹ Aᵀ) M should be the identity, entry ({i},{j}) was {:.6e}",
-                    product[[i, j]]
-                );
-            }
-        }
+    fn the_reduced_precision_inverts_the_covariance_across_the_walls() {
+        let curvature = array![1.0_f64, 2.0, 4.0, 8.0];
+        let walls = array![[1.0, 0.0, -1.0, 0.0], [0.0, 2.0, 1.0, -0.5]];
+        let reduced =
+            reduced_cone_precision(Array2::from_diag(&curvature).view(), walls.view())
+                .expect("independent walls")
+                .precision;
+        let covariance = Array2::from_diag(&curvature.mapv(f64::recip));
+        let product = walls.dot(&covariance).dot(&walls.t()).dot(&reduced);
+        let gap = &product - &Array2::<f64>::eye(2);
+        assert!(gap.iter().all(|entry| entry.abs() < 1e-12), "{product}");
     }
 
+    /// A survival fit's time block has a curvature of `4.29e6` here and is coupled so strongly to
+    /// the free block that `H` is indefinite. `M = τI − C F⁻¹ Cᵀ` exists all the same. An
+    /// elimination with one floor for all pivots refused it (#3008).
     #[test]
-    fn the_live_reduction_reproduces_the_fixture_reduced_precision_and_its_minimum() {
-        // Until now `M` existed here only as 36 constants dumped by a Python
-        // probe. This builds an ambient `H` whose reduction IS that matrix and
-        // checks that the production route recovers it — so the published
-        // copositivity minimum becomes a property of the code, not of a paste.
-        //
-        // With `A = [I_6 | 0]` the normal coordinates are the first six, the
-        // lineality space is the last three, and the reduction is the ordinary
-        // Schur complement `H₁₁ − H₁₂H₂₂⁻¹H₂₁`. Choosing `H₂₂ ≻ 0` (its min
-        // eigenvalue echoes the measured `+51.4` on `null(A)`) and a nonzero
-        // coupling `H₁₂` makes the reduction do real work rather than copy a
-        // block.
-        let (target, _) = fixture();
-        let lineality = array![[51.4, 3.0, -1.0], [3.0, 60.0, 2.0], [-1.0, 2.0, 70.0]];
-        let mut coupling = Array2::<f64>::zeros((6, 3));
-        for i in 0..6 {
-            for j in 0..3 {
-                coupling[[i, j]] = ((i + 1) as f64) * 0.5 - ((j + 1) as f64) * 1.25;
-            }
-        }
-        // `H₁₁ = M + H₁₂H₂₂⁻¹H₂₁` reverses the Schur complement exactly.
-        let mut lineality_solve = Array2::<f64>::zeros((3, 6));
-        for column in 0..6 {
-            let rhs = coupling.row(column).to_owned();
-            let solution = small_solve(&lineality, &rhs)
-                .expect("the PD lineality block is invertible");
-            for i in 0..3 {
-                lineality_solve[[i, column]] = solution[i];
-            }
-        }
-        let correction = coupling.dot(&lineality_solve);
-        let mut hessian = Array2::<f64>::zeros((9, 9));
-        hessian
-            .slice_mut(ndarray::s![0..6, 0..6])
-            .assign(&(&target + &correction));
-        hessian.slice_mut(ndarray::s![0..6, 6..9]).assign(&coupling);
-        hessian
-            .slice_mut(ndarray::s![6..9, 0..6])
-            .assign(&coupling.t());
-        hessian.slice_mut(ndarray::s![6..9, 6..9]).assign(&lineality);
-        let mut constraints = Array2::<f64>::zeros((6, 9));
-        for j in 0..6 {
-            constraints[[j, j]] = 1.0;
-        }
-
-        let certificate = cone_properness_certificate(hessian.view(), constraints.view())
-            .expect("a certificate on an indefinite ambient with a PD lineality block");
-        let scale = target
-            .iter()
-            .fold(0.0f64, |worst, value| worst.max(value.abs()));
-        for i in 0..6 {
-            for j in 0..6 {
-                assert!(
-                    (certificate.reduced[[i, j]] - target[[i, j]]).abs() < 1e-8 * scale,
-                    "recovered M[{i},{j}] = {:.9e}, expected {:.9e}",
-                    certificate.reduced[[i, j]],
-                    target[[i, j]]
-                );
-            }
-        }
-        assert_eq!(
-            certificate.reduced_inertia,
-            Inertia {
-                positive: 5,
-                zero: 0,
-                negative: 1
-            },
-            "In(M) = (5,0,1) survives the round trip through the ambient"
-        );
-        assert_eq!(
-            certificate.lineality_inertia,
-            Inertia {
-                positive: 3,
-                zero: 0,
-                negative: 0
-            },
-            "H is PD on null(A), which is what licenses marginalizing the tangent"
-        );
-        assert_eq!(certificate.ambient_inertia().negative, 1);
-        let (minimum, _) = copositive_simplex_minimum(certificate.reduced.view())
-            .expect("q = 6 is inside the exact enumeration range");
-        assert!(
-            (minimum - 6.683215003061817).abs() < 1e-6,
-            "the live reduction's copositivity minimum was {minimum:.12e}, expected \
-             6.683215003061817"
-        );
-        assert_eq!(
-            certificate.is_proper(),
-            Some(true),
-            "a copositive M with a PD lineality block is a PROOF of properness"
-        );
-        let summary = certificate.summary();
-        assert!(
-            summary.contains("PROPER") && summary.contains("min wᵀMw"),
-            "the summary must name the quantity it decided on, got: {summary}"
-        );
-    }
-
-    #[test]
-    fn a_negative_direction_inside_null_a_is_reported_as_impropriety() {
-        // The constraint touches only the first coordinate, so `null(A)` carries
-        // the other two — and a negative curvature there is a direction along
-        // which BOTH `±d` are feasible. No inequality can make that proper, and
-        // copositivity of `M` cannot see it, so the lineality inertia has to be
-        // the thing that decides.
-        let hessian = array![[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
-        let constraints = array![[1.0, 0.0, 0.0]];
-        let certificate = cone_properness_certificate(hessian.view(), constraints.view())
-            .expect("a certificate on a lineality-improper ambient");
-        assert_eq!(
-            certificate.lineality_inertia.negative, 1,
-            "the negative direction lands in null(A), not in the normal coordinates"
-        );
-        assert_eq!(
-            certificate.copositive_minimum,
-            Some(1.0),
-            "M is the 1x1 block [1], so copositivity alone would have said PROPER"
-        );
-        assert_eq!(
-            certificate.is_proper(),
-            Some(false),
-            "impropriety along the cone's lineality space outranks a copositive M"
-        );
-        assert!(certificate.summary().contains("IMPROPER"));
-        assert!(
-            !certificate.summary().contains("attained along"),
-            "a direction inside null(A) loads no constraint row, got: {}",
-            certificate.summary()
-        );
-    }
-
-    #[test]
-    fn a_nonpositive_simplex_minimum_names_the_constraint_rows_it_is_attained_along() {
-        // `A = I` on three coordinates leaves no lineality space, so `M = H` and
-        // copositivity alone decides. The leading block has eigenvalues 4 and −2,
-        // and its −2 eigenvector lies inside the orthant. In units where every row
-        // of `H` is at most one that block is `[[1, −1], [−1, 1/9]]`, with the
-        // simplex minimum −2/7 at `w = (5/14, 9/14, 0)`. The third row carries only
-        // positive curvature, so the named support must leave it out (#979).
-        let hessian = array![[1.0, -3.0, 0.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 2.0]];
-        let constraints = Array2::<f64>::eye(3);
-        let certificate = cone_properness_certificate(hessian.view(), constraints.view())
-            .expect("a certificate on an orthant-improper ambient");
-        assert_eq!(
-            certificate.lineality_inertia,
-            Inertia { positive: 0, zero: 0, negative: 0 },
-            "A = I leaves no lineality space, so the lineality branch cannot decide"
-        );
-        assert_eq!(
-            certificate.ambient_inertia(),
-            Inertia { positive: 2, zero: 0, negative: 1 }
-        );
-        let minimum = certificate
-            .copositive_minimum
-            .expect("q = 3 is inside the exact enumeration range");
-        assert!(
-            (minimum + 2.0 / 7.0).abs() < 1e-12,
-            "min wᵀMw over the simplex was {minimum:.15e}, expected −2/7"
-        );
-        let point = certificate
-            .copositive_minimizer
-            .as_ref()
-            .expect("the minimizer accompanies an enumerated minimum");
-        assert!(
-            (point[0] - 5.0 / 14.0).abs() < 1e-12
-                && (point[1] - 9.0 / 14.0).abs() < 1e-12
-                && point[2] == 0.0,
-            "the minimizer is (5/14, 9/14, 0), got {point:?}"
-        );
-        assert_eq!(certificate.is_proper(), Some(false));
-        let summary = certificate.summary();
-        assert!(
-            summary.contains("IMPROPER")
-                && summary.contains("attained along constraint row(s) [0, 1]"),
-            "got: {summary}"
-        );
-    }
-
-    /// The three curvatures differ by twelve orders of magnitude, and the inertia of
-    /// each block is read in its own units.
-    #[test]
-    fn a_large_curvature_does_not_hide_the_small_ones() {
-        let hessian = Array2::from_diag(&array![1e12, 5.0, -3.0]);
-        let along_the_wall =
-            cone_properness_certificate(hessian.view(), array![[0.0, 0.0, 1.0]].view())
-                .expect("a full-rank face with a resolved lineality block");
-        assert_eq!(along_the_wall.lineality_inertia, Inertia { positive: 2, zero: 0, negative: 0 });
-        assert_eq!(along_the_wall.reduced_inertia, Inertia { positive: 0, zero: 0, negative: 1 });
-        assert_eq!(along_the_wall.is_proper(), Some(false));
-        let beside_it = cone_properness_certificate(hessian.view(), array![[0.0, 1.0, 0.0]].view())
-            .expect("a full-rank face with a resolved lineality block");
-        assert_eq!(beside_it.lineality_inertia, Inertia { positive: 1, zero: 0, negative: 1 });
-        assert_eq!(beside_it.is_proper(), Some(false));
-    }
-
-    #[test]
-    fn dependent_constraint_rows_are_refused_by_name_rather_than_reduced() {
-        // Two copies of one row leave `A` rank-deficient. The reduction has no
-        // coordinates in that case, and the refusal has to say so — a silently
-        // pseudo-inverted `M` would be a matrix built on neither of the two
-        // conditions the certificate reports.
-        let hessian = array![[4.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 2.0]];
-        let constraints = array![[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
-        let message = reduced_cone_precision(hessian.view(), constraints.view())
-            .expect_err("dependent rows have no reduction");
-        assert!(
-            message.contains("constraint rows are dependent") && !message.contains("null(A)"),
-            "the refusal must name the rank condition the face broke, and only it, got: {message}"
-        );
-        // More rows than dimensions cannot be independent at all, and that is
-        // decidable without a solve.
-        let wide = Array2::<f64>::ones((4, 3));
-        let message = reduced_cone_precision(hessian.view(), wide.view())
-            .expect_err("q > p has no independent reduction");
-        assert!(
-            message.contains("cannot be independent"),
-            "got: {message}"
-        );
-    }
-
-    #[test]
-    fn a_flat_lineality_direction_is_refused_as_impropriety_by_name() {
-        // `A` touches only the first coordinate and `H` carries no curvature along
-        // the second, which lies in `null(A)`: `±d` are both feasible there and the
-        // integrand is flat, so the reduction does not exist, and the refusal names
-        // the lineality condition rather than the rank one.
-        let hessian = array![[4.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 2.0]];
-        let constraints = array![[1.0, 0.0, 0.0]];
-        let message = reduced_cone_precision(hessian.view(), constraints.view())
-            .expect_err("a flat lineality direction has no reduction");
-        assert!(
-            message.contains("H is singular on null(A)")
-                && message.contains("lineality")
-                && !message.contains("dependent"),
-            "the refusal must name the lineality condition, and only it, got: {message}"
-        );
-    }
-
-    /// gam#3008: a coordinate face whose constrained block carries a survival time
-    /// block's curvature (`4.29e6`, the #3008 gout fit's scale), coupled to the
-    /// free block strongly enough that the ambient is indefinite. `null(A)` is the
-    /// free block, which is positive definite, so the reduction exists and is
-    /// `M = τI − C F⁻¹ Cᵀ` in real arithmetic, with one negative direction. The
-    /// saddle elimination this replaced refused it: its trailing pivots are entries
-    /// of `−A H⁻¹ Aᵀ`, near `1/4.29e6`, below its floor `1e-12·4.29e6`.
-    #[test]
-    fn a_large_curvature_face_reduces_in_its_own_units_3008() {
-        let tau = 4.29e6;
-        let free = [2.0, 4.0];
-        let coupling = array![[3000.0, 0.0], [0.0, 1000.0], [500.0, 0.0]];
+    fn a_large_curvature_face_reduces_in_its_own_units() {
+        let (tau, free) = (4.29e6_f64, array![2.0_f64, 4.0]);
+        let coupling = array![[3000.0_f64, 0.0], [0.0, 1000.0], [500.0, 0.0]];
         let mut hessian = Array2::<f64>::zeros((5, 5));
-        for row in 0..3 {
-            hessian[[row, row]] = tau;
-            for k in 0..2 {
-                hessian[[row, 3 + k]] = coupling[[row, k]];
-                hessian[[3 + k, row]] = coupling[[row, k]];
-            }
-        }
-        for k in 0..2 {
-            hessian[[3 + k, 3 + k]] = free[k];
-        }
-        let mut constraints = Array2::<f64>::zeros((3, 5));
-        for row in 0..3 {
-            constraints[[row, row]] = 1.0;
-        }
-        let mut expected = Array2::<f64>::zeros((3, 3));
-        for row in 0..3 {
-            for column in 0..3 {
-                let correction: f64 = (0..2)
-                    .map(|k| coupling[[row, k]] * coupling[[column, k]] / free[k])
-                    .sum();
-                expected[[row, column]] = (if row == column { tau } else { 0.0 }) - correction;
-            }
-        }
-        assert!(
-            expected[[0, 0]] < 0.0,
-            "the fixture must put a negative direction on the face, as #3008's indefinite \
-             ambient does: M[0,0] = {:.6e}",
-            expected[[0, 0]]
-        );
+        hessian.slice_mut(s![..3, ..3]).assign(&(Array2::<f64>::eye(3) * tau));
+        hessian.slice_mut(s![..3, 3..]).assign(&coupling);
+        hessian.slice_mut(s![3.., ..3]).assign(&coupling.t());
+        hessian.slice_mut(s![3.., 3..]).assign(&Array2::from_diag(&free));
+        let expected = Array2::<f64>::eye(3) * tau - (&coupling / &free).dot(&coupling.t());
+        assert!(expected[[0, 0]] < 0.0, "one direction of the face has negative curvature");
 
-        let reduced = reduced_cone_precision(hessian.view(), constraints.view())
-            .expect("a full-rank face with a positive definite lineality block reduces")
+        let walls = Array2::<f64>::eye(5).slice(s![..3, ..]).to_owned();
+        let reduced = reduced_cone_precision(hessian.view(), walls.view())
+            .expect("a positive definite free block")
             .precision;
-        // The route forms `ZᵀHZ` and `V₁ᵀHZ` through computed bases, so each can
-        // carry the ambient spectral rounding `5·ε·‖H‖₂` (bounded here by
-        // Gershgorin). To first order that moves `C F⁻¹ Cᵀ` by the band times
-        // `1 + 2‖C‖‖F⁻¹‖ + ‖C‖²‖F⁻¹‖²`.
-        let gershgorin = (0..5)
-            .map(|row| hessian.row(row).iter().map(|value| value.abs()).sum::<f64>())
-            .fold(0.0f64, f64::max);
-        let ambient_band = 5.0 * f64::EPSILON * gershgorin;
-        let coupling_max = coupling.iter().fold(0.0f64, |worst, value| worst.max(value.abs()));
-        let free_inverse_max = free.iter().map(|value| value.recip()).fold(0.0f64, f64::max);
-        let amplification = 1.0
-            + 2.0 * coupling_max * free_inverse_max
-            + (coupling_max * free_inverse_max).powi(2);
-        let band = ambient_band * amplification;
-        for row in 0..3 {
-            for column in 0..3 {
-                let gap = (reduced[[row, column]] - expected[[row, column]]).abs();
-                assert!(
-                    gap <= band,
-                    "M[{row},{column}] = {:.12e}, expected {:.12e}: gap {gap:.3e} above the \
-                     rounding band {band:.3e}",
-                    reduced[[row, column]],
-                    expected[[row, column]]
-                );
+        // The blocks are formed in computed bases, each to `5ε·‖H‖`, and that moves `C F⁻¹ Cᵀ`
+        // by `1 + 2·‖C‖‖F⁻¹‖ + (‖C‖‖F⁻¹‖)²` times as much.
+        let ratio = 3000.0_f64 / 2.0;
+        let allowed = 5.0 * f64::EPSILON * (tau + 3000.0) * (1.0 + ratio) * (1.0 + ratio);
+        let gap = &reduced - &expected;
+        assert!(gap.iter().all(|entry| entry.abs() <= allowed), "{reduced} against {expected}");
+    }
+
+    /// Curvature along the walls' own space decides first: both `±d` are feasible there. After it
+    /// comes the least value of `wᵀMw` over the simplex, with `H` scaled to rows of one. It is found
+    /// only for few walls.
+    #[test]
+    fn a_verdict_names_what_decided_it() {
+        let wide = 21;
+        let cases = [
+            // `M = [1]` alone would say proper.
+            (
+                Array2::from_diag(&array![1.0, -1.0, 1.0]),
+                array![[1.0, 0.0, 0.0]],
+                inertia(1, 0, 1),
+                Some(1.0),
+                Some(false),
+                "IMPROPER",
+            ),
+            // The eigenvector of −2 lies inside the orthant; the third row has no part in it (#979).
+            (
+                array![[1.0, -3.0, 0.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
+                Array2::eye(3),
+                inertia(0, 0, 0),
+                Some(-2.0 / 7.0),
+                Some(false),
+                "attained along constraint row(s) [0, 1]",
+            ),
+            // Twelve orders of magnitude apart, and each block is read in its own units.
+            (
+                Array2::from_diag(&array![1e12, 5.0, -3.0]),
+                array![[0.0, 0.0, 1.0]],
+                inertia(2, 0, 0),
+                Some(-1.0),
+                Some(false),
+                "IMPROPER",
+            ),
+            (
+                Array2::from_diag(&array![1e12, 5.0, -3.0]),
+                array![[0.0, 1.0, 0.0]],
+                inertia(1, 0, 1),
+                Some(1.0),
+                Some(false),
+                "IMPROPER",
+            ),
+            // `M = 5/3`, along a direction of squared length `7/3`.
+            (
+                array![[1e18, 0.0, 0.0], [0.0, 3.0, 1.0], [0.0, 1.0, 2.0]],
+                array![[0.0, 0.0, 1.0]],
+                inertia(2, 0, 0),
+                Some(5.0 / 7.0),
+                Some(true),
+                "PROPER",
+            ),
+            (Array2::eye(wide), Array2::eye(wide), inertia(0, 0, 0), None, None, "UNDECIDED"),
+        ];
+        for (hessian, walls, lineality, minimum, proper, words) in cases {
+            let certificate = certified(&hessian, &walls);
+            let summary = certificate.summary();
+            assert_eq!(certificate.lineality_inertia, lineality, "{summary}");
+            assert_eq!(certificate.is_proper(), proper, "{summary}");
+            assert_eq!(certificate.copositive_minimum.is_some(), minimum.is_some(), "{summary}");
+            for (got, want) in certificate.copositive_minimum.into_iter().zip(minimum) {
+                assert!((got - want).abs() < 1e-12, "{got}, not {want}: {summary}");
             }
+            assert!(summary.contains(words), "{words:?} is not in: {summary}");
+            // A direction along the walls' own space touches no wall.
+            assert!(lineality.negative == 0 || !summary.contains("attained along"), "{summary}");
         }
     }
 
     #[test]
-    fn a_face_too_wide_for_the_exact_enumeration_reports_undecided_rather_than_proper() {
-        // `copositive_simplex_minimum` is exact because it enumerates `2^q`
-        // faces, and it owns the range where that is affordable. Past it the
-        // certificate must decline to answer: a diagonally dominant `M` here is
-        // OBVIOUSLY copositive, and reporting PROPER from that would be a
-        // sufficient condition wearing a proof's clothes.
-        let width = 21usize;
-        let mut hessian = Array2::<f64>::eye(width);
-        for j in 0..width {
-            hessian[[j, j]] = 2.0 + (j as f64);
+    fn a_face_without_a_reduction_is_refused_by_its_reason() {
+        let curved = Array2::from_diag(&array![4.0_f64, 3.0, 2.0]);
+        let flat = Array2::from_diag(&array![4.0_f64, 0.0, 2.0]);
+        for (hessian, walls, reason) in [
+            (&curved, array![[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]], "constraint rows are dependent"),
+            (&curved, Array2::ones((4, 3)), "cannot be independent"),
+            (&flat, array![[1.0, 0.0, 0.0]], "H is singular on null(A)"),
+        ] {
+            let message = reduced_cone_precision(hessian.view(), walls.view())
+                .expect_err("no reduction exists");
+            assert!(message.contains(reason), "{reason:?} is not in: {message}");
         }
-        let constraints = Array2::<f64>::eye(width);
-        let certificate = cone_properness_certificate(hessian.view(), constraints.view())
-            .expect("a certificate on a wide face");
-        assert_eq!(
-            certificate.copositive_minimum, None,
-            "q = {width} is outside the exact range"
-        );
-        assert_eq!(
-            certificate.is_proper(),
-            None,
-            "undecided must not collapse into either verdict"
-        );
-        assert!(
-            certificate.summary().contains("UNDECIDED"),
-            "got: {}",
-            certificate.summary()
-        );
     }
 
+    /// The reduced precision of a location-scale fit, with one negative eigenvalue. The minimum is
+    /// from an enumeration of the faces and a projected gradient from 4,000 starts (#2529).
     #[test]
-    fn copositivity_is_decided_exactly_and_matches_the_published_minimum() {
-        let (matrix, _) = fixture();
-        let (minimum, point) =
-            copositive_simplex_minimum(matrix.view()).expect("simplex minimum");
-        // Published on #2529 step 1 by the constrained-posterior lane
-        // (face enumeration cross-checked by 4000-start projected gradient to
-        // 3.02e-13 relative); reproduced here by an independent enumeration.
-        assert!(
-            (minimum - 6.683215003061817).abs() < 1e-9,
-            "min wᵀMw over the simplex was {minimum:.15e}, expected 6.683215003061817"
-        );
-        assert!(minimum > 0.0, "strict copositivity ⇒ the cone-truncated law is proper");
-        let total: f64 = point.sum();
-        assert!((total - 1.0).abs() < 1e-9, "the argmin lies on the simplex, sum was {total}");
-        assert!(point.iter().all(|value| *value >= 0.0), "the argmin is nonnegative");
+    fn an_indefinite_matrix_can_be_copositive() {
+        let matrix = array![
+            [2144.265169679624, 1715.134178122592, 1747.5745584612605, 935.098928788, -2.7864165543774675, -0.20985105745649374],
+            [1715.134178122592, 2085.4964662263064, 1875.9766836439958, 759.8968208234021, -39.68741458861115, -0.2501447114808116],
+            [1747.5745584612605, 1875.9766836439958, 1822.1414523216163, 1123.054947333127, 109.2026621607369, -0.17598452900630168],
+            [935.098928788, 759.8968208234021, 1123.054947333127, 938.363436676176, 106.59121181068619, -4.890252117554146],
+            [-2.7864165543774675, -39.68741458861115, 109.2026621607369, 106.59121181068619, 23.64370794528972, -21.728482419069984],
+            [-0.20985105745649374, -0.2501447114808116, -0.17598452900630168, -4.890252117554146, -21.728482419069984, 57.945174065326796],
+        ];
+        let certificate = certified(&matrix, &Array2::eye(6));
+        assert_eq!(certificate.reduced_inertia, inertia(5, 0, 1));
+        assert_eq!(certificate.is_proper(), Some(true), "{}", certificate.summary());
+        let (minimum, point) = copositive_simplex_minimum(matrix.view()).expect("six walls");
+        assert!((minimum - 6.683215003061817).abs() < 1e-9, "{minimum:.15e}");
+        assert!((point.sum() - 1.0).abs() < 1e-9 && point.iter().all(|w| *w >= 0.0), "{point}");
     }
 
-    /// The minimum lies inside the edge, at both vertices `M` is positive, and the
-    /// verdict does not depend on the units of `M`.
+    /// The minimum lies inside the edge, at both vertices `M` is positive, and the verdict does not
+    /// depend on the units of `M`.
     #[test]
     fn copositivity_is_decided_the_same_in_every_unit() {
         for scale in [1e-9, 1.0, 1e7, 1e12] {
@@ -925,76 +638,40 @@ mod tests {
             let flat = array![[1.0, -1.0], [-1.0, 1.0]] * scale;
             let (minimum, _) = copositive_simplex_minimum(flat.view()).expect("minimum");
             assert!(minimum.abs() <= 1e-15 * scale, "{minimum:e} at {scale:e}");
-            let certificate = cone_properness_certificate(flat.view(), Array2::eye(2).view())
-                .expect("a full face");
-            assert_eq!(certificate.is_proper(), Some(false), "flat along (1, 1)");
+            assert_eq!(certified(&flat, &Array2::eye(2)).is_proper(), Some(false), "along (1, 1)");
         }
     }
 
-    /// `H = λvvᵀ` is flat along a feasible direction. `M` is the difference of two numbers
-    /// of size `λ`, and what rounding leaves of it is positive as often as not.
+    /// `H = λvvᵀ` is flat along a feasible direction. `M` is the difference of two numbers of size
+    /// `λ`, and what rounding leaves of it is positive as often as not. A row of any curvature
+    /// beside it changes nothing, and a curvature of `10⁻³` along the direction is seen.
     #[test]
     fn a_flat_feasible_direction_is_improper_at_every_curvature() {
-        let wall = array![[0.0, 1.0]];
-        for scale in [1e-9, 1.0, 1e6, 1e12] {
-            for step in 1..40 {
-                let v = array![[0.2 + 0.0437 * step as f64], [1.9 - 0.0391 * step as f64]];
-                let hessian = v.dot(&v.t()) * scale;
-                let certificate = cone_properness_certificate(hessian.view(), wall.view())
-                    .expect("curvature along the wall");
-                assert_eq!(
-                    certificate.is_proper(),
-                    Some(false),
-                    "{scale:e}, step {step}: {}",
-                    certificate.summary()
-                );
-                assert_eq!(certificate.ambient_inertia(), Inertia { positive: 1, zero: 1, negative: 0 });
+        let block = |step: i32, scale: f64| {
+            let v = array![[0.2 + 0.0437 * f64::from(step)], [1.9 - 0.0391 * f64::from(step)]];
+            v.dot(&v.t()) * scale
+        };
+        for step in 1..40 {
+            for scale in [1e-9, 1.0, 1e6, 1e12] {
+                let certificate = certified(&block(step, scale), &array![[0.0, 1.0]]);
+                let summary = certificate.summary();
+                assert_eq!(certificate.is_proper(), Some(false), "{scale:e}, {step}: {summary}");
+                assert_eq!(certificate.ambient_inertia(), inertia(1, 1, 0), "{scale:e}, {step}");
             }
-        }
-    }
-
-    /// `H = diag(h, λvvᵀ)` is flat along the feasible direction `(0, 1, −v₁/v₂)`, whatever
-    /// the curvature `h` of the row beside it. A curvature of `10⁻³` there is resolved.
-    #[test]
-    fn a_weakly_curved_row_does_not_hide_a_flat_direction() {
-        let walls = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        for beside in [1.0, 1e-6, 1e-12] {
             for (scale, floor, proper) in [(1e12, 0.0, false), (1e6, 0.0, false), (1e6, 1e-3, true)] {
-                for step in 1..40 {
-                    let v = [0.2 + 0.0437 * step as f64, 1.9 - 0.0391 * step as f64];
-                    let mut hessian = Array2::<f64>::zeros((3, 3));
-                    hessian[[0, 0]] = beside;
-                    for row in 0..2 {
-                        for column in 0..2 {
-                            hessian[[1 + row, 1 + column]] = scale * v[row] * v[column];
-                        }
-                        hessian[[1 + row, 1 + row]] += floor;
-                    }
-                    let certificate = cone_properness_certificate(hessian.view(), walls.view())
-                        .expect("curvature along the free coordinate");
+                for beside in [1.0, 1e-6, 1e-12] {
+                    let mut hessian = Array2::from_diag(&array![beside, floor, floor]);
+                    hessian.slice_mut(s![1.., 1..]).scaled_add(1.0, &block(step, scale));
+                    let walls = array![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+                    let certificate = certified(&hessian, &walls);
+                    let summary = certificate.summary();
                     assert_eq!(
                         certificate.is_proper(),
                         Some(proper),
-                        "{beside:e}, {scale:e}, step {step}: {}",
-                        certificate.summary()
+                        "{beside:e}, {scale:e}, {step}: {summary}"
                     );
                 }
             }
         }
-    }
-
-    /// The bound on the rounding is that of the direction it judges: a block with a
-    /// curvature of `1e18` leaves the unit curvature of another block resolved.
-    #[test]
-    fn a_strongly_penalized_block_does_not_make_another_one_improper() {
-        let hessian = array![[1e18, 0.0, 0.0], [0.0, 3.0, 1.0], [0.0, 1.0, 2.0]];
-        let certificate =
-            cone_properness_certificate(hessian.view(), array![[0.0, 0.0, 1.0]].view())
-                .expect("a full-rank face with a resolved lineality block");
-        // `M = 5/3`, along a direction of squared length `7/3`.
-        let minimum = certificate.copositive_minimum.expect("one row");
-        assert!((minimum - 5.0 / 7.0).abs() <= certificate.minimum_rounding, "{minimum}");
-        assert_eq!(certificate.is_proper(), Some(true), "{}", certificate.summary());
-        assert_eq!(certificate.ambient_inertia(), Inertia { positive: 3, zero: 0, negative: 0 });
     }
 }

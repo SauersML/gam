@@ -264,49 +264,29 @@ impl PenaltySubspaceTrace {
     /// `p`-axis once.  Streams `X` through `try_row_chunk` so operator-backed
     /// (Lazy) designs at large scale never densify the full `(n × p)` block.
     pub(crate) fn xt_projected_kernel_x_diagonal(&self, x: &DesignMatrix) -> Array1<f64> {
-        let n = x.nrows();
         let p = x.ncols();
         let r = self.u_s.ncols();
         assert_eq!(self.u_s.nrows(), p);
         assert_eq!(self.h_proj_inverse.nrows(), r);
         assert_eq!(self.h_proj_inverse.ncols(), r);
 
-        let block = gam_runtime::resource::byte_balanced_row_chunk(p, n);
-
-        let mut h = Array1::<f64>::zeros(n);
-        let mut start = 0usize;
-        while start < n {
-            let end = (start + block).min(n);
-            let rows = x.try_row_chunk(start..end).unwrap_or_else(|err| {
-                // SAFETY: `start..end` is constructed from
-                // `0..n = 0..x.nrows()` with `end = (start+block).min(n)`,
-                // so it is always a valid sub-range of `x`. Failure means
-                // the operator broke its row-chunk contract.
-                // SAFETY: row range built from 0..x.nrows(); failure means operator broke its contract.
-                reml_contract_panic(format!(
-                    "xt_projected_kernel_x_diagonal: row chunk failed: {err}"
-                ))
-            });
+        let mut h = Array1::<f64>::zeros(x.nrows());
+        for_each_row_chunk(x, p, |rows, start| {
             // Z_chunk = rows · U_S  ((end-start) × r).
             let z_chunk = gam_linalg::faer_ndarray::fast_ab(&rows, &self.u_s);
             // h_i = Σ_{a,b} Z_{ia} (H_proj⁻¹)_{ab} Z_{ib}.
             for (i, row_z) in z_chunk.outer_iter().enumerate() {
                 let mut acc = 0.0;
-                for (z_a, h_row) in row_z
-                    .iter()
-                    .copied()
-                    .zip(self.h_proj_inverse.rows().into_iter())
-                {
+                for (z_a, h_row) in row_z.iter().zip(self.h_proj_inverse.rows()) {
                     let mut inner = 0.0;
-                    for (h_value, z_b) in h_row.iter().copied().zip(row_z.iter().copied()) {
+                    for (h_value, z_b) in h_row.iter().zip(row_z) {
                         inner += h_value * z_b;
                     }
                     acc += z_a * inner;
                 }
                 h[start + i] = acc;
             }
-            start = end;
-        }
+        });
         h
     }
 

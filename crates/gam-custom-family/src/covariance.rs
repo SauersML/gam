@@ -1,7 +1,5 @@
-//! Joint covariance/geometry and the stationarity/KKT-residual machinery in the
-//! flattened joint coefficient space: joint penalty
-//! application + preconditioner, flat-beta state sync, projected-stationarity and
-//! KKT-residual-for-IFT computations, and the joint covariance/geometry assembly.
+//! The posterior of the joint coefficients: its precision and covariance, also under constraints and
+//! with the strengths' uncertainty, and the residual a mode is certified by.
 
 use super::*;
 use gam_terms::construction::CanonicalPenalty;
@@ -450,7 +448,7 @@ pub(crate) fn compute_joint_posterior<F: CustomFamily + Clone + Send + Sync + 's
 
     let block_constraints = collect_block_linear_constraints(family, states, specs)?;
     let constraints =
-        crate::blockwise_solve::assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
+        assemble_joint_linear_constraints(&block_constraints, &ranges, p)?;
     let mut improper_posterior = None;
     let (covariance, constrained_posterior, reported_beta) = match constraints {
         None => {

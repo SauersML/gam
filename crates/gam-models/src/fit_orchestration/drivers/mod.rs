@@ -22,8 +22,8 @@ use gam_custom_family::{
 };
 
 use gam_solve::estimate::{
-    EstimationError, ExternalOptimOptions, FitInference, FitOptions, PenaltySpec,
-    UnifiedFitResult, UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
+    EstimationError, ExternalOptimOptions, FitInference, FitOptions, UnifiedFitResult,
+    UnifiedFitResultParts, fit_gamwith_heuristic_log_lambdas,
 };
 
 use gam_solve::estimate::reml::DirectionalHyperParam;
@@ -82,6 +82,8 @@ pub struct FittedTermCollectionWithSpec {
 }
 
 include!("design_construction.rs");
+// Coefficients held between two bounds: the family they are fitted with and the fit itself.
+include!("bounded.rs");
 include!("spatial_optimization.rs");
 // #2458: the κ-profile derivative jet, kept out of the 9k-line driver file.
 include!("constant_curvature_kappa_jet.rs");

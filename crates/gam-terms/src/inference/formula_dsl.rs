@@ -821,69 +821,37 @@ pub fn effectivelinkwiggle_formulaspec(
     })
 }
 
-pub(crate) const fn linkname_supports_joint_wiggle(link: LinkFunction) -> bool {
-    !matches!(link, LinkFunction::BetaLogistic)
-}
-
-/// The base inverse links a monotone warp can be fitted over and rebuilt from at
-/// predict time. The links with fitted state of their own (BetaLogistic,
-/// Mixture, LatentCLogLog) are not among them.
-pub const fn inverse_link_supports_joint_wiggle(link: &InverseLink) -> bool {
-    matches!(
-        link,
-        InverseLink::Standard(StandardLink::Identity)
-            | InverseLink::Standard(StandardLink::Log)
-            | InverseLink::Standard(StandardLink::Logit)
-            | InverseLink::Standard(StandardLink::Probit)
-            | InverseLink::Standard(StandardLink::CLogLog)
-            | InverseLink::Standard(StandardLink::LogLog)
-            | InverseLink::Standard(StandardLink::Cauchit)
-    )
-}
-
+/// Refuse a link that a monotone warp cannot flex: one with a fitted state of its own, and `sqrt`,
+/// `inverse` and `inverse-squared`.
 pub fn require_inverse_link_supports_joint_wiggle(
     link: &InverseLink,
     context: &str,
 ) -> Result<(), String> {
-    if inverse_link_supports_joint_wiggle(link) {
-        Ok(())
-    } else {
-        Err(joint_wiggle_unsupported_link_message(context))
+    match link {
+        InverseLink::Standard(StandardLink::Identity | StandardLink::Log) => Ok(()),
+        _ => require_probability_link(link, context, "identity, log, "),
     }
 }
 
-/// The binomial base links a joint link-wiggle can be fitted over: every
-/// probability link without fitted state of its own (#2155).
-pub(crate) const fn binomial_inverse_link_supports_joint_wiggle(link: &InverseLink) -> bool {
-    matches!(
-        link,
-        InverseLink::Standard(StandardLink::Logit)
-            | InverseLink::Standard(StandardLink::Probit)
-            | InverseLink::Standard(StandardLink::CLogLog)
-            | InverseLink::Standard(StandardLink::LogLog)
-            | InverseLink::Standard(StandardLink::Cauchit)
-    )
-}
-
+/// The same for a binomial response, where only the links of a probability can be flexed (#2155).
 pub fn require_binomial_inverse_link_supports_joint_wiggle(
     link: &InverseLink,
     context: &str,
 ) -> Result<(), String> {
-    if binomial_inverse_link_supports_joint_wiggle(link) {
-        Ok(())
-    } else {
-        Err(format!(
-            "{context} does not support identity, log, latent-cloglog, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard binomial probability links (logit/probit/cloglog/loglog/cauchit)"
-        ))
+    require_probability_link(link, context, "")
+}
+
+fn require_probability_link(link: &InverseLink, context: &str, also: &str) -> Result<(), String> {
+    use StandardLink::{CLogLog, Cauchit, LogLog, Logit, Probit};
+    match link {
+        InverseLink::Standard(Logit | Probit | CLogLog | LogLog | Cauchit) => Ok(()),
+        _ => Err(format!(
+            "{context} cannot flex the link '{}'; it takes {also}logit, probit, cloglog, loglog \
+             or cauchit",
+            link.name()
+        )),
     }
 }
-
-pub fn joint_wiggle_unsupported_link_message(context: &str) -> String {
-    format!(
-        "{context} does not support latent-cloglog, BetaLogistic, or Mixture links; wiggle is only available for jointly fitted standard links"
-    )
-}
-
 
 // ---------------------------------------------------------------------------
 // Option values
@@ -1765,7 +1733,7 @@ pub fn parse_link_choice(raw: Option<&str>) -> Result<Option<LinkChoice>, Formul
         }));
     }
     let link = parse_linkname(name)?;
-    if wrapped.is_some() && !linkname_supports_joint_wiggle(link) {
+    if wrapped.is_some() && link == LinkFunction::BetaLogistic {
         return refuse_wiggle("beta-logistic");
     }
     Ok(Some(LinkChoice {

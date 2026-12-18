@@ -86,7 +86,7 @@ fn seat_inner_start_inside_block_constraints<F: CustomFamily + Clone + Send + Sy
             continue;
         };
         let Err(infeasible) =
-            crate::blockwise_solve::check_linear_feasibility(&states[b].beta, &constraints)
+            check_linear_feasibility(&states[b].beta, &constraints)
         else {
             continue;
         };
