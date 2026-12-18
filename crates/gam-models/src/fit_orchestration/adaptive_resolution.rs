@@ -966,9 +966,10 @@ fn open_term(
         // The next two sizes, for a wave that needs the second.
         let sizes = std::iter::successors(larger(&current), &larger);
         let finer: Vec<usize> = sizes.take(2).filter_map(|size| size.scalar()).collect();
+        let own = result.design.column_layout().smooth_ranges[term_index].1.clone();
         let design = &result.design.design;
         let p_value = crate::fit_orchestration::drivers::finer_centers_lack_of_fit(
-            basis, values, design, &finer, &result.fit,
+            (basis, own), values, design, &finer, &result.fit,
         );
         if let Some(p_value) = p_value.filter(|&p_value| p_value >= REFIT_LEVEL) {
             log::debug!("[growth] {centers} centers, none finer asked for: p={p_value:.3}");
