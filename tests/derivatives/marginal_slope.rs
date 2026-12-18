@@ -2,7 +2,7 @@
 //! `g` the slope of the score `z` and `s` the scale of a frailty. It is not linear in the
 //! coefficients, so the Jacobians of the two blocks depend on them.
 
-use gam::families::bms::{BmsMarginalJacobian, BmsSlopeJacobian};
+use gam::families::bms::BmsSurfaces;
 use gam::families::custom_family::{BlockEffectiveJacobian, FamilyLinearizationState};
 use gam::test_support::rng::TestRng;
 use ndarray::{Array1, Array2, s};
@@ -27,15 +27,14 @@ fn the_jacobian_of_each_block_is_the_derivative_of_the_predictor_367() {
         let g = (slope.dot(&beta.slice(s![3..])) + &slope_offset) * SCALE;
         q * g.mapv(|g| g.hypot(1.0)) + g * &*z
     };
-    let offsets = || (risk_offset.clone(), slope_offset.clone());
-    let designs = || (Arc::clone(&risk), Arc::clone(&slope));
-    let blocks: [Box<dyn BlockEffectiveJacobian>; 2] = {
-        let ((risk, slope), (of_risk, of_slope)) = (designs(), offsets());
-        let first = BmsMarginalJacobian::new(risk, slope, of_risk, of_slope, 3);
-        let ((risk, slope), (of_risk, of_slope)) = (designs(), offsets());
-        let second = BmsSlopeJacobian::new(risk, slope, of_risk, of_slope, Arc::clone(&z), 3);
-        [Box::new(first), Box::new(second)]
-    };
+    let blocks = BmsSurfaces {
+        marginal: Arc::clone(&risk),
+        slope: Arc::clone(&slope),
+        marginal_offset: risk_offset.clone(),
+        slope_offset: slope_offset.clone(),
+        z: Arc::clone(&z),
+    }
+    .jacobians();
     let somewhere = Array1::from_shape_fn(7, |j| 0.4 * (j as f64 + 1.0).sin());
     for (place, beta) in
         [("no", Array1::zeros(0)), ("zero", Array1::zeros(7)), ("other", somewhere)]
