@@ -277,29 +277,26 @@ impl ParametricColumnConditioning {
     /// and is the identity elsewhere. Acts on each column of `mat_internal`
     /// the same way `backtransform_beta` acts on a single vector.
     pub(crate) fn left_multiply_by_m(&self, mat_internal: &Array2<f64>) -> Array2<f64> {
+        self.multiply_by_m(mat_internal, Axis(0))
+    }
+
+    /// `M · X` on the rows of `X` (`Axis(0)`), or `X · Mᵀ` on its columns (`Axis(1)`).
+    fn multiply_by_m(&self, mat_internal: &Array2<f64>, axis: Axis) -> Array2<f64> {
         let mut out = mat_internal.clone();
-        if !self.is_active() {
-            return out;
-        }
         if let Some(intercept_idx) = self.intercept_idx {
-            // (M·X)[intercept, :] = X[intercept, :] − Σ_j (mean_j/scale_j) · X[j, :]
-            // Each conditioned column reads from the ORIGINAL `mat_internal`
-            // row j (snapshot), so the contributions accumulate independently
-            // — identical semantics to `backtransform_beta`'s use of
-            // `beta_internal[j]` rather than the running `beta[j]`.
+            // (M·X)[intercept, :] = X[intercept, :] − Σ_j (mean_j/scale_j) · X[j, :], each row j
+            // read before it is scaled below.
+            let mut intercept = out.index_axis_mut(axis, intercept_idx);
             for &(j, mean, scale) in &self.columns {
                 if mean != 0.0 {
-                    let factor = mean / scale;
-                    let row_j_snapshot = mat_internal.row(j).to_owned();
-                    let mut interceptrow = out.row_mut(intercept_idx);
-                    interceptrow -= &(&row_j_snapshot * factor);
+                    intercept -= &(&mat_internal.index_axis(axis, j) * (mean / scale));
                 }
             }
         }
         // (M·X)[j, :] = X[j, :] / scale_j
         for &(j, _mean, scale) in &self.columns {
             if scale != 1.0 {
-                out.row_mut(j).mapv_inplace(|v| v / scale);
+                out.index_axis_mut(axis, j).mapv_inplace(|v| v / scale);
             }
         }
         out
@@ -333,28 +330,7 @@ impl ParametricColumnConditioning {
     /// coefficient back-transform). Mirror of [`Self::left_multiply_by_m`]
     /// on columns.
     pub(crate) fn right_multiply_by_m_transpose(&self, mat_internal: &Array2<f64>) -> Array2<f64> {
-        let mut out = mat_internal.clone();
-        if !self.is_active() {
-            return out;
-        }
-        if let Some(intercept_idx) = self.intercept_idx {
-            // (X·Mᵀ)[:, intercept] = X[:, intercept] − Σ_j (mean_j/scale_j) · X[:, j]
-            for &(j, mean, scale) in &self.columns {
-                if mean != 0.0 {
-                    let factor = mean / scale;
-                    let col_j_snapshot = mat_internal.column(j).to_owned();
-                    let mut intercept_col = out.column_mut(intercept_idx);
-                    intercept_col -= &(&col_j_snapshot * factor);
-                }
-            }
-        }
-        // (X·Mᵀ)[:, j] = X[:, j] / scale_j
-        for &(j, _mean, scale) in &self.columns {
-            if scale != 1.0 {
-                out.column_mut(j).mapv_inplace(|v| v / scale);
-            }
-        }
-        out
+        self.multiply_by_m(mat_internal, Axis(1))
     }
 
     /// Left-multiply `mat_internal` by `M⁻ᵀ`. The inverse basis map is
@@ -369,26 +345,21 @@ impl ParametricColumnConditioning {
         &self,
         mat_internal: &Array2<f64>,
     ) -> Array2<f64> {
+        self.multiply_by_m_inv(mat_internal, Axis(0))
+    }
+
+    /// `M⁻ᵀ · X` on the rows of `X` (`Axis(0)`), or `X · M⁻¹` on its columns (`Axis(1)`).
+    fn multiply_by_m_inv(&self, mat_internal: &Array2<f64>, axis: Axis) -> Array2<f64> {
         let mut out = mat_internal.clone();
-        if !self.is_active() {
-            return out;
-        }
-        if let Some(intercept_idx) = self.intercept_idx {
-            let interceptrow_snapshot = mat_internal.row(intercept_idx).to_owned();
-            for &(j, mean, scale) in &self.columns {
-                if scale != 1.0 {
-                    out.row_mut(j).mapv_inplace(|v| v * scale);
-                }
-                if mean != 0.0 {
-                    let mut row_j = out.row_mut(j);
-                    row_j += &(&interceptrow_snapshot * mean);
-                }
+        for &(j, mean, scale) in &self.columns {
+            let mut target = out.index_axis_mut(axis, j);
+            if scale != 1.0 {
+                target.mapv_inplace(|v| v * scale);
             }
-        } else {
-            for &(j, _mean, scale) in &self.columns {
-                if scale != 1.0 {
-                    out.row_mut(j).mapv_inplace(|v| v * scale);
-                }
+            if mean != 0.0
+                && let Some(intercept_idx) = self.intercept_idx
+            {
+                target += &(&mat_internal.index_axis(axis, intercept_idx) * mean);
             }
         }
         out
@@ -397,29 +368,7 @@ impl ParametricColumnConditioning {
     /// Right-multiply `mat_internal` by `M⁻¹`. Mirror of
     /// [`Self::left_multiply_by_m_inv_transpose`] on columns.
     pub(crate) fn right_multiply_by_m_inv(&self, mat_internal: &Array2<f64>) -> Array2<f64> {
-        let mut out = mat_internal.clone();
-        if !self.is_active() {
-            return out;
-        }
-        if let Some(intercept_idx) = self.intercept_idx {
-            let intercept_col_snapshot = mat_internal.column(intercept_idx).to_owned();
-            for &(j, mean, scale) in &self.columns {
-                if scale != 1.0 {
-                    out.column_mut(j).mapv_inplace(|v| v * scale);
-                }
-                if mean != 0.0 {
-                    let mut col_j = out.column_mut(j);
-                    col_j += &(&intercept_col_snapshot * mean);
-                }
-            }
-        } else {
-            for &(j, _mean, scale) in &self.columns {
-                if scale != 1.0 {
-                    out.column_mut(j).mapv_inplace(|v| v * scale);
-                }
-            }
-        }
-        out
+        self.multiply_by_m_inv(mat_internal, Axis(1))
     }
 
     /// `Cov(β_orig) = M · Cov(β_int) · Mᵀ`.
