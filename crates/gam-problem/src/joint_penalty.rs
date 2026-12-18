@@ -348,43 +348,6 @@ pub struct HeldDirection {
     pub place: f64,
 }
 
-/// `−m·ln T` with `T = vᵀβ`: the volume `T^m` that the other coordinates of a posterior have where
-/// one combination of the coefficients has the size `T`. Like a held direction it has no smoothing
-/// parameter and no share in `log|S|₊`.
-///
-/// A posterior whose likelihood stays finite as `T → 0` has no mode over `β`. Over `ln T` and
-/// coordinates that keep their size on the way its density has the factor `T^m`, and a mode with it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct VolumeAlong {
-    /// `v`, over the concatenated coefficients.
-    pub direction: Array1<f64>,
-    /// `m`.
-    pub power: f64,
-}
-
-impl VolumeAlong {
-    /// `T`.
-    pub fn size(&self, beta: ArrayView1<'_, f64>) -> f64 {
-        self.direction.dot(&beta)
-    }
-
-    /// `−m·ln T`, infinite where `T` is not positive.
-    pub fn value(&self, beta: ArrayView1<'_, f64>) -> f64 {
-        let size = self.size(beta);
-        if size > 0.0 { -self.power * size.ln() } else { f64::INFINITY }
-    }
-
-    /// The hold with the gradient `−m·v/T` and the curvature `m·vvᵀ/T²` that this term has at `beta`.
-    fn hold_at(&self, beta: ArrayView1<'_, f64>) -> HeldDirection {
-        let size = self.size(beta);
-        HeldDirection {
-            direction: self.direction.clone(),
-            strength: self.power / (size * size),
-            place: 2.0 * size,
-        }
-    }
-}
-
 /// The joint penalties at the current `log λ`, as the inner solver receives them. The outer
 /// optimizer keeps those values behind the ρ of the blocks.
 #[derive(Clone, Debug)]
@@ -394,7 +357,6 @@ pub struct JointPenaltyBundle {
     log_lambdas: Vec<f64>,
     lambdas: Vec<f64>,
     held: Option<HeldDirection>,
-    volume: Option<VolumeAlong>,
 }
 
 impl JointPenaltyBundle {
@@ -485,7 +447,6 @@ impl JointPenaltyBundle {
             log_lambdas,
             lambdas,
             held: None,
-            volume: None,
         })
     }
 
@@ -499,7 +460,7 @@ impl JointPenaltyBundle {
             && held.strength > 0.0
             && held.place.is_finite()
             && held.direction.iter().all(|value| value.is_finite());
-        if !usable || self.volume.is_some() {
+        if !usable {
             return Err(format!("a direction cannot be held at {} with strength {}", held.place, held.strength));
         }
         self.held = Some(held);
@@ -508,46 +469,6 @@ impl JointPenaltyBundle {
 
     #[inline]
     pub fn held(&self) -> Option<&HeldDirection> {
-        self.held.as_ref()
-    }
-
-    /// The same penalties, with the volume along one direction beside them.
-    pub fn beside(mut self, volume: VolumeAlong) -> Result<Self, String> {
-        let width = volume.direction.len();
-        if let Some(spec) = self.specs.iter().find(|spec| spec.dim() != width) {
-            return Err(format!("a volume along {width} coefficients beside a joint penalty of dim {}", spec.dim()));
-        }
-        let usable = volume.power.is_finite()
-            && volume.power > 0.0
-            && volume.direction.iter().all(|value| value.is_finite());
-        if !usable || self.held.is_some() {
-            return Err(format!("a volume of power {} cannot stand beside these penalties", volume.power));
-        }
-        self.volume = Some(volume);
-        Ok(self)
-    }
-
-    #[inline]
-    pub fn volume(&self) -> Option<&VolumeAlong> {
-        self.volume.as_ref()
-    }
-
-    /// The bundle whose curvature does not move and which has the gradient and the curvature of this
-    /// one at `beta`: this one itself where no volume stands beside the penalties.
-    pub fn at(&self, beta: ArrayView1<'_, f64>) -> std::borrow::Cow<'_, Self> {
-        match &self.volume {
-            None => std::borrow::Cow::Borrowed(self),
-            Some(volume) => std::borrow::Cow::Owned(Self {
-                held: Some(volume.hold_at(beta)),
-                volume: None,
-                ..self.clone()
-            }),
-        }
-    }
-
-    /// The held direction, for a reader of a curvature that is the same at all coefficients.
-    fn held_everywhere(&self) -> Option<&HeldDirection> {
-        assert!(self.volume.is_none(), "the curvature of a volume is read at coefficients, with `at`");
         self.held.as_ref()
     }
 
@@ -560,7 +481,7 @@ impl JointPenaltyBundle {
     /// Whether the bundle adds nothing to the objective.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.specs.is_empty() && self.held.is_none() && self.volume.is_none()
+        self.specs.is_empty() && self.held.is_none()
     }
 
     #[inline]
@@ -583,8 +504,8 @@ impl JointPenaltyBundle {
         self.lambdas.as_slice()
     }
 
-    /// What the penalties add to the objective: `½ Σ_j exp(ρ_j)·‖R_j β‖²`, `½τ(vᵀβ − c)²` for a
-    /// held direction and `−m·ln vᵀβ` for a volume. The roots keep rounding in the null space from growing with `λ`; see
+    /// What the penalties add to the objective: `½ Σ_j exp(ρ_j)·‖R_j β‖²`, and `½τ(vᵀβ − c)²` for
+    /// a held direction. The roots keep rounding in the null space from growing with `λ`; see
     /// [`structural_penalty_root`].
     pub fn quadratic(&self, beta: ArrayView1<'_, f64>) -> f64 {
         let mut total = 0.0;
@@ -594,9 +515,6 @@ impl JointPenaltyBundle {
         }
         if let Some(held) = &self.held {
             total += 0.5 * held.strength * (held.direction.dot(&beta) - held.place).powi(2);
-        }
-        if let Some(volume) = &self.volume {
-            total += volume.value(beta);
         }
         total
     }
@@ -609,7 +527,7 @@ impl JointPenaltyBundle {
             let root_vector = root.dot(&vector);
             out.scaled_add(lam, &root.t().dot(&root_vector));
         }
-        if let Some(held) = self.held_everywhere() {
+        if let Some(held) = &self.held {
             out.scaled_add(held.strength * held.direction.dot(&vector), &held.direction);
         }
     }
@@ -617,7 +535,7 @@ impl JointPenaltyBundle {
     /// Add the gradient of [`Self::quadratic`] at zero coefficients to `out`: `−τcv` for a held
     /// direction, else nothing.
     pub fn add_pull_into(&self, out: &mut Array1<f64>) {
-        if let Some(held) = self.held_everywhere() {
+        if let Some(held) = &self.held {
             out.scaled_add(-held.strength * held.place, &held.direction);
         }
     }
@@ -628,7 +546,7 @@ impl JointPenaltyBundle {
         for (root, &lam) in self.roots.iter().zip(self.lambdas.iter()) {
             matrix.scaled_add(lam, &root.t().dot(root));
         }
-        if let Some(held) = self.held_everywhere() {
+        if let Some(held) = &self.held {
             for (mut row, &v) in matrix.rows_mut().into_iter().zip(&held.direction) {
                 row.scaled_add(held.strength * v, &held.direction);
             }
@@ -728,35 +646,6 @@ mod tests {
         assert!(penalties.clone().holding(narrow).is_err());
         let slack = HeldDirection { direction, strength: 0.0, place: 0.0 };
         assert!(penalties.holding(slack).is_err());
-    }
-
-    /// The gradient and the curvature read at a point are those of the volume there: what a short step
-    /// adds beyond them is of third order, `m·|x|³/(3(1 − |x|)³)` at most for `T` moving by the
-    /// share `x`. Without a size there is no value.
-    #[test]
-    fn a_volume_has_the_gradient_and_the_curvature_of_its_hold() {
-        let volume = VolumeAlong { direction: array![1.0, 1.0, 0.0, 0.0], power: 3.0 };
-        let specs = std::sync::Arc::new(vec![cross_block_spec()]);
-        let bundle = JointPenaltyBundle::new(specs, vec![0.4], 4)
-            .and_then(|bundle| bundle.beside(volume.clone()))
-            .expect("a volume beside a penalty");
-        let beta = array![0.5, 0.75, -1.0, 0.25];
-        let delta = array![0.02, -0.005, 0.03, 0.01];
-        let here = bundle.at(beta.view());
-        let mut gradient = Array1::zeros(4);
-        here.add_curvature_into(beta.view(), &mut gradient);
-        here.add_pull_into(&mut gradient);
-        let mut along = Array1::zeros(4);
-        here.add_curvature_into(delta.view(), &mut along);
-        let change = bundle.quadratic((&beta + &delta).view()) - bundle.quadratic(beta.view());
-        let model = gradient.dot(&delta) + 0.5 * delta.dot(&along);
-        let share: f64 = volume.direction.dot(&delta) / volume.size(beta.view());
-        let third = 3.0 * share.abs().powi(3) / (3.0 * (1.0 - share.abs()).powi(3));
-        assert!(share > 0.01, "the step has to move the size");
-        assert!((change - model).abs() <= third + 1e-13, "{change} against {model}, third order {third}");
-        assert_eq!(volume.value(array![-1.0, 1.0, 0.0, 0.0].view()), f64::INFINITY);
-        let narrow = VolumeAlong { direction: array![1.0], power: 1.0 };
-        assert!(bundle.clone().beside(narrow).is_err());
     }
 
     /// #2954: the declared nullity and the spectrum each remove directions from a

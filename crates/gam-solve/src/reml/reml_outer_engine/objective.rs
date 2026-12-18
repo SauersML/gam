@@ -15,8 +15,8 @@ use std::borrow::Cow;
 ///   V = D/(2φ̂) + ½log|H| − ½log|S|₊ + ½ν log(2πφ̂)       with φ̂ = D/ν profiled, ν = n − dim null(S)
 /// ```
 ///
-/// beside the prior on `ρ`, the Firth term, the constrained Laplace term, the determinant of the
-/// free coefficients ([`FreeCurvature`]) and a volume ([`VolumeAtMode`]) where a fit has them.
+/// beside the prior on `ρ`, the Firth term, the constrained Laplace term and the determinant of the
+/// free coefficients ([`FreeCurvature`]) where a fit has them.
 ///
 /// `H` must be the **observed** Hessian `∇²F(β̂)`, but for the exceptions that
 /// [`InnerSolution::hessian_op`] names. The Laplace approximation expands `F` at its mode, and with
@@ -80,8 +80,6 @@ pub(crate) fn reml_laml_evaluate(
     if let Some((prior, _, _)) = &prior_cost_gradient {
         cost += prior;
     }
-    let volume = solution.deriv_provider.volume().filter(|_| incl_logdet_h);
-    cost += volume.map_or(0.0, VolumeAtMode::value);
 
     let inner_mode_fold = grade_inner_mode(solution, mode_kernel, &curvature_lambdas)?;
     let residual = reduced_kkt_residual(solution)?.filter(|_| profiled.is_none());
@@ -155,10 +153,6 @@ pub(crate) fn reml_laml_evaluate(
     if let Some(terms) = &firth_laplace {
         gradient += &terms.gradient;
     }
-    let volume = volume.map(|volume| (volume, volume.derivatives(&first.mode_responses)));
-    if let Some((_, (rates, _))) = &volume {
-        gradient += rates;
-    }
     // The derivative of the inner residual's shift. Its scores and drifts are those of the terms
     // above: another `H` here would part the gradient from the value wherever the residual is not
     // zero.
@@ -179,18 +173,10 @@ pub(crate) fn reml_laml_evaluate(
     if let Some(corrections) = &kkt_theta_corrections {
         gradient += &corrections.gradient;
     }
-    let remainder_rates = [
-        firth_laplace.as_ref().map(|terms| &terms.gradient),
-        volume.as_ref().map(|(_, (rates, _))| rates),
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .reduce(|sum, rates| sum + rates);
     first.record_rho_parts(
         &logdet_rates,
         &gradient,
-        remainder_rates.as_ref(),
+        firth_laplace.as_ref().map(|terms| &terms.gradient),
     );
     if let Some((_, prior, _)) = &prior_cost_gradient {
         let mut rho_block = gradient.slice_mut(ndarray::s![..k]);
@@ -230,15 +216,9 @@ pub(crate) fn reml_laml_evaluate(
     }
 
     let started = std::time::Instant::now();
-    let remainder = [
-        firth_laplace.as_ref().and_then(|terms| Some((terms.pairs.as_ref()?, &terms.beta_slope))),
-        volume.as_ref().map(|(volume, (_, pairs))| (pairs, volume.slope())),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|(pairs, slope)| (pairs.clone(), slope.clone()))
-    .reduce(|(pairs, slope), (other_pairs, other_slope)| (pairs + other_pairs, slope + other_slope));
-    let remainder = remainder.as_ref().map(|(pairs, slope)| (pairs, slope));
+    let remainder = firth_laplace
+        .as_ref()
+        .and_then(|terms| Some((terms.pairs.as_ref()?, &terms.beta_slope)));
     let mut hessian = compute_outer_hessian(&first, remainder)?;
     let addends = [
         kkt_theta_corrections.and_then(|corrections| corrections.hessian),
@@ -357,8 +337,6 @@ fn reduced_kkt_residual<'a>(
 ///   V(β*) − V(β̂) = −½rᵀw − ½tr(G·D_βH[w])
 /// ```
 ///
-/// and `−aᵀw` where a volume adds a term of slope `a` ([`VolumeAtMode`]).
-///
 /// `K` inverts the system the inner solve iterated, which need not be the operator the determinant
 /// is priced on: with the latter the step missed the true displacement by a factor of ten on a
 /// Jeffreys-armed fit (#2695). The trace is the log-determinant's motion with `β` (gam#1395), zero
@@ -376,9 +354,7 @@ fn inner_residual_shift(
             reason: format!("log-determinant response to the inner residual failed: {reason}"),
         })?;
     let logdet_motion = drift.map_or(0.0, |drift| criterion_logdet_trace(solution, &drift));
-    let volume_motion =
-        solution.deriv_provider.volume().map_or(0.0, |volume| volume.slope().dot(&step));
-    let shift = 0.5 * (logdet_motion - residual.dot(&step)) - volume_motion;
+    let shift = 0.5 * (logdet_motion - residual.dot(&step));
     log::debug!("[inner residual] criterion shift {shift:.3e}");
     Ok((shift, step))
 }

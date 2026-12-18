@@ -117,7 +117,7 @@ pub use gauge::Gauge;
 pub use identifiability_audit::{DroppedColumn, IdentifiabilityAudit};
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
-    VolumeAlong, structural_penalty_root,
+    structural_penalty_root,
 };
 pub use linear_constraints::{ContractFeasibleStepError, LinearInequalityConstraints};
 pub use log_strength::{

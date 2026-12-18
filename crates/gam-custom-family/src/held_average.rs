@@ -45,19 +45,6 @@ fn law_at<F: CustomFamily + Clone + Send + Sync + 'static>(
     Ok((mean, covariance))
 }
 
-/// The mean and the standard deviation of `vᵀβ`, with `v` the `direction`, under the law at `mode`,
-/// which `options` solved.
-pub fn extent_along<F: CustomFamily + Clone + Send + Sync + 'static>(
-    family: &F,
-    specs: &[ParameterBlockSpec],
-    options: &BlockwiseFitOptions,
-    mode: &CustomFamilyJointHyperModeSelection,
-    direction: &Array1<f64>,
-) -> Result<[f64; 2], CustomFamilyError> {
-    let (mean, covariance) = law_at(family, specs, options, &mode.mode)?;
-    Ok([direction.dot(&mean), direction.dot(&covariance.dot(direction)).sqrt()])
-}
-
 /// The average of `places` as one normal law with its mean and covariance, which the fit's
 /// assembly cuts at the family's bounds like every other law. `specs` and the `joint` penalties
 /// hold no direction, and `objective` is the criterion the fit reports. The shares add up to one.
