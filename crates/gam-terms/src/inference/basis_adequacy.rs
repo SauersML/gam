@@ -84,8 +84,11 @@
 //!
 //! The columns of the smooth have no steps, so the design cannot represent those of `Z`, and a step
 //! is no lack of fit. The alternative is therefore what `V` has beside the averages of the smooth's
-//! own columns over the cells. Any choice of `V` is allowed, and in equal weights a `P·V` with
-//! `V` orthogonal to these averages is orthogonal to the columns themselves.
+//! own columns over the cells and beside a constant for each of its curves. Any choice of `V` is
+//! allowed, and in equal weights a `P·V` with `V` orthogonal to these averages is orthogonal to the
+//! columns themselves. A constant says nothing about how fine a smooth is, and a smooth that sums to
+//! zero has none. Left in `V` it is so much longer than the shortest waves that they pass for its
+//! rounding: with 48 columns against 192 finer ones, 21 directions were left of 185.
 //!
 //! # What a rejection says
 //!
@@ -219,6 +222,8 @@ pub struct CellColumns {
     pub ends: Vec<usize>,
     /// A row for each cell.
     pub values: Array2<f64>,
+    /// Where the cells of each curve end: a factor smooth has a curve for every level.
+    pub curves: Vec<usize>,
 }
 
 impl CellColumns {
@@ -570,17 +575,23 @@ impl NullModel {
         let (mass, score) = (sums.column(0).to_owned(), sums.column(1));
         let sums = self.span.cell_sums(finer, &self.variance);
 
-        // What `finer` has beside the averages of the smooth's own columns.
-        let mut averages = self.span.own_sums(&sums, own);
+        // What `finer` has beside the averages of the smooth's own columns and a constant for each
+        // curve.
+        let own = self.span.own_sums(&sums, own);
+        let mut averages = Array2::<f64>::zeros((mass.len(), own.ncols() + finer.curves.len()));
+        averages.slice_mut(s![.., ..own.ncols()]).assign(&own);
         for (mut average, &mass) in averages.rows_mut().into_iter().zip(&mass) {
             average.mapv_inplace(|sum| if mass > 0.0 { sum / mass } else { 0.0 });
+        }
+        let mut start = 0;
+        for (curve, &end) in finer.curves.iter().enumerate() {
+            averages.slice_mut(s![start..end, own.ncols() + curve]).fill(1.0);
+            start = end;
         }
         let whole = fast_xt_diag_x(&finer.values, &mass);
         let width = averages.ncols();
         let mut values = finer.values.clone();
-        if let Some(averages) = Span::of_dense(averages, &mass) {
-            averages.remove_from(&mut values, &mass)?;
-        }
+        Span::of_dense(averages, &mass)?.remove_from(&mut values, &mass)?;
         let rest = fast_xt_diag_x(&values, &mass);
         let values = fast_ab(&values, &new_directions(&whole, &rest, width)?);
 
@@ -1176,6 +1187,7 @@ mod tests {
             members: Vec::new(),
             ends: Vec::new(),
             values: Array2::from_shape_fn((60, 5), |_| standard_normal(&mut rng)),
+            curves: vec![60],
         };
         for cell in 0..60 {
             // The last hundred rows are in no cell.
@@ -1183,12 +1195,17 @@ mod tests {
             shared.members.extend(own.map(|row| (row, 0.5 + grid(row, n))));
             shared.ends.push(shared.members.len());
         }
+        // The test on cells takes a constant out, which the design has not times this factor.
+        let mass = shared.sums(1, |sum, _, factor| sum[0] += factor * factor);
+        let mean = mass.t().dot(&shared.values) / mass.sum();
+        shared.values -= &mean;
         let waves = columns(n, &[|x| (4.0 * x).sin(), |x| (9.0 * x).cos(), |x| 1.0 + x]);
         let backwards: Vec<usize> = (0..n).rev().collect();
         let single = CellColumns {
             members: backwards.iter().map(|&row| (row, 1.0)).collect(),
             ends: (1..=n).collect(),
             values: waves.select(Axis(0), &backwards),
+            curves: vec![n],
         };
         assert_eq!(single.on_rows(n), waves);
 
@@ -1232,6 +1249,7 @@ mod tests {
             values: Array2::from_shape_fn((cells, 12), |(cell, center)| {
                 (grid(cell, cells) - grid(center, 12)).abs().powi(3)
             }),
+            curves: vec![cells],
         };
         let mut p_value = |wave: f64| {
             let y: Array1<f64> = (0..n)
@@ -1250,7 +1268,8 @@ mod tests {
     }
 
     /// The design cannot represent the steps of the finer columns. They are not counted as directions
-    /// that it lacks, and the shortest mode beside them is: here `1e-6` as long as the longest.
+    /// that it lacks, and the shortest mode beside them is: here `1e-6` as long as the longest, in
+    /// columns that are mostly a constant.
     #[test]
     fn steps_between_cells_are_no_new_directions() {
         let (n, cells, own, width) = (4096, 256, 20, 40);
@@ -1264,10 +1283,12 @@ mod tests {
             values: Array2::from_shape_fn((cells, width), |(cell, j)| {
                 0.7_f64.powi(j as i32) * mode(grid(cell, cells), j + 1)
             }),
+            curves: vec![cells],
         };
         // A reflection, after which every column holds every mode.
         let share = finer.values.sum_axis(Axis(1)) * (2.0 / width as f64);
         finer.values -= &share.insert_axis(Axis(1));
+        finer.values += 3.0;
         let model = gaussian(&design, &y, 0.0, Some(0.01)).expect("a model");
         let result = model.test_on_cells(1..own + 1, &finer).expect("new modes");
         assert_eq!(result.rank, width - own);
