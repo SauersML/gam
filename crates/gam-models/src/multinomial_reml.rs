@@ -1130,78 +1130,107 @@ impl MultinomialFamily {
         })
     }
 
-    /// Exact one-pass assembly of
-    /// `∇²_β tr(A H_Fisher(β))` for a fixed coefficient-space trace weight
-    /// `A`.
+    /// `{Σ ⟨T, D W[…, e_a]⟩}`, `(N, M)`, and `{Σ ⟨T, D² W[…, e_a, e_b]⟩}`, `(N, M, M)`, for the
+    /// Fisher block `W` of every row and its predictors `a`, `b`. `T` is the row's `M × M` block in
+    /// `tables`. With `moved` there is one table per class, which meets the derivative along that
+    /// class' predictor.
+    fn contracted_fisher_derivatives(
+        &self,
+        probabilities: &Array2<f64>,
+        tables: &[Array3<f64>],
+        moved: bool,
+    ) -> (Array2<f64>, Array3<f64>) {
+        let (n, m) = (self.weights.len(), self.active_classes());
+        assert!(tables.len() == if moved { m } else { 1 }, "one table for each derivative it meets");
+        let mut slope = Array2::<f64>::zeros((n, m));
+        let mut curvature = Array3::<f64>::zeros((n, m, m));
+        slope
+            .axis_iter_mut(ndarray::Axis(0))
+            .into_par_iter()
+            .zip(curvature.axis_iter_mut(ndarray::Axis(0)))
+            .enumerate()
+            .filter(|(row, _)| self.weights[*row] != 0.0)
+            .for_each_init(
+                || {
+                    let first = 1 + usize::from(moved);
+                    let kernel = |directions| FisherDerivative::new(m, directions);
+                    (kernel(first), kernel(first + 1), vec![0.0_f64; m * m])
+                },
+                |(lower, upper, fisher), (row, (mut slope, mut curvature))| {
+                    let mut met = |kernel: &mut FisherDerivative, of: usize, classes: [usize; 3]| {
+                        kernel.write(
+                            self.weights[row],
+                            |class| probabilities[[row, class]],
+                            |class, d| f64::from(class == classes[d]),
+                            fisher,
+                        );
+                        let table = tables[of].index_axis(ndarray::Axis(0), row);
+                        table.iter().zip(fisher.iter()).map(|(x, y)| x * y).sum::<f64>()
+                    };
+                    for of in 0..tables.len() {
+                        // The derivative the table meets comes first, where there is one.
+                        let along = |a: usize, b: usize| if moved { [of, a, b] } else { [a, b, b] };
+                        for a in 0..m {
+                            slope[a] += met(lower, of, along(a, a));
+                            for b in 0..=a {
+                                let value = met(upper, of, along(a, b));
+                                curvature[[a, b]] += value;
+                                if a != b {
+                                    curvature[[b, a]] += value;
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        (slope, curvature)
+    }
+
+    /// The row derivatives of [`Self::contracted_fisher_derivatives`] over the coefficients: the
+    /// first as a gradient, the second for every pair of the columns of `directions`.
+    fn over_coefficients(
+        &self,
+        (slope, curvature): (Array2<f64>, Array3<f64>),
+        directions: &Array2<f64>,
+    ) -> (Array1<f64>, Array2<f64>) {
+        let (n, m) = (self.weights.len(), self.active_classes());
+        let moved = projected_by_class(self.design.as_ref(), directions.view(), m);
+        let mut turned = Array2::<f64>::zeros(moved.dim());
+        for (at, mut target) in turned.outer_iter_mut().enumerate() {
+            let (class, row) = (at / n, at % n);
+            for other in 0..m {
+                target.scaled_add(curvature[[row, class, other]], &moved.row(other * n + row));
+            }
+        }
+        (stacked(&fast_atb(self.design.as_ref(), &slope)), fast_atb(&moved, &turned))
+    }
+
+    /// `∇²_β tr(A·H(β))` for a fixed weight `A` over the coefficients.
     ///
-    /// The generic Jeffreys completion asks for every pair
-    /// `tr(A H''[e_u,e_v])`, which is `p_joint(p_joint+1)/2` dense Fisher builds.
-    /// Softmax Fisher information has a row-factored representation that makes
-    /// the same contraction one design Gram:
+    /// Asking for each pair `tr(A·D²H[e_u, e_v])` would build a dense matrix for every one of
+    /// them. The rows give the same in one Gram:
     ///
     /// ```text
-    /// H_cd = Σ_r W_r[c,d] x_r x_rᵀ
-    /// C_r[c,d] = x_rᵀ A_cd x_r
-    /// tr(A H) = Σ_r <C_r, W_r>
-    /// ∇²_β tr(A H) = X_blockᵀ { ∇²_η <C_r,W_r> } X_block.
+    /// H_cd = Σ_r W_r[c,d] x_r x_rᵀ,   C_r[c,d] = x_rᵀ A_cd x_r,   tr(A H) = Σ_r ⟨C_r, W_r⟩,
+    /// ∇²_β tr(A H) = X_blockᵀ {∇²_η ⟨C_r, W_r⟩} X_block.
     /// ```
-    ///
-    /// Contracting each row block's second derivative, from [`FisherDerivative`],
-    /// with `C_r` for the `M(M+1)/2` eta-axis pairs produces one
-    /// `(N,M,M)` row kernel, which [`dense_block_xtwx`] scatters once. This is
-    /// algebraically identical to the defining pairwise contraction while
-    /// changing the penguins Firth completion from thousands of dense Gram
-    /// assemblies to one.
     fn contracted_fisher_trace_hessian(
         &self,
         eta: ArrayView2<'_, f64>,
         trace_weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let n = self.weights.len();
-        let p = self.design.ncols();
         let m = self.active_classes();
-        let dim = m * p;
-        if trace_weight.dim() != (dim, dim) {
+        let dim = self.beta_flat_dim();
+        if trace_weight.dim() != (dim, dim) || trace_weight.iter().any(|value| !value.is_finite()) {
             return Err(format!(
-                "multinomial contracted Fisher trace Hessian weight shape {:?} != ({dim}, {dim})",
+                "a multinomial trace weight must be {dim}x{dim} and finite, got shape {:?}",
                 trace_weight.dim()
             ));
         }
-        if trace_weight.iter().any(|value| !value.is_finite()) {
-            return Err(
-                "multinomial contracted Fisher trace Hessian weight is non-finite".to_string(),
-            );
-        }
-        let probabilities = self.row_probabilities(eta);
         let forms = row_forms(self.design.view(), trace_weight.view(), m);
-        let mut eta_hessian = Array3::<f64>::zeros((n, m, m));
-        let mut kernel = FisherDerivative::new(m, 2);
-        let mut fisher_second = vec![0.0_f64; m * m];
-        for row in 0..n {
-            let row_weight = self.weights[row];
-            if row_weight == 0.0 {
-                continue;
-            }
-            for a in 0..m {
-                for b in a..m {
-                    kernel.write(
-                        row_weight,
-                        |class| probabilities[[row, class]],
-                        |class, d| f64::from(class == [a, b][d]),
-                        &mut fisher_second,
-                    );
-                    let value = forms
-                        .slice(ndarray::s![row, .., ..])
-                        .iter()
-                        .zip(&fisher_second)
-                        .map(|(form, second)| form * second)
-                        .sum::<f64>();
-                    eta_hessian[[row, a, b]] = value;
-                    eta_hessian[[row, b, a]] = value;
-                }
-            }
-        }
-        dense_block_xtwx(self.design.view(), eta_hessian.view(), None)
+        let probabilities = self.row_probabilities(eta);
+        let (_, curvature) = self.contracted_fisher_derivatives(&probabilities, &[forms], false);
+        dense_block_xtwx(self.design.view(), curvature.view(), None)
             .map_err(|error| format!("multinomial contracted Fisher trace Hessian: {error}"))
     }
 
@@ -1411,6 +1440,57 @@ impl JeffreysThirdInformationDerivative for MultinomialFamily {
         self.check_spec_coefficient_width(specs, "third information derivatives")?;
         let eta = self.collect_eta_matrix(block_states)?;
         self.rotated_axis_derivatives(&self.row_probabilities(eta.view()), &[u, v], basis).map(Some)
+    }
+
+    /// Each axis `(e, column)` moves the predictor of class `e` by `X[row, column]`, so its weight
+    /// `W` enters row by row through `T_e[c, d] = Z_c[row]ᵀ (Σ_column X[row, column]·W) Z_d[row]`
+    /// with `Z_c = X U_c`, and every trace through these `N·M³` numbers.
+    fn traced_axis_derivatives(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        basis: ArrayView2<'_, f64>,
+        weights: &Array2<f64>,
+        directions: &Array2<f64>,
+    ) -> Result<Option<(Array1<f64>, Array2<f64>)>, String> {
+        self.check_spec_coefficient_width(specs, "traced information derivatives")?;
+        let (n, p) = self.design.dim();
+        let (m, dim, r) = (self.active_classes(), self.beta_flat_dim(), basis.ncols());
+        if basis.nrows() != dim || weights.dim() != (dim, r * r) || directions.nrows() != dim {
+            return Err(format!(
+                "traced information derivatives: a basis of shape {:?}, weights of shape {:?} and \
+                 directions of shape {:?} for {dim} coefficients",
+                basis.dim(),
+                weights.dim(),
+                directions.dim()
+            ));
+        }
+        let projected = projected_by_class(self.design.as_ref(), basis, m);
+        let tables: Vec<Array3<f64>> = (0..m)
+            .map(|moving| {
+                let own = weights.slice(ndarray::s![moving * p..(moving + 1) * p, ..]);
+                let summed = fast_ab(self.design.as_ref(), &own);
+                let mut table = Array3::<f64>::zeros((n, m, m));
+                table.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(
+                    |(row, mut block)| {
+                        let weight = summed.row(row);
+                        let weight =
+                            weight.to_shape((r, r)).expect("an axis weight is one r x r block");
+                        for d in 0..m {
+                            let turned = weight.dot(&projected.row(d * n + row));
+                            for c in 0..m {
+                                block[[c, d]] = projected.row(c * n + row).dot(&turned);
+                            }
+                        }
+                    },
+                );
+                table
+            })
+            .collect();
+        let eta = self.collect_eta_matrix(block_states)?;
+        let probabilities = self.row_probabilities(eta.view());
+        let rows = self.contracted_fisher_derivatives(&probabilities, &tables, true);
+        Ok(Some(self.over_coefficients(rows, directions)))
     }
 }
 
@@ -1889,6 +1969,28 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
             .par_iter()
             .map(|(u, v)| self.second_directional_derivative_operator(u, v))
             .collect()
+    }
+
+    fn projected_second_correction_traces(
+        &self,
+        factor: &Array2<f64>,
+        second_modes: &Array2<f64>,
+        directions: &Array2<f64>,
+        pairs: &[(usize, usize)],
+    ) -> Result<Option<Array1<f64>>, String> {
+        let family = &self.family;
+        let new = || {
+            Arc::new(MultinomialClassProjection::new(&family.design, factor, family.active_classes()))
+        };
+        let kept = self.projection.get_or_compute(new);
+        let own = if kept.is_of(factor) { Arc::clone(kept) } else { new() };
+        let forms = std::slice::from_ref(&own.row_products);
+        let rows = family.contracted_fisher_derivatives(&self.probs, forms, false);
+        let (slope, curvature) = family.over_coefficients(rows, directions);
+        let trace = |(mode, &pair): (ndarray::ArrayView1<'_, f64>, &(usize, usize))| {
+            slope.dot(&mode) + curvature[pair]
+        };
+        Ok(Some(second_modes.columns().into_iter().zip(pairs).map(trace).collect()))
     }
 }
 
@@ -2609,7 +2711,41 @@ mod tests {
             assert_eq!(given, Ok(true));
             let batch =
                 family.third_directional_rotated_all_axes(&states, &specs, &u, &v, basis.view());
-            near("the third derivatives in the basis", &batch.unwrap().unwrap(), &rotated(&of_second));
+            let third = batch.unwrap().unwrap();
+            near("the third derivatives in the basis", &third, &rotated(&of_second));
+
+            // What an outer Hessian reads: the second and third derivatives against one weight per
+            // axis, and the information's first and second against one factor.
+            let weights = Array2::from_shape_fn((dim, rank * rank), |(a, at)| {
+                let (s, t) = (at / rank, at % rank);
+                ((1 + a + 2 * s.max(t) + 5 * s.min(t)) as f64 * 0.37).sin()
+            });
+            let directions = ndarray::stack(Axis(1), &[u.view(), v.view()]).unwrap();
+            let (slope, curvature) = family
+                .traced_axis_derivatives(&states, &specs, basis.view(), &weights, &directions)
+                .unwrap()
+                .unwrap();
+            let of_u = (&weights * &rotated(&of_first)).sum();
+            let close = |what: &str, found: f64, expected: f64| {
+                assert!(
+                    (found - expected).abs() <= 1.0e-5 * (1.0 + expected.abs()),
+                    "{what} at scale {scale}: {found} against {expected}"
+                );
+            };
+            close("the traced second derivatives", slope.dot(&u), of_u);
+            close("the traced third derivatives", curvature[[0, 1]], (&weights * &third).sum());
+            let workspace = family
+                .exact_newton_joint_hessian_workspace(&states, &specs)
+                .unwrap()
+                .expect("the family has a workspace");
+            let modes = ndarray::stack(Axis(1), &[v.view()]).unwrap();
+            let traces = workspace
+                .projected_second_correction_traces(&basis, &modes, &directions, &[(1, 0)])
+                .unwrap()
+                .expect("the family contracts its rows");
+            let of = |drift: Array2<f64>| (&basis * &drift.dot(&basis)).sum();
+            let expected = of(first(&states, &v)) + of(second(&states, &v));
+            close("the likelihood's traces", traces[0], expected);
         }
     }
 

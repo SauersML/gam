@@ -258,6 +258,7 @@ fn check_every_derivative(name: &str, rows: &Rows, span: &Array2<f64>) {
     );
 
     check_sums_of_axes(name, &here, &u, &v.beta);
+    check_traces(name, &here, &[&u, &v]);
     let (frame_u, frame_v) = (here.frame(&u), here.frame(&v));
     let mixed = here.information(&[&u, &v]);
     let mixed_axes = here.rotated(&[&u, &v]);
@@ -302,6 +303,32 @@ fn check_sums_of_axes(name: &str, here: &Snapshot<'_>, u: &Point, v: &Array1<f64
     };
     close("the derivative", here.base.information(v), here.information(&[&along]));
     close("the second derivative", here.rotated(&[u]).along(v), here.information(&[u, &along]));
+}
+
+/// The contracted traces against those of the formed drifts.
+fn check_traces(name: &str, here: &Snapshot<'_>, points: &[&Point]) {
+    let factor = array![[0.7, -0.2], [0.1, 0.9], [-0.4, 0.3]];
+    let trace = here.base.curvature_trace(&factor);
+    let of = |drift: Array2<f64>| factor.t().dot(&drift.dot(&factor)).diag().sum();
+    let family = |axes: JeffreysRotatedAxes| (&axes.rows * trace.axis_weights()).sum();
+    let points: Vec<Point> =
+        points.iter().map(|point| Point { beta: point.beta.clone(), s: 0.0 }).collect();
+    let frames: Vec<_> = points.iter().map(|point| Arc::new(here.frame(point))).collect();
+    let directions = Array2::from_shape_fn((3, points.len()), |(a, u)| points[u].beta[a]);
+    let curvature = trace.curvature(&directions, &frames).unwrap();
+    for (u, point) in points.iter().enumerate() {
+        let traced = trace.slope().dot(&point.beta) + family(here.rotated(&[point]));
+        let formed = of(here.curvature_drift(point));
+        assert!((traced - formed).abs() <= 1e-9 * formed.abs(), "{name}: {traced} {formed}");
+        for (v, other) in points.iter().enumerate() {
+            let axes = here.rotated(&[point, other]);
+            let mixed = here.information(&[point, other]);
+            let formed =
+                here.base.curvature_second_drift(&frames[u], &frames[v], &mixed, &axes).unwrap();
+            let (traced, formed) = (curvature[[u, v]] + family(axes), of(formed));
+            assert!((traced - formed).abs() <= 1e-9 * formed.abs(), "{name}: {traced} {formed}");
+        }
+    }
 }
 
 /// Every derivative against differences of the one below it: on the logarithm, on the way to

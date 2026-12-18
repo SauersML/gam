@@ -11,11 +11,12 @@
 //! the motion of the eigenvectors is in them, repeated eigenvalues included.
 use super::spectral::DividedDifferences;
 use super::{JointJeffreysPlan, conjugate};
+use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv};
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_problem::custom_family::{
     jeffreys_rotated_axis_rows, jeffreys_symmetric_basis_contraction,
 };
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use std::sync::Arc;
 
 /// `sym(Uᵀ M U)` for a derivative `M` of the information, the only form this module reads.
@@ -25,7 +26,7 @@ pub struct JeffreysRotated(pub(super) Array2<f64>);
 /// information's derivatives along a direction and each coefficient axis, rotated once for
 /// every pair of an outer Hessian that reads the direction (#979, #1082).
 pub struct JeffreysRotatedAxes {
-    rows: Array2<f64>,
+    pub(super) rows: Array2<f64>,
 }
 
 impl JeffreysRotatedAxes {
@@ -101,7 +102,7 @@ fn finite<D: ndarray::Dimension>(
 /// `Σ_a v_a·rows[a]`, each row an `m × m` matrix.
 fn summed_rows(rows: &Array2<f64>, v: &Array1<f64>) -> JeffreysRotated {
     let m = rows.ncols().isqrt();
-    let sum = gam_linalg::faer_ndarray::fast_atv(rows, v);
+    let sum = fast_atv(rows, v);
     JeffreysRotated(sum.into_shape_with_order((m, m)).expect("each axis row holds one m x m block"))
 }
 
@@ -247,8 +248,31 @@ impl JeffreysHphiDriftBase {
         out
     }
 
-    /// `D³d[E, F, A]` for every row `A`. The map is linear in `A`; it is assembled for one output
-    /// row at a time, so the `m² × m²` map is never stored.
+    /// The terms of row `i` of `D³d[E, F, A]`, which is linear in `A`: with each
+    /// `(at, x, y)` of `term(j, c, …)`, entry `j` gains `c·(E_x F_y + F_x E_y)·vec(A)[at]`.
+    fn third_order_terms(
+        &self,
+        i: usize,
+        mut term: impl FnMut(usize, f64, [(usize, [usize; 2], [usize; 2]); 3]),
+    ) {
+        let m = self.m;
+        for j in 0..m {
+            for k in 0..m {
+                for l in 0..m {
+                    let c = self.differences.quadruple([i, k, l, j]);
+                    let parts = [
+                        (l * m + j, [i, k], [k, l]),
+                        (k * m + l, [i, k], [l, j]),
+                        (i * m + k, [k, l], [l, j]),
+                    ];
+                    term(j, c, parts);
+                }
+            }
+        }
+    }
+
+    /// `D³d[E, F, A]` for every row `A`, one output row at a time, so that the `m² × m²` map is
+    /// never stored.
     fn third_order_rows(
         &self,
         rows: &Array2<f64>,
@@ -260,16 +284,11 @@ impl JeffreysHphiDriftBase {
         let mut map = Array2::<f64>::zeros((m, m * m));
         for i in 0..m {
             map.fill(0.0);
-            for j in 0..m {
-                for k in 0..m {
-                    for l in 0..m {
-                        let c = self.differences.quadruple([i, k, l, j]);
-                        map[[j, l * m + j]] += c * (e[[i, k]] * f[[k, l]] + f[[i, k]] * e[[k, l]]);
-                        map[[j, k * m + l]] += c * (e[[i, k]] * f[[l, j]] + f[[i, k]] * e[[l, j]]);
-                        map[[j, i * m + k]] += c * (e[[k, l]] * f[[l, j]] + f[[k, l]] * e[[l, j]]);
-                    }
+            self.third_order_terms(i, |j, c, parts| {
+                for (at, x, y) in parts {
+                    map[[j, at]] += c * (e[x] * f[y] + f[x] * e[y]);
                 }
-            }
+            });
             out.slice_mut(ndarray::s![.., i * m..(i + 1) * m])
                 .assign(&rows.dot(&map.t()));
         }
@@ -346,6 +365,27 @@ impl JeffreysHphiDriftBase {
             + v.first.dot(&u.axes.rows.t())
             + self.weighted.dot(&axes.rows.t());
         Self::closed(drift * -0.5, "second curvature drift")
+    }
+
+    /// What the traces `tr(Fᵀ·∂H_Φ·F)` of an outer Hessian read, for every direction at once.
+    pub fn curvature_trace(&self, factor: &Array2<f64>) -> JeffreysCurvatureTrace<'_> {
+        let priced = |rows: &Array2<f64>| fast_ab(factor, &fast_atb(factor, rows));
+        let traced = priced(&self.rows);
+        let m = self.m;
+        let mut meets_information = Array2::<f64>::zeros((m, m));
+        for (own, other) in self.rows.outer_iter().zip(traced.outer_iter()) {
+            let block = |row: ArrayView1<'_, f64>| {
+                Array2::from_shape_vec((m, m), row.to_vec()).expect("an axis row is one m x m block")
+            };
+            meets_information += &self.second_order(&block(own), &block(other));
+        }
+        JeffreysCurvatureTrace {
+            base: self,
+            factor: factor.clone(),
+            meets_axes: self.differences.first_order_rows(&traced) * -1.0,
+            meets_information: vectorized(&meets_information),
+            traced,
+        }
     }
 
     fn closed(drift: Array2<f64>, what: &str) -> Result<Array2<f64>, String> {
@@ -438,5 +478,88 @@ impl JeffreysHphiDriftBase {
             + u.axes.rows.dot(&vectorized(&self.first_order(f)))
             + axes.rows.dot(&vectorized(&self.kernel()));
         finite(score * 0.5, "second explicit score")
+    }
+}
+
+/// `tr(Fᵀ·∂H_Φ·F)` for many directions at one point. The drifts of `H_Φ` are sums over pairs of
+/// coefficients, and so is the trace, with `G = F·Fᵀ`: one side of each pair meets the other as
+/// `Ā_a = Σ_b G_ab A_b`, which no direction enters. A trace is then linear or bilinear in what the
+/// directions bring, and no drift is formed.
+pub struct JeffreysCurvatureTrace<'a> {
+    base: &'a JeffreysHphiDriftBase,
+    factor: Array2<f64>,
+    /// `vec(Ā_a)`.
+    traced: Array2<f64>,
+    /// `−vec(Dd[Ā_a])`.
+    meets_axes: Array2<f64>,
+    /// `vec(Σ_a D²d[A_a, Ā_a])`.
+    meets_information: Array1<f64>,
+}
+
+impl JeffreysCurvatureTrace<'_> {
+    /// `W_a` in row `a`: the shares `Σ_a ⟨Uᵀ D²I[u, e_a] U, W_a⟩` of the trace along `u` and
+    /// `Σ_a ⟨Uᵀ D³I[u, v, e_a] U, W_a⟩` of that along `u` and `v` are the family's to contract.
+    pub fn axis_weights(&self) -> &Array2<f64> {
+        &self.meets_axes
+    }
+
+    /// The rest of `tr(Fᵀ·∂_u H_Φ·F)`, as its gradient in `u`.
+    pub fn slope(&self) -> Array1<f64> {
+        self.base.rows.dot(&self.meets_information) * -0.5
+    }
+
+    /// The rest of `tr(Fᵀ·∂_u∂_v H_Φ·F)` for every pair of the columns of `directions`, from their
+    /// frames.
+    pub fn curvature(
+        &self,
+        directions: &Array2<f64>,
+        frames: &[Arc<JeffreysDirectionFrame>],
+    ) -> Result<Array2<f64>, String> {
+        let (base, m) = (self.base, self.base.m);
+        let count = frames.len();
+        if directions.dim() != (base.p, count) {
+            return Err(format!(
+                "{count} directions of {} coefficients have shape {:?}",
+                base.p,
+                directions.dim()
+            ));
+        }
+        let mut sum = Array2::<f64>::zeros((count, count));
+        for (u, frame) in frames.iter().enumerate() {
+            // ∂_u∂_v I meets the slope's kernel, and is `{D²I[u, e_a]}` summed along `v`.
+            let along = frame.axes.rows.dot(&self.meets_information);
+            sum.row_mut(u).assign(&(directions.t().dot(&along) * 0.5));
+            // Each direction's own motion meets the other's axes twice, `D²d[E_u, Ā_a]` in both
+            // orders and `Dd` of the priced axes in either.
+            let priced = fast_ab(&self.factor, &fast_atb(&self.factor, &frame.axes.rows));
+            let whole = base.second_order_rows(&self.traced, &frame.information.0) * 2.0
+                + base.differences.first_order_rows(&priced);
+            for (v, other) in frames.iter().enumerate() {
+                sum[[u, v]] += (&whole * &other.axes.rows).sum();
+            }
+        }
+        let mut sum = &sum + &sum.t();
+        // `D³d[E_u, E_v, A_a]` against `Ā_a`.
+        for i in 0..m {
+            let own = self.traced.slice(ndarray::s![.., i * m..(i + 1) * m]);
+            let met = fast_atb(&own, &base.rows);
+            base.third_order_terms(i, |j, c, parts| {
+                for (at, x, y) in parts {
+                    let weight = c * met[[j, at]];
+                    for u in 0..count {
+                        let e = &frames[u].information.0;
+                        for v in 0..=u {
+                            let f = &frames[v].information.0;
+                            let term = weight * (e[x] * f[y] + f[x] * e[y]);
+                            sum[[u, v]] += term;
+                            if u != v {
+                                sum[[v, u]] += term;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        finite(sum * -0.5, "second curvature trace")
     }
 }
