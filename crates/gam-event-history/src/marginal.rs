@@ -52,7 +52,7 @@
 use super::chain::{
     AtomTransition, BackwardKernel, FactorMark, ForwardKernel, GaussHermite, Grid, LogFactor, Readings,
     SourceGivenTarget, SplitDensity, axis_order, covariance_factor, log_standard_prior, log_sum_exp,
-    log_sums_exp, predicted_covariance, product, transposed,
+    log_sums_exp, predicted_covariance, product, stands_still, transposed,
 };
 use super::cohort::{EventHistoryError, SubjectNodes};
 use super::scalar::{Jet, add_real, exp, ln, recip, sqrt, square};
@@ -905,7 +905,7 @@ pub(crate) fn predict<S: Jet>(
     transitions: &[AtomTransition<S>],
     label: &str,
 ) -> Result<(Grid<S>, Vec<S>), EventHistoryError> {
-    if !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0) {
+    if stands_still(transitions) {
         return Ok((previous_grid.clone(), previous_log_alpha.to_vec()));
     }
     let alpha: Vec<S> = previous_log_alpha.iter().map(exp).collect();
@@ -925,7 +925,7 @@ fn filter_step<S: Jet>(
     derivatives: bool,
     label: &str,
 ) -> Result<FilteredNode<S>, EventHistoryError> {
-    if !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0) {
+    if stands_still(&transitions) {
         let likelihood = node_terms(&from.grid, derivatives);
         let state = condition(&from.grid, &from.log_alpha, &likelihood.ell, likelihood.shift, label)?;
         // The state does not move: the density conditioned on is the previous
@@ -1558,9 +1558,7 @@ fn backward_smoother<S: Jet>(
     let mut filter_operators = Vec::with_capacity(n_nodes);
     let mut through = 0usize;
     for node in filtered {
-        if !node.transitions.is_empty()
-            && node.transitions.iter().any(|t| t.innovation.value() != 0.0)
-        {
+        if !node.transitions.is_empty() && !stands_still(&node.transitions) {
             through += 1;
         }
         filter_operators.push(through);
@@ -1716,32 +1714,8 @@ pub(crate) fn latent_state_moments(
     let compensated = vec![true; marks];
     let filtered = filter_nodes(inputs, &compensated, false)?;
     let smoothed = backward_smoother(inputs, &filtered, &compensated, &[], tolerance)?;
-    Ok(smoothed
-        .marginals
-        .iter()
-        .enumerate()
-        .map(|(n, density)| {
-            let grid = smoothed.grid(n, &filtered);
-            let mut mean = vec![0.0; atoms];
-            for i in 0..grid.size() {
-                let w = grid.weights[i] * density[i];
-                for k in 0..atoms {
-                    mean[k] += w * grid.coordinate(i, k);
-                }
-            }
-            let mut covariance = vec![0.0; atoms * atoms];
-            for i in 0..grid.size() {
-                let w = grid.weights[i] * density[i];
-                for k in 0..atoms {
-                    let dk = grid.coordinate(i, k) - mean[k];
-                    for j in 0..atoms {
-                        covariance[k * atoms + j] += w * dk * (grid.coordinate(i, j) - mean[j]);
-                    }
-                }
-            }
-            (mean, covariance)
-        })
-        .collect())
+    let marginals = smoothed.marginals.iter().enumerate();
+    marginals.map(|(n, density)| posterior_moments(smoothed.grid(n, &filtered), density, &format!("node {n}"))).collect()
 }
 
 /// One spell of a subject's follow-up as a chronological diagnostic reads it:

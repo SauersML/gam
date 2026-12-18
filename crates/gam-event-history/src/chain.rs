@@ -721,6 +721,13 @@ impl<S: JetField> AtomTransition<S> {
     }
 }
 
+/// Whether no atom moves across a gap. A density carried unchanged keeps the factors of
+/// every node it was conditioned on; a model without atoms has nothing to keep them for,
+/// so it does not count as standing still.
+pub(crate) fn stands_still<S: JetField>(transitions: &[AtomTransition<S>]) -> bool {
+    !transitions.is_empty() && transitions.iter().all(|t| t.innovation.value() == 0.0)
+}
+
 /// `ln √(2π)`.
 pub(crate) const LOG_SQRT_TWO_PI: f64 = 0.918_938_533_204_672_8;
 
@@ -1756,10 +1763,10 @@ fn log_sum_exp_of<S: JetField>(terms: &[S], step: usize) -> S {
         .iter()
         .step_by(step)
         .map(|t| t.value())
-        .fold(f64::NEG_INFINITY, f64::max);
+        // `f64::max` would skip a NaN, and a broken number would read as no mass.
+        .fold(f64::NEG_INFINITY, |top, value| if value > top || value.is_nan() { value } else { top });
     if !shift.is_finite() {
-        // One term is `+inf`, or there is no mass (`f64::max` skips a NaN): the answer
-        // is the shift itself.
+        // There is no mass, or a term is `+inf` or NaN: the answer is the shift itself.
         return terms[0].constant_like(shift);
     }
     let sum = terms
@@ -1811,5 +1818,15 @@ mod tests {
             (both - exact).abs() <= 2.0 * accumulation_growth(4) * (1.0 + exact.abs()),
             "ln(e^{a} + e^{b}) reads {both}, against {exact}"
         );
+    }
+
+    #[test]
+    fn a_nan_among_the_terms_of_a_log_sum_exp_is_not_read_as_no_mass() {
+        for other in [f64::NAN, f64::NEG_INFINITY, -3.25, f64::INFINITY] {
+            for terms in [[f64::NAN, other], [other, f64::NAN]] {
+                let sum = log_sum_exp(&terms);
+                assert!(sum.is_nan(), "the sum of {terms:?} reads {sum}");
+            }
+        }
     }
 }
