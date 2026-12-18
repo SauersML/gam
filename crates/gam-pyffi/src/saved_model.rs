@@ -2,9 +2,8 @@
 
 use crate::convert::{detach_to_py, json_to_py};
 use crate::errors::{
-    DataError, category_error, detach_py_result, detach_typed_py_result, estimation_error_to_pyerr,
-    py_value_error, saved_document_error_to_pyerr, saved_model_error_to_pyerr,
-    workflow_error_to_pyerr,
+    DataError, category_error, detach_typed_py_result, estimation_error_to_pyerr, py_value_error,
+    saved_document_error_to_pyerr, saved_model_error_to_pyerr, workflow_error_to_pyerr,
 };
 use crate::event_history_ffi::PyEventHistoryPredictor;
 use crate::multinomial::PyMultinomialModel;
@@ -129,11 +128,13 @@ impl PyFittedModel {
         let request: ExtendGroupRequest = serde_json::from_str(request_json)
             .map_err(|error| py_value_error(format!("extend_with_group: {error}")))?;
         let model = Arc::clone(&self.model);
-        let saved = detach_py_result(py, "extend_with_group", move || {
+        let extend = move || {
             let mut model = FittedModel::clone(&model);
             model.extend_with_group(request)?;
-            model.to_saved_bytes().map_err(|error| error.to_string())
-        })?;
+            Ok(model.to_saved_bytes()?)
+        };
+        let saved =
+            detach_typed_py_result(py, "extend_with_group", extend, workflow_error_to_pyerr)?;
         Self::open(PyBytes::new(py, &saved))
     }
 

@@ -13,12 +13,11 @@ use gam_geometry::response_geometry::ResponseGeometry;
 use gam_linalg::faer_ndarray::FaerEigh;
 use gam_problem::saved_model::{SavedModelError, read_saved_model_bytes, saved_model_text};
 use gam_models::fit_orchestration::{
-    FitConfig, WorkflowError, drop_zero_weight_rows, expand_automatic_fit_formula,
+    FitConfig, FitFailure, WorkflowError, drop_zero_weight_rows, expand_automatic_fit_formula,
 };
 use gam_models::inference::model::FittedModel;
 use gam_models::fit_orchestration::fit_provisioned_standard_formula;
 use gam_models::response_geometry::fit_tangent_coordinates;
-use gam_solve::estimate::EstimationError;
 use gam_terms::inference::formula_dsl::{formula_response_column, formula_with_response};
 use ndarray::{Array1, Array2, ArrayD, Axis};
 use serde::{Deserialize, Serialize};
@@ -30,36 +29,6 @@ const SAVED_RESPONSE_GEOMETRY_VERSION: u64 = 1;
 
 /// The column the scalar template model is fitted on.
 const TEMPLATE_RESPONSE_COLUMN: &str = "__gamfit_response_geometry_shared";
-
-/// Why a response-geometry fit, load or prediction returned no result.
-#[derive(Debug)]
-pub enum ResponseGeometryError {
-    /// The request, the data or a saved container is not usable.
-    Invalid(String),
-    /// The scalar template fit failed.
-    Fit(WorkflowError),
-    /// The joint tangent REML failed; its typed error carries resume evidence.
-    Engine(EstimationError),
-    /// The fitted model cannot be saved.
-    Saved(SavedModelError),
-}
-
-impl std::fmt::Display for ResponseGeometryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(message) => f.write_str(message),
-            Self::Fit(error) => write!(f, "{error}"),
-            Self::Engine(error) => write!(f, "{error}"),
-            Self::Saved(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl From<String> for ResponseGeometryError {
-    fn from(message: String) -> Self {
-        Self::Invalid(message)
-    }
-}
 
 /// What a response-geometry fit takes beyond the formula, the table and the scalar fit
 /// configuration.
@@ -178,16 +147,17 @@ pub fn fit_response_geometry(
     formula: &str,
     request: &ResponseGeometryRequest,
     config: &str,
-) -> Result<ResponseGeometryModel, ResponseGeometryError> {
+) -> Result<ResponseGeometryModel, WorkflowError> {
     let document: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(config).map_err(|err| format!("invalid fit config object: {err}"))?;
     let unsupported = unsupported_request_fields(&document);
     if !unsupported.is_empty() {
-        return Err(ResponseGeometryError::Invalid(format!(
+        return Err(format!(
             "{} {} not supported with response_geometry",
             unsupported.iter().copied().collect::<Vec<_>>().join(", "),
             if unsupported.len() == 1 { "is" } else { "are" }
-        )));
+        )
+        .into());
     }
     let fit_config = gam_models::fit_request::parse_fit_config_json(Some(config))?;
     let weights_of = |dataset: &EncodedDataset| -> Result<Option<Array1<f64>>, String> {
@@ -199,7 +169,7 @@ pub fn fit_response_geometry(
     let kept: Vec<usize> = (0..dataset.values.nrows())
         .filter(|&row| all_weights.as_ref().is_none_or(|weights| weights[row] != 0.0))
         .collect();
-    let dataset = drop_zero_weight_rows(dataset, &fit_config).map_err(ResponseGeometryError::Fit)?;
+    let dataset = drop_zero_weight_rows(dataset, &fit_config)?;
     let weights = weights_of(&dataset)?;
 
     // The left side is only a label, and a formula may leave it out. A column of the response
@@ -212,8 +182,7 @@ pub fn fit_response_geometry(
         &labelled,
         &without_columns(&dataset, &request.response_columns),
         &fit_config,
-    )
-    .map_err(ResponseGeometryError::Fit)?;
+    )?;
 
     let columns = request.response_columns.len();
     let mut values = Array2::<f64>::zeros((kept.len(), columns));
@@ -221,24 +190,28 @@ pub fn fit_response_geometry(
         values.assign(&column(&dataset, name)?);
     }
     let geometry = ResponseGeometry::parse(&request.geometry, columns)?;
-    let base_point = geometry.base_point(values.view(), weights.as_ref().map(|w| w.view()))?;
-    let frame = geometry.tangent_frame(base_point.view())?;
+    let base_point = geometry
+        .base_point(values.view(), weights.as_ref().map(|w| w.view()))
+        .map_err(FitFailure::input)?;
+    let frame = geometry.tangent_frame(base_point.view()).map_err(FitFailure::numerical)?;
     if frame.dimension() == 0 {
-        return Err(ResponseGeometryError::Invalid(format!(
+        return Err(format!(
             "{geometry} with {columns} columns has only isolated points, so there is nothing to fit"
-        )));
+        )
+        .into());
     }
-    let tangents = geometry.log_map(values.view(), base_point.view())?;
+    let tangents =
+        geometry.log_map(values.view(), base_point.view()).map_err(FitFailure::input)?;
     let coordinates = frame.coordinates(tangents.view());
     let precision = match &request.fisher_rao_w {
         None => None,
         Some(form) => {
             if form.ndim() == 1 {
-                return Err(ResponseGeometryError::Invalid(
+                return Err(
                     "fisher_rao_w is a matrix, or one matrix per row; a number per row is what \
                      weights are"
-                        .to_string(),
-                ));
+                        .into(),
+                );
             }
             let rows = all_weights.map_or(kept.len(), |weights| weights.len());
             let forms = gam_geometry::fisher_rao::residual_forms(form.view(), rows, columns)?;
@@ -260,17 +233,16 @@ pub fn fit_response_geometry(
         formula_with_response(&automatic.formula, TEMPLATE_RESPONSE_COLUMN)?,
         &with_column(&dataset, TEMPLATE_RESPONSE_COLUMN, &template_response)?,
         &gaussian_identity(&fit_config),
-    )
-    .map_err(ResponseGeometryError::Fit)?;
+    )?;
     let mut notes = automatic.notes;
     notes.append(&mut payload.inference_notes);
     payload.inference_notes = notes;
     if design.affine_offset.iter().any(|value| *value != 0.0) {
-        return Err(ResponseGeometryError::Invalid(
+        return Err(
             "a smooth with a non-zero anchor is not supported with response_geometry: the anchor \
              is one number, and the tangent has several coordinates"
-                .to_string(),
-        ));
+                .into(),
+        );
     }
     let penalties: Vec<(usize, Array2<f64>)> = design
         .penalties
@@ -283,8 +255,7 @@ pub fn fit_response_geometry(
         weights.view(),
         precision.as_ref().map(|precision| precision.view()),
         &penalties,
-    )
-    .map_err(ResponseGeometryError::Engine)?;
+    )?;
     Ok(ResponseGeometryModel {
         formula: automatic.formula,
         response_geometry: geometry.to_string(),
@@ -309,16 +280,21 @@ pub fn fit_response_geometry(
 
 /// The unit vector along which `coordinates` vary most. The template is fitted on this
 /// direction, since the first coordinate may not vary at all, and the basis is arbitrary.
-fn principal_axis(coordinates: &Array2<f64>, weights: &Array1<f64>) -> Result<Array1<f64>, String> {
+fn principal_axis(
+    coordinates: &Array2<f64>,
+    weights: &Array1<f64>,
+) -> Result<Array1<f64>, FitFailure> {
     let weighted = coordinates * &weights.view().insert_axis(Axis(1));
     let (variances, axes) = coordinates
         .t()
         .dot(&weighted)
         .eigh(Side::Lower)
-        .map_err(|error| format!("the principal direction of the responses: {error}"))?;
+        .map_err(|error| {
+            FitFailure::numerical(format!("the principal direction of the responses: {error}"))
+        })?;
     let largest = (0..variances.len())
         .max_by(|&a, &b| variances[a].total_cmp(&variances[b]))
-        .ok_or_else(|| "the tangent space has no direction".to_string())?;
+        .ok_or_else(|| FitFailure::invariant("the tangent space has no direction"))?;
     Ok(axes.column(largest).to_owned())
 }
 
@@ -330,18 +306,21 @@ impl ResponseGeometryModel {
     }
 
     /// The response at the rows of `dataset`, which is in the template's schema.
-    pub fn predict(&self, dataset: EncodedDataset) -> Result<Array2<f64>, String> {
+    pub fn predict(&self, dataset: EncodedDataset) -> Result<Array2<f64>, WorkflowError> {
         let design = crate::predict::partial_effect::standard_mean_design(&self.template, dataset)?;
         if design.ncols() != self.coefficients.nrows() {
-            return Err(format!(
+            return Err(FitFailure::input(format!(
                 "response-geometry design has {} columns but the joint fit has {} coefficient rows",
                 design.ncols(),
                 self.coefficients.nrows()
-            ));
+            )).into());
         }
         let tangent = design.dot(&self.coefficients);
-        let geometry = ResponseGeometry::parse(&self.response_geometry, self.response_columns.len())?;
-        geometry.exp_map(tangent.view(), self.base_point.view())
+        let columns = self.response_columns.len();
+        let geometry = ResponseGeometry::parse(&self.response_geometry, columns)
+            .map_err(FitFailure::input)?;
+        let response = geometry.exp_map(tangent.view(), self.base_point.view());
+        Ok(response.map_err(FitFailure::numerical)?)
     }
 
     /// Everything the model reports: the fields of the fit without its coefficients.

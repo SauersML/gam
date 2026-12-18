@@ -235,6 +235,12 @@ def test_a_question_about_a_term_says_whether_the_rows_or_the_call_is_wrong():
         model.debiased_functional(rows, target="median")
 
 
+def test_a_row_that_is_no_composition_is_a_data_error():
+    rows = {"x": [0.0, 0.5, 1.0], "a": [0.5, 0.0, 0.4], "b": [0.5, 1.0, 0.6]}
+    with pytest.raises(gamfit.errors.DataError):
+        gamfit.fit(rows, "a ~ x", response_geometry="simplex", response_columns=["a", "b"])
+
+
 def test_an_unfitted_estimator_raises_not_fitted_error():
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:
