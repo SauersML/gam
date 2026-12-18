@@ -52,11 +52,10 @@ fn left_truncated_cohorts_fit_when_the_seed_smoothing_has_no_criterion_value() {
     }
 }
 
-/// Every third event has cause 2. The likelihood is a sum over the causes, each with the other
-/// one censored, so the joint fit exists where the single-cause fits do and has their slopes. They
-/// are not equal to the last digit, because the joint criterion also prices the mass of the
-/// monotone cone and so chooses slightly other strengths. The difference has to stay well inside
-/// the slope's sampling error.
+/// Every third event has cause 2. The likelihood and the criterion are sums over the causes, each
+/// with the other one censored, so the joint fit exists where the single-cause fits do and has
+/// their slopes. Only the place where the search over the strengths stops can differ, by far less
+/// than the slope's sampling error.
 #[test]
 fn left_truncated_competing_risks_fit_like_their_causes_alone() {
     let fit = |data: &EncodedDataset| {
@@ -83,7 +82,7 @@ fn left_truncated_competing_risks_fit_like_their_causes_alone() {
                 cause + 1
             );
             eprintln!("{told}");
-            assert!((slope - reference).abs() < 0.5 * error, "{told}");
+            assert!((slope - reference).abs() < 0.05 * error, "{told}");
         }
     }
 }
