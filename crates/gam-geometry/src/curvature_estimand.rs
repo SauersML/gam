@@ -106,15 +106,15 @@ impl KappaEstimateSupport {
 /// meaning, and nothing past it is a different model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeEstimateSupport {
-    /// `V_η = 0` with `V_ηη > 0` strictly inside the chart: an estimate, and the only case in
-    /// which the profile's envelope/Schur reduction applies.
+    /// `V_η = 0` strictly inside the chart, with a `V_ηη > 0` that the criterion resolves: an
+    /// estimate.
     Interior,
     /// `ℓ̂` is at the top of the chart, where the kernel is `−d_κ` to within `√ε` in every design
     /// entry.
     DistanceKernelLimit,
-    /// Pinned by an explicit `length_scale=`, at the evaluability wall, or otherwise not certified
-    /// as an interior minimizer. `η̂` is locally constant in κ, so the profile takes the plain κ
-    /// slice.
+    /// Pinned by an explicit `length_scale=`, at the evaluability wall, or on a stretch where the
+    /// criterion does not tell the range from its neighbours, as with a smooth that the penalty
+    /// has switched off.
     LocallyFixed,
 }
 

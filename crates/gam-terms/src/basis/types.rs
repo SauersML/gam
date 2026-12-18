@@ -1350,7 +1350,6 @@ pub struct PenaltyCandidate {
 
 #[derive(Clone, Debug)]
 pub struct CanonicalPenaltyBlock {
-    pub sym_penalty: Array2<f64>,
     pub eigenvalues: Array1<f64>,
     pub eigenvectors: Array2<f64>,
     pub rank: usize,

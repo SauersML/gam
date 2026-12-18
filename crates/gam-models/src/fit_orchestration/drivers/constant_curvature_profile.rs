@@ -187,6 +187,9 @@ struct ConstantCurvatureProfile<'a> {
     /// Coefficients of the profiled REML fit, `[1 | X]`: one representer per
     /// realized center plus the intercept. Sizes the outer engine's resolution.
     p_coefficients: usize,
+    /// The smallest `V_ηη` that the criterion resolves, `1/n`: a smaller one moves `V` over one
+    /// e-fold of the range by less than the `1/(2n)` at which every search here ends.
+    range_curvature_resolution: f64,
     cache: std::cell::RefCell<std::collections::HashMap<(u64, u64), ProfiledRemlPsiJet>>,
     /// Value-only cache for the bracketing scan; see [`Self::evaluate_value`].
     value_cache: std::cell::RefCell<std::collections::HashMap<(u64, u64), f64>>,
@@ -239,7 +242,7 @@ impl std::fmt::Debug for ConstantCurvatureProfile<'_> {
 /// `0.68 → 34 000` across the κ box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RangeSolveOutcome {
-    /// `V_ηη > 0` at an η strictly inside the box that the outer engine's
+    /// A resolved `V_ηη > 0` at an η strictly inside the box that the outer engine's
     /// stationarity certificate accepted and did not report as railed.
     /// The profile is read at the Newton minimizer of the jet's quadratic in
     /// η, so the residual `V_η` the certificate leaves costs `V_p′` nothing to
@@ -280,28 +283,12 @@ enum RangeSolveOutcome {
     /// reads `ℓ̂` alone cannot tell an arrival from a truncation, and the two
     /// support very different claims about the magnitude.
     DistanceKernelLimit,
-    /// The inner solve neither certified an interior stationary point nor
-    /// reached a face of the chart, or it certified one whose η-curvature is
-    /// non-positive — a maximum or a saddle in η, not the minimum the profile
-    /// is defined as.
-    ///
-    /// **There is no η̂ FUNCTION here, so there is no `dη̂/dκ` to assume.** The
-    /// three variants above each earn `dη̂/dκ = 0` from a theorem: a pin makes η
-    /// constant by construction, and an active bound makes it constant while the
-    /// bound stays active. This one earns nothing — the η it returns is a point
-    /// of a trajectory that stopped, and the next κ's trajectory stops somewhere
-    /// else. Taking the plain κ slice there reports `V_κ` as the derivative of
-    /// `V(κ, η̂(κ))`, which is wrong by exactly `V_η·η̂′` — and `V_η` is not small,
-    /// because not being small is what "uncertified" means.
-    ///
-    /// So [`ConstantCurvatureProfile::evaluate`] REFUSES on this variant rather
-    /// than substituting a derivative, the same way
-    /// [`ProfiledRemlPsiJet::eta_profiled_kappa_jet`] refuses a non-positive
-    /// `V_ηη` instead of dividing by it. It reports as `LocallyFixed` on the
-    /// user-facing [`gam_geometry::curvature_estimand::RangeEstimateSupport`],
-    /// whose contract already covers "otherwise not certified as an interior
-    /// minimizer".
-    Uncertified,
+    /// η̂ is certified inside the box and the criterion does not bend there by as much as it
+    /// resolves: no step of one e-fold in the range is known to raise it. So it is where the
+    /// penalty has switched the smooth off, since the intercept that is left has no range, and
+    /// `V_ηη` is rounding of either sign. The data don't tell this range from its neighbours. The
+    /// profile is reduced as at an interior minimum, with the resolution in the place of `V_ηη`.
+    Flat,
 }
 
 impl RangeSolveOutcome {
@@ -312,12 +299,12 @@ impl RangeSolveOutcome {
             Self::InteriorMinimum => RangeEstimateSupport::Interior,
             Self::DistanceKernelLimit => RangeEstimateSupport::DistanceKernelLimit,
             // Three internal states share one published one, and that is the
-            // published enum's own contract: "pinned by an explicit
-            // `length_scale=`, parked at the evaluability wall, or otherwise not
-            // certified as an interior minimizer". They are distinguished HERE
+            // published enum's own contract: pinned by an explicit
+            // `length_scale=`, parked at the evaluability wall, or not told
+            // apart from its neighbours. They are distinguished HERE
             // because they make different claims about `dη̂/dκ`, which is a
             // solver question rather than a reporting one.
-            Self::Pinned | Self::EvaluabilityWall | Self::Uncertified => {
+            Self::Pinned | Self::EvaluabilityWall | Self::Flat => {
                 RangeEstimateSupport::LocallyFixed
             }
         }
@@ -405,6 +392,7 @@ impl<'a> ConstantCurvatureProfile<'a> {
             eta_bracket: (span_lo.ln(), span_hi.ln()),
             eta_seed,
             p_coefficients: centers.nrows() + 1,
+            range_curvature_resolution: 1.0 / response.len() as f64,
             cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             value_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         })
@@ -522,15 +510,13 @@ impl<'a> ConstantCurvatureProfile<'a> {
     /// analytic ψ-gradient and curvature the jet already provides, the engine's
     /// seed cascade and stationarity certificate, and the domain `[lo, hi]`
     /// derived at construction (the distance-kernel limit above, the
-    /// evaluability wall below). The certificate's railed coordinate names a
-    /// wall outcome; a certified interior point with positive curvature is an
-    /// interior minimum; a point the certificate cannot vouch for is
-    /// `Uncertified`, and a search the engine could not certify at all is an
-    /// error.
+    /// evaluability wall below). The engine returns certified points only. A
+    /// railed coordinate names a wall outcome; at any other point `V_ηη` says
+    /// whether it is an interior minimum or a flat stretch.
     ///
     /// A search that stops where `V_ηη < 0` stopped on a concave shoulder — near the
     /// distance-kernel face `V ≈ V∞ − c·e^{−η}` its slope is exponentially small, so the
-    /// stationarity test can pass while the curvature refuses the point. On a concave stretch
+    /// certificate can hold there. On a concave stretch
     /// the minimum over the stretch lies at its end on the descent side, `−V_η`, so the search
     /// is run again from the wall on that side and the certified answer with the lower value
     /// is the range. Two flat fixtures stop there without it, at `ln ℓ = 8.58` with
@@ -545,17 +531,12 @@ impl<'a> ConstantCurvatureProfile<'a> {
         };
         let first = self.minimize_over_eta_from(kappa, self.eta_seed.clamp(lo, hi))?;
         let (_, first_jet, first_outcome) = &first;
-        if *first_outcome != RangeSolveOutcome::Uncertified || !(first_jet.hessian[1][1] < 0.0) {
+        if *first_outcome != RangeSolveOutcome::Flat || first_jet.hessian[1][1] >= 0.0 {
             return Ok(first);
         }
         let wall = if first_jet.gradient[1] > 0.0 { lo } else { hi };
         let second = self.minimize_over_eta_from(kappa, wall)?;
-        let (_, second_jet, second_outcome) = &second;
-        if *second_outcome != RangeSolveOutcome::Uncertified && second_jet.value <= first_jet.value {
-            Ok(second)
-        } else {
-            Ok(first)
-        }
+        Ok(if second.1.value <= first.1.value { second } else { first })
     }
 
     /// One range solve of [`Self::minimize_over_eta`] from the seed `seed`.
@@ -612,18 +593,14 @@ impl<'a> ConstantCurvatureProfile<'a> {
                 .iter()
                 .any(|fact| fact.theta <= 0.5 * (fact.lower + fact.upper))
         });
-        let curvature = jet.hessian[1][1];
         let outcome = if railed_at_upper {
             RangeSolveOutcome::DistanceKernelLimit
         } else if railed_at_lower {
             RangeSolveOutcome::EvaluabilityWall
-        } else if certificate.and_then(|c| c.hessian_psd()) != Some(false)
-            && curvature.is_finite()
-            && curvature > 0.0
-        {
+        } else if jet.hessian[1][1] > self.range_curvature_resolution {
             RangeSolveOutcome::InteriorMinimum
         } else {
-            RangeSolveOutcome::Uncertified
+            RangeSolveOutcome::Flat
         };
         // A certified η̂ whose slope still points at a face is not the minimum over
         // the derived range when that face is no higher: the profile is then the
@@ -632,7 +609,7 @@ impl<'a> ConstantCurvatureProfile<'a> {
         // distance-kernel face at ln ℓ = 18.3 — and reported an interior minimum at
         // ℓ = 2.3e6, whose value was the face's to 1.8e-4. One value evaluation at
         // the face decides it, with nothing to tune.
-        if outcome == RangeSolveOutcome::InteriorMinimum {
+        if matches!(outcome, RangeSolveOutcome::InteriorMinimum | RangeSolveOutcome::Flat) {
             let toward = if jet.gradient[1] < 0.0 {
                 Some((hi, RangeSolveOutcome::DistanceKernelLimit))
             } else if jet.gradient[1] > 0.0 {
@@ -658,36 +635,18 @@ impl<'a> ConstantCurvatureProfile<'a> {
     /// theorem with the certificate's residual `V_η` carried rather than
     /// dropped, and the Schur complement `V_p″ = V_κκ − V_κη²/V_ηη`.
     ///
-    /// Otherwise the answer depends on WHY there is no such point
-    /// ([`RangeSolveOutcome`]). Where `dη̂/dκ = 0` is a theorem — η pinned, or a chart bound
-    /// active — the plain κ slice IS the total derivative and is returned. At a stalled iterate it
-    /// is not: `ℓ̂` sweeps `0.68 → 34 000` across the κ box on the coverage fixture's geometry, so
-    /// `V_κ` is short of `dV/dκ` by `V_η·η̂′`, neither factor small. That is refused.
+    /// Where `dη̂/dκ = 0` is a theorem — η pinned, or a chart bound active — the plain κ slice IS
+    /// the total derivative and is returned ([`RangeSolveOutcome`]).
     fn evaluate(&self, kappa: f64) -> Result<(f64, f64, f64), EstimationError> {
-        let (eta, jet, outcome) = self.minimize_over_eta(kappa)?;
-        match outcome {
-            RangeSolveOutcome::InteriorMinimum => jet.eta_profiled_kappa_jet(),
-            // `dη̂/dκ = 0` is a theorem on all three of these — η is not a
-            // coordinate, or the bound it sits on is active — so the total
-            // derivative of `V(κ, η̂(κ))` IS the partial `V_κ`.
+        let (_, jet, outcome) = self.minimize_over_eta(kappa)?;
+        Ok(match outcome {
+            RangeSolveOutcome::InteriorMinimum | RangeSolveOutcome::Flat => {
+                jet.eta_profiled_kappa_jet(self.range_curvature_resolution)
+            }
             RangeSolveOutcome::Pinned
             | RangeSolveOutcome::EvaluabilityWall
-            | RangeSolveOutcome::DistanceKernelLimit => Ok(jet.kappa_slice()),
-            // And it is a theorem on none of the rest. See
-            // `RangeSolveOutcome::Uncertified`: the returned η is a point of a
-            // trajectory that stopped, so `V_κ` is wrong by `V_η·η̂′` with both
-            // factors unknown and `V_η` demonstrably not small.
-            RangeSolveOutcome::Uncertified => {
-                crate::bail_invalid_estim!(
-                    "constant-curvature profile has no derivative at κ = {kappa}: the inner \
-                     range solve stopped at ln ℓ = {eta} without certifying a stationary point \
-                     (V_η = {:.6e}, V_ηη = {:.6e}), so η̂ is not a differentiable function of κ \
-                     there and neither the envelope reduction nor the plain κ slice is V_p′",
-                    jet.gradient[1],
-                    jet.hessian[1][1],
-                )
-            }
-        }
+            | RangeSolveOutcome::DistanceKernelLimit => jet.kappa_slice(),
+        })
     }
 }
 
@@ -949,7 +908,7 @@ fn solve_constant_curvature_kappa_profile(
         RangeSolveOutcome::DistanceKernelLimit => "at the geodesic-distance limit",
         RangeSolveOutcome::Pinned => "pinned by the caller",
         RangeSolveOutcome::EvaluabilityWall => "at the evaluability wall",
-        RangeSolveOutcome::Uncertified => "UNCERTIFIED (no stationarity claim)",
+        RangeSolveOutcome::Flat => "not told apart from its neighbours",
     };
     log::debug!(
         "[spatial-kappa] continuous likelihood-profile optimum kappa_hat={:.6} \

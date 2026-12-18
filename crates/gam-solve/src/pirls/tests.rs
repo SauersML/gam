@@ -747,7 +747,11 @@ fn the_reported_log_likelihood_is_the_log_density() {
 
 /// A row as far out as a double reaches keeps the log-likelihood and the score that it has there. A
 /// window of ±700 on `η` once cut the posterior off (`None`: the value holds constants of `y`).
-/// Both are exponentials of their logarithms, and the rounding of a logarithm grows with its size.
+///
+/// The bar is the rounding of a logarithm. Each number is the exponential of its logarithm `l`, and
+/// an error of `l` is a relative error of the number. `l` is rounded when it is taken and when it
+/// is added to, by at most `ε|l|/2` each time, so by `ε|l|`. The largest number here is 1e308, whose
+/// `l` is 709.2: `2.2e-16 · 709.2 = 1.6e-13`, and 1.7e-13 with the 1e-14 for everything else.
 #[test]
 fn a_row_far_out_keeps_its_log_likelihood() {
     use StandardLink::{CLogLog, Log, Logit, Probit};
