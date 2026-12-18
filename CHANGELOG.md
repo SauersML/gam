@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Rust: a custom family has six methods fewer, and the curvature's derivatives have eight instead of
+  fifteen.** `CustomFamily` loses the flags `inner_coefficient_hessian_hvp_available`,
+  `inner_joint_workspace_gradient_available`, `inner_joint_workspace_log_likelihood_available` and
+  `outer_hyper_hessian_hvp_available`, and the two workspace methods ending in `_with_options`; the solver asks
+  the workspace what it holds. `outer_hyper_hessian_dense_available` is now `outer_hessian_available`. A
+  workspace gives its Hessian as one matrix and no longer as products. A `HessianDerivativeProvider` that
+  leaves out how the mode's response moves with the coefficients is refused where that is needed, instead of
+  being read as constant.
 - **`gamfit.reml.gaussian_reml_fit_blocks` takes several responses.** The columns of `y` share the smoothing
   parameters and each has its own variance, as in `gaussian_reml_fit`. The gradients in `state` cover them
   all.
