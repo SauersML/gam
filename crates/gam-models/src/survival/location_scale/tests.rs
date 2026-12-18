@@ -1054,11 +1054,8 @@ fn survival_ls_joint_directional_derivative_time_varying_body() {
                 row_kernel_directional_derivative_generic(&kernel, &RowSet::All, dir_slice)
                     .expect("tower-certified directional derivative");
             let hand = family
-                .exact_newton_joint_hessian_directional_derivative_rescaled_from_parts(
-                    &direction, &dynamic, 0.0,
-                )
-                .expect("hand directional derivative")
-                .expect("hand directional derivative present");
+                .joint_hessian_along(&dynamic, 0.0, &RowSet::All, &direction)
+                .expect("hand directional derivative");
             assert_eq!(reference.dim(), hand.dim(), "directional dH shape");
             for ((a, b), &want) in reference.indexed_iter() {
                 let got = hand[[a, b]];
@@ -1084,7 +1081,6 @@ fn packed_sls_dense(
         .survival_ls_coefficient_hessian(
             &dynamic,
             deriv_log_scale,
-            None,
             SlsCoefficientHessianTarget::DenseFull,
         )
         .expect("packed SLS dense Hessian")

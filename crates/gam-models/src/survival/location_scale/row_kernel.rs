@@ -1350,30 +1350,6 @@ pub(crate) fn axpy_dense_row_into(jac: &Array2<f64>, row: usize, alpha: f64, out
     }
 }
 
-pub(crate) fn row_set_from_survival_mask(
-    row_mask: Option<&Array1<f64>>,
-    n: usize,
-) -> crate::row_kernel::RowSet {
-    let Some(mask) = row_mask else {
-        return crate::row_kernel::RowSet::All;
-    };
-    let rows = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &weight)| {
-            (weight != 0.0).then_some(crate::outer_subsample::WeightedOuterRow {
-                index,
-                weight,
-                stratum: 0,
-            })
-        })
-        .collect::<Vec<_>>();
-    crate::row_kernel::RowSet::Subsample {
-        rows: Arc::new(rows),
-        n_full: n,
-    }
-}
-
 /// The composed warp basis and every derivative order the row program's jet
 /// composes it at, at one row's entry and exit index. Each inner slice has one
 /// entry per wiggle column (`pw` long); bundling the slices keeps
@@ -2589,32 +2565,6 @@ enum SlsPairRowCoefficients<'a> {
     HessianDirectional(&'a [f64]),
 }
 
-/// The rows a packed pair lowering sums, each with the weight it carries: every
-/// row, scaled by an HT mask when one is given, or a Horvitz-Thompson row set's
-/// own rows and weights. Only the rows it lists are evaluated and closed.
-#[derive(Clone, Copy)]
-enum SlsLoweringRows<'a> {
-    All(Option<&'a Array1<f64>>),
-    Listed(&'a [crate::outer_subsample::WeightedOuterRow]),
-}
-
-impl SlsLoweringRows<'_> {
-    fn len(&self, n: usize) -> usize {
-        match self {
-            Self::All(_) => n,
-            Self::Listed(rows) => rows.len(),
-        }
-    }
-
-    /// The data row and weight of the lowering's `k`-th row.
-    fn row(&self, k: usize) -> (usize, Option<f64>) {
-        match self {
-            Self::All(mask) => (k, mask.map(|mask| mask[k])),
-            Self::Listed(rows) => (rows[k].index, Some(rows[k].weight)),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct SlsHessianPairGroup {
     left_channel: usize,
@@ -2708,31 +2658,17 @@ impl SurvivalLocationScaleFamily {
     /// derivative designs remove their pairs. Thus the 24 structural pairs
     /// become 12 cross products for invariant threshold/scale designs, 18 when
     /// one block is fully time-varying, and 24 when both are. Per-row coefficients
-    /// live in one slot-major `groups × n` buffer. An HT mask, when present, is
-    /// multiplied into each final grouped row coefficient exactly once.
+    /// live in one slot-major `groups × n` buffer.
     pub(crate) fn survival_ls_coefficient_hessian(
         &self,
         dynamic: &SurvivalDynamicGeometry,
         deriv_log_scale: f64,
-        row_mask: Option<&Array1<f64>>,
         target: SlsCoefficientHessianTarget,
     ) -> Result<SlsCoefficientHessian, String> {
-        if let Some(mask) = row_mask
-            && mask.len() != self.n
-        {
-            return Err(SurvivalLocationScaleError::DimensionMismatch {
-                reason: format!(
-                    "survival-LS coefficient Hessian mask length {} != row count {}",
-                    mask.len(),
-                    self.n
-                ),
-            }
-            .into());
-        }
         self.survival_ls_packed_pair_lowering(
             dynamic,
             deriv_log_scale,
-            SlsLoweringRows::All(row_mask),
+            &crate::row_kernel::RowSet::All,
             target,
             SlsPairRowCoefficients::Hessian,
         )
@@ -2758,22 +2694,18 @@ impl SurvivalLocationScaleFamily {
         rows: &crate::row_kernel::RowSet,
         d_beta: &[f64],
     ) -> Result<Array2<f64>, String> {
-        let rows = match rows {
-            crate::row_kernel::RowSet::All => SlsLoweringRows::All(None),
-            crate::row_kernel::RowSet::Subsample { rows, n_full } => {
-                if *n_full != self.n || rows.iter().any(|row| row.index >= self.n) {
-                    return Err(SurvivalLocationScaleError::DimensionMismatch {
-                        reason: format!(
-                            "survival-LS Hessian directional derivative: a row set over \
-                             {n_full} rows for a family of {}",
-                            self.n
-                        ),
-                    }
-                    .into());
-                }
-                SlsLoweringRows::Listed(rows)
+        if let crate::row_kernel::RowSet::Subsample { rows, n_full } = rows
+            && (*n_full != self.n || rows.iter().any(|row| row.index >= self.n))
+        {
+            return Err(SurvivalLocationScaleError::DimensionMismatch {
+                reason: format!(
+                    "survival-LS Hessian directional derivative: a row set over {n_full} rows \
+                     for a family of {}",
+                    self.n
+                ),
             }
-        };
+            .into());
+        }
         self.survival_ls_packed_pair_lowering(
             dynamic,
             deriv_log_scale,
@@ -2788,7 +2720,7 @@ impl SurvivalLocationScaleFamily {
         &self,
         dynamic: &SurvivalDynamicGeometry,
         deriv_log_scale: f64,
-        rows: SlsLoweringRows<'_>,
+        rows: &crate::row_kernel::RowSet,
         target: SlsCoefficientHessianTarget,
         row_coefficients: SlsPairRowCoefficients<'_>,
     ) -> Result<SlsCoefficientHessian, String> {
@@ -2908,10 +2840,10 @@ impl SurvivalLocationScaleFamily {
                 Some(std::array::from_fn::<_, SLS_ROW_K, _>(|channel| {
                     let d = d_beta.slice(s![offsets[channel / 3]..offsets[channel / 3 + 1]]);
                     designs[channel].map(|x| match rows {
-                        SlsLoweringRows::All(_) => x.dot(&d),
-                        SlsLoweringRows::Listed(listed) => Array1::from_shape_fn(listed.len(), |k| {
-                            x.row(listed[k].index).dot(&d)
-                        }),
+                        crate::row_kernel::RowSet::All => x.dot(&d),
+                        crate::row_kernel::RowSet::Subsample { rows, .. } => {
+                            Array1::from_shape_fn(rows.len(), |k| x.row(rows[k].index).dot(&d))
+                        }
                     })
                 }))
             }
@@ -2926,8 +2858,8 @@ impl SurvivalLocationScaleFamily {
         // amplifies back to a moderate O(1e149) information. The merged
         // coefficient is recomputed cancellation-free in the per-row loop below;
         // every non-far-tail row keeps the naive fold (moderate-regime bitwise).
-        // Weighted by the family weight only — the HT mask is applied uniformly
-        // inside the loop, exactly as it is to the compiled coefficients.
+        // Weighted by the family weight only: the row set's weight multiplies the
+        // finished coefficient below.
         let mut paired_s1 = Array1::<f64>::zeros(self.n);
         let mut paired_s2 = Array1::<f64>::zeros(self.n);
         let mut use_paired = vec![false; self.n];
@@ -2956,14 +2888,14 @@ impl SurvivalLocationScaleFamily {
             }
         }
 
-        let row_count = rows.len(self.n);
+        let row_count = rows.walk_len(self.n);
         let mut slots = Array2::<f64>::zeros((groups.len(), row_count));
         slots
             .axis_iter_mut(Axis(1))
             .into_par_iter()
             .enumerate()
             .try_for_each(|(k, mut row_slots)| -> Result<(), String> {
-                let (row, weight) = rows.row(k);
+                let (row, weight) = rows.row_at(k);
                 let (coefficients, entry_stack) = match channel_directions.as_ref() {
                     None => match kernel.row_nll_inputs_opt(row)? {
                         Some((primary, exact)) => (
@@ -3025,11 +2957,7 @@ impl SurvivalLocationScaleFamily {
                     }
                     // A zero-weight row contributes exactly 0, whatever its
                     // curvature: `0 * inf` must not become a NaN weight.
-                    row_slots[slot] = match weight {
-                        Some(weight) if weight == 0.0 => 0.0,
-                        Some(weight) => coefficient * weight,
-                        None => coefficient,
-                    };
+                    row_slots[slot] = if weight == 0.0 { 0.0 } else { coefficient * weight };
                 }
                 Ok(())
             })?;
@@ -3050,9 +2978,9 @@ impl SurvivalLocationScaleFamily {
         // Each group closes over the lowering's own design rows: a listed row set
         // gathers its rows, and every row of the full data is the design itself.
         let gathered = match rows {
-            SlsLoweringRows::All(_) => None,
-            SlsLoweringRows::Listed(listed) => {
-                let index = listed.iter().map(|row| row.index).collect::<Vec<_>>();
+            crate::row_kernel::RowSet::All => None,
+            crate::row_kernel::RowSet::Subsample { rows, .. } => {
+                let index = rows.iter().map(|row| row.index).collect::<Vec<_>>();
                 Some(designs.map(|design| design.map(|x| x.select(Axis(0), &index))))
             }
         };
