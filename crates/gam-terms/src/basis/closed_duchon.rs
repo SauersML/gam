@@ -565,6 +565,38 @@ mod tests {
         }
     }
 
+    /// With a length scale the terms are `(2/L)·ω^(−2p)·(κ² + ω²)^(−s)·cos(ωr)` at `ω = 2πk/L`, all
+    /// with a positive weight, so the matrix of any centers is positive definite. The open kernel at
+    /// the shorter distance around the circle was not (#2372).
+    #[test]
+    fn a_circle_with_a_length_scale_has_the_sum_of_its_waves_2372() {
+        let turn = std::f64::consts::TAU;
+        for length_scale in [0.1, 0.25, 0.5, 2.0, 5.0] {
+            let kappa: f64 = 1.0 / length_scale;
+            for s in 1..=3 {
+                let case = format!("length scale {length_scale}, s = {s}");
+                let kernel = BlendedCircleKernel::new(1.0, kappa, 1, s).expect("a kernel");
+                for r in [0.03, 0.17, 0.31, 0.5] {
+                    let series: f64 = (1..=4000)
+                        .map(|k| {
+                            let square = (turn * f64::from(k)).powi(2);
+                            let weight = 2.0 / (square * (kappa * kappa + square).powi(s as i32));
+                            weight * (turn * f64::from(k) * r).cos()
+                        })
+                        .sum();
+                    let gap = (kernel.value(r, 0.0) - series).abs();
+                    assert!(gap < 1e-6 * series.abs(), "{case}, r = {r}: off by {gap:e}");
+                }
+                let centers = [0.0, 0.11, 0.27, 0.53, 0.68, 0.9];
+                let gram = Array2::from_shape_fn((6, 6), |(i, j)| {
+                    kernel.value(centers[i], centers[j])
+                });
+                let (spectrum, _) = symmetrize(&gram).eigh(Side::Lower).expect("the spectrum");
+                assert!(spectrum.iter().all(|&value| value > 0.0), "{case}: {spectrum}");
+            }
+        }
+    }
+
     /// An open axis on which the centers have one value has no range to scale (#2469).
     #[test]
     fn an_open_axis_without_a_range_is_refused() {
