@@ -375,6 +375,8 @@ struct Rows {
     weight: f64,
     /// The weighted squares of the covariate about its mean.
     spread: f64,
+    /// Those of the response.
+    response_spread: f64,
     /// [`WorkingData::rows`].
     count: f64,
     scale: Scale,
@@ -417,12 +419,16 @@ impl Rows {
             seen.push(first, &mut row, response, weight);
         }
         let weight = data.weights.sum();
-        let mean = data.weights.dot(&x) / weight;
-        let apart = x.iter().zip(data.weights).map(|(x, weight)| weight * (x - mean).powi(2));
+        let spread = |values: ArrayView1<'_, f64>| {
+            let mean = data.weights.dot(&values) / weight;
+            let rows = values.iter().zip(data.weights);
+            rows.map(|(value, weight)| weight * (value - mean).powi(2)).sum::<f64>()
+        };
         Ok(Self {
             seen,
             weight,
-            spread: apart.sum(),
+            spread: spread(x),
+            response_spread: spread(data.response),
             count: data.rows(),
             scale: data.scale,
         })
@@ -738,7 +744,9 @@ impl SizeModel {
                 // Rounding is then as large as all that the rows say about a straight line.
                 if own >= 1.0 {
                     at_one_place += 1.0;
-                    apart += rows.seen.misfit;
+                    // After the first of these rows only rounding is left of the others, and as a
+                    // pivot it takes up what they miss.
+                    apart += rows.response_spread;
                     continue;
                 }
                 loose += own;

@@ -154,7 +154,12 @@ impl PenalizedRoot {
                 .find(|&own| own > 0.0)
                 .unwrap_or(1.0)
         });
-        let fit = shortest_least_squares(&stacked, &target, &size)
+        let row_lengths = (&stacked / &size).map_axis(Axis(1), length);
+        // `R` was rounded at the lengths of the design's columns, which are one in these units. Its
+        // short rows carry that too, and it is no direction that the rows see.
+        let mut rounded_at = row_lengths.clone();
+        rounded_at.slice_mut(s![..seen]).mapv_inplace(|own| own.max(1.0));
+        let fit = shortest_least_squares(&stacked, &target, &size, &rounded_at)
             .map_err(EstimationError::LinearSystemSolveFailed)?;
 
         let fitted = fit.range.dot(&fit.range.t().dot(&target));
@@ -169,16 +174,16 @@ impl PenalizedRoot {
             edf: fit.range.slice(s![..seen, ..]).iter().map(|v| v * v).sum(),
             beta: fit.solution,
         };
-        let row_lengths = (&stacked / &size).map_axis(Axis(1), length);
         let growth = gam_math::roundoff::accumulation_growth(end.max(1) * p);
-        // Row `s` of `B` is rounded by `γ‖b_s‖`. The directions left out are off by `B⁺` times that,
-        // so a row `r` that acts on none of them still reaches `γ·Σ_s |Q_r·Q_s|·‖b_s‖` along them.
+        // Row `s` of `B` is rounded by `γ·l_s`, with `l_s` in `rounded_at`. The directions left out
+        // are off by `B⁺` times that, so a row `r` that acts on none of them still reaches
+        // `γ·Σ_s |Q_r·Q_s|·l_s` along them.
         let lost_penalty = penalties.iter().flatten().position(|(own, _)| {
             own.clone().any(|row| {
                 let reach = fit.reach[row] - growth * row_lengths[row];
                 reach > 0.0 && {
                     let shared = fit.range.dot(&fit.range.row(row)).mapv(f64::abs);
-                    reach > growth * shared.dot(&row_lengths)
+                    reach > growth * shared.dot(&rounded_at)
                 }
             })
         });
@@ -515,7 +520,8 @@ mod tests {
             assert_eq!(
                 (root.rank(), root.lost_penalty()),
                 (rank, lost),
-                "direction {direction} at {strength:e}, the rows' weakest {weakest:e}"
+                "direction {direction} at {strength:e}, the rows' weakest {weakest:e}, pivots {}",
+                root.factor.diag()
             );
         }
     }

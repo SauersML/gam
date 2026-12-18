@@ -5,7 +5,7 @@ use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
 use gam::families::inference::coefficient_layout::draw_names;
 use gam::families::inference::saved_summary::prediction_model_class_label;
-use gam::sample::NutsConfig;
+use gam::sample::SamplingConfig;
 use ndarray::{Array2, ArrayView2};
 use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
 use pyo3::prelude::*;
@@ -32,8 +32,8 @@ fn sample_table(
     let model = Arc::clone(&model.model);
     let dataset = rows.training_rows(py, &model)?;
     let model_class = prediction_model_class_label(&model);
-    let default = NutsConfig::default();
-    let config = NutsConfig {
+    let default = SamplingConfig::default();
+    let config = SamplingConfig {
         n_samples: samples.unwrap_or(default.n_samples),
         seed: seed.unwrap_or(default.seed),
     };
@@ -51,7 +51,7 @@ fn sample_table(
     let settings = PyDict::new(py);
     settings.set_item("n_samples", config.n_samples)?;
     settings.set_item("n_warmup", draws.warmup_transitions)?;
-    settings.set_item("n_chains", gam::sample::NUTS_CHAINS)?;
+    settings.set_item("n_chains", gam::sample::CHAINS)?;
     settings.set_item("seed", config.seed)?;
     let out = PyDict::new(py);
     out.set_item("samples", draws.samples.into_pyarray(py))?;

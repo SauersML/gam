@@ -24,38 +24,18 @@ pub(crate) fn describe_thin_plate_center_request(strategy: &CenterStrategy) -> S
     }
 }
 
-pub(crate) fn rewrite_thin_plate_knots_error(
+/// Say which smooth a refused thin-plate basis was for and how many centers it asked for.
+pub(crate) fn name_thin_plate_term(
     err: BasisError,
     termname: &str,
     feature_count: usize,
     spec: &ThinPlateBasisSpec,
 ) -> BasisError {
     match err {
-        // Polynomial-nullspace shortfall reported directly by the kernel
-        // builder ("thin-plate spline requires at least N centers to span ...").
-        BasisError::InvalidInput(msg)
-            if msg.contains("thin-plate spline requires at least")
-                && (msg.contains("centers to span") || msg.contains("knots to span")) =>
-        {
-            let min_centers = crate::basis::thin_plate_polynomial_basis_dimension(feature_count);
-            let requested = describe_thin_plate_center_request(&spec.center_strategy);
-            BasisError::InvalidInput(format!(
-                "joint TPS term '{termname}' over {feature_count} covariates with {requested} is invalid; minimum centers is {min_centers}"
-            ))
-        }
-        // Insufficient-rows shortfall raised by `select_thin_plate_knots` when
-        // the requested center count exceeds the available row count. Rewrite
-        // it in term language so the diagnostic points at the smooth term and
-        // the polynomial-nullspace minimum the user needs to satisfy.
-        BasisError::InvalidInput(msg)
-            if msg.starts_with("requested ") && msg.contains(" knots but only ") =>
-        {
-            let min_centers = crate::basis::thin_plate_polynomial_basis_dimension(feature_count);
-            let requested = describe_thin_plate_center_request(&spec.center_strategy);
-            BasisError::InvalidInput(format!(
-                "joint TPS term '{termname}' over {feature_count} covariates with {requested} is invalid; minimum centers is {min_centers}"
-            ))
-        }
+        BasisError::InvalidInput(reason) => BasisError::InvalidInput(format!(
+            "thin-plate term '{termname}' over {feature_count} covariates with {}: {reason}",
+            describe_thin_plate_center_request(&spec.center_strategy)
+        )),
         other => other,
     }
 }
@@ -1701,9 +1681,35 @@ pub struct TermCollectionDesign {
     /// The global ranges whose levels are draws from the fitted prior: `group(g)`,
     /// the curves of `fs` and the slopes of `re`, but not a fixed factor.
     pub exchangeable_ranges: Vec<Range<usize>>,
+    /// The averages over the levels of the curves and slopes among them.
+    pub curve_averages: Vec<CurveAverage>,
     /// The cells of each random effect, in the order of `random_effect_ranges`.
     pub random_effect_cells: Vec<FrozenCells>,
     pub smooth: SmoothDesign,
+}
+
+/// The average over the levels of random curves of a covariate. The prior draws the levels around
+/// it, and where no term describes it, the data can still hold a curve that all levels share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurveAverage {
+    /// The coefficients of the curves, one level after the other.
+    pub columns: Range<usize>,
+    pub levels: usize,
+    /// The terms with a covariate of the curves, themselves included. Their effects are a part of
+    /// this average, and those of the other terms are not.
+    pub described_by: Vec<Range<usize>>,
+}
+
+impl CurveAverage {
+    /// The same average in a layout that puts `before` coefficients in front.
+    pub fn shifted(&self, before: usize) -> Self {
+        let shift = |range: &Range<usize>| before + range.start..before + range.end;
+        Self {
+            columns: shift(&self.columns),
+            levels: self.levels,
+            described_by: self.described_by.iter().map(shift).collect(),
+        }
+    }
 }
 
 impl TermCollectionDesign {
@@ -3379,16 +3385,11 @@ pub(crate) struct JointSpatialCenterGroupKey {
 
 pub fn spatial_term_min_center_count(term: &SmoothTermSpec) -> usize {
     match &term.basis {
-        SmoothBasisSpec::ThinPlate { feature_cols, .. } => feature_cols.len() + 1,
+        // The constant and one function that bends.
+        SmoothBasisSpec::ThinPlate { .. } => 2,
         SmoothBasisSpec::Duchon {
             feature_cols, spec, ..
-        } => match spec.nullspace_order {
-            crate::basis::DuchonNullspaceOrder::Zero => 1,
-            crate::basis::DuchonNullspaceOrder::Linear => feature_cols.len() + 1,
-            crate::basis::DuchonNullspaceOrder::Degree(degree) => {
-                crate::basis::duchon_nullspace_dimension(feature_cols.len(), degree)
-            }
-        },
+        } => spec.nullspace_order.polynomials(feature_cols.len()) + 1,
         SmoothBasisSpec::Matern { .. } => 1,
         _ => 1,
     }
@@ -3759,9 +3760,7 @@ pub fn auto_initial_length_scale(data: ArrayView2<'_, f64>, feature_cols: &[usiz
 /// `k > n` (a dense center request on a small cloud, the regime where an
 /// `n`-sized seed sits above the center spacing and over-smooths the centers
 /// into collinearity) the seed shrinks with `k` to the center spacing, keeping
-/// the requested centers numerically independent. This is the Matérn analogue of
-/// the Duchon-promotion "length_scale from center spacing" rule
-/// (`hybrid_duchon_promotion_length_scale`).
+/// the requested centers numerically independent.
 pub fn auto_initial_length_scale_for_centers(
     data: ArrayView2<'_, f64>,
     feature_cols: &[usize],
@@ -5786,32 +5785,19 @@ pub(crate) fn build_single_local_smooth_term_for(
                 spec_local.identifiability = SpatialIdentifiability::None;
             }
             let mut result = build_thin_plate_basis(x.view(), &spec_local).map_err(|err| {
-                let err = rewrite_thin_plate_knots_error(err, &term.name, feature_cols.len(), spec);
+                let err = name_thin_plate_term(err, &term.name, feature_cols.len(), spec);
                 name_thin_plate_outlier_span(err, &term.name, data, feature_cols)
             })?;
             // The metadata keeps lengths in the data's units; a rebuild divides them again.
-            match &mut result.metadata {
-                BasisMetadata::ThinPlate { input_scale, length_scale, .. } => {
-                    *input_scale = scale;
-                    *length_scale = crate::OriginalUnits::new(spec.length_scale);
-                }
-                // With too few centers for the thin plate's polynomials the builder takes a
-                // Duchon spline and a length scale of its own, measured between the
-                // standardized centers (#1091).
-                BasisMetadata::Duchon { input_scale, length_scale, .. } => {
-                    *input_scale = scale;
-                    *length_scale = length_scale.map(|own| {
-                        scale.to_original_units(crate::StandardizedUnits::new(own.original_value()))
-                    });
-                }
-                _ => {
-                    crate::bail_invalid_basis!(
-                        "term '{}' thin-plate build produced metadata that is neither ThinPlate \
-                         nor its Duchon auto-promotion, so the realized input scale cannot be frozen",
-                        term.name
-                    );
-                }
-            }
+            let BasisMetadata::ThinPlate { input_scale, length_scale, .. } = &mut result.metadata
+            else {
+                crate::bail_invalid_basis!(
+                    "the thin-plate build of term '{}' left metadata of another basis",
+                    term.name
+                );
+            };
+            *input_scale = scale;
+            *length_scale = crate::OriginalUnits::new(spec.length_scale);
             result
         }
         SmoothBasisSpec::Sphere { feature_cols, spec } => {

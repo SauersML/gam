@@ -639,21 +639,9 @@ fn orthonormal_column_range(c: &Array2<f64>) -> Array2<f64> {
 }
 
 #[test]
-fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
-    // Reproducer for the freezer falling into its catch-all "smooth
-    // metadata/spec type mismatch" arm whenever `build_thin_plate_basis`
-    // delegates to `build_duchon_basis` (the auto-promotion path that
-    // fires whenever canonical TPS is mathematically infeasible at the
-    // requested d, k).  Without the rewrite step in
-    // `freeze_term_collection_from_design`, the (ThinPlate spec, Duchon
-    // metadata) pairing aborts the entire fit at serialization time even
-    // though the fit itself succeeded against the promoted Duchon basis.
-    //
-    // d=5, k=10 hits the auto-promotion branch (canonical TPS at d=5 needs
-    // M(5, m=3)=21 polynomial columns, above k=10) AND the Duchon fallback
-    // is admissible (Linear nullspace at p=2 needs m_poly=6 centers, so
-    // k=10 ≥ 6, with the smallest s satisfying both 2(p+s) > d and
-    // 2s < d giving s=1).
+fn a_frozen_thin_plate_with_fewer_centers_than_quadratics_replays() {
+    // The thin plate of five covariates leaves 21 polynomials free. Ten centers leave the
+    // lines free and keep the kernel.
     let mut rng = StdRng::seed_from_u64(20260504);
     let n = 200usize;
     let mut data = Array2::<f64>::zeros((n, 5));
@@ -686,30 +674,14 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
     };
 
     let fit_design = build_term_collection_design(data.view(), &spec).unwrap_or_else(|e| panic!("{} failed: {:?}", "fit-time design", e));
-    // Confirm we actually exercised the auto-promotion branch.
-    let metadata = &fit_design
-        .smooth
-        .terms
-        .first()
-        .unwrap_or_else(|| panic!("{} failed", "at least one smooth term"))
-        .metadata;
-    assert!(
-        matches!(metadata, BasisMetadata::Duchon { .. }),
-        "expected auto-promotion to Duchon, got {metadata:?}"
-    );
+    let BasisMetadata::ThinPlate { centers, .. } = &fit_design.smooth.terms[0].metadata else {
+        panic!("a thin plate became {:?}", fit_design.smooth.terms[0].metadata);
+    };
+    assert_eq!(centers.nrows(), 10);
 
-    let frozen = freeze_term_collection_from_design(&spec, &fit_design).unwrap_or_else(|e| panic!("{} failed: {:?}",
-        "freeze must succeed across the auto-promoted (ThinPlate spec, Duchon metadata) pair", e
-    ));
-    assert!(
-        matches!(frozen.smooth_terms[0].basis, SmoothBasisSpec::Duchon { .. }),
-        "frozen spec should reflect the auto-promotion as a Duchon variant"
-    );
-
-    // Predict-time replay must reproduce the fit-time design bit-for-bit:
-    // the frozen Duchon spec carries the exact centers, power, and
-    // nullspace_order that the basis builder selected during the fit.
-    let replay_design = build_term_collection_design(data.view(), &frozen).unwrap_or_else(|e| panic!("{} failed: {:?}", "replay design", e));
+    let frozen = freeze_term_collection_from_design(&spec, &fit_design).expect("a frozen spec");
+    let replay_design =
+        build_term_collection_design(data.view(), &frozen).expect("the replayed design");
     let max_abs = fit_design
         .design
         .to_dense()
@@ -719,7 +691,7 @@ fn freeze_term_collection_handles_thin_plate_auto_promotion_to_duchon() {
         .fold(0.0_f64, f64::max);
     assert!(
         max_abs <= 1e-10,
-        "auto-promoted frozen replay changed realized design: max_abs={max_abs}"
+        "the replayed design is off by {max_abs}"
     );
 }
 
@@ -1441,7 +1413,7 @@ fn spatial_option5_preserves_lazy_thin_plate_terms_at_large_scale() {
     // `n · base_cols · 8` crosses the cap (`base_cols == k` for thin-plate).
     // We size that with *many rows and few centers* rather than many centers:
     // the build's only super-linear compute is the O(k^3)
-    // `thin_plate_kernel_constraint_nullspace` RRQR, and the downstream
+    // `thin_plate_side_conditions` RRQR, and the downstream
     // orthogonality check streams the lazy design in O(n · k) without ever
     // materializing the n×k block. The previous (17_000 × 2_000) pin forced a
     // 2_000×2_000 dense RRQR that, under the unoptimized `[profile.test]` build

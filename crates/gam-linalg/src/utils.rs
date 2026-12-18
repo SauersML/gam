@@ -1,7 +1,6 @@
 use crate::LinalgError;
 use crate::faer_ndarray::{
-    FaerArrayView, FaerCholeskyFactor, FaerLinalgError, array2_to_matmut,
-    factorize_symmetricwith_fallback,
+    FaerCholeskyFactor, array2_to_matmut, factorize_signed_symmetric, fast_ab,
 };
 use crate::faer_ndarray::{FaerCholesky, FaerEigh};
 use crate::matrix::symmetrize_in_place;
@@ -555,7 +554,7 @@ fn certify_symmetric_matrix_solution(
     allowed_backward_error: f64,
     label: &str,
 ) -> Result<SymmetricSolveCertificate, CertifiedSymmetricSolveError> {
-    let residual = matrix.dot(solution) - rhs;
+    let residual = fast_ab(matrix, solution) - rhs;
     certify_linear_system_residual(
         matrix.nrows(),
         matrix_max_abs,
@@ -696,7 +695,7 @@ fn certified_symmetric_matrix_solve(
             });
         }
     }
-    let factor = StableSolver::new().factorize(matrix).map_err(|error| {
+    let factor = factorize_signed_symmetric(matrix).map_err(|error| {
         CertifiedSymmetricSolveError::Factorization {
             label: label.to_string(),
             reason: error.to_string(),
@@ -780,36 +779,6 @@ pub fn certified_spd_inverse(
     label: &str,
 ) -> Result<CertifiedSpdInverse, CertifiedSymmetricSolveError> {
     certified_spd_factorize(matrix, assembly, label)?.inverse()
-}
-
-pub struct StableSolver;
-
-impl StableSolver {
-    pub const fn new() -> Self {
-        Self
-    }
-
-    pub fn factorize(
-        &self,
-        matrix: &Array2<f64>,
-    ) -> Result<crate::faer_ndarray::FaerSymmetricFactor, FaerLinalgError> {
-        let view = FaerArrayView::new(matrix);
-        factorize_symmetricwith_fallback(view.as_ref(), Side::Lower)
-    }
-
-    /// Generic factorize accepting any 2-D ndarray storage (owned or view).
-    /// Useful for hot loops that solve a contiguous subblock of a hoisted
-    /// workspace buffer without reallocating an owned `Array2`.
-    pub fn factorize_any<S>(
-        &self,
-        matrix: &ArrayBase<S, ndarray::Ix2>,
-    ) -> Result<crate::faer_ndarray::FaerSymmetricFactor, FaerLinalgError>
-    where
-        S: Data<Elem = f64>,
-    {
-        let view = FaerArrayView::new(matrix);
-        factorize_symmetricwith_fallback(view.as_ref(), Side::Lower)
-    }
 }
 
 pub fn row_mismatch_message(
@@ -1134,9 +1103,9 @@ where
 
 /// Weighted ridge (penalized least-squares) solve for a multi-output Gaussian
 /// response. Forms the weighted normal equations `XᵀWX (+ λ·penalty) β = XᵀWY`
-/// (row weights `W = diag(weights)`), factorizes the symmetric system via the
-/// Cholesky-with-fallback path, solves for the coefficients `(p, d)`, and
-/// returns `(coefficients, fitted = Xβ)`. Single source of truth shared by the
+/// (row weights `W = diag(weights)`), solves them by Cholesky for the coefficients
+/// `(p, d)`, and returns `(coefficients, fitted = Xβ)`. Rows and penalty that leave a
+/// coefficient undetermined are refused. Single source of truth shared by the
 /// `gaussian_weighted_ridge` FFI shim and any core consumer.
 pub fn gaussian_weighted_ridge(
     x: ArrayView2<'_, f64>,
@@ -1201,12 +1170,11 @@ pub fn gaussian_weighted_ridge(
         system += &(penalty.to_owned() * ridge_lambda);
     }
     let rhs = x.t().dot(&wy);
-    let factor =
-        factorize_symmetricwith_fallback(FaerArrayView::new(&system).as_ref(), Side::Lower)
-            .map_err(|err| format!("weighted ridge factorization failed: {err}"))?;
+    let factor = system.cholesky(Side::Lower).map_err(|error| {
+        format!("the weighted rows and the penalty do not determine every coefficient: {error}")
+    })?;
     let mut coefficients = rhs;
-    let mut coefficients_view = array2_to_matmut(&mut coefficients);
-    factor.solve_in_place(coefficients_view.as_mut());
+    factor.solve_mat_in_place(&mut coefficients);
     if coefficients.iter().any(|value| !value.is_finite()) {
         return Err("weighted ridge solve produced non-finite coefficients".to_string());
     }
@@ -1877,6 +1845,8 @@ mod tests {
         boundary_hit_step_fraction, solve_spd_pcg_with_info,
         solve_spd_pcg_with_info_into, splitmix64, splitmix64_hash,
     };
+    use crate::faer_ndarray::FaerCholesky;
+    use faer::Side;
     use ndarray::{Array1, array};
 
     /// Pin the canonical SplitMix64 stream to Vigna's reference sequence so the
@@ -1968,12 +1938,7 @@ mod tests {
         ];
         let rhs = array![1.0, -0.5, 2.0, 0.75];
         let precond = h.diag().to_owned();
-        let factor = super::StableSolver::new()
-            .factorize(&h)
-            .expect("dense SPD reference");
-        let mut dense = rhs.clone();
-        let mut dense_view = crate::faer_ndarray::array1_to_col_matmut(&mut dense);
-        factor.solve_in_place(dense_view.as_mut());
+        let dense = h.cholesky(Side::Lower).expect("dense SPD reference").solvevec(&rhs);
         let (pcg, info) = solve_spd_pcg_with_info_into(
             |v, out| {
                 let prod = h.dot(v);

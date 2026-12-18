@@ -3,10 +3,9 @@
 
 use crate::common::{dataset, saved};
 use gam::data::EncodedDataset;
-use gam::hmc::{NUTS_CHAINS, NutsConfig, PosteriorSampler};
 use gam::inference::model::FittedModel;
 use gam::predict::input::build_transformation_normal_observed_scores;
-use gam::sample::sample_saved_model;
+use gam::sample::{CHAINS, PosteriorSampler, SamplingConfig, sample_saved_model};
 use gam::test_support::rng::TestRng;
 use gam::test_support::synthetic::SplitMixNormalRng;
 use gam::FitConfig;
@@ -67,13 +66,13 @@ fn ctn_recovers_the_true_lognormal_transform_2600() {
 #[test]
 fn transformation_normal_draws_come_from_the_persisted_truncated_law_3724() {
     let (_, data, model) = lognormal();
-    let config = NutsConfig { n_samples: 1000, seed: 3724 };
+    let config = SamplingConfig { n_samples: 1000, seed: 3724 };
     let headers = model.training_headers.as_ref();
     let draws =
         sample_saved_model(&model, data.values.view(), &data.column_map(), headers, &config)
             .expect("posterior draws");
     assert_eq!(draws.sampler, PosteriorSampler::TruncatedLaplaceHmc);
-    assert_eq!(draws.samples.nrows(), 1000 * NUTS_CHAINS);
+    assert_eq!(draws.samples.nrows(), 1000 * CHAINS);
     assert!(draws.converged, "rhat {}, ess {}", draws.rhat, draws.ess);
     let published = &model.fit_result.as_ref().expect("a saved fit").beta;
     assert_eq!(draws.samples.ncols(), published.len());

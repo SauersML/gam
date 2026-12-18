@@ -34,7 +34,7 @@ pub enum RadialScalarKind {
     /// where z = r̃ / length_scale. With the operator's c=0, s_0 = r̃²,
     /// `shape_0 = q·s_0` and `shape_00 = t·s_0² + 2 q s_0` reproduce both
     /// derivatives exactly when q = φ'(r̃)/r̃ and t = (φ''(r̃) − q)/r̃².
-    ThinPlate { length_scale: f64, dim: usize },
+    ThinPlate { length_scale: f64, kernel: ThinPlateKernel },
 }
 
 impl RadialScalarKind {
@@ -80,32 +80,13 @@ impl RadialScalarKind {
                 MaternNu::FiveHalves | MaternNu::SevenHalves | MaternNu::NineHalves
             ),
             RadialScalarKind::Duchon { .. } => true,
-            RadialScalarKind::PureDuchon { .. } => {
-                let (alpha, is_log) = self.polyharmonic_exponent_and_log();
-                !is_log && alpha >= 4.0
-            }
+            // The block evaluates `φ(r) = c·r^α (log r)` with its own exponent
+            // `α = 2m − d`. It is not the ψ-scaling exponent `d − 2(p + s)` of
+            // `duchon_scaling_exponent`, which has the opposite sign and describes
+            // how the kernel moves with `κ`, not how it behaves at `r = 0`.
+            RadialScalarKind::PureDuchon { block, .. } => !block.is_log_case && block.power >= 4.0,
             RadialScalarKind::ThinPlate { .. } => false,
         }
-    }
-
-    /// The raw polyharmonic block's own exponent `α = 2m − d` and whether it is
-    /// the logarithmic case (`α` a non-negative even integer), as
-    /// `PolyharmonicBlockCoeff` evaluates `φ(r) = c·r^α (log r)`. It is not the
-    /// ψ-scaling exponent `d − 2(p + s)` of `duchon_scaling_exponent`, which has
-    /// the opposite sign and describes how the kernel moves with `κ`, not how it
-    /// behaves at `r = 0`.
-    fn polyharmonic_exponent_and_log(&self) -> (f64, bool) {
-        let (order, dim) = match self {
-            RadialScalarKind::PureDuchon { block, .. } => return (block.power, block.is_log_case),
-            RadialScalarKind::ThinPlate { dim, .. } => (thin_plate_penalty_order(*dim) as f64, *dim),
-            RadialScalarKind::Matern { .. } | RadialScalarKind::Duchon { .. } => return (f64::NAN, false),
-        };
-        let alpha = 2.0 * order - dim as f64;
-        let is_log = dim % 2 == 0 && {
-            let half = (alpha / 2.0).round();
-            half >= 0.0 && half * 2.0 == alpha
-        };
-        (alpha, is_log)
     }
 
     pub fn eval_design_triplet(&self, r: f64) -> Result<(f64, f64, f64), BasisError> {
@@ -151,7 +132,7 @@ impl RadialScalarKind {
                 }
                 Ok(block.operator_scalars(r))
             }
-            RadialScalarKind::ThinPlate { length_scale, dim } => {
+            RadialScalarKind::ThinPlate { length_scale, kernel } => {
                 // (q, t) individually diverge at r = 0 for ThinPlate
                 // (q = 2 log r + 1 → −∞ in dim 2, q = −1/r → −∞ in dim 3,
                 // t = 3/r → ∞ in dim 1, …) but the chain-rule coefficient
@@ -171,8 +152,7 @@ impl RadialScalarKind {
                     return Ok((0.0, 0.0, 0.0));
                 }
                 let scaled_r = r / *length_scale;
-                let (phi, phi_kernel_first, phi_kernel_second) =
-                    thin_plate_kernel_triplet_from_scaled_distance(scaled_r, *dim)?;
+                let (phi, phi_kernel_first, phi_kernel_second) = kernel.triplet(scaled_r)?;
                 // The implicit operator uses derivatives w.r.t. the unscaled r
                 // (the operator's chain rule will rescale them to ψ-derivatives
                 // via s_0 = r²). Convert φ'(z), φ''(z) → φ'(r), φ''(r) by the

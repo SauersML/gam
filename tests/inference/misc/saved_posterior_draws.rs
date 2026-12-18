@@ -3,7 +3,7 @@
 use crate::common::{SHAPES, assert_shape, config, dataset, grid, noisy_curve, saved};
 use gam::FitConfig;
 use gam::data::EncodedDataset;
-use gam::hmc::NutsConfig;
+use gam::sample::SamplingConfig;
 use gam::inference::model::FittedModel;
 use gam::sample::sample_saved_model;
 use gam::smooth::build_term_collection_design;
@@ -15,7 +15,7 @@ use std::f64::consts::TAU;
 /// One draw per row, given `rows` of the training columns.
 fn draws(model: &FittedModel, data: &EncodedDataset, rows: ArrayView2<f64>) -> Array2<f64> {
     let p = model.fit_result.as_ref().expect("a saved fit").beta.len();
-    let config = NutsConfig { n_samples: 600, seed: 1507 };
+    let config = SamplingConfig { n_samples: 600, seed: 1507 };
     let headers = model.training_headers.as_ref();
     let result = sample_saved_model(model, rows, &data.column_map(), headers, &config);
     let result = result.expect("posterior draws");

@@ -256,6 +256,55 @@ fn the_average_does_not_depend_on_the_strength_it_starts_from() {
     }
 }
 
+/// Three curves of four coefficients, each with a bend, a level and a slope, are read apart. A
+/// rotation that mixes all twelve leaves one set of them and the same directions.
+#[test]
+fn the_curves_of_a_group_smooth_have_their_own_shared_directions() {
+    let (curves, size) = (3, 4);
+    let columns = curves * size;
+    let of_each_curve = |rows: Array2<f64>| {
+        Array2::from_shape_fn((curves * rows.nrows(), columns), |(row, column)| {
+            let (curve, row) = (row / rows.nrows(), row % rows.nrows());
+            if column / size == curve { rows[[row, column % size]] } else { 0.0 }
+        })
+    };
+    let roots = [
+        array![[1.0, -2.0, 1.0, 0.0], [0.0, 1.0, -2.0, 1.0]],
+        array![[0.5, 0.5, 0.5, 0.5]],
+        array![[-0.6, -0.1, 0.2, 0.7]],
+    ]
+    .map(of_each_curve);
+    let normal = Array1::from_shape_fn(columns, |column| 1.0 + (column as f64).sin());
+    let normal = normal.view().insert_axis(Axis(1));
+    let mirror = Array2::<f64>::eye(columns) - normal.dot(&normal.t()) * (2.0 / normal.mapv(|x| x * x).sum());
+    let gram = Array2::eye(columns + 1);
+    let response = Array1::zeros(columns + 1);
+    let strengths = array![3.0, 0.2, 40.0];
+    let directions = |mix: &Array2<f64>, index: usize| {
+        let penalties = roots.each_ref().map(|root| penalty(root.dot(mix), 1, columns + 1));
+        let noise = NoiseVariance::Known(1.0);
+        let fit = QuadraticFit {
+            gram: &gram,
+            response: &response,
+            penalties: &penalties,
+            strengths: &strengths,
+            noise,
+        };
+        let shared = fit.shared_directions(index, 0.7).expect("a spectrum");
+        let mut pairs: Vec<_> = shared.held.into_iter().zip(shared.free).collect();
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pairs
+    };
+    for (index, root) in roots.iter().enumerate() {
+        let (apart, mixed) = (directions(&Array2::eye(columns), index), directions(&mirror, index));
+        assert_eq!((apart.len(), mixed.len()), (root.nrows(), root.nrows()));
+        for (apart, mixed) in apart.iter().zip(&mixed) {
+            let gap = (apart.0 - mixed.0).abs().max((apart.1 - mixed.1).abs());
+            assert!(gap <= 1e-12 * (1.0 + apart.0), "penalty {index}: {apart:?} against {mixed:?}");
+        }
+    }
+}
+
 /// A year instead of a decade in the unpenalized column changes nothing for the penalized ones.
 #[test]
 fn the_units_of_an_unpenalized_column_do_not_matter() {
@@ -610,14 +659,15 @@ fn a_held_coefficient_takes_no_part_in_what_the_others_lose() {
 }
 
 /// The powers of `x` between 1 and 1.01 are almost the same column, and two penalties hold every
-/// coefficient. Their narrowed directions span the same space twice, and the sum
-/// `1 + MᵀH⁻¹M` was rounded to a matrix without a factor.
+/// coefficient. The response is noise, so each penalty wants to be far stronger than it is. Their
+/// narrowed directions then span the same space twice, and the sum `1 + MᵀH⁻¹M` was rounded to a
+/// matrix without a factor.
 #[test]
 fn columns_that_are_almost_the_same_have_an_average() {
     let powers = 16;
     let x = |row: usize| 1.0 + 0.01 * (row as f64 + 0.5) / 200.0;
     let design = Array2::from_shape_fn((200, powers), |(row, power)| x(row).powi(power as i32));
-    let y = Array1::from_shape_fn(200, |row| (600.0 * x(row)).sin() + 0.3 * (2.3 * row as f64).cos());
+    let y = Array1::from_shape_fn(200, |row| 0.3 * (2.3 * row as f64).cos());
     let by_degree = Array2::from_diag(&Array1::from_shape_fn(powers, |power| (power as f64 + 1.0).powi(2)));
     let roots = [by_degree, Array2::eye(powers)];
     let example = Example::of(design.clone(), y, roots.iter().map(|root| penalty(root.clone(), 0, powers)).collect());
@@ -637,7 +687,7 @@ fn columns_that_are_almost_the_same_have_an_average() {
         }
         .smoothing_correction(&inverse_root, &Array2::zeros((2, 2)), &Array2::zeros((powers, 2)), None)
         .expect("an average");
-        assert!(correction.narrowing.ncols() > powers, "too few directions lose variance");
+        assert_eq!(correction.narrowing.ncols(), 2 * powers, "every direction loses variance");
         let root = correction.covariance_root(&inverse_root);
         let conditional = inverse_root.dot(&inverse_root.t()) * 0.05;
         let size = conditional.diag().iter().fold(0.0_f64, |size, &value| size.max(value));

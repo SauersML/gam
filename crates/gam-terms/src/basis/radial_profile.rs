@@ -319,7 +319,7 @@ impl RadialProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MaternNu, duchon_partial_fraction_coeffs};
+    use super::super::{MaternNu, ThinPlateKernel, duchon_partial_fraction_coeffs};
     use super::*;
 
     pub(crate) fn production_duchon_kind() -> RadialScalarKind {
@@ -402,7 +402,7 @@ mod tests {
         };
         for kind in [
             RadialScalarKind::Matern { length_scale: 0.3, nu: MaternNu::FiveHalves },
-            RadialScalarKind::ThinPlate { length_scale: 1.0, dim: 2 },
+            RadialScalarKind::ThinPlate { length_scale: 1.0, kernel: ThinPlateKernel::LogQuadratic },
         ] {
             assert!(!asks_for_radii(&kind, 1 << 40), "{kind:?}");
         }

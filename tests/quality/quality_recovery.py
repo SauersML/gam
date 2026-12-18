@@ -140,9 +140,9 @@ def test_flat_function_stays_flat(quality: Quality) -> None:
     ("terms", "change", "says"),
     [
         ("sphere(lat, lon, k=15)", {"lon": 10.0}, "(?i)constant|unique|degenerate"),
-        ("sphere(lat, lon, k=15, method=mgcv)", {}, "has been removed"),
-        ("sphere(lat, lon, k=15, method=pseudo)", {}, "has been removed"),
-        ("sphere(lat, lon, k=15, method=sos)", {}, "has been removed"),
+        ("sphere(lat, lon, k=15, method=mgcv)", {}, "must be one of: sobolev, harmonic"),
+        ("sphere(lat, lon, k=15, method=pseudo)", {}, "must be one of: sobolev, harmonic"),
+        ("sphere(lat, lon, k=15, method=sos)", {}, "must be one of: sobolev, harmonic"),
         ("sphere(lat, lon, k=15, penalty_order=1)", {}, "(?s)log-singular.*penalty_order|penalty_order.*log-singular"),
     ],
     ids=["constant_longitude", "method_mgcv", "method_pseudo", "method_sos", "penalty_order_1"],

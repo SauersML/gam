@@ -48,9 +48,11 @@ use crate::line_average::{Line, LineError, LinePoint, average_over_line};
 use crate::model_types::SmoothingCorrectionMethod;
 use faer::Side;
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerEigh, FaerQr, FaerSvd, householder_r, inverse_of_upper, rrqr_nullspace_basis,
+    FaerCholesky, FaerEigh, FaerQr, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, householder_r,
+    inverse_of_upper, rrqr_nullspace_basis,
 };
 use gam_linalg::roundoff::accumulation_growth;
+use gam_terms::basis::coupled_coefficients;
 use gam_terms::construction::CanonicalPenalty;
 use ndarray::{Array1, Array2, ArrayView2, Axis, ShapeBuilder, s};
 
@@ -110,8 +112,8 @@ impl AveragedCorrection {
             return root_of_the_sum(inverse_root * self.noise.sqrt(), &self.spread);
         }
         let identity = Array2::<f64>::eye(inverse_root.ncols());
-        let grown = householder_r(stacked(identity.view(), self.narrowing.t().dot(inverse_root).view()));
-        let narrowed = inverse_root.dot(&inverse_of_upper(&grown));
+        let grown = householder_r(stacked(identity.view(), fast_atb(&self.narrowing, inverse_root).view()));
+        let narrowed = fast_ab(inverse_root, &inverse_of_upper(&grown));
         root_of_the_sum(narrowed * self.noise.sqrt(), &self.spread)
     }
 }
@@ -259,7 +261,7 @@ impl QuadraticFit<'_> {
             let gained = Array2::from_diag(&change.mapv(|change| change.max(0.0).sqrt()));
             let added = householder_r(stacked(average.between.t(), gained.view()));
             spread
-                .append(Axis(1), average.directions.dot(&added.t()).view())
+                .append(Axis(1), fast_abt(&average.directions, &added).view())
                 .map_err(refused)?;
             for (direction, change) in change.into_iter().enumerate().filter(|&(_, change)| change < 0.0) {
                 // The part of the variance that is lost, over the part that is left.
@@ -282,8 +284,8 @@ impl QuadraticFit<'_> {
             spread.append(Axis(1), slopes.dot(&axes).view()).map_err(refused)?;
         }
         spread.push_column(shift.view()).map_err(refused)?;
-        let mut correction = spread.dot(&spread.t());
-        correction.scaled_add(noise - at_fit, &inverse_root.dot(&inverse_root.t()));
+        let mut correction = fast_ata(&spread.t());
+        correction.scaled_add(noise - at_fit, &fast_ata(&inverse_root.t()));
         if images.ncols() > 0 {
             // `H⁻¹ − (H + M·Mᵀ)⁻¹ = Z·S(1 + SᵀS)⁻¹Sᵀ·Zᵀ` with `S = ZᵀM`, as a square. The directions of
             // several penalties depend on each other, and `1 + MᵀH⁻¹M` as a sum loses its 1.
@@ -291,10 +293,10 @@ impl QuadraticFit<'_> {
                 Some(walls) => walls.root_along(inverse_root).map_err(LineError::Point)?,
                 None => inverse_root.clone(),
             };
-            let seen = root.t().dot(&images);
+            let seen = fast_atb(&root, &images);
             let grown = householder_r(stacked(Array2::eye(images.ncols()).view(), seen.view()));
-            let lost = root.dot(&seen.dot(&inverse_of_upper(&grown)));
-            correction.scaled_add(-noise, &lost.dot(&lost.t()));
+            let lost = fast_ab(&root, &fast_ab(&seen, &inverse_of_upper(&grown)));
+            correction.scaled_add(-noise, &fast_ata(&lost.t()));
         }
         gam_linalg::matrix::symmetrize_in_place(&mut correction);
         let method = SmoothingCorrectionMethod::AveragedOverStrengths { rho_dimension: searched, first_order };
@@ -325,20 +327,20 @@ impl QuadraticFit<'_> {
                 .slice_mut(s![columns.clone(), columns])
                 .scaled_add(strength, &penalty.local);
         }
-        let along = walls.map(|walls| walls.free.t().dot(&hessian).dot(&walls.free));
+        let along = walls.map(|walls| fast_ab(&fast_atb(&walls.free, &hessian), &walls.free));
         let Ok(factor) = along.as_ref().unwrap_or(&hessian).cholesky(Side::Lower) else {
             return Ok(None);
         };
         let mut solved = Array2::<f64>::zeros((p, penalty.root.nrows()));
         solved.slice_mut(s![block.clone(), ..]).assign(&penalty.root.t());
         if let Some(walls) = walls {
-            solved = walls.free.t().dot(&solved);
+            solved = fast_atb(&walls.free, &solved);
         }
         factor.solve_mat_in_place(&mut solved);
         if let Some(walls) = walls {
-            solved = walls.free.dot(&solved);
+            solved = fast_ab(&walls.free, &solved);
         }
-        let mut held = penalty.root.dot(&solved.slice(s![block, ..]));
+        let mut held = fast_ab(&penalty.root, &solved.slice(s![block, ..]));
         gam_linalg::matrix::symmetrize_in_place(&mut held);
         let (held, rotation) = held
             .eigh(Side::Lower)
@@ -348,8 +350,8 @@ impl QuadraticFit<'_> {
         if held.iter().any(|&held| !(held > 0.0)) {
             return Ok(None);
         }
-        let directions = solved.dot(&rotation);
-        let forces = penalty.root.t().dot(&rotation);
+        let directions = fast_ab(&solved, &rotation);
+        let forces = fast_atb(&penalty.root, &rotation);
         let mut pull = directions.t().dot(self.response);
         if let Some(Walls { mode, free, .. }) = walls {
             let held_at = mode - &free.dot(&free.t().dot(mode));
@@ -358,8 +360,8 @@ impl QuadraticFit<'_> {
 
         // `WᵀGW`, zero where it is only its own rounding.
         let sizes = directions.mapv(f64::abs);
-        let terms = (self.gram.mapv(f64::abs).dot(&sizes) * &sizes).sum_axis(Axis(0));
-        let mut seen = (self.gram.dot(&directions) * &directions).sum_axis(Axis(0));
+        let terms = (fast_ab(&self.gram.mapv(f64::abs), &sizes) * &sizes).sum_axis(Axis(0));
+        let mut seen = (fast_ab(self.gram, &directions) * &directions).sum_axis(Axis(0));
         seen.zip_mut_with(&terms, |seen, &terms| {
             if seen.abs() <= accumulation_growth(p) * terms {
                 *seen = 0.0;
@@ -370,7 +372,7 @@ impl QuadraticFit<'_> {
         }
         let mut free = seen.clone();
         for (other, penalty) in self.penalties.iter().enumerate().filter(|&(other, _)| other != index) {
-            let part = penalty.root.dot(&directions.slice(s![penalty.col_range.clone(), ..]));
+            let part = fast_ab(&penalty.root, &directions.slice(s![penalty.col_range.clone(), ..]));
             free.scaled_add(self.strengths[other], &column_squares(&part));
         }
         free /= &held;
@@ -459,39 +461,55 @@ impl QuadraticFit<'_> {
         if together.len() == 1 {
             return Ok(Directions { held: Array1::zeros(0), free: Array1::zeros(0) });
         }
-        // The roots are stacked and not the penalties added: a strength at its limit is larger than
-        // the others by more than the digits of a sum.
-        let rows = together.iter().map(|&other| self.penalties[other].root.nrows()).sum();
-        let mut stacked = Array2::<f64>::zeros((rows, span.len()));
-        let mut first = 0;
-        for &other in &together {
-            let penalty = &self.penalties[other];
-            let strength = if other == index { reference } else { self.strengths[other] };
-            let columns = penalty.col_range.start - span.start..penalty.col_range.end - span.start;
-            stacked
-                .slice_mut(s![first..first + penalty.root.nrows(), columns])
-                .assign(&(&penalty.root * strength.sqrt()));
-            first += penalty.root.nrows();
-        }
-        let (_, lengths, vectors) = stacked
-            .svd(false, true)
-            .map_err(|error| format!("the penalties together have no spectrum: {error:?}"))?;
-        let vectors = vectors.ok_or("the penalties together have no singular vectors")?;
-        let smallest = positive_eigenvalue_threshold(lengths.as_slice().ok_or("strided lengths")?);
-        let mut part = Array2::<f64>::zeros((self.penalties[index].root.nrows(), 0));
-        let own = &self.penalties[index];
-        let columns = own.col_range.start - span.start..own.col_range.end - span.start;
-        for (&length, vector) in lengths.iter().zip(vectors.rows()) {
-            if length > smallest {
-                let image = own.root.dot(&vector.slice(s![columns.clone()])) / length;
-                part.push_column(image.view()).map_err(|error| error.to_string())?;
+        // Coefficients that no row of a root ties together have directions of their own, as the levels
+        // of a group smooth do.
+        let mut tied = Array2::<f64>::zeros((span.len(), span.len()));
+        for penalty in together.iter().map(|&other| &self.penalties[other]) {
+            let before = penalty.col_range.start - span.start;
+            for row in penalty.root.rows() {
+                let mut acting = (0..row.len()).filter(|&column| row[column] != 0.0);
+                if let Some(first) = acting.next() {
+                    acting.for_each(|other| tied[[before + other, before + first]] = 1.0);
+                }
             }
         }
-        let mut held = part.dot(&part.t());
-        gam_linalg::matrix::symmetrize_in_place(&mut held);
-        let (held, _) = held
-            .eigh(Side::Lower)
-            .map_err(|error| format!("the shared directions have no spectrum: {error}"))?;
+        // The roots are stacked and not the penalties added: a strength at its limit is larger than
+        // the others by more than the digits of a sum.
+        let mut spectra = Vec::new();
+        for mut columns in coupled_coefficients(&tied) {
+            columns.iter_mut().for_each(|column| *column += span.start);
+            let mut stacked = Array2::<f64>::zeros((0, columns.len()));
+            for &other in &together {
+                let Some(penalty) = self.penalties[other].on_columns(&columns) else { continue };
+                let strength = if other == index { reference } else { self.strengths[other] };
+                let mut rows = Array2::<f64>::zeros((penalty.root.nrows(), columns.len()));
+                rows.slice_mut(s![.., penalty.place]).assign(&(&penalty.root * strength.sqrt()));
+                stacked.append(Axis(0), rows.view()).map_err(|error| error.to_string())?;
+            }
+            if stacked.is_empty() {
+                continue;
+            }
+            let (_, lengths, vectors) = stacked
+                .svd(false, true)
+                .map_err(|error| format!("the penalties together have no spectrum: {error:?}"))?;
+            let vectors = vectors.ok_or("the penalties together have no singular vectors")?;
+            spectra.push((columns, lengths, vectors));
+        }
+        let lengths: Vec<f64> = spectra.iter().flat_map(|(_, lengths, _)| lengths.to_vec()).collect();
+        let smallest = positive_eigenvalue_threshold(&lengths);
+        let mut held = Vec::new();
+        for (columns, lengths, vectors) in &spectra {
+            let Some(own) = self.penalties[index].on_columns(columns) else { continue };
+            let resolved: Vec<usize> = (0..lengths.len()).filter(|&at| lengths[at] > smallest).collect();
+            let vectors = vectors.select(Axis(0), &resolved);
+            let part = fast_abt(&own.root, &vectors.slice(s![.., own.place]))
+                / &lengths.select(Axis(0), &resolved);
+            let (values, _) = fast_ata(&part.t())
+                .eigh(Side::Lower)
+                .map_err(|error| format!("the shared directions have no spectrum: {error}"))?;
+            held.extend(values);
+        }
+        let held = Array1::from_vec(held);
         let free = held.mapv(|held| {
             let free = 1.0 - reference * held;
             if free > accumulation_growth(span.len()) { free } else { 0.0 }

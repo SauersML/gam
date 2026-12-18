@@ -54,6 +54,28 @@ fn span_row(x: f64, knots: &[f64], span: usize, degree: usize, order: usize, row
     }
 }
 
+/// The matrix with one row of `ncols` entries for each point of `data`. `fill` writes the rows of a
+/// run of points into zeros; more points than one task holds are split over the pool.
+pub(crate) fn matrix_by_rows(
+    data: ArrayView1<'_, f64>,
+    ncols: usize,
+    fill: impl Fn(&mut [f64], &[f64]) + Sync,
+) -> Array2<f64> {
+    let data = data.as_standard_layout();
+    let points = data.as_slice().expect("standard layout is contiguous");
+    let mut entries = vec![0.0; points.len() * ncols];
+    if points.len() <= ROWS_PER_TASK {
+        fill(&mut entries, points);
+    } else {
+        entries
+            .par_chunks_mut(ncols * ROWS_PER_TASK)
+            .zip(points.par_chunks(ROWS_PER_TASK))
+            .for_each(|(entries, points)| fill(entries, points));
+    }
+    Array2::from_shape_vec((points.len(), ncols), entries)
+        .expect("one block of ncols entries per point")
+}
+
 /// A one-dimensional basis with at most `support` nonzero functions at any
 /// point, adjacent when the columns are counted modulo `ncols`.
 pub(crate) trait BandedRows: std::fmt::Debug + Send + Sync {
@@ -78,9 +100,7 @@ pub(crate) trait BandedRows: std::fmt::Debug + Send + Sync {
 
     fn dense(&self, data: ArrayView1<'_, f64>) -> Array2<f64> {
         let ncols = self.ncols();
-        let data = data.as_standard_layout();
-        let points = data.as_slice().expect("standard layout is contiguous");
-        let fill = |entries: &mut [f64], points: &[f64]| {
+        matrix_by_rows(data, ncols, |entries, points| {
             let mut row = vec![0.0; self.support()];
             for (out, &x) in entries.chunks_exact_mut(ncols).zip(points) {
                 let first = self.row(x, &mut row);
@@ -88,18 +108,7 @@ pub(crate) trait BandedRows: std::fmt::Debug + Send + Sync {
                     out[self.column(first, offset)] = value;
                 }
             }
-        };
-        let mut entries = vec![0.0; points.len() * ncols];
-        if points.len() <= ROWS_PER_TASK {
-            fill(&mut entries, points);
-        } else {
-            entries
-                .par_chunks_mut(ncols * ROWS_PER_TASK)
-                .zip(points.par_chunks(ROWS_PER_TASK))
-                .for_each(|(entries, points)| fill(entries, points));
-        }
-        Array2::from_shape_vec((points.len(), ncols), entries)
-            .expect("one block of ncols entries per point")
+        })
     }
 
     /// The same matrix as [`Self::dense`], stored by columns with its exact

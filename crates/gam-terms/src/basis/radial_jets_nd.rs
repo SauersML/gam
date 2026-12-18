@@ -48,8 +48,7 @@ fn duchon_kernel_jets(
     power: usize,
 ) -> Result<impl Fn(f64) -> Result<DuchonRadialJets, BasisError>, BasisError> {
     let dim = centers.ncols();
-    let p_order =
-        duchon_p_from_nullspace_order(duchon_effective_nullspace_order(centers, nullspace_order));
+    let p_order = duchon_p_from_nullspace_order(nullspace_order);
     let (p_order, s_order, kappa) = match length_scale {
         Some(scale) => (
             p_order,
@@ -204,7 +203,6 @@ pub(crate) fn radial_input_location_jet_nd(
 /// `α·Φ_radial·Z` followed by the polynomial block `P`.
 struct DuchonAtom<'a> {
     centers: ArrayView2<'a, f64>,
-    /// The order the centers support, at most the one asked for.
     order: DuchonNullspaceOrder,
     /// `Z = null(P_centersᵀ)`, the null space of the polynomial constraints.
     z: Array2<f64>,
@@ -216,13 +214,13 @@ struct DuchonAtom<'a> {
 impl<'a> DuchonAtom<'a> {
     fn new(
         centers: ArrayView2<'a, f64>,
-        nullspace_order: DuchonNullspaceOrder,
+        order: DuchonNullspaceOrder,
     ) -> Result<Self, BasisError> {
         let dim = centers.ncols();
         if dim == 0 {
             crate::bail_invalid_basis!("Duchon atom: centers must have at least one column");
         }
-        let order = duchon_effective_nullspace_order(centers, nullspace_order);
+        ensure_centers_beyond_polynomials(centers, order)?;
         let p_order = duchon_p_from_nullspace_order(order);
         let z = kernel_constraint_nullspace_from_matrix(
             polynomial_block_from_order(centers, order).view(),

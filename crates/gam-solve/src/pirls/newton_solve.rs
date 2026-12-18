@@ -89,21 +89,22 @@ pub(crate) fn certify_positive_semidefinite_hessian(
 /// objective's values can resolve, `√ε·‖H‖₂`, raised to that floor.
 ///
 /// A symmetric solve does not know it is minimising: on an indefinite matrix
-/// the LLᵀ → LDLᵀ → LBLᵀ fallback returns the exact SADDLE step, the
-/// unperturbed-system certificate below passes on it, and the LM controller
-/// accepts it as a Newton step. A delayed-entry survival Hessian
+/// it returns the exact SADDLE step, the unperturbed-system certificate below
+/// passes on it, and the LM controller accepts it as a Newton step. A
+/// delayed-entry survival Hessian
 /// (`exp(η_exit)a₁a₁ᵀ − exp(η_entry)a₀a₀ᵀ`) is indefinite away from its mode,
 /// and that is how a heterogeneous-entry cohort crawled to its iteration cap
 /// (#2814). On the modified model convex directions keep their Newton step
 /// exactly, and a negative-curvature direction gets the long step whose length
 /// the damping and gain ratio then judge on the true objective. The floor is
 /// the resolvable curvature, not a tolerance; positive definite input is
-/// returned untouched, so every convex model is bit-for-bit as before.
+/// returned untouched, so every convex model is bit-for-bit as before. The
+/// Cholesky factor of the curvature comes with it.
 pub(super) fn descent_curvature(
     hessian: &Array2<f64>,
-) -> Result<std::borrow::Cow<'_, Array2<f64>>, EstimationError> {
-    if gam_linalg::faer_ndarray::FaerCholesky::cholesky(hessian, faer::Side::Lower).is_ok() {
-        return Ok(std::borrow::Cow::Borrowed(hessian));
+) -> Result<(std::borrow::Cow<'_, Array2<f64>>, FaerCholeskyFactor), EstimationError> {
+    if let Ok(factor) = hessian.cholesky(Side::Lower) {
+        return Ok((std::borrow::Cow::Borrowed(hessian), factor));
     }
     let (eigenvalues, eigenvectors) =
         gam_linalg::faer_ndarray::FaerEigh::eigh(hessian, faer::Side::Lower).map_err(|error| {
@@ -131,21 +132,9 @@ pub(super) fn descent_curvature(
          descent direction taken on the Gill–Murray modification floored at {floor:.3e}",
         eigenvalues.iter().copied().fold(f64::INFINITY, f64::min)
     );
-    Ok(std::borrow::Cow::Owned(modified))
-}
-
-pub(super) fn solve_direction_with_dense_factor(
-    factor: &FaerSymmetricFactor,
-    gradient: &Array1<f64>,
-    direction_out: &mut Array1<f64>,
-) {
-    if direction_out.len() != gradient.len() {
-        *direction_out = Array1::zeros(gradient.len());
-    }
-    direction_out.assign(gradient);
-    let mut rhsview = array1_to_col_matmut(direction_out);
-    factor.solve_in_place(rhsview.as_mut());
-    direction_out.mapv_inplace(|v| -v);
+    let factor =
+        modified.cholesky(Side::Lower).map_err(EstimationError::LinearSystemSolveFailed)?;
+    Ok((std::borrow::Cow::Owned(modified), factor))
 }
 
 /// Fold a working model's omitted objective curvature into the LM-regularized
@@ -191,20 +180,14 @@ pub(super) fn solve_newton_direction_dense(
 ) -> Result<(), EstimationError> {
     let dense_solve_start = std::time::Instant::now();
     let p = hessian.nrows();
-    if direction_out.len() != gradient.len() {
-        *direction_out = Array1::zeros(gradient.len());
-    }
 
     // One system, one host route, on every host (#3551). The direction is taken
     // on `descent_curvature(H)`, whose positive-definiteness test is itself a
     // host Cholesky, so a device factorization of the same p×p matrix could
     // only repeat that O(p³) work; and the raw `H` a device route would see is
     // exactly the indefinite matrix the #2814 Gill–Murray floor exists for.
-    let curvature = descent_curvature(hessian)?;
-    let factor = StableSolver::new()
-        .factorize(curvature.as_ref())
-        .map_err(EstimationError::LinearSystemSolveFailed)?;
-    solve_direction_with_dense_factor(&factor, gradient, direction_out);
+    let (curvature, factor) = descent_curvature(hessian)?;
+    *direction_out = -factor.solvevec(gradient);
 
     // Certify that `δ` solves the unperturbed system `C·δ = −g` by its
     // normwise backward error `‖C·δ + g‖∞ / (p‖C‖max‖δ‖∞ + ‖g‖∞)` against the
@@ -223,7 +206,7 @@ pub(super) fn solve_newton_direction_dense(
         &gradient.mapv(|g| -g).insert_axis(ndarray::Axis(1)),
         &direction_out.clone().insert_axis(ndarray::Axis(1)),
         &residual.insert_axis(ndarray::Axis(1)),
-        factor.solve_backward_band(curvature_max_abs),
+        gam_linalg::roundoff::cholesky_solve_backward_band(p),
         "PIRLS dense Newton direction",
     )
     .map_err(|error| {
@@ -1269,22 +1252,12 @@ pub(crate) fn solve_subsystem_direction(
     g_sub: ndarray::ArrayView1<f64>,
     out: &mut Array1<f64>,
 ) -> Result<(), EstimationError> {
-    let n = g_sub.len();
-    if out.len() != n {
-        *out = Array1::zeros(n);
-    }
     // The free block of an active-set step is a Newton direction of the same
     // minimisation: it is taken on the block's descent curvature (see
     // `descent_curvature`), never on a saddle of an indefinite block.
     let h_owned = h_sub.to_owned();
-    let curvature = descent_curvature(&h_owned)?;
-    let factor = StableSolver::new()
-        .factorize_any(curvature.as_ref())
-        .map_err(EstimationError::LinearSystemSolveFailed)?;
-    out.assign(&g_sub);
-    let mut rhs = array1_to_col_matmut(out);
-    factor.solve_in_place(rhs.as_mut());
-    out.mapv_inplace(|value| -value);
+    let (_, factor) = descent_curvature(&h_owned)?;
+    *out = -factor.solvevec(&g_sub.to_owned());
     if array_is_finite(out) {
         Ok(())
     } else {
@@ -1570,8 +1543,10 @@ pub(super) fn solve_newton_directionwith_linear_constraints(
     direction_out: &mut Array1<f64>,
     active_hint: Option<&mut Vec<usize>>,
 ) -> Result<(), EstimationError> {
+    // The constrained step descends as the free one does, on the same curvature.
+    let (curvature, _) = descent_curvature(hessian)?;
     active_set::solve_newton_direction_with_linear_constraints(
-        hessian,
+        curvature.as_ref(),
         gradient,
         beta,
         constraints,

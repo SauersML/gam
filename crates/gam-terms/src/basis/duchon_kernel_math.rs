@@ -20,7 +20,6 @@ pub(crate) fn build_duchon_collocation_operator_matriceswithworkspace(
     // quadrature of `∫‖Dᵠf‖²` (collocating at the `k` centers themselves — the
     // old `collocation_points == centers` special case — under-samples a
     // `k`-bump basis and is what made these penalties explode).
-    let nullspace_order = duchon_effective_nullspace_order(centers, nullspace_order);
     let p_order = duchon_p_from_nullspace_order(nullspace_order);
     let s_order: f64 = power;
     let p_colloc = collocation_points.nrows();
@@ -637,54 +636,6 @@ pub(crate) fn duchon_spec_supports_axis_psi(spec: &DuchonBasisSpec, dim: usize) 
         _ => return false,
     }
     spec.hybrid_s_order().is_ok()
-}
-
-/// Returns the effective Duchon null-space order, auto-degrading when the
-/// requested order leaves no radial kernel degrees of freedom.
-///
-/// The constrained kernel block has `centers.nrows() - rank(P)` columns, where
-/// `P` is the polynomial null-space block. A valid polynomial block with
-/// exactly as many centers as columns is still useless for smoothing: every
-/// center is consumed by the side constraints and the design collapses to the
-/// polynomial tail. Degrade to the highest lower null-space order with at
-/// least one constrained kernel column.
-pub fn duchon_effective_nullspace_order(
-    centers: ArrayView2<'_, f64>,
-    order: DuchonNullspaceOrder,
-) -> DuchonNullspaceOrder {
-    if order == DuchonNullspaceOrder::Zero {
-        return order;
-    }
-    let mut effective = order;
-    while effective != DuchonNullspaceOrder::Zero
-        && centers.nrows() <= polynomial_block_from_order(centers, effective).ncols()
-    {
-        effective = duchon_previous_nullspace_order(effective);
-    }
-    if effective != order {
-        // Dedup: warn only once per (rows, cols, requested_order) per process.
-        // BFGS × P-IRLS × derivative callsites hit this path many times.
-        static SEEN: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashSet<(usize, usize, DuchonNullspaceOrder)>>,
-        > = std::sync::OnceLock::new();
-        let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-        let key = (centers.nrows(), centers.ncols(), order);
-        let fresh = seen.lock().map(|mut s| s.insert(key)).unwrap_or(true);
-        if fresh {
-            let requested_cols = polynomial_block_from_order(centers, order).ncols();
-            let effective_cols = polynomial_block_from_order(centers, effective).ncols();
-            log::debug!(
-                "Duchon nullspace order={:?} in dim={} with {} centers leaves no radial kernel columns (polynomial_cols={}); degrading to {:?} (polynomial_cols={})",
-                order,
-                centers.ncols(),
-                centers.nrows(),
-                requested_cols,
-                effective,
-                effective_cols
-            );
-        }
-    }
-    effective
 }
 
 /// `n!` as `f64`, from the exact integer product: within one rounding of `n!`

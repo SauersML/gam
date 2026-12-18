@@ -123,12 +123,12 @@ fn adjudicate(objective: &mut RefusingCriterion, lambda_min: f64) -> SaddleAdjud
     )
 }
 
-/// The claim's resolvability is decided from `λ_min`, `α_max` and the resolution alone.
+/// Without a slope the claim's resolvability is decided from `λ_min`, `α_max` and the resolution.
 #[test]
 fn a_negative_curvature_claim_is_resolvable_iff_its_largest_step_clears_the_resolution_3036() {
     let Some(NegativeCurvatureClaim::Unresolvable {
         predicted_at_largest,
-    }) = negative_curvature_claim(UNRESOLVABLE_CURVATURE, ALPHA_MAX, RESOLUTION)
+    }) = negative_curvature_claim(UNRESOLVABLE_CURVATURE, 0.0, ALPHA_MAX, RESOLUTION)
     else {
         panic!("the issue's claim predicts 6.47e-7 against a resolution of 1.23e-5");
     };
@@ -139,7 +139,7 @@ fn a_negative_curvature_claim_is_resolvable_iff_its_largest_step_clears_the_reso
     assert!(predicted_at_largest * 18.0 < RESOLUTION);
 
     assert_eq!(
-        negative_curvature_claim(RESOLVABLE_CURVATURE, ALPHA_MAX, RESOLUTION),
+        negative_curvature_claim(RESOLVABLE_CURVATURE, 0.0, ALPHA_MAX, RESOLUTION),
         Some(NegativeCurvatureClaim::Resolvable {
             alpha_min: (2.0 * RESOLUTION / RESOLVABLE_CURVATURE.abs()).sqrt(),
         }),
@@ -149,7 +149,7 @@ fn a_negative_curvature_claim_is_resolvable_iff_its_largest_step_clears_the_reso
     // A prediction exactly at the resolution is not a decrease the criterion represents.
     let at_resolution = -2.0 * RESOLUTION / (ALPHA_MAX * ALPHA_MAX);
     assert!(matches!(
-        negative_curvature_claim(at_resolution, ALPHA_MAX, RESOLUTION),
+        negative_curvature_claim(at_resolution, 0.0, ALPHA_MAX, RESOLUTION),
         Some(NegativeCurvatureClaim::Unresolvable { .. })
     ));
 
@@ -163,7 +163,7 @@ fn a_negative_curvature_claim_is_resolvable_iff_its_largest_step_clears_the_reso
         (RESOLVABLE_CURVATURE, ALPHA_MAX, f64::INFINITY),
     ] {
         assert_eq!(
-            negative_curvature_claim(lambda_min, alpha_max, resolution),
+            negative_curvature_claim(lambda_min, 0.0, alpha_max, resolution),
             None,
             "({lambda_min}, {alpha_max}, {resolution}) carries no claim"
         );

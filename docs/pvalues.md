@@ -29,11 +29,16 @@ for row in model.summary().basis_checks:
   and is badly calibrated when the curve has been shrunk to nothing.
 - **The other terms** hardly matter, however strongly they were smoothed. What the data say
   clearly about their curves is taken out completely, and what the term shares with it
-  counts for neither. In an `s(x)`, thin-plate, `te`, `fs` or `sz` smooth with many functions
-  for the number of rows, the roughest bends keep the strength that the fit gave them, so a
-  large `k` costs the test little power. Other smooths, such as `matern`, `mjs` and `sphere`,
-  and those with a `shape=`, are taken out whole: beside a large one, a real effect needs
-  more rows.
+  counts for neither. In an `s(x)`, thin-plate or `te` smooth with many functions for the
+  number of rows, the roughest bends keep the strength that the fit gave them, so a large `k`
+  costs the test little power. Other smooths, such as `sz`, `matern`, `mjs` and `sphere`, and
+  those with a `shape=`, are taken out whole: beside a large one, a real effect needs more
+  rows.
+- **Beside `fs(x, site)`, write `s(x)` too** when the sites may share a curve. `fs` takes its
+  curves for random draws around zero, and a shared curve is not one. The tests of the other
+  terms allow for it, but the estimates do not: without `s(x)`, the slope of a covariate that
+  follows `x` takes a part of the shared curve over, with its standard error and, for an
+  unpenalized slope, its t test.
 - **A covariate that is constant within groups** is judged against the variation
   between the groups. With few groups its p-value can be too small. In 3,000 simulated
   datasets of 100 rows without an effect, 7.7% of the p-values of such a smooth were

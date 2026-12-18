@@ -680,7 +680,10 @@ fn refit_start(
     let mut start = current.log_strengths()?;
     let certificate = current.fit.artifacts.criterion_certificate.as_ref();
     for &railed in certificate.iter().flat_map(|certificate| &certificate.lambdas_railed) {
-        start[railed] = f64::NAN;
+        // The dispersion that a fit searches with its strengths comes after them.
+        if let Some(strength) = start.get_mut(railed) {
+            *strength = f64::NAN;
+        }
     }
     for refinement in refinements {
         let term = Some(refinement.term_name.as_str());
@@ -1066,7 +1069,7 @@ fn adaptive_refinements(
 #[cfg(test)]
 mod adaptive_spatial_resolution_tests {
     use super::{
-        AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FormulaFitResult,
+        AdaptiveRefinement, AdaptiveResolution, Dataset, FitConfig, FitResult, FormulaFitResult,
         OuterCriterionCertificate, OuterStationarityCertificate, ScoredSize, StandardFitResult,
         adaptive_refinements, asks_for_a_larger_size, certified_gain, chain_proposal, complete_fit,
         criterion_bounds, excess_scale, fit_criterion_bounds, fit_once, joint_refinement_prefix,
@@ -1455,6 +1458,24 @@ mod adaptive_spatial_resolution_tests {
         assert!(size.is_some_and(|size| (20..=140).contains(&size)), "{size:?}");
         let scale = excess_scale(standard_result(&wave).expect("a standard fit"));
         assert!(scale.is_some_and(|scale| scale > 3.0), "{scale:?}");
+    }
+
+    /// A Gaussian fit with a bounded slope searches its dispersion after its strengths. One at the
+    /// edge of that search is named by an index that no strength has, and the refit still starts.
+    #[test]
+    fn a_dispersion_at_its_edge_is_no_strength_to_start_from() {
+        let measured: Drawn = ("gaussian", |eta, turn| eta + turn - 0.5);
+        let rows = drawn_rows(measured, 1.0, 0.5).map(|[y, x, z]| [y, x, z, 1.0]);
+        let (_, outcome) = fit_rows("y ~ bounded(z, min=0, max=1) + s(x)", "gaussian", rows, None);
+        let FitResult::Standard(mut fit) = outcome.result else {
+            panic!("a standard fit");
+        };
+        let strengths = fit.log_strengths().expect("strengths");
+        let certificate = fit.fit.artifacts.criterion_certificate.as_mut();
+        certificate.expect("a certificate").lambdas_railed = vec![0, strengths.len()];
+        let start = refit_start(&fit, &[]).expect("a start");
+        assert!(start[0].is_nan());
+        assert_eq!(start[1..], strengths[1..]);
     }
 
     /// The weight of a count says how often its row was seen, so a table with weights and the

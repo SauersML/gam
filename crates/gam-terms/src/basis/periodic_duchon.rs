@@ -1888,8 +1888,7 @@ pub(crate) fn duchon_operator_penalty_candidates(
     // trend) still regularize — rather than failing the whole basis build. E.g.
     // order=0, d=3, s=1 gives `2(p+s)=4`, so tension and stiffness drop out
     // cleanly and the smooth is curvature + mass + trend.
-    let effective_order = duchon_effective_nullspace_order(centers, nullspace_order);
-    let p_order = duchon_p_from_nullspace_order(effective_order);
+    let p_order = duchon_p_from_nullspace_order(nullspace_order);
     let dim = centers.ncols();
     let two_pps = 2.0 * (p_order as f64 + power);
     want_tension = want_tension && two_pps > dim as f64 + 1.0;
@@ -2570,15 +2569,14 @@ mod hybrid_high_dim_psd_tests {
     fn hybrid_constrained_lambda_min(d: usize, s_order: usize) -> f64 {
         let centers = deterministic_centers(d, 4 * d);
         let nullspace = DuchonNullspaceOrder::Linear; // m = 2 ⇒ p = 2.
-        let effective = duchon_effective_nullspace_order(centers.view(), nullspace);
-        let poly_block = polynomial_block_from_order(centers.view(), effective);
+        let poly_block = polynomial_block_from_order(centers.view(), nullspace);
         let z = kernel_constraint_nullspace_from_matrix(poly_block.view())
             .expect("kernel null-space basis must build");
         let omega = duchon_constrained_bending_penalty(
             centers.view(),
             Some(1.0),
             s_order as f64,
-            effective,
+            nullspace,
             None,
             &z,
         )
@@ -2673,11 +2671,9 @@ mod hybrid_high_dim_psd_tests {
         let d = 6;
         let s_order = 2usize;
         let centers = deterministic_centers(d, 500);
-        let effective =
-            duchon_effective_nullspace_order(centers.view(), DuchonNullspaceOrder::Linear);
-        let p_order = duchon_p_from_nullspace_order(effective);
-        assert_eq!(p_order, 2, "the ladder is the fixture's Linear order");
-        let poly_block = polynomial_block_from_order(centers.view(), effective);
+        let linear = DuchonNullspaceOrder::Linear;
+        let p_order = duchon_p_from_nullspace_order(linear);
+        let poly_block = polynomial_block_from_order(centers.view(), linear);
         let z = kernel_constraint_nullspace_from_matrix(poly_block.view())
             .expect("kernel null-space basis must build");
         let column_l1 = (0..z.ncols())
@@ -2696,7 +2692,7 @@ mod hybrid_high_dim_psd_tests {
             centers.view(),
             None,
             s_order as f64,
-            effective,
+            linear,
             None,
         )
         .expect("pure centre kernel must build");
@@ -2710,7 +2706,7 @@ mod hybrid_high_dim_psd_tests {
                 centers.view(),
                 Some(length_scale),
                 s_order as f64,
-                effective,
+                linear,
                 None,
             )
             .expect("hybrid centre kernel must build");

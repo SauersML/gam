@@ -5,7 +5,8 @@
 // here is what it is given: the finer basis of a term, the rows, and the fitted model on them.
 
 use gam_terms::inference::basis_adequacy::{
-    BasisAdequacyResult, CanonicalExponentialFamily, NullModel, Refusal, gather_design_rows,
+    BasisAdequacyResult, CanonicalExponentialFamily, DesignRows, NullModel, Refusal,
+    gather_design_rows,
 };
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -329,9 +330,12 @@ fn standardized_covariates(
 /// The basis depends on its centers alone: a data-metric chart would make the
 /// enrichment's dimension depend on the rows it is evaluated at, and the
 /// reference d.f. of a test may not depend on that.
+///
+/// With no more centers than the constant and the linear functions there is no such spline.
+/// The smooths under test have those functions already.
 fn radial_enrichment(covariates: ArrayView2<'_, f64>, centers: usize) -> Option<Array2<f64>> {
     let dimension = covariates.ncols();
-    if dimension == 0 || centers < 2 {
+    if dimension == 0 || centers < dimension + 2 {
         return None;
     }
     let strategy = CenterStrategy::EqualMass {
@@ -498,7 +502,7 @@ fn canonical_model(
 /// The fitted model on `rows` at the penalized fit, for a score that is Gaussian or nearly so.
 /// `gathered` holds those rows of its design, which has `n` rows in all.
 fn model_at_fit(
-    gathered: Array2<f64>,
+    gathered: DesignRows,
     n: usize,
     fit: &UnifiedFitResult,
     rows: &[usize],
@@ -546,7 +550,8 @@ pub(crate) fn refinement_lack_of_fit(
         let given = gather_design_rows(given, &rows)?;
         fitted = ndarray::concatenate(Axis(1), &[fitted.view(), given.view()]).ok()?;
     }
-    let tested = model_at_fit(fitted, design.nrows(), fit, &rows).ok()?.test(finer).ok()?;
+    let model = model_at_fit(DesignRows::Dense(fitted), design.nrows(), fit, &rows).ok()?;
+    let tested = model.test(finer).ok()?;
     Some(tested.p_value)
 }
 
@@ -588,7 +593,7 @@ pub fn basis_adequacy_report(
     // Read once for all terms: a lazy design is computed as it is read.
     let model = match response.canonical_family {
         Some(family) => canonical_model(&design.design, fit, response, family, &rows),
-        None => gather_design_rows(&design.design, &rows)
+        None => DesignRows::of(&design.design, &rows)
             .ok_or(BasisAdequacyProvenance::StatisticUnavailable)
             .and_then(|gathered| model_at_fit(gathered, n_rows, fit, &rows)),
     };

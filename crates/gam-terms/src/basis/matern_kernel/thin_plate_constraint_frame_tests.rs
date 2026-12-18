@@ -8,7 +8,7 @@
 use crate::basis::{
     BasisMetadata, BasisWorkspace, CenterStrategy, PenaltySource, SpatialIdentifiability,
     ThinPlateBasisSpec, build_thin_plate_basiswithworkspace, build_thin_plate_penalty_matrices,
-    mean_centered_centers, thin_plate_kernel_constraint_nullspace,
+    mean_centered_centers, thin_plate_side_conditions,
 };
 use faer::Side;
 use gam_linalg::faer_ndarray::FaerEigh;
@@ -41,10 +41,10 @@ fn thin_plate_constraint_frame_is_translation_invariant() {
         let centered = mean_centered_centers(centers.view());
         let mut ws_raw = BasisWorkspace::default();
         let mut ws_centered = BasisWorkspace::default();
-        let z_raw = thin_plate_kernel_constraint_nullspace(centers.view(), &mut ws_raw.cache)
+        let (_, z_raw) = thin_plate_side_conditions(centers.view(), &mut ws_raw.cache)
             .expect("raw-center frame");
-        let z_centered =
-            thin_plate_kernel_constraint_nullspace(centered.view(), &mut ws_centered.cache)
+        let (_, z_centered) =
+            thin_plate_side_conditions(centered.view(), &mut ws_centered.cache)
                 .expect("centered-center frame");
         let diff = max_abs_diff(&z_raw, &z_centered);
         assert!(
@@ -80,11 +80,11 @@ fn a_thin_plate_penalty_times_its_scale_is_the_penalty() {
     else {
         panic!("a thin-plate build records its charts");
     };
-    let kernel = thin_plate_kernel_constraint_nullspace(centers.view(), &mut workspace.cache)
-        .expect("side conditions")
-        .dot(radial);
+    let (order, side_conditions) =
+        thin_plate_side_conditions(centers.view(), &mut workspace.cache).expect("side conditions");
+    let kernel = side_conditions.dot(radial);
     let (bending, ridge) =
-        build_thin_plate_penalty_matrices(centers.view(), length_scale, &kernel, true)
+        build_thin_plate_penalty_matrices(centers.view(), length_scale, order, &kernel, true)
             .expect("raw penalties");
     let restricted = |raw: &Array2<f64>| chart.t().dot(raw).dot(chart);
     let stored = |source: PenaltySource| {

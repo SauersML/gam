@@ -48,13 +48,12 @@ use super::{
 use super::{
     GamModelFinalState, WorkingModel, project_coefficients_to_lower_bounds, start_coefficients,
 };
-use crate::active_set;
 use crate::estimate::EstimationError;
 use crate::estimate::reml::penalized_root::PenaltyComponents;
 use crate::estimate::reml::projected_canonical_penalties;
 use faer::sparse::{SparseColMat, Triplet};
 use gam_linalg::matrix::{DesignMatrix, LinearOperator, ReparamOperator};
-use gam_linalg::utils::StableSolver;
+use gam_linalg::faer_ndarray::factorize_signed_symmetric;
 use gam_problem::{
     Coefficients, GlmLikelihoodSpec, InverseLink, LinearPredictor, LinkFunction,
     LogSmoothingParamsView, ResolvedLikelihoodScale, ResponseFamily,
@@ -970,72 +969,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     if let Some(lb) = penalty.coefficient_lower_bounds {
         project_coefficients_to_lower_bounds(&mut start, lb);
     }
-    let initial_beta = in_solve_frame(&start);
-    let initial_beta = if let Some(constraints) = linear_constraints.as_ref() {
-        // Worst per-row *scaled* (geometric) slack of the current seed against the
-        // constraint cone. Negative ⇒ the seed violates a row; ~0 ⇒ the seed sits
-        // ON the boundary (for a homogeneous convex/concave second-difference
-        // cone, `β = 0` — the unconstrained Gaussian seed — sits on EVERY row's
-        // boundary, i.e. the cone vertex). Either way the seed must be pushed
-        // strictly into the interior before P-IRLS starts.
-        let mut min_scaled_slack = f64::INFINITY;
-        for i in 0..constraints.a.nrows() {
-            let norm = constraints.a.row(i).dot(&constraints.a.row(i)).sqrt();
-            let inv = if norm > 0.0 { 1.0 / norm } else { 0.0 };
-            let slack = (constraints.a.row(i).dot(&initial_beta) - constraints.b[i]) * inv;
-            min_scaled_slack = min_scaled_slack.min(slack);
-        }
-        // Push the seed to the nearest STRICTLY-INTERIOR feasible point whenever
-        // any row is tight or violated. A seed on the cone boundary (most acutely
-        // the vertex `β = 0`) hands the inner active-set QP an all-rows-active
-        // working set, where it stalls on a degenerate, non-stationary face — so
-        // the fit silently diverges (or aborts in release) between a cold and a
-        // warm warm-start cache (#873). A strictly-interior seed makes the QP's
-        // initial active set empty; it then adds only the genuinely binding rows
-        // and converges to the certified constrained optimum regardless of cache
-        // state. The projection keeps the data-driven curvature of `initial_beta`
-        // and falls back to the min-norm feasible point only if it cannot certify
-        // a strictly-interior solution.
-        //
-        // The min-norm fallback (`feasible_point_for_linear_constraints`) is only
-        // used for a NON-homogeneous cone (`b ≠ 0`), where it returns a genuine
-        // interior-of-the-offset-polyhedron point. For a HOMOGENEOUS shape cone
-        // (the convex/concave second-difference rows, where every row is active at
-        // `β = 0` under the solver's own activity tolerance
-        // `|b_i| ≤ ACTIVE_SET_PRIMAL_FEASIBILITY_TOL·‖a_i‖`, in the geometric units
-        // the active face uses, not an absolute band on raw `b`; #2469) that function
-        // returns the minimum-norm feasible point `β = 0`, which is the cone
-        // *vertex*: the exact all-rows-tight degenerate seed #873 is about. Taking
-        // it would silently reintroduce the #873 pathology whenever the strict
-        // projection rarely fails to certify. So for a homogeneous cone we skip the
-        // vertex fallback entirely and prefer the data-driven `initial_beta`: it
-        // violates at most *some* rows (a lower-dimensional, non-degenerate face the
-        // inner active-set QP can recover from), strictly better than the vertex
-        // where *every* row is simultaneously tight.
-        let cone_is_homogeneous = (0..constraints.b.len()).all(|row| {
-            let norm = constraints.a.row(row).dot(&constraints.a.row(row)).sqrt();
-            constraints.b[row].abs() <= crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL * norm
-        });
-        if min_scaled_slack < active_set::interior_seed_margin() {
-            let projected =
-                active_set::project_point_strictly_into_feasible_cone(&initial_beta, constraints)
-                    .or_else(|| {
-                        if cone_is_homogeneous {
-                            None
-                        } else {
-                            active_set::feasible_point_for_linear_constraints(
-                                constraints,
-                                initial_beta.len(),
-                            )
-                        }
-                    });
-            projected.unwrap_or(initial_beta)
-        } else {
-            initial_beta
-        }
-    } else {
-        initial_beta
-    };
     // Inner P-IRLS Firth activation. The inner penalized objective must match
     // the objective the REML outer derivatives are assembled against: the outer
     // path carries the Jeffreys/Firth score+curvature only when the caller set
@@ -1082,7 +1015,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
 
     let mut working_summary = runworking_model_pirls(
         &mut working_model,
-        Coefficients::new(initial_beta),
+        Coefficients::new(in_solve_frame(&start)),
         &options,
         Some(&mut iteration_logger),
     )?;
@@ -1131,7 +1064,7 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
     let stabilizedhessian_transformed = penalized_hessian_transformed.clone();
     let edf = match penalized_hessian_transformed.as_dense() {
         Some(dense) => calculate_edf_from_factor(
-            &StableSolver::new().factorize(dense).map_err(|_| {
+            &factorize_signed_symmetric(dense).map_err(|_| {
                 EstimationError::InnerSolveUnresolvedAtRho {
                     context: "penalized Hessian stable factorization",
                 }
