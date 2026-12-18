@@ -338,9 +338,7 @@ impl JointJeffreysPlan {
                 band.dim()
             ));
         }
-        let magnitude = self.basis.mapv(f64::abs);
-        let reduced = magnitude.t().dot(&band.dot(&magnitude));
-        self.assembly_band = reduced.iter().map(|value| value * value).sum::<f64>().sqrt();
+        self.assembly_band = reduced_band(band, self.basis.view());
         self.information_rounding_band += self.assembly_band;
         Ok(())
     }
@@ -588,23 +586,20 @@ fn expected_shape(
 /// The rounding that forming `Z_Jᵀ·(H·Z_J)` leaves in its spectrum.
 ///
 /// Every entry is rounded along `2p + 1` operations (Higham, *ASNA* 2nd ed., §3.5):
-/// `|fl(H_id) − H_id|_ij ≤ γ_{2p+1}·Σ_ab |z_ai|·|H_ab|·|z_bj| ≤ γ_{2p+1}·M·‖z_i‖₁·‖z_j‖₁`, with
-/// `M` the largest `|H_ab|` on the support of `Z_J`. The last bound is `M` times a rank-one
-/// matrix of norm `Σ_i ‖z_i‖₁²`, and by Weyl an eigenvalue moves by no more.
+/// `|fl(H_id) − H_id| ≤ γ_{2p+1}·|Z_J|ᵀ·|H|·|Z_J|`, and by Weyl an eigenvalue moves by no more
+/// than the norm of that. A covariate in large units has large entries in `H` and small ones in
+/// `Z_J`, so only their products say how large the terms of an entry are.
 fn formation_band(h_joint: ArrayView2<'_, f64>, z_j: ArrayView2<'_, f64>) -> f64 {
-    let support: Vec<usize> = (0..z_j.nrows())
-        .filter(|&row| z_j.row(row).iter().any(|&value| value != 0.0))
-        .collect();
-    let largest = support
-        .iter()
-        .flat_map(|&a| support.iter().map(move |&b| h_joint[[a, b]].abs()))
-        .fold(0.0_f64, f64::max);
-    let norms: f64 = z_j
-        .columns()
-        .into_iter()
-        .map(|column| column.iter().map(|value| value.abs()).sum::<f64>().powi(2))
-        .sum();
-    gam_linalg::roundoff::accumulation_growth(2 * z_j.nrows() + 1) * largest * norms
+    let growth = gam_linalg::roundoff::accumulation_growth(2 * z_j.nrows() + 1);
+    growth * reduced_band(h_joint.mapv(f64::abs).view(), z_j)
+}
+
+/// `‖|Z|ᵀ·B·|Z|‖`, which bounds how far an eigenvalue of `Zᵀ·H·Z` moves where `B` bounds how far
+/// each entry of `H` does.
+fn reduced_band(band: ArrayView2<'_, f64>, basis: ArrayView2<'_, f64>) -> f64 {
+    let magnitude = basis.mapv(f64::abs);
+    let reduced = magnitude.t().dot(&band.dot(&magnitude));
+    reduced.iter().map(|value| value * value).sum::<f64>().sqrt()
 }
 
 #[cfg(test)]
