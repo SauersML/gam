@@ -1,8 +1,5 @@
-//! Residual genetic repair (gam#2924): a shrunk block of conditionally centred
-//! genetic residual features inside the anchored Bernoulli marginal-slope
-//! likelihood.
-//!
-//! # The model
+//! Residual genetic repair (gam#2924): a shrunk block of genetic residual features inside the
+//! anchored Bernoulli marginal slope.
 //!
 //! ```text
 //!   η_i = c(a_i)·q(a_i) + s·( b(a_i)·z_i + βᵀ r_i ),      r_i = φ_i − E_ref[φ | S_i, A_i]
@@ -10,51 +7,35 @@
 //!   Σ(a) = Var((z, r) | a),   s = 1/√(1+σ²) the probit frailty scale
 //! ```
 //!
-//! The scalar score kept ONE direction of the genome; a varying slope `b(a)`
-//! rescales that direction and cannot turn it into a different one. `βᵀr` reads
-//! the directions the score discarded, and the population value it removes from
-//! squared risk is exactly `c_rᵀ Σ_r⁺ c_r` with `c_r = E[rY]`, `Σ_r = E[rrᵀ]`
+//! The score is one direction of the genome, and a slope `b(a)` that varies only rescales it. `βᵀr`
+//! reads the directions the score left out. What it takes from the squared risk in the population is
+//! `c_rᵀ Σ_r⁺ c_r` with `c_r = E[rY]`, `Σ_r = E[rrᵀ]`
 //! (`Descent.Portability.ResidualGeneticRepair.residual_repair_law`).
 //!
-//! # Why the anchor integrates the WHOLE drive
+//! # The anchor integrates the score and the block together
 //!
-//! The marginal interpretation `E[p | a] = Φ(q(a))` is what keeps the baseline
-//! surface meaningful. Under a conditionally Gaussian joint law of `(z, r)` the
-//! anchoring equation `E_{z,r}[Φ(c·q + s(b z + βᵀr)) | a] = Φ(q)` is solved by
-//! `c(a) = √(1 + s²·b̃ᵀΣ(a)b̃)` — the gam#2766 identity with the residual block
-//! appended to the score vector. Adding `βᵀr` WITHOUT moving the anchor would
-//! leak `Var(βᵀr | a)` into the baseline: the same defect as an unconditioned
-//! score. With the anchor holding along every parameter path, the baseline and
-//! the predictor-shape directions are Fisher-orthogonal under the declared law
-//! (`Descent.Portability.MarginalAnchor.crossInformation_baseline_shape_zero`),
-//! which is what makes `β` estimable without corrupting `q`.
+//! The baseline keeps its meaning by `E[p | a] = Φ(q(a))`. For a conditionally Gaussian `(z, r)` the
+//! equation `E_{z,r}[Φ(c·q + s(b z + βᵀr)) | a] = Φ(q)` has the solution `c(a)` above, the one of
+//! gam#2766 with the block added to the score. Without it `Var(βᵀr | a)` would leak into the baseline.
+//! With it the baseline and the shape of the predictor are Fisher-orthogonal
+//! (`Descent.Portability.MarginalAnchor.crossInformation_baseline_shape_zero`), so `β` can be
+//! estimated without moving `q`.
 //!
-//! # Where the block lives in the row program
+//! # The row program
 //!
-//! The rigid marginal-slope kernel is a `RowKernel<2>` over the primaries
-//! `(q, g)`, each a row-linear predictor of its block. The anchor reads `β`
-//! beyond the row-linear read `t = r_iᵀβ`: through `u = βᵀγ` and the quadratic
-//! form `v = βᵀΣ_rrβ`. Those three are the only way `β` enters the row, so the
-//! residual kernel (`residual_repair_kernel`) is a `RowKernel<5>` over
-//! `(η_m, g, t, u, v)` whatever the width, with every primary-space channel
-//! derived by the canonical jet lowering of the ONE row program
-//! `residual_row_nll`. The coefficient-space channels are the chain rule
-//! through the one quadratic map `β ↦ v`, whose constant curvature `2Σ_rr` is the
-//! only term the generic pullback does not carry.
+//! `β` enters a row through three numbers only: `t = r_iᵀβ`, `u = βᵀγ` and `v = βᵀΣ_rrβ`. So the
+//! kernel (`residual_repair_kernel`) is a `RowKernel<5>` over `(η_m, g, t, u, v)` at any width of the
+//! block, derived from the one row program `residual_row_nll`. In the coefficients the constant
+//! curvature `2Σ_rr` of `β ↦ v` is the one term that the generic pullback lacks.
 //!
-//! # The centring contract
+//! # What the features have to be
 //!
-//! The features are supplied already centred on the reference law. The fit does
-//! not centre them — that would silently absorb a level into the baseline — it
-//! CHECKS `E_w[r_k | marginal-index span] = 0` with the same robust Rao score
-//! test the score's conditional gate uses (gam#2768), at the same level, and
-//! refuses with a typed reason when a column fails.
+//! They come already centred on the reference law. The fit does not centre them, which would hide a
+//! level in the baseline. It tests `E_w[r_k | marginal-index span] = 0` as the score is tested
+//! (gam#2768), and refuses a column that fails.
 //!
-//! # The penalty
-//!
-//! One ridge block `λ_r·‖β‖²` with its own REML/LAML smoothing parameter: not a
-//! fixed prior, not a grid. Under `r ⟂ Y` the marginal likelihood drives
-//! `λ_r → ∞` and `β → 0`, leaving the score-only fit unchanged.
+//! The penalty is one ridge `λ_r·‖β‖²` with its own REML strength. Where `r` says nothing about `Y`,
+//! `λ_r → ∞` and `β → 0`, which leaves the fit of the score alone.
 
 use super::conditional_score_covariance::ConditionalScoreCovariance;
 use super::family::*;
@@ -76,12 +57,11 @@ pub const RESIDUAL_BLOCK_NAME: &str = "residual_repair";
 /// marginal or slope surface), above the flex deviations.
 pub(super) const GAUGE_PRIORITY_RESIDUAL: u8 = 110;
 
-/// The channel a fit with this block under the conditional joint covariance
-/// Σ(a) and a fired conditional latent-z calibration has no Murphy–Topel
-/// correction for, so its covariance is withheld (gam#2985,
-/// `CovarianceDeclined::BmsGeneratedRegressorResidualRepairChannelUnavailable`).
-/// Under the pooled law the block's row, covariance and finite-law channels are
-/// carried ([`super::residual_repair_kernel::ResidualDriveKernel::score_zeta_sensitivity`]).
+/// The channel whose generated-regressor correction is missing: this block under the conditional
+/// covariance Σ(a) with a conditional calibration of the score. The fit then withholds its covariance
+/// (gam#2985, `CovarianceDeclined::BmsGeneratedRegressorResidualRepairChannelUnavailable`). Under the
+/// pooled law it is there
+/// ([`super::residual_repair_kernel::ResidualDriveKernel::score_zeta_sensitivity`]).
 pub(super) const RESIDUAL_REPAIR_GENERATED_REGRESSOR_CHANNEL: &str =
     "the joint (z, r) covariance escalated to the conditional Σ(a), whose regressions of r on \
      the score and innovation variances are an M-estimate fitted on the calibrated score itself, \
@@ -296,14 +276,11 @@ impl ResidualBlockRuntime {
         self.features.ncols()
     }
 
-    /// Validate, gate, and fit the joint covariance of `(z, r)` on the training
-    /// rows.
+    /// Check the features and fit the joint covariance of `(z, r)` on the training rows.
     ///
-    /// `z` is the score the row kernel will actually see (after every latent
-    /// calibration), `a_block` the marginal-index span the gam#2768 gates
-    /// condition on. Each column is checked for `E_w[r_k | span] = 0` including
-    /// the level, with the robust Rao score statistic at
-    /// `AUTO_Z_CONDITIONAL_RAO_ALPHA`; a failing column is a typed refusal.
+    /// `z` is the score as the row kernel sees it, after every calibration, and `a_block` the
+    /// marginal-index span. A column with `E_w[r_k | span] ≠ 0`, level included, by the robust Rao test
+    /// at `AUTO_Z_CONDITIONAL_RAO_ALPHA` is refused.
     pub fn fit(
         spec: &ResidualRepairSpec,
         z: ArrayView1<'_, f64>,
@@ -375,17 +352,11 @@ impl ResidualBlockRuntime {
             centring_pvalues.push(p_value);
         }
 
-        // The joint law of (z, r): the pooled second central moment, escalated
-        // to Σ(a) by the gam#2766 pairwise gate on the same span, then moved
-        // onto the DECLARED law of the score. Read as the modified Cholesky
-        // factorisation `Σ = L·diag(d₀, d₁, …)·Lᵀ` with the score first, `L`'s
-        // first column is the regression of r on z and `d₁, …` the innovation
-        // variances of r given z: together, the conditional law of r given z.
-        // `d₀` is Var(z | a), which the latent measure declares rather than
-        // estimates — N(0, 1) here — so it is set to 1 and nothing else moves.
-        // At β = 0 the anchor is then the rigid kernel's √(1 + s²g²) exactly: a
-        // block with nothing to read leaves the score-only fit where it was
-        // instead of moving its baseline by the sampling error of Var(z).
+        // The pooled second central moment of (z, r), or Σ(a) where the pairwise gate of gam#2766
+        // finds it moving on the span, then moved onto the declared law of the score
+        // (`declare_unit_score_variance`): `Var(z | a)` is declared 1 and not estimated. So at β = 0 the
+        // anchor is the rigid kernel's √(1 + s²g²) exactly, and a block with nothing to read does not
+        // move the baseline by the sampling error of Var(z).
         let unavailable =
             |reason: String| ResidualRepairRefusal::JointCovarianceUnavailable { reason };
         let mut scores = Array2::<f64>::zeros((n, k + 1));
@@ -527,17 +498,14 @@ fn centring_gate_basis(a_block: ArrayView2<'_, f64>, weights: ArrayView1<'_, f64
     basis
 }
 
-/// The joint covariance of `(z, r)` on the score's declared law: the sample
-/// `Σ̂ = L·diag(d₀, d₁, …)·Lᵀ` with `d₀` replaced by the declared `Var(z) = 1`.
-/// Only `L`'s first column, the regression `γ = Σ̂_r0/Σ̂_00` of r on z, and the
-/// Schur complement `Σ̂_rr − Σ̂_r0Σ̂_0r/Σ̂_00`, the law of r given z, survive:
+/// The joint covariance of `(z, r)` with the declared `Var(z) = 1`: the sample `Σ̂` keeps the
+/// regression `γ = Σ̂_r0/Σ̂_00` of r on z and the covariance of r given z.
 ///
 /// ```text
 ///   Σ_00 = 1,   Σ_r0 = γ,   Σ_rr = Σ̂_rr − Σ̂_r0Σ̂_0r/Σ̂_00 + γγᵀ
 /// ```
 ///
-/// A Schur complement of a PSD matrix plus a rank-one PSD term, so the result
-/// is PSD whenever the sample is.
+/// A Schur complement plus a term of rank one, so it is positive semidefinite whenever the sample is.
 pub(super) fn declare_unit_score_variance(sample: &Array2<f64>) -> Result<Array2<f64>, String> {
     let dim = sample.nrows();
     let score_variance = sample[[0, 0]];
@@ -575,32 +543,24 @@ fn sqrt1p_stack(f: f64) -> [f64; 5] {
     ]
 }
 
-/// The anchored intercept of a finite mixture of Gaussian drives, with its
-/// derivatives through order four in `(q, B)`.
+/// The anchored intercept of a finite mixture of Gaussian drives, with its derivatives through order
+/// four in `(q, B)`.
 ///
-/// Under a declared finite law `z ∼ Σ_k w_k δ_{z_k}` of the score and the
-/// Gaussian law `r | z, a ∼ N(γz, Σ_{r·z})` of the residual block — `γ` and
-/// `Σ_{r·z}` are the first column and the Schur complement of the declared joint
-/// covariance — the genetic drive `s(g z + βᵀr)` given node `k` is `N(m·z_k, v)`
-/// with `m = s(g + βᵀγ)` and `v = s²·βᵀΣ_{r·z}β`: a finite mixture of Gaussians.
-/// Averaging each component (`Descent.Portability.GaussianAnchor.drive_gaussianAverage`)
-/// turns the anchoring equation `E[Φ(α + d)] = Φ(q)` into
+/// Let the score have the finite law `z ∼ Σ_k w_k δ_{z_k}`, and `r | z, a ∼ N(γz, Σ_{r·z})`. At node `k`
+/// the drive `s(g z + βᵀr)` is `N(m·z_k, v)` with `m = s(g + βᵀγ)` and `v = s²·βᵀΣ_{r·z}β`. Averaged over
+/// it (`Descent.Portability.GaussianAnchor.drive_gaussianAverage`) the equation
+/// `E[Φ(α + d)] = Φ(q)` becomes the probit anchor on a finite law, whose root is unique
+/// (`Descent.Portability.ProbitAnchor.exists_unique_anchor_probit`):
 ///
 /// ```text
 ///   Σ_k w_k Φ(ã + B·z_k) = Φ(q),     α = τ·ã,   B = m/τ,   τ = √(1 + v)
 /// ```
 ///
-/// — the probit anchor on a finite declared law, whose root is unique
-/// (`Descent.Portability.ProbitAnchor.exists_unique_anchor_probit`).
-///
-/// The value is the log-space root of the smaller tail the rigid empirical
-/// kernel solves ([`solve_anchor_root`]); the derivative channels are the anchor's
-/// Taylor table at that root ([`AnchorTaylor`]) composed with the seeded
-/// `(q, B)`, normalized by the grid density so a tail index whose every node
-/// density underflows keeps finite exact derivatives (gam#2978). Its first
-/// order is `∂ã/∂B = −E[φ·z]/E[φ]` (`ProbitAnchor.anchor_deriv_eq_probit`).
-/// The value channel is the root itself, so every path that reads the same
-/// root agrees with it bit for bit.
+/// The value is the root of the smaller tail in log space, as in the rigid empirical kernel
+/// ([`solve_anchor_root`]), so every reader of it has the same bits. The derivatives are its Taylor
+/// table ([`AnchorTaylor`]) composed with `(q, B)`, normalized by the density of the grid, so that they
+/// stay finite where every node's density underflows (gam#2978). The first is
+/// `∂ã/∂B = −E[φ·z]/E[φ]` (`ProbitAnchor.anchor_deriv_eq_probit`).
 pub(crate) fn mixture_anchor_tower(
     q: f64,
     b: f64,
@@ -681,17 +641,14 @@ pub(super) struct ResidualDrive<S> {
     pub(super) v: S,
 }
 
-/// The row negative log-likelihood from the marginal predictor `η_m`, the slope
-/// `g` and the residual drive: the ONE statement of the joint anchor that the
-/// five-primary kernel (`residual_repair_kernel`), the finite-difference gates
-/// and the plain-`f64` index [`residual_row_index`] all read.
+/// The negative log-likelihood of a row from the marginal predictor `η_m`, the slope `g` and the
+/// residual drive: the one statement of the joint anchor, also for the kernel
+/// (`residual_repair_kernel`) and the plain index [`residual_row_index`].
 ///
-/// Standard-normal score: `η = c·q + s(g z + t)`, `c = √(1 + s²(g² + 2g·u + v))`,
-/// which is `√(1 + s²·b̃ᵀΣb̃)` because `Σ₀₀ = 1`. Declared finite law:
-/// `η = τ·ã(q, B) + s(g z + t)` from [`mixture_anchor_tower`], with
-/// `m = s(g + u)` and `τ² = 1 + s²(v − u²)`, because
-/// `b̃ᵀΣb̃ = (g + βᵀγ)² + βᵀΣ_{r·z}β`. On a standard-normal grid the two branches
-/// agree to quadrature tolerance.
+/// Standard-normal score: `η = c·q + s(g z + t)`, `c = √(1 + s²(g² + 2g·u + v))`, which is
+/// `√(1 + s²·b̃ᵀΣb̃)` because `Σ₀₀ = 1`. Finite law: `η = τ·ã(q, B) + s(g z + t)` from
+/// [`mixture_anchor_tower`] with `m = s(g + u)` and `τ² = 1 + s²(v − u²)`, because
+/// `b̃ᵀΣb̃ = (g + βᵀγ)² + βᵀΣ_{r·z}β`.
 pub(super) fn residual_row_nll<const N: usize, S: JetScalar<N>>(
     state: &ResidualRowState<'_>,
     eta_m: &S,
@@ -701,16 +658,14 @@ pub(super) fn residual_row_nll<const N: usize, S: JetScalar<N>>(
     residual_row_nll_perturbed(state, eta_m, g, drive, None).map(|eval| eval.nll)
 }
 
-/// First-order perturbations of what a row's likelihood reads from the
-/// calibrated score ζ, as extra jet primaries (gam#2985): the row's own score,
-/// and the finite law's anchor `ã(q, B)` through its value and its two slopes.
+/// What a row's likelihood reads from the calibrated score ζ, perturbed to first order as extra jet
+/// primaries (gam#2985): the row's own score, and the finite law's anchor `ã(q, B)` by its value and
+/// two slopes.
 ///
-/// The generated-regressor correction differentiates the β-score `∇_β ℓ`, which
-/// reads the anchor only through `ã`, `∂ã/∂q` and `∂ã/∂B` at the row's
-/// `(q, B)`. So `ã + ε_A + ε_q·δq + ε_B·δB` carries exactly the directions in
-/// which moving the law's nodes can move that score, and the mixed second
-/// derivatives `∂²ℓ/∂p∂ε` are the score's node sensitivities up to the anchor's
-/// own node derivatives ([`mixture_anchor_node_sensitivity`]).
+/// The generated-regressor correction differentiates `∇_β ℓ`, which reads the anchor only through
+/// `ã`, `∂ã/∂q` and `∂ã/∂B`. So in `ã + ε_A + ε_q·δq + ε_B·δB` the mixed derivatives `∂²ℓ/∂p∂ε` are the
+/// score's sensitivities to the nodes of the law, up to the anchor's own
+/// ([`mixture_anchor_node_sensitivity`]).
 pub(super) struct ScorePerturbation<S> {
     /// `δζ_i`, entering the linear read as `s·g·δζ_i`.
     pub(super) zeta: S,
@@ -803,13 +758,11 @@ pub(super) fn residual_row_nll_perturbed<const N: usize, S: JetScalar<N>>(
     Ok(ResidualRowEval { nll, anchor_point })
 }
 
-/// The derivatives of the finite-law anchor `ã(q, B)` and of its two slopes in
-/// each node `x_k` of the law, at fixed weights (gam#2985): `[∂ã/∂x_k,
-/// ∂ã_q/∂x_k, ∂ã_B/∂x_k]`.
+/// `[∂ã/∂x_k, ∂ã_q/∂x_k, ∂ã_B/∂x_k]`: the finite-law anchor and its two slopes by each node `x_k` of the
+/// law at fixed weights (gam#2985).
 ///
-/// Implicit differentiation of `Σ_k w_k Φ(ã + B x_k) = Φ(q)`, with `ω` the
-/// law's density weights at the root ([`AnchorDensity`]), `e_k = ã + B x_k`,
-/// `x̄ = Σω x`, `ē = Σω e` and `C = Σω (x − x̄)(e − ē)`:
+/// From `Σ_k w_k Φ(ã + B x_k) = Φ(q)`, with `ω` the density weights of the law at the root
+/// ([`AnchorDensity`]), `e_k = ã + B x_k`, `x̄ = Σω x`, `ē = Σω e` and `C = Σω (x − x̄)(e − ē)`:
 ///
 /// ```text
 ///   ∂ã/∂x_k   = −B ω_k
@@ -817,8 +770,7 @@ pub(super) fn residual_row_nll_perturbed<const N: usize, S: JetScalar<N>>(
 ///   ∂ã_B/∂x_k = −ω_k − B ω_k (C − (x_k − x̄) e_k)
 /// ```
 ///
-/// A shift of every node by `δ` moves the root by `−Bδ`, `ã_q` not at all and
-/// `ã_B = −x̄` by `−δ`: the three rows sum to `−B`, `0` and `−1`.
+/// They sum to `−B`, `0` and `−1`, as a shift of every node must have it.
 pub(super) fn mixture_anchor_node_sensitivity(
     q: f64,
     b: f64,
@@ -926,23 +878,18 @@ pub(crate) fn residual_row_index(
     Ok((eta, d_q, d_g, d_beta))
 }
 
-/// A row's joint `(z, r)` anchor read through the score alone (gam#2985).
+/// A row's joint `(z, r)` anchor as one of the score alone (gam#2985).
 ///
-/// Under the fit's model of the residual given the score, with `Σ₀₀ = 1`,
-/// `βᵀr | z ~ N(u z, v − u²)` for `u = βᵀγ(a)` and `v = βᵀΣ_rr(a)β`. At the row's
-/// index intercept `α` (its index at `z = 0`, `r = 0`), the residual integrates out
-/// in closed form:
+/// With `Σ₀₀ = 1`, `βᵀr | z ~ N(u z, v − u²)` for `u = βᵀγ(a)` and `v = βᵀΣ_rr(a)β`. At the row's
+/// intercept `α`, its index at `z = 0` and `r = 0`, the residual integrates out:
 ///
 /// ```text
 ///   E_{r|z}[Φ(α + s(g z + βᵀr))] = Φ(ã + B z),   ã = α/τ,   B = m/τ,
 ///   m = s(g + u),   τ = √(1 + s²(v − u²)).
 /// ```
 ///
-/// So the joint anchor under any candidate law of the score is the score-only
-/// anchor with this row's intercept `ã` and slope `B`, and a latent-law
-/// certificate that reads `Φ(ã + B u)` over a law's nodes evaluates the joint
-/// anchor unchanged. `m` and `τ` are formed exactly as [`residual_row_index`]
-/// forms them on a finite law.
+/// So under any law of the score the joint anchor is the score's own with this `ã` and `B`, and a
+/// certificate that sums `Φ(ã + B u)` over the nodes of a law needs nothing else.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct JointAnchorOnScore {
     /// `B = m/τ`.

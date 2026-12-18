@@ -1,68 +1,42 @@
-//! The moving-law certificate (gam#2926): which law a default fit anchors on when
-//! the conditional law of the score moves on the marginal-index span.
+//! Which law a default fit anchors on when the conditional law of the score moves on the
+//! marginal-index span (gam#2926).
 //!
-//! The candidates are nested, simplest first:
+//! The candidates, simplest first:
 //!
 //! 1. the closed-form Gaussian law of the score;
-//! 2. a location-scale law, `m(a)` and `v(a)` fitted on the span, with a Gaussian
-//!    residual — or, when neither conditional moment moves, one pooled finite law
-//!    of the score;
-//! 3. the same location-scale law with the residual on its empirical law;
+//! 2. a location-scale law, `m(a)` and `v(a)` fitted on the span, with a Gaussian residual; or, when
+//!    neither moment moves, one pooled finite law of the score;
+//! 3. the location-scale law with the empirical law of its residual;
 //! 4. local finite laws by context over the covariates the marginal formula reads.
 //!
-//! The default fits the location-scale Gaussian arm (the Gaussian arm when
-//! neither moment moves), and at the converged fit scores every arm by its
-//! cross-fitted excess anchoring loss. Each row's law is built without the rows of
-//! its fold, at the full-data law's configuration: the location-scale fit keeps
-//! the full fit's structure, and the local law its context count and kernel width.
-//! There are [`MOVING_LAW_FOLDS`] folds, fixed by hashing each row's own data under
-//! [`MOVING_LAW_FOLD_SEED`], so a row's fold follows its values and not its
-//! position, thread count or run. At the fitted anchor, the arm's loss on the row is
-//! the cross-entropy
+//! The fit starts on the arm of [`MovingLawCandidates::fitted_arm`]. At the converged fit every arm gets
+//! its cross-fitted excess anchoring loss: each row is scored on a law built without its fold, at the
+//! structure of the full-data law. The [`MOVING_LAW_FOLDS`] folds come from a hash of each row's own
+//! data under [`MOVING_LAW_FOLD_SEED`], so they don't depend on order, threads or run. The loss on a
+//! row is
 //!
 //! ```text
 //! ℓ = −Σ_anchors [ y·ln P + (1 − y)·ln(1 − P) ],   0·ln 0 = 0,
 //! ```
 //!
-//! where `P = E[Φ(ι(U))]` is the anchor's event probability under the arm's
-//! held-out law — `Σ_k w_k Φ(ι(u_k))` on a finite law, and the exact Gaussian
-//! expectation on a Gaussian arm ([`MovingLawRowLaw`]) — and `y = Φ(ι(z_i))` is
-//! the same at the row's own score. `ℓ` is
-//! linear in `y`, and `z_i` is not in the law the row is scored on, so over the
-//! row's score its expectation is `H(m) + KL(m ‖ P)` for `m` the anchor's
-//! expectation under the true law: a proper score whose excess over the truth is
-//! the exact Bernoulli divergence. Both `ln P` and `ln(1 − P)` are summed in log
-//! space ([`log_anchor_probabilities`]), so neither is a difference, and a finite
-//! law's tail probability far below the resolution of the other stays finite.
+//! with `P = E[Φ(ι(U))]` the anchor's probability under the arm's law ([`MovingLawRowLaw`]) and
+//! `y = Φ(ι(z_i))` the same at the row's own score. `ℓ` is linear in `y`, and `z_i` is not in the law, so
+//! its expectation is `H(m) + KL(m ‖ P)` with `m` the anchor under the true law: a proper score whose
+//! excess is the exact Bernoulli divergence. Both logarithms are summed in log space
+//! ([`log_anchor_probabilities`]). The quadratic approximation `Σ (r² − 2·r_obs·r)/π(1−π)`, `r = P − π`,
+//! is no substitute: at `|r| ≫ π(1−π)` it grows without bound, and one near-certain entry anchor
+//! among 3 000 rows carried 99.9 % of an arm's difference with it (gam#2768).
 //!
-//! An earlier loss, `Σ (r² − 2·r_obs·r)/π(1−π)` in the residuals `r = P − π`, is the
-//! quadratic approximation of the same divergence. It overstates a near-certain
-//! anchor without bound once `|r| ≫ π(1−π)`. On a survival fit with a shared early
-//! entry time (the gam#2768 fixture, n = 3 000) one entry anchor at
-//! `π(1−π) = 1.1e-8` scored the location-scale Gaussian arm `673`, where its exact
-//! divergence is about `3e-3`. That one row carried 99.9% of the arm's difference,
-//! which put the difference at exactly one row-level and fold-level standard error.
+//! The simplest arm within one paired standard error of the lowest mean loss is chosen. That error is
+//! the larger of the one over rows and the one over fold means: rows that share a held-out law share
+//! its error, which only the folds see. No arm is tuned by this loss; the local arm's kernel width and
+//! pooled share minimise another one, the cross-fitted CRPS of the score
+//! ([`super::local_law_resolution`]). A law built on nine tenths of the rows handicaps the arms that
+//! estimate more, so the rule errs towards the simpler one.
 //!
-//! The rule takes the simplest arm whose mean loss is within one paired standard
-//! error of the lowest: a more complex arm is chosen only when it beats every
-//! simpler one by more than its noise. The standard error is the larger of the
-//! row-level one and the one from the fold means. The row-level error assumes rows
-//! err independently; rows that share a held-out law share its error, which only
-//! the fold means see (at n = 1 000 they were 1.5 times the row-level error on the
-//! local arm, gam#2926 diag16), and the larger of the two can only favour the
-//! simpler arm. No arm is tuned by this loss: the context count and grid of each
-//! arm are fixed, and the local arm's kernel width and pooled share minimise the
-//! cross-fitted CRPS of the score under the same held-out laws
-//! ([`super::local_law_resolution`]), a different loss on a different quantity.
-//!
-//! Cross-fitting builds each law on nine tenths of the rows. That handicaps the
-//! arms that estimate more — the local arm most — so the rule errs toward the
-//! simpler arm, never toward complexity.
-//!
-//! The folds ([`MovingLawFolds`]), a row's loss ([`moving_law_row_losses`]) and
-//! the rule ([`MovingLawCertificate::from_row_losses`]) do not depend on the
-//! number of scores or on how an arm's law is built; [`MovingLawCandidates`]
-//! builds the arms of one latent score.
+//! The folds ([`MovingLawFolds`]), the loss ([`moving_law_row_losses`]) and the rule
+//! ([`MovingLawCertificate::from_row_losses`]) serve any number of scores and any kind of law;
+//! [`MovingLawCandidates`] builds the arms of one score.
 
 use super::*;
 
@@ -115,12 +89,9 @@ pub struct MovingLawArmScore {
     pub row_se: f64,
     /// The standard error of `difference` from its fold means.
     pub fold_se: f64,
-    /// The standard-normal adequacy screen of the residual an arm anchors on the
-    /// Gaussian law: the score itself for the Gaussian arm, the location-scale
-    /// residual `ζ` for the location-scale Gaussian arm; `None` for an arm that
-    /// anchors on an estimated law. An arm whose screen fails is scored and
-    /// recorded, but it is not a candidate: it would anchor on a law the data
-    /// reject.
+    /// Whether what an arm takes to be Gaussian looks it: the score for the Gaussian arm, the residual
+    /// `ζ` for the location-scale one, `None` for an arm on an estimated law. An arm that fails is
+    /// scored and recorded but is no candidate.
     pub adequacy: Option<LatentNormalAdequacy>,
 }
 
@@ -328,12 +299,10 @@ impl MovingLawCertificate {
     }
 }
 
-/// The folds of the certificate. Positive-weight rows are ranked by a hash of
-/// their own data (every score column and every context covariate) under
-/// [`MOVING_LAW_FOLD_SEED`] and dealt round-robin by rank, so the folds are
-/// balanced and a row's fold follows its values; a zero-weight row, which no law
-/// or loss reads, takes its hash modulo the fold count. The same rank order pairs
-/// every row with a partner ([`Self::partner`]).
+/// The folds of the certificate. The rows of positive weight are ranked by a hash of their own data
+/// (every score and context covariate) and dealt out in turn, so the folds are balanced and follow
+/// the values. A row of zero weight, which nothing reads, takes its hash modulo the number of folds.
+/// The same order pairs every row with a partner ([`Self::partner`]).
 pub(crate) struct MovingLawFolds {
     fold: Vec<u8>,
     partner: Vec<usize>,
@@ -392,15 +361,10 @@ impl MovingLawFolds {
         Ok(Self { fold, partner })
     }
 
-    /// The row whose times a survival anchor of `row` is read at (gam#2926,
-    /// gam#2949; the pairing is i2949's). A positive-weight row's partner is the
-    /// positive-weight row dealt right after it, cyclically, skipping a row of its
-    /// own fold, which the wrap meets only when the row count is one more than a
-    /// multiple of the fold count; consecutive ranks are dealt to consecutive
-    /// folds, so a partner is never in the row's fold. Its times are not the row's
-    /// outcome, so `E[f_i(z_i) | t_j] = E_G[f_i]`, and a censored partner's exit
-    /// time is as good an anchor as an event time. A zero-weight row, which no loss
-    /// reads, is paired with the row dealt first.
+    /// The row whose times a survival anchor of `row` is read at (gam#2926, gam#2949): the next one
+    /// dealt, cyclically, without those of its own fold, which only the wrap can meet. Its times are
+    /// not the row's outcome, so `E[f_i(z_i) | t_j] = E_G[f_i]`, and a censored exit is as good an
+    /// anchor as an event. A row of zero weight, which no loss reads, gets the row dealt first.
     pub(crate) fn partner(&self, row: usize) -> usize {
         self.partner[row]
     }
@@ -601,17 +565,12 @@ impl std::fmt::Display for AnchorProbabilityFailure {
     }
 }
 
-/// `(ln P, ln(1 − P))` of one anchor over its terms `(ln w_k, η_k)`, the one
-/// computation every route's certificate scores its anchors with (gam#2926):
-/// `P = Σ_k w_k Φ(η_k) / Σ_k w_k` for `η_k` the anchor's probit index of its event
-/// at term `k`, and `1 − P` the same over `Φ(−η_k)`. A finite law's terms are its
-/// nodes; an exact Gaussian arm and a row's own score are one term `(0, η)`, and a
-/// score vector's node is one term whatever its dimension. Both sums are taken in
-/// log space in one pass, so a tail far below `f64`'s resolution of the other keeps
-/// its logarithm; the larger probability is then one less the smaller,
-/// `ln(1 − s) = ln1p(−s)`, so its logarithm keeps the smaller's full relative
-/// precision rather than a rounding of `ln 1`. A failing term's error passes
-/// through unchanged.
+/// `(ln P, ln(1 − P))` of an anchor over its terms `(ln w_k, η_k)` (gam#2926):
+/// `P = Σ_k w_k Φ(η_k) / Σ_k w_k`, and `1 − P` the same over `Φ(−η_k)`.
+///
+/// The terms are the nodes of a finite law; an exact Gaussian arm and a row's own score are the one
+/// term `(0, η)`. Both sums are taken in log space, so that a tail far below the resolution of the
+/// other keeps its logarithm, and the larger one is then `ln1p(−s)` of the smaller `s`.
 pub(crate) fn log_anchor_probabilities<E: From<AnchorProbabilityFailure>>(
     terms: impl IntoIterator<Item = Result<(f64, f64), E>>,
 ) -> Result<(f64, f64), E> {
@@ -664,11 +623,9 @@ pub(crate) enum MovingLawRowLaw {
 }
 
 impl MovingLawRowLaw {
-    /// `(ln P, ln(1 − P))` of an anchor whose probit index is affine in the
-    /// score, `η(u) = intercept + slope·u`. On a Gaussian law `U ~ N(μ, σ²)` it is
-    /// the one exact term `(0, (intercept + slope·μ)/√(1 + slope²·σ²))`: for
-    /// independent standard normals `X` and `T`,
-    /// `E[Φ(a + bU)] = P(X − bσ·T ≤ a + bμ)` and `X − bσ·T ~ N(0, 1 + b²σ²)`.
+    /// `(ln P, ln(1 − P))` of an anchor with the index `η(u) = intercept + slope·u`. On `U ~ N(μ, σ²)` it
+    /// is the one exact term `(0, (intercept + slope·μ)/√(1 + slope²·σ²))`, because
+    /// `E[Φ(a + bU)] = P(X − bσ·T ≤ a + bμ)` for independent standard normals `X` and `T`.
     pub(crate) fn affine_anchor_log_probabilities<E: From<AnchorProbabilityFailure>>(
         &self,
         intercept: f64,
@@ -990,12 +947,9 @@ impl MovingLawCandidates {
         }
     }
 
-    /// The arm the default fits first: where a conditional moment moves, the
-    /// location-scale Gaussian law if its residual `ζ` passes the adequacy screen
-    /// and the location-scale law on `ζ`'s estimated law otherwise; where neither
-    /// moves, the Gaussian law if the score passes the screen and the pooled
-    /// estimated law otherwise. It is the simplest admissible arm of its structure,
-    /// so the certificate never has to re-solve off an arm the data reject.
+    /// The arm the default fits first, the simplest that the data don't reject: the Gaussian law, or
+    /// the location-scale one where a conditional moment moves, each with a Gaussian residual if that
+    /// passes the adequacy screen and with its estimated law if not.
     pub(crate) fn fitted_arm(&self) -> MovingLawArm {
         let (gaussian, estimated) = if self.location_scale.is_some() {
             (MovingLawArm::LocationScaleGaussian, MovingLawArm::LocationScaleEmpirical)
@@ -1053,13 +1007,10 @@ impl MovingLawCandidates {
         (self.z[row] - m) / s
     }
 
-    /// Each arm's law of a scored row's score, built without the row's fold, on
-    /// the fitted axis, in [`Self::arms`] order. A law of `shift + scale·u` on the
-    /// score is the law of `(shift + scale·u − m)/s` on the fitted axis `(m, s)`:
-    /// the Gaussian arm, `u ~ N(0, 1)` with `(shift, scale) = (0, 1)`, is
-    /// `N(−m/s, 1/s²)` there, and the location-scale Gaussian arm at its fold's
-    /// `(shift, scale)` is `N((shift − m)/s, (scale/s)²)`, each scored exactly
-    /// ([`MovingLawRowLaw`]).
+    /// Each arm's law of a row's score, built without the row's fold, in the order of [`Self::arms`]
+    /// and on the fitted axis `(m, s)`. There `shift + scale·u` is `(shift + scale·u − m)/s`: the
+    /// Gaussian arm is `N(−m/s, 1/s²)` and the location-scale Gaussian arm `N((shift − m)/s,
+    /// (scale/s)²)`, both scored exactly ([`MovingLawRowLaw`]).
     pub(crate) fn row_laws(&self, row: usize) -> Result<Vec<MovingLawRowLaw>, MovingLawError> {
         let (m, s) = self.fitted_location(row);
         let fold = self.folds.fold_of(row);
