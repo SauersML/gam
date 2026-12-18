@@ -184,6 +184,43 @@ def test_every_call_on_new_rows_reports_a_missing_column_as_a_schema_mismatch():
     assert raised == dict.fromkeys(calls, gamfit.errors.SchemaMismatchError)
 
 
+def test_a_response_that_the_family_cannot_have_is_a_data_error_of_its_residuals():
+    x = np.linspace(0.0, 1.0, 60)
+    model = gamfit.fit({"x": x, "y": np.arange(60.0) % 5}, "y ~ x", family="poisson")
+    rows = {"x": [0.2, 0.4], "y": [1.0, -1.0]}
+    with pytest.raises(gamfit.errors.DataError, match="column 'y' is outside .* row 2 has value -1"):
+        model.residuals(rows)
+    # The difference from the mean needs no likelihood.
+    assert model.residuals(rows, type="response")[1] < -1.0
+
+
+def test_sampling_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    rows = {"x": x, "y": np.arange(60.0) % 5, "w": np.ones(60)}
+    model = gamfit.fit(rows, "y ~ x", family="poisson", weights="w")
+    with pytest.raises(gamfit.errors.DataError, match="column 'w' holds the prior weights"):
+        model.sample(rows | {"w": -np.ones(60)})
+    with pytest.raises(gamfit.errors.FormulaError, match="n_samples"):
+        model.sample(rows, samples=1)
+    draws = model.sample(rows, samples=200)
+    with pytest.raises(gamfit.errors.FormulaError, match="level"):
+        draws.interval(1.5)
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="'w'"):
+        model.sample_replicates({"x": x}, 2)
+
+
+def test_a_prediction_says_whether_the_rows_or_the_call_is_wrong():
+    x = np.linspace(0.0, 1.0, 60)
+    model = gamfit.fit({"x": x, "y": np.arange(60.0) % 5}, "y ~ x")
+    with pytest.raises(gamfit.errors.SchemaMismatchError, match="missing required column 'x'"):
+        model.predict({"z": x})
+    with pytest.raises(gamfit.errors.DataError, match="column 'x'") as caught:
+        model.predict({"x": [0.5, np.nan]})
+    assert caught.value.category == "input"
+    with pytest.raises(gamfit.errors.FormulaError, match="time_grid applies to survival models"):
+        model.predict({"x": x}, time_grid=[1.0])
+
+
 def test_an_unfitted_estimator_raises_not_fitted_error():
     estimator = GAMRegressor(formula="y ~ s(x)")
     with pytest.raises(gamfit.errors.NotFittedError) as caught:
@@ -226,6 +263,28 @@ def test_an_array_in_place_of_a_column_name_is_named(option):
 def test_a_term_that_does_not_exist_is_refused_with_what_does(term, message):
     with pytest.raises(gamfit.errors.GamfitError, match=message):
         gamfit.validate_formula(_categorical_frame(), f"y ~ {term}")
+
+
+@pytest.mark.parametrize(
+    ("category", "change", "message"),
+    [
+        ("DataError", {"exit": ["4", "soon"]}, "subjects table has 'soon' in row 2 of the column 'exit'"),
+        ("DataError", {"exit": pd.to_datetime(["2020-01-01", "2021-01-01"])}, "a date to days since"),
+        ("DataError", {"exit": [0.5, 4.0]}, "after its exit"),
+        ("DataError", {"leave": [4.0, 4.0]}, r"subjects table has no column 'exit'; it has \['id'"),
+        ("FormulaError", {"formula": "s(time"}, ""),
+        ("FormulaError", {"marks": {"visit": "often"}}, "unknown mark kind"),
+    ],
+)
+def test_an_event_history_says_whether_a_table_or_the_call_is_wrong(category, change, message):
+    subjects = {"id": ["a", "b"], "entry": [0.0, 0.0], "exit": [4.0, 4.0]}
+    call = {"formula": "1", "marks": {"visit": "recurrent"}}
+    for name, value in change.items():
+        (call if name in call else subjects)[name] = value
+    if "leave" in subjects:
+        del subjects["exit"]
+    with pytest.raises(getattr(gamfit.errors, category), match=message):
+        gamfit.fit_event_history(subjects, [{"id": "a", "time": 1.0, "mark": "visit"}], **call)
 
 
 def test_a_document_that_is_no_model_is_refused_in_words():

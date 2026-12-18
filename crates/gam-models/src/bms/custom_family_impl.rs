@@ -135,23 +135,7 @@ impl CustomFamily for BernoulliMarginalSlopeFamily {
         crate::custom_family::validate_blockspec_consistency(specs).map_err(|err| {
             format!("BernoulliMarginalSlopeFamily exact Newton joint gradient evaluation: {err}")
         })?;
-        self.validate_exact_monotonicity(block_states)?;
-        let gradient = if self.residual_active() {
-            // The tangent Jacobian's `v` row is `2Σ_rrβ`, so the generic
-            // gradient pullback is exact; only the Hessian channels carry the
-            // curvature of `v`.
-            let kernel = ResidualDriveKernel::new(self.clone(), block_states.to_vec())?;
-            let cache = build_row_kernel_cache(&kernel)?;
-            Self::row_kernel_joint_gradient(&kernel, &cache)
-        } else if self.effective_flex_active(block_states)? {
-            let cache = self.build_exact_eval_cache(block_states)?;
-            self.flex_joint_gradient(block_states, &cache)?
-        } else {
-            let kernel = BernoulliRigidRowKernel::new(self.clone(), block_states.to_vec());
-            let cache = build_row_kernel_cache(&kernel)?;
-            Self::row_kernel_joint_gradient(&kernel, &cache)
-        };
-        Ok(Some(gradient))
+        self.joint_gradient(block_states).map(Some)
     }
 
     fn exact_newton_joint_hessian_workspace(

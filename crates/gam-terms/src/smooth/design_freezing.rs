@@ -2,19 +2,30 @@
 use super::*;
 
 use crate::basis::{
-    CenterStrategy, ConstantCurvatureIdentifiability, DuchonSpectralBasis, MaternIdentifiability,
-    SphericalSplineIdentifiability,
+    CenterStrategy, ConstantCurvatureIdentifiability, CurveFunctions, DuchonSpectralBasis,
+    MaternIdentifiability, SphericalSplineIdentifiability,
 };
 
-fn frozen_knots(periodic: Option<(f64, f64, usize)>, knots: &Array1<f64>) -> BSplineKnotSpec {
-    match periodic {
-        Some((start, period, num_basis)) => BSplineKnotSpec::PeriodicUniform {
-            data_range: (start, start + period),
-            num_basis,
-            adaptive: false,
-        },
-        None => BSplineKnotSpec::Provided(knots.clone()),
-    }
+/// Makes `spec` build `functions` on any rows. The fit may have lowered its degree for few rows, and
+/// the knots fit that one (#340).
+fn freeze_curve(spec: &mut BSplineBasisSpec, functions: &CurveFunctions) {
+    spec.knotspec = match functions {
+        CurveFunctions::Open { knots, degree } => {
+            spec.degree = *degree;
+            BSplineKnotSpec::Provided(knots.clone())
+        }
+        CurveFunctions::Periodic { range, degree, count } => {
+            spec.degree = *degree;
+            BSplineKnotSpec::PeriodicUniform {
+                data_range: *range,
+                num_basis: *count,
+                adaptive: false,
+            }
+        }
+        CurveFunctions::NaturalCubic { knots } => {
+            BSplineKnotSpec::NaturalCubicRegression { knots: knots.clone() }
+        }
+    };
 }
 
 fn frozen_bspline_chart(chart: &Option<Array2<f64>>) -> BSplineIdentifiability {
@@ -58,29 +69,11 @@ fn freeze_smooth_basis_from_metadata(
         }
         (
             SmoothBasisSpec::BSpline1D { spec: s, .. },
-            BasisMetadata::BSpline1D {
-                knots,
-                identifiability_transform,
-                periodic,
-                degree,
-                ..
-            },
+            BasisMetadata::Curve { functions, identifiability_transform, .. },
         ) => {
-            // The fit may have lowered the degree for few rows, and the knots fit that one (#340).
-            s.degree = degree.unwrap_or(s.degree);
-            s.knotspec = frozen_knots(*periodic, knots);
+            freeze_curve(s, functions);
             // The chart includes the end conditions, and a build does not apply them twice. They
             // stay in the specification, where an anchored end decides about the intercept (#1265).
-            s.identifiability = frozen_bspline_chart(identifiability_transform);
-        }
-        (
-            SmoothBasisSpec::BSpline1D { spec: s, .. },
-            BasisMetadata::CubicRegression1D {
-                knots,
-                identifiability_transform,
-            },
-        ) => {
-            s.knotspec = BSplineKnotSpec::NaturalCubicRegression { knots: knots.clone() };
             s.identifiability = frozen_bspline_chart(identifiability_transform);
         }
         (
@@ -228,38 +221,24 @@ fn freeze_smooth_basis_from_metadata(
             },
             BasisMetadata::TensorBSpline {
                 feature_cols: fitted_cols,
-                knots,
-                degrees,
-                periods,
-                is_cr,
+                margins,
                 identifiability_transform,
             },
         ) => {
-            if s.marginalspecs.len() != knots.len() || s.marginalspecs.len() != degrees.len() {
+            if s.marginalspecs.len() != margins.len() {
                 crate::bail_invalid_estim!(
-                    "tensor freeze mismatch for '{}': marginalspecs={}, knots={}, degrees={}",
-                    term_name,
+                    "tensor freeze mismatch for '{term_name}': {} margins in the specification, {} \
+                     in the basis",
                     s.marginalspecs.len(),
-                    knots.len(),
-                    degrees.len()
+                    margins.len()
                 );
             }
             feature_cols.clone_from(fitted_cols);
-            for (i, margin) in s.marginalspecs.iter_mut().enumerate() {
-                margin.degree = degrees[i];
-                // The knots of a periodic margin are its control sites, from the start of the
-                // period on.
-                let periodic = periods[i]
-                    .zip(knots[i].first().copied())
-                    .map(|(period, start)| (start, period, knots[i].len()));
-                margin.knotspec = if periodic.is_none() && is_cr[i] {
-                    BSplineKnotSpec::NaturalCubicRegression { knots: knots[i].clone() }
-                } else {
-                    frozen_knots(periodic, &knots[i])
-                };
+            for (margin, functions) in s.marginalspecs.iter_mut().zip(margins) {
+                freeze_curve(margin, functions);
             }
-            // `s.periods` stays as requested. The fitted periods also name margins whose knots
-            // are periodic, and in `s.periods` those would become Fourier margins.
+            // `s.periods` stays as requested. Margins whose knots are periodic have a period too, and
+            // in `s.periods` those would become Fourier margins.
             s.identifiability = match identifiability_transform.clone() {
                 Some(transform) => TensorBSplineIdentifiability::FrozenTransform { transform },
                 None => TensorBSplineIdentifiability::None,
@@ -267,16 +246,9 @@ fn freeze_smooth_basis_from_metadata(
         }
         (
             SmoothBasisSpec::FactorSmooth { spec: s },
-            BasisMetadata::FactorSmooth {
-                knots,
-                degree,
-                periodic,
-                group_levels,
-                ..
-            },
+            BasisMetadata::FactorSmooth { functions, group_levels, .. },
         ) => {
-            s.marginal.knotspec = frozen_knots(*periodic, knots);
-            s.marginal.degree = *degree;
+            freeze_curve(&mut s.marginal, functions);
             s.group_frozen_levels = Some(group_levels.clone());
         }
         (

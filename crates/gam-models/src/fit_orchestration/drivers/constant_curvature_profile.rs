@@ -361,33 +361,17 @@ impl<'a> ConstantCurvatureProfile<'a> {
         // point estimate and its interval on two different parameter spaces.
         let centers = gam_terms::basis::constant_curvature_realized_centers(data, &spec)
             .map_err(EstimationError::from)?;
-        // The SEED is derived too, and that takes one line of work rather than
-        // none (gam#2747).
+        // The seed of the range is derived too (gam#2747). When this profile is built for
+        // inference, `spec.length_scale` is no longer a request: the free-κ search and
+        // `freeze_term_collection_from_design` have both written `ℓ̂` there, the range this criterion
+        // profiled to AT κ̂, and `realized_constant_curvature_length_scale` returns a positive value
+        // as it is. A solve seeded there starts warm from ONE κ, which [`Self::minimize_over_eta`]
+        // rules out: a `V_p` that depends on where the search has been is not a function of its
+        // argument, while the CI walk and the flatness LR compare its values across κ.
         //
-        // `realized_constant_curvature_length_scale` returns an explicit
-        // positive `length_scale` VERBATIM and falls back to the derived median
-        // only on the `0.0` auto sentinel — and by the time this profile is
-        // built for inference, `spec.length_scale` is no longer a request. Both
-        // of the fit's write-backs have overwritten it with `ℓ̂`: the free-κ arm
-        // in `spatial_optimization.rs` (`cc.length_scale = psi_hat.length_scale`)
-        // and `freeze_term_collection_from_design` (`s.length_scale =
-        // *length_scale` off `BasisMetadata::ConstantCurvature`).
-        //
-        // `ℓ̂` is the range this criterion profiled to AT κ̂. Seeding the inner
-        // solve with it is a warm start from ONE κ, and
-        // [`Self::minimize_over_eta`] states why that is not allowed: a `V_p`
-        // that depends on where the search has already been is not a function of
-        // its own argument, and the CI walk and the flatness LR both compare
-        // values of `V_p(κ)` across κ. The point estimate would then be the
-        // argmin of one object and the interval a level set of another.
-        //
-        // This is the same argument the line above makes about
-        // `identifiability`, and it has the same answer. A fitted range is a
-        // realized artifact of one particular fitted ψ, exactly as a frozen
-        // constraint transform is, so the profile un-freezes both. A USER pin is
-        // different in kind — it is a request, not an artifact — and it is
-        // honored: `length_scale_fixed` takes η out of the coordinate set
-        // entirely, and then the pinned value is the only η there is.
+        // So the profile un-freezes the range as it does `identifiability` above, since both are
+        // artifacts of one fitted ψ. A USER pin is a request and is honored: `length_scale_fixed`
+        // takes η out of the coordinate set, and the pinned value is the only η there is.
         let seed_request = if spec.length_scale_fixed {
             spec.length_scale
         } else {
@@ -542,19 +526,15 @@ impl<'a> ConstantCurvatureProfile<'a> {
     /// wall outcome; a certified interior point with positive curvature is an
     /// interior minimum; a point the certificate cannot vouch for is
     /// `Uncertified`, and a search the engine could not certify at all is an
-    /// error. This replaced a 13-point scan of the bracket seeding a Newton
-    /// with a `√ε` resolution, a `1e-9` relative stationarity test, a
-    /// quarter-width fallback step and two hand budgets that returned its last
-    /// iterate (#2469, #2670: SPEC forbids grid search and hand bounds).
+    /// error.
     ///
     /// A search that stops where `V_ηη < 0` stopped on a concave shoulder — near the
     /// distance-kernel face `V ≈ V∞ − c·e^{−η}` its slope is exponentially small, so the
     /// stationarity test can pass while the curvature refuses the point. On a concave stretch
     /// the minimum over the stretch lies at its end on the descent side, `−V_η`, so the search
     /// is run again from the wall on that side and the certified answer with the lower value
-    /// is the range. The flat-replicate coverage fixture stopped at `ln ℓ = 8.58` with
-    /// `V_η = 4.98e−3, V_ηη = −4.94e−3`, and the planted-flat fit at `ln ℓ = 15.43`
-    /// (`8.82e−5`, `−8.82e−5`), each refusing the profile's derivative.
+    /// is the range. Two flat fixtures stop there without it, at `ln ℓ = 8.58` with
+    /// `V_η = 4.98e−3, V_ηη = −4.94e−3`, and at `ln ℓ = 15.43` (`8.82e−5`, `−8.82e−5`).
     fn minimize_over_eta(
         &self,
         kappa: f64,
@@ -679,18 +659,11 @@ impl<'a> ConstantCurvatureProfile<'a> {
     /// theorem with the certificate's residual `V_η` carried rather than
     /// dropped, and the Schur complement `V_p″ = V_κκ − V_κη²/V_ηη`.
     ///
-    /// Otherwise the reduction is absent and what replaces it depends on WHY,
-    /// which is the whole content of [`RangeSolveOutcome`]. Where `dη̂/dκ = 0` is
-    /// a theorem — η pinned, or a chart bound active — the plain κ slice IS the
-    /// total derivative and is returned. Where it is not a theorem, this
-    /// refuses. It used to return the plain slice there too, on the stated
-    /// premise that "η̂ is locally constant in κ", and that premise is false at a
-    /// stalled iterate: `ℓ̂` sweeps `0.68 → 34 000` across the κ box on the
-    /// coverage fixture's own geometry, so `η̂′` is order tens per unit κ and
-    /// `V_κ` is short of `dV/dκ` by `V_η·η̂′` — with `V_η` not small, because not
-    /// being small is exactly what failing the certificate means. The value was
-    /// right and the gradient was not, which is the shape of desync that costs
-    /// the most to find.
+    /// Otherwise the answer depends on WHY there is no such point
+    /// ([`RangeSolveOutcome`]). Where `dη̂/dκ = 0` is a theorem — η pinned, or a chart bound
+    /// active — the plain κ slice IS the total derivative and is returned. At a stalled iterate it
+    /// is not: `ℓ̂` sweeps `0.68 → 34 000` across the κ box on the coverage fixture's geometry, so
+    /// `V_κ` is short of `dV/dκ` by `V_η·η̂′`, neither factor small. That is refused.
     fn evaluate(&self, kappa: f64) -> Result<(f64, f64, f64), EstimationError> {
         let (eta, jet, outcome) = self.minimize_over_eta(kappa)?;
         match outcome {
@@ -721,23 +694,11 @@ impl<'a> ConstantCurvatureProfile<'a> {
 
 /// `ℓ̂` at a PINNED κ — the range half of the profile, run on its own.
 ///
-/// A pinned `kappa=` fixes the geometry (gam#2152) and takes the term out of the
-/// curvature search. It does not fix the RANGE, and the two were coupled here
-/// only because one function owned both: `20bde053f` reverted the pinned-κ /
-/// free-range enrollment because the range criterion "is monotone in ell all
-/// the way to its asymptote … a readout of the box rather than of the data".
-/// That reading was correct about the symptom and wrong about the cause — past
-/// `ℓ ≈ 10⁶` the old kernel gauge's criterion was fabricated, descending ~100
-/// nats per decade into its own cancellation — and both halves are fixed:
-/// the criterion is now a function of the data across the whole chart, and the
-/// chart's top is the geodesic-distance face, an arrival the solve DECLARES
-/// (see [`RangeSolveOutcome::DistanceKernelLimit`]).
-///
-/// So the range is estimated whenever the user did not pin it, at whatever κ the
-/// term carries. This runs the same inner solve
-/// [`ConstantCurvatureProfile::minimize_over_eta`] the full profile runs at each
-/// trial κ — one owner, one objective — rather than a second range search with
-/// its own bracket.
+/// A pinned `kappa=` fixes the geometry (gam#2152) and takes the term out of the curvature search.
+/// It does not fix the RANGE, which is estimated whenever the user did not pin it, at whatever κ the
+/// term carries. The chart's top is the geodesic-distance face, an arrival the solve declares
+/// ([`RangeSolveOutcome::DistanceKernelLimit`]). This runs the inner solve that the full profile
+/// runs at each trial κ, [`ConstantCurvatureProfile::minimize_over_eta`].
 fn constant_curvature_range_only_optimum(
     data: ArrayView2<'_, f64>,
     y: ArrayView1<'_, f64>,
@@ -1019,13 +980,11 @@ mod profile_model_contract_tests {
 
     #[test]
     fn curvature_and_range_profiles_require_the_actual_model() {
-        let headers=["x","z","y"].into_iter().map(String::from).collect();
-        let rows=(0..80).map(|i| {
+        let data=gam_data::EncodedDataset::from_rows(["x","z","y"],(0..80).map(|i| {
             let x=0.25*(i as f64*0.71).sin();
             let z=0.25*(i as f64*0.53).cos();
-            csv::StringRecord::from(vec![x.to_string(),z.to_string(),(x*z+0.1*z).to_string()])
-        }).collect();
-        let data=gam_data::encode_recordswith_inferred_schema(headers,rows).unwrap();
+            [x,z,x*z+0.1*z]
+        }));
         let config=FitConfig {family:Some("gaussian".into()),..FitConfig::default()};
         for (formula,accepted) in [
             ("y ~ curv(x, z, centers=20)",true),
@@ -1047,10 +1006,9 @@ mod profile_model_contract_tests {
 /// `−d_κ`, #2747). A contract can only ask it to recover κ from data that family
 /// generates, so the fixtures here are combinations of the family's own kernel at
 /// κ* = ±2, ℓ* = 1, at the term's realized centres, over the #1464 disc (radius
-/// 0.68, 600 points, noise 0.02). The old generator `2e^{−d_hyp} − 1` is kept as a documented case: it is
-/// not a draw from the family, and within the family the spherical distance kernel
-/// explains it better than any hyperbolic fit, which is the #2747 behaviour working
-/// as designed and is pinned as such.
+/// 0.68, 600 points, noise 0.02). The generator `2e^{−d_hyp} − 1` is a documented case beside them:
+/// it is not a draw from the family, and the spherical distance kernel explains it better than any
+/// hyperbolic fit.
 #[cfg(test)]
 mod kappa_recovery_1464_tests {
     use super::*;
@@ -1082,11 +1040,7 @@ mod kappa_recovery_1464_tests {
     }
 
     fn encode(rows: impl Iterator<Item = ([f64; 2], f64)>) -> gam_data::EncodedDataset {
-        let rows = rows
-            .map(|([u, v], y)| csv::StringRecord::from(vec![y.to_string(), u.to_string(), v.to_string()]))
-            .collect();
-        let headers = ["y", "x1", "x2"].into_iter().map(String::from).collect();
-        gam_data::encode_recordswith_inferred_schema(headers, rows).expect("encode")
+        gam_data::EncodedDataset::from_rows(["y", "x1", "x2"], rows.map(|([u, v], y)| [y, u, v]))
     }
 
     /// The disc sample with response `response(x) + noise`.
@@ -1139,8 +1093,8 @@ mod kappa_recovery_1464_tests {
         }))
     }
 
-    /// The pre-#1464-ruling generator: a radial response `2e^{−d} − 1` in the
-    /// geodesic distance from the origin at κ*. Not a draw from the family.
+    /// A radial response `2e^{−d} − 1` in the geodesic distance from the origin at κ*. Not a draw
+    /// from the family.
     fn saturating_radial(kappa_star: f64) -> gam_data::EncodedDataset {
         let root = kappa_star.abs().sqrt();
         disc_dataset(|[u, v]| {

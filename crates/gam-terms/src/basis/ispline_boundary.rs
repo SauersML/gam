@@ -132,17 +132,12 @@ pub fn ispline_columns_varying_on(
 #[cfg(test)]
 mod tests_ispline_boundary {
     use super::*;
+    use crate::basis::generate_full_knot_vector;
     use ndarray::Array1;
 
-    /// A clamped degree-3 I-spline knot vector on `[lo, hi]`: the internal
-    /// B-spline frame is degree 4, so each end repeats `degree + 2 = 5` times.
-    fn clamped_knots(lo: f64, hi: f64, internal: usize) -> Array1<f64> {
-        let mut knots: Vec<f64> = vec![lo; 5];
-        for k in 1..=internal {
-            knots.push(lo + (hi - lo) * (k as f64) / ((internal + 1) as f64));
-        }
-        knots.extend(std::iter::repeat_n(hi, 5));
-        Array1::from_vec(knots)
+    /// The knots of a cubic I-spline: those of B-splines of degree 4.
+    fn cubic_ispline_knots(lo: f64, hi: f64, internal: usize) -> Array1<f64> {
+        generate_full_knot_vector((lo, hi), internal, 4).expect("knots")
     }
 
     fn probe_points(lo: f64, hi: f64) -> Array1<f64> {
@@ -161,7 +156,7 @@ mod tests_ispline_boundary {
 
     #[test]
     fn the_modelling_interval_is_the_frames_partition_of_unity_span() {
-        let knots = clamped_knots(-1.0, 2.0, 3);
+        let knots = cubic_ispline_knots(-1.0, 2.0, 3);
         let interval = ispline_modelling_interval(knots.view(), 3)
             .expect("interval")
             .expect("a usable interval");
@@ -173,7 +168,7 @@ mod tests_ispline_boundary {
 
     #[test]
     fn inside_the_knots_the_pair_is_that_of_the_raw_evaluators() {
-        let knots = clamped_knots(0.0, 1.0, 4);
+        let knots = cubic_ispline_knots(0.0, 1.0, 4);
         let inside = Array1::from_vec(vec![0.0, 0.1, 0.37, 0.5, 0.81, 1.0]);
         // Rows outside must not change those inside.
         let mixed = Array1::from_vec(vec![0.0, 0.1, 0.37, 0.5, 0.81, 1.0, -2.0, 3.0]);
@@ -196,7 +191,7 @@ mod tests_ispline_boundary {
     #[test]
     fn the_derivative_is_a_finite_difference_of_the_value_2705() {
         let (lo, hi) = (0.0_f64, 1.0_f64);
-        let knots = clamped_knots(lo, hi, 4);
+        let knots = cubic_ispline_knots(lo, hi, 4);
         let points = probe_points(lo, hi);
         let step = 1e-6_f64;
         for &x in points.iter() {
@@ -225,7 +220,7 @@ mod tests_ispline_boundary {
     /// it, within the knots, over all of them and outside, with no tolerance on either side.
     #[test]
     fn the_varying_columns_are_those_with_derivative_mass_in_the_range_3288() {
-        let knots = clamped_knots(0.0, 1.0, 4);
+        let knots = cubic_ispline_knots(0.0, 1.0, 4);
         let ranges = [
             (0.05, 0.15),
             (0.45, 0.55),
@@ -265,7 +260,7 @@ mod tests_ispline_boundary {
     #[test]
     fn linear_tails_continue_at_the_boundary_slope_and_stay_monotone() {
         let (lo, hi) = (0.0_f64, 1.0_f64);
-        let knots = clamped_knots(lo, hi, 4);
+        let knots = cubic_ispline_knots(lo, hi, 4);
         let far = 3.0_f64;
         let points = Array1::from_vec(vec![lo - far, lo, hi, hi + far]);
         let (value, derivative) =

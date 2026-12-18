@@ -22,6 +22,8 @@ mod formula_dsl_surface;
 #[cfg(test)]
 mod frontend_payload_parity_2470;
 #[cfg(test)]
+mod partial_effect;
+#[cfg(test)]
 mod predict;
 #[cfg(test)]
 mod report_smooth_curve;
@@ -29,3 +31,5 @@ mod report_smooth_curve;
 mod support;
 #[cfg(test)]
 mod saved_event_history;
+#[cfg(test)]
+mod survival;

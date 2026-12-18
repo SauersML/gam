@@ -1397,9 +1397,13 @@ mod tests {
 
         let other = null.slice(s![..;-1, ..]);
         let blocks = split.canonical_transformed.iter();
-        let off: Result<Vec<_>, _> =
-            blocks.map(|block| block.project_out_null_directions(other)).collect();
-        assert!(!made_up(&off.unwrap()));
+        let off: Vec<_> = blocks
+            .map(|block| {
+                let projected = block.projected_out_of_null_directions(other).unwrap();
+                projected.unwrap_or_else(|| block.clone())
+            })
+            .collect();
+        assert!(!made_up(&off));
     }
 
     /// Two overlapping penalties and data off the axes, assembled at the corners of the step and

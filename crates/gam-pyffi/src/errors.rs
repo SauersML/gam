@@ -28,7 +28,6 @@ use gam::ErrorCategory;
 use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::inference::model::FittedModelError;
 use gam::solver::estimate::EstimationError;
-use gam_predict::model_frame::ModelFrameError;
 use gam_problem::saved_model::SavedModelError;
 use pyo3::exceptions::{
     PyAttributeError, PyBaseException, PyException, PyRuntimeError, PyValueError,
@@ -281,15 +280,6 @@ pub(crate) fn estimation_error_to_pyerr(error: EstimationError) -> PyErr {
 /// A table that gam-data refuses to encode.
 pub(crate) fn data_error_to_pyerr(error: gam::data::DataError) -> PyErr {
     workflow_error_to_pyerr(error.into())
-}
-
-/// The rows of a table that a fitted model cannot be evaluated at.
-pub(crate) fn frame_error_to_pyerr(error: ModelFrameError) -> PyErr {
-    match error {
-        ModelFrameError::SchemaMismatch(message) => SchemaMismatchError::new_err(message),
-        ModelFrameError::Input(cell) => data_error_to_pyerr(cell),
-        ModelFrameError::Other(message) => DataError::new_err(message),
-    }
 }
 
 /// The class for a boundary that rejects its caller's arguments with a `String`: a

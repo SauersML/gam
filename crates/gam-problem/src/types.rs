@@ -15,10 +15,6 @@ impl InvalidStabilization {
             reason: reason.into(),
         }
     }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
 }
 
 impl std::fmt::Display for InvalidStabilization {

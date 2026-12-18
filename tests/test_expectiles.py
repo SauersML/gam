@@ -51,6 +51,36 @@ def test_levels_of_one_fit_do_not_cross(data, joint):
     assert np.all(np.diff(together) > 0)
 
 
+def test_a_level_can_stand_in_the_name_of_the_family(data):
+    named = gamfit.fit(data, FORMULA, family="expectile(0.9)")
+    np.testing.assert_allclose(curves(named), curves(fit(data, 0.9)), rtol=1e-12)
+
+
+# A level was once ignored in every other family, and 1.5 was accepted here.
+@pytest.mark.parametrize(
+    ("family", "level", "words"),
+    [
+        ({}, 0.9, "expectile_tau"),
+        ({"family": "auto"}, 0.9, "expectile_tau"),
+        ({"family": "gaussian"}, 0.9, "expectile_tau"),
+        ({"family": "poisson"}, 0.5, "expectile_tau"),
+        *(
+            ({"family": "expectile"}, level, r"strictly in \(0, 1\)")
+            for level in (0.0, 1.0, 1.5, -0.2)
+        ),
+        # These two have no spelling in the request, which is refused as a whole.
+        ({"family": "expectile"}, float("nan"), ""),
+        ({"family": "expectile"}, float("inf"), ""),
+    ],
+)
+def test_a_level_belongs_to_the_expectile_family_and_is_between_0_and_1(
+    data, family, level, words
+):
+    counts = data.assign(y=data["y"].abs().round())
+    with pytest.raises(gamfit.errors.FormulaError, match=words):
+        gamfit.fit(counts, FORMULA, expectile_tau=level, **family)
+
+
 def test_a_saved_fit_keeps_its_level_and_its_name(data, tmp_path):
     model = fit(data, 0.9)
     np.testing.assert_array_equal(curves(fit(data, [0.9])), curves(model))

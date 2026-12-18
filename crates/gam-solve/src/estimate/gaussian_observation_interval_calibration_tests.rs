@@ -21,7 +21,7 @@
 //!      fraction of the total predictive variance — here ≈ 28% of σ² — so an
 //!      observation band that adds only `σ̂²` undercovers materially.
 //!
-//! The production observation band (`gam_predict::family_observation_band`,
+//! The production observation band (`gam_inference::predict::family_observation_band`,
 //! Gaussian arm) is `sqrt(etavar + σ̂²)`, using the smoothing-corrected `Vp`
 //! covariance for `etavar` and the residual-df `σ̂`. This test reconstructs that
 //! exact band on a real REML fit and asserts nominal held-out coverage and a
@@ -170,7 +170,7 @@ fn gaussian_observation_interval_calibrated_high_edf_1765() {
         "residual-df vs MLE scale gap too small to test (edf/n={edf_ratio:.3})"
     );
 
-    // (2) FULL OBSERVATION BAND — exactly gam_predict::family_observation_band's
+    // (2) FULL OBSERVATION BAND — exactly gam_inference::predict::family_observation_band's
     // Gaussian arm: half-width z·sqrt(Var(μ̂) + σ̂²), Var(μ̂) from the
     // smoothing-corrected Vp covariance. Fresh held-out noise at the design rows.
     let vp = fit

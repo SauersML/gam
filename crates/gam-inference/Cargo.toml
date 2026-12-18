@@ -3,13 +3,16 @@ name = "gam-inference"
 version = "0.3.157"
 edition = "2024"
 rust-version = "1.97"
-description = "Posterior sampling and inference diagnostics for the gam engine"
+description = "Prediction, posterior sampling, intervals and diagnostics for the gam engine"
 license = "AGPL-3.0-or-later"
 
 [lints]
 workspace = true
 
 [dependencies]
+gam-geometry = { path = "../gam-geometry", version = "=0.3.157" }
+rayon = "1.12.0"
+serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 gam-data = { path = "../gam-data", version = "=0.3.157" }
 gam-runtime = { path = "../gam-runtime", version = "=0.3.157" }
 gam-math = { path = "../gam-math", version = "=0.3.157" }
@@ -26,5 +29,8 @@ log = "0.4.29"
 serde = { version = "1.0.228", features = ["derive"] }
 
 [dev-dependencies]
+csv = "1.4.0"
+gam-test-support = { path = "../gam-test-support" }
+rand_distr = "0.6.0"
 gam-workspace-hack = { path = "../gam-workspace-hack" }
 approx = "0.5.1"

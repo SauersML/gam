@@ -7,24 +7,23 @@
 //! each of them to second order:
 //!
 //! * the mode `β̂(ρ)`, by the implicit function theorem on `Sβ̂ = ∇ℓ(β̂)`;
-//! * the block eigenpairs `(λ_r, u_r)(ρ)` of `H = XᵀWX + S_λ`, by simple-
-//!   eigenvalue perturbation theory (the caller has already refused any
-//!   near-degenerate pair, where the eigenframe is not differentiable);
+//! * the block's axes `D(ρ)` ([`BlockAxes`]), through `H = XᵀWX + S_λ`;
 //! * the row curvature `W(η̂)` and its η-derivatives `c, d`.
 //!
 //! A piece is `V = log Σ_q w_q e^{−F(z_q Y)} − log Σ_q w_q` over fixed
-//! standard-normal nodes `z_q` with `Y = X u/√λ`, so
+//! standard-normal nodes `z_q` with `Y` the axis's column of `XD`, so
 //! `−∂²V = E_p[∂²F] − Var_p(∂F)` under the node posterior `p ∝ w e^{−F}`, and
 //! `F`'s row derivatives in `(η̂, s)` are closed forms of `ψ`, `ψ'` and `ψ''`.
 //! Each `f_T` of `Ψ` is the same log-ratio on the three-point rule over the
 //! axes of `T`, at `s = Σ_r z_r Y_r`, so it reads the same row derivatives.
 //! No quantity here is differenced; the tests difference it.
 
+use super::block_axes::{BlockAxes, inverse_columns};
 use super::block_quadrature_correction::{MixedAxisPosterior, MixedAxisRule, block_axis_target};
 use gam_math::branch_free::{Row, RowKernel, sweep_rows};
 use gam_math::probability::positive_log_sum_exp;
 use super::*;
-use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_av, fast_xt_diag_y};
+use gam_linalg::faer_ndarray::{fast_ab, fast_atb, fast_atv, fast_xt_diag_y};
 use gam_linalg::pairwise_reduce::par_deterministic_try_block_fold;
 use ndarray::ShapeBuilder;
 use std::collections::BTreeMap;
@@ -90,7 +89,7 @@ pub(super) enum PieceRule<'r> {
     /// The composite Gauss–Kronrod rule on the latched partition: fixed nodes in
     /// the oriented standardized axis, never truncated.
     Composite {
-        nodes: &'r [gam_problem::laplace_sampler_contract::CompositeNode],
+        nodes: &'r [crate::estimate::reml::block_quadrature_contract::CompositeNode],
     },
 }
 
@@ -103,7 +102,8 @@ pub(super) struct BlockCorrectionHessianInputs<'x> {
     /// The eigensystem of `H` the block was drawn from, infinite along a null direction.
     pub(super) evals: &'x Array1<f64>,
     pub(super) evecs: &'x Array2<f64>,
-    pub(super) block_cols: &'x [usize],
+    /// The block's axes at this ρ.
+    pub(super) axes: &'x BlockAxes,
     /// `c = ∂W/∂η` and `d = ∂²W/∂η²` per row.
     pub(super) c: &'x Array1<f64>,
     pub(super) d: &'x Array1<f64>,
@@ -130,22 +130,11 @@ struct ModeMotion {
     w_ddot: Vec<Array1<f64>>,
 }
 
-/// One block axis's whitened design column `Y = X u/√λ` and its ρ-motion.
+/// One block axis's column `Y` of `XD` and its ρ-motion.
 struct AxisMotion {
     y: Array1<f64>,
     y_dot: Vec<Array1<f64>>,
     y_ddot: Vec<Array1<f64>>,
-}
-
-impl AxisMotion {
-    /// The same motion along `−u`.
-    fn reflected(self) -> Self {
-        Self {
-            y: -self.y,
-            y_dot: self.y_dot.into_iter().map(|y| -y).collect(),
-            y_ddot: self.y_ddot.into_iter().map(|y| -y).collect(),
-        }
-    }
 }
 
 struct Geometry<'g, 't> {
@@ -167,15 +156,9 @@ impl Geometry<'_, '_> {
         penalty_local_matvec(&self.target.penalties[j], v) * self.target.lambdas[j]
     }
 
-    /// `Q diag(gains) Qᵀ M` through the block's eigensystem `Q`, every column of
-    /// `M` in one pair of products: `H⁻¹ M` with `gains = 1/σ`, the eigenpair
-    /// resolvent with `gains = 1/(λ − σ_q)`.
-    fn spectral_columns(&self, gains: &Array1<f64>, m: &Array2<f64>) -> Array2<f64> {
-        let mut coordinates = fast_atb(self.evecs, m);
-        for (mut row, &gain) in coordinates.rows_mut().into_iter().zip(gains) {
-            row *= gain;
-        }
-        fast_ab(self.evecs, &coordinates)
+    /// `H⁻¹M`, every column in one pair of products.
+    fn inverse(&self, m: &Array2<f64>) -> Array2<f64> {
+        inverse_columns(self.evals, self.evecs, m)
     }
 
     /// The per-row carriers of every ρ-pair as the columns of one `n × pairs`
@@ -196,9 +179,8 @@ impl Geometry<'_, '_> {
         let score: Vec<Array1<f64>> = (0..n_rho)
             .map(|j| &self.target.penalty_scores[j] * self.target.lambdas[j])
             .collect();
-        let inverse = self.evals.mapv(f64::recip);
         // H β̇_j = −λ_j S_j β̂.
-        let beta_dot = -self.spectral_columns(&inverse, &columns_matrix(0..self.evecs.nrows(), &score));
+        let beta_dot = -self.inverse(&columns_matrix(0..self.evecs.nrows(), &score));
         let eta_dot = matrix_columns(&fast_ab(x, &beta_dot));
         let beta_dot = matrix_columns(&beta_dot);
         // Differentiating H β̇_j = −λ_j S_j β̂ along ρ_l, with
@@ -215,7 +197,7 @@ impl Geometry<'_, '_> {
                 column += &score[j];
             }
         }
-        let eta_ddot = matrix_columns(&-fast_ab(x, &self.spectral_columns(&inverse, &rhs)));
+        let eta_ddot = matrix_columns(&-fast_ab(x, &self.inverse(&rhs)));
         let w_ddot = self
             .pairs
             .iter()
@@ -229,94 +211,112 @@ impl Geometry<'_, '_> {
         }
     }
 
-    /// The motion of the eigenpair in column `col` of the eigensystem.
-    fn axis_motion(&self, col: usize, mode: &ModeMotion) -> AxisMotion {
+    /// The motion of every block axis, from that of the principal directions `E = DW`.
+    ///
+    /// With `Ĝ = GW/s` held fixed, `DW = Ê·X` for `Ê = H⁻¹Ĝ`, `Â = ĜᵀH⁻¹Ĝ` and
+    /// `X = s·(sÂs)^(−1/2)`. At this ρ `Ê = E`, `Â = 1` and `X = 1`. Differentiating
+    /// `HÊ = Ĝ` and the square of the root,
+    ///
+    /// ```text
+    ///   Ê_j  = −H⁻¹Ḣ_jE,                          Â_j  = −EᵀḢ_jE,
+    ///   Ê_jl = −H⁻¹(Ḧ_jlE + Ḣ_jÊ_l + Ḣ_lÊ_j),    Â_jl = −Eᵀ(Ḧ_jlE + Ḣ_jÊ_l + Ḣ_lÊ_j),
+    ///   J_j  = share ∘ Â_j,                       X_j  = −J_j,
+    ///   X_jl = J_jJ_l + J_lJ_j + (J_j s J_l + J_l s J_j)/(s_a + s_b) − share ∘ Â_jl,
+    /// ```
+    ///
+    /// so nothing is divided by a difference of curvatures.
+    fn axis_motions(&self, axes: &BlockAxes, mode: &ModeMotion) -> Vec<AxisMotion> {
         let x = self.x();
         let n = x.nrows();
+        let m = axes.frame.ncols();
         let n_rho = self.target.lambdas.len();
-        let lambda = self.evals[col];
-        let u = self.evecs.column(col);
-        // R = Σ_{q≠col} u_q u_qᵀ/(λ − σ_q), so u̇ = R Ḣ u.
-        let gains = Array1::from_shape_fn(self.evals.len(), |q| {
-            if q == col {
-                0.0
-            } else {
-                (lambda - self.evals[q]).recip()
-            }
-        });
-        let xu = fast_av(x, &u);
-        let s_u: Vec<Array1<f64>> = (0..n_rho).map(|j| self.penalty_mv(j, u)).collect();
-        // b_j = Ḣ_j u.
-        let mut b = fast_atb(
-            x,
-            &columns_matrix(
-                0..n,
-                &(0..n_rho)
-                    .map(|j| self.c * &mode.eta_dot[j] * &xu)
-                    .collect::<Vec<_>>(),
-            ),
-        );
-        for (mut b_j, s_u_j) in b.columns_mut().into_iter().zip(&s_u) {
-            b_j += s_u_j;
-        }
-        let u_dot = self.spectral_columns(&gains, &b);
-        let xu_dot = matrix_columns(&fast_ab(x, &u_dot));
-        let (b, u_dot) = (matrix_columns(&b), matrix_columns(&u_dot));
-        let lambda_dot: Vec<f64> = b.iter().map(|b_j| u.dot(b_j)).collect();
+        let turned = axes.rotation.t();
+        let xe = fast_ab(&self.target.block_design.product, &axes.rotation);
+        let square = || Array2::<f64>::zeros((m, m));
 
-        let inv_sqrt = lambda.sqrt().recip();
-        let inv_32 = inv_sqrt / lambda;
-        let inv_52 = inv_32 / lambda;
-        let y = &xu * inv_sqrt;
-        let y_dot: Vec<Array1<f64>> = (0..n_rho)
-            .map(|j| &xu_dot[j] * inv_sqrt - &(&xu * (0.5 * inv_32 * lambda_dot[j])))
-            .collect();
-        // Ḧu + Ḣ_j u̇_l + Ḣ_l u̇_j − λ̇_l u̇_j − λ̇_j u̇_l, every pair at once.
-        let mut v1 = fast_atb(
-            x,
-            &self.pair_rows(n, |k, j, l| {
-                &mode.w_ddot[k] * &xu
-                    + &(self.c * &mode.eta_dot[l] * &xu_dot[j])
-                    + &(self.c * &mode.eta_dot[j] * &xu_dot[l])
-            }),
-        );
-        let mut lambda_ddot = Vec::with_capacity(self.pairs.len());
-        for (k, &(j, l)) in self.pairs.iter().enumerate() {
-            // λ̈ = uᵀḦu + 2 u̇_jᵀ Ḣ_l u.
-            let mut lambda_jl = (&mode.w_ddot[k] * &xu * &xu).sum() + 2.0 * u_dot[j].dot(&b[l]);
-            let mut v1_jl = v1.column_mut(k);
-            v1_jl += &self.penalty_mv(l, u_dot[j].view());
-            v1_jl += &self.penalty_mv(j, u_dot[l].view());
-            if j == l {
-                lambda_jl += u.dot(&s_u[j]);
-                v1_jl += &s_u[j];
+        let mut root_dot = vec![square(); n_rho];
+        let mut e_dot = Vec::with_capacity(m);
+        let mut xe_dot = Vec::with_capacity(m);
+        for a in 0..m {
+            let rows: Vec<Array1<f64>> = (0..n_rho)
+                .map(|j| self.c * &mode.eta_dot[j] * &xe.column(a))
+                .collect();
+            let mut drift = fast_atb(x, &columns_matrix(0..n, &rows));
+            for (j, mut column) in drift.columns_mut().into_iter().enumerate() {
+                column += &self.penalty_mv(j, axes.principal.column(a));
             }
-            v1_jl.scaled_add(-lambda_dot[l], &u_dot[j]);
-            v1_jl.scaled_add(-lambda_dot[j], &u_dot[l]);
-            lambda_ddot.push(lambda_jl);
+            for ((b, j), &along) in fast_atb(&axes.principal, &drift).indexed_iter() {
+                root_dot[j][(b, a)] = -axes.share(b, a) * along;
+            }
+            let moved = -self.inverse(&drift);
+            xe_dot.push(fast_ab(x, &moved));
+            e_dot.push(moved);
         }
-        // ü = R v1 − u (u̇_j·u̇_l); the second term keeps |u| = 1.
-        let mut u_ddot = self.spectral_columns(&gains, &v1);
+
+        let mut y_ddot = vec![Array2::<f64>::zeros((n, self.pairs.len()).f()); m];
+        let mut root_ddot = vec![square(); self.pairs.len()];
+        for a in 0..m {
+            let (xe_a, moved, x_moved) = (xe.column(a), &e_dot[a], &xe_dot[a]);
+            let mut drift = fast_atb(
+                x,
+                &self.pair_rows(n, |k, j, l| {
+                    &mode.w_ddot[k] * &xe_a
+                        + &(self.c * &mode.eta_dot[l] * &x_moved.column(j))
+                        + &(self.c * &mode.eta_dot[j] * &x_moved.column(l))
+                }),
+            );
+            for (k, &(j, l)) in self.pairs.iter().enumerate() {
+                let mut column = drift.column_mut(k);
+                column += &self.penalty_mv(l, moved.column(j));
+                column += &self.penalty_mv(j, moved.column(l));
+                if j == l {
+                    column += &self.penalty_mv(j, axes.principal.column(a));
+                }
+            }
+            for ((b, k), &along) in fast_atb(&axes.principal, &drift).indexed_iter() {
+                root_ddot[k][(b, a)] = axes.share(b, a) * along;
+            }
+            let x_moved_twice = fast_ab(x, &self.inverse(&drift));
+            for (r, y) in y_ddot.iter_mut().enumerate() {
+                y.scaled_add(-axes.rotation[(r, a)], &x_moved_twice);
+            }
+        }
+
+        // `J_jWᵀ`, the root's first motion as the axes read it.
+        let root_turned: Vec<Array2<f64>> = root_dot.iter().map(|j| j.dot(&turned)).collect();
         for (k, &(j, l)) in self.pairs.iter().enumerate() {
-            u_ddot.column_mut(k).scaled_add(-u_dot[j].dot(&u_dot[l]), &u);
+            let (first, second) = (&root_dot[j], &root_dot[l]);
+            let root = first.dot(second) + second.dot(first) + axes.root_product(first, second)
+                + &root_ddot[k];
+            let along = xe.dot(&root.dot(&turned));
+            for (r, y) in y_ddot.iter_mut().enumerate() {
+                let mut y = y.column_mut(k);
+                y += &along.column(r);
+                for (b, x_moved) in xe_dot.iter().enumerate() {
+                    y.scaled_add(-root_turned[l][(b, r)], &x_moved.column(j));
+                    y.scaled_add(-root_turned[j][(b, r)], &x_moved.column(l));
+                }
+            }
         }
-        let xu_ddot = fast_ab(x, &u_ddot);
-        let y_ddot = self
-            .pairs
-            .iter()
+        let along: Vec<Array2<f64>> = root_turned.iter().map(|root| xe.dot(root)).collect();
+        y_ddot
+            .into_iter()
             .enumerate()
-            .map(|(k, &(j, l))| {
-                let mut y_jl = &xu_ddot.column(k) * inv_sqrt;
-                y_jl.scaled_add(-0.5 * inv_32 * lambda_dot[l], &xu_dot[j]);
-                y_jl.scaled_add(-0.5 * inv_32 * lambda_dot[j], &xu_dot[l]);
-                y_jl.scaled_add(
-                    0.75 * inv_52 * lambda_dot[j] * lambda_dot[l] - 0.5 * inv_32 * lambda_ddot[k],
-                    &xu,
-                );
-                y_jl
+            .map(|(r, y_ddot)| {
+                let y_dot = (0..n_rho).map(|j| {
+                    let mut y = -&along[j].column(r);
+                    for (a, x_moved) in xe_dot.iter().enumerate() {
+                        y.scaled_add(axes.rotation[(r, a)], &x_moved.column(j));
+                    }
+                    y
+                });
+                AxisMotion {
+                    y: self.target.block_design.product.column(r).to_owned(),
+                    y_dot: y_dot.collect(),
+                    y_ddot: matrix_columns(&y_ddot),
+                }
             })
-            .collect();
-        AxisMotion { y, y_dot, y_ddot }
+            .collect()
     }
 }
 
@@ -372,7 +372,7 @@ impl AxisEnd {
         value: f64,
         log_mass_gradient: f64,
         side: usize,
-        cut: gam_problem::laplace_sampler_contract::BlockAxisCut,
+        cut: crate::estimate::reml::block_quadrature_contract::BlockAxisCut,
         axis: &AxisMotion,
         mode: &ModeMotion,
         pairs: &[(usize, usize)],
@@ -690,7 +690,7 @@ fn piece_second_order(
         );
     }
     let transport = if cuts.iter().any(Option::is_some) {
-        let end = |cut: Option<gam_problem::laplace_sampler_contract::BlockAxisCut>, open: f64| {
+        let end = |cut: Option<crate::estimate::reml::block_quadrature_contract::BlockAxisCut>, open: f64| {
             cut.map_or(open, |cut| sqrt_lambda * cut.t)
         };
         Some(
@@ -840,7 +840,7 @@ pub(super) fn block_correction_cost_hessian(
     target: &Gam784BlockTarget<'_>,
     inputs: &BlockCorrectionHessianInputs<'_>,
 ) -> Result<BlockCorrectionCostHessian, EstimationError> {
-    let m = inputs.block_cols.len();
+    let m = inputs.axes.frame.ncols();
     let n_rho = target.lambdas.len();
     let geometry = Geometry {
         target,
@@ -851,22 +851,7 @@ pub(super) fn block_correction_cost_hessian(
         pairs: rho_pairs(n_rho),
     };
     let mode = geometry.mode_motion();
-    // Each axis in the target's orientation (`γ_r > 0`): the pieces' nodes and cuts
-    // are on `target.block_vecs`, which is `±` the eigensystem's column. The sign is
-    // locally constant in ρ, so the motion flips with the axis.
-    let axes: Vec<AxisMotion> = inputs
-        .block_cols
-        .iter()
-        .enumerate()
-        .map(|(r, &col)| {
-            let motion = geometry.axis_motion(col, &mode);
-            if target.block_vecs.column(r).dot(&inputs.evecs.column(col)) < 0.0 {
-                motion.reflected()
-            } else {
-                motion
-            }
-        })
-        .collect();
+    let axes = geometry.axis_motions(inputs.axes, &mode);
 
     if inputs.piece_rules.len() != m {
         crate::bail_invalid_estim!("#784 ρ-Hessian: {} piece rules for {m} axes", inputs.piece_rules.len());

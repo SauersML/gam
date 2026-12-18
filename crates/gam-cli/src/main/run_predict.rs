@@ -160,7 +160,8 @@ pub(crate) fn run_transformation_score(args: TransformationScoreArgs) -> CliResu
         model.training_headers.as_ref(),
         &response,
         &offset,
-    )?;
+    )
+    .map_err(WorkflowError::from)?;
     write_prediction_csv(&args.out, ids.as_ref(), &[("score", scores.to_vec())])?;
     cli_out!(
         "wrote transformation scores: {} (rows={})",
@@ -188,7 +189,7 @@ pub(crate) fn run_latent_residual(args: LatentResidualArgs) -> CliResult<()> {
     )?;
     let residual = model
         .latent_conditional_residual(dataset.values.view(), &dataset.column_map())
-        .map_err(|error| error.to_string())?
+        .map_err(WorkflowError::from)?
         .ok_or_else(|| {
             "gam latent-residual requires a marginal-slope model fitted with a conditional \
              latent law (latent_measure = \"conditional-location-scale\"); this model's fit \

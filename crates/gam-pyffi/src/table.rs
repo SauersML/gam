@@ -1,14 +1,16 @@
 //! A table from Python, encoded once, and its rows as a fitted model reads them.
 
 use crate::errors::{
-    DetachOnPool, data_error_to_pyerr, detach_typed_py_result, frame_error_to_pyerr, py_value_error,
+    DetachOnPool, data_error_to_pyerr, detach_typed_py_result, py_value_error,
+    workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
 use gam::data::{ColumnKindTag, EncodedDataset, SchemaColumn, canonical_level_bits};
+use gam::families::fit_orchestration::{FitFailure, WorkflowError};
 use gam::inference::model::FittedModel;
-use gam_predict::model_frame::{
-    ModelFrameError, project_columns_to_model_schema, project_labelled_to_model_schema,
+use gam_inference::predict::model_frame::{
+    project_columns_to_model_schema, project_labelled_to_model_schema,
     project_observed_to_model_schema, project_to_model_schema,
 };
 use ndarray::{ArrayView1, s};
@@ -93,25 +95,25 @@ impl PyEncodedTable {
         model: &FittedModel,
     ) -> PyResult<EncodedDataset> {
         py.detach_on_pool(|| project_to_model_schema(model, &self.dataset))
-            .map_err(frame_error_to_pyerr)
+            .map_err(workflow_error_to_pyerr)
     }
 
     /// These rows as training data: with the response or the event, and the prior weights.
     pub(crate) fn training_rows(&self, py: Python<'_>, model: &FittedModel) -> PyResult<EncodedDataset> {
         py.detach_on_pool(|| project_observed_to_model_schema(model, &self.dataset))
-            .map_err(frame_error_to_pyerr)
+            .map_err(workflow_error_to_pyerr)
     }
 
     /// These rows with the response, for a call that reads no prior weights.
     pub(crate) fn labelled_rows(&self, py: Python<'_>, model: &FittedModel) -> PyResult<EncodedDataset> {
         py.detach_on_pool(|| project_labelled_to_model_schema(model, &self.dataset))
-            .map_err(frame_error_to_pyerr)
+            .map_err(workflow_error_to_pyerr)
     }
 
     /// The first row as the model codes it, by column. It may lack columns of the model.
-    pub(crate) fn first_row(&self, model: &FittedModel) -> Result<BTreeMap<String, f64>, ModelFrameError> {
+    pub(crate) fn first_row(&self, model: &FittedModel) -> Result<BTreeMap<String, f64>, WorkflowError> {
         let table = &self.dataset;
-        let mut columns = model.prediction_required_columns().map_err(ModelFrameError::Other)?;
+        let mut columns = model.prediction_required_columns().map_err(FitFailure::input)?;
         columns.retain(|name| table.headers.contains(name));
         let values = table.values.slice(s![..table.values.nrows().min(1), ..]).to_owned();
         let first = EncodedDataset::new(table.schema.columns.clone(), values);
@@ -346,8 +348,8 @@ fn table_issues(
     let issues = detach_typed_py_result(
         py,
         "table_issues",
-        move || gam_predict::model_frame::frame_issues(&model, dataset),
-        frame_error_to_pyerr,
+        move || gam_inference::predict::model_frame::frame_issues(&model, dataset),
+        workflow_error_to_pyerr,
     )?;
     Ok(issues
         .into_iter()

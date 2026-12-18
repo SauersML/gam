@@ -252,6 +252,25 @@ fn missing_cells_do_not_decide_whether_a_numeric_column_is_binary() {
 }
 
 #[test]
+fn a_table_of_numbers_is_the_table_its_text_makes() {
+    let headers = ["x", "code", "gap"];
+    let numbers = [[0.1, 0.0, 1.0], [-2.5e-300, 1.0, f64::NAN], [1.0 / 3.0, 1.0, 0.0]];
+    let table = EncodedDataset::from_rows(headers, numbers);
+    let text = encode_recordswith_inferred_schema(
+        headers.map(String::from).to_vec(),
+        numbers
+            .iter()
+            .map(|row| row.map(|cell| if cell.is_nan() { "NA".to_string() } else { cell.to_string() }))
+            .map(|row| StringRecord::from(row.to_vec()))
+            .collect(),
+    )
+    .expect("a table of numbers");
+    assert_eq!(table.headers, text.headers);
+    assert_eq!(table.column_kinds, text.column_kinds);
+    assert_eq!(table.values.mapv(f64::to_bits), text.values.mapv(f64::to_bits));
+}
+
+#[test]
 fn an_untyped_column_is_categorical_iff_it_holds_text() {
     let label = |row: usize| Ok(["1", "", "2.5", ""][row].to_string());
     let (schema, values) = encode_untyped_column(

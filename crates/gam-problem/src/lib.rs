@@ -44,13 +44,12 @@ pub mod psi_terms;
 pub mod roundoff;
 pub mod saved_model;
 pub mod serde_finite;
-pub mod laplace_sampler_contract;
+pub mod block_quadrature_refusal;
 pub mod row_reduction;
 #[cfg(test)]
 mod hyper_operator_tests;
 #[cfg(test)]
 mod projected_factor_cache_tests;
-mod seeding;
 pub mod solver_contract;
 pub mod test_support;
 pub mod types;
@@ -119,7 +118,7 @@ pub use gauge::Gauge;
 pub use identifiability_audit::{DroppedColumn, IdentifiabilityAudit};
 pub use joint_penalty::{
     HeldDirection, JointPenaltyBundle, JointPenaltyError, JointPenaltySpec, PenaltyRootError,
-    structural_penalty_root,
+    VolumeAlong, structural_penalty_root,
 };
 pub use linear_constraints::{ContractFeasibleStepError, LinearInequalityConstraints};
 pub use log_strength::{
@@ -158,7 +157,6 @@ pub use psi_terms::{
     ExactNewtonJointPsiTerms,
     ExactNewtonJointPsiWorkspace,
 };
-pub use seeding::OrderedRhoBounds;
 pub use solver_contract::{
     Derivative,
     ObjectiveEvalError,

@@ -91,25 +91,28 @@ fn inner_assembly<'dp>(
     Ok((assembly, log_lambdas))
 }
 
-/// `c·S_λ` over the blocks and the joint penalties, and `c·(H + S_λ)` as its parts, in the scale
-/// `c` the family states its curvature in.
+/// `c·S_λ` over the blocks and the joint penalties at the mode `beta`, and `c·(H + S_λ)` as its
+/// parts, in the scale `c` the family states its curvature in.
 fn penalized_curvature(
     inner: &BlockwiseInnerResult,
     likelihood: &LikelihoodCurvature,
     ranges: &[(usize, usize)],
-    total: usize,
+    beta: &Array1<f64>,
     options: &BlockwiseFitOptions,
 ) -> (Array2<f64>, PenalizedCurvature) {
+    let total = beta.len();
+    let joint = options.joint_penalties.as_deref().map(|bundle| bundle.at(beta.view()));
     let mut penalty = Array2::<f64>::zeros((total, total));
     add_joint_penalty_to_matrix(
         &mut penalty,
         ranges,
         inner.penalties.s_lambdas(),
-        options.joint_penalties.as_deref(),
+        joint.as_deref(),
     );
     let scale = likelihood.rho_curvature_scale;
     penalty *= scale;
-    let root = inner.penalties.stacked_root(ranges, total, scale);
+    let held = joint.as_deref().and_then(|bundle| bundle.held());
+    let root = inner.penalties.stacked_root(ranges, total, scale, held);
     (penalty, PenalizedCurvature::new(likelihood.hessian.clone(), root))
 }
 
@@ -235,7 +238,19 @@ pub(crate) fn joint_outer_evaluate(
     let total = beta_flat.len();
     let scale = likelihood.rho_curvature_scale;
     let ranges = block_param_ranges(specs);
-    let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, total, options);
+    let volume = options.joint_penalties.as_deref().and_then(|bundle| bundle.volume());
+    if volume.is_some() && (likelihood.rescaled || drifts.stationarity.is_some()) {
+        return Err(CustomFamilyError::UnsupportedConfiguration {
+            reason: "a volume beside the penalties needs a criterion on the curvature of the \
+                     coefficient solve, in its scale"
+                .to_string(),
+        });
+    }
+    let volume = volume.map(|volume| {
+        VolumeAtMode::new(volume.power, &volume.direction, volume.size(beta_flat.view()))
+    });
+    let drifts = JointDerivProvider { volume, ..drifts };
+    let (penalty, precision) = penalized_curvature(inner, &likelihood, &ranges, beta_flat, options);
     // Near separation the two triangles of `H_Φ` round apart enough to move the spectrum of the one
     // that a factorization reads (gam#1395, #1854). The parts take their mean.
     let with = |curvature: Option<&Array2<f64>>| match curvature {

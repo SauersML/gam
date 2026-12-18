@@ -67,6 +67,22 @@ def test_a_surface_does_not_depend_on_the_time_in_the_row(options: dict[str, str
     assert np.all(survival > 0.0)
 
 
+@pytest.mark.parametrize("likelihood", ["transformation", "weibull", "location-scale"])
+def test_years_and_days_give_the_same_survival(likelihood: str) -> None:
+    rng = np.random.default_rng(365)
+    x = rng.uniform(0.0, 1.0, 400)
+    failure, censoring = sample(rng, x, 1.0), rng.exponential(6.0, x.size)
+    time, event = np.minimum(failure, censoring), 1.0 * (failure <= censoring)
+    surfaces = []
+    for unit in (1.0, 365.25):
+        data = {"time": unit * time, "event": event, "x": x}
+        model = gamfit.fit(data, "Surv(time, event) ~ x", survival_likelihood=likelihood)
+        rows = {"time": [unit, unit], "event": [1.0, 1.0], "x": [0.2, 0.8]}
+        at = unit * np.array([0.25, 0.5, 1.0, 2.0, 4.0])
+        surfaces.append(np.asarray(model.predict(rows).survival_at(at)))
+    np.testing.assert_allclose(surfaces[1], surfaces[0], rtol=0, atol=1e-3)
+
+
 def test_a_model_does_not_grow_with_the_number_of_lives() -> None:
     """It once had a coefficient for every row (#385)."""
     rng = np.random.default_rng(385)

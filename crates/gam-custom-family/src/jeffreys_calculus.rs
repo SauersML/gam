@@ -115,6 +115,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> OuterJeffreys<F> {
                 base,
                 trace_snapshot: OnceLock::new(),
                 kept: Mutex::new(Vec::new()),
+                kernels: Mutex::new(Vec::new()),
                 psi: OnceLock::new(),
                 psi_second: OnceLock::new(),
             }),
@@ -192,6 +193,8 @@ pub struct JeffreysCalculus<F> {
     trace_snapshot: OnceLock<Option<Arc<dyn ContractedTraceHessianAtSnapshot>>>,
     /// The coordinate responses a mixed drift has met (#979).
     kept: Mutex<Vec<(Array1<f64>, Arc<JeffreysDirectionFrame>)>>,
+    /// `{⟨K, D³I[u, e_a, e_b]⟩}` for the coordinate responses `u` a mode response has met.
+    kernels: Mutex<Vec<(Array1<f64>, Arc<Array2<f64>>)>>,
     psi: OnceLock<PsiInformation>,
     /// What a second derivative reads of each ψ axis, set for a Hessian evaluation only.
     psi_second: OnceLock<Vec<Arc<JeffreysDirectionFrame>>>,
@@ -328,6 +331,26 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         };
         let axes = self.information_axes(&[psi], Some(v))?;
         Ok(self.base.rotate_axes(&axes)?)
+    }
+
+    /// `{⟨K, D³I[u, e_a, e_b]⟩}` with `K = d(I)`, formed once for all the pairs that `u` is in.
+    /// `None` where the family does not contract its third derivative.
+    fn moved_kernel(&self, u: &Array1<f64>) -> Result<Option<Arc<Array2<f64>>>, CustomFamilyError> {
+        let kernels = || self.kernels.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, kernel)) = kernels().iter().find(|(seen, _)| seen == u) {
+            return Ok(Some(Arc::clone(kernel)));
+        }
+        let Some(family) = self.family.jeffreys_third_information_derivative() else {
+            return Ok(None);
+        };
+        let weight = self.base.ambient_kernel();
+        let formed = family
+            .contracted_trace_hessian_directional(&self.states, &self.specs, &weight, u)?
+            .map(Arc::new);
+        if let Some(kernel) = &formed {
+            kernels().push((u.clone(), Arc::clone(kernel)));
+        }
+        Ok(formed)
     }
 
     /// `∂_{ψ_i}∂_{ψ_j} I` of an information that is not the observed Hessian.
@@ -641,7 +664,7 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
         match d {
             Direction::Beta(u) => self
                 .family
-                .jeffreys_completion_outer_derivatives()
+                .jeffreys_third_information_derivative()
                 .ok_or_else(absent)?
                 .contracted_trace_hessian_directional(&self.states, &self.specs, weight, u)?,
             Direction::Psi(psi) => self
@@ -713,7 +736,8 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysCalculus<F> {
             unit[axis] = 1.0;
             let third = self.third(along, &unit)?;
             self.each_rotated(std::slice::from_ref(&unit), &mut |_, axes_unit| {
-                let action = self.base.completion_drift_action(information, &axes_unit, &third)?;
+                let against = self.base.against_kernel(&third);
+                let action = self.base.completion_drift_action(information, &axes_unit, &against)?;
                 columns.column_mut(axis).assign(&action);
                 Ok(())
             })?;
@@ -862,10 +886,18 @@ impl<F: CustomFamily + Clone + Send + Sync + 'static> JeffreysDrifts for Jeffrey
             Direction::Beta(u) => self.frame(u)?,
             Direction::Psi(psi) => Arc::clone(self.psi_second(psi)?),
         };
+        let kernel = match along {
+            Direction::Beta(u) => self.moved_kernel(u)?,
+            Direction::Psi(_) => None,
+        };
+        let against = match kernel {
+            Some(kernel) => kernel.dot(v),
+            None => self.base.against_kernel(&self.third(along, v)?),
+        };
         Ok(self.base.completion_drift_action(
             moved.information(),
             self.frame(v)?.axes(),
-            &self.third(along, v)?,
+            &against,
         )? * self.strength)
     }
 

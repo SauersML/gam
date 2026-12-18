@@ -1,6 +1,6 @@
 //! Draws of the coefficients, and what they say about rows.
 
-use crate::errors::detach_py_result;
+use crate::errors::{detach_typed_py_result, workflow_error_to_pyerr};
 use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
 use gam::families::inference::coefficient_layout::draw_names;
@@ -37,7 +37,7 @@ fn sample_table(
         n_samples: samples.unwrap_or(default.n_samples),
         seed: seed.unwrap_or(default.seed),
     };
-    let (draws, config, names) = detach_py_result(py, "sample_table", move || {
+    let draw = move || {
         let draws = gam::inference::sample::sample_saved_model(
             &model,
             dataset.values.view(),
@@ -47,7 +47,9 @@ fn sample_table(
         )?;
         let names = draw_names(&model, draws.samples.ncols())?;
         Ok((draws, config, names))
-    })?;
+    };
+    let (draws, config, names) =
+        detach_typed_py_result(py, "sample_table", draw, workflow_error_to_pyerr)?;
     let settings = PyDict::new(py);
     settings.set_item("n_samples", config.n_samples)?;
     settings.set_item("n_warmup", draws.warmup_transitions)?;
@@ -81,9 +83,10 @@ fn posterior_predict_table<'py>(
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
-    let draws = detach_py_result(py, "posterior_predict_table", move || {
-        gam_predict::predict_posterior_draws(&model, &dataset, samples.view())
-    })?;
+    let predict =
+        move || gam_inference::predict::predict_posterior_draws(&model, &dataset, samples.view());
+    let draws =
+        detach_typed_py_result(py, "posterior_predict_table", predict, workflow_error_to_pyerr)?;
     Ok((draws.eta.into_pyarray(py), draws.mean.into_pyarray(py)))
 }
 
@@ -98,9 +101,11 @@ fn posterior_predict_bands_table(
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
     let samples = owned_row_major_f64(samples.as_array());
-    let bands = detach_py_result(py, "posterior_predict_bands_table", move || {
-        gam_predict::predict_posterior_draw_bands(&model, &dataset, samples.view(), level)
-    })?;
+    let predict = move || {
+        gam_inference::predict::predict_posterior_draw_bands(&model, &dataset, samples.view(), level)
+    };
+    let context = "posterior_predict_bands_table";
+    let bands = detach_typed_py_result(py, context, predict, workflow_error_to_pyerr)?;
     draw_bands_to_py(py, bands)
 }
 
@@ -113,15 +118,15 @@ fn posterior_draw_bands(
 ) -> PyResult<Py<PyDict>> {
     let eta = owned_row_major_f64(eta.as_array());
     let mean = owned_row_major_f64(mean.as_array());
-    let bands = detach_py_result(py, "posterior_draw_bands", move || {
-        gam_predict::draw_bands(eta.view(), mean.view(), level)
-    })?;
+    let summarize = move || gam_inference::predict::draw_bands(eta.view(), mean.view(), level);
+    let bands =
+        detach_typed_py_result(py, "posterior_draw_bands", summarize, workflow_error_to_pyerr)?;
     draw_bands_to_py(py, bands)
 }
 
 /// The posterior mean and credible band of each row's draws, on the link and the response scale.
 /// The names are those of `Model.predict`: one estimand, one name.
-fn draw_bands_to_py(py: Python<'_>, bands: gam_predict::Prediction) -> PyResult<Py<PyDict>> {
+fn draw_bands_to_py(py: Python<'_>, bands: gam_inference::predict::Prediction) -> PyResult<Py<PyDict>> {
     let out = PyDict::new(py);
     for (name, values) in bands.columns {
         out.set_item(name, values.into_pyarray(py))?;
@@ -136,24 +141,14 @@ fn posterior_credible_interval(
     level: f64,
 ) -> PyResult<Py<PyArray2<f64>>> {
     let samples = owned_row_major_f64(samples.as_array());
-    let intervals = detach_py_result(py, "posterior_credible_interval", move || {
-        posterior_credible_interval_impl(samples, level)
-    })?;
+    let summarize = move || gam::inference::posterior::credible_interval(samples.view(), level);
+    let intervals = detach_typed_py_result(
+        py,
+        "posterior_credible_interval",
+        summarize,
+        workflow_error_to_pyerr,
+    )?;
     Ok(intervals.into_pyarray(py).unbind())
-}
-
-fn posterior_credible_interval_impl(
-    samples: Array2<f64>,
-    level: f64,
-) -> Result<Array2<f64>, String> {
-    let (n_draws, n_coeffs) = samples.dim();
-    let contiguous = samples
-        .as_slice()
-        .ok_or_else(|| "posterior samples must use contiguous row-major storage".to_string())?;
-    let intervals =
-        gam::inference::posterior::credible_interval(contiguous, n_draws, n_coeffs, level)?;
-    Array2::from_shape_vec((n_coeffs, 2), intervals)
-        .map_err(|err| format!("failed to shape posterior credible intervals: {err}"))
 }
 
 fn owned_row_major_f64(values: ArrayView2<'_, f64>) -> Array2<f64> {

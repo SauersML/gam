@@ -5,9 +5,10 @@ use super::*;
 use crate::estimate::evaluation::with_external_reml_state;
 use crate::estimate::ExternalOptimOptions;
 use gam_linalg::matrix::DesignMatrix;
-use gam_problem::laplace_sampler_contract::{
-    AxisBreakpoint, BlockQuadratureMarginal, BlockQuadratureMoments, BlockQuadratureOrderRefusal,
-    BlockQuadratureOrderStep, BlockQuadratureRefusal, CompositeAxisMarginal, CompositeNode,
+use gam_problem::block_quadrature_refusal::{BlockQuadratureOrderRefusal, BlockQuadratureRefusal};
+use crate::estimate::reml::block_quadrature_contract::{
+    AxisBreakpoint, BlockQuadratureMarginal, BlockQuadratureMoments, BlockQuadratureOrderStep,
+    CompositeAxisMarginal, CompositeNode,
 };
 use gam_terms::smooth::BlockwisePenalty;
 use std::sync::Mutex;
@@ -81,7 +82,7 @@ where
     fn composite_axis_marginal_correction(
         &self,
         target: &dyn BlockExcessTarget,
-        next_order_remainder: f64,
+        resolution_target: f64,
     ) -> Result<CompositeAxisMarginal, BlockQuadratureOrderRefusal> {
         (self.seen)(target, None);
         no_correction(target, &[1])
@@ -98,7 +99,7 @@ where
                 axis: 0,
                 axis_orders: vec![1],
                 paired_error: f64::INFINITY,
-                resolution_target: next_order_remainder,
+                resolution_target,
                 cause,
             })
     }

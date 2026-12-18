@@ -335,29 +335,12 @@ pub(crate) fn with_placed_curve_ridge(
     if !spec.double_penalty {
         return Ok(candidates);
     }
-    let (penalties, transform) = match metadata {
-        BasisMetadata::BSpline1D {
-            knots,
-            identifiability_transform: Some(transform),
-            periodic,
-            degree,
-            ..
-        } => {
-            let (degree, order) = (degree.unwrap_or(spec.degree), spec.penalty_order);
-            let penalties = match *periodic {
-                Some((_, period, num_basis)) => {
-                    CurvePenalties::cyclic(degree, order, period, num_basis, true)?
-                }
-                None => CurvePenalties::open(knots, degree, order, true, None)?,
-            };
-            (penalties, transform)
-        }
-        BasisMetadata::CubicRegression1D {
-            knots,
-            identifiability_transform: Some(transform),
-        } => (CurvePenalties::natural_cubic(knots, true)?, transform),
-        _ => return Ok(candidates),
+    let BasisMetadata::Curve { functions, identifiability_transform: Some(transform), .. } =
+        metadata
+    else {
+        return Ok(candidates);
     };
+    let penalties = functions.penalties(spec.penalty_order, true)?;
     let roughness = penalties.roughness_in_chart(Some(transform))?;
     let ridge = penalties.ridge_in_chart(&roughness, Some(transform))?;
     for candidate in &mut candidates {
@@ -417,10 +400,11 @@ mod tests {
         };
         let range = (2.0, 5.0);
         let length = range.1 - range.0;
-        for (label, order, knotspec) in [
-            ("order 2", 2, knots.clone()),
-            ("order 3", 3, knots),
-            ("cubic regression", 2, natural),
+        // Order 3 needs the slopes at the ends, which are differences here.
+        for (label, order, knotspec, bar) in [
+            ("order 2", 2, knots.clone(), 1e-8),
+            ("order 3", 3, knots, 2e-2),
+            ("cubic regression", 2, natural, 1e-8),
         ] {
             let mut spec = spec(order, knotspec);
             let built = build_bspline_basis_1d(x.view(), &spec).unwrap();
@@ -429,13 +413,8 @@ mod tests {
             // The same smooth on a fine grid.
             spec.identifiability = BSplineIdentifiability::FrozenTransform {
                 transform: match &built.metadata {
-                    BasisMetadata::BSpline1D {
-                        identifiability_transform: Some(transform),
-                        ..
-                    }
-                    | BasisMetadata::CubicRegression1D {
-                        identifiability_transform: Some(transform),
-                        ..
+                    BasisMetadata::Curve {
+                        identifiability_transform: Some(transform), ..
                     } => transform.clone(),
                     other => panic!("{label}: unexpected metadata {other:?}"),
                 },
@@ -468,7 +447,7 @@ mod tests {
             }
             for ratio in &ratios {
                 assert!(
-                    (ratio / ratios[0] - 1.0).abs() < 2e-2,
+                    (ratio / ratios[0] - 1.0).abs() < bar,
                     "{label}: the ridge is not a multiple of the free function's energy: {ratios:?}"
                 );
             }

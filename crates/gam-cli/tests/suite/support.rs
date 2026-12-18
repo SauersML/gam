@@ -1,5 +1,6 @@
 //! What the tests of the `gam` program share: a directory to run it in, and its tables.
 
+use gam::inference::model::FittedModel;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -23,6 +24,10 @@ pub(crate) fn normal_draws(seed: u64) -> impl FnMut() -> f64 {
     }
 }
 
+/// Six subjects that enter late: the first entry is at 10 and the median exit at 80.
+pub(crate) const SUBJECTS: &str = "entry,exit,event,x\n10,15,1,-0.8\n20,35,0,0.4\n40,60,1,-0.2\n\
+                                   80,100,0,0.7\n120,150,1,0.1\n160,220,1,-0.5\n";
+
 /// What one run of `gam` printed, and its exit code.
 pub(crate) struct Ran {
     pub(crate) code: Option<i32>,
@@ -44,6 +49,29 @@ impl Scratch {
 
     pub(crate) fn write(&self, name: &str, text: &str) {
         std::fs::write(self.path(name), text).expect("write a scratch file");
+    }
+
+    /// Writes `request.json`, a fit request with this formula and configuration.
+    pub(crate) fn write_request(&self, formula: &str, config: serde_json::Value) {
+        let document = serde_json::json!({
+            "schema": "gam.fit-request",
+            "schema_version": 1,
+            "formula": formula,
+            "config": config,
+        });
+        self.write("request.json", &document.to_string());
+    }
+
+    /// Fits `train.csv` as a request document asks, and loads `model.gam`.
+    pub(crate) fn fit_request(&self, formula: &str, config: serde_json::Value) -> FittedModel {
+        self.write_request(formula, config);
+        self.gam(&["fit", "train.csv", "--request", "request.json", "--out", "model.gam"]);
+        self.model()
+    }
+
+    /// The model saved in `model.gam`.
+    pub(crate) fn model(&self) -> FittedModel {
+        FittedModel::load_from_path(&self.path("model.gam")).expect("load the model")
     }
 
     pub(crate) fn read(&self, name: &str) -> String {

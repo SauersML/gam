@@ -888,7 +888,11 @@ impl MultinomialFamily {
         eta: ArrayView2<'_, f64>,
         trace_weight: &Array2<f64>,
     ) -> Result<Array2<f64>, String> {
-        let m = self.active_classes();
+        self.trace_hessian(eta, &[self.trace_forms(trace_weight)?], false)
+    }
+
+    /// `C_r[c, d]` of [`Self::contracted_fisher_trace_hessian`].
+    fn trace_forms(&self, trace_weight: &Array2<f64>) -> Result<Array3<f64>, String> {
         let dim = self.beta_flat_dim();
         if trace_weight.dim() != (dim, dim) || trace_weight.iter().any(|value| !value.is_finite()) {
             return Err(format!(
@@ -896,9 +900,18 @@ impl MultinomialFamily {
                 trace_weight.dim()
             ));
         }
-        let forms = row_forms(self.design.view(), trace_weight.view(), m);
+        Ok(row_forms(self.design.view(), trace_weight.view(), self.active_classes()))
+    }
+
+    /// `X_blockᵀ {∇²_η ⟨T, W⟩} X_block` for the tables `T` of [`Self::contracted_fisher_derivatives`].
+    fn trace_hessian(
+        &self,
+        eta: ArrayView2<'_, f64>,
+        tables: &[Array3<f64>],
+        moved: bool,
+    ) -> Result<Array2<f64>, String> {
         let probabilities = self.row_probabilities(eta);
-        let (_, curvature) = self.contracted_fisher_derivatives(&probabilities, &[forms], false);
+        let (_, curvature) = self.contracted_fisher_derivatives(&probabilities, tables, moved);
         dense_block_xtwx(self.design.view(), curvature.view(), None)
             .map_err(|error| format!("multinomial contracted Fisher trace Hessian: {error}"))
     }
@@ -1155,6 +1168,33 @@ impl JeffreysThirdInformationDerivative for MultinomialFamily {
         let probabilities = self.row_probabilities(eta.view());
         let rows = self.contracted_fisher_derivatives(&probabilities, &tables, true);
         Ok(Some(self.over_coefficients(rows, directions)))
+    }
+
+    /// The direction moves the predictor of class `e` by `X u_e`, so the table that meets the
+    /// derivative along that predictor is the weight's own, times that.
+    fn contracted_trace_hessian_directional(
+        &self,
+        block_states: &[ParameterBlockState],
+        specs: &[ParameterBlockSpec],
+        weight: &Array2<f64>,
+        u: &Array1<f64>,
+    ) -> Result<Option<Array2<f64>>, String> {
+        self.check_spec_coefficient_width(specs, "moved contracted trace Hessian")?;
+        let eta = self.collect_eta_matrix(block_states)?;
+        let forms = self.trace_forms(weight)?;
+        let moves = self.predictor_moves(&[u])?;
+        let tables: Vec<Array3<f64>> = moves[0]
+            .columns()
+            .into_iter()
+            .map(|moved| {
+                let mut table = forms.clone();
+                for (mut block, &rate) in table.outer_iter_mut().zip(moved) {
+                    block *= rate;
+                }
+                table
+            })
+            .collect();
+        self.trace_hessian(eta.view(), &tables, true).map(Some)
     }
 }
 
@@ -2420,6 +2460,21 @@ mod tests {
             };
             close("the traced second derivatives", slope.dot(&u), of_u);
             close("the traced third derivatives", curvature[[0, 1]], (&weights * &third).sum());
+            let kernel = weights.row(0);
+            let kernel = kernel.to_shape((rank, rank)).unwrap();
+            let moved = family
+                .contracted_trace_hessian_directional(
+                    &states,
+                    &specs,
+                    &basis.dot(&kernel).dot(&basis.t()),
+                    &u,
+                )
+                .unwrap()
+                .expect("the family contracts its third derivative")
+                .dot(&v);
+            for (found, expected) in moved.iter().zip(third.dot(&weights.row(0))) {
+                close("the third derivatives against one weight", *found, expected);
+            }
             let workspace = family
                 .exact_newton_joint_hessian_workspace(&states, &specs)
                 .unwrap()
