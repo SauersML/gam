@@ -2,7 +2,7 @@
 //! designs and synthetic responses.
 
 use crate::errors::{
-    detach_py_result, detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
+    detach_typed_py_result, py_value_error, workflow_error_to_pyerr,
 };
 use crate::PyObject;
 use crate::saved_model::PyFittedModel;
@@ -408,12 +408,15 @@ fn affine_design_table(
 ) -> PyResult<Py<PyDict>> {
     let model = Arc::clone(&model.model);
     let dataset = rows.for_model(py, &model)?;
-    let (affine, matrix, gradient) = detach_py_result(py, "affine_design_table", move || {
+    let build = move || {
         let affine = gam_inference::predict::model_frame::affine_design_for_model_frame(&model, &dataset)?;
-        let matrix = affine.matrix.try_to_dense_by_chunks("affine design")?;
+        let matrix =
+            affine.matrix.try_to_dense_by_chunks("affine design").map_err(FitFailure::input)?;
         let gradient = affine.learned_link_gradient(&matrix);
         Ok((affine, matrix, gradient))
-    })?;
+    };
+    let (affine, matrix, gradient) =
+        detach_typed_py_result(py, "affine_design_table", build, workflow_error_to_pyerr)?;
     let matrix = matrix.into_pyarray(py);
     // Without a learned link the predictor is linear in its coefficients: the matrix is its gradient.
     let gradient = gradient.map_or_else(|| matrix.clone(), |gradient| gradient.into_pyarray(py));
