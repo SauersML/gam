@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 use gam_row_macros::row_program;
@@ -215,14 +211,8 @@ impl BinomialLocationScaleWiggleFamily {
     pub const BLOCK_LOG_SIGMA: usize = 1;
     pub const BLOCK_WIGGLE: usize = 2;
 
-    /// Validate that `block_states` carries exactly the three BLS-wiggle blocks
-    /// (threshold, log-sigma, wiggle) with `η` slices all sized to `n = y.len()`
-    /// and matching `weights`, then return `(n, η_t, η_ls, η_w)`.
-    ///
-    /// This is the shared entry guard for every per-row BLS-wiggle evaluator
-    /// (log-likelihood, core, joint psi, directional operators). Hoisting it
-    /// keeps the block-count contract and the dimension-mismatch error message
-    /// identical across all call sites.
+    /// The rows' number and the three blocks' predictors, `(n, η_t, η_ls, η_w)`. Refuses `block_states`
+    /// that are not exactly these blocks with one entry for each row of `y` and `weights`.
     pub(crate) fn validated_block_etas<'a>(
         &self,
         block_states: &'a [ParameterBlockState],

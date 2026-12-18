@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 
 #[derive(Clone)]
@@ -125,65 +121,32 @@ impl CustomFamily for BinomialLocationScaleFamily {
         self.weights.sum()
     }
 
-    // The self-limiting Jeffreys/Firth curvature bounds a coefficient the data do
-    // not, but it is armed only when the unarmed fit proves it is needed (#979).
-    // The threshold/log-σ map `q = −η_t/σ` has an exact likelihood gauge
-    // (`δη_t = η_t, δη_ls = 1` gives `q̇ = 0`) whenever the log-σ span contains
-    // the constant. The term builders remove that constant from the log-σ
-    // design (`binomial_log_sigma_gauge_spec`, #3879), so on a fitted model the
-    // gauge is outside the coefficient span and the expected information is not
-    // singular along it. Which span the armed refit uses is open in the #932
-    // audit's constrained Firth/Jeffreys row.
+    // Armed only when the unarmed fit proves the prior is needed (#979). The map `q = −η_t/σ` has an exact
+    // gauge wherever the log-σ span contains the constant. The term builders take that constant out
+    // (`binomial_log_sigma_gauge_spec`, #3879), so on a fitted model the expected information is not
+    // singular along it. Which span the armed refit uses is open in the #932 audit's constrained
+    // Firth/Jeffreys row.
     fn joint_jeffreys_term_required(&self) -> bool {
         self.jeffreys_armed
     }
 
-    /// The Binomial location-scale joint Hessian depends on β because the
-    /// Hessian blocks are functions of q = -t/σ and the link derivatives,
-    /// all of which change when β_t or β_{log σ} move.
+    /// The blocks are functions of `q = −η_t/σ`, which moves with both coefficient blocks.
     fn exact_newton_joint_hessian_beta_dependent(&self) -> bool {
         true
     }
 
-    // OUTER-REML CURVATURE: use the OBSERVED joint Hessian (the trait default),
-    // NOT the EXPECTED (Fisher) information (#1607, Cluster 2 — gamlss batched
-    // gradient). The outer LAML criterion the value path evaluates is
-    // `½ log|H + S_λ (+ H_Φ)|`, and its analytic ρ-gradient contracts that same
-    // operator's inverse `K` against the mode-response drift `dH/dβ[v_k]`, where
-    // `v_k = ∂β̂/∂ρ_k`. But `β̂(ρ)` is the stationary point of the inner
-    // penalized (Firth-augmented) objective, so implicit differentiation of the
-    // inner score `∇_β L(β̂,ρ)=0` gives `v_k = −(∇²_β L)⁻¹ A_k β̂` with `∇²_β L`
-    // the OBSERVED penalized Hessian — the SAME object the inner exact-Newton
-    // solve and the value's logdet use. Overriding this with the EXPECTED
-    // information makes the mode-response solve (and the Jeffreys `H_Φ` drift it
-    // feeds) differentiate a DIFFERENT operator than the value, so the finite
-    // difference of the cost — which sees the true observed-Hessian `β̂` motion —
-    // disagreed with the analytic gradient by ~1% (logdet trace) and ~5.5% (with
-    // the Jeffreys curvature), exactly the batched-gradient FD mismatch. Falling
-    // back to the observed joint Hessian keeps value, gradient, and mode-response
-    // on one operator (matching the survival/NB/Gamma location-scale families),
-    // so the analytic outer gradient is the exact derivative of the cost it
-    // reports. The expected `information_rows` remain in use for the
-    // Jeffreys/Firth prior, which is defined on the Fisher information by
-    // construction (#1020).
+    // The outer criterion keeps the observed joint Hessian, the trait's default (#1607). The gradient of
+    // its `½ log|H + S_λ (+ H_Φ)|` follows the mode along `∂β̂/∂ρ_k = −(∇²_β L)⁻¹ A_k β̂`, and that `∇²_β
+    // L` is the observed penalized Hessian, as `β̂` is a stationary point of the inner objective. With the
+    // expected information in its place the analytic gradient missed the finite difference of the cost by
+    // about 1 %, and by about 5.5 % with the Jeffreys curvature. The prior itself is defined on the
+    // expected information (#1020).
 
-    /// The threshold/log-σ map `q = −η_t/σ` carries an EXACT gauge null whenever
-    /// the log-σ design spans the constant: the direction
-    /// `(δη_t = η_t, δη_ls = 1)` gives `q̇ = q_t·η_t + q_ls = 0`, so the
-    /// likelihood joint Hessian is singular along it. The term builders pin that
-    /// gauge structurally (no log-σ intercept, `binomial_log_sigma_gauge_spec`,
-    /// #3879); a family assembled directly from a design that spans the constant
-    /// still carries it, and for that design under the default `Smooth`
-    /// pseudo-logdet the near-zero eigenvalue contributes a first-order
-    /// `φ'(σ_min)·dσ_min/dρ` term to `d log|H|/dρ` that the analytic
-    /// `u⊤(dH/dρ)u` formula cannot match (the eigenvector `u` is numerically
-    /// arbitrary inside the null space), so the outer trace blows up to
-    /// `O(1/floor)` and the envelope-consistency tripwire suppresses the analytic
-    /// gradient to zero — the Cluster 2 symptom (#1607). `HardPseudo` excludes
-    /// `σ ≤ ε` from BOTH `log|H|` and its ρ-gradient consistently, so the gauge
-    /// direction drops out of the analytic geometry and the outer gradient
-    /// matches the finite difference of the same pseudo-logdet cost. This mirrors
-    /// the `BinomialLocationScaleWiggleFamily` treatment of its structural gauge.
+    /// `HardPseudo` leaves eigenvalues `σ ≤ ε` out of `log|H|` and out of its ρ-gradient alike. A family
+    /// built directly on a log-σ design that spans the constant has an exact null direction, `(δη_t = η_t,
+    /// δη_ls = 1)` with `q̇ = 0`; the term builders remove it (#3879). Under `Smooth` its near-zero
+    /// eigenvalue would add `φ′(σ_min)·dσ_min/dρ` to the gradient, which `uᵀ(dH/dρ)u` cannot match, because
+    /// `u` is arbitrary within the null space (#1607).
     fn pseudo_logdet_mode(&self) -> crate::custom_family::PseudoLogdetMode {
         crate::custom_family::PseudoLogdetMode::HardPseudo
     }
@@ -260,10 +223,7 @@ impl CustomFamily for BinomialLocationScaleFamily {
     }
 
     fn joint_jeffreys_information_matches_observed_hessian(&self) -> bool {
-        // The Jeffreys information above is the EXPECTED Fisher information,
-        // not the observed Hessian: for probit-class likelihoods the observed
-        // information grows on saturated misclassified rows exactly where the
-        // expected information collapses and the prior must act (gam#1020).
+        // The prior reads the expected information, see `jeffreys_information` (gam#1020).
         false
     }
 }

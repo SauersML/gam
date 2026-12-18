@@ -1,7 +1,3 @@
-// Real concern-organized submodule of the gamlss family stack.
-// Cross-module items are re-exported flat through the parent (`gamlss.rs`),
-// so `use super::*;` makes the sibling-concern symbols this module references
-// resolve through the parent namespace.
 use super::*;
 use gam_linalg::faer_ndarray::{fast_atb, fast_joint_hessian_2x2, fast_xt_diag_x};
 use gam_linalg::matrix::LinearOperator;
