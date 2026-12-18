@@ -237,7 +237,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             p,
             Arc::clone(&config),
             Some(active_nullspace_dims.clone()),
-            None,
             conditioning.transform_linear_constraints_to_internal(
                 opts.fit.linear_constraints.clone(),
             ),
@@ -366,7 +365,6 @@ impl<'a> ExternalJointHyperEvaluator<'a> {
             Arc::new(canonical),
             p,
             active_nullspace_dims,
-            None,
             constraints,
         )?;
         self.reml_state.setwarm_start_original_beta(warm_start_beta);

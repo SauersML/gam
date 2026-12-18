@@ -212,19 +212,16 @@ pub(crate) fn estimate_gamma_shape_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !(y[i].is_finite() && y[i] > 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(i, "Gamma response", eta[i], y[i]));
-        }
+        require_row(y[i].is_finite() && y[i] > 0.0, i, "Gamma response", eta[i], y[i])?;
         let target = gamma_shape_statistic(y[i], means[i]);
         let contribution = wi * target;
-        if !(target.is_finite() && target >= 0.0 && contribution.is_finite()) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "Gamma shape statistic",
-                eta[i],
-                contribution,
-            ));
-        }
+        require_row(
+            target.is_finite() && target >= 0.0 && contribution.is_finite(),
+            i,
+            "Gamma shape statistic",
+            eta[i],
+            contribution,
+        )?;
         Ok((contribution, wi))
     })?;
     let (weighted_target, total_weight) = certified_pairs_sum(&rows)?;
@@ -341,9 +338,13 @@ pub(crate) fn estimate_beta_phi_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !(y[i].is_finite() && y[i] > 0.0 && y[i] < 1.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(i, "Beta response", eta[i], y[i]));
-        }
+        require_row(
+            y[i].is_finite() && y[i] > 0.0 && y[i] < 1.0,
+            i,
+            "Beta response",
+            eta[i],
+            y[i],
+        )?;
         if !eta[i].is_finite() {
             return Err(EstimationError::InverseLinkDomainViolation {
                 link: "standard logit inverse link",
@@ -358,22 +359,25 @@ pub(crate) fn estimate_beta_phi_from_eta(
         // mean.
         let (mu, one_minus_mu) = logit_probability_pair(eta[i]);
         let variance = mu * one_minus_mu;
-        if !(variance.is_finite() && variance > 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(i, "Beta mean/variance", eta[i], variance));
-        }
+        require_row(
+            variance.is_finite() && variance > 0.0,
+            i,
+            "Beta mean/variance",
+            eta[i],
+            variance,
+        )?;
         // In the upper half take y - mu = (1 - mu) - (1 - y), so the residual
         // carries the complement's full relative precision (1 - y is exact
         // for y >= 1/2).
         let resid = if mu > 0.5 { one_minus_mu - (1.0 - y[i]) } else { y[i] - mu };
         let statistic = wi * (resid / variance) * resid;
-        if !(statistic.is_finite() && statistic >= 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "Beta precision statistic",
-                eta[i],
-                statistic,
-            ));
-        }
+        require_row(
+            statistic.is_finite() && statistic >= 0.0,
+            i,
+            "Beta precision statistic",
+            eta[i],
+            statistic,
+        )?;
         Ok((statistic, wi))
     })?;
     let (weighted_pearson, total_weight) = certified_pairs_sum(&rows)?;
@@ -420,9 +424,7 @@ pub(crate) fn estimate_tweedie_phi_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !(y[i].is_finite() && y[i] >= 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(i, "Tweedie response", eta[i], y[i]));
-        }
+        require_row(y[i].is_finite() && y[i] >= 0.0, i, "Tweedie response", eta[i], y[i])?;
         let resid = y[i] - means[i];
         // Form the complete Pearson term before exponentiating. Both
         // residual² and mu^p may exceed the float range while their
@@ -432,14 +434,13 @@ pub(crate) fn estimate_tweedie_phi_from_eta(
         } else {
             (wi.ln() + 2.0 * resid.abs().ln() - p * means[i].ln()).exp()
         };
-        if !(statistic.is_finite() && statistic >= 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "Tweedie dispersion statistic",
-                eta[i],
-                statistic,
-            ));
-        }
+        require_row(
+            statistic.is_finite() && statistic >= 0.0,
+            i,
+            "Tweedie dispersion statistic",
+            eta[i],
+            statistic,
+        )?;
         Ok((statistic, 1.0))
     })?;
     let (weighted_pearson, positive_rows) = certified_pairs_sum(&rows)?;
@@ -502,14 +503,13 @@ pub(crate) fn estimate_dispersion_phi_from_eta(
         }
         let mu = means[i];
         let statistic = if inverse_gaussian {
-            if !(y[i].is_finite() && y[i] > 0.0) {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    i,
-                    "inverse Gaussian response",
-                    eta[i],
-                    y[i],
-                ));
-            }
+            require_row(
+                y[i].is_finite() && y[i] > 0.0,
+                i,
+                "inverse Gaussian response",
+                eta[i],
+                y[i],
+            )?;
             let resid = y[i] - mu;
             // w (y−μ)²/(y μ²) = w · y · (1/μ − 1/y)²; assembled in logs so
             // neither the squared residual nor μ² has to be representable.
@@ -519,25 +519,17 @@ pub(crate) fn estimate_dispersion_phi_from_eta(
                 (wi.ln() + 2.0 * resid.abs().ln() - y[i].ln() - 2.0 * mu.ln()).exp()
             }
         } else {
-            if !y[i].is_finite() {
-                return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                    i,
-                    "Gaussian response",
-                    eta[i],
-                    y[i],
-                ));
-            }
+            require_row(y[i].is_finite(), i, "Gaussian response", eta[i], y[i])?;
             let resid = y[i] - mu;
             wi * resid * resid
         };
-        if !(statistic.is_finite() && statistic >= 0.0) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "dispersion statistic",
-                eta[i],
-                statistic,
-            ));
-        }
+        require_row(
+            statistic.is_finite() && statistic >= 0.0,
+            i,
+            "dispersion statistic",
+            eta[i],
+            statistic,
+        )?;
         Ok((statistic, 1.0))
     })?;
     let (weighted_deviance, positive_rows) = certified_pairs_sum(&rows)?;
@@ -844,14 +836,7 @@ fn negbin_theta_score_and_info_from_means(
             return Ok((0.0, 0.0, 0.0));
         }
         let yi = y[i];
-        if !gam_problem::is_count_value(yi) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "negative-binomial response",
-                eta[i],
-                yi,
-            ));
-        }
+        require_row(gam_problem::is_count_value(yi), i, "negative-binomial response", eta[i], yi)?;
         let theta_plus_mu = theta + means[i];
         let theta_plus_y = theta + yi;
         let digamma_y = digamma(yi + theta);
@@ -871,14 +856,13 @@ fn negbin_theta_score_and_info_from_means(
                 + 1.0
                 + ln_theta_plus_mu.abs()
                 + ratio.abs());
-        if !(score.is_finite() && info.is_finite() && magnitude.is_finite()) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "negative-binomial theta score/information",
-                eta[i],
-                score,
-            ));
-        }
+        require_row(
+            score.is_finite() && info.is_finite() && magnitude.is_finite(),
+            i,
+            "negative-binomial theta score/information",
+            eta[i],
+            score,
+        )?;
         Ok((score, info, magnitude))
     })?;
     let score_info: Vec<(f64, f64)> = rows.iter().map(|&(score, info, _)| (score, info)).collect();
@@ -917,25 +901,23 @@ pub(crate) fn estimate_negbin_theta_from_eta(
         if wi == 0.0 {
             return Ok((0.0, 0.0));
         }
-        if !gam_problem::is_count_value(y[i]) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "negative-binomial response",
-                eta[i],
-                y[i],
-            ));
-        }
+        require_row(
+            gam_problem::is_count_value(y[i]),
+            i,
+            "negative-binomial response",
+            eta[i],
+            y[i],
+        )?;
         let resid = y[i] - means[i];
         let pearson = wi * resid * resid / means[i];
         let weighted_mu = wi * means[i];
-        if !(pearson.is_finite() && pearson >= 0.0 && weighted_mu.is_finite()) {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                i,
-                "negative-binomial seed statistic",
-                eta[i],
-                pearson,
-            ));
-        }
+        require_row(
+            pearson.is_finite() && pearson >= 0.0 && weighted_mu.is_finite(),
+            i,
+            "negative-binomial seed statistic",
+            eta[i],
+            pearson,
+        )?;
         Ok((weighted_mu, pearson))
     })?;
     let (wmu, wpearson) = certified_pairs_sum(&seed_rows)?;

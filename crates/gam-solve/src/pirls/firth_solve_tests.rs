@@ -47,7 +47,6 @@ fn solve_separated_rows(link: StandardLink) -> PirlsResult {
         canonical_penalties: &canonical,
         reparam_invariant: None,
         p: 2,
-        coefficient_lower_bounds: None,
         linear_constraints_original: None,
     };
     let rho = LogSmoothingParamsView::new(rho.view()).expect("no smoothing parameter");

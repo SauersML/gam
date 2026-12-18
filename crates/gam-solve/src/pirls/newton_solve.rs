@@ -4,21 +4,13 @@
 
 use super::*;
 
-/// Compute the Firth working-response diagnostics and the exact Jeffreys
-/// coefficient Hessian from one cached β-independent design factor.
+/// The Jeffreys term `Φ` at one β, from the design factor that doesn't depend on it (#1575): its
+/// value, its score over the linear predictor and its Hessian `HΦ`.
 ///
-/// The inner objective is `data + penalty - Φ`, so its Newton curvature is
-/// `H₀ - HΦ`, not the Fisher-scoring surrogate `H₀`.  Building the full
-/// β-dependent operator here shares the reduced Fisher inverse, leverage, and
-/// Hadamard-Gram contraction between the Jeffreys score and `HΦ`; the expensive
-/// design Gram/eigenspace remains cached in `factor` (#1575).
-///
-/// The second output is the per-row linear-predictor score of the Jeffreys term,
-/// `∂Φ/∂η_i = ½ w'_i m_i`, so `∂Φ/∂β = Xᵀ(∂Φ/∂η)`. With fixed prior weights
-/// `a_i` the operator's `m_i = a_i x_iᵀ I⁻¹ x_i` already carries `a_i`, so this
-/// score carries each prior weight exactly once. It is returned as a score rather than as a
-/// working-response shift because the shift that reproduces it depends on the
-/// caller's score weights (see the Firth block of the PIRLS working update).
+/// The inner objective is `data + penalty - Φ`, so its Newton curvature is `H₀ - HΦ` and not the
+/// Fisher `H₀`. The score is `∂Φ/∂η_i = ½ w'_i m_i`, with `∂Φ/∂β = Xᵀ(∂Φ/∂η)`, and
+/// `m_i = a_i x_iᵀ I⁻¹ x_i` carries the prior weight `a_i` once. It isn't a shift of the working
+/// response, because that depends on the caller's score weights.
 pub(super) fn jeffreys_pirls_diagnostics_and_hessian_from_factor(
     factor: &Arc<FirthDesignFactor>,
     link: &InverseLink,
@@ -46,22 +38,12 @@ pub(crate) fn certify_positive_semidefinite_hessian(
         );
     }
 
-    // NO STABILIZATION RIDGE (#2901 V22, SPEC rules 5 and 23). This selector once
-    // added δ only when a bare factorization failed, which made δ a function of ρ
-    // through a Cholesky-success predicate and moved the #1575 cost by
-    // `0.5·ln(1e8)` between neighbouring ρ (#2519). Then it added a fixed δ = 1e-8
-    // at every ρ and charged `δ‖β‖²` in the objective. That was continuous in ρ,
-    // but it put a coefficient-space ridge and a magic constant into the REML
-    // criterion. δ is now zero on every path: H stays exactly `XᵀWX + S_λ` and
-    // nothing here alters it, so the criterion is continuous in ρ because nothing
-    // is added to it.
+    // H stays exactly `XᵀWX + S_λ` (#2901): a ridge that is added when a factorization fails is a
+    // jump of the criterion in ρ (#2519), and a constant one is a penalty nobody asked for.
     //
-    // A positive-definite H is accepted as it is. A positive-semidefinite H whose
-    // smallest eigenvalue lies inside its own rounding band `p·ε·‖H‖₂` is also
-    // accepted unmodified: its near-null directions are numerically unidentified,
-    // and the Newton step is taken on `descent_curvature`'s Gill–Murray
-    // modification under LM damping. Only a materially indefinite H is refused
-    // (#2657).
+    // A positive definite H is accepted, and so is one whose smallest eigenvalue is within its
+    // rounding band `p·ε·‖H‖₂`: nothing is known along that direction, and the step is taken on
+    // `descent_curvature` under damping. A clearly indefinite H is refused (#2657).
     if hess.cholesky(Side::Lower).is_ok() {
         return Ok(());
     }
@@ -83,23 +65,15 @@ pub(crate) fn certify_positive_semidefinite_hessian(
     })
 }
 
-/// The curvature a Newton DESCENT direction is taken from: the exact Hessian
-/// wherever it is positive definite (a strict Cholesky decides), and otherwise
-/// its Gill–Murray modification — every eigenvalue below the curvature the
-/// objective's values can resolve, `√ε·‖H‖₂`, raised to that floor.
+/// The curvature a descent direction is taken from, with its Cholesky factor: the exact Hessian
+/// where it is positive definite, and otherwise its Gill–Murray modification, with every eigenvalue
+/// below `√ε·‖H‖₂`, what the objective's values can resolve, raised to that.
 ///
-/// A symmetric solve does not know it is minimising: on an indefinite matrix
-/// it returns the exact SADDLE step, the unperturbed-system certificate below
-/// passes on it, and the LM controller accepts it as a Newton step. A
-/// delayed-entry survival Hessian
-/// (`exp(η_exit)a₁a₁ᵀ − exp(η_entry)a₀a₀ᵀ`) is indefinite away from its mode,
-/// and that is how a heterogeneous-entry cohort crawled to its iteration cap
-/// (#2814). On the modified model convex directions keep their Newton step
-/// exactly, and a negative-curvature direction gets the long step whose length
-/// the damping and gain ratio then judge on the true objective. The floor is
-/// the resolvable curvature, not a tolerance; positive definite input is
-/// returned untouched, so every convex model is bit-for-bit as before. The
-/// Cholesky factor of the curvature comes with it.
+/// On an indefinite matrix a symmetric solve gives the step to the saddle, which passes the
+/// certificate of the solve. The Hessian of a survival model with delayed entry is indefinite away
+/// from its mode, and such a fit crawled to its iteration cap (#2814). Here convex directions keep
+/// their Newton step, and one of negative curvature gets a long step that damping and gain ratio
+/// judge on the true objective.
 pub(super) fn descent_curvature(
     hessian: &Array2<f64>,
 ) -> Result<(std::borrow::Cow<'_, Array2<f64>>, FaerCholeskyFactor), EstimationError> {
@@ -137,14 +111,10 @@ pub(super) fn descent_curvature(
     Ok((std::borrow::Cow::Owned(modified), factor))
 }
 
-/// Fold a working model's omitted objective curvature into the LM-regularized
-/// Hessian the Newton direction is solved from (#2273).
-///
-/// The single place the sign convention of
-/// [`WorkingModel::objective_hessian_matrix_correction`] is applied, so the
-/// direction solve and `objective_hessian_quadratic_correction`'s `-dᵀHΦd`
-/// cannot disagree about it. Borrows when there is nothing to fold in, so the
-/// ordinary path allocates nothing.
+/// Adds the curvature a working model leaves out to the damped Hessian that the direction is solved
+/// from (#2273). Here alone the sign of [`WorkingModel::objective_hessian_matrix_correction`] is
+/// applied, so the solve agrees with `objective_hessian_quadratic_correction`. Borrows where there
+/// is nothing to add.
 pub(super) fn objective_curvature_for_direction<'h>(
     regularized_hessian: &'h Array2<f64>,
     correction: Option<&Array2<f64>>,
@@ -181,23 +151,14 @@ pub(super) fn solve_newton_direction_dense(
     let dense_solve_start = std::time::Instant::now();
     let p = hessian.nrows();
 
-    // One system, one host route, on every host (#3551). The direction is taken
-    // on `descent_curvature(H)`, whose positive-definiteness test is itself a
-    // host Cholesky, so a device factorization of the same p×p matrix could
-    // only repeat that O(p³) work; and the raw `H` a device route would see is
-    // exactly the indefinite matrix the #2814 Gill–Murray floor exists for.
+    // Always on the host (#3551): the test for a positive definite matrix is a Cholesky
+    // factorization already, and a device could only repeat it.
     let (curvature, factor) = descent_curvature(hessian)?;
     *direction_out = -factor.solvevec(gradient);
 
-    // Certify that `δ` solves the unperturbed system `C·δ = −g` by its
-    // normwise backward error `‖C·δ + g‖∞ / (p‖C‖max‖δ‖∞ + ‖g‖∞)` against the
-    // factorization's own roundoff allowance: the shared boundary every exact
-    // factorized solve is certified at. A failure is surfaced to the LM
-    // controller rather than silently changing the system. The test is
-    // invariant under `C ↦ cC` and `g ↦ ag`, so the verdict does not depend on
-    // the response or coefficient units. The length of a certified step on a
-    // nearly singular `C` is not a defect of the solve; the damping and the
-    // gain ratio judge it on the true objective.
+    // Certify that `δ` solves `C·δ = −g` by its backward error `‖C·δ + g‖∞ / (p‖C‖max‖δ‖∞ + ‖g‖∞)`,
+    // which doesn't change with a unit of the response or the coefficients. A failure goes to the
+    // damping. That a certified step on a nearly singular `C` is long is no defect of the solve.
     let residual = curvature.dot(direction_out) + gradient;
     let curvature_max_abs = curvature.iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
     gam_linalg::utils::certify_linear_system_residual(
@@ -859,28 +820,18 @@ pub(super) fn project_coefficients_to_lower_bounds(
     }
 }
 
-/// Whether the lower bound `lb` binds at `beta` with gradient `gradient`: the
-/// bound's row is active and the gradient presses into it.
+/// Whether the lower bound `lb` binds at `beta`: its row is active and the gradient presses into
+/// it.
 ///
-/// A lower bound is the unit row `β_i ≥ lb_i` of the fit's inequality system
-/// (`polish_inequality_system` states it that way), whose scaled slack is
-/// `β_i − lb_i`. Whether a row is active has ONE definition,
-/// `active_set::row_is_active`, which the exact face decrement and the
-/// geometric KKT channels already apply to these same rows through
-/// `active_face`. The projected-gradient norm and the bound QP's working set
-/// read it here, so every half of the certificate agrees on the face (#3180).
+/// The bound is the unit row `β_i ≥ lb_i` with the scaled slack `β_i − lb_i`, and
+/// `active_set::row_is_active` decides, as it does for the face decrement and the KKT channels.
+/// Every part of the certificate then means the same face (#3180).
 pub fn lower_bound_binds(gradient: f64, beta: f64, lb: f64) -> bool {
     lb.is_finite() && gradient > 0.0 && crate::active_set::row_is_active(beta - lb)
 }
 
-/// Compute the projected gradient norm for bound-constrained optimization.
-///
-/// At a constrained optimum, gradient components for variables at their lower
-/// bound that point into the infeasible direction (gradient > 0 for minimization)
-/// are KKT multipliers, not convergence defects.  Zeroing them gives the
-/// standard "projected gradient" used to test stationarity. A coordinate is
-/// at its bound exactly when [`lower_bound_binds`] says so; any other
-/// coordinate's gradient is a stationarity defect.
+/// The norm of the gradient without the components that press into a binding lower bound
+/// ([`lower_bound_binds`]): those are multipliers and no defect.
 pub(super) fn projected_gradient_norm(
     gradient: &Array1<f64>,
     beta: &Array1<f64>,
@@ -900,20 +851,9 @@ pub(super) fn projected_gradient_norm(
     sum_sq.sqrt()
 }
 
-/// Source of the "is the fit still moving?" signal handed to
-/// [`pirls_soft_acceptance`]. There are two contexts in which we need to
-/// decide whether a fit should be accepted as a soft minimum:
-///
-/// - [`SoftAcceptProgress::Realized`] — a step was accepted (per-iter
-///   path) or the loop has run out of iterations (post-loop rescue). We
-///   know the realized change in penalized deviance and can compare it
-///   directly against the standard `tol · objective_scale` plateau band.
-///
-/// - [`SoftAcceptProgress::Predicted`] — no LM candidate step survived
-///   screening, so there is no realized Δdev to test. Instead, the
-///   model's *predicted* reduction from the unaccepted step (`predicted
-///   = -(g·d + ½ d·H·d)`) is compared against the objective's own rounding
-///   band.
+/// How [`pirls_soft_acceptance`] is told whether the fit still moves: by the realized change of the
+/// penalized deviance after an accepted step, or, where no candidate step survived, by the decrease
+/// the model predicted, `-(g·d + ½ d·H·d)`, against the objective's rounding band.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SoftAcceptProgress {
     /// Realized change in penalized deviance from the most recent
@@ -928,40 +868,14 @@ pub(super) enum SoftAcceptProgress {
     },
 }
 
-/// The near-stationary plateau, the one "soft" P-IRLS acceptance. It covers a
-/// fit that did not certify strict KKT stationarity, whose projected gradient
-/// sits inside the 10× near-stationary band while its progress signal has
-/// stopped. Such a state is classified `StalledAtValidMinimum`, a checkpoint that
-/// never mints a fit.
+/// A fit whose projected gradient is within ten times the tolerance and which has stopped moving.
+/// It becomes `StalledAtValidMinimum`, a checkpoint that never makes a fit.
 ///
-/// Three call sites share this helper:
+/// It is asked after an accepted step, where two such steps in a row are needed, so that no noisy
+/// one ends the loop; after the last iteration; and where no candidate step survived.
 ///
-/// 1. **Per-iter** (after an accepted step) — gated on a 2-iter plateau
-///    streak so a single noisy step that briefly satisfies the band
-///    can't trigger an early exit.
-/// 2. **Post-loop rescue** (MaxIterations hit) — accepts immediately.
-/// 3. **LM-rejection** (no candidate step survived screening) — accepts
-///    immediately, with the predicted reduction held to the objective's
-///    rounding band.
-///
-/// Sharing the helper keeps the three contexts in lockstep: anything accepted
-/// post-loop is also a candidate for early exit.
-///
-/// # What is deliberately not accepted (#2902)
-///
-/// Two more arms used to classify a stall as a valid minimum without a
-/// near-stationary gradient, on picked numbers:
-///
-/// * **Boundary saturation** accepted a plateau whenever `max|η| ≥ 40·(1 − 1e-12)`.
-///   P-IRLS never clips η, so the iterate had no boundary to be pinned
-///   against. A large-η plateau whose gradient is still open is a stall, not
-///   a minimum.
-/// * **Relative-band plateau** accepted a relative gradient `≤ progress_tol`
-///   with a `0.1·tol` Δdev plateau. When `kkt_tol ≥ progress_tol`, that gradient
-///   already passes the strict certificate. Otherwise, it relaxed the tighter
-///   tolerance the outer schedule had asked for.
-///
-/// Both papered over an open certificate (SPEC rule 21) and are deleted.
+/// A plateau with an open gradient is a stall and no minimum, whatever the size of η or the change
+/// of the deviance (#2902).
 #[inline]
 pub(super) fn pirls_soft_acceptance(
     state: &WorkingState,
@@ -970,29 +884,10 @@ pub(super) fn pirls_soft_acceptance(
     progress_tol: f64,
     kkt_tol: f64,
 ) -> bool {
-    // Scale-equivariant objective magnitude for the Δdeviance plateau band.
-    //
-    // The deviance-change tests below ask "has the penalized objective stopped
-    // moving relative to its own magnitude?" — a purely *relative* question.
-    // For a Gaussian identity-link fit the deviance is the (weighted) residual
-    // sum of squares and the penalty is `βᵀS_λβ`; rescaling the response
-    // `y → a·y` rescales `β → a·β` exactly at any fixed λ (the penalized normal
-    // equations are linear in `y`), so deviance, penalty, AND the inter-iterate
-    // `dev_change` all scale by `a²`. The ratio `dev_change / objective_scale`
-    // is therefore scale-invariant, which is exactly what equivariant smoothing
-    // selection requires.
-    //
-    // The previous `.max(1.0)` absolute floor broke this: for a micro-unit
-    // response (`a = 1e-6`) the whole objective is `O(a²) ≈ 1e-12`, so the floor
-    // pinned the band at `1.0` — ~1e10× too loose — and the inner solve declared
-    // a premature plateau at an over-smoothed iterate, which propagated to an
-    // inflated `λ̂` (issue #1127). Keying the band to the objective's own
-    // magnitude `(|deviance| + |penalty|)` removes the absolute floor while
-    // leaving the well-scaled (`a ≳ 1`) and up-scaled (`a = 1e6`) directions
-    // byte-identical, since there the floor was already a no-op. When both terms
-    // are exactly zero (a perfect interpolating fit) the band is `0`, so the
-    // strictly relative `dev_change < 0` test cannot fire spuriously and the
-    // separately scale-invariant KKT certificate governs acceptance.
+    // The size of the objective, for the band of the deviance's change. Deviance and penalty of a
+    // Gaussian fit scale by `a²` when the response scales by `a`, and so must the band: a floor of
+    // 1 under it stopped fits of a response in small units early, at a larger λ (#1127). At a
+    // perfect fit the band is zero and the gradient's certificate decides.
     let objective_scale = state.deviance.abs() + state.penalty_term.abs();
     // Progress tests stay on the fixed PIRLS tolerance; only KKT stationarity uses kkt_tol.
     let scaled_dev_tol = progress_tol * objective_scale;
@@ -1007,13 +902,9 @@ pub(super) fn pirls_soft_acceptance(
             predicted_reduction,
             current_penalized,
         } => {
-            // LM-rejection band: a model-predicted reduction inside the
-            // objective's own rounding band `γ_{n+p²}·u·|Φ|` is arithmetic on
-            // the quadratic model, not progress (#2469; it replaced a
-            // `1e-12·|Φ|` constant). It scales as `O(a²)` under `y → a·y`
-            // exactly as the predicted reduction does (#1127). `|Φ|` is a lower
-            // bound on the accumulated magnitude when deviance and penalty
-            // cancel, which only makes this acceptance rarer, never wider.
+            // A predicted decrease within the objective's rounding `γ_{n+p²}·u·|Φ|` is arithmetic
+            // and not progress (#2469). `|Φ|` is too small where deviance and penalty cancel, which
+            // only makes this rarer.
             let reduction_noise_floor = super::convergence::objective_rounding_band(
                 state.eta.len(),
                 state.gradient.len(),
@@ -1025,46 +916,15 @@ pub(super) fn pirls_soft_acceptance(
     }
 }
 
-/// The GRADIENT-SPACE stationarity residual of a constrained iterate.
+/// The stationarity residual of a constrained iterate in gradient space, `‖∇L − Aᵀλ‖∞`: at an
+/// active inequality the gradient carries a multiplier. All arguments are in the solve's present
+/// basis.
 ///
-/// `gradient`, `beta`, and `linear_constraints` are all represented in the
-/// current PIRLS coefficient basis (raw sparse-native or Qs-transformed). At an
-/// active inequality the raw gradient can carry a valid KKT multiplier, so
-/// convergence must use `‖∇L − Aᵀλ‖∞` in that same frame rather than the
-/// unprojected gradient norm.
-///
-/// # Why this is not the max over all four KKT channels (#2705 group B)
-///
-/// It used to be
-/// `max(primal_feasibility, dual_feasibility, complementarity, stationarity)`,
-/// and that scalar was handed to [`WorkingState::certifies_kkt`], whose two
-/// bounds at the time — `τ·√n·√p` and `τ·(1 + ‖score‖ + ‖Sβ‖)` — were both derived FOR A
-/// GRADIENT: the first from "score components are `O(√n)`", the second from the
-/// penalized gradient's own natural magnitude. Only two of the four channels are
-/// gradient-space quantities:
-///
-/// * `stationarity = ‖∇L − Aᵀλ‖∞` and `dual_feasibility = max_i max(0, −λ_i)`
-///   both live in gradient units — `λ` is the NNLS projection of the gradient
-///   onto the unit-normalized active rows;
-/// * `primal_feasibility = max_i max(0, b_i − a_iᵀβ)` is a EUCLIDEAN DISTANCE in
-///   COEFFICIENT space (the rows are unit-normalized before it is measured);
-/// * `complementarity = max_i |λ_i·s_i|` is a gradient TIMES a distance.
-///
-/// Measured on `y ~ s(x, shape=convex)`, 300 rows of clean linear data, at the
-/// point the fit was refused: `stationarity = 3.148471e-10` against a dimension
-/// bound of `6.244998e-9` — twenty times INSIDE the certificate — while
-/// `primal_feasibility = 6.301146e-9` pushed the max just past it, by a factor
-/// of `1.009`. That feasibility number is itself inside
-/// [`crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`], the tolerance the
-/// active-set solver's own docs publish as the one it GUARANTEES on the iterate
-/// it returns. The certificate was demanding better feasibility than the solver
-/// ever promised, in units the bound was not built for, and refusing a fit whose
-/// gradient-space stationarity had already converged.
-///
-/// The geometric channels keep their obligations — they are certified against
-/// their own contracts by [`constraint_geometry_is_certified`], which every
-/// acceptance path now requires. This function returns what the gradient
-/// certificate is entitled to read.
+/// The tolerance it meets was derived for a gradient, so the channels in other units stay out. The
+/// violation of a constraint is a distance between coefficients, and complementarity is a gradient
+/// times a distance; a fit with a gradient far within its tolerance was once refused for a
+/// feasibility the active-set solver never promised (#2705). Those two are held to their own bounds
+/// by [`constraint_geometry_is_certified`], which every acceptance also asks.
 pub(super) fn constrained_stationarity_norm(
     gradient: &Array1<f64>,
     beta: &Array1<f64>,
@@ -1082,30 +942,17 @@ pub(super) fn constrained_stationarity_norm(
     projected_gradient_norm(gradient, beta, lower_bounds)
 }
 
-/// Whether the GEOMETRIC constraint-KKT channels — the two that are not
-/// gradient-space quantities — meet the contracts that define them.
+/// Whether the two constraint channels that are no gradients meet their bounds.
 ///
-/// * Primal feasibility is a distance in coefficient space, and the standard it
-///   answers to is [`crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`]:
-///   the tolerance the inequality-constrained active-set Newton solver
-///   guarantees on the iterate it returns, in the same unit-normalized row
-///   metric this residual is measured in. One number, one owner. It is also
-///   tighter than the outer startup gate's `KKT_TOL_PRIMAL = 1e-7`, so
-///   certifying against it can never hand the outer gate something it rejects.
-/// * Complementarity is `|λ_i·s_i|` — a gradient times a distance — and is held
-///   to `KKT_TOL_COMP`, the OUTER startup gate's own bound, in the gate's own
-///   frame: relative to `gradient_scale`, the natural scale of the operands
-///   that formed `gradient`
-///   (`crate::active_set::exceeds_at_gradient_scale`). The multipliers carry
-///   the gradient's scale, so a bare absolute bar made the same fit pass or
-///   fail under a response rescale `y → c·y`. The requirement here is
-///   lockstep with `enforce_constraint_kkt` — an inner certificate the outer
-///   gate then rejects makes a fit's success depend on which ρ the seed loop
-///   started from (#873) — and both gates judge through the one predicate.
+/// - Primal feasibility, a distance in the metric of unit rows, against
+///   [`crate::active_set::ACTIVE_SET_PRIMAL_FEASIBILITY_TOL`], what the active-set solver
+///   guarantees. It is tighter than the `KKT_TOL_PRIMAL` of the outer gate.
+/// - Complementarity `|λ_i·s_i|` against `KKT_TOL_COMP`, relative to `gradient_scale`, the size of
+///   the terms that made `gradient`: the multipliers carry its unit, and an absolute bound made a
+///   fit depend on the unit of the response.
 ///
-/// Returns `true` for an unconstrained fit and for a constrained one whose
-/// bounds yield no representable constraint rows: there is no geometry to
-/// certify, and the gradient certificate carries the whole obligation.
+/// `enforce_constraint_kkt` judges by the same predicate. If it refused what this accepts, a fit
+/// would depend on the ρ its search starts from (#873). `true` where there is no constraint row.
 pub(super) fn constraint_geometry_is_certified(
     beta: &Array1<f64>,
     gradient: &Array1<f64>,
@@ -1130,7 +977,6 @@ pub(super) fn constraint_geometry_is_certified(
 pub(super) fn should_use_sparse_native_pirls(
     x_original: &DesignMatrix,
     s_lambda: impl FnOnce() -> Array2<f64>,
-    coefficient_lower_bounds: Option<&Array1<f64>>,
     linear_constraints_original: Option<&LinearInequalityConstraints>,
 ) -> SparsePirlsDecision {
     let p = x_original.ncols();
@@ -1146,9 +992,7 @@ pub(super) fn should_use_sparse_native_pirls(
     };
 
     // Constrained solves require the dense active-set / projected Newton machinery.
-    if linear_constraints_original.is_some()
-        || coefficient_lower_bounds.is_some_and(|bounds| bounds.iter().any(|b| b.is_finite()))
-    {
+    if linear_constraints_original.is_some() {
         return dense_reject("constraints_present", None);
     }
     let Some(x_sparse) = x_original.as_sparse() else {
@@ -1173,17 +1017,9 @@ pub(super) fn should_use_sparse_native_pirls(
     }
 }
 
-/// Factorize the assembled sparse penalized Hessian `H = XᵀWX + S_λ`.
-///
-/// No stabilization ridge is added (#2901 V22). If H cannot be factorized, the
-/// helper refuses rather than selecting a shift from the Hessian. A shift chosen
-/// from `H(ρ)` would make the outer criterion's `0.5·log|H|` a discontinuous
-/// function of ρ (#2519, #2657). This path has no rank-revealing sparse
-/// factorization, so a rank-deficient sparse H is refused.
-///
-/// Returning the factor avoids the previous double-factorization where the SPD
-/// check would factor the matrix and discard the factor, then the caller would
-/// immediately call `factorize_sparse_spd` again on the same matrix to solve.
+/// The factor of the sparse `H = XᵀWX + S_λ`, or a refusal. A shift chosen from `H(ρ)` would make
+/// `0.5·log|H|` jump in ρ (#2519, #2657). There is no sparse factorization here that reveals a
+/// rank, so a deficient H is refused.
 pub(super) fn certify_sparse_penalized_hessian(
     h: SparseColMat<usize, f64>,
 ) -> Result<
@@ -1206,13 +1042,8 @@ pub(super) fn certify_sparse_penalized_hessian(
     })
 }
 
-/// Rigorous lower bound on the smallest eigenvalue of a symmetric sparse matrix
-/// via Gershgorin's circle theorem.
-///
-/// The bound is storage-agnostic: off-diagonal magnitudes are added to the
-/// radius of both endpoints, so upper-only, lower-only, and full-symmetric
-/// storage all yield a valid (and at worst conservative) lower bound — it never
-/// over-claims positive-definiteness.
+/// A lower bound on the smallest eigenvalue of a symmetric sparse matrix by Gershgorin's circles.
+/// An off-diagonal entry counts for both of its rows, so either triangle or both may be stored.
 pub(crate) fn gershgorin_min_eigenvalue_lower_bound(h: &SparseColMat<usize, f64>) -> f64 {
     let n = h.ncols();
     let mut diag = vec![0.0_f64; n];
@@ -1280,22 +1111,11 @@ pub(super) fn compute_constraint_kkt_diagnostics(
     active_set::compute_constraint_kkt_diagnostics(beta, gradient, gradient_scale, constraints)
 }
 
-/// Select which active bound-constraint to release in the primal active-set
-/// QP loop, or `None` when KKT is satisfied (no negative multiplier).
+/// Which active bound to release, or `None` when no multiplier is negative.
 ///
-/// `use_blands` switches between two pivoting rules with the same KKT-test
-/// semantics but different anti-cycling guarantees:
-///
-/// - `false` — **worst-violation**: release the constraint with the most
-///   negative multiplier `λ_i = g_i + (H d)_i`. Greedy and fast on
-///   non-degenerate problems but can cycle when several constraints have
-///   multipliers near zero of comparable magnitude.
-/// - `true` — **Bland's rule**: release the *lowest-index* constraint with a
-///   strictly-negative multiplier (using a scale-aware deadband to ignore
-///   pure round-off). This is the textbook anti-cycling choice — combined
-///   with Bland-compatible tie-breaking on entering, it guarantees the
-///   active-set sequence visits each vertex at most once and so terminates
-///   in finitely many pivots.
+/// By default the most negative multiplier `λ_i = g_i + (H d)_i`, which is fast but can cycle where
+/// several are near zero. With `use_blands` the lowest index with a negative one, beyond rounding:
+/// Bland's rule, which visits no vertex twice.
 pub(super) fn select_active_set_release(
     gradient: &Array1<f64>,
     hd: &Array1<f64>,
@@ -1317,14 +1137,8 @@ pub(super) fn select_active_set_release(
         let mut idx = None;
         for &i in active_idx {
             let lambda_i = gradient[i] + hd[i];
-            // Scale-aware deadband (identical to Bland's branch above). A
-            // multiplier that is negative only at round-off level is KKT-feasible
-            // and MUST NOT trigger a release: releasing an essentially-tight bound
-            // on floating-point noise lets the freed coefficient step away, only
-            // for the bound to be re-added on the next outer re-linearization —
-            // the classic active-set zigzag (gam#979). A genuinely-negative
-            // multiplier (below `-tol`) still releases, so this is a strict
-            // no-op at any true constrained optimum where multipliers are >= 0.
+            // As above, a multiplier that is negative by rounding only releases nothing: the
+            // coefficient would step away and be bound again at the next iterate (gam#979).
             let tol = 64.0 * f64::EPSILON * gradient[i].abs().max(hd[i].abs()).max(1.0);
             if lambda_i < -tol && lambda_i < worst {
                 worst = lambda_i;
@@ -1409,17 +1223,9 @@ pub fn solve_newton_directionwith_lower_bounds(
         }
     }
 
-    // Hybrid pivoting: worst-violation gives faster average convergence on
-    // non-degenerate problems but can cycle at degenerate vertices (multiple
-    // active constraints with multipliers near zero, ping-ponging activate/
-    // release of the same coordinate). After a worst-violation grace period
-    // we switch to Bland's lowest-index rule, which monotonically orders the
-    // active-set sequence visited and therefore terminates in finitely many
-    // additional pivots. Entering already uses Bland-compatible tie-breaking
-    // (smallest α_hit, ties broken by ascending free-index iteration order
-    // because `boundary_hit_step_fraction` requires `step < current_step_limit`
-    // strictly), so the leaving rule is the only place anti-cycling has to
-    // be enforced.
+    // The most negative multiplier first, which is fast, and Bland's rule after a while, which
+    // cannot cycle. The entering side already breaks ties by the lowest index, because
+    // `boundary_hit_step_fraction` asks for a strictly shorter step.
     const BLANDS_RULE_GRACE: usize = 2;
     let blands_threshold = BLANDS_RULE_GRACE * (p + 1);
     let max_iters = 8 * (p + 1);

@@ -143,9 +143,8 @@ impl StudentTScale {
         prior_weight: f64,
     ) -> Result<WorkingRow, EstimationError> {
         require_finite_eta("standard identity inverse link", eta)?;
-        let link = [1.0, 0.0, 0.0];
         if prior_weight == 0.0 {
-            return Ok(WorkingRow::weightless(eta, eta, link));
+            return Ok(WorkingRow::weightless(eta, eta));
         }
         let (weight, c, d) = self.em_weight_jet(&self.row(row, y, eta)?);
         Ok(WorkingRow {
@@ -154,7 +153,6 @@ impl StudentTScale {
             z: y,
             c: prior_weight * c,
             d: prior_weight * d,
-            link,
         })
     }
 
@@ -230,14 +228,7 @@ impl StudentTScale {
             weight2: weight.second(nu),
             weight_eta: weight_eta.first(nu),
         };
-        if !jet.is_finite() {
-            return Err(EstimationError::pirls_row_geometry_unrepresentable(
-                row,
-                "Student-t hyperparameter jet",
-                eta,
-                r,
-            ));
-        }
+        require_row(jet.is_finite(), row, "Student-t hyperparameter jet", eta, r)?;
         Ok(jet)
     }
 }
@@ -279,35 +270,20 @@ pub(crate) fn student_t_log_normalizer(sigma: f64, nu: f64) -> Result<f64, Estim
 
 /// Residual geometry of one row at kernel scale `A`.
 fn student_t_row(row: usize, y: f64, eta: f64, a: f64) -> Result<StudentTRow, EstimationError> {
-    if !y.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "Student-t response",
-            eta,
-            y,
-        ));
-    }
-    if !eta.is_finite() {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "linear predictor",
-            eta,
-            eta,
-        ));
-    }
+    require_row(y.is_finite(), row, "Student-t response", eta, y)?;
+    require_row(eta.is_finite(), row, "linear predictor", eta, eta)?;
     let r = y - eta;
     let r2 = r * r;
     let d = a + r2;
     let q = r2 / a;
     let log1p_q = q.ln_1p();
-    if !(r.is_finite() && d.is_finite() && log1p_q.is_finite()) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "Student-t residual",
-            eta,
-            r,
-        ));
-    }
+    require_row(
+        r.is_finite() && d.is_finite() && log1p_q.is_finite(),
+        row,
+        "Student-t residual",
+        eta,
+        r,
+    )?;
     Ok(StudentTRow {
         r,
         d,
@@ -331,14 +307,7 @@ pub(crate) fn student_t_half_deviance_and_eta_score(
     let geometry = student_t_row(row, y, eta, student_t_kernel_scale(sigma, nu)?)?;
     let half = weight * 0.5 * (nu + 1.0) * geometry.log1p_q;
     let score = -weight * (nu + 1.0) * geometry.r / geometry.d;
-    if !(half.is_finite() && score.is_finite()) {
-        return Err(EstimationError::pirls_row_geometry_unrepresentable(
-            row,
-            "Student-t half-deviance",
-            eta,
-            half,
-        ));
-    }
+    require_row(half.is_finite() && score.is_finite(), row, "Student-t half-deviance", eta, half)?;
     Ok((half, score))
 }
 

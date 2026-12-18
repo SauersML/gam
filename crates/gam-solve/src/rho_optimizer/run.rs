@@ -1303,7 +1303,7 @@ pub(crate) fn measured_outer_curvature_resolution(
     let deflate = invariance.filter(|basis| basis.nrows() == n && basis.ncols() > 0);
     let removed = deflate
         .and_then(|basis| crate::penalty_invariance::judged_subspace_basis(n, railed, Some(basis)))
-        .and_then(|judged| crate::penalty_invariance::deflated_directions(n, &judged));
+        .and_then(|judged| crate::penalty_invariance::deflated_directions(&judged));
     let along_flat = match removed {
         Some(removed) => {
             crate::penalty_invariance::invariance_residual_2norm(hessian, gradient, &removed).ok()?
@@ -4792,23 +4792,19 @@ pub(crate) fn criterion_curvature_resolution(objective_resolution: f64) -> f64 {
 }
 
 /// Whether the certified value fell from one refusal to the next by more than
-/// `rel_cost_floor·(1 + min(|prior|, |retried|))` (#2374, #2817). A value that is not finite is no
-/// progress.
-pub(crate) fn certify_resume_made_progress(
-    prior_value: f64,
-    retried_value: f64,
-    rel_cost_floor: f64,
-) -> bool {
-    let floor = rel_cost_floor * (1.0 + prior_value.abs().min(retried_value.abs()));
+/// [`CERTIFY_RESUME_PROGRESS_REL`]`·(1 + min(|prior|, |retried|))`. A value that is not finite is
+/// no progress.
+fn certify_resume_made_progress(prior_value: f64, retried_value: f64) -> bool {
+    let floor =
+        CERTIFY_RESUME_PROGRESS_REL * (1.0 + prior_value.abs().min(retried_value.abs()));
     retried_value.is_finite() && retried_value < prior_value - floor
 }
 
 /// Whether a refused certificate's new start is taken: the first always, a later one only after the
 /// certified value has fallen, so that the loop ends without a count (#2817).
 fn certify_reseed_admitted(previous_certified_value: Option<f64>, certified_value: f64) -> bool {
-    previous_certified_value.is_none_or(|previous| {
-        certify_resume_made_progress(previous, certified_value, CERTIFY_RESUME_PROGRESS_REL)
-    })
+    previous_certified_value
+        .is_none_or(|previous| certify_resume_made_progress(previous, certified_value))
 }
 
 /// The stationarity band of the search itself: the caller's absolute `tolerance`.

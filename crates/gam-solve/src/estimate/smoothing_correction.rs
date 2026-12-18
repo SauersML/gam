@@ -222,7 +222,7 @@ pub fn invert_identified_rho_hessian(
     for (column, &index) in (judged.ncols()..).zip(&railed) {
         not_deflated[[index, column]] = 1.0;
     }
-    let deflated = crate::penalty_invariance::deflated_directions(n, &not_deflated);
+    let deflated = crate::penalty_invariance::deflated_directions(&not_deflated);
 
     let mut block = judged.t().dot(hessian_rho).dot(&judged);
     let symmetrization_defect = gam_linalg::matrix::symmetrization_defect_2norm(&block)

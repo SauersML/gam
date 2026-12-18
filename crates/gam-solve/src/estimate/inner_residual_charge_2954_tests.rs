@@ -99,7 +99,6 @@ fn evaluate(family: ResponseFamily, link: StandardLink, rho: f64, armed: bool) -
         &cfg,
         Some(active_nullspace_dims),
         None,
-        None,
     )
     .expect("the REML state builds");
     state.set_rho_prior(ext.fit.rho_prior.clone());

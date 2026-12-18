@@ -72,8 +72,6 @@ pub struct ZeroSmoothingFace {
     pub slope_bands: Vec<f64>,
     /// The zero-smoothing fit `β̂₀ = H₀⁻¹XᵀWy`.
     pub limit_beta: Array1<f64>,
-    /// Profiled dispersion `D_p⁰/(n − M_p)` at the limit fit.
-    pub limit_dispersion: f64,
     /// `‖β̂(ρ̂) − β̂₀‖ = ‖(H₀ + S_L)⁻¹S_Lβ̂₀‖`, exact at the certified `λ_L`.
     pub estimand_travel: f64,
 }
@@ -361,7 +359,6 @@ pub(crate) fn gaussian_zero_smoothing_face(
             ),
         };
     }
-    let dispersion = deviance / (2.0 * half_dof);
 
     // ── the survivors' pseudo-inverse on their fixed range ──────────────
     let survivor_block = range_basis.t().dot(&split.s_rest).dot(&range_basis);
@@ -444,7 +441,6 @@ pub(crate) fn gaussian_zero_smoothing_face(
         slopes,
         slope_bands,
         limit_beta,
-        limit_dispersion: dispersion,
         estimand_travel,
     }))
 }
@@ -461,7 +457,6 @@ mod zero_smoothing_face_tests {
             slopes,
             slope_bands: bands,
             limit_beta: Array1::zeros(0),
-            limit_dispersion: 1.0,
             estimand_travel: 0.0,
         }
     }

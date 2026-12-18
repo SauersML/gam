@@ -16,8 +16,6 @@
 
 use crate::estimate::EstimationError;
 
-use crate::startup_stats::{SeedRejection, StartupStats, format_no_seeds_passed};
-
 use ::opt::{
     Arc as ArcOptimizer, ArcError, Bfgs, BfgsError, Bounds, FallbackPolicy as OptFallbackPolicy,
     FirstOrderObjective, FirstOrderSample, GradientTolerance,
