@@ -486,14 +486,6 @@ impl ObjectiveAccumulation {
     }
 }
 
-pub(crate) fn joint_trust_region_metric_step_norm(
-    delta: &Array1<f64>,
-    metric_diag: &Array1<f64>,
-) -> f64 {
-    assert_eq!(delta.len(), metric_diag.len());
-    delta.iter().zip(metric_diag).map(|(step, weight)| step * step * weight).sum::<f64>().sqrt()
-}
-
 /// The floor and ceiling of every joint trust radius. The ceiling only keeps the square of the
 /// radius finite. In the metric of the curvature a whole Newton step is as long as the root of its
 /// decrement, and at a decrement of `1e15` a ceiling of `1e6` cut every step to a few percent
@@ -653,9 +645,8 @@ mod penalized_hessian_rank_tests {
 
         let mut rhs = Array1::<f64>::zeros(P);
         rhs[WEAK_INDEX] = 0.25;
-        let metric = Array1::<f64>::ones(P);
         let exact = Array1::zeros(P);
-        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &exact, &metric)
+        let spectrum = WhitenedHessianSpectrum::decompose(&h_penalized, &rhs, &exact)
             .expect("diagonal penalized Hessian must decompose");
         assert!(
             WEAK_CURVATURE > spectrum.numerical_floor,

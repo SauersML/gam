@@ -35,46 +35,6 @@ pub(crate) fn joint_penalty_gradient(
     out
 }
 
-/// The positive diagonal metric of the penalized Hessian: `|diag(H)|` plus the absolute
-/// row sums of the penalty blocks. It is the trust-region metric.
-///
-/// A symmetric decomposition resolves the metric only to `p·ε·‖D‖₂`, so an entry at or below
-/// that band is indistinguishable from zero and is raised to it. The band scales with the
-/// metric. A metric without a positive entry has no scale, and is the Euclidean one.
-///
-/// A negative diagonal of an observed Hessian is real curvature scale, so its magnitude
-/// enters. The row sum bounds the action of a penalty whose mass lies off its diagonal,
-/// as that of a high-order difference penalty does. `diag(S)` understates its scale,
-/// and conjugate gradients then crawl where the likelihood curvature vanishes (#715).
-pub(crate) fn joint_penalty_preconditioner_diag(
-    base_diagonal: &Array1<f64>,
-    ranges: &[(usize, usize)],
-    s_lambdas: &[Array2<f64>],
-    joint_full_width: Option<&gam_problem::JointPenaltyBundle>,
-) -> Array1<f64> {
-    assert!(s_lambdas.len() <= ranges.len());
-    let mut diag = base_diagonal.mapv(f64::abs);
-    for (s_lambda, &(start, end)) in s_lambdas.iter().zip(ranges) {
-        assert_eq!(s_lambda.dim(), (end - start, end - start));
-        for (entry, row) in diag.slice_mut(s![start..end]).iter_mut().zip(s_lambda.rows()) {
-            *entry += row.iter().map(|value| value.abs()).sum::<f64>();
-        }
-    }
-    if let Some(bundle) = joint_full_width
-        && !bundle.is_empty()
-    {
-        bundle.add_diag(&mut diag);
-    }
-    let largest =
-        diag.iter().filter(|value| value.is_finite()).fold(0.0_f64, |size, value| size.max(*value));
-    let floor = if largest > 0.0 {
-        2.0 * diag.len() as f64 * gam_linalg::roundoff::UNIT_ROUNDOFF * largest
-    } else {
-        1.0
-    };
-    diag.mapv(|value| if value.is_finite() && value > floor { value } else { floor })
-}
-
 pub(crate) fn add_joint_penalty_to_matrix(
     matrix: &mut Array2<f64>,
     ranges: &[(usize, usize)],

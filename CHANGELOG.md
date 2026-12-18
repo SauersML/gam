@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Beside a very strong smoothing penalty, coefficients are now solved as exactly as without one.** In a model
+  with several predictors, the rounding of a penalty near the top of its range covered the information in the
+  data. A solve could then stop early and depend on where it started. Its criterion was off by up to 7e-4 in
+  one fit we looked at.
 - **A marginal slope with residual columns no longer promises a second derivative it lacks.** Under the
   Jeffreys prior its search was told that the criterion has an exact Hessian, and each point that asked
   for one was refused. The search now runs on the exact gradient there.
