@@ -349,6 +349,7 @@ struct FaceReference {
 #[derive(serde::Deserialize)]
 struct FaceFixture {
     mean: Vec<f64>,
+    /// The lower triangle, row by row.
     covariance: Vec<Vec<f64>>,
     reference: FaceReference,
 }
@@ -374,6 +375,7 @@ fn face_979() -> (Array1<f64>, Array2<f64>, FaceReference) {
     for (i, row) in fixture.covariance.iter().enumerate() {
         for (j, value) in row.iter().enumerate() {
             covariance[[i, j]] = *value;
+            covariance[[j, i]] = *value;
         }
     }
     (mean, covariance, fixture.reference)
