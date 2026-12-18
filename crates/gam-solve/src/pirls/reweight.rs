@@ -7,7 +7,6 @@
 //!   WorkingModel, a starting beta, and an options bundle, and runs the
 //!   accept/reject LM iteration until convergence, max-iters, or LM
 //!   exhaustion.
-//! - `test_support` — thread-local penalized-deviance trace harness.
 
 use super::{
     CandidateEvaluation, ExportedLaplaceCurvature, HessianCurvatureKind, PirlsAcceptedStateCacheKey,
@@ -957,7 +956,6 @@ where
         if current_penalized.is_finite() && current_penalized < min_penalized_deviance {
             min_penalized_deviance = current_penalized;
         }
-        test_support::record_penalized_deviance(current_penalized);
 
         // Capture the initial gradient norm at iter 1 (the first iter
         // where `state.gradient` has been computed by `update_with_curvature`).
@@ -1045,7 +1043,6 @@ where
         loop {
             lm_bound.tick();
             lm_attempts_done += 1;
-            test_support::record_lm_attempt();
             let attempt_solve_start = std::time::Instant::now();
 
             // 1. Solve (H + λD²)δ = -g
@@ -2369,41 +2366,4 @@ where
         final_accept_rho: last_iter_accept_rho,
         exported_laplace_curvature,
     })
-}
-
-pub(super) mod test_support {
-    //! Thread-local diagnostic trace for PIRLS penalized-deviance sequences.
-    //! `record_penalized_deviance` is always on so the per-iteration call site
-    //! in the PIRLS hot loop does not need a `#[cfg(test)]` gate; the trace
-    //! defaults to `None`, so the call is a near-free thread-local read in
-    //! production. The capture entry point lives next to the test that uses
-    //! it.
-    thread_local! {
-        pub(crate) static PIRLS_PENALIZED_DEVIANCE_TRACE: std::cell::RefCell<Option<Vec<f64>>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    pub(crate) fn record_penalized_deviance(value: f64) {
-        PIRLS_PENALIZED_DEVIANCE_TRACE.with(|trace| {
-            if let Some(ref mut buf) = *trace.borrow_mut() {
-                buf.push(value);
-            }
-        });
-    }
-
-    // Same pattern for the LM attempt count (one damped solve + trial
-    // evaluation per attempt), so tests can pin step-control cost in
-    // attempts rather than wall clock.
-    thread_local! {
-        pub(crate) static PIRLS_LM_ATTEMPT_COUNT: std::cell::Cell<Option<usize>> =
-            const { std::cell::Cell::new(None) };
-    }
-
-    pub(crate) fn record_lm_attempt() {
-        PIRLS_LM_ATTEMPT_COUNT.with(|count| {
-            if let Some(n) = count.get() {
-                count.set(Some(n + 1));
-            }
-        });
-    }
 }
