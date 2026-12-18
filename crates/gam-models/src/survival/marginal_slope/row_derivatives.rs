@@ -615,6 +615,7 @@ fn add_log_index_rate(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::rigid_row_nll;
     use super::*;
     use crate::test_support::skewed_grid;
     use gam_math::jet_tower::Tower4;

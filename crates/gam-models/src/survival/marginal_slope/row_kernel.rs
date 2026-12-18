@@ -6,7 +6,6 @@ use crate::gamlss::SharedDesign;
 use crate::gamlss::channel_rows::{Channels, Moved, RowLoss, SecondOrderRow};
 use crate::gamlss::likelihood_rows::{PointDerivatives, PointRows, RowWorkspace};
 use gam_linalg::pairwise_reduce::pairwise_sum;
-use gam_math::jet_scalar::JetScalar;
 use smallvec::smallvec;
 use std::ops::RangeInclusive;
 
@@ -87,9 +86,8 @@ pub(crate) fn rigid_row_kernel_primaries<const P: usize, G: SlopeRowGeometry<P>>
     Ok(primaries)
 }
 
-/// The scalar-independent per-row inputs the generic rigid row NLL
-/// ([`rigid_row_nll`]) consumes: the f64 quantities computed ONCE per row and
-/// reused across every derivative order.
+/// What a rigid row reads besides its primaries, computed once per row for every derivative
+/// order.
 pub(crate) struct RigidRowInputs<'a> {
     pub(crate) row: usize,
     pub(crate) wi: f64,
@@ -145,37 +143,6 @@ pub(crate) fn rigid_row_admission_witnesses<const P: usize, G: SlopeRowGeometry<
         inputs.probit_scale,
         follow_up_varying_flag::<P, G>(),
     )
-}
-
-/// The survival marginal-slope row negative log-likelihood, evaluated over a
-/// generic [`JetScalar`] after mechanically constructing the nine semantic
-/// features consumed by the sole `rigid_feature_program` AST (#736/#932). The
-/// feature map belongs to the frame `G`; all probability algebra lives in the
-/// feature program. Its `Tower4` instantiation is the oracle the direct
-/// lowerings and [`rigid_row_derivative`] are tested against.
-pub(crate) fn rigid_row_nll<const P: usize, G: SlopeRowGeometry<P>, S: JetScalar<P>>(
-    vars: &[S; P],
-    inputs: &RigidRowInputs,
-) -> Result<S, String> {
-    let features = G::feature_frame(vars, inputs);
-    let (nll, [neg_eta0, neg_eta1, adjusted_derivative]) =
-        rigid_feature_frame_program::<P, S>(
-            &features,
-            inputs.wi,
-            inputs.wi_entry,
-            inputs.di,
-            inputs.probit_scale,
-            follow_up_varying_flag::<P, G>(),
-        );
-
-    validate_rigid_row_admission::<P, G>(
-        vars[PRIMARY_QD1].value(),
-        inputs,
-        neg_eta0,
-        neg_eta1,
-        adjusted_derivative,
-    )?;
-    Ok(nll)
 }
 
 /// `∂/∂z` of the rigid row NLL's PRIMARY gradient: the mixed `(primary, latent

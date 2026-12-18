@@ -17,7 +17,7 @@ use gam_row_macros::row_program;
 // c = √(1 + (s_f g)²), s_f = 1/√(1+σ²).
 //
 // The K=1 value/gradient/Hessian is lowered symbolically from the same
-// `row_program!` SSA graph as `rigid_row_nll`. It remains stack-only
+// `row_program!` SSA graph as every other order. It remains stack-only
 // without constructing a forward jet or duplicating the mathematical program.
 
 /// The OBSERVED slope `b = s_f·g`: the coefficient the latent score enters the
@@ -1812,7 +1812,7 @@ pub(crate) fn c_derivatives(g: f64, probit_scale: f64) -> (f64, f64, f64, f64, f
 }
 
 /// Row-level primary value, gradient, and Hessian lowered from the canonical
-/// [`rigid_row_nll`] program, for a caller that holds a row's primaries and
+/// `rigid_feature_program`, for a caller that holds a row's primaries and
 /// scalar inputs without a family (the pilot baseline slope).
 ///
 /// `covariance_ones` is the row's latent-score variance `1ᵀΣ(a)1`, the
