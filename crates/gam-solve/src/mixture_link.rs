@@ -757,7 +757,7 @@ fn probit_fisher_weight_jet5(eta: f64) -> (f64, f64, f64, f64, f64) {
 
 /// The outcome of a Bernoulli row: its probability is `μ(η)` or `1 − μ(η)`.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum BernoulliSide {
+pub enum BernoulliSide {
     Success,
     Failure,
 }
@@ -774,11 +774,11 @@ pub(crate) enum BernoulliSide {
 /// `1−μ` underflow together, as in a `y = 1` cloglog row at `η = 6.65`.
 ///
 /// Accuracy is relative wherever a side's probability is not small, everywhere for logit and
-/// the cloglog/loglog side `−e^{±η}`, and for probit from four deviations out, where its
-/// continued fraction starts. Elsewhere the higher derivatives
-/// are small differences of terms of size `ρ^m`, `ρ` the side's first derivative (`1` for
-/// the cloglog probability at `η ≪ 0`), so the error there is absolute, `~ε·ρ^m`.
-pub(crate) fn bernoulli_log_jet6_for_inverse_link(
+/// the cloglog/loglog side `−e^{±η}`, for probit from four deviations out, where its
+/// continued fraction starts, and for a cloglog probability below a hundredth, which has a
+/// series. Elsewhere the higher derivatives are small differences of terms of size `ρ^m`,
+/// `ρ` the side's first derivative, so the error there is absolute, `~ε·ρ^m`.
+pub fn bernoulli_log_jet6_for_inverse_link(
     link: &InverseLink,
     eta: f64,
     side: BernoulliSide,
@@ -927,6 +927,21 @@ fn symmetric_log_cdf_jet6(cdf: SymmetricBernoulliCdf, x: f64) -> [f64; 6] {
 /// Derivatives of `log μ(η)` for `μ = 1 − exp(−e^η)`.
 fn cloglog_log_mean_jet6(eta: f64) -> [f64; 6] {
     let u = eta.exp();
+    if u <= 0.01 {
+        // log(1 − e^{−u}) = log u − u/2 + u²/24 − u⁴/2880 + u⁶/181440 − …, and every
+        // η-derivative multiplies the term in u^k by k. The first term left out is below
+        // rounding here, where the density ratios cancel `−u/2` out of terms of size one.
+        let terms = [
+            (1.0_f64, -u / 2.0),
+            (2.0, u.powi(2) / 24.0),
+            (4.0, -u.powi(4) / 2880.0),
+            (6.0, u.powi(6) / 181_440.0),
+        ];
+        return std::array::from_fn(|m| {
+            let log_u = if m == 0 { 1.0 } else { 0.0 };
+            log_u + terms.iter().map(|(k, term)| k.powi(m as i32 + 1) * term).sum::<f64>()
+        });
+    }
     let survival = (-u).exp();
     let series = if 1.0 - survival == 1.0 {
         // μ rounds to 1, so dividing by it is exact to rounding and each

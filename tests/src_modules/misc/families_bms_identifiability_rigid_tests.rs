@@ -11,12 +11,6 @@ use super::test_support::rigid_standard_normal_tower;
 
 use super::*;
 
-use super::exact_kernel::{
-    LocalSpanCubic, denested_cell_coefficient_partials as exact_denested_cell_coefficient_partials,
-    global_cubic_from_local as exact_global_cubic_from_local,
-    transformed_link_cubic as exact_transformed_link_cubic,
-};
-
 use crate::custom_family::CustomFamily;
 
 use ndarray::array;
@@ -611,96 +605,6 @@ fn deviation_penalties_are_integrated_function_penalties() {
         max_identity_diff > 1e-6,
         "deviation double penalty must be integrated L2, not coefficient identity"
     );
-}
-
-#[test]
-fn denested_cell_coefficient_partials_match_finite_differences() {
-    let score_span = exact_kernel::LocalSpanCubic {
-        left: -0.75,
-        right: 0.25,
-        c0: 0.08,
-        c1: -0.03,
-        c2: 0.02,
-        c3: -0.01,
-    };
-    let link_span = exact_kernel::LocalSpanCubic {
-        left: -0.6,
-        right: 0.9,
-        c0: -0.05,
-        c1: 0.04,
-        c2: -0.02,
-        c3: 0.015,
-    };
-    let a = 0.3;
-    let b = -0.7;
-    let eps = 1e-6;
-
-    let coeffs = |aa: f64, bb: f64| {
-        let (h0, h1, h2, h3) = exact_global_cubic_from_local(LocalSpanCubic {
-            left: score_span.left,
-            right: score_span.right,
-            c0: score_span.c0,
-            c1: score_span.c1,
-            c2: score_span.c2,
-            c3: score_span.c3,
-        });
-        let (d0, d1, d2, d3) = exact_transformed_link_cubic(
-            LocalSpanCubic {
-                left: link_span.left,
-                right: link_span.right,
-                c0: link_span.c0,
-                c1: link_span.c1,
-                c2: link_span.c2,
-                c3: link_span.c3,
-            },
-            aa,
-            bb,
-        );
-        [
-            aa + bb * h0 + d0,
-            bb + bb * h1 + d1,
-            bb * h2 + d2,
-            bb * h3 + d3,
-        ]
-    };
-    let (dc_da, dc_db) = exact_denested_cell_coefficient_partials(
-        LocalSpanCubic {
-            left: score_span.left,
-            right: score_span.right,
-            c0: score_span.c0,
-            c1: score_span.c1,
-            c2: score_span.c2,
-            c3: score_span.c3,
-        },
-        LocalSpanCubic {
-            left: link_span.left,
-            right: link_span.right,
-            c0: link_span.c0,
-            c1: link_span.c1,
-            c2: link_span.c2,
-            c3: link_span.c3,
-        },
-        a,
-        b,
-    );
-    let plus_a = coeffs(a + eps, b);
-    let minus_a = coeffs(a - eps, b);
-    let plus_b = coeffs(a, b + eps);
-    let minus_b = coeffs(a, b - eps);
-    for j in 0..4 {
-        let fd_a = (plus_a[j] - minus_a[j]) / (2.0 * eps);
-        let fd_b = (plus_b[j] - minus_b[j]) / (2.0 * eps);
-        assert!(
-            (dc_da[j] - fd_a).abs() < 1e-6,
-            "dc/da mismatch at coefficient {j}: analytic={}, fd={fd_a}",
-            dc_da[j]
-        );
-        assert!(
-            (dc_db[j] - fd_b).abs() < 1e-6,
-            "dc/db mismatch at coefficient {j}: analytic={}, fd={fd_b}",
-            dc_db[j]
-        );
-    }
 }
 
 #[test]

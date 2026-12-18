@@ -474,9 +474,9 @@ fn periodic_hybrid_duchon_kernel_matches_spectral_sum_and_is_psd_2372() {
     for &ls in &[0.5_f64, 0.25, 0.1, 2.0, 5.0] {
         let kappa = 1.0 / ls;
         for &s in &[1usize, 2, 3] {
+            let kernel = BlendedCircleKernel::new(period, kappa, p_order, s).unwrap();
             for &r in &[0.03_f64, 0.17, 0.31, 0.5] {
-                let closed =
-                    periodic_hybrid_duchon_kernel_value(r, kappa, p_order, s, period).unwrap();
+                let closed = kernel.value(r, 0.0);
                 let reference = brute(r, kappa, s);
                 let rel = (closed - reference).abs() / reference.abs().max(1e-30);
                 assert!(
@@ -494,14 +494,12 @@ fn periodic_hybrid_duchon_kernel_matches_spectral_sum_and_is_psd_2372() {
     for &ls in &[0.5_f64, 0.2, 3.0] {
         let kappa = 1.0 / ls;
         let s = 2usize;
+        let kernel = BlendedCircleKernel::new(period, kappa, p_order, s).unwrap();
         let k = centers.len();
         let mut gram = Array2::<f64>::zeros((k, k));
         for i in 0..k {
             for j in 0..k {
-                let dx = (centers[i] - centers[j]).rem_euclid(period).abs();
-                let r = dx.min(period - dx);
-                gram[[i, j]] =
-                    periodic_hybrid_duchon_kernel_value(r, kappa, p_order, s, period).unwrap();
+                gram[[i, j]] = kernel.value(centers[i], centers[j]);
             }
         }
         let (evals, _) = FaerEigh::eigh(&gram, faer::Side::Lower).unwrap();

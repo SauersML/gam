@@ -14,6 +14,9 @@
 #![cfg(test)]
 
 use super::*;
+use crate::gamlss::test_support::{
+    dispersion_row_observed_hessian_directional, dispersion_row_observed_hessian_weights,
+};
 use gam_math::paired_timing::{SpeedGate, paired_interleaved};
 use gam_math::special::stirling_gap;
 use statrs::function::gamma::ln_gamma;

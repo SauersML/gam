@@ -75,14 +75,13 @@ pub fn bilinear<S: Data<Elem = f64>>(
         .sum()
 }
 
-/// Compute `trace(left * right)` without materializing the product.
+/// `tr(left·right)` without forming the product.
 #[inline]
 pub fn trace_product<S1: Data<Elem = f64>, S2: Data<Elem = f64>>(
     left: &ArrayBase<S1, Ix2>,
     right: &ArrayBase<S2, Ix2>,
 ) -> f64 {
-    assert_eq!(left.nrows(), left.ncols());
-    assert_eq!(left.raw_dim(), right.raw_dim());
+    assert_eq!(left.dim(), right.t().dim());
     let mut trace = 0.0;
     for (left_row, right_col) in left.rows().into_iter().zip(right.columns().into_iter()) {
         for (left_value, right_value) in left_row.iter().copied().zip(right_col.iter().copied()) {
@@ -131,8 +130,8 @@ mod tests {
 
     #[test]
     fn trace_product_matches_materialized_product() {
-        let left = array![[1.0, 2.0], [3.0, 4.0]];
-        let right = array![[5.0, 6.0], [7.0, 8.0]];
+        let left = array![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let right = array![[7.0, 9.0, 11.0], [8.0, 10.0, 12.0]].reversed_axes();
         assert_eq!(trace_product(&left, &right), left.dot(&right).diag().sum());
     }
 }
