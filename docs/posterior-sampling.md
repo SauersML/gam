@@ -64,9 +64,9 @@ gamfit picks it; `posterior.method` names it.
 
 | `method` | Used for | Draws from |
 | --- | --- | --- |
-| `"hmc"` | Every GLM that is not Gaussian, also with a shape constraint or a slope kept in a range by `min=` or `max=`; the default and the Weibull survival models with one event type | the exact posterior |
+| `"hmc"` | Every GLM that is not Gaussian, also with a shape constraint or a slope kept in a range by `min=` or `max=`; the default and the Weibull survival models, also with several event types | the exact posterior |
 | `"laplace"` | Gaussian models | the exact posterior, which is normal |
-| `"laplace"` | Location-scale, marginal-slope, competing-risks and latent survival models; models with a `bounded(...)` term | a normal approximation |
+| `"laplace"` | Location-scale, marginal-slope and latent survival models; models with a `bounded(...)` term | a normal approximation |
 | `"truncated-laplace"` | Gaussian models with such a constraint | the exact posterior |
 | `"truncated-laplace"` | Location-scale and survival models with one; models with a `flexible(...)` link; transformation-normal models | a normal distribution, cut to the constraint |
 
