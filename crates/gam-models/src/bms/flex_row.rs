@@ -1857,25 +1857,6 @@ impl BernoulliMarginalSlopeFamily {
         })
         .map_err(|error| format!("row {row}: {error}"))
     }
-        }
-        let lowered = FlexRow::new(FlexRowInput {
-            score_warp: self.score_warp.as_ref(),
-            link_dev: self.link_dev.as_ref(),
-            grid: grid.as_deref(),
-            degree,
-            marginal: self.marginal_link_map(q)?,
-            b,
-            beta_h: coefficients(beta_h)?,
-            beta_w: coefficients(beta_w)?,
-            a,
-            scale: self.probit_frailty_scale(),
-            z: self.z[row],
-            y: self.y[row],
-            weight: self.weights[row],
-        })
-        .map_err(|error| format!("row {row}: {error}"))?;
-        Ok(read(&lowered))
-    }
 
     /// Lower `row` into `scratch`: its objective, its gradient and, with
     /// `need_hessian`, its Hessian.
