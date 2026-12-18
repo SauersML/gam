@@ -25,8 +25,8 @@ use super::reml_outer_engine::{
 };
 use crate::estimate::EstimationError;
 use gam_linalg::faer_ndarray::{
-    FaerCholesky, FaerQr, FaerSvd, fast_ab, fast_abt, fast_ata, fast_atb, inverse_of_upper,
-    rows_over_upper, shortest_least_squares,
+    FaerCholesky, FaerQr, FaerSvd, RowRounding, fast_ab, fast_abt, fast_ata, fast_atb,
+    inverse_of_upper, rows_over_upper, shortest_least_squares,
 };
 use gam_linalg::matrix::DesignMatrix;
 use gam_math::roundoff::accumulation_growth;
@@ -195,6 +195,18 @@ impl CurvatureRows {
                 .unwrap_or(1.0)
         })
     }
+
+    /// The length that each row of `B` is rounded at: one of the triangle in units of the columns'
+    /// sizes, and any other as it is. Behind an outlier the data leave a column of a spline `1e-18`
+    /// long. In its units a penalty's row is `1e18` long, and that is not what the rest of it carries.
+    fn lengths(&self, size: &Array1<f64>) -> RowRounding {
+        let with = &self.signed.with;
+        let mut by_column = row_lengths(&(with / size));
+        let mut by_row = row_lengths(with);
+        by_column.slice_mut(s![self.of_design..]).fill(0.0);
+        by_row.slice_mut(s![..self.of_design]).fill(0.0);
+        RowRounding { by_column, by_row }
+    }
 }
 
 /// `B = Q·Nᵀ`, the penalized root and its factors.
@@ -254,12 +266,12 @@ impl PenalizedRoot {
         let of_design =
             (root.dim() as f64 / rows.source_rows.max(1) as f64 * solved.weighted_rss).sqrt();
         let left = &fitted - &target;
-        let own = row_lengths(&(&root.rows.signed.with / &root.size));
-        root.deviance_rounding = Some(
-            2.0 * gam_math::roundoff::UNIT_ROUNDOFF
-                * length((&solved.beta * &root.size).view())
-                * of_design.hypot(length((&left * &own).view())),
-        );
+        let RowRounding { by_column, by_row } = root.rows.lengths(&root.size);
+        let of_triangle = of_design.hypot(length((&left * &by_column).view()))
+            * length((&solved.beta * &root.size).view());
+        let of_penalties = length((&left * &by_row).view()) * length(solved.beta.view());
+        root.deviance_rounding =
+            Some(2.0 * gam_math::roundoff::UNIT_ROUNDOFF * of_triangle.hypot(of_penalties));
         Ok((root, solved))
     }
 
@@ -290,8 +302,8 @@ impl PenalizedRoot {
         let size = rows.column_sizes();
         // `R` was rounded at the lengths of the design's columns, which are one in these units. Its
         // short rows carry that too, and it is no direction that the rows see.
-        let mut rounded_at = row_lengths(&(with / &size));
-        rounded_at.slice_mut(s![..rows.of_design]).mapv_inplace(|own| own.max(1.0));
+        let mut rounded_at = rows.lengths(&size);
+        rounded_at.by_column.slice_mut(s![..rows.of_design]).mapv_inplace(|own| own.max(1.0));
         let fit = shortest_least_squares(with, target, &size, &rounded_at)
             .map_err(EstimationError::LinearSystemSolveFailed)?;
         let growth = accumulation_growth(with.len().max(1));
@@ -323,7 +335,7 @@ impl PenalizedRoot {
     /// rows is left is used up, and has no share in the pivots that follow. One of these can be a
     /// direction that a weak penalty alone holds, and the rounding divided by it is a share of any size.
     /// What is left behind the last pivot is a direction that no row of `B` sees.
-    fn take_away(&mut self, growth: f64, rounded_at: &Array1<f64>) -> Result<(), EstimationError> {
+    fn take_away(&mut self, growth: f64, rounded_at: &RowRounding) -> Result<(), EstimationError> {
         let rank = self.rank();
         let against = &self.rows.signed.against;
         let taken = Array2::from_shape_fn(against.dim(), |(row, pivot)| {
@@ -348,8 +360,15 @@ impl PenalizedRoot {
         for (mut share, mut left) in shares.rows_mut().into_iter().zip(left.rows_mut()) {
             let mut made_of = self.range.dot(&share.view());
             for pivot in clear..=rank {
-                let rounding = growth * (whole + made_of.mapv(f64::abs).dot(rounded_at));
-                if length(left.slice(s![pivot - clear..])) <= rounding {
+                let parts = made_of.mapv(f64::abs);
+                let by_column = whole + parts.dot(&rounded_at.by_column);
+                let by_row = parts.dot(&rounded_at.by_row);
+                // In units of its rounding.
+                let held = (pivot..self.order.len()).fold(0.0_f64, |held, at| {
+                    let rounding = by_column + by_row / self.size[self.order[at]];
+                    held.hypot(left[at - clear] / rounding)
+                });
+                if held <= growth {
                     break;
                 }
                 if pivot == rank {
@@ -504,25 +523,31 @@ impl PenalizedRoot {
     }
 
     /// To first order `Δ log|H| = 2·tr(W·(B·W)ᵀΔB) − 2·tr(W·(C·W)ᵀΔC)`. With the longest rows first
-    /// and the columns pivoted, each row carries rounding of its own length (Cox and Higham, 1998).
+    /// and the columns pivoted, each row carries rounding of its own length (Cox and Higham, 1998),
+    /// as [`CurvatureRows::lengths`] measures it.
     /// The triangles of the design carry besides that the rounding of the design's. Which directions
     /// they see is taken as found: along one that a penalty alone holds, `W` is as long as the
     /// penalty is weak, and no row of the design has a share in that.
     fn logdet_error(&self) -> f64 {
-        let sized = &self.inverse().factor * &self.size.view().insert_axis(Axis(1));
+        let inverse = &self.inverse().factor;
+        let sized = inverse * &self.size.view().insert_axis(Axis(1));
         let SignedRows { with, against } = &self.rows.signed;
-        let reaches = [fast_abt(&sized, &self.range), fast_abt(&sized, &self.against)];
-        let charge = |own: &Array2<f64>, reach: &Array2<f64>| {
-            let lengths = row_lengths(&(own / &self.size));
-            let charges = reach.columns().into_iter().zip(&lengths);
+        let seen = self.rows.of_design;
+        let of_design = fast_abt(&sized, &self.range.slice(s![..seen, ..]));
+        let of_penalties = fast_abt(inverse, &self.range.slice(s![seen.., ..]));
+        let taken = fast_abt(&sized, &self.against);
+        let RowRounding { by_column, by_row } = self.rows.lengths(&self.size);
+        let charge = |lengths: ArrayView1<'_, f64>, reach: &Array2<f64>| {
+            let charges = reach.columns().into_iter().zip(lengths);
             charges.map(|(column, own)| own * length(column)).sum::<f64>()
         };
-        let of_design = reaches[0].slice(s![.., ..self.rows.of_design]);
         let spread = Array1::from_shape_fn(self.dim(), |column| {
-            length(of_design.row(column)).hypot(length(reaches[1].row(column))) / self.size[column]
+            length(of_design.row(column)).hypot(length(taken.row(column))) / self.size[column]
         });
         2.0 * accumulation_growth((with.len() + against.len()).max(1))
-            * (charge(with, &reaches[0]) + charge(against, &reaches[1]))
+            * (charge(by_column.slice(s![..seen]), &of_design)
+                + charge(by_row.slice(s![seen..]), &of_penalties)
+                + charge(row_lengths(&(against / &self.size)).view(), &taken))
             + rows_logdet_error(&self.rows.column_norms, self.rows.source_rows, &spread)
             + self.middle_error
     }
@@ -994,6 +1019,57 @@ mod tests {
             assert!((root.logdet() - logdet).abs() <= error, "{case}: {} for {logdet}", root.logdet());
             let held = root.penalty_range(2, strength).expect("the penalty's row").trace();
             assert_close(&case, held, strength / total(direction), 1e-6);
+        }
+    }
+
+    /// Behind an outlier at `1e6` the splines of the last piece are up to `1e-18` long in the data. Their
+    /// penalty then has entries of any size in the columns' units, and still all of its directions. The
+    /// row of the outlier alone sees the last column.
+    #[test]
+    fn a_penalty_keeps_its_directions_beside_columns_that_the_data_hardly_touch() {
+        let n = 40;
+        for far in [1e2_f64, 1e4, 1e6, 1e9] {
+            // Powers of the distance, as those splines have them, beside a constant and a line.
+            let design = Array2::from_shape_fn((n + 1, 6), |(i, j)| {
+                if i == n {
+                    return [1.0, 0.5, 0.0, 0.0, 0.0, 1.0][j];
+                }
+                let x = (i as f64 + 0.5) / n as f64;
+                if j < 2 { [1.0, x - 0.5][j] } else { (x / far).powi(j as i32 - 1) }
+            });
+            let mut turned = Array2::<f64>::zeros((4, 6));
+            turned.slice_mut(s![.., 2..]).assign(&turn(4));
+            let canonical = [CanonicalPenalty::from_dense_root(turned.clone(), 6)];
+            let ones = Array1::ones(n + 1);
+            let response = Array1::from_shape_fn(n + 1, |i| (0.9 * i as f64).sin());
+            let rows = RowTriangle::new(
+                &DesignMatrix::from(design.clone()),
+                ones.view(),
+                response.view(),
+            )
+            .expect("the rows");
+            for strength in [1e-9_f64, 1.0, 60.0, 1e9] {
+                let components =
+                    PenaltyComponents { canonical: &canonical, projected: None, lambdas: &[strength] };
+                let (root, fit) = PenalizedRoot::new(&rows, &components).expect("the factorization");
+                assert_eq!(root.rank(), 6, "{far:e}, {strength:e}");
+                let held = length(turned.dot(&fit.beta).view()).powi(2) * strength;
+                assert!(
+                    (held - fit.penalty).abs() <= 1e-6 * response.dot(&response),
+                    "{far:e}, {strength:e}: {held:e} beside {:e}",
+                    fit.penalty
+                );
+                // The penalty is the last four squares, so Cholesky of the sum sees it at every size.
+                let mut sum = design.t().dot(&design);
+                sum.diag_mut().slice_mut(s![2..]).mapv_inplace(|own| own + strength);
+                let triangle = sum.cholesky(faer::Side::Lower).expect("positive").lower_triangular();
+                let exact = 2.0 * triangle.diag().mapv(f64::ln).sum();
+                let error = root.logdet_forward_error().expect("a stated error");
+                assert!(error < 1e-7, "{far:e}, {strength:e}: states {error:e}");
+                let gap = root.logdet() - exact;
+                assert!(gap.abs() < 1e-8, "{far:e}, {strength:e}: off by {gap:e}");
+                assert!(root.deviance_rounding() < 1e-9, "{:e}", root.deviance_rounding());
+            }
         }
     }
 
