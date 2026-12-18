@@ -1,6 +1,6 @@
 //! Draws of the coefficients, and what they say about rows.
 
-use crate::errors::detach_py_result;
+use crate::errors::{detach_py_result, detach_typed_py_result, workflow_error_to_pyerr};
 use crate::saved_model::PyFittedModel;
 use crate::table::PyEncodedTable;
 use gam::families::inference::coefficient_layout::draw_names;
@@ -37,7 +37,7 @@ fn sample_table(
         n_samples: samples.unwrap_or(default.n_samples),
         seed: seed.unwrap_or(default.seed),
     };
-    let (draws, config, names) = detach_py_result(py, "sample_table", move || {
+    let draw = move || {
         let draws = gam::inference::sample::sample_saved_model(
             &model,
             dataset.values.view(),
@@ -47,7 +47,9 @@ fn sample_table(
         )?;
         let names = draw_names(&model, draws.samples.ncols())?;
         Ok((draws, config, names))
-    })?;
+    };
+    let (draws, config, names) =
+        detach_typed_py_result(py, "sample_table", draw, workflow_error_to_pyerr)?;
     let settings = PyDict::new(py);
     settings.set_item("n_samples", config.n_samples)?;
     settings.set_item("n_warmup", draws.warmup_transitions)?;
