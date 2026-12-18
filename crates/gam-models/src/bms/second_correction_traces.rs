@@ -78,7 +78,6 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(Array1::zeros(pairs.len()));
         }
         let flex = self.effective_flex_active(block_states)?;
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let m = directions.ncols();
         // `N_i` is linear in the row's gram `G_i`, so its seeds may be the
         // columns of any root of `G_i`. Past `r` factor columns they are the

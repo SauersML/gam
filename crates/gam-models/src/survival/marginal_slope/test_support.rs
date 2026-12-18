@@ -23,14 +23,13 @@ impl SurvivalMarginalSlopeFamily {
         &self,
         states: &[ParameterBlockState],
         blocks: &[Vec<CustomFamilyBlockPsiDerivative>],
-        options: &BlockwiseFitOptions,
     ) -> SurvivalMarginalSlopePsiWorkspace {
         let mut values = vec![0.0; blocks.iter().map(Vec::len).sum()];
         values.extend(&self.family_hyper.family_values);
         let axes = (0..self.family_hyper.len()).collect();
         let layout = CustomFamilyHyperLayout::new(blocks.to_vec(), axes, values.into())
             .expect("ψ coordinates of the fixture");
-        SurvivalMarginalSlopePsiWorkspace::new(self.clone(), states.to_vec(), layout, options.clone())
+        SurvivalMarginalSlopePsiWorkspace::new(self.clone(), states.to_vec(), layout)
             .expect("the layout is the family's own")
     }
 

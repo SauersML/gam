@@ -223,7 +223,6 @@ impl BernoulliMarginalSlopeFamily {
         axes: &[PsiAxisSpec],
     ) -> Result<Vec<ExactNewtonJointPsiTerms>, String> {
         let slices = &cache.slices;
-        self.prewarm_flex_cell_bundle(block_states, cache, 15)?;
         let sums = fold_rows(
             self.y.len(),
             1,
@@ -331,7 +330,6 @@ impl BernoulliMarginalSlopeFamily {
                 Ok(maps)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         let r = cache.primary.total;
         fold_rows(
             self.y.len(),
@@ -538,7 +536,6 @@ impl BernoulliMarginalSlopeFamily {
             return Ok(None);
         };
         let block = axis.block_idx;
-        self.prewarm_flex_cell_bundle(block_states, cache, 21)?;
         fold_rows(
             self.y.len(),
             1,

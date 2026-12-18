@@ -24,7 +24,7 @@ use super::{
 };
 use crate::estimate::EstimationError;
 use crate::loop_guard::{
-    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_CAP, MADSEN_DAMPING_FLOOR,
+    FlatStreak, IterationBound, LoopVerdict, MADSEN_DAMPING_FLOOR,
     RejectEscalator,
 };
 use faer::Side;
@@ -833,15 +833,11 @@ where
         penalized_objective_value(state, dev_scale, options.firth_bias_reduction)
     };
 
-    // Initial Levenberg-Marquardt damping. A caller's `initial_lm_lambda` hint
-    // (the damping a previous solve ended on) is clamped into the window the
-    // arithmetic resolves, `MADSEN_DAMPING_FLOOR ..= MADSEN_DAMPING_CAP`; with
-    // no hint the loop tries the undamped Newton step first and damps only
-    // when a step is rejected.
-    let mut lambda = options
-        .initial_lm_lambda
-        .map(|v| v.clamp(MADSEN_DAMPING_FLOOR, MADSEN_DAMPING_CAP))
-        .unwrap_or(MADSEN_DAMPING_FLOOR);
+    // Every solve tries the undamped Newton step first and damps only when a step is rejected.
+    // The damping an earlier solve ended on says nothing about this one: at an optimum a trial
+    // is rejected on rounding alone, and a damping raised by many such solves in a row holds
+    // the next one where it starts.
+    let mut lambda = MADSEN_DAMPING_FLOOR;
     let lm_max_attempts = options.max_step_halving.max(1);
     // Convergence is decided by `WorkingState::certifies_kkt` /
     // `WorkingState::near_stationary_kkt` on the dimensionless residual
@@ -2370,7 +2366,6 @@ where
         max_abs_eta,
         min_penalized_deviance,
         final_kkt_tolerance: Some(kkt_tolerance),
-        final_lm_lambda: lambda,
         final_accept_rho: last_iter_accept_rho,
         exported_laplace_curvature,
     })

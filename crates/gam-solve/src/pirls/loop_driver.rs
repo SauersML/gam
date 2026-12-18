@@ -837,9 +837,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             // certificate was evaluated, so there is no tolerance that decided
             // anything here.
             final_kkt_tolerance: None,
-            // Zero-iteration synthesis: no LM damping was exercised, so there is
-            // no hint to hand on; every warm-start consumer reads 0 as none (#2469).
-            final_lm_lambda: 0.0,
             // Zero-iteration synthesis: no LM gain ratio was measured.
             final_accept_rho: None,
             // Zero-iteration synthesis assembles the Hessian with prior
@@ -885,7 +882,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             last_step_halving: 0,
             hessian_curvature: HessianCurvatureKind::Fisher,
             exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-            final_lm_lambda: working_summary.final_lm_lambda,
             final_accept_rho: working_summary.final_accept_rho,
             constraint_kkt: None,
             final_kkt_tolerance: working_summary.final_kkt_tolerance,
@@ -999,7 +995,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         firth_bias_reduction: firth_active,
         coefficient_lower_bounds: None,
         linear_constraints: linear_constraints.clone(),
-        initial_lm_lambda: config.initial_lm_lambda,
     };
 
     let mut iteration_logger = |info: &WorkingModelIterationInfo| {
@@ -1117,7 +1112,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         last_step_halving: working_summary.last_step_halving,
         hessian_curvature: working_summary.state.hessian_curvature,
         exported_laplace_curvature: working_summary.exported_laplace_curvature.clone(),
-        final_lm_lambda: working_summary.final_lm_lambda,
         final_accept_rho: working_summary.final_accept_rho,
         constraint_kkt: working_summary.constraint_kkt.clone(),
         final_kkt_tolerance: working_summary.final_kkt_tolerance,
@@ -1140,11 +1134,6 @@ pub struct PirlsConfig {
     pub max_iterations: usize,
     pub convergence_tolerance: f64,
     pub firth_bias_reduction: bool,
-    /// Optional warm-start hint for `WorkingModelPirlsOptions::initial_lm_lambda`.
-    /// Forwarded directly when `fit_model_for_fixed_rho` builds its
-    /// internal options. See the field doc on `WorkingModelPirlsOptions`
-    /// for the seeding semantics.
-    pub initial_lm_lambda: Option<f64>,
 }
 
 impl PirlsConfig {

@@ -6,7 +6,6 @@ use super::hessian_paths::*;
 use super::joint_rows::fold_rows;
 use super::*;
 use crate::fnv1a::Fnv1a;
-use crate::row_kernel::RowSet;
 use rayon::iter::IndexedParallelIterator;
 use std::sync::{Mutex, OnceLock};
 
@@ -443,10 +442,9 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
 
     fn directional_derivative_dense_override(
         &self,
-        rows: &RowSet,
         d_beta: &[f64],
     ) -> Option<Result<Array2<f64>, String>> {
-        self.dense_pass(rows).then(|| {
+        self.dense_pass().then(|| {
             let thirds = self.all_third_full()?;
             let steps = self.primary_steps(d_beta);
             let matrices = thirds
@@ -460,7 +458,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
 
     fn directional_derivative_all_axes_dense_override(
         &self,
-        rows: &RowSet,
         p: usize,
     ) -> Option<Result<Vec<Array2<f64>>, String>> {
         if p != self.n_coefficients() {
@@ -469,7 +466,7 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 self.n_coefficients(),
             )));
         }
-        self.dense_pass(rows).then(|| {
+        self.dense_pass().then(|| {
             let thirds = self.all_third_full()?;
             self.family.rigid_axis_derivatives([None; 3], |row, _| {
                 Ok(fixed_designs(*thirds[row]))
@@ -479,7 +476,6 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
 
     fn hessian_dense_override(
         &self,
-        rows: &RowSet,
         row_hessians: &[[[f64; 2]; 2]],
     ) -> Option<Result<Array2<f64>, String>> {
         if row_hessians.len() != self.family.y.len() {
@@ -489,12 +485,11 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 self.family.y.len()
             )));
         }
-        self.dense_pass(rows).then(|| self.pull_back(row_hessians))
+        self.dense_pass().then(|| self.pull_back(row_hessians))
     }
 
     fn second_directional_derivative_all_axes_dense_override(
         &self,
-        rows: &RowSet,
         d_beta_u: &[f64],
     ) -> Option<Result<Vec<Array2<f64>>, String>> {
         if d_beta_u.len() != self.slices.total {
@@ -504,7 +499,7 @@ impl RowKernel<2> for BernoulliRigidRowKernel {
                 self.slices.total,
             )));
         }
-        self.dense_pass(rows).then(|| {
+        self.dense_pass().then(|| {
             let fourths = self.all_fourth_full()?;
             let steps = self.primary_steps(d_beta_u);
             self.family.rigid_axis_derivatives([None; 3], |row, _| {
@@ -581,12 +576,10 @@ fn rigid_joint_hessian_on_gpu(
 }
 
 impl BernoulliRigidRowKernel {
-    /// Whether the dense passes apply, which read every row. A sparse design keeps the row
-    /// by row scatter, which reads its nonzeros alone.
-    fn dense_pass(&self, rows: &RowSet) -> bool {
-        matches!(rows, RowSet::All)
-            && !self.family.marginal_design.is_sparse()
-            && !self.family.slope_design.is_sparse()
+    /// Whether the dense passes apply. A sparse design keeps the row by row scatter, which
+    /// reads its nonzeros alone.
+    fn dense_pass(&self) -> bool {
+        !self.family.marginal_design.is_sparse() && !self.family.slope_design.is_sparse()
     }
 
     /// Every row's step in its primaries along the coefficients' direction `d_beta`.
@@ -897,13 +890,13 @@ mod rigid_row_kernel_closed_form_tests {
     }
 
     /// gam#3035: the four BLAS-3 dense overrides agree with the generic per-row
-    /// reductions on every row, and a weighted sample of rows takes the generic ones.
+    /// reductions.
     #[test]
-    fn rigid_dense_overrides_match_generic_on_every_row_set_3035() {
+    fn rigid_dense_overrides_match_generic_3035() {
         for frailty_sd in [None, Some(0.6)] {
             let (family, states) = fixture(frailty_sd);
             let kern = BernoulliRigidRowKernel::new(family, states);
-            crate::test_support::row_set_overrides::assert_dense_overrides_match_generic(
+            crate::test_support::dense_overrides::assert_dense_overrides_match_generic(
                 &format!("rigid BMS frailty={frailty_sd:?}"),
                 &kern,
                 &[0.4, -0.3, 0.8, -0.6, 0.5],

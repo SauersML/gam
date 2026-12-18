@@ -59,7 +59,6 @@ fn stored_products_and_rows_give_the_penalized_solution() {
         max_iterations: 200,
         convergence_tolerance: 1e-12,
         firth_bias_reduction: false,
-        initial_lm_lambda: None,
     };
     for rho in [-3.0_f64, -1.0, 0.0, 0.3, 1.0, 3.0, 6.0] {
         let system = &products.xtwx_orig + &(&ridge * rho.exp());

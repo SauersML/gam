@@ -109,13 +109,13 @@ fn fitted_inverse_link(state: &FittedLinkState) -> Option<InverseLink> {
 /// Hessian have `p_mean + p_wiggle`. Keep the join here, at the one persistence
 /// boundary that owns both the realized term design and the canonical saved
 /// wiggle semantics, and hand null-space analysis one indivisible topology.
-struct RealizedRawPenaltyTopology {
-    coefficient_dim: usize,
-    penalties: Vec<BlockwisePenalty>,
+pub struct RealizedRawPenaltyTopology {
+    pub coefficient_dim: usize,
+    pub penalties: Vec<BlockwisePenalty>,
 }
 
 impl RealizedRawPenaltyTopology {
-    fn from_standard_fit(
+    pub fn from_standard_fit(
         design: &TermCollectionDesign,
         wiggle_knots: Option<&Array1<f64>>,
         wiggle_degree: Option<usize>,
