@@ -3844,9 +3844,11 @@ mod range_floor_psi_jet_tests {
         let omega_psi = ndarray::array![[0.3, 0.2], [0.2, 0.7]];
         let omega_psi_psi = ndarray::array![[0.1, -0.05], [-0.05, 0.4]];
         let factor = duchon_curvature_factor(&omega, EMBEDDED_DIM).expect("range floor");
+        // The value is put together from the spectrum, which is known to the rounding of its
+        // largest entry, 1. A clamp to the old floor moves it by 8e-8.
         let low = fast_ata(&factor)[[1, 1]];
         assert!(
-            (low / omega[[1, 1]] - 1.0).abs() < 1e-12,
+            (low - omega[[1, 1]]).abs() < 8.0 * f64::EPSILON,
             "the fixture's low mode must sit above the value's floor, and is {low:e}"
         );
         let jet = duchon_range_floor_curvature_psi_jet(
