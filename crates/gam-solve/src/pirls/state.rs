@@ -326,9 +326,6 @@ pub struct PirlsResult {
     pub solveweights: ArcArray1<f64>,
     pub solveworking_response: ArcArray1<f64>,
     pub solvemu: ArcArray1<f64>,
-    pub solve_dmu_deta: ArcArray1<f64>,
-    pub solve_d2mu_deta2: ArcArray1<f64>,
-    pub solve_d3mu_deta3: ArcArray1<f64>,
     /// `c_i = dW_i/dη_i` of the Hessian's weights at the accepted β̂, for `dH/dρ`.
     pub solve_c_array: ArcArray1<f64>,
     /// Whether an entry of `solve_c_array` is not zero, so that no evaluation of the value scans
@@ -436,9 +433,6 @@ impl PirlsResult {
             finalweights: no_rows(),
             final_offset: no_rows(),
             finalmu: no_rows(),
-            solve_dmu_deta: no_rows(),
-            solve_d2mu_deta2: no_rows(),
-            solve_d3mu_deta3: no_rows(),
             x_transformed: DesignMatrix::Dense(gam_linalg::matrix::DenseDesignMatrix::from(
                 Array2::zeros((0, 0)),
             )),
@@ -461,14 +455,6 @@ impl PirlsResult {
 
         // The rows from the link at the final predictor, shared as before.
         let final_eta_owned = self.final_eta.to_owned();
-        let (score_c_array, score_d_array, solve_dmu_deta, solve_d2mu_deta2, solve_d3mu_deta3) =
-            computeworkingweight_derivatives_from_eta(
-                &self.likelihood,
-                inverse_link,
-                y,
-                &final_eta_owned,
-                priorweights,
-            )?;
         let (finalweights, solve_c_array, solve_d_array): (
             ArcArray1<f64>,
             ArcArray1<f64>,
@@ -483,11 +469,14 @@ impl PirlsResult {
             )?;
             (fw.into(), sc.into(), sd.into())
         } else {
-            (
-                self.solveweights.clone(),
-                score_c_array.clone().into(),
-                score_d_array.clone().into(),
-            )
+            let (c, d) = computeworkingweight_derivatives_from_eta(
+                &self.likelihood,
+                inverse_link,
+                y,
+                &final_eta_owned,
+                priorweights,
+            )?;
+            (self.solveweights.clone(), c.into(), d.into())
         };
         // `X·Qs` stays a lazy operator.
         let x_transformed = match self.coordinate_frame {
@@ -502,9 +491,6 @@ impl PirlsResult {
             finalweights,
             final_offset: offset.to_owned().into(),
             finalmu: self.solvemu.clone(),
-            solve_dmu_deta: solve_dmu_deta.into(),
-            solve_d2mu_deta2: solve_d2mu_deta2.into(),
-            solve_d3mu_deta3: solve_d3mu_deta3.into(),
             solve_c_array,
             solve_d_array,
             x_transformed,

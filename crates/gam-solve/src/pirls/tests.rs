@@ -53,8 +53,8 @@ fn working_row(
     rule.rows(array![y].view(), &array![eta], array![weight].view()).map(|rows| rows[0])
 }
 
-/// `W = w μ′²/(φ V(μ))` and `z = η + (y − μ)/μ′`, and every derivative a row carries is the slope
-/// of the value before it.
+/// `W = w μ′²/(φ V(μ))` and `z = η + (y − μ)/μ′`, and the derivatives a row carries are the slopes
+/// of its weight.
 #[test]
 fn a_row_follows_from_its_variance_and_its_link() {
     use StandardLink::{
@@ -122,11 +122,10 @@ fn a_row_follows_from_its_variance_and_its_link() {
         let near = |got: f64, want: f64, size: f64, what: &str| {
             assert!((got - want).abs() <= 1e-6 * size, "{label}: {what} is {got:e}, not {want:e}");
         };
-        let [d1, d2, d3] = row.link;
-        let link_size = d1.abs() + d2.abs() + d3.abs();
-        near(d1, slope(|row| row.mu), link_size, "dμ/dη");
-        near(d2, slope(|row| row.link[0]), link_size, "d²μ/dη²");
-        near(d3, slope(|row| row.link[1]), link_size, "d³μ/dη³");
+        let (mu, d1) =
+            crate::mixture_link::inverse_link_mu_d1_for_inverse_link(&standard(link), eta)
+                .expect("a mean");
+        near(row.mu, mu, mu.abs(), "μ");
         near(row.weight, weight * d1 * d1 / (phi * variance(row.mu)), row.weight, "W");
         near(row.z, eta + (y - row.mu) / d1, 1.0, "z");
         let weight_size = row.weight + row.c.abs() + row.d.abs();
@@ -145,7 +144,6 @@ fn log_link_rows_are_exact_at_the_ends_of_their_domain() {
     {
         let row = working_row(&poisson, y, eta, weight).expect("a row of the log link");
         assert_eq!(row.mu, eta.exp());
-        assert_eq!(row.link, [row.mu; 3]);
         assert_eq!([row.weight, row.c, row.d], [weight * row.mu; 3]);
         assert!(row.z.is_finite() && (weight > 0.0 || row.z == eta), "z = {}", row.z);
     }

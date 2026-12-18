@@ -62,9 +62,8 @@ pub(crate) fn bernoulli_logit_row(
 ) -> Result<WorkingRow, EstimationError> {
     require_finite_eta("standard logit inverse link", eta)?;
     let jet = logit_inverse_link_jet5(eta);
-    let link = [jet.d1, jet.d2, jet.d3];
     if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, jet.mu, link));
+        return Ok(WorkingRow::weightless(eta, jet.mu));
     }
     certify_edm_response(EdmVariance::Bernoulli, row, eta, y)?;
     let residual = canonical_logit_residual(eta, y);
@@ -74,7 +73,7 @@ pub(crate) fn bernoulli_logit_row(
         // zero-weight limit. Any other response keeps a unit-order score that no
         // working response can carry.
         if residual == 0.0 {
-            return Ok(WorkingRow::weightless(eta, jet.mu, link));
+            return Ok(WorkingRow::weightless(eta, jet.mu));
         }
         return Err(EstimationError::pirls_row_geometry_unrepresentable(
             row,
@@ -89,7 +88,6 @@ pub(crate) fn bernoulli_logit_row(
         z: finite_row_value(row, "canonical-logit working response", eta, eta + residual / jet.d1)?,
         c: finite_row_value(row, "canonical-logit dW/deta", eta, prior_weight * jet.d2)?,
         d: finite_row_value(row, "canonical-logit d2W/deta2", eta, prior_weight * jet.d3)?,
-        link,
     })
 }
 
@@ -144,15 +142,14 @@ pub(crate) fn bernoulli_row_from_jet(
         eta,
         mu,
     )?;
-    let link = [jet.d1, jet.d2, jet.d3];
     if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, mu, link));
+        return Ok(WorkingRow::weightless(eta, mu));
     }
     certify_edm_response(EdmVariance::Bernoulli, row, eta, y)?;
     if mu * omm == 0.0 || jet.d1 == 0.0 {
         let boundary = if mu >= 0.5 { 1.0 } else { 0.0 };
         if y == boundary {
-            return Ok(WorkingRow::weightless(eta, mu, link));
+            return Ok(WorkingRow::weightless(eta, mu));
         }
         return Err(EstimationError::pirls_row_geometry_unrepresentable(
             row,
@@ -192,7 +189,6 @@ pub(crate) fn bernoulli_row_from_jet(
             eta,
             prior_weight * (a2 * b + 2.0 * a1 * b1 + a * b2),
         )?,
-        link,
     })
 }
 
@@ -367,9 +363,8 @@ pub(crate) fn exact_beta_logit_row(
     require_finite_eta("standard logit inverse link", eta)?;
     let jet = logit_inverse_link_jet5(eta);
     let q = positive_row_value(row, "beta-logit inverse-link jet", eta, jet.d1)?;
-    let link = [q, jet.d2, jet.d3];
     if prior_weight == 0.0 {
-        return Ok(WorkingRow::weightless(eta, jet.mu, link));
+        return Ok(WorkingRow::weightless(eta, jet.mu));
     }
     // The exact logit pair, as the Beta deviance forms it. `1.0 - jet.mu` would
     // carry relative error ε·e^η in the upper tail (6e-4 at η = 30) and vanish
@@ -388,6 +383,5 @@ pub(crate) fn exact_beta_logit_row(
         z: finite_row_value(row, "beta working response", eta, eta + score_mu / (q * info_mu))?,
         c: finite_row_value(row, "beta dW/deta", eta, c)?,
         d: finite_row_value(row, "beta d2W/deta2", eta, d)?,
-        link,
     })
 }

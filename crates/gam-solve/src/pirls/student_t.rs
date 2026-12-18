@@ -143,9 +143,8 @@ impl StudentTScale {
         prior_weight: f64,
     ) -> Result<WorkingRow, EstimationError> {
         require_finite_eta("standard identity inverse link", eta)?;
-        let link = [1.0, 0.0, 0.0];
         if prior_weight == 0.0 {
-            return Ok(WorkingRow::weightless(eta, eta, link));
+            return Ok(WorkingRow::weightless(eta, eta));
         }
         let (weight, c, d) = self.em_weight_jet(&self.row(row, y, eta)?);
         Ok(WorkingRow {
@@ -154,7 +153,6 @@ impl StudentTScale {
             z: y,
             c: prior_weight * c,
             d: prior_weight * d,
-            link,
         })
     }
 

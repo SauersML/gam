@@ -544,9 +544,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             finalmu: ArcArray1<f64>,
             finalz: ArcArray1<f64>,
             finalweights: ArcArray1<f64>,
-            solve_dmu_deta: ArcArray1<f64>,
-            solve_d2mu_deta2: ArcArray1<f64>,
-            solve_d3mu_deta3: ArcArray1<f64>,
             solve_c_array: ArcArray1<f64>,
             solve_d_array: ArcArray1<f64>,
             /// Working-state η. Empty on the criterion-only path, which never
@@ -597,9 +594,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 finalmu: bundle.eta.clone(),
                 finalz: bundle.z.clone(),
                 finalweights: bundle.weights.clone(),
-                solve_dmu_deta: bundle.solve_dmu_deta.clone(),
-                solve_d2mu_deta2: bundle.solve_d2mu_deta2.clone(),
-                solve_d3mu_deta3: bundle.solve_d3mu_deta3.clone(),
                 solve_c_array: bundle.solve_c_array.clone(),
                 solve_d_array: bundle.solve_d_array.clone(),
                 working_eta: LinearPredictor::new(Array1::zeros(0)),
@@ -643,14 +637,13 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 deviance,
             )?;
             let max_abs_eta = inf_norm(final_eta.iter().copied());
-            let (c, d, dmu_deta, d2mu_deta2, d3mu_deta3) =
-                computeworkingweight_derivatives_from_eta(
-                    &config.likelihood,
-                    &config.link_kind,
-                    y,
-                    &final_eta,
-                    priorweights_owned.view(),
-                )?;
+            let (c, d) = computeworkingweight_derivatives_from_eta(
+                &config.likelihood,
+                &config.link_kind,
+                y,
+                &final_eta,
+                priorweights_owned.view(),
+            )?;
             let working_eta = LinearPredictor::new(final_eta.clone());
             let final_eta = final_eta.into_shared();
             ZeroIterRows {
@@ -660,9 +653,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
                 final_eta,
                 finalz: y.to_owned().into_shared(),
                 finalweights: priorweights_owned.into_shared(),
-                solve_dmu_deta: dmu_deta.into_shared(),
-                solve_d2mu_deta2: d2mu_deta2.into_shared(),
-                solve_d3mu_deta3: d3mu_deta3.into_shared(),
                 solve_c_array: c.into_shared(),
                 solve_d_array: d.into_shared(),
                 gradient_data,
@@ -678,9 +668,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             finalmu,
             finalz,
             finalweights,
-            solve_dmu_deta,
-            solve_d2mu_deta2,
-            solve_d3mu_deta3,
             solve_c_array,
             solve_d_array,
             working_eta,
@@ -750,10 +737,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             exported_laplace_curvature: ExportedLaplaceCurvature::ExpectedInformationSurrogate,
         };
 
-        // #1868: `solve_*`/`final_*` row arrays now come from the row synthesis
-        // above (shared O(1) from the frozen bundle on the skip path); the exact
-        // per-callback `computeworkingweight_derivatives_from_eta` re-computation
-        // that used to run here is folded into that synthesis.
         let pirls_result = PirlsResult {
             likelihood: config.likelihood.clone(),
             beta_transformed: beta,
@@ -770,9 +753,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
             solveweights: finalweights,
             solveworking_response: finalz,
             solvemu: finalmu,
-            solve_dmu_deta,
-            solve_d2mu_deta2,
-            solve_d3mu_deta3,
             solve_c_array,
             solve_c_nontrivial: false,
             solve_d_array,
@@ -918,9 +898,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         finalz,
         final_c,
         final_d,
-        final_dmu_deta,
-        final_d2mu_deta2,
-        final_d3mu_deta3,
         penalty_term,
         ..
     } = final_state;
@@ -969,9 +946,6 @@ pub(crate) fn fit_model_for_fixed_rho_configured<'a, X: Into<DesignMatrix> + Clo
         solveweights: scoreweights.into_shared(),
         solveworking_response: finalz.into_shared(),
         solvemu: finalmu,
-        solve_dmu_deta: final_dmu_deta.into_shared(),
-        solve_d2mu_deta2: final_d2mu_deta2.into_shared(),
-        solve_d3mu_deta3: final_d3mu_deta3.into_shared(),
         solve_c_nontrivial: final_c.iter().any(|&value| value != 0.0),
         solve_c_array: final_c.into_shared(),
         solve_d_array: final_d.into_shared(),
