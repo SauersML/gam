@@ -7,8 +7,7 @@ pub mod response_geometry;
 
 // Each manifold's module is reachable at the crate root too.
 pub use manifolds::{
-    circle, constant_curvature, euclidean, grassmann, product, simplex, spd, sphere,
-    stiefel, torus,
+    constant_curvature, flat, grassmann, product, simplex, spd, sphere, stiefel,
 };
 
 pub use curvature_estimand::{
@@ -16,9 +15,8 @@ pub use curvature_estimand::{
 };
 pub use manifold::{GeometryError, GeometryResult, ManifoldSpec, RiemannianManifold};
 pub use manifolds::{
-    CircleManifold, ConstantCurvature, EuclideanManifold, GrassmannManifold, ProductManifold,
-    SpdManifold, SphereManifold, StiefelManifold, TorusManifold,
-    distance_kappa_jet,
+    ConstantCurvature, FlatManifold, GrassmannManifold, ProductManifold, SpdManifold,
+    SphereManifold, StiefelManifold, distance_kappa_jet,
 };
 pub use response_curvature::{CurvatureEstimate, estimate_curvature};
 pub use response_geometry::{ResponseGeometry, ResponseManifold, TangentFrame};

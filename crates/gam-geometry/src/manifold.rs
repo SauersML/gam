@@ -279,10 +279,10 @@ impl ManifoldSpec {
     /// is refused here.
     pub fn build(&self) -> GeometryResult<Box<dyn RiemannianManifold>> {
         Ok(match self {
-            Self::Euclidean { dim } => Box::new(crate::EuclideanManifold::new(*dim)),
-            Self::Circle => Box::new(crate::CircleManifold::new()),
+            Self::Euclidean { dim } => Box::new(crate::FlatManifold::euclidean(*dim)),
+            Self::Circle => Box::new(crate::FlatManifold::torus(1)),
             Self::Sphere { intrinsic_dim } => Box::new(crate::SphereManifold::new(*intrinsic_dim)),
-            Self::Torus { dim } => Box::new(crate::TorusManifold::new(*dim)),
+            Self::Torus { dim } => Box::new(crate::FlatManifold::torus(*dim)),
             Self::Grassmann { k, n } => Box::new(crate::GrassmannManifold::new(*k, *n)?),
             Self::Stiefel { k, n } => Box::new(crate::StiefelManifold::new(*k, *n)?),
             Self::Spd { n } => Box::new(crate::SpdManifold::new(*n)),
