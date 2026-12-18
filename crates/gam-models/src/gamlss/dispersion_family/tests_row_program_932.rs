@@ -4,11 +4,17 @@
 //! The `retired_*` functions are the closed forms production ran from `bf64d52d8`
 //! and `de14c2367` until the row programs replaced them, copied verbatim: the
 //! η-space score and observed Hessian, the third-derivative tensor, and the row
-//! kernel's working sets, and the plain row log-likelihoods. The one departure is the Tweedie positive-row arm:
-//! production moved from the saddlepoint density to the exact series density
-//! (#3511), so that arm carries the same closed forms with the series `ln W`'s
-//! `η_d`-derivatives from `tweedie_series` in place of the saddlepoint's
-//! `0.5 − κ·dev/2`. The first test holds every production surface to them on
+//! kernel's working sets, and the plain row log-likelihoods. They depart from that
+//! where production has left a form of the density, so that the race times the
+//! derivation and not the special function:
+//! - the Tweedie positive row, whose saddlepoint density became the exact series
+//!   density (#3511), carries the same closed forms with the series `ln W`'s
+//!   `η_d`-derivatives from `tweedie_series` in place of the saddlepoint's
+//!   `0.5 − κ·dev/2`;
+//! - the Gamma and Beta rows, whose `lnΓ`, `ψ` and `ψ′` cancel at large shapes
+//!   (#4252), are written in the Stirling gap and the Bernoulli divergence.
+//!
+//! The first test holds every production surface to them on
 //! randomized rows of every member and shows the band resolves a
 //! one-part-per-million change in the supplied stacks. The second races production's entry points against them.
 #![cfg(test)]
@@ -18,7 +24,7 @@ use crate::gamlss::test_support::{
     dispersion_row_observed_hessian_directional, dispersion_row_observed_hessian_weights,
 };
 use gam_math::paired_timing::{SpeedGate, paired_interleaved};
-use gam_math::special::stirling_gap;
+use gam_math::special::{stirling_gap, stirling_gap_stack};
 use statrs::function::gamma::ln_gamma;
 
 #[inline]
@@ -121,40 +127,27 @@ fn retired_eta_loglik_second(
             ([l_m, l_d], [-total * s, total * s - theta * q, l_dd])
         }
         DispersionFamilyKind::Gamma => {
-            let mu = em.exp();
             let nu = ed.exp();
-            let ratio = (1.0 / mu) * yi;
-            let shape_score = ed + 1.0 - em - digamma(nu) + yi.ln() - ratio;
-            let l_m = nu * (ratio - 1.0);
-            let l_d = nu * shape_score;
-            (
-                [l_m, l_d],
-                [-nu * ratio, l_m, l_d + nu - nu * nu * trigamma(nu)],
-            )
+            let (ratio, excess) = gamma_response_ratio(yi, em.exp());
+            let (_, [gap_1, gap_2, ..]) = stirling_gap_stack(nu, 2);
+            let l_m = nu * excess;
+            let l_d = nu * (log1p_minus_x(excess) + gap_1);
+            ([l_m, l_d], [-nu * ratio, l_m, l_d + nu * nu * gap_2])
         }
         DispersionFamilyKind::Beta => {
             let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
             let (mu, d1, d2) = (logit.mu, logit.d1, logit.d2);
             let phi = ed.exp();
             let one_minus_mu = 1.0 - mu;
-            let a = mu * phi;
-            let b = one_minus_mu * phi;
-            let psi_a = digamma(a);
-            let psi_b = digamma(b);
-            let tri_a = trigamma(a);
-            let tri_b = trigamma(b);
-            let ln_y = yi.ln();
-            let ln_one_minus_y = (-yi).ln_1p();
-            let k = psi_b - psi_a + ln_y - ln_one_minus_y;
-            let cross = one_minus_mu * tri_b - mu * tri_a;
+            let [(_, [phi_1, phi_2, ..]), (_, [a_1, a_2, ..]), (_, [b_1, b_2, ..])] =
+                [phi, mu * phi, one_minus_mu * phi].map(|x| stirling_gap_stack(x, 2));
+            let [spread, spread_1, spread_2, ..] = beta_divergence_stack(yi, mu, one_minus_mu);
+            let k = a_1 - b_1 - spread_1;
             let l_mu = phi * k;
-            let l_phi = digamma(phi) - mu * psi_a - one_minus_mu * psi_b
-                + mu * ln_y
-                + one_minus_mu * ln_one_minus_y;
-            let l_mumu = -phi * phi * (tri_a + tri_b);
-            let l_muphi = k + phi * cross;
-            let l_phiphi =
-                trigamma(phi) - mu * mu * tri_a - one_minus_mu * one_minus_mu * tri_b;
+            let l_phi = mu * a_1 + one_minus_mu * b_1 - phi_1 - spread;
+            let l_mumu = phi * phi * (a_2 + b_2) - phi * spread_2;
+            let l_muphi = k + phi * (mu * a_2 - one_minus_mu * b_2);
+            let l_phiphi = mu * mu * a_2 + one_minus_mu * one_minus_mu * b_2 - phi_2;
             (
                 [l_mu * d1, l_phi * phi],
                 [
@@ -222,17 +215,15 @@ fn retired_eta_loglik_third(kind: DispersionFamilyKind, yi: f64, em: f64, ed: f6
             ]
         }
         DispersionFamilyKind::Gamma => {
-            let mu = em.exp();
             let nu = ed.exp();
-            let ratio = (1.0 / mu) * yi;
-            let shape_score = ed + 1.0 - em - digamma(nu) + yi.ln() - ratio;
+            let (ratio, excess) = gamma_response_ratio(yi, em.exp());
+            let (_, [gap_1, gap_2, gap_3, ..]) = stirling_gap_stack(nu, 3);
+            let l_mmm = nu * ratio;
             [
-                nu * ratio,
-                -nu * ratio,
-                nu * (ratio - 1.0),
-                nu * shape_score + 2.0 * nu
-                    - 3.0 * nu * nu * trigamma(nu)
-                    - nu.powi(3) * tetragamma(nu),
+                l_mmm,
+                -l_mmm,
+                nu * excess,
+                nu * (log1p_minus_x(excess) + gap_1) + nu * nu * (3.0 * gap_2 + nu * gap_3),
             ]
         }
         DispersionFamilyKind::Beta => {
@@ -240,38 +231,31 @@ fn retired_eta_loglik_third(kind: DispersionFamilyKind, yi: f64, em: f64, ed: f6
             let (mu, d1, d2, d3) = (logit.mu, logit.d1, logit.d2, logit.d3);
             let phi = ed.exp();
             let one_minus_mu = 1.0 - mu;
-            let a = mu * phi;
-            let b = one_minus_mu * phi;
-            let psi_a = digamma(a);
-            let psi_b = digamma(b);
-            let tri_a = trigamma(a);
-            let tri_b = trigamma(b);
-            let tetra_a = tetragamma(a);
-            let tetra_b = tetragamma(b);
-            let ln_y = yi.ln();
-            let ln_one_minus_y = (-yi).ln_1p();
-            let k = psi_b - psi_a + ln_y - ln_one_minus_y;
-            let cross = one_minus_mu * tri_b - mu * tri_a;
+            let [
+                (_, [phi_1, phi_2, phi_3, ..]),
+                (_, [a_1, a_2, a_3, ..]),
+                (_, [b_1, b_2, b_3, ..]),
+            ] = [phi, mu * phi, one_minus_mu * phi].map(|x| stirling_gap_stack(x, 3));
+            let [spread, spread_1, spread_2, spread_3, ..] =
+                beta_divergence_stack(yi, mu, one_minus_mu);
+            let (mu_2, one_minus_mu_2) = (mu * mu, one_minus_mu * one_minus_mu);
+            let k = a_1 - b_1 - spread_1;
+            let cross = mu * a_2 - one_minus_mu * b_2;
             let l_mu = phi * k;
-            let l_phi = digamma(phi) - mu * psi_a - one_minus_mu * psi_b
-                + mu * ln_y
-                + one_minus_mu * ln_one_minus_y;
-            let l_mumu = -phi * phi * (tri_a + tri_b);
+            let l_phi = mu * a_1 + one_minus_mu * b_1 - phi_1 - spread;
+            let l_mumu = phi * phi * (a_2 + b_2) - phi * spread_2;
             let l_muphi = k + phi * cross;
-            let l_phiphi =
-                trigamma(phi) - mu * mu * tri_a - one_minus_mu * one_minus_mu * tri_b;
-            let l_mumumu = -phi.powi(3) * (tetra_a - tetra_b);
-            let l_mumuphi =
-                -2.0 * phi * (tri_a + tri_b) - phi * phi * (mu * tetra_a + one_minus_mu * tetra_b);
-            let l_muphiphi = 2.0 * cross
-                + phi * (one_minus_mu * one_minus_mu * tetra_b - mu * mu * tetra_a);
-            let l_phiphiphi =
-                tetragamma(phi) - mu.powi(3) * tetra_a - one_minus_mu.powi(3) * tetra_b;
+            let l_phiphi = mu_2 * a_2 + one_minus_mu_2 * b_2 - phi_2;
+            let l_mumumu = phi * phi * phi * (a_3 - b_3) - phi * spread_3;
+            let l_mumuphi = 2.0 * phi * (a_2 + b_2) + phi * phi * (mu * a_3 + one_minus_mu * b_3)
+                - spread_2;
+            let l_muphiphi = 2.0 * cross + phi * (mu_2 * a_3 - one_minus_mu_2 * b_3);
+            let l_phiphiphi = mu_2 * mu * a_3 + one_minus_mu_2 * one_minus_mu * b_3 - phi_3;
             [
-                l_mumumu * d1.powi(3) + 3.0 * l_mumu * d1 * d2 + l_mu * d3,
+                l_mumumu * d1 * d1 * d1 + 3.0 * l_mumu * d1 * d2 + l_mu * d3,
                 (l_mumuphi * d1 * d1 + l_muphi * d2) * phi,
                 (l_muphiphi * phi * phi + l_muphi * phi) * d1,
-                l_phiphiphi * phi.powi(3) + 3.0 * l_phiphi * phi * phi + l_phi * phi,
+                (l_phiphiphi * phi * phi + 3.0 * l_phiphi * phi + l_phi) * phi,
             ]
         }
         DispersionFamilyKind::Tweedie { p } => {
@@ -399,56 +383,38 @@ fn retired_row_kernel(
             }
         }
         DispersionFamilyKind::Gamma => {
-            let mu = em.exp();
             let nu = ed.exp();
-            let loglik = retired_gamma_loglik(yi, mu, nu, wi);
-            let s_nu = nu.ln() + 1.0 - mu.ln() - gam_math::special::digamma(nu) + yi.ln()
-                - (1.0 / mu) * yi;
-            let info_nu = gam_math::special::trigamma(nu) - nu.recip();
-            let mean_weight = wi * nu;
-            let mean_response = em + (yi - mu) / mu;
-            let disp_weight = wi * nu * nu * info_nu;
-            let disp_response = ed + s_nu / (nu * info_nu);
+            let (_, excess) = gamma_response_ratio(yi, em.exp());
+            let (gap, [gap_1, gap_2, ..]) = stirling_gap_stack(nu, 2);
+            let fit = log1p_minus_x(excess);
             DispersionRowKernel {
-                loglik,
-                mean_weight,
-                mean_response,
-                disp_weight,
-                disp_response,
+                loglik: wi * (gap + nu * fit - yi.ln()),
+                mean_weight: wi * nu,
+                mean_response: em + excess,
+                disp_weight: -wi * nu * nu * gap_2,
+                disp_response: ed - (gap_1 + fit) / (nu * gap_2),
             }
         }
         DispersionFamilyKind::Beta => {
             let logit = gam_solve::mixture_link::logit_inverse_link_jet5(em);
-            let mu = logit.mu;
+            let (mu, q) = (logit.mu, logit.d1);
             let phi = ed.exp();
-            let q = logit.d1;
-            let loglik = retired_beta_loglik(yi, mu, phi, wi);
             let one_minus_mu = 1.0 - mu;
-            let a = mu * phi;
-            let b = one_minus_mu * phi;
-            let psi_a = gam_math::special::digamma(a);
-            let psi_b = gam_math::special::digamma(b);
-            let ln_y = yi.ln();
-            let ln_one_minus_y = (-yi).ln_1p();
-            let score_mu = phi * (psi_b - psi_a + ln_y - ln_one_minus_y);
-            let s_phi = gam_math::special::digamma(phi) - mu * psi_a - one_minus_mu * psi_b
-                + mu * ln_y
-                + one_minus_mu * ln_one_minus_y;
-            let tri_a = gam_math::special::trigamma(a);
-            let tri_b = gam_math::special::trigamma(b);
-            let tri_phi = gam_math::special::trigamma(phi);
-            let info_mu = phi * phi * (tri_a + tri_b);
-            let info_phi = mu * mu * tri_a + one_minus_mu * one_minus_mu * tri_b - tri_phi;
-            let mean_weight = wi * q * q * info_mu;
-            let mean_response = em + score_mu / (q * info_mu);
-            let disp_weight = wi * phi * phi * info_phi;
-            let disp_response = ed + s_phi / (phi * info_phi);
+            let (a, b) = (mu * phi, one_minus_mu * phi);
+            let [(gap_phi, [phi_1, phi_2, ..]), (gap_a, [a_1, a_2, ..]), (gap_b, [b_1, b_2, ..])] =
+                [phi, a, b].map(|x| stirling_gap_stack(x, 2));
+            let [spread, spread_1, ..] = beta_divergence_stack(yi, mu, one_minus_mu);
+            let score_mu = phi * (a_1 - b_1 - spread_1);
+            let score_phi = mu * a_1 + one_minus_mu * b_1 - phi_1 - spread;
+            let info_mu = phi * phi * (1.0 / a + 1.0 / b - a_2 - b_2);
+            let info_phi = phi_2 - mu * mu * a_2 - one_minus_mu * one_minus_mu * b_2;
             DispersionRowKernel {
-                loglik,
-                mean_weight,
-                mean_response,
-                disp_weight,
-                disp_response,
+                loglik: wi
+                    * (gap_a + gap_b - gap_phi - phi * spread - (yi.ln() + (-yi).ln_1p())),
+                mean_weight: wi * q * q * info_mu,
+                mean_response: em + score_mu / (q * info_mu),
+                disp_weight: wi * phi * phi * info_phi,
+                disp_response: ed + score_phi / (phi * info_phi),
             }
         }
         DispersionFamilyKind::Tweedie { p } => {
@@ -517,9 +483,7 @@ struct Row {
     direction: [f64; 2],
 }
 
-/// Deterministic rows over the ranges the tower oracle tests draw
-/// (`eta_space_row_program_derivatives_match_the_towers`); about three Tweedie
-/// rows in ten are the point mass.
+/// Deterministic rows; about three Tweedie rows in ten are the point mass.
 fn fixture(member: Member, count: usize, seed: u64) -> Vec<Row> {
     let mut state = seed;
     let mut next = move || {
@@ -784,8 +748,7 @@ fn dispersion_row_programs_match_the_retired_hand_derivatives_932() {
 /// are 80-digit mpmath evaluations of the lnΓ-form density, its η-space score,
 /// observed curvature and Fisher information at these exact `f64` inputs
 /// (`η_μ = 0`, so `μ = 1` for Gamma and `μ = ½` for Beta are exact, and `y` sits
-/// 0.7 standard deviations above the mean). The retired lnΓ/ψ′ forms, which
-/// difference `O(ν ln ν)` and `O(1/ν)` terms, are printed alongside for scale.
+/// 0.7 standard deviations above the mean).
 #[test]
 fn gamma_and_beta_rows_are_accurate_at_large_shape_4252() {
     struct Reference {
@@ -815,29 +778,21 @@ fn gamma_and_beta_rows_are_accurate_at_large_shape_4252() {
         let name = if matches!(kind, DispersionFamilyKind::Gamma) { "gamma" } else { "beta" };
         let (_, score, hessian) = DispersionRowStacks::at(kind, y, 0.0, eta_d, 3).order2();
         let kernel = dispersion_row_kernel(kind, y, 0.0, eta_d, 1.0);
-        let retired = retired_row_kernel(kind, y, 0.0, eta_d, 1.0);
-        let ([_, retired_score_d], _) = retired_eta_loglik_second(kind, y, 0.0, eta_d);
         let channels = [
-            ("row_loglik", dispersion_row_loglik(kind, y, 0.0, eta_d, 1.0), reference.loglik, retired.loglik),
-            ("kernel_loglik", kernel.loglik, reference.loglik, retired.loglik),
-            ("score_mu", score[0], reference.score_mu, f64::NAN),
-            ("score_d", score[1], reference.score_d, retired_score_d),
-            ("hessian_dd", hessian[1][1], reference.hessian_dd, f64::NAN),
-            ("kernel_disp_weight", kernel.disp_weight, reference.fisher_d, retired.disp_weight),
-            (
-                "kernel_disp_step",
-                kernel.disp_response - eta_d,
-                reference.step_d,
-                retired.disp_response - eta_d,
-            ),
+            ("row_loglik", dispersion_row_loglik(kind, y, 0.0, eta_d, 1.0), reference.loglik),
+            ("kernel_loglik", kernel.loglik, reference.loglik),
+            ("score_mu", score[0], reference.score_mu),
+            ("score_d", score[1], reference.score_d),
+            ("hessian_dd", hessian[1][1], reference.hessian_dd),
+            ("kernel_disp_weight", kernel.disp_weight, reference.fisher_d),
+            ("kernel_disp_step", kernel.disp_response - eta_d, reference.step_d),
         ];
-        for (label, production, exact, retired) in channels {
+        for (label, production, exact) in channels {
             let bands = in_bands(production, exact);
             eprintln!(
                 "LARGE-SHAPE-4252 member={name} eta_d={eta_d} channel={label} \
-                 production_err={:.3e} retired_err={:.3e} bands={bands:.3e}",
+                 error={:.3e} bands={bands:.3e}",
                 (production - exact).abs(),
-                (retired - exact).abs(),
             );
             if !(bands <= 1.0) {
                 failures.push(format!(
@@ -920,13 +875,10 @@ where
 /// contract is `not_slower`: a loss is a median ratio below one by more than the
 /// measurement's own resolution.
 ///
-/// The arms are the two shipped paths, not the same stacks. Production reads each
-/// argument's polygamma entries from one recurrence (`polygamma_stack`), and the
-/// row kernel reads its Fisher information's `ψ′` from the score's stack. The
-/// retired forms call the per-order scalars, which walk the recurrence once per
-/// order. The Tweedie cells evaluate no polygamma; both arms read the same
-/// `tweedie_series` for a positive row, so they race the generated arithmetic
-/// against the hand arithmetic on equal transcendental calls.
+/// The Gamma, Beta and Tweedie cells race the generated arithmetic against the
+/// hand arithmetic on the same special functions. The negative binomial's hand
+/// form calls the per-order polygamma scalars, which walk the recurrence once per
+/// order and argument where production's shift gap walks it once.
 #[test]
 fn dispersion_row_programs_are_not_slower_than_the_retired_hand_932() {
     let fixtures: Vec<(Member, Vec<Row>)> = MEMBERS
