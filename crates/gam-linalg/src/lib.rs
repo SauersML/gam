@@ -25,7 +25,6 @@ macro_rules! impl_reason_error_boilerplate {
 pub mod condition;
 pub mod curvature_resolution;
 pub mod decision;
-pub mod decompose;
 pub mod dense;
 mod error;
 pub mod faer_ndarray;
