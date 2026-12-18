@@ -175,13 +175,23 @@ fn radial_triplets_are_derivatives() {
         let ladder = MaternLadder::new(r, 0.9, MaternNu::FiveHalves, 0.0).expect("the ladder");
         (ladder.rung(0, 0), ladder.rung(1, 1), ladder.rung(1, 2) + ladder.rung(2, 2))
     };
-    let duchon = |p, s, d, length_scale| move |r| Hybrid { p, s, d, length_scale }.triplet(r);
+    let duchon = |p, s, d, length_scale| {
+        move |r| {
+            let jets = Hybrid { p, s, d, length_scale }.jets(r);
+            (jets.phi, jets.phi_r, jets.phi_rr)
+        }
+    };
+    let scale_free = |r| {
+        let kernel = PolyharmonicBlockCoeff::new(1.0, 3);
+        let [value, first, second] = kernel.derivatives(r).expect("the derivatives");
+        (value, first, second)
+    };
     let kernels: [(f64, &dyn Fn(f64) -> (f64, f64, f64)); 4] = [
         (0.37, &matern),
         (0.42, &duchon(2, 3, 4, 1.1)),
-        // This one has a form with Bessel functions, and the next has no Matérn part.
+        // This one is an integral over Bessel functions.
         (2.0, &duchon(1, 4, 10, 1.0)),
-        (0.73, &duchon(1, 0, 3, 1.0)),
+        (0.73, &scale_free),
     ];
     for (r, triplet) in kernels {
         let (_, first, second) = triplet(r);
