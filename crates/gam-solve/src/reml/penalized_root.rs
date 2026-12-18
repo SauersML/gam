@@ -69,9 +69,8 @@ impl RowTriangle {
         weights: ArrayView1<'_, f64>,
         response: ArrayView1<'_, f64>,
     ) -> Result<Self, EstimationError> {
-        let (factor, _) =
-            weighted_row_root(design, weights, Some(response), MemoryGovernor::global())
-                .map_err(EstimationError::InvalidInput)?;
+        let factor = weighted_row_root(design, weights, Some(response), MemoryGovernor::global())
+            .map_err(EstimationError::InvalidInput)?;
         let p = design.ncols();
         let kept = factor.nrows().min(p);
         Ok(Self {
@@ -94,7 +93,6 @@ impl RowTriangle {
         let triangle = |sign: f64| {
             let held = weights.mapv(|weight| (sign * weight).max(0.0));
             weighted_row_root(design, held.view(), None, MemoryGovernor::global())
-                .map(|(factor, _)| factor)
                 .map_err(EstimationError::InvalidInput)
         };
         let root = triangle(1.0)?;
