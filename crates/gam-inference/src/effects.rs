@@ -11,8 +11,6 @@ use gam_linalg::faer_ndarray::FaerEigh;
 use crate::interval_reference::IntervalReference;
 use gam_math::quantile::quantile_from_sorted;
 use gam_models::fit_orchestration::{FitFailure, WorkflowError};
-use gam_solve::estimate::UnifiedFitResult;
-use gam_solve::model_types::InferenceCovarianceMode;
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use statrs::function::gamma::gamma_lr;
@@ -57,72 +55,6 @@ fn validate_level(level: f64) -> Result<(), EffectError> {
         return Err(EffectError::InvalidLevel { level });
     }
     Ok(())
-}
-
-/// The coefficient covariance definition used by an effect report.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CovarianceSource {
-    /// Conditional Bayesian covariance with smoothing parameters fixed (`Vb`).
-    Conditional,
-    /// Bayesian covariance including smoothing-parameter uncertainty (`Vp`).
-    SmoothingCorrected,
-}
-
-impl fmt::Display for CovarianceSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Conditional => "conditional",
-            Self::SmoothingCorrected => "smoothing-corrected",
-        })
-    }
-}
-
-/// A covariance borrowed from a fit together with its exact provenance.
-#[derive(Clone, Copy, Debug)]
-pub struct SelectedCovariance<'a> {
-    pub source: CovarianceSource,
-    pub matrix: ArrayView2<'a, f64>,
-}
-
-/// Select a coefficient covariance from a unified fit under an explicit policy.
-///
-/// The requested source is exact: absence is an error and no other covariance
-/// definition is substituted. [`SelectedCovariance::source`] records the
-/// resolved provenance.
-pub fn select_covariance<'a>(
-    fit: &'a UnifiedFitResult,
-    source: CovarianceSource,
-) -> Result<SelectedCovariance<'a>, EffectError> {
-    let matrix =
-        covariance_by_source(fit, source).ok_or(EffectError::MissingCovariance { source })?;
-
-    Ok(SelectedCovariance {
-        source,
-        matrix: matrix.view(),
-    })
-}
-
-/// Select the covariance the fit PUBLISHES (gam#2779): smoothing-corrected
-/// whenever the fit carries it, conditional when the correction is typed
-/// unavailable (e.g. a smoothing parameter certified at its infinite rail).
-/// This is the default for every band surface, so one fitted object prices
-/// its `summary()` standard errors and its effect bands from the same matrix;
-/// [`SelectedCovariance::source`] names which one was used.
-pub fn select_published_covariance(
-    fit: &UnifiedFitResult,
-) -> Result<SelectedCovariance<'_>, EffectError> {
-    let source = match fit.published_covariance_mode() {
-        InferenceCovarianceMode::SmoothingCorrected => CovarianceSource::SmoothingCorrected,
-        InferenceCovarianceMode::Conditional => CovarianceSource::Conditional,
-    };
-    select_covariance(fit, source)
-}
-
-fn covariance_by_source(fit: &UnifiedFitResult, source: CovarianceSource) -> Option<&Array2<f64>> {
-    match source {
-        CovarianceSource::Conditional => fit.beta_covariance(),
-        CovarianceSource::SmoothingCorrected => fit.beta_covariance_corrected(),
-    }
 }
 
 /// Configuration for a pointwise confidence band.
@@ -186,12 +118,9 @@ pub(crate) struct EffectReport {
     pub critical: f64,
 }
 
-/// Typed failures from covariance selection or effect-band construction.
+/// Typed failures of the construction of an effect band.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EffectError {
-    MissingCovariance {
-        source: CovarianceSource,
-    },
     EmptyCoefficients,
     EmptyContrastDesign,
     InvalidLevel {
@@ -236,9 +165,6 @@ pub enum EffectError {
 impl fmt::Display for EffectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingCovariance { source } => {
-                write!(formatter, "fit has no {source} coefficient covariance")
-            }
             Self::EmptyCoefficients => {
                 formatter.write_str("beta must contain at least one coefficient")
             }
@@ -309,8 +235,7 @@ impl From<EffectError> for WorkflowError {
         let reason = error.to_string();
         match error {
             EffectError::InvalidLevel { .. } | EffectError::InvalidSimulationCount => reason.into(),
-            EffectError::MissingCovariance { .. }
-            | EffectError::InvalidDegreesOfFreedom { .. }
+            EffectError::InvalidDegreesOfFreedom { .. }
             | EffectError::NonFiniteInput { .. }
             | EffectError::NonSymmetricCovariance { .. }
             | EffectError::IndefiniteCovariance { .. } => FitFailure::input(reason).into(),
