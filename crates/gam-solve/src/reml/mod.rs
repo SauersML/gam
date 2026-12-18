@@ -1,7 +1,7 @@
 use super::*;
 use crate::pirls::assemble_and_factor_sparse_penalized_system;
 use gam_linalg::sparse_exact::SparseExactFactor;
-use gam_problem::{BetaLogisticState, OuterEval, PsiDerivative};
+use gam_problem::{OuterEval, PsiDerivative};
 use ndarray::{Array1, Array2, s};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -1013,8 +1013,7 @@ pub(crate) struct PirlsLruCache {
 pub(crate) struct InnerProblemIdentity {
     /// [`RemlState::frozen_scale`], as bits.
     pub(crate) frozen_scale: u64,
-    pub(crate) mixture_link: Option<gam_problem::MixtureLinkState>,
-    pub(crate) beta_logistic: Option<BetaLogisticState>,
+    pub(crate) link: gam_problem::InverseLink,
     /// Student-t `(σ, ν)` as bits, for a Student-t likelihood.
     pub(crate) student_t: Option<(u64, u64)>,
     pub(crate) rho_prior: gam_problem::RhoPrior,
@@ -1634,9 +1633,9 @@ pub(crate) struct RemlState<'a> {
     pub(crate) reparam_invariant: ReparamInvariant,
     pub(crate) sparse_penalty_block_count: usize,
     pub(crate) p: usize,
+    /// The likelihood and its link at the shape the next evaluation takes them at
+    /// ([`Self::install_shape`]).
     pub(crate) config: Arc<RemlConfig>,
-    pub(crate) runtime_mixture_link_state: Option<gam_problem::MixtureLinkState>,
-    pub(crate) runtime_beta_logistic_state: Option<BetaLogisticState>,
     pub(crate) linear_constraints: Option<crate::pirls::LinearInequalityConstraints>,
     /// Explicit prior on log smoothing parameters used by the REML/LAML objective.
     pub(crate) rho_prior: gam_problem::RhoPrior,

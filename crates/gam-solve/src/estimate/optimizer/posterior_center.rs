@@ -208,7 +208,7 @@ pub(super) fn nearest_law<'f>(
     let (state, pirls) = (fit.state, fit.pirls);
     let (x, qs) = (state.x(), &pirls.reparam_result.qs);
     let penalty = &pirls.reparam_result.e_transformed;
-    let link = state.runtime_inverse_link();
+    let link = &state.config.link_kind;
     let said = |error: EstimationError| error.to_string();
     let phi = pirls::fixed_glm_dispersion(&pirls.likelihood).map_err(said)?;
     // The slope of the log likelihood itself: a working response divides by a variance that
@@ -218,14 +218,14 @@ pub(super) fn nearest_law<'f>(
             state.y,
             eta,
             &pirls.likelihood,
-            &link,
+            link,
             state.weights,
             -phi.ln(),
         )?;
         Ok(rows.into_iter().map(|row| -row.eta_score).collect::<Array1<f64>>())
     };
     let mode = pirls.final_eta.to_owned();
-    let prior = state.config.firth_bias_reduction.then(|| JeffreysPrior::of(state, &link));
+    let prior = state.config.firth_bias_reduction.then(|| JeffreysPrior::of(state, link));
     let prior = prior.transpose().map_err(said)?;
     // The mode's own gradient is zero, so only the change of each score enters.
     let mut score_at_mode = score(&mode).map_err(said)?;

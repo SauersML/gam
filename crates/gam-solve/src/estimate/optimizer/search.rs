@@ -222,7 +222,7 @@ impl SearchProblem<'_> {
         theta: &Array1<f64>,
     ) -> Result<f64, EstimationError> {
         let (rho, coordinates) = theta.view().split_at(Axis(0), self.domain.lower.len());
-        install_shape(state, &shape.config_at(&self.cfg, coordinates)?);
+        state.install_shape(&shape.config_at(&self.cfg, coordinates)?);
         Ok(state
             .evaluate_unified_with_link_ext(&rho.to_owned(), EvalMode::ValueOnly)?
             .cost)
@@ -239,7 +239,7 @@ impl SearchProblem<'_> {
         let dim = k + shape.dim();
         let at = |state: &mut RemlState<'_>, theta: &Array1<f64>| {
             let (rho, coordinates) = theta.view().split_at(Axis(0), k);
-            install_shape(state, &shape.config_at(&self.cfg, coordinates)?);
+            state.install_shape(&shape.config_at(&self.cfg, coordinates)?);
             Ok::<_, EstimationError>(rho.to_owned())
         };
         let mut objective = search
@@ -272,7 +272,7 @@ impl SearchProblem<'_> {
                 },
                 Some(|state: &mut &mut RemlState<'_>| {
                     state.reset_outer_seed_state();
-                    install_shape(state, &self.cfg);
+                    state.install_shape(&self.cfg);
                 }),
             )
             .with_criterion_invariance(|state: &mut &mut RemlState<'_>, rho: &Array1<f64>| {
@@ -488,15 +488,6 @@ impl ShapeSearch {
         }
         Ok(cfg)
     }
-}
-
-/// Take every later evaluation at `cfg`'s link shape and likelihood parameters.
-pub(super) fn install_shape(state: &mut RemlState<'_>, cfg: &RemlConfig) {
-    state.set_link_states(
-        cfg.link_kind.mixture_state().cloned(),
-        cfg.link_kind.beta_logistic_state().copied(),
-    );
-    state.set_likelihood_parameters(&cfg.likelihood);
 }
 
 /// Freeze the estimated nuisance ψ of the λ-search (Gamma shape, Tweedie φ, Beta precision) at an

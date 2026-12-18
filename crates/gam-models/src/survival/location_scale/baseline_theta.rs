@@ -52,11 +52,7 @@ impl SurvivalLocationScaleFamily {
     /// Number of free inverse-link shape parameters, the leading family-owned
     /// hyper axes (#2904). The baseline θ axes follow them.
     pub(crate) fn link_param_axis_count(&self) -> usize {
-        match &self.inverse_link {
-            InverseLink::Standard(_) | InverseLink::LatentCLogLog(_) => 0,
-            InverseLink::BetaLogistic(_) => 2,
-            InverseLink::Mixture(state) => state.rho.len(),
-        }
+        self.inverse_link.shape_dim()
     }
 
     /// The family and block states with baseline tangent `axis` prepended as

@@ -22,8 +22,7 @@ pub(crate) use super::*;
 
 pub(crate) use super::sparse_penalty_block_count_from_canonical;
 pub(crate) use gam_problem::{
-    BetaLogisticState, GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior,
-    StandardLink,
+    GlmLikelihoodSpec, InverseLink, LikelihoodSpec, ResponseFamily, RhoPrior, StandardLink,
 };
 pub(crate) use gam_problem::OuterEval;
 pub(crate) use gam_terms::construction::precompute_reparam_invariant_from_canonical;

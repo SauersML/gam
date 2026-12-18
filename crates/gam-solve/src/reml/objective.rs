@@ -217,7 +217,7 @@ impl<'a> RemlState<'a> {
                 self.y,
                 &pirls_result.final_eta.to_owned(),
                 &pirls_result.likelihood,
-                &self.runtime_inverse_link(),
+                &self.config.link_kind,
                 self.weights,
             )? + self.scale_log_normalizer(&pirls_result.likelihood)?
         };
@@ -239,12 +239,12 @@ impl<'a> RemlState<'a> {
             crate::bail_invalid_estim!("the Jeffreys term is defined for Bernoulli responses only");
         }
         let (w, c, d) = self.hessian_surface_arrays(pirls_result)?;
-        let link = self.runtime_inverse_link();
+        let link = &self.config.link_kind;
         let phi = reml_fixed_glm_dispersion(likelihood)?;
         let eta = &pirls_result.final_eta;
         let rows = crate::pirls::par_certified_rows(eta.len(), |row| {
             let [_, _, _, e, f] = crate::pirls::bernoulli_observed_information_jet(
-                &link,
+                link,
                 eta[row],
                 self.y[row],
                 phi,

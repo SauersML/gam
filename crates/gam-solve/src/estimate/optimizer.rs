@@ -46,7 +46,7 @@ use inference::{
     AcceptedFit, CoefficientCovariance, FittedDispersion, ModeFactors, NearestFeasible,
     reserve_inference_memory,
 };
-use search::{SearchProblem, ShapeSearch, install_shape};
+use search::{SearchProblem, ShapeSearch};
 
 /// Fit an external design. `heuristic_log_lambdas` is where the smoothing search
 /// starts, when it has one value for each penalty.
@@ -129,7 +129,7 @@ pub(crate) fn optimize_external_design_with_specs(
         Arc::clone(&cfg),
         constraints.clone(),
     )?;
-    install_shape(&mut state, &cfg);
+    state.install_shape(&cfg);
     reject_prefit_unpenalized_rank_deficiency(
         w,
         state.x(),
@@ -195,7 +195,7 @@ pub(crate) fn optimize_external_design_with_specs(
                     search.over_rho_and_shape(&mut state, shape, start).map_err(refused)?;
                 lower_face_probe = probe;
                 cfg = Arc::new(shape.config_at(&cfg, outer.rho.slice(s![k..]))?);
-                install_shape(&mut state, &cfg);
+                state.install_shape(&cfg);
                 // What follows reads the certified derivatives in ρ at this shape.
                 outer.final_hessian = outer
                     .final_hessian
@@ -261,7 +261,7 @@ pub(crate) fn optimize_external_design_with_specs(
     // The rest reads the criterion and its inner state at the certified point
     // itself: a search's last evaluation can be a refused trial.
     let rho = outer.rho.slice(s![..k]).to_owned();
-    install_shape(&mut state, &cfg);
+    state.install_shape(&cfg);
     let mut finalgrad_norm = 0.0;
     if k > 0 {
         let (value, gradient) = state.compute_cost_and_gradient(&rho)?;

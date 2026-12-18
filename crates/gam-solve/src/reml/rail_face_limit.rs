@@ -65,10 +65,12 @@ impl RemlState<'_> {
         // term (or a geometry) neither form models.
         let outside = if self.linear_constraints.is_some() {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if self.runtime_mixture_link_state.is_some() || self.runtime_beta_logistic_state.is_some()
-        {
+        } else if matches!(
+            self.config.link_kind,
+            InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
+        ) {
             Some(
-                "the link carries runtime state, so the criterion is not one the closed forms model",
+                "the link has shape parameters, so the criterion is not one the closed forms model",
             )
         } else if !self
             .rho_prior
@@ -159,10 +161,12 @@ impl RemlState<'_> {
     ) -> Result<ZeroSmoothingFaceOutcome, EstimationError> {
         let outside = if self.linear_constraints.is_some() {
             Some("the fit carries coefficient constraints, so the limit is a constrained optimum")
-        } else if self.runtime_mixture_link_state.is_some() || self.runtime_beta_logistic_state.is_some()
-        {
+        } else if matches!(
+            self.config.link_kind,
+            InverseLink::Mixture(_) | InverseLink::BetaLogistic(_)
+        ) {
             Some(
-                "the link carries runtime state, so the criterion is not one the closed form models",
+                "the link has shape parameters, so the criterion is not one the closed form models",
             )
         } else if !reml_is_gaussian_identity(&self.config.likelihood) {
             Some(
@@ -287,8 +291,7 @@ impl RemlState<'_> {
             });
         }
 
-        let mut pirls_config = self.config.as_pirls_config();
-        pirls_config.link_kind = self.runtime_inverse_link();
+        let pirls_config = self.config.as_pirls_config();
         let problem = crate::pirls::PirlsProblem {
             x: reduced_design,
             offset: self.offset.view(),

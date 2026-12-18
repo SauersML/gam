@@ -76,7 +76,7 @@ impl CriterionFixture {
             self.constraints.clone(),
         )
         .expect("a design with its penalties");
-        state.set_likelihood_parameters(&self.config.likelihood);
+        state.install_shape(&self.config);
         state
     }
 }

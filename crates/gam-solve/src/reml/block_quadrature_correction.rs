@@ -499,12 +499,12 @@ impl<'a> RemlState<'a> {
             .map_err(EstimationError::InvalidInput)?;
 
         let eta_hat = pirls_result.final_eta.to_owned();
-        let inverse_link = self.runtime_inverse_link();
+        let inverse_link = &self.config.link_kind;
         let base_rows = crate::pirls::deviance_eta_rows_with_log_measure_scale(
             self.y.view(),
             &eta_hat,
             likelihood,
-            &inverse_link,
+            inverse_link,
             self.weights.view(),
             -phi.ln(),
         )?;
@@ -529,7 +529,7 @@ impl<'a> RemlState<'a> {
 
         let closed_rows = super::closed_rows::ClosedRows::new(
             likelihood,
-            &inverse_link,
+            inverse_link,
             eta_hat.view(),
             self.y.view(),
             self.weights.view(),
@@ -549,7 +549,7 @@ impl<'a> RemlState<'a> {
             row_measures: crate::pirls::DevianceRowMeasure::rows(self.weights.view(), -phi.ln()),
             closed_rows,
             likelihood: likelihood.clone(),
-            inverse_link,
+            inverse_link: inverse_link.clone(),
             phi,
             penalty_scores,
             penalties: transformed_penalties,

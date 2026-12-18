@@ -601,8 +601,8 @@ impl<'a> RemlState<'a> {
 
         let (y, eta) = (&self.y, &bundle.pirls_result.final_eta);
         let likelihood = &self.config.likelihood;
-        let mixture = self.runtime_mixture_link_state.as_ref().filter(|mix| !mix.rho.is_empty());
-        let columns = if let Some(shape) = &self.runtime_beta_logistic_state {
+        let link = &self.config.link_kind;
+        let columns = if let InverseLink::BetaLogistic(shape) = link {
             ParameterColumns::of(2, self.weights, |i| {
                 let jets = links::beta_logistic_inverse_link_jetwith_param_partials(eta[i], shape);
                 let [_, complement] = links::beta_logistic_probabilities(eta[i], shape);
@@ -616,7 +616,9 @@ impl<'a> RemlState<'a> {
                     [&jets.d2mu_dparams2, &jets.d2d1_dparams2],
                 )
             })
-        } else if let Some(mixture) = mixture {
+        } else if let InverseLink::Mixture(mixture) = link
+            && link.shape_dim() > 0
+        {
             ParameterColumns::of(mixture.rho.len(), self.weights, |i| {
                 let jets = links::mixture_inverse_link_jetwith_rho_partials(mixture, eta[i]);
                 BinomialLinkRow::at(
