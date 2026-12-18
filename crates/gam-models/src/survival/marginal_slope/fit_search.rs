@@ -44,6 +44,8 @@ pub(super) struct SurvivalFitSearch<'a> {
     /// Whether `hints` already hold a better start than the rigid pilot at ρ = 0: a
     /// re-solve or a converged solve.
     pilot_is_moot: Cell<bool>,
+    /// `hints` and `pilot_is_moot` before the first solve.
+    start: (ThetaHints, bool),
     /// What the last refused outer evaluation proves about arming.
     refusal_evidence: RefCell<Option<gam_problem::jeffreys_arming::JeffreysArmingEvidence>>,
 }
@@ -57,7 +59,7 @@ impl<'a> SurvivalFitSearch<'a> {
         re_solve_hints: Option<ThetaHints>,
         start: [Array1<f64>; 3],
     ) -> Self {
-        let pilot_is_moot = Cell::new(re_solve_hints.is_some());
+        let pilot_is_moot = re_solve_hints.is_some();
         let mut hints = re_solve_hints.unwrap_or_default();
         let seeded = seed_uncarried_blocks(&mut hints, start);
         log::debug!(
@@ -68,8 +70,9 @@ impl<'a> SurvivalFitSearch<'a> {
             data,
             options,
             kappa_options,
+            start: (hints.clone(), pilot_is_moot),
             hints: RefCell::new(hints),
-            pilot_is_moot,
+            pilot_is_moot: Cell::new(pilot_is_moot),
             refusal_evidence: RefCell::new(None),
         }
     }
@@ -78,6 +81,10 @@ impl<'a> SurvivalFitSearch<'a> {
     /// typed evidence: the final fit's refusal, else the last outer evaluation's, or a
     /// certified fit whose truncated posterior is improper (gam#979). Every family of
     /// one member evaluates one objective (gam#2994, gam#2995).
+    ///
+    /// The armed member goes on from the unarmed one's coefficients only where those are a finite
+    /// mode, and starts afresh otherwise: on a ray of the likelihood they can lie so far out that
+    /// the armed prior is level there.
     pub(super) fn solve(
         &self,
     ) -> Result<SpatialLengthScaleOptimizationResult<UnifiedFitResult>, FitFailure> {
@@ -89,7 +96,14 @@ impl<'a> SurvivalFitSearch<'a> {
                     .jeffreys_arming_evidence()
                     .or_else(|| self.refusal_evidence.take())
             },
-            |_, _| self.solve_member(true),
+            |_, with_a_finite_mode| {
+                if with_a_finite_mode.is_none() {
+                    let (hints, pilot_is_moot) = self.start.clone();
+                    self.hints.replace(hints);
+                    self.pilot_is_moot.set(pilot_is_moot);
+                }
+                self.solve_member(true)
+            },
         )
     }
 

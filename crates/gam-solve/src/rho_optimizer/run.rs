@@ -194,10 +194,9 @@ pub(crate) struct OuterConfig {
     /// projected gradient is inside the band, and declines with an error otherwise. It never
     /// searches (`resume_prior_certificate`).
     pub(crate) resume_value: Option<f64>,
-    /// What the last inner solve reported ([`InnerProgressFeedback`]). A certificate refuses
-    /// stationarity at an inner mode that has not converged, and the terminal one solves again from
-    /// a clean state. It never limits the inner iterations (#3536).
-    pub(crate) inner_progress: Option<InnerProgressFeedback>,
+    /// Counts the accepted outer steps for the objective
+    /// ([`OuterProblem::with_accepted_step_counter`]).
+    pub(crate) accepted_steps: Option<Arc<AtomicUsize>>,
     pub(crate) problem_size: OuterProblemSize,
     /// One structural key per ρ coordinate, in the native order of the formula. The search runs in
     /// the order the keys sort to, and [`run_outer`] turns `ρ`, gradient and Hessian back at the
@@ -256,7 +255,7 @@ impl Default for OuterConfig {
             fallback_policy: FallbackPolicy::Automatic,
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
-            inner_progress: None,
+            accepted_steps: None,
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
             native_coordinate_order: None,
@@ -286,7 +285,7 @@ pub struct OuterProblem {
     heuristic_log_lambdas: Option<Vec<f64>>,
     initial_rho: Option<Array1<f64>>,
     fallback_policy: FallbackPolicy,
-    inner_progress: Option<InnerProgressFeedback>,
+    accepted_steps: Option<Arc<AtomicUsize>>,
     problem_size: OuterProblemSize,
     rho_canonical_keys: Option<Vec<u64>>,
     /// The inner mode at one seed of a multistart (`install_matching_initial_inner_seed`).
@@ -321,7 +320,7 @@ impl OuterProblem {
             heuristic_log_lambdas: None,
             initial_rho: None,
             fallback_policy: FallbackPolicy::Automatic,
-            inner_progress: None,
+            accepted_steps: None,
             problem_size: OuterProblemSize::default(),
             rho_canonical_keys: None,
             warm_start: None,
@@ -422,24 +421,12 @@ impl OuterProblem {
         }
         Some(warm_start)
     }
-    /// Give the bridges what the inner solver reports after each solve, so that no stationarity is
-    /// certified at an inner mode that has not converged. The caller passes the atomics of its
-    /// `RemlObjectiveState`.
-    pub(crate) fn with_inner_progress_feedback(mut self, feedback: InnerProgressFeedback) -> Self {
-        self.inner_progress = Some(feedback);
-        self
-    }
-
     /// Count the accepted outer steps in `accepted_steps`. The caller reads it in its objective, so
     /// that only an accepted iterate seeds its inner solve: a rejected trial that seeded the next
-    /// one made the objective depend on the search's history (#2668). No inner solve reports in
-    /// this channel, which then reads as converged.
-    pub fn with_accepted_step_counter(self, accepted_steps: Arc<AtomicUsize>) -> Self {
-        self.with_inner_progress_feedback(InnerProgressFeedback {
-            accepted_iter: accepted_steps,
-            last_iters: Arc::new(AtomicUsize::new(0)),
-            last_converged: Arc::new(AtomicBool::new(true)),
-        })
+    /// one made the objective depend on the search's history (#2668).
+    pub fn with_accepted_step_counter(mut self, accepted_steps: Arc<AtomicUsize>) -> Self {
+        self.accepted_steps = Some(accepted_steps);
+        self
     }
 
     pub fn with_problem_size(mut self, n_obs: usize, p_coefficients: usize) -> Self {
@@ -512,7 +499,7 @@ impl OuterProblem {
             // and they say so themselves.
             initial_rho_is_prior_terminal_certificate: false,
             resume_value: None,
-            inner_progress: self.inner_progress.clone(),
+            accepted_steps: self.accepted_steps.clone(),
             problem_size: self.problem_size,
             rho_canonical_keys: self.rho_canonical_keys.clone(),
             // Set only on the recursive canonical run's config (#2817).
@@ -522,64 +509,13 @@ impl OuterProblem {
         }
     }
 
-    /// Construct a [`ClosureObjective`] whose capability is the one this builder
-    /// declares, so no call site hand-copies its flags.
-    pub fn build_objective<S, Fc, Fe, Fr>(
-        &self,
-        state: S,
-        cost_fn: Fc,
-        eval_fn: Fe,
-        reset_fn: Option<Fr>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr>
+    /// The objective `eval` over `state`, with the derivatives that this problem declares. `eval`
+    /// is told which of them an evaluation has to carry.
+    pub fn objective<'a, S, F>(&self, state: S, eval: F) -> ClosureObjective<'a, S, F>
     where
-        Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-        Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-        Fr: FnMut(&mut S),
+        F: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
     {
-        self.objective_of(state, cost_fn, eval_fn, None, reset_fn)
-    }
-
-    /// A [`ClosureObjective`] that is told which derivatives an evaluation has to carry.
-    pub fn build_objective_with_eval_order<S, Fc, Fe, Feo, Fr>(
-        &self,
-        state: S,
-        cost_fn: Fc,
-        eval_fn: Fe,
-        eval_order_fn: Feo,
-        reset_fn: Option<Fr>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo>
-    where
-        Fc: FnMut(&mut S, &Array1<f64>) -> Result<f64, EstimationError>,
-        Fe: FnMut(&mut S, &Array1<f64>) -> Result<OuterEval, EstimationError>,
-        Feo: FnMut(&mut S, &Array1<f64>, OuterEvalOrder) -> Result<OuterEval, EstimationError>,
-        Fr: FnMut(&mut S),
-    {
-        self.objective_of(state, cost_fn, eval_fn, Some(eval_order_fn), reset_fn)
-    }
-
-    fn objective_of<S, Fc, Fe, Feo, Fr>(
-        &self,
-        state: S,
-        cost_fn: Fc,
-        eval_fn: Fe,
-        eval_order_fn: Option<Feo>,
-        reset_fn: Option<Fr>,
-    ) -> ClosureObjective<S, Fc, Fe, Fr, Feo> {
-        ClosureObjective {
-            state,
-            cap: self.capability(),
-            cost_fn,
-            eval_fn,
-            eval_order_fn,
-            reset_fn,
-            rail_face_limit_fn: None,
-            zero_smoothing_face_fn: None,
-            criterion_invariance_fn: None,
-            criterion_rank_fn: None,
-            incumbent_mode_excess_fn: None,
-            seed_fn: None::<fn(&mut S, &Array1<f64>) -> Result<SeedOutcome, EstimationError>>,
-            terminal_eval_order: None,
-        }
+        ClosureObjective::new(self.capability(), state, eval)
     }
 
     /// Run the search. A multistart's seed runs its objective behind its release guard, so that it
@@ -906,22 +842,9 @@ pub struct OuterResult {
     /// disagree, or evaluations are noisy. With `MaxAttempts` the bracket never closed, which is
     /// the landscape's.
     pub line_search_failure: Option<(LineSearchFailureReason, usize)>,
-    /// Where to start again from a certified strict saddle (#2357): a small projected gradient,
-    /// `hessian_psd = Some(false)` and nothing railed. A search that stops on the gradient can
-    /// arrive there and leave a direction of descent untaken. The point is `ρ + α·v` along the
-    /// eigenvector of the most negative curvature, at a lower value; the plan runner starts from it
-    /// once.
-    pub saddle_escape_reseed: Option<Array1<f64>>,
-    /// Where to start again when the criterion falls along a tail from the point
-    /// (`flat_tail::walk_tails`): the lowest state of that walk. Set by a refused
-    /// certificate whose railed coordinates went to the wrong bound (#2392).
-    pub wrong_rail_reseed: Option<Array1<f64>>,
-    /// Where to start again when the interior is not stationary and a coordinate sits on the box
-    /// with a gradient of rounding only (#2392). That coordinate's ill-conditioned row spoils the
-    /// joint step, so it is frozen at its bound and the interior converges without it. The
-    /// certificate is then taken under the original bounds, and a frozen coordinate that no longer
-    /// wants its bound is released.
-    pub active_set_reseed: Option<ActiveSetReseed>,
+    /// Where the refused certificate says to start again. It names one point: a saddle comes before
+    /// a wrong rail, and that before a frozen edge.
+    pub reseed: Option<CertifyReseed>,
     /// `(σ̂, Δ)` over the window of a cost stall: the objective's change per step, and the radius
     /// the accepted steps moved. `Δ` tells a flat surface from a search that took microscopic
     /// steps. Reported only; no bound reads it (#2817).
@@ -967,13 +890,31 @@ pub struct RankBoundaryStall {
     pub band: f64,
 }
 
-/// See [`OuterResult::active_set_reseed`].
+/// Where the search starts again after a refused certificate.
 #[derive(Clone, Debug)]
-pub struct ActiveSetReseed {
-    /// The refused checkpoint with the frozen coordinates at their bounds.
+pub struct CertifyReseed {
     pub rho: Array1<f64>,
-    /// The original box, with `lower[k] == upper[k]` for each frozen coordinate.
-    pub bounds: (Array1<f64>, Array1<f64>),
+    /// The box to search where that is a smaller one: the original, with `lower[k] == upper[k]` for
+    /// each frozen coordinate.
+    pub bounds: Option<(Array1<f64>, Array1<f64>)>,
+    pub kind: CertifyReseedKind,
+}
+
+/// How a refused certificate says to start again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertifyReseedKind {
+    /// From a lower point beside a certified strict saddle (#2155, #2357, #2612). A search that
+    /// stops on the gradient can arrive there and leave a direction of descent untaken. The point
+    /// is `ρ + α·v` along the eigenvector of the most negative curvature.
+    SaddleEscape,
+    /// From the lowest state along a tail that the criterion falls from (`flat_tail::walk_tails`),
+    /// as where a railed coordinate went to the wrong bound (#2392).
+    WrongRail,
+    /// With the railed coordinates frozen, where the interior is not stationary and a coordinate
+    /// sits on the box with a gradient of rounding only (#2392). Its ill-conditioned row spoils the
+    /// joint step, so the interior converges without it. The certificate is then taken under the
+    /// original bounds, and a frozen coordinate that no longer wants its bound is released.
+    ActiveSet,
 }
 
 impl OuterResult {
@@ -997,9 +938,7 @@ impl OuterResult {
             solver_termination: None,
             criterion_certificate: None,
             line_search_failure: None,
-            saddle_escape_reseed: None,
-            wrong_rail_reseed: None,
-            active_set_reseed: None,
+            reseed: None,
             cost_stall_probe_scale: None,
             rank_boundary_stall: None,
             domain_wall_refusals: 0,
@@ -1879,8 +1818,6 @@ pub fn outer_value_agreement_bound(value_only: f64, derivative_sample: f64) -> f
     f64::EPSILON.sqrt() * value_only.abs().max(derivative_sample.abs()).max(1.0)
 }
 
-/// `lane_inner_convergence` is for the value and for the derivatives, each read right after its own
-/// evaluation: `inner_solve_converged` knows the last one only (#2228).
 fn audit_outer_value_agreement(
     context: &str,
     value_only: f64,
@@ -1888,22 +1825,12 @@ fn audit_outer_value_agreement(
     result: &mut OuterResult,
     projected_grad_norm: Option<f64>,
     stationarity_standard: impl Into<StationarityStandard>,
-    lane_inner_convergence: (bool, bool),
 ) -> Result<(), EstimationError> {
     let bound = outer_value_agreement_bound(value_only, derivative_sample);
     let disagreement = (value_only - derivative_sample).abs();
     if disagreement <= bound {
         return Ok(());
     }
-    // An inner solve that has not converged is another basin rather than rounding, for which the
-    // bound was not derived.
-    let lane_note = |converged: bool| if converged { "converged" } else { "NOT-CONVERGED" };
-    let inner_evidence = format!(
-        ", inner solve: value-lane={}, derivative-lane={}",
-        lane_note(lane_inner_convergence.0),
-        lane_note(lane_inner_convergence.1),
-    );
-
     // The search ranks by the value alone, so that is what the checkpoint keeps. No certificate
     // stands on mixed evidence.
     result.final_value = value_only;
@@ -1912,7 +1839,7 @@ fn audit_outer_value_agreement(
         &format!(
             "cost-only value disagrees with analytic-sample value at the same outer point: \
              value-only={value_only:.16e}, analytic-sample={derivative_sample:.16e}, \
-             disagreement={disagreement:.3e}, roundoff bound={bound:.3e}{inner_evidence}"
+             disagreement={disagreement:.3e}, roundoff bound={bound:.3e}"
         ),
         result,
         projected_grad_norm,
@@ -1934,13 +1861,13 @@ pub(crate) enum CertificationFidelity {
 
 /// Whether the terminal certificate and the final state start from a reset objective.
 ///
-/// Objectives with inner progress start every inner solve from the last one, and those that own a
-/// terminal mode install it (#2334). At the end the evaluation must depend on the point alone and
-/// not on the way there. The certificate and `finalize_outer_result` start from the same baseline,
-/// so that the installed mode has the certified value to the last bit, also where the inner solve
-/// has two modes. Other objectives keep their state.
-pub(crate) fn terminal_state_is_reset(obj: &dyn OuterObjective, config: &OuterConfig) -> bool {
-    config.inner_progress.is_some() || obj.terminal_eval_order().is_some()
+/// An objective that starts every inner solve from the last one names the order of its last
+/// evaluation ([`OuterObjective::terminal_eval_order`]). At the end that evaluation must depend on
+/// the point alone and not on the way there (#2334). The certificate and `finalize_outer_result`
+/// start from the same baseline, so that the installed mode has the certified value to the last
+/// bit, also where the inner solve has two modes. Other objectives keep their state.
+pub(crate) fn terminal_state_is_reset(obj: &dyn OuterObjective) -> bool {
+    obj.terminal_eval_order().is_some()
 }
 
 /// Certify the point of `result`, or say why it is none to publish.
@@ -1967,7 +1894,7 @@ pub(crate) fn certify_outer_optimality_with_fidelity(
     fidelity: CertificationFidelity,
 ) -> Result<OuterCriterionCertificate, EstimationError> {
     result.termination.begin_certification();
-    if terminal_state_is_reset(obj, config) {
+    if terminal_state_is_reset(obj) {
         obj.reset();
     }
     let outcome = certify_outer_optimality_at_terminal_fidelity(
@@ -2012,8 +1939,8 @@ fn fall_from_certified_point(
                 result.final_grad_norm,
                 StationarityStandard::NoComparison,
             );
-            let (kind, search_bounds_override) = (CertifyReseedKind::WrongRail, None);
-            Ok(Some((refusal, CertifyReseed { rho, search_bounds_override, kind })))
+            let kind = CertifyReseedKind::WrongRail;
+            Ok(Some((refusal, CertifyReseed { rho, bounds: None, kind })))
         }
     }
 }
@@ -2073,7 +2000,7 @@ pub(super) fn own_certified_point_again(
     context: &str,
     result: &mut OuterResult,
 ) -> Result<(), EstimationError> {
-    let baseline = if terminal_state_is_reset(obj, config) {
+    let baseline = if terminal_state_is_reset(obj) {
         obj.reset();
         obj.eval_with_order(&result.rho, OuterEvalOrder::Value).map(drop)
     } else {
@@ -2208,8 +2135,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
             )
         })?
         .cost;
-    // Read here, while the snapshot still describes this evaluation (#2228).
-    let value_lane_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
     if !value_only.is_finite() {
         return Err(outer_nonconvergence_error(
             context,
@@ -2260,16 +2185,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         super::decrement_bands::outer_value_band(config, evaluation.cost, Some(&terminal_evidence));
     let point_resolution = super::decrement_bands::outer_resolution(tau_stat, point_band);
 
-    let analytic_lane_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
-    if !analytic_lane_inner_converged {
-        return Err(outer_nonconvergence_error(
-            context,
-            "terminal analytic evidence was evaluated at a non-converged inner state",
-            result,
-            None,
-            StationarityStandard::NoComparison,
-        ));
-    }
     layout
         .validate_gradient_len(&evaluation.gradient, "outer certificate gradient")
         .map_err(|err| {
@@ -2361,7 +2276,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         result,
         Some(projected_grad_norm),
         StationarityBound::from_ladder(stationarity_bound, bound_source),
-        (value_lane_inner_converged, analytic_lane_inner_converged),
     )?;
 
     // Recorded before the curvature is looked at, so that a refusal there still leaves the value
@@ -2977,7 +2891,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
     ) && certificate.curvature_floor.is_some_and(|clearance| {
         clearance.cleared && clearance.interior_min_eigenvalue < -clearance.decided_at_resolution
     });
-    result.saddle_escape_reseed = None;
+    // Where to start again belongs to this point, not to one that was certified before (#2392).
+    result.reseed = None;
     let mut criterion_descends = false;
     if certificate.is_stationary()
         && (!certificate.curvature_not_refused()
@@ -3014,7 +2929,8 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                     result.criterion_certificate = Some(certificate.clone());
                 }
                 if allow_certify_reseed {
-                    result.saddle_escape_reseed = Some(point);
+                    let kind = CertifyReseedKind::SaddleEscape;
+                    result.reseed = Some(CertifyReseed { rho: point, bounds: None, kind });
                 } else {
                     log::debug!(
                         "[CERTIFICATE] {context}: the criterion CONFIRMS the reported negative \
@@ -3115,9 +3031,6 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         );
     }
     if !certificate.certifies() || !curvature_requirement_met {
-        // Where to start again belongs to this point, not to one that was certified before (#2392).
-        result.wrong_rail_reseed = None;
-        result.active_set_reseed = None;
         // A stationary point refused for its curvature without a trial: say what was missing for
         // one, so that the refusal is not read as proof that nothing lower exists (#2665).
         if certificate.is_stationary()
@@ -3142,7 +3055,7 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                 );
             }
         }
-        // Where to start again from a railed point (#2392), once:
+        // Where to start again from a railed point (#2392), once, if no saddle has said it:
         // - on the wrong rail: the criterion falls along the tails of the railed coordinates
         //   (`flat_tail`), and the lowest state of that walk is the start. A true rail rises inward
         //   and stays;
@@ -3151,12 +3064,13 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
         //   point it finds is certified in the original box.
         //
         // The first comes first: a wrong rail is never frozen.
-        if allow_certify_reseed && !certificate_railed.is_empty() {
+        if allow_certify_reseed && result.reseed.is_none() && !certificate_railed.is_empty() {
             let (lower, upper) = &bounds;
             let walk =
                 super::flat_tail::walk_tails(obj, config, context, result, Some(&certificate_railed));
             if let FlatTail::Falls { rho, .. } = walk {
-                result.wrong_rail_reseed = Some(rho);
+                let kind = CertifyReseedKind::WrongRail;
+                result.reseed = Some(CertifyReseed { rho, bounds: None, kind });
             } else if let Some(hessian) = result.final_hessian.as_ref() {
                 // Freezing takes a Hessian, to show that the interior has something left. Leaving a
                 // wrong rail does not, so that a search on gradients alone recovers too.
@@ -3214,9 +3128,10 @@ pub(super) fn certify_outer_optimality_at_terminal_fidelity(
                         froze_any = true;
                     }
                     if froze_any {
-                        result.active_set_reseed = Some(ActiveSetReseed {
+                        result.reseed = Some(CertifyReseed {
                             rho: reseed,
-                            bounds: (froz_lower, froz_upper),
+                            bounds: Some((froz_lower, froz_upper)),
+                            kind: CertifyReseedKind::ActiveSet,
                         });
                     }
                 }
@@ -3981,55 +3896,6 @@ fn build_and_assess_rail_coordinate(
 /// coarser floor would end that after the first.
 const CERTIFY_RESUME_PROGRESS_REL: f64 = 32.0 * f64::EPSILON;
 
-/// How a refused certificate says to start again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CertifyReseedKind {
-    /// From a lower point beside a saddle (#2155, #2357, #2612).
-    SaddleEscape,
-    /// From the lowest state along the tail of a coordinate on the wrong rail (#2392).
-    WrongRail,
-    /// With the railed coordinates frozen, so that the interior converges (#2392).
-    ActiveSet,
-}
-
-/// Where the search starts again, and within which box where that is a reduced one.
-struct CertifyReseed {
-    rho: Array1<f64>,
-    search_bounds_override: Option<(Array1<f64>, Array1<f64>)>,
-    kind: CertifyReseedKind,
-}
-
-/// Take the new start a refused certificate published: a saddle's before a wrong rail's before a
-/// frozen set. The others are dropped, so that none is left over for a later point.
-///
-/// It is taken whether or not the solver claimed convergence: with an exact Hessian the terminal
-/// certificate can be the first to find the point stationary. Without one the refusal stands. The
-/// same search from the same point would only add iterations (SPEC 21 and 23, #2817).
-fn take_certify_reseed(result: &mut OuterResult) -> Option<CertifyReseed> {
-    let saddle_escape = result.saddle_escape_reseed.take();
-    let wrong_rail = result.wrong_rail_reseed.take();
-    let active_set = result.active_set_reseed.take();
-    if let Some(reseed) = saddle_escape {
-        return Some(CertifyReseed {
-            rho: reseed,
-            search_bounds_override: None,
-            kind: CertifyReseedKind::SaddleEscape,
-        });
-    }
-    if let Some(reseed) = wrong_rail {
-        return Some(CertifyReseed {
-            rho: reseed,
-            search_bounds_override: None,
-            kind: CertifyReseedKind::WrongRail,
-        });
-    }
-    active_set.map(|reseed| CertifyReseed {
-        rho: reseed.rho,
-        search_bounds_override: Some(reseed.bounds),
-        kind: CertifyReseedKind::ActiveSet,
-    })
-}
-
 /// How to call the refusal where a lower state than the certified optimum was refused itself
 /// (#2953). `untaken_reseed` is what its certificate published and could not take.
 ///
@@ -4174,25 +4040,17 @@ pub(crate) fn run_outer(
         // restores no weights, factors or link. The reset makes it a real installation instead of a
         // stored value. An objective outside `terminal_state_is_reset` keeps the state its
         // evaluation depends on.
-        if terminal_state_is_reset(obj, config) {
+        if terminal_state_is_reset(obj) {
             obj.reset();
         }
-        let terminal_installation = obj.finalize_outer_result(&result.rho, &result.plan_used);
-        let terminal_inner_converged = inner_solve_converged(config.inner_progress.as_ref());
-        terminal_installation?;
-        if !terminal_inner_converged {
-            return Err(outer_nonconvergence_error(
-                context,
-                "final outer state installation did not converge at full inner fidelity",
-                result,
-                result.final_grad_norm,
-                StationarityStandard::NoComparison,
-            ));
-        }
+        obj.finalize_outer_result(&result.rho, &result.plan_used)?;
         certify_outer_optimality(obj, config, context, result)
     };
-    // Where the certificate refuses and says where to start again (`take_certify_reseed`), the
-    // search runs from there and is certified in turn (#2348, #2357, #2392). After the first, a new
+    // Where the certificate refuses and says where to start again ([`OuterResult::reseed`]), the
+    // search runs from there and is certified in turn (#2348, #2357, #2392), whether or not the
+    // solver claimed convergence: with an exact Hessian the terminal certificate can be the first
+    // to find the point stationary. Where it says nothing the refusal stands, since the same search
+    // from the same point would only add iterations (SPEC 21 and 23, #2817). After the first, a new
     // start is taken only while the certified value still falls (`certify_reseed_admitted`), so the
     // loop ends without a count. What counts is the certified value and not the solver's own
     // (#2155, #2363).
@@ -4216,7 +4074,7 @@ pub(crate) fn run_outer(
                     (refusal, Some(reseed))
                 }
             },
-            Err(refusal) => (refusal, take_certify_reseed(&mut result)),
+            Err(refusal) => (refusal, result.reseed.take()),
         };
         match refused {
             (refusal, None) => {
@@ -4260,7 +4118,7 @@ pub(crate) fn run_outer(
                 // With frozen rails the search has a smaller box (#2392). The certificate at the
                 // top of the loop reads `model_domain_bounds`, which this cannot narrow, and the
                 // next run starts from `config` again.
-                if let Some(frozen_bounds) = reseed.search_bounds_override {
+                if let Some(frozen_bounds) = reseed.bounds {
                     retry_cfg.search_bounds_override = Some(frozen_bounds);
                 }
                 retry_cfg.heuristic_log_lambdas = None;

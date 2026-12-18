@@ -139,7 +139,8 @@ impl From<FittedModelError> for PredictInputError {
 }
 
 /// The residual repair block's prediction features (gam#2924), read by the
-/// column names the fit recorded. The columns are the caller's responsibility
+/// column names the fit recorded. The index is linear in them, so they are read as
+/// they are, beyond their training range too. The columns are the caller's responsibility
 /// to centre on the same reference law as at fit time; a missing or non-finite
 /// column is refused rather than defaulted to zero, because a zero residual is
 /// a statement ("this person's genome carries nothing beyond the score") the
@@ -181,7 +182,9 @@ fn build_residual_repair_feature_matrix(
 
 /// The scaled context covariates a saved marginal-slope model's local latent
 /// law is replayed from, one row per prediction row; `None` for every other law.
-/// Shared by both marginal-slope families' predictors (gam#2926).
+/// Shared by both marginal-slope families' predictors (gam#2926). They are clipped to
+/// their training ranges as those of the surfaces are, so that a row's law and its
+/// surfaces stand at one point.
 pub fn build_marginal_slope_local_auxiliary_matrix(
     model: &FittedModel,
     data: ndarray::ArrayView2<'_, f64>,
@@ -195,6 +198,8 @@ pub fn build_marginal_slope_local_auxiliary_matrix(
     else {
         return Ok(None);
     };
+    let clipped = model.axis_clip_to_training_ranges(data, col_map);
+    let data = clipped.as_ref().map_or(data, |rows| rows.view());
     let n = data.nrows();
     let d = feature_cols.len();
     let mut out = Array2::<f64>::zeros((n, d));
@@ -446,13 +451,13 @@ pub fn build_predict_input_for_model(
                     reason: error.to_string(),
                 })?
                 * score_sd;
-            let local = build_marginal_slope_local_auxiliary_matrix(model, design_input, col_map)?;
+            let local = build_marginal_slope_local_auxiliary_matrix(model, data, col_map)?;
             let span = match &model.latent_conditioning_spec {
                 None => None,
                 spec => Some(surface(spec, "latent_conditioning_spec")?.design.to_dense()),
             };
             let residual = model.residual_repair.as_ref().map(|geometry| {
-                build_residual_repair_feature_matrix(geometry, design_input, col_map)
+                build_residual_repair_feature_matrix(geometry, data, col_map)
             });
             let auxiliary_matrix = marginal_slope_auxiliary(span, local, residual.transpose()?)
                 .map_err(|reason| PredictInputError::DimensionMismatch { reason })?;
@@ -632,6 +637,26 @@ mod tests {
                 .unwrap();
         assert_eq!(first, second);
         assert_eq!(first, Some(ndarray::array![[2.0], [3.0]]));
+    }
+
+    /// A covariate that no basis continues beyond its data is read at the end of its training
+    /// range, where the surfaces read it.
+    #[test]
+    fn a_local_law_reads_its_covariates_where_the_surfaces_do() {
+        use gam_data::{ColumnKindTag, DataSchema, SchemaColumn};
+        let mut model = local_law_model();
+        let columns = ["z", "ctx"].map(|name| SchemaColumn {
+            name: name.to_string(),
+            kind: ColumnKindTag::Continuous,
+            levels: Vec::new(),
+        });
+        model.data_schema = Some(DataSchema { columns: columns.into() });
+        model.training_feature_ranges = Some(vec![(-1.0, 1.0), (-1.0, 5.0)]);
+        let data = ndarray::array![[0.5, 4.0], [-0.5, 6.0]];
+        let names = [("z".into(), 0), ("ctx".into(), 1)].into_iter().collect();
+        let local = build_marginal_slope_local_auxiliary_matrix(&model, data.view(), &names)
+            .expect("the covariate of the law is in the table");
+        assert_eq!(local, Some(ndarray::array![[2.0], [2.5]]));
     }
 
     #[test]

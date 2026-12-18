@@ -214,6 +214,7 @@ impl CustomFamilyError {
         } = self
         else {
             return match self {
+                Self::ImproperPosterior { evidence, .. } => Some(evidence.clone()),
                 Self::OuterSmoothingFailed {
                     last_refusal,
                     search_inner_refusal,

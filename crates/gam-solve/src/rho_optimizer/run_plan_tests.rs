@@ -14,12 +14,9 @@ fn a_search_is_certified_where_its_value_and_its_gradient_are_of_one_function() 
     let center = [3.0, -2.0];
     let problem = analytic(2, Derivative::Unavailable).with_initial_rho(array![1.0, 1.0]);
     let search = |of_the_value: [f64; 2]| {
-        let mut objective = problem.build_objective(
-            (),
-            move |_: &mut (), rho: &Array1<f64>| Ok(bowl(of_the_value, rho).cost),
-            move |_: &mut (), rho: &Array1<f64>| Ok(bowl(center, rho)),
-            None::<fn(&mut ())>,
-        );
+        let mut objective = problem.objective((), move |_: &mut (), rho: &Array1<f64>, order| {
+            Ok(bowl(if order == OuterEvalOrder::Value { of_the_value } else { center }, rho))
+        });
         problem.run(&mut objective, "a bowl")
     };
     let found = search(center).expect("one function");
@@ -233,12 +230,12 @@ fn only_a_coordinate_balanced_by_its_edge_is_frozen_2392() {
         });
         let (verdict, claim) = objective.certified_at(&cube(n, 30.0), rho.clone());
         assert!(verdict.is_err(), "ρ = {rho} is unpolished");
-        let next = claim.active_set_reseed.expect("the edge is held");
-        assert_eq!(next.rho, rho);
+        let next = claim.reseed.expect("the edge is held");
+        assert_eq!((next.kind, next.rho), (CertifyReseedKind::ActiveSet, rho));
+        let (lower, upper) = next.bounds.expect("a smaller box");
         for (k, bounds) in boxes.into_iter().enumerate() {
-            assert_eq!((next.bounds.0[k], next.bounds.1[k]), bounds, "coordinate {k} of {rho}");
+            assert_eq!((lower[k], upper[k]), bounds, "coordinate {k} of {n}");
         }
-        assert!(n > 2 || claim.wrong_rail_reseed.is_none(), "a balanced edge is not left");
     }
 }
 
@@ -265,7 +262,9 @@ fn wrong_rail_pullback_recovers_gradient_only_objective_2392() {
         "the wrong edge",
     )
     .expect_err("the criterion falls inwards");
-    let next = refusal.result.wrong_rail_reseed.expect("a point further in");
+    let next = refusal.result.reseed.expect("a point further in");
+    assert_eq!(next.kind, CertifyReseedKind::WrongRail);
+    let next = next.rho;
     let there = criterion(&next);
     assert!(next[0] < edge[0] && there.cost < criterion(&edge).cost, "{next}");
     assert!(there.gradient[0] > 1.0e-3, "{next} has the slope {}", there.gradient[0]);
@@ -300,7 +299,7 @@ fn a_point_with_nothing_left_to_win_is_certified_above_the_raw_band() {
     }
 }
 
-/// The search's last evaluation was made by an unfinished inner solve and says that the point is
+/// The search's last evaluation started from another point's inner mode and says that the point is
 /// all but stationary. The certificate resets the criterion and reads what it says afresh, of the
 /// link parameter behind the strengths too.
 #[test]
@@ -310,24 +309,22 @@ fn a_certificate_reads_nothing_the_search_left_behind_2309() {
         resets: usize,
         fresh: Vec<Array1<f64>>,
     }
-    let feedback = terminal_fidelity_feedback();
     let problem = analytic(2, Derivative::Analytic)
         .with_psi_dim(1)
-        .with_tolerance(1.0e-6)
-        .with_inner_progress_feedback(feedback.clone());
-    let mut objective = problem.build_objective(
-        Criterion::default(),
-        |_: &mut Criterion, _: &Array1<f64>| Ok(10.0),
-        |state: &mut Criterion, theta: &Array1<f64>| {
+        .with_tolerance(1.0e-6);
+    let mut objective = problem
+        .objective(Criterion::default(), |state: &mut Criterion, theta: &Array1<f64>, order| {
+            if order == OuterEvalOrder::Value {
+                return Ok(OuterEval::value_only(10.0, 2, None));
+            }
             let (slope, bend) = if state.resets == 0 { (0.5, 1.25e8) } else { (37.0, 1.0) };
             if state.resets > 0 {
                 state.fresh.push(theta.clone());
-                feedback.last_converged.store(true, Ordering::Relaxed);
             }
             Ok(evaluation(10.0, array![0.0, slope], Some(array![[1.0, 0.0], [0.0, bend]])))
-        },
-        Some(|state: &mut Criterion| state.resets += 1),
-    );
+        })
+        .with_reset(|state: &mut Criterion| state.resets += 1)
+        .with_terminal_eval_order(OuterEvalOrder::ValueGradientHessian);
     let theta = array![0.2, -0.8];
     let mut claim = OuterResult::new(theta.clone(), 10.0, 1, true, plan(&objective.capability()));
     let verdict =

@@ -139,6 +139,8 @@ fn draws_of_a_bounded_coefficient_follow_its_posterior() {
 }
 
 /// The data pull one slope below zero and the other one has an interval. Each draw respects both.
+/// The yes/no data favour a slope at the end of its interval. Its logit then runs far beyond 37,
+/// where the slope rounds to the end itself.
 /// For a Gaussian the draws have the means and spreads of a grid over both slopes, the second one's
 /// in its logit. Its posterior is skewed there, with a mean 0.3 spreads from the reported slope.
 #[test]
@@ -160,7 +162,7 @@ fn draws_respect_a_bound_beside_a_bounded_coefficient() {
         assert!(held.iter().all(|&d| d >= -1e-8), "{family}: a draw is below the bound");
         let ratio = held.mean().expect("draws") / fit.beta[1];
         assert!((ratio - 1.0).abs() < 0.25, "{family}: the mean is {ratio} of the coefficient");
-        assert!(inside.iter().all(|&d| 0.0 < d && d < 1.0), "{family}: a draw left its interval");
+        assert!(inside.iter().all(|d| (0.0..=1.0).contains(d)), "{family}: a draw left its interval");
         if family != "gaussian" {
             continue;
         }

@@ -27,7 +27,7 @@ use super::reml::reml_outer_engine::{
 use super::rho_domain::resolvability_domain_from_gram_blocks;
 use super::{EstimationError, PValueUnavailable, PenaltyCoordinate, PenaltySpec};
 use crate::rho_optimizer::{
-    Derivative, FallbackPolicy, OuterEval, OuterProblem,
+    Derivative, FallbackPolicy, OuterEval, OuterEvalOrder, OuterProblem,
 };
 use gam_linalg::matrix::symmetrize_in_place;
 use gam_terms::construction::{CanonicalPenalty, canonicalize_penalty_spec};
@@ -316,14 +316,14 @@ impl RandomEffects {
             .with_problem_size(self.rows, self.columns.len())
             .with_bounds(lower, upper)
             .with_initial_rho(start);
-        let mut objective = problem.build_objective(
-            self,
-            |own: &mut Self, rho: &Array1<f64>| {
-                Ok(own.evaluate(rho, EvalMode::ValueOnly)?.0.cost)
-            },
-            |own: &mut Self, rho: &Array1<f64>| Ok(own.outer(rho)?.0),
-            None::<fn(&mut Self)>,
-        );
+        let mut objective =
+            problem.objective(self, |own: &mut Self, rho: &Array1<f64>, order: OuterEvalOrder| {
+                if order == OuterEvalOrder::Value {
+                    let cost = own.evaluate(rho, EvalMode::ValueOnly)?.0.cost;
+                    return Ok(OuterEval::value_only(cost, count, None));
+                }
+                Ok(own.outer(rho)?.0)
+            });
         let optimum = problem.run_certified(&mut objective, "strengths beside a free average")?;
         let rho = optimum.rho();
         let own = objective.state;

@@ -205,7 +205,6 @@ pub(crate) fn first_order_bridge(
     OuterFirstOrderBridge {
         obj,
         layout: OuterThetaLayout::new(n_params, 0),
-        inner_progress: None,
         first_order_evals: 0,
         last_value_grad_rho: None,
         value_probe_cache: Vec::new(),
@@ -229,7 +228,6 @@ pub(crate) fn second_order_bridge(
         layout: OuterThetaLayout::new(n_params, 0),
         hessian_source: HessianSource::Analytic,
         eval_count: 0,
-        inner_progress: None,
         last_value_grad_rho: None,
         cost_stall: None,
         cost_stall_bounds: None,
@@ -278,15 +276,6 @@ pub(crate) fn eval_accepted_hessian_3017(
     let sample = SecondOrderObjective::eval_hessian(bridge, x)?;
     report_accepted_trial_3017(ledger, iter);
     bridge.settle_pending_trial().map_or(Ok(sample), Err)
-}
-
-/// The search's inner progress before any solve has converged.
-pub(crate) fn terminal_fidelity_feedback() -> InnerProgressFeedback {
-    InnerProgressFeedback {
-        accepted_iter: Arc::new(AtomicUsize::new(0)),
-        last_iters: Arc::new(AtomicUsize::new(3)),
-        last_converged: Arc::new(AtomicBool::new(false)),
-    }
 }
 
 /// A configuration whose certificate band is `band`: a stall is claimed at a projected gradient

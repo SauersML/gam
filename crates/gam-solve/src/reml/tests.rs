@@ -3,8 +3,8 @@
 
 use super::reml_outer_engine::EvalMode;
 use super::{
-    BundleRows, DirectionalHyperParam, HyperDesignDerivative, HyperPenaltyDerivative, RemlConfig,
-    RemlState,
+    BundleRows, DirectionalHyperParam, HyperDesignDerivative, HyperPenaltyDerivative,
+    PenaltyDerivativeComponent, RemlConfig, RemlState,
 };
 use crate::estimate::{EstimationError, PenaltySpec};
 use crate::pirls::LinearInequalityConstraints;
@@ -162,23 +162,21 @@ impl MovingDesign {
             let second = |parts: &[Array2<f64>; 4]| {
                 vec![Some(parts[3].clone()), (axis == 0).then(|| parts[3].clone())]
             };
-            let design = second(&self.design)
-                .into_iter()
-                .map(|matrix| matrix.map(HyperDesignDerivative::from))
-                .collect();
-            let penalty = second(&self.penalty)
-                .into_iter()
-                .map(|matrix| {
-                    matrix.map(|matrix| vec![(0usize, HyperPenaltyDerivative::from(matrix))])
-                })
-                .collect();
-            DirectionalHyperParam::new_compact(
-                HyperDesignDerivative::from(first(&self.design)),
-                vec![(0, HyperPenaltyDerivative::from(first(&self.penalty)))],
-                Some(design),
-                Some(penalty),
-            )
-            .expect("a direction of the design")
+            let of_penalty = |matrix: Array2<f64>| PenaltyDerivativeComponent {
+                penalty_index: 0,
+                matrix: HyperPenaltyDerivative::from(matrix),
+            };
+            let bends: Vec<_> =
+                second(&self.penalty).into_iter().map(|matrix| matrix.map(of_penalty)).collect();
+            DirectionalHyperParam {
+                design: HyperDesignDerivative::from(first(&self.design)),
+                penalties: vec![of_penalty(first(&self.penalty))],
+                design_second: second(&self.design)
+                    .into_iter()
+                    .map(|matrix| matrix.map(HyperDesignDerivative::from))
+                    .collect(),
+                penalties_second: Arc::new(move |j| Ok(bends[j].iter().cloned().collect())),
+            }
         };
         let state = build_state(
             &self.y,
@@ -705,6 +703,29 @@ fn certificate_reevaluations_after_a_reset_replay_the_cold_solve_4595() {
     }
 }
 
+/// A solve from given coefficients is the same whatever was solved before. Its first step once took
+/// the weighted product of the last solve's mode.
+#[test]
+fn a_given_start_brings_nothing_of_another_mode() {
+    let (y, w, x, s0) = logit_reset_fixture();
+    let cfg = RemlConfig::external(binomial_logit_glm_spec(), 1e-10, false);
+    let solve = |state: &RemlState<'_>, rho: f64| {
+        let bundle = state.obtain_eval_bundle(&array![rho]).expect("an inner mode");
+        let beta = state.current_original_basis_beta().expect("a mode to start from");
+        (bundle.pirls_result.iteration, beta)
+    };
+    let (_, start) = solve(&build_logit_state(&y, &w, &x, &s0, &cfg), 1.0);
+    let [fresh, used] = [false, true].map(|solved_before| {
+        let state = build_logit_state(&y, &w, &x, &s0, &cfg);
+        if solved_before {
+            solve(&state, -4.0);
+        }
+        state.setwarm_start_original_beta(Some(start.view()));
+        solve(&state, 0.4)
+    });
+    assert_eq!(used, fresh);
+}
+
 /// #4595: the kept solve is that of one problem. After the frozen scale has changed, as the
 /// negative-binomial alternation changes it, a reset drops it and the next evaluation solves again.
 #[test]
@@ -720,7 +741,7 @@ fn a_changed_inner_problem_is_not_replayed_across_a_reset_4595() {
     let before = evaluate();
     state.frozen_scale.store(1.5_f64.to_bits(), Ordering::Relaxed);
     state.reset_outer_seed_state();
-    let kept = state.cache_manager.pirls_cache.read().expect("no writer panicked").entries.len();
+    let kept = super::held(&state.cache_manager.pirls_cache).entries.len();
     assert_eq!(kept, 0, "a solve of the previous problem must not survive the reset");
     state.frozen_scale.store(0, Ordering::Relaxed);
     assert_eq!(evaluate(), before + 1);

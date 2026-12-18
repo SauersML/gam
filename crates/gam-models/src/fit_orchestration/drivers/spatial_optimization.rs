@@ -966,7 +966,9 @@ fn run_exact_joint_spatial_optimization(
      -> Result<OuterEval, EstimationError> {
         let since = std::time::Instant::now();
         let raw = ctx.eval_full(theta, order, analytic_outer_hessian_available);
-        clock.record(SearchCall::Eval(order), since, theta, ctx.cache.design_revision());
+        let call =
+            if order == OuterEvalOrder::Value { SearchCall::Cost } else { SearchCall::Eval(order) };
+        clock.record(call, since, theta, ctx.cache.design_revision());
         match raw {
             Ok((cost, grad, hess)) => Ok(OuterEval {
                 cost,
@@ -992,29 +994,9 @@ fn run_exact_joint_spatial_optimization(
         }
     };
 
-    let obj = problem.build_objective_with_eval_order(
-        &mut ctx,
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            let since = std::time::Instant::now();
-            let cost = ctx.eval_cost(theta);
-            clock.record(SearchCall::Cost, since, theta, ctx.cache.design_revision());
-            cost
-        },
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>| {
-            eval_outer(
-                ctx,
-                theta,
-                // Exact curvature is asked for through the order-aware hook below.
-                OuterEvalOrder::ValueAndGradient,
-            )
-        },
-        |ctx: &mut &mut SpatialJointContext<'_>, theta: &Array1<f64>, order: OuterEvalOrder| {
-            eval_outer(ctx, theta, order)
-        },
-        Some(|ctx: &mut &mut SpatialJointContext<'_>| {
-            ctx.reset();
-        }),
-    );
+    let obj = problem
+        .objective(&mut ctx, eval_outer)
+        .with_reset(|ctx: &mut &mut SpatialJointContext<'_>| ctx.reset());
 
     // #2676: publish the criterion's EXACT invariance so the outer certificate
     // deflates it instead of judging a chain-rule term against its own absolute
@@ -2675,25 +2657,16 @@ mod exact_joint_outer_step_budget_tests {
             None,
         )
         .expect("a valid exact-joint outer problem");
-        let cost_center = center.clone();
-        let grad_center = center.clone();
-        let mut objective = problem.build_objective(
-            (),
-            move |_: &mut (), theta: &Array1<f64>| {
-                let d = theta - &cost_center;
-                Ok(0.5 * d.dot(&d))
-            },
-            move |_: &mut (), theta: &Array1<f64>| {
-                let d = theta - &grad_center;
-                Ok(OuterEval {
-                    cost: 0.5 * d.dot(&d),
-                    gradient: d,
-                    hessian: None,
-                    inner_beta_hint: None,
-                })
-            },
-            None::<fn(&mut ())>,
-        );
+        let target = center.clone();
+        let mut objective = problem.objective((), move |_: &mut (), theta: &Array1<f64>, _| {
+            let d = theta - &target;
+            Ok(OuterEval {
+                cost: 0.5 * d.dot(&d),
+                gradient: d,
+                hessian: None,
+                inner_beta_hint: None,
+            })
+        });
         let result = problem
             .run(&mut objective, "exact-joint step budget")
             .expect("the separable quadratic must optimize");
@@ -3031,22 +3004,10 @@ where
             })
         };
 
-        let obj = problem.build_objective_with_eval_order(
-            state,
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                evaluate(ctx, theta, OuterEvalOrder::Value).map(|(cost, ..)| cost)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>, theta: &Array1<f64>| {
-                // Search's legacy derivative bridge is first-order. The
-                // order-aware hook below owns the terminal curvature request.
-                eval_outer(ctx, theta, OuterEvalOrder::ValueAndGradient)
-            },
-            |ctx: &mut &mut NBlockExactJointState<'_, Mode>,
-             theta: &Array1<f64>,
-             order: OuterEvalOrder| { eval_outer(ctx, theta, order) },
-            Some(walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
+        let obj = problem.objective(state, eval_outer).with_reset(
+            walk_signals.on_reset::<&mut NBlockExactJointState<'_, Mode>, _>(|ctx| {
                 ctx.terminal_mode = None;
-            })),
+            }),
         );
         let mut obj = obj
             // Declare the terminal evaluation order, which is what makes this
@@ -3067,7 +3028,7 @@ where
             // Hessian, and this problem declares one
             // from the same `outer_hessian_available` flag.
             //
-            // The `reset_fn` above drops a mode only where the walk followed it without
+            // The reset above drops a mode only where the walk followed it without
             // solving the other starts. Finalization solves them, so the reset that
             // fires AFTER it keeps the installed mode and does not re-open the hole
             // this closes.

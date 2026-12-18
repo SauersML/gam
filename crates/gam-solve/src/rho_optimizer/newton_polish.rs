@@ -384,7 +384,7 @@ pub(super) fn settle_the_mint(
     *probes_ran = true;
     // Each point is judged from the reset state, not from the inner mode of the one before: the
     // value published there is the one a fit resumed at that point evaluates again.
-    let from_reset = super::run::terminal_state_is_reset(obj, config);
+    let from_reset = super::run::terminal_state_is_reset(obj);
     if from_reset {
         obj.reset();
     }

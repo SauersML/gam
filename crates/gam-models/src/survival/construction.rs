@@ -1056,12 +1056,7 @@ where
         .with_hessian(gam_problem::Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(seed);
-    let mut outer = problem.build_objective(
-        (),
-        |_: &mut (), theta: &Array1<f64>| evaluate(theta).map(|eval| eval.cost),
-        |_: &mut (), theta: &Array1<f64>| evaluate(theta),
-        None::<fn(&mut ())>,
-    );
+    let mut outer = problem.objective((), |_: &mut (), theta: &Array1<f64>, _| evaluate(theta));
     let result = problem
         .run(&mut outer, context)
         .map_err(|e| WorkflowError::from(FitFailure::from(e).context(format!("{context} failed"))))?;

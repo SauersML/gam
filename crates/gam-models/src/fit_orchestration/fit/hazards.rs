@@ -380,13 +380,6 @@ fn select_strengths(
         }
         Ok((cost, has_gradient.then_some(gradient), has_hessian.then_some(hessian)))
     };
-    let evaluated = |rho: &Array1<f64>, order: OuterEvalOrder| -> Result<OuterEval, EstimationError> {
-        let (cost, gradient, hessian) = criterion(rho, order)?;
-        Ok(match gradient {
-            Some(gradient) => OuterEval { cost, gradient, hessian, inner_beta_hint: None },
-            None => OuterEval::value_only(cost, rho.len(), None),
-        })
-    };
 
     let context =
         format!("survival transformation smoothing-parameter selection (dim={coordinates})");
@@ -403,13 +396,13 @@ fn select_strengths(
         .with_hessian(Derivative::Analytic)
         .with_bounds(lower, upper)
         .with_initial_rho(start);
-    let mut objective = problem.build_objective_with_eval_order(
-        (),
-        |_: &mut (), rho: &Array1<f64>| criterion(rho, OuterEvalOrder::Value).map(|(cost, _, _)| cost),
-        |_: &mut (), rho: &Array1<f64>| evaluated(rho, OuterEvalOrder::ValueAndGradient),
-        |_: &mut (), rho: &Array1<f64>, order: OuterEvalOrder| evaluated(rho, order),
-        None::<fn(&mut ())>,
-    );
+    let mut objective = problem.objective((), |_: &mut (), rho: &Array1<f64>, order| {
+        let (cost, gradient, hessian) = criterion(rho, order)?;
+        Ok(match gradient {
+            Some(gradient) => OuterEval { cost, gradient, hessian, inner_beta_hint: None },
+            None => OuterEval::value_only(cost, rho.len(), None),
+        })
+    });
     let result = problem.run(&mut objective, &context).map_err(FitFailure::from)?;
     let lambdas = gam_problem::checked_exp_log_strengths(result.rho.iter().copied()).map_err(|error| {
         FitFailure::raised(

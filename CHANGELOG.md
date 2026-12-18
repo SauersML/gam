@@ -5,6 +5,10 @@
   data that lie on a plane, it pulled the plane towards a constant. The criterion left it out and its slope in the
   length scale did not, so the search for a length scale could go the wrong way there. The slopes keep the
   penalty of their own.
+- **Smooths that end as straight lines are found in fewer steps.** Where the data want a smoothing parameter to
+  be infinite, the search went out by a factor of e per step, up to eight steps in a row, each a fit of the
+  model. Once nothing else is left to gain it now goes to the end in one step. A
+  yes/no model with three smooths and 50,000 rows takes 7 such fits instead of 15, with the same result.
 - **Rust: a built smooth is described by the spec that builds it again.** `BasisBuildResult::spec` and
   `SmoothTerm::basis` have the knots, centers, scales and chart that the build found, in the types a model is
   specified and saved in. The enum `BasisMetadata` is gone. `SmoothTerm::placed_chart()` is the chart of the fitted

@@ -11,19 +11,14 @@ fn a_search_does_not_leave_the_only_finite_point() {
         .with_tolerance(1e-5)
         .with_max_iter(60)
         .with_initial_rho(Array1::zeros(3));
-    let mut objective = problem.build_objective(
-        (),
-        |_: &mut (), rho: &Array1<f64>| Ok(cost(rho)),
-        |_: &mut (), rho: &Array1<f64>| {
-            Ok(OuterEval {
-                cost: cost(rho),
-                gradient: array![if cost(rho).is_finite() { 1.175 } else { 0.0 }, 0.0, 0.0],
-                hessian: None,
-                inner_beta_hint: None,
-            })
-        },
-        None::<fn(&mut ())>,
-    );
+    let mut objective = problem.objective((), |_: &mut (), rho: &Array1<f64>, _| {
+        Ok(OuterEval {
+            cost: cost(rho),
+            gradient: array![if cost(rho).is_finite() { 1.175 } else { 0.0 }, 0.0, 0.0],
+            hessian: None,
+            inner_beta_hint: None,
+        })
+    });
     if let Ok(found) = problem.run(&mut objective, "finite at the start only") {
         assert!(found.rho.iter().all(|rho| rho.abs() <= 1e-6), "it returned {}", found.rho);
     }
