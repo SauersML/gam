@@ -5,10 +5,8 @@ use crate::table::{ColumnKindTag, SchemaColumn, infer_numeric_column_kind};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-/// The canonical order of categorical level labels: byte order, except that
-/// runs of ASCII digits compare by numeric value (`"x2" < "x10"`). Every
-/// surface that sorts levels (canonical codes, two-level response coding)
-/// uses this one comparator.
+/// The order of categorical levels wherever they are sorted: byte order, except that runs of
+/// ASCII digits compare by value (`"x2" < "x10"`).
 pub fn natural_level_cmp(a: &str, b: &str) -> Ordering {
     let mut ia = 0;
     let mut ib = 0;
@@ -48,8 +46,7 @@ pub fn natural_level_cmp(a: &str, b: &str) -> Ordering {
     ba.len().cmp(&bb.len())
 }
 
-/// Assigns codes to a column's distinct labels as they turn up, and owns each
-/// label once.
+/// Assigns codes to a column's distinct labels as they turn up.
 #[derive(Default)]
 pub(crate) struct LevelInterner {
     codes: HashMap<String, usize>,
@@ -74,12 +71,9 @@ impl LevelInterner {
 
     /// Encode one cell of a column declared categorical; `row` is 1-based.
     ///
-    /// Table ingestion happens before a formula or fitted-model schema is
-    /// available, so it cannot decide whether a missing cell belongs to a
-    /// column the model will consume. A missing label therefore travels in the
-    /// same representation as a missing number (`NaN`) and is refused only at
-    /// the model's actual input contract. An empty label is the same absence;
-    /// a label of only whitespace is refused here.
+    /// A missing or empty label is NaN, like a missing number. A table is read before the formula
+    /// or the fitted schema is known, so the model's own input check refuses it if the model reads
+    /// the column. A label of only whitespace is refused here.
     pub(crate) fn encode(
         &mut self,
         name: &str,
@@ -154,13 +148,11 @@ pub fn encode_optional_categorical_column(
     Ok(levels.finish(name, values))
 }
 
-/// One cell of a column that arrives without a declared type — a Python list,
-/// an object array, a row of records — as the front end classified it.
+/// One cell of a column without a declared type (a Python list, an object array, records), as the
+/// front end classified it.
 ///
-/// A front end decides only what a single value *is*; what the column is
-/// follows from all of its cells through [`encode_untyped_column`], so every
-/// untyped source (dict, records, rows, object arrays, object-dtype frames)
-/// gets one column rule.
+/// A front end decides only what a single value *is*. What the column is follows from all of its
+/// cells in [`encode_untyped_column`], so every untyped source has one column rule.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UntypedCell<'a> {
     /// No value (`None`, or a numeric NaN).
@@ -175,14 +167,12 @@ pub enum UntypedCell<'a> {
 
 /// Infer and encode one untyped column.
 ///
-/// The column is categorical iff any cell is text — a single string makes the
-/// column a factor, as it does for an object column in a data-frame library —
-/// and otherwise numeric, with [`infer_numeric_column_kind`] choosing between
-/// `Binary` and `Continuous`. A numeric cell of a categorical column is a level
-/// labelled by `label_number(row)`; the front end owns that spelling because the
-/// label is the value's own display text in the source language. Missing cells
-/// stay missing (`NaN`) in either kind, and a non-finite number in a categorical
-/// column is missing because no level can name it.
+/// The column is categorical iff any cell is text: a single string makes it a factor, as in a
+/// data-frame library. Otherwise it is numeric, with the kind of [`infer_numeric_column_kind`]. A
+/// number in a categorical column is a level labelled by `label_number(row)`, which the front end
+/// supplies because the label is the value's display text in the source language. Missing cells are
+/// NaN in either kind, and so is a non-finite number in a categorical column, which no level can
+/// name.
 pub fn encode_untyped_column<F>(
     name: &str,
     cells: &[UntypedCell<'_>],
@@ -243,15 +233,12 @@ where
     encode_optional_categorical_column(name, &labels)
 }
 
-/// Encode a categorical column supplied as integer codes into its declared
-/// `levels`, with `-1` marking a missing cell (the pandas `Categorical`
-/// layout).
+/// Encode a categorical column supplied as integer codes into its declared `levels`, with `-1` for
+/// a missing cell (the layout of a pandas `Categorical`).
 ///
-/// The declared categorical type is the caller's intent, so the column stays a
-/// factor even when its labels look numeric. Only the levels that occur are
-/// kept, and they take the canonical natural order and label rules of
-/// [`encode_optional_categorical_column`], so a column encodes the same whether
-/// it arrives as codes, as strings, or as an Arrow dictionary.
+/// The column stays a factor even when its labels look numeric. Only the levels that occur are
+/// kept, in canonical order, so it encodes the same as codes, as strings, or as an Arrow
+/// dictionary.
 pub fn encode_categorical_codes(
     name: &str,
     codes: &[i64],
@@ -292,42 +279,22 @@ pub fn encode_categorical_codes(
     Ok(interner.finish(name, values))
 }
 
-/// Canonical bit key for a floating-point categorical / grouping level.
+/// Bit key of a floating-point grouping level: equal keys iff two codes name the same level.
 ///
-/// Factor dummies, random-effect groups, `by=` gates and factor-smooth blocks
-/// all identify a level by the raw bits of its numeric code — they intern the
-/// observed codes with `f64::to_bits()` and, at fit/predict time, gate each row
-/// by `data_bits == level_bits`. Raw `to_bits()` is a **bit** identity, not the
-/// **numeric** equality IEEE-754 defines, and the two disagree in exactly two
-/// places:
+/// Factor dummies, random-effect groups, `by=` gates and factor-smooth blocks identify a level by
+/// the bits of its code. Raw `to_bits()` differs from numeric equality in two places:
 ///
-/// * **Signed zero.** `+0.0` is `0x0000_0000_0000_0000` and `-0.0` is
-///   `0x8000_0000_0000_0000`, yet IEEE-754 guarantees `+0.0 == -0.0`. Keying on
-///   raw bits splits one physical group into two: a row whose code is `-0.0`
-///   matches no `+0.0` dummy, so its factor / random effect silently drops and
-///   the prediction collapses onto the intercept / population mean. Signed zero
-///   arises routinely from ordinary float arithmetic on a computed group column
-///   (`-1.0 * 0.0`, a centred/differenced column landing on `-0.0`, `np.round`
-///   emitting `-0.0`), and the miss is silent — no schema error, `check()` still
-///   reports `ok=True`. See #2145 (random effect) and #2146 (factor dummy).
-/// * **NaN.** Every quiet/signalling NaN payload and sign bit denotes "not a
-///   number", so `2^53`-ish distinct bit patterns would otherwise intern as
-///   distinct levels. (NaN group codes are rejected upstream on most paths, but
-///   canonicalising here keeps the key numerically honest regardless.)
+/// * **Signed zero.** `-0.0 == 0.0`, but the bits differ, and arithmetic on a group column makes
+///   `-0.0` easily (`-1.0 * 0.0`, `np.round`). Such a row would match no dummy, and its effect
+///   would drop out of the prediction without an error (#2145, #2146).
+/// * **NaN.** Every payload and sign would be a level of its own.
 ///
-/// This maps both encodings to a single canonical key while leaving every
-/// ordinary finite value bit-stable, so that
-/// `canonical_level_bits(a) == canonical_level_bits(b)` iff `a` and `b` name the
-/// same real-valued level. Interning and lookup must **both** route through this
-/// function; because it is idempotent, applying it to an already-canonical
-/// frozen level set is a no-op.
+/// Interning and lookup must **both** use this key. It is idempotent.
 #[inline]
 pub fn canonical_level_bits(v: f64) -> u64 {
     if v == 0.0 {
-        // Matches both +0.0 and -0.0 (IEEE-754: -0.0 == 0.0); collapse to +0.0.
         0.0_f64.to_bits()
     } else if v.is_nan() {
-        // Collapse every NaN payload/sign to one canonical quiet-NaN key.
         f64::NAN.to_bits()
     } else {
         v.to_bits()

@@ -36,22 +36,20 @@ fn the_error_of_the_default_smooth_falls_with_the_number_of_rows() {
     assert!(fits[2].0 < 0.03, "the error at 16,000 rows is {}", fits[2].0);
 }
 
-/// One sample can keep a little curvature and even earn a larger basis, so this looks at the
-/// medians of five. The basis keeps its first size: the 11 functions of seven knots, less one for
-/// the intercept. On noise each of the two penalties leaves nothing in about two samples of three,
-/// so both do in fewer than half of them. The rest keep the line or a bend, which is one or two
-/// degrees of freedom.
+/// One sample can keep a little curvature, and about one line in four keeps more than half a
+/// degree of freedom, so this looks at the median of 25: of five samples it is too high in one
+/// draw of eleven. The basis keeps its first size, the 11 functions of seven knots less one for
+/// the intercept.
 #[test]
 fn the_default_smooth_of_a_line_or_of_noise_stays_small() {
     let truths: [(f64, f64, fn(f64) -> f64); 2] =
-        [(0.0, 2.0, |_| 0.0), (1.0, 0.5, |x| 2.0 * x - 1.0)];
+        [(0.0, 1.0, |_| 0.0), (1.0, 0.5, |x| 2.0 * x - 1.0)];
     for (expected, limit, truth) in truths {
-        let fits = [1, 2, 3, 4, 5].map(|seed| fit(4_000, seed, truth));
-        let (mut columns, mut edf) = (fits.map(|fit| fit.1), fits.map(|fit| fit.2));
-        columns.sort();
+        let fits: Vec<_> = (1..=25).map(|seed| fit(4_000, seed, truth)).collect();
+        assert!(fits.iter().all(|fit| fit.1 == 10), "a basis grew: {fits:?}");
+        let mut edf: Vec<f64> = fits.iter().map(|fit| fit.2).collect();
         edf.sort_by(f64::total_cmp);
-        assert_eq!(columns[2], 10, "the bases have {columns:?} functions");
-        let gap = (edf[2] - expected).abs();
+        let gap = (edf[12] - expected).abs();
         assert!(gap < limit, "the degrees of freedom are {edf:?}, not {expected}");
     }
 }

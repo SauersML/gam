@@ -1,37 +1,31 @@
-//! The fixed category of a failure that stopped a fit (gam#2937).
-//!
-//! Every fit failure used to reach Python as `IntegrationError`, whatever had
-//! failed, so a caller could not tell a refused start from a quadrature that
-//! missed its tolerance. Each typed engine error now answers which category it
-//! belongs to through an exhaustive match on its own variants, and a front end
-//! selects its exception class from that answer, never from the rendered text.
+//! What kind of failure stopped a fit (#2937). Each typed engine error answers it by an exhaustive
+//! match on its variants, and a front end picks its exception class from the answer, never from the
+//! text.
 
 /// What kind of failure stopped a fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FailureCategory {
-    /// An outer smoothing search or an inner coefficient solve ended without its
-    /// convergence certificate.
+    /// An outer smoothing search or an inner coefficient solve ended without its certificate of
+    /// convergence.
     Convergence,
-    /// Outer startup validation refused every candidate seed, so no outer solver
-    /// started.
+    /// Startup validation refused every seed, so no outer solver started.
     StartupSeeds,
-    /// A result or intermediate state violated the engine's own consistency
-    /// contract. An engine defect, not a property of the data.
+    /// A result or an intermediate state broke the engine's own consistency rules: a defect of the
+    /// engine, not of the data.
     Invariant,
     /// The configuration, the data or the problem's size was refused.
     Input,
-    /// A numerical step failed: a factorization, an eigendecomposition, a root
-    /// solve, or a row quantity that `f64` cannot represent.
+    /// A factorization, an eigendecomposition or a root solve failed, or `f64` cannot represent a
+    /// row quantity.
     Numerical,
-    /// A quadrature or numerical integration did not reach its tolerance.
+    /// An integration did not reach its tolerance.
     Integration,
-    /// The failure reached the boundary as prose, so no category is known.
+    /// The failure arrived as text, so its kind is unknown.
     Unclassified,
 }
 
 impl FailureCategory {
-    /// The stable snake_case label a front end exposes as the failure's
-    /// `category`.
+    /// The label a front end shows as the failure's `category`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -45,14 +39,8 @@ impl FailureCategory {
         }
     }
 
-    /// The user-facing category a fit failure of this kind reports.
-    ///
-    /// Every numerical way a fit can stop short of a usable estimate is a
-    /// convergence failure. `Unclassified` is one too: it names a fit that
-    /// stopped without producing an estimate, whose producing helper's text
-    /// spans kinds, so the only thing known of it is that the fit did not
-    /// finish. A refused input is a property of the data the fit was handed;
-    /// a violated invariant is an engine defect.
+    /// The category shown to the user. Every numerical way to stop short of an estimate is a
+    /// convergence failure, and so is `Unclassified`, of which only that much is known.
     #[must_use]
     pub const fn error_category(self) -> crate::ErrorCategory {
         use crate::ErrorCategory;

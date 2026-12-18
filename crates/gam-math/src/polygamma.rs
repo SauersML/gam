@@ -1,14 +1,13 @@
-//! `ln Γ`'s derivative family: the polygamma functions, their shifted gaps, and
-//! Stirling's formula with its remainder.
+//! `ln Γ`'s derivative family: the polygamma functions, their shifted gaps, and Stirling's formula
+//! with its remainder.
 //!
-//! Every kernel here has one shape: walk a unit-step recurrence up to
-//! `ASYMPTOTIC_MIN_X`, then sum a Bernoulli series. Where a caller needs a
-//! difference of two such functions (a shifted gap, `x ln x − x − lnΓ(x)`), the
-//! difference is taken in closed form term by term, so nothing cancels in floating
-//! point.
+//! Every kernel walks a unit-step recurrence up to `ASYMPTOTIC_MIN_X`, then sums a Bernoulli
+//! series. A difference of two such functions (a shifted gap, `x ln x − x − lnΓ(x)`) is taken in
+//! closed form term by term, not by subtracting two values; where something still cancels, the
+//! function says so.
 
 use crate::roundoff::UNIT_ROUNDOFF;
-use crate::special::atanh_excess;
+use crate::special::{HALF_LN_TWO_PI, atanh_excess};
 
 /// Derivative orders the kernels carry: `ψ` through `ψ₄`.
 const STACK_ORDERS: usize = 5;
@@ -30,14 +29,14 @@ const BERNOULLI_EVEN: [f64; 10] = [
 /// `B₂₂`, the first Bernoulli number the series leave out.
 const BERNOULLI_OMITTED: f64 = 854513.0 / 138.0;
 
-/// The least integer from which every kernel's Bernoulli series, cut after `B₂₀`,
-/// is exact to rounding.
+/// The least integer from which every kernel's Bernoulli series, cut after `B₂₀`, is exact to
+/// rounding.
 ///
-/// The series envelop their functions, so each error is below the first omitted
-/// term, `|B₂₂| (22)(23)⋯(21+k)/22 · x^{−(k+22)}` at order `k`. The smallest
-/// quantity an order-`k` series is measured against is the Stirling gap's
-/// derivative, which leads with `(k!/2) x^{−(k+1)}`, and Binet's remainder, which
-/// leads with `1/(12x)`. From here on both ratios are below one unit roundoff.
+/// The series envelop their functions, so each error is below the first omitted term,
+/// `|B₂₂| (22)(23)⋯(21+k)/22 · x^{−(k+22)}` at order `k`. The smallest quantities a series is
+/// measured against are the Stirling gap's derivative, which leads with `(k!/2) x^{−(k+1)}`, and
+/// Binet's remainder, which leads with `1/(12x)`. From here on both ratios are below one unit
+/// roundoff.
 const ASYMPTOTIC_MIN_X: f64 = {
     let mut x = 1.0_f64;
     loop {
@@ -129,9 +128,6 @@ const BINET_TAIL: [f64; BERNOULLI_EVEN.len()] = {
     coefficients
 };
 
-/// `½ ln 2π`, the constant of Stirling's formula.
-const HALF_LN_TWO_PI: f64 = 0.918_938_533_204_672_8;
-
 const fn polygamma_sign(order: usize) -> f64 {
     if order % 2 == 1 { 1.0 } else { -1.0 }
 }
@@ -160,8 +156,7 @@ fn horner(coefficients: &[f64; BERNOULLI_EVEN.len()], z: f64) -> f64 {
     sum
 }
 
-/// An `orders`-entry stack of `NaN`, zero past them: every kernel's answer outside
-/// its domain.
+/// An `orders`-entry stack of `NaN`, zero past them: the answer outside a kernel's domain.
 fn undefined_stack(orders: usize) -> [f64; STACK_ORDERS] {
     std::array::from_fn(|order| if order < orders { f64::NAN } else { 0.0 })
 }
@@ -204,14 +199,11 @@ pub(crate) fn ln_gamma_derivative_stack(x: f64) -> [f64; 5] {
     ]
 }
 
-/// `[ψ(x), ψ₁(x), …]` through the first `orders` entries (at most five), zero past
-/// them; for `x ≤ 0` or non-finite `x` those entries are `NaN`.
+/// `[ψ(x), ψ₁(x), …]` through the first `orders` entries (at most five), zero past them; for
+/// `x ≤ 0` or non-finite `x` those entries are `NaN`. Entry `k` does not depend on `orders`.
 ///
-/// One walk of the recurrence serves every order: a step costs one division
-/// whatever the number of orders, and the asymptotic tail is one division and a
-/// Horner polynomial in `x⁻²`. A row that needs several derivatives of `ln Γ` at one
-/// argument reads them here. The arithmetic of entry `k` does not depend on
-/// `orders`.
+/// One walk of the recurrence serves every order: a step costs one division whatever the number of
+/// orders, and the asymptotic tail one division and a Horner polynomial in `x⁻²`.
 #[inline(always)]
 pub fn polygamma_stack(mut x: f64, orders: usize) -> [f64; 5] {
     let orders = orders.min(STACK_ORDERS);
@@ -244,21 +236,20 @@ pub fn polygamma_stack(mut x: f64, orders: usize) -> [f64; 5] {
     out
 }
 
-/// `[ψ(x+s) − ψ(x), ψ₁(x+s) − ψ₁(x), …]` through the first `orders` entries (at
-/// most five), zero past them; for `x ≤ 0`, non-finite `x`, or a shift that is
-/// negative or non-finite those entries are `NaN`.
+/// `[ψ(x+s) − ψ(x), ψ₁(x+s) − ψ₁(x), …]` through the first `orders` entries (at most five), zero
+/// past them; for `x ≤ 0`, non-finite `x`, or a shift that is negative or non-finite those entries
+/// are `NaN`.
 ///
-/// Each gap is correct to a few ulps relative at every `x` and shift, where the
-/// difference of two [`polygamma_stack`] values loses about `log₂(x/s)` bits.
-/// Integer shifts give the `θ`-derivatives of the negative-binomial normalizer
-/// `ln Γ(θ + y) − ln Γ(θ)`, which cancel toward the Poisson limit; the half shift
-/// gives the `ν`-derivatives of the Student-t normalizer.
+/// Each gap is correct to a few ulps relative at every `x` and shift, where the difference of two
+/// [`polygamma_stack`] values loses about `log₂(x/s)` bits. Integer shifts give the
+/// `θ`-derivatives of the negative-binomial normalizer `ln Γ(θ + y) − ln Γ(θ)`, which cancel toward
+/// the Poisson limit; the half shift gives the `ν`-derivatives of the Student-t normalizer.
 ///
-/// With `v = 1/x`, `w = 1/(x + s)` and `d = v − w = v·(s w)`, every power
-/// difference is `v^n − w^n = d·Q_n`, `Q_n = v Q_{n−1} + w^{n−1}`, a sum of positive
-/// terms. The recurrence terms and the two leading asymptotic terms of one order
-/// are multiples of `d·Q_n` with the gap's own sign. The Bernoulli tail, below
-/// `x^{−2}` of them, is differenced through its divided difference in `x^{−2}`.
+/// With `v = 1/x`, `w = 1/(x + s)` and `d = v − w = v·(s w)`, every power difference is
+/// `v^n − w^n = d·Q_n`, `Q_n = v Q_{n−1} + w^{n−1}`, a sum of positive terms. The recurrence terms
+/// and the two leading asymptotic terms of one order are multiples of `d·Q_n` with the gap's own
+/// sign. The Bernoulli tail, below `x^{−2}` of them, is differenced through its divided difference
+/// in `x^{−2}`.
 #[inline(always)]
 pub fn polygamma_shift_gap_stack(mut x: f64, shift: f64, orders: usize) -> [f64; 5] {
     let orders = orders.min(STACK_ORDERS);
@@ -294,8 +285,8 @@ pub fn polygamma_shift_gap_stack(mut x: f64, shift: f64, orders: usize) -> [f64;
     let mut quotient = 0.0;
     let mut next_quotient = 1.0;
     for (order, entry) in out[..orders].iter_mut().enumerate() {
-        // `tail = F(v²)` and `slope = (F(w²) − F(v²))/(w² − v²)` for the order's
-        // Bernoulli tail `F(z) = Σ_j c_j z^j`.
+        // `tail = F(v²)` and `slope = (F(w²) − F(v²))/(w² − v²)` for the order's Bernoulli tail
+        // `F(z) = Σ_j c_j z^j`.
         let mut tail = 0.0;
         let mut slope = 0.0;
         for coefficient in TAIL[order].iter().rev() {
@@ -320,8 +311,8 @@ pub fn polygamma_shift_gap_stack(mut x: f64, shift: f64, orders: usize) -> [f64;
     out
 }
 
-/// `(x/(x + s), s/(x + s))` without forming a sum that could overflow. The
-/// smaller-to-larger ratio is at most one, so both fractions stay resolved.
+/// `(x/(x + s), s/(x + s))` without forming a sum that could overflow: the smaller-to-larger ratio
+/// is at most one.
 #[inline(always)]
 fn shift_fractions(x: f64, shift: f64) -> (f64, f64) {
     if shift <= x {
@@ -335,36 +326,32 @@ fn shift_fractions(x: f64, shift: f64) -> (f64, f64) {
     }
 }
 
-/// `ln Γ(x + s) − ln Γ(x)` for `x > 0` and finite `s ≥ 0`, `NaN` otherwise: the
-/// value above [`polygamma_shift_gap_stack`]'s digamma gap.
+/// `ln Γ(x + s) − ln Γ(x)` for `x > 0` and finite `s ≥ 0`, `NaN` otherwise: the value above
+/// [`polygamma_shift_gap_stack`]'s digamma gap.
 ///
-/// Two separate `ln Γ` values of size `x ln x` leave an absolute error of about
-/// `x ln x · ε` on an `s ln x` difference (`2·10⁻⁸` at `x = 10⁸, s = 3`). Past the
-/// asymptotic switch Stirling's series is differenced in closed form,
-/// `s ln x + (x + s − ½) ln(1 + s/x) − s + Σ_j B_{2j}/(2j(2j−1)) x^{1−2j} δ_{2j−1}`
-/// with `δ_m = (1 + s/x)^{−m} − 1`, which is within a few ulps of
-/// `max(|gap|, 1)`. Below it the recurrence removes `ln(1 + s/x_k)` per unit
-/// step: steps with `s/x_k < 1` are multiplied together as `Π(1 + t_k) − 1`
-/// and taken through one `ln_1p`, the rest are summed as `ln_1p(t_k)` (or
-/// `ln s − ln x_k` once `s/x_k` overflows). That subtraction can cancel against
-/// the Stirling part, so there the error is about `10⁻¹⁴ · max(|gap|, 1)`.
+/// Two separate `ln Γ` values of size `x ln x` leave an absolute error of about `x ln x · ε` on an
+/// `s ln x` difference (`2·10⁻⁸` at `x = 10⁸, s = 3`). Past the asymptotic switch Stirling's series
+/// is differenced in closed form,
+/// `s ln x + (x + s − ½) ln(1 + s/x) − s + Σ_j B_{2j}/(2j(2j−1)) x^{1−2j} δ_{2j−1}` with
+/// `δ_m = (1 + s/x)^{−m} − 1`, which is within a few ulps of `max(|gap|, 1)`. Below it the
+/// recurrence removes `ln(1 + s/x_k)` per unit step: steps with `s/x_k < 1` are multiplied together
+/// as `Π(1 + t_k) − 1` and taken through one `ln_1p`, the rest are summed as `ln_1p(t_k)` (or
+/// `ln s − ln x_k` once `s/x_k` overflows). That subtraction can cancel against the Stirling part,
+/// so there the error is about `10⁻¹⁴ · max(|gap|, 1)`.
 #[inline]
 pub fn ln_gamma_shift_gap(x: f64, shift: f64) -> f64 {
     ln_gamma_shift_gap_with_error(x, shift).0
 }
 
-/// [`ln_gamma_shift_gap`] with a bound on its error: the first-omitted Stirling
-/// remainder and an arithmetic allowance based on the uncancelled terms. This is
-/// used when a root residual must account for its normalization rather than treating
-/// a log-gamma difference as one correctly rounded logarithm. The analytic
-/// remainder is the sum of the first omitted alternating Stirling terms,
-/// bounded at the smaller argument x. The arithmetic allowance uses the
-/// uncancelled magnitude and 256 roundings: at most `ASYMPTOTIC_MIN_X` recurrence
-/// steps (five operations each), 20 two-operation delta updates, 10 three-operation
-/// tail updates, logarithms, products and compensated final assembly. libm 0.2.16
-/// log.rs and log1p.rs document errors below one ulp; two unit roundoffs per
-/// logarithm are included. This is a floating-point allowance, not interval
-/// arithmetic with directed rounding of the allowance itself.
+/// [`ln_gamma_shift_gap`] with a bound on its error, for a root residual that must account for its
+/// normalization. The bound adds two parts.
+/// - The analytic remainder: the first omitted alternating Stirling terms, at the smaller argument
+///   x.
+/// - The arithmetic allowance: 256 roundings of the uncancelled magnitude. They cover at most
+///   `ASYMPTOTIC_MIN_X` recurrence steps (five operations each), 20 two-operation delta updates, 10
+///   three-operation tail updates, logarithms, products and the compensated final assembly. libm
+///   0.2.16 log.rs and log1p.rs document errors below one ulp; two unit roundoffs per logarithm are
+///   included. The allowance itself is not rounded outward.
 pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64) {
     if !(x.is_finite() && x > 0.0 && shift.is_finite() && shift >= 0.0) {
         return (f64::NAN, f64::NAN);
@@ -406,7 +393,7 @@ pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64
         inverse * tail,
         -recurrence,
     ];
-    let mut sum = crate::sparse_grid::CompensatedSum::default();
+    let mut sum = crate::roundoff::CompensatedSum::default();
     for term in terms {
         sum.add(term);
     }
@@ -420,46 +407,41 @@ pub(crate) fn ln_gamma_shift_gap_with_error(mut x: f64, shift: f64) -> (f64, f64
     )
 }
 
-/// Binet's remainder `r(x) = lnΓ(x) − (x − ½) ln x + x − ½ ln 2π` of Stirling's
-/// formula, for `x > 0`; `NaN` otherwise. Correct to a few ulps relative from
-/// `x = 1` on and to about 17 ulps just below it, where the formula cancels
-/// `O(x ln x)` magnitudes down to `r(x) ≈ 1/(12x)`.
+/// Binet's remainder `r(x) = lnΓ(x) − (x − ½) ln x + x − ½ ln 2π` of Stirling's formula, for
+/// `x > 0`; `NaN` otherwise. Correct to a few ulps relative from `x = 1` on and to about 17 ulps
+/// just below it, where the formula cancels `O(x ln x)` magnitudes down to `r(x) ≈ 1/(12x)`.
 #[inline]
 pub fn ln_gamma_binet_remainder(x: f64) -> f64 {
     binet_walk(x, 0).0
 }
 
-/// The Stirling gap `g(x) = x ln x − x − lnΓ(x) = ½ ln x − ½ ln 2π − r(x)` for
-/// `x > 0`, `NaN` otherwise; correct to a few ulps of `½|ln x| + ½ ln 2π + r(x)`,
-/// where forming it from `lnΓ` cancels `O(x ln x)` magnitudes. The three terms
-/// cancel only where `g` crosses zero, near `x = 2π`.
+/// The Stirling gap `g(x) = x ln x − x − lnΓ(x) = ½ ln x − ½ ln 2π − r(x)` for `x > 0`, `NaN`
+/// otherwise; correct to a few ulps of `½|ln x| + ½ ln 2π + r(x)`. The three terms cancel only
+/// where `g` crosses zero, near `x = 2π`.
 #[inline]
 pub fn stirling_gap(x: f64) -> f64 {
     stirling_gap_stack(x, 0).0
 }
 
-/// [`stirling_gap`] and its derivatives `[g′(x), g″(x), …]` through the first
-/// `orders` entries (at most five), zero past them; for `x ≤ 0` or non-finite `x`
-/// the value and those entries are `NaN`. Entry `m` is `D^m ln x − ψ_m(x)`, laid out
-/// as [`polygamma_stack`] lays out `ψ_m`.
+/// [`stirling_gap`] and its derivatives `[g′(x), g″(x), …]` through the first `orders` entries (at
+/// most five), zero past them; for `x ≤ 0` or non-finite `x` the value and those entries are `NaN`.
+/// Entry `m` is `D^m ln x − ψ_m(x)`, laid out as [`polygamma_stack`] lays out `ψ_m`.
 ///
-/// Where a likelihood carries `x ln x − x − lnΓ(x)` (the Gamma shape, the Beta
-/// precision), its derivatives formed from [`polygamma_stack`] cancel
-/// `O(x^{−m})` magnitudes down to `O(x^{−m−1})`; here every entry is correct to
-/// a few ulps relative. The entries come from one walk, and none depends on
-/// `orders`.
+/// Where a likelihood carries `x ln x − x − lnΓ(x)` (the Gamma shape, the Beta precision), its
+/// derivatives formed from [`polygamma_stack`] cancel `O(x^{−m})` magnitudes down to
+/// `O(x^{−m−1})`; here every entry is correct to a few ulps relative and none depends on `orders`.
 #[inline(always)]
 pub fn stirling_gap_stack(x: f64, orders: usize) -> (f64, [f64; 5]) {
     let (remainder, derivatives) = binet_walk(x, orders);
     (0.5 * x.ln() - HALF_LN_TWO_PI - remainder, derivatives)
 }
 
-/// Binet's remainder `r(x)` and the first `orders` derivatives of
-/// `½ ln x − r(x)`, which are the Stirling gap's.
+/// Binet's remainder `r(x)` and the first `orders` derivatives of `½ ln x − r(x)`, which are the
+/// Stirling gap's.
 ///
 /// `r` is completely monotone and satisfies `r(x) = r(x + 1) + t(x)` with
-/// `t(x) = (x + ½) ln(1 + 1/x) − 1`. In `u = 1/(2x + 1)`, `v = 1/x`,
-/// `v′ = 1/(x + 1)`, `p = v v′` and `s = v + v′`,
+/// `t(x) = (x + ½) ln(1 + 1/x) − 1`. In `u = 1/(2x + 1)`, `v = 1/x`, `v′ = 1/(x + 1)`, `p = v v′`
+/// and `s = v + v′`,
 ///
 /// - `t = atanh(u)/u − 1` ([`atanh_excess`] at `u²`) and `t′ = −2u(p/4 − t)`, where
 ///   `p/4 = u²/(1 − u²)` is about three times `t`;
@@ -467,13 +449,13 @@ pub fn stirling_gap_stack(x: f64, orders: usize) -> (f64, [f64; 5]) {
 ///   `t⁽⁵⁾ = −6 p² s (2v² + p + 2v′²)`, each one product of positive terms.
 ///
 /// Below `x = 1`, where `u²` leaves the series' range, `t` and `t′` are formed from
-/// `ln(1 + 1/x) = −ln(x v′)` itself (finite down to the smallest subnormal `x`).
-/// Next to `x = 1` that `t` cancels to a twenty-fifth of its terms, which costs
-/// `r` about 17 ulps there; the derivatives' `1/(2x)` keeps them to a few.
+/// `ln(1 + 1/x) = −ln(x v′)` itself (finite down to the smallest subnormal `x`). Next to `x = 1`
+/// that `t` cancels to a twenty-fifth of its terms, which costs `r` about 17 ulps there; the
+/// derivatives' `1/(2x)` keeps them to a few.
 ///
-/// From the asymptotic switch on, `r` is its Bernoulli series. The derivatives of
-/// `½ ln x`, of every step and of the series' leading term share the sign
-/// `(−1)^m` at entry `m`, so the sums do not cancel.
+/// From the asymptotic switch on, `r` is its Bernoulli series. The derivatives of `½ ln x`, of
+/// every step and of the series' leading term share the sign `(−1)^m` at entry `m`, so the sums do
+/// not cancel.
 #[inline(always)]
 fn binet_walk(x: f64, orders: usize) -> (f64, [f64; STACK_ORDERS]) {
     let orders = orders.min(STACK_ORDERS);

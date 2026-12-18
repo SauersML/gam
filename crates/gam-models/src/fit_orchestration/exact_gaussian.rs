@@ -420,8 +420,8 @@ fn deterministic_gaussian_standard_fit(
             // the penalties are not one operator. Normalizing the shares to the
             // rank used to hide that, so it refuses instead (#2901).
             let joint_penalty_rank = u.ncols();
-            let mut measured_infinite_trace = gam_math::sparse_grid::CompensatedSum::default();
-            let mut infinite_trace_band = gam_math::sparse_grid::CompensatedSum::default();
+            let mut measured_infinite_trace = gam_math::roundoff::CompensatedSum::default();
+            let mut infinite_trace_band = gam_math::roundoff::CompensatedSum::default();
             for ((&trace, &band), face) in raw_traces
                 .iter()
                 .zip(trace_bands.iter())

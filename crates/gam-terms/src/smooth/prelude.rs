@@ -16,9 +16,7 @@ use crate::basis::{
     sum_to_zero_transform,
 };
 
-pub use crate::basis::{
-    matern_operator_penalty_triplet_at_length_scale, matern_operator_penalty_triplet_from_metadata,
-};
+pub use crate::basis::matern_operator_penalty_triplet_at_length_scale;
 
 use gam_problem::penalty_matrix::kronecker_product;
 

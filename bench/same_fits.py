@@ -166,8 +166,11 @@ def write(path):
             return {"error": f"process ended with {done.returncode}: {done.stderr[-200:]}"}
         return json.loads(done.stdout.splitlines()[-1])
 
+    results = {}
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        results = dict(zip(FITS, pool.map(run, FITS)))
+        for formula, result in zip(FITS, pool.map(run, FITS)):
+            results[formula] = result
+            print(f"{result.get('seconds', '-'):>7} s  {formula} {FITS[formula] or ''}", flush=True)
     with open(path, "w") as file:
         json.dump(results, file, indent=1)
     refused = [f for f, r in results.items() if "error" in r]

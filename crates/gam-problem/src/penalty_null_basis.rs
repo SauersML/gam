@@ -1,89 +1,62 @@
-//! The null space a penalty's declared nullity names, and what survives of it
-//! under a coefficient map (gam#3023).
+//! The null space that a penalty's declared nullity names, and how much of it survives a
+//! coefficient map (#3023).
 //!
-//! A block declares `nullspace_dims[k]`, the structural nullity of penalty `S`.
-//! That is a fact about the exact matrix. The stored one only approximates it:
-//! its null eigenvalues sit at `O(u·‖S‖)`, not at zero. The identifiability
-//! canonicaliser reparameterises a block as `β = Tθ`, where `T` has
-//! orthonormal columns. `T` is a column selection `I[:, K]` or an orthonormal
-//! `V_b`, and the reduced penalty is `TᵀST`. For PSD `S`,
-//! `uᵀTᵀSTu = ‖S^{1/2}Tu‖²`, so `TᵀSTu = 0` exactly when `Tu ∈ ker S`. `T` is
-//! injective, so with an orthonormal null basis `N` (`p × m`) of `S`:
+//! A block declares `nullspace_dims[k]`, the nullity `m` of its exact penalty `S`. In the stored
+//! matrix those `m` eigenvalues are of size `O(u·‖S‖)`, not zero. The identifiability canonicaliser
+//! sets `β = Tθ` with orthonormal columns `T` (a column selection `I[:, K]` or a `V_b`), so the
+//! penalty becomes `TᵀST`. For PSD `S`, `uᵀTᵀSTu = ‖S^{1/2}Tu‖²`, so `TᵀSTu = 0` exactly when
+//! `Tu ∈ ker S`. `T` is injective, so with an orthonormal null basis `N` (`p × m`) of `S`:
 //!
 //! ```text
 //! nullity(TᵀST) = dim(ker S ∩ range T) = m − rank((I − TTᵀ) N).
 //! ```
 //!
-//! A null vector `Nc` lies in `range T` exactly when `(I − TTᵀ)Nc = 0`. The
-//! dimension `m` alone does not determine this. A basis does.
+//! The number `m` alone does not determine this; a basis does.
 //!
-//! # The basis, from the declaration
+//! # The basis, and its error
 //!
-//! Given `m`, the null basis is the eigenvectors of the stored matrix's `m`
-//! smallest eigenvalues `λ̂₀ ≤ … ≤ λ̂_{m−1}`. How close those eigenvectors are
-//! to the exact null space is a Davis–Kahan question. Let
-//! `E = p·ε·‖S‖₂ + formation_band` be the eigensolver's Weyl band plus the
-//! producer's bound on the stored matrix's formation error. Then:
+//! The basis `N̂` is the eigenvectors of the `m` smallest stored eigenvalues `λ̂₀ ≤ … ≤ λ̂_{m−1}`.
+//! Let `E = p·ε·‖S‖₂ + formation_band` be the eigensolver's Weyl band plus the producer's bound on
+//! the stored matrix's formation error. Then
 //!
-//! * the residual `ρ = max_{i<m} |λ̂ᵢ| + E` bounds `‖S N̂‖₂` for the computed
-//!   `N̂`;
-//! * `δ = λ̂_m − E − ρ` bounds from below the separation between `N̂ᵀSN̂`'s
-//!   spectrum (inside `[−ρ, ρ]`) and `S`'s remaining eigenvalues (each at least
-//!   `λ̂_m − E`, by Weyl).
+//! * `ρ = max_{i<m} |λ̂ᵢ| + E` bounds the residual `‖S N̂‖₂`;
+//! * `δ = λ̂_m − E − ρ` bounds from below the gap between the spectrum of `N̂ᵀSN̂` (inside
+//!   `[−ρ, ρ]`) and the other eigenvalues of `S` (at least `λ̂_m − E`, by Weyl).
 //!
-//! When `δ > 0`, `‖sin Θ(N̂, ker S)‖₂ ≤ ρ/δ` (Davis and Kahan 1970, the sin Θ
-//! theorem in residual form), and `min_Q ‖N̂ − N₀Q‖₂ ≤ √2·sin Θ` for an
-//! orthonormal basis `N₀` of `ker S`. The eigensolver's loss of orthogonality,
-//! `p·ε`, is added to that.
+//! If `δ > 0`, `‖sin Θ(N̂, ker S)‖₂ ≤ ρ/δ` (Davis and Kahan 1970, the sin Θ theorem in residual
+//! form), and `min_Q ‖N̂ − N₀Q‖₂ ≤ √2·sin Θ` for an orthonormal basis `N₀` of `ker S`. The
+//! eigensolver's loss of orthogonality, `p·ε`, is added.
 //!
-//! When `δ ≤ 0`, the declared null space is not separated from the rest of
-//! the spectrum at the stored matrix's resolution. Davis–Kahan then bounds
-//! nothing (`sin Θ` may be 1). The stored matrix does not determine which
-//! `m`-dimensional subspace is `ker S`, so no basis drawn from it certifies a
-//! positive reduced nullity, and no basis is taken. The certified reduced
-//! nullity is then 0, which is a lower bound. The reduced penalty's rank is
-//! then read by the spectral rule alone, as for any undeclared penalty. This is
-//! a decision the problem's own quantities make (the residual `ρ` against the
-//! gap `λ̂_m − E`), and 0 is the largest nullity they certify. It is not a
-//! retry after a failure. What it can cost is the cap on the reduced penalty:
-//! a reduced null direction stored above the band stays in the root. The
-//! unreduced penalty keeps its own declaration.
+//! If `δ ≤ 0`, the stored matrix does not determine which `m`-dimensional subspace is `ker S`, and
+//! the bound says nothing. No basis is taken, the certified reduced nullity is 0, and the spectral
+//! rule alone reads the rank, as for a penalty without a declaration. The cost is that a reduced
+//! null direction stored above the band stays in the root.
 //!
-//! `ρ` includes the stored null eigenvalues themselves. They are the part of
-//! the formation error that shows up in the null space, so a producer that
-//! passes `formation_band = 0` still has its visible rounding counted. If the
-//! true error is larger than the bound, a null direction that lies in `range T`
-//! reads as resolved. That understates the reduced nullity, which is the safe
-//! direction.
+//! `ρ` contains the stored null eigenvalues, the visible part of the formation error, so a producer
+//! that passes `formation_band = 0` still has it counted. If the true error exceeds the bound, a
+//! null direction inside `range T` reads as resolved, which understates the reduced nullity: the
+//! safe direction.
 //!
 //! # What an error in the basis can cost
 //!
-//! A declared nullity only caps the rank the spectral rule would keep, so
-//! overstating it is the dangerous direction. Suppose the singular values of
-//! the formed `R = N̂ − T(TᵀN̂)` sit within `b` of those of `(I − TTᵀ)N₀`. A
-//! column counted null then has computed singular value at most `b`, so its
-//! exact component outside `range T` is at most `2b`. Its null vector `n`
-//! therefore pulls back to a reduced direction `u = Tᵀn` with
-//! `‖u‖² ≥ 1 − 4b²`. Since `Tu = n − (I − TTᵀ)n`, its reduced curvature is
-//! `(Tu)ᵀS(Tu) ≤ 4b²·‖S‖₂`. By Courant–Fischer, the cap removes only reduced
-//! eigenvalues at or below `4b²‖S‖₂/(1 − 4b²)`.
+//! A declared nullity caps the rank that the spectral rule would keep, so overstating it is the
+//! dangerous direction. Suppose the singular values of the formed `R = N̂ − T(TᵀN̂)` are within `b`
+//! of those of `(I − TTᵀ)N₀`. A column counted as null has a computed singular value of at most
+//! `b`, so its exact part outside `range T` is at most `2b`. Its null vector `n` pulls back to
+//! `u = Tᵀn` with `‖u‖² ≥ 1 − 4b²`, and since `Tu = n − (I − TTᵀ)n`, the reduced curvature is
+//! `(Tu)ᵀS(Tu) ≤ 4b²·‖S‖₂`. By Courant–Fischer the cap removes only reduced eigenvalues at or below
+//! `4b²‖S‖₂/(1 − 4b²)`.
 //!
-//! The reduced matrix inherits the stored penalty's absolute rounding, so an
-//! eigenvalue below `S`'s own resolution `p·ε·‖S‖₂ + formation_band` is not a
-//! measurement. The pulled-back declaration is therefore used only when
-//! `4b²‖S‖₂ ≤ resolution·(1 − 4b²)`. Otherwise the error bound cannot keep an
-//! over-cut below what the stored penalty resolves, so again 0 is the largest
-//! certified nullity, and the spectral rule decides alone. Every quantity in
-//! this test is computed from the problem: `S`'s spectrum and rounding band,
-//! the producer's formation band, and `T`'s measured orthonormality defect.
-//! The constants `4`, `√2` and the `γ_k` growth factors come from the bounds
-//! above. None of them is a tuning choice.
+//! The stored penalty cannot tell an eigenvalue below its own resolution
+//! `p·ε·‖S‖₂ + formation_band` from zero. So the pulled-back declaration is used only when
+//! `4b²‖S‖₂ ≤ resolution·(1 − 4b²)`; otherwise the certified nullity is again 0. The constants `4`,
+//! `√2` and the growth factors `γ_k` come from these bounds; none is tuned.
 //!
 //! # Block-local penalties
 //!
-//! A [`PenaltyMatrix::Blockwise`] penalty declares the nullity of its `local`
-//! matrix. That is the convention the block solver roots it by. At block
-//! width, its null space is `local`'s null space embedded at `col_range`, plus
+//! A [`PenaltyMatrix::Blockwise`] penalty declares the nullity of its `local` matrix. At block
+//! width its null space is that of `local`, embedded at `col_range`, plus every coefficient axis
+//! outside `col_range`; those axes are exact.
 //! every coefficient axis outside `col_range`. Those axes are exact.
 
 use crate::PenaltyMatrix;
@@ -140,14 +113,13 @@ impl std::fmt::Display for PenaltyNullBasisError {
 
 impl std::error::Error for PenaltyNullBasisError {}
 
-/// An orthonormal basis of a subspace of a penalty's exact null space, with a
-/// bound on its distance from the exact one (see the module documentation).
+/// An orthonormal basis of a subspace of a penalty's exact null space, with a bound on its error.
+/// The module documentation derives both.
 #[derive(Clone, Debug)]
 pub struct PenaltyNullBasis {
     /// `p × m`, orthonormal columns.
     basis: Array2<f64>,
-    /// Bound on `min_Q ‖basis − N₀Q‖₂` for an orthonormal `N₀` of the exact
-    /// null subspace the columns approximate.
+    /// Bound on `min_Q ‖basis − N₀Q‖₂`, for an orthonormal basis `N₀` of the exact subspace.
     subspace_error: f64,
     /// `‖S‖₂` of the stored penalty.
     penalty_norm: f64,
@@ -157,16 +129,12 @@ pub struct PenaltyNullBasis {
 }
 
 impl PenaltyNullBasis {
-    /// The null basis that `declared_nullity` names for `penalty`, taken from
-    /// its stored spectrum. `formation_band` is the producer's bound, in
-    /// eigenvalue units, on the error its construction left in the stored
-    /// matrix. Callers without such a bound pass 0, as they do for
-    /// [`crate::structural_penalty_root`].
+    /// The null basis that `declared_nullity` names, from the spectrum of the stored `penalty`.
     ///
-    /// When the declared null space is not separated from the rest of the
-    /// spectrum, or the basis is too uncertain to certify, the dense part
-    /// contributes no columns. Fewer columns can only understate a pulled-back
-    /// nullity.
+    /// `formation_band` is the producer's bound, in eigenvalue units, on the error its construction
+    /// left in the stored matrix; pass 0 without one, as for [`crate::structural_penalty_root`].
+    /// When the declared null space is not separated from the rest of the spectrum, the dense part
+    /// has no columns, which can only understate a pulled-back nullity.
     pub fn from_declared_nullity(
         penalty: &PenaltyMatrix,
         declared_nullity: usize,
@@ -200,25 +168,24 @@ impl PenaltyNullBasis {
         }
     }
 
-    /// Dimension of the null subspace the basis spans.
+    /// Number of null directions in the basis.
     pub fn nullity(&self) -> usize {
         self.basis.ncols()
     }
 
-    /// The orthonormal basis, `p × nullity`.
+    /// `p × nullity`, orthonormal columns.
     pub fn basis(&self) -> &Array2<f64> {
         &self.basis
     }
 
-    /// Bound on the basis's distance from the exact null subspace.
+    /// Bound on the distance between the basis and the exact null subspace.
     pub fn subspace_error(&self) -> f64 {
         self.subspace_error
     }
 
-    /// The certified nullity of `TᵀST` for a `transform` `T` (`p × r`, `r ≤ p`)
-    /// with orthonormal columns: `m − rank((I − TTᵀ)N)`, where the rank counts
-    /// the singular values above their error band. It is 0 when that band is
-    /// too wide to certify (see the module documentation).
+    /// The certified nullity of `TᵀST` for a `transform` `T` (`p × r`, `r ≤ p`) with orthonormal
+    /// columns: `m − rank((I − TTᵀ)N)`, counting the singular values above their error band. It is
+    /// 0 when that band is too wide to certify, so it is a lower bound.
     pub fn pulled_back_nullity(
         &self,
         transform: &Array2<f64>,
@@ -236,22 +203,18 @@ impl PenaltyNullBasis {
         if m == 0 || r == 0 {
             return Ok(0);
         }
-        // `T` is square with orthonormal columns, so it is invertible and
-        // `TᵀST` is a congruence of `S`: nullity is preserved exactly.
+        // A square `T` is invertible and `TᵀST` a congruence of `S`, which keeps the nullity.
         if r == p {
             return Ok(m);
         }
-        // The residual `R = N − T(TᵀN)`. Entrywise, its formation error is at
-        // most `γ_{p+r+1}(|N| + |T||T|ᵀ|N|)` (an inner product of depth `p`,
-        // one of depth `r`, one subtraction). `‖|N|‖_F = √m`, and
-        // `‖|T||T|ᵀ|N|‖₂ ≤ ‖T‖_F²·‖N‖_F = r·√m`.
+        // The formation error of `R = N − T(TᵀN)` is entrywise at most
+        // `γ_{p+r+1}(|N| + |T||T|ᵀ|N|)` (inner products of depth `p` and `r`, one subtraction),
+        // with `‖|N|‖_F = √m` and `‖|T||T|ᵀ|N|‖₂ ≤ ‖T‖_F²·‖N‖_F = r·√m`.
         let projected = transform.t().dot(&self.basis);
         let residual = &self.basis - &transform.dot(&projected);
         let formation = accumulation_growth(p + r + 1) * (r as f64 + 1.0) * (m as f64).sqrt();
-        // `T`'s measured distance from orthonormality. `TTᵀ` differs from the
-        // orthogonal projector onto `range T` by at most `d(1 + d)`, where
-        // `d ≥ ‖TᵀT − I‖₂`. That bound includes the Gram's own formation error,
-        // `γ_p·‖T‖_F² = γ_p·r`.
+        // `TTᵀ` differs from the orthogonal projector onto `range T` by at most `d(1 + d)`, where
+        // `d ≥ ‖TᵀT − I‖₂` includes the Gram's own formation error `γ_p·‖T‖_F² = γ_p·r`.
         let mut gram = transform.t().dot(transform);
         for i in 0..r {
             gram[[i, i]] -= 1.0;
@@ -297,9 +260,7 @@ impl PenaltyNullBasis {
         if m == 0 {
             return Ok(empty(0.0, 0.0));
         }
-        // The declaration says the exact penalty is zero, so every axis is null.
-        // The reduced curvature of any direction is then 0, which is within any
-        // resolution.
+        // The exact penalty is zero, so every axis is null and carries no curvature.
         if m == p {
             return Ok(Self {
                 basis: Array2::eye(p),
@@ -343,8 +304,7 @@ impl PenaltyNullBasis {
         })
     }
 
-    /// The block-width basis of a block-local penalty: every axis outside
-    /// `col_range` (exact), then the local basis embedded at `col_range`.
+    /// The basis at block width: every axis outside `col_range`, then the local basis.
     fn embedded(self, col_range: std::ops::Range<usize>, total_dim: usize) -> Self {
         let outside: Vec<usize> = (0..total_dim).filter(|i| !col_range.contains(i)).collect();
         let local_nullity = self.basis.ncols();
@@ -364,19 +324,17 @@ impl PenaltyNullBasis {
     }
 }
 
-/// Whether null columns counted within `band` can cost only curvature that
-/// the stored penalty does not resolve: `4b²‖S‖₂ ≤ resolution·(1 − 4b²)`.
+/// Whether null columns counted within `band` can cost only curvature that the stored penalty does
+/// not resolve: `4b²‖S‖₂ ≤ resolution·(1 − 4b²)`.
 fn over_cut_is_unresolved(band: f64, penalty_norm: f64, resolution: f64) -> bool {
     let q = 4.0 * band * band;
     q < 1.0 && q * penalty_norm <= resolution * (1.0 - q)
 }
 
-/// The declared nullity of `penalty` carried to the reduced penalty `TᵀST`,
-/// at the reduced penalty's full width.
+/// The declared nullity of `penalty` carried to the reduced penalty `TᵀST`, at its full width.
 ///
-/// A square `T` is a congruence, so it carries the block-width declaration
-/// unchanged. For a block-local penalty, that is `declared + (p − w)`. A
-/// narrowing `T` is answered by [`PenaltyNullBasis::pulled_back_nullity`].
+/// A square `T` is a congruence and keeps the block-width nullity, which for a block-local penalty
+/// is `declared + (p − w)`. A narrower `T` goes through [`PenaltyNullBasis::pulled_back_nullity`].
 pub fn pulled_back_declared_nullity(
     penalty: &PenaltyMatrix,
     declared_nullity: usize,
@@ -399,9 +357,8 @@ pub fn pulled_back_declared_nullity(
         .pulled_back_nullity(transform)
 }
 
-/// The declared nullity of `penalty` at block width. A block-local penalty
-/// declares its local matrix's nullity, and the axes outside its columns
-/// are null too.
+/// The declared nullity at block width: a block-local penalty declares that of its local matrix,
+/// and the axes outside its columns are null too.
 fn block_width_declared_nullity(
     penalty: &PenaltyMatrix,
     declared_nullity: usize,

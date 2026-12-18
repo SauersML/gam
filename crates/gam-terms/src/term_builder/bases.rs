@@ -221,6 +221,11 @@ impl Smooth<'_> {
         .to_string())
     }
 
+    /// The least and the greatest value of the variable on `axis`.
+    fn range(&self, axis: usize) -> Result<(f64, f64), String> {
+        col_minmax(&self.vars[axis], self.column(self.cols[axis]))
+    }
+
     /// An open spline of `x`: the size the formula gives, or a default of at most
     /// `widest` functions that `support` distinct values can identify.
     fn spline_size(
@@ -275,7 +280,7 @@ impl Smooth<'_> {
             self.options,
             &self.names(),
             x,
-            col_minmax(x)?,
+            self.range(continuous)?,
             None,
             size.degree,
             size.internal_knots,
@@ -311,7 +316,7 @@ impl Smooth<'_> {
         validate_known_options("s", self.options, BSPLINE_SMOOTH_OPTION_KEYS)?;
         let col = self.only_column()?;
         let x = self.column(col);
-        let range = col_minmax(x)?;
+        let range = self.range(0)?;
         if let Some(wrap) = parse_wraps(self.options, self.vars, &[false])?.remove(0) {
             return self.wrapped_spline(col, wrap.declared(range.0, &self.vars[0])?);
         }
@@ -432,7 +437,7 @@ impl Smooth<'_> {
         validate_known_options("cyclic", self.options, CYCLIC_SMOOTH_OPTION_KEYS)?;
         let col = self.only_column()?;
         let wrap = parse_wraps(self.options, self.vars, &[true])?.remove(0).unwrap_or_default();
-        self.wrapped_spline(col, wrap.or_observed(col_minmax(self.column(col))?)?)
+        self.wrapped_spline(col, wrap.or_observed(self.range(0)?)?)
     }
 
     /// A B-spline that wraps after `period`, on a uniform grid of knots.
@@ -545,7 +550,7 @@ impl Smooth<'_> {
         for &axis in &order {
             let in_margin = |error: String| format!("tensor margin {axis}: {error}");
             let x = self.column(self.cols[axis]);
-            let range = col_minmax(x)?;
+            let range = self.range(axis)?;
             let domain = domains[axis];
             if let Some(domain) = domain {
                 if wraps[axis].is_some() {
@@ -1032,8 +1037,8 @@ impl Smooth<'_> {
         // The kernel of a wrapping axis is exact for one variable. For several there is
         // only a sum of one-axis kernels, which holds no interaction between them.
         let period = match self.cols {
-            &[col] => match parse_wraps(options, self.vars, &[false])?.remove(0) {
-                Some(wrap) => Some(wrap.or_observed(col_minmax(self.column(col))?)?.1),
+            [_] => match parse_wraps(options, self.vars, &[false])?.remove(0) {
+                Some(wrap) => Some(wrap.or_observed(self.range(0)?)?.1),
                 None => None,
             },
             _ => {

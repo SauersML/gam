@@ -1,7 +1,8 @@
 //! The log-sum-exp of a categorical distribution named by its logits.
 //!
-//! A logit vector `z ∈ [−∞, ∞)^K` with at least one finite entry names the distribution `softmax z`. A `−∞` logit is a
-//! category of probability zero. `NaN` and `+∞` name no distribution and are refused.
+//! A logit vector `z ∈ [−∞, ∞)^K` with at least one finite entry names the distribution
+//! `softmax z`. A `−∞` logit is a category of probability zero. `NaN` and `+∞` name no distribution
+//! and are refused.
 
 use std::fmt;
 
@@ -10,11 +11,9 @@ use crate::probability::positive_log_sum_exp;
 /// A logit vector that names no categorical distribution.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CategoricalError {
-    /// A logit vector with no entries.
     Empty,
     /// A logit that is `NaN` or `+∞`.
     InvalidLogit { index: usize, value: f64 },
-    /// Every logit is `−∞`, so no category has positive probability.
     NoSupport,
 }
 
@@ -36,7 +35,7 @@ impl fmt::Display for CategoricalError {
 
 impl std::error::Error for CategoricalError {}
 
-/// `lse(z) = log Σ_i e^{z_i}`, through [`positive_log_sum_exp`]'s max-shifted compensated sum.
+/// `lse(z) = log Σ_i e^{z_i}`, through [`positive_log_sum_exp`]'s compensated sum.
 pub fn log_sum_exp(logits: &[f64]) -> Result<f64, CategoricalError> {
     if logits.is_empty() {
         return Err(CategoricalError::Empty);

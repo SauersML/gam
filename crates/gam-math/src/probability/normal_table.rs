@@ -1,25 +1,29 @@
-//! The table route for the standard normal's `Φ`, `φ` and scaled tail `Q(t) = e^{t²/2}·Φ(−t)` (#2946, #2928).
+//! The table route for the standard normal's `Φ`, `φ` and scaled tail `Q(t) = e^{t²/2}·Φ(−t)`
+//! (#2946, #2928).
 //!
-//! It reads one exponential for both `Φ` and `φ`, calls no `erfc`, and uses no fused multiply-add in its polynomials:
-//! generic x86-64 builds lower `mul_add` to a library call.
-//! - **φ** is [`normal_pdf`](super::normal_pdf)'s own computation, shared through its parts, so it is bitwise
-//!   `normal_pdf(x)`.
-//! - **Central, `|x| < 0.75`:** `Φ(x) = ½ + x·P(x²)`, with `P` of degree 10 and its constant term split high and low.
-//! - **Otherwise, `t = |x|`:** `Φ(−t) = E·Q(t)·(1 − ½·res)`, where `E = exp(−½·fl(t²))` is `φ`'s exponential and
-//!   `res = t² − fl(t²)` is its exact square residual. Then `Φ(t) = 1 − Φ(−t)`.
-//! - **`Q` on `[0, 8)`:** 16 pieces of width `½` about their midpoints `c`. Each is `c₀ʰⁱ + (c₀ˡᵒ + v·E(v))` with
-//!   `v = t − c`, degree 14, and `E` by Estrin's scheme.
-//! - **`Q` on `[8, ∞)`:** `Q = r·K(r²)`, `r = 1/t`, with `K` of degree 12 in `s = r²` on `[0, 1/64]`.
-//! - **`N = 1 − t·R` for the Mills owner:** its own 16 pieces at degree 14 and, past 8, `N = s·K_N(s)` with `K_N` of
-//!   degree 13, so the owner never forms the cancelling `1 − t·R`. The owner `normal_left_tail_ratios` reads `R = Q·√(2π)`
-//!   and `N` from here, with bounds from the proven constants.
+//! It reads one exponential for both `Φ` and `φ`, calls no `erfc`, and uses no fused
+//! multiply-add in its polynomials: generic x86-64 builds lower `mul_add` to a library call.
+//! - **φ** is [`normal_pdf`](super::normal_pdf)'s own computation, shared through its parts.
+//! - **Central, `|x| < 0.75`:** `Φ(x) = ½ + x·P(x²)`, with `P` of degree 10 and its constant
+//!   term split high and low.
+//! - **Otherwise, `t = |x|`:** `Φ(−t) = E·Q(t)·(1 − ½·res)`, where `E = exp(−½·fl(t²))` is
+//!   `φ`'s exponential and `res = t² − fl(t²)` its exact square residual. Then
+//!   `Φ(t) = 1 − Φ(−t)`.
+//! - **`Q` on `[0, 8)`:** 16 pieces of width `½` about their midpoints `c`. Each is
+//!   `c₀ʰⁱ + (c₀ˡᵒ + v·E(v))` with `v = t − c`, degree 14, and `E` by Estrin's scheme.
+//! - **`Q` on `[8, ∞)`:** `Q = r·K(r²)`, `r = 1/t`, with `K` of degree 12 in `s = r²` on
+//!   `[0, 1/64]`.
+//! - **`N = 1 − t·R` for `normal_left_tail_ratios`:** its own 16 pieces at degree 14 and,
+//!   past 8, `N = s·K_N(s)` with `K_N` of degree 13, so the cancelling `1 − t·R` is never
+//!   formed.
 //!
-//! The coefficients are 48-node Chebyshev interpolants at 50 digits (`phi_fit.py 0.75 16 14 12 10 0.5`),
-//! rounded to `f64`. `N`'s come from the same generator fitting `1 − t·M(t)`. This module's tests PROVE the published
-//! constants [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] and [`NORMAL_CDF_RELATIVE_ERROR`] from IEEE-754 semantics and the
-//! cited `libm::exp` contract. They do not rely on a grid of measurements. Each piece's approximation error is bounded
-//! by a certified Taylor model of `Q` minus the stored polynomial, over a covering of the piece. The evaluation's rounding is propagated a priori through the same
-//! operation tree.
+//! The coefficients are 48-node Chebyshev interpolants at 50 digits, rounded to `f64`. This
+//! module's tests PROVE the published constants [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`],
+//! `POSITIVE_PART_RATIO_RELATIVE_ERROR` and [`NORMAL_CDF_RELATIVE_ERROR`] from IEEE-754
+//! semantics and the cited `libm::exp` contract, not from a grid of measurements. Each piece's
+//! approximation error is bounded by a certified Taylor model of the function minus the stored
+//! polynomial, over a covering of the piece. The evaluation's rounding is propagated a priori
+//! through the same operation tree.
 
 use super::{normal_density_parts, finish_normal_density, square_residual};
 
@@ -47,10 +51,9 @@ const CENTRAL: [f64; CENTRAL_DEGREE + 1] = [
 /// The low word of `CENTRAL[0]`.
 const CENTRAL_LOW: f64 = -2.492343151805567e-17;
 
-/// Pieces of `Q` on `[0, 8)`.
+/// Pieces of `Q` on `[0, 8)`, and of `N`.
 const PIECE_COUNT: usize = 16;
 
-/// Width of each piece.
 const PIECE_WIDTH: f64 = 0.5;
 
 /// `1/PIECE_WIDTH`: `floor(t·PIECE_SCALE)` indexes the piece.
@@ -389,35 +392,39 @@ const RATIO_TAIL: [f64; RATIO_TAIL_DEGREE + 1] = [
 /// The low word of `RATIO_TAIL[0]`.
 const RATIO_TAIL_LOW: f64 = -1.4836642522860837e-19;
 
-/// A bound on the relative error of [`normal_scaled_tail`] at every `t ≥ 0`, relative to the COMPUTED value:
-/// `|Q̂ − Q(t)| ≤ NORMAL_SCALED_TAIL_RELATIVE_ERROR·Q̂`. It is derived, not measured.
-/// `scaled_tail_constant_covers_its_proof_and_is_within_twice_of_it` recomputes the proof: each piece's certified
-/// approximation error plus its a priori evaluation rounding, and the same for the reciprocal tail. It asserts that this
-/// constant covers the worst and is within twice of it.
+/// A bound on the relative error of [`normal_scaled_tail`] at every `t ≥ 0`, relative to the
+/// COMPUTED value: `|Q̂ − Q(t)| ≤ NORMAL_SCALED_TAIL_RELATIVE_ERROR·Q̂`. It is derived:
+/// `scaled_tail_constant_covers_its_proof_and_is_within_twice_of_it` recomputes each piece's
+/// certified approximation error plus its a priori evaluation rounding, and the same for the
+/// reciprocal tail, and asserts that this constant covers the worst and is within twice of it.
 pub const NORMAL_SCALED_TAIL_RELATIVE_ERROR: f64 = 4.0e-16;
 
-/// A bound on the relative error of [`positive_part_ratio`] at every `t ≥ 0` where its value is a normal double,
-/// relative to the COMPUTED value. It is derived the way [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] is, in
-/// `positive_part_ratio_constant_covers_its_proof_and_is_within_twice_of_it`. The reciprocal tail's `s = fl(r²)` enters
-/// `N = s·K_N` undamped, so it adds about `3u` that `Q`'s `r·K` does not.
+/// A bound on the relative error of [`positive_part_ratio`] at every `t ≥ 0` where its value is
+/// a normal double, relative to the COMPUTED value. It is derived as
+/// [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] is, in
+/// `positive_part_ratio_constant_covers_its_proof_and_is_within_twice_of_it`. The reciprocal
+/// tail's `s = fl(r²)` enters `N = s·K_N` undamped, so it adds about `3u` that `Q`'s `r·K` does
+/// not.
 pub(super) const POSITIVE_PART_RATIO_RELATIVE_ERROR: f64 = 8.0e-16;
 
-/// A bound on the relative error of [`normal_cdf_and_pdf`]'s `Φ`, relative to the COMPUTED value, wherever that value is
-/// a normal double: `|Φ̂ − Φ(x)| ≤ NORMAL_CDF_RELATIVE_ERROR·Φ̂ + NORMAL_CDF_UNDERFLOW_FLOOR`.
+/// A bound on the relative error of [`normal_cdf_and_pdf`]'s `Φ`, relative to the COMPUTED
+/// value, wherever that value is a normal double:
+/// `|Φ̂ − Φ(x)| ≤ NORMAL_CDF_RELATIVE_ERROR·Φ̂ + NORMAL_CDF_UNDERFLOW_FLOOR`.
 ///
-/// Derived in `normal_cdf_constant_covers_its_proof_and_is_within_twice_of_it`. The terms are the central polynomial's
-/// proof, [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`]'s proof, and the cited `libm::exp` contract behind `φ`'s exponential
-/// (libm 0.2.16 `src/math/exp.rs:58-60`, pinned by `libm_version_matches_the_cited_error_analysis`). The rest is the
+/// Derived in `normal_cdf_constant_covers_its_proof_and_is_within_twice_of_it`. The terms are
+/// the central polynomial's proof, [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`]'s proof, the
+/// `libm::exp` contract cited at [`normal_pdf_bounded`](super::normal_pdf_bounded), and the
 /// rounding of the product, the square-residual correction and the complement.
 pub const NORMAL_CDF_RELATIVE_ERROR: f64 = 9.0e-16;
 
-/// The absolute floor under [`NORMAL_CDF_RELATIVE_ERROR`]: where `Φ(−t)` lands among the subnormals or underflows
-/// (`t ≳ 37.5`), each rounded step errs by up to `η/2` beyond its relative band, `η = 2⁻¹⁰⁷⁴`. The exponential, the
-/// product, the correction and the complement give four such steps.
+/// The absolute floor under [`NORMAL_CDF_RELATIVE_ERROR`]: where `Φ(−t)` lands among the
+/// subnormals or underflows (`t ≳ 37.5`), each rounded step errs by up to `η/2` beyond its
+/// relative band, `η = 2⁻¹⁰⁷⁴`. The exponential, the product, the correction and the complement
+/// give four such steps.
 pub const NORMAL_CDF_UNDERFLOW_FLOOR: f64 = 4.0 * f64::from_bits(1);
 
-/// Estrin's scheme for `Σ_k coefficients[k]·argument^k`: pairs `a + b·p` level by level, with `p` squared between
-/// levels. Plain products and sums, so the tests' a priori rounding bound walks the same tree.
+/// Estrin's scheme for `Σ_k coefficients[k]·argument^k`: pairs `a + b·p` level by level, with
+/// `p` squared between levels. The tests' a priori rounding bound walks the same tree.
 #[inline(always)]
 fn estrin<const N: usize>(coefficients: &[f64; N], argument: f64) -> f64 {
     let mut terms = *coefficients;
@@ -462,9 +469,9 @@ pub(super) fn scaled_tail(t: f64) -> f64 {
     }
 }
 
-/// `N(t) = E[(E − t)₊]/φ(t) = 1 − t·R(t)` for `t ≥ 0` (or `+∞`, giving 0; NaN propagates) from its own table, so the
-/// cancellation of `1 − t·R` is never formed. The pieces mirror `Q`'s. Past `t = 8`, `N = s·K_N(s)` with `s = r²`,
-/// `r = 1/t`, and `K_N` of degree 13 in `s` with `K_N(0) = 1`.
+/// `N(t) = E[(E − t)₊]/φ(t) = 1 − t·R(t)` for `t ≥ 0` (or `+∞`, giving 0; NaN propagates) from
+/// its own table, whose pieces mirror `Q`'s. Past `t = 8`, `N = s·K_N(s)` with `s = r²`,
+/// `r = 1/t`.
 #[inline]
 pub(super) fn positive_part_ratio(t: f64) -> f64 {
     if t < TABLE_REACH {
@@ -487,11 +494,9 @@ pub(super) fn positive_part_ratio(t: f64) -> f64 {
     }
 }
 
-/// The scaled normal tail `Q(t) = e^{t²/2}·Φ(−t) = R(t)/√(2π)` for `t ≥ 0`, where `R` is Mills' ratio. It is 0 at
-/// `+∞`, NaN in gives NaN out, and a negative argument (outside the table's domain) gives NaN.
-///
-/// No libm call. Its relative error is at most [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`] of the computed value,
-/// proven in this module's tests.
+/// The scaled normal tail `Q(t) = e^{t²/2}·Φ(−t) = R(t)/√(2π)` for `t ≥ 0`, where `R` is Mills'
+/// ratio, within [`NORMAL_SCALED_TAIL_RELATIVE_ERROR`]. It is 0 at `+∞`; NaN and negative
+/// arguments give NaN. No libm call.
 #[inline]
 pub fn normal_scaled_tail(t: f64) -> f64 {
     if t >= 0.0 { scaled_tail(t) } else { f64::NAN }
@@ -499,9 +504,10 @@ pub fn normal_scaled_tail(t: f64) -> f64 {
 
 /// `(Φ(x), φ(x))` for the standard normal, from one exponential.
 ///
-/// `φ` is bitwise [`normal_pdf`](super::normal_pdf)`(x)`, and symmetric in `±x`. `Φ` is within
-/// [`NORMAL_CDF_RELATIVE_ERROR`] of its computed value, plus [`NORMAL_CDF_UNDERFLOW_FLOOR`], and `φ` within
-/// [`normal_pdf_bounded`](super::normal_pdf_bounded)'s bound. `±∞` give `(0, 0)` and `(1, 0)`, and NaN propagates.
+/// `φ` is bitwise [`normal_pdf`](super::normal_pdf)`(x)`, within
+/// [`normal_pdf_bounded`](super::normal_pdf_bounded)'s bound. `Φ` is within
+/// [`NORMAL_CDF_RELATIVE_ERROR`] of its computed value, plus [`NORMAL_CDF_UNDERFLOW_FLOOR`].
+/// `±∞` give `(0, 0)` and `(1, 0)`, and NaN propagates.
 #[inline]
 pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     let parts = normal_density_parts(x);
@@ -518,7 +524,7 @@ pub fn normal_cdf_and_pdf(x: f64) -> (f64, f64) {
     }
     let lower = parts.exponential * scaled_tail(magnitude);
     if parts.head == 0.0 || parts.head.is_nan() {
-        // φ underflowed, x is ±∞, or x is NaN: the correction has nothing to correct, and ±∞ would feed it ∞ − ∞.
+        // φ underflowed, or x is ±∞ or NaN: nothing to correct, and ±∞ would feed ∞ − ∞.
         return (if x < 0.0 { lower } else { 1.0 - lower }, density);
     }
     let residual = square_residual(x, parts.rounded_square);

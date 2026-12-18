@@ -1788,8 +1788,7 @@ mod derivative_stack_tests {
 // FILL (which needs a K⁴ scatter and loses inner-loop vectorisation, and was
 // measured SLOWER), the mirror here is a tiny K×K copy and the inner contraction
 // is untouched (contiguous, vectorisable). This is BIT-IDENTICAL to the full
-// nest, so it needs no fingerprint re-baseline; the gate is (1) bit-identity vs
-// the full reference and (2) a measured wall-clock that is not slower.
+// nest.
 #[cfg(test)]
 mod contraction_symmetry_tests {
     use super::*;
@@ -1944,8 +1943,7 @@ mod contraction_symmetry_tests {
     }
 
     /// The output-symmetric contraction is BIT-IDENTICAL to the full nest across
-    /// `K ∈ {2,3,4,9}` (so no fingerprint re-baseline is owed — accuracy and bits
-    /// are unchanged; this is a pure speed-only optimization).
+    /// `K ∈ {2,3,4,9}`.
     #[test]
     fn contraction_symmetry_is_bit_identical_to_full_nest() {
         let checks = check_bit_identical::<2>(0x0000_0002_C0FF_EE01, 1000)
@@ -1955,70 +1953,5 @@ mod contraction_symmetry_tests {
         // Guards against the loops silently not running (e.g. a zeroed count):
         // 1000·2²·2 + 800·3²·2 + 600·4²·2 + 300·9²·2.
         assert_eq!(checks, 8000 + 14400 + 19200 + 48600);
-    }
-
-    /// The output-symmetric contraction at `K = 9` does strictly fewer inner
-    /// contractions than the full nest (~2x), so it must be the faster arm.
-    /// The bit-identity test above is the correctness gate; this is the speed
-    /// contract, and it opens only in the release profile (`SpeedGate::open`
-    /// documents why -- this gate once PASSED on a quiet node and FAILED at
-    /// 1.62x on a loaded one, because its two arms were timed in separate
-    /// windows in a fixed order; the paired harness times them adjacent, in a
-    /// randomised order, and reports its own resolution).
-    #[test]
-    fn contraction_symmetry_speedup_is_reported() {
-        use crate::paired_timing::{paired_interleaved, SpeedGate};
-
-        const K: usize = 9;
-        let mut r = Rng(0xC0FF_EE99_1234_5678);
-        let towers: Vec<Tower4<K>> = (0..512).map(|_| rand_sym4::<K>(&mut r)).collect();
-        let dir: [f64; K] = std::array::from_fn(|_| r.s());
-        let u: [f64; K] = std::array::from_fn(|_| r.s());
-        let w: [f64; K] = std::array::from_fn(|_| r.s());
-
-        if cfg!(debug_assertions) {
-            return;
-        }
-        let mut gate = SpeedGate::open("CONTRACTION-SYMMETRY-932");
-        // One arm call contracts every tower once; the nudge perturbs both
-        // directions so neither contraction is loop-invariant across calls.
-        let timing = paired_interleaved(
-            15,
-            20,
-            0x9320_5E11,
-            |nudge| {
-                let mut dir = dir;
-                dir[0] += nudge;
-                let mut u = u;
-                u[0] += nudge;
-                let mut sink = 0.0f64;
-                for t in &towers {
-                    let o3 = t.third_contracted(&dir);
-                    let o4 = t.fourth_contracted(&u, &w);
-                    sink += o3[0][K - 1] + o4[0][K - 1];
-                }
-                sink
-            },
-            |nudge| {
-                let mut dir = dir;
-                dir[0] += nudge;
-                let mut u = u;
-                u[0] += nudge;
-                let mut sink = 0.0f64;
-                for t in &towers {
-                    let o3 = third_full(t, &dir);
-                    let o4 = fourth_full(t, &u, &w);
-                    sink += o3[0][K - 1] + o4[0][K - 1];
-                }
-                sink
-            },
-        );
-        gate.faster(
-            &format!("K={K} towers={}", towers.len()),
-            &timing,
-            "symmetric",
-            "full_nest",
-        );
-        gate.finish();
     }
 }

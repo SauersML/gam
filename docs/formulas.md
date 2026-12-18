@@ -21,6 +21,8 @@ Python, the command line and Rust read the same formulas.
 | A straight line | `x` |
 | No idea yet | `y ~ .` |
 
+If you know mgcv or pyGAM, start with [the translations](#from-mgcv-or-pygam).
+
 ```python
 import numpy as np
 import pandas as pd
@@ -245,6 +247,31 @@ pcs = pd.DataFrame(rng.normal(size=(500, 4)), columns=["pc1", "pc2", "pc3", "pc4
 pcs["y"] = np.sin(pcs.pc1) + 0.5 * pcs.pc2 ** 2 + rng.normal(0, 0.3, 500)
 model = gamfit.fit(pcs, "y ~ duchon(pc1, pc2, pc3, pc4, scale_dims=true)")
 ```
+
+## From mgcv or pyGAM {#from-mgcv-or-pygam}
+
+`s`, `te`, `ti`, `t2`, `by=` and `k=` are written as in mgcv. The rest:
+
+| There | Here |
+| --- | --- |
+| `method = "REML"`, `gridsearch()` | Always on. |
+| `select = TRUE` | The default. `double_penalty=false` turns it off for an `s` or `te` term. |
+| `s(x, k = 20)`, `n_splines=20` | `s(x)`; the size [comes from the data](#choosing-k). |
+| `sp =`, `fx = TRUE`, `lam=` | Not available: REML chooses the smoothness. |
+| `s(x, bs = "cc")` | `cyclic(x, period=24)` |
+| `s(x, y, bs = "tp")`, `"gp"`, `"ds"` | `s(x, y)`, `matern(x, y)`, `duchon(x, y)` |
+| `s(lat, lon, bs = "sos")` | `sphere(lat, lon)` |
+| `s(g, bs = "re")` | `group(g)` |
+| `g + s(x, by = g)` | `s(x, by=g)`; it adds the levels itself. |
+| `s(x, g, bs = "fs")` | `fs(x, g)` |
+| `constraints='monotonic_inc'` | `s(x, shape=monotone_increasing)` |
+| `family = gaulss()` | `gamfit.fit(df, "y ~ s(x)", noise_formula="s(x)")` |
+| `gam.check(m)` | `model.summary().basis_checks` and `model.plot(df, kind="residuals")` |
+| `plot(m)` | `model.plot_terms()` |
+| `predict(m, new, se.fit = TRUE)` | `model.predict(new, interval=0.95)` |
+| `AIC(m1, m2)` | `gamfit.compare_models([m1, m2])` |
+
+There are no adaptive (`ad`), Markov random field (`mrf`) or soap film (`so`) smooths.
 
 ## Link terms
 

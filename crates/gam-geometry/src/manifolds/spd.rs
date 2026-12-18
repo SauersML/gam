@@ -19,12 +19,10 @@ impl SpdManifold {
 
     fn matrix(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         let raw = from_flat(point, self.n, self.n)?;
-        // An SPD point must be symmetric. Reject a non-symmetric input rather
-        // than silently replacing it with (P+Pᵀ)/2 — that would accept an
-        // off-manifold matrix as a *different* valid point and quietly move the
-        // base of exp/log. Only asymmetry inside the rounding band `γ_n·max|P_ij|`
-        // of an `n`-term inner product — a Gram entry formed in the other order —
-        // is then cleaned by `sym` before the positive-definiteness check.
+        // A non-symmetric input is refused, because (P+Pᵀ)/2 would be another valid point and would
+        // move the base of exp/log without a word. Asymmetry inside the rounding band
+        // `γ_n·max|P_ij|` of an `n`-term inner product (a Gram entry formed in the other order) is
+        // cleaned by `sym`.
         let mut max_abs = 0.0_f64;
         let mut max_asym = 0.0_f64;
         for i in 0..self.n {
@@ -57,13 +55,8 @@ impl RiemannianManifold for SpdManifold {
         self.n * self.n
     }
 
-    /// Basis of the symmetric tangent space, orthonormal under the
-    /// **affine-invariant metric** `⟨U,V⟩_P = tr(P⁻¹U P⁻¹V)` (i.e. `Qᵀ W Q = I`
-    /// with `W = metric_tensor(point) = P⁻¹ ⊗ P⁻¹`). The hand-rolled
-    /// Frobenius-orthonormal basis used previously is orthonormal only under the
-    /// embedded `tr(UV)` inner product, which is *not* the SPD metric off the
-    /// identity point, so it produced a basis that did not satisfy `Qᵀ W Q = I`.
-    /// We Gram–Schmidt the projected symmetric standard basis under `W` instead.
+    /// Orthonormal under the **affine-invariant metric** `⟨U,V⟩_P = tr(P⁻¹U P⁻¹V)`. A basis that is
+    /// orthonormal under `tr(UV)` would be right only at the identity.
     fn tangent_basis(&self, point: ArrayView1<'_, f64>) -> GeometryResult<Array2<f64>> {
         check_len("SPD point", point.len(), self.ambient_dim())?;
         tangent_basis_metric_orthonormal(self, point, self.n, self.n)
@@ -79,8 +72,6 @@ impl RiemannianManifold for SpdManifold {
         let u = sym(&from_flat(tangent_vec, self.n, self.n)?);
         let sqrt_p = spectral_map_spd(&p, |x| Ok(x.sqrt()))?;
         let inv_sqrt_p = spectral_map_spd(&p, |x| Ok(1.0 / x.sqrt()))?;
-        // The spectral conjugations P^{±1/2} · M · P^{±1/2} are dense n×n matmul
-        // chains; route them through the GPU-dispatched fast_ab shim.
         let middle = fast_ab(&fast_ab(&inv_sqrt_p, &u), &inv_sqrt_p);
         let exp_middle = spectral_map_symmetric(&middle, |x| Ok(x.exp()))?;
         Ok(flatten(&sym(&fast_ab(
@@ -99,7 +90,6 @@ impl RiemannianManifold for SpdManifold {
         let q = self.matrix(p_to)?;
         let sqrt_p = spectral_map_spd(&p, |x| Ok(x.sqrt()))?;
         let inv_sqrt_p = spectral_map_spd(&p, |x| Ok(1.0 / x.sqrt()))?;
-        // Dense n×n spectral conjugations, GPU-dispatched via fast_ab.
         let middle = fast_ab(&fast_ab(&inv_sqrt_p, &q), &inv_sqrt_p);
         let log_middle = spectral_map_spd(&middle, |x| Ok(x.ln()))?;
         Ok(flatten(&sym(&fast_ab(
@@ -125,9 +115,7 @@ impl RiemannianManifold for SpdManifold {
         Ok(g)
     }
 
-    /// The affine-invariant metric applied without forming it: the tensor
-    /// `P⁻¹ ⊗ P⁻¹` acts as the congruence `G·vec(U) = vec(P⁻¹ U P⁻¹)`, `O(n³)`
-    /// where the tensor holds `n⁴` doubles.
+    /// The tensor `P⁻¹ ⊗ P⁻¹` acts as the congruence `G·vec(U) = vec(P⁻¹ U P⁻¹)`, in `O(n³)`.
     fn metric_product(
         &self,
         point: ArrayView1<'_, f64>,
@@ -149,37 +137,19 @@ impl RiemannianManifold for SpdManifold {
         Ok(flatten(&sym(&from_flat(vec, self.n, self.n)?)))
     }
 
-    /// Analytic vector–Jacobian product of the affine-invariant exponential
-    /// [`exp_map`](RiemannianManifold::exp_map), hand-derived via the
-    /// Daleckii–Krein theorem.
-    ///
-    /// The forward map is the composition
+    /// Vector–Jacobian product of [`exp_map`](RiemannianManifold::exp_map),
     ///
     /// ```text
     ///   U = sym(T),  S = P^{1/2},  S⁻ = P^{-1/2},
-    ///   M = S⁻ U S⁻,  E = exp(M),  Y = S E S,
+    ///   M = S⁻ U S⁻,  E = exp(M),  Y = S E S.
     /// ```
     ///
-    /// and every non-linear stage is a primary matrix function of a symmetric
-    /// argument, whose Fréchet derivative at `A = Q Λ Qᵀ` is the Daleckii–Krein
-    /// divided-difference form `Df(A)[H] = Q (Φ_f ∘ (Qᵀ H Q)) Qᵀ` with
-    /// `Φ_f[i,j] = f[λ_i, λ_j]` (first divided difference; `f'(λ_i)` on the
-    /// diagonal and for clustered eigenvalues). That map is self-adjoint under
-    /// the Frobenius pairing, so each cotangent pulls back through the SAME
-    /// divided-difference conjugation, and the product-rule terms of
-    /// `Y = S E S`, `M = S⁻ U S⁻` transpose in closed form. The three divided
-    /// differences involved are evaluated in cancellation-free closed forms:
+    /// Every non-linear stage is a function of a symmetric matrix `A = Q Λ Qᵀ`, whose derivative is
+    /// the Daleckii–Krein form `Df(A)[H] = Q (Φ_f ∘ (Qᵀ H Q)) Qᵀ` with the divided differences
+    /// `Φ_f[i,j] = f[λ_i, λ_j]`. It is self-adjoint, so a cotangent pulls back through the same
+    /// form. The divided differences below lose no digits at repeated or clustered eigenvalues.
     ///
-    /// * `exp`: `e^max(a,b)·[-expm1(-|a−b|)]/|a−b|` (`= e^a` at
-    ///   equality);
-    /// * `√x`: `1/(√a + √b)`;
-    /// * `x^{-1/2}`: `−1/(√a·√b·(√a + √b))`;
-    ///
-    /// so repeated/clustered eigenvalues need no branch beyond the exact
-    /// `h → 0` limit of `sinh(h)/h`. The returned pair is
-    /// `(∂⟨G, Y⟩/∂point, ∂⟨G, Y⟩/∂tangent)` for the raw flattened inputs; the
-    /// `sym` projections of the forward map are their own adjoints and are
-    /// applied to both outputs.
+    /// Returns `(∂⟨G, Y⟩/∂point, ∂⟨G, Y⟩/∂tangent)` for the raw flattened inputs.
     fn exp_map_vjp(
         &self,
         point: ArrayView1<'_, f64>,
@@ -192,8 +162,7 @@ impl RiemannianManifold for SpdManifold {
         check_len("SPD exp_map_vjp tangent", tangent_vec.len(), m)?;
         check_len("SPD exp_map_vjp grad", grad_output.len(), m)?;
 
-        // Forward quantities, recomputed from the eigendecompositions the
-        // divided-difference pullbacks need anyway.
+        // Forward quantities, from the eigendecompositions the pullbacks need.
         let p = self.matrix(point)?;
         let u = sym(&from_flat(tangent_vec, self.n, self.n)?);
         let (p_evals, p_vecs) = symmetric_eigen(&p)?;
@@ -218,8 +187,7 @@ impl RiemannianManifold for SpdManifold {
         let g_s = &fast_ab(&fast_ab(&g_y, &sqrt_p), &exp_middle)
             + &fast_ab(&fast_ab(&exp_middle, &sqrt_p), &g_y);
 
-        // E = exp(M): the Daleckii–Krein map is self-adjoint, so
-        // Ḡ_M = Q (Φ_exp ∘ (Qᵀ Ḡ_E Q)) Qᵀ.
+        // E = exp(M).
         let g_m = spectral_pullback(&m_vecs, &m_evals, exp_divided_difference, &sym(&g_e));
 
         // M = S⁻ U S⁻: Ḡ_U = S⁻ Ḡ_M S⁻, Ḡ_{S⁻} = Ḡ_M S⁻ U + U S⁻ Ḡ_M.
@@ -227,8 +195,7 @@ impl RiemannianManifold for SpdManifold {
         let g_s_inv =
             &fast_ab(&fast_ab(&g_m, &inv_sqrt_p), &u) + &fast_ab(&fast_ab(&u, &inv_sqrt_p), &g_m);
 
-        // S = P^{1/2} and S⁻ = P^{-1/2} pull back through their own
-        // divided-difference conjugations on P's eigendecomposition.
+        // S = P^{1/2} and S⁻ = P^{-1/2}, on P's eigendecomposition.
         let g_p = &spectral_pullback(&p_vecs, &p_evals, sqrt_divided_difference, &sym(&g_s))
             + &spectral_pullback(
                 &p_vecs,
@@ -242,12 +209,9 @@ impl RiemannianManifold for SpdManifold {
     }
 }
 
-/// First divided difference of `exp`: `(e^a − e^b)/(a − b)`. Factoring
-/// out the larger exponential gives the cancellation-free form
-/// `e^hi·[-expm1(-gap)]/gap`, where `gap = |a−b|`. Besides resolving the
-/// clustered limit analytically, this avoids the indeterminate `0·∞` produced
-/// by the equivalent midpoint/sinh identity when both eigenvalues are very
-/// negative but far apart.
+/// First divided difference of `exp`, `(e^a − e^b)/(a − b)`, as `e^hi·[-expm1(-gap)]/gap` with
+/// `gap = |a−b|`. The equivalent midpoint/sinh form gives `0·∞` when both eigenvalues are very
+/// negative and far apart.
 fn exp_divided_difference(a: f64, b: f64) -> f64 {
     if a == b {
         return a.exp();
@@ -257,14 +221,12 @@ fn exp_divided_difference(a: f64, b: f64) -> f64 {
     hi.exp() * (-(-gap).exp_m1() / gap)
 }
 
-/// First divided difference of `√x` on the positive axis: the subtraction-free
-/// closed form `1/(√a + √b)` (`= 1/(2√a)`, the derivative, at `a = b`).
+/// First divided difference of `√x` for positive `x`: `1/(√a + √b)`.
 fn sqrt_divided_difference(a: f64, b: f64) -> f64 {
     1.0 / (a.sqrt() + b.sqrt())
 }
 
-/// First divided difference of `x^{-1/2}` on the positive axis:
-/// `−1/(√a·√b·(√a + √b))` (`= −1/(2a^{3/2})` at `a = b`), also subtraction-free.
+/// First divided difference of `x^{-1/2}` for positive `x`: `−1/(√a·√b·(√a + √b))`.
 fn inv_sqrt_divided_difference(a: f64, b: f64) -> f64 {
     let (sa, sb) = (a.sqrt(), b.sqrt());
     let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };

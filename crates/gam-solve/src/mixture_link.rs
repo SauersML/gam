@@ -286,6 +286,12 @@ fn cauchit_rational_factors(eta: f64) -> (f64, f64) {
     }
 }
 
+/// `−log π − log(1+η²)`.
+#[inline]
+fn cauchit_log_density(eta: f64) -> f64 {
+    -std::f64::consts::PI.ln() - 2.0 * eta.hypot(1.0).ln()
+}
+
 /// Multiply a degree-at-most-five Hermite factor by the normal density.
 /// A subnormal density can regain representable digits after multiplication;
 /// include the factor before exponentiation in that tail.
@@ -303,7 +309,7 @@ fn probit_density_product(x: f64, density: f64, polynomial: f64) -> f64 {
         return 0.0;
     }
     polynomial.signum()
-        * (polynomial.abs().ln() - 0.5 * x * x - 0.918_938_533_204_672_7).exp()
+        * (polynomial.abs().ln() - 0.5 * x * x - gam_math::special::HALF_LN_TWO_PI).exp()
 }
 
 /// `A_k` in the logistic CDF's `F⁽ᵏ⁾(η) = z·A_k(z)/(1 + z)ᵏ⁺¹`, `z = e^η`, `η ≤ 0`.
@@ -838,6 +844,67 @@ pub(crate) fn bernoulli_log_jet6_from_inverse_link_jet(
     Ok(log_of_normalized_series6(series))
 }
 
+/// `log μ′(η)` and its first five derivatives: a law's log-density, for the likelihood
+/// of an observed time or value.
+///
+/// The probability links have closed forms, which stay representable where `μ′` underflows;
+/// every other link takes the Taylor logarithm of `μ′(η+t)/μ′(η) = Σ μ^(m+1)/(m!·μ′)·t^m`.
+/// Where the density is zero the jet isn't finite.
+pub fn log_density_jet_for_inverse_link(
+    link: &InverseLink,
+    eta: f64,
+) -> Result<[f64; 6], EstimationError> {
+    let standard = match link {
+        InverseLink::Standard(standard) => standard_component(*standard),
+        _ => None,
+    };
+    Ok(match standard {
+        Some(LinkComponent::Probit) => {
+            let log_normalizer = 0.5 * (2.0 * std::f64::consts::PI).ln();
+            [-0.5 * eta * eta - log_normalizer, -eta, -1.0, 0.0, 0.0, 0.0]
+        }
+        Some(LinkComponent::Logit) => {
+            // μ′ = μ(1−μ), so (log μ′)′ = (1−μ) − μ.
+            let [d1, d2, d3, d4] = component_derivatives(LinkComponent::Logit, eta);
+            let first = component_complement(LinkComponent::Logit, eta)
+                - component_mean(LinkComponent::Logit, eta);
+            let value = -gam_math::special::softplus(eta) - gam_math::special::softplus(-eta);
+            [value, first, -2.0 * d1, -2.0 * d2, -2.0 * d3, -2.0 * d4]
+        }
+        Some(LinkComponent::CLogLog) => {
+            let t = eta.exp();
+            [eta - t, 1.0 - t, -t, -t, -t, -t]
+        }
+        Some(LinkComponent::LogLog) => {
+            let t = (-eta).exp();
+            [-eta - t, t - 1.0, -t, t, -t, t]
+        }
+        Some(LinkComponent::Cauchit) => {
+            // log(1+η²) = 2·Re log(η+i), whose m-th derivative is
+            // 2·(−1)^(m−1)·(m−1)!·Re z^m with z = 1/(η+i) = r − i·q.
+            let (q, r) = cauchit_rational_factors(eta);
+            let mut jet = [cauchit_log_density(eta); 6];
+            let (mut re, mut im) = (1.0, 0.0);
+            let mut factor = -2.0;
+            for (m, derivative) in jet.iter_mut().enumerate().skip(1) {
+                (re, im) = (re * r + im * q, im * r - re * q);
+                *derivative = factor * re;
+                factor *= -(m as f64);
+            }
+            jet
+        }
+        None => {
+            let [density, higher @ ..]: [f64; 6] = inverse_link_derivatives(link, eta)?;
+            let mut series = [0.0; 6];
+            for (m, derivative) in higher.into_iter().enumerate() {
+                series[m] = derivative / (SERIES_FACTORIALS6[m] * density);
+            }
+            let [d1, d2, d3, d4, d5, _] = log_of_normalized_series6(series);
+            [density.ln(), d1, d2, d3, d4, d5]
+        }
+    })
+}
+
 /// `f(−η)`'s derivative jet from `f`'s jet evaluated at `−η`:
 /// order `m` picks up `(−1)^m`.
 #[inline]
@@ -917,8 +984,8 @@ fn symmetric_log_cdf_jet6(cdf: SymmetricBernoulliCdf, x: f64) -> [f64; 6] {
         }
         SymmetricBernoulliCdf::Cauchy => {
             let (q, r) = cauchit_rational_factors(x);
-            let log_density = -std::f64::consts::PI.ln() - 2.0 * x.hypot(1.0).ln();
-            let ratio = (log_density - component_mean(LinkComponent::Cauchit, x).ln()).exp();
+            let log_mean = component_mean(LinkComponent::Cauchit, x).ln();
+            let ratio = (cauchit_log_density(x) - log_mean).exp();
             log_of_normalized_series6(density_ratio_series6(ratio, cauchit_density_ratios(q, r)))
         }
     }
@@ -2374,7 +2441,8 @@ mod tests {
     ];
 
     /// Every derivative of every link is the slope of the one below it, through the sixth,
-    /// which the exact outer Hessian reads (#3203), and the jet holds the first three.
+    /// which the exact outer Hessian reads (#3203), and the jet holds the first three. So is
+    /// every derivative of the log-density.
     #[test]
     fn each_derivative_of_a_link_is_the_slope_of_the_one_below_it_3203() {
         let latent = gam_problem::types::LatentCLogLogState::new(0.4).expect("valid latent SD");
@@ -2408,11 +2476,28 @@ mod tests {
                     inverse_link_derivatives::<6>(&link, eta).expect("derivatives");
                 [mu, d1, d2, d3, d4, d5, d6]
             };
+            let log_density = |eta: f64| {
+                log_density_jet_for_inverse_link(&link, eta).expect("a log-density")
+            };
+            let step = h / 10.0;
             for eta in [-2.3, -1.1, -0.2, 0.35, 0.6, 1.7] {
                 let (below, at, above) = (ladder(eta - h), ladder(eta), ladder(eta + h));
                 let jet = link.jet(eta).expect("a jet");
                 let slopes = (1..=top).map(|k| (k, (above[k - 1] - below[k - 1]) / (2.0 * h), 1e-6));
                 let held = [(1, jet.d1, 1e-12), (2, jet.d2, 1e-12), (3, jet.d3, 1e-12)];
+                let [low, density, high] = [eta - step, eta, eta + step].map(log_density);
+                let mut density_checks = vec![(0, at[1].ln(), 1e-12)];
+                density_checks.extend(
+                    (1..top).map(|k| (k, (high[k - 1] - low[k - 1]) / (2.0 * step), 1e-6)),
+                );
+                for (order, other, share) in density_checks {
+                    if !((density[order] - other).abs() <= share * (1.0 + density[order].abs())) {
+                        failures.push(format!(
+                            "{link:?} at {eta}, log-density order {order}: {:e} against {other:e}",
+                            density[order]
+                        ));
+                    }
+                }
                 for (order, other, share) in slopes.chain(held) {
                     if !((at[order] - other).abs() <= share * (1.0 + at[order].abs())) {
                         failures.push(format!(
