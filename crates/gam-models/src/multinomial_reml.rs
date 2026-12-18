@@ -72,7 +72,7 @@ use crate::vector_response::{
 };
 use gam_linalg::faer_ndarray::{fast_ab, fast_atb};
 use gam_linalg::matrix::{DenseDesignMatrix, DesignMatrix, SymmetricMatrix};
-use gam_math::jet_scalar::{JetScalar, OneSeed, Order2, TwoSeed};
+use gam_math::jet_scalar::JetScalar;
 use gam_math::nested_dual::JetField;
 use gam_problem::{HyperOperator, PseudoLogdetMode};
 use gam_solve::pirls::dense_block_xtwx;
@@ -262,63 +262,20 @@ impl<'row> MultinomialLogitRowProgram<'row> {
         self.negative_log_likelihood_from_normalization(shift, log_centered_denominator)
     }
 
-    /// Structure-compiled value/gradient/Hessian lowering of the semantic row.
-    /// `gradient` is the NLL gradient and `hessian` is row-major. Both are
-    /// mechanically determined by the normalized masses produced above.
-    ///
-    /// Small class counts route through const-hinted instantiations of the
-    /// SAME body ([`Self::value_gradient_hessian_shaped`]): the release cell
-    /// showed the dynamic-length codegen losing ~15% to the fully unrolled
-    /// generic jet tower at `M ≤ 3` purely on loop/bounds overhead, so the
-    /// one structure-compiled formula is monomorphized at the shapes where
-    /// that overhead is a measurable fraction of the row cost. There is no
-    /// second formula and no alternate lowering — only a compile-time trip
-    /// count for the identical arithmetic.
+    /// Value, gradient and Hessian of the row's negative log likelihood; the Hessian is row-major.
     pub(crate) fn value_gradient_hessian_into(
         &self,
         probabilities: &mut [f64],
         gradient: &mut [f64],
         hessian: &mut [f64],
     ) -> f64 {
-        match self.eta.len() {
-            1 => self.value_gradient_hessian_shaped::<1>(probabilities, gradient, hessian),
-            2 => self.value_gradient_hessian_shaped::<2>(probabilities, gradient, hessian),
-            3 => self.value_gradient_hessian_shaped::<3>(probabilities, gradient, hessian),
-            4 => self.value_gradient_hessian_shaped::<4>(probabilities, gradient, hessian),
-            _ => self.value_gradient_hessian_shaped::<0>(probabilities, gradient, hessian),
-        }
-    }
-
-    /// The single V/G/H body behind [`Self::value_gradient_hessian_into`].
-    /// `M_HINT = 0` is the runtime-length instantiation; a nonzero hint pins
-    /// `active_classes` to a compile-time constant (checked, then used as the
-    /// trip count) so the loops unroll and the bounds checks vanish.
-    #[inline(always)]
-    fn value_gradient_hessian_shaped<const M_HINT: usize>(
-        &self,
-        probabilities: &mut [f64],
-        gradient: &mut [f64],
-        hessian: &mut [f64],
-    ) -> f64 {
-        let active_classes = if M_HINT == 0 {
-            self.eta.len()
-        } else {
-            assert_eq!(self.eta.len(), M_HINT);
-            M_HINT
-        };
-        assert_eq!(gradient.len(), active_classes);
+        let active_classes = self.eta.len();
         assert_eq!(hessian.len(), active_classes * active_classes);
         let value = self.value_gradient_into(probabilities, gradient);
         for row in 0..active_classes {
-            let probability_row = probabilities[row];
             for column in 0..active_classes {
-                let probability_column = probabilities[column];
-                hessian[row * active_classes + column] = self.weight
-                    * if row == column {
-                        probability_row * (1.0 - probability_column)
-                    } else {
-                        -probability_row * probability_column
-                    };
+                let factor = if row == column { 1.0 - probabilities[column] } else { -probabilities[column] };
+                hessian[row * active_classes + column] = self.weight * (probabilities[row] * factor);
             }
         }
         value
@@ -406,388 +363,78 @@ impl<const M: usize> gam_math::jet_tower::RowProgram<M> for MultinomialLogitRowP
     }
 }
 
-/// Nilpotent coefficient selected from the canonical multinomial perturbation
-/// program below. `OneSeed<0>` selects the first directional derivative;
-/// `TwoSeed<0>` selects the mixed second directional derivative. There are no
-/// primary axes because this program differentiates only along supplied
-/// coefficient-space directions.
+/// The derivative of a row's Fisher block `W_ab = w (δ_ab p_a − p_a p_b)` along one, two or three
+/// directions of the row's predictor.
 ///
-/// The pair of coefficient-space directions a Fisher perturbation is seeded
-/// along. First-directional seeds consume only `u`; the mixed second-directional
-/// seed consumes both. Bundling the pair keeps a single `seed` signature across
-/// both perturbation orders without forcing either impl to carry an unused
-/// positional argument.
-#[derive(Clone, Copy)]
-struct FisherDirection {
-    u: f64,
-    v: f64,
-}
-
-/// One perturbed active-class mass `p_a exp(delta_a)` together with the base
-/// point it was seeded from and the observation weight it is stored with.
+/// About their means under `p`, directions `u`, `v`, `z` move a class probability by
 ///
-/// The two perturbation orders reach the same normalized channels from
-/// different sides: the first-directional layout evaluates the scalar closed
-/// form in `probability`/`direction_u` (and folds `weight` straight into its
-/// single contiguous channel), while the mixed-second layout multiplies `mass`
-/// by the shared `inverse` denominator and leaves the weight for the assembled
-/// Fisher entry. Bundling the base point keeps one `channels` signature across
-/// both orders without forcing either impl to carry an unused positional
-/// argument — the same reason [`FisherDirection`] exists.
-#[derive(Clone, Copy)]
-struct PerturbedMass<S> {
-    probability: f64,
-    direction_u: f64,
-    direction_v: f64,
-    weight: f64,
-    mass: S,
-}
-
-trait FisherPerturbation: JetScalar<0> {
-    type Channels: Copy;
-    const CONTIGUOUS_FULL: bool;
-    /// Where the single application of the observation weight lands. `true`
-    /// folds it into the stored channels (so the assembled Fisher entry is
-    /// built at unit weight); `false` leaves the channels unweighted and
-    /// applies the weight once to the assembled entry. Exactly one of the two
-    /// carries it, so the weight is never squared.
-    const WEIGHT_IN_CHANNELS: bool;
-
-    fn seed(direction: FisherDirection) -> Self;
-    fn coefficient(&self) -> f64;
-    fn from_channels(base: f64, channels: Self::Channels) -> Self;
-    /// Normalize one perturbed mass by the shared reciprocal denominator and
-    /// store the live nilpotent coefficients, applying the weight iff
-    /// [`Self::WEIGHT_IN_CHANNELS`].
-    fn channels(perturbed: &PerturbedMass<Self>, inverse: &Self) -> Self::Channels;
-    fn denominator<F>(m: usize, perturbed_mass: &F) -> Self
-    where
-        F: Fn(usize) -> PerturbedMass<Self>;
-}
-
-impl FisherPerturbation for OneSeed<0> {
-    type Channels = f64;
-    const CONTIGUOUS_FULL: bool = true;
-    const WEIGHT_IN_CHANNELS: bool = true;
-
-    #[inline(always)]
-    fn seed(direction: FisherDirection) -> Self {
-        Self {
-            base: <Order2<0> as JetScalar<0>>::constant(0.0),
-            eps: <Order2<0> as JetScalar<0>>::constant(direction.u),
-        }
-    }
-
-    #[inline(always)]
-    fn coefficient(&self) -> f64 {
-        gam_math::nested_dual::JetField::value(&self.eps)
-    }
-
-    #[inline(always)]
-    fn from_channels(base: f64, channels: Self::Channels) -> Self {
-        Self {
-            base: <Order2<0> as JetScalar<0>>::constant(base),
-            eps: <Order2<0> as JetScalar<0>>::constant(channels),
-        }
-    }
-
-    #[inline(always)]
-    fn channels(perturbed: &PerturbedMass<Self>, inverse: &Self) -> Self::Channels {
-        // Only the single eps channel of `mass * inverse` survives at first
-        // order, and `mass = p_a (1 + eps u)` with `inverse.base = 1`, so the
-        // product collapses to this closed form without touching `mass`.
-        perturbed.probability
-            * (perturbed.direction_u + gam_math::nested_dual::JetField::value(&inverse.eps))
-            * perturbed.weight
-    }
-
-    #[inline(always)]
-    fn denominator<F>(m: usize, perturbed_mass: &F) -> Self
-    where
-        F: Fn(usize) -> PerturbedMass<Self>,
-    {
-        let mut eps_coefficient = 0.0;
-        for a in 0..m {
-            eps_coefficient += gam_math::nested_dual::JetField::value(&perturbed_mass(a).mass.eps);
-        }
-        Self {
-            base: <Order2<0> as JetScalar<0>>::constant(1.0),
-            eps: <Order2<0> as JetScalar<0>>::constant(eps_coefficient),
-        }
-    }
-}
-
-impl FisherPerturbation for TwoSeed<0> {
-    type Channels = [f64; 3];
-    const CONTIGUOUS_FULL: bool = false;
-    const WEIGHT_IN_CHANNELS: bool = false;
-
-    #[inline(always)]
-    fn seed(direction: FisherDirection) -> Self {
-        Self {
-            base: <Order2<0> as JetScalar<0>>::constant(0.0),
-            eps: <Order2<0> as JetScalar<0>>::constant(direction.u),
-            del: <Order2<0> as JetScalar<0>>::constant(direction.v),
-            eps_del: <Order2<0> as JetScalar<0>>::constant(0.0),
-        }
-    }
-
-    #[inline(always)]
-    fn coefficient(&self) -> f64 {
-        gam_math::nested_dual::JetField::value(&self.eps_del)
-    }
-
-    #[inline(always)]
-    fn from_channels(base: f64, channels: Self::Channels) -> Self {
-        Self {
-            base: <Order2<0> as JetScalar<0>>::constant(base),
-            eps: <Order2<0> as JetScalar<0>>::constant(channels[0]),
-            del: <Order2<0> as JetScalar<0>>::constant(channels[1]),
-            eps_del: <Order2<0> as JetScalar<0>>::constant(channels[2]),
-        }
-    }
-
-    #[inline(always)]
-    fn channels(perturbed: &PerturbedMass<Self>, inverse: &Self) -> Self::Channels {
-        // Mixed second order keeps all three live channels of `mass * inverse`
-        // and leaves the weight on the assembled Fisher entry
-        // (`WEIGHT_IN_CHANNELS = false`), so it is not applied here.
-        //
-        // `mass = p_a exp(u ε + v δ) = p_a (1 + u ε)(1 + v δ)`: the
-        // exponential's stack at zero is all ones, so its εδ coefficient is
-        // the product of its ε and δ coefficients. With `inverse.base = 1`
-        // and channels `(i, j, k)`, the product is
-        //   `p_a [1 + (u + i) ε + (v + j) δ + ((u + i)(v + j) + k − i j) εδ]`,
-        // the centred directions once and the shared `k − i j` once per
-        // class. The generic nilpotent product expands the εδ coefficient
-        // as `u v + u j + v i + k` before scaling by `p_a`, three multiplies
-        // per class more; on a 16 ns row that was the hand kernel's whole
-        // margin on two hosts (#932). Written as `del · (u + i) + p_a (k −
-        // i j)`, the mixed channel reuses the δ channel, as the hand's
-        // `derivative_v · (u − mean_u) − p · mixed_mean` does.
-        let value = <Order2<0> as gam_math::nested_dual::JetField>::value;
-        let (i, j, k) = (value(&inverse.eps), value(&inverse.del), value(&inverse.eps_del));
-        let centred_u = perturbed.direction_u + i;
-        let centred_v = perturbed.direction_v + j;
-        let eps = perturbed.probability * centred_u;
-        let del = perturbed.probability * centred_v;
-        [
-            eps,
-            del,
-            del * centred_u + perturbed.probability * (k - i * j),
-        ]
-    }
-
-    #[inline(always)]
-    fn denominator<F>(m: usize, perturbed_mass: &F) -> Self
-    where
-        F: Fn(usize) -> PerturbedMass<Self>,
-    {
-        // `1 + Σ_a (mass_a − p_a)`, coefficient by coefficient. The εδ
-        // coefficient `Σ_a p_a u_a v_a` reuses the ε coefficient's
-        // `p_a u_a` rather than `mass.eps_del = p_a (u_a v_a)`, which
-        // nothing else reads; the mass's own εδ product is then dead.
-        let value = <Order2<0> as gam_math::nested_dual::JetField>::value;
-        let mut eps_coefficient = 0.0;
-        let mut del_coefficient = 0.0;
-        let mut eps_del_coefficient = 0.0;
-        for a in 0..m {
-            let perturbed = perturbed_mass(a);
-            let eps = value(&perturbed.mass.eps);
-            eps_coefficient += eps;
-            del_coefficient += value(&perturbed.mass.del);
-            eps_del_coefficient += eps * perturbed.direction_v;
-        }
-        Self {
-            base: <Order2<0> as JetScalar<0>>::constant(1.0),
-            eps: <Order2<0> as JetScalar<0>>::constant(eps_coefficient),
-            del: <Order2<0> as JetScalar<0>>::constant(del_coefficient),
-            eps_del: <Order2<0> as JetScalar<0>>::constant(eps_del_coefficient),
-        }
-    }
-}
-
-#[inline(always)]
-fn fisher_entry<S: FisherPerturbation>(
-    probability_a: S,
-    probability_b: S,
-    diagonal: bool,
-    output_weight: f64,
-) -> f64 {
-    let negative_product = gam_math::nested_dual::JetField::neg(
-        &gam_math::nested_dual::JetField::mul(&probability_a, &probability_b),
-    );
-    let entry = if diagonal {
-        gam_math::nested_dual::JetField::add(&probability_a, &negative_product)
-    } else {
-        negative_product
-    };
-    gam_math::nested_dual::JetField::scale(&entry, output_weight).coefficient()
-}
-
-#[inline(always)]
-fn write_static_fisher<S: FisherPerturbation, F: Fn(usize) -> f64, const M: usize>(
-    probability: &F,
-    normalized: &[S::Channels],
-    fisher: &mut [f64],
-    output_weight: f64,
-) {
-    for a in 0..M {
-        let pa = S::from_channels(probability(a), normalized[a]);
-        fisher[a * M + a] = fisher_entry(pa, pa, true, output_weight);
-        for b in (a + 1)..M {
-            let pb = S::from_channels(probability(b), normalized[b]);
-            let coefficient = fisher_entry(pa, pb, false, output_weight);
-            fisher[a * M + b] = coefficient;
-            fisher[b * M + a] = coefficient;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum FisherOutputSchedule {
-    SymmetricTriangle,
-    ContiguousFull,
-}
-
-const AVX2_WITHOUT_AVX512: bool = cfg!(all(target_arch = "x86_64", target_feature = "avx2"))
-    && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f"));
-
-/// Select a storage schedule for the same elementwise [`fisher_entry`]
-/// expression. First-order M=32 favors contiguous rows on AVX2-only targets,
-/// while AVX-512 favors symmetric triangular writes; larger first-order blocks
-/// amortize the full-row arithmetic on every target. Mixed-second output stays
-/// triangular. The associated order and target-feature constants erase the
-/// inactive schedule during monomorphization.
-#[inline(always)]
-fn fisher_output_schedule<S: FisherPerturbation>(m: usize) -> FisherOutputSchedule {
-    if S::CONTIGUOUS_FULL && (m >= 64 || (m == 32 && AVX2_WITHOUT_AVX512)) {
-        FisherOutputSchedule::ContiguousFull
-    } else {
-        FisherOutputSchedule::SymmetricTriangle
-    }
-}
-
-/// Evaluate the one canonical active-class softmax/Fisher expression
+/// ```text
+/// D[u] p_a       = p_a u_a
+/// D[u, v] p_a    = p_a (u_a v_a − E[uv])
+/// D[u, v, z] p_a = p_a (u_a v_a z_a − u_a E[vz] − v_a E[uz] − z_a E[uv] − E[uvz]),
+/// ```
 ///
-/// `p_a(delta) = p_a exp(delta_a) / (1 + sum_c p_c (exp(delta_c) - 1))`
-///
-/// and `F_ab(delta) = weight * (indicator(a=b) p_a(delta) -
-/// p_a(delta) p_b(delta))`, then select the requested nilpotent coefficient.
-/// The implicit reference class is exactly the constant mass in the leading
-/// `1`; at the base point the denominator is bit-exactly one. The exponential
-/// and reciprocal derivative stacks are supplied at their fixed base points
-/// zero and one, so this performs no transcendental calls. Instantiating the
-/// same expression at `OneSeed<0>` or `TwoSeed<0>` yields every live first- and
-/// second-directional Fisher path without a dense class-axis derivative tower.
-/// Only live nilpotent coefficients survive between phases: one contiguous
-/// weighted first channel or three mixed-second channels. The generated output
-/// lowering specializes the common Fisher entry at `M=2,3,8,32`; at first
-/// order M=32 selects an ISA-shaped triangular or contiguous schedule, and
-/// M>=64 uses contiguous full rows. Mixed-second and arbitrary-width output
-/// retain the same triangular expression. These are storage/loop lowerings of
-/// this expression, not independent derivative formulas.
-#[inline(always)]
-fn softmax_fisher_perturbation<S: FisherPerturbation>(
-    m: usize,
-    weight: f64,
-    probability: impl Fn(usize) -> f64,
-    direction_u: impl Fn(usize) -> f64,
-    direction_v: impl Fn(usize) -> f64,
-    normalized: &mut [S::Channels],
-    fisher: &mut [f64],
-) {
-    assert_eq!(normalized.len(), m);
-    assert_eq!(fisher.len(), m * m);
-    // The observation weight is applied exactly once: either folded into the
-    // stored channels or applied to the assembled Fisher entry, never both.
-    let (channel_weight, output_weight) = if S::WEIGHT_IN_CHANNELS {
-        (weight, 1.0)
-    } else {
-        (1.0, weight)
-    };
-    let perturbed_mass = |a| {
-        let pa = probability(a);
-        let direction_u = direction_u(a);
-        let direction_v = direction_v(a);
-        let delta = S::seed(FisherDirection {
-            u: direction_u,
-            v: direction_v,
-        });
-        let mass = gam_math::nested_dual::JetField::scale(
-            &gam_math::nested_dual::JetField::compose_unary(&delta, [1.0; 5]),
-            pa,
-        );
-        PerturbedMass {
-            probability: pa,
-            direction_u,
-            direction_v,
-            weight: channel_weight,
-            mass,
+/// and the product rule gives the block: `w (δ_ab D[all] p_a − Σ_S D[S] p_a · D[all∖S] p_b)`.
+struct FisherDerivative {
+    directions: usize,
+    /// Per class, the reference last: its entry of each direction less the mean.
+    centred: Vec<[f64; 3]>,
+    /// Per active class, `D[S] p_a`; bit `d` of the index `S` stands for direction `d`.
+    moved: Vec<[f64; 8]>,
+}
+
+impl FisherDerivative {
+    fn new(active_classes: usize, directions: usize) -> Self {
+        Self {
+            directions,
+            centred: vec![[0.0; 3]; active_classes + 1],
+            moved: vec![[0.0; 8]; active_classes],
         }
-    };
-    let denominator = S::denominator(m, &perturbed_mass);
-    let inverse =
-        gam_math::nested_dual::JetField::compose_unary(&denominator, [1.0, -1.0, 2.0, -6.0, 24.0]);
-    for (a, channels) in normalized.iter_mut().enumerate() {
-        *channels = S::channels(&perturbed_mass(a), &inverse);
     }
-    let lifted = |a| S::from_channels(probability(a), normalized[a]);
-    if m == 2 {
-        let p0 = lifted(0);
-        let p1 = lifted(1);
-        fisher[0] = fisher_entry(p0, p0, true, output_weight);
-        let off = fisher_entry(p0, p1, false, output_weight);
-        fisher[1] = off;
-        fisher[2] = off;
-        fisher[3] = fisher_entry(p1, p1, true, output_weight);
-        return;
-    }
-    if m == 3 {
-        let p0 = lifted(0);
-        let p1 = lifted(1);
-        let p2 = lifted(2);
-        fisher[0] = fisher_entry(p0, p0, true, output_weight);
-        let off01 = fisher_entry(p0, p1, false, output_weight);
-        fisher[1] = off01;
-        fisher[3] = off01;
-        let off02 = fisher_entry(p0, p2, false, output_weight);
-        fisher[2] = off02;
-        fisher[6] = off02;
-        fisher[4] = fisher_entry(p1, p1, true, output_weight);
-        let off12 = fisher_entry(p1, p2, false, output_weight);
-        fisher[5] = off12;
-        fisher[7] = off12;
-        fisher[8] = fisher_entry(p2, p2, true, output_weight);
-        return;
-    }
-    if m == 8 {
-        write_static_fisher::<S, _, 8>(&probability, normalized, fisher, output_weight);
-        return;
-    }
-    let output_schedule = fisher_output_schedule::<S>(m);
-    if m == 32 && output_schedule == FisherOutputSchedule::SymmetricTriangle {
-        write_static_fisher::<S, _, 32>(&probability, normalized, fisher, output_weight);
-        return;
-    }
-    if output_schedule == FisherOutputSchedule::ContiguousFull {
-        for a in 0..m {
-            let pa = lifted(a);
-            let row_start = a * m;
-            for b in 0..m {
-                fisher[row_start + b] = fisher_entry(pa, lifted(b), false, output_weight);
+
+    /// Writes the block, row-major in the active classes. `probability` is asked for every class,
+    /// the reference last; `direction(class, d)` only for active classes, since the predictor of
+    /// the reference stays at zero.
+    fn write(
+        &mut self,
+        weight: f64,
+        probability: impl Fn(usize) -> f64,
+        direction: impl Fn(usize, usize) -> f64,
+        fisher: &mut [f64],
+    ) {
+        let active = self.moved.len();
+        let entry = |class: usize, d: usize| if class < active { direction(class, d) } else { 0.0 };
+        let mut mean = [0.0; 8];
+        for class in 0..=active {
+            // Pair differences instead of `x − E[x]`: where one probability rounds to one, the
+            // subtraction would lose the small complement it stands for.
+            for d in 0..self.directions {
+                self.centred[class][d] = (0..=active)
+                    .map(|other| probability(other) * (entry(class, d) - entry(other, d)))
+                    .sum();
             }
-            fisher[row_start + a] = fisher_entry(pa, pa, true, output_weight);
+            let [u, v, z] = self.centred[class];
+            let products = [1.0, u, v, u * v, z, u * z, v * z, u * v * z];
+            for (mean, product) in mean.iter_mut().zip(products) {
+                *mean += probability(class) * product;
+            }
         }
-        return;
-    }
-    for a in 0..m {
-        let pa = lifted(a);
-        fisher[a * m + a] = fisher_entry(pa, pa, true, output_weight);
-        for b in (a + 1)..m {
-            let coefficient = fisher_entry(pa, lifted(b), false, output_weight);
-            fisher[a * m + b] = coefficient;
-            fisher[b * m + a] = coefficient;
+        let [_, _, _, uv, _, uz, vz, uvz] = mean;
+        for (class, moved) in self.moved.iter_mut().enumerate() {
+            let [u, v, z] = self.centred[class];
+            let all = u * v * z - u * vz - v * uz - z * uv - uvz;
+            *moved = [1.0, u, v, u * v - uv, z, u * z - uz, v * z - vz, all]
+                .map(|relative| probability(class) * relative);
+        }
+        let all: usize = (1 << self.directions) - 1;
+        for a in 0..active {
+            for b in 0..=a {
+                let products: f64 =
+                    (0..=all).map(|s| self.moved[a][s] * self.moved[b][all ^ s]).sum();
+                let diagonal = if a == b { self.moved[a][all] } else { 0.0 };
+                fisher[a * active + b] = weight * (diagonal - products);
+                fisher[b * active + a] = fisher[a * active + b];
+            }
         }
     }
 }
@@ -1638,7 +1285,7 @@ impl MultinomialFamily {
     /// `∂log L/∂β_a = X^T (w ⊙ (y − p))_a`, laid out output-major to match
     /// [`Self::assemble_joint_hessian`]. Reused by the frozen-β workspace so the
     /// inner joint-Newton gradient load and line-search log-likelihood reads
-    /// share the same cached probabilities as the matrix-free `H·v` contraction.
+    /// share the same cached probabilities.
     ///
     /// The same loop measures the gradient's accumulation (#2976): each
     /// coordinate is one sequential sum of `N` formed products `X_{row,i} ·
@@ -1762,395 +1409,61 @@ impl MultinomialFamily {
         self.likelihood.probabilities(eta)
     }
 
-    /// Matrix-free joint Hessian–vector product `H·v` for the softmax
-    /// curvature `H = block( X^T W(β) X )`, written into `out` in
-    /// `O(N·(K-1)·P)` without ever materialising the
-    /// `(K-1)P × (K-1)P` dense Hessian.
-    ///
-    /// Mathematically identical to
-    /// `assemble_joint_hessian(fisher_blocks(η)).dot(v)`; the result agrees with
-    /// the dense path up to floating-point reassociation of the row sums. The
-    /// contraction exploits the rank structure of the per-row Fisher block
-    /// `W_{n,a,b} = w_n (δ_ab p_{n,a} − p_{n,a} p_{n,b})` so the off-diagonal
-    /// `−p_a p_b` coupling never materialises:
-    ///
-    /// ```text
-    ///   (X v_b)_n      = Σ_j X_{n,j} v_{b·P+j}            [step 1]
-    ///   s_n            = Σ_b p_{n,b} (X v_b)_n            [step 2a]
-    ///   r_{n,a}        = w_n p_{n,a} ( (X v_a)_n − s_n )  [step 2b]
-    ///   (H v)_{a·P+i}  = Σ_n X_{n,i} r_{n,a}              [step 3]
-    /// ```
-    ///
-    /// `probs_full` is the cached `(N, K)` softmax probability matrix at the
-    /// frozen β; only the `K − 1` active columns are read (the reference
-    /// column `K − 1` contributes nothing because `η_{K-1} ≡ 0` is constant
-    /// in β). `out` must already be length `(K-1)·P`; it is overwritten.
-    fn hessian_matvec_into_with_probs(
+    /// Every row's Fisher block differentiated along the coefficient directions `along`, so that the
+    /// information moves by `Σ_row out[row,a,b] · X[row,i] · X[row,j]`. `probabilities` is
+    /// [`Self::row_probabilities`] at the point.
+    fn fisher_derivative_rows(
         &self,
-        probs_full: ArrayView2<'_, f64>,
-        v: &Array1<f64>,
-        out: &mut Array1<f64>,
-    ) -> Result<(), String> {
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let n = self.weights.len();
-        let total = m * p;
-        if v.len() != total {
-            return Err(format!(
-                "MultinomialHessianWorkspace::hessian_matvec: v len {} != (K-1)·P = {total}",
-                v.len()
-            ));
-        }
-        if out.len() != total {
-            return Err(format!(
-                "MultinomialHessianWorkspace::hessian_matvec: out len {} != (K-1)·P = {total}",
-                out.len()
-            ));
-        }
-        out.fill(0.0);
-        let design = self.design.as_standard_layout();
-        let design_values = design
-            .as_slice()
-            .expect("standard-layout multinomial design is contiguous");
-        let probs_full = probs_full.as_standard_layout();
-        let probability_values = probs_full
-            .as_slice()
-            .expect("standard-layout multinomial probabilities are contiguous");
-        let v = v.as_standard_layout();
-        let v_values = v
-            .as_slice()
-            .expect("standard-layout Hessian direction is contiguous");
-        let out_values = out
-            .as_slice_mut()
-            .expect("standard-layout Hessian output is contiguous");
-        let mut xv = vec![0.0_f64; m];
-        for row in 0..n {
-            let w = self.weights[row];
-            if w == 0.0 {
-                continue;
-            }
-            // step 1 + 2a: per-row directional η `(X v_b)_n` and the
-            // probability-weighted scalar `s_n = Σ_b p_{n,b} (X v_b)_n`.
-            let mut s = 0.0_f64;
-            for b in 0..m {
-                let mut acc = 0.0_f64;
-                for j in 0..p {
-                    acc += design_values[row * p + j] * v_values[b * p + j];
-                }
-                xv[b] = acc;
-                s += probability_values[row * self.total_classes + b] * acc;
-            }
-            // step 2b + 3: the row residual `r_{n,a}` scattered through Xᵀ.
-            for a in 0..m {
-                let r = w * probability_values[row * self.total_classes + a] * (xv[a] - s);
-                if r == 0.0 {
-                    continue;
-                }
-                let base = a * p;
-                for i in 0..p {
-                    out_values[base + i] += design_values[row * p + i] * r;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Matrix-free diagonal of the joint softmax Hessian. The only non-zero
-    /// contribution to entry `(a·P+i, a·P+i)` is the block-diagonal Fisher
-    /// term `Σ_n w_n p_{n,a}(1 − p_{n,a}) X_{n,i}²`; the off-diagonal
-    /// `−p_a p_b` blocks never reach the diagonal.
-    fn hessian_diagonal_with_probs(&self, probs_full: ArrayView2<'_, f64>) -> Array1<f64> {
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let n = self.weights.len();
-        let dim = m * p;
-        let design = self.design.view();
-        gam_problem::outer_subsample::RowSet::All.par_reduce_fold(
-            n,
-            || Array1::<f64>::zeros(dim),
-            |mut acc, row, _| {
-                let w = self.weights[row];
-                if w == 0.0 {
-                    return acc;
-                }
-                for a in 0..m {
-                    let pa = probs_full[[row, a]];
-                    let waa = w * pa * (1.0 - pa);
-                    if waa == 0.0 {
-                        continue;
-                    }
-                    let base = a * p;
-                    for i in 0..p {
-                        let xi = design[[row, i]];
-                        acc[base + i] += waa * xi * xi;
-                    }
-                }
-                acc
-            },
-            |mut a, b| {
-                a += &b;
-                a
-            },
-        )
-    }
-
-    /// Directional derivative of the per-row Fisher block along a
-    /// coefficient direction `d_β` (length `(K-1)·P`). Returns the
-    /// `(N, M, M)` jet `D_β H_row` whose `[n, a, b]` entry is
-    /// `∂/∂t |_{t=0} { w_n · (δ_ab p_a(η + t d_η) − p_a(·) p_b(·)) }` with
-    /// `d_η_n = X_n · d_β`.
-    ///
-    /// Using `∂p_a/∂η_c = p_a (δ_ac − p_c)` and writing `s_n :=
-    /// Σ_c p_{n,c} · d_η_{n,c}` (the per-row probability-weighted direction
-    /// scalar, restricted to active classes since the reference η is
-    /// constant), the closed form is
-    ///
-    /// ```text
-    ///   ∂p_{n,a}/∂t = p_{n,a} (d_η_{n,a} − s_n)
-    /// ```
-    ///
-    /// and therefore
-    ///
-    /// ```text
-    ///   D_β H_{n,a,b}[d_β] = w_n · ( δ_ab · ∂p_{n,a}/∂t
-    ///                                 − ∂p_{n,a}/∂t · p_{n,b}
-    ///                                 − p_{n,a} · ∂p_{n,b}/∂t )
-    /// ```
-    fn directional_fisher_jet(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        d_beta_flat: &Array1<f64>,
+        probabilities: ArrayView2<'_, f64>,
+        along: &[&Array1<f64>],
     ) -> Result<Array3<f64>, String> {
-        let p = self.design.ncols();
         let m = self.active_classes();
-        if d_beta_flat.len() != m * p {
-            return Err(format!(
-                "MultinomialFamily direction length {} != (K-1)·P = {}",
-                d_beta_flat.len(),
-                m * p
-            ));
+        let moves = self.predictor_moves(along)?;
+        let mut kernel = FisherDerivative::new(m, along.len());
+        let mut rows = Array3::<f64>::zeros((self.weights.len(), m, m));
+        for (row, mut fisher) in rows.outer_iter_mut().enumerate() {
+            if self.weights[row] != 0.0 {
+                kernel.write(
+                    self.weights[row],
+                    |class| probabilities[[row, class]],
+                    |class, d| moves[d][[row, class]],
+                    fisher.as_slice_mut().expect("a row's block is contiguous"),
+                );
+            }
         }
-        let probs_full = self.row_probabilities(eta);
-        Ok(self.directional_fisher_jet_rows(probs_full.view(), d_beta_flat))
+        Ok(rows)
     }
 
-    /// Per-row `M×M` first-directional Fisher jet `Ĵ[row]` from frozen row
-    /// probabilities (issue #932 matrix-free port).
-    ///
-    /// Returns the
-    /// per-row `M×M` block `Ĵ[row,a,b]` such that the dense directional
-    /// derivative is exactly `B_d[(a,i),(b,j)] = Σ_row Ĵ[row,a,b]·X[row,i]·X[row,j]`.
-    /// Its derivative arithmetic comes from [`softmax_fisher_perturbation`], the
-    /// same normalized-softmax expression as every other live first/fourth-order
-    /// consumer. Only the direction projection and X-factored scatter remain
-    /// specialized; neither is calculus.
-    fn directional_fisher_jet_rows(
-        &self,
-        probs_full: ArrayView2<'_, f64>,
-        direction: &Array1<f64>,
-    ) -> Array3<f64> {
-        let n = self.weights.len();
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let design = self.design.as_standard_layout();
-        let design_values = design
-            .as_slice()
-            .expect("standard-layout multinomial design is contiguous");
-        let direction = direction.as_standard_layout();
-        let direction_values = direction
-            .as_slice()
-            .expect("owned coefficient direction is contiguous");
-        let probs = probs_full.as_standard_layout();
-        let probs_values = probs
-            .as_slice()
-            .expect("standard-layout multinomial probabilities are contiguous");
-        let probability_columns = probs.ncols();
-        let mut out = Array3::<f64>::zeros((n, m, m));
-        let mut d_eta = vec![0.0_f64; m];
-        let mut normalized = vec![0.0; m];
-        let out_flat = out
-            .as_slice_mut()
-            .expect("owned Fisher jet must be contiguous");
-        for row in 0..n {
-            let w = self.weights[row];
-            if w == 0.0 {
-                continue;
-            }
-            for a in 0..m {
-                let base = a * p;
-                let mut eta_dir = 0.0_f64;
-                for i in 0..p {
-                    eta_dir += design_values[row * p + i] * direction_values[base + i];
-                }
-                d_eta[a] = eta_dir;
-            }
-            let row_start = row * m * m;
-            softmax_fisher_perturbation::<OneSeed<0>>(
-                m,
-                w,
-                |a| probs_values[row * probability_columns + a],
-                |a| d_eta[a],
-                |_| 0.0,
-                &mut normalized,
-                &mut out_flat[row_start..row_start + m * m],
-            );
-        }
-        out
+    fn predictor_moves(&self, along: &[&Array1<f64>]) -> Result<Vec<Array2<f64>>, String> {
+        along.iter().map(|direction| self.d_eta_from_d_beta(direction)).collect()
     }
 
-    /// Per-row `M×M` second-directional Fisher jet from frozen row probabilities
-    /// (issue #932 matrix-free port), the second-order sibling of
-    /// [`Self::directional_fisher_jet_rows`].
-    fn second_directional_fisher_jet_rows(
+    /// The joint Hessian differentiated along the coefficient directions `along`.
+    fn information_derivative(
         &self,
-        probs_full: ArrayView2<'_, f64>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-    ) -> Array3<f64> {
-        let n = self.weights.len();
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let design = self.design.as_standard_layout();
-        let design_values = design
-            .as_slice()
-            .expect("standard-layout multinomial design is contiguous");
-        let u = u.as_standard_layout();
-        let u_values = u
-            .as_slice()
-            .expect("owned first coefficient direction is contiguous");
-        let v = v.as_standard_layout();
-        let v_values = v
-            .as_slice()
-            .expect("owned second coefficient direction is contiguous");
-        let probs = probs_full.as_standard_layout();
-        let probs_values = probs
-            .as_slice()
-            .expect("standard-layout multinomial probabilities are contiguous");
-        let probability_columns = probs.ncols();
-        let mut out = Array3::<f64>::zeros((n, m, m));
-        let mut d_eta_u = vec![0.0_f64; m];
-        let mut d_eta_v = vec![0.0_f64; m];
-        let mut normalized = vec![[0.0; 3]; m];
-        let out_flat = out
-            .as_slice_mut()
-            .expect("owned Fisher jet must be contiguous");
-        for row in 0..n {
-            let w = self.weights[row];
-            if w == 0.0 {
-                continue;
-            }
-            for a in 0..m {
-                let base = a * p;
-                let mut eta_u = 0.0_f64;
-                let mut eta_v = 0.0_f64;
-                for i in 0..p {
-                    let x = design_values[row * p + i];
-                    eta_u += x * u_values[base + i];
-                    eta_v += x * v_values[base + i];
-                }
-                d_eta_u[a] = eta_u;
-                d_eta_v[a] = eta_v;
-            }
-            let row_start = row * m * m;
-            softmax_fisher_perturbation::<TwoSeed<0>>(
-                m,
-                w,
-                |a| probs_values[row * probability_columns + a],
-                |a| d_eta_u[a],
-                |a| d_eta_v[a],
-                &mut normalized,
-                &mut out_flat[row_start..row_start + m * m],
-            );
-        }
-        out
+        block_states: &[ParameterBlockState],
+        along: &[&Array1<f64>],
+    ) -> Result<Array2<f64>, String> {
+        let eta = self.collect_eta_matrix(block_states)?;
+        let rows = self.fisher_derivative_rows(self.row_probabilities(eta.view()).view(), along)?;
+        dense_block_xtwx(self.design.view(), rows.view(), None)
+            .map_err(|error| format!("multinomial information derivative: {error}"))
     }
 
-    /// Build the matrix-free first-directional joint-Hessian operator (#932).
-    /// Validates the direction length identically to the dense assembly and
-    /// stores only the per-row `M×M` jet, so the operator's `Fᵀ B_d F`
-    /// projection reproduces the dense `DenseMatrixHyperOperator` value to
-    /// floating-point reassociation.
-    fn directional_hyper_operator(
+    /// [`Self::information_derivative`] as an operator that holds only the rows' `M × M` blocks.
+    fn information_derivative_operator(
         &self,
-        probs_full: ArrayView2<'_, f64>,
-        direction: &Array1<f64>,
+        probabilities: ArrayView2<'_, f64>,
+        along: &[&Array1<f64>],
         projection_cache: Arc<gam_runtime::resource::RayonSafeOnce<MultinomialClassProjection>>,
     ) -> Result<MultinomialDirectionalHyperOperator, String> {
-        let dim = self.beta_flat_dim();
-        if direction.len() != dim {
-            return Err(format!(
-                "MultinomialFamily matrix-free direction length {} != (K-1)·P = {dim}",
-                direction.len()
-            ));
-        }
         Ok(MultinomialDirectionalHyperOperator {
             design: Arc::clone(&self.design),
-            jet: self.directional_fisher_jet_rows(probs_full, direction),
+            jet: self.fisher_derivative_rows(probabilities, along)?,
             m: self.active_classes(),
             p: self.design.ncols(),
             projection_cache,
         })
-    }
-
-    /// Build the matrix-free second-directional joint-Hessian operator (#932),
-    /// the second-order sibling of [`Self::directional_hyper_operator`].
-    fn second_directional_hyper_operator(
-        &self,
-        probs_full: ArrayView2<'_, f64>,
-        u: &Array1<f64>,
-        v: &Array1<f64>,
-        projection_cache: Arc<gam_runtime::resource::RayonSafeOnce<MultinomialClassProjection>>,
-    ) -> Result<MultinomialDirectionalHyperOperator, String> {
-        let dim = self.beta_flat_dim();
-        if u.len() != dim || v.len() != dim {
-            return Err(format!(
-                "MultinomialFamily matrix-free second-directional pair lengths {} and {} != (K-1)·P = {dim}",
-                u.len(),
-                v.len()
-            ));
-        }
-        Ok(MultinomialDirectionalHyperOperator {
-            design: Arc::clone(&self.design),
-            jet: self.second_directional_fisher_jet_rows(probs_full, u, v),
-            m: self.active_classes(),
-            p: self.design.ncols(),
-            projection_cache,
-        })
-    }
-
-    /// Second directional derivative kernel `D²_β H[d_u, d_v]`. Built by
-    /// differentiating the first-order kernel along a second direction.
-    ///
-    /// Let `d_η^u = X d_u`, `d_η^v = X d_v`, `s^u = Σ_c p_c d_η^u_c`,
-    /// `s^v = Σ_c p_c d_η^v_c`. Then
-    ///
-    /// ```text
-    ///   ∂p_a/∂t_u = p_a (d_η^u_a − s^u)
-    ///   ∂²p_a/∂t_u∂t_v = (∂p_a/∂t_v)(d_η^u_a − s^u)
-    ///                  + p_a ( − ∂s^u/∂t_v )
-    ///   ∂s^u/∂t_v = Σ_c (∂p_c/∂t_v) d_η^u_c
-    /// ```
-    ///
-    /// We then propagate the same δ/outer-product structure as in
-    /// [`Self::directional_fisher_jet`].
-    fn second_directional_fisher_jet(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        d_beta_u: &Array1<f64>,
-        d_beta_v: &Array1<f64>,
-    ) -> Result<Array3<f64>, String> {
-        let p = self.design.ncols();
-        let m = self.active_classes();
-        let dim = m * p;
-        if d_beta_u.len() != dim || d_beta_v.len() != dim {
-            return Err(format!(
-                "MultinomialFamily second-directional pair lengths {} and {} != (K-1)·P = {dim}",
-                d_beta_u.len(),
-                d_beta_v.len()
-            ));
-        }
-        let probs_full = self.row_probabilities(eta);
-        Ok(self.second_directional_fisher_jet_rows(probs_full.view(), d_beta_u, d_beta_v))
     }
 
     /// Exact one-pass assembly of
@@ -2169,9 +1482,8 @@ impl MultinomialFamily {
     /// ∇²_β tr(A H) = X_blockᵀ { ∇²_η <C_r,W_r> } X_block.
     /// ```
     ///
-    /// `softmax_fisher_perturbation::<TwoSeed>` is the authoritative second
-    /// directional derivative of each row Fisher block. Contracting its
-    /// `M×M` output with `C_r` for the `M(M+1)/2` eta-axis pairs produces one
+    /// Contracting each row block's second derivative, from [`FisherDerivative`],
+    /// with `C_r` for the `M(M+1)/2` eta-axis pairs produces one
     /// `(N,M,M)` row kernel, which [`dense_block_xtwx`] scatters once. This is
     /// algebraically identical to the defining pairwise contraction while
     /// changing the penguins Firth completion from thousands of dense Gram
@@ -2200,7 +1512,7 @@ impl MultinomialFamily {
         let design = self.design.view();
         let mut eta_hessian = Array3::<f64>::zeros((n, m, m));
         let mut coefficient_contraction = vec![0.0_f64; m * m];
-        let mut normalized = vec![[0.0; 3]; m];
+        let mut kernel = FisherDerivative::new(m, 2);
         let mut fisher_second = vec![0.0_f64; m * m];
         for row in 0..n {
             let row_weight = self.weights[row];
@@ -2229,15 +1541,10 @@ impl MultinomialFamily {
             }
             for a in 0..m {
                 for b in a..m {
-                    normalized.fill([0.0; 3]);
-                    fisher_second.fill(0.0);
-                    softmax_fisher_perturbation::<TwoSeed<0>>(
-                        m,
+                    kernel.write(
                         row_weight,
                         |class| probabilities[[row, class]],
-                        |class| if class == a { 1.0 } else { 0.0 },
-                        |class| if class == b { 1.0 } else { 0.0 },
-                        &mut normalized,
+                        |class, d| f64::from(class == [a, b][d]),
                         &mut fisher_second,
                     );
                     let value = coefficient_contraction
@@ -2254,77 +1561,9 @@ impl MultinomialFamily {
             .map_err(|error| format!("multinomial contracted Fisher trace Hessian: {error}"))
     }
 
-    /// `vec(sym(Uᵀ Hdot[e_a] U))` for every coefficient axis `a`. `probs_full` is
-    /// [`Self::row_probabilities`] at the snapshot.
-    fn assemble_rotated_all_axis_directional_derivatives(
-        &self,
-        probs_full: &Array2<f64>,
-        basis: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        let m = self.active_classes();
-        let mut normalized = vec![0.0; m];
-        self.assemble_rotated_all_axis_derivatives_from_row_kernel(
-            basis,
-            |row, moving_class, row_kernel| {
-                softmax_fisher_perturbation::<OneSeed<0>>(
-                    m,
-                    self.weights[row],
-                    |class| probs_full[[row, class]],
-                    |class| if class == moving_class { 1.0 } else { 0.0 },
-                    |_| 0.0,
-                    &mut normalized,
-                    row_kernel,
-                );
-            },
-        )
-    }
-
-    /// `vec(sym(Uᵀ H²[δ, e_a] U))` for every coefficient axis `a`. `probs_full` is the
-    /// snapshot's row probabilities, shared by every direction of a batch.
-    fn assemble_rotated_all_axis_second_directional_derivatives(
-        &self,
-        probs_full: &Array2<f64>,
-        d_beta_u: &Array1<f64>,
-        basis: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        let m = self.active_classes();
-        let d_eta_u = self.d_eta_from_d_beta(d_beta_u)?;
-        let mut normalized = vec![[0.0; 3]; m];
-        self.assemble_rotated_all_axis_derivatives_from_row_kernel(
-            basis,
-            |row, moving_class, row_kernel| {
-                softmax_fisher_perturbation::<TwoSeed<0>>(
-                    m,
-                    self.weights[row],
-                    |class| probs_full[[row, class]],
-                    |class| d_eta_u[[row, class]],
-                    |class| if class == moving_class { 1.0 } else { 0.0 },
-                    &mut normalized,
-                    row_kernel,
-                );
-            },
-        )
-    }
-
-    /// `vec(sym(Uᵀ D³H[u, v, e_a] U))` for every coefficient axis `a`.
-    fn assemble_rotated_all_axis_third_directional_derivatives(
-        &self,
-        eta: ArrayView2<'_, f64>,
-        beta_u: &Array1<f64>,
-        beta_v: &Array1<f64>,
-        basis: ArrayView2<'_, f64>,
-    ) -> Result<Array2<f64>, String> {
-        let probs = self.row_probabilities(eta);
-        let eta_u = self.d_eta_from_d_beta(beta_u)?;
-        let eta_v = self.d_eta_from_d_beta(beta_v)?;
-        self.assemble_rotated_all_axis_derivatives_from_row_kernel(
-            basis,
-            self.third_directional_row_kernel(&probs, &eta_u, &eta_v),
-        )
-    }
-
-    /// `vec(sym(Uᵀ A_a U))` with `U = basis`, for the derivative `A_a` along every coefficient
-    /// axis `a = moving_class·P + column`.
+    /// `vec(sym(Uᵀ A_a U))` with `U = basis`, where `A_a` is the information differentiated along
+    /// the coefficient directions `along` and then along the axis `a = moving_class·P + column`,
+    /// for every axis. `probabilities` is [`Self::row_probabilities`] at the point.
     ///
     /// The axis moves only the predictor of `moving_class`, by `X[row, column]` on each row. That
     /// factor leaves the derivative of the row's Fisher block, so one row kernel per moving class
@@ -2343,10 +1582,11 @@ impl MultinomialFamily {
     ///
     /// so no `(M·P) × (M·P)` axis matrix is formed (#1082): `O(n·M²·r²)` row work per moving
     /// class and one `P × n × r²` product.
-    fn assemble_rotated_all_axis_derivatives_from_row_kernel(
+    fn rotated_axis_derivatives(
         &self,
+        probabilities: &Array2<f64>,
+        along: &[&Array1<f64>],
         basis: ArrayView2<'_, f64>,
-        mut fill_row_kernel: impl FnMut(usize, usize, &mut [f64]),
     ) -> Result<Array2<f64>, String> {
         let n = self.weights.len();
         let p = self.design.ncols();
@@ -2367,6 +1607,8 @@ impl MultinomialFamily {
                 )
             })
             .collect();
+        let moves = self.predictor_moves(along)?;
+        let mut derivative = FisherDerivative::new(m, along.len() + 1);
         let mut rows = Array2::<f64>::zeros((dim, squared));
         let mut weighted = Array2::<f64>::zeros((n, squared));
         let mut row_kernel = vec![0.0_f64; m * m];
@@ -2380,7 +1622,15 @@ impl MultinomialFamily {
                 if self.weights[row] == 0.0 {
                     continue;
                 }
-                fill_row_kernel(row, moving_class, &mut row_kernel);
+                derivative.write(
+                    self.weights[row],
+                    |class| probabilities[[row, class]],
+                    |class, d| match moves.get(d) {
+                        Some(direction) => direction[[row, class]],
+                        None => f64::from(class == moving_class),
+                    },
+                    &mut row_kernel,
+                );
                 for c in 0..m {
                     for d in 0..m {
                         let kernel = row_kernel[c * m + d];
@@ -2414,62 +1664,6 @@ impl MultinomialFamily {
             }
         }
         Ok(rows)
-    }
-
-    /// Per-row `M × M` kernel of the third information derivative along `(u, v)` with
-    /// the canonical axes of `moving_class` as the third direction: axis
-    /// `moving_class·P + column` of `D³H[u, v, ·]` has class block `(c, d)` equal to
-    /// `Σ_row kernel_cd(row) · X[row, column] · X[row]ᵀ X[row]`.
-    fn third_directional_row_kernel<'a>(
-        &'a self,
-        probs: &'a Array2<f64>,
-        eta_u: &'a Array2<f64>,
-        eta_v: &'a Array2<f64>,
-    ) -> impl FnMut(usize, usize, &mut [f64]) + 'a {
-        let m = self.active_classes();
-        let mut centered = vec![[0.0; 3]; m + 1];
-        let mut derivatives = vec![[0.0; 8]; m];
-        move |row, moving_class, kernel| {
-            let direction = |class: usize, axis: usize| match axis {
-                0 if class < m => eta_u[[row, class]],
-                1 if class < m => eta_v[[row, class]],
-                2 => f64::from(class == moving_class),
-                _ => 0.0,
-            };
-            // Center by weighted pair differences rather than x-E[x]. This
-            // retains the small complement when a class probability rounds
-            // to one in a separating tail.
-            for class in 0..=m { for axis in 0..3 {
-                centered[class][axis] = (0..=m).map(|other|
-                    probs[[row, other]] * (direction(class, axis) - direction(other, axis))
-                ).sum();
-            }}
-            let mut covariance = [0.0; 3];
-            let mut third_moment = 0.0;
-            for class in 0..=m {
-                let [u, v, w] = centered[class];
-                let p = probs[[row, class]];
-                covariance[0] += p * u * v;
-                covariance[1] += p * u * w;
-                covariance[2] += p * v * w;
-                third_moment += p * u * v * w;
-            }
-            let [cuv, cuw, cvw] = covariance;
-            for class in 0..m {
-                let [u, v, w] = centered[class];
-                let p = probs[[row, class]];
-                derivatives[class] = [p, p*u, p*v, p*(u*v-cuv), p*w,
-                    p*(u*w-cuw), p*(v*w-cvw),
-                    p*(u*v*w-u*cvw-v*cuw-w*cuv-third_moment)];
-            }
-            for a in 0..m { for b in 0..m {
-                let mut value = if a == b { derivatives[a][7] } else { 0.0 };
-                for subset in 0..8 {
-                    value -= derivatives[a][subset] * derivatives[b][7 ^ subset];
-                }
-                kernel[a*m+b] = self.weights[row] * value;
-            }}
-        }
     }
 
     /// Validate inputs and construct the family.
@@ -2588,13 +1782,9 @@ impl JeffreysThirdInformationDerivative for MultinomialFamily {
         v: &Array1<f64>,
         basis: ArrayView2<'_, f64>,
     ) -> Result<Option<Array2<f64>>, String> {
+        self.check_spec_coefficient_width(specs, "third information derivatives")?;
         let eta = self.collect_eta_matrix(block_states)?;
-        let rows = self.assemble_rotated_all_axis_third_directional_derivatives(eta.view(), u, v, basis)?;
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        if rows.nrows() != p {
-            return Err(format!("multinomial rotated third information has {} axes, expected {p}", rows.nrows()));
-        }
-        Ok(Some(rows))
+        self.rotated_axis_derivatives(&self.row_probabilities(eta.view()), &[u, v], basis).map(Some)
     }
 }
 
@@ -2607,17 +1797,9 @@ impl JeffreysRotatedFirstDerivative for MultinomialFamily {
         specs: &[ParameterBlockSpec],
         basis: ArrayView2<'_, f64>,
     ) -> Result<Array2<f64>, String> {
+        self.check_spec_coefficient_width(specs, "first information derivatives")?;
         let eta = self.collect_eta_matrix(block_states)?;
-        let probs = self.row_probabilities(eta.view());
-        let rows = self.assemble_rotated_all_axis_directional_derivatives(&probs, basis)?;
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
-        if rows.nrows() != p {
-            return Err(format!(
-                "multinomial rotated first information has {} axes, expected {p}",
-                rows.nrows()
-            ));
-        }
-        Ok(rows)
+        self.rotated_axis_derivatives(&self.row_probabilities(eta.view()), &[], basis)
     }
 }
 
@@ -2907,11 +2089,7 @@ impl CustomFamily for MultinomialFamily {
         specs: &[ParameterBlockSpec],
     ) -> Result<Option<Arc<dyn ExactNewtonJointHessianWorkspace>>, String> {
         self.check_spec_coefficient_width(specs, "joint Hessian workspace")?;
-        // Freeze the per-row softmax probabilities once at construction: the
-        // Fisher block H_{n,a,b} = w_n (δ_ab p_a − p_a p_b) is constant in the
-        // matvec direction v, so every PCG H·v contraction reuses these probs
-        // rather than re-running the softmax (matrix-free, O(N·K·P) per matvec
-        // with no dense (M·P)² assembly — issue #347).
+        // The gradient and every derivative operator read the probabilities frozen here.
         let eta = self.collect_eta_matrix(block_states)?;
         let probs = self.row_probabilities(eta.view());
         Ok(Some(Arc::new(MultinomialHessianWorkspace {
@@ -2929,18 +2107,7 @@ impl CustomFamily for MultinomialFamily {
         block_states: &[ParameterBlockState],
         d_beta_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let eta = self.collect_eta_matrix(block_states)?;
-        if d_beta_flat.len() != self.beta_flat_dim() {
-            return Err(format!(
-                "MultinomialFamily direction length {} != (K-1)·P = {}",
-                d_beta_flat.len(),
-                self.beta_flat_dim()
-            ));
-        }
-        let dh_fisher = self.directional_fisher_jet(eta.view(), d_beta_flat)?;
-        let dh = dense_block_xtwx(self.design.view(), dh_fisher.view(), None)
-            .map_err(|e| format!("MultinomialFamily directional H assembly: {e}"))?;
-        Ok(Some(dh))
+        self.information_derivative(block_states, &[d_beta_flat]).map(Some)
     }
 
     fn jeffreys_rotated_first_derivative(
@@ -2957,21 +2124,12 @@ impl CustomFamily for MultinomialFamily {
         basis: ArrayView2<'_, f64>,
         consume: &mut dyn FnMut(usize, Array2<f64>) -> Result<(), String>,
     ) -> Result<bool, String> {
-        // #1082: the Jeffreys drift reads only `vec(sym(Uᵀ H²[δ, e_a] U))`, and the row
-        // probabilities belong to the snapshot, so they are formed once for the batch.
+        // The row probabilities belong to the snapshot, so the directions share them (#1082).
+        self.check_spec_coefficient_width(specs, "second information derivatives")?;
         let eta = self.collect_eta_matrix(block_states)?;
-        let probs = self.row_probabilities(eta.view());
-        let p: usize = specs.iter().map(|spec| spec.design.ncols()).sum();
+        let probabilities = self.row_probabilities(eta.view());
         for (index, direction) in directions.iter().enumerate() {
-            let rows = self
-                .assemble_rotated_all_axis_second_directional_derivatives(&probs, direction, basis)?;
-            if rows.nrows() != p {
-                return Err(format!(
-                    "multinomial rotated second information has {} axes, expected {p}",
-                    rows.nrows()
-                ));
-            }
-            consume(index, rows)?;
+            consume(index, self.rotated_axis_derivatives(&probabilities, &[direction], basis)?)?;
         }
         Ok(true)
     }
@@ -3000,17 +2158,12 @@ impl CustomFamily for MultinomialFamily {
         d_beta_u_flat: &Array1<f64>,
         d_beta_v_flat: &Array1<f64>,
     ) -> Result<Option<Array2<f64>>, String> {
-        let eta = self.collect_eta_matrix(block_states)?;
-        let d2h_fisher =
-            self.second_directional_fisher_jet(eta.view(), d_beta_u_flat, d_beta_v_flat)?;
-        let d2h = dense_block_xtwx(self.design.view(), d2h_fisher.view(), None)
-            .map_err(|e| format!("MultinomialFamily second directional H assembly: {e}"))?;
-        Ok(Some(d2h))
+        self.information_derivative(block_states, &[d_beta_u_flat, d_beta_v_flat]).map(Some)
     }
 }
 
 /// Workspace holding a frozen `(family, β)` snapshot from which the outer
-/// exact-Newton driver pulls dense, matvec, and directional-derivative
+/// exact-Newton driver pulls dense and directional-derivative
 /// views of the joint penalized Hessian.
 ///
 /// Equivalent in spirit to `LatentHessianWorkspace` in
@@ -3025,9 +2178,8 @@ struct MultinomialHessianWorkspace {
     /// exact value/gradient workspace queries.
     eta: Array2<f64>,
     /// Per-row softmax probabilities `(N, K)` (including the reference column
-    /// at index `K − 1`), frozen at the construction `β`. The Fisher block is
-    /// a function of these alone, so the matrix-free `H·v` contraction reuses
-    /// them across every PCG iteration (issue #347).
+    /// at index `K − 1`), frozen at the construction `β`. The Fisher block and
+    /// its derivatives are functions of these alone.
     probs: Array2<f64>,
     /// One exact class-projected factor shared by every first- and
     /// second-directional operator built from this frozen workspace. The outer
@@ -3087,29 +2239,6 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         }))
     }
 
-    fn hessian_matvec_available(&self) -> bool {
-        true
-    }
-
-    fn hessian_matvec(&self, v: &Array1<f64>) -> Result<Option<Array1<f64>>, String> {
-        let mut out = Array1::<f64>::zeros(self.family.beta_flat_dim());
-        self.family
-            .hessian_matvec_into_with_probs(self.probs.view(), v, &mut out)?;
-        Ok(Some(out))
-    }
-
-    fn hessian_matvec_into(&self, v: &Array1<f64>, out: &mut Array1<f64>) -> Result<bool, String> {
-        self.family
-            .hessian_matvec_into_with_probs(self.probs.view(), v, out)?;
-        Ok(true)
-    }
-
-    fn hessian_diagonal(&self) -> Result<Option<Array1<f64>>, String> {
-        Ok(Some(
-            self.family.hessian_diagonal_with_probs(self.probs.view()),
-        ))
-    }
-
     fn directional_derivative(
         &self,
         d_beta_flat: &Array1<f64>,
@@ -3134,9 +2263,9 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         // trait default it wrapped `directional_derivative`, a dense
         // `dense_block_xtwx` assembly over every row for every pair (#1082).
         self.family
-            .directional_hyper_operator(
+            .information_derivative_operator(
                 self.probs.view(),
-                d_beta_flat,
+                &[d_beta_flat],
                 Arc::clone(&self.projection_cache),
             )
             .map(|op| Some(Arc::new(op) as Arc<dyn HyperOperator>))
@@ -3174,10 +2303,9 @@ impl ExactNewtonJointHessianWorkspace for MultinomialHessianWorkspace {
         // production path, for the per-pair single-pair hook too (see
         // `directional_derivative_operator`).
         self.family
-            .second_directional_hyper_operator(
+            .information_derivative_operator(
                 self.probs.view(),
-                d_beta_u,
-                d_beta_v,
+                &[d_beta_u, d_beta_v],
                 Arc::clone(&self.projection_cache),
             )
             .map(|op| Some(Arc::new(op) as Arc<dyn HyperOperator>))
@@ -3516,18 +2644,9 @@ mod tests {
     use gam_problem::DenseMatrixHyperOperator;
     use ndarray::array;
 
-    /// #932 production single-source parity: the live multinomial tower
-    /// (`joint_loglik_and_gradient_from_probs`, `hessian_matvec_into_with_probs`,
-    /// and the third/fourth `directional_fisher_jet_rows` /
-    /// `second_directional_fisher_jet_rows` coefficient projections that the
-    /// #1082 Jeffreys/Firth inner cycle runs) is pinned, by INVOKING PRODUCTION,
-    /// against the universal gam-math jet — and against an independent
-    /// finite-difference witness that never touches the jet.
-    ///
-    /// Production differentiates the one normalized-softmax Fisher expression
-    /// through compact nilpotent channels; only the X-factored coefficient-space
-    /// scatter is specialized. This module makes any dropped or sign-flipped
-    /// coefficient loud without retaining separate production calculus.
+    /// The value, gradient, Hessian and its first two derivatives that a fit reads, for one row,
+    /// against the generic jet of the row's likelihood and against difference quotients that never
+    /// touch the jet (#932).
     mod jet_single_source_932 {
         use super::*;
         use gam_math::jet_tower::{
@@ -3597,8 +2716,7 @@ mod tests {
             family.row_probabilities(eta2.view())
         }
 
-        /// Production third `∂_dir H` at η: the per-row `M×M` Fisher jet, evaluated
-        /// by the LIVE `directional_fisher_jet_rows`.
+        /// Production third `∂_dir H` at η, the row's `M×M` block.
         fn prod_third<const M: usize>(
             family: &MultinomialFamily,
             eta: &[f64; M],
@@ -3606,12 +2724,11 @@ mod tests {
         ) -> [[f64; M]; M] {
             let probs = active_probs(family, eta);
             let d = Array1::from(dir.to_vec());
-            let j = family.directional_fisher_jet_rows(probs.view(), &d);
+            let j = family.fisher_derivative_rows(probs.view(), &[&d]).expect("a derivative");
             std::array::from_fn(|a| std::array::from_fn(|b| j[[0, a, b]]))
         }
 
-        /// Production fourth `∂_u ∂_v H` at η via the LIVE
-        /// `second_directional_fisher_jet_rows`.
+        /// Production fourth `∂_u ∂_v H` at η.
         fn prod_fourth<const M: usize>(
             family: &MultinomialFamily,
             eta: &[f64; M],
@@ -3621,30 +2738,24 @@ mod tests {
             let probs = active_probs(family, eta);
             let ua = Array1::from(u.to_vec());
             let va = Array1::from(v.to_vec());
-            let j = family.second_directional_fisher_jet_rows(probs.view(), &ua, &va);
+            let j = family.fisher_derivative_rows(probs.view(), &[&ua, &va]).expect("a derivative");
             std::array::from_fn(|a| std::array::from_fn(|b| j[[0, a, b]]))
         }
 
-        /// Production Hessian block at η via the LIVE `hessian_matvec_into_with_probs`
-        /// (column extraction against the `M` unit directions).
+        /// Production Hessian at η.
         fn prod_hessian<const M: usize>(
             family: &MultinomialFamily,
             eta: &[f64; M],
         ) -> [[f64; M]; M] {
-            let probs = active_probs(family, eta);
-            let mut h = [[0.0_f64; M]; M];
-            for col in 0..M {
-                let mut e = Array1::<f64>::zeros(M);
-                e[col] = 1.0;
-                let mut out = Array1::<f64>::zeros(M);
-                family
-                    .hessian_matvec_into_with_probs(probs.view(), &e, &mut out)
-                    .expect("prod hessian matvec");
-                for row in 0..M {
-                    h[row][col] = out[row];
-                }
-            }
-            h
+            let states: Vec<ParameterBlockState> = eta
+                .iter()
+                .map(|&value| ParameterBlockState { beta: array![value], eta: array![value] })
+                .collect();
+            let h = family
+                .exact_newton_joint_hessian(&states)
+                .expect("the Hessian assembles")
+                .expect("the family has a joint Hessian");
+            std::array::from_fn(|a| std::array::from_fn(|b| h[[a, b]]))
         }
 
         fn run_parity<const M: usize>(seed: u64) {
@@ -3687,7 +2798,6 @@ mod tests {
                     );
                 }
 
-                // Hessian block from the live matvec.
                 let prod_h = prod_hessian(&family, &eta);
                 for a in 0..M {
                     for b in 0..M {
@@ -3770,18 +2880,19 @@ mod tests {
         /// The LIVE multinomial value / gradient / Hessian / third / fourth hand
         /// tower reproduces the universal gam-math jet at ≤1e-9, AND the live
         /// third/fourth reproduce an independent central-difference of the live
-        /// lower order — for `M = 2` (K=3) and `M = 3` (K=4).
+        /// lower order, for two, three and six active classes.
         #[test]
         fn multinomial_live_tower_matches_jet_and_fd() {
             run_parity::<2>(0x9322_2020_0710_face);
             run_parity::<3>(0x0bad_c0de_0710_2020);
+            run_parity::<6>(0x5eed_4444_0722_beef);
         }
 
         /// Saturated active/reference classes and label-smoothed targets all use
         /// the same centered semantic expression. This catches the former
         /// probability-clamp split: values remain exact after a probability has
         /// underflowed to zero, while V/G/H/t3/t4 stay finite and agree with the
-        /// production structure-compiled schedules.
+        /// production kernel.
         #[test]
         fn multinomial_extreme_tails_share_one_stable_row_program_932() {
             const M: usize = 3;
@@ -3883,103 +2994,6 @@ mod tests {
                         );
                     }
                 }
-            }
-        }
-
-        /// The target-shaped M=32 storage schedules must remain an exact lowering
-        /// of the canonical multinomial row program. This invokes the live
-        /// `directional_fisher_jet_rows` and `second_directional_fisher_jet_rows`
-        /// production entries, so x86-64-v3 exercises the contiguous first-order
-        /// schedule while AVX-512-native builds exercise the symmetric static
-        /// schedule. Mixed-second output is symmetric on both targets. The
-        /// worker's 1 MiB stack is deliberately smaller than the 1,082,368-byte
-        /// `TwoSeed<32>` primary array: passing proves the canonical evaluator
-        /// selected its bounded heap storage rather than relying on test-runner
-        /// stack configuration.
-        #[test]
-        fn multinomial_m32_production_directional_routes_match_canonical_jet_932() {
-            const REGRESSION_STACK_BYTES: usize = 1024 * 1024;
-            let worker = std::thread::Builder::new()
-                .name("multinomial-m32-canonical-stack-bound".to_string())
-                .stack_size(REGRESSION_STACK_BYTES)
-                .spawn(|| {
-                    const M: usize = 32;
-                    assert_eq!(
-                        M * std::mem::size_of::<gam_math::jet_scalar::TwoSeed<M>>(),
-                        1_082_368,
-                        "M=32 canonical fourth-order seed footprint changed"
-                    );
-                    let first_schedule = fisher_output_schedule::<OneSeed<0>>(M);
-                    let expected_first = if AVX2_WITHOUT_AVX512 {
-                        FisherOutputSchedule::ContiguousFull
-                    } else {
-                        FisherOutputSchedule::SymmetricTriangle
-                    };
-                    assert!(
-                        first_schedule == expected_first,
-                        "M=32 first-directional Fisher schedule does not match the target ISA"
-                    );
-                    assert!(
-                        fisher_output_schedule::<TwoSeed<0>>(M)
-                            == FisherOutputSchedule::SymmetricTriangle,
-                        "M=32 second-directional Fisher schedule must retain symmetric output"
-                    );
-
-                    for trial in 0..4 {
-                        let eta: [f64; M] = std::array::from_fn(|axis| {
-                            0.9 * ((axis * 7 + trial * 3 + 1) as f64 * 0.17).sin()
-                                - 0.35 * ((axis + trial + 2) as f64 * 0.11).cos()
-                        });
-                        let direction: [f64; M] = std::array::from_fn(|axis| {
-                            0.7 * ((axis * 5 + trial + 3) as f64 * 0.13).cos()
-                                - 0.2 * ((axis + 2 * trial + 1) as f64 * 0.19).sin()
-                        });
-                        let direction_u: [f64; M] = std::array::from_fn(|axis| {
-                            -0.6 * ((axis * 3 + trial + 4) as f64 * 0.09).sin()
-                                + 0.25 * ((axis + trial + 5) as f64 * 0.23).cos()
-                        });
-                        let observed_class = if trial % 2 == 0 { trial } else { M };
-                        let weight = 0.8 + 0.3 * trial as f64;
-                        let family = single_row_family(observed_class, weight, M + 1);
-                        let mut response = vec![0.0; M + 1];
-                        response[observed_class] = 1.0;
-                        let program = MultinomialLogitRowProgram::new(&eta, &response, weight)
-                            .expect("valid M=32 multinomial row program");
-
-                        let production_first = prod_third(&family, &eta, &direction);
-                        let canonical_first = program_third_contracted(&program, 0, &direction)
-                            .expect("canonical M=32 first-directional Fisher contraction");
-                        let production_second =
-                            prod_fourth(&family, &eta, &direction_u, &direction);
-                        let canonical_second =
-                            program_fourth_contracted(&program, 0, &direction_u, &direction)
-                                .expect("canonical M=32 second-directional Fisher contraction");
-
-                        for row in 0..M {
-                            for column in 0..M {
-                                close(
-                                    production_first[row][column],
-                                    canonical_first[row][column],
-                                    JET_TOL,
-                                    &format!(
-                                        "M=32 trial {trial} first-directional[{row}][{column}]"
-                                    ),
-                                );
-                                close(
-                                    production_second[row][column],
-                                    canonical_second[row][column],
-                                    JET_TOL,
-                                    &format!(
-                                        "M=32 trial {trial} second-directional[{row}][{column}]"
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                })
-                .expect("spawn bounded-stack M=32 parity worker");
-            if let Err(payload) = worker.join() {
-                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -4428,22 +3442,6 @@ mod tests {
     }
 
     #[test]
-    fn directional_fisher_jet_along_zero_vanishes() {
-        let family = toy_family(4, 2, 3);
-        let p = family.design.ncols();
-        let m = family.active_classes();
-        let n = family.weights.len();
-        let eta = Array2::<f64>::zeros((n, m));
-        let d_beta = Array1::<f64>::zeros(m * p);
-        let jet = family
-            .directional_fisher_jet(eta.view(), &d_beta)
-            .expect("zero direction must be valid");
-        for &v in jet.iter() {
-            assert!(v.abs() < 1.0e-14, "expected zero kernel, got {v}");
-        }
-    }
-
-    #[test]
     fn beta_flat_dim_equals_active_classes_times_p() {
         let family = toy_family(3, 5, 4);
         assert_eq!(family.beta_flat_dim(), 3 * 5);
@@ -4534,77 +3532,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn matrix_free_matvec_matches_dense_hessian_dot() {
-        // Issue #347: the matrix-free H·v contraction must equal the dense
-        // Hessian times v to floating tolerance, at a non-trivial β so the
-        // softmax is away from the uniform point.
-        let family = toy_family(7, 3, 4);
-        let p = family.design.ncols();
-        let m = family.active_classes();
-        let n = family.weights.len();
-        let design = family.design.view();
-        // Distinct per-class β so η, and hence the Fisher block, is non-uniform.
-        let block_states: Vec<ParameterBlockState> = (0..m)
-            .map(|a| {
-                let beta =
-                    Array1::<f64>::from_shape_fn(p, |i| 0.3 * ((a + 1) as f64) - 0.1 * (i as f64));
-                let eta = Array1::<f64>::from_shape_fn(n, |row| {
-                    (0..p).map(|i| design[[row, i]] * beta[i]).sum()
-                });
-                ParameterBlockState { beta, eta }
-            })
-            .collect();
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&block_states, &specs)
-            .expect("workspace build must succeed")
-            .expect("workspace must be present");
-        let dense = family
-            .exact_newton_joint_hessian(&block_states)
-            .expect("dense Hessian must build")
-            .expect("dense Hessian must be present");
-        // Several probe directions, including a unit vector per coordinate.
-        for seed in 0..(m * p) {
-            let v = Array1::<f64>::from_shape_fn(m * p, |i| {
-                if i == seed {
-                    1.0
-                } else {
-                    0.07 * ((i + 1) as f64).cos()
-                }
-            });
-            let mf = ws
-                .hessian_matvec(&v)
-                .expect("matvec must succeed")
-                .expect("matvec must be present");
-            let dv = dense.dot(&v);
-            for (a, b) in mf.iter().zip(dv.iter()) {
-                assert!(
-                    (a - b).abs() < 1.0e-9,
-                    "matrix-free matvec {a} != dense {b}"
-                );
-            }
-            // hessian_matvec_into must agree with the owned form.
-            let mut into = Array1::<f64>::from_elem(m * p, f64::NAN);
-            let wrote = ws
-                .hessian_matvec_into(&v, &mut into)
-                .expect("matvec_into must succeed");
-            assert!(wrote, "matvec_into must report it wrote");
-            for (a, b) in into.iter().zip(mf.iter()) {
-                assert!((a - b).abs() < 1.0e-12, "matvec_into {a} != matvec {b}");
-            }
-        }
-        // Diagonal must equal the dense diagonal.
-        let mf_diag = ws
-            .hessian_diagonal()
-            .expect("diagonal must succeed")
-            .expect("diagonal must be present");
-        let dense_diag = dense.diag();
-        for (a, b) in mf_diag.iter().zip(dense_diag.iter()) {
-            assert!((a - b).abs() < 1.0e-9, "matrix-free diag {a} != dense {b}");
-        }
-    }
-
     /// Issue #932 ORACLE: the matrix-free directional / second-directional
     /// joint-Hessian operator must reproduce the dense
     /// `DenseMatrixHyperOperator` path to ≤1e-10 on every consumed surface —
@@ -4673,9 +3600,9 @@ mod tests {
                         .expect("a derivative"),
                 };
                 let mf = family
-                    .directional_hyper_operator(
+                    .information_derivative_operator(
                         probs.view(),
-                        direction,
+                        &[direction],
                         Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
                     )
                     .expect("matrix-free directional operator must build");
@@ -4708,10 +3635,9 @@ mod tests {
                         .expect("a second derivative"),
                 };
                 let mf = family
-                    .second_directional_hyper_operator(
+                    .information_derivative_operator(
                         probs.view(),
-                        u,
-                        v,
+                        &[u, v],
                         Arc::new(gam_runtime::resource::RayonSafeOnce::new()),
                     )
                     .expect("matrix-free second-directional operator must build");
@@ -4795,17 +3721,7 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Matrix-free joint-Hessian matvec (#347).
-    //
-    // The contract: `MultinomialHessianWorkspace::hessian_matvec` /
-    // `hessian_matvec_into` / `hessian_diagonal` must agree with the dense
-    // joint Hessian `H = block(X^T W(β) X)` that the workspace also exposes
-    // through `hessian_dense`, while never materialising the dense matrix on
-    // the matvec path. The tests below pin three independent angles:
-    //   1. matvec == dense·v across many directions and a non-trivial β;
-    //   2. diagonal == dense diagonal bit-for-bit;
-    //   3. matvec == central finite difference of the −logL gradient, an
-    //      angle that never touches the Fisher-block assembly at all.
+    // The joint Hessian and its derivatives.
     // ----------------------------------------------------------------------
 
     /// Build a `MultinomialFamily` with explicit row weights and a smooth
@@ -4892,116 +3808,6 @@ mod tests {
             .enumerate()
             .map(|(a, b)| Array1::from_shape_fn(p, |i| b[i] + factor * v[a * p + i]))
             .collect()
-    }
-
-    #[test]
-    fn matrix_free_matvec_matches_dense_across_directions() {
-        // K = 4 ⇒ M = 3 active classes with genuine off-diagonal coupling.
-        let n = 13;
-        let p = 4;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.5 + 0.5 * ((i as f64) * 0.37).cos().abs()),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.8));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-
-        for seed in 0..8usize {
-            let v = Array1::from_shape_fn(total, |idx| {
-                ((seed * 31 + idx * 17 + 5) as f64 * 0.123).cos()
-            });
-            let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-            let dv = dense.dot(&v);
-            let mut max_abs = 0.0_f64;
-            let mut scale = 1.0e-300_f64;
-            for idx in 0..total {
-                max_abs = max_abs.max((mf[idx] - dv[idx]).abs());
-                scale = scale.max(dv[idx].abs());
-            }
-            assert!(
-                max_abs <= 1.0e-10 * scale + 1.0e-13,
-                "seed {seed}: matrix-free matvec deviates from dense by {max_abs} (scale {scale})"
-            );
-        }
-    }
-
-    #[test]
-    fn matrix_free_matvec_does_not_allocate_dense_but_matches_at_extreme_eta() {
-        // Large |η| drives the softmax to near-degenerate probabilities
-        // (some p ≈ 1, the rest ≈ 0). The matvec must stay finite and still
-        // track the dense reference within tight tolerance.
-        let n = 9;
-        let p = 3;
-        let k = 5;
-        let family = family_with_weights(n, p, k, Array1::<f64>::ones(n));
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 12.0));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let v = Array1::from_shape_fn(total, |idx| ((idx as f64) * 0.91 - 1.0).sin());
-        let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        let dv = dense.dot(&v);
-        let mut max_abs = 0.0_f64;
-        let mut scale = 1.0e-300_f64;
-        for idx in 0..total {
-            assert!(mf[idx].is_finite(), "matvec entry {idx} not finite");
-            max_abs = max_abs.max((mf[idx] - dv[idx]).abs());
-            scale = scale.max(dv[idx].abs());
-        }
-        assert!(
-            max_abs <= 1.0e-10 * scale + 1.0e-13,
-            "extreme-η matvec deviates from dense by {max_abs} (scale {scale})"
-        );
-    }
-
-    #[test]
-    fn matrix_free_matvec_handles_zero_weight_rows() {
-        // Zero-weight rows must drop out of both paths identically.
-        let n = 10;
-        let p = 3;
-        let k = 3;
-        let mut w = Array1::<f64>::ones(n);
-        w[2] = 0.0;
-        w[5] = 0.0;
-        w[9] = 0.0;
-        let family = family_with_weights(n, p, k, w);
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.6));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let v = Array1::from_shape_fn(total, |idx| (idx as f64 + 0.5).cos());
-        let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        let dv = dense.dot(&v);
-        let mut max_abs = 0.0_f64;
-        let mut scale = 1.0e-300_f64;
-        for idx in 0..total {
-            max_abs = max_abs.max((mf[idx] - dv[idx]).abs());
-            scale = scale.max(dv[idx].abs());
-        }
-        assert!(
-            max_abs <= 1.0e-10 * scale + 1.0e-13,
-            "zero-weight matvec deviates from dense by {max_abs} (scale {scale})"
-        );
     }
 
     #[test]
@@ -5275,151 +4081,35 @@ mod tests {
         }
     }
 
+    /// The joint Hessian times a direction is the central difference of the gradient along it, which
+    /// reads only softmax probabilities: with one active class and with three, and with rows of
+    /// weight zero (#347).
     #[test]
-    fn matrix_free_matvec_binary_k_equals_two() {
-        // K = 2 ⇒ M = 1: no off-diagonal block, H·v reduces to the scalar
-        // logistic curvature. Guards the degenerate single-active-class arm.
-        let n = 7;
-        let p = 3;
-        let k = 2;
-        let family = family_with_weights(n, p, k, Array1::<f64>::ones(n));
-        let m = family.active_classes();
-        assert_eq!(m, 1);
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 1.1));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let v = Array1::from_shape_fn(total, |idx| (idx as f64 * 0.7 + 0.2).sin());
-        let mf = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        let dv = dense.dot(&v);
-        for idx in 0..total {
-            assert!(
-                (mf[idx] - dv[idx]).abs() <= 1.0e-12 * (1.0 + dv[idx].abs()),
-                "binary matvec entry {idx}: {} vs {}",
-                mf[idx],
-                dv[idx]
-            );
+    fn joint_hessian_is_the_difference_quotient_of_the_gradient() {
+        let (n, p, eps) = (12, 3, 1.0e-6);
+        for k in [2, 4] {
+            let weights = Array1::from_shape_fn(n, |i| {
+                if i % 5 == 2 { 0.0 } else { 0.4 + 0.3 * ((i as f64) * 0.6).sin().abs() }
+            });
+            let family = family_with_weights(n, p, k, weights);
+            let betas = sample_betas(k - 1, p, 0.5);
+            let v = Array1::from_shape_fn((k - 1) * p, |i| 0.5 * (i as f64 * 1.3 + 0.7).sin());
+            let hessian = family
+                .exact_newton_joint_hessian(&states_at_betas(&family, &betas))
+                .expect("the Hessian assembles")
+                .expect("the family has a joint Hessian");
+            let gradient = |step: f64| {
+                neglogl_grad(&family, &states_at_betas(&family, &perturb(&betas, &v, step)))
+            };
+            let quotient = (gradient(eps) - gradient(-eps)) / (2.0 * eps);
+            let scale = quotient.iter().fold(0.0_f64, |scale, value| scale.max(value.abs()));
+            for (index, (product, expected)) in hessian.dot(&v).iter().zip(&quotient).enumerate() {
+                assert!(
+                    (product - expected).abs() <= 1.0e-5 * scale + 1.0e-7,
+                    "{k} classes, coefficient {index}: H v = {product}, quotient {expected}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn matrix_free_matvec_into_matches_owned_return() {
-        let n = 8;
-        let p = 3;
-        let k = 4;
-        let family = family_with_weights(n, p, k, Array1::<f64>::ones(n));
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.9));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let v = Array1::from_shape_fn(total, |idx| (idx as f64 * 1.7 - 0.3).cos());
-        let owned = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-        // Pre-fill `out` with garbage to prove the into-variant overwrites it.
-        let mut out = Array1::from_elem(total, 7.0_f64);
-        let wrote = ws.hessian_matvec_into(&v, &mut out).expect("matvec_into");
-        assert!(wrote, "matvec_into must report it wrote a result");
-        assert_eq!(out, owned, "into-variant must match owned return bitwise");
-    }
-
-    #[test]
-    fn matrix_free_diagonal_is_bit_identical_to_dense_diag() {
-        let n = 11;
-        let p = 4;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.25 + (i as f64 % 3.0)),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let states = states_at_betas(&family, &sample_betas(m, p, 0.7));
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-        let dense = ws.hessian_dense().expect("dense").expect("dense present");
-        let diag = ws
-            .hessian_diagonal()
-            .expect("diagonal")
-            .expect("diagonal some");
-        for idx in 0..total {
-            // The matrix-free diagonal (`hessian_diagonal`) accumulates
-            // Σ_row w·p_a(1-p_a)·x_i² directly per coefficient, while the dense
-            // path builds the full XᵀWX Gram via a different (blocked)
-            // accumulation order. The two are algebraically identical but the
-            // distinct summation orders differ in the last ULP, so exact
-            // bit-for-bit equality is unachievable; assert agreement to a few
-            // ULP via a relative tolerance instead (gam#846).
-            let got = diag[idx];
-            let expected = dense[[idx, idx]];
-            let tol = 1e-12 * (1.0 + expected.abs());
-            assert!(
-                (got - expected).abs() <= tol,
-                "matrix-free diagonal entry {idx} must equal dense diagonal to a few ULP: \
-                 got={got} dense={expected} (tol={tol})"
-            );
-        }
-    }
-
-    #[test]
-    fn matrix_free_matvec_matches_gradient_finite_difference() {
-        // Independent oracle: H = ∂(−logL gradient)/∂β under the canonical
-        // logit link, so H·v equals the central difference of the −logL
-        // gradient along v. This path uses only softmax probabilities and
-        // never calls the Fisher-block assembly the matvec shares with dense.
-        let n = 12;
-        let p = 3;
-        let k = 4;
-        let family = family_with_weights(
-            n,
-            p,
-            k,
-            Array1::from_shape_fn(n, |i| 0.4 + 0.3 * ((i as f64) * 0.6).sin().abs()),
-        );
-        let m = family.active_classes();
-        let total = m * p;
-        let betas = sample_betas(m, p, 0.5);
-        let states = states_at_betas(&family, &betas);
-        let specs = family.build_block_specs();
-        let ws = family
-            .exact_newton_joint_hessian_workspace(&states, &specs)
-            .expect("workspace build")
-            .expect("workspace present");
-
-        let v = Array1::from_shape_fn(total, |idx| 0.5 * ((idx as f64 * 1.3 + 0.7).sin()));
-        let hv = ws.hessian_matvec(&v).expect("matvec").expect("matvec some");
-
-        let eps = 1.0e-6;
-        let g_plus = neglogl_grad(
-            &family,
-            &states_at_betas(&family, &perturb(&betas, &v, eps)),
-        );
-        let g_minus = neglogl_grad(
-            &family,
-            &states_at_betas(&family, &perturb(&betas, &v, -eps)),
-        );
-        let mut max_abs = 0.0_f64;
-        let mut scale = 1.0e-300_f64;
-        for idx in 0..total {
-            let fd = (g_plus[idx] - g_minus[idx]) / (2.0 * eps);
-            max_abs = max_abs.max((hv[idx] - fd).abs());
-            scale = scale.max(fd.abs());
-        }
-        assert!(
-            max_abs <= 1.0e-5 * scale + 1.0e-7,
-            "matvec vs gradient finite-difference deviates by {max_abs} (scale {scale})"
-        );
     }
 
     /// Each derivative of the information is the central difference quotient of the one before it:
