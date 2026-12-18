@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import gamfit
-from gamfit.smooth import BSpline, Duchon, Matern, MeasureJet, Pca, Sphere, TensorBSpline
+from gamfit.smooth import BSpline, Duchon, Matern, Pca, Sphere, TensorBSpline
 
 N = 240
 CLAMPED = np.array([0.0] * 4 + [0.25, 0.5, 0.75] + [1.0] * 4)
@@ -50,10 +50,6 @@ def frame() -> dict[str, Any]:
         ("duchon(x, z)", ("x", "z"), Duchon(centers=14, power=0.0), "duchon(x, z, centers=14, power=0)"),
         # `nu` and `length_scale` were pinned at the defaults of the Python class.
         ("matern(x, z)", ("x", "z"), Matern(centers=12), "matern(x, z, centers=12)"),
-        (
-            "mjs(x, z)", ("x", "z"), MeasureJet(centers=12, length_scale=0.4),
-            "mjs(x, z, centers=12, length_scale=0.4)",
-        ),
         ("sphere(lat, lon)", ("lat", "lon"), Sphere(degree=4), "sphere(lat, lon, max_degree=4)"),
     ],
 )

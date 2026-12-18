@@ -8,7 +8,7 @@ use super::periodicity::{declares_a_wrap, parse_wraps};
 use super::*;
 use crate::basis::{
     ConstantCurvatureBasisSpec, ConstantCurvatureIdentifiability, DuchonSpectralBasis,
-    MaternBasisSpec, MaternIdentifiability, MeasureJetBasisSpec, MeasureJetIdentifiability,
+    MaternBasisSpec, MaternIdentifiability,
     SPHERICAL_HARMONIC_MAX_DEGREE, SpatialIdentifiability, SphereMethod, SphereWahbaKernel,
     SphericalSplineBasisSpec, SphericalSplineIdentifiability, ThinPlateBasisSpec,
     auto_spatial_center_strategy, provisioned_spherical_harmonic_degree,
@@ -55,11 +55,6 @@ pub(super) const SPHERE_SMOOTH_OPTION_KEYS: &[&str] = &[
 
 pub(super) const CURVATURE_SMOOTH_OPTION_KEYS: &[&str] =
     &["bs", "centers", "k", "kappa", "length_scale"];
-
-pub(super) const MEASURE_JET_SMOOTH_OPTION_KEYS: &[&str] = &[
-    "bs", "centers", "k", "s", "alpha", "scales", "length_scale", "double_penalty", "multiscale",
-    "learn_length_scale",
-];
 
 pub(super) const MATERN_SMOOTH_OPTION_KEYS: &[&str] = &[
     "bs", "nu", "length_scale", "centers", "k", "include_intercept", "identifiability",
@@ -120,7 +115,6 @@ pub(crate) fn build_smooth_basis(
         "tps" => smooth.thin_plate(),
         "sphere" => smooth.sphere(),
         "curv" => smooth.constant_curvature(),
-        "mjs" => smooth.measure_jet(),
         "matern" => smooth.matern(),
         "duchon" => smooth.duchon(),
         "pca" => smooth.pca(),
@@ -131,7 +125,7 @@ pub(crate) fn build_smooth_basis(
         .to_string()),
         other => Err(TermBuilderError::unsupported_feature(format!(
             "unsupported smooth type '{other}'; bs= takes ps, cr, cyclic, tps, matern, duchon, \
-             sphere, curv, mjs, pca, fs, sz or re"
+             sphere, curv, pca, fs, sz or re"
         ))
         .to_string()),
     }
@@ -716,7 +710,6 @@ impl Smooth<'_> {
         let strategy = match &mut basis {
             SmoothBasisSpec::ThinPlate { spec, .. } => &mut spec.center_strategy,
             SmoothBasisSpec::ConstantCurvature { spec, .. } => &mut spec.center_strategy,
-            SmoothBasisSpec::MeasureJet { spec, .. } => &mut spec.center_strategy,
             SmoothBasisSpec::Matern { spec, .. } => &mut spec.center_strategy,
             SmoothBasisSpec::Sphere { spec, .. } => &mut spec.center_strategy,
             SmoothBasisSpec::Duchon { spec, .. } => match &mut spec.center_strategy {
@@ -936,40 +929,6 @@ impl Smooth<'_> {
                 length_scale_fixed: length_scale.is_some(),
                 identifiability: ConstantCurvatureIdentifiability::CenterSumToZero,
             },
-        })
-    }
-
-    /// The measure-jet spline, for points near an unknown set of low dimension.
-    fn measure_jet(&self) -> Result<SmoothBasisSpec, String> {
-        let options = self.options;
-        validate_known_options("mjs", options, MEASURE_JET_SMOOTH_OPTION_KEYS)?;
-        let order_s = option_f64(options, "s")?;
-        if let Some(s) = order_s.filter(|s| !(*s > 0.0 && *s < 2.0)) {
-            return Err(TermBuilderError::invalid_option(format!(
-                "mjs(): s must lie strictly between 0 and 2 (or be omitted for auto), got {s}"
-            ))
-            .to_string());
-        }
-        let length_scale = self.length_scale()?;
-        Ok(SmoothBasisSpec::MeasureJet {
-            feature_cols: self.cols.to_vec(),
-            spec: MeasureJetBasisSpec {
-                center_strategy: self.centers(self.default_centers(), 3)?,
-                order_s: order_s.unwrap_or(0.0),
-                alpha: option_f64(options, "alpha")?
-                    .unwrap_or(MeasureJetBasisSpec::default().alpha),
-                num_scales: option_usize(options, "scales")?.unwrap_or(0),
-                length_scale: length_scale.unwrap_or(0.0),
-                double_penalty: self.double_penalty()?,
-                // No smoothing parameter can repair a wrong range (#2761), so the fit
-                // learns it unless the formula gives it.
-                learn_length_scale: option_bool(options, "learn_length_scale")?
-                    .unwrap_or(length_scale.is_none()),
-                multiscale: option_bool(options, "multiscale")?.unwrap_or(false),
-                identifiability: MeasureJetIdentifiability::CenterSumToZero,
-                frozen_quadrature: None,
-            },
-            input_scale: None,
         })
     }
 

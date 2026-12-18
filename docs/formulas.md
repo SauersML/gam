@@ -162,7 +162,7 @@ for formula in ["y ~ s(x, k=12)", "y ~ s(x)"]:
 `te`, `cyclic`, `fs`, `sz` and `sphere` grow by themselves too, as do
 thin-plate and Duchon smooths of up to three variables. With `by=site`, each level
 gets the size that its own rows need. These do not grow: anything with an explicit
-size, `matern`, `mjs`, and larger radial smooths. Check those, and raise `k` when the
+size, `matern`, and larger radial smooths. Check those, and raise `k` when the
 p-value is small.
 
 ### Shape constraints {#shape-constrained-smooths}
@@ -231,7 +231,6 @@ and its slope meet at 0 and 24. `origin=` moves the start. See
 | `duchon(x, y, z)` | Any number of coordinates, with no length scale to set. | `k`, `scale_dims` |
 | `sphere(lat, lon)` | Points on a globe. Degrees unless `radians=true`. | `k`, `method=harmonic` |
 | `curv(x, y)` | Estimating whether a space is curved. | `kappa` |
-| `mjs(x, y, z)` | Data that lie near a curve or sheet in a larger space. | `length_scale` |
 | `pca(x1, x2, x3, basis=[[0.6, 0], [0.8, 0], [0, 1]])` | A linear effect of a few known projections, such as principal components. `basis` has a row per variable and a column per projection. | `centered` |
 
 - **Length scale.** `matern` learns its length scale. A number, such as
