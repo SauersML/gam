@@ -3,10 +3,10 @@
 //! correction.
 
 use super::averaged_law::{AveragedLaw, averaged_law};
-use super::inference_factor::{OriginalBasisHessianFactor, penalty_block_traces};
+use super::inference_factor::degrees_of_freedom_by_solves;
+use super::mode_inverse::ModeInverse;
 use super::*;
 use crate::constrained_posterior::{ConstrainedPosteriorGeometry, constrained_posterior_correction};
-use crate::estimate::active_face::ActiveFace;
 use crate::estimate::penalty::{
     factorized_published_inverse_diagonal, factorized_standard_errors, scaled_covariance,
 };
@@ -21,7 +21,7 @@ use crate::model_types::{
 use crate::rho_optimizer::OuterResult;
 use crate::strength_average::{AveragedCorrection, Walls, root_of_the_sum};
 use gam_linalg::curvature_resolution::MeasuredHessianError;
-use gam_linalg::faer_ndarray::{fast_ab, fast_abt, fast_ata, fast_atb, inverse_of_upper};
+use gam_linalg::faer_ndarray::{fast_ab, fast_ata, fast_atb};
 use gam_linalg::matrix::SymmetricMatrix;
 use gam_problem::dispersion_cov::se_from_covariance;
 use gam_runtime::resource::{MemoryGovernor, MemoryReservation};
@@ -100,7 +100,7 @@ pub(super) struct NearestFeasible {
     /// In the conditioned original basis.
     pub(super) mode: Array1<f64>,
     /// The constraint rows that hold it, each of norm one, in the transformed basis.
-    active: Array2<f64>,
+    pub(super) active: Array2<f64>,
 }
 
 impl NearestFeasible {
@@ -148,203 +148,40 @@ fn coefficient_units(fit: &PirlsResult, hessian: &Array2<f64>) -> Array1<f64> {
 }
 
 /// The factors of the accepted Hessian and the degrees of freedom read off them.
-pub(super) struct ModeFactors<'h> {
+pub(super) struct ModeFactors {
     pub(super) transformed: InferenceHessianFactor,
-    /// Where the dense bundle fits, one factor of the original-basis Hessian
-    /// serves the block traces, `H⁻¹`, `F` and `Ve`.
-    original: Option<OriginalBasisHessianFactor<'h>>,
-    face: Option<ActiveFace>,
+    /// `None` for a sparse fit whose square matrices don't fit.
+    inverse: Option<ModeInverse>,
+    /// Whether the covariances are formed.
+    dense: bool,
     pub(super) edf: EdfBundle,
 }
 
-impl<'h> ModeFactors<'h> {
+impl ModeFactors {
     pub(super) fn at(
-        fit: &AcceptedFit<'h, '_>,
+        fit: &AcceptedFit<'_, '_>,
         observations: usize,
         dense: bool,
     ) -> Result<Self, EstimationError> {
-        let pirls = fit.pirls;
-        let h = &pirls.stabilizedhessian_transformed;
-        let p = h.nrows();
-        let joint_root = &pirls.reparam_result.e_transformed;
-        let transformed = InferenceHessianFactor::new(h, observations, joint_root.nrows())?;
-        let penalties = applied_penalties(pirls)?;
-        // `tr_k ≤ rank_k` needs `H ⪰ λ_k S̃_k` (#2901). Nonnegative working weights
-        // and no Firth term give it for every block. An observed-information
-        // weight can be negative and the Firth curvature has no sign, so each
-        // block is then certified from the inertia of `H − λ_k S̃_k`.
-        let structural = !fit.state.config.firth_bias_reduction
-            && pirls
-                .finalweights
-                .iter()
-                .all(|weight| weight.is_finite() && *weight >= 0.0);
-        let qs = &pirls.reparam_result.qs;
-        let original = if dense {
-            Some(
-                OriginalBasisHessianFactor::new(
-                    fit.hessian,
-                    Some(&transformed),
-                    qs,
-                    "posterior covariance",
-                )
-                .map_err(uncertified)?,
-            )
-        } else {
-            None
+        let h = &fit.pirls.stabilizedhessian_transformed;
+        let penalized = fit.pirls.reparam_result.e_transformed.nrows();
+        let transformed = InferenceHessianFactor::new(h, observations, penalized)?;
+        let bound = fit.nearest.is_some_and(|nearest| nearest.active.nrows() > 0);
+        let (inverse, edf) = match h {
+            SymmetricMatrix::Sparse(sparse) if !(dense || bound) => {
+                (None, degrees_of_freedom_by_solves(fit, &transformed, sparse)?)
+            }
+            _ => {
+                let inverse = ModeInverse::at(fit, &transformed)?;
+                let edf = inverse.degrees_of_freedom(fit)?;
+                (Some(inverse), edf)
+            }
         };
-        let face = match fit.nearest {
-            Some(nearest) => crate::active_set::free_basis_of_rows(&nearest.active)?
-                .map(|free| ActiveFace::along(free, h, joint_root.nrows(), observations))
-                .transpose()?,
-            None => None,
-        };
-        let edf = if let Some(face) = &face {
-            face.edf_bundle(&penalties, joint_root, fit.lambdas, structural)?
-        } else {
-            let rank_bounds = penalties
-                .iter()
-                .zip(fit.lambdas)
-                .map(|(penalty, &lambda)| {
-                    if structural {
-                        return Ok(EdfRankBound::Certified(EdfRankCertificate::Structural));
-                    }
-                    let block = penalty.root.t().dot(&penalty.root) * lambda;
-                    let start = penalty.col_range.start;
-                    let governor = MemoryGovernor::global();
-                    match h {
-                        SymmetricMatrix::Dense(h) => {
-                            numerical_rank_bound(h.view(), block.view(), start, governor)
-                        }
-                        SymmetricMatrix::Sparse(h) => {
-                            sparse_numerical_rank_bound(h, block.view(), start, governor)
-                        }
-                    }
-                })
-                .collect::<Result<Vec<_>, EstimationError>>()?;
-            // `S̃_k = R_k·R_kᵀ` with `R_k` in the transformed basis.
-            let roots = penalties.iter().map(|penalty| {
-                let mut root = Array2::<f64>::zeros((p, penalty.rank()));
-                root.slice_mut(s![penalty.col_range.clone(), ..])
-                    .assign(&penalty.root.t());
-                root
-            });
-            // `p − Σ tr_k` must equal the trace of `F`, so where `F` is formed the
-            // traces come from its own factor.
-            let (traces, bands) = match &original {
-                Some(factor) => penalty_block_traces(
-                    roots.map(|root| fast_ab(qs, &root)),
-                    fit.lambdas,
-                    fit.hessian.iter().fold(0.0_f64, |acc, value| acc.max(value.abs())),
-                    factor
-                        .inverse_one_norm_estimate(fit.hessian.nrows())
-                        .map_err(uncertified)?,
-                    |root| {
-                        let solution = factor.solve_matrix(root).map_err(uncertified)?;
-                        let solved = factor.solved_rhs(root);
-                        let residual = fast_ab(fit.hessian, &solution) - &solved;
-                        Ok((solution, solved, residual))
-                    },
-                )?,
-                None => transformed.penalty_block_traces(h, roots, fit.lambdas)?,
-            };
-            let ranks: Vec<usize> = penalties.iter().map(|penalty| penalty.rank()).collect();
-            let nullity = p.saturating_sub(joint_root.nrows()) as f64;
-            let (coefficients, nullity) = transformed.edf_dimensions(p, nullity);
-            // A rotation by `Qs` keeps the spectrum of `H − λ_k S̃_k`, so the rank
-            // bounds hold in either basis.
-            penalized_edf_bundle_within_bands(
-                &traces,
-                &bands,
-                &rank_bounds,
-                &ranks,
-                coefficients,
-                nullity,
-            )?
-        };
-        Ok(Self {
-            transformed,
-            original,
-            face,
-            edf,
-        })
-    }
-
-    /// The mode's answer to a right-hand side of its normal equations: `H⁻¹`, or
-    /// the active face's inverse where constraints bind.
-    fn influence_solve(
-        &self,
-        factor: &OriginalBasisHessianFactor<'_>,
-        qs: &Array2<f64>,
-        rhs: &Array2<f64>,
-        label: &str,
-    ) -> Result<Array2<f64>, EstimationError> {
-        match &self.face {
-            Some(face) => Ok(fast_ab(qs, &face.solve(&fast_atb(qs, rhs), label)?)),
-            None => factor
-                .solve_matrix(rhs)
-                .map_err(|error| failed(format!("{label} did not certify: {error}"))),
-        }
+        Ok(Self { transformed, inverse, dense, edf })
     }
 }
 
-/// `Z` with `Z·Zᵀ = H⁻¹`.
-///
-/// The rounding of `H` changes the variance of a row by up to `p·ε·‖H‖·‖H⁻¹‖` of itself. Beyond
-/// `√ε` the root comes from the rows of the design and of the penalties, whose squares sum to `H`:
-/// their condition number is the square root of `H`'s. With a negative weight or a Firth term `H`
-/// is no such sum, and an `H` that is singular has no triangle.
-pub(super) fn inverse_root(
-    fit: &AcceptedFit<'_, '_>,
-    factor: &OriginalBasisHessianFactor<'_>,
-) -> Result<Array2<f64>, EstimationError> {
-    let weights = &fit.pirls.finalweights;
-    let p = fit.hessian.nrows();
-    let size = fit.hessian.columns().into_iter().map(|column| column.mapv(f64::abs).sum());
-    let condition = size.fold(0.0, f64::max) * factor.inverse_one_norm_estimate(p).map_err(uncertified)?;
-    if p as f64 * f64::EPSILON * condition <= f64::EPSILON.sqrt()
-        || fit.state.config.firth_bias_reduction
-        || weights.iter().any(|&weight| !(weight >= 0.0))
-        || matches!(factor, OriginalBasisHessianFactor::Identified { .. })
-    {
-        return Ok(factor.inverse_root());
-    }
-    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
-        &fit.pirls.reparam_result,
-        &fit.state.canonical_penalties,
-    )?;
-    let lambdas = fit.lambdas.to_vec();
-    let triangle = crate::estimate::reml::laml_logdet::hessian_triangle(
-        fit.state.x(),
-        weights.view(),
-        &penalties,
-        &lambdas,
-    )
-    .map_err(failed)?;
-    if triangle.nrows() < triangle.ncols() || triangle.diag().iter().any(|&pivot| pivot == 0.0) {
-        return Ok(factor.inverse_root());
-    }
-    Ok(inverse_of_upper(&triangle))
-}
-
-/// `E` with `EᵀE = Σ_k λ_k S̃_k`, in the conditioned original basis.
-fn penalty_rows(fit: &AcceptedFit<'_, '_>) -> Result<Array2<f64>, EstimationError> {
-    let penalties = crate::estimate::reml::applied_canonical_penalties_for(
-        &fit.pirls.reparam_result,
-        &fit.state.canonical_penalties,
-    )?;
-    let count = penalties.iter().map(|penalty| penalty.root.nrows()).sum();
-    let mut rows = Array2::zeros((count, fit.hessian.nrows()));
-    let mut start = 0;
-    for (penalty, &lambda) in penalties.iter().zip(fit.lambdas) {
-        let end = start + penalty.root.nrows();
-        let block = s![start..end, penalty.col_range.clone()];
-        rows.slice_mut(block).assign(&(&penalty.root * lambda.sqrt()));
-        start = end;
-    }
-    Ok(rows)
-}
-
-fn uncertified(error: gam_linalg::utils::CertifiedSymmetricSolveError) -> EstimationError {
+pub(super) fn uncertified(error: gam_linalg::utils::CertifiedSymmetricSolveError) -> EstimationError {
     failed(format!(
         "posterior covariance requires an exact SPD Hessian factorization: {error}"
     ))
@@ -353,7 +190,7 @@ fn uncertified(error: gam_linalg::utils::CertifiedSymmetricSolveError) -> Estima
 /// The penalties `H` carries, `S̃_k = Π S_k Π` (#2454, #2901). The raw rotated
 /// roots leak onto the structural null coordinates, which moved the EDF of
 /// `y ~ s(x) + s(x, g, bs='fs')` from 9.309 to 7.322.
-fn applied_penalties(pirls: &PirlsResult) -> Result<Vec<CanonicalPenalty>, EstimationError> {
+pub(super) fn applied_penalties(pirls: &PirlsResult) -> Result<Vec<CanonicalPenalty>, EstimationError> {
     pirls.reparam_result.applied_penalties().map_err(|error| {
         EstimationError::LayoutError(format!(
             "projecting the penalties onto the reparameterization's penalized subspace failed: \
@@ -493,31 +330,23 @@ pub(super) struct CoefficientCovariance {
 impl CoefficientCovariance {
     pub(super) fn of(
         fit: &AcceptedFit<'_, '_>,
-        factors: &ModeFactors<'_>,
+        factors: &ModeFactors,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Self, EstimationError> {
         let mut covariance = Self::default();
-        if let Some(factor) = &factors.original {
-            let inverse_root = inverse_root(fit, factor)?;
-            let untruncated = covariance.form_conditional(
-                fit,
-                factors,
-                factor,
-                &inverse_root,
-                dispersion,
-                posterior,
-            )?;
+        if let Some(inverse) = factors.inverse.as_ref().filter(|_| factors.dense) {
+            let untruncated = covariance.form_conditional(fit, inverse, dispersion, posterior)?;
             let correction = covariance.smoothing_correction(fit)?;
             covariance.correction = correction.as_ref().map(smoothing_correction_gram);
             let averaged = covariance.average_over_strengths(
                 fit,
                 dispersion,
-                &inverse_root,
+                inverse.root(),
                 posterior.zip(untruncated.as_ref()),
             )?;
             if posterior.is_none() {
-                let conditional = &inverse_root * dispersion.covariance_scale.sqrt();
+                let conditional = inverse.root() * dispersion.covariance_scale.sqrt();
                 covariance.roots.corrected = averaged.or_else(|| {
                     correction.map(|factor| root_of_the_sum(conditional.clone(), &factor))
                 });
@@ -563,22 +392,16 @@ impl CoefficientCovariance {
     /// `Vb`, and `F`, `Ve` and `XᵀWX` beside it. Returns `s·H⁻¹` where constraints
     /// truncate `Vb`.
     ///
-    /// `H⁻¹` is formed because it is the estimand. `F` comes from its root `Z`: with the rows `E` of the
-    /// penalties, `F = I − H⁻¹EᵀE = I − Z·(E·Z)ᵀ·E`, and no direction of `E·Z` is longer than one. The
-    /// error grows with the root of `cond(H)`. A product with `H⁻¹` put `H·F` 3.9% away from `XᵀWX` at
-    /// `cond(H) = 2.1e8` (#2668), and a solve for it loses every digit of a column that nearly repeats
-    /// others.
+    /// `H⁻¹` is formed because it is the estimand.
     fn form_conditional(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
-        factors: &ModeFactors<'_>,
-        factor: &OriginalBasisHessianFactor<'_>,
-        inverse_root: &Array2<f64>,
+        inverse: &ModeInverse,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Option<Array2<f64>>, EstimationError> {
         let scale = dispersion.covariance_scale;
-        let mut conditional = scaled_covariance(factor.inverse().map_err(uncertified)?, scale);
+        let mut conditional = scaled_covariance(inverse.covariance(), scale);
         let truncation = posterior
             .map(ConstrainedPosteriorGeometry::correction)
             .transpose()
@@ -606,34 +429,12 @@ impl CoefficientCovariance {
         }
         self.conditional = Some(conditional);
 
-        let qs = &fit.pirls.reparam_result.qs;
         let mut gram = data_curvature(fit.state, fit.pirls, fit.lambdas, fit.hessian)?;
         gam_linalg::matrix::symmetrize_in_place(&mut gram);
-        // `F = H⁻¹XᵀWX` is not symmetric and must stay so: `Ve = φ·H⁻¹Fᵀ` and the
-        // reference degrees of freedom `tr(F²)` read it (gam#1027).
-        let whole = factors.face.is_none()
-            && !matches!(factor, OriginalBasisHessianFactor::Identified { .. });
-        let (influence, frequentist) = if whole {
-            let penalty = penalty_rows(fit)?;
-            let bent = fast_ab(&penalty, inverse_root);
-            let mut influence = -fast_ab(inverse_root, &fast_atb(&bent, &penalty));
-            influence.diag_mut().mapv_inplace(|penalized| 1.0 + penalized);
-            let frequentist = fast_abt(&fast_ab(&influence, inverse_root), inverse_root);
-            (influence, frequentist)
-        } else {
-            // On a face, and where `H` leaves a direction open, `H⁻¹H` is no identity.
-            let influence =
-                factors.influence_solve(factor, qs, &gram, "influence matrix solve H·F = X'WX")?;
-            let turned = influence.t().to_owned();
-            let label = "frequentist covariance solve H·Ve/φ = Fᵀ";
-            let frequentist = factors.influence_solve(factor, qs, &turned, label)?;
-            (influence, frequentist)
-        };
-        let mut frequentist = frequentist * scale;
-        gam_linalg::matrix::symmetrize_in_place(&mut frequentist);
+        let [influence, frequentist] = inverse.influence(&gram, fit.lambdas);
         self.weighted_gram = Some(gram);
         self.influence = Some(influence);
-        self.frequentist = Some(frequentist);
+        self.frequentist = Some(frequentist * scale);
         Ok(untruncated)
     }
 
@@ -828,7 +629,7 @@ impl CoefficientCovariance {
     fn corrected_law<'f>(
         &mut self,
         fit: &AcceptedFit<'f, '_>,
-        factors: &'f ModeFactors<'_>,
+        factors: &'f ModeFactors,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Option<CorrectedLaw<'f>>, EstimationError> {
@@ -848,14 +649,15 @@ impl CoefficientCovariance {
             &gradient.to_owned(),
             "the step to the minimum of the penalized deviance",
         )?;
-        let qs = &fit.pirls.reparam_result.qs;
-        let step = qs.dot(&step.column(0));
-        let label = "the average over the smoothing parameters";
-        let original =
-            OriginalBasisHessianFactor::new(fit.hessian, Some(&factors.transformed), qs, label)
-                .map_err(uncertified)?;
-        let inverse_root = inverse_root(fit, &original)?;
-        drop(original);
+        let step = fit.pirls.reparam_result.qs.dot(&step.column(0));
+        let of_a_sparse_fit;
+        let inverse = match &factors.inverse {
+            Some(inverse) => inverse,
+            None => {
+                of_a_sparse_fit = ModeInverse::at(fit, &factors.transformed)?;
+                &of_a_sparse_fit
+            }
+        };
         let average = |walls: Option<&Walls>| {
             let averaged = with_parabola(
                 fit.state,
@@ -865,7 +667,7 @@ impl CoefficientCovariance {
                 fit.hessian,
                 &step,
                 walls,
-                |quadratic| quadratic.averaged_law(&inverse_root, rho_covariance, slopes, walls),
+                |quadratic| quadratic.averaged_law(inverse.root(), rho_covariance, slopes, walls),
             );
             let Some(averaged) = averaged.map_err(|error| error.to_string())? else {
                 return Ok(None);
@@ -895,7 +697,7 @@ impl CoefficientCovariance {
     fn solve_standard_errors(
         &mut self,
         fit: &AcceptedFit<'_, '_>,
-        factors: &ModeFactors<'_>,
+        factors: &ModeFactors,
         dispersion: &FittedDispersion,
         posterior: Option<&ConstrainedPosteriorGeometry>,
     ) -> Result<Array1<f64>, EstimationError> {
@@ -987,7 +789,7 @@ struct CorrectedLaw<'f> {
 impl<'f> CorrectedLaw<'f> {
     fn of(
         fit: &AcceptedFit<'f, '_>,
-        factors: &'f ModeFactors<'_>,
+        factors: &'f ModeFactors,
         scale: f64,
         smoothing: SmoothingFactors,
     ) -> Result<Self, EstimationError> {

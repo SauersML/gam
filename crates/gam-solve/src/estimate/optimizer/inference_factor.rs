@@ -1,5 +1,6 @@
 //! The certified factors of the accepted Hessian that every reported solve reads.
 
+use super::inference::{AcceptedFit, applied_penalties};
 use super::*;
 use gam_linalg::matrix::FactorizedSystem;
 use gam_linalg::roundoff::SymmetricAssembly;
@@ -82,27 +83,6 @@ impl InferenceHessianFactor {
         Ok(Self::Identified(inverse))
     }
 
-    /// [`penalty_block_traces`] on this factor of `hessian`.
-    pub(in crate::estimate) fn penalty_block_traces(
-        &self,
-        hessian: &gam_linalg::matrix::SymmetricMatrix,
-        roots: impl Iterator<Item = Array2<f64>>,
-        lambdas: &Array1<f64>,
-    ) -> Result<(Vec<f64>, Vec<f64>), EstimationError> {
-        penalty_block_traces(
-            roots,
-            lambdas,
-            hessian.max_abs_entry(),
-            self.inverse_one_norm_estimate(hessian.nrows())?,
-            |root| {
-                let solution = self.certified_solve(hessian, root, "penalty-block EDF trace")?;
-                let solved_rhs = self.solved_rhs(root);
-                let residual = hessian.dot_matrix(&solution) - &solved_rhs;
-                Ok((solution, solved_rhs, residual))
-            },
-        )
-    }
-
     /// Solve `H·X = B` and certify it: against `B` for the strict factor, and
     /// against its identified part `U·Uᵀ·B` for the identified inverse, whose
     /// solution is the min-norm one.
@@ -140,59 +120,65 @@ impl InferenceHessianFactor {
             },
         }
     }
-
-    /// `(coefficients, penalty nullity)` for the EDF bundle. An identified
-    /// inverse counts only its identified directions, and every unidentified
-    /// direction lies in the penalty's null space, so it leaves that nullity too.
-    pub(in crate::estimate) fn edf_dimensions(&self, coefficients: usize, penalty_nullity: f64) -> (usize, f64) {
-        match self {
-            Self::Strict(_) => (coefficients, penalty_nullity),
-            Self::Identified(inverse) => {
-                let unidentified = coefficients.saturating_sub(inverse.rank());
-                (
-                    inverse.rank(),
-                    (penalty_nullity - unidentified as f64).max(0.0),
-                )
-            }
-        }
-    }
-
-    fn identified(&self) -> Option<&crate::estimate::identified_hessian::IdentifiedHessianInverse> {
-        match self {
-            Self::Strict(_) => None,
-            Self::Identified(inverse) => Some(inverse),
-        }
-    }
-
-    /// The right-hand side a solve is certified against: `B` for the strict
-    /// factor, `U·Uᵀ·B` for the identified inverse.
-    fn solved_rhs(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        match self {
-            Self::Strict(_) => rhs.clone(),
-            Self::Identified(inverse) => inverse.project(rhs),
-        }
-    }
-
-    fn inverse_one_norm_estimate(&self, dimension: usize) -> Result<f64, EstimationError> {
-        inverse_one_norm_estimate(dimension, |rhs| match self {
-            Self::Strict(factor) => factor.solvemulti(rhs).map_err(|reason| {
-                EstimationError::RemlOptimizationFailed(format!(
-                    "EDF trace band: exact factorized solve failed: {reason}"
-                ))
-            }),
-            Self::Identified(inverse) => Ok(inverse.apply(rhs)),
-        })
-    }
 }
 
-/// Hager–Higham estimate of `‖H⁻¹‖₁` from the factor's own solves, for the EDF
-/// trace bands (#2901). It is a lower bound, so the bands' second-order term is
-/// an estimate.
-fn inverse_one_norm_estimate<E>(
+/// The degrees of freedom of a sparse fit that forms no square matrix, from one certified solve for each
+/// penalty. `tr_k ≤ rank_k` holds by the inertia of `H − λ_k S̃_k` where a weight is negative (#2901).
+pub(super) fn degrees_of_freedom_by_solves(
+    fit: &AcceptedFit<'_, '_>,
+    factor: &InferenceHessianFactor,
+    hessian: &faer::sparse::SparseColMat<usize, f64>,
+) -> Result<EdfBundle, EstimationError> {
+    let pirls = fit.pirls;
+    let formed = &pirls.stabilizedhessian_transformed;
+    let p = formed.nrows();
+    let structural = !fit.state.config.firth_bias_reduction
+        && pirls.finalweights.iter().all(|weight| weight.is_finite() && *weight >= 0.0);
+    let solve = |rhs: &Array2<f64>| factor.certified_solve(formed, rhs, "penalty-block EDF trace");
+    let inverse_one_norm = inverse_one_norm_estimate(p, solve)?;
+    let (mut traces, mut bands) = (Vec::new(), Vec::new());
+    let (mut bounds, mut ranks) = (Vec::new(), Vec::new());
+    for (penalty, &lambda) in applied_penalties(pirls)?.iter().zip(fit.lambdas) {
+        ranks.push(penalty.rank());
+        bounds.push(if structural {
+            EdfRankBound::Certified(EdfRankCertificate::Structural)
+        } else {
+            let block = penalty.root.t().dot(&penalty.root) * lambda;
+            let governor = gam_runtime::resource::MemoryGovernor::global();
+            sparse_numerical_rank_bound(hessian, block.view(), penalty.col_range.start, governor)?
+        });
+        // `S̃_k = R_k·R_kᵀ`.
+        let mut root = Array2::<f64>::zeros((p, penalty.rank()));
+        root.slice_mut(s![penalty.col_range.clone(), ..]).assign(&penalty.root.t());
+        if root.is_empty() {
+            traces.push(0.0);
+            bands.push(0.0);
+            continue;
+        }
+        let solution = solve(&root)?;
+        let residual = formed.dot_matrix(&solution) - &root;
+        traces.push(lambda * (&solution * &root).sum());
+        let band = gam_linalg::roundoff::solved_penalty_trace_band(
+            lambda,
+            root.view(),
+            solution.view(),
+            residual.view(),
+            formed.max_abs_entry(),
+            inverse_one_norm,
+        );
+        bands.push(band.map_err(EstimationError::InvalidInput)?);
+    }
+    let nullity = p.saturating_sub(pirls.reparam_result.e_transformed.nrows()) as f64;
+    penalized_edf_bundle_within_bands(&traces, &bands, &bounds, &ranks, p, nullity)
+}
+
+/// Hager–Higham estimate of `‖H⁻¹‖₁` from the factor's own solves, for the bands of the traces (#2901). It
+/// is a lower bound, so the bands' second-order term is an estimate.
+fn inverse_one_norm_estimate(
     dimension: usize,
-    solve_matrix: impl Fn(&Array2<f64>) -> Result<Array2<f64>, E>,
-) -> Result<f64, E> {
-    let solve = |values: &mut [f64]| -> Result<(), E> {
+    solve_matrix: impl Fn(&Array2<f64>) -> Result<Array2<f64>, EstimationError>,
+) -> Result<f64, EstimationError> {
+    let solve = |values: &mut [f64]| -> Result<(), EstimationError> {
         let rhs = Array2::from_shape_fn((dimension, 1), |(row, _)| values[row]);
         for (slot, value) in values.iter_mut().zip(solve_matrix(&rhs)?.iter()) {
             *slot = *value;
@@ -200,125 +186,4 @@ fn inverse_one_norm_estimate<E>(
         Ok(())
     };
     gam_linalg::condition::estimate_inverse_one_norm(dimension, solve, solve)
-}
-
-/// Every block's penalty trace `λ_k·tr(H⁻¹S̃_k)`, for `roots` with `S̃_k = R_k·R_kᵀ`, and
-/// the rounding band of the solve that formed it (#2901). `solve(R)` is `H⁻¹R`, the
-/// right-hand side it was certified against and its residual.
-pub(super) fn penalty_block_traces(
-    roots: impl Iterator<Item = Array2<f64>>,
-    lambdas: &Array1<f64>,
-    hessian_max_abs: f64,
-    inverse_one_norm: f64,
-    solve: impl Fn(&Array2<f64>) -> Result<(Array2<f64>, Array2<f64>, Array2<f64>), EstimationError>,
-) -> Result<(Vec<f64>, Vec<f64>), EstimationError> {
-    let mut traces = Vec::with_capacity(lambdas.len());
-    let mut bands = Vec::with_capacity(lambdas.len());
-    for (root, &lambda) in roots.zip(lambdas) {
-        if root.is_empty() {
-            traces.push(0.0);
-            bands.push(0.0);
-            continue;
-        }
-        let (solution, solved_rhs, residual) = solve(&root)?;
-        traces.push(lambda * (&solution * &root).sum());
-        bands.push(
-            gam_linalg::roundoff::solved_penalty_trace_band(
-                lambda,
-                solved_rhs.view(),
-                solution.view(),
-                residual.view(),
-                hessian_max_abs,
-                inverse_one_norm,
-            )
-            .map_err(EstimationError::InvalidInput)?,
-        );
-    }
-    Ok((traces, bands))
-}
-
-/// The original-basis penalized Hessian's factor for the dense inference
-/// bundle: a certified strict Cholesky, or, when the transformed factor was
-/// identified, the same identified inverse rotated through `Qs`.
-pub(super) enum OriginalBasisHessianFactor<'a> {
-    Strict(gam_linalg::utils::CertifiedSpdFactor<'a>),
-    Identified {
-        hessian: &'a Array2<f64>,
-        inverse: crate::estimate::identified_hessian::IdentifiedHessianInverse,
-        label: &'static str,
-    },
-}
-
-impl<'a> OriginalBasisHessianFactor<'a> {
-    pub(super) fn new(
-        hessian: &'a Array2<f64>,
-        transformed: Option<&InferenceHessianFactor>,
-        qs: &Array2<f64>,
-        label: &'static str,
-    ) -> Result<Self, gam_linalg::utils::CertifiedSymmetricSolveError> {
-        match transformed.and_then(InferenceHessianFactor::identified) {
-            Some(inverse) => Ok(Self::Identified {
-                hessian,
-                inverse: inverse.rotated(qs),
-                label,
-            }),
-            // `hessian` is `map_hessian_to_original_basis`'s congruence
-            // `Qs·H·Qsᵀ`, symmetrized there: both triangles hold one value.
-            None => gam_linalg::utils::certified_spd_factorize(
-                hessian,
-                SymmetricAssembly::Mirrored,
-                label,
-            )
-            .map(Self::Strict),
-        }
-    }
-
-    pub(super) fn solve_matrix(
-        &self,
-        rhs: &Array2<f64>,
-    ) -> Result<Array2<f64>, gam_linalg::utils::CertifiedSymmetricSolveError> {
-        match self {
-            Self::Strict(factor) => factor.solve_matrix(rhs),
-            Self::Identified {
-                hessian,
-                inverse,
-                label,
-            } => inverse.certified_solve(hessian, rhs, label),
-        }
-    }
-
-    pub(super) fn inverse(&self) -> Result<Array2<f64>, gam_linalg::utils::CertifiedSymmetricSolveError> {
-        match self {
-            Self::Strict(factor) => factor.inverse(),
-            Self::Identified {
-                hessian,
-                inverse,
-                label,
-            } => inverse.certified_inverse(hessian, label),
-        }
-    }
-
-    /// `Z` with `Z·Zᵀ = H⁻¹`.
-    pub(super) fn inverse_root(&self) -> Array2<f64> {
-        match self {
-            Self::Strict(factor) => factor.inverse_root(),
-            Self::Identified { inverse, .. } => inverse.root(),
-        }
-    }
-
-    /// The right-hand side a solve is certified against: `B` for the strict
-    /// factor, `U·Uᵀ·B` for the identified inverse.
-    pub(super) fn solved_rhs(&self, rhs: &Array2<f64>) -> Array2<f64> {
-        match self {
-            Self::Strict(_) => rhs.clone(),
-            Self::Identified { inverse, .. } => inverse.project(rhs),
-        }
-    }
-
-    pub(super) fn inverse_one_norm_estimate(
-        &self,
-        dimension: usize,
-    ) -> Result<f64, gam_linalg::utils::CertifiedSymmetricSolveError> {
-        inverse_one_norm_estimate(dimension, |rhs| self.solve_matrix(rhs))
-    }
 }
