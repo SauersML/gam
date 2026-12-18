@@ -49,8 +49,8 @@ use gam_models::survival::predict::{
 };
 use gam_models::survival::{
     LatentSurvivalPosterior, PenaltyBlock, PenaltyBlocks, SurvivalBaselineOffsets,
-    SurvivalLocationScalePosterior, SurvivalTimeCovarInputs, WorkingModelSurvival,
-    covariate_penalty_blocks, survival_event_code_from_value,
+    SurvivalLocationScalePosterior, SurvivalMarginalSlopePosterior, SurvivalTimeCovarInputs,
+    WorkingModelSurvival, covariate_penalty_blocks, survival_event_code_from_value,
 };
 use gam_models::fit_orchestration::drivers::BoundedTangent;
 use gam_models::gamlss::{LocationScalePosterior, SavedRows};
@@ -203,8 +203,8 @@ fn saved_event_codes(
 ///   the coefficients of a learned link.
 /// * `Survival`: a Royston-Parmar or Weibull fit runs reflective HMC on its exact
 ///   posterior, inside the cone its time coefficients were fitted on, once for each
-///   event type. So do a location-scale and a latent fit on their own. Marginal-slope
-///   survival models draw the Laplace posterior.
+///   event type. So do a location-scale, a latent and a marginal-slope fit on their own. A
+///   marginal slope with several scores draws the Laplace posterior.
 /// * Location-scale models run the same sampler on their exact posterior, with the
 ///   coefficients of a link wiggle inside their constraints.
 /// * Transformation-normal models run it on theirs, inside the cone where the transformation
@@ -595,6 +595,37 @@ fn sample_latent_survival(
     let events = saved_event_codes(model, data, col_map, 1)?;
     let weights = saved_prior_weights(model, data, col_map)?;
     let posterior = LatentSurvivalPosterior::of_saved(model, rows, events, weights)
+        .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let chain = || -> LogDensity<'_> {
+        Box::new(|beta, gradient| posterior.log_density(beta, gradient))
+    };
+    sample_saved_posterior(&fit, cfg, Some(&chain))
+}
+
+/// Draws of a marginal-slope survival model from its own likelihood.
+///
+/// Two kinds of fit stay with the approximation. One armed its Jeffreys prior, a term the density
+/// does not have. The other is anchored on the joint law of several scores, and its rows are not
+/// rebuilt from a saved model (#2929).
+fn sample_survival_marginal_slope(
+    model: &SavedModel,
+    data: ArrayView2<'_, f64>,
+    col_map: &HashMap<String, usize>,
+    training_headers: Option<&Vec<String>>,
+    cfg: &SamplingConfig,
+) -> Result<PosteriorSamples, String> {
+    const CONTEXT: &str = "survival marginal-slope posterior";
+    let fit = fit_result_from_saved_model_for_prediction(model)?;
+    if fit.artifacts.jeffreys_arming_evidence.is_some()
+        || model.survival_marginal_slope_joint_latent_law.is_some()
+    {
+        return sample_approximation(model, cfg, CONTEXT);
+    }
+    saved_cone(model, &fit).map_err(|reason| format!("{CONTEXT}: {reason}"))?;
+    let rows = saved_survival_rows(model, data, col_map, training_headers)?;
+    let events = saved_event_codes(model, data, col_map, 1)?.mapv(f64::from);
+    let weights = saved_prior_weights(model, data, col_map)?;
+    let posterior = SurvivalMarginalSlopePosterior::of_saved(model, rows, &events, &weights)
         .map_err(|reason| format!("{CONTEXT}: {reason}"))?;
     let chain = || -> LogDensity<'_> {
         Box::new(|beta, gradient| posterior.log_density(beta, gradient))
@@ -1103,7 +1134,7 @@ fn sample_survival(
             return sample_latent_survival(model, data, col_map, training_headers, cfg);
         }
         SurvivalLikelihoodMode::MarginalSlope => {
-            return sample_approximation(model, cfg, "survival posterior");
+            return sample_survival_marginal_slope(model, data, col_map, training_headers, cfg);
         }
     };
     let fit = fit_result_from_saved_model_for_prediction(model)?;

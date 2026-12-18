@@ -1,4 +1,4 @@
-//! Exact saved-row replay for survival marginal-slope ALO.
+//! The fitted family of a saved survival marginal-slope model, and its rows for leave-one-out.
 //!
 //! The nonlinear baseline time-wiggle means `(q0, q1, qd1, g, ...)` is not an
 //! affine chart in the fitted coefficients.  Saved ALO therefore works in the
@@ -7,9 +7,14 @@
 //! optimizer, and returns one exact coefficient score/Hessian per row.
 
 use super::*;
+use crate::inference::model::FittedModel;
+use crate::survival::construction::{
+    SurvivalLikelihoodMode, survival_derivative_guard_for_likelihood,
+};
+use crate::survival::predict::MarginalSlopeRows;
 use gam_solve::inference::alo::{AloRowGeometry, AloRowProgram};
 
-pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
+pub(super) struct SurvivalMarginalSlopeSavedRows<'a> {
     pub design_entry: &'a DesignMatrix,
     pub design_exit: &'a DesignMatrix,
     pub design_derivative_exit: &'a DesignMatrix,
@@ -70,11 +75,12 @@ pub struct SurvivalMarginalSlopeSavedAloReplayInput<'a> {
 pub struct SurvivalMarginalSlopeSavedAloReplay {
     /// A row's likelihood, every raw coefficient of which is its own coordinate.
     pub row: AloRowProgram,
-    pub block_dimensions: Vec<usize>,
+    /// Name and width of each coefficient block.
+    pub blocks: Vec<(&'static str, usize)>,
 }
 
 fn validate_replay_input(
-    input: &SurvivalMarginalSlopeSavedAloReplayInput<'_>,
+    input: &SurvivalMarginalSlopeSavedRows<'_>,
 ) -> Result<(), String> {
     let n = input.event.len();
     if n == 0
@@ -91,7 +97,7 @@ fn validate_replay_input(
         || input.marginal_design.nrows() != n
         || input.slope_design.nrows() != n
     {
-        return Err("saved survival marginal-slope ALO row channels are not aligned".to_string());
+        return Err("saved survival marginal-slope row channels are not aligned".to_string());
     }
     for (label, design, beta) in [
         ("entry time", input.design_entry, input.time_beta),
@@ -106,7 +112,7 @@ fn validate_replay_input(
     ] {
         if design.ncols() != beta.len() {
             return Err(format!(
-                "saved survival marginal-slope ALO {label} design/beta mismatch: {}/{}",
+                "saved survival marginal-slope {label} design/beta mismatch: {}/{}",
                 design.ncols(),
                 beta.len(),
             ));
@@ -114,13 +120,13 @@ fn validate_replay_input(
     }
     if !input.derivative_guard.is_finite() || input.derivative_guard <= 0.0 {
         return Err(format!(
-            "saved survival marginal-slope ALO derivative guard must be positive and finite, got {}",
+            "saved survival marginal-slope derivative guard must be positive and finite, got {}",
             input.derivative_guard,
         ));
     }
     if !input.score_variance.is_finite() || input.score_variance < 0.0 {
         return Err(format!(
-            "saved survival marginal-slope ALO score variance must be finite and non-negative, got {}",
+            "saved survival marginal-slope score variance must be finite and non-negative, got {}",
             input.score_variance,
         ));
     }
@@ -137,7 +143,7 @@ fn validate_replay_input(
             || !z.is_finite()
         {
             return Err(format!(
-                "saved survival marginal-slope ALO invalid event/weight/z at row {row}: event={event}, weight={weight}, z={z}"
+                "saved survival marginal-slope invalid event/weight/z at row {row}: event={event}, weight={weight}, z={z}"
             ));
         }
     }
@@ -151,20 +157,20 @@ fn validate_replay_input(
             let expected = time_wiggle_basis_ncols(knots, degree)?;
             if expected != ncols {
                 return Err(format!(
-                    "saved survival marginal-slope ALO timewiggle basis has {expected} columns; fitted tail has {ncols}"
+                    "saved survival marginal-slope timewiggle basis has {expected} columns; fitted tail has {ncols}"
                 ));
             }
             ncols
         }
         _ => {
             return Err(
-                "saved survival marginal-slope ALO has incomplete timewiggle authority".to_string(),
+                "saved survival marginal-slope has incomplete timewiggle authority".to_string(),
             );
         }
     };
     if expected_time_wiggle > input.time_beta.len() {
         return Err(
-            "saved survival marginal-slope ALO timewiggle tail exceeds time beta".to_string(),
+            "saved survival marginal-slope timewiggle tail exceeds time beta".to_string(),
         );
     }
     for (label, runtime, beta) in [
@@ -184,14 +190,14 @@ fn validate_replay_input(
             (Some(runtime), Some(beta)) if runtime.basis_dim() == beta.len() => {}
             (Some(runtime), Some(beta)) => {
                 return Err(format!(
-                    "saved survival marginal-slope ALO {label} runtime width is {}; beta has {} entries",
+                    "saved survival marginal-slope {label} runtime width is {}; beta has {} entries",
                     runtime.basis_dim(),
                     beta.len(),
                 ));
             }
             _ => {
                 return Err(format!(
-                    "saved survival marginal-slope ALO {label} runtime and coefficient block must be present together"
+                    "saved survival marginal-slope {label} runtime and coefficient block must be present together"
                 ));
             }
         }
@@ -199,10 +205,110 @@ fn validate_replay_input(
     Ok(())
 }
 
-/// Replay the exact fitted row program and its full raw-coefficient geometry.
+/// The family of the saved fit of a model with one score, on its rebuilt rows, and its blocks at
+/// the fitted coefficients.
+pub(super) fn saved_family_of_model(
+    model: &FittedModel,
+    rows: &MarginalSlopeRows,
+    entry_at_origin: &Array1<bool>,
+    event: &Array1<f64>,
+    prior_weights: &Array1<f64>,
+) -> Result<(SurvivalMarginalSlopeFamily, Vec<ParameterBlockState>), String> {
+    let payload = model.payload();
+    let fit = model.unified().ok_or("a saved survival marginal-slope model has no fit")?;
+    let runtime = model.saved_prediction_runtime().map_err(|error| error.to_string())?;
+    let expected_blocks = 3
+        + usize::from(runtime.score_warp.is_some())
+        + usize::from(runtime.link_deviation.is_some());
+    if fit.blocks.len() != expected_blocks {
+        return Err(format!(
+            "a saved survival marginal-slope model has {expected_blocks} coefficient blocks, its \
+             fit {}",
+            fit.blocks.len(),
+        ));
+    }
+    let beta = |block: usize| &fit.blocks[block].beta;
+    // The fitted coefficients are defined on the calibrated latent axis (gam#2768). The fit
+    // regressed the score on the marginal design.
+    let latent_z = model
+        .fitted_latent_score(&rows.score, &rows.marginal, "saved survival marginal-slope model")
+        .map_err(|error| error.to_string())?;
+    let score_variance = match payload.survival_marginal_slope_score_covariance.as_deref() {
+        Some([row]) if row.len() == 1 => row[0],
+        _ => {
+            return Err(
+                "a saved survival marginal-slope model has no variance of its one score".to_string(),
+            );
+        }
+    };
+    let gaussian_frailty_sd = payload
+        .family_state
+        .frailty()
+        .ok_or("a saved survival marginal-slope model has no fitted frailty state")?
+        .fixed_gaussian_shift_sd()?;
+    let time_wiggle_knots = payload.baseline_timewiggle_knots.clone().map(Array1::from_vec);
+    let (family, block_states) = saved_family_at_fit(SurvivalMarginalSlopeSavedRows {
+        design_entry: &rows.time.entry,
+        design_exit: &rows.time.exit,
+        design_derivative_exit: &rows.time.exit_rate,
+        offset_entry: &rows.time.entry_offset,
+        offset_exit: &rows.time.exit_offset,
+        derivative_offset_exit: &rows.time.exit_rate_offset,
+        entry_at_origin,
+        marginal_design: &rows.marginal,
+        marginal_offset: &rows.marginal_offset,
+        slope_design: &rows.slope,
+        slope_follow_up: rows.slope_follow_up.as_ref().map(|(entry, rate)| (entry, rate)),
+        slope_offset: &rows.slope_offset,
+        latent_z: &latent_z,
+        event,
+        prior_weights,
+        score_variance,
+        derivative_guard: survival_derivative_guard_for_likelihood(
+            SurvivalLikelihoodMode::MarginalSlope,
+        ),
+        time_wiggle_knots: time_wiggle_knots.as_ref(),
+        time_wiggle_degree: payload.baseline_timewiggle_degree,
+        time_wiggle_ncols: payload.beta_baseline_timewiggle.as_ref().map_or(0, Vec::len),
+        time_beta: beta(0),
+        marginal_beta: beta(1),
+        slope_beta: beta(2),
+        score_warp_beta: runtime.score_warp.as_ref().map(|_| beta(3)),
+        link_deviation_beta: runtime.link_deviation.as_ref().map(|_| beta(expected_blocks - 1)),
+        score_warp_runtime: runtime.score_warp.as_ref(),
+        link_deviation_runtime: runtime.link_deviation.as_ref(),
+        gaussian_frailty_sd,
+        latent_measure: payload.latent_measure.as_ref(),
+        local_law_conditioning: rows.local_law_conditioning.as_ref(),
+    })?;
+    let width: usize = block_states.iter().map(|state| state.beta.len()).sum();
+    if width != fit.beta.len() {
+        return Err(format!(
+            "the blocks of a saved survival marginal-slope model hold {width} coefficients, its \
+             fit {}",
+            fit.beta.len(),
+        ));
+    }
+    Ok((family, block_states))
+}
+
+/// The fitted row program of a saved model and its full raw-coefficient geometry.
 pub fn replay_saved_survival_marginal_slope_alo(
-    input: SurvivalMarginalSlopeSavedAloReplayInput<'_>,
+    model: &FittedModel,
+    rows: &MarginalSlopeRows,
+    entry_at_origin: &Array1<bool>,
+    event: &Array1<f64>,
+    prior_weights: &Array1<f64>,
 ) -> Result<SurvivalMarginalSlopeSavedAloReplay, String> {
+    let (family, block_states) =
+        saved_family_of_model(model, rows, entry_at_origin, event, prior_weights)?;
+    row_program(family, block_states)
+}
+
+/// The likelihood the fit used on these rows, and its blocks at the saved coefficients.
+fn saved_family_at_fit(
+    input: SurvivalMarginalSlopeSavedRows<'_>,
+) -> Result<(SurvivalMarginalSlopeFamily, Vec<ParameterBlockState>), String> {
     validate_replay_input(&input)?;
     let n = input.event.len();
     let score_warp = input.score_warp_runtime.cloned();
@@ -234,14 +340,14 @@ pub fn replay_saved_survival_marginal_slope_alo(
         }
         Some(kind @ crate::bms::LatentMeasureKind::LocalEmpirical { .. }) => {
             let conditioning = input.local_law_conditioning.ok_or_else(|| {
-                "saved survival marginal-slope ALO of a local-empirical latent law needs that \
+                "a saved survival marginal-slope model on a local empirical latent law needs that \
                  law's conditioning covariates: each row's mixture is rebuilt from them, as \
                  prediction rebuilds a prediction row's"
                     .to_string()
             })?;
             if conditioning.nrows() != n {
                 return Err(format!(
-                    "saved survival marginal-slope ALO local latent-law conditioning has {} rows; \
+                    "saved survival marginal-slope local latent-law conditioning has {} rows; \
                      the replay has {n}",
                     conditioning.nrows(),
                 ));
@@ -251,7 +357,7 @@ pub fn replay_saved_survival_marginal_slope_alo(
         }
     };
     let family = SurvivalMarginalSlopeFamily {
-        jeffreys_armed: true,
+        jeffreys_armed: false,
         latent_law,
         n,
         event: Arc::new(input.event.clone()),
@@ -302,6 +408,13 @@ pub fn replay_saved_survival_marginal_slope_alo(
         });
     }
 
+    Ok((family, block_states))
+}
+
+fn row_program(
+    family: SurvivalMarginalSlopeFamily,
+    block_states: Vec<ParameterBlockState>,
+) -> Result<SurvivalMarginalSlopeSavedAloReplay, String> {
     let slices = block_slices(&family, &block_states);
     let coordinate_values = Array1::from_iter(
         block_states
@@ -310,12 +423,17 @@ pub fn replay_saved_survival_marginal_slope_alo(
     );
     if coordinate_values.len() != slices.total {
         return Err(format!(
-            "saved survival marginal-slope ALO raw coefficient layout has {} entries; family row layout has {}",
+            "saved survival marginal-slope raw coefficient layout has {} entries; family row layout has {}",
             coordinate_values.len(),
             slices.total,
         ));
     }
-    let block_dimensions = block_states.iter().map(|state| state.beta.len()).collect();
+    let blocks = ["time", "marginal", "slope"]
+        .into_iter()
+        .chain(family.score_warp.is_some().then_some("score-warp"))
+        .chain(family.link_dev.is_some().then_some("link-deviation"))
+        .zip(block_states.iter().map(|state| state.beta.len()))
+        .collect();
     let row = move |row: usize| -> Result<AloRowGeometry, String> {
         let (nll_score, observed_hessian) = if family.weights[row] == 0.0 {
             (Array1::zeros(slices.total), Array2::zeros((slices.total, slices.total)))
@@ -330,7 +448,7 @@ pub fn replay_saved_survival_marginal_slope_alo(
     };
     Ok(SurvivalMarginalSlopeSavedAloReplay {
         row: Box::new(row),
-        block_dimensions,
+        blocks,
     })
 }
 
@@ -371,8 +489,8 @@ mod tests {
         let latent_z = Array1::from_vec(vec![-1.5_f64.sqrt(), 0.0, 1.5_f64.sqrt()]);
         let events = Array1::from_elem(n, event);
         let weights = Array1::from_elem(n, weight);
-        let replay =
-            replay_saved_survival_marginal_slope_alo(SurvivalMarginalSlopeSavedAloReplayInput {
+        let (family, block_states) =
+            saved_family_at_fit(SurvivalMarginalSlopeSavedRows {
                 design_entry: &time_entry,
                 design_exit: &time_exit,
                 design_derivative_exit: &time_derivative,
@@ -404,7 +522,8 @@ mod tests {
                 latent_measure: None,
                 local_law_conditioning: None,
             })
-            .expect("rigid saved survival row replays");
+            .expect("rigid saved survival rows");
+        let replay = row_program(family, block_states).expect("a row program");
         let row = (replay.row)(1).expect("row 1");
         let mills0 = normal_pdf(-q0) / normal_cdf(-q0);
         let mills1 = normal_pdf(-q1) / normal_cdf(-q1);
