@@ -572,20 +572,20 @@ fn support_end_derivatives(runtime: &DeviationRuntime) -> Vec<[f64; 4]> {
     let last = runtime.span_count() - 1;
     (0..runtime.basis_dim())
         .map(|basis| {
-            let first = runtime.basis_span_cubic(0, basis).expect("first span");
-            let end = runtime.basis_span_cubic(last, basis).expect("last span");
-            let h = end.right - end.left;
+            let cubic = |span| {
+                let rows = runtime.rows_on_span::<4>(span).expect("span");
+                rows.read(|row| row[basis]).coefficients
+            };
+            let (first, end) = (cubic(0), cubic(last));
+            let h = runtime.breakpoints()[last + 1] - runtime.breakpoints()[last];
             let scale = (0..=last)
-                .map(|span| {
-                    let cubic = runtime.basis_span_cubic(span, basis).expect("span");
-                    cubic.c1.abs().max(cubic.c2.abs()).max(cubic.c3.abs())
-                })
-                .fold(0.0_f64, f64::max);
+                .flat_map(|span| cubic(span).into_iter().skip(1))
+                .fold(0.0_f64, |largest, c| largest.max(c.abs()));
             [
-                first.c1 / scale,
-                2.0 * first.c2 / scale,
-                (end.c1 + 2.0 * end.c2 * h + 3.0 * end.c3 * h * h) / scale,
-                (2.0 * end.c2 + 6.0 * end.c3 * h) / scale,
+                first[1] / scale,
+                2.0 * first[2] / scale,
+                (end[1] + 2.0 * end[2] * h + 3.0 * end[3] * h * h) / scale,
+                (2.0 * end[2] + 6.0 * end[3] * h) / scale,
             ]
         })
         .collect()

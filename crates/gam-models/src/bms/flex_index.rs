@@ -11,7 +11,10 @@
 use super::deviation_runtime::LocalPolynomial;
 use super::family::BernoulliMarginalSlopeFamily;
 use super::flex_row::TERMS;
-use super::{DeviationRuntime, EmpiricalZGrid, exact_kernel};
+use super::{DeviationRuntime, EmpiricalZGrid};
+use crate::index_quadrature::{
+    interval_probe_point, shifted_polynomial, visit_polynomial_log_quadrature,
+};
 use crate::latent_anchor::{CalibrationTail, sum_calibration_tail};
 use gam_math::special::logaddexp;
 use ndarray::Array1;
@@ -26,29 +29,12 @@ type Span = LocalPolynomial<TERMS>;
 fn constant(value: f64) -> Span {
     let mut coefficients = [0.0; TERMS];
     coefficients[0] = value;
-    Span { left: 0.0, right: 0.0, coefficients }
+    Span { left: 0.0, coefficients }
 }
 
 /// `span` in powers of `x' − x`.
 fn about(span: &Span, x: f64) -> [f64; TERMS] {
-    exact_kernel::shifted_polynomial(span.coefficients, x - span.left)
-}
-
-/// `span` and its first two derivatives at `x`.
-#[inline]
-fn derivatives(span: &Span, x: f64) -> [f64; 3] {
-    let x = x - span.left;
-    let [mut value, mut slope, mut bend] = [0.0; 3];
-    for (power, &c) in span.coefficients.iter().enumerate().rev() {
-        value = value * x + c;
-        if power > 0 {
-            slope = slope * x + power as f64 * c;
-        }
-        if power > 1 {
-            bend = bend * x + (power * (power - 1)) as f64 * c;
-        }
-    }
-    [value, slope, bend]
+    shifted_polynomial(span.coefficients, x - span.left)
 }
 
 /// The ends of the stretches of the score axis on which a row's index is one polynomial:
@@ -131,7 +117,7 @@ impl FlexIndex<'_> {
     /// `w(u)` and its first two derivatives.
     #[inline]
     pub(super) fn link(&self, u: f64) -> [f64; 3] {
-        self.link.as_ref().map_or([0.0; 3], |curve| derivatives(curve.span(u), u))
+        self.link.as_ref().map_or([0.0; 3], |curve| curve.span(u).derivatives(u))
     }
 
     /// The polynomials of the score warp and of the link deviation around the score `z`.
@@ -145,9 +131,10 @@ impl FlexIndex<'_> {
     #[inline]
     fn on_spans(&self, [warp, link]: &[Span; 2], a: f64, b: f64, z: f64) -> [f64; 3] {
         let u = a + b * z;
-        let [value, slope, bend] = derivatives(link, u);
+        let [value, slope, bend] = link.derivatives(u);
+        let [warp] = warp.derivatives(z);
         [
-            self.scale * (u + b * derivatives(warp, z)[0] + value),
+            self.scale * (u + b * warp + value),
             self.scale * (1.0 + slope),
             self.scale * bend,
         ]
@@ -214,7 +201,7 @@ impl FlexIndex<'_> {
             let standard = [(ends[0] - mean) / sd, (ends[1] - mean) / sd];
             // Else narrower than one unit in the last place of the standard axis.
             if standard[0] < standard[1] {
-                let inside = exact_kernel::interval_probe_point(ends[0], ends[1])?;
+                let inside = interval_probe_point(ends[0], ends[1])?;
                 let spans = self.spans(a, b, inside);
                 let index = self.polynomial(&spans, [a, b], [mean, sd]).map(|c| sign * c);
                 cells.push((standard, spans, index));
@@ -224,7 +211,7 @@ impl FlexIndex<'_> {
         let tail = sum_calibration_tail(survival_side, |sum| {
             log_dropped = f64::NEG_INFINITY;
             for &(ends, spans, index) in &cells {
-                let dropped = exact_kernel::visit_polynomial_log_quadrature(
+                let dropped = visit_polynomial_log_quadrature(
                     ends,
                     index,
                     TAIL_DEGREE,
@@ -281,6 +268,28 @@ impl BernoulliMarginalSlopeFamily {
 mod tests {
     use super::super::moving_law_rule::tests::reference_gaussian_anchor;
     use super::*;
+
+    /// The polynomial in `t` that fixes a cell's nodes is the index at the score `mean + sd·t`.
+    #[test]
+    fn the_index_polynomial_is_the_index_on_its_cell() {
+        let curve = |left: f64, phase: f64| Curve {
+            breakpoints: &[-9.0, 9.0],
+            spans: vec![Span {
+                left,
+                coefficients: std::array::from_fn(|k| 0.2 * (phase + k as f64).sin()),
+            }],
+            tails: [constant(0.0); 2],
+        };
+        let index =
+            FlexIndex { scale: 0.8, warp: Some(curve(0.3, 1.0)), link: Some(curve(-0.6, 2.5)) };
+        let (a, b, mean, sd) = (0.4, -1.3, 0.2, 0.7);
+        let polynomial = index.polynomial(&index.spans(a, b, mean), [a, b], [mean, sd]);
+        for t in [-1.5, 0.0, 0.4, 2.0] {
+            let value = polynomial.iter().rev().fold(0.0, |sum, &c| sum * t + c);
+            let [eta, ..] = index.at(a, b, mean + sd * t);
+            assert!((value - eta).abs() <= 1e-12 * (1.0 + eta.abs()), "t = {t}: {value} vs {eta}");
+        }
+    }
 
     /// gam#4028: the expectation over a Gaussian law is exact at steep slopes, whether the
     /// index is affine and only cut at the warp's breakpoints, or cubic between them.

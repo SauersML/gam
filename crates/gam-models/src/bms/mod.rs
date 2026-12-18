@@ -1,4 +1,3 @@
-use crate::cubic_cell_kernel as exact_kernel;
 use crate::custom_family::{
     BlockEffectiveJacobian, BlockWorkingSet, BlockwiseFitOptions,
     CustomFamily, CustomFamilyJointHyperModeSelection, CustomFamilyWarmStart, EvalMode,

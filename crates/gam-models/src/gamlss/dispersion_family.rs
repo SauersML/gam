@@ -102,6 +102,19 @@ impl DispersionFamilyKind {
         }
     }
 
+    /// The member of this response family, or `None` for one without a dispersion of its own to
+    /// model (#913).
+    pub fn of_response(response: &gam_problem::ResponseFamily) -> Option<Self> {
+        use gam_problem::ResponseFamily;
+        match response {
+            ResponseFamily::NegativeBinomial { .. } => Some(Self::NegativeBinomial),
+            ResponseFamily::Gamma => Some(Self::Gamma),
+            ResponseFamily::Beta { .. } => Some(Self::Beta),
+            ResponseFamily::Tweedie { p } => Some(Self::Tweedie { p: *p }),
+            _ => None,
+        }
+    }
+
     /// The mean link is logit for Beta (a probability mean) and log otherwise.
     pub(crate) const fn mean_is_logit(self) -> bool {
         matches!(self, DispersionFamilyKind::Beta)
@@ -1649,6 +1662,25 @@ impl DispersionGlmLocationScaleFamily {
             )?;
         }
         Ok((eta_mu, eta_d))
+    }
+
+    /// The weighted log-likelihood and its slopes in `(η_μ, η_d)` at every row.
+    pub(super) fn log_likelihood_and_scores(
+        &self,
+        block_states: &[ParameterBlockState],
+    ) -> Result<(f64, [Array1<f64>; 2]), String> {
+        let value = self.log_likelihood_only(block_states)?;
+        let (eta_mu, eta_d) = self.predictors(block_states, "score")?;
+        let rows = self.map_rows(|i| {
+            let weight = self.weights[i];
+            if weight <= 0.0 {
+                return [0.0; 2];
+            }
+            let stacks = DispersionRowStacks::at(self.kind, self.y[i], eta_mu[i], eta_d[i], 1);
+            let (_, slopes, _) = stacks.order2();
+            slopes.map(|slope| weight * slope)
+        });
+        Ok((value, [0, 1].map(|predictor| rows.iter().map(|row| row[predictor]).collect())))
     }
 
     /// `row(i)` for every row, in row order. A row reads nothing of another and nothing is summed here,
