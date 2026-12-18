@@ -43,10 +43,6 @@ impl OuterFirstOrderMeasurement {
         self.gradient
     }
 
-    pub fn into_parts(self) -> (Array1<f64>, f64, Array1<f64>) {
-        (self.rho, self.value, self.gradient)
-    }
-
     /// Whether this measurement was taken at exactly `rho`, bit for bit in
     /// every coordinate.
     pub fn is_at(&self, rho: &Array1<f64>) -> bool {

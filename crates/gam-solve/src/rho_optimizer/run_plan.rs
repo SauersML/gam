@@ -353,7 +353,8 @@ impl CertifiedOuterCandidate {
     }
 }
 
-fn retain_best_outer_checkpoint(slot: &mut Option<OuterResult>, candidate: OuterResult) {
+/// Keep the lower of two states to go on from.
+pub(crate) fn retain_best_outer_checkpoint(slot: &mut Option<OuterResult>, candidate: OuterResult) {
     let improves = candidate.final_value.is_finite()
         && slot.as_ref().is_none_or(|checkpoint| {
             !checkpoint.final_value.is_finite() || candidate.final_value < checkpoint.final_value
@@ -522,7 +523,7 @@ pub(crate) fn run_outer_with_plan(
                 layout: crate::estimate::outer_eval_capture::OuterSeedLayout {
                     seed: seed.clone(),
                     native_seed: match &config.native_coordinate_order {
-                        Some(order) => permute_to_native(seed, order),
+                        Some(order) => in_order(seed.view(), &inverse_order(order)),
                         None => seed.clone(),
                     },
                     lower: bounds_template.0.clone(),

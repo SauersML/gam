@@ -3582,38 +3582,20 @@ fn dominance_refusal_kind(
 /// The refusal that stands, with why the new start could not run (#2953).
 fn with_reseed_failure(
     context: &str,
-    refusal: EstimationError,
+    mut refusal: EstimationError,
     kind: CertifyReseedKind,
     reseed_error: &EstimationError,
 ) -> EstimationError {
-    match refusal {
-        EstimationError::RemlDidNotConverge {
-            context: refusal_context,
-            reason,
-            iterations,
-            final_value,
-            projected_grad_norm,
-            stationarity_standard,
-            rho_checkpoint,
-        } => EstimationError::RemlDidNotConverge {
-            context: refusal_context,
-            reason: format!(
-                "{reason}; the certificate's {kind:?} reseed could not run ({reseed_error})"
-            ),
-            iterations,
-            final_value,
-            projected_grad_norm,
-            stationarity_standard,
-            rho_checkpoint,
-        },
-        other => {
-            log::debug!(
-                "[OUTER] {context}: the certificate's {kind:?} reseed could not run \
-                 ({reseed_error}); the refusal from the point it started at stands: {other}"
-            );
-            other
-        }
+    let failure = format!("the certificate's {kind:?} reseed could not run ({reseed_error})");
+    if let EstimationError::RemlDidNotConverge { reason, .. } = &mut refusal {
+        *reason = format!("{reason}; {failure}");
+    } else {
+        log::debug!(
+            "[OUTER] {context}: {failure}; the refusal from the point it started at stands: \
+             {refusal}"
+        );
     }
+    refusal
 }
 
 /// What `run_outer` returns where the terminal certificate refuses `result` and nothing continues
@@ -3622,7 +3604,7 @@ fn with_reseed_failure(
 fn dominated_plateau_refusal(
     context: &str,
     result: &OuterResult,
-    kind: DominanceRefusalKind,
+    untaken_reseed: Option<CertifyReseedKind>,
     refusal: EstimationError,
 ) -> EstimationError {
     let Some(plateau) = result.dominated_plateau.as_ref() else {
@@ -3637,7 +3619,7 @@ fn dominated_plateau_refusal(
     };
     EstimationError::DominatedCertifiedPlateau {
         context: context.to_string(),
-        kind,
+        kind: dominance_refusal_kind(result, untaken_reseed),
         plateau_rho: plateau.plateau_rho.to_vec(),
         plateau_value: plateau.plateau_value,
         incumbent_rho: result.rho.to_vec(),
@@ -3671,8 +3653,11 @@ pub(crate) fn run_outer(
             "[OUTER] {context}: searching in canonical coordinate order; canonical slot c \
              holds native coordinate perm[c], perm={perm:?}"
         );
-        let result = run_outer(&mut canonical_obj, &canonical_config, context)
-            .map_err(|error| outer_error_to_native(error, &perm))?;
+        let result =
+            run_outer(&mut canonical_obj, &canonical_config, context).map_err(|mut error| {
+                outer_error_to_native(&mut error, &perm);
+                error
+            })?;
         return Ok(outer_result_to_native(result, &perm));
     }
     if let TailWalk::From { winner, walked } = &config.tails {
@@ -3716,7 +3701,7 @@ pub(crate) fn run_outer(
     let mut curvature_search_latched = config.curvature_search_latched;
     let mut saddle_escapes = 0usize;
     let outcome = loop {
-        let refused = match certify_and_install(obj, &mut result) {
+        let (refusal, reseed) = match certify_and_install(obj, &mut result) {
             Ok(certificate) => match fall_from_certified_point(obj, config, context, &mut result)? {
                 None => break Ok(certificate),
                 Some((refusal, reseed)) => {
@@ -3728,95 +3713,66 @@ pub(crate) fn run_outer(
             },
             Err(refusal) => (refusal, result.reseed.take()),
         };
-        match refused {
-            (refusal, None) => {
-                break Err(dominated_plateau_refusal(
+        let Some(CertifyReseed { rho, bounds, kind }) = reseed else {
+            break Err(dominated_plateau_refusal(context, &result, None, refusal));
+        };
+        let certified_value = result.final_value;
+        if !certify_reseed_admitted(last_refused_certified_value, certified_value) {
+            break Err(dominated_plateau_refusal(context, &result, Some(kind), refusal));
+        }
+        last_refused_certified_value = Some(certified_value);
+        let prior_iterations = result.iterations;
+        log::debug!(
+            "[OUTER] {context}: analytic certification refused after {prior_iterations} \
+             iteration(s) (final_value={certified_value:.6e}); re-running from the certificate's \
+             {kind:?} reseed (#2357/#2348/#2392)"
+        );
+        let mut retry_cfg = config.clone();
+        retry_cfg.initial_rho = Some(rho);
+        // With frozen rails the search has a smaller box (#2392). The certificate at the top of the
+        // loop reads `model_domain_bounds`, which this cannot narrow, and the next run starts from
+        // `config` again.
+        if bounds.is_some() {
+            retry_cfg.search_bounds_override = bounds;
+        }
+        retry_cfg.heuristic_log_lambdas = None;
+        // The new start is below every state carried so far, so none of them can beat what it
+        // certifies. Carried on, one could only come back as the end of a search whose start was
+        // refused (#2953).
+        retry_cfg.carried_checkpoint = None;
+        // Beside a saddle the gradient is within its band, and a search on gradients alone would
+        // stop where it starts (#2939, `saddle_escape_latch`).
+        if kind == CertifyReseedKind::SaddleEscape {
+            curvature_search_latched = curvature_search_latched
+                || super::saddle_escape_latch::saddle_escape_needs_curvature_search(
+                    obj,
+                    config,
                     context,
-                    &result,
-                    dominance_refusal_kind(&result, None),
-                    refusal,
-                ));
-            }
-            (refusal, Some(reseed)) => {
-                let certified_value = result.final_value;
-                if !certify_reseed_admitted(last_refused_certified_value, certified_value) {
-                    break Err(dominated_plateau_refusal(
-                        context,
-                        &result,
-                        dominance_refusal_kind(&result, Some(reseed.kind)),
-                        refusal,
-                    ));
-                }
-                last_refused_certified_value = Some(certified_value);
-                let prior_iterations = result.iterations;
-                log::debug!(
-                    "[OUTER] {context}: analytic certification refused after \
-                     {prior_iterations} iteration(s) (final_value={certified_value:.6e}); re-running \
-                     from the certificate's reseed {} (#2357/#2348/#2392)",
-                    match reseed.kind {
-                        CertifyReseedKind::SaddleEscape => {
-                            "off the negative-curvature saddle ridge"
-                        }
-                        CertifyReseedKind::WrongRail => {
-                            "further along the tail that the criterion falls from"
-                        }
-                        CertifyReseedKind::ActiveSet => {
-                            "with the poisoned rail frozen so the interior polishes in the reduced box"
-                        }
-                    }
+                    retry_cfg.initial_rho.as_ref(),
+                    saddle_escapes,
                 );
-                let mut retry_cfg = config.clone();
-                retry_cfg.initial_rho = Some(reseed.rho);
-                // With frozen rails the search has a smaller box (#2392). The certificate at the
-                // top of the loop reads `model_domain_bounds`, which this cannot narrow, and the
-                // next run starts from `config` again.
-                if let Some(frozen_bounds) = reseed.bounds {
-                    retry_cfg.search_bounds_override = Some(frozen_bounds);
-                }
-                retry_cfg.heuristic_log_lambdas = None;
-                // The new start is below every state carried so far, so none of them can beat what
-                // it certifies. Carried on, one could only come back as the end of a search whose
-                // start was refused (#2953).
-                retry_cfg.carried_checkpoint = None;
-                // Beside a saddle the gradient is within its band, and a search on gradients alone
-                // would stop where it starts (#2939, `saddle_escape_latch`).
-                if reseed.kind == CertifyReseedKind::SaddleEscape {
-                    curvature_search_latched = curvature_search_latched
-                        || super::saddle_escape_latch::saddle_escape_needs_curvature_search(
-                            obj,
-                            config,
-                            context,
-                            retry_cfg.initial_rho.as_ref(),
-                            saddle_escapes,
-                        );
-                    saddle_escapes += 1;
-                }
-                retry_cfg.curvature_search_latched = curvature_search_latched;
-                obj.reset();
-                match run_outer_uncertified(obj, &retry_cfg, context) {
-                    Ok(mut retried) => {
-                        retried.iterations = retried.iterations.saturating_add(prior_iterations);
-                        retried.dominated_plateau = lowest_dominated_plateau(
-                            result.dominated_plateau.take(),
-                            retried.dominated_plateau.take(),
-                        );
-                        result = retried;
-                    }
-                    // A fatal failure is why the fit stopped, and an older refusal must not cover
-                    // it (#2953). After any other the refusal of the point before stands, with this
-                    // failure attached.
-                    Err(reseed_error) if reseed_error.is_fatal_outer_evaluation() => {
-                        break Err(reseed_error);
-                    }
-                    Err(reseed_error) => {
-                        break Err(dominated_plateau_refusal(
-                            context,
-                            &result,
-                            dominance_refusal_kind(&result, Some(reseed.kind)),
-                            with_reseed_failure(context, refusal, reseed.kind, &reseed_error),
-                        ));
-                    }
-                }
+            saddle_escapes += 1;
+        }
+        retry_cfg.curvature_search_latched = curvature_search_latched;
+        obj.reset();
+        match run_outer_uncertified(obj, &retry_cfg, context) {
+            Ok(mut retried) => {
+                retried.iterations = retried.iterations.saturating_add(prior_iterations);
+                retried.dominated_plateau = lowest_dominated_plateau(
+                    result.dominated_plateau.take(),
+                    retried.dominated_plateau.take(),
+                );
+                result = retried;
+            }
+            // A fatal failure is why the fit stopped, and an older refusal must not cover it
+            // (#2953). After any other the refusal of the point before stands, with this failure
+            // attached.
+            Err(reseed_error) if reseed_error.is_fatal_outer_evaluation() => {
+                break Err(reseed_error);
+            }
+            Err(reseed_error) => {
+                let refusal = with_reseed_failure(context, refusal, kind, &reseed_error);
+                break Err(dominated_plateau_refusal(context, &result, Some(kind), refusal));
             }
         }
     };
@@ -3840,68 +3796,74 @@ pub(crate) fn run_outer(
 /// (#1538, #1539). `perm[c]` is the native coordinate at slot `c`. The keys are cleared, so that
 /// the inner [`run_outer`] searches as it is.
 fn canonicalize_outer_config(config: &OuterConfig, perm: &[usize]) -> OuterConfig {
-    // Other lengths pass through; the validation names them.
-    let permute_vec = |v: &[f64]| -> Vec<f64> {
-        if v.len() == perm.len() {
-            perm.iter().map(|&i| v[i]).collect()
-        } else {
-            v.to_vec()
-        }
-    };
-    let permute_arr = |a: &Array1<f64>| -> Array1<f64> {
-        if a.len() == perm.len() {
-            Array1::from_iter(perm.iter().map(|&i| a[i]))
-        } else {
-            a.clone()
-        }
-    };
     let mut canonical = config.clone();
     canonical.rho_canonical_keys = None;
     canonical.native_coordinate_order = Some(perm.to_vec());
-    if let Some(initial) = config.initial_rho.as_ref() {
-        canonical.initial_rho = Some(permute_arr(initial));
+    let reorder = |values: &mut Array1<f64>| *values = in_order(values.view(), perm);
+    if let Some(initial) = canonical.initial_rho.as_mut() {
+        reorder(initial);
     }
-    if let Some(bound) = config.initial_inner_seed.as_ref() {
-        canonical.initial_inner_seed = Some(BoundInnerSeed {
-            theta: permute_arr(&bound.theta),
-            beta: bound.beta.clone(),
-        });
+    if let Some(seed) = canonical.initial_inner_seed.as_mut() {
+        reorder(&mut seed.theta);
     }
-    if let Some(h) = config.heuristic_log_lambdas.as_ref() {
-        canonical.heuristic_log_lambdas = Some(permute_vec(h));
+    if let Some(start) = canonical.heuristic_log_lambdas.as_mut() {
+        *start = in_order(ndarray::aview1(start), perm).to_vec();
     }
-    if let Some((lower, upper)) = config.model_domain_bounds.as_ref() {
-        canonical.model_domain_bounds = Some((permute_arr(lower), permute_arr(upper)));
+    let boxes = [&mut canonical.model_domain_bounds, &mut canonical.search_bounds_override];
+    for (lower, upper) in boxes.into_iter().flatten() {
+        reorder(lower);
+        reorder(upper);
     }
-    if let Some((lower, upper)) = config.model_domain_limit_faces.as_ref() {
-        let permute_faces = |faces: &[bool]| -> Vec<bool> {
-            if faces.len() == perm.len() {
-                perm.iter().map(|&i| faces[i]).collect()
-            } else {
-                faces.to_vec()
-            }
-        };
-        canonical.model_domain_limit_faces = Some((permute_faces(lower), permute_faces(upper)));
-    }
-    if let Some((lower, upper)) = config.search_bounds_override.as_ref() {
-        canonical.search_bounds_override = Some((permute_arr(lower), permute_arr(upper)));
+    if let Some((lower, upper)) = canonical.model_domain_limit_faces.as_mut() {
+        for faces in [lower, upper] {
+            *faces = in_order(ndarray::aview1(faces), perm).to_vec();
+        }
     }
     // These are in native order, and the map to it under the inverse permutation leads to canonical
     // order.
-    let mut inverse = vec![0usize; perm.len()];
-    for (c, &i) in perm.iter().enumerate() {
-        inverse[i] = c;
-    }
-    if let Some(checkpoint) = config.carried_checkpoint.as_ref() {
-        canonical.carried_checkpoint = Some(outer_result_to_native(checkpoint.clone(), &inverse));
-    }
-    if let TailWalk::From { winner, walked } = &config.tails {
-        canonical.tails = TailWalk::From {
-            winner: Box::new(outer_result_to_native(winner.as_ref().clone(), &inverse)),
-            walked: Arc::clone(walked),
-        };
+    let slots = inverse_order(perm);
+    canonical.carried_checkpoint = canonical
+        .carried_checkpoint
+        .map(|checkpoint| outer_result_to_native(checkpoint, &slots));
+    if let TailWalk::From { winner, .. } = &mut canonical.tails {
+        **winner = outer_result_to_native((**winner).clone(), &slots);
     }
     canonical
+}
+
+/// Every consumer reads a box that is checked here (#2370). One can invert where an upper bound is
+/// derived apart from the lower one, as the custom family's limit on the effective degrees of
+/// freedom is, and `f64::clamp` panics at an inverted bound or one that is not a number.
+fn validate_outer_box(
+    config: &OuterConfig,
+    n_params: usize,
+    context: &str,
+) -> Result<(), EstimationError> {
+    let (floor, ceiling) = outer_model_domain_bounds_template(config, n_params);
+    let (lower, upper) = outer_search_bounds_template(config, n_params);
+    let lengths = [&floor, &ceiling, &lower, &upper].map(|bound| bound.len());
+    if lengths != [n_params; 4] {
+        return Err(EstimationError::InvalidInput(format!(
+            "{context}: outer bound dimension mismatch: {n_params} parameters, but {lengths:?} \
+             bounds of the domain (lower, upper) and of the search (lower, upper)"
+        )));
+    }
+    for i in 0..n_params {
+        let nested = floor[i] <= lower[i] && lower[i] <= upper[i] && upper[i] <= ceiling[i];
+        if !(nested && floor[i].is_finite() && ceiling[i].is_finite()) {
+            // All four are named: they say which independently derived limits drifted apart.
+            return Err(EstimationError::InvalidInput(format!(
+                "{context}: the outer search has no finite box inside its domain at coordinate {}: \
+                 search=[{}, {}], domain=[{}, {}]",
+                native_coordinate(config.native_coordinate_order.as_deref(), i),
+                lower[i],
+                upper[i],
+                floor[i],
+                ceiling[i],
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The search behind [`run_outer`], without its certificate.
@@ -3912,64 +3874,7 @@ pub(crate) fn run_outer_uncertified(
 ) -> Result<OuterResult, EstimationError> {
     let cap = primary_capability_for_config(obj.capability(), config, context);
     cap.validate_layout(context)?;
-    // A box can invert where an upper bound is derived apart from the lower one (the custom
-    // family's limit on the effective degrees of freedom), and `f64::clamp` panics at an inverted
-    // bound or one that is not a number. The box every consumer reads is checked here (#2370).
-    {
-        let (model_lo, model_hi) =
-            outer_model_domain_bounds_template(config, cap.n_params);
-        let (bound_lo, bound_hi) = outer_search_bounds_template(config, cap.n_params);
-        if model_lo.len() != cap.n_params
-            || model_hi.len() != cap.n_params
-            || bound_lo.len() != cap.n_params
-            || bound_hi.len() != cap.n_params
-        {
-            return Err(EstimationError::InvalidInput(format!(
-                "{context}: outer bound dimension mismatch: parameters={}, model_lower={}, model_upper={}, search_lower={}, search_upper={}",
-                cap.n_params,
-                model_lo.len(),
-                model_hi.len(),
-                bound_lo.len(),
-                bound_hi.len(),
-            )));
-        }
-        for i in 0..cap.n_params {
-            let native = native_coordinate(config.native_coordinate_order.as_deref(), i);
-            if !(model_lo[i].is_finite() && model_hi[i].is_finite())
-                || model_lo[i] > model_hi[i]
-            {
-                return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer model-domain bounds are invalid at coordinate {native}: lower={}, upper={}",
-                    model_lo[i], model_hi[i]
-                )));
-            }
-            if bound_lo[i] < model_lo[i] || bound_hi[i] > model_hi[i] {
-                return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer search bounds escape the model domain at coordinate {native}: model=[{}, {}], search=[{}, {}]",
-                    model_lo[i], model_hi[i], bound_lo[i], bound_hi[i]
-                )));
-            }
-            if !(bound_lo[i].is_finite() && bound_hi[i].is_finite()) {
-                return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer rho bounds are non-finite at coordinate {native}: \
-                     lower={}, upper={}",
-                    bound_lo[i], bound_hi[i]
-                )));
-            }
-
-            // Both bounds are named: they say which two independently derived limits drifted
-            // apart (#2370).
-            if bound_lo[i] > bound_hi[i] {
-                return Err(EstimationError::InvalidInput(format!(
-                    "{context}: outer rho bounds are inverted at coordinate {native}: \
-                     lower bound {} exceeds upper bound {}",
-                    bound_lo[i], bound_hi[i]
-                )));
-            }
-        }
-        outer_bounds(&bound_lo, &bound_hi)
-            .map_err(|err| EstimationError::InvalidInput(format!("{context}: {err}")))?;
-    }
+    validate_outer_box(config, cap.n_params, context)?;
     if let Some(initial_rho) = config.initial_rho.as_ref() {
         cap.theta_layout()
             .validate_point_len(initial_rho, "initial outer seed")
@@ -3994,15 +3899,12 @@ pub(crate) fn run_outer_uncertified(
         return Ok(result);
     }
 
-    // The declared capability first, then those derived from it with less.
-    let fallback_attempts = match config.fallback_policy {
-        FallbackPolicy::Automatic => automatic_fallback_attempts(&cap),
-        FallbackPolicy::Disabled => Vec::new(),
-    };
-    let mut attempts: Vec<OuterCapability> = Vec::with_capacity(1 + fallback_attempts.len());
-    attempts.push(cap.clone());
-    for degraded in fallback_attempts {
-        attempts.push(degraded);
+    // A search on gradients alone that ends without a claim is followed by one on the declared
+    // Hessian (#2898). An ARC search is followed by none: BFGS would drop the exact Hessian and
+    // hide why ARC failed.
+    let mut attempts = vec![cap.clone()];
+    if config.fallback_policy == FallbackPolicy::Automatic {
+        attempts.extend(cap.with_curvature_search());
     }
 
     let mut last_error: Option<EstimationError> = None;
@@ -4117,11 +4019,6 @@ pub(crate) fn run_outer_uncertified(
                 }
 
                 spent_iterations = spent_iterations.saturating_add(result.iterations);
-                let improves_checkpoint = result.final_value.is_finite()
-                    && best_checkpoint.as_ref().is_none_or(|checkpoint| {
-                        !checkpoint.final_value.is_finite()
-                            || result.final_value < checkpoint.final_value
-                    });
                 if result.final_value.is_finite() {
                     if result.domain_wall_refusals > 0 {
                         // The first one: a later wall is the last plan's own.
@@ -4133,9 +4030,7 @@ pub(crate) fn run_outer_uncertified(
                         ladder_incumbent = Some(result.clone());
                     }
                 }
-                if improves_checkpoint {
-                    best_checkpoint = Some(result);
-                }
+                retain_best_outer_checkpoint(&mut best_checkpoint, result);
 
                 let message = format!(
                     "{context}: attempt {} (plan={the_plan}) exhausted without convergence",
