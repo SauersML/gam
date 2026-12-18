@@ -801,6 +801,29 @@ pub(super) fn mixture_anchor_node_sensitivity(
     Ok([value, slope_q, slope_b])
 }
 
+/// A row's drive `b̃ = s(g, β)` against the joint covariance `Σ` of `(z, r)`: `(b̃, Σb̃, b̃ᵀΣb̃)`.
+fn scaled_drive(
+    g: f64,
+    beta: &[f64],
+    covariance: &MarginalSlopeCovariance,
+    s: f64,
+) -> Result<(Vec<f64>, Vec<f64>, f64), String> {
+    let k = beta.len();
+    if covariance.dim() != k + 1 {
+        return Err(format!(
+            "residual drive: covariance dimension {} for {k} residual coefficients",
+            covariance.dim()
+        ));
+    }
+    let mut drive = Vec::with_capacity(k + 1);
+    drive.push(s * g);
+    drive.extend(beta.iter().map(|&b| s * b));
+    let mut sigma_drive = vec![0.0; k + 1];
+    covariance.multiply(&drive, &mut sigma_drive);
+    let quad: f64 = drive.iter().zip(sigma_drive.iter()).map(|(a, b)| a * b).sum();
+    Ok((drive, sigma_drive, quad))
+}
+
 /// The row index and its first derivatives in plain `f64`: the value-only
 /// path of the fit and the prediction replay share this one statement of the
 /// anchor with the jet program [`residual_row_nll`].
@@ -817,20 +840,11 @@ pub(crate) fn residual_row_index(
     probit_scale: f64,
 ) -> Result<(f64, f64, f64, Vec<f64>), String> {
     let k = beta.len();
-    if r.len() != k || covariance.dim() != k + 1 {
-        return Err(format!(
-            "residual row index dimension mismatch: beta={k}, r={}, covariance={}",
-            r.len(),
-            covariance.dim()
-        ));
+    if r.len() != k {
+        return Err(format!("residual row index dimension mismatch: beta={k}, r={}", r.len()));
     }
     let s = probit_scale;
-    let mut drive = Vec::with_capacity(k + 1);
-    drive.push(s * g);
-    drive.extend(beta.iter().map(|&b| s * b));
-    let mut sigma_drive = vec![0.0; k + 1];
-    covariance.multiply(&drive, &mut sigma_drive);
-    let quad: f64 = drive.iter().zip(sigma_drive.iter()).map(|(a, b)| a * b).sum();
+    let (drive, sigma_drive, quad) = scaled_drive(g, beta, covariance, s)?;
     if !(quad.is_finite() && quad >= -f64::EPSILON * (1.0 + quad.abs())) {
         return Err(format!(
             "residual row index: the anchor quadratic form b̃ᵀΣb̃ = {quad} is not admissible"
@@ -849,16 +863,10 @@ pub(crate) fn residual_row_index(
             .collect();
         return Ok((eta, d_q, d_g, d_beta));
     };
-    // The declared finite law: m = (Σ b̃)₀ = s(g + βᵀγ), v = b̃ᵀΣb̃ − m², τ = √(1 + v).
+    // The declared finite law.
     let m = sigma_drive[0];
-    let v = quad - m * m;
-    if !(v.is_finite() && v >= -f64::EPSILON * (1.0 + quad.abs())) {
-        return Err(format!(
-            "residual row index: the residual drive variance βᵀΣ_{{r·z}}β = {v} is not admissible"
-        ));
-    }
-    let tau = (1.0 + v.max(0.0)).sqrt();
-    let b_scaled = m / tau;
+    let anchor = JointAnchorOnScore::of_drive(m, quad)?;
+    let (b_scaled, tau) = (anchor.slope, anchor.scale);
     let tower = mixture_anchor_tower(marginal.q, b_scaled, grid)?;
     let (intercept, intercept_q, intercept_b) = (tower.v, tower.g[0], tower.g[1]);
     let eta = tau * intercept + linear;
@@ -905,21 +913,12 @@ impl JointAnchorOnScore {
         covariance: &MarginalSlopeCovariance,
         probit_scale: f64,
     ) -> Result<Self, String> {
-        let k = beta.len();
-        if covariance.dim() != k + 1 {
-            return Err(format!(
-                "joint anchor on the score: covariance dimension {} for {k} residual coefficients",
-                covariance.dim()
-            ));
-        }
-        let s = probit_scale;
-        let mut drive = Vec::with_capacity(k + 1);
-        drive.push(s * g);
-        drive.extend(beta.iter().map(|&b| s * b));
-        let mut sigma_drive = vec![0.0; k + 1];
-        covariance.multiply(&drive, &mut sigma_drive);
-        let quad: f64 = drive.iter().zip(sigma_drive.iter()).map(|(a, b)| a * b).sum();
-        let m = sigma_drive[0];
+        let (_, sigma_drive, quad) = scaled_drive(g, beta, covariance, probit_scale)?;
+        Self::of_drive(sigma_drive[0], quad)
+    }
+
+    /// From `m = (Σb̃)₀ = s(g + βᵀγ)` and `quad = b̃ᵀΣb̃`: `v = quad − m²`, `τ = √(1 + v)`.
+    fn of_drive(m: f64, quad: f64) -> Result<Self, String> {
         let v = quad - m * m;
         if !(v.is_finite() && v >= -f64::EPSILON * (1.0 + quad.abs())) {
             return Err(format!(
