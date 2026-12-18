@@ -69,15 +69,16 @@ pub(crate) fn multinomial_logit_probabilities_into(
     (shift, denominator.ln())
 }
 
-/// One row of the likelihood: its active logits, its response over all classes and its weight.
+/// One row of the likelihood with its active logits.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MultinomialLogitRowProgram<'row> {
-    eta: &'row [f64],
-    response: &'row [f64],
-    weight: f64,
+pub(crate) struct MultinomialLogitRow<'row> {
+    pub(crate) eta: &'row [f64],
+    /// A point of the simplex over all classes, the reference last.
+    pub(crate) response: &'row [f64],
+    pub(crate) weight: f64,
 }
 
-impl<'row> MultinomialLogitRowProgram<'row> {
+impl MultinomialLogitRow<'_> {
     /// The row's negative log likelihood from what [`multinomial_logit_probabilities_into`] returned.
     /// The response sums to one, so
     ///
@@ -145,57 +146,6 @@ impl<'row> MultinomialLogitRowProgram<'row> {
         value
     }
 
-    /// `response` is a point of the simplex over all classes, the reference last.
-    pub(crate) fn new(eta: &'row [f64], response: &'row [f64], weight: f64) -> Result<Self, String> {
-        let active_classes = eta.len();
-        if active_classes == 0 {
-            return Err("MultinomialLogitRowProgram requires at least one active class".into());
-        }
-        if response.len() != active_classes + 1 {
-            return Err(format!(
-                "MultinomialLogitRowProgram response length {} must equal active classes + reference = {}",
-                response.len(),
-                active_classes + 1,
-            ));
-        }
-        if !weight.is_finite() || weight < 0.0 {
-            return Err(format!(
-                "MultinomialLogitRowProgram weight must be finite and non-negative, got {weight}"
-            ));
-        }
-        if let Some((axis, value)) = eta
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite())
-        {
-            return Err(format!(
-                "MultinomialLogitRowProgram eta[{axis}] must be finite, got {value}"
-            ));
-        }
-        if let Some((class, value)) = response
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| !value.is_finite() || *value < 0.0)
-        {
-            return Err(format!(
-                "MultinomialLogitRowProgram response[{class}] must be finite and non-negative, got {value}"
-            ));
-        }
-        let response_mass: f64 = response.iter().sum();
-        let simplex_tolerance = 1.0e-10 * (1.0 + response.len() as f64);
-        if (response_mass - 1.0).abs() > simplex_tolerance {
-            return Err(format!(
-                "MultinomialLogitRowProgram response must sum to one, got {response_mass}"
-            ));
-        }
-        Ok(Self {
-            eta,
-            response,
-            weight,
-        })
-    }
 }
 
 /// The derivative of a row's Fisher block `W_ab = w (δ_ab p_a − p_a p_b)` along one, two or three
@@ -1867,7 +1817,7 @@ mod tests {
 
     /// The row's negative log likelihood over any scalar. The jets of this one expression are what the
     /// family's own gradient, Fisher block and derivatives are held against.
-    impl MultinomialLogitRowProgram<'_> {
+    impl MultinomialLogitRow<'_> {
         fn negative_log_likelihood<S: JetField>(&self, primaries: &[S], constant: impl Fn(f64) -> S) -> S {
             assert_eq!(primaries.len(), self.eta.len());
             if self.weight == 0.0 {
@@ -1912,7 +1862,7 @@ mod tests {
         }
     }
 
-    impl<const M: usize> gam_math::jet_tower::RowProgram<M> for MultinomialLogitRowProgram<'_> {
+    impl<const M: usize> gam_math::jet_tower::RowProgram<M> for MultinomialLogitRow<'_> {
         fn n_rows(&self) -> usize {
             1
         }
@@ -1941,7 +1891,7 @@ mod tests {
         use gam_math::jet_tower::{
             program_fourth_contracted, program_row_kernel, program_third_contracted,
         };
-        let program = MultinomialLogitRowProgram::new(&eta, response, weight).expect("a valid row");
+        let program = MultinomialLogitRow { eta: &eta, response, weight };
         let (value, gradient, hessian) =
             program_row_kernel::<M, _>(&program, 0).expect("the jet of a row");
         let third = program_third_contracted(&program, 0, &v).expect("the jet of a row");
