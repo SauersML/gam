@@ -1085,16 +1085,12 @@ impl<'a> RemlState<'a> {
     pub(crate) fn evaluate_unified_with_psi_ext(
         &self,
         rho: &Array1<f64>,
-        cache_theta: Option<&Array1<f64>>,
+        theta: &Array1<f64>,
         mode: super::reml_outer_engine::EvalMode,
         hyper_dirs: &[crate::estimate::reml::DirectionalHyperParam],
     ) -> Result<super::reml_outer_engine::RemlLamlResult, EstimationError> {
         let t0 = std::time::Instant::now();
-        let bundle = if let Some(theta) = cache_theta {
-            self.obtain_eval_bundle_for_outer_theta(rho, theta)?
-        } else {
-            self.obtain_eval_bundle(rho)?
-        };
+        let bundle = self.obtain_eval_bundle_for_outer_theta(rho, theta)?;
         let pirls_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let t1 = std::time::Instant::now();

@@ -330,7 +330,7 @@ impl<'a> RemlState<'a> {
                 }
             };
             let mut result =
-                self.evaluate_unified_with_psi_ext(&rho, Some(theta), eval_mode, hyper_dirs)?;
+                self.evaluate_unified_with_psi_ext(&rho, theta, eval_mode, hyper_dirs)?;
             let cost = result.cost;
             let grad = result
                 .gradient_for_mode(eval_mode, theta.len())

@@ -202,7 +202,12 @@ impl MovingDesign {
     ) -> (f64, Array1<f64>, Option<Array2<f64>>) {
         let (state, hyper_dirs) = self.state(theta);
         let result = state
-            .evaluate_unified_with_psi_ext(&array![theta[0]], None, mode, &hyper_dirs)
+            .evaluate_unified_with_psi_ext(
+                &array![theta[0]],
+                &Array1::from_iter(theta),
+                mode,
+                &hyper_dirs,
+            )
             .expect("criterion");
         (result.cost, result.gradient.expect("gradient"), result.hessian)
     }
