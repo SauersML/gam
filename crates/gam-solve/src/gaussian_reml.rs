@@ -19,7 +19,10 @@ use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use opt::{DecrementBands, ObjectiveEvalError, SecondOrderSample};
 
 mod affine_face;
+mod modal_fit;
 pub(crate) use affine_face::AffineFaceReml;
+pub(crate) use modal_fit::{FittedData, OutputCotangents};
+use modal_fit::{ModalFit, PenaltyBlock};
 
 const EIGEN_REL_TOL: f64 = 1.0e-10;
 
@@ -332,33 +335,7 @@ struct GaussianRemlBlocksProfileEval {
     /// The rounding bands the Newton-decrement certificate decides this
     /// evaluation against (see [`GaussianRemlBlocksProfile::evaluate`]).
     bands: DecrementBands,
-    /// `K⁻¹` in the eigenbasis of the penalties, divided by `scales` on both sides.
-    scaled_inverse: Array2<f64>,
-    scales: Array1<f64>,
-    /// `ν/q`, one over the variance of each response.
-    precisions: Array1<f64>,
-    /// `βᵀP_kβ`, a row for each block and a column for each response.
-    energies: Array2<f64>,
-    /// `tr(K⁻¹P_k)` and `tr(K⁻¹P_kK⁻¹P_j)`.
-    traces: Array1<f64>,
-    trace_pairs: Array2<f64>,
-}
-
-/// The sum of `entry(row, column)` over the rows of one block and the columns of another, for
-/// every pair of blocks.
-fn block_sums(
-    blocks: &[std::ops::Range<usize>],
-    entry: impl Fn(usize, usize) -> f64,
-) -> Array2<f64> {
-    Array2::from_shape_fn((blocks.len(), blocks.len()), |(k, j)| {
-        let mut sum = 0.0;
-        for row in blocks[k].clone() {
-            for column in blocks[j].clone() {
-                sum += entry(row, column);
-            }
-        }
-        sum
-    })
+    modal: ModalFit,
 }
 
 impl GaussianRemlBlocksProfile {
@@ -508,41 +485,34 @@ impl GaussianRemlBlocksProfile {
             });
         }
 
-        let row_scales = scales.view().insert_axis(Axis(1));
-        let scaled_rhs = &self.xtwy * &row_scales;
-        let scaled_coefficients = factor.solve_mat(&scaled_rhs);
+        let modes = &self.penalty_basis * &scales;
+        let scaled_rhs = &self.xtwy * &scales.view().insert_axis(Axis(1));
+        let modal = factor.solve_mat(&scaled_rhs);
         // `q(s)` is quadratic in the scaled coefficients with Hessian `2N`, so the
         // solve's residual `ρ = N·ŝ − c` leaves `q(ŝ) = q* + ρᵀN⁻¹ρ` exactly.
-        let normal_residual = normal.dot(&scaled_coefficients) - &scaled_rhs;
+        let normal_residual = normal.dot(&modal) - &scaled_rhs;
         let residual_excess =
             (&normal_residual * &inverse.dot(&normal_residual)).sum_axis(Axis(0));
-        let coefficients = self.penalty_basis.dot(&(&scaled_coefficients * &row_scales));
+        let coefficients = modes.dot(&modal);
         let fitted = self.design.dot(&coefficients);
         let residual = &self.y - &fitted;
 
-        let blocks = self.blocks();
-        let pull = &scaled_coefficients * &scaled_penalty.view().insert_axis(Axis(1));
-        let products = &pull * &scaled_coefficients;
         let mut logdet_penalty = 0.0_f64;
         let mut logdet_penalty_magnitude = 0.0_f64;
-        let mut energies = Array2::<f64>::zeros((f_blocks, self.y.ncols()));
-        let mut traces = Array1::<f64>::zeros(f_blocks);
         let mut ranks = Array1::<f64>::zeros(f_blocks);
-        let mut edf = Array1::<f64>::zeros(f_blocks);
         for (block, penalty) in self.domain.canonical_penalties.iter().enumerate() {
-            let columns = blocks[block].clone();
-            energies
-                .row_mut(block)
-                .assign(&products.slice(s![columns.clone(), ..]).sum_axis(Axis(0)));
-            traces[block] =
-                columns.map(|index| inverse[[index, index]] * scaled_penalty[index]).sum();
-            edf[block] = penalty.block_dim() as f64 - traces[block];
             ranks[block] = penalty.rank() as f64;
             let logs = penalty.positive_eigenvalues.iter().map(|value| value.ln());
             logdet_penalty += logs.clone().sum::<f64>() + ranks[block] * rhos[block];
             logdet_penalty_magnitude +=
                 logs.map(f64::abs).sum::<f64>() + ranks[block] * rhos[block].abs();
         }
+        let blocks: Vec<PenaltyBlock> = self
+            .blocks()
+            .into_iter()
+            .map(|block| PenaltyBlock { coefficients: block.clone(), modes: block })
+            .collect();
+        let energies = ModalFit::energies(&blocks, &scaled_penalty, &modal);
         // q = y'Wy - b'K^-1b = r'Wr + beta'P beta, for each response.  The right-hand
         // form is a sum of non-negative terms and remains representable for nearly
         // interpolating designs; replacing a non-positive q by a floor would
@@ -560,6 +530,24 @@ impl GaussianRemlBlocksProfile {
                 "block Gaussian REML penalty pseudo-log-determinant is not finite".to_string(),
             ));
         }
+        let modal = ModalFit {
+            blocks,
+            modes,
+            inverse,
+            penalty: scaled_penalty,
+            modal,
+            energies,
+            deviances: q.clone(),
+            nu: self.nu,
+        };
+        let traces = modal.traces();
+        let edf = Array1::from_iter(
+            self.domain
+                .canonical_penalties
+                .iter()
+                .zip(&traces)
+                .map(|(penalty, trace)| penalty.block_dim() as f64 - trace),
+        );
 
         // The value reads `q` only through `½·ν·ln q`, so the excess the residual
         // leaves in it is `−½·ν·ln(1 − ρᵀN⁻¹ρ/q)`: exact, and infinite where the
@@ -574,36 +562,15 @@ impl GaussianRemlBlocksProfile {
             .sum::<f64>();
 
         let responses = self.y.ncols() as f64;
-        let precisions = q.mapv(|q| self.nu / q);
-        let weighted_energies = energies.dot(&precisions);
+        let precisions = modal.precisions();
         let log_variances = q.mapv(|q| (2.0 * std::f64::consts::PI * q / self.nu).ln());
         let cost = 0.5
             * (self.nu * log_variances.mapv(|value| 1.0 + value).sum()
                 + responses * (logdet_normal - logdet_penalty))
             + self.observation_measure.value;
-        let gradient = 0.5 * (responses * (&traces - &ranks) + &weighted_energies);
+        let gradient = 0.5 * (responses * (&traces - &ranks) + modal.energies.dot(&precisions));
 
-        let trace_pairs = block_sums(&blocks, |row, column| {
-            inverse[[row, column]]
-                * inverse[[column, row]]
-                * scaled_penalty[row]
-                * scaled_penalty[column]
-        });
-        // `Σ_o τ_o·β_oᵀP_kK⁻¹P_jβ_o` over the responses, and `Σ_o τ_o²/ν·b_ko·b_jo`.
-        let drawn = (&pull * &precisions).dot(&pull.t());
-        let couplings = block_sums(&blocks, |row, column| inverse[[row, column]] * drawn[[row, column]]);
-        let shared = (&energies * &precisions.mapv(|tau| tau * tau / self.nu)).dot(&energies.t());
-        let mut hessian = Array2::<f64>::zeros((f_blocks, f_blocks));
-        let mut hessian_magnitude = Array2::<f64>::zeros((f_blocks, f_blocks));
-        for ((k, j), entry) in hessian.indexed_iter_mut() {
-            let own = if k == j { responses * traces[k] + weighted_energies[k] } else { 0.0 };
-            let trace_pair = responses * trace_pairs[[k, j]];
-            let coupling = 2.0 * couplings[[k, j]];
-            *entry = 0.5 * (own - trace_pair - coupling - shared[[k, j]]);
-            hessian_magnitude[[k, j]] =
-                0.5 * (own + trace_pair.abs() + coupling.abs() + shared[[k, j]]);
-        }
-        gam_linalg::matrix::symmetrize_in_place(&mut hessian);
+        let (hessian, hessian_magnitude) = modal.hessian();
 
         // The bands the Newton-decrement certificate decides against, each the growth factor of
         // this evaluation's longest accumulation (`n` rows into `XᵀWX` and `q`, `p²` products
@@ -643,7 +610,7 @@ impl GaussianRemlBlocksProfile {
             + inner_residual_energy;
         let energy_growth = residual_growth.mapv(|value| growth + value) * &precisions;
         let gradient_band =
-            0.5 * (growth * responses * (&traces + &ranks) + energies.dot(&energy_growth));
+            0.5 * (growth * responses * (&traces + &ranks) + modal.energies.dot(&energy_growth));
         let worst_growth = residual_growth.iter().fold(0.0_f64, |worst, &value| worst.max(value));
         let hessian_band = (growth + 2.0 * worst_growth)
             * hessian_magnitude.iter().map(|value| value * value).sum::<f64>().sqrt();
@@ -675,12 +642,7 @@ impl GaussianRemlBlocksProfile {
                 gradient: gradient_band,
                 hessian: hessian_band,
             },
-            scaled_inverse: inverse,
-            scales,
-            precisions,
-            energies,
-            traces,
-            trace_pairs,
+            modal,
         })
     }
 
@@ -1064,7 +1026,7 @@ fn gaussian_reml_observation_measure(weights: ArrayView1<'_, f64>, n_outputs: us
 /// forward score, restricted to its fixed active support. There is no finite
 /// derivative through activation of an excluded observation: its logarithmic
 /// measure and the residual degrees of freedom both change at that boundary.
-pub(crate) fn finish_gaussian_reml_weight_vjp(
+fn finish_gaussian_reml_weight_vjp(
     weights: ArrayView1<'_, f64>,
     n_outputs: usize,
     upstream_score: f64,
@@ -1498,10 +1460,6 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
         upstream_edf,
     )?;
     validate_gaussian_reml_forward_fit(x, y, penalty, weights, fit)?;
-    let lambda = fit.lambda;
-    let n = x.nrows();
-    let p = x.ncols();
-    let d = y.ncols();
     // The implicit-function channel dλ̂/d(inputs) = −V_ρθ/V_ρρ is the derivative of an INTERIOR
     // stationary root only. Two selections break its premise:
     //
@@ -1522,130 +1480,43 @@ pub fn gaussian_reml_multi_closed_form_backward_from_fit(
             .reml_hess_rho_roundoff
             .is_some_and(|band| fit.reml_hess_rho.abs() > band)
         && !rho_at_bound;
-    let weight = gaussian_reml_weights(n, weights)?;
-    let inverse_hessian = gaussian_reml_inverse_hessian_from_cache(&fit.cache, lambda)?;
-    // Backward sees the same symmetric S the forward used. Canonicalize on
-    // entry so an asymmetric input (e.g. a single-entry gradcheck perturbation
-    // around a symmetric base) cannot leak into the per-helper VJPs.
-    let penalty_owned = canonicalize_penalty(penalty);
-    let penalty = penalty_owned.view();
-    let beta = &fit.coefficients;
-    let residual = y.to_owned() - &fit.fitted;
-    // Match the forward's REML residual DoF: zero prior-weight rows are excluded
-    // from the effective sample size (see `weighted_row_count`), so the
-    // adjoint of `ν` uses the same count the forward used.
+    let weight = gaussian_reml_weights(x.nrows(), weights)?;
+    // The forward's residual degrees of freedom: a row of weight zero is not observed.
     let nu = weighted_row_count(weight.view()) as f64 - fit.cache.nullity as f64;
-
-    let mut grad_x = Array2::<f64>::zeros((n, p));
-    let mut grad_y = Array2::<f64>::zeros((n, d));
-    let mut grad_penalty = Array2::<f64>::zeros((p, p));
-    let mut grad_weights = Array1::<f64>::zeros(n);
-
-    let mut upstream_beta = Array2::<f64>::zeros((p, d));
-    if let Some(upstream_coefficients) = upstream_coefficients {
-        upstream_beta += &upstream_coefficients;
-    }
-    if let Some(upstream_fitted) = upstream_fitted {
-        upstream_beta += &dense_atb(x, upstream_fitted);
-        grad_x += &dense_ab(upstream_fitted, beta.t());
-    }
-
-    let mut lambda_adjoint = upstream_lambda;
-    if upstream_beta.iter().any(|value| *value != 0.0) {
-        // A downstream loss that explicitly uses beta_hat or fitted = X beta_hat
-        // cannot use the REML envelope shortcut.  Route those seeds through
-        // the fixed-rho KKT adjoint M u = upstream_beta, then differentiate
-        // X, y, weights, and S through the ridge solve.
-        add_ridge_profile_vjp_with_lambda_grad(
-            1.0,
-            x,
-            y,
-            penalty,
-            &weight,
-            lambda,
-            &inverse_hessian,
-            beta,
-            upstream_beta.view(),
-            &mut grad_x,
-            &mut grad_y,
-            &mut grad_penalty,
-            &mut grad_weights,
-            &mut lambda_adjoint,
-        );
-    }
-
-    if upstream_reml_score != 0.0 {
-        add_reml_score_vjp(
-            upstream_reml_score,
-            x,
-            &weight,
-            &inverse_hessian,
-            beta,
-            &residual,
-            &fit.sigma2,
-            nu,
-            lambda,
-            &fit.cache,
-            &mut grad_x,
-            &mut grad_y,
-            &mut grad_penalty,
-            &mut grad_weights,
-        )?;
-        lambda_adjoint += upstream_reml_score * fit.reml_grad_lambda;
-    }
-
-    if upstream_edf != 0.0 {
-        lambda_adjoint += add_edf_vjp(
-            upstream_edf,
-            x,
-            penalty,
-            &weight,
-            lambda,
-            &inverse_hessian,
-            &mut grad_x,
-            &mut grad_penalty,
-            &mut grad_weights,
-        );
-    }
-
-    if lambda_adjoint != 0.0 && implicit_rho_usable {
-        let root_scale = -lambda_adjoint * lambda / fit.reml_hess_rho;
-        add_reml_rho_gradient_vjp(
-            root_scale,
-            x,
-            y,
-            penalty,
-            &weight,
-            lambda,
-            &inverse_hessian,
-            beta,
-            &residual,
-            &fit.sigma2,
-            nu,
-            &mut grad_x,
-            &mut grad_y,
-            &mut grad_penalty,
-            &mut grad_weights,
-        );
-    }
-
-    // The forward consumes `S` only through `S_canon = 0.5 (S + Sᵀ)`, so by the chain rule the
-    // gradient with respect to the input `S` is `0.5 (G + Gᵀ)`, where `G = ∂L/∂S_canon` is what
-    // the per-helper VJPs accumulate.
-    let p = grad_penalty.nrows();
-    for i in 0..p {
-        for j in (i + 1)..p {
-            let avg = 0.5 * (grad_penalty[[i, j]] + grad_penalty[[j, i]]);
-            grad_penalty[[i, j]] = avg;
-            grad_penalty[[j, i]] = avg;
-        }
-    }
-    finish_gaussian_reml_weight_vjp(weight.view(), d, upstream_reml_score, &mut grad_weights);
+    let xtwy = fast_xt_diag_y(&x, &weight, &y);
+    let modal = ModalFit::of_pencil(
+        &fit.cache,
+        fit.lambda,
+        &fit.cache.coefficient_basis.t().dot(&xtwy),
+        &fit.sigma2 * nu,
+        nu,
+    );
+    let residual = &y - &fit.fitted;
+    let mut inputs = modal.reverse(
+        &FittedData {
+            design: x,
+            weights: weight.view(),
+            coefficients: fit.coefficients.view(),
+            residual: residual.view(),
+            strengths: ArrayView1::from(&[fit.lambda]),
+        },
+        &OutputCotangents {
+            coefficients: upstream_coefficients,
+            fitted: upstream_fitted,
+            log_strengths: Array1::from_elem(1, upstream_lambda * fit.lambda),
+            reml_score: upstream_reml_score,
+            edf: Array1::from_elem(1, upstream_edf),
+        },
+        |alpha| {
+            Ok(if implicit_rho_usable { alpha * -fit.reml_hess_rho.recip() } else { Array1::zeros(1) })
+        },
+        |_| gaussian_reml_penalty_pseudoinverse_from_cache(&fit.cache),
+    )?;
     Ok(GaussianRemlBackwardResult {
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
+        grad_x: inputs.design,
+        grad_y: inputs.response,
+        grad_penalty: inputs.penalties.swap_remove(0),
+        grad_weights: inputs.weights,
     })
 }
 
@@ -1754,412 +1625,6 @@ fn validate_gaussian_reml_forward_fit(
         crate::bail_invalid_estim!("Gaussian REML backward forward-state X'WX mismatch");
     }
     Ok(())
-}
-
-fn gaussian_reml_inverse_hessian_from_cache(
-    cache: &GaussianRemlEigenCache,
-    lambda: f64,
-) -> Result<Array2<f64>, EstimationError> {
-    if !(lambda.is_finite() && lambda > 0.0) {
-        crate::bail_invalid_estim!(
-            "Gaussian REML lambda must be finite and positive; got {lambda}"
-        );
-    }
-    let (p, data_rank) = cache.coefficient_basis.dim();
-    let spectrum = PenaltyRangeSpectrum::of(cache);
-    let mut scaled_basis = cache.coefficient_basis.clone();
-    for eig in 0..data_rank {
-        // `H = XᵀWX + λS` must be assembled from the same `S` the objective
-        // scores; a direction the range predicate calls null carries no `λδ`
-        // here either (#2740).
-        let scale = 1.0 / (1.0 + lambda * spectrum.get(eig));
-        for row in 0..p {
-            scaled_basis[[row, eig]] *= scale;
-        }
-    }
-    let mut inverse = dense_ab(scaled_basis.view(), cache.coefficient_basis.t());
-    if cache.data_null_basis.ncols() > 0 {
-        // The data-null modes see only `λS`, and `B₀ᵀSB₀ = I`.
-        let data_null = dense_ab(cache.data_null_basis.view(), cache.data_null_basis.t());
-        inverse.scaled_add(1.0 / lambda, &data_null);
-    }
-    if inverse.iter().any(|value| !value.is_finite()) {
-        return Err(EstimationError::InnerSolveUnresolvedAtRho {
-            context: "penalized inverse at this smoothing strength",
-        });
-    }
-    Ok(inverse)
-}
-
-/// Side-effects of the ridge-profile VJP that are independent of λ.
-///
-/// Computes the KKT adjoint `m = M^{-1} u` for `u = upstream_beta` and accumulates
-/// the partials w.r.t. `X`, `y`, `S`, and `w` into the provided gradient buffers.
-/// Returns `m` so callers that also need `∂L/∂λ` can fold in the λ-adjoint dot
-/// product `−scale · ⟨m, S β⟩` without recomputing the adjoint solve.
-fn ridge_profile_vjp_data_partials(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    upstream_beta: ArrayView2<'_, f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) -> Array2<f64> {
-    let m = dense_ab(inverse_hessian.view(), upstream_beta);
-    let c = dense_ab(m.view(), beta.t());
-    let c_sym = &c + &c.t();
-    let ymt = dense_ab(y, m.t());
-    let xcs = dense_ab(x, c_sym.view());
-    for i in 0..x.nrows() {
-        let wi = weights[i] * scale;
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] += wi * (ymt[[i, k]] - xcs[[i, k]]);
-        }
-    }
-
-    let xm = dense_ab(x, m.view());
-    for i in 0..x.nrows() {
-        let wi = weights[i] * scale;
-        for j in 0..y.ncols() {
-            grad_y[[i, j]] += wi * xm[[i, j]];
-        }
-    }
-
-    let xc = dense_ab(x, c.view());
-    for i in 0..x.nrows() {
-        let mut from_b = 0.0;
-        for j in 0..y.ncols() {
-            from_b += y[[i, j]] * xm[[i, j]];
-        }
-        let mut from_a = 0.0;
-        for k in 0..x.ncols() {
-            from_a += x[[i, k]] * xc[[i, k]];
-        }
-        grad_weights[i] += scale * (from_b - from_a);
-    }
-
-    for row in 0..penalty.nrows() {
-        for col in 0..penalty.ncols() {
-            let mut value = 0.0;
-            for output in 0..beta.ncols() {
-                value += m[[row, output]] * beta[[col, output]];
-            }
-            grad_penalty[[row, col]] -= scale * lambda * value;
-        }
-    }
-    m
-}
-
-/// Ridge-profile VJP for callers that also need `∂L/∂λ`.
-///
-/// Accumulates the data/penalty/weight partials and adds the implicit-function
-/// λ-adjoint contribution `−scale · ⟨M^{-1} u, S β⟩` into `lambda_adjoint_out`.
-fn add_ridge_profile_vjp_with_lambda_grad(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    upstream_beta: ArrayView2<'_, f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-    lambda_adjoint_out: &mut f64,
-) {
-    let m = ridge_profile_vjp_data_partials(
-        scale,
-        x,
-        y,
-        penalty,
-        weights,
-        lambda,
-        inverse_hessian,
-        beta,
-        upstream_beta,
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-    );
-    let penalty_beta = dense_ab(penalty, beta.view());
-    let dot = m
-        .iter()
-        .zip(penalty_beta.iter())
-        .map(|(left, right)| left * right)
-        .sum::<f64>();
-    *lambda_adjoint_out += -scale * dot;
-}
-
-/// Ridge-profile VJP for callers that hold λ fixed (e.g. the implicit-root
-/// partial inside `add_reml_rho_gradient_vjp`). The λ-adjoint dot product is
-/// skipped entirely — it would be unused work in this branch.
-fn add_ridge_profile_vjp_fixed_lambda(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    upstream_beta: ArrayView2<'_, f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) {
-    ridge_profile_vjp_data_partials(
-        scale,
-        x,
-        y,
-        penalty,
-        weights,
-        lambda,
-        inverse_hessian,
-        beta,
-        upstream_beta,
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-    );
-}
-
-fn add_reml_score_vjp(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    residual: &Array2<f64>,
-    sigma2: &Array1<f64>,
-    nu: f64,
-    lambda: f64,
-    cache: &GaussianRemlEigenCache,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) -> Result<(), EstimationError> {
-    let d = beta.ncols() as f64;
-    let xp = dense_ab(x, inverse_hessian.view());
-    let penalty_pinv = gaussian_reml_penalty_pseudoinverse_from_cache(cache)?;
-    for row in 0..grad_penalty.nrows() {
-        for col in 0..grad_penalty.ncols() {
-            grad_penalty[[row, col]] +=
-                scale * 0.5 * d * (lambda * inverse_hessian[[col, row]] - penalty_pinv[[col, row]]);
-        }
-    }
-    for i in 0..x.nrows() {
-        let wi = weights[i] * scale * d;
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] += wi * xp[[i, k]];
-        }
-        let mut leverage = 0.0;
-        for k in 0..x.ncols() {
-            leverage += x[[i, k]] * xp[[i, k]];
-        }
-        grad_weights[i] += scale * 0.5 * d * leverage;
-    }
-
-    for j in 0..beta.ncols() {
-        let dp = sigma2[j] * nu;
-        let coef = scale * 0.5 * nu / dp;
-        add_deviance_profile_vjp(
-            coef,
-            j,
-            x,
-            weights,
-            beta,
-            residual,
-            grad_x,
-            grad_y,
-            grad_weights,
-        );
-        add_rank_one_penalty_vjp(coef * lambda, beta.column(j), grad_penalty);
-    }
-    Ok(())
-}
-
-/// VJP contribution from an upstream gradient on `edf`.
-///
-/// With `M = X^T W X + λ S`, `edf = trace(M^{-1} · X^T W X) = p - λ trace(M^{-1} S)`.
-/// Holding `λ` fixed, the direct partials are
-///   ∂edf/∂A = λ M^{-1} S M^{-1}      (A = X^T W X, symmetric)
-///   ∂edf/∂S = −λ M^{-1} A M^{-1} = −λ M^{-1} + λ² M^{-1} S M^{-1}
-///   ∂edf/∂λ = −trace(M^{-1} S) + λ trace((M^{-1} S)²)
-/// The λ-component is returned as the lambda_adjoint contribution and routed
-/// through the implicit-function chain by the caller (same path as
-/// `upstream_lambda` and `upstream_reml_score`).
-fn add_edf_vjp(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    grad_x: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) -> f64 {
-    // m_inv_s = M^{-1} S, then g_a = λ M^{-1} S M^{-1} = ∂edf/∂A.
-    let m_inv_s = dense_ab(inverse_hessian.view(), penalty);
-    let mut g_a = dense_ab(m_inv_s.view(), inverse_hessian.view());
-    g_a.mapv_inplace(|v| v * lambda);
-
-    // Chain ∂edf/∂A through A = X^T W X.
-    //   grad_X += scale · 2 · (W X) · G_A
-    //   grad_w_i += scale · (X G_A X^T)_{ii}
-    let xg = dense_ab(x, g_a.view());
-    // Row-scaled dense accumulate: grad_x[i,:] += (2·scale·weights[i]) · xg[i,:].
-    let leading_scale = 2.0 * scale;
-    for i in 0..xg.nrows() {
-        let row_scale = leading_scale * weights[i];
-        for k in 0..xg.ncols() {
-            grad_x[[i, k]] += row_scale * xg[[i, k]];
-        }
-    }
-    for i in 0..x.nrows() {
-        let mut quad = 0.0;
-        for k in 0..x.ncols() {
-            quad += x[[i, k]] * xg[[i, k]];
-        }
-        grad_weights[i] += scale * quad;
-    }
-
-    // ∂edf/∂S = -λ M^{-1} + λ² M^{-1} S M^{-1} = -λ M^{-1} + λ · g_a
-    // (since g_a = λ M^{-1} S M^{-1}, so λ · g_a = λ² M^{-1} S M^{-1}).
-    for row in 0..grad_penalty.nrows() {
-        for col in 0..grad_penalty.ncols() {
-            grad_penalty[[row, col]] +=
-                scale * (-lambda * inverse_hessian[[row, col]] + lambda * g_a[[row, col]]);
-        }
-    }
-
-    // ∂edf/∂λ (with A, S fixed) = -tr(M^{-1} S) + λ tr((M^{-1} S)²).
-    let p_dim = m_inv_s.nrows();
-    let mut tr_m_inv_s = 0.0;
-    for i in 0..p_dim {
-        tr_m_inv_s += m_inv_s[[i, i]];
-    }
-    let mut tr_squared = 0.0;
-    for i in 0..p_dim {
-        for j in 0..p_dim {
-            tr_squared += m_inv_s[[i, j]] * m_inv_s[[j, i]];
-        }
-    }
-    scale * (-tr_m_inv_s + lambda * tr_squared)
-}
-
-fn add_reml_rho_gradient_vjp(
-    scale: f64,
-    x: ArrayView2<'_, f64>,
-    y: ArrayView2<'_, f64>,
-    penalty: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    lambda: f64,
-    inverse_hessian: &Array2<f64>,
-    beta: &Array2<f64>,
-    residual: &Array2<f64>,
-    sigma2: &Array1<f64>,
-    nu: f64,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_penalty: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) {
-    let d = beta.ncols() as f64;
-    let inverse_s = dense_ab(inverse_hessian.view(), penalty);
-    let trace_kernel = dense_ab(inverse_s.view(), inverse_hessian.view());
-    for row in 0..grad_penalty.nrows() {
-        for col in 0..grad_penalty.ncols() {
-            grad_penalty[[row, col]] += scale
-                * 0.5
-                * d
-                * lambda
-                * (inverse_hessian[[col, row]] - lambda * trace_kernel[[col, row]]);
-        }
-    }
-    let xt = dense_ab(x, trace_kernel.view());
-    for i in 0..x.nrows() {
-        let wi = -scale * d * lambda * weights[i];
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] += wi * xt[[i, k]];
-        }
-        let mut quad = 0.0;
-        for k in 0..x.ncols() {
-            quad += x[[i, k]] * xt[[i, k]];
-        }
-        grad_weights[i] -= scale * 0.5 * d * lambda * quad;
-    }
-
-    let s_beta = dense_ab(penalty, beta.view());
-    let mut upstream_beta = Array2::<f64>::zeros(beta.dim());
-    for j in 0..beta.ncols() {
-        let dp = sigma2[j] * nu;
-        let q = lambda * beta.column(j).dot(&s_beta.column(j));
-        let q_coef = scale * nu / dp;
-        for row in 0..beta.nrows() {
-            upstream_beta[[row, j]] = q_coef * lambda * s_beta[[row, j]];
-        }
-        let dp_coef = -scale * 0.5 * nu * q / (dp * dp);
-        add_rank_one_penalty_vjp(
-            (0.5 * q_coef + dp_coef) * lambda,
-            beta.column(j),
-            grad_penalty,
-        );
-        add_deviance_profile_vjp(
-            dp_coef,
-            j,
-            x,
-            weights,
-            beta,
-            residual,
-            grad_x,
-            grad_y,
-            grad_weights,
-        );
-    }
-    // The implicit-root VJP holds lambda fixed inside this partial; only the
-    // data, penalty, and weight side effects from the ridge solve are needed.
-    add_ridge_profile_vjp_fixed_lambda(
-        1.0,
-        x,
-        y,
-        penalty,
-        weights,
-        lambda,
-        inverse_hessian,
-        beta,
-        upstream_beta.view(),
-        grad_x,
-        grad_y,
-        grad_penalty,
-        grad_weights,
-    );
-}
-
-fn add_rank_one_penalty_vjp(
-    scale: f64,
-    beta_col: ArrayView1<'_, f64>,
-    grad_penalty: &mut Array2<f64>,
-) {
-    for row in 0..beta_col.len() {
-        for col in 0..beta_col.len() {
-            grad_penalty[[row, col]] += scale * beta_col[row] * beta_col[col];
-        }
-    }
 }
 
 /// Relative rank tolerance in the supplied penalty's coefficient frame.
@@ -2301,28 +1766,6 @@ fn gaussian_reml_penalty_pseudoinverse_from_cache(
     );
     let half = dense_ab(range_basis.view(), projected.view());
     Ok(canonicalize_penalty(dense_ab(half.view(), range_basis.t()).view()))
-}
-
-fn add_deviance_profile_vjp(
-    scale: f64,
-    output: usize,
-    x: ArrayView2<'_, f64>,
-    weights: &Array1<f64>,
-    beta: &Array2<f64>,
-    residual: &Array2<f64>,
-    grad_x: &mut Array2<f64>,
-    grad_y: &mut Array2<f64>,
-    grad_weights: &mut Array1<f64>,
-) {
-    for i in 0..x.nrows() {
-        let r = residual[[i, output]];
-        let wr_scale = scale * weights[i] * r;
-        grad_y[[i, output]] += 2.0 * wr_scale;
-        for k in 0..x.ncols() {
-            grad_x[[i, k]] -= 2.0 * wr_scale * beta[[k, output]];
-        }
-        grad_weights[i] += scale * r * r;
-    }
 }
 
 /// Whether `rho` is a face of its search domain, to the rounding of a round trip
@@ -4136,44 +3579,12 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
         });
     }
 
-    // Everything below is in the eigenbasis of the penalties, where `P` is diagonal.
     let at = profile.evaluate(ArrayView1::from(rhos))?;
-    let basis = &profile.penalty_basis;
-    let design = profile.design.dot(basis);
-    let beta = basis.t().dot(&at.coefficients);
-    let penalty = profile.at_coefficients(&at.lambdas) * &profile.penalty_spectrum;
-    let inverse = Array2::from_shape_fn((p, p), |(row, column)| {
-        at.scales[row] * at.scaled_inverse[[row, column]] * at.scales[column]
-    });
-    let penalized = &beta * &penalty.view().insert_axis(Axis(1));
-    let count = responses as f64;
-
-    // `u = K⁻¹·∂L/∂β` carries what the loss asks of the coefficients to the inputs.
-    let mut asked = Array2::<f64>::zeros((p, responses));
-    if let Some(seed) = grad_coefficients {
-        asked += &basis.t().dot(&seed);
-    }
-    if let Some(seed) = grad_fitted {
-        asked += &design.t().dot(&seed);
-    }
-    let mut adjoint = inverse.dot(&asked);
-
-    let edf_seed = grad_edf.map_or_else(|| Array1::zeros(blocks.len()), |seed| seed.to_owned());
-    let mut alpha = edf_seed.dot(&at.trace_pairs) - &edf_seed * &at.traces;
+    let mut log_strengths =
+        grad_log_lambdas.map_or_else(|| Array1::zeros(blocks.len()), |seed| seed.to_owned());
     if let Some(seed) = grad_lambdas {
-        alpha += &(&seed * &at.lambdas);
+        log_strengths += &(&seed * &at.lambdas);
     }
-    if let Some(seed) = grad_log_lambdas {
-        alpha += &seed;
-    }
-    let followed = &adjoint * &penalized;
-    for (value, block) in alpha.iter_mut().zip(&blocks) {
-        *value -= followed.slice(s![block.clone(), ..]).sum();
-    }
-    if let Some((block, value)) = alpha.iter().enumerate().find(|(_, value)| !value.is_finite()) {
-        crate::bail_invalid_estim!("rho adjoint seed for block {block} is non-finite: {value}");
-    }
-
     // A strength on a face of its ρ domain is the face itself, which does not follow
     // the response, so it has no implicit root. Its own curvature there is rounding,
     // and solving with it would amplify the seed by its inverse.
@@ -4181,92 +3592,65 @@ pub fn gaussian_reml_fit_blocks_backward_analytic(
     let free: Vec<usize> = (0..blocks.len())
         .filter(|&block| !rho_is_box_active(rhos[block], (rho_lower[block], rho_upper[block])))
         .collect();
-    let mut implicit = Array1::<f64>::zeros(blocks.len());
-    if free.iter().any(|&block| alpha[block] != 0.0) {
-        // Preserve every signed curvature direction exactly; a singular Hessian
-        // means this VJP is not identified and must fail, rather than silently
-        // replacing its spectrum with a floored one.
-        let solution = gam_linalg::utils::certified_symmetric_solve(
-            &at.hessian.select(Axis(0), &free).select(Axis(1), &free),
-            gam_linalg::roundoff::SymmetricAssembly::Mirrored,
-            &alpha.select(Axis(0), &free),
-            "block Gaussian REML outer-rho adjoint",
-        )
-        .map(gam_linalg::utils::CertifiedSymmetricSolution::into_solution)
-        .map_err(|error| {
-            EstimationError::InvalidInput(format!(
-                "block Gaussian REML outer-rho adjoint is not exactly solvable: {error}"
-            ))
-        })?;
-        for (&block, &value) in free.iter().zip(&solution) {
-            implicit[block] = -value;
-        }
-        let moved = &penalized * &profile.at_coefficients(&implicit).insert_axis(Axis(1));
-        adjoint += &(&inverse.dot(&moved) * &at.precisions);
-    }
-
-    // `∂L/∂q` of each response, and the kernel `G` of `∂L = tr(G·∂K)`.
-    let pull = implicit.dot(&at.energies);
-    let of_variance = Array1::from_shape_fn(responses, |response| {
-        let precision = at.precisions[response];
-        0.5 * precision * (grad_reml_score - precision / profile.nu * pull[response])
-    });
-    let of_traces = &edf_seed - &(&implicit * (0.5 * count));
-    let shrunk = &inverse * &(&penalty * &profile.at_coefficients(&of_traces));
-    let crossed = beta.dot(&adjoint.t());
-    let kernel = shrunk.dot(&inverse) + &inverse * (0.5 * grad_reml_score * count)
-        - (&crossed + &crossed.t()) * 0.5;
-
     let residual = &profile.y - &at.fitted;
-    let through = design.dot(&kernel);
-    let reached = design.dot(&adjoint);
-    let mut grad_design = 2.0 * &through + profile.y.dot(&adjoint.t())
-        - 2.0 * (&residual * &of_variance).dot(&beta.t());
-    let mut grad_y = 2.0 * (&residual * &of_variance) + &reached;
-    let row_weights = profile.weights.view().insert_axis(Axis(1));
-    grad_design *= &row_weights;
-    grad_y *= &row_weights;
-    if let Some(seed) = grad_fitted {
-        grad_design += &seed.dot(&beta.t());
-    }
-    let grad_design = grad_design.dot(&basis.t());
-    let mut grad_weights = (&design * &through).sum_axis(Axis(1))
-        + (&profile.y * &reached).sum_axis(Axis(1))
-        + residual.mapv(|value| value * value).dot(&of_variance);
-    finish_gaussian_reml_weight_vjp(
-        profile.weights.view(),
-        responses,
-        grad_reml_score,
-        &mut grad_weights,
-    );
-
-    let mut grad_penalties = Vec::with_capacity(blocks.len());
-    for (block, columns) in blocks.iter().enumerate() {
-        let own = s![columns.clone(), columns.clone()];
-        let beta = beta.slice(s![columns.clone(), ..]);
-        let of_energy = &of_variance + &(&at.precisions * (0.5 * implicit[block]));
-        let mut local = &kernel.slice(own) - &(&inverse.slice(own) * of_traces[block])
-            + (&beta * &of_energy).dot(&beta.t());
-        // `log|S|₊` of the criterion.
-        for (index, &curvature) in penalty.slice(s![columns.clone()]).iter().enumerate() {
-            if curvature > 0.0 {
-                local[[index, index]] -= 0.5 * grad_reml_score * count / curvature;
+    let inputs = at.modal.reverse(
+        &FittedData {
+            design: profile.design.view(),
+            weights: profile.weights.view(),
+            coefficients: at.coefficients.view(),
+            residual: residual.view(),
+            strengths: at.lambdas.view(),
+        },
+        &OutputCotangents {
+            coefficients: grad_coefficients,
+            fitted: grad_fitted,
+            log_strengths,
+            reml_score: grad_reml_score,
+            edf: grad_edf.map_or_else(|| Array1::zeros(blocks.len()), |seed| seed.to_owned()),
+        },
+        |alpha| {
+            let mut implicit = Array1::<f64>::zeros(blocks.len());
+            if free.iter().all(|&block| alpha[block] == 0.0) {
+                return Ok(implicit);
             }
-        }
-        let basis = basis.slice(own);
-        let mut local = basis.dot(&local).dot(&basis.t()) * at.lambdas[block];
-        gam_linalg::matrix::symmetrize_in_place(&mut local);
-        grad_penalties.push(local);
-    }
-
+            // Preserve every signed curvature direction exactly; a singular Hessian
+            // means this VJP is not identified and must fail, rather than silently
+            // replacing its spectrum with a floored one.
+            let solution = gam_linalg::utils::certified_symmetric_solve(
+                &at.hessian.select(Axis(0), &free).select(Axis(1), &free),
+                gam_linalg::roundoff::SymmetricAssembly::Mirrored,
+                &alpha.select(Axis(0), &free),
+                "block Gaussian REML outer-rho adjoint",
+            )
+            .map(gam_linalg::utils::CertifiedSymmetricSolution::into_solution)
+            .map_err(|error| {
+                EstimationError::InvalidInput(format!(
+                    "block Gaussian REML outer-rho adjoint is not exactly solvable: {error}"
+                ))
+            })?;
+            for (&block, &value) in free.iter().zip(&solution) {
+                implicit[block] = -value;
+            }
+            Ok(implicit)
+        },
+        |block| {
+            let own = blocks[block].clone();
+            let basis = profile.penalty_basis.slice(s![own.clone(), own.clone()]);
+            let inverted = profile
+                .penalty_spectrum
+                .slice(s![own])
+                .mapv(|delta| if delta > 0.0 { delta.recip() } else { 0.0 });
+            Ok((&basis * &inverted).dot(&basis.t()))
+        },
+    )?;
     Ok(GaussianRemlBlocksBackwardAnalytic {
         grad_designs: blocks
             .iter()
-            .map(|columns| grad_design.slice(s![.., columns.clone()]).to_owned())
+            .map(|columns| inputs.design.slice(s![.., columns.clone()]).to_owned())
             .collect(),
-        grad_penalties,
-        grad_y,
-        grad_weights,
+        grad_penalties: inputs.penalties,
+        grad_y: inputs.response,
+        grad_weights: inputs.weights,
     })
 }
 
@@ -5088,8 +4472,14 @@ mod tests {
             for (got, want) in fit.coefficients.iter().zip(&coefficients) {
                 assert!((got - want).abs() <= 1.0e-8 * largest, "{got} is not {want}");
             }
-            let from_cache = gaussian_reml_inverse_hessian_from_cache(&fit.cache, fit.lambda)
-                .expect("the inverse Hessian");
+            let from_cache = ModalFit::of_pencil(
+                &fit.cache,
+                fit.lambda,
+                &Array2::zeros((rank, 1)),
+                Array1::ones(1),
+                1.0,
+            )
+            .response_kernel();
             let largest = inverse.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
             for (got, want) in from_cache.iter().zip(&inverse) {
                 assert!((got - want).abs() <= 1.0e-9 * largest, "{got} is not {want}");
